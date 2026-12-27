@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand};
 
 use xpx::CheckOptions;
 use xpx::diagnostic::{OutputFormat, format_diagnostics};
-use xpx::registry::{ALL_RULES, RuleSet};
+use xpx::registry::{RuleSet, all_rules};
 
 const EXIT_OK: u8 = 0;
 const EXIT_FINDINGS: u8 = 1;
@@ -150,7 +150,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::Rules => {
             let mut out = String::new();
-            for rule in ALL_RULES {
+            for rule in all_rules() {
                 let _ = writeln!(
                     out,
                     "{:<40} {:<7} {:<6} {}",

@@ -46,7 +46,9 @@ fn repeated(snippet: &str, copies: usize) -> String {
 }
 
 fn bench_analyzer(c: &mut Criterion) {
-    let rule_set = RuleSet::default();
+    let all_rule_set = RuleSet::default();
+    let library_only_rule_set =
+        RuleSet::from_selectors(&[], &["python".to_string()]).expect("valid python ignore");
     let inactive_src = repeated(INACTIVE_PYTHON, 40);
     let active_src = repeated(ACTIVE_PYTHON, 40);
 
@@ -58,15 +60,21 @@ fn bench_analyzer(c: &mut Criterion) {
     });
 
     group.throughput(Throughput::Bytes(inactive_src.len() as u64));
-    group.bench_function("check_inactive_packs", |b| {
+    group.bench_function("check_inactive_library_packs", |b| {
         let path = Path::new("inactive.py");
-        b.iter(|| xpx::check_source(black_box(&inactive_src), path, &rule_set));
+        b.iter(|| xpx::check_source(black_box(&inactive_src), path, &library_only_rule_set));
+    });
+
+    group.throughput(Throughput::Bytes(inactive_src.len() as u64));
+    group.bench_function("check_default_all_packs", |b| {
+        let path = Path::new("inactive.py");
+        b.iter(|| xpx::check_source(black_box(&inactive_src), path, &all_rule_set));
     });
 
     group.throughput(Throughput::Bytes(active_src.len() as u64));
     group.bench_function("check_active_packs", |b| {
         let path = Path::new("active.py");
-        b.iter(|| xpx::check_source(black_box(&active_src), path, &rule_set));
+        b.iter(|| xpx::check_source(black_box(&active_src), path, &all_rule_set));
     });
 
     group.finish();

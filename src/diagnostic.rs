@@ -162,6 +162,7 @@ fn format_pretty<S: BuildHasher>(
             Severity::Error => Level::ERROR,
             Severity::Warning => Level::WARNING,
             Severity::Info => Level::INFO,
+            Severity::Hint => Level::HELP,
         };
         let title = format!("[{}] {}", diag.rule.id, diag.message);
         let start = diag.range.start().to_usize();

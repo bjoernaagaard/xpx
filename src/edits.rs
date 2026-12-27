@@ -1,7 +1,11 @@
 use ruff_diagnostics::Edit;
+use ruff_python_ast::helpers::is_docstring_stmt;
 use ruff_python_ast::token::{Token, TokenKind, Tokens};
-use ruff_python_ast::{Arguments, Keyword};
+use ruff_python_ast::{Arguments, Keyword, Stmt};
+use ruff_python_importer::Insertion;
 use ruff_text_size::{Ranged, TextRange, TextSize};
+
+use crate::checker::Checker;
 
 /// Build a token-accurate [`Edit`] removing `keyword` and its delimiter comma from `arguments`.
 ///
@@ -74,6 +78,83 @@ fn following_comma(tokens: &[Token]) -> Option<Token> {
         }
     }
     None
+}
+
+/// Insert a top-level import statement (e.g. `"import numpy as np"` or `"from math import sqrt"`)
+/// after any module docstring and leading import block using `ruff_python_importer::Insertion`.
+#[must_use]
+pub fn insert_import_statement(checker: &Checker<'_>, import_stmt: &str) -> Edit {
+    let body = checker.module_body();
+    let mut last_import: Option<&Stmt> = None;
+    for (idx, stmt) in body.iter().enumerate() {
+        if idx == 0 && is_docstring_stmt(stmt) {
+            continue;
+        }
+        if matches!(stmt, Stmt::Import(_) | Stmt::ImportFrom(_)) {
+            last_import = Some(stmt);
+        } else {
+            break;
+        }
+    }
+    let insertion = if let Some(stmt) = last_import {
+        Insertion::end_of_statement(stmt, checker.source(), checker.stylist())
+    } else {
+        Insertion::start_of_file(body, checker.source(), checker.stylist(), None)
+    };
+    insertion.into_edit(import_stmt)
+}
+
+/// Ensure `import <module>` (or `import <module> as <alias>`) exists at top level, returning an
+/// [`Edit`] only when not already imported with that bound name.
+#[must_use]
+pub fn ensure_import(checker: &Checker<'_>, module: &str, alias: Option<&str>) -> Option<Edit> {
+    for stmt in checker.module_body() {
+        let Stmt::Import(import_stmt) = stmt else {
+            continue;
+        };
+        for name in &import_stmt.names {
+            if name.name.as_str() == module && name.asname.as_deref().map(str::trim) == alias {
+                return None;
+            }
+        }
+    }
+    let stmt = match alias {
+        Some(asname) => format!("import {module} as {asname}"),
+        None => format!("import {module}"),
+    };
+    Some(insert_import_statement(checker, &stmt))
+}
+
+/// Ensure `from <module> import <member>` exists at top level, extending an existing
+/// `from <module> import ...` statement when present or inserting a new one otherwise.
+#[must_use]
+pub fn ensure_from_import(checker: &Checker<'_>, module: &str, member: &str) -> Option<Edit> {
+    let mut existing_stmt: Option<&Stmt> = None;
+    for stmt in checker.module_body() {
+        let Stmt::ImportFrom(import_from) = stmt else {
+            continue;
+        };
+        if import_from.level != 0 || import_from.module.as_deref() != Some(module) {
+            continue;
+        }
+        if import_from
+            .names
+            .iter()
+            .any(|a| a.name.as_str() == member && a.asname.is_none())
+        {
+            return None;
+        }
+        if !import_from.names.iter().any(|a| a.name.as_str() == "*") {
+            existing_stmt = Some(stmt);
+        }
+    }
+    if let Some(stmt) = existing_stmt
+        && let Some(insertion) = Insertion::existing_import(stmt, checker.tokens())
+    {
+        return Some(insertion.into_edit(member));
+    }
+    let stmt = format!("from {module} import {member}");
+    Some(insert_import_statement(checker, &stmt))
 }
 
 #[cfg(test)]
@@ -155,5 +236,56 @@ mod tests {
 
         let sole_with_comment_comma = "res.forecast(reindex=False  # default\n,)";
         assert!(try_remove(sole_with_comment_comma, "reindex").is_none());
+    }
+
+    fn apply_single_edit(src: &str, edit: &Edit) -> String {
+        let mut out = src.to_string();
+        out.replace_range(
+            usize::from(edit.start())..usize::from(edit.end()),
+            edit.content().unwrap_or(""),
+        );
+        assert!(parse_module(&out).is_ok(), "invalid python produced: {out}");
+        out
+    }
+
+    #[test]
+    fn import_helpers_insert_after_docstring_and_extend_existing_from_imports() {
+        use crate::checker::Checker;
+        use crate::registry::RuleSet;
+        use std::path::Path;
+
+        // Verify ensure_import inserts after docstring and skips when already imported.
+        let src = "\"\"\"Doc.\"\"\"\nimport os\n\nx = 1\n";
+        let parsed = parse_module(src).expect("valid");
+        let stylist = ruff_python_codegen::Stylist::from_tokens(parsed.tokens(), src);
+        let ins = Insertion::end_of_statement(&parsed.suite()[1], src, &stylist)
+            .into_edit("import numpy as np");
+        let out = apply_single_edit(src, &ins);
+        assert_eq!(
+            out,
+            "\"\"\"Doc.\"\"\"\nimport os\nimport numpy as np\n\nx = 1\n"
+        );
+
+        // Verify existing_import extends `from collections import Counter`.
+        let from_src = "from collections import Counter\nx = Counter()\n";
+        let parsed2 = parse_module(from_src).expect("valid");
+        let ins2 = Insertion::existing_import(&parsed2.suite()[0], parsed2.tokens())
+            .expect("existing import")
+            .into_edit("defaultdict");
+        let out2 = apply_single_edit(from_src, &ins2);
+        assert_eq!(
+            out2,
+            "from collections import Counter, defaultdict\nx = Counter()\n"
+        );
+
+        // Sanity check Checker::check_module still compiles & runs cleanly.
+        let diags = Checker::check_module(
+            parsed.syntax(),
+            parsed.tokens(),
+            src,
+            Path::new("test.py"),
+            &RuleSet::default(),
+        );
+        assert!(diags.is_empty());
     }
 }

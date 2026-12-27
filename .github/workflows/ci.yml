@@ -109,13 +109,13 @@ jobs:
               return res.forecast(horizon=3, reindex=False)
           EOF
           set +e
-          .venv/bin/xpx check --format json /tmp/smoke.py > /tmp/smoke.json
+          .venv/bin/xpx check --select arch/reindex-is-default --format json /tmp/smoke.py > /tmp/smoke.json
           status=$?
           set -e
           test "$status" -eq 1
           grep -q "arch/reindex-is-default" /tmp/smoke.json
-          .venv/bin/xpx check --fix /tmp/smoke.py
-          .venv/bin/xpx check /tmp/smoke.py
+          .venv/bin/xpx check --select arch/reindex-is-default --fix /tmp/smoke.py
+          .venv/bin/xpx check --select arch/reindex-is-default /tmp/smoke.py
 
   pre-commit:
     name: Pre-commit Checks

@@ -5,6 +5,7 @@ use ruff_diagnostics::Fix;
 use ruff_python_ast::token::Tokens;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Comprehension, Expr, ModModule, Stmt};
+use ruff_python_codegen::Stylist;
 use ruff_python_index::Indexer;
 use ruff_python_semantic::{BindingId, BindingKind, Imported, ScopeId, ScopeKind, SemanticModel};
 use ruff_source_file::LineIndex;
@@ -20,8 +21,10 @@ pub struct Checker<'a> {
     source: &'a str,
     tokens: &'a Tokens,
     path: &'a Path,
+    module_body: &'a [Stmt],
     locator: OnceCell<LineIndex>,
     indexer: OnceCell<Indexer>,
+    stylist: OnceCell<Stylist<'a>>,
     semantic: SemanticModel<'a>,
     scope_for_range: FxHashMap<TextRange, ScopeId>,
     non_assign_names: FxHashSet<&'a str>,
@@ -52,8 +55,10 @@ impl<'a> Checker<'a> {
             source,
             tokens,
             path,
+            module_body: &module.body,
             locator: OnceCell::new(),
             indexer: OnceCell::new(),
+            stylist: OnceCell::new(),
             semantic: build.semantic,
             scope_for_range: build.scope_for_range,
             non_assign_names: build.non_assign_names,
@@ -83,6 +88,22 @@ impl<'a> Checker<'a> {
     #[must_use]
     pub fn tokens(&self) -> &'a Tokens {
         self.tokens
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &'a Path {
+        self.path
+    }
+
+    #[must_use]
+    pub fn module_body(&self) -> &'a [Stmt] {
+        self.module_body
+    }
+
+    #[must_use]
+    pub fn stylist(&self) -> &Stylist<'a> {
+        self.stylist
+            .get_or_init(|| Stylist::from_tokens(self.tokens, self.source))
     }
 
     #[must_use]
