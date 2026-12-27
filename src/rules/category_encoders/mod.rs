@@ -1,5 +1,6 @@
 mod cols_left_to_dtype;
 mod deprecated_in_category_encoders;
+mod encode_before_split;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
     Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt, token::TokenKind,
@@ -10,6 +11,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &encode_before_split::RULE,
     &deprecated_in_category_encoders::RULE,
     &cols_left_to_dtype::RULE,
 ];
@@ -30,6 +32,11 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if function_name(&call.func) == Some("fit_transform")
+        && checker.is_rule_enabled(&encode_before_split::RULE)
+    {
+        encode_before_split::check(checker, call);
+    }
     if checker.is_rule_enabled(&deprecated_in_category_encoders::RULE) {
         deprecated_in_category_encoders::check(checker, call);
     }

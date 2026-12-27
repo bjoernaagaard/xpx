@@ -54,3 +54,38 @@ ce.HashingEncoder(max_sample=10, **opts)
         assert_eq!(check(rule, &format!("{prefix}\n{source}")).len(), 1);
     }
 }
+
+#[test]
+fn encode_only_training_rows() {
+    let source = r#"from category_encoders import TargetEncoder
+
+X_encoded = TargetEncoder(cols=["city"]).fit_transform(X, y)
+X_train, X_test, y_train, y_test = train_test_split(X_encoded, y, random_state=0)
+"#;
+    let rule = "encode-before-split";
+    let (fixed, count) = apply_fixes(source, &check(rule, source), true);
+    assert_eq!(count, 1);
+    assert_eq!(
+        fixed,
+        r#"from category_encoders import TargetEncoder
+
+X_train, X_test, y_train, y_test = train_test_split(X, y, random_state=0)
+encoder = TargetEncoder(cols=["city"])
+X_train = encoder.fit_transform(X_train, y_train)
+X_test = encoder.transform(X_test)
+"#
+    );
+    let source = "from category_encoders import TargetEncoder
+X[col] = TargetEncoder().fit_transform(X[col], y)
+train_test_split(X, y)
+labels_x = TargetEncoder().fit_transform(X, y)
+train_test_split(labels_x, y)
+cross_validate(model, TargetEncoder().fit_transform(X,y), y)
+";
+    let diagnostics = check(rule, source);
+    assert_eq!(diagnostics.len(), 2);
+    let (fixed, count) = apply_fixes(source, &diagnostics, true);
+    assert_eq!(count, 1);
+    assert!(fixed.contains("cross_validate(make_pipeline(TargetEncoder(), model), X, y)"));
+    assert_eq!(check(rule, &fixed).len(), 1);
+}
