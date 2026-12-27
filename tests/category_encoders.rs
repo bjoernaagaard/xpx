@@ -30,3 +30,27 @@ def shadow(ce):
     assert!(fixed.contains(r#"ce.BinaryEncoder(0, verbose=True, cols="all",)"#));
     assert_eq!(check("cols-left-to-dtype", &fixed).len(), 2);
 }
+
+#[test]
+fn deprecated_features_have_different_safety() {
+    let source = r#"import category_encoders as ce
+encoder = ce.BinaryEncoder().fit(X)
+names = encoder.get_feature_names()
+hasher = ce.HashingEncoder(cols=["city"], max_sample=1000, n_components=64)
+ce.HashingEncoder(max_sample=10, **opts)
+"#;
+    let rule = "deprecated-in-category-encoders";
+    let diagnostics = check(rule, source);
+    assert_eq!(diagnostics.len(), 2);
+    let (fixed, count) = apply_fixes(source, &diagnostics, false);
+    assert_eq!(count, 1);
+    assert!(fixed.contains(r#"ce.HashingEncoder(cols=["city"], n_components=64)"#));
+    assert!(
+        apply_fixes(source, &diagnostics, true)
+            .0
+            .contains("encoder.get_feature_names_out()")
+    );
+    for prefix in ["import sklearn as sk", "def get_feature_names(): pass"] {
+        assert_eq!(check(rule, &format!("{prefix}\n{source}")).len(), 1);
+    }
+}

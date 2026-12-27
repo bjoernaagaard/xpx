@@ -1,4 +1,5 @@
 mod cols_left_to_dtype;
+mod deprecated_in_category_encoders;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
     Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt, token::TokenKind,
@@ -8,9 +9,16 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&cols_left_to_dtype::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &deprecated_in_category_encoders::RULE,
+    &cols_left_to_dtype::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
+    "category_encoders/deprecated-in-category-encoders",
+    FixSafety::Mixed,
+    "get_feature_names_out requires 2.6 or later. Removing max_sample introduces no new API.",
+)];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
@@ -22,6 +30,9 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&deprecated_in_category_encoders::RULE) {
+        deprecated_in_category_encoders::check(checker, call);
+    }
     let Some(name) = category_member(checker, &call.func) else {
         return;
     };
