@@ -89,3 +89,25 @@ cross_validate(model, TargetEncoder().fit_transform(X,y), y)
     assert!(fixed.contains("cross_validate(make_pipeline(TargetEncoder(), model), X, y)"));
     assert_eq!(check(rule, &fixed).len(), 1);
 }
+
+#[test]
+fn encoder_noise_respects_seeds_and_explicit_cv() {
+    let rule = "encoder-noise-without-seed";
+    let source = r#"import category_encoders as ce
+from category_encoders.wrapper import NestedCVWrapper as Wrapper
+encoder = ce.LeaveOneOutEncoder(cols=["city"], sigma=0.05)
+ce.GLMMEncoder(randomized=True)
+Wrapper(encoder, 4)
+Wrapper(encoder, 4, False)
+Wrapper(encoder, cv=splitter)
+ce.WOEEncoder(1,2,3,4,5,6,7,randomized=True)
+ce.CatBoostEncoder(sigma=0.0)
+ce.CatBoostEncoder(sigma=0)
+ce.CatBoostEncoder(sigma=s, **opts)
+"#;
+    let (fixed, count) = apply_fixes(source, &check(rule, source), true);
+    assert_eq!(count, 3);
+    assert!(fixed.contains(r#"ce.LeaveOneOutEncoder(cols=["city"], sigma=0.05, random_state=0)"#));
+    assert!(check(rule, &fixed).is_empty());
+    assert!(check(rule, &format!("np.random.seed(0)\n{source}")).is_empty());
+}
