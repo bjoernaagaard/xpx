@@ -1,0 +1,40 @@
+# Compatible with both `prek` (`uvx prek run --all-files`) and `pre-commit`.
+default_install_hook_types: [pre-commit]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-merge-conflict
+      - id: check-toml
+      - id: check-yaml
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+
+  - repo: https://github.com/python-jsonschema/check-jsonschema
+    rev: 0.33.0
+    hooks:
+      - id: check-github-workflows
+
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        entry: cargo fmt --all -- --check
+        language: system
+        files: '(\.rs$|Cargo\.(toml|lock)$|clippy\.toml$)'
+        pass_filenames: false
+
+      - id: cargo-clippy
+        name: cargo clippy
+        entry: cargo clippy --all-targets -- -D warnings
+        language: system
+        files: '(\.rs$|Cargo\.(toml|lock)$|clippy\.toml$)'
+        pass_filenames: false
+
+      - id: cargo-test
+        name: cargo test
+        entry: cargo test --lib --tests
+        language: system
+        files: '(\.rs$|Cargo\.(toml|lock)$|clippy\.toml$)'
+        pass_filenames: false

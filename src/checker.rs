@@ -1,0 +1,479 @@
+use std::cell::{Cell, OnceCell};
+use std::path::Path;
+
+use ruff_diagnostics::Fix;
+use ruff_python_ast::token::Tokens;
+use ruff_python_ast::visitor::{self, Visitor};
+use ruff_python_ast::{Comprehension, Expr, ModModule, Stmt};
+use ruff_python_index::Indexer;
+use ruff_python_semantic::{BindingId, BindingKind, Imported, ScopeId, ScopeKind, SemanticModel};
+use ruff_source_file::LineIndex;
+use ruff_text_size::{Ranged, TextRange};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::diagnostic::Diagnostic;
+use crate::registry::{Pack, PackSet, RuleMeta, RuleSet, Severity};
+use crate::rules;
+use crate::semantic_driver::{build_semantic_model, collect_imported_modules};
+
+pub struct Checker<'a> {
+    source: &'a str,
+    tokens: &'a Tokens,
+    path: &'a Path,
+    locator: OnceCell<LineIndex>,
+    indexer: OnceCell<Indexer>,
+    semantic: SemanticModel<'a>,
+    scope_for_range: FxHashMap<TextRange, ScopeId>,
+    non_assign_names: FxHashSet<&'a str>,
+    externally_rebound: FxHashSet<(ScopeId, &'a str)>,
+    eval_scope: Cell<Option<ScopeId>>,
+    active_packs: PackSet,
+    rule_set: &'a RuleSet,
+    loop_depth: u32,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl<'a> Checker<'a> {
+    pub fn check_module(
+        module: &'a ModModule,
+        tokens: &'a Tokens,
+        source: &'a str,
+        path: &'a Path,
+        rule_set: &'a RuleSet,
+    ) -> Vec<Diagnostic> {
+        let imported_roots = collect_imported_modules(&module.body);
+        let active_packs = rule_set.active_packs(&imported_roots);
+        if active_packs.is_empty() {
+            return Vec::new();
+        }
+
+        let build = build_semantic_model(module, path);
+        let mut checker = Self {
+            source,
+            tokens,
+            path,
+            locator: OnceCell::new(),
+            indexer: OnceCell::new(),
+            semantic: build.semantic,
+            scope_for_range: build.scope_for_range,
+            non_assign_names: build.non_assign_names,
+            externally_rebound: build.externally_rebound,
+            eval_scope: Cell::new(None),
+            active_packs,
+            rule_set,
+            loop_depth: 0,
+            diagnostics: Vec::new(),
+        };
+
+        rules::check_module(&mut checker, module);
+        checker.visit_body(&module.body);
+        checker.diagnostics
+    }
+
+    #[must_use]
+    pub fn semantic(&self) -> &SemanticModel<'a> {
+        &self.semantic
+    }
+
+    #[must_use]
+    pub fn source(&self) -> &'a str {
+        self.source
+    }
+
+    #[must_use]
+    pub fn tokens(&self) -> &'a Tokens {
+        self.tokens
+    }
+
+    #[must_use]
+    pub fn slice<T: Ranged>(&self, node: T) -> &'a str {
+        &self.source[node.range()]
+    }
+
+    #[must_use]
+    pub fn locator(&self) -> &LineIndex {
+        self.locator
+            .get_or_init(|| LineIndex::from_source_text(self.source))
+    }
+
+    #[must_use]
+    pub fn indexer(&self) -> &Indexer {
+        self.indexer
+            .get_or_init(|| Indexer::from_tokens(self.tokens, self.source))
+    }
+
+    #[must_use]
+    pub fn in_loop(&self) -> bool {
+        self.loop_depth > 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_pack_active(&self, pack: Pack) -> bool {
+        self.active_packs.contains(pack)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_rule_enabled(&self, rule: &'static RuleMeta) -> bool {
+        self.active_packs.contains(rule.pack) && self.rule_set.is_enabled(rule)
+    }
+
+    /// Returns `true` if `name` is bound anywhere in the file as a parameter, loop var,
+    /// `with` var, exception target, or walrus target.
+    #[must_use]
+    pub fn has_non_assign_binding_in_module(&self, name: &str) -> bool {
+        self.non_assign_names.contains(name)
+    }
+
+    /// Resolve a name expression's effective binding in the active evaluation scope.
+    ///
+    /// In Python, function/lambda/comprehension scopes bind locals statically across the entire
+    /// scope (handling loop-carried reads before local assignment), whereas module and class
+    /// bodies execute sequentially and use the recorded point-in-time `resolve_name` binding.
+    fn resolve_effective_binding(&self, name: &ruff_python_ast::ExprName) -> Option<BindingId> {
+        let s = name.id.as_str();
+        let active_scope = self.eval_scope.get().unwrap_or(self.semantic.scope_id);
+        for sid in self.semantic.scopes.ancestor_ids(active_scope) {
+            let scope = &self.semantic.scopes[sid];
+            match scope.kind {
+                ScopeKind::Generator { .. } => {
+                    if let Some(local_bid) = scope.get(s) {
+                        return Some(local_bid);
+                    }
+                }
+                ScopeKind::Function(_) | ScopeKind::Lambda(_) => {
+                    if let Some(local_bid) = scope.get(s) {
+                        return Some(local_bid);
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        if let Some(id) = self.semantic.resolve_name(name) {
+            return Some(id);
+        }
+        self.semantic
+            .lookup_symbol_in_scope(s, active_scope, false)
+            .binding_id()
+    }
+
+    /// Returns `true` if every binding of `expr`'s head identifier in its owning scope resolves to
+    /// an import rooted at `root_module` (guarding against competing/conditional imports, star
+    /// imports, or loop-carried local shadowing).
+    #[must_use]
+    pub fn resolves_unambiguously_to_module(&self, expr: &Expr, root_module: &str) -> bool {
+        let Some(head) = expr_head_name(expr) else {
+            return false;
+        };
+        let Some(bid) = self.resolve_effective_binding(head) else {
+            return false;
+        };
+        let owning_scope = self.semantic.binding(bid).scope;
+        if self.semantic.scopes[owning_scope].uses_star_imports()
+            || self
+                .externally_rebound
+                .contains(&(owning_scope, head.id.as_str()))
+        {
+            return false;
+        }
+        let mut saw_any = false;
+        for candidate_id in self.semantic.scopes[owning_scope].get_all(head.id.as_str()) {
+            let b = self.semantic.binding(candidate_id);
+            if matches!(b.kind, BindingKind::Annotation) {
+                continue;
+            }
+            if self.semantic.rebinding_scopes(candidate_id).is_some() {
+                return false;
+            }
+            let Some(import) = b.as_any_import() else {
+                return false;
+            };
+            let qname = import.qualified_name();
+            if qname.segments().first() != Some(&root_module) {
+                return false;
+            }
+            saw_any = true;
+        }
+        saw_any
+    }
+
+    /// Returns `true` if `expr` is a variable whose resolved binding scope binds it solely via
+    /// simple assignments (`x = ...` / `x: T = ...`), is not rebound via `global`/`nonlocal`,
+    /// and every such assignment satisfies `pred` (evaluated in the assignment's owning scope).
+    #[must_use]
+    pub fn all_assignments_match<F>(&self, expr: &'a Expr, pred: F) -> bool
+    where
+        F: Fn(&'a Expr) -> bool,
+    {
+        let Expr::Name(name) = expr else {
+            return false;
+        };
+        let Some(binding_id) = self.resolve_effective_binding(name) else {
+            return false;
+        };
+        let owning_scope = self.semantic.binding(binding_id).scope;
+        if self
+            .externally_rebound
+            .contains(&(owning_scope, name.id.as_str()))
+        {
+            return false;
+        }
+
+        let prev_eval_scope = self.eval_scope.replace(Some(owning_scope));
+        let mut saw_assignment = false;
+        let mut all_ok = true;
+
+        for bid in self.semantic.scopes[owning_scope].get_all(name.id.as_str()) {
+            if self.semantic.rebinding_scopes(bid).is_some() {
+                all_ok = false;
+                break;
+            }
+            let binding = self.semantic.binding(bid);
+            match &binding.kind {
+                BindingKind::Annotation => {}
+                BindingKind::Assignment => {
+                    let Some(stmt) = binding.statement(&self.semantic) else {
+                        all_ok = false;
+                        break;
+                    };
+                    let rhs = match stmt {
+                        Stmt::Assign(assign)
+                            if assign.targets.len() == 1
+                                && matches!(assign.targets[0], Expr::Name(ref t) if t.id == name.id) =>
+                        {
+                            &assign.value
+                        }
+                        Stmt::AnnAssign(ann) if matches!(ann.target.as_ref(), Expr::Name(t) if t.id == name.id) =>
+                        {
+                            let Some(val) = ann.value.as_deref() else {
+                                all_ok = false;
+                                break;
+                            };
+                            val
+                        }
+                        _ => {
+                            all_ok = false;
+                            break;
+                        }
+                    };
+                    if !pred(rhs) {
+                        all_ok = false;
+                        break;
+                    }
+                    saw_assignment = true;
+                }
+                _ => {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+
+        self.eval_scope.set(prev_eval_scope);
+        all_ok && saw_assignment
+    }
+
+    pub fn report(
+        &mut self,
+        rule: &'static RuleMeta,
+        range: TextRange,
+        message: impl Into<String>,
+    ) {
+        self.report_full(rule, rule.severity, range, message, None);
+    }
+
+    pub fn report_with_fix(
+        &mut self,
+        rule: &'static RuleMeta,
+        range: TextRange,
+        message: impl Into<String>,
+        fix: Fix,
+    ) {
+        self.report_full(rule, rule.severity, range, message, Some(fix));
+    }
+
+    pub fn report_full(
+        &mut self,
+        rule: &'static RuleMeta,
+        severity: Severity,
+        range: TextRange,
+        message: impl Into<String>,
+        fix: Option<Fix>,
+    ) {
+        if !self.is_rule_enabled(rule) {
+            return;
+        }
+        let location = self.locator().line_column(range.start(), self.source);
+        self.diagnostics.push(Diagnostic {
+            rule,
+            severity,
+            path: self.path.to_path_buf(),
+            range,
+            location,
+            message: message.into(),
+            fix,
+        });
+    }
+
+    fn visit_in_scope<F>(&mut self, range: TextRange, reset_loop_depth: bool, f: F)
+    where
+        F: FnOnce(&mut Self),
+    {
+        let prev_scope = self.semantic.scope_id;
+        let prev_loop = self.loop_depth;
+        if let Some(&scope_id) = self.scope_for_range.get(&range) {
+            self.semantic.scope_id = scope_id;
+        }
+        if reset_loop_depth {
+            self.loop_depth = 0;
+        }
+        f(self);
+        self.loop_depth = prev_loop;
+        self.semantic.scope_id = prev_scope;
+    }
+
+    fn visit_comprehension_expr(
+        &mut self,
+        range: TextRange,
+        generators: &'a [Comprehension],
+        visit_elts: impl FnOnce(&mut Self),
+    ) {
+        if let Some(first) = generators.first() {
+            self.visit_expr(&first.iter);
+        }
+
+        self.visit_in_scope(range, false, |checker| {
+            checker.loop_depth += 1;
+            for (idx, comp) in generators.iter().enumerate() {
+                if idx > 0 {
+                    checker.visit_expr(&comp.iter);
+                }
+                checker.visit_expr(&comp.target);
+                for cond in &comp.ifs {
+                    checker.visit_expr(cond);
+                }
+            }
+            visit_elts(checker);
+            checker.loop_depth -= 1;
+        });
+    }
+}
+
+fn expr_head_name(mut expr: &Expr) -> Option<&ruff_python_ast::ExprName> {
+    while let Expr::Attribute(attr) = expr {
+        expr = &attr.value;
+    }
+    match expr {
+        Expr::Name(name) => Some(name),
+        _ => None,
+    }
+}
+
+impl<'a> Visitor<'a> for Checker<'a> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        self.semantic.push_node(stmt);
+        rules::check_stmt(self, stmt);
+
+        match stmt {
+            Stmt::FunctionDef(func) => {
+                for dec in &func.decorator_list {
+                    self.visit_decorator(dec);
+                }
+                if let Some(type_params) = &func.type_params {
+                    self.visit_type_params(type_params);
+                }
+                self.visit_parameters(&func.parameters);
+                if let Some(returns) = &func.returns {
+                    self.visit_annotation(returns);
+                }
+                self.visit_in_scope(func.range(), true, |checker| {
+                    checker.visit_body(&func.body);
+                });
+            }
+            Stmt::ClassDef(cls) => {
+                for dec in &cls.decorator_list {
+                    self.visit_decorator(dec);
+                }
+                if let Some(type_params) = &cls.type_params {
+                    self.visit_type_params(type_params);
+                }
+                if let Some(args) = &cls.arguments {
+                    self.visit_arguments(args);
+                }
+                self.visit_in_scope(cls.range(), true, |checker| {
+                    checker.visit_body(&cls.body);
+                });
+            }
+            Stmt::For(for_stmt) => {
+                self.visit_expr(&for_stmt.iter);
+                self.visit_expr(&for_stmt.target);
+                self.loop_depth += 1;
+                self.visit_body(&for_stmt.body);
+                self.loop_depth -= 1;
+                self.visit_body(&for_stmt.orelse);
+            }
+            Stmt::While(while_stmt) => {
+                self.loop_depth += 1;
+                self.visit_expr(&while_stmt.test);
+                self.visit_body(&while_stmt.body);
+                self.loop_depth -= 1;
+                self.visit_body(&while_stmt.orelse);
+            }
+            _ => visitor::walk_stmt(self, stmt),
+        }
+
+        self.semantic.pop_node();
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        self.semantic.push_node(expr);
+        rules::check_expr(self, expr);
+
+        match expr {
+            Expr::Call(call) => {
+                rules::check_call(self, call);
+                visitor::walk_expr(self, expr);
+            }
+            Expr::Attribute(attr) => {
+                rules::check_attribute(self, attr);
+                visitor::walk_expr(self, expr);
+            }
+            Expr::Lambda(lambda) => {
+                if let Some(params) = &lambda.parameters {
+                    self.visit_parameters(params);
+                }
+                self.visit_in_scope(lambda.range(), true, |checker| {
+                    checker.visit_expr(&lambda.body);
+                });
+            }
+            Expr::ListComp(comp) => {
+                self.visit_comprehension_expr(comp.range(), &comp.generators, |c| {
+                    c.visit_expr(&comp.elt);
+                });
+            }
+            Expr::SetComp(comp) => {
+                self.visit_comprehension_expr(comp.range(), &comp.generators, |c| {
+                    c.visit_expr(&comp.elt);
+                });
+            }
+            Expr::DictComp(comp) => {
+                self.visit_comprehension_expr(comp.range(), &comp.generators, |c| {
+                    if let Some(key) = &comp.key {
+                        c.visit_expr(key);
+                    }
+                    c.visit_expr(&comp.value);
+                });
+            }
+            Expr::Generator(comp) => {
+                self.visit_comprehension_expr(comp.range(), &comp.generators, |c| {
+                    c.visit_expr(&comp.elt);
+                });
+            }
+            _ => visitor::walk_expr(self, expr),
+        }
+
+        self.semantic.pop_node();
+    }
+}

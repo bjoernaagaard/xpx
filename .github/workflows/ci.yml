@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, Clippy & Tests
+    runs-on: ubicloud-standard-4
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests (nextest)
+        run: cargo nextest run --all-targets
+
+      - name: Run doc tests
+        run: cargo test --doc
+
+  perf:
+    name: Build Timings, Binary Size & Benchmarks
+    runs-on: ubicloud-standard-4
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Release build with compile timings
+        run: cargo build --release --timings
+
+      - name: Report binary size
+        run: |
+          size_bytes=$(stat -c%s target/release/xpx)
+          size_mb=$(awk "BEGIN { printf \"%.2f\", ${size_bytes} / 1048576 }")
+          {
+            echo "### Release Binary Size"
+            echo "- \`xpx\`: **${size_mb} MiB** (${size_bytes} bytes)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run Criterion microbenchmarks
+        run: |
+          {
+            echo ""
+            echo "### Criterion Benchmarks (\`--quick\`)"
+            echo '```text'
+          } >> "$GITHUB_STEP_SUMMARY"
+          CARGO_TERM_COLOR=never cargo bench --bench analyzer -- --quick 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload cargo build timings
+        uses: actions/upload-artifact@v7
+        with:
+          name: cargo-timings
+          path: target/cargo-timings/cargo-timing.html
+          retention-days: 14
+
+  python-packaging:
+    name: Build & Smoke-Test Python Wheel + sdist
+    runs-on: ubicloud-standard-4
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Build wheel and sdist (host)
+        run: |
+          uv build --wheel --out-dir dist
+          uv build --sdist --out-dir dist
+
+      - name: Verify sdist builds cleanly into a wheel
+        run: |
+          mkdir -p /tmp/sdist-check
+          tar -xzf dist/*.tar.gz -C /tmp/sdist-check
+          uv build --wheel --out-dir /tmp/sdist-check/out /tmp/sdist-check/xpx-*
+
+      - name: Install wheel and smoke-test on real Python input
+        run: |
+          uv venv .venv
+          uv pip install --python .venv/bin/python dist/*.whl
+          .venv/bin/xpx --version
+          .venv/bin/xpx rules
+          cat <<'EOF' > /tmp/smoke.py
+          from arch import arch_model
+
+          def run(y):
+              res = arch_model(y).fit(disp="off")
+              return res.forecast(horizon=3, reindex=False)
+          EOF
+          set +e
+          .venv/bin/xpx check --format json /tmp/smoke.py > /tmp/smoke.json
+          status=$?
+          set -e
+          test "$status" -eq 1
+          grep -q "arch/reindex-is-default" /tmp/smoke.json
+          .venv/bin/xpx check --fix /tmp/smoke.py
+          .venv/bin/xpx check /tmp/smoke.py
+
+  pre-commit:
+    name: Pre-commit Checks
+    runs-on: ubicloud-standard-4
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - name: Run non-Rust pre-commit hooks via prek
+        run: SKIP=cargo-fmt,cargo-clippy,cargo-test uvx prek run --all-files

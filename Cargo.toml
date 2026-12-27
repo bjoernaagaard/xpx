@@ -1,0 +1,72 @@
+[package]
+name = "xpx"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+license = "MIT"
+description = "Fast native Python analyzer written in Rust on Astral's parser and semantic crates."
+repository = "https://github.com/bjoernaagaard/xpx"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+ignore = "0.4"
+rayon = "1.12"
+ruff_annotate_snippets = "=0.0.25"
+ruff_diagnostics = "=0.0.25"
+ruff_python_ast = "=0.0.25"
+ruff_python_codegen = "=0.0.25"
+ruff_python_edits = "=0.0.25"
+ruff_python_importer = "=0.0.25"
+ruff_python_index = "=0.0.25"
+ruff_python_parser = "=0.0.25"
+ruff_python_semantic = "=0.0.25"
+ruff_python_trivia = "=0.0.25"
+ruff_source_file = "=0.0.25"
+ruff_text_size = "=0.0.25"
+rustc-hash = "2.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false }
+
+[[bench]]
+name = "analyzer"
+harness = false
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+cognitive_complexity = "warn"
+
+# Panic, suppression, and hygiene guardrails
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+unwrap_used = "warn"
+panic_in_result_fn = "warn"
+dbg_macro = "warn"
+todo = "warn"
+string_add = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+
+# Explicit pedantic allows (application crate + AST-matching ergonomics)
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+enum_glob_use = "allow"
+match_same_arms = "allow"
+similar_names = "allow"
+single_match_else = "allow"
