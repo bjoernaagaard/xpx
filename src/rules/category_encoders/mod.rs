@@ -1,9 +1,14 @@
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+mod cols_left_to_dtype;
+use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::{
+    Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt, token::TokenKind,
+};
+use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[];
+pub const RULES: &[&RuleMeta] = &[&cols_left_to_dtype::RULE];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -16,8 +21,71 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 #[inline]
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
-#[inline]
-pub fn check_call<'a>(_checker: &mut Checker<'a>, _call: &'a ExprCall) {}
+pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    let Some(name) = category_member(checker, &call.func) else {
+        return;
+    };
+    if checker.is_rule_enabled(&cols_left_to_dtype::RULE) {
+        cols_left_to_dtype::check(checker, call, name);
+    }
+}
 
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
+
+fn category_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
+    if !checker.resolves_unambiguously_to_module(expr, "category_encoders") {
+        return None;
+    }
+    checker
+        .semantic()
+        .resolve_qualified_name(expr)?
+        .segments()
+        .last()
+        .copied()
+}
+
+fn function_name(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Name(name) => Some(name.id.as_str()),
+        Expr::Attribute(attr) => Some(attr.attr.as_str()),
+        _ => None,
+    }
+}
+
+fn has_unpacking(args: &Arguments) -> bool {
+    args.args.iter().any(Expr::is_starred_expr) || args.keywords.iter().any(|kw| kw.arg.is_none())
+}
+
+fn has_trivia(checker: &Checker<'_>, args: &Arguments) -> bool {
+    checker.indexer().comment_ranges().intersects(args.range())
+        || checker
+            .indexer()
+            .continuation_line_starts()
+            .iter()
+            .any(|&start| {
+                start < args.end()
+                    && checker.locator().line_index(start)
+                        >= checker.locator().line_index(args.start())
+            })
+}
+
+fn append_keyword(checker: &Checker<'_>, args: &Arguments, keyword: &str) -> Option<Fix> {
+    if args.args.iter().any(Expr::is_generator_expr) {
+        return None;
+    }
+    // Insert before a trailing comma, retaining parentheses around the last value.
+    let mut tokens = checker
+        .tokens()
+        .in_range(args.range())
+        .iter()
+        .rev()
+        .skip(1)
+        .filter(|t| !t.kind().is_trivia());
+    let last = tokens.find(|t| t.kind() != TokenKind::Comma)?;
+    let prefix = if args.is_empty() { "" } else { ", " };
+    Some(Fix::unsafe_edit(Edit::insertion(
+        format!("{prefix}{keyword}"),
+        last.end(),
+    )))
+}
