@@ -111,3 +111,20 @@ ce.CatBoostEncoder(sigma=s, **opts)
     assert!(check(rule, &fixed).is_empty());
     assert!(check(rule, &format!("np.random.seed(0)\n{source}")).is_empty());
 }
+
+#[test]
+fn hashing_respects_positional_width_and_special_uses() {
+    let rule = "hashing-default-components";
+    let source = r#"from category_encoders.hashing import HashingEncoder as H
+encoder = H(cols=["city", "shop"])
+H(1,2,3,4)
+H(*args)
+H(**kwargs)
+isinstance(H(), Base)
+H().hashing_trick(X, N=64)
+"#;
+    let (fixed, count) = apply_fixes(source, &check(rule, source), true);
+    assert_eq!(count, 1);
+    assert!(fixed.contains(r#"H(cols=["city", "shop"], n_components=1024)"#));
+    assert!(check(rule, &fixed).is_empty());
+}
