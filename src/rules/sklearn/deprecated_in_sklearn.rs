@@ -1,14 +1,11 @@
-use super::{has_trivia, has_unpacking, import_member};
+use super::{compatibility, has_trivia, has_unpacking, import_member, no_penalty, remove, string};
 use crate::checker::Checker;
-use crate::edits::{ensure_import, remove_keyword_argument};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::append_keyword;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
-    ExceptHandler, Expr, ExprAttribute, ExprCall, ExprContext, Keyword, Number, Stmt,
-    StmtImportFrom, UnaryOp, helpers::any_over_expr,
+    Expr, ExprAttribute, ExprCall, ExprContext, Keyword, Number, StmtImportFrom, UnaryOp,
 };
-use ruff_python_semantic::Imported;
 use ruff_text_size::Ranged;
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -143,37 +140,6 @@ pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
     }
 }
 
-fn string(kw: &Keyword) -> Option<&str> {
-    Some(kw.value.as_string_literal_expr()?.value.to_str())
-}
-
-fn remove(checker: &Checker<'_>, call: &ExprCall, kw: &Keyword) -> Option<Edit> {
-    remove_keyword_argument(&call.arguments, kw, checker.tokens(), checker.source())
-}
-
-fn compatibility(checker: &Checker<'_>) -> bool {
-    checker
-        .semantic()
-        .current_statements()
-        .any(|stmt| match stmt {
-            Stmt::Try(t) => t.handlers.iter().any(|handler| {
-                let ExceptHandler::ExceptHandler(h) = handler;
-                h.type_.as_deref().is_some_and(|ty| {
-                    any_over_expr(ty, |expr| {
-                        matches!(
-                            crate::rules::arch::last_identifier(expr),
-                            Some("TypeError" | "ValueError")
-                        )
-                    })
-                })
-            }),
-            Stmt::If(i) => ["__version__", "parse_version", "sklearn_version", "SKLEARN"]
-                .iter()
-                .any(|needle| checker.slice(&*i.test).contains(needle)),
-            _ => false,
-        })
-}
-
 fn svm(checker: &mut Checker<'_>, call: &ExprCall) {
     let Some(kw) = call.arguments.find_keyword("probability") else {
         return;
@@ -188,7 +154,7 @@ fn svm(checker: &mut Checker<'_>, call: &ExprCall) {
                 remove(checker, call, kw).map(Fix::safe_edit),
             )
         }
-        _ if compatibility(checker) => return,
+        _ if compatibility(checker, &["TypeError", "ValueError"], false) => return,
         value => {
             let fix = value
                 .is_boolean_literal_expr()
@@ -295,22 +261,6 @@ fn penalty(checker: &mut Checker<'_>, call: &ExprCall, kw: &Keyword, ratio: Opti
         _ => None,
     };
     checker.report_full(&RULE,RULE.severity,range,"LogisticRegression removes penalty in 1.10. Since 1.8, set l1_ratio to 0 for L2, 1 for L1 or a fraction for elasticnet. Use C=np.inf for no penalty.",fix);
-}
-
-fn no_penalty(checker: &Checker<'_>, kw: &Keyword) -> Option<Fix> {
-    let semantic = checker.semantic();
-    if let Some(id) = semantic.lookup_symbol("np").binding_id() {
-        let binding = semantic.binding(id);
-        if binding.as_any_import()?.qualified_name().segments() != ["numpy"]
-            || semantic.scopes[binding.scope].get_all("np").count() != 1
-        {
-            return None;
-        }
-    }
-    Some(Fix::unsafe_edits(
-        Edit::range_replacement("C=np.inf".into(), kw.range()),
-        ensure_import(checker, "numpy", Some("np")),
-    ))
 }
 
 fn logistic_cv(checker: &mut Checker<'_>, call: &ExprCall) {

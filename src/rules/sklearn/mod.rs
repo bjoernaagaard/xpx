@@ -30,10 +30,17 @@ mod predict_per_row;
 mod prefit_before_cross_validation;
 mod random_state_without_shuffle;
 mod refit_per_n_estimators;
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+mod removed_in_sklearn;
+
+use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::{
+    ExceptHandler, Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt, helpers::any_over_expr,
+};
 use ruff_python_semantic::Imported;
+use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::{ensure_import, remove_keyword_argument};
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
@@ -69,6 +76,7 @@ pub const RULES: &[&RuleMeta] = &[
     &prefit_before_cross_validation::RULE,
     &random_state_without_shuffle::RULE,
     &refit_per_n_estimators::RULE,
+    &removed_in_sklearn::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -80,11 +88,18 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
         "All variants provide only a legacy structural refactoring plan. There is no declarative edit.",
     ),
 ];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
-    "sklearn/deprecated-metric-api",
-    FixSafety::Unsafe,
-    "The replacement metric and display keywords require scikit-learn 1.8 or 1.9. Older versions can reject them.",
-)];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
+    (
+        "sklearn/removed-in-sklearn",
+        FixSafety::Mixed,
+        "Renamed keywords, integer alphas and C=np.inf require newer scikit-learn versions. Those edits are unsafe alongside version-independent safe edits.",
+    ),
+    (
+        "sklearn/deprecated-metric-api",
+        FixSafety::Unsafe,
+        "The replacement metric and display keywords require scikit-learn 1.8 or 1.9. Older versions can reject them.",
+    ),
+];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
@@ -122,6 +137,12 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         manual_bootstrap_loop::check(checker, loop_);
     }
 
+    if matches!(stmt, Stmt::Import(_) | Stmt::ImportFrom(_))
+        && checker.is_rule_enabled(&removed_in_sklearn::RULE)
+    {
+        removed_in_sklearn::check_import(checker, stmt);
+    }
+
     if let Stmt::ImportFrom(import) = stmt {
         if checker.is_rule_enabled(&deprecated_in_sklearn::RULE) {
             deprecated_in_sklearn::check_import(checker, import);
@@ -134,6 +155,12 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if let Expr::Dict(dict) = expr
+        && checker.is_rule_enabled(&removed_in_sklearn::RULE)
+    {
+        removed_in_sklearn::check_grid(checker, dict);
+    }
+
     if checker.is_rule_enabled(&manual_precision::RULE)
         && let Expr::BinOp(ratio) = expr
         && ratio.op == ruff_python_ast::Operator::Div
@@ -157,6 +184,10 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 
     if checker.is_rule_enabled(&deprecated_metric_api::RULE) {
         deprecated_metric_api::check(checker, call);
+    }
+
+    if checker.is_rule_enabled(&removed_in_sklearn::RULE) {
+        removed_in_sklearn::check(checker, call);
     }
 
     if checker.is_rule_enabled(&random_state_without_shuffle::RULE)
@@ -401,7 +432,6 @@ fn has_unpacking(call: &ExprCall) -> bool {
 }
 
 fn has_trivia(checker: &Checker<'_>, call: &ExprCall) -> bool {
-    use ruff_text_size::Ranged;
     let args = &call.arguments;
     checker.indexer().comment_ranges().intersects(args.range())
         || checker
@@ -551,4 +581,49 @@ fn imports_module(checker: &Checker<'_>, root: &str, module: &str) -> bool {
                 .starts_with(&[root, module])
         })
     })
+}
+
+fn string(kw: &Keyword) -> Option<&str> {
+    Some(kw.value.as_string_literal_expr()?.value.to_str())
+}
+
+fn remove(checker: &Checker<'_>, call: &ExprCall, kw: &Keyword) -> Option<Edit> {
+    remove_keyword_argument(&call.arguments, kw, checker.tokens(), checker.source())
+}
+
+fn compatibility(checker: &Checker<'_>, exceptions: &[&str], bare: bool) -> bool {
+    checker
+        .semantic()
+        .current_statements()
+        .any(|stmt| match stmt {
+            Stmt::Try(t) => t.handlers.iter().any(|handler| {
+                let ExceptHandler::ExceptHandler(h) = handler;
+                h.type_.as_deref().map_or(bare, |ty| {
+                    any_over_expr(ty, |expr| {
+                        crate::rules::arch::last_identifier(expr)
+                            .is_some_and(|name| exceptions.contains(&name))
+                    })
+                })
+            }),
+            Stmt::If(i) => ["__version__", "parse_version", "sklearn_version", "SKLEARN"]
+                .iter()
+                .any(|needle| checker.slice(&*i.test).contains(needle)),
+            _ => false,
+        })
+}
+
+fn no_penalty(checker: &Checker<'_>, kw: &Keyword) -> Option<Fix> {
+    let semantic = checker.semantic();
+    if let Some(id) = semantic.lookup_symbol("np").binding_id() {
+        let binding = semantic.binding(id);
+        if binding.as_any_import()?.qualified_name().segments() != ["numpy"]
+            || semantic.scopes[binding.scope].get_all("np").count() != 1
+        {
+            return None;
+        }
+    }
+    Some(Fix::unsafe_edits(
+        Edit::range_replacement("C=np.inf".into(), kw.range()),
+        ensure_import(checker, "numpy", Some("np")),
+    ))
 }

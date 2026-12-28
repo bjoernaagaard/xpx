@@ -1152,3 +1152,279 @@ X_tr, X_te, y_tr, y_te = train_test_split(chosen, y)
     assert_eq!(marked("fit-before-split", semi).len(), 1);
     assert_eq!(fixed("fit-before-split", semi), semi);
 }
+
+const REMOVED: &str = "removed-in-sklearn";
+
+#[test]
+fn removed_example_preserves_the_manual_splitter_migration() {
+    let source = r#"from sklearn.preprocessing import OneHotEncoder
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import StratifiedKFold
+from sklearn.cross_validation import train_test_split
+
+encoder = OneHotEncoder(sparse=False)
+names = vectorizer.get_feature_names()
+forest = RandomForestClassifier(max_features="auto", random_state=0)
+folds = StratifiedKFold(y, n_folds=5)"#;
+    assert_eq!(
+        marked(REMOVED, source),
+        [
+            "sklearn.cross_validation",
+            "sparse",
+            "vectorizer.get_feature_names()",
+            r#"max_features="auto""#,
+            "StratifiedKFold(y, n_folds=5)"
+        ]
+    );
+    let output = fixed(REMOVED, source);
+    assert!(output.ends_with(
+        r#"from sklearn.model_selection import train_test_split
+
+encoder = OneHotEncoder(sparse_output=False)
+names = vectorizer.get_feature_names_out()
+forest = RandomForestClassifier(max_features="sqrt", random_state=0)
+folds = StratifiedKFold(y, n_folds=5)"#
+    ));
+    let after = output.replace(
+        "StratifiedKFold(y, n_folds=5)",
+        "StratifiedKFold(n_splits=5).split(X, y)",
+    );
+    assert_eq!(marked(REMOVED, &after), [""; 0]);
+}
+
+#[test]
+fn removed_imports_distinguish_public_exports_and_unknown_paths() {
+    let source = "from sklearn.linear_model.logistic import LogisticRegression as LR
+from sklearn.neighbors.base import VALID_METRICS
+from sklearn.utils.testing import all_estimators
+from sklearn.datasets.imaginary import make_blobs
+from sklearn.datasets.base import Bunch
+import sklearn.ensemble.forest as forest
+from sklearn.ensemble.forest import _helper
+from sklearn.metrics.scorer import SCORERS
+from sklearn.metrics.pairwise import cosine_similarity
+from sklearn.feature_extraction.stop_words import ENGLISH_STOP_WORDS
+from sklearn.externals.joblib import (Parallel, delayed as delay)
+from sklearn.externals.joblib import missing
+from sklearn.externals import joblib as jl
+from .sklearn.grid_search import GridSearchCV
+";
+    let result = xpx::check_source(source, Path::new("sample.py"), &rule_set(REMOVED));
+    let (safe, applied) = xpx::diagnostic::apply_fixes(source, &result.diagnostics, false);
+    assert_eq!(applied, 3);
+    assert!(safe.contains("from sklearn.linear_model import LogisticRegression as LR"));
+    assert!(safe.contains("from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS"));
+    assert!(safe.contains("from joblib import (Parallel, delayed as delay)"));
+    let output = fixed(REMOVED, &safe);
+    for expected in [
+        "from sklearn.neighbors import VALID_METRICS",
+        "from sklearn.utils import all_estimators",
+        "from sklearn.datasets import make_blobs",
+        "from joblib import missing",
+    ] {
+        assert!(output.contains(expected), "{output}");
+    }
+    assert_eq!(
+        marked(REMOVED, &output),
+        [
+            "sklearn.datasets.base",
+            "sklearn.ensemble.forest",
+            "sklearn.ensemble.forest",
+            "from sklearn.externals import joblib as jl",
+        ]
+    );
+}
+
+#[test]
+fn removed_import_moves_and_qualified_calls_keep_local_bindings() {
+    let source = "import sklearn.learning_curve as lc
+from sklearn import grid_search
+from sklearn.preprocessing import Imputer as Missing, StandardScaler
+from sklearn import preprocessing as prep, datasets as data
+prep.Imputer()
+data.load_boston()
+import sklearn.externals.six.moves
+";
+    let output = fixed(REMOVED, source);
+    for expected in [
+        "import sklearn.model_selection as lc",
+        "from sklearn import model_selection as grid_search",
+        "from sklearn.impute import SimpleImputer as Missing",
+        "from sklearn.preprocessing import StandardScaler",
+        "from sklearn.impute import SimpleImputer",
+        "SimpleImputer()",
+    ] {
+        assert!(output.contains(expected), "{output}");
+    }
+    assert_eq!(
+        marked(REMOVED, &output),
+        ["data.load_boston()", "import sklearn.externals.six.moves"]
+    );
+}
+
+#[test]
+fn removed_unsafe_drops_and_keyword_conflicts() {
+    let source = "from sklearn.cluster import MiniBatchKMeans, KMeans
+from sklearn.ensemble import IsolationForest, AdaBoostClassifier
+from sklearn.model_selection import RandomizedSearchCV
+from sklearn.linear_model import Lars, Ridge, LogisticRegression, SGDClassifier, LassoCV
+MiniBatchKMeans(n_jobs=4)
+KMeans(n_jobs=compute())
+IsolationForest(behaviour='old')
+AdaBoostClassifier(algorithm='SAMME.R')
+RandomizedSearchCV(model, params, iid=True)
+Lars(normalize=False)
+Ridge(normalize=False)
+LogisticRegression(multi_class='auto')
+LogisticRegression(multi_class=mode)
+SGDClassifier(n_iter=10, tol=0.1)
+SGDClassifier(n_iter=12)
+LassoCV(n_alphas=3, alphas=[1, 2])
+";
+    let result = xpx::check_source(source, Path::new("sample.py"), &rule_set(REMOVED));
+    let (safe, applied) = xpx::diagnostic::apply_fixes(source, &result.diagnostics, false);
+    assert_eq!(applied, 3);
+    assert!(safe.contains("Ridge()\nLogisticRegression()"));
+    assert!(safe.contains("SGDClassifier(max_iter=12, tol=None)"));
+    assert!(fixed(REMOVED, source).ends_with(
+        "MiniBatchKMeans()
+KMeans()
+IsolationForest()
+AdaBoostClassifier()
+RandomizedSearchCV(model, params)
+Lars()
+Ridge()
+LogisticRegression()
+LogisticRegression()
+SGDClassifier(max_iter=10, tol=0.1)
+SGDClassifier(max_iter=12, tol=None)
+LassoCV(alphas=[1, 2])
+"
+    ));
+}
+
+#[test]
+fn removed_wrappers_preserve_model_expressions_and_skip_conflicting_names() {
+    for (setup, before, import, after) in [
+        (
+            "from sklearn.linear_model import LogisticRegression as LR",
+            "LR(C=2, multi_class='ovr')",
+            "from sklearn.multiclass import OneVsRestClassifier",
+            "OneVsRestClassifier(LR(C=2))",
+        ),
+        (
+            "from sklearn.calibration import CalibratedClassifierCV as CV",
+            "CV(model, cv='prefit')",
+            "from sklearn.frozen import FrozenEstimator",
+            "CV(FrozenEstimator(model))",
+        ),
+        (
+            "from sklearn.calibration import CalibratedClassifierCV as CV",
+            "CV(cv='prefit', estimator=get_model(), method='sigmoid')",
+            "from sklearn.frozen import FrozenEstimator",
+            "CV(estimator=FrozenEstimator(get_model()), method='sigmoid')",
+        ),
+        (
+            "from sklearn.linear_model import LogisticRegression as LR",
+            "LR(penalty='none')",
+            "import numpy as np",
+            "LR(C=np.inf)",
+        ),
+    ] {
+        let source = format!("{setup}\n{before}\n");
+        assert_eq!(
+            fixed(REMOVED, &source),
+            format!("{setup}\n{import}\n{after}\n")
+        );
+    }
+    let source = "from sklearn.calibration import CalibratedClassifierCV as CV
+from sklearn.linear_model import LogisticRegression as LR
+def run(FrozenEstimator, OneVsRestClassifier, np):
+    CV(model, cv='prefit')
+    LR(multi_class='ovr')
+    LR(penalty='none')
+CV(*args, cv='prefit')
+CV(model,
+   cv='prefit')
+LR(penalty='none', C=1)
+LR(penalty='none', **options)
+";
+    assert_eq!(marked(REMOVED, source).len(), 7);
+    assert_eq!(fixed(REMOVED, source), source);
+}
+
+#[test]
+fn removed_guards_rebinding_splats_and_grid_values() {
+    let source = "import sklearn
+from sklearn.preprocessing import OneHotEncoder as Encoder
+from sklearn.model_selection import LeaveOneOut, GroupKFold, cross_validate
+class Local:
+    def get_feature_names(self): pass
+vec.get_feature_names()
+def custom(Encoder):
+    Encoder(sparse=True)
+try:
+    from sklearn.grid_search import GridSearchCV
+    Encoder(sparse=False)
+except (ImportError, TypeError):
+    pass
+if sklearn.__version__ < '1.2':
+    Encoder(sparse=True)
+Encoder(sparse=True, sparse_output=False)
+Encoder(sparse=True)
+GroupKFold(n_folds=5)
+LeaveOneOut(y)
+cross_validate(model, X, y, *other)
+cross_validate(model, X, y, 4)
+params = {'pipe__rf__max_features': ['auto', 1], 'solver': ['auto']}
+";
+    assert_eq!(
+        marked(REMOVED, source),
+        [
+            "sparse",
+            "n_folds",
+            "LeaveOneOut(y)",
+            "cross_validate(model, X, y, 4)",
+            "'auto'"
+        ]
+    );
+}
+
+#[test]
+fn removed_version_dependent_and_multiline_fixes() {
+    let source = "from sklearn.linear_model import LogisticRegression, LassoCV, SGDRegressor
+from sklearn.preprocessing import OneHotEncoder
+OneHotEncoder(sparse=False)
+LassoCV(alphas=None, n_alphas=5)
+LassoCV(
+    n_alphas=5, alphas=[0.1])
+LogisticRegression(
+    multi_class='ovr', C=1)
+SGDRegressor(n_iter=5, max_iter=10)
+";
+    let result = xpx::check_source(source, Path::new("sample.py"), &rule_set(REMOVED));
+    assert_eq!(
+        xpx::diagnostic::apply_fixes(source, &result.diagnostics, false).1,
+        0
+    );
+    assert_eq!(
+        marked(REMOVED, source),
+        [
+            "sparse",
+            "LassoCV(alphas=None, n_alphas=5)",
+            "n_alphas=5",
+            "multi_class='ovr'",
+            "n_iter=5"
+        ]
+    );
+    assert!(fixed(REMOVED, source).ends_with(
+        "OneHotEncoder(sparse_output=False)
+LassoCV(alphas=5)
+LassoCV(
+    alphas=[0.1])
+LogisticRegression(
+    C=1)
+SGDRegressor(n_iter=5, max_iter=10)
+"
+    ));
+}
