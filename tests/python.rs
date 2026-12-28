@@ -2396,3 +2396,186 @@ fn source_derived_name_excluded_files_do_not_contribute_references() {
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn mock_return_echo_matches_exact_local_echo_and_skips_real_tests() {
+    let rule_set = rules("mock-return-echo");
+    let check_path = |path: &str, source: &str| {
+        let res = xpx::check_source(source, Path::new(path), &rule_set);
+        assert!(res.syntax_error.is_none(), "{source}");
+        res.diagnostics
+    };
+
+    // Positive: canonical Mock(return_value=...) echoed directly.
+    let canonical = "\
+from unittest.mock import Mock
+
+def test_price_discount() -> None:
+    price = Mock(return_value=80)
+    assert price(100) == 80
+";
+    let diags = check_path("tests/test_pricing.py", canonical);
+    assert_eq!(diags.len(), 1);
+    assert!(diags[0].fix.is_none());
+    assert_eq!(diags[0].location.line.get(), 3);
+
+    // Positive: MagicMock, module-qualified mock, reversed comparison, attribute assignment,
+    // intermediate result variable, and docstring.
+    for src in [
+        "\
+from unittest.mock import MagicMock
+
+def test_magic() -> None:
+    \"\"\"Docstring.\"\"\"
+    fn = MagicMock(return_value={\"ok\": True})
+    assert {\"ok\": True} == fn(\"a\", count=1)
+",
+        "\
+import unittest.mock as um
+
+def test_attr_return_value() -> None:
+    fn = um.Mock()
+    fn.return_value = -3.5
+    result = fn()
+    assert result == -3.5
+",
+        "\
+from unittest import mock
+
+class TestPricing:
+    def test_in_class(self) -> None:
+        fn = mock.Mock(return_value=[1, 2])
+        assert fn() == [1, 2]
+",
+    ] {
+        assert_eq!(
+            check_path("test_suite.py", src).len(),
+            1,
+            "expected hit for:\n{src}"
+        );
+    }
+
+    // Negative: non-test path.
+    assert!(check_path("src/pricing.py", canonical).is_empty());
+}
+
+#[test]
+fn mock_return_echo_skips_real_tests_and_non_echo_mocks() {
+    let rule_set = rules("mock-return-echo");
+    let check_path = |path: &str, source: &str| {
+        let res = xpx::check_source(source, Path::new(path), &rule_set);
+        assert!(res.syntax_error.is_none(), "{source}");
+        res.diagnostics
+    };
+
+    // Negative: real tests, decorators, fixtures, side_effect, wraps, consumers, call contracts,
+    // real-code arguments, aliases, reassignments, mismatched literal, or non-unittest Mock.
+    for clean in [
+        // Decorated (@patch or pytest.mark)
+        "\
+from unittest.mock import Mock, patch
+
+@patch(\"pricing.tax\")
+def test_patched() -> None:
+    price = Mock(return_value=80)
+    assert price(100) == 80
+",
+        // Fixture parameter
+        "\
+from unittest.mock import Mock
+
+def test_with_fixture(client) -> None:
+    price = Mock(return_value=80)
+    assert price(100) == 80
+",
+        // Passed to real consumer
+        "\
+from unittest.mock import Mock
+from pricing import checkout
+
+def test_consumer() -> None:
+    price = Mock(return_value=80)
+    assert checkout(price, 100) == 80
+",
+        // Checks collaborator call contract
+        "\
+from unittest.mock import Mock
+
+def test_contract() -> None:
+    price = Mock(return_value=80)
+    assert price(100) == 80
+    price.assert_called_once_with(100)
+",
+        // side_effect or wraps
+        "\
+from unittest.mock import Mock
+
+def test_side_effect() -> None:
+    price = Mock(return_value=80, side_effect=lambda x: x - 20)
+    assert price(100) == 80
+",
+        "\
+from unittest.mock import Mock
+
+def test_wraps() -> None:
+    price = Mock(return_value=80, wraps=abs)
+    assert price(100) == 80
+",
+        // Argument invokes real code
+        "\
+from unittest.mock import Mock
+from pricing import apply_discount
+
+def test_real_arg() -> None:
+    price = Mock(return_value=80)
+    assert price(apply_discount(100)) == 80
+",
+        // Aliased mock
+        "\
+from unittest.mock import Mock
+
+def test_aliased() -> None:
+    price = Mock(return_value=80)
+    alias = price
+    assert alias(100) == 80
+",
+        // Reassigned mock
+        "\
+from unittest.mock import Mock
+
+def test_reassigned() -> None:
+    price = Mock(return_value=80)
+    price = Mock(return_value=90)
+    assert price(100) == 90
+",
+        // Different literal in assert
+        "\
+from unittest.mock import Mock
+
+def test_different_literal() -> None:
+    price = Mock(return_value=80)
+    assert price(100) == 81
+",
+        // Non-unittest Mock
+        "\
+from mylib import Mock
+
+def test_custom_mock() -> None:
+    price = Mock(return_value=80)
+    assert price(100) == 80
+",
+        // Non-test helper function name
+        "\
+from unittest.mock import Mock
+
+def helper() -> None:
+    price = Mock(return_value=80)
+    assert price(100) == 80
+",
+    ] {
+        assert!(
+            check_path("tests/test_pricing.py", clean).is_empty(),
+            "expected no hit for:\n{clean}"
+        );
+    }
+}

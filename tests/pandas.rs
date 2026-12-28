@@ -7148,3 +7148,181 @@ import pandas as pd
     assert!(after2.contains("pandas.IndexSlice"));
     assert!(!after2.contains("p.IndexSlice"));
 }
+
+#[test]
+fn step_reads_later_column_and_step_joins_existing_column() {
+    let basic = "\
+import pandas as pd
+
+def add_margin(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(margin=frame[\"price\"] - frame[\"cost\"])
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"] * frame[\"qty\"])
+    return frame.join(cost)
+
+def add_shipped_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(
+        cost=frame[\"unit_cost\"] * frame[\"qty\"] + frame[\"shipping\"],
+    )
+    return frame.join(cost)
+
+def bad_pipe(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.pipe(add_margin).pipe(add_cost).pipe(add_shipped_cost)
+";
+    let read_diags = check("step-reads-later-column", basic);
+    assert_eq!(read_diags.len(), 1);
+    assert_eq!(read_diags[0].severity, Severity::Error);
+    assert!(read_diags[0].fix.is_none());
+    assert_eq!(read_diags[0].location.line.get(), 3);
+
+    let join_diags = check("step-joins-existing-column", basic);
+    assert_eq!(join_diags.len(), 1);
+    assert_eq!(join_diags[0].severity, Severity::Error);
+    assert!(join_diags[0].fix.is_none());
+    assert_eq!(join_diags[0].location.line.get(), 12);
+
+    // Reads via pd.col and frame.loc, plus module-level sequential pipeline.
+    let pd_col_and_top_level = "\
+import pandas as pd
+
+def step_read(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(x=pd.col(\"cost\") * 2)
+
+def step_join(frame: pd.DataFrame) -> pd.DataFrame:
+    extra = pd.DataFrame({\"cost\": frame.loc[:, \"unit_cost\"]}, index=frame.index)
+    return frame.join(extra)
+
+df = pd.DataFrame({\"unit_cost\": [1, 2]})
+df = step_read(df)
+df = step_join(df)
+";
+    let top_reads = check("step-reads-later-column", pd_col_and_top_level);
+    assert_eq!(top_reads.len(), 1);
+    assert_eq!(top_reads[0].location.line.get(), 3);
+}
+
+#[test]
+fn step_order_rules_skip_conditionals_suffixes_drops_and_computed_columns() {
+    // Conditional read inside `if "cost" in frame` must be skipped.
+    let conditional_read = "\
+import pandas as pd
+
+def add_margin(frame: pd.DataFrame) -> pd.DataFrame:
+    if \"cost\" in frame:
+        return frame.assign(margin=frame[\"price\"] - frame[\"cost\"])
+    return frame
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return frame.join(cost)
+
+def pipeline(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.pipe(add_margin).pipe(add_cost)
+";
+    assert!(check("step-reads-later-column", conditional_read).is_empty());
+
+    // Early return guard before join must be skipped.
+    let guarded_join = "\
+import pandas as pd
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    if \"cost\" in frame:
+        return frame
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return frame.join(cost)
+
+def add_margin(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(margin=frame[\"price\"] - frame[\"cost\"])
+
+def pipeline(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.pipe(add_margin).pipe(add_cost)
+";
+    assert!(check("step-reads-later-column", guarded_join).is_empty());
+    assert!(check("step-joins-existing-column", guarded_join).is_empty());
+
+    // Joins with suffixes / lsuffix / rsuffix / extra positional / *args / **kwargs must be skipped.
+    for join_call in [
+        "frame.join(cost, lsuffix=\"_l\")",
+        "frame.join(cost, rsuffix=\"_r\")",
+        "frame.join(cost, suffixes=(\"_l\", \"_r\"))",
+        "frame.join(cost, \"left\")",
+        "frame.join(*[cost])",
+        "frame.join(cost, **opts)",
+    ] {
+        let src = format!(
+            "\
+import pandas as pd
+
+def add_margin(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(margin=frame[\"price\"] - frame[\"cost\"])
+
+def add_cost(frame: pd.DataFrame, opts=None) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return {join_call}
+
+def add_cost_first(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(cost=1)
+
+def p1(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.pipe(add_margin).pipe(add_cost)
+
+def p2(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.pipe(add_cost_first).pipe(add_cost)
+"
+        );
+        assert!(
+            check("step-reads-later-column", &src).is_empty(),
+            "unexpected read hit for {join_call}"
+        );
+        assert!(
+            check("step-joins-existing-column", &src).is_empty(),
+            "unexpected join hit for {join_call}"
+        );
+    }
+
+    // Rename, drop, or unknown step between earlier and later steps clears tracked columns.
+    let with_drop_or_unknown = "\
+import pandas as pd
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(cost=frame[\"unit_cost\"])
+
+def drop_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.drop(columns=[\"cost\"])
+
+def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return frame.join(cost)
+
+def read_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(margin=frame[\"price\"] - frame[\"cost\"])
+
+def p_drop(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.pipe(add_cost).pipe(drop_cost).pipe(join_cost)
+
+def p_read_drop(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.pipe(read_cost).pipe(drop_cost).pipe(join_cost)
+
+def p_unknown(frame: pd.DataFrame, external_step) -> pd.DataFrame:
+    return frame.pipe(add_cost).pipe(external_step).pipe(join_cost)
+";
+    assert!(check("step-joins-existing-column", with_drop_or_unknown).is_empty());
+    assert!(check("step-reads-later-column", with_drop_or_unknown).is_empty());
+
+    // Computed column names and later `assign` (not `join`) are left alone.
+    let assign_and_computed = "\
+import pandas as pd
+
+def add_margin(frame: pd.DataFrame, col: str) -> pd.DataFrame:
+    return frame.assign(margin=frame[\"price\"] - frame[\"cost\"] - frame[col])
+
+def add_cost_assign(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(cost=frame[\"unit_cost\"])
+
+def pipeline(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.pipe(add_margin).pipe(add_cost_assign)
+";
+    assert!(check("step-reads-later-column", assign_and_computed).is_empty());
+    assert!(check("step-joins-existing-column", assign_and_computed).is_empty());
+}

@@ -108,6 +108,8 @@ pub mod silent_dtype_coercion;
 pub mod sort_then_head;
 pub mod stack_dropna;
 pub mod stack_then_reset_index;
+pub mod step_joins_existing_column;
+pub mod step_reads_later_column;
 pub mod str_replace_regex_default;
 pub mod strftime_date_part;
 pub mod strftime_round_trip;
@@ -128,9 +130,10 @@ use std::path::{Component, Path};
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
-use ruff_python_ast::helpers::{any_over_body, any_over_expr, map_subscript};
+use ruff_python_ast::helpers::{any_over_body, any_over_expr, is_docstring_stmt, map_subscript};
 use ruff_python_ast::identifier::Identifier;
 use ruff_python_ast::name::QualifiedName;
+use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_ast::token::{TokenKind, parenthesized_range};
 use ruff_python_ast::traversal::{self, EnclosingSuite};
 use ruff_python_ast::visitor::{self, Visitor};
@@ -144,6 +147,7 @@ use ruff_python_semantic::{Binding, BindingKind, NodeId, ResolvedReferenceId};
 use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange, TextSize};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::checker::Checker;
 use crate::edits::{ImportEdit, ImportTarget, resolve_import};
@@ -260,6 +264,8 @@ pub const RULES: &[&RuleMeta] = &[
     &sort_then_head::RULE,
     &stack_dropna::RULE,
     &stack_then_reset_index::RULE,
+    &step_joins_existing_column::RULE,
+    &step_reads_later_column::RULE,
     &str_replace_regex_default::RULE,
     &strftime_date_part::RULE,
     &strftime_round_trip::RULE,
@@ -322,7 +328,15 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
 ];
 
 #[inline]
-pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
+pub fn check_module<'a>(checker: &mut Checker<'a>, module: &'a ModModule) {
+    if checker.is_rule_enabled(&step_reads_later_column::RULE)
+        || checker.is_rule_enabled(&step_joins_existing_column::RULE)
+    {
+        let analysis = PipelineAnalysis::analyze(checker, module);
+        step_reads_later_column::check(checker, module, &analysis);
+        step_joins_existing_column::check(checker, module, &analysis);
+    }
+}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
@@ -2224,6 +2238,1091 @@ pub fn is_arithmetic(expr: &Expr, is_leaf: &dyn Fn(&Expr) -> bool) -> bool {
         }
         _ => false,
     }
+}
+
+pub struct ReadsLaterHit<'a> {
+    pub reading_step: &'a StmtFunctionDef,
+}
+
+/// Shared same-module pipeline step summary for `pandas/step-reads-later-column` and
+/// `pandas/step-joins-existing-column`.
+#[derive(Default)]
+pub struct PipelineAnalysis<'a> {
+    pub reads_later_hits: Vec<ReadsLaterHit<'a>>,
+    pub joins_existing_hits: Vec<TextRange>,
+}
+
+struct StepSummary<'a> {
+    func: &'a StmtFunctionDef,
+    reads: Vec<&'a str>,
+    added_assign: Vec<&'a str>,
+    added_join: Vec<(&'a str, TextRange)>,
+    unknown_columns: bool,
+}
+
+#[derive(Clone)]
+enum PipelineStep<'a> {
+    Known(&'a str),
+    InlineAssign(Vec<&'a str>),
+    Unknown,
+}
+
+impl<'a> PipelineAnalysis<'a> {
+    pub fn analyze(checker: &Checker<'a>, module: &'a ModModule) -> Self {
+        let mut analysis = Self::default();
+        let has_join = any_over_body(&module.body, |expr| {
+            matches!(
+                expr,
+                Expr::Call(call)
+                    if matches!(call.func.as_ref(), Expr::Attribute(attr) if attr.attr.as_str() == "join")
+            )
+        });
+        if !has_join {
+            return analysis;
+        }
+
+        let steps = collect_same_module_steps(checker, &module.body);
+        if steps.is_empty() {
+            return analysis;
+        }
+
+        let empty_shadow: FxHashSet<&'a str> = FxHashSet::default();
+        analysis.check_pipeline_suite(&module.body, &steps, &empty_shadow);
+
+        for stmt in &module.body {
+            if let Stmt::FunctionDef(func) = stmt {
+                let shadowed = collect_function_bound_names(func);
+                analysis.check_pipeline_suite(&func.body, &steps, &shadowed);
+            }
+        }
+
+        analysis
+            .reads_later_hits
+            .sort_by_key(|hit| hit.reading_step.start());
+        analysis.joins_existing_hits.sort_by_key(Ranged::start);
+        analysis
+    }
+
+    fn check_pipeline_suite(
+        &mut self,
+        body: &'a [Stmt],
+        steps: &FxHashMap<&'a str, StepSummary<'a>>,
+        shadowed: &FxHashSet<&'a str>,
+    ) {
+        let mut lineages: FxHashMap<&'a str, Vec<PipelineStep<'a>>> = FxHashMap::default();
+        let mut seen_pipelines: Vec<Vec<PipelineStep<'a>>> = Vec::new();
+
+        for stmt in body {
+            match stmt {
+                Stmt::If(_)
+                | Stmt::For(_)
+                | Stmt::While(_)
+                | Stmt::Try(_)
+                | Stmt::Match(_)
+                | Stmt::With(_) => {
+                    if stmt_has_early_exit(stmt) {
+                        break;
+                    }
+                    invalidate_mutated_in_compound(stmt, &mut lineages);
+                }
+                Stmt::Delete(del) => {
+                    for target in &del.targets {
+                        if let Some(root) = target_root_name(target) {
+                            lineages.remove(root);
+                        }
+                    }
+                }
+                Stmt::Assign(assign) => {
+                    handle_pipeline_assign(
+                        &assign.targets,
+                        &assign.value,
+                        &mut lineages,
+                        &mut seen_pipelines,
+                        steps,
+                        shadowed,
+                    );
+                }
+                Stmt::AnnAssign(ann) => {
+                    if let Some(value) = ann.value.as_deref() {
+                        let targets = std::slice::from_ref(ann.target.as_ref());
+                        handle_pipeline_assign(
+                            targets,
+                            value,
+                            &mut lineages,
+                            &mut seen_pipelines,
+                            steps,
+                            shadowed,
+                        );
+                    }
+                }
+                Stmt::AugAssign(aug) => {
+                    if let Some(root) = target_root_name(&aug.target) {
+                        lineages.remove(root);
+                    }
+                }
+                Stmt::Expr(expr_stmt) => {
+                    let lineage =
+                        expr_pipeline_lineage(&expr_stmt.value, &lineages, steps, shadowed);
+                    if lineage.len() >= 2 {
+                        seen_pipelines.push(lineage);
+                    }
+                    if let Some(mutated) = inplace_mutated_name(&expr_stmt.value) {
+                        lineages.remove(mutated);
+                    }
+                }
+                Stmt::Return(ret) => {
+                    if let Some(value) = ret.value.as_deref() {
+                        let lineage = expr_pipeline_lineage(value, &lineages, steps, shadowed);
+                        if lineage.len() >= 2 {
+                            seen_pipelines.push(lineage);
+                        }
+                    }
+                    break;
+                }
+                Stmt::Raise(_) => break,
+                _ => {}
+            }
+        }
+
+        for (_, lineage) in lineages {
+            if lineage.len() >= 2 {
+                seen_pipelines.push(lineage);
+            }
+        }
+
+        for pipeline in &seen_pipelines {
+            self.evaluate_pipeline(pipeline, steps);
+        }
+    }
+
+    fn evaluate_pipeline(
+        &mut self,
+        pipeline: &[PipelineStep<'a>],
+        steps: &FxHashMap<&'a str, StepSummary<'a>>,
+    ) {
+        let mut known_added: FxHashSet<&'a str> = FxHashSet::default();
+        let mut pending_reads: Vec<(&'a StmtFunctionDef, &'a str)> = Vec::new();
+
+        for step in pipeline {
+            match step {
+                PipelineStep::Unknown => {
+                    known_added.clear();
+                    pending_reads.clear();
+                }
+                PipelineStep::InlineAssign(cols) => {
+                    for &col in cols {
+                        known_added.insert(col);
+                        pending_reads.retain(|&(_, read_col)| read_col != col);
+                    }
+                }
+                PipelineStep::Known(name) => {
+                    let Some(summary) = steps.get(name) else {
+                        known_added.clear();
+                        pending_reads.clear();
+                        continue;
+                    };
+                    if summary.unknown_columns {
+                        known_added.clear();
+                        pending_reads.clear();
+                        continue;
+                    }
+                    for &(col, site) in &summary.added_join {
+                        if known_added.contains(col) {
+                            self.joins_existing_hits.push(site);
+                        }
+                        for &(read_func, read_col) in &pending_reads {
+                            if read_col == col {
+                                self.reads_later_hits.push(ReadsLaterHit {
+                                    reading_step: read_func,
+                                });
+                            }
+                        }
+                    }
+                    for &col in &summary.reads {
+                        if !known_added.contains(col) {
+                            pending_reads.push((summary.func, col));
+                        }
+                    }
+                    for &col in &summary.added_assign {
+                        known_added.insert(col);
+                        pending_reads.retain(|&(_, read_col)| read_col != col);
+                    }
+                    for &(col, _) in &summary.added_join {
+                        known_added.insert(col);
+                        pending_reads.retain(|&(_, read_col)| read_col != col);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn handle_pipeline_assign<'a>(
+    targets: &'a [Expr],
+    value: &'a Expr,
+    lineages: &mut FxHashMap<&'a str, Vec<PipelineStep<'a>>>,
+    seen_pipelines: &mut Vec<Vec<PipelineStep<'a>>>,
+    steps: &FxHashMap<&'a str, StepSummary<'a>>,
+    shadowed: &FxHashSet<&'a str>,
+) {
+    let lineage = expr_pipeline_lineage(value, lineages, steps, shadowed);
+    match targets {
+        [Expr::Name(target)] => {
+            if let Some(prev) = lineages.insert(target.id.as_str(), lineage)
+                && prev.len() >= 2
+            {
+                seen_pipelines.push(prev);
+            }
+        }
+        [Expr::Subscript(sub)] => {
+            if lineage.len() >= 2 {
+                seen_pipelines.push(lineage);
+            }
+            if let Some(root) = target_root_name(&sub.value) {
+                if let Some(col) = frame_write_literal_column(sub, root) {
+                    if let Some(entry) = lineages.get_mut(root) {
+                        entry.push(PipelineStep::InlineAssign(vec![col]));
+                    }
+                } else {
+                    lineages.remove(root);
+                }
+            }
+        }
+        _ => {
+            if lineage.len() >= 2 {
+                seen_pipelines.push(lineage);
+            }
+            for target in targets {
+                collect_target_names(target, &mut |name| {
+                    lineages.remove(name);
+                });
+            }
+        }
+    }
+}
+
+fn expr_pipeline_lineage<'a>(
+    expr: &'a Expr,
+    lineages: &FxHashMap<&'a str, Vec<PipelineStep<'a>>>,
+    steps: &FxHashMap<&'a str, StepSummary<'a>>,
+    shadowed: &FxHashSet<&'a str>,
+) -> Vec<PipelineStep<'a>> {
+    match expr {
+        Expr::Name(name) => lineages.get(name.id.as_str()).cloned().unwrap_or_default(),
+        Expr::Call(call) => {
+            if let Expr::Attribute(attr) = call.func.as_ref() {
+                let mut base = expr_pipeline_lineage(&attr.value, lineages, steps, shadowed);
+                match attr.attr.as_str() {
+                    "pipe" => {
+                        let step = match call.arguments.args.first() {
+                            Some(Expr::Name(fn_name))
+                                if lists_every_argument(&call.arguments)
+                                    && !shadowed.contains(fn_name.id.as_str())
+                                    && steps.contains_key(fn_name.id.as_str()) =>
+                            {
+                                PipelineStep::Known(fn_name.id.as_str())
+                            }
+                            _ => PipelineStep::Unknown,
+                        };
+                        base.push(step);
+                        return base;
+                    }
+                    "copy" => return base,
+                    "assign" if lists_every_argument(&call.arguments) => {
+                        let cols: Vec<&'a str> = call
+                            .arguments
+                            .keywords
+                            .iter()
+                            .filter_map(|kw| kw.arg.as_deref())
+                            .collect();
+                        if !cols.is_empty() {
+                            base.push(PipelineStep::InlineAssign(cols));
+                        }
+                        return base;
+                    }
+                    _ => {
+                        if !base.is_empty() {
+                            base.push(PipelineStep::Unknown);
+                        }
+                        return base;
+                    }
+                }
+            }
+            if let Expr::Name(fn_name) = call.func.as_ref()
+                && !shadowed.contains(fn_name.id.as_str())
+                && steps.contains_key(fn_name.id.as_str())
+                && let Some(first_arg) = call.arguments.args.first()
+                && !first_arg.is_starred_expr()
+            {
+                let mut base = expr_pipeline_lineage(first_arg, lineages, steps, shadowed);
+                base.push(PipelineStep::Known(fn_name.id.as_str()));
+                return base;
+            }
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn collect_same_module_steps<'a>(
+    checker: &Checker<'a>,
+    body: &'a [Stmt],
+) -> FxHashMap<&'a str, StepSummary<'a>> {
+    let mut binding_counts: FxHashMap<&'a str, usize> = FxHashMap::default();
+    for stmt in body {
+        record_top_level_bindings(stmt, &mut binding_counts);
+    }
+
+    let mut steps = FxHashMap::default();
+    for stmt in body {
+        let Stmt::FunctionDef(func) = stmt else {
+            continue;
+        };
+        if func.is_async || !func.decorator_list.is_empty() {
+            continue;
+        }
+        if binding_counts.get(func.name.as_str()).copied() != Some(1) {
+            continue;
+        }
+        let Some(first_param) = func
+            .parameters
+            .posonlyargs
+            .first()
+            .or_else(|| func.parameters.args.first())
+        else {
+            continue;
+        };
+        let summary = summarize_step_function(checker, func, first_param.parameter.name.as_str());
+        steps.insert(func.name.as_str(), summary);
+    }
+    steps
+}
+
+fn record_top_level_bindings<'a>(stmt: &'a Stmt, counts: &mut FxHashMap<&'a str, usize>) {
+    match stmt {
+        Stmt::FunctionDef(f) => *counts.entry(f.name.as_str()).or_insert(0) += 1,
+        Stmt::ClassDef(c) => *counts.entry(c.name.as_str()).or_insert(0) += 1,
+        Stmt::Assign(a) => {
+            for target in &a.targets {
+                collect_target_names(target, &mut |name| {
+                    *counts.entry(name).or_insert(0) += 1;
+                });
+            }
+        }
+        Stmt::AnnAssign(a) => {
+            collect_target_names(&a.target, &mut |name| {
+                *counts.entry(name).or_insert(0) += 1;
+            });
+        }
+        Stmt::Import(i) => {
+            for alias in &i.names {
+                let bound = alias
+                    .asname
+                    .as_deref()
+                    .unwrap_or_else(|| alias.name.as_str().split('.').next().unwrap_or(""));
+                *counts.entry(bound).or_insert(0) += 1;
+            }
+        }
+        Stmt::ImportFrom(i) => {
+            for alias in &i.names {
+                let bound = alias.asname.as_ref().unwrap_or(&alias.name).as_str();
+                *counts.entry(bound).or_insert(0) += 1;
+            }
+        }
+        Stmt::Delete(d) => {
+            for target in &d.targets {
+                if let Some(root) = target_root_name(target) {
+                    *counts.entry(root).or_insert(0) += 1;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+struct StepSummaryBuilder<'a> {
+    frame_name: &'a str,
+    reads: Vec<&'a str>,
+    read_set: FxHashSet<&'a str>,
+    local_added: FxHashSet<&'a str>,
+    added_assign: Vec<&'a str>,
+    added_join: Vec<(&'a str, TextRange)>,
+    local_frames: FxHashMap<&'a str, Vec<(&'a str, TextRange)>>,
+    unknown_columns: bool,
+}
+
+impl<'a> StepSummaryBuilder<'a> {
+    fn new(frame_name: &'a str) -> Self {
+        Self {
+            frame_name,
+            reads: Vec::new(),
+            read_set: FxHashSet::default(),
+            local_added: FxHashSet::default(),
+            added_assign: Vec::new(),
+            added_join: Vec::new(),
+            local_frames: FxHashMap::default(),
+            unknown_columns: false,
+        }
+    }
+
+    fn record_read(&mut self, col: &'a str) {
+        if !self.local_added.contains(col) && self.read_set.insert(col) {
+            self.reads.push(col);
+        }
+    }
+
+    fn record_assign_col(&mut self, col: &'a str) {
+        if self.local_added.insert(col) || !self.added_assign.contains(&col) {
+            self.added_assign.push(col);
+        }
+    }
+
+    fn scan_unconditional_reads(&mut self, checker: &Checker<'a>, expr: &'a Expr) {
+        match expr {
+            Expr::Lambda(_)
+            | Expr::ListComp(_)
+            | Expr::SetComp(_)
+            | Expr::DictComp(_)
+            | Expr::Generator(_) => {}
+            Expr::If(ternary) => {
+                self.scan_unconditional_reads(checker, &ternary.test);
+            }
+            Expr::BoolOp(bool_op) => {
+                if let Some(first) = bool_op.values.first() {
+                    self.scan_unconditional_reads(checker, first);
+                }
+            }
+            Expr::Subscript(sub) => {
+                self.scan_subscript_read(checker, sub);
+            }
+            Expr::Call(call) => {
+                self.scan_call_read(checker, call);
+            }
+            Expr::BinOp(b) => {
+                self.scan_unconditional_reads(checker, &b.left);
+                self.scan_unconditional_reads(checker, &b.right);
+            }
+            Expr::UnaryOp(u) => self.scan_unconditional_reads(checker, &u.operand),
+            Expr::Compare(c) => {
+                for operand in &c.operands {
+                    self.scan_unconditional_reads(checker, operand);
+                }
+            }
+            Expr::Attribute(a) => self.scan_unconditional_reads(checker, &a.value),
+            Expr::List(l) => {
+                for elt in &l.elts {
+                    self.scan_unconditional_reads(checker, elt);
+                }
+            }
+            Expr::Tuple(t) => {
+                for elt in &t.elts {
+                    self.scan_unconditional_reads(checker, elt);
+                }
+            }
+            Expr::Set(s) => {
+                for elt in &s.elts {
+                    self.scan_unconditional_reads(checker, elt);
+                }
+            }
+            Expr::Dict(d) => {
+                for item in &d.items {
+                    if let Some(key) = &item.key {
+                        self.scan_unconditional_reads(checker, key);
+                    }
+                    self.scan_unconditional_reads(checker, &item.value);
+                }
+            }
+            Expr::Starred(s) => self.scan_unconditional_reads(checker, &s.value),
+            Expr::Named(n) => self.scan_unconditional_reads(checker, &n.value),
+            Expr::Slice(s) => {
+                for bound in [&s.lower, &s.upper, &s.step].into_iter().flatten() {
+                    self.scan_unconditional_reads(checker, bound);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_subscript_read(&mut self, checker: &Checker<'a>, sub: &'a ExprSubscript) {
+        if is_name(&sub.value, self.frame_name) {
+            match sub.slice.as_ref() {
+                Expr::StringLiteral(s) => {
+                    self.record_read(s.value.to_str());
+                    return;
+                }
+                Expr::List(list) if list.elts.iter().all(Expr::is_string_literal_expr) => {
+                    for elt in &list.elts {
+                        if let Expr::StringLiteral(s) = elt {
+                            self.record_read(s.value.to_str());
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if let Expr::Attribute(attr) = sub.value.as_ref()
+            && attr.attr.as_str() == "loc"
+            && is_name(&attr.value, self.frame_name)
+            && let Expr::Tuple(tuple) = sub.slice.as_ref()
+            && let [rows, cols] = tuple.elts.as_slice()
+        {
+            self.scan_unconditional_reads(checker, rows);
+            match cols {
+                Expr::StringLiteral(s) => {
+                    self.record_read(s.value.to_str());
+                    return;
+                }
+                Expr::List(list) if list.elts.iter().all(Expr::is_string_literal_expr) => {
+                    for elt in &list.elts {
+                        if let Expr::StringLiteral(s) = elt {
+                            self.record_read(s.value.to_str());
+                        }
+                    }
+                    return;
+                }
+                _ => {
+                    self.scan_unconditional_reads(checker, cols);
+                    return;
+                }
+            }
+        }
+        self.scan_unconditional_reads(checker, &sub.value);
+        self.scan_unconditional_reads(checker, &sub.slice);
+    }
+
+    fn scan_call_read(&mut self, checker: &Checker<'a>, call: &'a ExprCall) {
+        if is_pandas_function(checker, &call.func, "col")
+            && call.arguments.keywords.is_empty()
+            && let [Expr::StringLiteral(s)] = call.arguments.args.as_ref()
+        {
+            self.record_read(s.value.to_str());
+            return;
+        }
+        // For `frame.assign(a=..., b=...)`, pandas evaluates keywords left-to-right so a later
+        // keyword can reference an earlier keyword via `pd.col(...)`.
+        if let Expr::Attribute(attr) = call.func.as_ref()
+            && attr.attr.as_str() == "assign"
+            && expr_chain_roots_at(&attr.value, self.frame_name)
+        {
+            self.scan_unconditional_reads(checker, &attr.value);
+            for arg in &call.arguments.args {
+                self.scan_unconditional_reads(checker, arg);
+            }
+            let mut chain_added = Vec::new();
+            for kw in &call.arguments.keywords {
+                self.scan_unconditional_reads(checker, &kw.value);
+                if let Some(arg) = &kw.arg {
+                    let name = arg.as_str();
+                    if self.local_added.insert(name) {
+                        chain_added.push(name);
+                    }
+                }
+            }
+            for name in chain_added {
+                self.local_added.remove(name);
+            }
+            return;
+        }
+        self.scan_unconditional_reads(checker, &call.func);
+        for arg in &call.arguments.args {
+            self.scan_unconditional_reads(checker, arg);
+        }
+        for kw in &call.arguments.keywords {
+            self.scan_unconditional_reads(checker, &kw.value);
+        }
+    }
+
+    fn apply_frame_expr(&mut self, checker: &Checker<'a>, expr: &'a Expr) {
+        let mut links: Vec<&'a Expr> = Vec::new();
+        let mut cursor = expr;
+        loop {
+            if is_name(cursor, self.frame_name) {
+                break;
+            }
+            match cursor {
+                Expr::Call(call) => {
+                    let Expr::Attribute(attr) = call.func.as_ref() else {
+                        self.unknown_columns = true;
+                        return;
+                    };
+                    links.push(cursor);
+                    cursor = &attr.value;
+                }
+                Expr::Subscript(sub) => {
+                    links.push(cursor);
+                    cursor = match sub.value.as_ref() {
+                        Expr::Attribute(attr) if attr.attr.as_str() == "loc" => &attr.value,
+                        other => other,
+                    };
+                }
+                _ => {
+                    self.unknown_columns = true;
+                    return;
+                }
+            }
+        }
+        for link in links.into_iter().rev() {
+            match link {
+                Expr::Call(call) => {
+                    let Expr::Attribute(attr) = call.func.as_ref() else {
+                        self.unknown_columns = true;
+                        return;
+                    };
+                    self.apply_frame_method(checker, attr.attr.as_str(), &call.arguments);
+                }
+                Expr::Subscript(sub) => {
+                    let is_row_filter = !matches!(
+                        sub.slice.as_ref(),
+                        Expr::Tuple(_) | Expr::List(_) | Expr::StringLiteral(_)
+                    );
+                    if !is_row_filter {
+                        self.unknown_columns = true;
+                    }
+                }
+                _ => self.unknown_columns = true,
+            }
+        }
+    }
+
+    fn apply_frame_method(
+        &mut self,
+        checker: &Checker<'a>,
+        method: &str,
+        arguments: &'a Arguments,
+    ) {
+        match method {
+            "assign" => {
+                for kw in &arguments.keywords {
+                    if let Some(arg) = &kw.arg {
+                        self.record_assign_col(arg.as_str());
+                    }
+                }
+            }
+            "join" => {
+                if !is_unconditional_overlap_join(arguments) {
+                    self.unknown_columns = true;
+                    return;
+                }
+                if let Some(other) = arguments.args.first()
+                    && let Some(cols) =
+                        extract_constructed_frame(checker, other, &self.local_frames)
+                {
+                    for (col, site) in cols {
+                        self.added_join.push((col, site));
+                        self.local_added.insert(col);
+                    }
+                }
+            }
+            "copy" | "sort_values" | "sort_index" | "head" | "tail" | "fillna" | "dropna"
+            | "astype" | "where" | "mask" | "query" => {}
+            _ => {
+                self.unknown_columns = true;
+            }
+        }
+    }
+
+    fn handle_assign(&mut self, checker: &Checker<'a>, targets: &'a [Expr], value: &'a Expr) {
+        self.scan_unconditional_reads(checker, value);
+        match targets {
+            [Expr::Name(target)] => {
+                let name = target.id.as_str();
+                if name == self.frame_name {
+                    self.apply_frame_expr(checker, value);
+                } else if let Some(cols) =
+                    extract_constructed_frame(checker, value, &self.local_frames)
+                {
+                    self.local_frames.insert(name, cols);
+                } else {
+                    self.local_frames.remove(name);
+                }
+            }
+            [Expr::Subscript(sub)] => {
+                if let Some(col) = frame_write_literal_column(sub, self.frame_name) {
+                    self.record_assign_col(col);
+                } else if let Expr::Name(target) = sub.value.as_ref()
+                    && let Some(cols) = self.local_frames.get_mut(target.id.as_str())
+                {
+                    if let Expr::StringLiteral(s) = sub.slice.as_ref() {
+                        cols.push((s.value.to_str(), sub.range()));
+                    } else {
+                        self.local_frames.remove(target.id.as_str());
+                    }
+                }
+            }
+            _ => {
+                for target in targets {
+                    collect_target_names(target, &mut |name| {
+                        if name == self.frame_name {
+                            self.unknown_columns = true;
+                        }
+                        self.local_frames.remove(name);
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn summarize_step_function<'a>(
+    checker: &Checker<'a>,
+    func: &'a StmtFunctionDef,
+    frame_name: &'a str,
+) -> StepSummary<'a> {
+    let mut builder = StepSummaryBuilder::new(frame_name);
+    for (idx, stmt) in func.body.iter().enumerate() {
+        if idx == 0 && is_docstring_stmt(stmt) {
+            continue;
+        }
+        match stmt {
+            Stmt::If(_)
+            | Stmt::For(_)
+            | Stmt::While(_)
+            | Stmt::Try(_)
+            | Stmt::Match(_)
+            | Stmt::With(_) => {
+                let mutated = collect_mutated_names_in_stmt(stmt);
+                if mutated.contains(frame_name) {
+                    builder.unknown_columns = true;
+                }
+                for name in mutated {
+                    builder.local_frames.remove(name);
+                }
+                if stmt_has_early_exit(stmt) {
+                    builder.unknown_columns = true;
+                    break;
+                }
+            }
+            Stmt::Delete(del) => {
+                for target in &del.targets {
+                    if let Some(root) = target_root_name(target) {
+                        if root == frame_name {
+                            builder.unknown_columns = true;
+                        }
+                        builder.local_frames.remove(root);
+                    }
+                }
+            }
+            Stmt::Assign(assign) => {
+                builder.handle_assign(checker, &assign.targets, &assign.value);
+            }
+            Stmt::AnnAssign(ann) => {
+                if let Some(value) = ann.value.as_deref() {
+                    builder.handle_assign(
+                        checker,
+                        std::slice::from_ref(ann.target.as_ref()),
+                        value,
+                    );
+                }
+            }
+            Stmt::AugAssign(aug) => {
+                builder.scan_unconditional_reads(checker, &aug.value);
+                if let Some(root) = target_root_name(&aug.target) {
+                    if root == frame_name {
+                        builder.unknown_columns = true;
+                    }
+                    builder.local_frames.remove(root);
+                }
+            }
+            Stmt::Expr(expr_stmt) => {
+                builder.scan_unconditional_reads(checker, &expr_stmt.value);
+                if let Some(mutated) = inplace_mutated_name(&expr_stmt.value) {
+                    if mutated == frame_name {
+                        builder.unknown_columns = true;
+                    }
+                    builder.local_frames.remove(mutated);
+                }
+            }
+            Stmt::Return(ret) => {
+                if let Some(value) = ret.value.as_deref() {
+                    builder.scan_unconditional_reads(checker, value);
+                    builder.apply_frame_expr(checker, value);
+                }
+                break;
+            }
+            Stmt::Raise(_) => {
+                builder.unknown_columns = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    StepSummary {
+        func,
+        reads: builder.reads,
+        added_assign: builder.added_assign,
+        added_join: builder.added_join,
+        unknown_columns: builder.unknown_columns,
+    }
+}
+
+fn is_unconditional_overlap_join(arguments: &Arguments) -> bool {
+    if arguments.args.len() != 1 || !lists_every_argument(arguments) {
+        return false;
+    }
+    !arguments.keywords.iter().any(|kw| {
+        kw.arg
+            .as_ref()
+            .is_some_and(|arg| matches!(arg.as_str(), "suffixes" | "lsuffix" | "rsuffix"))
+    })
+}
+
+fn extract_constructed_frame<'a>(
+    checker: &Checker<'a>,
+    expr: &'a Expr,
+    local_frames: &FxHashMap<&'a str, Vec<(&'a str, TextRange)>>,
+) -> Option<Vec<(&'a str, TextRange)>> {
+    match expr {
+        Expr::Name(name) => local_frames.get(name.id.as_str()).cloned(),
+        Expr::Call(call) => {
+            if is_pandas_function(checker, &call.func, "DataFrame") {
+                let mut cols = Vec::new();
+                if let Some(Expr::Dict(dict)) = call.arguments.find_argument_value("data", 0) {
+                    for item in &dict.items {
+                        if let Some(Expr::StringLiteral(s)) = item.key.as_ref() {
+                            cols.push((s.value.to_str(), s.range()));
+                        }
+                    }
+                }
+                return Some(cols);
+            }
+            if is_pandas_function(checker, &call.func, "Series") {
+                if let Some(kw) = call.arguments.find_keyword("name")
+                    && let Expr::StringLiteral(s) = &kw.value
+                {
+                    return Some(vec![(s.value.to_str(), kw.range())]);
+                }
+                return None;
+            }
+            let Expr::Attribute(attr) = call.func.as_ref() else {
+                return None;
+            };
+            let mut cols = extract_constructed_frame(checker, &attr.value, local_frames)?;
+            match attr.attr.as_str() {
+                "assign" => {
+                    for kw in &call.arguments.keywords {
+                        if let Some(arg) = &kw.arg {
+                            cols.push((arg.as_str(), kw.range()));
+                        }
+                    }
+                    Some(cols)
+                }
+                "copy" => Some(cols),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn frame_write_literal_column<'a>(sub: &'a ExprSubscript, frame_name: &str) -> Option<&'a str> {
+    if is_name(&sub.value, frame_name) {
+        return sub.slice.as_string_literal_expr().map(|s| s.value.to_str());
+    }
+    if let Expr::Attribute(attr) = sub.value.as_ref()
+        && attr.attr.as_str() == "loc"
+        && is_name(&attr.value, frame_name)
+        && let Expr::Tuple(tuple) = sub.slice.as_ref()
+        && let [_, Expr::StringLiteral(s)] = tuple.elts.as_slice()
+    {
+        return Some(s.value.to_str());
+    }
+    None
+}
+
+fn expr_chain_roots_at(expr: &Expr, name: &str) -> bool {
+    let mut cursor = expr;
+    loop {
+        if is_name(cursor, name) {
+            return true;
+        }
+        match cursor {
+            Expr::Call(call) => {
+                let Expr::Attribute(attr) = call.func.as_ref() else {
+                    return false;
+                };
+                cursor = &attr.value;
+            }
+            Expr::Subscript(sub) => {
+                cursor = match sub.value.as_ref() {
+                    Expr::Attribute(attr) if attr.attr.as_str() == "loc" => &attr.value,
+                    other => other,
+                };
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn target_root_name(expr: &Expr) -> Option<&str> {
+    let mut cursor = expr;
+    loop {
+        match cursor {
+            Expr::Name(name) => return Some(name.id.as_str()),
+            Expr::Subscript(sub) => cursor = &sub.value,
+            Expr::Attribute(attr) => cursor = &attr.value,
+            _ => return None,
+        }
+    }
+}
+
+fn collect_target_names<'a>(expr: &'a Expr, out: &mut impl FnMut(&'a str)) {
+    match expr {
+        Expr::Name(name) => out(name.id.as_str()),
+        Expr::Tuple(t) => {
+            for elt in &t.elts {
+                collect_target_names(elt, out);
+            }
+        }
+        Expr::List(l) => {
+            for elt in &l.elts {
+                collect_target_names(elt, out);
+            }
+        }
+        Expr::Starred(s) => collect_target_names(&s.value, out),
+        Expr::Subscript(s) => {
+            if let Some(root) = target_root_name(&s.value) {
+                out(root);
+            }
+        }
+        Expr::Attribute(a) => {
+            if let Some(root) = target_root_name(&a.value) {
+                out(root);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn inplace_mutated_name(expr: &Expr) -> Option<&str> {
+    let Expr::Call(call) = expr else {
+        return None;
+    };
+    let Expr::Attribute(attr) = call.func.as_ref() else {
+        return None;
+    };
+    let mutates = matches!(attr.attr.as_str(), "pop" | "insert" | "update")
+        || call
+            .arguments
+            .find_keyword("inplace")
+            .is_some_and(|kw| !matches!(kw.value, Expr::BooleanLiteral(ref b) if !b.value));
+    mutates.then(|| target_root_name(&attr.value)).flatten()
+}
+
+fn stmt_has_early_exit(stmt: &Stmt) -> bool {
+    struct ExitFinder {
+        found: bool,
+    }
+    impl<'a> StatementVisitor<'a> for ExitFinder {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if self.found {
+                return;
+            }
+            match stmt {
+                Stmt::Return(_) | Stmt::Raise(_) => self.found = true,
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                _ => walk_stmt(self, stmt),
+            }
+        }
+    }
+    let mut finder = ExitFinder { found: false };
+    finder.visit_stmt(stmt);
+    finder.found
+}
+
+fn collect_mutated_names_in_stmt(stmt: &Stmt) -> FxHashSet<&str> {
+    struct MutationFinder<'a> {
+        names: FxHashSet<&'a str>,
+    }
+    impl<'a> StatementVisitor<'a> for MutationFinder<'a> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => return,
+                Stmt::Assign(a) => {
+                    for target in &a.targets {
+                        collect_target_names(target, &mut |n| {
+                            self.names.insert(n);
+                        });
+                    }
+                }
+                Stmt::AnnAssign(a) => {
+                    collect_target_names(&a.target, &mut |n| {
+                        self.names.insert(n);
+                    });
+                }
+                Stmt::AugAssign(a) => {
+                    if let Some(root) = target_root_name(&a.target) {
+                        self.names.insert(root);
+                    }
+                }
+                Stmt::Delete(d) => {
+                    for target in &d.targets {
+                        if let Some(root) = target_root_name(target) {
+                            self.names.insert(root);
+                        }
+                    }
+                }
+                Stmt::Expr(e) => {
+                    if let Some(name) = inplace_mutated_name(&e.value) {
+                        self.names.insert(name);
+                    }
+                }
+                _ => {}
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+    let mut finder = MutationFinder {
+        names: FxHashSet::default(),
+    };
+    finder.visit_stmt(stmt);
+    finder.names
+}
+
+fn invalidate_mutated_in_compound<'a>(
+    stmt: &'a Stmt,
+    lineages: &mut FxHashMap<&'a str, Vec<PipelineStep<'a>>>,
+) {
+    for name in collect_mutated_names_in_stmt(stmt) {
+        lineages.remove(name);
+    }
+}
+
+fn collect_function_bound_names(func: &StmtFunctionDef) -> FxHashSet<&str> {
+    let mut bound = FxHashSet::default();
+    for param in &func.parameters {
+        bound.insert(param.name().as_str());
+    }
+    for stmt in &func.body {
+        for name in collect_mutated_names_in_stmt(stmt) {
+            bound.insert(name);
+        }
+        match stmt {
+            Stmt::FunctionDef(inner) => {
+                bound.insert(inner.name.as_str());
+            }
+            Stmt::ClassDef(inner) => {
+                bound.insert(inner.name.as_str());
+            }
+            Stmt::Import(i) => {
+                for alias in &i.names {
+                    let name = alias
+                        .asname
+                        .as_deref()
+                        .unwrap_or_else(|| alias.name.as_str().split('.').next().unwrap_or(""));
+                    bound.insert(name);
+                }
+            }
+            Stmt::ImportFrom(i) => {
+                for alias in &i.names {
+                    bound.insert(alias.asname.as_ref().unwrap_or(&alias.name).as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    bound
 }
 
 #[cfg(test)]
