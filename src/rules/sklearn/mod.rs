@@ -12,6 +12,7 @@ mod graphical_lasso_loop;
 mod groups_ignored;
 mod leave_one_out_score;
 mod manual_accuracy;
+mod manual_bootstrap_loop;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -33,6 +34,7 @@ pub const RULES: &[&RuleMeta] = &[
     &groups_ignored::RULE,
     &leave_one_out_score::RULE,
     &manual_accuracy::RULE,
+    &manual_bootstrap_loop::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -46,6 +48,12 @@ pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if checker.is_rule_enabled(&manual_bootstrap_loop::RULE)
+        && let Stmt::For(loop_) = stmt
+    {
+        manual_bootstrap_loop::check(checker, loop_);
+    }
+
     let models = checker.is_rule_enabled(&deprecated_in_sklearn::RULE);
     let metrics = checker.is_rule_enabled(&deprecated_metric_api::RULE);
     if let Stmt::ImportFrom(import) = stmt {
@@ -321,4 +329,26 @@ fn equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
         return None;
     };
     matches!(&*compare.ops, [ruff_python_ast::CmpOp::Eq]).then_some((left, right))
+}
+fn method(call: &ExprCall) -> Option<&str> {
+    Some(call.func.as_attribute_expr()?.attr.as_str())
+}
+
+fn called(call: &ExprCall) -> Option<&str> {
+    match &*call.func {
+        Expr::Name(n) => Some(&n.id),
+        _ => method(call),
+    }
+}
+
+fn any_arg(call: &ExprCall, mut pred: impl FnMut(&Expr) -> bool) -> bool {
+    call.arguments
+        .args
+        .iter()
+        .chain(call.arguments.keywords.iter().map(|k| &k.value))
+        .any(|arg| ruff_python_ast::helpers::any_over_expr(arg, &mut pred))
+}
+
+fn indexed_by(expr: &Expr, name: &str) -> bool {
+    matches!(expr,Expr::Subscript(s) if ruff_python_ast::helpers::any_over_expr(&s.slice,|e|matches!(e,Expr::Name(n) if n.id==name)))
 }

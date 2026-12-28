@@ -502,3 +502,23 @@ def f(np):
     assert!(output.contains("from sklearn.metrics import accuracy_score"));
     assert!(output.contains("score = float(accuracy_score(y_true, y_pred))"));
 }
+
+#[test]
+fn bootstrap_links_the_sample_to_the_fit() {
+    let source = "
+from sklearn.utils import resample
+for b in range(200):
+    idx = rng.choice(len(y), len(y))
+    models.append(clone(est).fit(X[idx], y[idx]))
+for _ in range(n):
+    xb, yb = resample(x, y)
+    model.fit(xb, yb)
+for _ in range(n):
+    boot = df.sample(replace=True)
+    model.fit(boot[cols], y)
+for _ in range(n):
+    idx = rng.integers(n)
+    model.fit(X[other], y)
+";
+    assert_eq!(marked("manual-bootstrap-loop", source).len(), 3);
+}
