@@ -215,26 +215,17 @@ pub fn resolve_or_import<'a>(
     }
     let exec_scope = effective_execution_scope(semantic);
     match target {
-        ImportTarget::Module { module, alias } => {
+        ImportTarget::Module { module, alias } | ImportTarget::ModuleAlias { module, alias } => {
+            let allow_bare = matches!(target, ImportTarget::Module { .. });
             let matches_module = |segs: &[&str]| segs.iter().copied().eq(module.split('.'));
             if is_valid_import_binding(checker, alias, offset, exec_scope, matches_module) {
                 return Some((Cow::Borrowed(alias), None));
             }
-            if !module.contains('.')
+            if allow_bare
+                && !module.contains('.')
                 && is_valid_import_binding(checker, module, offset, exec_scope, matches_module)
             {
                 return Some((Cow::Borrowed(module), None));
-            }
-            let edit = insert_if_safe(checker, alias, offset, exec_scope, || {
-                ensure_import(checker, module, Some(alias))
-            })?;
-            Some((Cow::Borrowed(alias), Some(edit)))
-        }
-        ImportTarget::ModuleAlias { module, alias } => {
-            if is_valid_import_binding(checker, alias, offset, exec_scope, |segs| {
-                segs.iter().copied().eq(module.split('.'))
-            }) {
-                return Some((Cow::Borrowed(alias), None));
             }
             let edit = insert_if_safe(checker, alias, offset, exec_scope, || {
                 ensure_import(checker, module, Some(alias))
@@ -398,7 +389,13 @@ fn is_valid_import_binding(
         return false;
     }
     let in_class_body = matches!(semantic.scopes[exec_scope].kind, ScopeKind::Class(_));
-    let runs_later = |start: TextSize| (scope == exec_scope || in_class_body) && start > offset;
+    let in_lambda = semantic
+        .scopes
+        .ancestor_ids(semantic.scope_id)
+        .take_while(|&id| id != exec_scope)
+        .any(|id| matches!(semantic.scopes[id].kind, ScopeKind::Lambda(_)));
+    let runs_later =
+        |start: TextSize| (scope == exec_scope || in_class_body || in_lambda) && start > offset;
     semantic.scopes[scope].get_all(name).all(|id| {
         let binding = semantic.binding(id);
         semantic.rebinding_scopes(id).is_none()
@@ -755,6 +752,21 @@ import numpy as np
         let diags_lambda = check_single_rule(lambda_later_import, "scipy/removed-in-scipy");
         assert_eq!(diags_lambda.len(), 1);
         assert!(diags_lambda[0].fix.is_none());
+
+        // A lambda inside a function before a local `np` import must also reject falling back
+        // to a later module-level `import numpy`.
+        let lambda_fn_later_module = "\
+import scipy
+def f():
+    make = lambda: scipy.array([1])
+    import numpy as np
+    return make()
+result = f()
+import numpy
+";
+        let diags_lambda_mod = check_single_rule(lambda_fn_later_module, "scipy/removed-in-scipy");
+        assert_eq!(diags_lambda_mod.len(), 1);
+        assert!(diags_lambda_mod[0].fix.is_none());
 
         // `sklearn::no_penalty` stays `np`-only (via `ModuleAlias`), so a bare later `import numpy`
         // does not divert a function called before it to `C=numpy.inf`.

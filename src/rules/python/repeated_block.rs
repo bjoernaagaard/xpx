@@ -323,6 +323,37 @@ fn oversized_triple_matches_parts(
     false
 }
 
+fn oversized_slack_compatible(
+    a_v0: &str,
+    rp_a: usize,
+    rs_a: usize,
+    b_v0: &str,
+    rp_b: usize,
+    rs_b: usize,
+) -> bool {
+    let max_prefix_a = trim_prefix_to_separator(a_v0, rp_a);
+    let max_prefix_b = trim_prefix_to_separator(b_v0, rp_b);
+    let min_dp = (rp_a - max_prefix_a).max(rp_b - max_prefix_b);
+    let max_dp = a_v0.as_bytes()[..rp_a]
+        .iter()
+        .rev()
+        .zip(b_v0.as_bytes()[..rp_b].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    if min_dp > max_dp {
+        return false;
+    }
+    let max_suffix_a = trim_suffix_to_separator(a_v0, rs_a);
+    let max_suffix_b = trim_suffix_to_separator(b_v0, rs_b);
+    let min_ds = (rs_a - max_suffix_a).max(rs_b - max_suffix_b);
+    let max_ds = a_v0.as_bytes()[a_v0.len() - rs_a..]
+        .iter()
+        .zip(&b_v0.as_bytes()[b_v0.len() - rs_b..])
+        .take_while(|(x, y)| x == y)
+        .count();
+    min_ds <= max_ds
+}
+
 fn oversized_pair_compatible(a: (&str, &str, &str), b: (&str, &str, &str)) -> bool {
     let rp_a = common_prefix_len(a.0, a.1).min(common_prefix_len(a.0, a.2));
     let rs_a = common_suffix_len(a.0, a.1).min(common_suffix_len(a.0, a.2));
@@ -342,29 +373,7 @@ fn oversized_pair_compatible(a: (&str, &str, &str), b: (&str, &str, &str)) -> bo
     {
         return false;
     }
-
-    let max_prefix_a = trim_prefix_to_separator(a.0, rp_a);
-    let max_prefix_b = trim_prefix_to_separator(b.0, rp_b);
-    let min_dp = (rp_a - max_prefix_a).max(rp_b - max_prefix_b);
-    let max_dp = a.0.as_bytes()[..rp_a]
-        .iter()
-        .rev()
-        .zip(b.0.as_bytes()[..rp_b].iter().rev())
-        .take_while(|(x, y)| x == y)
-        .count();
-    if min_dp > max_dp {
-        return false;
-    }
-
-    let max_suffix_a = trim_suffix_to_separator(a.0, rs_a);
-    let max_suffix_b = trim_suffix_to_separator(b.0, rs_b);
-    let min_ds = (rs_a - max_suffix_a).max(rs_b - max_suffix_b);
-    let max_ds = a.0.as_bytes()[a.0.len() - rs_a..]
-        .iter()
-        .zip(&b.0.as_bytes()[b.0.len() - rs_b..])
-        .take_while(|(x, y)| x == y)
-        .count();
-    min_ds <= max_ds
+    oversized_slack_compatible(a.0, rp_a, rs_a, b.0, rp_b, rs_b)
 }
 
 struct SplitCandidate {
@@ -408,25 +417,7 @@ fn oversized_scans_compatible(
     {
         return false;
     }
-    let min_dp = (rp_a - a.splits[g].0).max(rp_b - b.splits[g].0);
-    let max_dp = a.v0.as_bytes()[..rp_a]
-        .iter()
-        .rev()
-        .zip(b.v0.as_bytes()[..rp_b].iter().rev())
-        .take_while(|(x, y)| x == y)
-        .count();
-    if min_dp > max_dp {
-        return false;
-    }
-    let max_suffix_a = trim_suffix_to_separator(a.v0, rs_a);
-    let max_suffix_b = trim_suffix_to_separator(b.v0, rs_b);
-    let min_ds = (rs_a - max_suffix_a).max(rs_b - max_suffix_b);
-    let max_ds = a.v0.as_bytes()[a.v0.len() - rs_a..]
-        .iter()
-        .zip(&b.v0.as_bytes()[b.v0.len() - rs_b..])
-        .take_while(|(x, y)| x == y)
-        .count();
-    min_ds <= max_ds
+    oversized_slack_compatible(a.v0, rp_a, rs_a, b.v0, rp_b, rs_b)
 }
 
 fn oversized_group_matches_part(scan: &SlotScan<'_>, vg: &str, k_g: &[u8], g: usize) -> bool {
@@ -813,27 +804,21 @@ fn common_suffix_len(a: &str, b: &str) -> usize {
 }
 
 fn trim_prefix_to_separator(s: &str, raw_len: usize) -> usize {
-    let mut best = 0;
-    for (idx, ch) in s.char_indices() {
-        let end = idx + ch.len_utf8();
-        if end > raw_len {
-            break;
-        }
-        if SEPARATORS.contains(&ch) {
-            best = end;
-        }
-    }
-    best
+    let bytes = s.as_bytes();
+    let limit = raw_len.min(bytes.len());
+    bytes[..limit]
+        .iter()
+        .rposition(|&b| matches!(b, b'_' | b'-' | b'.' | b'/'))
+        .map_or(0, |idx| idx + 1)
 }
 
 fn trim_suffix_to_separator(s: &str, raw_len: usize) -> usize {
-    let min_start = s.len().saturating_sub(raw_len);
-    for (idx, ch) in s.char_indices() {
-        if idx >= min_start && SEPARATORS.contains(&ch) {
-            return s.len() - idx;
-        }
-    }
-    0
+    let bytes = s.as_bytes();
+    let min_start = bytes.len().saturating_sub(raw_len);
+    bytes[min_start..]
+        .iter()
+        .position(|&b| matches!(b, b'_' | b'-' | b'.' | b'/'))
+        .map_or(0, |rel| bytes.len() - (min_start + rel))
 }
 
 struct SigBuilder<'a, 'b> {
