@@ -28,6 +28,7 @@ pub mod legacy_random;
 pub mod legacy_testing_helper;
 pub mod log_of_det;
 pub mod log_of_product;
+pub mod logaddexp;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -69,6 +70,7 @@ pub const RULES: &[&RuleMeta] = &[
     &legacy_testing_helper::RULE,
     &log_of_det::RULE,
     &log_of_product::RULE,
+    &logaddexp::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -162,6 +164,9 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         && checker.is_rule_enabled(&inv_then_multiply::RULE)
     {
         inv_then_multiply::check(checker, expr);
+    }
+    if matches!(expr, Expr::Call(_) | Expr::BinOp(_)) && checker.is_rule_enabled(&logaddexp::RULE) {
+        logaddexp::check(checker, expr);
     }
 }
 

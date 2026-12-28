@@ -862,3 +862,25 @@ fn file_migration_is_atomic() {
     assert_eq!(fixed.matches("np.load(").count(), 2);
     assert!(check("file-roundtrip", &fixed).is_empty());
 }
+
+#[test]
+fn logaddexp() {
+    let rule = "logaddexp";
+    rewrite(
+        rule,
+        "softplus = np.log(1 + np.exp(z))",
+        "softplus = np.logaddexp(0, z)",
+    );
+    rewrite(rule, "np.log(np.exp(x) + np.exp(y))", "np.logaddexp(x, y)");
+    let ds = check(
+        rule,
+        "import numpy as np
+np.log(np.sum(np.exp(f())))
+np.exp(x) / np.exp(x).sum()
+np.exp(x) / np.sum(np.exp(y))
+np.log(np.sum(np.exp(x - x.max())))
+def f(np): return np.log1p(np.exp(z))",
+    );
+    assert_eq!(ds.len(), 2);
+    assert!(ds.iter().all(|d| d.fix.is_none()));
+}
