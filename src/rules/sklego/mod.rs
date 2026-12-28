@@ -1,6 +1,7 @@
 pub mod add_lags_positive;
 pub mod column_capper_fraction;
 pub mod dataset_frame_and_xy;
+pub mod debug_pipeline_default_log;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
@@ -10,6 +11,7 @@ pub const RULES: &[&RuleMeta] = &[
     &add_lags_positive::RULE,
     &column_capper_fraction::RULE,
     &dataset_frame_and_xy::RULE,
+    &debug_pipeline_default_log::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -40,6 +42,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             if checker.is_rule_enabled(&dataset_frame_and_xy::RULE) =>
         {
             dataset_frame_and_xy::check(checker, call, name);
+        }
+        "DebugPipeline" | "make_debug_pipeline"
+            if checker.is_rule_enabled(&debug_pipeline_default_log::RULE) =>
+        {
+            debug_pipeline_default_log::check(checker, call);
         }
         _ => {}
     }

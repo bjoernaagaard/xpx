@@ -86,3 +86,18 @@ fn dataset_frame_and_xy() {
             .replace(", return_X_y=True", "")
     );
 }
+
+#[test]
+fn debug_pipeline_default_log() {
+    let rule = "debug-pipeline-default-log";
+    let source = "from sklego.pipeline import DebugPipeline\npipeline = DebugPipeline(steps, log_callback=\"default\")";
+    assert_eq!(marked(rule, source), ["log_callback=\"default\""]);
+    assert!(fixed(rule, source).contains("log_callback=lambda output, execution_time"));
+    for setup in [
+        "import logging as log",
+        "from logging import INFO",
+        "def test_logs(caplog): pass",
+    ] {
+        assert_eq!(marked(rule, &format!("{source}\n{setup}")), [""; 0]);
+    }
+}
