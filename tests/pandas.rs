@@ -476,3 +476,53 @@ fn apply_date_part() {
     assert_clean(rule, "s.map(lambda t: other.year)");
     assert_clean(rule, "s.map(lambda t: t.microsecond)");
 }
+
+#[test]
+fn apply_known_function() {
+    let rule = "apply-known-function";
+    for (before, after, message) in [
+        (
+            r#"lengths = df["name"].apply(len)"#,
+            r#"lengths = df["name"].str.len()"#,
+            "in place of len per value.",
+        ),
+        (
+            r#"df["raw"].map(pd.to_datetime)"#,
+            r#"pd.to_datetime(df["raw"])"#,
+            "pd.to_datetime takes the whole column",
+        ),
+        (
+            r#"df["b"].apply(pd.isna)"#,
+            r#"df["b"].isna()"#,
+            r#"Use the column method df["b"].isna() in place"#,
+        ),
+        (
+            r#"df["b"].map(pd.notnull)"#,
+            r#"df["b"].notnull()"#,
+            "column method",
+        ),
+        (
+            r#"df["b"].apply(lambda v: round(v, 2))"#,
+            r#"df["b"].round(2)"#,
+            "in place of round per value.",
+        ),
+        (
+            r#"df["b"].map(lambda v: round(v, ndigits=n))"#,
+            r#"df["b"].round(n)"#,
+            "in place of round per value.",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"df[["a", "b"]].apply(len)"#,
+        r#"df.groupby("k")["a"].apply(len)"#,
+        "df.apply(pd.isna)",
+        "s.map(len)",
+        r#"df["b"].apply(lambda v: round(v))"#,
+        r#"df["b"].apply(lambda v: round(v, 2) + 1)"#,
+        "def f(pd): return df[\"b\"].apply(pd.isna)",
+    ] {
+        assert_clean(rule, line);
+    }
+}
