@@ -1,5 +1,6 @@
 pub mod deprecated_suggest_api;
 pub mod log_distribution_nonpositive_low;
+pub mod log_with_step;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::token::TokenKind;
@@ -12,6 +13,7 @@ use crate::registry::{FixSafety, RuleMeta};
 pub const RULES: &[&RuleMeta] = &[
     &deprecated_suggest_api::RULE,
     &log_distribution_nonpositive_low::RULE,
+    &log_with_step::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -33,6 +35,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             }
             "suggest_float" | "suggest_int" => {
                 log_distribution_nonpositive_low::check(checker, call, attr);
+                log_with_step::check(checker, call, attr);
             }
             _ => {}
         }
