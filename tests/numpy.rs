@@ -297,3 +297,24 @@ fn char_module() {
     assert_eq!(diagnostics.len(), 1);
     assert_eq!(apply_fixes(source, &diagnostics, false).1, 0);
 }
+
+#[test]
+fn clock_seed() {
+    let rule = "clock-seed";
+    for name in ["default_rng", "RandomState", "SeedSequence"] {
+        rewrite(
+            rule,
+            &format!("import time\nrng = np.random.{name}(int(time.time()))"),
+            &format!("import time\nrng = np.random.{name}()"),
+        );
+    }
+    let source = "import numpy as np
+from datetime import datetime
+np.random.seed(int(datetime.now().timestamp()))
+np.random.default_rng(42)
+def f(datetime): return np.random.default_rng(datetime.now())
+";
+    let diagnostics = check(rule, source);
+    assert_eq!(diagnostics.len(), 1);
+    assert!(diagnostics[0].fix.is_none());
+}

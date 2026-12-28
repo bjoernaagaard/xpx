@@ -9,6 +9,7 @@ pub mod assert_on_arrays;
 pub mod axis_reduce_loop;
 pub mod builtin_on_array;
 pub mod char_module;
+pub mod clock_seed;
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
 };
@@ -30,6 +31,7 @@ pub const RULES: &[&RuleMeta] = &[
     &axis_reduce_loop::RULE,
     &builtin_on_array::RULE,
     &char_module::RULE,
+    &clock_seed::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -122,6 +124,13 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         && checker.is_rule_enabled(&builtin_on_array::RULE)
     {
         builtin_on_array::check(checker, call, name);
+    }
+    if matches!(
+        name,
+        "seed" | "default_rng" | "RandomState" | "SeedSequence"
+    ) && checker.is_rule_enabled(&clock_seed::RULE)
+    {
+        clock_seed::check(checker, call, name);
     }
 }
 
