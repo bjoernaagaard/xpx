@@ -163,7 +163,7 @@ const PACK_META: [PackMeta; 37] = [
     PackMeta {
         name: "plotly",
         every_file: false,
-        import_roots: &["plotly"],
+        import_roots: &["plotly", "pandas"],
     },
     PackMeta {
         name: "polars",

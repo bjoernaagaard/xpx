@@ -2453,3 +2453,11 @@ results = [linalg.solve(A := make_matrix(), b) for b in rhs_list]
 ";
     assert!(scipy_rule("solve-in-loop", source).is_empty());
 }
+
+#[test]
+fn council_scipy_simps_positional_dx_withholds_fix() {
+    let source = "import scipy.integrate\nscipy.integrate.simps(y, x, 0.5)\n";
+    let hits = scipy_rule("removed-in-scipy", source);
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].fix.is_none());
+}

@@ -1,5 +1,5 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{Expr, ExprCall, UnaryOp};
+use ruff_python_ast::{Expr, ExprCall, Number, UnaryOp};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -26,28 +26,34 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str) {
     let Some(low) = call.arguments.find_argument_value("low", 0) else {
         return;
     };
-    match low {
-        Expr::UnaryOp(sign) if sign.op == UnaryOp::USub => {}
-        Expr::NumberLiteral(_) if decimal_zero(checker.slice(low)) => {}
+    let literal_fix = match low {
+        Expr::UnaryOp(sign) if sign.op == UnaryOp::USub => sign.operand.is_number_literal_expr(),
+        Expr::NumberLiteral(num) if is_zero_literal(&num.value, checker.slice(low)) => true,
         _ => return,
-    }
+    };
     let replacement = if name == "choose_int" { "1" } else { "1e-4" };
-    let fix = (!checker.indexer().comment_ranges().intersects(low.range()))
+    let fix = (literal_fix && !checker.indexer().comment_ranges().intersects(low.range()))
         .then(|| Fix::unsafe_edit(Edit::range_replacement(replacement.to_owned(), low.range())));
     checker.report_full(&RULE, RULE.severity, call.range(), MESSAGE, fix);
 }
 
-// Match decimal zeros including scientific notation, without treating underflow as zero.
-fn decimal_zero(literal: &str) -> bool {
-    if literal.contains('_') {
-        return false;
-    }
-    let mantissa = literal
-        .split_once(['e', 'E'])
-        .map_or(literal, |(base, _)| base);
-    let zeros = |digits: &str| !digits.is_empty() && digits.bytes().all(|b| b == b'0');
-    match mantissa.split_once('.') {
-        Some((whole, fraction)) => zeros(whole) && zeros(fraction),
-        None => zeros(mantissa),
+// Match Python integer and float zero literals (including `0.`, `.0`, `0_0`, `0x0`), without
+// treating underflowing non-zero floats such as `1e-500` as zero.
+fn is_zero_literal(value: &Number, raw: &str) -> bool {
+    match value {
+        Number::Int(n) => n.as_u64() == Some(0),
+        Number::Float(_) => {
+            let mantissa = raw.split_once(['e', 'E']).map_or(raw, |(base, _)| base);
+            let mut has_zero = false;
+            for b in mantissa.bytes() {
+                match b {
+                    b'0' => has_zero = true,
+                    b'.' | b'_' => {}
+                    _ => return false,
+                }
+            }
+            has_zero
+        }
+        Number::Complex { .. } => false,
     }
 }

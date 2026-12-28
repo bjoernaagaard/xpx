@@ -154,11 +154,19 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
         "The sample already binds np, and wildcard imports require identifying which names came from NumPy.",
     ),
 ];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
-    "numpy/char-module",
-    FixSafety::Unsafe,
-    "numpy.strings was added in NumPy 2.0. Rewriting numpy.char breaks older installations.",
-)];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
+    (
+        "numpy/char-module",
+        FixSafety::Unsafe,
+        "numpy.strings was added in NumPy 2.0. Rewriting numpy.char breaks older installations.",
+    ),
+    (
+        "numpy/numpy-import-alias",
+        FixSafety::Mixed,
+        "Module-level import aliases may be imported by other modules, so renaming them at module \
+         scope is unsafe; function-local renames remain safe.",
+    ),
+];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}

@@ -140,7 +140,9 @@ use ruff_python_ast::{
     StmtFunctionDef, UnaryOp,
 };
 use ruff_python_semantic::analyze::typing;
-use ruff_python_semantic::{Binding, BindingKind, NodeId, ResolvedReferenceId};
+use ruff_python_semantic::{
+    Binding, BindingKind, Imported, NodeId, ResolvedReferenceId, ScopeKind,
+};
 use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -299,12 +301,27 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
          the only sample returns the repeated rows; tests/pandas.rs covers the fix",
     ),
 ];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
-    "pandas/lambda-in-assign",
-    FixSafety::Unsafe,
-    "`pd.col` came in pandas 3.0, so the fix raises AttributeError on an older version although \
-     the spec calls it safe",
-)];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
+    (
+        "pandas/lambda-in-assign",
+        FixSafety::Unsafe,
+        "`pd.col` came in pandas 3.0, so the fix raises AttributeError on an older version although \
+         the spec calls it safe",
+    ),
+    (
+        "pandas/plot-kind-argument",
+        FixSafety::Mixed,
+        "Only receivers proven to originate from pandas can safely rewrite `.plot(kind=...)` to \
+         `.plot.<kind>(...)`; unverified receivers use an unsafe fix",
+    ),
+    (
+        "pandas/read-parquet-all-columns",
+        FixSafety::Mixed,
+        "Scalar f-string column labels are evaluated twice after rewriting and can have side \
+         effects in `__format__`, so scalar f-strings use an unsafe fix while literal strings and \
+         column lists remain safe",
+    ),
+];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
@@ -1871,9 +1888,76 @@ impl From<String> for Rewrite {
     }
 }
 
+fn is_unconditional_in_scope(
+    checker: &Checker<'_>,
+    scope: ruff_python_semantic::ScopeId,
+    stmt: &Stmt,
+) -> bool {
+    match &checker.semantic().scopes[scope].kind {
+        ScopeKind::Module => checker
+            .module_body()
+            .iter()
+            .any(|s| s.range() == stmt.range()),
+        ScopeKind::Function(f) => f.body.iter().any(|s| s.range() == stmt.range()),
+        ScopeKind::Class(c) => c.body.iter().any(|s| s.range() == stmt.range()),
+        _ => false,
+    }
+}
+
+/// Returns `true` when `expr` is proven to originate from a `pandas` constructor or reader call
+/// (directly, through a subscript like `df["col"]`, or via unambiguous local assignment).
+pub fn is_proven_pandas_receiver<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
+    let direct = |candidate: &'a Expr| -> bool {
+        let base = match candidate {
+            Expr::Subscript(sub) => sub.value.as_ref(),
+            other => other,
+        };
+        let Expr::Call(call) = base else {
+            return false;
+        };
+        let Some(qname) = qualified_in(checker, &call.func, "pandas") else {
+            return false;
+        };
+        matches!(
+            qname.segments(),
+            ["pandas", name]
+                if matches!(
+                    *name,
+                    "DataFrame"
+                        | "Series"
+                        | "Index"
+                        | "DatetimeIndex"
+                        | "TimedeltaIndex"
+                        | "PeriodIndex"
+                        | "MultiIndex"
+                        | "CategoricalIndex"
+                        | "RangeIndex"
+                        | "concat"
+                        | "merge"
+                        | "merge_asof"
+                        | "merge_ordered"
+                        | "pivot"
+                        | "pivot_table"
+                        | "crosstab"
+                        | "melt"
+                        | "date_range"
+                        | "bdate_range"
+                        | "period_range"
+                        | "timedelta_range"
+                ) || name.starts_with("read_")
+        )
+    };
+    let root = match expr {
+        Expr::Subscript(sub) => sub.value.as_ref(),
+        other => other,
+    };
+    direct(expr) || checker.all_assignments_match(root, direct)
+}
+
 /// How to write `module.member` at the current position, with the import edit that it needs.
 ///
-/// Returns `None` when `module` is not imported here and `alias` already names something else.
+/// Returns `None` when `module` is not imported here and `alias` already names something else,
+/// or when an existing binding is conditional, rebound, or executes later in an eager scope.
 pub fn module_member(
     checker: &Checker<'_>,
     module: &str,
@@ -1881,15 +1965,58 @@ pub fn module_member(
     member: &str,
 ) -> Option<(String, Option<Edit>)> {
     let semantic = checker.semantic();
-    if let Some(imported) = semantic.resolve_qualified_import_name(module, member) {
-        return Some((imported.into_name(), None));
+    if semantic
+        .current_scopes()
+        .any(ruff_python_semantic::Scope::uses_star_imports)
+    {
+        return None;
     }
-    semantic.is_available(alias).then(|| {
-        (
-            format!("{alias}.{member}"),
-            ensure_import(checker, module, Some(alias)),
-        )
-    })
+    let at = semantic.current_statement().start();
+    let in_eager_scope = matches!(
+        semantic.current_scope().kind,
+        ScopeKind::Module | ScopeKind::Class(_)
+    );
+    let in_class_body = matches!(semantic.current_scope().kind, ScopeKind::Class(_));
+    let is_valid_import = |name: &str, expected: &[&str]| -> bool {
+        let Some(id) = semantic.lookup_symbol(name).binding_id() else {
+            return false;
+        };
+        let scope = semantic.binding(id).scope;
+        let runs_later =
+            |start: TextSize| (scope == semantic.scope_id || in_class_body) && start > at;
+        semantic.scopes[scope].get_all(name).all(|id| {
+            let binding = semantic.binding(id);
+            semantic.rebinding_scopes(id).is_none()
+                && !runs_later(binding.start())
+                && binding
+                    .statement(semantic)
+                    .is_some_and(|stmt| is_unconditional_in_scope(checker, scope, stmt))
+                && binding
+                    .as_any_import()
+                    .is_some_and(|import| import.qualified_name().segments() == expected)
+        })
+    };
+    let module_parts: Vec<&str> = module.split('.').collect();
+    let mut member_parts = module_parts.clone();
+    member_parts.push(member);
+    if is_valid_import(member, &member_parts) {
+        return Some((member.to_string(), None));
+    }
+    if let Some(imported) = semantic.resolve_qualified_import_name(module, member) {
+        let imported_name = imported.into_name();
+        let head = imported_name.split('.').next().unwrap_or(&imported_name);
+        if is_valid_import(head, &module_parts) {
+            return Some((imported_name, None));
+        }
+    }
+    if !semantic.is_available(alias) {
+        return None;
+    }
+    let edit = ensure_import(checker, module, Some(alias));
+    if in_eager_scope && edit.as_ref().is_some_and(|e| e.start() > at) {
+        return None;
+    }
+    Some((format!("{alias}.{member}"), edit))
 }
 
 /// Returns `true` for a name that `import` binds to a module, such as `requests`.

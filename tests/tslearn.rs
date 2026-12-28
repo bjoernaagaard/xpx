@@ -227,3 +227,33 @@ other.soft_dtw(X,gamma=-3)
         &fixed,
     );
 }
+
+#[test]
+fn audit9c_tslearn_positional_arguments() {
+    let scaler_src = "\
+from tslearn.preprocessing import TimeSeriesScalerMinMax, TimeSeriesScalerMeanVariance
+TimeSeriesScalerMinMax((0, 1), False).fit(X).inverse_transform(Y)
+TimeSeriesScalerMinMax((0, 1), True).fit(X).inverse_transform(Y)
+TimeSeriesScalerMeanVariance(0.0, 1.0, False).fit(X).inverse_transform(Y)
+";
+    let scaler_fixed = scaler_src.replace("(0, 1), True", "(0, 1), False");
+    check(
+        "tslearn/scaler-inverse-per-timeseries",
+        scaler_src,
+        &[3],
+        &scaler_fixed,
+    );
+
+    let km_src = "\
+from tslearn.clustering import KShape, TimeSeriesKMeans
+KShape(3, 100, 1e-6, 1, False, 42)
+TimeSeriesKMeans(3)
+";
+    let km_fixed = km_src.replace("TimeSeriesKMeans(3)", "TimeSeriesKMeans(3, random_state=0)");
+    check(
+        "tslearn/kmeans-unseeded-random-state",
+        km_src,
+        &[3],
+        &km_fixed,
+    );
+}

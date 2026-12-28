@@ -139,3 +139,33 @@ make_learner(keep_subsampling=True)
         );
     check("skrub/unfitted-keep-subsampling", source, &[2, 3], &fixed);
 }
+
+#[test]
+fn audit9c_skrub_zero_literals_and_nonliteral_negation() {
+    let source = "import skrub
+skrub.choose_float(0., 1.0, log=True)
+skrub.choose_float(.0, 1.0, log=True)
+skrub.choose_float(0.0_0, 1.0, log=True)
+skrub.choose_int(0_0, 10, log=True)
+skrub.choose_int(0x0, 10, log=True)
+skrub.choose_float(1e-500, 1.0, log=True)
+";
+    let fixed = source
+        .replace("(0.,", "(1e-4,")
+        .replace("(.0,", "(1e-4,")
+        .replace("(0.0_0,", "(1e-4,")
+        .replace("(0_0,", "(1,")
+        .replace("(0x0,", "(1,");
+    check(
+        "skrub/choose-log-nonpositive-low",
+        source,
+        &[2, 3, 4, 5, 6],
+        &fixed,
+    );
+    let nonliteral = "import skrub\nskrub.choose_float(-delta, 1.0, log=True)\n";
+    let rules =
+        RuleSet::from_selectors(&["skrub/choose-log-nonpositive-low".to_string()], &[]).unwrap();
+    let result = xpx::check_source(nonliteral, Path::new("example.py"), &rules);
+    assert_eq!(result.diagnostics.len(), 1);
+    assert!(result.diagnostics[0].fix.is_none());
+}

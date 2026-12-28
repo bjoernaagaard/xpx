@@ -17,7 +17,7 @@ pub static RULE: RuleMeta = RuleMeta {
     name: "read-parquet-all-columns",
     pack: Pack::Pandas,
     severity: Severity::Warning,
-    fix_safety: FixSafety::Safe,
+    fix_safety: FixSafety::Mixed,
     summary: "Pass `columns=` to `read_parquet` instead of reading every column of the file.",
 };
 
@@ -70,22 +70,33 @@ fn read_columns(
     if !lists_every_argument(&read.arguments) || has_comment(checker, subscript.slice.range()) {
         return None;
     }
-    let fix = match subscript.slice.as_ref() {
-        Expr::List(columns) if has_repeated_label(columns) => None,
+    let (fix, applicability) = match subscript.slice.as_ref() {
+        Expr::List(columns) if has_repeated_label(columns) => (None, Applicability::Safe),
         Expr::List(_) => {
             let read_end = range_in_parent(checker, &subscript.value, subscript.into()).end();
-            add_argument(
-                checker,
-                read,
-                argument,
-                TextRange::new(read_end, subscript.end()),
+            (
+                add_argument(
+                    checker,
+                    read,
+                    argument,
+                    TextRange::new(read_end, subscript.end()),
+                ),
+                Applicability::Safe,
             )
         }
         // The fix writes the label twice.
-        label if contains_effect(label, |_| false) => None,
-        _ => append_argument(checker, &read.arguments, argument),
-    }?;
-    Some(fix.with_applicability(Applicability::Safe))
+        label if contains_effect(label, |_| false) => (None, Applicability::Safe),
+        Expr::StringLiteral(_) => (
+            append_argument(checker, &read.arguments, argument),
+            Applicability::Safe,
+        ),
+        // Scalar f-strings could have side effects in `__format__` when evaluated twice.
+        _ => (
+            append_argument(checker, &read.arguments, argument),
+            Applicability::Unsafe,
+        ),
+    };
+    Some(fix?.with_applicability(applicability))
 }
 
 fn is_label(expr: &Expr) -> bool {

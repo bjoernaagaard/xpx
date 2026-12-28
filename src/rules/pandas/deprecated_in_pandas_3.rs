@@ -66,7 +66,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             if let Expr::Attribute(attr) = call.func.as_ref()
                 && !is_foreign_receiver(checker, &attr.value)
             {
-                let safe = is_likely_pandas_receiver(call);
+                let safe = super::is_proven_pandas_receiver(checker, &attr.value);
                 copy_keyword(checker, call, safe);
             }
         }
@@ -223,18 +223,6 @@ fn is_foreign_receiver<'a>(checker: &Checker<'a>, receiver: &'a Expr) -> bool {
         return true;
     }
     false
-}
-
-fn is_likely_pandas_receiver(call: &ExprCall) -> bool {
-    let Expr::Attribute(attr) = call.func.as_ref() else {
-        return false;
-    };
-    is_frame_or_column(call)
-        || has_name_word(
-            &attr.value,
-            &["df", "frame", "series", "s", "ts", "idx", "index"],
-        )
-        || matches!(attr.value.as_ref(), Expr::Call(_) | Expr::Subscript(_))
 }
 
 /// Returns `true` if `call` is a method of a column such as `df["a"]` or of a value named like a

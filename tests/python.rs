@@ -1587,3 +1587,48 @@ fn audit7a_python_regressions() {
         "def f(pairs):\n    out = {**{k: v for k, v in pairs}}; return out\n",
     );
 }
+
+#[test]
+fn council_python_import_alias_regressions() {
+    // Module-level renames are Unsafe (may be re-exported); local and redundant X as X stay Safe.
+    let module_src = "from .filters import FILTERS as DEFAULT_FILTERS\nx = DEFAULT_FILTERS\n";
+    let res = xpx::check_source(module_src, Path::new("example.py"), &rules("import-alias"));
+    assert_eq!(res.diagnostics.len(), 1);
+    assert_eq!(
+        xpx::diagnostic::apply_fixes(module_src, &res.diagnostics, false).1,
+        0
+    );
+    assert_eq!(
+        xpx::diagnostic::apply_fixes(module_src, &res.diagnostics, true).1,
+        1
+    );
+
+    let local_src =
+        "def f():\n    from billing.invoices import Invoice as Bill\n    return Bill()\n";
+    let local_res = xpx::check_source(local_src, Path::new("example.py"), &rules("import-alias"));
+    assert_eq!(local_res.diagnostics.len(), 1);
+    assert_eq!(
+        xpx::diagnostic::apply_fixes(local_src, &local_res.diagnostics, false).1,
+        1
+    );
+
+    let redundant_src = "from a import B as B\n";
+    let red_res = xpx::check_source(
+        redundant_src,
+        Path::new("example.py"),
+        &rules("import-alias"),
+    );
+    assert_eq!(red_res.diagnostics.len(), 1);
+    assert_eq!(
+        xpx::diagnostic::apply_fixes(redundant_src, &red_res.diagnostics, false).1,
+        1
+    );
+
+    // Unaliasing to a private __name referenced inside a class scope is withheld (Python mangling).
+    let mangled_src =
+        "from pkg import __value as v\nclass C:\n    def f(self):\n        return v\n";
+    let mangled_res =
+        xpx::check_source(mangled_src, Path::new("example.py"), &rules("import-alias"));
+    assert_eq!(mangled_res.diagnostics.len(), 1);
+    assert!(mangled_res.diagnostics[0].fix.is_none());
+}

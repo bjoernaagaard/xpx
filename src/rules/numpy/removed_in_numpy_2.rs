@@ -764,16 +764,20 @@ fn check_negative_constant(
     name: &str,
 ) {
     let tight = is_tight_operand(checker, attr, parent);
+    let in_match_case_header = matches!(
+        checker.semantic().current_statement(),
+        Stmt::Match(m) if !m.subject.range().contains_range(attr.range())
+    );
     let (replacement, fix) = match (name, tight) {
         ("NINF", false) => {
             let text = format!("-{np}.inf");
-            let edit = (!has_comment(checker, attr))
+            let edit = (!in_match_case_header && !has_comment(checker, attr))
                 .then(|| Fix::safe_edit(Edit::range_replacement(text.clone(), attr.range())));
             (text, edit)
         }
         ("NINF", true) => {
             let text = format!("(-{np}.inf)");
-            let edit = (!has_comment(checker, attr))
+            let edit = (!in_match_case_header && !has_comment(checker, attr))
                 .then(|| Fix::unsafe_edit(Edit::range_replacement(text.clone(), attr.range())));
             (text, edit)
         }

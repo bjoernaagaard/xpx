@@ -1,6 +1,6 @@
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use ruff_diagnostics::{Edit, Fix};
+use ruff_diagnostics::{Edit, Fix, IsolationLevel};
 use ruff_python_ast::{Identifier, Stmt, token::TokenKind};
 use ruff_python_semantic::{Imported, ScopeKind};
 use ruff_text_size::Ranged;
@@ -10,7 +10,7 @@ pub static RULE: RuleMeta = RuleMeta {
     name: "numpy-import-alias",
     pack: Pack::Numpy,
     severity: Severity::Warning,
-    fix_safety: FixSafety::Safe,
+    fix_safety: FixSafety::Mixed,
     summary: "Use the conventional np alias for NumPy imports.",
 };
 
@@ -87,11 +87,17 @@ fn rename(checker: &Checker<'_>, old: &Identifier) -> Option<Fix> {
     if occurrences != 1 + binding.references().count() {
         return None;
     }
-    Some(Fix::safe_edits(
-        Edit::range_replacement("np".into(), old.range()),
-        binding
-            .references()
-            .map(|id| semantic.reference(id))
-            .map(|r| Edit::range_replacement("np".into(), r.range())),
-    ))
+    let edits = binding
+        .references()
+        .map(|id| semantic.reference(id))
+        .map(|r| Edit::range_replacement("np".into(), r.range()));
+    let first = Edit::range_replacement("np".into(), old.range());
+    let fix = if matches!(scope.kind, ScopeKind::Module) {
+        Fix::unsafe_edits(first, edits)
+    } else {
+        Fix::safe_edits(first, edits)
+    };
+    Some(fix.isolate(IsolationLevel::Group(
+        crate::diagnostic::IMPORT_ALIAS_ISOLATION_GROUP,
+    )))
 }

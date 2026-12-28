@@ -1,6 +1,6 @@
-use ruff_diagnostics::{Edit, Fix};
+use ruff_diagnostics::{Edit, Fix, IsolationLevel};
 use ruff_python_ast::{Alias, Stmt};
-
+use ruff_python_semantic::ScopeKind;
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
@@ -11,7 +11,7 @@ pub static RULE: RuleMeta = RuleMeta {
     name: "import-alias",
     pack: Pack::Python,
     severity: Severity::Info,
-    fix_safety: FixSafety::Safe,
+    fix_safety: FixSafety::Mixed,
     summary: "Use the original import name or a conventional module alias.",
 };
 
@@ -138,5 +138,12 @@ fn unalias(checker: &Checker<'_>, alias: &Alias) -> Option<Fix> {
         name,
         Some(alias.name.range()),
     )?;
-    Some(Fix::safe_edits(remove, refs))
+    let fix = if matches!(checker.semantic().current_scope().kind, ScopeKind::Module) {
+        Fix::unsafe_edits(remove, refs)
+    } else {
+        Fix::safe_edits(remove, refs)
+    };
+    Some(fix.isolate(IsolationLevel::Group(
+        crate::diagnostic::IMPORT_ALIAS_ISOLATION_GROUP,
+    )))
 }

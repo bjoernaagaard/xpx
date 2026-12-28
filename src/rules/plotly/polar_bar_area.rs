@@ -50,6 +50,14 @@ fn straight_bars(
         let name = keyword.arg.as_ref()?;
         let renamed = counterpart(name.as_str())?;
         if renamed != name.as_str() {
+            if call
+                .arguments
+                .keywords
+                .iter()
+                .any(|other| other.arg.as_deref() == Some(renamed))
+            {
+                return None;
+            }
             renames.push(Edit::range_replacement(renamed.to_owned(), name.range()));
         }
     }

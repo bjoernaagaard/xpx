@@ -66,25 +66,12 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>)
 pub fn check_update(checker: &mut Checker<'_>, call: &ExprCall) {
     let mut modes = Vec::new();
     collect_keyword_modes(checker, call, &mut modes);
+    let mut collector = UpdateModeCollector {
+        checker,
+        modes: &mut modes,
+    };
     for argument in call.arguments.iter_source_order() {
-        any_over_expr(argument.value(), |expr| {
-            match expr {
-                Expr::Call(inner) => collect_keyword_modes(checker, inner, &mut modes),
-                Expr::Dict(dict) => modes.extend(
-                    dict.items
-                        .iter()
-                        .filter(|item| {
-                            item.key
-                                .as_ref()
-                                .is_some_and(|key| is_string(key, "sizemode"))
-                                && is_string(&item.value, "diameter")
-                        })
-                        .map(|item| (item.range(), remove_pair(checker, item))),
-                ),
-                _ => {}
-            }
-            false
-        });
+        ruff_python_ast::visitor::Visitor::visit_expr(&mut collector, argument.value());
     }
     if modes.is_empty() || !draws_sized_markers(checker) {
         return;
@@ -92,6 +79,41 @@ pub fn check_update(checker: &mut Checker<'_>, call: &ExprCall) {
     for (range, edit) in modes {
         let fix = edit.map(Fix::unsafe_edit);
         checker.report_full(&RULE, RULE.severity, range, UPDATE_MESSAGE, fix);
+    }
+}
+
+struct UpdateModeCollector<'a, 'ast> {
+    checker: &'a Checker<'ast>,
+    modes: &'a mut Vec<(TextRange, Option<Edit>)>,
+}
+
+impl<'a> ruff_python_ast::visitor::Visitor<'a> for UpdateModeCollector<'_, '_> {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Call(inner) => {
+                // Nested `update_traces(...)` calls are visited directly by `Checker`.
+                if matches!(
+                    inner.func.as_ref(),
+                    Expr::Attribute(attr) if attr.attr.as_str() == "update_traces"
+                ) {
+                    return;
+                }
+                collect_keyword_modes(self.checker, inner, self.modes);
+            }
+            Expr::Dict(dict) => self.modes.extend(
+                dict.items
+                    .iter()
+                    .filter(|item| {
+                        item.key
+                            .as_ref()
+                            .is_some_and(|key| is_string(key, "sizemode"))
+                            && is_string(&item.value, "diameter")
+                    })
+                    .map(|item| (item.range(), remove_pair(self.checker, item))),
+            ),
+            _ => {}
+        }
+        ruff_python_ast::visitor::walk_expr(self, expr);
     }
 }
 
@@ -118,6 +140,9 @@ fn collect_keyword_modes(
 /// Remove an entry of a `{...}` literal with one of the commas next to it.
 fn remove_pair(checker: &Checker<'_>, item: &DictItem) -> Option<Edit> {
     let range = item.range();
+    if checker.indexer().comment_ranges().intersects(range) {
+        return None;
+    }
     let is_code = |kind: TokenKind| kind != TokenKind::NonLogicalNewline;
     let tokens = checker.tokens();
     let before = tokens

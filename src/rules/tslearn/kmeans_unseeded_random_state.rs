@@ -19,7 +19,13 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str) {
         return;
     }
     let args = &call.arguments;
-    if args.find_keyword("random_state").is_some()
+    let pos = match name {
+        "KShape" => 5,
+        "KernelKMeans" => 9,
+        "TimeSeriesKMeans" => 10,
+        _ => usize::MAX,
+    };
+    if args.find_argument_value("random_state", pos).is_some()
         || !lists_every_argument(args)
         || is_test_path(checker.path())
     {

@@ -1043,9 +1043,18 @@ fn numpy_import_alias() {
     let src = "import numpy as N\ndef f(x): return N.sqrt(x)";
     let ds = check(rule, src);
     assert_eq!(ds.len(), 1);
+    // Module-level alias rename is Unsafe; local alias rename is Safe.
+    assert_eq!(apply_fixes(src, &ds, false).1, 0);
     assert_eq!(
-        apply_fixes(src, &ds, false).0,
+        apply_fixes(src, &ds, true).0,
         "import numpy as np\ndef f(x): return np.sqrt(x)"
+    );
+    let local = "def f(x):\n    import numpy as N\n    return N.sqrt(x)\n";
+    let local_ds = check(rule, local);
+    assert_eq!(local_ds.len(), 1);
+    assert_eq!(
+        apply_fixes(local, &local_ds, false).0,
+        "def f(x):\n    import numpy as np\n    return np.sqrt(x)\n"
     );
     for s in [
         "import numpy as N\ndef f(np): return N.sqrt(np)",
@@ -1835,4 +1844,22 @@ fn audit4_numpy_b4_regressions() {
     let d_rec = check("recurrence-loop", rec_src);
     assert_eq!(d_rec.len(), 1);
     assert!(d_rec[0].fix.is_some());
+}
+
+#[test]
+fn council_numpy_regressions() {
+    // 1. `return(np.zeros(2)).astype(int)` inserts leading space instead of `returnnp.zeros`.
+    let ret_src = "import numpy as np\ndef f():\n    return(np.zeros(2)).astype(int)\n";
+    let d_ret = check("array-construction", ret_src);
+    assert_eq!(d_ret.len(), 1);
+    assert_eq!(
+        apply_fixes(ret_src, &d_ret, false).0,
+        "import numpy as np\ndef f():\n    return np.zeros(2, dtype=int)\n"
+    );
+
+    // 2. `case np.NINF:` withholds Safe fix (negated dotted name is SyntaxError in match pattern).
+    let match_src = "import numpy as np\nmatch x:\n    case np.NINF:\n        pass\n";
+    let d_match = check("removed-in-numpy-2", match_src);
+    assert_eq!(d_match.len(), 1);
+    assert!(d_match[0].fix.is_none());
 }

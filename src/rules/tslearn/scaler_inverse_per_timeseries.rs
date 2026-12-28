@@ -22,20 +22,25 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
     if !checker.is_rule_enabled(&RULE) {
         return;
     }
-    let fix = if let Some(constructor) = scaler(checker, receiver) {
-        disable_per_timeseries(checker, constructor)
+    let fix = if let Some((constructor, pos)) = scaler(checker, receiver) {
+        disable_per_timeseries(checker, constructor, pos)
     } else {
         let origin = Cell::new(None);
         let multiple = Cell::new(false);
+        let has_prior = Cell::new(false);
         if !checker.all_assignments_match(receiver, |rhs| {
-            let Some(constructor) = scaler(checker, rhs) else {
+            let Some((constructor, pos)) = scaler(checker, rhs) else {
                 return false;
             };
-            if origin.replace(Some(constructor)).is_some() {
+            if rhs.end() <= receiver.start() {
+                has_prior.set(true);
+            }
+            if origin.replace(Some((constructor, pos))).is_some() {
                 multiple.set(true);
             }
-            rhs.end() <= receiver.start()
-        }) {
+            true
+        }) || !has_prior.get()
+        {
             return;
         }
         // A fix at only one of several possible assignments would be incomplete.
@@ -44,36 +49,37 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
         } else {
             origin
                 .get()
-                .and_then(|constructor| disable_per_timeseries(checker, constructor))
+                .and_then(|(constructor, pos)| disable_per_timeseries(checker, constructor, pos))
         }
     };
     checker.report_full(&RULE, RULE.severity, call.range(), MESSAGE, fix);
 }
 
-fn scaler<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a ExprCall> {
+fn scaler<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<(&'a ExprCall, usize)> {
     let mut call = expr.as_call_expr()?;
     if let Expr::Attribute(attr) = call.func.as_ref()
         && attr.attr.as_str() == "fit"
     {
         call = attr.value.as_call_expr()?;
     }
-    if !matches!(
-        super::imported_name(checker, &call.func),
-        Some("TimeSeriesScalerMeanVariance" | "TimeSeriesScalerMinMax")
-    ) || !lists_every_argument(&call.arguments)
-    {
+    let pos = match super::imported_name(checker, &call.func) {
+        Some("TimeSeriesScalerMinMax") => 1,
+        Some("TimeSeriesScalerMeanVariance") => 2,
+        _ => return None,
+    };
+    if !lists_every_argument(&call.arguments) {
         return None;
     }
-    let flag = call.arguments.find_keyword("per_timeseries");
-    flag.is_none_or(|kw| kw.value.as_boolean_literal_expr().is_some_and(|b| b.value))
-        .then_some(call)
+    let flag = call.arguments.find_argument_value("per_timeseries", pos);
+    flag.is_none_or(|val| val.as_boolean_literal_expr().is_some_and(|b| b.value))
+        .then_some((call, pos))
 }
 
-fn disable_per_timeseries(checker: &Checker<'_>, call: &ExprCall) -> Option<Fix> {
-    if let Some(kw) = call.arguments.find_keyword("per_timeseries") {
+fn disable_per_timeseries(checker: &Checker<'_>, call: &ExprCall, pos: usize) -> Option<Fix> {
+    if let Some(val) = call.arguments.find_argument_value("per_timeseries", pos) {
         Some(Fix::unsafe_edit(Edit::range_replacement(
             "False".to_owned(),
-            kw.value.range(),
+            val.range(),
         )))
     } else {
         append_argument(checker, &call.arguments, "per_timeseries=False")

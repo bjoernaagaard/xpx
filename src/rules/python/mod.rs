@@ -137,7 +137,12 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
         "The star import in style.py prevents proving that the container factory builtin (list/dict/set) is unshadowed. Autofixes for explicit-import files are tested in tests/python.rs.",
     ),
 ];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
+    "python/import-alias",
+    FixSafety::Mixed,
+    "Module-level import aliases may be imported by other modules, so renaming them at module \
+     scope is unsafe; redundant `X as X` and local renames remain safe.",
+)];
 
 #[inline]
 pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
@@ -867,6 +872,17 @@ fn rename_references_with_index(
         uses
     };
     if uses != binding.references().count() + 1 {
+        return None;
+    }
+    // Python mangles `__name` (without trailing `__`) inside class lexical scopes.
+    let mangled = name.starts_with("__") && !name.ends_with("__");
+    if mangled
+        && binding.references().any(|r| {
+            sem.scopes
+                .ancestor_ids(sem.reference(r).scope_id())
+                .any(|sid| matches!(sem.scopes[sid].kind, ScopeKind::Class(_)))
+        })
+    {
         return None;
     }
     Some(

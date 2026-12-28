@@ -759,3 +759,72 @@ fn three_d_with_a_constant_axis() {
         message(RULE, "go.Scatter3d(x=[1] * 3, y=b, z=c)").starts_with("x=[1] * 3 is the same")
     );
 }
+
+#[test]
+fn audit9c_plotly_regressions() {
+    // P0-1: pandas-only file activating Pack::Plotly via pd.options.plotting.backend or bare set_option.
+    let pd_only = "import pandas as pd\npd.options.plotting.backend = 'plotly'\ndf.plot.bar_polar(r='hours', theta='day')\n";
+    assert_eq!(check("polar-bar-area", pd_only).len(), 1);
+    let bare_set_opt = "from pandas import set_option\nset_option('plotting.backend', 'plotly')\ndf.plot.bar_polar(r='hours', theta='day')\n";
+    assert_eq!(check("polar-bar-area", bare_set_opt).len(), 1);
+
+    // P0-2: nested update_traces does not double-fire.
+    let nested = format!(
+        "{IMPORTS}fig = px.scatter(df, x='a', y='b', size='c')\nfig.update_traces(selector=other.update_traces(marker_sizemode='diameter'))\n"
+    );
+    assert_eq!(check("marker-size-diameter", &nested).len(), 1);
+
+    // P1-1: late `import plotly.graph_objects as go` in module scope withholds table fix.
+    let late_go = "import plotly.express as px\nfig = px.bar(x=['a'], y=[1])\nimport plotly.graph_objects as go\n";
+    let late_diags = check("table-for-small-data", late_go);
+    assert_eq!(late_diags.len(), 1);
+    assert!(late_diags[0].fix.is_none());
+
+    // P1-2: comment inside dict entry withholds marker-size-diameter fix.
+    let dict_comment = format!(
+        "{IMPORTS}fig = px.scatter(df, x='a', y='b', size='c')\nfig.update_traces(marker={{\"sizemode\":  # keep\n    \"diameter\", \"opacity\": 1}})\n"
+    );
+    let dc_diags = check("marker-size-diameter", &dict_comment);
+    assert_eq!(dc_diags.len(), 1);
+    assert!(dc_diags[0].fix.is_none());
+
+    // P1-3: comments in gauge_shape (preserved outside value, withheld inside value) and mercator projection.
+    let gauge_paren_comment = format!(
+        "{IMPORTS}go.Indicator(mode='gauge', gauge_shape=(\n    # keep\n    'angular'\n))\n"
+    );
+    let gp_diags = check("gauge-indicator", &gauge_paren_comment);
+    let (gp_fixed, _) = xpx::diagnostic::apply_fixes(&gauge_paren_comment, &gp_diags, true);
+    assert!(gp_fixed.contains("# keep") && gp_fixed.contains("\"bullet\""));
+    let gauge_inner_comment =
+        format!("{IMPORTS}go.Indicator(mode='gauge', gauge_shape=('ang'  # keep\n 'ular'))\n");
+    assert!(
+        check("gauge-indicator", &gauge_inner_comment)[0]
+            .fix
+            .is_none()
+    );
+    let merc_comment =
+        format!("{IMPORTS}px.choropleth(df, projection=('mer'  # note\n 'cator'))\n");
+    assert!(check("mercator-choropleth", &merc_comment)[0].fix.is_none());
+
+    // P1-4: duplicate destination keyword in polar-bar-area withholds fix.
+    let dup_kw = format!("{IMPORTS}px.bar_polar(df, r='hours', y='other')\n");
+    let dup_diags = check("polar-bar-area", &dup_kw);
+    assert_eq!(dup_diags.len(), 1);
+    assert!(dup_diags[0].fix.is_none());
+
+    // P1-5: parenthesized yield in table-for-small-data keeps valid Python; shadowed dict withholds fix.
+    let yield_src = format!("{IMPORTS}def g():\n    return px.bar(x=(yield), y=[1, 2])\n");
+    let y_diags = check("table-for-small-data", &yield_src);
+    assert_eq!(y_diags.len(), 1);
+    let (y_fixed, _) = xpx::diagnostic::apply_fixes(&yield_src, &y_diags, true);
+    assert!(
+        ruff_python_parser::parse_module(&y_fixed).is_ok(),
+        "{y_fixed}"
+    );
+    let shadowed_dict = format!("{IMPORTS}def f(dict):\n    return px.bar(x=['a'], y=[1])\n");
+    assert!(
+        check("table-for-small-data", &shadowed_dict)[0]
+            .fix
+            .is_none()
+    );
+}

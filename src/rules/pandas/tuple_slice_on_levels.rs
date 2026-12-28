@@ -1,4 +1,4 @@
-use ruff_diagnostics::{Edit, Fix};
+use ruff_diagnostics::{Edit, Fix, IsolationLevel};
 use ruff_python_ast::{Expr, ExprCall, ExprSubscript, ExprTuple};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
@@ -56,10 +56,20 @@ fn check_levels(checker: &mut Checker<'_>, levels: &ExprTuple) {
         "{start}. Write pd.IndexSlice[{colons}] in place of the tuple, which is the same object."
     );
     let fix = module_member(checker, "pandas", "pd", "IndexSlice").map(|(index_slice, import)| {
-        Fix::safe_edits(
+        let fix = Fix::safe_edits(
             Edit::range_replacement(format!("{index_slice}[{colons}]"), levels.range()),
             import,
-        )
+        );
+        if !index_slice.starts_with("pd.")
+            && !index_slice.starts_with("pandas.")
+            && index_slice != "IndexSlice"
+        {
+            fix.isolate(IsolationLevel::Group(
+                crate::diagnostic::IMPORT_ALIAS_ISOLATION_GROUP,
+            ))
+        } else {
+            fix
+        }
     });
     checker.report_full(&RULE, RULE.severity, levels.range(), message, fix);
 }

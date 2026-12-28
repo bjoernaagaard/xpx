@@ -305,7 +305,7 @@ fn has_incompatible_integrate_kwarg(checker: &Checker<'_>, attr: &ExprAttribute)
         return false;
     }
     match attr.attr.as_str() {
-        "simps" => call.arguments.find_keyword("even").is_some(),
+        "simps" => call.arguments.find_keyword("even").is_some() || call.arguments.args.len() >= 3,
         "cumtrapz" => call
             .arguments
             .find_keyword("initial")

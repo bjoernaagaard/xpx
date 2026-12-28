@@ -1947,10 +1947,13 @@ fn deprecated_in_pandas_3() {
             r#"pd.Grouper(freq="h", offset="1h")"#,
         ),
         (
-            r#"df.rename(columns={"a": "A"}, copy=False)"#,
-            r#"df.rename(columns={"a": "A"})"#,
+            "df = pd.DataFrame(data)\ndf.rename(columns={\"a\": \"A\"}, copy=False)",
+            "df = pd.DataFrame(data)\ndf.rename(columns={\"a\": \"A\"})",
         ),
-        ("df.infer_objects(copy=False)", "df.infer_objects()"),
+        (
+            "df = pd.DataFrame(data)\ndf.infer_objects(copy=False)",
+            "df = pd.DataFrame(data)\ndf.infer_objects()",
+        ),
         ("pd.concat([a, b], copy=False)", "pd.concat([a, b])"),
         (
             "from pandas import concat\nconcat(copy=False, objs=x)",
@@ -1960,6 +1963,11 @@ fn deprecated_in_pandas_3() {
         assert_fix_safety(rule, before, after, true);
     }
     for (before, after) in [
+        (
+            r#"df.rename(columns={"a": "A"}, copy=False)"#,
+            r#"df.rename(columns={"a": "A"})"#,
+        ),
+        ("df.infer_objects(copy=False)", "df.infer_objects()"),
         (
             r#"df["a"].astype(int, copy=False)"#,
             r#"df["a"].astype(int)"#,
@@ -4845,6 +4853,26 @@ fn pivot_table_default_mean() {
 #[test]
 fn plot_kind_argument() {
     let rule = "plot-kind-argument";
+    // Proven pandas receivers get a Safe fix.
+    for (before, after) in [
+        (
+            "df = pd.DataFrame(data)\ndf.plot(kind=\"bar\", x=\"team\", y=\"score\")",
+            "df = pd.DataFrame(data)\ndf.plot.bar(x=\"team\", y=\"score\")",
+        ),
+        (
+            "df = pd.read_csv(path)\ndf[\"a\"].plot(kind=\"hist\")",
+            "df = pd.read_csv(path)\ndf[\"a\"].plot.hist()",
+        ),
+    ] {
+        let source = format!("{IMPORTS}{before}\n");
+        let diagnostics = check(rule, &source);
+        assert_eq!(diagnostics.len(), 1, "{before}");
+        assert_eq!(
+            apply_fixes(&source, &diagnostics, false).0,
+            format!("{IMPORTS}{after}\n")
+        );
+    }
+    // Unverified receivers get an Unsafe fix (not applied under safe-only `--fix`).
     for (before, after) in [
         (
             r#"df.plot(kind="bar", x="team", y="score")"#,
@@ -4869,8 +4897,9 @@ fn plot_kind_argument() {
                 .message
                 .contains("(...), which draws the same figure.")
         );
+        assert_eq!(apply_fixes(&source, &diagnostics, false).1, 0, "{before}");
         assert_eq!(
-            apply_fixes(&source, &diagnostics, false).0,
+            apply_fixes(&source, &diagnostics, true).0,
             format!("{IMPORTS}{after}\n")
         );
     }
@@ -5233,21 +5262,23 @@ fn read_parquet_all_columns() {
             r#"(pd.read_parquet(path, columns=["id"])).sum()"#,
             "returned an equal frame",
         ),
-        (
-            r#"pd.read_parquet(path)[f"{name}_x"]"#,
-            r#"pd.read_parquet(path, columns=[f"{name}_x"])[f"{name}_x"]"#,
-            "returned an equal column",
-        ),
     ] {
         let source = format!("{IMPORTS}{before}\n");
         let diagnostics = check(rule, &source);
         assert_eq!(diagnostics.len(), 1, "{before}");
         assert!(diagnostics[0].message.contains(message), "{before}");
-        // The fix is safe.
+        // The fix is safe for lists and literal scalar labels.
         let (fixed, applied) = apply_fixes(&source, &diagnostics, false);
         assert_eq!((fixed, applied), (format!("{IMPORTS}{after}\n"), 1));
         assert_clean(rule, after);
     }
+    // Scalar f-string labels are evaluated twice so the fix is Unsafe.
+    assert_fix(
+        rule,
+        r#"pd.read_parquet(path)[f"{name}_x"]"#,
+        r#"pd.read_parquet(path, columns=[f"{name}_x"])[f"{name}_x"]"#,
+        "returned an equal column",
+    );
     for line in [
         r#"pd.read_parquet(path, **options)[["id"]]"#,
         r#"pd.read_parquet(path)[["id", "id"]]"#,
@@ -7076,4 +7107,44 @@ fn audit9b_pandas_regressions() {
         "tuple-slice-on-levels",
         "x = df.loc[(\n    # keep\n    (  # keep\n        slice(None)\n    ),\n    \"a\",\n), :]",
     );
+}
+
+#[test]
+fn council_pandas_and_checker_regressions() {
+    // P0: competing imports from the same package must be treated as ambiguous.
+    let competing = "\
+if use_csv:
+    from pandas import read_csv as load
+else:
+    from pandas import read_parquet as load
+x = load(path)[[\"id\", \"price\"]]
+";
+    assert!(check("read-parquet-all-columns", competing).is_empty());
+
+    // P1: late pandas import in module scope must not emit a NameError safe fix.
+    let late_pd = "\
+x = df.loc[(\"a\", slice(None)), :]
+import pandas as pd
+";
+    let diags = check("tuple-slice-on-levels", late_pd);
+    assert_eq!(diags.len(), 1);
+    assert!(diags[0].fix.is_none());
+
+    // P1: non-canonical `import pandas as p` isolates tuple-slice-on-levels from import-alias.
+    let aliased = "import pandas as p\nx = df.loc[(\"a\", slice(None)), :]\n";
+    let both = RuleSet::from_selectors(
+        &[
+            "python/import-alias".to_string(),
+            "pandas/tuple-slice-on-levels".to_string(),
+        ],
+        &[],
+    )
+    .unwrap();
+    let pass1 = xpx::check_source(aliased, Path::new("example.py"), &both);
+    let (after1, _) = apply_fixes(aliased, &pass1.diagnostics, true);
+    let pass2 = xpx::check_source(&after1, Path::new("example.py"), &both);
+    let (after2, _) = apply_fixes(&after1, &pass2.diagnostics, true);
+    assert!(after2.contains("import pandas\n"));
+    assert!(after2.contains("pandas.IndexSlice"));
+    assert!(!after2.contains("p.IndexSlice"));
 }

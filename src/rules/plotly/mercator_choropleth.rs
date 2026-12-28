@@ -52,6 +52,11 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>)
          the world or projection=\"albers usa\" for the United States.",
         checker.slice(name)
     );
-    let edit = Edit::range_replacement("\"eckert4\"".to_owned(), name.range());
-    checker.report_with_fix(&RULE, call.range(), message, Fix::unsafe_edit(edit));
+    let fix = (!checker.indexer().comment_ranges().intersects(name.range())).then(|| {
+        Fix::unsafe_edit(Edit::range_replacement(
+            "\"eckert4\"".to_owned(),
+            name.range(),
+        ))
+    });
+    checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
 }

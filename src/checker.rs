@@ -199,7 +199,7 @@ impl<'a> Checker<'a> {
         {
             return false;
         }
-        let mut saw_any = false;
+        let mut expected_qname: Option<Vec<&str>> = None;
         for candidate_id in self.semantic.scopes[owning_scope].get_all(head.id.as_str()) {
             let b = self.semantic.binding(candidate_id);
             if matches!(b.kind, BindingKind::Annotation) {
@@ -212,12 +212,25 @@ impl<'a> Checker<'a> {
                 return false;
             };
             let qname = import.qualified_name();
-            if qname.segments().first() != Some(&root_module) {
+            let segments = qname.segments();
+            if segments.first() != Some(&root_module) {
                 return false;
             }
-            saw_any = true;
+            // `import a.b` binds `a` to the top-level package `a`, matching `import a` or `import a.c`.
+            let effective = if matches!(b.kind, BindingKind::SubmoduleImport(_)) {
+                &segments[..1]
+            } else {
+                segments
+            };
+            if let Some(ref prev) = expected_qname {
+                if prev.as_slice() != effective {
+                    return false;
+                }
+            } else {
+                expected_qname = Some(effective.to_vec());
+            }
         }
-        saw_any
+        expected_qname.is_some()
     }
 
     /// Returns `true` if `expr` is a variable whose resolved binding scope binds it solely via

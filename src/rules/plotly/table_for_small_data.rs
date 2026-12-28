@@ -162,14 +162,23 @@ fn table_fix(
             }) && (!keyword.value.is_string_literal_expr()
                 || keyword.arg.as_deref() == Some("orientation"))
         });
-    if !is_plain || checker.indexer().comment_ranges().intersects(call.range()) {
+    if !is_plain
+        || checker.indexer().comment_ranges().intersects(call.range())
+        || !checker.semantic().has_builtin_binding("dict")
+    {
         return None;
     }
     let (header, cells): (Vec<_>, Vec<_>) = [columns.names, columns.values]
         .into_iter()
         .filter_map(|name| {
             let column = arguments.find_keyword(name)?;
-            Some((format!("\"{name}\""), checker.slice(&column.value)))
+            let range = ruff_python_ast::token::parenthesized_range(
+                (&column.value).into(),
+                column.into(),
+                checker.tokens(),
+            )
+            .unwrap_or_else(|| column.value.range());
+            Some((format!("\"{name}\""), checker.slice(range)))
         })
         .unzip();
     let table = format!(
@@ -190,27 +199,79 @@ fn table_fix(
     plotly_path(checker, &callee.value)?;
     fix_with_graph_objects(
         checker,
+        call.start(),
         Edit::range_replacement(format!("go.Figure(go.{table})"), call.range()),
     )
 }
 
+fn is_unconditional_in_scope(
+    checker: &Checker<'_>,
+    scope: ruff_python_semantic::ScopeId,
+    stmt: &ruff_python_ast::Stmt,
+) -> bool {
+    match &checker.semantic().scopes[scope].kind {
+        ruff_python_semantic::ScopeKind::Module => checker
+            .module_body()
+            .iter()
+            .any(|s| s.range() == stmt.range()),
+        ruff_python_semantic::ScopeKind::Function(f) => {
+            f.body.iter().any(|s| s.range() == stmt.range())
+        }
+        ruff_python_semantic::ScopeKind::Class(c) => {
+            c.body.iter().any(|s| s.range() == stmt.range())
+        }
+        _ => false,
+    }
+}
+
 /// Fix the call with `figure`, and import `plotly.graph_objects` as `go` if no name `go` is bound.
-/// `None` if the file uses `go` for something else.
-fn fix_with_graph_objects(checker: &Checker<'_>, figure: Edit) -> Option<Fix> {
+/// `None` if the file uses `go` for something else, or if the import would not be live at `at`.
+fn fix_with_graph_objects(
+    checker: &Checker<'_>,
+    at: ruff_text_size::TextSize,
+    figure: Edit,
+) -> Option<Fix> {
     let semantic = checker.semantic();
+    if semantic
+        .current_scopes()
+        .any(ruff_python_semantic::Scope::uses_star_imports)
+    {
+        return None;
+    }
+    let in_eager_scope = matches!(
+        semantic.current_scope().kind,
+        ruff_python_semantic::ScopeKind::Module | ruff_python_semantic::ScopeKind::Class(_)
+    );
+    let in_class_body = matches!(
+        semantic.current_scope().kind,
+        ruff_python_semantic::ScopeKind::Class(_)
+    );
     let Some(id) = semantic.lookup_symbol("go").binding_id() else {
         let import = ensure_import(checker, "plotly.graph_objects", Some("go"));
+        if in_eager_scope && import.as_ref().is_some_and(|e| e.start() > at) {
+            return None;
+        }
         return Some(Fix::unsafe_edits(figure, import));
     };
-    semantic.scopes[semantic.binding(id).scope]
+    let scope = semantic.binding(id).scope;
+    let runs_later = |start: ruff_text_size::TextSize| {
+        (scope == semantic.scope_id || in_class_body) && start > at
+    };
+    semantic.scopes[scope]
         .get_all("go")
         .all(|id| {
-            semantic.binding(id).as_any_import().is_some_and(|import| {
-                matches!(
-                    import.qualified_name().segments(),
-                    ["plotly", "graph_objects" | "graph_objs"]
-                )
-            })
+            let binding = semantic.binding(id);
+            semantic.rebinding_scopes(id).is_none()
+                && !runs_later(binding.start())
+                && binding
+                    .statement(semantic)
+                    .is_some_and(|stmt| is_unconditional_in_scope(checker, scope, stmt))
+                && binding.as_any_import().is_some_and(|import| {
+                    matches!(
+                        import.qualified_name().segments(),
+                        ["plotly", "graph_objects" | "graph_objs"]
+                    )
+                })
         })
         .then(|| Fix::unsafe_edit(figure))
 }

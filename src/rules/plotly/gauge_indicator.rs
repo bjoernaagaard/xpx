@@ -51,10 +51,11 @@ fn bullet_shape(checker: &Checker<'_>, arguments: &Arguments) -> Option<Edit> {
         return None;
     }
     match arguments.find_keyword("gauge_shape") {
-        Some(shape) => Some(Edit::range_replacement(
-            "gauge_shape=\"bullet\"".to_owned(),
-            shape.range(),
-        )),
+        Some(shape) => (!checker
+            .indexer()
+            .comment_ranges()
+            .intersects(shape.value.range()))
+        .then(|| Edit::range_replacement("\"bullet\"".to_owned(), shape.value.range())),
         None => append_keywords(checker, arguments, "gauge_shape=\"bullet\""),
     }
 }

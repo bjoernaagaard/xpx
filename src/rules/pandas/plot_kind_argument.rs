@@ -2,6 +2,7 @@ use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
+use super::is_proven_pandas_receiver;
 use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
@@ -11,7 +12,7 @@ pub static RULE: RuleMeta = RuleMeta {
     name: "plot-kind-argument",
     pack: Pack::Pandas,
     severity: Severity::Info,
-    fix_safety: FixSafety::Safe,
+    fix_safety: FixSafety::Mixed,
     summary: "Call the plot method of the kind, such as `df.plot.bar(...)`.",
 };
 
@@ -38,12 +39,20 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if plot.attr.as_str() != "plot" || !has_method {
         return;
     }
+    let safe = is_proven_pandas_receiver(checker, &plot.value);
     let fix = (starts_with_axes || call.arguments.args.is_empty())
         .then(|| {
             remove_keyword_argument(&call.arguments, keyword, checker.tokens(), checker.source())
         })
         .flatten()
-        .map(|removal| Fix::safe_edits(Edit::insertion(format!(".{kind}"), plot.end()), [removal]));
+        .map(|removal| {
+            let insert = Edit::insertion(format!(".{kind}"), plot.end());
+            if safe {
+                Fix::safe_edits(insert, [removal])
+            } else {
+                Fix::unsafe_edits(insert, [removal])
+            }
+        });
     let message = format!(
         "The plot accessor has a method for each kind. Write {}.{kind}(...), which draws the same \
          figure.",

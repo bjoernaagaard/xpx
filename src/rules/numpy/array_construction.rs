@@ -23,8 +23,24 @@ pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
         Expr::Call(call) => construction(checker, call),
         _ => None,
     };
-    if let Some((replacement, safety)) = result {
-        let edit = Edit::range_replacement(replacement, expr.range());
+    if let Some((mut replacement, safety)) = result {
+        let range = expr.range();
+        let bytes = checker.source().as_bytes();
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let start = usize::from(range.start());
+        if start > 0
+            && bytes.get(start - 1).is_some_and(|&b| is_ident(b))
+            && replacement.as_bytes().first().is_some_and(|&b| is_ident(b))
+        {
+            replacement.insert(0, ' ');
+        }
+        let end = usize::from(range.end());
+        if bytes.get(end).is_some_and(|&b| is_ident(b))
+            && replacement.as_bytes().last().is_some_and(|&b| is_ident(b))
+        {
+            replacement.push(' ');
+        }
+        let edit = Edit::range_replacement(replacement, range);
         let fix = (!has_comment(checker, expr)).then(|| {
             if safety == FixSafety::Safe {
                 Fix::safe_edit(edit)
@@ -33,7 +49,7 @@ pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
             }
         });
         checker.report_full(
-        &RULE, RULE.severity, expr.range(),
+        &RULE, RULE.severity, range,
         "Build the result directly with arange, full or a dtype argument to avoid an intermediate allocation.",
         fix,
     );
