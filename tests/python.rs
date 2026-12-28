@@ -1147,3 +1147,54 @@ fn test_rerun() {
             .is_empty()
     );
 }
+
+#[test]
+fn test_skip() {
+    let rule_set = rules("test-skip");
+    let test_file = Path::new("tests/test_orders.py");
+
+    let before = "@pytest.mark.skip(reason=\"fails on CI\")\ndef test_total():\n    pass\n";
+    let res = xpx::check_source(before, test_file, &rule_set);
+    assert_eq!(res.diagnostics.len(), 1);
+    let (out, applied) = apply_fixes(before, &res.diagnostics, true);
+    assert_eq!(applied, 1);
+    assert_eq!(out, "def test_total():\n    pass\n");
+
+    let xfail = "@pytest.mark.xfail(reason=\"rounding\", strict=False)\ndef test_x():\n    pass\n";
+    let res = xpx::check_source(xfail, test_file, &rule_set);
+    assert_eq!(res.diagnostics.len(), 1);
+    let (out, applied) = apply_fixes(xfail, &res.diagnostics, true);
+    assert_eq!(applied, 1);
+    assert_eq!(
+        out,
+        "@pytest.mark.xfail(reason=\"rounding\", strict=True)\ndef test_x():\n    pass\n"
+    );
+
+    for src in [
+        "@unittest.skip('wip')\ndef test_u(): pass\n",
+        "@mark.skip\nclass TestA: pass\n",
+        "pytestmark = pytest.mark.skip(reason='all')\n",
+        "pytest.param(1, marks=pytest.mark.skip)\n",
+    ] {
+        let res = xpx::check_source(src, test_file, &rule_set);
+        assert_eq!(res.diagnostics.len(), 1, "{src}");
+    }
+
+    for ok in [
+        "@pytest.mark.skipif(True, reason='win')\ndef test_ok(): pass\n",
+        "@pytest.mark.xfail(reason='strict default')\ndef test_ok2(): pass\n",
+        "@pytest.mark.xfail(strict=True)\ndef test_ok3(): pass\n",
+    ] {
+        assert!(
+            xpx::check_source(ok, test_file, &rule_set)
+                .diagnostics
+                .is_empty(),
+            "{ok}"
+        );
+    }
+    assert!(
+        xpx::check_source(before, Path::new("orders.py"), &rule_set)
+            .diagnostics
+            .is_empty()
+    );
+}

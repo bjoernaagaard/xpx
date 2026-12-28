@@ -29,6 +29,7 @@ pub mod parameter_alias;
 pub mod pass_through_function;
 pub mod record_without_namedtuple;
 pub mod test_rerun;
+pub mod test_skip;
 pub mod test_suppressed_health_check;
 pub mod vague_module_name;
 pub mod wildcard_import;
@@ -75,6 +76,7 @@ pub const RULES: &[&RuleMeta] = &[
     &pass_through_function::RULE,
     &record_without_namedtuple::RULE,
     &test_rerun::RULE,
+    &test_skip::RULE,
     &test_suppressed_health_check::RULE,
     &vague_module_name::RULE,
     &wildcard_import::RULE,
@@ -137,6 +139,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             if !c.decorator_list.is_empty() && checker.is_rule_enabled(&test_rerun::RULE) {
                 test_rerun::check_stmt(checker, stmt);
             }
+            if !c.decorator_list.is_empty() && checker.is_rule_enabled(&test_skip::RULE) {
+                test_skip::check_stmt(checker, stmt);
+            }
         }
         Stmt::Import(_) | Stmt::ImportFrom(_) => {
             if checker.is_rule_enabled(&import_alias::RULE) {
@@ -165,6 +170,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             }
             if !func.decorator_list.is_empty() && checker.is_rule_enabled(&test_rerun::RULE) {
                 test_rerun::check_stmt(checker, stmt);
+            }
+            if !func.decorator_list.is_empty() && checker.is_rule_enabled(&test_skip::RULE) {
+                test_skip::check_stmt(checker, stmt);
             }
         }
         Stmt::For(loop_stmt) => {
@@ -257,6 +265,12 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     {
         test_suppressed_health_check::check(checker, call);
     }
+    if !call.arguments.keywords.is_empty()
+        && leaf_name(&call.func) == Some("xfail")
+        && checker.is_rule_enabled(&test_skip::RULE)
+    {
+        test_skip::check_call(checker, call);
+    }
     match call.func.as_ref() {
         Expr::Attribute(a) if matches!(a.attr.as_str(), "load" | "loads") => {
             if a.attr.as_str() == "loads" && checker.is_rule_enabled(&orjson_loads_decoded::RULE) {
@@ -294,6 +308,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
     if attr.attr.as_str() == "flaky" && checker.is_rule_enabled(&test_rerun::RULE) {
         test_rerun::check_attribute(checker, attr);
+    }
+    if attr.attr.as_str() == "skip" && checker.is_rule_enabled(&test_skip::RULE) {
+        test_skip::check_attribute(checker, attr);
     }
 }
 
