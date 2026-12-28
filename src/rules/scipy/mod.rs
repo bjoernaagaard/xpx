@@ -4,6 +4,7 @@ mod distance_per_pair;
 mod empty_csr_write;
 mod exact_symmetry_check;
 mod expm1_over_rate;
+mod hand_rolled_expectile;
 mod numpy_reexports;
 mod private_modules;
 mod removed_in_scipy;
@@ -26,6 +27,7 @@ pub const RULES: &[&RuleMeta] = &[
     &empty_csr_write::RULE,
     &exact_symmetry_check::RULE,
     &expm1_over_rate::RULE,
+    &hand_rolled_expectile::RULE,
     &deprecated_in_scipy::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
@@ -50,7 +52,14 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 }
 
 #[inline]
-pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
+pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if let Expr::BinOp(bin) = expr
+        && bin.op == ruff_python_ast::Operator::Div
+        && checker.is_rule_enabled(&hand_rolled_expectile::RULE)
+    {
+        hand_rolled_expectile::check(checker, bin);
+    }
+}
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {

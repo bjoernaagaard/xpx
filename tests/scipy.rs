@@ -989,3 +989,27 @@ other = -math.expm1(-2 * kappa * dt) / (2 * another)
         "math.expm1(-2.0 * kappa * dt)"
     );
 }
+
+#[test]
+fn expectile_requires_consistent_weights_and_counts() {
+    let source = "import scipy
+import numpy as np
+def f(sample,tau):
+    values = np.sort(sample)
+    lower = np.cumsum(values)
+    upper = np.cumulative_sum(values[::-1], include_initial=True)[-2::-1]
+    k = np.arange(1, values.size + 1)
+    means = ((1 - tau) * lower + tau * upper) / ((1 - tau) * k + tau * (values.size - k))
+    return float(means[max(1, np.count_nonzero(means > values)) - 1])
+";
+    assert_eq!(scipy_rule("hand-rolled-expectile", source).len(), 1);
+    for other in [
+        source.replace("tau * upper", "p * upper"),
+        source.replace("size - k", "size - j"),
+        source
+            .replace("cumsum", "sum")
+            .replace("cumulative_sum", "sum"),
+    ] {
+        assert!(scipy_rule("hand-rolled-expectile", &other).is_empty());
+    }
+}
