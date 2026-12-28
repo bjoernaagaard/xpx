@@ -155,3 +155,54 @@ ok = pm.sample(draws=1000, chains=4, compute_convergence_checks=True, random_see
     assert!(fixed.contains("c = sample_smc(draws=500, chains=4, random_seed=0)"));
     assert!(check("single-chain-or-unchecked-convergence", &fixed).is_empty());
 }
+
+#[test]
+fn unseeded_sampling_covers_all_variants_and_test_ignores() {
+    let source = r"import pymc as pm
+from pymc import sample_posterior_predictive, sample_prior_predictive, sample_smc
+
+a = pm.sample(draws=1000, tune=400)
+b = pm.sample()
+c = sample_posterior_predictive(a, random_seed=None)
+d = sample_prior_predictive(draws=100, random_seed=(None))
+e = sample_smc(draws=100, random_seed=-1)
+f = pm.fit(n=10000)
+g = pm.draw(x)
+ok1 = pm.sample(draws=1000, random_seed=0)
+ok2 = pm.sample(**kwargs)
+ok3 = pm.sample(*args)
+";
+    let diags = check("unseeded-sampling", source);
+    assert_eq!(diags.len(), 7);
+    assert_eq!(diags[0].severity, Severity::Warning);
+    assert_eq!(diags[2].severity, Severity::Warning);
+    assert_eq!(diags[4].severity, Severity::Error);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 7);
+    assert!(fixed.contains("a = pm.sample(draws=1000, tune=400, random_seed=0)"));
+    assert!(fixed.contains("b = pm.sample(random_seed=0)"));
+    assert!(fixed.contains("c = sample_posterior_predictive(a, random_seed=0)"));
+    assert!(fixed.contains("d = sample_prior_predictive(draws=100, random_seed=0)"));
+    assert!(fixed.contains("e = sample_smc(draws=100, random_seed=0)"));
+    assert!(fixed.contains("f = pm.fit(n=10000, random_seed=0)"));
+    assert!(fixed.contains("g = pm.draw(x, random_seed=0)"));
+    assert!(check("unseeded-sampling", &fixed).is_empty());
+
+    // Variants 0 and 1 ignore test paths, while variant 2 (random_seed=-1) still reports an error.
+    for ignored in [
+        "tests/model.py",
+        "pkg/tests/sub/model.py",
+        "pkg/test_model.py",
+        "pkg/model_test.py",
+        "pkg/conftest.py",
+    ] {
+        let test_diags = check_path("unseeded-sampling", ignored, source);
+        assert_eq!(
+            test_diags.len(),
+            1,
+            "expected only random_seed=-1 in {ignored}"
+        );
+        assert_eq!(test_diags[0].severity, Severity::Error);
+    }
+}

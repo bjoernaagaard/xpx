@@ -4,6 +4,7 @@ pub mod deprecated_root_namespace;
 pub mod removed_data_container;
 pub mod removed_sd_parameter;
 pub mod single_chain_or_unchecked_convergence;
+pub mod unseeded_sampling;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -17,6 +18,7 @@ pub const RULES: &[&RuleMeta] = &[
     &removed_data_container::RULE,
     &removed_sd_parameter::RULE,
     &single_chain_or_unchecked_convergence::RULE,
+    &unseeded_sampling::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
@@ -50,13 +52,22 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 deprecated_nuts_sampler_kwargs::check(checker, call);
                 deprecated_return_inferencedata_false::check(checker, call);
                 single_chain_or_unchecked_convergence::check(checker, call);
+                unseeded_sampling::check(checker, call);
             }
             "sample_smc" => {
                 deprecated_return_inferencedata_false::check(checker, call);
                 single_chain_or_unchecked_convergence::check(checker, call);
+                unseeded_sampling::check(checker, call);
             }
-            "sample_prior_predictive" | "sample_posterior_predictive" | "find_MAP" => {
+            "sample_prior_predictive" | "sample_posterior_predictive" => {
                 deprecated_return_inferencedata_false::check(checker, call);
+                unseeded_sampling::check(checker, call);
+            }
+            "find_MAP" => {
+                deprecated_return_inferencedata_false::check(checker, call);
+            }
+            "fit" | "draw" => {
+                unseeded_sampling::check(checker, call);
             }
             "Normal"
             | "HalfNormal"
