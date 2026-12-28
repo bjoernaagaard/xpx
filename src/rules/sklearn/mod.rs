@@ -20,6 +20,7 @@ mod manual_standardization;
 mod metadata_routing;
 mod metric_arguments_swapped;
 mod missing_groups;
+mod missing_random_state;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -49,6 +50,7 @@ pub const RULES: &[&RuleMeta] = &[
     &metadata_routing::RULE,
     &metric_arguments_swapped::RULE,
     &missing_groups::RULE,
+    &missing_random_state::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -122,6 +124,10 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&missing_random_state::RULE) {
+        missing_random_state::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&missing_groups::RULE) {
         missing_groups::check(checker, call);
     }

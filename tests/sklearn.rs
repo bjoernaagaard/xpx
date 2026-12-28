@@ -700,3 +700,38 @@ search.fit(X, y, groups=patient_id)
         ["search.fit(X, y)", "selector.fit(X)", "splitter.split(X)"]
     );
 }
+
+#[test]
+fn random_state_skips_inspection_and_respects_seed_sources() {
+    let rule = "missing-random-state";
+    let source = "
+from sklearn.model_selection import train_test_split, KFold
+from sklearn.ensemble import RandomForestClassifier as Forest
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2)
+model = Forest()
+Forest().get_params()
+isinstance(Forest(), Forest)
+KFold(*args, shuffle=True)
+train_test_split(X, y)
+";
+    assert_eq!(
+        marked(rule, source),
+        ["train_test_split(X, y, test_size=0.2)", "Forest()"]
+    );
+    let output = fixed(rule, source);
+    assert!(output.contains("test_size=0.2, random_state=0)"));
+    assert!(output.contains("model = Forest(random_state=0)"));
+    for seed in [
+        "import numpy as arrays\narrays.random.seed(0)",
+        "from utils import fix_rng_seed\nfix_rng_seed(1)",
+        "trainer.seed_everything(1)",
+    ] {
+        assert_eq!(marked(rule, &format!("{source}{seed}")), [] as [&str; 0]);
+    }
+    for seed in [
+        "from tensorflow.random import set_seed\nset_seed(0)",
+        "def set_seed(x): pass\nset_seed(0)",
+    ] {
+        assert_eq!(marked(rule, &format!("{source}{seed}")).len(), 2);
+    }
+}
