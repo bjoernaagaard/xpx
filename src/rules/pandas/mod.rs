@@ -80,6 +80,7 @@ pub mod named_agg_lambda;
 pub mod nested_np_where;
 pub mod numpy_round_trip;
 pub mod object_dates;
+pub mod object_dtype_check;
 
 use std::path::{Component, Path};
 
@@ -187,6 +188,7 @@ pub const RULES: &[&RuleMeta] = &[
     &nested_np_where::RULE,
     &numpy_round_trip::RULE,
     &object_dates::RULE,
+    &object_dtype_check::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -263,6 +265,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             in_column::check(checker, compare);
             mask_precedence::check(checker, compare);
             merge_indicator_anti_join::check(checker, compare);
+            object_dtype_check::check_compare(checker, compare);
         }
         Expr::Subscript(subscript) => {
             date_range_slice::check(checker, subscript);
@@ -355,6 +358,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
         "from_tuples" => multiindex_from_tuples::check(checker, call),
         "where" => nested_np_where::check(checker, call),
+        "select_dtypes" => object_dtype_check::check_call(checker, call),
         "to_datetime" | "is_object_dtype" | "read_pickle" | "read_hdf" | "HDFStore"
         | "read_csv" | "read_table" => check_pandas_function(checker, call),
         "copy" => {
@@ -404,6 +408,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 /// Dispatch the rules that look for one function of pandas, called with or without `pd.`.
 fn check_pandas_function<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     mixed_offsets_without_utc::check(checker, call);
+    object_dtype_check::check_call(checker, call);
 }
 
 /// Dispatch the rules that read a single callback given to `apply` or `map`.

@@ -4617,3 +4617,126 @@ fn object_dates() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn object_dtype_check() {
+    let rule = "object-dtype-check";
+    let first = |line: &str| {
+        check(rule, &format!("{IMPORTS}{line}\n"))[0]
+            .message
+            .clone()
+    };
+    for (line, message) in [
+        (
+            r#"is_text = df["name"].dtype == object"#,
+            r#"so this comparison with object is False for them. Write pd.api.types.is_string_dtype(df["name"])."#,
+        ),
+        (
+            r#"s.dtype != np.dtype("O")"#,
+            "so this comparison with object is True for them. Write not pd.api.types.is_string_dtype(s).",
+        ),
+        (
+            "df.dtypes == 'O'",
+            "so comparing dtypes with object leaves them out.",
+        ),
+        (
+            "df.dtypes != np.object_",
+            "so comparing dtypes with object leaves them out.",
+        ),
+        (
+            "pd.api.types.is_object_dtype(s)",
+            "so is_object_dtype is False for them. Write pd.api.types.is_string_dtype(s).",
+        ),
+        (
+            r#"s.dtype in ("object", "category")"#,
+            "so this test against object leaves them out.",
+        ),
+        (
+            "s.dtype not in [object]",
+            "so this test against object leaves them out.",
+        ),
+        (
+            r#"s.dtype.name in {"O"}"#,
+            "so this test against object leaves them out.",
+        ),
+        (
+            r#"s.dtype.name == "object""#,
+            "so this test against object is False for them. Write pd.api.types.is_string_dtype(s).",
+        ),
+        (
+            r#"s.dtype.name != "object""#,
+            "so this test against object is True for them. Write not pd.api.types.is_string_dtype(s).",
+        ),
+        (
+            r#"df.select_dtypes(["number", kind("object")])"#,
+            r#"Write ["object", "str"] to keep selecting both"#,
+        ),
+        (
+            r#"df.select_dtypes("object" if old else "number", "bool")"#,
+            r#"Write ["object", "str"] to keep selecting both"#,
+        ),
+        (
+            "from pandas.api.types import is_object_dtype\nis_object_dtype(s)",
+            "so is_object_dtype is False for them.",
+        ),
+    ] {
+        assert_manual(rule, line);
+        assert!(first(line).contains(message), "{line}: {}", first(line));
+    }
+    let both = r#"Write ["object", "str"] to keep selecting both"#;
+    let beside = r#"Write "str" beside object to keep selecting both"#;
+    for (before, after, message) in [
+        (
+            r#"df.select_dtypes(include="object")"#,
+            r#"df.select_dtypes(include=["object", "str"])"#,
+            both,
+        ),
+        (
+            r#"df.select_dtypes(exclude=[object, "category"])"#,
+            r#"df.select_dtypes(exclude=[object, "str", "category"])"#,
+            r#"Write object, "str" to keep selecting both"#,
+        ),
+        (
+            "df.select_dtypes(np.object_)",
+            r#"df.select_dtypes(["object", "str"])"#,
+            both,
+        ),
+        (
+            r#"df.select_dtypes("O", "number")"#,
+            r#"df.select_dtypes(["object", "str"], "number")"#,
+            both,
+        ),
+        (
+            r#"df.select_dtypes(["category", "object"])"#,
+            r#"df.select_dtypes(["category", "object", "str"])"#,
+            beside,
+        ),
+        (
+            r#"df.select_dtypes(("object",), "number")"#,
+            r#"df.select_dtypes(("object", "str",), "number")"#,
+            beside,
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"df.select_dtypes(["object", "str"])"#,
+        r#"df.select_dtypes(include=["object", "string"])"#,
+        r#"df.select_dtypes("number")"#,
+        r#"s.dtype.kind == "O""#,
+        r#"s.dtype in ("int64", "float64")"#,
+        r#"s.dtype.name not in ("object", "category")"#,
+        r#"s.dtype.name == "O""#,
+        "object = 1\ns.dtype == object",
+        "is_object_dtype(s)",
+        "if s.dtype == object or pd.api.types.is_string_dtype(s):\n    pass",
+        "if x:\n    if s.dtype.name == \"object\":\n        pass\nelif \"str\" in names:\n    pass",
+    ] {
+        assert_clean(rule, line);
+    }
+    // A guard outside the function says nothing about the test in it.
+    assert_manual(
+        rule,
+        "if \"str\" in names:\n    def f(s):\n        return s.dtype == object",
+    );
+}
