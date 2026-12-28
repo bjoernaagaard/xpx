@@ -1,5 +1,6 @@
 pub mod aggregate_then_merge_back;
 pub mod apply_arithmetic;
+pub mod apply_axis_1;
 pub mod apply_pd_series;
 
 use ruff_diagnostics::{Edit, Fix};
@@ -17,6 +18,7 @@ use crate::registry::{FixSafety, RuleMeta};
 pub const RULES: &[&RuleMeta] = &[
     &aggregate_then_merge_back::RULE,
     &apply_arithmetic::RULE,
+    &apply_axis_1::RULE,
     &apply_pd_series::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
@@ -39,6 +41,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     match attr.attr.as_str() {
         "apply" => {
             apply_pd_series::check(checker, call);
+            apply_axis_1::check(checker, call);
             check_value_callback(checker, call);
         }
         "map" => {
@@ -46,6 +49,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             check_value_callback(checker, call);
         }
         "merge" => aggregate_then_merge_back::check(checker, call),
+        "agg" | "aggregate" | "transform" => apply_axis_1::check(checker, call),
         _ => {}
     }
 }

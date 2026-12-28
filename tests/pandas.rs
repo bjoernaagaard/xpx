@@ -146,3 +146,47 @@ fn apply_arithmetic() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn apply_axis_1() {
+    let rule = "apply-axis-1";
+    let message = "apply(axis=1) calls a Python function once per row.";
+    assert_fix(
+        rule,
+        r#"total = df.apply(lambda row: row["load"] + row["wind"], axis=1)"#,
+        r#"total = df["load"] + df["wind"]"#,
+        message,
+    );
+    assert_fix(
+        rule,
+        r#"self.df.apply(lambda r: (r["a"] - 1) / -r["b"], axis="columns").mean()"#,
+        r#"((self.df["a"] - 1) / -self.df["b"]).mean()"#,
+        message,
+    );
+    for line in [
+        "df.apply(score, axis=1)",
+        "df.apply(func=score, axis='columns')",
+        r#"df.apply(lambda r: r["a"] + offset, axis=1)"#,
+        r#"df.apply(lambda r: "%s" % r["a"], axis=1)"#,
+        r#"df.apply(lambda r: r["a"] + r["b"], axis=1, raw=True)"#,
+        r#"load(x).apply(lambda r: r["a"] + r["b"], axis=1)"#,
+        r#"df.agg(lambda r: r["a"], axis=1)"#,
+        r#"df.aggregate("_".join, axis="columns")"#,
+        "df.transform(lambda r: r, axis=1)",
+    ] {
+        assert_manual(rule, line);
+    }
+    let source = format!("{IMPORTS}df.agg(\"_\".join, axis=1)\n");
+    assert!(
+        check(rule, &source)[0]
+            .message
+            .starts_with("agg with axis=1")
+    );
+    for line in [
+        r#"df.agg("sum", axis=1)"#,
+        "df.apply(score)",
+        "df.apply(score, axis=0)",
+    ] {
+        assert_clean(rule, line);
+    }
+}
