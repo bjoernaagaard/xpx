@@ -1,6 +1,7 @@
 pub mod deprecated_alphas_param;
 pub mod monotonic_constraints_conflict;
 pub mod monotonic_constraints_without_formula;
+pub mod removed_newton_cg_solver;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -11,6 +12,7 @@ pub const RULES: &[&RuleMeta] = &[
     &deprecated_alphas_param::RULE,
     &monotonic_constraints_conflict::RULE,
     &monotonic_constraints_without_formula::RULE,
+    &removed_newton_cg_solver::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -30,10 +32,12 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             deprecated_alphas_param::check(checker, call);
             monotonic_constraints_conflict::check(checker, call);
             monotonic_constraints_without_formula::check(checker, call);
+            removed_newton_cg_solver::check(checker, call);
         }
         Some("GeneralizedLinearRegressorCV") => {
             monotonic_constraints_conflict::check(checker, call);
             monotonic_constraints_without_formula::check(checker, call);
+            removed_newton_cg_solver::check(checker, call);
         }
         _ => {}
     }

@@ -78,3 +78,24 @@ ok3 = GeneralizedLinearRegressor(monotonic_constraints={"age": "increasing"}, **
     assert_eq!(diags.len(), 2);
     assert!(diags.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn removed_newton_cg_solver_rewrites_to_auto() {
+    let source = r#"import glum
+from glum import GeneralizedLinearRegressor, GeneralizedLinearRegressorCV
+
+a = GeneralizedLinearRegressor(family="poisson", solver="newton-cg")
+b = GeneralizedLinearRegressorCV(solver='newton-cg')
+c = glum.GeneralizedLinearRegressor(solver="newton-cg")
+ok = GeneralizedLinearRegressor(family="poisson", solver="auto")
+"#;
+    let diags = check("removed-newton-cg-solver", source);
+    assert_eq!(diags.len(), 3);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 3);
+    assert!(fixed.contains(r#"a = GeneralizedLinearRegressor(family="poisson", solver="auto")"#));
+    assert!(fixed.contains(r#"b = GeneralizedLinearRegressorCV(solver="auto")"#));
+    assert!(fixed.contains(r#"c = glum.GeneralizedLinearRegressor(solver="auto")"#));
+    assert!(check("removed-newton-cg-solver", &fixed).is_empty());
+}
