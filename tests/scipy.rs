@@ -252,3 +252,314 @@ fmin_l_bfgs_b(f, x, disp=(  # keep
     );
     assert!(diagnostics.last().is_some_and(|d| d.fix.is_none()));
 }
+
+fn removed_names(source: &str) -> Vec<Diagnostic> {
+    let rules = RuleSet::from_selectors(&["scipy/removed-in-scipy".into()], &[])
+        .expect("removed-in-scipy must be registered");
+    let result = xpx::check_source(source, Path::new("sample.py"), &rules);
+    assert!(result.syntax_error.is_none(), "{source}");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.severity == Severity::Error)
+    );
+    result.diagnostics
+}
+
+fn marked_names(source: &str) -> Vec<&str> {
+    removed_names(source)
+        .iter()
+        .map(|d| &source[d.range])
+        .collect()
+}
+
+#[test]
+fn removed_in_scipy_example() {
+    let source = "\
+import scipy
+from scipy import integrate, signal, stats
+from scipy.misc import comb
+area = integrate.trapz(y, x)
+window = signal.hann(64)
+p = stats.binom_test(k, n)
+angle = scipy.pi * frac
+";
+    assert_eq!(
+        marked_names(source),
+        [
+            "scipy.misc",
+            "integrate.trapz",
+            "signal.hann",
+            "stats.binom_test",
+            "scipy.pi"
+        ]
+    );
+    // The spec gives scipy.misc and binom_test no fix. The np fix adds the import that it needs.
+    let (fixed, count) = apply_fixes(source, &removed_names(source), false);
+    assert_eq!(count, 3);
+    assert_eq!(
+        fixed,
+        "\
+import scipy
+from scipy import integrate, signal, stats
+from scipy.misc import comb
+import numpy as np
+area = integrate.trapezoid(y, x)
+window = signal.windows.hann(64)
+p = stats.binom_test(k, n)
+angle = np.pi * frac
+"
+    );
+}
+
+#[test]
+fn removed_in_scipy_attribute_fixes() {
+    let imports = "
+import numpy as np
+import scipy as sp
+import scipy.stats
+import scipy.integrate as si
+from scipy import linalg, misc, signal, sparse, special, stats
+";
+    for (before, after, safety) in [
+        ("si.simps(y)", "si.simpson(y)", Safe),
+        (
+            "sp.integrate.cumtrapz(y)",
+            "sp.integrate.cumulative_trapezoid(y)",
+            Safe,
+        ),
+        ("signal.tukey(8)", "signal.windows.tukey(8)", Safe),
+        ("signal.dpss(8, 2)", "signal.windows.dpss(8, 2)", Unsafe),
+        ("signal.lsim2(s)", "signal.lsim(s)", Unsafe),
+        ("linalg.pinv2(x)", "linalg.pinv(x)", Unsafe),
+        ("linalg.expm3(x)", "linalg.expm(x)", Unsafe),
+        ("linalg.kron(a, b)", "np.kron(a, b)", Unsafe),
+        ("linalg.slogdet(a)", "np.linalg.slogdet(a)", Unsafe),
+        ("sparse.speye(3)", "sparse.eye(3)", Unsafe),
+        (
+            "sparse.cs_graph_components(x)",
+            "sparse.csgraph.connected_components(x)",
+            Unsafe,
+        ),
+        (
+            "special.btdtri(a, b, p)",
+            "special.betaincinv(a, b, p)",
+            Unsafe,
+        ),
+        ("stats.gilbrat", "stats.gibrat", Unsafe),
+        (
+            "stats.find_repeats(x)",
+            "stats.mstats.find_repeats(x)",
+            Unsafe,
+        ),
+        ("stats.chisqprob(c, d)", "stats.chi2.sf(c, d)", Unsafe),
+        (
+            "scipy.stats.betai(a, b, x)",
+            "scipy.special.betainc(a, b, x)",
+            Unsafe,
+        ),
+        ("sp.misc.face()", "sp.datasets.face()", Unsafe),
+        ("scipy.comb(5, 2)", "scipy.special.comb(5, 2)", Unsafe),
+        ("sp.array([1])", "np.array([1])", Safe),
+        ("scipy.sqrt(x)", "np.sqrt(x)", Unsafe),
+    ] {
+        let source = format!("{imports}{before}");
+        let mut diagnostics = removed_names(&source);
+        diagnostics.retain(|d| d.range.start().to_usize() >= imports.len());
+        assert_eq!(diagnostics.len(), 1, "{before}");
+        assert_eq!(
+            diagnostics[0]
+                .fix
+                .as_ref()
+                .map(xpx::diagnostics::Fix::applicability),
+            Some(safety),
+            "{before}"
+        );
+        let (fixed, _) = apply_fixes(&source, &diagnostics, true);
+        assert_eq!(fixed, format!("{imports}{after}"));
+    }
+}
+
+#[test]
+fn removed_in_scipy_import_fixes() {
+    for (before, after, safety) in [
+        (
+            "from scipy.integrate import trapz",
+            "from scipy.integrate import trapezoid as trapz",
+            Safe,
+        ),
+        (
+            "from scipy.integrate import simps as s",
+            "from scipy.integrate import simpson as s",
+            Safe,
+        ),
+        (
+            "from scipy.linalg import expm2",
+            "from scipy.linalg import expm as expm2",
+            Unsafe,
+        ),
+        (
+            "from scipy.signal import hann, dpss as d",
+            "from scipy.signal.windows import hann, dpss as d",
+            Unsafe,
+        ),
+        (
+            "def f():\n    from scipy.signal import (hann, lfilter as lf, kaiser)\n    return hann",
+            "def f():\n    from scipy.signal import lfilter as lf\n    from scipy.signal.windows import hann, kaiser\n    return hann",
+            Unsafe,
+        ),
+        (
+            "if x: from scipy.stats import norm, find_repeats",
+            "if x: from scipy.stats import norm; from scipy.stats.mstats import find_repeats",
+            Unsafe,
+        ),
+        (
+            "x = 1; \\\nfrom scipy import pi, stats",
+            "x = 1; \\\nfrom scipy import stats; from numpy import pi",
+            Unsafe,
+        ),
+    ] {
+        let diagnostics = removed_names(before);
+        assert!(!diagnostics.is_empty(), "{before}");
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.fix.as_ref().is_some_and(|f| f.applicability() == safety)),
+            "{before}"
+        );
+        let (fixed, _) = apply_fixes(before, &diagnostics, true);
+        assert_eq!(fixed, after);
+        assert!(removed_names(&fixed).is_empty(), "{fixed}");
+    }
+}
+
+#[test]
+fn removed_in_scipy_without_a_fix() {
+    let source = "
+import scipy.misc.common as common, scipy.misc
+from scipy import misc as m, derivative
+from scipy.interpolate import interp2d
+from scipy.linalg import slogdet
+from scipy.sparse import cs_graph_components
+from scipy.spatial import distance
+from scipy.stats import chisqprob, erfc
+from scipy.signal import (
+    hann,  # window
+    lfilter,
+)
+from scipy import stats, optimize, ndimage, interpolate, signal, special
+m.comb(5, 2)
+m.anything
+stats.erfc(x)
+distance.wminkowski(u, v, p, w)
+optimize.anneal(f, x)
+ndimage.imread(p)
+interpolate.interp2d(x, y, z)
+signal.cwt(x, signal.ricker, w)
+special.sph_harm(m, n, t, p)
+";
+    let diagnostics = removed_names(source);
+    assert!(diagnostics.iter().all(|d| d.fix.is_none()));
+    assert_eq!(
+        marked_names(source),
+        [
+            "scipy.misc.common",
+            "scipy.misc",
+            "derivative",
+            "misc",
+            "interp2d",
+            "slogdet",
+            "cs_graph_components",
+            "chisqprob",
+            "erfc",
+            "hann",
+            "m.comb",
+            "m.anything",
+            "stats.erfc",
+            "distance.wminkowski",
+            "optimize.anneal",
+            "ndimage.imread",
+            "interpolate.interp2d",
+            "signal.cwt",
+            "signal.ricker",
+            "special.sph_harm",
+        ]
+    );
+}
+
+#[test]
+fn removed_in_scipy_names_numpy_only_where_it_is_bound() {
+    let fixed = |source: &str| apply_fixes(source, &removed_names(source), true).0;
+    assert_eq!(
+        fixed("import numpy\nimport scipy\nscipy.pi"),
+        "import numpy\nimport scipy\nnumpy.pi"
+    );
+    assert_eq!(
+        fixed("import scipy\nscipy.pi + scipy.e"),
+        "import scipy\nimport numpy as np\nnp.pi + np.e"
+    );
+    for source in [
+        "import scipy\nnp = 3\nscipy.pi",
+        "import scipy\ndef f(np):\n    return scipy.pi",
+        "import scipy\ndef f():\n    a = scipy.pi\n    import numpy as np\n    return np, a",
+        "import scipy\nfrom tools import *\ndef f():\n    return scipy.linalg.tril",
+        "import scipy\n(scipy  # keep\n .linalg.tril)",
+    ] {
+        assert!(
+            removed_names(source).iter().all(|d| d.fix.is_none()),
+            "{source}"
+        );
+        assert_eq!(fixed(source), source);
+    }
+}
+
+#[test]
+fn removed_in_scipy_skips_compat_code_and_lookalikes() {
+    let source = "
+import scipy
+import other as sp
+from scipy import integrate, stats, signal
+from .scipy.integrate import trapz
+from .scipy import misc
+from scipy.integrate import trapezoid, simpson
+try:
+    from scipy.integrate import cumulative_trapezoid
+except (ImportError, ValueError):
+    from scipy.integrate import cumtrapz as cumulative_trapezoid
+if scipy.__version__ < '1.6':
+    def area(y):
+        return integrate.trapz(y)
+area = integrate.simps if parse_version(v) < old else simpson
+area = integrate.trapezoid if hasattr(integrate, 'trapezoid') else integrate.trapz
+def shadowed(integrate, stats):
+    return integrate.trapz(y), stats.erfc(x)
+scipy.pi = 3
+sp.pi
+signal.windows.hann(8)
+stats.norm.pdf(x)
+scipy.fft.fft(x)
+model.trapz(y)
+";
+    assert!(
+        removed_names(source).is_empty(),
+        "{:?}",
+        marked_names(source)
+    );
+
+    let reported = "
+import scipy
+from scipy import integrate
+if hasattr(space, 'x') or hasattr(spam, 'y'):
+    integrate.trapz(y)
+try:
+    integrate.simps(y)
+except ValueError:
+    pass
+scipy.e += 1
+";
+    assert_eq!(
+        marked_names(reported),
+        ["integrate.trapz", "integrate.simps", "scipy.e"]
+    );
+}

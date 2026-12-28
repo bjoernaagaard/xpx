@@ -1,11 +1,19 @@
+mod numpy_reexports;
+mod removed_in_scipy;
 mod removed_keyword;
+mod removed_members;
 
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_diagnostics::Edit;
+use ruff_python_ast::helpers::any_over_expr;
+use ruff_python_ast::{ExceptHandler, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_semantic::Imported;
+use ruff_text_size::{Ranged, TextSize};
 
 use crate::checker::Checker;
+use crate::edits::ensure_import;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&removed_keyword::RULE];
+pub const RULES: &[&RuleMeta] = &[&removed_in_scipy::RULE, &removed_keyword::RULE];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -13,7 +21,11 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
-pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
+pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if checker.is_rule_enabled(&removed_in_scipy::RULE) {
+        removed_in_scipy::check_import(checker, stmt);
+    }
+}
 
 #[inline]
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
@@ -26,4 +38,113 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 }
 
 #[inline]
-pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
+pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
+    if checker.is_rule_enabled(&removed_in_scipy::RULE) {
+        removed_in_scipy::check(checker, attr);
+    }
+}
+
+/// Returns `true` if the current node is in code that exists to support several `SciPy` versions.
+fn in_compat_code(checker: &Checker<'_>) -> bool {
+    let semantic = checker.semantic();
+    semantic.current_statements().any(|stmt| match stmt {
+        Stmt::If(branch) => tests_scipy_version(checker.slice(&*branch.test)),
+        Stmt::Try(block) => block.handlers.iter().any(|handler| {
+            let ExceptHandler::ExceptHandler(handler) = handler;
+            handler.type_.as_deref().is_some_and(catches_missing_name)
+        }),
+        _ => false,
+    }) || semantic
+        .current_expressions()
+        .any(|expr| expr.is_if_expr() && tests_scipy_version(checker.slice(expr)))
+}
+
+// The spec matches the text of the test, so a name in a string or a wrapper call counts too.
+fn tests_scipy_version(test: &str) -> bool {
+    [
+        "__version__",
+        "SCIPY_",
+        "scipy_version",
+        "sp_version",
+        "SP_VERSION",
+        "parse_version",
+    ]
+    .iter()
+    .any(|marker| test.contains(marker))
+        || test.split("hasattr(").skip(1).any(|argument| {
+            let end = argument
+                .find(|c: char| !c.is_alphanumeric() && c != '_')
+                .unwrap_or(argument.len());
+            matches!(
+                &argument[..end],
+                "scipy"
+                    | "sp"
+                    | "stats"
+                    | "special"
+                    | "linalg"
+                    | "integrate"
+                    | "signal"
+                    | "sparse"
+                    | "optimize"
+                    | "interpolate"
+                    | "ndimage"
+                    | "spatial"
+                    | "misc"
+            )
+        })
+}
+
+fn catches_missing_name(handled: &Expr) -> bool {
+    any_over_expr(handled, |expr| {
+        let name = match expr {
+            Expr::Name(name) => name.id.as_str(),
+            Expr::Attribute(attr) => attr.attr.as_str(),
+            _ => return false,
+        };
+        matches!(
+            name,
+            "ImportError" | "AttributeError" | "ModuleNotFoundError" | "DeprecationWarning"
+        )
+    })
+}
+
+fn has_comment(checker: &Checker<'_>, node: impl Ranged) -> bool {
+    checker.indexer().comment_ranges().intersects(node.range())
+}
+
+/// Name `NumPy` in code at `offset`, with the edit that imports it if the file does not.
+///
+/// Returns `None` if `np` has another meaning there.
+fn numpy_namespace(
+    checker: &Checker<'_>,
+    offset: TextSize,
+) -> Option<(&'static str, Option<Edit>)> {
+    let semantic = checker.semantic();
+    if semantic
+        .current_scopes()
+        .any(ruff_python_semantic::Scope::uses_star_imports)
+    {
+        return None;
+    }
+    let is_numpy = |name: &str| {
+        let Some(id) = semantic.lookup_symbol(name).binding_id() else {
+            return false;
+        };
+        let scope = semantic.binding(id).scope;
+        let runs_later = |start: TextSize| scope == semantic.scope_id && start > offset;
+        semantic.scopes[scope].get_all(name).all(|id| {
+            let binding = semantic.binding(id);
+            semantic.rebinding_scopes(id).is_none()
+                && !runs_later(binding.start())
+                && binding
+                    .as_any_import()
+                    .is_some_and(|import| import.qualified_name().segments() == ["numpy"])
+        })
+    };
+    if let Some(name) = ["np", "numpy"].into_iter().find(|name| is_numpy(name)) {
+        return Some((name, None));
+    }
+    semantic
+        .is_available("np")
+        .then(|| ("np", ensure_import(checker, "numpy", Some("np"))))
+}
