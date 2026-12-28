@@ -55,6 +55,7 @@ pub mod same_kind_real_check;
 pub mod slice_fill_loop;
 pub mod sliding_window_loop;
 pub mod stick_breaking_loop;
+pub mod unpackbits_popcount;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -123,6 +124,7 @@ pub const RULES: &[&RuleMeta] = &[
     &slice_fill_loop::RULE,
     &sliding_window_loop::RULE,
     &stick_breaking_loop::RULE,
+    &unpackbits_popcount::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -376,34 +378,10 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 }
 
 fn check_numeric_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
-    if matches!(name, "empty" | "empty_like") && checker.is_rule_enabled(&read_uninitialized::RULE)
+    if matches!(name, "sum" | "count_nonzero")
+        && checker.is_rule_enabled(&unpackbits_popcount::RULE)
     {
-        read_uninitialized::check(checker, call, name);
-    }
-    if call.func.is_attribute_expr() && checker.is_rule_enabled(&result_discarded::RULE) {
-        result_discarded::check(checker, call, name);
-    }
-    if matches!(
-        name,
-        "sort"
-            | "fill"
-            | "fill_diagonal"
-            | "copyto"
-            | "put"
-            | "place"
-            | "putmask"
-            | "put_along_axis"
-            | "shuffle"
-            | "at"
-    ) && checker.is_rule_enabled(&result_is_none::RULE)
-    {
-        result_is_none::check(checker, call, name);
-    }
-    if name == "default_rng" && checker.in_loop() && checker.is_rule_enabled(&rng_in_loop::RULE) {
-        rng_in_loop::check(checker, call);
-    }
-    if name == "astype" && checker.is_rule_enabled(&same_kind_real_check::RULE) {
-        same_kind_real_check::check(checker, call);
+        unpackbits_popcount::check(checker, call, name);
     }
     if name == "log" && checker.is_rule_enabled(&log_of_det::RULE) {
         log_of_det::check(checker, call);
@@ -451,6 +429,36 @@ fn check_numeric_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
 }
 
 fn check_array_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
+    if matches!(name, "empty" | "empty_like") && checker.is_rule_enabled(&read_uninitialized::RULE)
+    {
+        read_uninitialized::check(checker, call, name);
+    }
+    if call.func.is_attribute_expr() && checker.is_rule_enabled(&result_discarded::RULE) {
+        result_discarded::check(checker, call, name);
+    }
+    if matches!(
+        name,
+        "sort"
+            | "fill"
+            | "fill_diagonal"
+            | "copyto"
+            | "put"
+            | "place"
+            | "putmask"
+            | "put_along_axis"
+            | "shuffle"
+            | "at"
+    ) && checker.is_rule_enabled(&result_is_none::RULE)
+    {
+        result_is_none::check(checker, call, name);
+    }
+    if name == "default_rng" && checker.in_loop() && checker.is_rule_enabled(&rng_in_loop::RULE) {
+        rng_in_loop::check(checker, call);
+    }
+    if name == "astype" && checker.is_rule_enabled(&same_kind_real_check::RULE) {
+        same_kind_real_check::check(checker, call);
+    }
+
     if name == "dot" && checker.is_rule_enabled(&dot_on_matrices::RULE) {
         dot_on_matrices::check(checker, call);
     }

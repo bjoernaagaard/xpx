@@ -1455,3 +1455,22 @@ fn stick_breaking_loop() {
     assert_eq!(diagnostics.len(), 2);
     assert!(diagnostics.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn unpackbits_popcount() {
+    let rule = "unpackbits-popcount";
+    for before in [
+        "np.unpackbits(masks.view(np.uint8)).sum()",
+        "np.count_nonzero(np.unpackbits(masks))",
+        "np.sum(np.unpackbits(masks.view(np.uint8)))",
+        "np.unpackbits(masks).sum()",
+    ] {
+        rewrite(rule, before, "np.bitwise_count(masks).sum()");
+    }
+    let diagnostics = check(
+        rule,
+        "import numpy as xp\nxp.unpackbits(a,axis=0).sum()\nxp.sum(xp.unpackbits(a),axis=1)\nxp.count_nonzero(xp.unpackbits(a, count=n))\nxp.unpackbits(a)\ndef f(xp): return xp.unpackbits(a).sum()",
+    );
+    assert_eq!(diagnostics.len(), 3);
+    assert!(diagnostics.iter().all(|d| d.fix.is_none()));
+}
