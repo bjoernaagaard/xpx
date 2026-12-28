@@ -723,7 +723,9 @@ fn one_arg(call: &ExprCall) -> Option<&Expr> {
     if call.arguments.len() != 1 {
         return None;
     }
-    call.arguments.find_positional(0)
+    call.arguments
+        .find_positional(0)
+        .filter(|e| !e.is_starred_expr())
 }
 
 fn linalg<'a>(checker: &Checker<'_>, call: &'a ExprCall) -> Option<&'a ExprAttribute> {

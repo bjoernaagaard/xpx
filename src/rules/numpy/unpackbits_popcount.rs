@@ -35,10 +35,11 @@ pub fn check(checker: &mut Checker<'_>, c: &ExprCall, name: &str) {
     }
     let fix = if c.arguments.len() == usize::from(!method) {
         one_arg(bits).and_then(|input| {
-            let value = byte_view(checker, input, &unpack.value).map_or_else(
-                || checker.slice(argument_range(checker, input, &bits.arguments)),
-                |x| checker.slice(x),
-            );
+            let value = match byte_view(checker, input, &unpack.value) {
+                Some(Expr::Yield(_) | Expr::YieldFrom(_)) => return None,
+                Some(x) => checker.slice(x),
+                None => checker.slice(argument_range(checker, input, &bits.arguments)),
+            };
             let np = checker.slice(&*unpack.value);
             unsafe_replacement(checker, c, format!("{np}.bitwise_count({value}).sum()"))
         })

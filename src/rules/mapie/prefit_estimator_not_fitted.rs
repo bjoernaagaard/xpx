@@ -104,6 +104,7 @@ fn single_estimator(expr: &Expr) -> bool {
 
 fn disable_prefit(checker: &Checker<'_>, call: &ExprCall) -> Option<Fix> {
     if keyword(call, "prefit").is_some()
+        || call.arguments.args.len() >= 4
         || call.arguments.args.iter().any(Expr::is_starred_expr)
         || has_trivia(checker, call)
     {

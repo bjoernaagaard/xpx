@@ -396,3 +396,50 @@ samples = Subsample()
     assert!(fixed.contains("# keep this"));
     assert!(fixed.contains("train_size=.5, random_state=0)"));
 }
+
+#[test]
+fn audit4_mapie_b1_regressions() {
+    // 1. Positional prefit withholds duplicate prefit=False fix.
+    let pos_prefit = "from mapie.regression import SplitConformalRegressor
+SplitConformalRegressor(model, 0.9, 'absolute', True).fit(X, y)
+";
+    assert_eq!(
+        verify("prefit-estimator-not-fitted", pos_prefit, &[2]),
+        pos_prefit
+    );
+
+    // 2. predict-and-predict-interval does not delete a binding read by the next line.
+    let read_next = "import mapie
+X = model.predict(X)
+_, intervals = model.predict_interval(X)
+";
+    assert_eq!(
+        verify("predict-and-predict-interval", read_next, &[2]),
+        read_next
+    );
+
+    // 3. calibrate-on-training-rows works inside a function when module X, y are defined below.
+    let below_vars = "from mapie.regression import SplitConformalRegressor
+def eval_fn():
+    model.fit(X, y)
+    SplitConformalRegressor(model).conformalize(X, y)
+X, y = load()
+";
+    verify("calibrate-on-training-rows", below_vars, &[4]);
+
+    // 4. get_params() is not unwrapped as TimeSeriesRegressor.
+    let get_params = "from mapie.regression import TimeSeriesRegressor
+d = TimeSeriesRegressor(model).get_params()
+d.update(gamma=0.1)
+";
+    verify("aci-without-infinite-bounds", get_params, &[]);
+
+    // 5. from numpy.random import seed exempts unseeded-resampling even if np is shadowed locally.
+    let from_seed = "from numpy.random import seed
+from mapie.subsample import Subsample
+seed(42)
+def f(np):
+    return Subsample()
+";
+    verify("unseeded-resampling", from_seed, &[]);
+}

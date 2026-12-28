@@ -348,10 +348,19 @@ pub(crate) fn set_keyword(
     value: &str,
 ) -> Option<Edit> {
     match arguments.find_keyword(name) {
-        Some(keyword) => Some(Edit::range_replacement(
-            value.to_string(),
-            keyword.value.range(),
-        )),
+        Some(keyword) => {
+            if checker
+                .indexer()
+                .comment_ranges()
+                .intersects(keyword.value.range())
+            {
+                return None;
+            }
+            Some(Edit::range_replacement(
+                value.to_string(),
+                keyword.value.range(),
+            ))
+        }
         None => append_keyword(checker, arguments, &format!("{name}={value}")),
     }
 }

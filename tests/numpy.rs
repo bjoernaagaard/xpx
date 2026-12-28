@@ -1806,3 +1806,33 @@ fn audit4b_numpy_fix_safety_regressions() {
         "np.ptp(a, (x for x in axes))",
     );
 }
+
+#[test]
+fn audit4_numpy_b4_regressions() {
+    // 1. Multiline / commented dotted name in result-discarded withholds fix.
+    let multiline = "import numpy as np\nnp.sort(\n    self # keep\n    .data\n)\n";
+    let d1 = check("result-discarded", multiline);
+    assert_eq!(d1.len(), 1);
+    assert!(d1[0].fix.is_none());
+
+    // 2. Starred args rejected by one_arg; nested walrus rejected by vecdot; named expr rejected in random_draw_loop.
+    assert!(check("reduce-last", "import numpy as np\nnp.cumsum(*args)[-1]\n").is_empty());
+    let d_unpack = check(
+        "unpackbits-popcount",
+        "import numpy as np\nnp.unpackbits(*args).sum()\n",
+    );
+    assert_eq!(d_unpack.len(), 1);
+    assert!(d_unpack[0].fix.is_none());
+    let d_vec = check(
+        "vecdot",
+        "import numpy as np\nnp.sum(((y := arr) + 1) ** 2, axis=-1)\n",
+    );
+    assert_eq!(d_vec.len(), 1);
+    assert!(d_vec[0].fix.is_none());
+
+    // 3. recurrence-loop still fixes when import scipy.signal is already present.
+    let rec_src = "import numpy as np\nimport scipy.signal\nlog_price = np.empty(days + 1)\nlog_price[0] = first\nfor t in range(1, days + 1):\n    log_price[t] = intercept + slope * log_price[t - 1] + sd * rng.standard_normal()\n";
+    let d_rec = check("recurrence-loop", rec_src);
+    assert_eq!(d_rec.len(), 1);
+    assert!(d_rec[0].fix.is_some());
+}

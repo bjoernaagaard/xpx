@@ -163,6 +163,16 @@ fn constructor(mut expr: &Expr) -> Option<&ExprCall> {
         let call = expr.as_call_expr()?;
         if let Expr::Attribute(attr) = &*call.func
             && attr.value.is_call_expr()
+            && matches!(
+                attr.attr.as_str(),
+                "fit"
+                    | "conformalize"
+                    | "fit_conformalize"
+                    | "partial_fit"
+                    | "update"
+                    | "adapt_conformal_inference"
+                    | "set_params"
+            )
         {
             expr = &attr.value;
         } else {
@@ -259,7 +269,9 @@ fn previous_calls(
     let start = rows
         .as_name_expr()
         .and_then(|name| semantic.resolve_name(name))
-        .map(|id| semantic.binding(id).start());
+        .map(|id| semantic.binding(id))
+        .filter(|binding| binding.scope == semantic.scope_id)
+        .map(Ranged::start);
     let end = block.partition_point(|s| s.start() < before);
     for stmt in block[..end].iter().rev() {
         if start.is_some_and(|offset| stmt.start() <= offset) {
@@ -352,12 +364,49 @@ fn time_series<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
             let Some(Stmt::Assign(assign)) = semantic.binding(binding).statement(semantic) else {
                 return false;
             };
+            if !matches!(assign.targets.as_slice(), [Expr::Name(t)] if t.id == name.id) {
+                return false;
+            }
             &*assign.value
         } else {
             value
         };
-        constructor(returned).and_then(|c| member(checker, &c.func)) == Some("TimeSeriesRegressor")
+        constructor(returned)
+            .is_some_and(|c| is_mapie_name_in_own_scope(checker, &c.func, "TimeSeriesRegressor"))
     })
+}
+
+fn is_mapie_name_in_own_scope(checker: &Checker<'_>, expr: &Expr, target: &str) -> bool {
+    use ruff_python_semantic::Imported;
+    let semantic = checker.semantic();
+    let mut parts: Vec<&str> = Vec::new();
+    let mut cur = expr;
+    while let Expr::Attribute(attr) = cur {
+        parts.push(attr.attr.as_str());
+        cur = &attr.value;
+    }
+    let Expr::Name(root) = cur else {
+        return false;
+    };
+    let Some(bid) = semantic.resolve_name(root) else {
+        return false;
+    };
+    let binding = semantic.binding(bid);
+    if semantic.scopes[binding.scope].uses_star_imports()
+        || semantic.rebinding_scopes(bid).is_some()
+    {
+        return false;
+    }
+    let Some(imp) = binding.as_any_import() else {
+        return false;
+    };
+    let segs = imp.qualified_name().segments();
+    if segs.first().copied() != Some("mapie") {
+        return false;
+    }
+    parts.reverse();
+    let last = parts.last().copied().or_else(|| segs.last().copied());
+    last == Some(target)
 }
 
 fn string_keyword<'a>(call: &'a ExprCall, name: &str) -> Option<&'a str> {

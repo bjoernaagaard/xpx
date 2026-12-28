@@ -86,7 +86,14 @@ fn collapse(
     let [Expr::Name(discard), Expr::Name(_)] = &*tuple.elts else {
         return None;
     };
-    if discard.id.as_str() != "_" || predict.value.range() != call.range() || !same(&paired.value) {
+    if discard.id.as_str() != "_"
+        || predict.value.range() != call.range()
+        || !same(&paired.value)
+        || (other.start() > stmt.start()
+            && any_over_expr(&paired.value, |e| {
+                e.as_name_expr().is_some_and(|n| n.id == name.id)
+            }))
+    {
         return None;
     }
     own_line_indentation(checker, stmt)?;

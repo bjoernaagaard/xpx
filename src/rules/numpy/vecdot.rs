@@ -49,10 +49,12 @@ pub fn check(checker: &mut Checker<'_>, c: &ExprCall) {
         }
         (value, value)
     };
-    let fix = if matches!(
-        a,
-        Expr::Generator(_) | Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Named(_)
-    ) {
+    let fix = if any_over_expr(a, |e| {
+        matches!(
+            e,
+            Expr::Generator(_) | Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Named(_)
+        )
+    }) {
         None
     } else {
         unsafe_replacement(

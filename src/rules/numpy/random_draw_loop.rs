@@ -120,11 +120,13 @@ fn batch(checker: &Checker<'_>, f: &StmtFor, iter: &ExprCall) -> Option<ruff_dia
     {
         return None;
     }
-    if any_over_expr(value, |e| match e {
-        Expr::Call(c) => c.range() != random.range(),
-        Expr::Name(n) => n.id == out.id || n.id == "_",
-        _ => false,
-    }) || checker.slice(value).contains(['\n', '\r'])
+    if matches!(value, Expr::Named(_) | Expr::Yield(_) | Expr::YieldFrom(_))
+        || any_over_expr(value, |e| match e {
+            Expr::Call(c) => c.range() != random.range(),
+            Expr::Name(n) => n.id == out.id || n.id == "_",
+            _ => false,
+        })
+        || checker.slice(value).contains(['\n', '\r'])
     {
         return None;
     }

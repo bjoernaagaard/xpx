@@ -110,9 +110,9 @@ fn vectorize(checker: &Checker<'_>, f: &StmtFor, out: &ExprSubscript, rhs: &Expr
         || func.attr.as_str() != "empty"
         || !same(one_arg(empty)?, end)
         || !matches!(&*seed.targets,[Expr::Subscript(s)] if same(&s.value,&out.value)&&checker.slice(&*s.slice)=="0")
-        || !["shocks", "later", "scipy"]
-            .iter()
-            .all(|n| sem.is_available(n))
+        || !sem.is_available("shocks")
+        || !sem.is_available("later")
+        || !scipy_signal_usable(checker)
     {
         return None;
     }
@@ -131,4 +131,22 @@ fn vectorize(checker: &Checker<'_>, f: &StmtFor, out: &ExprSubscript, rhs: &Expr
         Edit::range_replacement(text, range),
         crate::edits::ensure_import(checker, "scipy.signal", None),
     ))
+}
+
+fn scipy_signal_usable(checker: &Checker<'_>) -> bool {
+    use ruff_python_semantic::Imported;
+    let sem = checker.semantic();
+    if sem.is_available("scipy") {
+        return true;
+    }
+    let Some(bid) = sem.lookup_symbol("scipy").binding_id() else {
+        return false;
+    };
+    let binding = sem.binding(bid);
+    !sem.scopes[binding.scope].uses_star_imports()
+        && sem.rebinding_scopes(bid).is_none()
+        && sem.scopes[binding.scope].get_all("scipy").count() == 1
+        && binding
+            .as_any_import()
+            .is_some_and(|imp| imp.qualified_name().segments() == ["scipy", "signal"])
 }

@@ -72,29 +72,55 @@ fn integer(expr: &Expr) -> bool {
 }
 
 // The exemption is file-wide, including calls inside functions. Inspect only
-// references to NumPy imports, without another walk of the module.
+// references to NumPy imports in their own binding scope, without another walk of the module.
 fn seeded(checker: &Checker<'_>) -> bool {
     let semantic = checker.semantic();
     semantic.scopes.iter().any(|scope| {
+        if scope.uses_star_imports() {
+            return false;
+        }
         scope.binding_ids().any(|id| {
             let binding = semantic.binding(id);
+            if semantic.rebinding_scopes(id).is_some() {
+                return false;
+            }
             let Some(import) = binding.as_any_import() else {
                 return false;
             };
-            if import.qualified_name().segments() != ["numpy"] {
+            let segs = import.qualified_name().segments();
+            if !matches!(
+                segs,
+                ["numpy"] | ["numpy", "random"] | ["numpy", "random", "seed"]
+            ) {
                 return false;
             }
-            binding.references().any(|id| {
-                let Some(node) = semantic.reference(id).expression_id() else {
+            binding.references().any(|ref_id| {
+                let Some(node) = semantic.reference(ref_id).expression_id() else {
                     return false;
                 };
-                // The parents of np in np.random.seed(...) are two attributes and a call.
-                let Some(Expr::Call(call)) = semantic.expressions(node).nth(3) else {
-                    return false;
-                };
-                checker.resolves_unambiguously_to_module(&call.func, "numpy")
-                    && semantic.matches_qualified_name(&call.func, &["numpy", "random", "seed"])
+                matches_seed_call(semantic, node, segs)
             })
         })
     })
+}
+
+fn matches_seed_call(
+    semantic: &ruff_python_semantic::SemanticModel<'_>,
+    node: ruff_python_semantic::NodeId,
+    segs: &[&str],
+) -> bool {
+    let mut parents = semantic.expressions(node).skip(1);
+    match segs {
+        ["numpy"] => {
+            matches!(parents.next(), Some(Expr::Attribute(a)) if a.attr.as_str() == "random")
+                && matches!(parents.next(), Some(Expr::Attribute(a)) if a.attr.as_str() == "seed")
+                && matches!(parents.next(), Some(Expr::Call(_)))
+        }
+        ["numpy", "random"] => {
+            matches!(parents.next(), Some(Expr::Attribute(a)) if a.attr.as_str() == "seed")
+                && matches!(parents.next(), Some(Expr::Call(_)))
+        }
+        ["numpy", "random", "seed"] => matches!(parents.next(), Some(Expr::Call(_))),
+        _ => false,
+    }
 }

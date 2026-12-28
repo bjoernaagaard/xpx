@@ -66,7 +66,10 @@ pub fn check(checker: &mut Checker<'_>, c: &ExprCall, name: &str) {
     {
         return;
     }
-    let fix = is_dotted_name(input).then(|| {
+    let fix = (is_dotted_name(input)
+        && !super::has_comment(checker, input)
+        && !checker.slice(input).contains(['\n', '\r']))
+    .then(|| {
         Fix::unsafe_edit(Edit::insertion(
             format!("{} = ", checker.slice(input)),
             stmt.start(),

@@ -482,10 +482,24 @@ fn stack_bounds(
     high: &Expr,
     suffix: &str,
 ) -> Option<Fix> {
+    if matches!(low, Expr::Yield(_) | Expr::YieldFrom(_))
+        || matches!(high, Expr::Yield(_) | Expr::YieldFrom(_))
+        || call
+            .arguments
+            .args
+            .first()
+            .is_some_and(|y| matches!(y, Expr::Yield(_) | Expr::YieldFrom(_)))
+    {
+        return None;
+    }
     let semantic = checker.semantic();
-    let binding = semantic.binding(semantic.lookup_symbol("np").binding_id()?);
+    let bid = semantic.lookup_symbol("np").binding_id()?;
+    let binding = semantic.binding(bid);
     if binding.as_any_import()?.qualified_name().segments() != ["numpy"]
         || semantic.scopes[binding.scope].get_all("np").count() != 1
+        || semantic.scopes[binding.scope].uses_star_imports()
+        || semantic.rebinding_scopes(bid).is_some()
+        || (binding.scope == semantic.scope_id && binding.start() > call.start())
         || checker.indexer().comment_ranges().intersects(call.range())
     {
         return None;
