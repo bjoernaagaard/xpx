@@ -37,3 +37,31 @@ fn citations_are_scoped_to_each_docstring() {
         ["Jones (2021)", "Lee et al."]
     );
 }
+
+#[test]
+fn comprehension_among_arguments() {
+    let rule = "comprehension-among-arguments";
+    let before = r#"def points(cache, days):
+    return pd.concat([pd.read_parquet(cache / f"{day}.parquet") for day in days], ignore_index=True)"#;
+    let after = r#"def points(cache, days):
+    frames = [pd.read_parquet(cache / f"{day}.parquet") for day in days]
+    return pd.concat(frames, ignore_index=True)"#;
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    assert_eq!(fixed(rule, before), after);
+    assert_eq!(
+        marked(rule, "f(a, rows={x for x in xs}, other=(x for x in xs))"),
+        ["{x for x in xs}", "(x for x in xs)"]
+    );
+    assert_eq!(
+        marked(rule, "f(x for x in xs)\nf(**{k:v for k,v in pairs})"),
+        [""; 0]
+    );
+    assert!(
+        fixed(
+            rule,
+            "def f(xs):\n    return g(items=[x for x in xs], flag=True)"
+        )
+        .contains("items = [x for x in xs]")
+    );
+}
