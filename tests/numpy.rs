@@ -1170,3 +1170,20 @@ np.isclose(a,b,t,1)",
     assert_eq!(ds.len(), 2);
     assert!(ds.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn power_half() {
+    let rule = "power-half";
+    rewrite(rule, "root = np.power(area, 0.5)", "root = np.sqrt(area)");
+    rewrite(rule, "np.power((a,b), .5)", "np.sqrt((a,b))");
+    assert!(
+        check(
+            rule,
+            "import numpy as np
+np.power(x,0.50)
+np.power(x,0.5,out=target)
+def f(np): return np.power(x,.5)"
+        )
+        .is_empty()
+    );
+}
