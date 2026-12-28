@@ -1,4 +1,5 @@
 pub mod global_target_without_inverse;
+mod intervals_without_calibration;
 pub mod target_robust_invalid_scale;
 pub mod weight_col_on_pipeline;
 
@@ -9,6 +10,7 @@ use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
     &global_target_without_inverse::RULE,
+    &intervals_without_calibration::RULE,
     &target_robust_invalid_scale::RULE,
     &weight_col_on_pipeline::RULE,
 ];
@@ -35,6 +37,13 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             _ => {}
         }
         return;
+    }
+
+    if checker.is_rule_enabled(&intervals_without_calibration::RULE)
+        && let Expr::Attribute(attr) = &*call.func
+        && attr.attr.as_str() == "predict"
+    {
+        intervals_without_calibration::check(checker, call, &attr.value);
     }
 
     if let Expr::Attribute(attr) = call.func.as_ref()

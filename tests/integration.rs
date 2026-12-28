@@ -1302,7 +1302,7 @@ def webel_step(mstl_window: int, muller_alpha: float) -> Literal["webbing", "dis
 }
 
 #[test]
-fn cli_exits_2_when_explicitly_selecting_deferred_typed_rule_or_pack() {
+fn cli_distinguishes_promoted_forecast_rules_from_deferred_typed_rules() {
     let bin = env!("CARGO_BIN_EXE_xpx");
     let tmp = std::env::temp_dir().join(format!("xpx_typed_select_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -1311,9 +1311,7 @@ fn cli_exits_2_when_explicitly_selecting_deferred_typed_rule_or_pack() {
     fs::write(&py_file, "x = 1\n").expect("write py");
 
     for selector in [
-        "statsforecast",
-        "statsforecast/fitted-values-without-fitted",
-        "mlforecast/intervals-without-calibration",
+        "statsmodels/compare-f-test-robust-covariance",
         "compare-f-test-robust-covariance",
     ] {
         let out = Command::new(bin)
@@ -1341,6 +1339,31 @@ fn cli_exits_2_when_explicitly_selecting_deferred_typed_rule_or_pack() {
                 "unexpected pure stderr for `{selector}`: {stderr}"
             );
         }
+    }
+
+    for selector in [
+        "statsforecast",
+        "statsforecast/fitted-values-without-fitted",
+        "mlforecast/intervals-without-calibration",
+    ] {
+        let out = Command::new(bin)
+            .args([
+                "check",
+                "--no-config",
+                "--type-check",
+                "off",
+                "--select",
+                selector,
+            ])
+            .arg(&py_file)
+            .output()
+            .expect("check pure forecast selector");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{selector}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     // Default check still succeeds cleanly on pure code.

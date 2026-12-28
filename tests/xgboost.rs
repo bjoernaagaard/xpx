@@ -220,3 +220,73 @@ for p in grid:
     assert_eq!(count, 1);
     assert!(fixed.contains("cb = EarlyStopping(2)") && fixed.contains("callbacks=[cb]"));
 }
+
+#[test]
+fn quantile_batch_limit_requires_a_declared_floor_for_safe_removal() {
+    use ruff_diagnostics::Applicability;
+    use xpx::config::Config;
+
+    let source = "import xgboost as x
+from xgboost import ExtMemQuantileDMatrix as Matrix
+Matrix(X, max_quantile_batches=4, label=y)
+x.QuantileDMatrix(X, max_quantile_batches=limit())
+Matrix(X, max_quantile_batches=2, **options)
+Matrix(max_quantile_batches=2, data=X)
+Matrix(X, # note
+       max_quantile_batches=2)
+Matrix(X, max_quantile_batches=(None))
+if Version(x.__version__) < Version('3.3.0'):
+    Matrix(X, max_quantile_batches=2)
+else:
+    Matrix(X, max_quantile_batches=2)
+def shadow(Matrix):
+    Matrix(X, max_quantile_batches=2)
+from other import Batch
+class Conditional:
+    if flag:
+        from xgboost import QuantileDMatrix as Batch
+    Batch(X, max_quantile_batches=2)
+";
+    let rules = xgboost_rules("xgboost/ineffective-max-quantile-batches");
+    let path = Path::new("batch.py");
+    for (spec, safety) in [
+        ("", Applicability::Unsafe),
+        (">=3.2", Applicability::Unsafe),
+        (">=3.3", Applicability::Safe),
+    ] {
+        let config = if spec.is_empty() {
+            Config::default()
+        } else {
+            Config::parse_pyproject_toml(
+                &format!("[tool.xpx.library-versions]\nxgboost = '{spec}'"),
+                Path::new("."),
+                None,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let res = xpx::check_source_with_config(source, path, &rules, &config);
+        assert_eq!(
+            res.diagnostics
+                .iter()
+                .map(|d| d.location.line.get())
+                .collect::<Vec<_>>(),
+            [3, 4, 5, 6, 8, 13]
+        );
+        assert_eq!(
+            res.diagnostics
+                .iter()
+                .filter_map(|d| d.fix.as_ref().map(ruff_diagnostics::Fix::applicability))
+                .collect::<Vec<_>>(),
+            [safety; 2]
+        );
+        let (fixed, count) = apply_fixes(source, &res.diagnostics, true);
+        assert_eq!(count, 2);
+        assert!(fixed.contains("Matrix(X, label=y)"));
+        assert!(
+            xpx::check_source(&fixed, path, &rules)
+                .syntax_error
+                .is_none()
+        );
+    }
+}

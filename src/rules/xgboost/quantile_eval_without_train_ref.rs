@@ -1,3 +1,4 @@
+use super::is_quantile;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{ArgOrKeyword, Expr, ExprCall, Stmt};
 use ruff_python_semantic::BindingKind;
@@ -89,11 +90,6 @@ fn evaluation_matrix<'a>(checker: &Checker<'a>, eval: &'a Expr) -> Option<&'a Ex
             .any(ArgOrKeyword::is_variadic)
         && is_quantile(checker, ctor))
     .then_some(ctor)
-}
-
-fn is_quantile(checker: &Checker<'_>, ctor: &ExprCall) -> bool {
-    super::is_xgboost_symbol(checker, &ctor.func, "QuantileDMatrix")
-        || super::is_xgboost_symbol(checker, &ctor.func, "ExtMemQuantileDMatrix")
 }
 
 fn matrix(checker: &Checker<'_>, expr: &Expr) -> bool {

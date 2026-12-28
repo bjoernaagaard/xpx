@@ -199,3 +199,41 @@ def run(train):
 ";
     assert!(check(routed).diagnostics.is_empty());
 }
+
+#[test]
+fn intervals_require_adjacent_uncalibrated_fit_and_resolved_receiver() {
+    let src = "from mlforecast import MLForecast as Model
+m = Model()
+m.fit(df, prediction_intervals=None)
+m.predict(4, level=(90.5,))
+m.fit(df)
+m.predict(h=horizon, level=[95])
+m.fit(df, **kwargs)
+m.predict(2, level=[95])
+m.fit(df)
+m.predict(2, level=levels)
+if flag:
+    m.fit(df)
+m.predict(2, level=[95])
+def rebound():
+    m = Model()
+    m = other
+    m.fit(df)
+    return m.predict(1, level=[95])
+def shadow(Model):
+    m = Model()
+    m.fit(df)
+    return m.predict(1, level=[95])
+";
+    let result = check(src);
+    assert_eq!(result.diagnostics.len(), 2);
+    let (fixed, count) = apply_fixes(src, &result.diagnostics, true);
+    assert_eq!(count, 1);
+    assert!(fixed.contains("from mlforecast.utils import PredictionIntervals"));
+    assert!(
+        fixed.contains("m.fit(df, prediction_intervals=PredictionIntervals(n_windows=2, h=4))")
+    );
+    let after = check(&fixed);
+    assert!(after.syntax_error.is_none());
+    assert_eq!(after.diagnostics.len(), 1);
+}

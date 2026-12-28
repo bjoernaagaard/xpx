@@ -1,5 +1,5 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{CmpOp, Expr, ExprCall, Stmt};
+use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -48,7 +48,9 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         }
         None
     };
-    if !super::expected_failure(checker, call, "XGBoostError") && !legacy_branch(checker, call) {
+    if !super::expected_failure(checker, call, "XGBoostError")
+        && !super::legacy_branch(checker, call, &["3.1", "3.1.0"])
+    {
         checker.report_full(&RULE, RULE.severity, call.range(), MESSAGE, fix);
     }
 }
@@ -78,38 +80,4 @@ fn gpu_params(expr: &Expr) -> bool {
         }
     }
     gpu && !linear
-}
-
-fn version_operand(expr: &Expr) -> &Expr {
-    if let Expr::Call(call) = expr
-        && let [value] = call.arguments.args.as_slice()
-    {
-        value
-    } else {
-        expr
-    }
-}
-
-fn legacy_branch(checker: &Checker<'_>, call: &ExprCall) -> bool {
-    checker.semantic().current_statements().any(|stmt| {
-        let Stmt::If(branch) = stmt else {
-            return false;
-        };
-        ruff_python_ast::stmt_if::if_elif_branches(branch).any(|arm| {
-            if !super::in_body(arm.body, call) {
-                return false;
-            }
-            let Some(test) = arm.test.as_compare_expr() else {
-                return false;
-            };
-            let [lhs, rhs] = test.operands.as_ref() else {
-                return false;
-            };
-            test.ops.as_ref() == [CmpOp::Lt]
-                && (literal(version_operand(rhs), "3.1") || literal(version_operand(rhs), "3.1.0"))
-                && checker.with_eval_scope(super::guard_scope(checker, stmt), || {
-                    super::is_xgboost_symbol(checker, version_operand(lhs), "__version__")
-                })
-        })
-    })
 }

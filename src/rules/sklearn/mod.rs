@@ -11,6 +11,7 @@ mod fit_params_keyword;
 mod graphical_lasso_loop;
 mod groups_ignored;
 mod leave_one_out_score;
+mod make_scorer_loss_direction;
 mod manual_accuracy;
 mod manual_bootstrap_loop;
 mod manual_cv_loop;
@@ -39,7 +40,9 @@ mod score_on_training_rows;
 mod stateful_function_transformer;
 mod transformed_target_pair;
 mod tsne_exact;
+mod tuned_threshold_prefit_refit;
 mod unknown_scoring_name;
+mod unscaled_pipeline_estimator;
 mod vectorizer_fit_then_transform;
 
 use ruff_diagnostics::{Edit, Fix};
@@ -72,6 +75,7 @@ pub const RULES: &[&RuleMeta] = &[
     &graphical_lasso_loop::RULE,
     &groups_ignored::RULE,
     &leave_one_out_score::RULE,
+    &make_scorer_loss_direction::RULE,
     &manual_accuracy::RULE,
     &manual_bootstrap_loop::RULE,
     &manual_cv_loop::RULE,
@@ -100,7 +104,9 @@ pub const RULES: &[&RuleMeta] = &[
     &stateful_function_transformer::RULE,
     &transformed_target_pair::RULE,
     &tsne_exact::RULE,
+    &tuned_threshold_prefit_refit::RULE,
     &unknown_scoring_name::RULE,
+    &unscaled_pipeline_estimator::RULE,
     &vectorizer_fit_then_transform::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
@@ -230,6 +236,10 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     check_metrics(checker, call);
 
+    if checker.is_rule_enabled(&tuned_threshold_prefit_refit::RULE) {
+        tuned_threshold_prefit_refit::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&stateful_function_transformer::RULE) {
         stateful_function_transformer::check(checker, call);
     }
@@ -260,9 +270,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         check_estimator_method(checker, call, method);
     }
 
-    if checker.is_rule_enabled(&pipeline_step_form::RULE) {
-        pipeline_step_form::check(checker, call);
-    }
+    check_pipeline(checker, call);
 
     if checker.is_rule_enabled(&pinball_linprog::RULE)
         && call.arguments.find_keyword("bounds").is_some()
@@ -323,7 +331,21 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
 }
 
+fn check_pipeline<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&unscaled_pipeline_estimator::RULE) {
+        unscaled_pipeline_estimator::check(checker, call);
+    }
+
+    if checker.is_rule_enabled(&pipeline_step_form::RULE) {
+        pipeline_step_form::check(checker, call);
+    }
+}
+
 fn check_metrics<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&make_scorer_loss_direction::RULE) {
+        make_scorer_loss_direction::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&unknown_scoring_name::RULE) {
         unknown_scoring_name::check(checker, call);
     }
