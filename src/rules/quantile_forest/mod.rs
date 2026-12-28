@@ -1,5 +1,6 @@
 pub mod monotonic_cst_multi_samples_leaf;
 pub mod oob_without_bootstrap;
+pub mod quantile_out_of_range;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::token::TokenKind;
@@ -12,6 +13,7 @@ use crate::registry::{FixSafety, RuleMeta};
 pub const RULES: &[&RuleMeta] = &[
     &monotonic_cst_multi_samples_leaf::RULE,
     &oob_without_bootstrap::RULE,
+    &quantile_out_of_range::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -26,11 +28,18 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if let Expr::Attribute(attr) = call.func.as_ref()
+        && matches!(attr.attr.as_str(), "predict" | "score")
+    {
+        quantile_out_of_range::check_method(checker, call);
+    }
+
     if let Some(ctor @ ("RandomForestQuantileRegressor" | "ExtraTreesQuantileRegressor")) =
         qf_member(checker, &call.func)
     {
         monotonic_cst_multi_samples_leaf::check(checker, call);
         oob_without_bootstrap::check(checker, call, ctor);
+        quantile_out_of_range::check_ctor(checker, call);
     }
 }
 
