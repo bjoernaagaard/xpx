@@ -267,7 +267,7 @@ pub fn check_source_with_config(
 }
 
 /// Checks an in-memory source buffer using `options`, honoring `min_severity`, `config`,
-/// `capture_sources`, and read-only `diff` previews without ever writing to disk.
+/// `capture_sources`, and in-memory `--fix` / `--diff` execution without ever writing to disk.
 pub fn check_source_with_options(
     source: &str,
     path: &Path,

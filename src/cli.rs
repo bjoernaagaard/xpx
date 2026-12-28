@@ -89,7 +89,7 @@ pub struct ConfigArgs {
 
 #[derive(Debug, Args)]
 pub struct FixArgs {
-    /// Apply autofixes in place (safe only unless `--unsafe-fixes` or config `unsafe-fixes = true` is set)
+    /// Apply autofixes in place, or write fixed source to stdout when reading from stdin (safe only unless `--unsafe-fixes` or config `unsafe-fixes = true` is set)
     #[arg(long, conflicts_with = "diff")]
     pub fix: bool,
 
@@ -250,6 +250,10 @@ fn should_style_stdout() -> bool {
     io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
 
+fn should_style_stderr() -> bool {
+    io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
 pub fn resolve_fail_on(
     min_severity: Severity,
     cli_fail_on: Option<FailOn>,
@@ -342,17 +346,29 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
     if args.fix.unsafe_fixes && !fix_active {
         bail!("`--unsafe-fixes` requires `--fix` or `--diff`");
     }
-    if matches!(input, InputMode::Stdin(_)) && args.fix.fix {
-        bail!("`--fix` is not supported when reading from stdin");
+
+    let stdin_fix = matches!(input, InputMode::Stdin(_)) && args.fix.fix;
+    if stdin_fix && args.statistics {
+        bail!("`--statistics` is not supported with `--fix` when reading from stdin");
+    }
+    if stdin_fix
+        && let Some(cli_format) = args.format
+        && cli_format.is_structured()
+    {
+        bail!(
+            "`--format {}` is not supported with `--fix` when reading from stdin (fixed source is written to stdout)",
+            cli_format.as_str()
+        );
     }
 
     let format = args
         .format
         .or_else(|| config.format())
         .unwrap_or(OutputFormat::Pretty);
-    if args.statistics && format == OutputFormat::Github {
+    if args.statistics && matches!(format, OutputFormat::Github | OutputFormat::Sarif) {
         bail!(
-            "`--statistics` is not supported with `github` output format (pass `--format pretty`, `--format concise`, or `--format json`)"
+            "`--statistics` is not supported with `{}` output format (pass `--format pretty`, `--format concise`, or `--format json`)",
+            format.as_str()
         );
     }
     let min_severity = args
@@ -391,6 +407,16 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
         Some(version) => config.with_python_version(version),
         None => config,
     };
+    let capture_sources = if stdin_fix {
+        let stderr_format = if format.is_structured() {
+            OutputFormat::Concise
+        } else {
+            format
+        };
+        stderr_format.needs_sources()
+    } else {
+        !args.fix.diff && !args.statistics && format.needs_sources()
+    };
 
     Ok(ResolvedCheck {
         options: CheckOptions {
@@ -403,7 +429,7 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
                 FixOutput::InPlace
             },
             unsafe_fixes,
-            capture_sources: !args.fix.diff && !args.statistics && format.needs_sources(),
+            capture_sources,
             python,
             python_version,
             type_check: args.type_check,
@@ -428,15 +454,18 @@ fn check_stdin_reader(
     mut reader: impl io::Read,
     virtual_path: &Path,
     options: &CheckOptions,
-) -> CheckSummary {
+) -> (CheckSummary, Option<String>) {
     if is_ipynb_path(virtual_path) {
-        return CheckSummary {
-            io_errors: vec![FileIoError {
-                path: virtual_path.to_path_buf(),
-                message: "Jupyter notebooks (.ipynb) are not yet supported".to_string(),
-            }],
-            ..CheckSummary::default()
-        };
+        return (
+            CheckSummary {
+                io_errors: vec![FileIoError {
+                    path: virtual_path.to_path_buf(),
+                    message: "Jupyter notebooks (.ipynb) are not yet supported".to_string(),
+                }],
+                ..CheckSummary::default()
+            },
+            None,
+        );
     }
 
     let mut summary = CheckSummary {
@@ -449,18 +478,16 @@ fn check_stdin_reader(
             path: virtual_path.to_path_buf(),
             message: err.to_string(),
         });
-        return summary;
+        return (summary, None);
     }
 
     let result = xpx::check_source_with_options(&source, virtual_path, options);
     summary.fixes_applied = result.fixes_applied;
     summary.fix_counts = result.fix_counts;
     summary.max_fixed_severity = result.max_fixed_severity;
-    if let Some(diff) = result.diff {
-        summary.diffs.push(diff);
-    }
     if let Some(err) = result.io_error {
         summary.io_errors.push(err);
+        return (summary, None);
     }
     if let Some(err) = result.syntax_error {
         summary.syntax_errors.push(err);
@@ -473,7 +500,61 @@ fn check_stdin_reader(
     if let Some(captured) = result.source {
         summary.sources.insert(virtual_path.to_path_buf(), captured);
     }
-    summary
+
+    let fixed_source = if options.fix {
+        Some(match result.diff {
+            Some(diff) => diff.fixed,
+            None => source,
+        })
+    } else {
+        if let Some(diff) = result.diff {
+            summary.diffs.push(diff);
+        }
+        None
+    };
+
+    (summary, fixed_source)
+}
+
+fn emit_stderr_errors(summary: &CheckSummary) {
+    for warning in &summary.fix_warnings {
+        eprintln!("warning: {warning}");
+    }
+    for err in &summary.io_errors {
+        eprintln!("{}: io error: {}", err.path.display(), err.message);
+    }
+    for err in &summary.syntax_errors {
+        eprintln!(
+            "{}:{}:{}: syntax error: {}",
+            err.path.display(),
+            err.location.line.get(),
+            err.location.column.get(),
+            err.message
+        );
+    }
+}
+
+fn emit_stderr_footer(summary: &CheckSummary, args: &CheckArgs) {
+    if summary.fixes_applied > 0 {
+        if args.show_fixes {
+            eprint!("{}", format_fix_summary(summary, args.fix.diff));
+        } else if args.fix.diff {
+            eprintln!("Would fix {} issue(s).", summary.fixes_applied);
+        } else {
+            eprintln!("Fixed {} issue(s).", summary.fixes_applied);
+        }
+    }
+    let findings = summary.syntax_errors.len() + summary.diagnostics.len();
+    if findings == 0 && summary.io_errors.is_empty() {
+        eprintln!("Checked {} Python files.", summary.files_checked);
+    } else {
+        eprintln!(
+            "Checked {} Python files; found {} issue(s) and {} IO error(s).",
+            summary.files_checked,
+            findings,
+            summary.io_errors.len()
+        );
+    }
 }
 
 pub fn run(cli: &Cli) -> Result<ExitCode> {
@@ -488,74 +569,73 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
     let input = resolve_input_mode(args)?;
     let config = load_config(args, input)?;
     let resolved = resolve_check(args, input, config)?;
-    let summary = match input {
-        InputMode::DefaultCwd => xpx::check_paths(&[PathBuf::from(".")], &resolved.options)?,
-        InputMode::Paths(paths) => xpx::check_paths(paths, &resolved.options)?,
+    let stdin_fix = matches!(input, InputMode::Stdin(_)) && args.fix.fix;
+    let (summary, stdin_fixed_source) = match input {
+        InputMode::DefaultCwd => (
+            xpx::check_paths(&[PathBuf::from(".")], &resolved.options)?,
+            None,
+        ),
+        InputMode::Paths(paths) => (xpx::check_paths(paths, &resolved.options)?, None),
         InputMode::Stdin(virtual_path) => {
             check_stdin_reader(io::stdin().lock(), virtual_path, &resolved.options)
         }
     };
 
-    let emit_stderr_errors = args.fix.diff || !resolved.format.is_structured() || args.statistics;
-    if emit_stderr_errors {
-        for warning in &summary.fix_warnings {
-            eprintln!("warning: {warning}");
-        }
-        for err in &summary.io_errors {
-            eprintln!("{}: io error: {}", err.path.display(), err.message);
-        }
-        for err in &summary.syntax_errors {
-            eprintln!(
-                "{}:{}:{}: syntax error: {}",
-                err.path.display(),
-                err.location.line.get(),
-                err.location.column.get(),
-                err.message
-            );
-        }
-    }
-
-    let rendered = if args.fix.diff {
-        format_diffs(&summary.diffs)
-    } else if args.statistics {
-        format_statistics(&summary, resolved.format)
-    } else {
-        format_diagnostics_with_options(
-            &summary,
-            resolved.format,
-            FormatOptions {
-                styled: should_style_stdout(),
-                show_fixes: args.show_fixes,
-            },
-        )
-    };
-    if !rendered.is_empty() {
-        write_stdout(&rendered)?;
-    }
-
-    if args.fix.diff || !resolved.format.is_structured() {
-        if summary.fixes_applied > 0 {
-            if args.show_fixes {
-                eprint!("{}", format_fix_summary(&summary, args.fix.diff));
-            } else if args.fix.diff {
-                eprintln!("Would fix {} issue(s).", summary.fixes_applied);
+    if stdin_fix {
+        emit_stderr_errors(&summary);
+        if !summary.diagnostics.is_empty() {
+            let diag_format = if resolved.format.is_structured() {
+                OutputFormat::Concise
             } else {
-                eprintln!("Fixed {} issue(s).", summary.fixes_applied);
+                resolved.format
+            };
+            let rendered_diags = format_diagnostics_with_options(
+                &summary,
+                diag_format,
+                FormatOptions {
+                    styled: should_style_stderr(),
+                    show_fixes: args.show_fixes,
+                },
+            );
+            if !rendered_diags.is_empty() {
+                eprint!("{rendered_diags}");
             }
         }
-        let findings = summary.syntax_errors.len() + summary.diagnostics.len();
-        if findings == 0 && summary.io_errors.is_empty() {
-            eprintln!("Checked {} Python files.", summary.files_checked);
-        } else {
-            eprintln!(
-                "Checked {} Python files; found {} issue(s) and {} IO error(s).",
-                summary.files_checked,
-                findings,
-                summary.io_errors.len()
-            );
+        if let Some(fixed_source) = stdin_fixed_source
+            && !fixed_source.is_empty()
+        {
+            write_stdout(&fixed_source)?;
         }
-    } else if args.show_fixes && summary.fixes_applied > 0 {
-        eprint!("{}", format_fix_summary(&summary, false));
+        emit_stderr_footer(&summary, args);
+    } else {
+        let emit_stderr = args.fix.diff || !resolved.format.is_structured() || args.statistics;
+        if emit_stderr {
+            emit_stderr_errors(&summary);
+        }
+
+        let rendered = if args.fix.diff {
+            format_diffs(&summary.diffs)
+        } else if args.statistics {
+            format_statistics(&summary, resolved.format)
+        } else {
+            format_diagnostics_with_options(
+                &summary,
+                resolved.format,
+                FormatOptions {
+                    styled: should_style_stdout(),
+                    show_fixes: args.show_fixes,
+                },
+            )
+        };
+        if !rendered.is_empty() {
+            write_stdout(&rendered)?;
+        }
+
+        if args.fix.diff || !resolved.format.is_structured() {
+            emit_stderr_footer(&summary, args);
+        } else if args.show_fixes && summary.fixes_applied > 0 {
+            eprint!("{}", format_fix_summary(&summary, false));
+        }
     }
 
     let has_failing_diagnostic = resolved.fail_on.is_some_and(|threshold| {
@@ -886,15 +966,20 @@ python-version = "3.11"
             InputMode::Stdin(Path::new("src/app.py"))
         );
 
-        // Reject combining `-` with other paths, `--stdin-filename` with disk paths, blank filename, or `--fix`.
+        // Reject combining `-` with other paths, `--stdin-filename` with disk paths, blank
+        // filename, incompatible `--statistics` combinations, or explicit structured `--format`
+        // with stdin `--fix`.
         for invalid in [
             vec!["-", "other.py"],
             vec!["--stdin-filename", "src/app.py", "other.py"],
             vec!["--stdin-filename", "   "],
-            vec!["-", "--fix"],
-            vec!["--stdin-filename", "src/app.py", "--fix"],
-            vec!["-", "--fix", "--unsafe-fixes"],
+            vec!["-", "--fix", "--statistics"],
+            vec!["--stdin-filename", "src/app.py", "--fix", "--statistics"],
+            vec!["-", "--fix", "--format", "json"],
+            vec!["-", "--fix", "--format", "github"],
+            vec!["-", "--fix", "--format", "sarif"],
             vec!["--statistics", "--format", "github"],
+            vec!["--statistics", "--format", "sarif"],
         ] {
             let parsed = parse_check(&invalid).expect("clap parses");
             assert!(
@@ -903,10 +988,46 @@ python-version = "3.11"
             );
         }
 
-        // `--format github` enables `capture_sources`; `--statistics` disables it.
-        let gh = parse_check(&["--format", "github"]).expect("parses");
-        let gh_res = resolve_for_test(&gh, Config::default()).expect("ok");
-        assert!(gh_res.options.capture_sources);
+        // Stdin `--fix` succeeds with `-`, `--stdin-filename`, `--unsafe-fixes`, `--show-fixes`,
+        // `--format concise`, and config-inherited structured `format = "sarif"`.
+        for valid in [
+            vec!["-", "--fix"],
+            vec!["--stdin-filename", "src/app.py", "--fix"],
+            vec![
+                "-",
+                "--stdin-filename",
+                "src/app.py",
+                "--fix",
+                "--unsafe-fixes",
+                "--show-fixes",
+            ],
+            vec!["-", "--fix", "--format", "concise"],
+        ] {
+            let parsed = parse_check(&valid).expect("clap parses");
+            let res = resolve_for_test(&parsed, Config::default()).expect("stdin --fix resolves");
+            assert!(res.options.fix);
+        }
+        let sarif_cfg = Config::parse_xpx_toml("format = \"sarif\"\n", Path::new("/proj"), None)
+            .expect("valid sarif config");
+        let stdin_fix_cfg = parse_check(&["-", "--fix"]).expect("parses");
+        let stdin_fix_cfg_res = resolve_for_test(&stdin_fix_cfg, sarif_cfg)
+            .expect("config sarif allowed with stdin --fix");
+        assert!(stdin_fix_cfg_res.options.fix);
+        assert!(!stdin_fix_cfg_res.options.capture_sources);
+
+        // `--format github` and `--format sarif` enable `capture_sources`; `--statistics` disables it.
+        for fmt in ["github", "sarif"] {
+            let args = parse_check(&["--format", fmt]).expect("parses");
+            let res = resolve_for_test(&args, Config::default()).expect("ok");
+            assert!(
+                res.options.capture_sources,
+                "expected capture_sources for {fmt}"
+            );
+            assert!(
+                res.format.is_structured(),
+                "expected structured format for {fmt}"
+            );
+        }
 
         let stats = parse_check(&["--statistics"]).expect("parses");
         let stats_res = resolve_for_test(&stats, Config::default()).expect("ok");

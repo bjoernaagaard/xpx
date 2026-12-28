@@ -1932,17 +1932,14 @@ select = ["python/import-alias", "arch/reindex-is-default"]
         );
     }
 
-    // `--fix` with `--stdin-filename` exits 2 before reading stdin (full combination matrix in unit tests).
-    let fix_res = Command::new(bin)
-        .args(["check", "--stdin-filename", virtual_src_str, "--fix"])
-        .output()
-        .expect("run stdin --fix");
-    assert_eq!(fix_res.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&fix_res.stderr).contains("--fix"),
-        "stderr: {}",
-        String::from_utf8_lossy(&fix_res.stderr)
+    // `--fix` with `--stdin-filename` writes fixed source to stdout without touching disk.
+    let fix_res = run_stdin(
+        &["check", "--stdin-filename", virtual_src_str, "--fix"],
+        b"import typing as typing\n",
     );
+    assert_eq!(fix_res.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&fix_res.stdout), "import typing\n");
+    assert!(!virtual_src.exists(), "stdin --fix must not write to disk");
 
     let _ = fs::remove_dir_all(&tmp);
 }
