@@ -105,23 +105,32 @@ pub(crate) fn reference_python_files_map(
     references: &ReferencesConfig,
     config: &Config,
 ) -> BTreeMap<PathBuf, ReferenceExtractFlags> {
-    // Merge flags by resolved root path before walking so identical roots (e.g.
-    // `title-acronym-paths = ["src"]` and `surname-reference-paths = ["src"]`) are walked once.
-    let mut roots: BTreeMap<PathBuf, ReferenceExtractFlags> = BTreeMap::new();
+    // Merge flags by canonical root so identical roots (e.g. `title-acronym-paths = ["src"]` and
+    // `surname-reference-paths = ["src"]`) are walked once, while preserving the original resolved
+    // path so path-based exclusions remain anchored to symlinked project roots.
+    let mut roots: BTreeMap<PathBuf, (PathBuf, ReferenceExtractFlags)> = BTreeMap::new();
     for path in &references.title_acronym_paths {
         let resolved = resolve_reference_entry_path(project_root, path);
         let key = canonical_or_lexical(&resolved);
-        roots.entry(key).or_default().acronyms = true;
+        roots
+            .entry(key)
+            .or_insert_with(|| (resolved, ReferenceExtractFlags::default()))
+            .1
+            .acronyms = true;
     }
     for path in &references.surname_reference_paths {
         let resolved = resolve_reference_entry_path(project_root, path);
         let key = canonical_or_lexical(&resolved);
-        roots.entry(key).or_default().surnames = true;
+        roots
+            .entry(key)
+            .or_insert_with(|| (resolved, ReferenceExtractFlags::default()))
+            .1
+            .surnames = true;
     }
 
     let mut files: BTreeMap<PathBuf, ReferenceExtractFlags> = BTreeMap::new();
-    for (root, flags) in roots {
-        for file in collect_reference_python_files(&root, config) {
+    for (_, (walk_root, flags)) in roots {
+        for file in collect_reference_python_files(&walk_root, config) {
             let entry = files.entry(file).or_default();
             entry.acronyms |= flags.acronyms;
             entry.surnames |= flags.surnames;
@@ -475,9 +484,10 @@ fn split_reference_entries(lines: &[&str]) -> Vec<ReferenceEntry> {
         .min()
         .unwrap_or(0);
 
-    // Enter marked mode only when the first non-empty line is a marker (including right-aligned
-    // lists like ` 8.` / ` 9.` / `10.` or ` .. [9]` / `.. [10]`), or when the second non-empty
-    // line is a marker immediately following a plain introductory prose line (no quote or year).
+    // Enter marked mode when:
+    // 1. The first non-empty line is a marker (handling right-aligned lists like ` 8.`/`10.`),
+    // 2. The second non-empty line is a marker after a plain intro line (no quote, year, or author),
+    // 3. Any line at `base_indent` starts with a marker (handling multi-line or dated intros).
     let first_trimmed = first.trim();
     let first_marker_indent = if starts_with_ref_marker(first_trimmed) {
         Some(leading_indent(first))
@@ -485,8 +495,18 @@ fn split_reference_entries(lines: &[&str]) -> Vec<ReferenceEntry> {
         && starts_with_ref_marker(second_line.trim())
         && !first_trimmed.contains(['"', '\u{201C}'])
         && !contains_bibliography_year(first_trimmed)
+        && parse_first_author_surname(&ReferenceEntry {
+            marked: false,
+            text: first_trimmed.to_owned(),
+        })
+        .is_none()
     {
         Some(leading_indent(second_line))
+    } else if lines
+        .iter()
+        .any(|line| leading_indent(line) == base_indent && starts_with_ref_marker(line.trim()))
+    {
+        Some(base_indent)
     } else {
         None
     };
@@ -637,7 +657,7 @@ fn parse_leading_title_acronym(title: &str) -> Option<String> {
         .as_bytes()
         .windows(2)
         .any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase());
-    if !has_consecutive_upper && !is_all_caps_alnum_acronym(token) {
+    if !has_consecutive_upper && !token.split('-').any(is_all_caps_alnum_acronym) {
         return None;
     }
     // Reject titlecase + Roman numeral tokens such as `"Part-II:"` while allowing `"Auto-ARIMA:"`.
@@ -946,18 +966,27 @@ fn has_valid_author_tail(after: &str, full_entry: &str, marked: bool) -> bool {
     {
         return true;
     }
-    // `Smith and Jones (2020)` / `Box & Jenkins (1976)`: require capitalized co-author and a year.
+    // `Smith and Jones (2020)` / `Box & Jenkins (1976)`: require capitalized co-author followed by
+    // an author boundary (comma, year, `et al.`, or initials) so prose titles like
+    // `Data and Methods for Regional Weather Forecasting (2020)` are rejected.
     if let Some(coauthor) = rest
         .strip_prefix("and ")
         .or_else(|| rest.strip_prefix("& "))
     {
         let coauthor = skip_nobiliary_particles(skip_leading_initials(coauthor.trim_start()));
-        let first_word = coauthor
-            .split(|c: char| !c.is_alphabetic() && !matches!(c, '-' | '\'' | '\u{2019}'))
-            .next()
-            .unwrap_or("");
-        return is_capitalized_name_word(first_word)
-            && (marked || contains_bibliography_year(full_entry));
+        let (coauthor_word, coauthor_tail) = take_name_word(coauthor);
+        if !is_capitalized_name_word(coauthor_word) || is_non_surname_lead(coauthor_word) {
+            return false;
+        }
+        let tail_trimmed = coauthor_tail.trim_start();
+        let valid_coauthor_end = coauthor_tail.starts_with(',')
+            || (coauthor_tail.starts_with([' ', '\t'])
+                && (starts_with_parenthesized_year(tail_trimmed)
+                    || starts_with_bare_year_delimited(tail_trimmed)
+                    || tail_trimmed.starts_with("et al.")
+                    || split_first_token(tail_trimmed)
+                        .is_some_and(|(tok, _)| is_initial_token(tok))));
+        return valid_coauthor_end && (marked || contains_bibliography_year(full_entry));
     }
     false
 }
@@ -1049,6 +1078,7 @@ fn parse_first_author_surname(entry: &ReferenceEntry) -> Option<String> {
         }
 
         // Accept `Given Surname, <coauthor with initial>` (`Kasun Bandara, Rob J. Hyndman (2021)`)
+        // or `Given Surname and/& <coauthor with initial>` (`John Smith and Jane P. Parker (2020)`)
         // while rejecting plain titles/organizations (`Deep Learning, Goodfellow et al.`,
         // `Time Series and Panel Data (2015)`, `World Health Organization (2020)`,
         // `European Central Bank (2020)`).
@@ -1057,8 +1087,11 @@ fn parse_first_author_surname(entry: &ReferenceEntry) -> Option<String> {
         if !second_word.is_empty()
             && is_capitalized_name_word(second_word)
             && !is_non_surname_lead(second_word)
-            && let Some(after_comma) = after_second.strip_prefix(',')
-            && has_initial_before_title_or_year(after_comma)
+            && let Some(coauthor_rest) = after_second
+                .strip_prefix(',')
+                .or_else(|| after_second.trim_start().strip_prefix("and "))
+                .or_else(|| after_second.trim_start().strip_prefix("& "))
+            && has_initial_before_title_or_year(coauthor_rest)
         {
             let folded = fold_ascii_letters(second_word);
             return (folded.len() >= 4).then_some(folded);
@@ -1225,15 +1258,19 @@ mod tests {
             r#".. [3] Chen (2016). "XGBoost: A Scalable System.""#,
             r#".. [4] Hyndman (2008). "Auto-ARIMA: Automatic Forecasting.""#,
             r#".. [5] LeDell (2020). "H2O: Scalable Machine Learning.""#,
-            r#".. [6] Hyndman (2021). "Forecasting: Principles and Practice.""#,
-            r#".. [7] Anon (2022). "Part-II: Not an acronym.""#,
-            r#".. [8] Anon (2022). "Part2B: Not an acronym.""#,
+            r#".. [6] LeDell (2021). "Auto-H2O: Automated ML.""#,
+            r#".. [7] Hyndman (2021). "Forecasting: Principles and Practice.""#,
+            r#".. [8] Anon (2022). "Part-II: Not an acronym.""#,
+            r#".. [9] Anon (2022). "Part2B: Not an acronym.""#,
         ]);
         let mut acronyms = Vec::new();
         for entry in &entries {
             extract_title_acronyms(entry, &mut |w| acronyms.push(w));
         }
-        assert_eq!(acronyms, vec!["mstl", "xgboost", "autoarima", "h2o"]);
+        assert_eq!(
+            acronyms,
+            vec!["mstl", "xgboost", "autoarima", "h2o", "autoh2o"]
+        );
 
         // Marked section with multiline `.. [1]`, NFD accents, and common author formats.
         let marked_entries = split_reference_entries(&[
@@ -1251,11 +1288,13 @@ mod tests {
             ".. [8] Smith, et al. (2020). \"Comma et al.\"",
             ".. [9] John P. Smith (2020). \"Middle initial.\"",
             ".. [10] Rob J. Hyndman (2021). \"Short given + initial.\"",
-            ".. [11] Deep Learning, Goodfellow et al. (2016).",
-            ".. [12] Time Series Analysis, Box and Jenkins (1976).",
-            ".. [13] Time Series and Panel Data (2015).",
-            ".. [14] Deep Learning and Neural Networks for Image Classification (2020).",
-            ".. [15] European Central Bank (2020). \"Report.\"",
+            ".. [11] John Smith and Jane P. Parker (2020). \"Coauthor initial.\"",
+            ".. [12] Data and Methods for Regional Weather Forecasting (2020).",
+            ".. [13] Deep Learning, Goodfellow et al. (2016).",
+            ".. [14] Time Series Analysis, Box and Jenkins (1976).",
+            ".. [15] Time Series and Panel Data (2015).",
+            ".. [16] Deep Learning and Neural Networks for Image Classification (2020).",
+            ".. [17] European Central Bank (2020). \"Report.\"",
         ]);
         let marked_surnames: Vec<String> = marked_entries
             .iter()
@@ -1273,6 +1312,7 @@ mod tests {
                 "smith",
                 "smith",
                 "hyndman",
+                "smith",
             ]
         );
     }
@@ -1346,6 +1386,70 @@ mod tests {
             extract_title_acronyms(entry, &mut |w| unmarked_acronyms.push(w));
         }
         assert_eq!(unmarked_acronyms, vec!["mstl"]);
+
+        // Multi-line/dated intro before base-indent `.. [1]` enters marked mode, while an
+        // unmarked author line before indented `37. Springer.` stays unmarked.
+        let multiline_intro = split_reference_entries(&[
+            "See Hyndman (2021) for an overview.",
+            "The \"classic\" papers:",
+            ".. [1] Bandara, K. (2021). \"MSTL: A Seasonal Model.\"",
+        ]);
+        assert_eq!(
+            multiline_intro
+                .iter()
+                .filter_map(parse_first_author_surname)
+                .collect::<Vec<_>>(),
+            vec!["bandara"]
+        );
+
+        let author_before_indented_num = split_reference_entries(&[
+            "Smith, J. Journal of Testing, vol.",
+            "   37. Springer.",
+            "Cleveland, R. B. (1990). \"STL: ...\"",
+        ]);
+        assert_eq!(
+            author_before_indented_num
+                .iter()
+                .filter_map(parse_first_author_surname)
+                .collect::<Vec<_>>(),
+            vec!["smith", "cleveland"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_reference_root_preserves_project_relative_excludes() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = std::env::temp_dir().join(format!("xpx-ref-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let proj = tmp.join("proj");
+        let real_lib = tmp.join("real_lib");
+        fs::create_dir_all(&proj).expect("create proj");
+        fs::create_dir_all(real_lib.join("vendor")).expect("create vendor");
+        fs::write(
+            real_lib.join("vendor/skip.py"),
+            "\"\"\"Doc.\n\nReferences\n----------\nCleveland, R. B. (1990).\n\"\"\"\n",
+        )
+        .expect("write skip.py");
+        fs::write(
+            real_lib.join("keep.py"),
+            "\"\"\"Doc.\n\nReferences\n----------\nHyndman, R. J. (2008).\n\"\"\"\n",
+        )
+        .expect("write keep.py");
+        symlink(&real_lib, proj.join("lib")).expect("symlink lib");
+
+        let cfg = Config::parse_xpx_toml(
+            "extend-exclude = [\"lib/vendor\"]\n[references]\nsurname-reference-paths = [\"lib\"]\n",
+            &proj,
+            None,
+        )
+        .expect("valid config");
+        let refs = cfg.collected_references();
+        assert!(refs.matches_name("hyndman_rate"));
+        assert!(!refs.matches_name("cleveland_rate"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

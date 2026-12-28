@@ -418,9 +418,26 @@ fn is_typing_literal(checker: &Checker<'_>, expr: &Expr) -> bool {
         return false;
     }
     match expr {
-        Expr::Name(name) if name.id == "Literal" => checker.semantic().resolve_name(name).is_none(),
+        Expr::Name(name) if name.id == "Literal" => {
+            checker.semantic().resolve_name(name).is_none()
+                && checker
+                    .semantic()
+                    .lookup_symbol(name.id.as_str())
+                    .binding_id()
+                    .is_none()
+        }
         Expr::Attribute(attr) if attr.attr.as_str() == "Literal" => {
-            matches!(attr.value.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "typing" | "typing_extensions") && checker.semantic().resolve_name(n).is_none())
+            matches!(
+                attr.value.as_ref(),
+                Expr::Name(n)
+                    if matches!(n.id.as_str(), "typing" | "typing_extensions")
+                        && checker.semantic().resolve_name(n).is_none()
+                        && checker
+                            .semantic()
+                            .lookup_symbol(n.id.as_str())
+                            .binding_id()
+                            .is_none()
+            )
         }
         _ => false,
     }

@@ -1860,4 +1860,18 @@ def outer():
         "{:?}",
         compat_res.diagnostics
     );
+
+    // Postponed annotation where `Literal` is bound later to an unrelated object must not match.
+    let postponed_lit = "from __future__ import annotations\ndef f(x: Literal['webel']) -> None:\n    pass\nclass Literal:\n    pass\n";
+    let post_res = xpx::check_source_with_config(
+        postponed_lit,
+        Path::new("/proj/src/postponed.py"),
+        &rule_set,
+        &reg_cfg,
+    );
+    assert!(
+        post_res.diagnostics.is_empty(),
+        "{:?}",
+        post_res.diagnostics
+    );
 }

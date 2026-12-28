@@ -320,20 +320,6 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
     check_cached_source(path, Cow::Owned(initial_source), None, options)
 }
 
-#[cfg(test)]
-fn run_fix_loop<F>(
-    current_source: String,
-    path: &Path,
-    unsafe_fixes: bool,
-    mut check: F,
-) -> (String, FileCheckResult)
-where
-    F: FnMut(&str) -> FileCheckResult,
-{
-    let initial = check(&current_source);
-    run_fix_loop_with_initial(current_source, initial, path, unsafe_fixes, check)
-}
-
 fn run_fix_loop_with_initial<F>(
     mut current_source: String,
     mut result: FileCheckResult,
@@ -873,6 +859,19 @@ fn precollect_overlapping_references(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_fix_loop<F>(
+        current_source: String,
+        path: &Path,
+        unsafe_fixes: bool,
+        mut check: F,
+    ) -> (String, FileCheckResult)
+    where
+        F: FnMut(&str) -> FileCheckResult,
+    {
+        let initial = check(&current_source);
+        run_fix_loop_with_initial(current_source, initial, path, unsafe_fixes, check)
+    }
 
     #[test]
     fn reports_syntax_error_with_location() {
