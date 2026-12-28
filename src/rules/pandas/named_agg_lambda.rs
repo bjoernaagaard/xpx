@@ -78,7 +78,7 @@ fn named_reduction<'a>(
     let is_parameter = |expr: &'a Expr| value.is_parameter(expr);
     if !value.mentions_parameter(reduced)
         || !is_elementwise(checker, reduced, value, &is_parameter)
-        || has_comment(checker, lambda.range())
+        || has_comment(checker, pair.range())
     {
         return None;
     }

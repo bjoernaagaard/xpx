@@ -6733,3 +6733,38 @@ fn tz_localize_without_dst() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn audit8a_pandas_regressions() {
+    // P1 #1: read-then-head skips starred args and withholds fix on generator args and parenthesized .head/.iloc.
+    assert_clean("read-then-head", "pd.read_csv(path).head(*n)");
+    for line in [
+        "pd.read_csv(path).head(x for x in xs)",
+        "(pd.read_csv(path).head)(10)",
+        "(pd.read_csv(path).iloc)[:10]",
+    ] {
+        assert_manual("read-then-head", line);
+    }
+
+    // P1 #2: reassign-ladder withholds fix when parenthesized multiline receiver holds a comment.
+    assert_manual(
+        "reassign-ladder",
+        "df = df.dropna()\ndf = (\n    df  # keep note\n).rename(columns={'a': 'b'})\ndf = df.sort_values('b')",
+    );
+
+    // P1 #3: named-agg-lambda withholds fix when comment appears inside pair tuple outside lambda.
+    assert_manual(
+        "named-agg-lambda",
+        "df.groupby('k').agg(share=('load',  # keep\n    lambda v: (v <= 1).mean()))",
+    );
+
+    // P1 #4: read-parquet-then-filter skips f-string column referencing df and withholds fix on *paths.
+    assert_clean(
+        "read-parquet-then-filter",
+        "df = pd.read_parquet(path)\ndf = df[df[f\"{df.columns[0]}\"] >= 900_000]",
+    );
+    assert_manual(
+        "read-parquet-then-filter",
+        "df = pd.read_parquet(*paths)\ndf = df[df['id'] >= 900_000]",
+    );
+}

@@ -7,7 +7,7 @@ use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
     add_argument, is_integer_literal, is_pandas_function, last_argument_end, lists_every_argument,
-    range_in_parent, value_range,
+    method_suffix_range, range_in_parent, value_range,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -31,31 +31,37 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     };
     let arguments = &call.arguments;
-    let (rows, message) = if arguments.is_empty() {
+    let (rows, can_fix_arg, message) = if arguments.is_empty() {
         (
             "5",
+            true,
             format!(
                 "This reads and parses the whole file and keeps the first 5 rows. Write {}.",
                 with_nrows(checker, read, "5")
             ),
         )
     } else {
-        let Some(rows) = arguments
+        let Some(rows_expr) = arguments
             .find_argument_value("n", 0)
             .filter(|rows| arguments.len() == 1 && !is_negative(rows))
         else {
             return;
         };
-        let rows = checker.slice(range_in_parent(checker, rows, arguments.into()));
+        let valid_kw_value = !rows_expr.is_starred_expr()
+            && !matches!(rows_expr, Expr::Generator(g) if !g.parenthesized);
+        let rows = checker.slice(range_in_parent(checker, rows_expr, arguments.into()));
         (
             rows,
+            valid_kw_value,
             format!(
                 "This reads and parses the whole file and keeps {rows} rows. Pass nrows={rows} to \
                  read_csv."
             ),
         )
     };
-    let fix = stop_after(checker, head, read, rows, call.end());
+    let fix = (can_fix_arg && method_suffix_range(checker, call).is_some())
+        .then(|| stop_after(checker, head, read, rows, call.end()))
+        .flatten();
     checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
 }
 
@@ -84,12 +90,16 @@ pub fn check_subscript<'a>(checker: &mut Checker<'a>, subscript: &'a ExprSubscri
     };
     let (message, fix) = if is_integer_literal(rows) {
         let rows = checker.slice(rows.as_ref());
+        let unparenthesized =
+            range_in_parent(checker, &subscript.value, subscript.into()) == subscript.value.range();
         (
             format!(
                 "This reads and parses the whole file and keeps the first {rows} rows. Write {}.",
                 with_nrows(checker, read, rows)
             ),
-            stop_after(checker, iloc, read, rows, subscript.end()),
+            unparenthesized
+                .then(|| stop_after(checker, iloc, read, rows, subscript.end()))
+                .flatten(),
         )
     } else {
         (

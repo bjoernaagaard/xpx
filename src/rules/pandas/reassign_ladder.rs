@@ -7,7 +7,9 @@ use ruff_text_size::{Ranged, TextRange};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{enclosing_suite, is_name, mentions_name, method_suffix_range, value_range};
+use super::{
+    enclosing_suite, has_comment, is_name, mentions_name, method_suffix_range, value_range,
+};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/reassign-ladder",
@@ -230,10 +232,13 @@ fn one_chain(checker: &Checker<'_>, steps: &[Step<'_>]) -> Option<Fix> {
             }
         }
         let receiver = TextRange::new(step.statement.start(), value_range(checker, attr).end());
+        if has_comment(checker, receiver) {
+            return None;
+        }
         edits.push(Edit::range_replacement(unit.to_string(), receiver));
         end = step.statement.end();
     }
-    for step in steps {
+    for (idx, step) in steps.iter().enumerate() {
         // Without this the value or the method is in parentheses of its own.
         if step.call.end() != step.statement.end()
             || method_suffix_range(checker, step.call).is_none()
@@ -243,7 +248,13 @@ fn one_chain(checker: &Checker<'_>, steps: &[Step<'_>]) -> Option<Fix> {
         {
             return None;
         }
-        for token in checker.tokens().in_range(step.call.range()) {
+        let scan_range = if idx == 0 {
+            step.call.range()
+        } else {
+            let attr = step.call.func.as_attribute_expr()?;
+            TextRange::new(value_range(checker, attr).end(), step.call.end())
+        };
+        for token in checker.tokens().in_range(scan_range) {
             let is_blank = source[usize::from(token.end())..].starts_with(['\n', '\r']);
             if token.kind() == TokenKind::NonLogicalNewline && !is_blank {
                 edits.push(Edit::insertion(unit.to_string(), token.end()));

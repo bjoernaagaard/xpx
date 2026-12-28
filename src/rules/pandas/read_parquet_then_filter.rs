@@ -8,7 +8,7 @@ use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
     add_argument, enclosing_suite, is_integer_literal, is_pandas_function, is_value_comparison,
-    mentions, method_call, single_index,
+    lists_every_argument, mentions, method_call, single_index,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -109,6 +109,7 @@ impl<'a> RowFilter<'a> {
         (is_same(filtered, frame)
             && is_same(source, frame)
             && matches!(column, Expr::StringLiteral(_) | Expr::FString(_))
+            && !mentions(column, filtered)
             && !mentions(value, filtered))
         .then_some(Self {
             frame,
@@ -143,7 +144,9 @@ fn read_into<'a>(checker: &Checker<'a>, statement: &'a Stmt, frame: &Expr) -> Op
 
 /// Returns `true` for a read that gets a path and nothing else.
 fn is_plain_read(read: &ExprCall) -> bool {
-    read.arguments.len() == 1 && read.arguments.find_argument_value("path", 0).is_some()
+    read.arguments.len() == 1
+        && lists_every_argument(&read.arguments)
+        && read.arguments.find_argument_value("path", 0).is_some()
 }
 
 fn pass_filter(
