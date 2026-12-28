@@ -678,3 +678,25 @@ precision_score(y_pred, y_val_pred)
     assert!(output.contains("log_loss(labels, m.predict_proba(X)[:, 1], normalize=True)"));
     assert_eq!(marked(rule, &output), [] as [&str; 0]);
 }
+
+#[test]
+fn group_splitters_require_groups_unless_arguments_can_provide_them() {
+    let source = "
+from sklearn.model_selection import GridSearchCV, GroupKFold, cross_validate
+from sklearn.feature_selection import RFECV
+search = GridSearchCV(model, grid, cv=GroupKFold(n_splits=5))
+search.fit(X, y)
+selector = RFECV(model, cv=GroupKFold())
+selector.fit(X)
+splitter = GroupKFold()
+splitter.split(X)
+splitter.split(X, *labels)
+cross_validate(est, X, y, cv=splitter, params=kwargs)
+cross_validate(est, X, y, cv=splitter, **kwargs)
+search.fit(X, y, groups=patient_id)
+";
+    assert_eq!(
+        marked("missing-groups", source),
+        ["search.fit(X, y)", "selector.fit(X)", "splitter.split(X)"]
+    );
+}
