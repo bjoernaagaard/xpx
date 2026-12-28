@@ -19,6 +19,7 @@ mod positional_problem_bounds;
 mod removed_in_pymoo;
 mod removed_modules;
 mod removed_names;
+mod reused_algorithm_without_copy;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{any_over_body, any_over_expr, is_const_false};
@@ -56,6 +57,7 @@ pub const RULES: &[&RuleMeta] = &[
     &objectives_stacked_by_row::RULE,
     &positional_problem_bounds::RULE,
     &removed_in_pymoo::RULE,
+    &reused_algorithm_without_copy::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
     "pymoo/constraint-not-declared",
@@ -163,11 +165,7 @@ fn check_pymoo_call(checker: &mut Checker<'_>, call: &ExprCall) {
         ] if checker.is_rule_enabled(&indicator_normalize_ignored::RULE) => {
             indicator_normalize_ignored::check(checker, call);
         }
-        ["pymoo", "optimize", "minimize"]
-            if checker.is_rule_enabled(&minimize_ignored_keyword::RULE) =>
-        {
-            minimize_ignored_keyword::check(checker, call);
-        }
+        ["pymoo", "optimize", "minimize"] => check_minimize(checker, call),
         ["pymoo", "algorithms", .., "MOEAD" | "ParallelMOEAD"]
             if checker.is_rule_enabled(&moead_arguments::RULE) =>
         {
@@ -183,6 +181,16 @@ fn check_pymoo_call(checker: &mut Checker<'_>, call: &ExprCall) {
             mutation_prob_per_individual::check(checker, call);
         }
         _ => {}
+    }
+}
+
+/// Check a call of `pymoo.optimize.minimize`.
+fn check_minimize(checker: &mut Checker<'_>, call: &ExprCall) {
+    if checker.is_rule_enabled(&minimize_ignored_keyword::RULE) {
+        minimize_ignored_keyword::check(checker, call);
+    }
+    if checker.is_rule_enabled(&reused_algorithm_without_copy::RULE) {
+        reused_algorithm_without_copy::check(checker, call);
     }
 }
 

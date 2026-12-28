@@ -1342,3 +1342,72 @@ fn positional_problem_bounds_fixes() {
     sources.push(problem("Other", init, "pass"));
     assert_silent(rule, &sources);
 }
+
+const IN_PLACE: &str = "minimize(p, a, seed=1, copy_algorithm=False)";
+
+fn runs(body: &str) -> String {
+    let body = body.replace("RUN", IN_PLACE);
+    format!("from pymoo.optimize import minimize\na = NSGA2()\n{body}\n")
+}
+
+#[test]
+fn reused_algorithm_without_copy_forms() {
+    let rule = "reused-algorithm-without-copy";
+    for (body, message) in [
+        ("x = RUN\ny = RUN.F", "a already ran"),
+        (
+            "RUN\nif x:\n    a = NSGA2()\nRUN\nprint(1)\nRUN",
+            "a already",
+        ),
+        ("for p in ps:\n    out.append(RUN)", "This loop runs a"),
+        ("while RUN.F.min() > 1:\n    pass", "This loop runs a"),
+        (
+            "for a in algorithms:\n    for p in ps:\n        x = RUN",
+            "This loop runs a",
+        ),
+        (
+            "for p in ps:\n    if x:\n        y = RUN",
+            "This loop runs a",
+        ),
+        (
+            "def f(a):\n    for p in ps:\n        x = RUN\n        [a for a in x]",
+            "This loop runs a",
+        ),
+    ] {
+        let source = runs(body);
+        let diagnostics = check(rule, &source);
+        assert_eq!(spans(rule, &source), ["copy_algorithm=False"], "{body}");
+        assert!(diagnostics[0].message.starts_with(message), "{body}");
+        let start = usize::from(diagnostics[0].range.start());
+        let (before, after) = source.split_at(start);
+        let result = fix(rule, &source);
+        assert_eq!(
+            result,
+            format!("{before}{}", after.replacen("False", "True", 1))
+        );
+        assert_silent(rule, &[result]);
+    }
+    let silent = [
+        "x = RUN\na = NSGA2()\ny = RUN",
+        "x = RUN\nif x:\n    a = NSGA2()\ny = RUN",
+        "x = RUN\na.termination = MaximumGenerationTermination(20)\ny = RUN",
+        "x = RUN\ny = minimize(p, b, copy_algorithm=False)",
+        "x = minimize(p, a)\ny = RUN",
+        "x = RUN\ny = minimize(p, a, copy_algorithm=True)",
+        "x = RUN\ndef f(a):\n    return RUN",
+        "x = [RUN for a in xs]\ny = [RUN for a in ys]",
+        "x = [RUN for a in xs]\ny = RUN",
+        "for a in algorithms:\n    x = RUN",
+        "for p, a in runs:\n    x = RUN",
+        "for p in ps:\n    a = NSGA2()\n    x = RUN",
+        "for p in ps:\n    x = minimize(p, NSGA2(), copy_algorithm=False)",
+        "for p in ps:\n    if (a := build(p)):\n        x = RUN",
+        "for x in RUN.X:\n    pass",
+        "for p in ps:\n    pass\nelse:\n    x = RUN",
+        "for p in ps:\n    def f(a):\n        return RUN",
+        "def f(a):\n    for p in ps:\n        return RUN",
+        "from scipy.optimize import minimize\nfor p in ps:\n    x = RUN",
+    ]
+    .map(runs);
+    assert_silent(rule, &silent);
+}
