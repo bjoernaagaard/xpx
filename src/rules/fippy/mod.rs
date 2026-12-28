@@ -1,11 +1,12 @@
+pub mod scalar_loss_function;
 pub mod shapley_parallel_n_jobs;
 
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&shapley_parallel_n_jobs::RULE];
+pub const RULES: &[&RuleMeta] = &[&scalar_loss_function::RULE, &shapley_parallel_n_jobs::RULE];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -19,6 +20,11 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if is_fippy_explainer_call(checker, call) {
+        scalar_loss_function::check(checker, call);
+        return;
+    }
+
     if let Expr::Attribute(attr) = call.func.as_ref()
         && attr.attr.as_str() == "shapley"
     {
@@ -28,3 +34,21 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
+
+pub(crate) fn is_fippy_explainer_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
+    if !checker.resolves_unambiguously_to_module(&call.func, "fippy") {
+        return false;
+    }
+    checker
+        .semantic()
+        .resolve_qualified_name(&call.func)
+        .is_some_and(|qname| matches!(qname.segments(), ["fippy", .., "Explainer"]))
+}
+
+/// Returns the positional argument at `index` unless an earlier starred argument shifts positions.
+pub(crate) fn positional_arg(args: &Arguments, index: usize) -> Option<&Expr> {
+    if args.args.iter().take(index + 1).any(Expr::is_starred_expr) {
+        return None;
+    }
+    args.args.get(index)
+}

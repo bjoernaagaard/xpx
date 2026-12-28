@@ -34,3 +34,29 @@ def run(explainer, X_val, y_val):
     ));
     assert!(check("shapley-parallel-n-jobs", &fixed).is_empty());
 }
+
+#[test]
+fn scalar_loss_function_rewrites_mse_mae_and_flags_other_metrics() {
+    let source = r"from fippy import Explainer
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+
+def build(model, X_train):
+    a = Explainer(model.predict, X_train, loss=mean_absolute_error)
+    b = Explainer(model.predict, X_train, mean_squared_error)
+    c = Explainer(model.predict, X_train, loss=r2_score)
+    return a, b, c
+";
+    let diags = check("scalar-loss-function", source);
+    assert_eq!(diags.len(), 3);
+    assert!(diags[0].fix.is_some());
+    assert!(diags[1].fix.is_some());
+    assert!(diags[2].fix.is_none());
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 2);
+    assert!(fixed.contains("import fippy\n"));
+    assert!(fixed.contains("loss=fippy.losses.absolute_error)"));
+    assert!(fixed.contains("X_train, fippy.losses.squared_error)"));
+    // Only the non-fixable r2_score diagnostic should remain.
+    assert_eq!(check("scalar-loss-function", &fixed).len(), 1);
+}
