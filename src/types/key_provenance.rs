@@ -8,13 +8,11 @@
 use std::cell::Cell;
 
 use ruff_python_ast as ast;
-use ruff_python_ast::helpers::any_over_expr;
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_core::definition::Definition;
 
 use crate::types::facts::{FileFacts, ObjectLibrary};
 use crate::types::provenance::has_star_or_kw_spread;
-use crate::types::provider::{ProbeId, TypeProvider};
 
 /// Upper bound on expressions visited for one join.
 const MAX_PROOF_STEPS: usize = 128;
@@ -366,7 +364,14 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         match self.library {
             ObjectLibrary::Pandas => match method {
                 "drop_duplicates" => columns && self.deduplicates(receiver, arguments, query),
-                "assign" => writes_no_key(arguments, query) && self.is_unique(receiver, query),
+                // A `Series` from another frame adds rows without a key to an empty frame.
+                "assign" => {
+                    writes_no_key(arguments, query)
+                        && arguments.keywords.iter().all(|keyword| {
+                            keyword.value.is_lambda_expr() || self.facts.is_scalar(&keyword.value)
+                        })
+                        && self.is_unique(receiver, query)
+                }
                 "reset_index" => self.reset_index_is_unique(receiver, arguments, query),
                 "drop" | "dropna" => {
                     self.drops_no_key(arguments, query) && self.is_unique(receiver, query)
@@ -622,16 +627,10 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         }
         match expr {
             ast::Expr::Compare(compare) => {
-                // `r.values` and `r` itself have two dimensions, and so has their comparison.
+                // A comparison with a frame or a two-dimensional array is not a row filter.
                 let has_one_dimension = |operand: &ast::Expr| {
                     let base = method_call(operand).map_or(operand, |(receiver, _, _)| receiver);
-                    is_column(base, frame_name)
-                        || !(any_over_expr(operand, |part| is_name(part, frame_name))
-                            || self
-                                .facts
-                                .provider()
-                                .matches_probe(operand, ProbeId::PandasDataFrame)
-                                .matched)
+                    is_column(base, frame_name) || self.facts.is_scalar(operand)
                 };
                 compare.operands.iter().any(|e| is_column(e, frame_name))
                     && compare.operands.iter().all(has_one_dimension)

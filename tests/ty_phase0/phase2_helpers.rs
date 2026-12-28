@@ -181,7 +181,7 @@ fn pandas_key_proofs_accept_sound_producers_and_preservers() {
             "r = b.groupby('k', as_index=False).agg({'v': ['sum', 'max'], 'w': lambda s: s.iloc[0]})\na.merge(r, on='k', how='left')",
             "if b.duplicated('k').any():\n    raise ValueError\nelse:\n    print(b)\na.merge(b, on='k', how='left')",
             "r = b.groupby('k', as_index=False).agg({'v': sum, 'w': 'max'})\na.merge(r, on='k', how='left')",
-            "r = b.drop_duplicates('k')\nr = r[(r['v'] > r['v'].mean()) | (r.w == flag)]\na.merge(r, on='k', how='left')",
+            "low = 3\nr = b.drop_duplicates('k')\nr = r[(r['v'] > r['v'].mean()) | (r.w == low)]\na.merge(r, on='k', how='left')",
             "for x in items:\n    assert b['k'].is_unique\n    x.merge(b, on='k', how='left')\n    b = f(x)",
             // Both branches prove the key.
             "if flag:\n    r = b.drop_duplicates('k')\nelse:\n    r = c.drop_duplicates('k')\na.merge(r, on='k', how='left')",
@@ -226,6 +226,7 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "r = b.drop_duplicates('k')\nmask = r['v'] > 0\nmask[:] = f\na.merge(r[mask], on='k', how='left')",
             "r = b.drop_duplicates('k')\nr = r[r.values > r.v.values]\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nr = r[r.v.values > c.values]\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nr = r[r.v > c]\na.merge(r, on='k', how='left')",
             // A dropped key can come back from an index of the same name.
             "r = b.drop_duplicates('k').drop(columns='k').reset_index()\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k').dropna(axis=1).reset_index()\na.merge(r, on='k', how='left')",
@@ -236,6 +237,7 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "r = b.drop_duplicates('k')[['v']]\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates(f)\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k', **f)\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k').assign(v=c.v)\na.merge(r, on='k', how='left')",
             // Writes through every path that ty does not report as a rebinding.
             "r = b.drop_duplicates('k')\nr.loc[0, 'k'] = 1\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nr.k = 1\na.merge(r, on='k', how='left')",
@@ -259,11 +261,13 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "r = b.drop_duplicates('k')\ndef get():\n    return r\nget()['k'] = 1\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nlater = lambda r=r: r.update(c)\nlater()\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nr['k'].replace(1, 2, inplace=True)\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nr['k'].update(c['k'])\na.merge(r, on='k', how='left')",
             // Control flow.
             "r = b.drop_duplicates('k')\nfor x in items:\n    a.merge(r, on='k', how='left')\n    f(r)",
             "for x in items:\n    if x:\n        r = x.drop_duplicates('k')\n    a.merge(r, on='k', how='left')\n    r['k'] = 1",
             "r = b\nfor x in items:\n    a.merge(r, on='k', how='left')\n    r = x.drop_duplicates('k')",
             "r = b.drop_duplicates('k')\ntry:\n    r['k'] = 1\nexcept KeyError:\n    a.merge(r, on='k', how='left')",
+            "for x in items:\n    if x:\n        r['k'] = 1\n    else:\n        r = b.drop_duplicates('k')\na.merge(r, on='k', how='left')",
             // Guards that do not hold at the join.
             "if flag:\n    assert b['k'].is_unique\na.merge(b, on='k', how='left')",
             "try:\n    assert b['k'].is_unique\nexcept AssertionError:\n    pass\na.merge(b, on='k', how='left')",
@@ -534,6 +538,7 @@ def case(any_: Any, unknown, bare: np.ndarray, anydtype: NDArray[Any], ints: NDA
         ("a = np.ones((2, 3))\nb = np.ones((2, 4))", "a + b"),
         ("a = np.ones((2, 3))\nb = np.ones((2, 5))", "a @ b.T"),
         ("a = np.ones((2, 3))", "a @ np.ones(2)"),
+        ("a = np.ones(3)", "a @ np.ones(2)"),
         ("rng = np.random.default_rng()", "np.array(rng.random(3))"),
         ("def make(): return np.ones(3)", "make() + 1"),
         ("", "np.full(3, float(input()))"),
@@ -844,6 +849,7 @@ fn plotting_backend_distinguishes_plotly_from_other_values() {
             "pd.options.plotting.backend = 'matplotlib'\npd.options.plotting.backend += name",
             Unknown,
         ),
+        ("_ = pd.set_option('plotting.backend', 'plotly')", Plotly),
         // The last write wins.
         (
             "pd.options.plotting.backend = 'plotly'\npd.options.plotting.backend = 'matplotlib'",

@@ -29,7 +29,7 @@ pub enum ImportWalkStatus {
     #[default]
     Complete,
     /// Traversal stopped early or could not inspect a reachable import due to module cap,
-    /// unreadable file, syntax error, unresolved relative import, or class-body import.
+    /// unreadable file, syntax error, or unresolved relative import.
     Incomplete,
 }
 
@@ -539,6 +539,7 @@ impl<'ast> SummaryWalker<'_, 'ast> {
             ast::Stmt::ImportFrom(import) => self.walk_import_from(import, when),
             ast::Stmt::Assign(assign) => {
                 self.unbind_names_in_expr(&assign.value);
+                self.walk_option_calls(&assign.value, when);
                 for target in &assign.targets {
                     self.assign(target, &assign.value, when);
                 }
@@ -551,7 +552,7 @@ impl<'ast> SummaryWalker<'_, 'ast> {
             }
             ast::Stmt::Expr(statement) => {
                 self.unbind_names_in_expr(&statement.value);
-                self.walk_expression_statement(&statement.value, when);
+                self.walk_option_calls(&statement.value, when);
             }
             ast::Stmt::AugAssign(assign) if assign.target.is_attribute_expr() => {
                 self.unbind_names_in_expr(&assign.value);
@@ -597,18 +598,19 @@ impl<'ast> SummaryWalker<'_, 'ast> {
         }
     }
 
-    /// Finds option calls in an expression statement, such as `flag and pd.set_option(...)`.
-    fn walk_expression_statement(&mut self, expr: &'ast ast::Expr, when: Execution) {
+    /// Finds option calls whose result a statement drops or stores, such as
+    /// `flag and pd.set_option(...)`.
+    fn walk_option_calls(&mut self, expr: &'ast ast::Expr, when: Execution) {
         match expr {
             ast::Expr::Call(call) => self.walk_option_call(call, when),
             ast::Expr::BoolOp(bool_op) => {
                 for value in &bool_op.values {
-                    self.walk_expression_statement(value, when.conditional());
+                    self.walk_option_calls(value, when.conditional());
                 }
             }
             ast::Expr::If(conditional) => {
-                self.walk_expression_statement(&conditional.body, when.conditional());
-                self.walk_expression_statement(&conditional.orelse, when.conditional());
+                self.walk_option_calls(&conditional.body, when.conditional());
+                self.walk_option_calls(&conditional.orelse, when.conditional());
             }
             _ => {}
         }

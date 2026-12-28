@@ -245,9 +245,13 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
         move |offset| {
             let repeats = || {
                 self.layout().loops.iter().any(|range| {
-                    range.contains_range(at)
-                        && range.contains_inclusive(offset)
-                        && !(anchor_dominates && range.contains_range(anchor))
+                    // The last pass of a loop that ends before `at` can skip the anchor.
+                    let repeats = if range.contains_range(at) {
+                        !(anchor_dominates && range.contains_range(anchor))
+                    } else {
+                        range.contains_range(anchor)
+                    };
+                    repeats && range.contains_inclusive(offset)
                 })
             };
             (offset >= anchor.end() && offset < at.end()) || repeats()
@@ -295,6 +299,20 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
             self.provider.inferred_type(expr),
             Some(Type::FunctionLiteral(_) | Type::ClassLiteral(_))
         )
+    }
+
+    /// Whether `ty` infers a plain Python value such as a number, string or date.
+    pub(crate) fn is_scalar(&self, expr: &ast::Expr) -> bool {
+        let (classes, uncertainty) = self.provider.nominal_fqns(expr);
+        uncertainty == TypeUncertainty::None
+            && !classes.is_empty()
+            && classes.iter().all(|class| {
+                matches!(
+                    (class.module.as_str(), class.name.as_str()),
+                    ("builtins", "int" | "float" | "str" | "bool")
+                        | ("datetime", "date" | "datetime" | "timedelta")
+                )
+            })
     }
 
     /// Whether another reference to the object may exist before `at`.
@@ -741,10 +759,12 @@ impl<'ast> DisturbanceFinder<'_, '_, '_, 'ast> {
                     .method_effect(attr.attr.as_str(), &call.arguments);
                 self.visit_in(&attr.value, effect);
             }
-            // `df["k"].replace(..., inplace=True)` writes into `df` before pandas 3.
+            // `df["k"].replace(..., inplace=True)` and `df["k"].update(...)` write into `df`
+            // before pandas 3.
             ast::Expr::Attribute(attr)
                 if self.library == ObjectLibrary::Pandas
-                    && call.arguments.find_keyword("inplace").is_some() =>
+                    && (attr.attr.as_str() == "update"
+                        || call.arguments.find_keyword("inplace").is_some()) =>
             {
                 self.visit_target(&attr.value, call.start());
             }
@@ -906,7 +926,10 @@ impl<'ast> Visitor<'ast> for DisturbanceFinder<'_, '_, '_, 'ast> {
                 );
             }
             ast::Expr::Subscript(subscript) => {
-                self.visit_in(&subscript.value, None);
+                // `(df, other)[0]` is `df` itself.
+                let is_read = self.is_tracked(&subscript.value);
+                let context = (!is_read).then_some(DisturbanceKind::Aliased);
+                self.visit_in(&subscript.value, context);
                 self.visit_in(&subscript.slice, None);
             }
             ast::Expr::BinOp(binary) => {

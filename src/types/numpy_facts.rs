@@ -968,14 +968,14 @@ fn matrix_product(left: &ArrayFacts, right: &ArrayFacts) -> ArrayFacts {
                 .or_else(|| right.ndim.map(|n| vec![None; n])),
         );
     let shape = match known.as_ref().map(|(l, r)| (l.as_slice(), r.as_slice())) {
+        // Different inner lengths raise.
+        Some(([.., Some(left)], [Some(right)] | [Some(right), _])) if left != right => None,
         Some(([_], [_])) => {
             return ArrayFacts {
                 pure: left.pure && right.pure,
                 ..ArrayFacts::scalar(dtype, None)
             };
         }
-        // Different inner lengths raise.
-        Some(([.., Some(left)], [Some(right)] | [Some(right), _])) if left != right => None,
         Some(([rows, _], [_, columns])) => Some(vec![*rows, *columns]),
         Some(([rows, _], [_])) => Some(vec![*rows]),
         Some(([_], [_, columns])) => Some(vec![*columns]),
