@@ -9,6 +9,7 @@ mod hand_rolled_permutation_test;
 mod hand_written_normal_pdf;
 mod legacy_api;
 mod legacy_fftpack;
+mod legacy_interpolate;
 mod numpy_reexports;
 mod private_modules;
 mod removed_in_scipy;
@@ -36,6 +37,7 @@ pub const RULES: &[&RuleMeta] = &[
     &hand_written_normal_pdf::RULE,
     &legacy_api::RULE,
     &legacy_fftpack::RULE,
+    &legacy_interpolate::RULE,
     &deprecated_in_scipy::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
@@ -293,7 +295,7 @@ fn binary(expr: &Expr, op: ruff_python_ast::Operator) -> Option<(&Expr, &Expr)> 
 fn two(checker: &Checker<'_>, expr: &Expr) -> bool {
     expr.is_number_literal_expr() && matches!(checker.slice(expr), "2" | "2.0")
 }
-fn check_legacy_call(checker: &mut Checker<'_>, call: &ExprCall) {
+fn check_legacy_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let Some(name) = checker.semantic().resolve_qualified_name(&call.func) else {
         return;
     };
@@ -304,9 +306,40 @@ fn check_legacy_call(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     }
     match *module {
+        "interpolate" if checker.is_rule_enabled(&legacy_interpolate::RULE) => {
+            legacy_interpolate::check(checker, call, member);
+        }
         "ndimage" | "stats" if checker.is_rule_enabled(&legacy_api::RULE) => {
             legacy_api::check(checker, call, module, member);
         }
         _ => {}
     }
+}
+fn replacement_name(
+    checker: &Checker<'_>,
+    call: &ExprCall,
+    module: &str,
+    member: &str,
+) -> Option<(String, Option<Edit>)> {
+    if let Expr::Attribute(attr) = &*call.func {
+        return Some((format!("{}.{member}", checker.slice(&*attr.value)), None));
+    }
+    let (name, import) = member_import(checker, module, member, call.start())?;
+    Some((name.into(), import))
+}
+
+fn rewriteable_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
+    !has_comment(checker, call)
+        && !call.arguments.args.iter().any(Expr::is_starred_expr)
+        && call.arguments.keywords.iter().all(|kw| kw.arg.is_some())
+}
+
+fn argument_text<'a>(checker: &Checker<'a>, call: &ExprCall, arg: &Expr) -> &'a str {
+    let range = ruff_python_ast::token::parenthesized_range(
+        arg.into(),
+        (&call.arguments).into(),
+        checker.tokens(),
+    )
+    .unwrap_or_else(|| arg.range());
+    checker.slice(range)
 }

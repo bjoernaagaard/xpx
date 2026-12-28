@@ -1102,3 +1102,59 @@ y = fft.dct(x)
         )
     );
 }
+
+#[test]
+fn legacy_interpolate_spline_example() {
+    let source = "from scipy import interpolate
+tck = interpolate.splrep(x, y, s=0.1)
+smooth = interpolate.splev(grid, tck)
+";
+    let diagnostics = scipy_rule("legacy-interpolate", source);
+    let (fixed, count) = apply_fixes(source, &diagnostics, true);
+    assert_eq!(count, 2);
+    assert_eq!(
+        fixed,
+        "from scipy import interpolate
+tck = interpolate.make_splrep(x, y, s=0.1)
+smooth = tck(grid)
+"
+    );
+    assert!(scipy_rule("legacy-interpolate", &fixed).is_empty());
+}
+
+#[test]
+fn legacy_interpolate_variants() {
+    for (call, expected) in [
+        ("interp1d(x,y)", "make_interp_spline(x, y, k=1, axis=-1)"),
+        ("Rbf(x,y)", "RBFInterpolator(x[:, None], y)"),
+        ("UnivariateSpline(x,y,s=0)", "make_splrep(x, y, s=0)"),
+        (
+            "InterpolatedUnivariateSpline(x,y)",
+            "make_interp_spline(x, y)",
+        ),
+        ("splprep(points,s=1)", "make_splprep(points,s=1)"),
+        ("splev(x,tck,der=1)", "BSpline(*tck)(x, nu=1)"),
+        ("splint(a,b,tck)", "BSpline(*tck).integrate(a, b)"),
+        ("sproot(tck)", "PPoly.from_spline(tck).roots()"),
+        ("splder(tck,2)", "BSpline(*tck).derivative(2)"),
+        ("splantider(tck)", "BSpline(*tck).antiderivative()"),
+    ] {
+        let source = format!("from scipy import interpolate as ip\ny = ip.{call}");
+        let diagnostics = scipy_rule("legacy-interpolate", &source);
+        assert_eq!(diagnostics.len(), 1);
+        assert!(
+            apply_fixes(&source, &diagnostics, true)
+                .0
+                .ends_with(expected),
+            "{call}"
+        );
+    }
+    for call in [
+        "LSQUnivariateSpline(x,y,t)",
+        "spalde(x,tck)",
+        "interp1d(x,y,fill_value=0)",
+    ] {
+        let source = format!("import scipy\ny = scipy.interpolate.{call}");
+        assert!(scipy_rule("legacy-interpolate", &source)[0].fix.is_none());
+    }
+}
