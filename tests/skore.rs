@@ -94,3 +94,34 @@ other = report.analyze()
     assert!(after.syntax_error.is_none());
     assert!(after.diagnostics.is_empty());
 }
+
+#[test]
+fn evaluate_invalid_string_splitter_detects_and_fixes() {
+    let source = "\
+import skore
+from skore import evaluate
+
+r1 = evaluate(est, X, y, splitter=\"kfold\")
+r2 = skore.evaluate(est, X, y, splitter='stratified')
+r3 = evaluate(est, X, y, splitter=\"prefit\")
+r4 = skore.evaluate(est, X, y, splitter=5)
+r5 = skore.evaluate(est, X, y, splitter=0.2)
+";
+    let rule_set = skore_rule("skore/evaluate-invalid-string-splitter");
+    let res = xpx::check_source(source, Path::new("reports.py"), &rule_set);
+    assert!(res.syntax_error.is_none());
+    let lines: Vec<usize> = res
+        .diagnostics
+        .iter()
+        .map(|d| d.location.line.get())
+        .collect();
+    assert_eq!(lines, vec![4, 5]);
+
+    let (fixed, applied) = apply_fixes(source, &res.diagnostics, true);
+    assert_eq!(applied, 2);
+    assert!(fixed.contains("r1 = evaluate(est, X, y, splitter=\"prefit\")"));
+    assert!(fixed.contains("r2 = skore.evaluate(est, X, y, splitter=\"prefit\")"));
+    let after = xpx::check_source(&fixed, Path::new("reports.py"), &rule_set);
+    assert!(after.syntax_error.is_none());
+    assert!(after.diagnostics.is_empty());
+}

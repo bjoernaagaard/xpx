@@ -1,6 +1,7 @@
 pub mod comparison_report_too_few;
 pub mod confusion_matrix_data_source_both;
 pub mod deprecated_data_analyze;
+pub mod evaluate_invalid_string_splitter;
 
 use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -11,6 +12,7 @@ pub const RULES: &[&RuleMeta] = &[
     &comparison_report_too_few::RULE,
     &confusion_matrix_data_source_both::RULE,
     &deprecated_data_analyze::RULE,
+    &evaluate_invalid_string_splitter::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -25,10 +27,12 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if let Some(name) = imported_name(checker, &call.func)
-        && matches!(name, "ComparisonReport" | "compare")
-    {
-        comparison_report_too_few::check(checker, call);
+    if let Some(name) = imported_name(checker, &call.func) {
+        match name {
+            "ComparisonReport" | "compare" => comparison_report_too_few::check(checker, call),
+            "evaluate" => evaluate_invalid_string_splitter::check(checker, call),
+            _ => {}
+        }
         return;
     }
 
