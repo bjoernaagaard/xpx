@@ -5581,3 +5581,54 @@ fn rename_after_agg() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn repeat_rows_by_index() {
+    let rule = "repeat-rows-by-index";
+    let message = "This repeats every row of keys through its index.";
+    for (before, after) in [
+        (
+            r#"long = keys.loc[keys.index.repeat(POSITIONS)].reset_index(drop=True)
+long["position"] = np.tile(np.arange(POSITIONS), len(keys))"#,
+            r#"positions = pd.DataFrame({"position": np.arange(POSITIONS)})
+long = keys.merge(positions, how="cross")"#,
+        ),
+        (
+            r#"def f(keys, n):
+    long = keys.loc[keys.index.repeat(n)].reset_index(drop=True)
+    long["step"] = np.tile(np.arange(n), len(keys))  # tiled
+    return long"#,
+            r#"def f(keys, n):
+    positions = pd.DataFrame({"step": np.arange(n)})
+    long = keys.merge(positions, how="cross")  # tiled
+    return long"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    let repeat = "long = keys.loc[keys.index.repeat(n)].reset_index(drop=True)";
+    for line in [
+        "keys.loc[keys.index.repeat(n)]".to_string(),
+        "keys.iloc[np.repeat(np.arange(len(keys)), n)]".to_string(),
+        "keys.loc[np.repeat(keys.index, n)]".to_string(),
+        repeat.to_string(),
+        format!("{repeat}\nlong[\"p\"] = np.tile(np.arange(m), len(keys))"),
+        format!("{repeat}\nlong[\"p\"] = np.repeat(np.arange(n), len(keys))"),
+        format!("{repeat}\nother[\"p\"] = np.tile(np.arange(n), len(keys))"),
+        format!("positions = 1\n{repeat}\nlong[\"p\"] = np.tile(np.arange(n), len(keys))"),
+        format!("{repeat}  # all\nlong[\"p\"] = np.tile(np.arange(n), len(keys))"),
+        "keys = keys.loc[keys.index.repeat(n)].reset_index(drop=True)\nkeys[\"p\"] = np.tile(np.arange(n), len(keys))".to_string(),
+        "long = keys.loc[keys.index.repeat(n)].reset_index()\nlong[\"p\"] = np.tile(np.arange(n), len(keys))".to_string(),
+    ] {
+        assert_manual(rule, &line);
+    }
+    for line in [
+        "keys.loc[other.index.repeat(n)]",
+        "keys.iloc[keys.index.repeat(n)]",
+        "keys.loc[np.arange(n)]",
+        "keys[np.repeat(a, n)]",
+        "keys.index.repeat(n)",
+    ] {
+        assert_clean(rule, line);
+    }
+}

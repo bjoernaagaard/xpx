@@ -97,6 +97,7 @@ pub mod reassign_ladder;
 pub mod reduction_level_argument;
 pub mod reindex_to_date_range;
 pub mod rename_after_agg;
+pub mod repeat_rows_by_index;
 
 use std::path::{Component, Path};
 
@@ -221,6 +222,7 @@ pub const RULES: &[&RuleMeta] = &[
     &reduction_level_argument::RULE,
     &reindex_to_date_range::RULE,
     &rename_after_agg::RULE,
+    &repeat_rows_by_index::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -238,6 +240,11 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
         "pandas/groupby-loop-collects",
         "the fix replaces the whole loop and is withheld when that drops a comment, and the only \
          sample loop has its `# xpd:` marker after the colon; tests/pandas.rs covers the fix",
+    ),
+    (
+        "pandas/repeat-rows-by-index",
+        "the fix needs the statement after the repeat, which names the column of positions, and \
+         the only sample returns the repeated rows; tests/pandas.rs covers the fix",
     ),
 ];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -313,6 +320,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             positional_key_on_labels::check(checker, subscript);
             read_parquet_all_columns::check(checker, subscript);
             read_then_head::check_subscript(checker, subscript);
+            repeat_rows_by_index::check(checker, subscript);
         }
         Expr::If(conditional) => empty_guard::check(checker, conditional),
         Expr::ListComp(comprehension) => {
