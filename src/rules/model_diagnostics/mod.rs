@@ -1,5 +1,6 @@
 pub mod decompose_custom_missing_functional;
 pub mod diagnostics_on_training_rows;
+pub mod invalid_functional_or_level;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::token::TokenKind;
@@ -12,6 +13,7 @@ use crate::registry::{FixSafety, RuleMeta};
 pub const RULES: &[&RuleMeta] = &[
     &decompose_custom_missing_functional::RULE,
     &diagnostics_on_training_rows::RULE,
+    &invalid_functional_or_level::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -33,12 +35,20 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "decompose" => {
             decompose_custom_missing_functional::check(checker, call);
             diagnostics_on_training_rows::check(checker, call, name);
+            invalid_functional_or_level::check(checker, call, name);
         }
-        "plot_murphy_diagram"
-        | "compute_bias"
-        | "plot_bias"
-        | "plot_reliability_diagram"
-        | "compute_marginal"
+        "plot_murphy_diagram" | "compute_bias" | "plot_bias" | "plot_reliability_diagram" => {
+            diagnostics_on_training_rows::check(checker, call, name);
+            invalid_functional_or_level::check(checker, call, name);
+        }
+        "ElementaryScore"
+        | "identification_function"
+        | "PinballLoss"
+        | "HomogeneousQuantileScore"
+        | "HomogeneousExpectileScore" => {
+            invalid_functional_or_level::check(checker, call, name);
+        }
+        "compute_marginal"
         | "plot_marginal"
         | "compute_permutation_importance"
         | "plot_permutation_importance" => {

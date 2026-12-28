@@ -65,3 +65,60 @@ compute_permutation_importance(model.predict, X_cal, y_cal, rng=0)
         .collect();
     assert_eq!(lines, vec![5, 6, 7, 8, 9]);
 }
+
+#[test]
+fn invalid_functional_or_level_validates_syntax_and_fixes() {
+    let source = "\
+from model_diagnostics.scoring import (
+    ElementaryScore,
+    HomogeneousExpectileScore,
+    PinballLoss,
+    decompose,
+    identification_function,
+)
+
+decompose(y_val, y_pred, functional=\"mode\")
+ElementaryScore(a=0, functional=\"variance\")
+identification_function(y_val, y_pred, functional=\"quantile\", level=1e-0)
+PinballLoss(level=0)
+PinballLoss(level=90)
+PinballLoss(level=0.)
+PinballLoss(level=.0)
+PinballLoss(level=0e2)
+PinballLoss(level=1_0.0)
+PinballLoss(level=0.5e1)
+PinballLoss(level=.1e+2)
+PinballLoss(level=-0.5)
+PinballLoss(level=-1)
+PinballLoss(level=+1.0)
+HomogeneousExpectileScore(degree=2, level=+1)
+PinballLoss(level=0.5)
+PinballLoss(level=.5)
+PinballLoss(level=0.0_5)
+PinballLoss(level=5e-1)
+PinballLoss(level=0.05e1)
+PinballLoss(level=+0.5)
+PinballLoss(level=-dynamic_level)
+PinballLoss(level=--0.5)
+PinballLoss(level=0.05e2)
+PinballLoss(level=10e-1)
+";
+    let rule_set = md_rule("model_diagnostics/invalid-functional-or-level");
+    let res = xpx::check_source(source, Path::new("eval.py"), &rule_set);
+    assert!(res.syntax_error.is_none());
+    let lines: Vec<usize> = res
+        .diagnostics
+        .iter()
+        .map(|d| d.location.line.get())
+        .collect();
+    assert_eq!(
+        lines,
+        vec![9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+    );
+
+    let (fixed, applied) = apply_fixes(source, &res.diagnostics, true);
+    assert_eq!(applied, 15);
+    let after = xpx::check_source(&fixed, Path::new("eval.py"), &rule_set);
+    assert!(after.syntax_error.is_none());
+    assert!(after.diagnostics.is_empty());
+}
