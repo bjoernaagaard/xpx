@@ -122,6 +122,7 @@ pub mod tz_localize_without_dst;
 pub mod unstack_without_fill;
 pub mod value_counts_share;
 pub mod write_through_values;
+pub mod zip_over_columns;
 
 use std::path::{Component, Path};
 
@@ -273,6 +274,7 @@ pub const RULES: &[&RuleMeta] = &[
     &unstack_without_fill::RULE,
     &value_counts_share::RULE,
     &write_through_values::RULE,
+    &zip_over_columns::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -334,6 +336,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             index_loop::check(checker, Loop::For(statement));
             list_over_column::check_loop(checker, statement);
             row_loop::check(checker, Loop::For(statement));
+            zip_over_columns::check(checker, Loop::For(statement));
         }
         Stmt::FunctionDef(function) => {
             numpy_round_trip::check(checker, function);
@@ -390,23 +393,27 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             column_loop_to_long::check(checker, comprehension);
             index_loop::check(checker, comprehension);
             row_loop::check(checker, comprehension);
+            zip_over_columns::check(checker, comprehension);
         }
         Expr::SetComp(comprehension) => {
             let comprehension = Loop::Comprehension(expr, &comprehension.generators);
             index_loop::check(checker, comprehension);
             row_loop::check(checker, comprehension);
+            zip_over_columns::check(checker, comprehension);
         }
         Expr::DictComp(comprehension) => {
             let comprehension = Loop::Comprehension(expr, &comprehension.generators);
             column_loop::check(checker, comprehension);
             index_loop::check(checker, comprehension);
             row_loop::check(checker, comprehension);
+            zip_over_columns::check(checker, comprehension);
         }
         Expr::Generator(generator) => {
             let comprehension = Loop::Comprehension(expr, &generator.generators);
             column_loop::check(checker, comprehension);
             index_loop::check(checker, comprehension);
             row_loop::check(checker, comprehension);
+            zip_over_columns::check(checker, comprehension);
         }
         _ => {}
     }

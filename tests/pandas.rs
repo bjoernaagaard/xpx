@@ -6925,3 +6925,81 @@ fn write_through_values() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn zip_over_columns() {
+    let rule = "zip-over-columns";
+    let message = "A loop over zipped columns runs Python once per row";
+    for (before, after) in [
+        (
+            r#"out = [load * weight for load, weight in zip(df["load"], df["weight"])]"#,
+            r#"out = (df["load"] * df["weight"]).tolist()"#,
+        ),
+        (
+            r#"[(a - w) / 2 for (a, w) in zip(df["a"].values, df["w"].to_numpy(), strict=True)]"#,
+            r#"((df["a"] - df["w"]) / 2).tolist()"#,
+        ),
+        (
+            r#"[w for _, w in zip(self.raw_df["a"].tolist(), self.raw_df["w"])]"#,
+            r#"self.raw_df["w"].tolist()"#,
+        ),
+        (
+            "out = []\nfor a, w in zip(df[\"a\"], df[\"w\"]):\n    out.append(a * w)\nprint(out)",
+            "out = (df[\"a\"] * df[\"w\"]).tolist()\nprint(out)",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"[[a, w] for a, w in zip(df["a"], df["w"])]"#,
+        r#"[f(a, w) for a, w in zip(df["a"], df["w"])]"#,
+        r#"[a * factor for a, w in zip(df["a"], df["w"])]"#,
+        r#"[1 for a, w in zip(df["a"], df["w"])]"#,
+        r#"[a * w for a, w in zip(df["a"], df["w"]) if a]"#,
+        r#"[a * w * n for a, w in zip(df["a"], df["w"]) for n in sizes]"#,
+        r#"[a * w for a, w in zip(df["a"], other_df["w"])]"#,
+        r#"[a * w for a, w in zip(rows["a"].values, rows["w"].values)]"#,
+        "[a * w for a, w in zip(x.tolist(), y.tolist())]",
+        r#"[a * w for a, w in zip(df["a"], df["w"], strict=check())]"#,
+        r#"[pair * 2 for pair in zip(df["a"], df["w"])]"#,
+        r#"[a * w for a, *w in zip(df["a"], df["w"])]"#,
+        r#"{a * w for a, w in zip(df["a"], df["w"])}"#,
+        r#"{a: w for a, w in zip(df["a"], df["w"])}"#,
+        r#"sum(a * w for a, w in zip(df["a"], df["w"]))"#,
+        "[\n    a * w  # share\n    for a, w in zip(df[\"a\"], df[\"w\"])\n]",
+        "for a, w in zip(df[\"a\"], df[\"w\"]):\n    print(a, w)",
+        "for a, b in zip(df[\"x\", \"a\"], df[f\"{name}_b\"]):\n    print(a, b)",
+    ] {
+        assert_manual(rule, line);
+    }
+    let source = format!("{IMPORTS}x = [a for a, w in zip(df[\"a\"], df[\"w\"])]\n");
+    let diagnostics = check(rule, &source);
+    assert_eq!(&source[diagnostics[0].range], r#"zip(df["a"], df["w"])"#);
+    for line in [
+        r#"dict(zip(df["a"], df["w"]))"#,
+        r#"pairs = list(zip(df["a"], df["w"]))"#,
+        r#"[a for a, n in zip(df["a"], names)]"#,
+        r#"[a for a, n in zip(df["a"].head(30), df["b"].head(30))]"#,
+        r#"[a for a, w in zip(rows["a"], rows["w"])]"#,
+        "[a for a, w in zip(df[a_name], df[w_name])]",
+        r#"[a for a in zip(*df["a"])]"#,
+        r#"[a for a, w in zip(df["a"], df["w"], **options)]"#,
+        "[a for a, w in zip(d.values(), d.values())]",
+        "[a for a in zip()]",
+        r#"[a for i, (a, w) in enumerate(zip(df["a"], df["w"]))]"#,
+        "df = {\"a\": [1], \"w\": [2]}\nx = [a * w for a, w in zip(df[\"a\"], df[\"w\"])]",
+        "def zip(*x):\n    return x\nx = [a for a, w in zip(df[\"a\"], df[\"w\"])]",
+    ] {
+        assert_clean(rule, line);
+    }
+    let rules = RuleSet::from_selectors(&[format!("pandas/{rule}")], &[]).unwrap();
+    for path in [
+        "tests/helpers.py",
+        "test_frame.py",
+        "frame_test.py",
+        "conftest.py",
+    ] {
+        let result = xpx::check_source(&source, Path::new(path), &rules);
+        assert!(result.diagnostics.is_empty(), "{path}");
+    }
+}
