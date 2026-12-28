@@ -1031,3 +1031,23 @@ pvalue = (1 + np.count_nonzero(reference >= observed)) / (1 + n)
         assert!(scipy_rule("hand-rolled-permutation-test", &other).is_empty());
     }
 }
+
+#[test]
+fn normal_pdf_numpy_rewrite_and_scalar_manual_case() {
+    let source = "import scipy, math
+import numpy as np
+density = np.exp(-0.5 * z * z) / np.sqrt(2.0 * np.pi)
+other = np.exp(-0.5 * z ** 2) / np.sqrt(2 * np.pi)
+scalar = math.exp(-0.5 * u ** 2) / math.sqrt(2 * math.pi)
+wrong = np.exp(-0.5 * z * u) / np.sqrt(2 * np.pi)
+";
+    let diagnostics = scipy_rule("hand-written-normal-pdf", source);
+    assert_eq!(diagnostics.len(), 3);
+    assert!(diagnostics[2].fix.is_none());
+    for diagnostic in &diagnostics[..2] {
+        let (fixed, count) = apply_fixes(source, std::slice::from_ref(diagnostic), true);
+        assert_eq!(count, 1);
+        assert!(fixed.contains("from scipy.stats import norm"));
+        assert!(fixed.contains("= norm.pdf(z)"));
+    }
+}

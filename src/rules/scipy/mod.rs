@@ -6,6 +6,7 @@ mod exact_symmetry_check;
 mod expm1_over_rate;
 mod hand_rolled_expectile;
 mod hand_rolled_permutation_test;
+mod hand_written_normal_pdf;
 mod numpy_reexports;
 mod private_modules;
 mod removed_in_scipy;
@@ -30,6 +31,7 @@ pub const RULES: &[&RuleMeta] = &[
     &expm1_over_rate::RULE,
     &hand_rolled_expectile::RULE,
     &hand_rolled_permutation_test::RULE,
+    &hand_written_normal_pdf::RULE,
     &deprecated_in_scipy::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
@@ -57,9 +59,13 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
     if let Expr::BinOp(bin) = expr
         && bin.op == ruff_python_ast::Operator::Div
-        && checker.is_rule_enabled(&hand_rolled_expectile::RULE)
     {
-        hand_rolled_expectile::check(checker, bin);
+        if checker.is_rule_enabled(&hand_rolled_expectile::RULE) {
+            hand_rolled_expectile::check(checker, bin);
+        }
+        if checker.is_rule_enabled(&hand_written_normal_pdf::RULE) {
+            hand_written_normal_pdf::check(checker, bin);
+        }
     }
 }
 
