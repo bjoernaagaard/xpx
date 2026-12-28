@@ -10,6 +10,7 @@ mod hv_reference_point;
 mod ignored_problem_keyword;
 mod indicator_normalize_ignored;
 mod minimize_ignored_keyword;
+mod moead_arguments;
 mod removed_in_pymoo;
 mod removed_modules;
 mod removed_names;
@@ -42,6 +43,7 @@ pub const RULES: &[&RuleMeta] = &[
     &ignored_problem_keyword::RULE,
     &indicator_normalize_ignored::RULE,
     &minimize_ignored_keyword::RULE,
+    &moead_arguments::RULE,
     &removed_in_pymoo::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
@@ -140,6 +142,11 @@ fn check_pymoo_call(checker: &mut Checker<'_>, call: &ExprCall) {
             if checker.is_rule_enabled(&minimize_ignored_keyword::RULE) =>
         {
             minimize_ignored_keyword::check(checker, call);
+        }
+        ["pymoo", "algorithms", .., "MOEAD" | "ParallelMOEAD"]
+            if checker.is_rule_enabled(&moead_arguments::RULE) =>
+        {
+            moead_arguments::check(checker, call);
         }
         _ => {}
     }

@@ -933,3 +933,66 @@ fn minimize_ignored_keyword_without_a_fix() {
         assert_eq!(fix(rule, &source), source);
     }
 }
+
+#[test]
+fn moead_arguments_fixes() {
+    let rule = "moead-arguments";
+    let moead = "from pymoo.algorithms.moo.moead import MOEAD, ParallelMOEAD\n";
+    let pbi = format!("{moead}from pymoo.decomposition.pbi import PBI\n");
+    for (imports, before, reports, after) in [
+        (
+            &*pbi,
+            "MOEAD(ref_dirs, pop_size=100, decomposition=\"pbi\")",
+            2,
+            "MOEAD(ref_dirs, decomposition=PBI())",
+        ),
+        (
+            moead,
+            "ParallelMOEAD(pop_size=100, ref_dirs=ref_dirs)",
+            1,
+            "ParallelMOEAD(ref_dirs=ref_dirs)",
+        ),
+        // The fix needs an import of the class.
+        (
+            &*pbi,
+            "MOEAD(d, decomposition='tchebi')",
+            1,
+            "MOEAD(d, decomposition='tchebi')",
+        ),
+        (
+            &*pbi,
+            "MOEAD(d, decomposition='auto')",
+            1,
+            "MOEAD(d, decomposition='auto')",
+        ),
+        (
+            &*pbi,
+            "MOEAD(d, decomposition=f'{x}')",
+            1,
+            "MOEAD(d, decomposition=f'{x}')",
+        ),
+        (
+            &*pbi,
+            "MOEAD(d, decomposition=PBI())",
+            0,
+            "MOEAD(d, decomposition=PBI())",
+        ),
+        (&*pbi, "NSGA2(pop_size=100)", 0, "NSGA2(pop_size=100)"),
+    ] {
+        let source = format!("{imports}{before}\n");
+        assert_eq!(check(rule, &source).len(), reports, "{before}");
+        assert_eq!(fix(rule, &source), format!("{imports}{after}\n"));
+    }
+    for (text, class, module) in [
+        ("tchebi", "Tchebicheff", "tchebicheff"),
+        ("weighted-sum", "WeightedSum", "weighted_sum"),
+        ("asf", "ASF", "asf"),
+        ("perp_dist", "PerpendicularDistance", "perp_dist"),
+    ] {
+        let source = format!(
+            "{moead}from pymoo.decomposition.{module} import {class}\nMOEAD(d, decomposition='{text}')\n"
+        );
+        let after = source.replace(&format!("'{text}'"), &format!("{class}()"));
+        assert_eq!(fix(rule, &source), after);
+    }
+}
