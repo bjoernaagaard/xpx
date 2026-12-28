@@ -154,15 +154,19 @@ fn chain(checker: &mut Checker<'_>, expr: &Expr, first: &Expr, second: &Expr) {
     {
         None
     } else {
-        let edit = Edit::range_deletion(TextRange::new(first.end(), expr.end()));
-        Some(if let Some(default) = default {
-            Fix::unsafe_edits(
-                Edit::range_replacement(super::render(checker, default), none.range()),
-                [edit],
-            )
-        } else {
-            Fix::unsafe_edit(edit)
-        })
+        let mut replacement = checker.slice(first).to_owned();
+        if let Some(default) = default {
+            let start = usize::from(none.start() - first.start());
+            let end = usize::from(none.end() - first.start());
+            replacement.replace_range(start..end, &super::render(checker, default));
+        }
+        if first.start() != expr.start() && replacement.contains(['\n', '\r']) {
+            replacement = format!("({replacement})");
+        }
+        Some(Fix::unsafe_edit(Edit::range_replacement(
+            replacement,
+            expr.range(),
+        )))
     };
     checker.report_full(&RULE, RULE.severity, expr.range(), message, fix);
 }

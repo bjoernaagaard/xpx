@@ -924,3 +924,11 @@ fn parameter_alias() {
         [""; 0]
     );
 }
+
+#[test]
+fn parenthesized_keyword_fallback() {
+    assert_eq!(
+        fixed("parameter-alias", "(kw.pop('a', None)) or kw.pop('b', 42)"),
+        "kw.pop('a', 42)"
+    );
+}
