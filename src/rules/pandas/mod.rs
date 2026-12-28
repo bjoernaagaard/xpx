@@ -109,6 +109,7 @@ pub mod sort_then_head;
 pub mod stack_dropna;
 pub mod stack_then_reset_index;
 pub mod str_replace_regex_default;
+pub mod strftime_date_part;
 
 use std::path::{Component, Path};
 
@@ -246,6 +247,7 @@ pub const RULES: &[&RuleMeta] = &[
     &stack_dropna::RULE,
     &stack_then_reset_index::RULE,
     &str_replace_regex_default::RULE,
+    &strftime_date_part::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -469,6 +471,7 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str)
             concat_then_category::check(checker, call);
             copy_in_chain::check(checker, call);
             silent_dtype_coercion::check(checker, call);
+            strftime_date_part::check(checker, call);
         }
         "assign" => {
             assign_echo_keywords::check(checker, call);
@@ -485,10 +488,6 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str)
             rename_after_agg::check(checker, call);
         }
         "set_index" | "fillna" | "drop" => copy_in_chain::check(checker, call),
-        "tz_localize" => {
-            convert_then_drop_zone::check(checker, call);
-            date_range_then_localize::check(checker, call);
-        }
         "filter" => {
             filter_items::check(checker, call);
             groupby_filter_lambda::check(checker, call);
@@ -508,6 +507,18 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str)
         }
         "contains" => literal_contains::check(checker, call),
         "unique" | "nunique" => level_values_unique::check(checker, call),
+        _ => check_date_method(checker, call, method),
+    }
+}
+
+/// Dispatch the rules that look for one method of dates or of rows in time order.
+fn check_date_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str) {
+    match method {
+        "tz_localize" => {
+            convert_then_drop_zone::check(checker, call);
+            date_range_then_localize::check(checker, call);
+        }
+        "strftime" => strftime_date_part::check(checker, call),
         "resample" => set_index_then_resample::check(checker, call),
         "rolling" => {
             integer_lag_on_datetime_index::check(checker, call);
@@ -920,6 +931,17 @@ pub fn method_without_arguments(expr: &Expr) -> Option<(&Expr, &str)> {
     arguments
         .is_empty()
         .then_some((attr.value.as_ref(), attr.attr.as_str()))
+}
+
+/// The method and the format in `s.dt.strftime(format)`.
+pub fn formatted_dates(expr: &Expr) -> Option<(&ExprAttribute, &Expr)> {
+    let (strftime, arguments) = method_call(expr)?;
+    let accessor = strftime.value.as_attribute_expr()?;
+    let format = arguments
+        .find_argument_value("date_format", 0)
+        .filter(|_| arguments.len() == 1)?;
+    (strftime.attr.as_str() == "strftime" && accessor.attr.as_str() == "dt")
+        .then_some((strftime, format))
 }
 
 /// Split `value[index]`. `value[a, b]` has two indexes, so it gives `None`.

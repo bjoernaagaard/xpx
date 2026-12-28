@@ -6223,3 +6223,56 @@ fn str_replace_regex_default() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn strftime_date_part() {
+    let rule = "strftime-date-part";
+    let number = "parses the text back into a number.";
+    for (before, after, message) in [
+        (
+            r#"year = df["time"].dt.strftime("%Y").astype(int)"#,
+            r#"year = df["time"].dt.year"#,
+            r#"Read the part with df["time"].dt.year."#,
+        ),
+        (
+            r#"s.dt.strftime("%m").astype("int64")"#,
+            "s.dt.month",
+            number,
+        ),
+        (
+            r#"s.dt.strftime("%H").astype(np.int32)"#,
+            "s.dt.hour",
+            number,
+        ),
+        (
+            "x = (\n    s.dt\n    .strftime(\"%j\")\n    .astype(\"int\")\n)",
+            "x = (\n    s.dt\n    .dayofyear\n)",
+            number,
+        ),
+        (
+            r#"weekday = df["time"].dt.strftime("%A")"#,
+            r#"weekday = df["time"].dt.day_name()"#,
+            r#"strftime("%A") formats one date at a time in Python. Call df["time"].dt.day_name()."#,
+        ),
+        (
+            r#"s.dt.strftime("%B").str.lower()"#,
+            "s.dt.month_name().str.lower()",
+            "Call s.dt.month_name().",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    assert_manual(rule, "s.dt.strftime(\"%Y\").astype(  # number\n    int)");
+    assert_manual(rule, r#"(s.dt.strftime("%Y")).astype(int)"#);
+    for line in [
+        r#"s.dt.strftime("%Y")"#,
+        r#"s.dt.strftime("%Y").astype(str)"#,
+        r#"s.dt.strftime("%Y").astype("int8")"#,
+        r#"s.dt.strftime("%Y%m").astype(int)"#,
+        r#"s.dt.strftime("%d").astype(int)"#,
+        r#"stamp.strftime("%A")"#,
+        "s.dt.strftime(style)",
+    ] {
+        assert_clean(rule, line);
+    }
+}
