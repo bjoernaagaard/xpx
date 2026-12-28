@@ -23,18 +23,18 @@ pub fn check(checker: &mut Checker<'_>, inner: &ExprCall) {
     let Some(Expr::Call(outer)) = checker.semantic().current_expression_parent() else {
         return;
     };
-    if !outer
-        .arguments
-        .args
-        .iter()
-        .any(|arg| arg.range() == inner.range())
-        || !checker.source().contains_line_break(inner.range())
-    {
+    if !checker.source().contains_line_break(inner.range()) {
         return;
     }
-    if parenthesized_range(inner.into(), (&outer.arguments).into(), checker.tokens())
-        .is_some_and(|range| range != inner.range())
-    {
+    let is_positional_arg = outer
+        .arguments
+        .args
+        .binary_search_by_key(&inner.start(), Ranged::start)
+        .is_ok_and(|idx| outer.arguments.args[idx].range() == inner.range());
+    if !is_positional_arg {
+        return;
+    }
+    if parenthesized_range(inner.into(), (&outer.arguments).into(), checker.tokens()).is_some() {
         return;
     }
     let fix = bind(checker, inner, outer);

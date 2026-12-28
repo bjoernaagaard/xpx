@@ -35,7 +35,7 @@ xpx check --select pandas,numpy --ignore pandas/plot-kind-argument path/to/proje
 xpx check --fail-on warning path/to/project
 
 # Emit and autofix only errors (default `--fail-on` matches `--min-severity`)
-xpx check --min-severity error path/to/project
+xpx check --min-severity error --fix path/to/project
 
 # Report findings without failing on diagnostics (syntax and IO errors still fail)
 xpx check --exit-zero path/to/project

@@ -155,10 +155,11 @@ pub fn collect_python_files_with_errors(
             continue;
         }
         if root.is_file() {
-            if root
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
-            {
+            let is_ipynb = |path: &Path| {
+                path.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
+            };
+            if is_ipynb(root) || fs::canonicalize(root).is_ok_and(|resolved| is_ipynb(&resolved)) {
                 io_errors.push(FileIoError {
                     path: root.clone(),
                     message: "Jupyter notebooks (.ipynb) are not yet supported".to_string(),

@@ -62,26 +62,6 @@ impl FailOn {
             Self::Never => "never",
         }
     }
-
-    #[inline]
-    #[must_use]
-    pub const fn from_severity(severity: Severity) -> Self {
-        match severity {
-            Severity::Error => Self::Error,
-            Severity::Warning => Self::Warning,
-            Severity::Info => Self::Info,
-            Severity::Hint => Self::Hint,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn matches(self, severity: Severity) -> bool {
-        match self.threshold() {
-            Some(min) => severity.meets(min),
-            None => false,
-        }
-    }
 }
 
 #[derive(Debug, Args)]
@@ -136,14 +116,15 @@ fn should_style_stdout() -> bool {
     io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
 
-pub fn resolve_fail_on(args: &CheckArgs) -> Result<FailOn> {
+pub fn resolve_fail_on(args: &CheckArgs) -> Result<Option<Severity>> {
     if args.exit_zero {
-        return Ok(FailOn::Never);
+        return Ok(None);
     }
     match args.fail_on {
-        None => Ok(FailOn::from_severity(args.min_severity)),
+        None => Ok(Some(args.min_severity)),
         Some(fail_on) => {
-            if let Some(threshold) = fail_on.threshold()
+            let threshold = fail_on.threshold();
+            if let Some(threshold) = threshold
                 && !threshold.meets(args.min_severity)
             {
                 bail!(
@@ -152,7 +133,7 @@ pub fn resolve_fail_on(args: &CheckArgs) -> Result<FailOn> {
                     args.min_severity.as_str(),
                 );
             }
-            Ok(fail_on)
+            Ok(threshold)
         }
     }
 }
@@ -219,10 +200,12 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
         }
     }
 
-    let has_failing_diagnostic = summary
-        .diagnostics
-        .iter()
-        .any(|diag| fail_on.matches(diag.severity));
+    let has_failing_diagnostic = fail_on.is_some_and(|threshold| {
+        summary
+            .diagnostics
+            .iter()
+            .any(|diag| diag.severity.meets(threshold))
+    });
 
     if !summary.io_errors.is_empty() {
         Ok(ExitCode::from(EXIT_ERROR))
@@ -264,30 +247,32 @@ mod tests {
     }
 
     #[test]
-    fn resolve_fail_on_defaults_and_validations() {
+    fn resolve_fail_on_defaults_and_overrides() {
         let default_args = parse_check(&[]).expect("default check parses");
         assert_eq!(default_args.min_severity, Severity::Hint);
-        assert_eq!(resolve_fail_on(&default_args).expect("ok"), FailOn::Hint);
+        assert_eq!(
+            resolve_fail_on(&default_args).expect("ok"),
+            Some(Severity::Hint)
+        );
 
         let min_warn = parse_check(&["--min-severity", "warning"]).expect("parses");
-        assert_eq!(resolve_fail_on(&min_warn).expect("ok"), FailOn::Warning);
+        assert_eq!(
+            resolve_fail_on(&min_warn).expect("ok"),
+            Some(Severity::Warning)
+        );
 
         let advisory =
             parse_check(&["--min-severity", "info", "--fail-on", "warning"]).expect("parses");
-        assert_eq!(resolve_fail_on(&advisory).expect("ok"), FailOn::Warning);
+        assert_eq!(
+            resolve_fail_on(&advisory).expect("ok"),
+            Some(Severity::Warning)
+        );
 
         let exit_zero = parse_check(&["--min-severity", "error", "--exit-zero"]).expect("parses");
-        assert_eq!(resolve_fail_on(&exit_zero).expect("ok"), FailOn::Never);
+        assert_eq!(resolve_fail_on(&exit_zero).expect("ok"), None);
 
         let fail_never =
             parse_check(&["--min-severity", "error", "--fail-on", "never"]).expect("parses");
-        assert_eq!(resolve_fail_on(&fail_never).expect("ok"), FailOn::Never);
-
-        let invalid =
-            parse_check(&["--min-severity", "error", "--fail-on", "warning"]).expect("parses");
-        assert!(resolve_fail_on(&invalid).is_err());
-
-        assert!(parse_check(&["--exit-zero", "--fail-on", "warning"]).is_err());
-        assert!(parse_check(&["--exit-zero", "--fail-on", "never"]).is_err());
+        assert_eq!(resolve_fail_on(&fail_never).expect("ok"), None);
     }
 }

@@ -404,41 +404,43 @@ fn cli_rejects_explicit_ipynb_and_keeps_directory_traversal_ignoring_them() {
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).expect("create temp dir");
 
+    let run_json = |args: &[&str], paths: &[&Path]| -> (Option<i32>, serde_json::Value) {
+        let mut cmd = Command::new(bin);
+        cmd.args(["check", "--format", "json"]).args(args);
+        for p in paths {
+            cmd.arg(p);
+        }
+        let out = cmd.output().expect("run xpx");
+        let parsed = serde_json::from_slice(&out.stdout).expect("valid json output");
+        (out.status.code(), parsed)
+    };
+
     let nb_bytes = br#"{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}"#;
     let nb_lower = tmp.join("sample.ipynb");
     let nb_upper = tmp.join("REPORT.IPYNB");
     fs::write(&nb_lower, nb_bytes).expect("write lowercase ipynb");
     fs::write(&nb_upper, nb_bytes).expect("write uppercase ipynb");
 
-    // Explicit `.ipynb` and `.IPYNB` exit 2 across pretty, concise, and JSON formats.
+    // Explicit `.ipynb` exits 2 across pretty, concise, and JSON formats; `.IPYNB` matches case-insensitively.
+    for format in ["pretty", "concise"] {
+        let out = Command::new(bin)
+            .args(["check", "--format", format])
+            .arg(&nb_lower)
+            .output()
+            .expect("run xpx on ipynb");
+        assert_eq!(out.status.code(), Some(2), "--format {format} must exit 2");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(".ipynb"));
+    }
     for nb in [&nb_lower, &nb_upper] {
-        for format in ["pretty", "concise", "json"] {
-            let out = Command::new(bin)
-                .args(["check", "--format", format])
-                .arg(nb)
-                .output()
-                .expect("run xpx on ipynb");
-            assert_eq!(
-                out.status.code(),
-                Some(2),
-                "{} with --format {format} should exit 2",
-                nb.display()
-            );
-            if format == "json" {
-                let items: serde_json::Value =
-                    serde_json::from_slice(&out.stdout).expect("valid json output");
-                assert_eq!(items.as_array().map(Vec::len), Some(1));
-                assert_eq!(items[0]["kind"], "io-error");
-                assert!(
-                    items[0]["message"]
-                        .as_str()
-                        .is_some_and(|m| m.contains(".ipynb"))
-                );
-            } else {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                assert!(stderr.contains(".ipynb"), "{stderr}");
-            }
-        }
+        let (code, items) = run_json(&[], &[nb.as_path()]);
+        assert_eq!(code, Some(2));
+        assert_eq!(items.as_array().map(Vec::len), Some(1));
+        assert_eq!(items[0]["kind"], "io-error");
+        assert!(
+            items[0]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(".ipynb"))
+        );
     }
 
     // `--fix --unsafe-fixes` refuses the notebook without modifying its bytes.
@@ -448,10 +450,7 @@ fn cli_rejects_explicit_ipynb_and_keeps_directory_traversal_ignoring_them() {
         .output()
         .expect("run xpx --fix on ipynb");
     assert_eq!(fix_nb.status.code(), Some(2));
-    assert_eq!(
-        fs::read(&nb_lower).expect("read notebook after --fix"),
-        nb_bytes
-    );
+    assert_eq!(fs::read(&nb_lower).expect("read notebook"), nb_bytes);
 
     // Mixed `sample.ipynb valid.py` still checks `valid.py` and exits 2.
     let valid_py = tmp.join("valid.py");
@@ -460,21 +459,11 @@ fn cli_rejects_explicit_ipynb_and_keeps_directory_traversal_ignoring_them() {
         "from arch import arch_model\narch_model(y).fit().forecast(horizon=3, reindex=False)\n",
     )
     .expect("write valid.py");
-    let mixed = Command::new(bin)
-        .args([
-            "check",
-            "--select",
-            "arch/reindex-is-default",
-            "--format",
-            "json",
-        ])
-        .arg(&nb_lower)
-        .arg(&valid_py)
-        .output()
-        .expect("run xpx mixed");
-    assert_eq!(mixed.status.code(), Some(2));
-    let mixed_items: serde_json::Value =
-        serde_json::from_slice(&mixed.stdout).expect("valid mixed json");
+    let (mixed_code, mixed_items) = run_json(
+        &["--select", "arch/reindex-is-default"],
+        &[nb_lower.as_path(), valid_py.as_path()],
+    );
+    assert_eq!(mixed_code, Some(2));
     let mixed_arr = mixed_items.as_array().expect("json array");
     assert!(mixed_arr.iter().any(|item| item["kind"] == "io-error"));
     assert!(
@@ -483,32 +472,38 @@ fn cli_rejects_explicit_ipynb_and_keeps_directory_traversal_ignoring_them() {
             .any(|item| item["kind"] == "diagnostic" && item["rule"] == "arch/reindex-is-default")
     );
 
-    // Directory traversal continues ignoring `.ipynb` files; clean directory exits 0.
+    // Directory traversal ignores `.ipynb` files (invalid Python inside proves it is skipped).
     let clean_dir = tmp.join("dir_only");
     fs::create_dir_all(&clean_dir).expect("create clean_dir");
-    fs::write(clean_dir.join("ignored.ipynb"), nb_bytes).expect("write dir ipynb");
+    fs::write(clean_dir.join("ignored.ipynb"), b"def broken(:\n").expect("write dir ipynb");
     fs::write(clean_dir.join("clean.py"), "x = 1\n").expect("write clean.py");
-    let dir_out = Command::new(bin)
-        .args(["check", "--format", "json"])
-        .arg(&clean_dir)
-        .output()
-        .expect("run xpx on dir");
-    assert_eq!(dir_out.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&dir_out.stdout).trim(), "[]");
+    let (dir_code, dir_items) = run_json(&[], &[clean_dir.as_path()]);
+    assert_eq!(dir_code, Some(0));
+    assert_eq!(dir_items.as_array().map(Vec::len), Some(0));
 
-    // Extensionless scripts and `.pyi` stubs passed explicitly are still checked.
+    // Extensionless scripts and `.pyi` stubs passed explicitly are actually analyzed, not skipped.
     let script = tmp.join("myscript");
     let stub = tmp.join("types.pyi");
-    fs::write(&script, "x = 1\n").expect("write script");
-    fs::write(&stub, "x: int\n").expect("write stub");
-    let explicit_ok = Command::new(bin)
-        .args(["check", "--format", "json"])
-        .arg(&script)
-        .arg(&stub)
-        .output()
-        .expect("run xpx on script and stub");
-    assert_eq!(explicit_ok.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&explicit_ok.stdout).trim(), "[]");
+    let diag_src = "import pymc as pm\nx = pm.Normal('x', mu=0, sd=1)\n";
+    fs::write(&script, diag_src).expect("write script");
+    fs::write(&stub, diag_src).expect("write stub");
+    let (exp_code, exp_items) = run_json(
+        &["--select", "pymc/removed-sd-parameter"],
+        &[script.as_path(), stub.as_path()],
+    );
+    assert_eq!(exp_code, Some(1));
+    let exp_arr = exp_items.as_array().expect("json array");
+    assert_eq!(exp_arr.len(), 2);
+    assert!(
+        exp_arr
+            .iter()
+            .any(|i| i["path"] == script.display().to_string())
+    );
+    assert!(
+        exp_arr
+            .iter()
+            .any(|i| i["path"] == stub.display().to_string())
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

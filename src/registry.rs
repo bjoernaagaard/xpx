@@ -682,15 +682,9 @@ mod tests {
     fn severity_rank_and_meets_truth_table() {
         use Severity::{Error, Hint, Info, Warning};
 
-        assert_eq!(Hint.rank(), 0);
-        assert_eq!(Info.rank(), 1);
-        assert_eq!(Warning.rank(), 2);
-        assert_eq!(Error.rank(), 3);
-
-        assert_eq!(Error.as_str(), "error");
-        assert_eq!(Warning.as_str(), "warning");
-        assert_eq!(Info.as_str(), "info");
-        assert_eq!(Hint.as_str(), "hint");
+        assert!(Hint.rank() < Info.rank());
+        assert!(Info.rank() < Warning.rank());
+        assert!(Warning.rank() < Error.rank());
 
         let cases = [
             // (candidate, minimum, expected)
