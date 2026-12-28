@@ -1142,6 +1142,45 @@ fn use_lsdv_and_default_covariance_are_fixed_in_turn() {
 }
 
 #[test]
+fn weights_are_read_from_the_frame() {
+    let rule = "weights-column-name";
+    assert_fixed(
+        rule,
+        "\
+from linearmodels import IV2SLS, PooledOLS
+model = PooledOLS.from_formula(\"lwage ~ 1 + exper\", data, weights=\"hours\")
+model = IV2SLS.from_formula(\"y ~ 1 + x\", weights='w', data=df)
+",
+        "\
+from linearmodels import IV2SLS, PooledOLS
+model = PooledOLS.from_formula(\"lwage ~ 1 + exper\", data, weights=data[\"hours\"])
+model = IV2SLS.from_formula(\"y ~ 1 + x\", weights=df['w'], data=df)
+",
+    );
+    let import = "from linearmodels import PooledOLS, SUR";
+    for call in [
+        "PooledOLS(y, X, weights=\"hours\")",
+        "PooledOLS.from_formula(\"y ~ x\", load(), weights=\"hours\")",
+        "SUR.multivariate_ls(y, X, weights=\"hours\")",
+    ] {
+        assert_unfixed(
+            rule,
+            &format!("{import}\n{call}\n"),
+            "Pass the column itself, such as data[\"hours\"].",
+        );
+    }
+    for silent in [
+        "PooledOLS(y, X, weights=data.hours)",
+        "PooledOLS(y, X, weights=name)",
+        "PooledOLS(y, X)",
+        "smf.wls(\"y ~ x\", data, weights=\"hours\")",
+        "with pytest.raises(TypeError):\n    PooledOLS(y, X, weights=\"hours\")",
+    ] {
+        assert_silent(rule, &format!("{import}\n{silent}\n"));
+    }
+}
+
+#[test]
 fn audit3_linearmodels_regressions() {
     // P0: adjacent operators in formula must not panic.
     let adjacent = "from linearmodels.panel import FirstDifferenceOLS\nFirstDifferenceOLS.from_formula(\"y ~ 1 + + 1\", data)\n";

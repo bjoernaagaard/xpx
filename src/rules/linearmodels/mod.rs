@@ -21,6 +21,7 @@ pub mod time_before_entity_index;
 pub mod too_many_effects;
 pub mod unknown_cov_type;
 pub mod use_lsdv;
+pub mod weights_column_name;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -54,6 +55,7 @@ pub const RULES: &[&RuleMeta] = &[
     &too_many_effects::RULE,
     &unknown_cov_type::RULE,
     &use_lsdv::RULE,
+    &weights_column_name::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -80,6 +82,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     };
     kernel_default_bandwidth::check(checker, call, callee);
+    weights_column_name::check(checker, call, callee);
     match callee {
         Callee::Function(name) => {
             absorb_not_categorical::check(checker, call, name);
