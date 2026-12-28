@@ -83,6 +83,7 @@ pub mod object_dates;
 pub mod object_dtype_check;
 pub mod pickle_or_hdf_storage;
 pub mod pivot_table_default_mean;
+pub mod plot_kind_argument;
 
 use std::path::{Component, Path};
 
@@ -193,6 +194,7 @@ pub const RULES: &[&RuleMeta] = &[
     &object_dtype_check::RULE,
     &pickle_or_hdf_storage::RULE,
     &pivot_table_default_mean::RULE,
+    &plot_kind_argument::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -401,6 +403,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "melt" => melt_default_names::check(checker, call),
         "plot" | "scatter" | "bar" | "hist" | "scatterplot" | "histplot" | "boxplot" => {
             matplotlib_on_frame::check(checker, call);
+            plot_kind_argument::check(checker, call);
         }
         "contains" => literal_contains::check(checker, call),
         "unique" | "nunique" => level_values_unique::check(checker, call),

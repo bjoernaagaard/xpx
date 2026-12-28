@@ -4841,3 +4841,52 @@ fn pivot_table_default_mean() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn plot_kind_argument() {
+    let rule = "plot-kind-argument";
+    for (before, after) in [
+        (
+            r#"df.plot(kind="bar", x="team", y="score")"#,
+            r#"df.plot.bar(x="team", y="score")"#,
+        ),
+        (
+            "df.plot(\n    x=\"team\",\n    kind='line',\n)",
+            "df.plot.line(\n    x=\"team\",\n)",
+        ),
+        (r#"df["a"].plot(kind="hist")"#, r#"df["a"].plot.hist()"#),
+        (
+            r#"df.plot("team", "score", kind="scatter")"#,
+            r#"df.plot.scatter("team", "score")"#,
+        ),
+        ("df.plot(kind=\"pie\", **options)", "df.plot.pie(**options)"),
+    ] {
+        let source = format!("{IMPORTS}{before}\n");
+        let diagnostics = check(rule, &source);
+        assert_eq!(diagnostics.len(), 1, "{before}");
+        assert!(
+            diagnostics[0]
+                .message
+                .contains("(...), which draws the same figure.")
+        );
+        assert_eq!(
+            apply_fixes(&source, &diagnostics, false).0,
+            format!("{IMPORTS}{after}\n")
+        );
+    }
+    // `plot.hist` takes `by` first, and `plot` takes `x`.
+    assert_manual(rule, r#"df.plot("team", kind="hist")"#);
+    assert_manual(
+        rule,
+        "df.plot(\n    x=\"team\",\n    kind=  # bars\n    \"bar\",\n)",
+    );
+    for line in [
+        r#"df.plot(kind="violin", y="score")"#,
+        "df.plot(kind=kind)",
+        r#"df.plot(x="team")"#,
+        r#"df.plot.bar(x="team")"#,
+        r#"plot(kind="bar")"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
