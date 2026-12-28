@@ -430,3 +430,48 @@ model = SUR.from_formula({\"one\": \"y ~ 1 + I(x**2)\", \"two\": \"z ~ 1 + x\"},
         );
     }
 }
+
+#[test]
+fn formulas_get_a_constant() {
+    let rule = "formula-without-constant";
+    assert_fixed(
+        rule,
+        "\
+from linearmodels import IV2SLS, SUR, PooledOLS
+model = PooledOLS.from_formula(\"lwage ~ exper\", data)
+iv = IV2SLS.from_formula(\"lwage ~ exper + [educ ~ fatheduc + motheduc]\", data)
+system = SUR.from_formula({\"one\": \"y~x\", \"two\": \"z ~ x\"}, data)
+",
+        "\
+from linearmodels import IV2SLS, SUR, PooledOLS
+model = PooledOLS.from_formula(\"lwage ~ 1 + exper\", data)
+iv = IV2SLS.from_formula(\"lwage ~ 1 + exper + [educ ~ fatheduc + motheduc]\", data)
+system = SUR.from_formula({\"one\": \"y~ 1 + x\", \"two\": \"z ~ 1 + x\"}, data)
+",
+    );
+    for formula in [
+        "y ~ x + 1",
+        "y ~ 0 + x",
+        "y ~ x -1",
+        "y ~ const + x",
+        "y ~ C(z) + x",
+        "y ~ x + EntityEffects",
+    ] {
+        assert_silent(
+            rule,
+            &format!(
+                "from linearmodels import PanelOLS\nPanelOLS.from_formula(\"{formula}\", data)\n"
+            ),
+        );
+    }
+    for silent in [
+        "PanelOLS.from_formula(\"y ~ x\", data, other_effects=z)",
+        "IV2SLS.from_formula(\"y ~ x\", data)",
+        "FirstDifferenceOLS.from_formula(\"y ~ x\", data)",
+    ] {
+        assert_silent(
+            rule,
+            &format!("from linearmodels import IV2SLS, FirstDifferenceOLS, PanelOLS\n{silent}\n"),
+        );
+    }
+}
