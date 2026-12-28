@@ -181,3 +181,22 @@ Split(model, # explain
     assert_eq!(fixed.matches("prefit=False").count(), 2);
     assert!(fixed.contains("Split(model, prefit=False).fit(X, y)"));
 }
+#[test]
+fn quantile_loss_uses_the_estimator_argument() {
+    let fixed = verify(
+        "quantile-estimator-loss",
+        "from mapie.regression import ConformalizedQuantileRegressor as CQR
+from sklearn.ensemble import GradientBoostingRegressor as Boost
+from lightgbm import LGBMRegressor
+CQR(Boost(random_state=0))
+CQR(Boost(loss='squared_error'))
+CQR(Boost('squared_error'))
+CQR(LGBMRegressor())
+CQR(Boost(**params))
+CQR(Boost(loss=loss))
+CQR(LGBMRegressor(objective='quantile'))
+",
+        &[4, 5, 6, 7],
+    );
+    assert_eq!(fixed.matches(r#"loss="quantile""#).count(), 2);
+}

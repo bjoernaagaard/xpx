@@ -6,12 +6,14 @@ mod deprecated_in_mapie;
 mod predict_and_predict_interval;
 mod predict_function_returns_labels;
 mod prefit_estimator_not_fitted;
+mod quantile_estimator_loss;
 use ruff_python_ast::{AnyNodeRef, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &quantile_estimator_loss::RULE,
     &prefit_estimator_not_fitted::RULE,
     &predict_function_returns_labels::RULE,
     &predict_and_predict_interval::RULE,
@@ -54,6 +56,15 @@ fn check_migrations<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
 }
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&quantile_estimator_loss::RULE)
+        && matches!(
+            member(checker, &call.func),
+            Some("ConformalizedQuantileRegressor" | "CrossConformalizedQuantileRegressor")
+        )
+    {
+        quantile_estimator_loss::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&prefit_estimator_not_fitted::RULE) {
         prefit_estimator_not_fitted::check(checker, call);
     }
