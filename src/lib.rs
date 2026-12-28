@@ -1,4 +1,5 @@
 pub mod checker;
+pub mod config;
 pub mod diagnostic;
 pub mod edits;
 pub mod registry;
@@ -29,6 +30,7 @@ pub use ruff_source_file as source_file;
 pub use ruff_text_size as text_size;
 
 use crate::checker::Checker;
+use crate::config::Config;
 use crate::diagnostic::{
     Diagnostic, apply_fixes_refs_with_edits, apply_fixes_with_edits,
     collect_import_from_ranges_from_body,
@@ -81,6 +83,7 @@ pub struct CheckOptions {
     pub fix: bool,
     pub unsafe_fixes: bool,
     pub capture_sources: bool,
+    pub config: Config,
 }
 
 impl Default for CheckOptions {
@@ -91,6 +94,7 @@ impl Default for CheckOptions {
             fix: false,
             unsafe_fixes: false,
             capture_sources: false,
+            config: Config::default(),
         }
     }
 }
@@ -127,6 +131,13 @@ pub fn collect_python_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
 
 pub fn collect_python_files_with_errors(
     paths: &[PathBuf],
+) -> Result<(Vec<PathBuf>, Vec<FileIoError>)> {
+    collect_python_files_with_config(paths, Config::shared_default())
+}
+
+pub fn collect_python_files_with_config(
+    paths: &[PathBuf],
+    config: &Config,
 ) -> Result<(Vec<PathBuf>, Vec<FileIoError>)> {
     let mut types = TypesBuilder::new();
     types.add_defaults();
@@ -169,7 +180,19 @@ pub fn collect_python_files_with_errors(
             push_unique(root.clone());
             continue;
         }
-        let walker = WalkBuilder::new(root).types(matcher.clone()).build();
+        let walk_config = config.clone();
+        let walk_root = root.clone();
+        let mut builder = WalkBuilder::new(root);
+        builder.types(matcher.clone());
+        builder.filter_entry(move |entry| {
+            entry.depth() == 0
+                || !walk_config.is_excluded_entry(
+                    entry.path(),
+                    &walk_root,
+                    entry.file_type().is_some_and(|ft| ft.is_dir()),
+                )
+        });
+        let walker = builder.build();
         for entry in walker {
             match entry {
                 Ok(entry) => {
@@ -191,6 +214,25 @@ pub fn collect_python_files_with_errors(
 }
 
 pub fn check_source(source: &str, path: &Path, rule_set: &RuleSet) -> FileCheckResult {
+    check_source_with_resolved_rules(source, path, rule_set, Config::shared_default())
+}
+
+pub fn check_source_with_config(
+    source: &str,
+    path: &Path,
+    rule_set: &RuleSet,
+    config: &Config,
+) -> FileCheckResult {
+    let effective_rules = config.rule_set_for_path(rule_set, path);
+    check_source_with_resolved_rules(source, path, effective_rules.as_ref(), config)
+}
+
+fn check_source_with_resolved_rules(
+    source: &str,
+    path: &Path,
+    rule_set: &RuleSet,
+    config: &Config,
+) -> FileCheckResult {
     let parsed = match parse_module(source) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -207,8 +249,14 @@ pub fn check_source(source: &str, path: &Path, rule_set: &RuleSet) -> FileCheckR
         }
     };
 
-    let diagnostics =
-        Checker::check_module(parsed.syntax(), parsed.tokens(), source, path, rule_set);
+    let diagnostics = Checker::check_module_with_config(
+        parsed.syntax(),
+        parsed.tokens(),
+        source,
+        path,
+        rule_set,
+        config,
+    );
     let import_from_ranges = diagnostics
         .iter()
         .any(|diag| diag.fix.is_some())
@@ -244,16 +292,27 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
         }
     };
 
+    let effective_rules = options.config.rule_set_for_path(&options.rule_set, path);
     let (current_source, mut result) = if options.fix {
         run_fix_loop(initial_source, path, options.unsafe_fixes, |src| {
             filter_min_severity(
-                check_source(src, path, &options.rule_set),
+                check_source_with_resolved_rules(
+                    src,
+                    path,
+                    effective_rules.as_ref(),
+                    &options.config,
+                ),
                 options.min_severity,
             )
         })
     } else {
         let res = filter_min_severity(
-            check_source(&initial_source, path, &options.rule_set),
+            check_source_with_resolved_rules(
+                &initial_source,
+                path,
+                effective_rules.as_ref(),
+                &options.config,
+            ),
             options.min_severity,
         );
         (initial_source, res)
@@ -529,7 +588,7 @@ fn isolate_valid_fixes(
 }
 
 pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
-    let (files, mut io_errors) = collect_python_files_with_errors(paths)?;
+    let (files, mut io_errors) = collect_python_files_with_config(paths, &options.config)?;
     let results: Vec<(PathBuf, FileCheckResult)> = files
         .par_iter()
         .map(|path| (path.clone(), check_file(path, options)))

@@ -730,3 +730,356 @@ fn cli_exit_zero_error_precedence_and_threshold_validation() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_config_discovery_precedence_and_unknown_key_errors() {
+    let bin = env!("CARGO_BIN_EXE_xpx");
+    let tmp = std::env::temp_dir().join(format!("xpx-config-disc-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let nested = tmp.join("pkg/sub");
+    fs::create_dir_all(&nested).expect("create nested dir");
+
+    // `pkg/pyproject.toml` has no `[tool.xpx]` (and only `[tool.xpd]`), so discovery skips it
+    // and finds root `pyproject.toml` with `[tool.xpx]`.
+    fs::write(
+        tmp.join("pkg/pyproject.toml"),
+        "[project]\nname = \"demo\"\n[tool.xpd]\nselect = [\"pandas\"]\n",
+    )
+    .expect("write nested pyproject");
+    fs::write(
+        tmp.join("pyproject.toml"),
+        "[tool.xpx]\nselect = [\"python/import-alias\"]\nformat = \"json\"\nfail-on = \"warning\"\npython-version = \"3.12\"\npython = \".venv/bin/python\"\n",
+    )
+    .expect("write root pyproject");
+
+    let target = nested.join("mod.py");
+    fs::write(
+        &target,
+        "import typing as typing\nfrom arch import arch_model\narch_model(y).fit().forecast(horizon=3, reindex=False)\n",
+    )
+    .expect("write target");
+
+    // Discovers root `pyproject.toml`: selects only `python/import-alias` (info), emits JSON, exits 0 due to `fail-on = "warning"`.
+    let pyproj_run = Command::new(bin)
+        .args(["check"])
+        .arg(&target)
+        .output()
+        .expect("run pyproject discovery");
+    assert_eq!(pyproj_run.status.code(), Some(0));
+    let items: serde_json::Value =
+        serde_json::from_slice(&pyproj_run.stdout).expect("valid json from pyproject format");
+    assert_eq!(items.as_array().map(Vec::len), Some(1));
+    assert_eq!(items[0]["rule"], "python/import-alias");
+
+    // CLI `--fail-on info` overrides config `fail-on = "warning"`.
+    let cli_override = Command::new(bin)
+        .args(["check", "--fail-on", "info"])
+        .arg(&target)
+        .output()
+        .expect("run cli override");
+    assert_eq!(cli_override.status.code(), Some(1));
+
+    // CLI `--min-severity error` clamps a lower inherited config `fail-on = "warning"` instead of erroring.
+    let cli_stricter_min = Command::new(bin)
+        .args(["check", "--min-severity", "error"])
+        .arg(&target)
+        .output()
+        .expect("run cli --min-severity error against config fail-on warning");
+    assert_eq!(cli_stricter_min.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&cli_stricter_min.stdout).trim(),
+        "[]"
+    );
+
+    // Adding `xpx.toml` in the same directory takes precedence over `pyproject.toml`.
+    fs::write(
+        tmp.join("xpx.toml"),
+        "select = [\"arch/reindex-is-default\"]\nformat = \"json\"\nunsafe-fixes = true\n",
+    )
+    .expect("write xpx.toml");
+    let xpx_run = Command::new(bin)
+        .args(["check"])
+        .arg(&target)
+        .output()
+        .expect("run xpx.toml precedence");
+    assert_eq!(xpx_run.status.code(), Some(1));
+    let xpx_items: serde_json::Value =
+        serde_json::from_slice(&xpx_run.stdout).expect("valid json from xpx.toml");
+    assert_eq!(xpx_items.as_array().map(Vec::len), Some(1));
+    assert_eq!(xpx_items[0]["rule"], "arch/reindex-is-default");
+
+    // `--no-config` ignores both `xpx.toml` (`select = ["arch/reindex-is-default"]`) and `pyproject.toml`,
+    // so both `python/import-alias` and `arch/reindex-is-default` are reported without `--select`.
+    let no_cfg = Command::new(bin)
+        .args(["check", "--no-config", "--format", "json"])
+        .arg(&target)
+        .output()
+        .expect("run --no-config");
+    assert_eq!(no_cfg.status.code(), Some(1));
+    let no_cfg_items: serde_json::Value =
+        serde_json::from_slice(&no_cfg.stdout).expect("valid json");
+    let no_cfg_rules: Vec<&str> = no_cfg_items
+        .as_array()
+        .expect("json array")
+        .iter()
+        .filter_map(|v| v["rule"].as_str())
+        .collect();
+    assert!(
+        no_cfg_rules.contains(&"python/import-alias"),
+        "{no_cfg_rules:?}"
+    );
+    assert!(
+        no_cfg_rules.contains(&"arch/reindex-is-default"),
+        "{no_cfg_rules:?}"
+    );
+
+    // `--config <PATH>` loads an explicit config file (here `pyproject.toml`, bypassing `xpx.toml`).
+    let explicit_cfg = Command::new(bin)
+        .args(["check", "--config"])
+        .arg(tmp.join("pyproject.toml"))
+        .arg(&target)
+        .output()
+        .expect("run --config");
+    assert_eq!(explicit_cfg.status.code(), Some(0));
+    let explicit_items: serde_json::Value =
+        serde_json::from_slice(&explicit_cfg.stdout).expect("valid json");
+    assert_eq!(explicit_items[0]["rule"], "python/import-alias");
+
+    // `unsafe-fixes = true` in `xpx.toml` activates unsafe autofixes when `--fix` is passed.
+    let fix_run = Command::new(bin)
+        .args(["check", "--fix"])
+        .arg(&target)
+        .output()
+        .expect("run --fix with config unsafe-fixes");
+    assert_eq!(fix_run.status.code(), Some(0));
+    assert!(
+        !fs::read_to_string(&target)
+            .expect("read fixed target")
+            .contains("reindex=False")
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_config_rejects_unknown_keys_and_missing_pyproject_table_with_exit_2() {
+    let bin = env!("CARGO_BIN_EXE_xpx");
+    let tmp = std::env::temp_dir().join(format!("xpx-config-err-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create temp dir");
+
+    let target = tmp.join("mod.py");
+    fs::write(&target, "x = 1\n").expect("write target");
+
+    // Explicit `--config` pointing at a `pyproject.toml` without `[tool.xpx]` exits 2.
+    let no_xpx = tmp.join("pyproject.toml");
+    fs::write(
+        &no_xpx,
+        "[project]\nname = \"demo\"\n[tool.xpd]\nselect = [\"pandas\"]\n",
+    )
+    .expect("write pyproject without [tool.xpx]");
+    let missing_table = Command::new(bin)
+        .args(["check", "--config"])
+        .arg(&no_xpx)
+        .arg(&target)
+        .output()
+        .expect("run --config without [tool.xpx]");
+    assert_eq!(missing_table.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing_table.stderr).contains("[tool.xpx]"));
+
+    // Unknown key in `xpx.toml` exits 2 and reports the file path and key name.
+    let bad_cfg = tmp.join("bad_xpx.toml");
+    fs::write(&bad_cfg, "unknown-option = true\n").expect("write bad config");
+    let bad_out = Command::new(bin)
+        .args(["check", "--config"])
+        .arg(&bad_cfg)
+        .arg(&target)
+        .output()
+        .expect("run unknown key");
+    assert_eq!(bad_out.status.code(), Some(2));
+    let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(bad_stderr.contains("bad_xpx.toml"), "{bad_stderr}");
+    assert!(bad_stderr.contains("unknown-option"), "{bad_stderr}");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_per_file_ignores_severity_overrides_and_excludes() {
+    let bin = env!("CARGO_BIN_EXE_xpx");
+    let tmp = std::env::temp_dir().join(format!("xpx-config-rules-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("src")).expect("create src");
+    fs::create_dir_all(tmp.join("tests/nested")).expect("create tests/nested");
+    fs::create_dir_all(tmp.join("build")).expect("create build");
+    fs::create_dir_all(tmp.join("generated")).expect("create generated");
+
+    // Promote `python/import-alias` (normally Info) -> Error, demote `arch/reindex-is-default` (normally Warning) -> Info.
+    // Ignore `python/import-alias` in `tests/**` and in `__init__.py` anywhere.
+    // `extend-exclude = ["generated"]` keeps default `build` excluded while also excluding `generated`.
+    fs::write(
+        tmp.join("xpx.toml"),
+        r#"
+select = ["python/import-alias", "arch/reindex-is-default"]
+format = "json"
+min-severity = "warning"
+fail-on = "error"
+extend-exclude = ["generated"]
+
+[per-file-ignores]
+"tests/**" = ["python/import-alias"]
+"__init__.py" = ["python/import-alias"]
+
+[rules]
+"python/import-alias" = "error"
+"arch/reindex-is-default" = "info"
+"#,
+    )
+    .expect("write xpx.toml");
+
+    let sample = "import typing as typing\nfrom arch import arch_model\narch_model(y).fit().forecast(horizon=3, reindex=False)\n";
+    fs::write(tmp.join("src/app.py"), sample).expect("write src/app.py");
+    fs::write(tmp.join("src/__init__.py"), sample).expect("write src/__init__.py");
+    fs::write(tmp.join("tests/nested/test_app.py"), sample).expect("write test_app.py");
+    fs::write(tmp.join("build/out.py"), sample).expect("write build/out.py");
+    fs::write(tmp.join("generated/gen.py"), sample).expect("write generated/gen.py");
+
+    let out = Command::new(bin)
+        .args(["check"])
+        .arg(&tmp)
+        .output()
+        .expect("run xpx check");
+    // Only `src/app.py` reports `python/import-alias` promoted to `error` (triggering exit 1).
+    // `arch/reindex-is-default` was demoted to `info`, so `min-severity = "warning"` hides it.
+    // `src/__init__.py` and `tests/nested/test_app.py` are silenced by `per-file-ignores`.
+    // `build/out.py` (default exclude) and `generated/gen.py` (extend-exclude) are skipped.
+    assert_eq!(out.status.code(), Some(1));
+    let items: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
+    let arr = items.as_array().expect("json array");
+    assert_eq!(arr.len(), 1, "unexpected diagnostics: {items}");
+    assert_eq!(arr[0]["rule"], "python/import-alias");
+    assert_eq!(arr[0]["severity"], "error");
+    assert!(
+        arr[0]["path"]
+            .as_str()
+            .is_some_and(|p| Path::new(p).ends_with("src/app.py")),
+        "unexpected path: {}",
+        arr[0]["path"]
+    );
+
+    // Setting `exclude = ["generated"]` replaces default excludes, so `build/out.py` is now checked.
+    fs::write(
+        tmp.join("xpx.toml"),
+        r#"
+select = ["python/import-alias"]
+format = "json"
+exclude = ["generated"]
+
+[per-file-ignores]
+"tests/**" = ["python/import-alias"]
+"__init__.py" = ["python/import-alias"]
+"#,
+    )
+    .expect("rewrite xpx.toml with explicit exclude");
+    let out_custom_exclude = Command::new(bin)
+        .args(["check"])
+        .arg(&tmp)
+        .output()
+        .expect("run xpx with custom exclude");
+    assert_eq!(out_custom_exclude.status.code(), Some(1));
+    let items2: serde_json::Value =
+        serde_json::from_slice(&out_custom_exclude.stdout).expect("valid json");
+    let paths: Vec<&str> = items2
+        .as_array()
+        .expect("json array")
+        .iter()
+        .filter_map(|v| v["path"].as_str())
+        .collect();
+    assert_eq!(
+        paths.len(),
+        2,
+        "expected src/app.py and build/out.py: {paths:?}"
+    );
+    assert!(paths.iter().any(|p| Path::new(p).ends_with("src/app.py")));
+    assert!(paths.iter().any(|p| Path::new(p).ends_with("build/out.py")));
+
+    // Explicitly checking a directory named `build` under `--no-config` still checks its files.
+    let explicit_build = Command::new(bin)
+        .current_dir(&tmp)
+        .args([
+            "check",
+            "--no-config",
+            "--select",
+            "python/import-alias",
+            "--format",
+            "json",
+            "build",
+        ])
+        .output()
+        .expect("run xpx check --no-config build");
+    assert_eq!(explicit_build.status.code(), Some(1));
+    let build_items: serde_json::Value =
+        serde_json::from_slice(&explicit_build.stdout).expect("valid json");
+    assert_eq!(build_items.as_array().map(Vec::len), Some(1));
+    assert_eq!(build_items[0]["rule"], "python/import-alias");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_citation_outside_references_gated_by_citation_paths() {
+    let bin = env!("CARGO_BIN_EXE_xpx");
+    let tmp = std::env::temp_dir().join(format!("xpx-citation-gate-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("src")).expect("create src");
+    fs::create_dir_all(tmp.join("src2")).expect("create src2");
+    fs::create_dir_all(tmp.join("tests")).expect("create tests");
+
+    let citation_src = "\"\"\"Follows Smith et al. (2020).\"\"\"\n";
+    fs::write(tmp.join("src/model.py"), citation_src).expect("write src/model.py");
+    fs::write(tmp.join("src2/other.py"), citation_src).expect("write src2/other.py");
+    fs::write(tmp.join("tests/test_model.py"), citation_src).expect("write tests/test_model.py");
+
+    // Unconfigured: `python/citation-outside-references` stays completely silent even when explicitly selected.
+    let unconfigured = Command::new(bin)
+        .args([
+            "check",
+            "--no-config",
+            "--select",
+            "python/citation-outside-references",
+            "--format",
+            "json",
+        ])
+        .arg(&tmp)
+        .output()
+        .expect("run unconfigured citation check");
+    assert_eq!(unconfigured.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&unconfigured.stdout).trim(), "[]");
+
+    // Configured with `citation-paths = ["src"]`: only `src/model.py` fires (not `src2/other.py` or `tests/test_model.py`).
+    fs::write(
+        tmp.join("pyproject.toml"),
+        "[tool.xpx]\nselect = [\"python/citation-outside-references\"]\nformat = \"json\"\n\n[tool.xpx.references]\ncitation-paths = [\"src\"]\n",
+    )
+    .expect("write pyproject.toml");
+
+    let configured = Command::new(bin)
+        .args(["check"])
+        .arg(&tmp)
+        .output()
+        .expect("run configured citation check");
+    assert_eq!(configured.status.code(), Some(1));
+    let items: serde_json::Value = serde_json::from_slice(&configured.stdout).expect("valid json");
+    let arr = items.as_array().expect("json array");
+    assert_eq!(arr.len(), 1, "expected only src/model.py: {items}");
+    assert_eq!(arr[0]["rule"], "python/citation-outside-references");
+    assert!(
+        arr[0]["path"]
+            .as_str()
+            .is_some_and(|p| Path::new(p).ends_with("src/model.py")),
+        "unexpected path: {}",
+        arr[0]["path"]
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

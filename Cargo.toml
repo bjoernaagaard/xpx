@@ -10,6 +10,7 @@ repository = "https://github.com/bjoernaagaard/xpx"
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
+globset = "0.4"
 ignore = "0.4"
 rayon = "1.12"
 ruff_annotate_snippets = "=0.0.25"
@@ -27,6 +28,7 @@ ruff_text_size = "=0.0.25"
 rustc-hash = "2.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false }

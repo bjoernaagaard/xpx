@@ -22,7 +22,8 @@ uv build --wheel
 # Check files or directories
 xpx check path/to/project
 
-# Apply safe autofixes in place
+# Apply safe autofixes in place (also applies unsafe fixes if configured with `unsafe-fixes = true`;
+# pass `--no-config --fix` to force safe-only regardless of project config)
 xpx check --fix path/to/project
 
 # Include unsafe autofixes
@@ -45,6 +46,10 @@ xpx check --fail-on never path/to/project
 xpx check --format json path/to/project
 xpx check --format concise path/to/project
 
+# Use an explicit configuration file or ignore project configuration
+xpx check --config path/to/xpx.toml path/to/project
+xpx check --no-config path/to/project
+
 # List all registered rules
 xpx rules
 ```
@@ -53,13 +58,60 @@ xpx rules
 
 `--format json` writes a JSON array (`[]` on clean runs) whose elements carry a `"kind"` of `"diagnostic"`, `"syntax-error"`, `"io-error"`, or `"fix-warning"`.
 
+### Configuration
+
+`xpx check` discovers one configuration file per run by walking upward from the common ancestor of all target paths (or the current working directory for `.`). In each directory, `xpx.toml` takes precedence over `pyproject.toml`. A `pyproject.toml` without a `[tool.xpx]` table is skipped so discovery continues to parent directories. Pass `--config <PATH>` to load a specific `xpx.toml` or `pyproject.toml` (recommended for monorepos and pre-commit hooks that pass files from multiple packages), or `--no-config` to ignore configuration files.
+
+Explicit CLI flags override configured values (`--select` and `--ignore` override their respective config keys independently; pass `--no-config --select ...` to run without project ignores). When CLI `--min-severity` is stricter than a configured `fail-on` (and `--fail-on` is not passed), the inherited `fail-on` threshold is clamped up to `--min-severity`. Unknown keys, invalid rule/pack selectors, unsupported/invalid glob patterns (including leading `/` or `!`), or invalid `python-version` values fail strictly with exit code `2`.
+
+Example `pyproject.toml` (in `xpx.toml`, omit the `tool.xpx.` prefix and place keys at the top level):
+
+```toml
+[tool.xpx]
+select = ["pandas", "numpy", "python"]
+ignore = ["pandas/plot-kind-argument"]
+min-severity = "hint"
+fail-on = "warning"
+unsafe-fixes = false
+format = "pretty"
+# `exclude` replaces default directory excludes; `extend-exclude` appends to them.
+extend-exclude = ["generated/**"]
+# Parsed and validated now; reserved for upcoming type-checked rules (#12).
+python-version = "3.12"
+python = ".venv/bin/python"
+
+[tool.xpx.per-file-ignores]
+"tests/**" = ["python/hasattr-probe"]
+"__init__.py" = ["python/import-alias"]
+
+[tool.xpx.rules]
+"python" = "info"
+"pandas/apply-pd-series" = "error"
+
+[tool.xpx.references]
+# Default empty list disables `python/citation-outside-references`.
+citation-paths = ["src"]
+# Parsed and validated now; reserved for upcoming `python/source-derived-name` (#6).
+name-paths = ["src", "tests"]
+surname-reference-paths = ["src"]
+title-acronym-paths = ["src"]
+banned-words = ["webel", "mstl"]
+surname-directory = "papers"
+allowed-names = ["distortion"]
+```
+
+- `per-file-ignores` matches project-relative globs (use `./name.py` to anchor a single-segment filename at the project root; bare filenames without `/` match at any depth).
+- `[tool.xpx.rules]` overrides severities per rule or pack (`<pack>/<rule>` > `<rule>` > `<pack>`), feeding into `--min-severity`, `--fail-on`, and `--fix`.
+- `exclude` replaces the default directory exclusions (`build`, `dist`, `venv`, `.venv`, `__pycache__`, `node_modules`, `site-packages`, `.tox`, `.nox`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `_build`, `buck-out`, `.eggs`, `.git`, `.hg`, `.svn`, etc.) and `extend-exclude` appends to them during directory traversal. Hidden files/directories and `.gitignore` rules are still filtered by the directory walker independently, and explicitly passed file paths or target directories are still checked.
+- `python/citation-outside-references` stays disabled by default until `[tool.xpx.references].citation-paths` lists project-relative files or directories to check.
+
 ### Exit codes
 
 | Code | Meaning |
 |---:|---|
 | `0` | No syntax errors, IO errors, or remaining diagnostics at or above `--fail-on` |
 | `1` | Python syntax errors, or remaining diagnostics meeting `--fail-on` |
-| `2` | CLI usage error or IO error (including unsupported `.ipynb` inputs) |
+| `2` | CLI usage, configuration, or IO error (including unsupported `.ipynb` inputs) |
 
 ## Rule Packs
 

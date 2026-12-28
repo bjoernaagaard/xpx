@@ -550,22 +550,49 @@ impl Default for RuleSet {
 
 impl RuleSet {
     /// Compile `--select` / `--ignore` selectors once, failing on any unknown selector.
+    ///
+    /// An empty `select` slice means "all rules" (for CLI invocations where `--select` was omitted).
+    /// Use [`Self::from_optional_selectors`] when an explicit empty `select = []` must select zero rules.
     pub fn from_selectors(select: &[String], ignore: &[String]) -> Result<Self> {
-        if select.is_empty() && ignore.is_empty() {
-            return Ok(Self::default());
-        }
+        let select_opt = (!select.is_empty()).then_some(select);
+        Self::from_optional_selectors(select_opt, ignore)
+    }
 
-        for selector in select.iter().chain(ignore.iter()) {
+    /// Compile optional `select` and `ignore` selectors once, failing on any unknown selector.
+    ///
+    /// `select = None` selects all rules; `select = Some(&[])` selects zero rules.
+    pub fn from_optional_selectors(select: Option<&[String]>, ignore: &[String]) -> Result<Self> {
+        if let Some(selected) = select {
+            for selector in selected {
+                if !is_known_selector(selector) {
+                    bail!("unknown rule or pack selector `{selector}`");
+                }
+            }
+        }
+        for selector in ignore {
             if !is_known_selector(selector) {
                 bail!("unknown rule or pack selector `{selector}`");
             }
+        }
+
+        match select {
+            None if ignore.is_empty() => return Ok(Self::default()),
+            Some([]) => {
+                return Ok(Self {
+                    all_enabled: false,
+                    enabled_ids: FxHashSet::default(),
+                    enabled_packs: PackSet::default(),
+                });
+            }
+            _ => {}
         }
 
         let mut enabled_ids = FxHashSet::default();
         let mut enabled_packs = PackSet::default();
 
         for rule in all_rules() {
-            let selected = select.is_empty() || select.iter().any(|s| matches_selector(rule, s));
+            let selected =
+                select.is_none_or(|selectors| selectors.iter().any(|s| matches_selector(rule, s)));
             let ignored = ignore.iter().any(|s| matches_selector(rule, s));
             if selected && !ignored {
                 enabled_ids.insert(rule.id);
@@ -578,6 +605,27 @@ impl RuleSet {
             enabled_ids,
             enabled_packs,
         })
+    }
+
+    /// Return a copy of this [`RuleSet`] with additional already-validated selectors ignored.
+    #[must_use]
+    pub fn without_selectors(&self, ignore: &[&str]) -> Self {
+        if ignore.is_empty() {
+            return self.clone();
+        }
+        let mut enabled_ids = FxHashSet::default();
+        let mut enabled_packs = PackSet::default();
+        for rule in all_rules() {
+            if self.is_enabled(rule) && !ignore.iter().any(|s| matches_selector(rule, s)) {
+                enabled_ids.insert(rule.id);
+                enabled_packs.insert(rule.pack);
+            }
+        }
+        Self {
+            all_enabled: false,
+            enabled_ids,
+            enabled_packs,
+        }
     }
 
     #[inline]
@@ -614,14 +662,16 @@ impl RuleSet {
     }
 }
 
-fn is_known_selector(selector: &str) -> bool {
+#[must_use]
+pub fn is_known_selector(selector: &str) -> bool {
     Pack::ALL.iter().any(|p| p.as_str() == selector)
         || all_rules()
             .iter()
             .any(|rule| rule.id == selector || rule.name == selector)
 }
 
-fn matches_selector(rule: &RuleMeta, selector: &str) -> bool {
+#[must_use]
+pub fn matches_selector(rule: &RuleMeta, selector: &str) -> bool {
     selector == rule.id || selector == rule.name || selector == rule.pack.as_str()
 }
 
