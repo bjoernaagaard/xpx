@@ -374,6 +374,11 @@ struct ProbeContext<'a, 'db> {
     memo: FxHashMap<Type<'db>, MemberMatch>,
 }
 
+struct FqnVisitState<'db> {
+    remaining_budget: usize,
+    seen: FxHashSet<Type<'db>>,
+}
+
 impl<'db> TyTypeProvider<'db> {
     pub fn new(db: &'db XpxDb, program_file: ProgramFile<'db>) -> Self {
         Self {
@@ -595,7 +600,16 @@ impl<'db> TyTypeProvider<'db> {
         env: &ProgramEnvironment<'db>,
         raw_ty: Type<'db>,
         fqns: &mut Vec<NominalClassFqn>,
+        state: &mut FqnVisitState<'db>,
     ) -> TypeUncertainty {
+        if !state.seen.insert(raw_ty) {
+            return TypeUncertainty::None;
+        }
+        if state.remaining_budget == 0 {
+            return TypeUncertainty::Dynamic;
+        }
+        state.remaining_budget -= 1;
+
         let Some(ty) = unwrap_alias_and_recursive(self.db, env, raw_ty) else {
             return TypeUncertainty::Dynamic;
         };
@@ -613,7 +627,7 @@ impl<'db> TyTypeProvider<'db> {
             let mut saw_dynamic = false;
             let mut saw_concrete = false;
             for &elem in union.elements(self.db) {
-                let u = self.collect_member_fqns(env, elem, fqns);
+                let u = self.collect_member_fqns(env, elem, fqns, state);
                 if u == TypeUncertainty::None {
                     saw_concrete = true;
                 } else {
@@ -632,7 +646,7 @@ impl<'db> TyTypeProvider<'db> {
             let mut found = false;
             let mut saw_dynamic = false;
             for pos in intersection.iter_positive(self.db) {
-                match self.collect_member_fqns(env, pos, fqns) {
+                match self.collect_member_fqns(env, pos, fqns, state) {
                     TypeUncertainty::None => found = true,
                     TypeUncertainty::Dynamic | TypeUncertainty::PartialUnion => saw_dynamic = true,
                     _ => {}
@@ -713,7 +727,11 @@ impl TypeProvider for TyTypeProvider<'_> {
         }
 
         let mut fqns = Vec::new();
-        let _ = self.collect_member_fqns(&env, ty, &mut fqns);
+        let mut fqn_state = FqnVisitState {
+            remaining_budget: MAX_PROBE_TYPE_VISITS,
+            seen: FxHashSet::default(),
+        };
+        let _ = self.collect_member_fqns(&env, ty, &mut fqns, &mut fqn_state);
 
         let mut ctx = ProbeContext {
             env: &env,
@@ -759,7 +777,11 @@ impl TypeProvider for TyTypeProvider<'_> {
         };
         let env = self.db.program_environment();
         let mut fqns = Vec::new();
-        let uncertainty = self.collect_member_fqns(&env, ty, &mut fqns);
+        let mut fqn_state = FqnVisitState {
+            remaining_budget: MAX_PROBE_TYPE_VISITS,
+            seen: FxHashSet::default(),
+        };
+        let uncertainty = self.collect_member_fqns(&env, ty, &mut fqns, &mut fqn_state);
         (fqns, uncertainty)
     }
 

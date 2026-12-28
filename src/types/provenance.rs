@@ -22,6 +22,15 @@ const MAX_CALLER_DEPTH: usize = 6;
 const MAX_CALLER_VISITS: usize = 64;
 const MAX_IMPORT_MODULES: usize = 512;
 
+/// Whether [`collect_imported_side_effects`] finished walking all reachable first-party imports.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ImportWalkStatus {
+    #[default]
+    Complete,
+    /// Traversal stopped early due to module cap, unreadable file, or syntax error.
+    Incomplete,
+}
+
 /// Side effects discovered across executable transitive first-party imports and ancestor
 /// package `__init__.py` modules via `ty_module_resolver::resolve_real_module`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -34,6 +43,8 @@ pub struct ImportedSideEffects {
     pub pandas_plotting_backend: bool,
     /// Sorted list of visited runtime module names (for deterministic testing & evidence).
     pub visited_modules: Vec<String>,
+    /// Whether the import walk completed or was truncated/blocked by errors.
+    pub status: ImportWalkStatus,
 }
 
 #[derive(Default)]
@@ -67,6 +78,7 @@ pub fn collect_imported_side_effects(
 
     while let Some(file) = worklist.pop_front() {
         if visited_files.len() >= MAX_IMPORT_MODULES {
+            effects.status = ImportWalkStatus::Incomplete;
             break;
         }
         if file.is_stub(db) || file.path(db).is_vendored_path() || !visited_files.insert(file) {
@@ -80,6 +92,7 @@ pub fn collect_imported_side_effects(
 
         let source = source_text(db, file);
         if source.read_error().is_some() {
+            effects.status = ImportWalkStatus::Incomplete;
             continue;
         }
         // Preserve the active entry file's AST in Salsa (single-parse invariant), while clearing
@@ -92,6 +105,7 @@ pub fn collect_imported_side_effects(
         };
         let parsed_ref = parsed.as_ref();
         if !parsed_ref.errors().is_empty() {
+            effects.status = ImportWalkStatus::Incomplete;
             continue;
         }
 

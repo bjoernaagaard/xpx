@@ -2050,7 +2050,35 @@ fn round2_stale_cache_fix_missing_parent_and_extra_path_probe_hijack() {
     let l_ex = db_ex.load_target_file(&app_ex, false).expect("parse");
     let p_ex = TyTypeProvider::new(&db_ex, l_ex.program_file);
     let lf_ex = find_name_loads(&l_ex.parsed().syntax().body, "lf")[0];
-    assert!(!p_ex.matches_probe(lf_ex, ProbeId::PolarsLazyFrame).matched);
+    let ex_ev = p_ex.matches_probe(lf_ex, ProbeId::PolarsLazyFrame);
+    assert!(!ex_ev.matched);
+    assert_eq!(ex_ev.uncertainty, TypeUncertainty::MissingProbe);
+
+    // Legitimate stub directory inside `extra_paths` (`extra_stubs/polars-stubs/__init__.pyi`) IS accepted!
+    let ws_ex_stub = TempWorkspace::new("r2_extra_stub");
+    let extra_stub_dir = ws_ex_stub.path().join("extra_stubs");
+    fs::create_dir_all(extra_stub_dir.join("polars-stubs")).expect("extra_stubs");
+    fs::write(
+        extra_stub_dir.join("polars-stubs").join("__init__.pyi"),
+        "class LazyFrame:\n    def extra_stub_method(self) -> int: ...\n",
+    )
+    .expect("write extra stub");
+    let app_es = ws_ex_stub.write(
+        "app.py",
+        "import polars as pl\nlf = pl.LazyFrame()\n_ = lf\n",
+    );
+    let db_es = XpxDb::new(&TyConfig {
+        environment: EnvironmentMode::OfflineHermetic,
+        project_root: Some(ws_ex_stub.path().to_path_buf()),
+        src_roots: vec![ws_ex_stub.path().to_path_buf()],
+        extra_paths: vec![extra_stub_dir],
+        ..TyConfig::default()
+    })
+    .expect("db_es");
+    let l_es = db_es.load_target_file(&app_es, false).expect("parse");
+    let p_es = TyTypeProvider::new(&db_es, l_es.program_file);
+    let lf_es = find_name_loads(&l_es.parsed().syntax().body, "lf")[0];
+    assert!(p_es.matches_probe(lf_es, ProbeId::PolarsLazyFrame).matched);
 }
 
 #[test]
@@ -2132,4 +2160,43 @@ def state_cases(cond: bool, train, items):
             "{var_name} compound rebind/refit must invalidate prior fit"
         );
     }
+}
+
+#[test]
+fn round3_shared_alias_dag_depth_22_terminates_without_exponential_blowup() {
+    use std::fmt::Write;
+    let ws = TempWorkspace::new("r3_alias_dag");
+    let mut src = String::from("import polars as pl\ntype T0 = pl.LazyFrame\n");
+    for i in 1..=22 {
+        let prev = i - 1;
+        let _ = writeln!(src, "type L{i} = T{prev}");
+        let _ = writeln!(src, "type R{i} = T{prev}");
+        let _ = writeln!(src, "type T{i} = L{i} | R{i}");
+    }
+    src.push_str("def f(x: T22):\n    _ = x\n");
+    let file = ws.write("alias_dag.py", &src);
+
+    let db = offline_db(ws.path());
+    let loaded = db.load_target_file(&file, false).expect("parse");
+    let provider = TyTypeProvider::new(&db, loaded.program_file);
+    let f = find_function(loaded.parsed().syntax(), "f").expect("f");
+    let x_load = find_name_loads(&f.body, "x")[0];
+
+    let started = std::time::Instant::now();
+    let ev = provider.matches_probe(x_load, ProbeId::PolarsLazyFrame);
+    let (fqns, _) = provider.nominal_fqns(x_load);
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed.as_secs() < 5,
+        "depth-22 alias DAG took too long ({elapsed:?}), memoization/budget failed"
+    );
+    assert!(
+        ev.matched,
+        "homogeneous LazyFrame alias DAG should match: {ev:?}"
+    );
+    assert!(
+        fqns.iter()
+            .any(|f| f.matches("polars.lazyframe.frame", "LazyFrame"))
+    );
 }

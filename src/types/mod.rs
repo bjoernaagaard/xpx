@@ -10,7 +10,7 @@ pub use db::{
 };
 pub use overlay::OverlaySystem;
 pub use provenance::{
-    CallerArgProvenance, ImportedSideEffects, collect_imported_side_effects,
+    CallerArgProvenance, ImportWalkStatus, ImportedSideEffects, collect_imported_side_effects,
     expr_matches_probe_with_caller_propagation, has_prior_method_call, prove_parameter_via_callers,
     unique_reaching_call,
 };

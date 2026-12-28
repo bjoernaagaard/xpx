@@ -550,16 +550,12 @@ where
         return Ok(FixLoopOutcome::RejectedNotebook);
     }
 
-    // Sync Salsa with live disk state BEFORE capturing revision & initial source so a reused
-    // XpxDb cannot overwrite an external edit made after an earlier check pass.
+    // Sync Salsa with live disk state BEFORE capturing revision & initial source so both come
+    // from the exact same Salsa snapshot (no window for a stale cache to clobber an external edit).
     db.clear_source_override(file);
     file.sync(db);
 
-    let initial_revision = db
-        .system()
-        .path_metadata(&canonical_path)
-        .with_context(|| format!("failed to stat file before fix: {canonical_path}"))?
-        .revision();
+    let initial_revision = file.revision(db);
     let initial_source = source_text(db, file);
     if initial_source.is_notebook() {
         return Ok(FixLoopOutcome::RejectedNotebook);
