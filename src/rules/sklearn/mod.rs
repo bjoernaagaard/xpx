@@ -27,6 +27,7 @@ mod pipeline_fit_params;
 mod pipeline_step_form;
 mod predict_and_predict_proba;
 mod predict_per_row;
+mod prefit_before_cross_validation;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -63,6 +64,7 @@ pub const RULES: &[&RuleMeta] = &[
     &pipeline_step_form::RULE,
     &predict_and_predict_proba::RULE,
     &predict_per_row::RULE,
+    &prefit_before_cross_validation::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -85,6 +87,12 @@ pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if checker.is_rule_enabled(&prefit_before_cross_validation::RULE)
+        && let Stmt::Assign(assignment) = stmt
+    {
+        prefit_before_cross_validation::check(checker, assignment);
+    }
+
     if checker.is_rule_enabled(&manual_importance_loop::RULE)
         && let Stmt::For(loop_) = stmt
     {

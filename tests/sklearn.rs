@@ -942,3 +942,49 @@ for i, row in enumerate(X):
         )
     );
 }
+
+#[test]
+fn prefit_cross_validation_wraps_single_use_features() {
+    let rule = "prefit-before-cross-validation";
+    let source = "from sklearn.model_selection import cross_val_score
+scaled = StandardScaler().fit_transform(X)
+scores = cross_val_score(model, scaled, y)
+";
+    assert_eq!(
+        marked(rule, source),
+        ["scaled = StandardScaler().fit_transform(X)"]
+    );
+    let output = fixed(rule, source);
+    assert!(output.contains("from sklearn.pipeline import make_pipeline"));
+    assert!(
+        output
+            .ends_with("scores = cross_val_score(make_pipeline(StandardScaler(), model), X, y)\n")
+    );
+    assert_eq!(marked(rule, &output), [""; 0]);
+}
+
+#[test]
+fn prefit_search_and_keyword_features() {
+    let source = "
+from sklearn.model_selection import cross_validate as cv, GridSearchCV as Grid
+scaled = scaler.fit_transform(X)
+cv(estimator=m, X=scaled, y=y)
+first = scaler.fit_transform(A)
+Grid(m, params).fit(first, y)
+second = scaler.fit_transform(B)
+search = Grid(m, params)
+search.fit(second, y)
+target_test = scaler.fit_transform(Y)
+cv(m, target_test)
+skip = pipe.fit_transform(X)
+cv(m, skip)
+";
+    assert_eq!(
+        marked("prefit-before-cross-validation", source),
+        [
+            "scaled = scaler.fit_transform(X)",
+            "first = scaler.fit_transform(A)",
+            "second = scaler.fit_transform(B)"
+        ]
+    );
+}
