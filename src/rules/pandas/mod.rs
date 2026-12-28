@@ -60,6 +60,7 @@ pub mod index_year_mask;
 pub mod inline_column_list;
 pub mod inplace_on_column;
 pub mod inplace_result_assigned;
+pub mod integer_lag_on_datetime_index;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
@@ -145,6 +146,7 @@ pub const RULES: &[&RuleMeta] = &[
     &inline_column_list::RULE,
     &inplace_on_column::RULE,
     &inplace_result_assigned::RULE,
+    &integer_lag_on_datetime_index::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -318,6 +320,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "groupby" => date_part_key::check(checker, call),
         "to_csv" => csv_round_trip::check(checker, call),
         "to_numpy" => astype_then_to_numpy::check(checker, call),
+        "shift" | "rolling" | "diff" | "pct_change" | "ewm" => {
+            integer_lag_on_datetime_index::check(checker, call);
+        }
         _ => {}
     }
 }

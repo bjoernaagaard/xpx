@@ -3507,3 +3507,72 @@ fn inplace_result_assigned() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn integer_lag_on_datetime_index() {
+    let rule = "integer-lag-on-datetime-index";
+    let index = r#"ts = df.set_index("day").sort_index()"#;
+    for (call, message) in [
+        ("shift()", "Integer .shift()"),
+        ("shift(1)", "Integer .shift()"),
+        ("shift(-1)", "Integer .shift()"),
+        ("shift(periods=2, fill_value=0)", "Integer .shift()"),
+        ("rolling(7).mean()", "Integer .rolling()"),
+        (
+            "rolling(window=7, min_periods=1).mean()",
+            "Integer .rolling()",
+        ),
+        ("diff()", "Integer .diff() or .pct_change()"),
+        ("diff(-2)", "Integer .diff() or .pct_change()"),
+        ("pct_change(periods=7)", "Integer .diff() or .pct_change()"),
+        ("ewm(span=7).mean()", ".ewm() without times="),
+    ] {
+        let source = format!("{IMPORTS}{index}\nx = ts[\"sold\"].{call}\n");
+        let diagnostics = check(rule, &source);
+        assert_eq!(diagnostics.len(), 1, "{call}");
+        assert!(diagnostics[0].message.starts_with(message), "{call}");
+        assert!(diagnostics[0].fix.is_none(), "{call}");
+    }
+    for call in [
+        r#"shift(1, freq="h")"#,
+        r#"shift(1, "h")"#,
+        "shift(count)",
+        "shift(1, **options)",
+        r#"rolling("7D").mean()"#,
+        r#"rolling(3, on="day").mean()"#,
+        "rolling(width).mean()",
+        r#"pct_change(freq="D")"#,
+        r#"ewm(halflife="2D", times=ts.index).mean()"#,
+    ] {
+        assert_clean(rule, &format!("{index}\nx = ts[\"sold\"].{call}"));
+    }
+}
+
+#[test]
+fn integer_lag_on_datetime_index_reads_the_code_around_the_call() {
+    let rule = "integer-lag-on-datetime-index";
+    for source in [
+        "def f(ts, index: pd.DatetimeIndex):\n    return ts.shift(1)",
+        "def f(ts):\n    ts.index = ts.index.tz_localize(\"UTC\")\n    return ts.shift(1)",
+        "def f(path):\n    ts = pd.read_csv(path, parse_dates=[\"when\"], index_col=0)\n    return ts.shift(1)",
+        "def f(df):\n    df[\"when\"] = pd.to_datetime(df[\"when\"])\n    return df.set_index(\"when\").shift(1)",
+        "def f(df):\n    df[\"day\"] = pd.to_datetime(df[\"day\"])\n    return df.sort_values([\"shop\", \"day\"]).shift(1)",
+        "def f(df):\n    ts = df.set_index(\"period\")\n    def lag():\n        return ts.shift(1)\n    return lag()",
+        // Another function that fills the gaps does not change this one.
+        "def f(df):\n    return df.set_index(\"day\").shift(1)\ndef g(ts):\n    return ts.asfreq(\"D\")",
+    ] {
+        assert_manual(rule, source);
+    }
+    for source in [
+        "ts.shift(1)",
+        r#"df.set_index("shop").shift(1)"#,
+        r#"df.sort_values("day").shift(1)"#,
+        r#"pd.read_csv(path, parse_dates=["when"]).shift(1)"#,
+        "def f(df):\n    return df.set_index(\"day\").asfreq(\"D\").shift(1)",
+        "def f(df, days):\n    return df.set_index(\"day\").reindex(days).shift(1)",
+        "def f(df):\n    return df.set_index(\"day\")\ndef g(ts):\n    return ts.shift(1)",
+        "def f(df):\n    return df.set_index(\"day\").resample(\"D\").sum()\nx = ts.shift(1)",
+    ] {
+        assert_clean(rule, source);
+    }
+}
