@@ -22,6 +22,7 @@ mod metric_arguments_swapped;
 mod missing_groups;
 mod missing_random_state;
 mod pandas_output_sparse;
+mod pinball_linprog;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -53,6 +54,7 @@ pub const RULES: &[&RuleMeta] = &[
     &missing_groups::RULE,
     &missing_random_state::RULE,
     &pandas_output_sparse::RULE,
+    &pinball_linprog::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -126,6 +128,12 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&pinball_linprog::RULE)
+        && call.arguments.find_keyword("bounds").is_some()
+    {
+        pinball_linprog::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&pandas_output_sparse::RULE) {
         pandas_output_sparse::check(checker, call);
     }

@@ -765,3 +765,27 @@ OneHotEncoder(sparse_output=flag)
     assert_eq!(output.matches("sparse_output=False").count(), 4);
     assert_eq!(marked(rule, &output), [] as [&str; 0]);
 }
+
+#[test]
+fn pinball_bounds_repeat_the_quantile() {
+    let source = "
+import sklearn
+from scipy.optimize import linprog as solve
+result = solve(-y, A_eq=np.vstack((np.ones(y.size), x.T)), b_eq=np.zeros(x.shape[1] + 1),
+                 bounds=(p - 1, p))
+coef = -result.eqlin.marginals
+solve(cost, bounds=(p - 1, q))
+solve(cost, bounds=(p - 2, p))
+model = QuantileRegressor(quantile=p, alpha=0.0, solver='highs').fit(x, y)
+def shadowed(solve):
+    return solve(-y, bounds=(p - 1, p))
+";
+    assert_eq!(
+        marked("pinball-linprog", source),
+        [
+            "solve(-y, A_eq=np.vstack((np.ones(y.size), x.T)), b_eq=np.zeros(x.shape[1] + 1),
+                 bounds=(p - 1, p))"
+        ]
+    );
+    assert_eq!(fixed("pinball-linprog", source), source);
+}
