@@ -80,3 +80,33 @@ def run(explainer, X_train, training_df, X_tr, X_val, X_train_val, X_test, y):
     assert!(diags[1].message.contains("(training_df)"));
     assert!(diags[2].message.contains("(X_tr)"));
 }
+
+#[test]
+fn marginalize_missing_n_samples_covers_both_variants_and_fixes() {
+    let source = r#"import fippy
+
+def run(explainer, X_val, y_val, kw):
+    a = explainer.loo(X_val, y_val, "marginalize", distribution="marginal")
+    b = explainer.shapley(X_val, y_val, restriction="marginalize", n_samples=None)
+    c = explainer.loo(X_val, y_val, "resample", distribution="marginal", n_samples=20)
+    d = explainer.loo(X_val, y_val, "marginalize", **kw)
+    e = explainer.loo(X_val, y_val, "resample", n_samples=None)
+    f = explainer.loo(X_val, y_val, "marginalize", n_samples=50)
+    return a, b, c, d, e, f
+"#;
+    let diags = check("marginalize-missing-n-samples", source);
+    assert_eq!(diags.len(), 3);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 3);
+    assert!(fixed.contains(
+        r#"a = explainer.loo(X_val, y_val, "marginalize", distribution="marginal", n_samples=100)"#
+    ));
+    assert!(fixed.contains(
+        r#"b = explainer.shapley(X_val, y_val, restriction="marginalize", n_samples=100)"#
+    ));
+    assert!(
+        fixed.contains(r#"c = explainer.loo(X_val, y_val, "resample", distribution="marginal")"#)
+    );
+    assert!(check("marginalize-missing-n-samples", &fixed).is_empty());
+}
