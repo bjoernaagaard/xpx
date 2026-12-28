@@ -1,11 +1,16 @@
 mod array_split_rolling_origin;
 mod auc_from_labels;
+mod column_transformer_removed;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&array_split_rolling_origin::RULE, &auc_from_labels::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &array_split_rolling_origin::RULE,
+    &auc_from_labels::RULE,
+    &column_transformer_removed::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -20,6 +25,10 @@ pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&column_transformer_removed::RULE) {
+        column_transformer_removed::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&auc_from_labels::RULE) {
         auc_from_labels::check(checker, call);
     }

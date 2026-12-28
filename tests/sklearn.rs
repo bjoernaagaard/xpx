@@ -90,3 +90,17 @@ fn native_boosters_and_neural_networks_can_predict_scores() {
         assert_eq!(marked("auc-from-labels", &source), [""; 0]);
     }
 }
+
+#[test]
+fn removed_column_transformer_keyword_respects_aliases_and_shadowing() {
+    let source = r#"
+from sklearn.compose import ColumnTransformer as CT
+CT(transformers, remainder="passthrough", force_int_remainder_cols=False)
+def custom(CT):
+    return CT(force_int_remainder_cols=True)
+"#;
+    assert_eq!(
+        fixed("column-transformer-removed", source),
+        source.replace(", force_int_remainder_cols=False", "")
+    );
+}
