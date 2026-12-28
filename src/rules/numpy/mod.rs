@@ -14,6 +14,7 @@ pub mod compare_reductions;
 pub mod compare_to_nan;
 pub mod count_nonzero;
 pub mod deprecated_in_numpy_2;
+pub mod dot_on_matrices;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -41,6 +42,7 @@ pub const RULES: &[&RuleMeta] = &[
     &compare_to_nan::RULE,
     &count_nonzero::RULE,
     &deprecated_in_numpy_2::RULE,
+    &dot_on_matrices::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -156,6 +158,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if matches!(name, "sum" | "len") && checker.is_rule_enabled(&count_nonzero::RULE) {
         count_nonzero::check(checker, call, name);
+    }
+    if name == "dot" && checker.is_rule_enabled(&dot_on_matrices::RULE) {
+        dot_on_matrices::check(checker, call);
     }
 }
 
@@ -287,4 +292,29 @@ fn numpy_fix(
         Edit::range_replacement(format!("{prefix}{np}.{suffix}"), range),
         import,
     ))
+}
+
+fn unsafe_replacement(
+    checker: &Checker<'_>,
+    node: impl Ranged,
+    text: String,
+) -> Option<ruff_diagnostics::Fix> {
+    let range = node.range();
+    (!has_comment(checker, range)).then(|| {
+        ruff_diagnostics::Fix::unsafe_edit(ruff_diagnostics::Edit::range_replacement(text, range))
+    })
+}
+
+fn grouped_operand(checker: &Checker<'_>, e: &Expr, range: ruff_text_size::TextRange) -> String {
+    let text = checker.slice(range);
+    if range != e.range()
+        || matches!(
+            e,
+            Expr::Name(_) | Expr::Attribute(_) | Expr::Call(_) | Expr::Subscript(_)
+        )
+    {
+        text.to_owned()
+    } else {
+        format!("({text})")
+    }
 }

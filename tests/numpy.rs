@@ -466,3 +466,25 @@ np.datetime64('2024-01-01T12:00-0400')";
     assert_eq!(d.len(), 7);
     assert!(d.iter().all(|x| x.fix.is_none()));
 }
+
+#[test]
+fn dot_on_matrices() {
+    let rule = "dot-on-matrices";
+    for (before, after) in [
+        ("cov = np.dot(X.T, X) / n", "cov = X.T @ X / n"),
+        ("np.dot(a+1, b).T", "((a+1) @ b).T"),
+        ("a / np.dot(b,c)", "a / (b @ c)"),
+        ("np.dot(a,b)[0]", "(a @ b)[0]"),
+        ("-np.dot(a,b)", "-(a @ b)"),
+        ("np.dot(a,b)**2", "(a @ b)**2"),
+    ] {
+        rewrite(rule, before, after);
+    }
+    assert!(
+        check(
+            rule,
+            "import numpy as np\nnp.dot(a,b,out=c)\ndef f(np): return np.dot(a,b)"
+        )
+        .is_empty()
+    );
+}
