@@ -1,6 +1,7 @@
 mod beeswarm_ax_with_plot_size;
 mod explainer_background_from_test;
 mod kernel_explainer_l1_reg_auto;
+mod legacy_bar_plot;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt};
@@ -13,6 +14,7 @@ pub const RULES: &[&RuleMeta] = &[
     &beeswarm_ax_with_plot_size::RULE,
     &explainer_background_from_test::RULE,
     &kernel_explainer_l1_reg_auto::RULE,
+    &legacy_bar_plot::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -35,6 +37,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     };
     if member == "beeswarm" && checker.is_rule_enabled(&beeswarm_ax_with_plot_size::RULE) {
         beeswarm_ax_with_plot_size::check(checker, call);
+    }
+    if member == "bar_plot" && checker.is_rule_enabled(&legacy_bar_plot::RULE) {
+        legacy_bar_plot::check(checker, call);
     }
     if matches!(
         member,

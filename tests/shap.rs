@@ -140,3 +140,19 @@ fn kernel_explainer_l1_reg_auto() {
         ],
     );
 }
+
+#[test]
+fn legacy_bar_plot() {
+    let rule = "legacy-bar-plot";
+    assert_manual(
+        rule,
+        IMPORTS,
+        &["shap.bar_plot(values, feature_names=cols)"],
+    );
+    assert_manual(rule, "from shap import bar_plot as bar\n", &["bar(values)"]);
+    assert_clean(
+        rule,
+        IMPORTS,
+        &["shap.plots.bar(explanation)", "charts.bar_plot(values)"],
+    );
+}
