@@ -91,6 +91,7 @@ pub mod read_csv_converters;
 pub mod read_csv_slow_option;
 pub mod read_json_lines_engine;
 pub mod read_parquet_all_columns;
+pub mod read_parquet_then_filter;
 
 use std::path::{Component, Path};
 
@@ -209,6 +210,7 @@ pub const RULES: &[&RuleMeta] = &[
     &read_csv_slow_option::RULE,
     &read_json_lines_engine::RULE,
     &read_parquet_all_columns::RULE,
+    &read_parquet_then_filter::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -248,7 +250,10 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             frame_growth_in_loop::check(checker, stmt);
             index_plus_offset::check(checker, stmt);
             match stmt {
-                Stmt::Assign(statement) => inplace_result_assigned::check(checker, statement),
+                Stmt::Assign(statement) => {
+                    inplace_result_assigned::check(checker, statement);
+                    read_parquet_then_filter::check(checker, stmt);
+                }
                 Stmt::Expr(statement) => inplace_on_column::check(checker, statement),
                 _ => {}
             }
@@ -728,6 +733,11 @@ pub fn is_string_subscript(expr: &Expr) -> bool {
         expr,
         Expr::Subscript(sub) if matches!(sub.slice.as_ref(), Expr::StringLiteral(_))
     )
+}
+
+/// Returns `true` for a whole number without a sign.
+pub fn is_integer_literal(expr: &Expr) -> bool {
+    matches!(expr, Expr::NumberLiteral(number) if matches!(number.value, Number::Int(_)))
 }
 
 /// Returns `true` for a column taken by a text label: `df["a"]`, `df[f"{name}_x"]` or, on a frame

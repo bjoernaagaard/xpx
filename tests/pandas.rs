@@ -5269,3 +5269,53 @@ fn read_parquet_all_columns() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn read_parquet_then_filter() {
+    let rule = "read-parquet-then-filter";
+    for (before, after) in [
+        (
+            "df = pd.read_parquet(path)\ndf = df[df[\"id\"] >= 900_000]",
+            "df = pd.read_parquet(path, engine=\"pyarrow\", filters=[(\"id\", \">=\", 900_000)])",
+        ),
+        (
+            "def f(self):\n    self.df = pd.read_parquet(path)\n    self.df = self.df[self.df[\"id\"] >= 5]  # new\n    return 1",
+            "def f(self):\n    self.df = pd.read_parquet(path, engine=\"pyarrow\", filters=[(\"id\", \">=\", 5)])  # new\n    return 1",
+        ),
+    ] {
+        assert_fix(rule, before, after, "so PyArrow can skip row groups");
+    }
+    for test in [
+        r#"df["id"] > 5"#,
+        r#"df["id"] < 5"#,
+        r#"df["id"] <= 5"#,
+        r#"df["id"] == 5"#,
+        r#"df["id"] != 5"#,
+        r#"df["id"] >= 5.5"#,
+        r#"df["id"] >= low"#,
+        r#"df["id"].isin(wanted)"#,
+    ] {
+        let line = format!("df = pd.read_parquet(path)\ndf = df[{test}]");
+        assert_manual(rule, &line);
+        let message = &check(rule, &format!("{IMPORTS}{line}\n"))[0].message;
+        assert!(message.contains("as in filters=[(\"id\", \">=\", 900000)]"));
+    }
+    for line in [
+        "df = pd.read_parquet(path, engine=\"pyarrow\")\ndf = df[df[\"id\"] >= 5]",
+        "df = pd.read_parquet(path)  # all rows\ndf = df[df[\"id\"] >= 5]",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "df = pd.read_parquet(path, filters=rows)\ndf = df[df[\"id\"] >= 5]",
+        "df = pd.read_parquet(path)\nprint(df)\ndf = df[df[\"id\"] >= 5]",
+        "df = pd.read_parquet(path)\nlate = df[df[\"id\"] >= 5]",
+        "df = pd.read_parquet(path)\ndf = df[other[\"id\"] >= 5]",
+        "df = pd.read_parquet(path)\ndf = df[df[\"id\"] >= df[\"low\"]]",
+        "df = pd.read_parquet(path)\ndf = df[df[name] >= 5]",
+        "df = pd.read_parquet(path)\ndf = df[(df[\"id\"] >= 5) & (df[\"id\"] < 9)]",
+        "df = pd.read_csv(path)\ndf = df[df[\"id\"] >= 5]",
+    ] {
+        assert_clean(rule, line);
+    }
+}

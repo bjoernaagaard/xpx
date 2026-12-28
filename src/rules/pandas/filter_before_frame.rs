@@ -7,8 +7,8 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    binds_or_suspends, is_name, is_pandas_function, is_value_comparison, iterable_source,
-    mentions_name, range_in_parent, replacement, single_index,
+    binds_or_suspends, is_integer_literal, is_name, is_pandas_function, is_value_comparison,
+    iterable_source, mentions_name, range_in_parent, replacement, single_index,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -124,10 +124,6 @@ fn mask_after_frame(checker: &Checker<'_>, call: &ExprCall, records: &ExprListCo
             value = checker.slice(range_in_parent(checker, value, test.into())),
         ),
     )
-}
-
-fn is_integer_literal(expr: &Expr) -> bool {
-    matches!(expr, Expr::NumberLiteral(number) if matches!(number.value, Number::Int(_)))
 }
 
 /// Returns `true` for `record[1:]`.

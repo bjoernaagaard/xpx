@@ -1,11 +1,11 @@
 use ruff_python_ast::helpers::{any_over_body, any_over_expr, any_over_stmt};
-use ruff_python_ast::{Arguments, Expr, ExprCall, Number, Stmt};
+use ruff_python_ast::{Arguments, Expr, ExprCall, Stmt};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{lists_every_argument, method_call};
+use super::{is_integer_literal, lists_every_argument, method_call};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/integer-lag-on-datetime-index",
@@ -64,7 +64,7 @@ fn row_count_message(method: &str, arguments: &Arguments) -> Option<&'static str
         "rolling" => (lacks("on")
             && arguments
                 .find_argument_value("window", 0)
-                .is_some_and(is_integer))
+                .is_some_and(is_integer_literal))
         .then_some(
             "Integer .rolling() on a time-ordered frame counts rows, not calendar time, so missing \
              timestamps stretch the window across gaps. Reindex to a complete calendar grid with \
@@ -92,13 +92,9 @@ fn counts_periods(arguments: &Arguments) -> bool {
         || arguments
             .find_argument_value("periods", 0)
             .is_some_and(|periods| match periods {
-                Expr::UnaryOp(unary) => is_integer(&unary.operand),
-                _ => is_integer(periods),
+                Expr::UnaryOp(unary) => is_integer_literal(&unary.operand),
+                _ => is_integer_literal(periods),
             })
-}
-
-fn is_integer(expr: &Expr) -> bool {
-    matches!(expr, Expr::NumberLiteral(number) if matches!(number.value, Number::Int(_)))
 }
 
 /// The code that has to show how the rows are ordered.
