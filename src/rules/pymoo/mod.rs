@@ -9,6 +9,7 @@ mod has_terminated_assignment;
 mod hv_reference_point;
 mod ignored_problem_keyword;
 mod indicator_normalize_ignored;
+mod minimize_ignored_keyword;
 mod removed_in_pymoo;
 mod removed_modules;
 mod removed_names;
@@ -40,6 +41,7 @@ pub const RULES: &[&RuleMeta] = &[
     &hv_reference_point::RULE,
     &ignored_problem_keyword::RULE,
     &indicator_normalize_ignored::RULE,
+    &minimize_ignored_keyword::RULE,
     &removed_in_pymoo::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
@@ -133,6 +135,11 @@ fn check_pymoo_call(checker: &mut Checker<'_>, call: &ExprCall) {
             "GD" | "GDPlus" | "IGD" | "IGDPlus",
         ] if checker.is_rule_enabled(&indicator_normalize_ignored::RULE) => {
             indicator_normalize_ignored::check(checker, call);
+        }
+        ["pymoo", "optimize", "minimize"]
+            if checker.is_rule_enabled(&minimize_ignored_keyword::RULE) =>
+        {
+            minimize_ignored_keyword::check(checker, call);
         }
         _ => {}
     }

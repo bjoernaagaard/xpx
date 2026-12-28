@@ -880,3 +880,56 @@ fn indicator_normalize_ignored_forms() {
     .collect();
     assert_silent(rule, &silent);
 }
+
+#[test]
+fn minimize_ignored_keyword_fixes() {
+    let rule = "minimize-ignored-keyword";
+    let imports = "from pymoo.optimize import minimize\n";
+    for (before, reports, after) in [
+        (
+            "minimize(p, a, n_gen=200, random_state=1)",
+            2,
+            "minimize(p, a, termination=(\"n_gen\", 200), seed=1)",
+        ),
+        (
+            "minimize(p, a, max_gen=(n + 1))",
+            1,
+            "minimize(p, a, termination=(\"n_gen\", (n + 1)))",
+        ),
+        (
+            "minimize(p, a, n_evals=n, seed=1)",
+            1,
+            "minimize(p, a, termination=(\"n_evals\", n), seed=1)",
+        ),
+        (
+            "minimize(p, a, **o, random_seed=1)",
+            1,
+            "minimize(p, a, **o, seed=1)",
+        ),
+    ] {
+        let source = format!("{imports}{before}\n");
+        assert_eq!(check(rule, &source).len(), reports, "{before}");
+        assert_eq!(fix(rule, &source), format!("{imports}{after}\n"));
+    }
+}
+
+#[test]
+fn minimize_ignored_keyword_without_a_fix() {
+    let rule = "minimize-ignored-keyword";
+    let imports = "from pymoo.optimize import minimize\n";
+    for (call, reports) in [
+        ("minimize(p, a, ('n_gen', 5), n_gen=7)", 1),
+        ("minimize(p, a, termination=t, n_gen=7)", 1),
+        ("minimize(p, a, n_gen=7, **options)", 1),
+        ("minimize(*arguments, n_gen=7)", 1),
+        ("minimize(p, a, n_gen=7, n_eval=100)", 2),
+        ("minimize(p, a, random_state=1, random_seed=1)", 2),
+        ("minimize(p, a, random_state=1, seed=1)", 0),
+        ("minimize(p, a, termination=('n_gen', 7), verbose=True)", 0),
+        ("other(p, a, n_gen=7)", 0),
+    ] {
+        let source = format!("{imports}{call}\n");
+        assert_eq!(check(rule, &source).len(), reports, "{call}");
+        assert_eq!(fix(rule, &source), source);
+    }
+}
