@@ -77,3 +77,33 @@ ok = effector.ingestion.infer_feature_types(X)
     assert!(fixed.contains("b = eff.ingestion.infer_feature_types(X)"));
     assert_eq!(check("deprecated-get-feature-types", &fixed).len(), 2);
 }
+
+#[test]
+fn deprecated_greedy_binning_covers_keyword_safe_fix_and_greedy_ctor() {
+    let source = r#"import effector
+from effector import RHALE
+from effector.axis_partitioning import Agglomerative, Greedy
+
+rhale = RHALE(X_val, model.predict)
+rhale.fit("all", binning_method="greedy")
+rhale.fit("wind", binning_method=Greedy())
+rhale.fit("wind", binning_method=effector.axis_partitioning.Greedy(max_nof_bins=10))
+rhale.fit("all", binning_method="agglomerative")
+rhale.fit("wind", binning_method=Agglomerative())
+"#;
+    let diags = check("deprecated-greedy-binning", source);
+    assert_eq!(diags.len(), 3);
+    assert!(
+        diags[0]
+            .fix
+            .as_ref()
+            .is_some_and(|f| f.applicability().is_safe())
+    );
+    assert!(diags[1].fix.is_none());
+    assert!(diags[2].fix.is_none());
+
+    let (fixed, count) = apply_fixes(source, &diags, false);
+    assert_eq!(count, 1);
+    assert!(fixed.contains(r#"rhale.fit("all", binning_method="agglomerative")"#));
+    assert_eq!(check("deprecated-greedy-binning", &fixed).len(), 2);
+}

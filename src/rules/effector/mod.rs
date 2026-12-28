@@ -1,5 +1,6 @@
 pub mod ale_non_fixed_binning;
 pub mod deprecated_get_feature_types;
+pub mod deprecated_greedy_binning;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -9,6 +10,7 @@ use crate::registry::{FixSafety, RuleMeta};
 pub const RULES: &[&RuleMeta] = &[
     &ale_non_fixed_binning::RULE,
     &deprecated_get_feature_types::RULE,
+    &deprecated_greedy_binning::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -23,6 +25,8 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    deprecated_greedy_binning::check(checker, call);
+
     if let Expr::Attribute(attr) = call.func.as_ref()
         && attr.attr.as_str() == "fit"
     {
