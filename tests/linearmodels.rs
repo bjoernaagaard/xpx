@@ -658,6 +658,55 @@ fn fitted_values_as_a_regressor_are_two_stages() {
 }
 
 #[test]
+fn panel_fits_are_clustered_by_entity() {
+    let rule = "panel-default-covariance";
+    assert_fixed(
+        rule,
+        "\
+from linearmodels import PanelOLS, RandomEffects
+result = PanelOLS(y, X, entity_effects=True).fit()
+model = RandomEffects(y, X)
+other = model.fit(debiased=True)
+formula = RandomEffects.from_formula(\"y ~ 1 + x\", data).fit(debiased=True,)
+",
+        "\
+from linearmodels import PanelOLS, RandomEffects
+result = PanelOLS(y, X, entity_effects=True).fit(cov_type=\"clustered\", cluster_entity=True)
+model = RandomEffects(y, X)
+other = model.fit(debiased=True, cov_type=\"clustered\", cluster_entity=True)
+formula = RandomEffects.from_formula(\"y ~ 1 + x\", data).fit(debiased=True, cov_type=\"clustered\", cluster_entity=True)
+",
+    );
+    let import = "from linearmodels import BetweenOLS, FamaMacBeth, IV2SLS, PooledOLS";
+    // Another option already says how to cluster, belongs to another covariance, or has a comment.
+    for arguments in [
+        "cluster_entity=True",
+        "cluster_time=True",
+        "clusters=groups",
+        "bandwidth=3",
+        "debiased=True,  # small sample\n",
+    ] {
+        assert_unfixed(
+            rule,
+            &format!("{import}\nPooledOLS(y, X).fit({arguments})\n"),
+            "default to unadjusted covariance",
+        );
+    }
+    for silent in [
+        "PooledOLS(y, X).fit(cov_type=\"unadjusted\")",
+        "PooledOLS(y, X).fit(cov_type=name)",
+        "PooledOLS(y, X).fit(**options)",
+        "PooledOLS(y, X).fit(*options)",
+        "BetweenOLS(y, X).fit()",
+        "FamaMacBeth(y, X).fit()",
+        "IV2SLS(a, b, c, d).fit()",
+        "sm.OLS(y, X).fit()",
+    ] {
+        assert_silent(rule, &format!("{import}\n{silent}\n"));
+    }
+}
+
+#[test]
 fn audit3_linearmodels_regressions() {
     // P0: adjacent operators in formula must not panic.
     let adjacent = "from linearmodels.panel import FirstDifferenceOLS\nFirstDifferenceOLS.from_formula(\"y ~ 1 + + 1\", data)\n";

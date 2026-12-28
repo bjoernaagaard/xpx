@@ -5,7 +5,7 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::{append_keyword, is_option, keyword_value};
-use crate::rules::linearmodels::{expected_to_raise, has_unpacking, is_model};
+use crate::rules::linearmodels::{PANEL_MODELS, expected_to_raise, has_unpacking, is_model};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "linearmodels/clustered-without-clusters",
@@ -16,12 +16,6 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Give a clustered covariance the groups to cluster by.",
 };
 
-const PANEL_MODELS: &[&str] = &[
-    "PanelOLS",
-    "PooledOLS",
-    "RandomEffects",
-    "FirstDifferenceOLS",
-];
 const MODELS_WITH_CLUSTERS: &[&str] = &["OLS", "IV2SLS", "IVLIML", "AbsorbingLS", "SUR", "IV3SLS"];
 const MODELS_THAT_RAISE: &[&str] = &["IVGMM", "IVGMMCUE", "IVJIVE"];
 

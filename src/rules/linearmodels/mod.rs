@@ -13,6 +13,7 @@ pub mod iv_missing_arguments;
 pub mod iv_without_exog;
 pub mod kernel_default_bandwidth;
 pub mod manual_two_stage;
+pub mod panel_default_covariance;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -38,6 +39,7 @@ pub const RULES: &[&RuleMeta] = &[
     &iv_without_exog::RULE,
     &kernel_default_bandwidth::RULE,
     &manual_two_stage::RULE,
+    &panel_default_covariance::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -87,6 +89,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             clustered_without_clusters::check(checker, call, model);
             cov_option_without_cov_type::check(checker, call, model);
             deprecated_in_linearmodels::check_fit(checker, call, model);
+            panel_default_covariance::check(checker, call, model);
         }
     }
 }
@@ -95,6 +98,14 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
     deprecated_in_linearmodels::check_attribute(checker, attr);
 }
+
+/// The panel models that default to the unadjusted covariance and can cluster by entity or time.
+const PANEL_MODELS: &[&str] = &[
+    "PanelOLS",
+    "PooledOLS",
+    "RandomEffects",
+    "FirstDifferenceOLS",
+];
 
 /// The models that take `dependent`, `exog`, `endog` and `instruments`, in that order.
 const INSTRUMENT_MODELS: &[&str] = &["IV2SLS", "IVGMM", "IVGMMCUE", "IVJIVE", "IVLIML"];
