@@ -5,6 +5,7 @@ pub mod comprehension_multi_line;
 pub mod comprehension_two_fors;
 pub mod counting_loop_without_counter;
 pub mod deprecated_without_decorator;
+pub mod dict_str_any;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use std::fmt::Write;
@@ -23,6 +24,7 @@ pub const RULES: &[&RuleMeta] = &[
     &comprehension_two_fors::RULE,
     &counting_loop_without_counter::RULE,
     &deprecated_without_decorator::RULE,
+    &dict_str_any::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -60,6 +62,9 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
     match expr {
         Expr::ListComp(_) | Expr::SetComp(_) | Expr::Generator(_) | Expr::DictComp(_) => {
             check_comprehension(checker, expr);
+        }
+        Expr::Subscript(sub) if checker.is_rule_enabled(&dict_str_any::RULE) => {
+            dict_str_any::check(checker, sub);
         }
         _ => {}
     }

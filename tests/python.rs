@@ -231,3 +231,44 @@ fn ambiguous_warning_is_diagnostic_only() {
     assert_eq!(result.diagnostics.len(), 1);
     assert!(result.diagnostics[0].fix.is_none());
 }
+
+#[test]
+fn dict_str_any() {
+    let rule = "dict-str-any";
+    let before = "from typing import Any
+
+
+def total(order: dict[str, Any]) -> float:
+    return order[\"price\"] * order[\"quantity\"]";
+    let after = "from typing import NamedTuple
+
+
+class Order(NamedTuple):
+    price: float
+    quantity: int
+
+
+def total(order: Order) -> float:
+    return order.price * order.quantity";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+
+    assert_eq!(
+        marked(
+            rule,
+            "def f(a: list[t.Dict[str, t.Any]], b: Mapping[str, Any] = None) -> typing.MutableMapping[str, typing.Any]:\n    x: dict[str, Any] = {}"
+        ),
+        [
+            "t.Dict[str, t.Any]",
+            "Mapping[str, Any]",
+            "typing.MutableMapping[str, typing.Any]"
+        ]
+    );
+    assert_eq!(
+        marked(
+            rule,
+            "def f(x: dict[int, Any], y = dict[str, Any]()) -> dict[str, int]: ..."
+        ),
+        [""; 0]
+    );
+}
