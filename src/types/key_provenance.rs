@@ -148,7 +148,6 @@ const POLARS_ROW_METHODS: &[&str] = &[
     "collect",
     "drop",
     "drop_nulls",
-    "filter",
     "gather_every",
     "head",
     "lazy",
@@ -187,6 +186,59 @@ const COLUMN_METHODS: &[&str] = &[
     "startswith",
     "strip",
     "upper",
+];
+
+/// Expression methods that return one value per row, or one value in total.
+const POLARS_ROW_EXPRESSIONS: &[&str] = &[
+    "abs",
+    "ceil",
+    "clip",
+    "contains",
+    "count",
+    "cum_sum",
+    "date",
+    "day",
+    "diff",
+    "ends_with",
+    "fill_nan",
+    "fill_null",
+    "first",
+    "floor",
+    "is_between",
+    "is_duplicated",
+    "is_finite",
+    "is_nan",
+    "is_not_nan",
+    "is_not_null",
+    "is_null",
+    "is_unique",
+    "last",
+    "len",
+    "len_chars",
+    "max",
+    "mean",
+    "median",
+    "min",
+    "month",
+    "n_unique",
+    "otherwise",
+    "over",
+    "rank",
+    "replace",
+    "replace_all",
+    "round",
+    "shift",
+    "starts_with",
+    "std",
+    "strip_chars",
+    "sum",
+    "then",
+    "to_lowercase",
+    "to_uppercase",
+    "var",
+    "weekday",
+    "when",
+    "year",
 ];
 
 /// Join arguments that do not affect which rows match.
@@ -400,13 +452,17 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
             ObjectLibrary::Polars => match method {
                 "unique" => self.deduplicates(receiver, arguments, query),
                 "with_columns" => {
-                    writes_no_key(arguments, query) && self.is_unique(receiver, query)
+                    writes_no_key(arguments, query)
+                        && self.all_fit_rows(arguments)
+                        && self.is_unique(receiver, query)
                 }
                 "select" => {
                     self.positional_keys(arguments)
                         .is_some_and(|kept| query.keys.iter().all(|key| kept.contains(key)))
+                        && self.all_fit_rows(arguments)
                         && self.is_unique(receiver, query)
                 }
+                "filter" => self.all_fit_rows(arguments) && self.is_unique(receiver, query),
                 _ if POLARS_ROW_METHODS.contains(&method) => self.is_unique(receiver, query),
                 _ => {
                     POLARS_AGGREGATIONS.contains(&method)
@@ -506,11 +562,11 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
     }
 
     /// Whether an aggregation function returns one value per group. pandas raises when a callable
-    /// does not. A variable of unknown value may hold a name such as `"head"`.
+    /// does not. A variable of unknown value may hold a name such as `"head"`. A list of functions
+    /// gives two column levels, and then `df["v"]` is a frame.
     fn reduces_groups(&self, expr: &ast::Expr) -> bool {
         match expr {
             ast::Expr::StringLiteral(name) => PANDAS_AGGREGATIONS.contains(&name.value.to_str()),
-            ast::Expr::List(list) => list.elts.iter().all(|e| self.reduces_groups(e)),
             ast::Expr::Lambda(_) => true,
             ast::Expr::Name(_) | ast::Expr::Attribute(_) => self.facts.is_known_callable(expr),
             _ => false,
@@ -679,6 +735,66 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 .iter()
                 .all(|operand| self.is_row_aligned(operand, frame)),
             _ => is_column(expr, frame) || self.facts.is_scalar(expr),
+        }
+    }
+
+    fn all_fit_rows(&self, arguments: &ast::Arguments) -> bool {
+        let keywords = arguments.keywords.iter().map(|keyword| &keyword.value);
+        arguments
+            .args
+            .iter()
+            .chain(keywords)
+            .all(|value| self.fits_rows(value))
+    }
+
+    /// Whether a Polars expression has one value per row, or one value in total. Polars repeats the
+    /// only row of a frame to match a longer expression such as `pl.int_range(1, 4)`.
+    fn fits_rows(&self, expr: &ast::Expr) -> bool {
+        let member_of = |expr| {
+            let provider = self.facts.provider();
+            provider.library_member(expr, self.library.root())
+        };
+        if !self.take_step() {
+            return false;
+        }
+        match expr {
+            ast::Expr::NoneLiteral(_) => true,
+            ast::Expr::BinOp(binary) => {
+                self.fits_rows(&binary.left) && self.fits_rows(&binary.right)
+            }
+            ast::Expr::UnaryOp(unary) => self.fits_rows(&unary.operand),
+            ast::Expr::Compare(compare) => compare.operands.iter().all(|e| self.fits_rows(e)),
+            // `pl.col.v`
+            ast::Expr::Attribute(_) => {
+                member_of(expr).is_some_and(|member| member.starts_with("col."))
+            }
+            ast::Expr::Call(call) => {
+                let is_constructor = member_of(&call.func).is_some_and(|member| {
+                    matches!(member.as_str(), "col" | "len" | "lit" | "when")
+                });
+                if is_constructor {
+                    return self.all_fit_rows(&call.arguments);
+                }
+                let Some((receiver, method, arguments)) = method_parts(call) else {
+                    return false;
+                };
+                let receiver = match receiver {
+                    ast::Expr::Attribute(namespace)
+                        if matches!(namespace.attr.as_str(), "dt" | "str") =>
+                    {
+                        &namespace.value
+                    }
+                    _ => receiver,
+                };
+                let is_row_method = match method {
+                    "alias" | "cast" | "is_in" => true,
+                    // `mapping_strategy="explode"` changes the number of rows.
+                    "over" if arguments.find_keyword("mapping_strategy").is_some() => false,
+                    _ => POLARS_ROW_EXPRESSIONS.contains(&method) && self.all_fit_rows(arguments),
+                };
+                is_row_method && self.fits_rows(receiver)
+            }
+            _ => self.facts.is_scalar(expr),
         }
     }
 
