@@ -1,10 +1,14 @@
 mod aci_without_infinite_bounds;
+mod alpha_as_confidence_level;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&aci_without_infinite_bounds::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &alpha_as_confidence_level::RULE,
+    &aci_without_infinite_bounds::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -18,6 +22,10 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&alpha_as_confidence_level::RULE) {
+        alpha_as_confidence_level::check(checker, call);
+    }
+
     if call
         .func
         .as_attribute_expr()
@@ -85,4 +93,20 @@ fn methods<'a>(
                 .as_call_expr()?;
             std::ptr::eq(call.func.as_attribute_expr()?, attr).then_some((attr.attr.as_str(), call))
         })
+}
+
+fn leaf(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Name(n) => Some(n.id.as_str()),
+        Expr::Attribute(a) => Some(a.attr.as_str()),
+        _ => None,
+    }
+}
+
+fn expected_to_raise(checker: &Checker<'_>) -> bool {
+    checker.semantic().current_statements().any(|stmt|matches!(stmt,Stmt::With(w) if w.items.iter().any(|item|{
+ let expr=&item.context_expr;
+ let func=expr.as_call_expr().map_or(expr,|c|&c.func);
+ matches!(leaf(func),Some("raises"|"warns"|"assertRaises"|"assertRaisesRegex"|"assertWarns"|"assertWarnsRegex"))
+ })))
 }

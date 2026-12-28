@@ -36,3 +36,25 @@ other.predict(X_step)
     );
     assert!(fixed.contains("model.predict(X_step, allow_infinite_bounds=True)"));
 }
+#[test]
+fn confidence_levels_and_percentages() {
+    let fixed = verify(
+        "alpha-as-confidence-level",
+        "from mapie.regression import SplitConformalRegressor as Split
+from mapie.metrics.regression import regression_mwi_score
+Split(model, confidence_level=alpha)
+Split(model, confidence_level=[.05, 0.1])
+regression_mwi_score(y, intervals, alpha)
+Split(model, confidence_level=90)
+Split(model, confidence_level=100)
+with pytest.raises(ValueError):
+    Split(model, confidence_level=95.0)
+Split(model, confidence_level=[0.1, 0.9])
+",
+        &[3, 4, 5, 6, 7],
+    );
+    assert!(fixed.contains("confidence_level=[1 - .05, 1 - 0.1]"));
+    assert!(fixed.contains("intervals, 1 - alpha)"));
+    assert!(fixed.contains("confidence_level=0.90"));
+    assert!(fixed.contains("confidence_level=alpha"));
+}
