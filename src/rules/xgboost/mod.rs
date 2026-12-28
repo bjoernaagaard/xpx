@@ -1,4 +1,8 @@
+pub mod cv_shuffled_time_series;
 pub mod early_stop_on_test;
+pub mod quantile_eval_without_train_ref;
+pub mod removed_gpu_hist;
+pub mod reused_early_stopping_callback;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_text_size::{Ranged, TextRange};
@@ -6,7 +10,13 @@ use ruff_text_size::{Ranged, TextRange};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&early_stop_on_test::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &removed_gpu_hist::RULE,
+    &quantile_eval_without_train_ref::RULE,
+    &reused_early_stopping_callback::RULE,
+    &cv_shuffled_time_series::RULE,
+    &early_stop_on_test::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -20,7 +30,11 @@ const XGB_ESTIMATORS: &[&str] = &[
 ];
 
 #[inline]
-pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
+pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
+    if checker.is_rule_enabled(&cv_shuffled_time_series::RULE) {
+        cv_shuffled_time_series::check(checker);
+    }
+}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
@@ -31,7 +45,19 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
-pub fn check_call<'a>(_checker: &mut Checker<'a>, _call: &'a ExprCall) {}
+pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&removed_gpu_hist::RULE) {
+        removed_gpu_hist::check(checker, call);
+    }
+    if is_xgboost_symbol(checker, &call.func, "train") {
+        if checker.is_rule_enabled(&reused_early_stopping_callback::RULE) {
+            reused_early_stopping_callback::check(checker, call);
+        }
+        if checker.is_rule_enabled(&quantile_eval_without_train_ref::RULE) {
+            quantile_eval_without_train_ref::check(checker, call);
+        }
+    }
+}
 
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
@@ -168,4 +194,88 @@ fn expr_assigns_name(expr: &Expr, name: &str) -> bool {
         Expr::Starred(s) => expr_assigns_name(&s.value, name),
         _ => false,
     }
+}
+
+fn append_option(
+    checker: &Checker<'_>,
+    call: &ExprCall,
+    option: &str,
+) -> Option<ruff_diagnostics::Edit> {
+    use ruff_python_ast::token::TokenKind;
+    let args = &call.arguments;
+    if args.args.iter().any(Expr::is_generator_expr) {
+        return None;
+    }
+    let last = checker
+        .tokens()
+        .in_range(args.range())
+        .iter()
+        .rev()
+        .skip(1)
+        .find(|token| !token.kind().is_trivia() && token.kind() != TokenKind::Comma)?;
+    let prefix = if args.is_empty() { "" } else { ", " };
+    Some(ruff_diagnostics::Edit::insertion(
+        format!("{prefix}{option}"),
+        last.end(),
+    ))
+}
+
+fn sequence(expr: &Expr) -> &[Expr] {
+    match expr {
+        Expr::List(l) => &l.elts,
+        Expr::Tuple(t) => &t.elts,
+        _ => &[],
+    }
+}
+
+fn previous<'a>(
+    checker: &Checker<'a>,
+    stmt: &'a Stmt,
+    parent: Option<&'a Stmt>,
+) -> Option<&'a Stmt> {
+    use ruff_python_ast::traversal::{EnclosingSuite, suite};
+    let block = match parent {
+        Some(parent) => suite(stmt, parent)?,
+        None => EnclosingSuite::new(checker.module_body(), stmt.into())?,
+    };
+    block.previous_sibling()
+}
+
+fn expected_failure(checker: &Checker<'_>, call: &ExprCall, exception: &str) -> bool {
+    let matches_error = |e: &Expr| match exception {
+        "ValueError" => checker.semantic().match_builtin_expr(e, "ValueError"),
+        _ => is_xgboost_symbol(checker, e, exception),
+    };
+    let catches = |e: &Expr| matches_error(e) || sequence(e).iter().any(matches_error);
+    for stmt in checker.semantic().current_statements() {
+        let expected = match stmt {
+            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => break,
+            Stmt::Try(t) => {
+                t.body
+                    .iter()
+                    .any(|s| s.range().contains_range(call.range()))
+                    && t.handlers.iter().any(|handler| {
+                        let ruff_python_ast::ExceptHandler::ExceptHandler(h) = handler;
+                        h.type_.as_deref().is_some_and(catches)
+                    })
+            }
+            Stmt::With(w) => w.items.iter().any(|item| {
+                let Some(ctx) = item.context_expr.as_call_expr() else {
+                    return false;
+                };
+                let raises = checker
+                    .semantic()
+                    .matches_qualified_name(&ctx.func, &["pytest", "raises"])
+                    && checker.resolves_unambiguously_to_module(&ctx.func, "pytest");
+                let assert_raises =
+                    matches!(&*ctx.func, Expr::Attribute(a) if a.attr.as_str() == "assertRaises");
+                (raises || assert_raises) && ctx.arguments.find_positional(0).is_some_and(catches)
+            }),
+            _ => false,
+        };
+        if expected {
+            return true;
+        }
+    }
+    false
 }
