@@ -103,6 +103,23 @@ Use `--format github` for GitHub Actions annotations. For a count by rule, use `
 
 `--format sarif` writes an OASIS SARIF 2.1.0 JSON log (`columnKind: "unicodeCodePoints"`) with deduplicated `tool.driver.rules`, deterministically sorted `results` carrying RFC 3986 artifact URIs, 1-based line/column spans, and stable `primaryLocationLineHash` fingerprints, plus syntax, IO, and autofix notifications under `runs[0].invocations[0].toolExecutionNotifications`.
 
+### Jupyter notebooks
+
+`xpx check` analyzes `.ipynb` files (nbformat 4) passed directly, found in a directory or read from stdin with `--stdin-filename <NAME>.ipynb`.
+
+- **Scope:** All Python cells are checked together, so `import pandas as pd` in cell 1 applies to cell 8. IPython magics and shell escapes are understood. Cells in other languages are skipped, as are cells with a magic that Ruff does not treat as Python, such as `%%bash` or `%%memit`. A notebook is skipped if its metadata names another language, or has a `kernelspec` without a `language` and no `language_info`.
+- **Read-only:** `--fix` and `--diff` never modify a notebook. They report an `io-error` for each notebook and exit with code `2`, while Python files in the same run are still processed. To fix a directory that contains notebooks, add `extend-exclude = ["*.ipynb"]`. Exclude patterns are case-sensitive, so `.IPYNB` files need their own pattern. Notebook findings do not include suggested fixes.
+- **Rules:** `python/import-side-effect` and `python/vague-module-name` do not run on notebooks because they are not imported.
+
+Locations use `cell N:line:column`. `N` counts all cells from 1, including Markdown cells, and lines restart in each cell.
+
+| Format | Notebook location |
+|---|---|
+| `pretty`, `concise` | `notebook.ipynb:cell 4:3:9` |
+| `json` | `cell` and, if stored in the file, `cell_id`. `line`, `column`, `start` and `end` are relative to the cell. |
+| `sarif` | `logicalLocations` names the cell and `locations[].properties` holds the exact position. For findings, `region` points to the start of the file because SARIF regions describe the notebook's JSON text. |
+| `github` | In the message only, because annotations cannot target a cell. |
+
 ### Configuration
 
 `xpx check` discovers one configuration file per run by walking upward from the common ancestor of all target paths (or the current working directory for `.`). In each directory, `xpx.toml` takes precedence over `pyproject.toml`. A `pyproject.toml` without a `[tool.xpx]` table is skipped for tool settings so discovery continues to parent directories, while automatic `[project].dependencies` floors are resolved per file from each file's nearest Python project boundary (`pyproject.toml` defining `[project]`, `[tool.poetry]`, or `[build-system]`, stopping at malformed `pyproject.toml`, `setup.cfg`, or `setup.py`) so parent packages never leak higher floors into nested subpackages. Pass `--config <PATH>` to load a specific `xpx.toml` or a `pyproject.toml` containing `[tool.xpx]` (recommended for monorepos and pre-commit hooks that pass files from multiple packages), or `--no-config` to ignore configuration files and project dependency metadata.
@@ -203,7 +220,7 @@ import typing as typing  # noqa: PLC0414  # xpx: ignore[python/import-alias]
 |---:|---|
 | `0` | No syntax errors, IO errors, or remaining diagnostics (or previewed `--diff` fixes) at or above `--fail-on` |
 | `1` | Python syntax errors, remaining diagnostics meeting `--fail-on`, or previewed `--diff` fixes meeting `--fail-on` |
-| `2` | CLI usage, configuration, or IO error (including unsupported `.ipynb` inputs) |
+| `2` | CLI usage, configuration, or IO error (including malformed notebooks, or `--fix`/`--diff` on a notebook) |
 
 ## Rule Packs
 

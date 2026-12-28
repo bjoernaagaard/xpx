@@ -2,6 +2,7 @@ pub mod checker;
 pub mod config;
 pub mod diagnostic;
 pub mod edits;
+pub mod notebook;
 mod references;
 pub mod registry;
 pub mod rules;
@@ -13,6 +14,7 @@ pub mod versions;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -43,6 +45,7 @@ use crate::diagnostic::{
     AppliedFixRecord, Diagnostic, apply_fixes_refs_with_edits, apply_fixes_with_edits,
     collect_import_from_ranges_from_body,
 };
+use crate::notebook::{NotebookMap, NotebookMaps};
 use crate::registry::{RuleSet, Severity};
 use ruff_diagnostics::Edit;
 use ruff_python_ast::PythonVersion;
@@ -53,6 +56,7 @@ const MAX_FIX_ITERATIONS: usize = 10;
 #[derive(Debug, Clone)]
 pub struct SyntaxDiagnostic {
     pub path: PathBuf,
+    /// Position in the parsed source. See [`notebook::report_location`] for notebooks.
     pub location: LineColumn,
     pub message: String,
 }
@@ -144,6 +148,7 @@ pub struct CheckSummary {
     pub fix_warnings: Vec<FixWarning>,
     pub diagnostics: Vec<Diagnostic>,
     pub sources: FxHashMap<PathBuf, String>,
+    pub notebooks: NotebookMaps,
 }
 
 #[derive(Debug, Default)]
@@ -157,6 +162,7 @@ pub struct FileCheckResult {
     pub max_fixed_severity: Option<Severity>,
     pub diff: Option<FileDiff>,
     pub source: Option<String>,
+    pub notebook: Option<NotebookMap>,
     pub(crate) import_from_ranges: Option<Vec<TextRange>>,
 }
 
@@ -180,19 +186,33 @@ pub fn collect_python_files_with_config(
 ) -> Result<(Vec<PathBuf>, Vec<FileIoError>)> {
     let mut types = TypesBuilder::new();
     types.add_defaults();
+    types
+        .add("ipynb", "*.[iI][pP][yY][nN][bB]")
+        .context("failed to register the notebook file type")?;
     types.select("py");
+    types.select("ipynb");
     let matcher = types
         .build()
         .context("failed to build Python file matcher")?;
 
-    let mut files = Vec::new();
+    let mut files: Vec<PathBuf> = Vec::new();
     let mut io_errors = Vec::new();
-    let mut seen_canonical: FxHashSet<PathBuf> = FxHashSet::default();
+    let mut seen_canonical: FxHashMap<PathBuf, usize> = FxHashMap::default();
 
     let mut push_unique = |path: PathBuf| {
         let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if seen_canonical.insert(key) {
-            files.push(path);
+        match seen_canonical.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(files.len());
+                files.push(path);
+            }
+            // Keep the notebook name of a file, so another name cannot bypass its protection.
+            Entry::Occupied(entry) => {
+                let kept = &mut files[*entry.get()];
+                if notebook::is_notebook_path(&path) && !notebook::is_notebook_path(kept) {
+                    *kept = path;
+                }
+            }
         }
     };
 
@@ -205,17 +225,6 @@ pub fn collect_python_files_with_config(
             continue;
         }
         if root.is_file() {
-            let is_ipynb = |path: &Path| {
-                path.extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
-            };
-            if is_ipynb(root) || fs::canonicalize(root).is_ok_and(|resolved| is_ipynb(&resolved)) {
-                io_errors.push(FileIoError {
-                    path: root.clone(),
-                    message: "Jupyter notebooks (.ipynb) are not yet supported".to_string(),
-                });
-                continue;
-            }
             push_unique(root.clone());
             continue;
         }
@@ -276,20 +285,45 @@ pub fn check_source_with_options(
     check_cached_source(path, Cow::Borrowed(source), options, FixExecution::InMemory)
 }
 
+pub(crate) fn io_failure(path: &Path, message: String) -> FileCheckResult {
+    FileCheckResult {
+        io_error: Some(FileIoError {
+            path: path.to_path_buf(),
+            message,
+        }),
+        ..FileCheckResult::default()
+    }
+}
+
+pub(crate) fn oversized_source(source: &str, path: &Path) -> Option<FileCheckResult> {
+    (source.len() > u32::MAX as usize).then(|| {
+        io_failure(
+            path,
+            "file exceeds maximum supported size (4 GiB)".to_string(),
+        )
+    })
+}
+
 fn check_source_with_resolved_rules(
     source: &str,
     path: &Path,
     rule_set: &RuleSet,
     config: &Config,
 ) -> FileCheckResult {
-    if source.len() > u32::MAX as usize {
-        return FileCheckResult {
-            io_error: Some(FileIoError {
-                path: path.to_path_buf(),
-                message: "file exceeds maximum supported size (4 GiB)".to_string(),
-            }),
-            ..FileCheckResult::default()
-        };
+    if notebook::is_notebook_path(path) {
+        return notebook::check_notebook_source(source, path, rule_set, config);
+    }
+    check_python_source(source, path, rule_set, config)
+}
+
+fn check_python_source(
+    source: &str,
+    path: &Path,
+    rule_set: &RuleSet,
+    config: &Config,
+) -> FileCheckResult {
+    if let Some(failure) = oversized_source(source, path) {
+        return failure;
     }
     let parsed = match parse_module(source) {
         Ok(parsed) => parsed,
@@ -337,7 +371,10 @@ fn check_parsed_with_resolved_rules(
     }
 }
 
-fn filter_min_severity(mut result: FileCheckResult, min_severity: Severity) -> FileCheckResult {
+pub(crate) fn filter_min_severity(
+    mut result: FileCheckResult,
+    min_severity: Severity,
+) -> FileCheckResult {
     if min_severity != Severity::Hint {
         result
             .diagnostics
@@ -355,15 +392,7 @@ enum FixExecution {
 fn check_file_once(path: &Path, options: &CheckOptions) -> FileCheckResult {
     let initial_source = match fs::read_to_string(path) {
         Ok(src) => src,
-        Err(err) => {
-            return FileCheckResult {
-                io_error: Some(FileIoError {
-                    path: path.to_path_buf(),
-                    message: err.to_string(),
-                }),
-                ..FileCheckResult::default()
-            };
-        }
+        Err(err) => return io_failure(path, err.to_string()),
     };
     check_cached_source(
         path,
@@ -853,6 +882,9 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
             summary.syntax_errors.push(err);
         }
         summary.fix_warnings.extend(result.fix_warnings);
+        if let Some(map) = result.notebook {
+            summary.notebooks.insert(path.clone(), map);
+        }
         if let Some(src) = result.source {
             summary.sources.insert(path, src);
         }
@@ -888,9 +920,13 @@ fn check_cached_source(
     options: &CheckOptions,
     execution: FixExecution,
 ) -> FileCheckResult {
+    if notebook::is_notebook_path(path) {
+        return notebook::check_notebook_with_options(&source, path, options);
+    }
+
     let effective_rules = options.config.rule_set_for_path(&options.rule_set, path);
     let initial = filter_min_severity(
-        check_source_with_resolved_rules(&source, path, effective_rules.as_ref(), &options.config),
+        check_python_source(&source, path, effective_rules.as_ref(), &options.config),
         options.min_severity,
     );
 
@@ -920,12 +956,7 @@ fn check_cached_source(
         options.unsafe_fixes,
         |src| {
             filter_min_severity(
-                check_source_with_resolved_rules(
-                    src,
-                    path,
-                    effective_rules.as_ref(),
-                    &options.config,
-                ),
+                check_python_source(src, path, effective_rules.as_ref(), &options.config),
                 options.min_severity,
             )
         },
@@ -954,13 +985,7 @@ fn check_cached_source(
         if res.fixes_applied > 0
             && let Err(err) = fs::write(path, &final_source)
         {
-            return FileCheckResult {
-                io_error: Some(FileIoError {
-                    path: path.to_path_buf(),
-                    message: format!("failed to write fixed file: {err}"),
-                }),
-                ..FileCheckResult::default()
-            };
+            return io_failure(path, format!("failed to write fixed file: {err}"));
         }
         if options.capture_sources && !res.diagnostics.is_empty() {
             res.source = Some(final_source);

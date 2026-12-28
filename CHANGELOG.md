@@ -4,6 +4,14 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Added
+
+- `xpx check` analyzes Jupyter notebooks (`.ipynb`) read-only, with imports and names resolved across cells. Every output format reports the cell, and JSON adds `cell` and `cell_id` (#23).
+
+### Changed
+
+- Directory scans now include `.ipynb` files. `--fix` and `--diff` exit with code `2` when a scan finds a notebook, so add `extend-exclude = ["*.ipynb"]` to skip them (#23).
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

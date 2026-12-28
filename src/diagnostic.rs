@@ -17,15 +17,18 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use similar::TextDiff;
 
+use crate::notebook::{NotebookMaps, ReportLocation, report_location};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::{CheckSummary, FileDiff, FileIoError, FixWarning, SyntaxDiagnostic};
+use crate::{CheckSummary, FileDiff};
 
 #[derive(Debug, Clone)]
 pub struct Diagnostic {
     pub rule: &'static RuleMeta,
     pub severity: Severity,
     pub path: PathBuf,
+    /// Byte range in the checked source. For notebooks, that is the concatenated Python cells.
     pub range: TextRange,
+    /// Position of `range` in the same source. See [`report_location`] for notebooks.
     pub location: LineColumn,
     pub message: String,
     pub fix: Option<Fix>,
@@ -195,6 +198,12 @@ struct JsonItem<'a> {
     pack: Option<&'a str>,
     severity: Severity,
     path: String,
+    /// 1-based position among all notebook cells. `line`, `column`, `start` and `end` are relative
+    /// to this cell when it is present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cell: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cell_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -226,15 +235,9 @@ pub fn format_diagnostics_with_options(
     options: FormatOptions,
 ) -> String {
     match format {
-        OutputFormat::Pretty => format_pretty(&summary.diagnostics, &summary.sources, options),
-        OutputFormat::Concise => format_concise(&summary.diagnostics),
-        OutputFormat::Json => format_json(
-            &summary.diagnostics,
-            &summary.syntax_errors,
-            &summary.io_errors,
-            &summary.fix_warnings,
-            &summary.sources,
-        ),
+        OutputFormat::Pretty => format_pretty(summary, options),
+        OutputFormat::Concise => format_concise(summary),
+        OutputFormat::Json => format_json(summary),
         OutputFormat::Github => format_github(summary),
         OutputFormat::Sarif => format_sarif(summary),
     }
@@ -404,14 +407,21 @@ fn format_github(summary: &CheckSummary) -> String {
 
     for err in &summary.syntax_errors {
         let prop_path = github_file_property(&err.path);
-        let line = err.location.line.get();
-        let col = err.location.column.get();
+        let shown = report_location(&summary.notebooks, &err.path, err.location);
         out.push_str("::error file=");
         let _ = write!(GithubEscaper::property(&mut out), "{}", prop_path.display());
-        let _ = write!(out, ",line={line},col={col},title=xpx (syntax-error)::");
+        // Cell lines do not match lines of the notebook file, so only the message names them.
+        if shown.cell.is_none() {
+            let _ = write!(
+                out,
+                ",line={},col={}",
+                err.location.line, err.location.column
+            );
+        }
+        out.push_str(",title=xpx (syntax-error)::");
         let _ = write!(
             GithubEscaper::data(&mut out),
-            "{}:{line}:{col}: syntax error: {}",
+            "{}:{shown}: syntax error: {}",
             err.path.display(),
             err.message
         );
@@ -437,7 +447,7 @@ fn format_github(summary: &CheckSummary) -> String {
     }
 
     for diag in &summary.diagnostics {
-        write_github_diagnostic(&mut out, diag, &summary.sources, &mut line_indices);
+        write_github_diagnostic(&mut out, diag, summary, &mut line_indices);
     }
 
     out
@@ -468,10 +478,10 @@ fn resolve_text_range<'a, S: BuildHasher>(
     ))
 }
 
-fn write_github_diagnostic<'a, S: BuildHasher>(
+fn write_github_diagnostic<'a>(
     out: &mut String,
     diag: &'a Diagnostic,
-    sources: &HashMap<PathBuf, String, S>,
+    summary: &CheckSummary,
     line_indices: &mut FxHashMap<&'a PathBuf, LineIndex>,
 ) {
     let level = match diag.severity {
@@ -484,15 +494,18 @@ fn write_github_diagnostic<'a, S: BuildHasher>(
     let _ = write!(GithubEscaper::property(out), "{}", prop_path.display());
 
     let (start_loc, end_loc) =
-        match resolve_text_range(&diag.path, diag.range, sources, line_indices) {
+        match resolve_text_range(&diag.path, diag.range, &summary.sources, line_indices) {
             Some((start, end)) => (start, Some(end)),
             None => (diag.location, None),
         };
     let start_line = start_loc.line.get();
     let start_col = start_loc.column.get();
+    let shown = report_location(&summary.notebooks, &diag.path, start_loc);
 
     // GitHub Actions forbids `col` / `endColumn` on multi-line annotations (`line != endLine`).
     match end_loc {
+        // Cell lines do not match lines of the notebook file, so only the message names them.
+        _ if shown.cell.is_some() => {}
         Some(end) if end.line == start_loc.line => {
             let _ = write!(
                 out,
@@ -514,7 +527,7 @@ fn write_github_diagnostic<'a, S: BuildHasher>(
     out.push_str(")::");
     let _ = write!(
         GithubEscaper::data(out),
-        "{}:{start_line}:{start_col}: [{}] {}",
+        "{}:{shown}: [{}] {}",
         diag.path.display(),
         diag.rule.id,
         diag.message
@@ -660,6 +673,67 @@ struct SarifMessage<'a> {
 #[serde(rename_all = "camelCase")]
 struct SarifLocation {
     physical_location: SarifPhysicalLocation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logical_locations: Option<[SarifLogicalLocation; 1]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    properties: Option<SarifCellProperties>,
+}
+
+impl SarifLocation {
+    fn in_file(uri: String, region: Option<SarifRegion>) -> Self {
+        Self {
+            physical_location: SarifPhysicalLocation {
+                artifact_location: SarifArtifactLocation { uri },
+                region,
+            },
+            logical_locations: None,
+            properties: None,
+        }
+    }
+
+    /// Location in a notebook cell. A SARIF `region` describes the notebook's JSON text, so exact
+    /// cell coordinates go in `properties` and `region` is only a fallback for the file.
+    fn in_cell(
+        uri: String,
+        region: Option<SarifRegion>,
+        start: ReportLocation<'_>,
+        end: Option<LineColumn>,
+    ) -> Self {
+        let mut location = Self::in_file(uri, region);
+        if let Some(cell) = start.cell {
+            location.logical_locations = Some([SarifLogicalLocation {
+                name: format!("cell {cell}"),
+            }]);
+            location.properties = Some(SarifCellProperties {
+                cell: cell.get(),
+                cell_id: start.cell_id.map(str::to_string),
+                start_line: start.location.line.get(),
+                start_column: start.location.column.get(),
+                end_line: end.map(|end| end.line.get()),
+                end_column: end.map(|end| end.column.get()),
+            });
+        }
+        location
+    }
+}
+
+#[derive(Serialize)]
+struct SarifLogicalLocation {
+    name: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifCellProperties {
+    cell: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cell_id: Option<String>,
+    start_line: usize,
+    start_column: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_column: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -981,6 +1055,7 @@ fn build_sarif_notifications<'a>(
         uri: String,
         line: Option<usize>,
         column: Option<usize>,
+        cell: Option<ReportLocation<'a>>,
         message: SarifMessage<'a>,
     }
 
@@ -994,17 +1069,24 @@ fn build_sarif_notifications<'a>(
             uri: cached_sarif_uri(&err.path, cwd, canonical_cwd, uri_cache),
             line: None,
             column: None,
+            cell: None,
             message: sarif_message(&err.message),
         });
     }
     for err in &summary.syntax_errors {
+        let shown = report_location(&summary.notebooks, &err.path, err.location);
         raw.push(RawNotification {
             kind: SarifNotificationKind::SyntaxError,
             level: SarifLevel::Error,
             uri: cached_sarif_uri(&err.path, cwd, canonical_cwd, uri_cache),
             line: Some(err.location.line.get()),
             column: Some(err.location.column.get()),
-            message: sarif_message(&err.message),
+            cell: shown.cell.map(|_| shown),
+            message: if shown.cell.is_some() {
+                sarif_owned_message(format!("{shown}: {}", err.message))
+            } else {
+                sarif_message(&err.message)
+            },
         });
     }
     for warning in &summary.fix_warnings {
@@ -1018,6 +1100,7 @@ fn build_sarif_notifications<'a>(
             uri: cached_sarif_uri(&warning.path, cwd, canonical_cwd, uri_cache),
             line: warning.line.filter(|&line| line >= 1),
             column: None,
+            cell: None,
             message,
         });
     }
@@ -1048,12 +1131,18 @@ fn build_sarif_notifications<'a>(
                 .get(&item.kind)
                 .copied()
                 .unwrap_or_default();
-            let region = item.line.map(|start_line| SarifRegion {
-                start_line,
-                start_column: item.column,
-                end_line: None,
-                end_column: None,
-            });
+            let location = match item.cell {
+                Some(cell) => SarifLocation::in_cell(item.uri, None, cell, None),
+                None => SarifLocation::in_file(
+                    item.uri,
+                    item.line.map(|start_line| SarifRegion {
+                        start_line,
+                        start_column: item.column,
+                        end_line: None,
+                        end_column: None,
+                    }),
+                ),
+            };
             SarifNotification {
                 descriptor: SarifDescriptorReference {
                     id: descriptor.id,
@@ -1061,17 +1150,47 @@ fn build_sarif_notifications<'a>(
                 },
                 level: item.level,
                 message: item.message,
-                locations: vec![SarifLocation {
-                    physical_location: SarifPhysicalLocation {
-                        artifact_location: SarifArtifactLocation { uri: item.uri },
-                        region,
-                    },
-                }],
+                locations: vec![location],
             }
         })
         .collect();
 
     (descriptors, notifications)
+}
+
+/// Message and location of a result, using cell coordinates for notebooks.
+fn sarif_result_position<'a>(
+    diag: &'a Diagnostic,
+    notebooks: &NotebookMaps,
+    uri: String,
+    start: LineColumn,
+    end: Option<LineColumn>,
+) -> (SarifMessage<'a>, SarifLocation) {
+    let shown = report_location(notebooks, &diag.path, start);
+    if shown.cell.is_none() {
+        let region = SarifRegion {
+            start_line: start.line.get(),
+            start_column: Some(start.column.get()),
+            end_line: end.map(|end| end.line.get()),
+            end_column: end.map(|end| end.column.get()),
+        };
+        return (
+            sarif_message(&diag.message),
+            SarifLocation::in_file(uri, Some(region)),
+        );
+    }
+    // GitHub code scanning rejects results without a region, so point at the start of the file.
+    let region = SarifRegion {
+        start_line: 1,
+        start_column: Some(1),
+        end_line: None,
+        end_column: None,
+    };
+    let end = end.map(|end| report_location(notebooks, &diag.path, end).location);
+    (
+        sarif_owned_message(format!("{shown}: {}", diag.message)),
+        SarifLocation::in_cell(uri, Some(region), shown, end),
+    )
 }
 
 fn build_sarif_rules_and_results<'a>(
@@ -1183,22 +1302,19 @@ fn build_sarif_rules_and_results<'a>(
                 .get(item.diag.rule.id)
                 .copied()
                 .unwrap_or_default();
+            let (message, location) = sarif_result_position(
+                item.diag,
+                &summary.notebooks,
+                item.uri,
+                item.start,
+                item.end,
+            );
             SarifResult {
                 rule_id: item.diag.rule.id,
                 rule_index,
                 level: SarifLevel::from(item.diag.severity),
-                message: sarif_message(&item.diag.message),
-                locations: [SarifLocation {
-                    physical_location: SarifPhysicalLocation {
-                        artifact_location: SarifArtifactLocation { uri: item.uri },
-                        region: Some(SarifRegion {
-                            start_line: item.start.line.get(),
-                            start_column: Some(item.start.column.get()),
-                            end_line: item.end.map(|end| end.line.get()),
-                            end_column: item.end.map(|end| end.column.get()),
-                        }),
-                    },
-                }],
+                message,
+                locations: [location],
                 partial_fingerprints: SarifPartialFingerprints {
                     primary_location_line_hash: fingerprint,
                 },
@@ -1257,15 +1373,14 @@ fn format_sarif(summary: &CheckSummary) -> String {
     json
 }
 
-fn format_concise(diagnostics: &[Diagnostic]) -> String {
+fn format_concise(summary: &CheckSummary) -> String {
     let mut out = String::new();
-    for diag in diagnostics {
+    for diag in &summary.diagnostics {
         let _ = writeln!(
             out,
-            "{}:{}:{}: [{}] {}",
+            "{}:{}: [{}] {}",
             diag.path.display(),
-            diag.location.line.get(),
-            diag.location.column.get(),
+            report_location(&summary.notebooks, &diag.path, diag.location),
             diag.rule.id,
             diag.message,
         );
@@ -1306,13 +1421,16 @@ fn build_json_fix<'a, S: BuildHasher>(
     }
 }
 
-fn format_json<S: BuildHasher>(
-    diagnostics: &[Diagnostic],
-    syntax_errors: &[SyntaxDiagnostic],
-    io_errors: &[FileIoError],
-    fix_warnings: &[FixWarning],
-    sources: &HashMap<PathBuf, String, S>,
-) -> String {
+fn format_json(summary: &CheckSummary) -> String {
+    let CheckSummary {
+        diagnostics,
+        syntax_errors,
+        io_errors,
+        fix_warnings,
+        sources,
+        notebooks,
+        ..
+    } = summary;
     let mut items: Vec<JsonItem<'_>> = Vec::with_capacity(
         diagnostics.len() + syntax_errors.len() + io_errors.len() + fix_warnings.len(),
     );
@@ -1325,6 +1443,8 @@ fn format_json<S: BuildHasher>(
             pack: None,
             severity: Severity::Error,
             path: err.path.display().to_string(),
+            cell: None,
+            cell_id: None,
             line: None,
             column: None,
             start: None,
@@ -1336,14 +1456,17 @@ fn format_json<S: BuildHasher>(
     }
 
     for err in syntax_errors {
+        let shown = report_location(notebooks, &err.path, err.location);
         items.push(JsonItem {
             kind: "syntax-error",
             rule: None,
             pack: None,
             severity: Severity::Error,
             path: err.path.display().to_string(),
-            line: Some(err.location.line.get()),
-            column: Some(err.location.column.get()),
+            cell: shown.cell.map(OneIndexed::get),
+            cell_id: shown.cell_id,
+            line: Some(shown.location.line.get()),
+            column: Some(shown.location.column.get()),
             start: None,
             end: None,
             message: &err.message,
@@ -1361,6 +1484,8 @@ fn format_json<S: BuildHasher>(
                 .and_then(|id| id.split_once('/').map(|(p, _)| p)),
             severity: Severity::Warning,
             path: warning.path.display().to_string(),
+            cell: None,
+            cell_id: None,
             line: warning.line,
             column: None,
             start: None,
@@ -1376,16 +1501,23 @@ fn format_json<S: BuildHasher>(
             .fix
             .as_ref()
             .map(|fix| build_json_fix(d, fix, sources, &mut line_indices));
+        let shown = report_location(notebooks, &d.path, d.location);
+        let base = notebooks
+            .get(&d.path)
+            .and_then(|map| map.cell_range(d.range.start()))
+            .map_or(TextSize::new(0), TextRange::start);
         items.push(JsonItem {
             kind: "diagnostic",
             rule: Some(d.rule.id),
             pack: Some(d.rule.pack.as_str()),
             severity: d.severity,
             path: d.path.display().to_string(),
-            line: Some(d.location.line.get()),
-            column: Some(d.location.column.get()),
-            start: Some(d.range.start().to_u32()),
-            end: Some(d.range.end().to_u32()),
+            cell: shown.cell.map(OneIndexed::get),
+            cell_id: shown.cell_id,
+            line: Some(shown.location.line.get()),
+            column: Some(shown.location.column.get()),
+            start: Some((d.range.start() - base).to_u32()),
+            end: Some((d.range.end() - base).to_u32()),
             message: &d.message,
             fixable: d.fix.is_some(),
             fix,
@@ -1542,11 +1674,7 @@ fn build_fix_suggestion_group<'a>(
     Some(Level::HELP.secondary_title(title).element(snippet))
 }
 
-fn format_pretty<S: BuildHasher>(
-    diagnostics: &[Diagnostic],
-    sources: &HashMap<PathBuf, String, S>,
-    options: FormatOptions,
-) -> String {
+fn format_pretty(summary: &CheckSummary, options: FormatOptions) -> String {
     let renderer = if options.styled {
         Renderer::styled().decor_style(DecorStyle::Unicode)
     } else {
@@ -1555,7 +1683,7 @@ fn format_pretty<S: BuildHasher>(
     let mut line_indices: FxHashMap<&PathBuf, LineIndex> = FxHashMap::default();
     let mut out = String::new();
 
-    for diag in diagnostics {
+    for diag in &summary.diagnostics {
         let level = match diag.severity {
             Severity::Error => Level::ERROR,
             Severity::Warning => Level::WARNING,
@@ -1566,7 +1694,9 @@ fn format_pretty<S: BuildHasher>(
         let start = diag.range.start().to_usize();
         let end = diag.range.end().to_usize();
 
-        if let Some(source) = sources.get(&diag.path)
+        let shown = report_location(&summary.notebooks, &diag.path, diag.location);
+
+        if let Some(source) = summary.sources.get(&diag.path)
             && start <= end
             && end <= source.len()
             && source.is_char_boundary(start)
@@ -1575,11 +1705,21 @@ fn format_pretty<S: BuildHasher>(
             let index = line_indices
                 .entry(&diag.path)
                 .or_insert_with(|| LineIndex::from_source_text(source));
-            let line_count = index.line_count();
+            // Keep the context lines inside the notebook cell, or the whole file for scripts.
+            let (first_line, last_line) = summary
+                .notebooks
+                .get(&diag.path)
+                .and_then(|map| map.cell_range(diag.range.start()))
+                .map_or((1, index.line_count()), |cell| {
+                    (
+                        index.line_index(cell.start()).get(),
+                        index.line_index(cell.end()).get(),
+                    )
+                });
             let start_line = index.line_index(diag.range.start()).get();
             let end_line = index.line_index(diag.range.end()).get();
-            let win_start_line = start_line.saturating_sub(2).max(1);
-            let win_end_line = (end_line + 2).min(line_count);
+            let win_start_line = start_line.saturating_sub(2).max(first_line);
+            let win_end_line = (end_line + 2).min(last_line);
             let win_start = index
                 .line_start(
                     OneIndexed::new(win_start_line).unwrap_or(OneIndexed::MIN),
@@ -1601,8 +1741,9 @@ fn format_pretty<S: BuildHasher>(
                 let mut groups = vec![
                     level.primary_title(title).element(
                         Snippet::source(window)
-                            .line_start(win_start_line)
+                            .line_start(win_start_line - first_line + 1)
                             .path(&path_str)
+                            .cell_index(shown.cell.map(OneIndexed::get))
                             .annotation(AnnotationKind::Primary.span(rel_start..rel_end)),
                     ),
                 ];
@@ -1617,14 +1758,7 @@ fn format_pretty<S: BuildHasher>(
             }
         }
 
-        let _ = writeln!(
-            out,
-            "{}:{}:{}: {}",
-            diag.path.display(),
-            diag.location.line.get(),
-            diag.location.column.get(),
-            title,
-        );
+        let _ = writeln!(out, "{}:{shown}: {title}", diag.path.display());
     }
 
     out
@@ -1984,6 +2118,7 @@ mod tests {
 
     use super::*;
     use crate::rules::arch::reindex_is_default::RULE;
+    use crate::{FileIoError, FixWarning, SyntaxDiagnostic};
 
     fn make_diag(fix: Fix) -> Diagnostic {
         Diagnostic {

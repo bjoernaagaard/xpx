@@ -398,7 +398,7 @@ fn version_gated_downgrades_require_unsafe_fixes() {
 }
 
 #[test]
-fn cli_rejects_explicit_ipynb_and_keeps_directory_traversal_ignoring_them() {
+fn cli_checks_notebooks_and_analyzes_explicit_scripts_and_stubs() {
     let bin = env!("CARGO_BIN_EXE_xpx");
     let tmp = std::env::temp_dir().join(format!("xpx-ipynb-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -421,38 +421,16 @@ fn cli_rejects_explicit_ipynb_and_keeps_directory_traversal_ignoring_them() {
     fs::write(&nb_lower, nb_bytes).expect("write lowercase ipynb");
     fs::write(&nb_upper, nb_bytes).expect("write uppercase ipynb");
 
-    // Explicit `.ipynb` exits 2 across pretty, concise, and JSON formats; `.IPYNB` matches case-insensitively.
-    for format in ["pretty", "concise"] {
-        let out = Command::new(bin)
-            .args(["check", "--format", format])
-            .arg(&nb_lower)
-            .output()
-            .expect("run xpx on ipynb");
-        assert_eq!(out.status.code(), Some(2), "--format {format} must exit 2");
-        assert!(String::from_utf8_lossy(&out.stderr).contains(".ipynb"));
-    }
+    // Valid notebooks are checked, and `.IPYNB` matches case-insensitively.
     for nb in [&nb_lower, &nb_upper] {
         let (code, items) = run_json(&[], &[nb.as_path()]);
-        assert_eq!(code, Some(2));
-        assert_eq!(items.as_array().map(Vec::len), Some(1));
-        assert_eq!(items[0]["kind"], "io-error");
-        assert!(
-            items[0]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains(".ipynb"))
-        );
+        assert_eq!(code, Some(0));
+        assert_eq!(items.as_array().map(Vec::len), Some(0));
     }
 
-    // `--fix --unsafe-fixes` refuses the notebook without modifying its bytes.
-    let fix_nb = Command::new(bin)
-        .args(["check", "--fix", "--unsafe-fixes"])
-        .arg(&nb_lower)
-        .output()
-        .expect("run xpx --fix on ipynb");
-    assert_eq!(fix_nb.status.code(), Some(2));
-    assert_eq!(fs::read(&nb_lower).expect("read notebook"), nb_bytes);
-
-    // Mixed `sample.ipynb valid.py` still checks `valid.py` and exits 2.
+    // A malformed notebook exits 2, and `valid.py` next to it is still checked.
+    let nb_bad = tmp.join("bad.ipynb");
+    fs::write(&nb_bad, b"def broken(:\n").expect("write bad.ipynb");
     let valid_py = tmp.join("valid.py");
     fs::write(
         &valid_py,
@@ -461,7 +439,7 @@ fn cli_rejects_explicit_ipynb_and_keeps_directory_traversal_ignoring_them() {
     .expect("write valid.py");
     let (mixed_code, mixed_items) = run_json(
         &["--select", "arch/reindex-is-default"],
-        &[nb_lower.as_path(), valid_py.as_path()],
+        &[nb_bad.as_path(), valid_py.as_path()],
     );
     assert_eq!(mixed_code, Some(2));
     let mixed_arr = mixed_items.as_array().expect("json array");
@@ -471,15 +449,6 @@ fn cli_rejects_explicit_ipynb_and_keeps_directory_traversal_ignoring_them() {
             .iter()
             .any(|item| item["kind"] == "diagnostic" && item["rule"] == "arch/reindex-is-default")
     );
-
-    // Directory traversal ignores `.ipynb` files (invalid Python inside proves it is skipped).
-    let clean_dir = tmp.join("dir_only");
-    fs::create_dir_all(&clean_dir).expect("create clean_dir");
-    fs::write(clean_dir.join("ignored.ipynb"), b"def broken(:\n").expect("write dir ipynb");
-    fs::write(clean_dir.join("clean.py"), "x = 1\n").expect("write clean.py");
-    let (dir_code, dir_items) = run_json(&[], &[clean_dir.as_path()]);
-    assert_eq!(dir_code, Some(0));
-    assert_eq!(dir_items.as_array().map(Vec::len), Some(0));
 
     // Extensionless scripts and `.pyi` stubs passed explicitly are actually analyzed, not skipped.
     let script = tmp.join("myscript");
@@ -1901,8 +1870,7 @@ select = ["python/import-alias", "arch/reindex-is-default"]
         serde_json::from_slice(&bad_utf8.stdout).expect("valid io-error json");
     assert_eq!(bad_items[0]["kind"], "io-error");
 
-    // `.ipynb` virtual filenames (any case) are rejected with `io-error` and exit 2,
-    // matching explicit disk notebook handling even when valid notebook JSON is piped.
+    // `.ipynb` virtual filenames (any case) are checked as notebooks.
     let nb_json = br#"{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}"#;
     for nb_name in ["demo.ipynb", "REPORT.IPYNB"] {
         let nb_out = run_stdin(
@@ -1916,20 +1884,8 @@ select = ["python/import-alias", "arch/reindex-is-default"]
             ],
             nb_json,
         );
-        assert_eq!(
-            nb_out.status.code(),
-            Some(2),
-            "expected exit 2 for {nb_name}"
-        );
-        let nb_items: serde_json::Value =
-            serde_json::from_slice(&nb_out.stdout).expect("valid ipynb io-error json");
-        assert_eq!(nb_items[0]["kind"], "io-error");
-        assert!(
-            nb_items[0]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains(".ipynb")),
-            "{nb_items}"
-        );
+        assert_eq!(nb_out.status.code(), Some(0), "{nb_name}");
+        assert_eq!(nb_out.stdout, b"[]\n", "{nb_name}");
     }
 
     // `--fix` with `--stdin-filename` writes fixed source to stdout without touching disk.

@@ -16,6 +16,7 @@ use xpx::diagnostic::{
     FormatOptions, OutputFormat, format_diagnostics_with_options, format_diffs, format_fix_summary,
     format_statistics,
 };
+use xpx::notebook::report_location;
 use xpx::python_ast::PythonVersion;
 use xpx::registry::{
     FixSafety, META_RULES, Pack, RuleMeta, RuleSet, RuleTier, Severity, all_rules,
@@ -461,34 +462,11 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
     })
 }
 
-fn is_ipynb_path(path: &Path) -> bool {
-    let has_ipynb_ext = |candidate: &Path| {
-        candidate
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
-    };
-    has_ipynb_ext(path)
-        || std::fs::canonicalize(path).is_ok_and(|resolved| has_ipynb_ext(&resolved))
-}
-
 fn check_stdin_reader(
     mut reader: impl io::Read,
     virtual_path: &Path,
     options: &CheckOptions,
 ) -> (CheckSummary, Option<String>) {
-    if is_ipynb_path(virtual_path) {
-        return (
-            CheckSummary {
-                io_errors: vec![FileIoError {
-                    path: virtual_path.to_path_buf(),
-                    message: "Jupyter notebooks (.ipynb) are not yet supported".to_string(),
-                }],
-                ..CheckSummary::default()
-            },
-            None,
-        );
-    }
-
     let mut summary = CheckSummary {
         files_checked: 1,
         ..CheckSummary::default()
@@ -518,6 +496,9 @@ fn check_stdin_reader(
     summary
         .diagnostics
         .sort_by(|a, b| a.location.cmp(&b.location).then(a.rule.id.cmp(b.rule.id)));
+    if let Some(map) = result.notebook {
+        summary.notebooks.insert(virtual_path.to_path_buf(), map);
+    }
     if let Some(captured) = result.source {
         summary.sources.insert(virtual_path.to_path_buf(), captured);
     }
@@ -548,10 +529,9 @@ fn emit_stderr_errors(summary: &CheckSummary) {
     for err in &summary.syntax_errors {
         let _ = writeln!(
             buf,
-            "{}:{}:{}: syntax error: {}",
+            "{}:{}: syntax error: {}",
             err.path.display(),
-            err.location.line.get(),
-            err.location.column.get(),
+            report_location(&summary.notebooks, &err.path, err.location),
             err.message
         );
     }
