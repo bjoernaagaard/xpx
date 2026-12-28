@@ -67,6 +67,7 @@ pub mod level_values_unique;
 pub mod list_over_column;
 pub mod literal_contains;
 pub mod lookup_per_row;
+pub mod mask_precedence;
 
 use std::path::{Component, Path};
 
@@ -161,6 +162,7 @@ pub const RULES: &[&RuleMeta] = &[
     &list_over_column::RULE,
     &literal_contains::RULE,
     &lookup_per_row::RULE,
+    &mask_precedence::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -234,6 +236,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             compare_to_missing::check(checker, compare);
             datetime_unit_check::check(checker, expr);
             in_column::check(checker, compare);
+            mask_precedence::check(checker, compare);
         }
         Expr::Subscript(subscript) => {
             date_range_slice::check(checker, subscript);

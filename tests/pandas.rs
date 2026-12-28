@@ -3914,3 +3914,55 @@ fn lookup_per_row() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn mask_precedence() {
+    let rule = "mask-precedence";
+    for (before, after) in [
+        (
+            r#"selected = df[df["load"] > 1 & df["wind"] < 3]"#,
+            r#"selected = df[(df["load"] > 1) & (df["wind"] < 3)]"#,
+        ),
+        (
+            r#"df["a"] == 1 | df["b"] == 2"#,
+            r#"(df["a"] == 1) | (df["b"] == 2)"#,
+        ),
+        (
+            "x = a > 1 & b < 3 | c > 2",
+            "x = (a > 1) & (b < 3) | (c > 2)",
+        ),
+        (
+            "x = a > 1 & is_open & b < 3",
+            "x = (a > 1) & (is_open) & (b < 3)",
+        ),
+        (
+            "x = is_open & a > 1 & b < 3",
+            "x = (is_open) & (a > 1) & (b < 3)",
+        ),
+        (
+            "x = a > 1 | is_open & b < 3",
+            "x = (a > 1) | (is_open) & (b < 3)",
+        ),
+        ("x = a > (1) & (b) < 3", "x = (a > (1)) & ((b) < 3)"),
+        (
+            "x = df[\n    a > 1\n    & b < 3\n]",
+            "x = df[\n    (a > 1) & (b < 3)\n]",
+        ),
+    ] {
+        assert_fix(rule, before, after, "bind tighter than comparisons");
+        assert_clean(rule, after);
+    }
+    assert_manual(rule, "x = df[\n    a > 1  # open\n    & b < 3\n]");
+    for line in [
+        "(a > 1) & (b < 3)",
+        "flags & 4 == 0",
+        "flags == (wanted & 4)",
+        "a > 1 ^ b",
+        "a in b & c",
+        "a not in b | c",
+        "a is b | c",
+        "a < b < c",
+    ] {
+        assert_clean(rule, line);
+    }
+}
