@@ -41,6 +41,7 @@ pub struct Checker<'a> {
     config: &'a Config,
     source_references: Option<&'a CollectedReferences>,
     first_declaration_cache: FxHashMap<(ScopeId, &'a str), Option<TextRange>>,
+    in_function_signature: bool,
     loop_depth: u32,
     diagnostics: Vec<Diagnostic>,
 }
@@ -102,6 +103,7 @@ impl<'a> Checker<'a> {
             config,
             source_references: None,
             first_declaration_cache: FxHashMap::default(),
+            in_function_signature: false,
             loop_depth: 0,
             diagnostics: Vec::new(),
         };
@@ -341,7 +343,19 @@ impl<'a> Checker<'a> {
         let Some(eager_bid) = self.resolve_effective_binding(head) else {
             return false;
         };
-        let Some(sym_bid) = self.semantic.lookup_symbol(head.id.as_str()).binding_id() else {
+        // Python's `typing.get_type_hints(method)` resolves postponed method annotations in the
+        // enclosing module/function globals (skipping the class scope), whereas class-body field
+        // annotations and PEP 695 `type` aliases resolve in the class namespace.
+        let sym_bid = if self.in_function_signature
+            && self.semantic.in_annotation()
+            && !self.semantic.in_deferred_type_alias_value()
+            && self.semantic.current_scope().kind.is_class()
+        {
+            self.lookup_symbol_skipping_class(head.id.as_str())
+        } else {
+            self.semantic.lookup_symbol(head.id.as_str()).binding_id()
+        };
+        let Some(sym_bid) = sym_bid else {
             return false;
         };
         let Some(eager_tail) = self.scope_bindings_tail_for_any_module(
@@ -359,6 +373,19 @@ impl<'a> Checker<'a> {
             return false;
         };
         eager_tail == sym_tail
+    }
+
+    fn lookup_symbol_skipping_class(&self, name: &str) -> Option<BindingId> {
+        for scope_id in self.semantic.scopes.ancestor_ids(self.semantic.scope_id) {
+            let scope = &self.semantic.scopes[scope_id];
+            if scope.kind.is_class() {
+                continue;
+            }
+            if let Some(bid) = scope.get(name) {
+                return Some(bid);
+            }
+        }
+        None
     }
 
     fn scope_bindings_tail_for_any_module<'b>(
@@ -618,13 +645,26 @@ impl<'a> Visitor<'a> for Checker<'a> {
                 if let Some(type_params) = &func.type_params {
                     self.visit_type_params(type_params);
                 }
+                let prev_sig = self.in_function_signature;
+                self.in_function_signature = true;
                 self.visit_parameters(&func.parameters);
                 if let Some(returns) = &func.returns {
                     self.visit_annotation(returns);
                 }
+                self.in_function_signature = prev_sig;
                 self.visit_in_scope(func.range(), true, |checker| {
                     checker.visit_body(&func.body);
                 });
+            }
+            Stmt::TypeAlias(alias) => {
+                if let Some(type_params) = &alias.type_params {
+                    self.visit_type_params(type_params);
+                }
+                self.visit_expr(&alias.name);
+                let prev = self.semantic.flags;
+                self.semantic.flags |= SemanticModelFlags::DEFERRED_TYPE_ALIAS;
+                self.visit_expr(&alias.value);
+                self.semantic.flags = prev;
             }
             Stmt::ClassDef(cls) => {
                 for dec in &cls.decorator_list {

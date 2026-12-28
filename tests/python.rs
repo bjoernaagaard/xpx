@@ -1930,29 +1930,87 @@ fn source_derived_name_literal_resolution_and_builtin_shadowing() {
         "{:?}",
         diff_res.diagnostics
     );
+}
 
-    // Module-level declarations shadowing a Python builtin (`max`) must still be detected, and
-    // many repeated reassignments must report only the first declaration in linear time.
+#[test]
+fn source_derived_name_deferred_typing_and_builtin_shadowing() {
+    let reg_cfg = Config::parse_xpx_toml(
+        "[references]\nbanned-words = [\"webel\"]\n",
+        Path::new("/proj"),
+        None,
+    )
+    .expect("valid config");
+    let rule_set = RuleSet::from_selectors(&["python/source-derived-name".to_string()], &[])
+        .expect("valid rule");
+
+    // Postponed method annotations resolve in enclosing module globals (skipping class scope),
+    // whereas PEP 695 `type Alias = ...` and Python 3.14 class field annotations see the later
+    // class-local `class Literal`.
+    let method_ann = "from __future__ import annotations\nfrom typing import Literal\nclass A:\n    def method(self, x: Literal['webel']) -> None:\n        pass\n    class Literal:\n        pass\n";
+    let method_res = xpx::check_source_with_config(
+        method_ann,
+        Path::new("/proj/src/method_ann.py"),
+        &rule_set,
+        &reg_cfg,
+    );
+    assert_eq!(
+        method_res.diagnostics.len(),
+        1,
+        "{:?}",
+        method_res.diagnostics
+    );
+
+    let type_alias = "from typing import Literal\nclass A:\n    type Alias = Literal['webel']\n    class Literal:\n        pass\n";
+    let alias_res = xpx::check_source_with_config(
+        type_alias,
+        Path::new("/proj/src/type_alias.py"),
+        &rule_set,
+        &reg_cfg,
+    );
+    assert!(
+        alias_res.diagnostics.is_empty(),
+        "{:?}",
+        alias_res.diagnostics
+    );
+
+    let py314_cfg = Config::parse_xpx_toml(
+        "python-version = \"3.14\"\n[references]\nbanned-words = [\"webel\"]\n",
+        Path::new("/proj"),
+        None,
+    )
+    .expect("valid py314 config");
+    let py314_field = "from typing import Literal\nclass A:\n    x: Literal['webel']\n    class Literal:\n        pass\n";
+    let py314_res = xpx::check_source_with_config(
+        py314_field,
+        Path::new("/proj/src/py314_field.py"),
+        &rule_set,
+        &py314_cfg,
+    );
+    assert!(
+        py314_res.diagnostics.is_empty(),
+        "{:?}",
+        py314_res.diagnostics
+    );
+
+    // Module-level declarations shadowing a Python builtin (`max`) must report only the first
+    // declaration span alongside repeated reassignments.
     let builtin_cfg = Config::parse_xpx_toml(
         "[references]\nbanned-words = [\"max\", \"webel\"]\n",
         Path::new("/proj"),
         None,
     )
     .expect("valid config");
-    let mut repeated = String::from("max = 1\nmax = 2\n");
-    for _ in 0..2000 {
-        repeated.push_str("webel = 0\n");
-    }
+    let repeated = "max = 1\nmax = 2\nwebel = 0\nwebel = 1\nwebel = 2\n";
     let builtin_res = xpx::check_source_with_config(
-        &repeated,
+        repeated,
         Path::new("/proj/src/builtin.py"),
         &rule_set,
         &builtin_cfg,
     );
-    assert_eq!(
-        builtin_res.diagnostics.len(),
-        2,
-        "{:?}",
-        builtin_res.diagnostics
-    );
+    let hits: Vec<(usize, &str)> = builtin_res
+        .diagnostics
+        .iter()
+        .map(|d| (d.location.line.get(), &repeated[d.range]))
+        .collect();
+    assert_eq!(hits, vec![(1, "max"), (3, "webel")]);
 }

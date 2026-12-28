@@ -18,7 +18,7 @@ use serde::de::{self, MapAccess, Visitor, value::MapAccessDeserializer};
 use crate::diagnostic::OutputFormat;
 pub use crate::references::CollectedReferences;
 use crate::references::{
-    ReferenceExtractFlags, canonical_or_lexical, collect_references_with_parsed,
+    CollectionMode, ReferenceExtractFlags, canonical_or_lexical, collect_references_with_parsed,
     collect_references_with_parsed_map, normalize_banned_word, reference_python_files_map,
 };
 use crate::registry::{RuleMeta, RuleSet, Severity, is_known_selector};
@@ -699,6 +699,7 @@ impl Config {
                 &self.references,
                 Some(files_map),
                 pre_parsed,
+                CollectionMode::Parallel,
             )
         });
     }

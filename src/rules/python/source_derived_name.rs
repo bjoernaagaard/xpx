@@ -1,5 +1,5 @@
 use ruff_python_ast::{
-    Comprehension, Expr, ModModule, Parameters, Pattern, Stmt, TypeParam, TypeParams,
+    Comprehension, Expr, ModModule, Parameters, Pattern, PythonVersion, Stmt, TypeParam, TypeParams,
 };
 use ruff_python_semantic::{ScopeId, ScopeKind};
 use ruff_text_size::{Ranged, TextRange};
@@ -356,10 +356,15 @@ fn check_literal_slice(refs: &CollectedReferences, expr: &Expr, findings: &mut V
 fn is_typing_literal(checker: &Checker<'_>, expr: &Expr) -> bool {
     const TYPING_ROOTS: &[&str] = &["typing", "typing_extensions", "_typeshed"];
     if checker.semantic().match_typing_expr(expr, "Literal") {
-        let is_postponed_annotation =
-            checker.semantic().in_annotation() && checker.semantic().future_annotations_or_stub();
+        let deferred_annotations = checker.semantic().future_annotations_or_stub()
+            || checker
+                .config()
+                .python_version()
+                .is_some_and(|v| v >= PythonVersion::PY314);
+        let is_deferred_typing_expr = checker.semantic().in_deferred_type_alias_value()
+            || (checker.semantic().in_annotation() && deferred_annotations);
         return checker.resolves_unambiguously_to_any_module(expr, TYPING_ROOTS)
-            && (!is_postponed_annotation
+            && (!is_deferred_typing_expr
                 || checker.symbol_resolves_unambiguously_to_any_module(expr, TYPING_ROOTS));
     }
     if checker
