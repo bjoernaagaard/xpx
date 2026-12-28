@@ -1350,3 +1350,28 @@ fn setdefault_without_defaultdict() {
         assert_eq!(marked(rule, ok), [""; 0], "{ok}");
     }
 }
+
+#[test]
+fn slotted_base_without_slots() {
+    let rule = "slotted-base-without-slots";
+    let before = "class Quote:\n    __slots__ = (\"symbol\", \"price\")\n\n    def __init__(self, symbol: str, price: float) -> None:\n        self.symbol = symbol\n        self.price = price\n\n\nclass SizedQuote(Quote):\n    def __init__(self, symbol: str, price: float, size: int) -> None:\n        super().__init__(symbol, price)\n        self.size = size\n";
+    let after = "class Quote:\n    __slots__ = (\"symbol\", \"price\")\n\n    def __init__(self, symbol: str, price: float) -> None:\n        self.symbol = symbol\n        self.price = price\n\n\nclass SizedQuote(Quote):\n    __slots__ = (\"size\",)\n\n    def __init__(self, symbol: str, price: float, size: int) -> None:\n        super().__init__(symbol, price)\n        self.size = size\n";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    assert_eq!(fixed(rule, before), after);
+
+    // Chained slotted base (grandparent -> parent -> child) and empty slots.
+    let chain = "class A(ABC):\n    __slots__ = ('x',)\n\nclass B(A):\n    __slots__ = ('y',)\n\nclass C(B):\n    def show(self):\n        return self.x\n";
+    let out = fixed(rule, chain);
+    assert!(out.contains("class C(B):\n    __slots__ = ()\n"), "{out}");
+
+    // Exemptions: base with __dict__ in __slots__, dataclass/attrs, uses vars/__dict__/cached_property, multiple bases.
+    for ok in [
+        "class Base:\n    __slots__ = ('x', '__dict__')\nclass Sub(Base):\n    pass\n",
+        "class Base:\n    __slots__ = ('x',)\n@dataclass(slots=True)\nclass Sub(Base):\n    y: int\n",
+        "class Base:\n    __slots__ = ('x',)\nclass Sub(Base):\n    def dump(self):\n        return vars(self)\n",
+        "class Base:\n    __slots__ = ('x',)\nclass Mix:\n    pass\nclass Sub(Base, Mix):\n    pass\n",
+    ] {
+        assert_eq!(marked(rule, ok), [""; 0], "{ok}");
+    }
+}

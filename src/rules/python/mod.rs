@@ -29,6 +29,7 @@ pub mod parameter_alias;
 pub mod pass_through_function;
 pub mod record_without_namedtuple;
 pub mod setdefault_without_defaultdict;
+pub mod slotted_base_without_slots;
 pub mod strptime_without_fromisoformat;
 pub mod test_rerun;
 pub mod test_skip;
@@ -80,6 +81,7 @@ pub const RULES: &[&RuleMeta] = &[
     &pass_through_function::RULE,
     &record_without_namedtuple::RULE,
     &setdefault_without_defaultdict::RULE,
+    &slotted_base_without_slots::RULE,
     &strptime_without_fromisoformat::RULE,
     &test_rerun::RULE,
     &test_skip::RULE,
@@ -157,6 +159,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             }
             if !c.decorator_list.is_empty() && checker.is_rule_enabled(&test_skip::RULE) {
                 test_skip::check_stmt(checker, stmt);
+            }
+            if c.arguments.is_some() && checker.is_rule_enabled(&slotted_base_without_slots::RULE) {
+                slotted_base_without_slots::check(checker, c);
             }
         }
         Stmt::Import(_) | Stmt::ImportFrom(_) => {
