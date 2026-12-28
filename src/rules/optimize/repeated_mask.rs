@@ -83,108 +83,202 @@ pub fn check<'a>(checker: &mut Checker<'a>, func: &'a StmtFunctionDef) {
     }
 }
 
-/// Function-wide O(N) alias graph connecting locally assigned/stored variables so alias
-/// relationships survive unrelated barriers and nested blocks.
+#[derive(Default)]
+struct AliasUnionFind<'a> {
+    ids: FxHashMap<&'a str, usize>,
+    parent: Vec<usize>,
+}
+
+impl<'a> AliasUnionFind<'a> {
+    fn intern(&mut self, name: &'a str) -> usize {
+        if let Some(&id) = self.ids.get(name) {
+            return id;
+        }
+        let id = self.parent.len();
+        self.ids.insert(name, id);
+        self.parent.push(id);
+        id
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: &'a str, b: &'a str) {
+        if a == b {
+            return;
+        }
+        let ra = self.intern(a);
+        let rb = self.intern(b);
+        let pa = self.find(ra);
+        let pb = self.find(rb);
+        if pa != pb {
+            self.parent[pb] = pa;
+        }
+    }
+
+    fn union_star(&mut self, targets: &[&'a str], sources: &[&'a str]) {
+        let Some(&rep) = targets.first().or_else(|| sources.first()) else {
+            return;
+        };
+        for &name in targets.iter().chain(sources.iter()) {
+            self.union(rep, name);
+        }
+    }
+
+    fn into_components(mut self) -> FxHashMap<&'a str, usize> {
+        let mut component_of =
+            FxHashMap::with_capacity_and_hasher(self.ids.len(), rustc_hash::FxBuildHasher);
+        for (name, mut id) in self.ids {
+            while self.parent[id] != id {
+                self.parent[id] = self.parent[self.parent[id]];
+                id = self.parent[id];
+            }
+            component_of.insert(name, id);
+        }
+        component_of
+    }
+}
+
+struct AliasCollector<'a, 'b> {
+    checker: &'b Checker<'a>,
+    func_scope: Option<ScopeId>,
+    uf: AliasUnionFind<'a>,
+}
+
+impl<'a> AliasCollector<'a, '_> {
+    fn link_target(&mut self, target: &'a Expr, value: &'a Expr) {
+        // Pairwise linking for matching sequence unpacks avoids collapsing unrelated
+        // variables in `x0, ..., xN = y0, ..., yN`.
+        let t_elts = match target {
+            Expr::Tuple(t) => Some(t.elts.as_slice()),
+            Expr::List(l) => Some(l.elts.as_slice()),
+            _ => None,
+        };
+        let v_elts = match value {
+            Expr::Tuple(t) => Some(t.elts.as_slice()),
+            Expr::List(l) => Some(l.elts.as_slice()),
+            _ => None,
+        };
+        if let (Some(te), Some(ve)) = (t_elts, v_elts)
+            && te.len() == ve.len()
+            && !te.iter().any(Expr::is_starred_expr)
+            && !ve.iter().any(Expr::is_starred_expr)
+        {
+            for (t, v) in te.iter().zip(ve) {
+                self.link_target(t, v);
+            }
+            return;
+        }
+        let mut sources = Vec::new();
+        collect_alias_source_names(self.checker, self.func_scope, value, &mut sources);
+        if sources.is_empty() {
+            return;
+        }
+        let mut targets = Vec::new();
+        collect_alias_target_names(target, &mut targets);
+        if targets.is_empty() {
+            return;
+        }
+        self.uf.union_star(&targets, &sources);
+    }
+}
+
+impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+            return;
+        }
+        match stmt {
+            Stmt::Assign(assign) => {
+                for target in &assign.targets {
+                    self.link_target(target, &assign.value);
+                }
+            }
+            Stmt::AnnAssign(ann) => {
+                if let Some(value) = ann.value.as_deref() {
+                    self.link_target(&ann.target, value);
+                }
+            }
+            Stmt::AugAssign(aug) => self.link_target(&aug.target, &aug.value),
+            Stmt::For(for_stmt) => self.link_target(&for_stmt.target, &for_stmt.iter),
+            Stmt::With(with_stmt) => {
+                for item in &with_stmt.items {
+                    if let Some(vars) = item.optional_vars.as_deref() {
+                        self.link_target(vars, &item.context_expr);
+                    }
+                }
+            }
+            _ => {}
+        }
+        visitor::walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if matches!(expr, Expr::Lambda(_)) {
+            return;
+        }
+        match expr {
+            Expr::Named(n) => self.link_target(&n.target, &n.value),
+            Expr::Call(call) => {
+                if let Expr::Attribute(attr) = call.func.as_ref()
+                    && matches!(
+                        attr.attr.as_str(),
+                        "append" | "extend" | "insert" | "add" | "update" | "setdefault"
+                    )
+                    && let Some(root) = target_root_name(&attr.value)
+                {
+                    let mut sources = Vec::new();
+                    for arg in call
+                        .arguments
+                        .args
+                        .iter()
+                        .chain(call.arguments.keywords.iter().map(|kw| &kw.value))
+                    {
+                        collect_alias_source_names(
+                            self.checker,
+                            self.func_scope,
+                            arg,
+                            &mut sources,
+                        );
+                    }
+                    if !sources.is_empty() {
+                        self.uf.union_star(&[root], &sources);
+                    }
+                }
+            }
+            _ => {}
+        }
+        visitor::walk_expr(self, expr);
+    }
+}
+
+/// Function-wide O(V) Disjoint-Set alias graph mapping each variable to its precomputed
+/// connected-component ID so alias lookups are O(1) and survive barriers and nested blocks.
 #[derive(Default)]
 struct AliasGraph<'a> {
-    edges: FxHashMap<&'a str, FxHashSet<&'a str>>,
+    component_of: FxHashMap<&'a str, usize>,
 }
 
 impl<'a> AliasGraph<'a> {
     fn from_body(checker: &Checker<'a>, func_scope: Option<ScopeId>, body: &'a [Stmt]) -> Self {
-        struct AliasCollector<'a, 'b> {
-            checker: &'b Checker<'a>,
-            func_scope: Option<ScopeId>,
-            graph: AliasGraph<'a>,
-        }
-        impl<'a> AliasCollector<'a, '_> {
-            fn link_target(&mut self, target: &'a Expr, value: &'a Expr) {
-                let mut sources = Vec::new();
-                collect_alias_source_names(self.checker, self.func_scope, value, &mut sources);
-                if sources.is_empty() {
-                    return;
-                }
-                let mut targets = Vec::new();
-                collect_alias_target_names(target, &mut targets);
-                for lhs in targets {
-                    for &rhs in &sources {
-                        self.graph.link(lhs, rhs);
-                    }
-                }
-            }
-        }
-        impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
-            fn visit_stmt(&mut self, stmt: &'a Stmt) {
-                if matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
-                    return;
-                }
-                match stmt {
-                    Stmt::Assign(assign) => {
-                        for target in &assign.targets {
-                            self.link_target(target, &assign.value);
-                        }
-                    }
-                    Stmt::AnnAssign(ann) => {
-                        if let Some(value) = ann.value.as_deref() {
-                            self.link_target(&ann.target, value);
-                        }
-                    }
-                    _ => {}
-                }
-                visitor::walk_stmt(self, stmt);
-            }
-            fn visit_expr(&mut self, expr: &'a Expr) {
-                if matches!(expr, Expr::Lambda(_)) {
-                    return;
-                }
-                match expr {
-                    Expr::Named(n) => self.link_target(&n.target, &n.value),
-                    Expr::Call(call) => {
-                        if let Expr::Attribute(attr) = call.func.as_ref()
-                            && matches!(
-                                attr.attr.as_str(),
-                                "append" | "extend" | "insert" | "add" | "update"
-                            )
-                            && let Some(root) = target_root_name(&attr.value)
-                        {
-                            for arg in call
-                                .arguments
-                                .args
-                                .iter()
-                                .chain(call.arguments.keywords.iter().map(|kw| &kw.value))
-                            {
-                                let mut sources = Vec::new();
-                                collect_alias_source_names(
-                                    self.checker,
-                                    self.func_scope,
-                                    arg,
-                                    &mut sources,
-                                );
-                                for src in sources {
-                                    self.graph.link(root, src);
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                visitor::walk_expr(self, expr);
-            }
-        }
         let mut collector = AliasCollector {
             checker,
             func_scope,
-            graph: Self::default(),
+            uf: AliasUnionFind::default(),
         };
         collector.visit_body(body);
-        collector.graph
+        Self {
+            component_of: collector.uf.into_components(),
+        }
     }
 
-    fn link(&mut self, a: &'a str, b: &'a str) {
-        if a != b {
-            self.edges.entry(a).or_default().insert(b);
-            self.edges.entry(b).or_default().insert(a);
-        }
+    fn component(&self, name: &str) -> Option<usize> {
+        self.component_of.get(name).copied()
     }
 }
 
@@ -193,6 +287,7 @@ struct BlockState<'a> {
     active: Vec<Option<TrackedMask<'a>>>,
     by_expr: FxHashMap<ComparableExpr<'a>, usize>,
     by_root: FxHashMap<&'a str, Vec<usize>>,
+    by_component: FxHashMap<usize, Vec<usize>>,
     fresh_containers: FxHashSet<&'a str>,
     fresh_scalars: FxHashSet<&'a str>,
 }
@@ -204,6 +299,7 @@ impl<'a> BlockState<'a> {
         }
         self.by_expr.clear();
         self.by_root.clear();
+        self.by_component.clear();
     }
 
     fn reset_all(&mut self, findings: &mut Vec<RepeatedMaskFinding<'a>>) {
@@ -357,9 +453,15 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         }
         self.state.by_expr.clear();
         self.state.by_root.clear();
+        self.state.by_component.clear();
+        self.state.fresh_containers.clear();
+        self.state.fresh_scalars.clear();
         if let Some(entry) = kept {
             for &root in &entry.roots {
                 self.state.by_root.entry(root).or_default().push(0);
+                if let Some(comp) = self.aliases.component(root) {
+                    self.state.by_component.entry(comp).or_default().push(0);
+                }
             }
             self.state.by_expr.insert(entry.comparable, 0);
             self.state.active.push(Some(entry));
@@ -398,6 +500,9 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             let idx = self.state.active.len();
             for &root in &roots {
                 self.state.by_root.entry(root).or_default().push(idx);
+                if let Some(comp) = self.aliases.component(root) {
+                    self.state.by_component.entry(comp).or_default().push(idx);
+                }
             }
             let subscript_roots = collect_string_subscript_roots(expr);
             self.state.active.push(Some(TrackedMask {
@@ -610,18 +715,19 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         expr_may_mutate_with_state(
             self.checker,
             self.func_scope,
-            Some((self.state, self.aliases)),
+            Some((self.state, self.aliases, None)),
             expr,
         )
     }
 
     fn expr_mutates_mask(&self, expr: &'a Expr) -> bool {
-        let state = if is_live_mask(self.state, expr) {
-            None
-        } else {
-            Some((&*self.state, self.aliases))
-        };
-        expr_mutates_mask_inner(self.checker, self.func_scope, state, expr)
+        let exclude = live_mask_idx(self.state, expr);
+        expr_mutates_mask_inner(
+            self.checker,
+            self.func_scope,
+            Some((&*self.state, self.aliases, exclude)),
+            expr,
+        )
     }
 
     fn scan_condition(&mut self, expr: &'a Expr) {
@@ -862,14 +968,10 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
 
     fn scan_call(&mut self, expr: &'a Expr, call: &'a ExprCall) {
         if is_mask_call(self.checker, call) {
-            let already_live = is_live_mask(self.state, expr);
-            let check_state = if already_live {
-                None
-            } else {
-                Some((&*self.state, self.aliases))
-            };
-            let takes_active = !already_live
-                && call_takes_active_root(self.checker, call, self.state, self.aliases);
+            let exclude = live_mask_idx(self.state, expr);
+            let check_state = Some((&*self.state, self.aliases, exclude));
+            let takes_active =
+                call_takes_active_root(self.checker, call, self.state, self.aliases, exclude);
             let args_mutate = call
                 .arguments
                 .args
@@ -895,7 +997,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         // without exposing its identity or returning a mutable view (`to_numpy` / `astype` escape).
         if let Expr::Attribute(attr) = call.func.as_ref()
             && is_readonly_method_shallow(self.checker, self.func_scope, call, attr)
-            && !call_takes_active_root(self.checker, call, self.state, self.aliases)
+            && !call_takes_active_root(self.checker, call, self.state, self.aliases, None)
             && is_boolean_mask_expr(self.checker, &attr.value)
             && !self.expr_mutates_mask(&attr.value)
         {
@@ -946,7 +1048,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             return;
         }
         if !is_readonly_call_shallow(self.checker, self.func_scope, call)
-            || call_takes_active_root(self.checker, call, self.state, self.aliases)
+            || call_takes_active_root(self.checker, call, self.state, self.aliases, None)
         {
             self.reset_all();
         }
@@ -1309,46 +1411,33 @@ fn is_readonly_call_shallow<'a>(
     }
 }
 
-fn is_live_mask<'a>(state: &BlockState<'a>, expr: &'a Expr) -> bool {
+fn live_mask_idx<'a>(state: &BlockState<'a>, expr: &'a Expr) -> Option<usize> {
     let key = ComparableExpr::from(expr);
     state
         .by_expr
         .get(&key)
-        .is_some_and(|&idx| state.active[idx].is_some())
+        .copied()
+        .filter(|&idx| state.active[idx].is_some())
 }
 
-fn has_live_mask(state: &BlockState<'_>, root: &str) -> bool {
-    state
-        .by_root
-        .get(root)
-        .is_some_and(|indices| indices.iter().any(|&idx| state.active[idx].is_some()))
-}
-
-fn has_live_root_or_alias<'a>(
-    state: &BlockState<'a>,
-    aliases: &AliasGraph<'a>,
-    start: &'a str,
+fn has_live_root_or_alias(
+    state: &BlockState<'_>,
+    aliases: &AliasGraph<'_>,
+    name: &str,
+    exclude: Option<usize>,
 ) -> bool {
-    if has_live_mask(state, start) {
+    let live_other = |indices: &[usize]| {
+        indices
+            .iter()
+            .any(|&idx| Some(idx) != exclude && state.active[idx].is_some())
+    };
+    if state.by_root.get(name).is_some_and(|v| live_other(v)) {
         return true;
     }
-    if !aliases.edges.contains_key(start) {
-        return false;
-    }
-    let mut visited: FxHashSet<&'a str> = FxHashSet::default();
-    let mut stack = vec![start];
-    visited.insert(start);
-    while let Some(name) = stack.pop() {
-        for &next in aliases.edges.get(name).into_iter().flatten() {
-            if has_live_mask(state, next) {
-                return true;
-            }
-            if visited.insert(next) {
-                stack.push(next);
-            }
-        }
-    }
-    false
+    aliases
+        .component(name)
+        .and_then(|comp| state.by_component.get(&comp))
+        .is_some_and(|v| live_other(v))
 }
 
 /// Extracts the base frame name when `expr` is rooted at a string-key subscript (e.g. `df["d"]`,
@@ -1399,25 +1488,32 @@ fn collect_string_subscript_roots(expr: &Expr) -> Vec<&str> {
 }
 
 fn shares_live_subscript_frame(state: &BlockState<'_>, frame_root: &str, arg_name: &str) -> bool {
+    if arg_name == frame_root {
+        return false;
+    }
     let Some(indices) = state.by_root.get(frame_root) else {
         return false;
     };
     indices.iter().any(|&idx| {
-        state.active[idx]
-            .as_ref()
-            .is_some_and(|m| m.subscript_roots.contains(&frame_root) && m.roots.contains(arg_name))
+        state.active[idx].as_ref().is_some_and(|m| {
+            m.subscript_roots.contains(&frame_root)
+                && !m.subscript_roots.contains(&arg_name)
+                && m.roots.contains(arg_name)
+        })
     })
 }
 
 /// Returns `true` when a non-module method call receives any argument containing a live mask
 /// operand or a local alias of one (blocking `h.between(x, 0, 1)`, `h.between(alias, 0, 1)`,
-/// `h.between([x], 0, 1)`, and `h["k"].quantile([x])`), while still permitting shared scalar
-/// bounds across columns of the same live subscripted frame (`df["d"].between(cut, end)`).
+/// `h.between([x], 0, 1)`, `h["k"].quantile([x])`, and `df["h"].quantile(x)`), while still
+/// permitting shared bounds and same-frame columns across mask methods on the same live
+/// subscripted frame (`df["d"].between(cut, end)`, `df["d"].isin(df["lo"])`).
 fn call_takes_active_root(
     checker: &Checker<'_>,
     call: &ExprCall,
     state: &BlockState<'_>,
     aliases: &AliasGraph<'_>,
+    exclude: Option<usize>,
 ) -> bool {
     let Expr::Attribute(attr) = call.func.as_ref() else {
         return false;
@@ -1426,29 +1522,41 @@ fn call_takes_active_root(
         return false;
     }
     let recv_frame = string_subscript_frame_root(&attr.value);
+    let is_mask_method = matches!(
+        attr.attr.as_str(),
+        "between" | "isin" | "contains" | "startswith" | "endswith" | "match" | "fullmatch"
+    );
     call.arguments
         .args
         .iter()
         .chain(call.arguments.keywords.iter().map(|kw| &kw.value))
         .any(|arg| {
-            if let Expr::Name(n) = arg
-                && let Some(frame_root) = recv_frame
-                && shares_live_subscript_frame(state, frame_root, n.id.as_str())
-            {
-                return false;
+            if is_mask_method && let Some(frame_root) = recv_frame {
+                if let Expr::Name(n) = arg
+                    && shares_live_subscript_frame(state, frame_root, n.id.as_str())
+                {
+                    return false;
+                }
+                if string_subscript_frame_root(arg) == Some(frame_root) {
+                    return false;
+                }
             }
-            any_over_expr(
-                arg,
-                |e| matches!(e, Expr::Name(n) if has_live_root_or_alias(state, aliases, n.id.as_str())),
-            )
+            any_over_expr(arg, |e| {
+                matches!(
+                    e,
+                    Expr::Name(n) if has_live_root_or_alias(state, aliases, n.id.as_str(), exclude)
+                )
+            })
         })
 }
+
+type ActiveCheckState<'a, 'b> = (&'b BlockState<'a>, &'b AliasGraph<'a>, Option<usize>);
 
 /// Single-pass O(N) mutation detector.
 struct MutationCheck<'a, 'b> {
     checker: &'b Checker<'a>,
     func_scope: Option<ScopeId>,
-    state: Option<(&'b BlockState<'a>, &'b AliasGraph<'a>)>,
+    state: Option<ActiveCheckState<'a, 'b>>,
     reject_impure_constructs: bool,
     found: bool,
 }
@@ -1542,8 +1650,8 @@ impl<'a> Visitor<'a> for MutationCheck<'a, '_> {
             }
             Expr::Call(call) => {
                 if !is_readonly_call_shallow(self.checker, self.func_scope, call)
-                    || self.state.is_some_and(|(st, aliases)| {
-                        call_takes_active_root(self.checker, call, st, aliases)
+                    || self.state.is_some_and(|(st, aliases, exclude)| {
+                        call_takes_active_root(self.checker, call, st, aliases, exclude)
                     })
                 {
                     self.found = true;
@@ -1559,7 +1667,7 @@ impl<'a> Visitor<'a> for MutationCheck<'a, '_> {
 fn expr_may_mutate_with_state<'a>(
     checker: &Checker<'a>,
     func_scope: Option<ScopeId>,
-    state: Option<(&BlockState<'a>, &AliasGraph<'a>)>,
+    state: Option<ActiveCheckState<'a, '_>>,
     expr: &'a Expr,
 ) -> bool {
     let mut check = MutationCheck {
@@ -1576,7 +1684,7 @@ fn expr_may_mutate_with_state<'a>(
 fn expr_mutates_mask_inner<'a>(
     checker: &Checker<'a>,
     func_scope: Option<ScopeId>,
-    state: Option<(&BlockState<'a>, &AliasGraph<'a>)>,
+    state: Option<ActiveCheckState<'a, '_>>,
     expr: &'a Expr,
 ) -> bool {
     match expr {
@@ -1588,8 +1696,9 @@ fn expr_mutates_mask_inner<'a>(
             expr_mutates_mask_inner(checker, func_scope, state, &u.operand)
         }
         Expr::Call(call) if is_isin_mask_call(checker, call) => {
-            if state.is_some_and(|(st, aliases)| call_takes_active_root(checker, call, st, aliases))
-            {
+            if state.is_some_and(|(st, aliases, exclude)| {
+                call_takes_active_root(checker, call, st, aliases, exclude)
+            }) {
                 return true;
             }
             let Expr::Attribute(attr) = call.func.as_ref() else {
@@ -1664,6 +1773,11 @@ fn collect_alias_target_names<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
                 out.push(root);
             }
         }
+        Expr::Attribute(a) => {
+            if let Some(root) = target_root_name(&a.value) {
+                out.push(root);
+            }
+        }
         _ => {}
     }
 }
@@ -1679,10 +1793,48 @@ fn collect_alias_source_names<'a>(
             out.push(n.id.as_str());
         }
         Expr::Attribute(a) => collect_alias_source_names(checker, func_scope, &a.value, out),
-        Expr::Subscript(s) => collect_alias_source_names(checker, func_scope, &s.value, out),
+        Expr::Subscript(s) => {
+            // Boolean mask indexing copies in NumPy/pandas, so `o = df[df["k"] == 1]` does not
+            // alias `df`.
+            if !is_boolean_mask_expr(checker, &s.slice) {
+                collect_alias_source_names(checker, func_scope, &s.value, out);
+            }
+        }
         Expr::Call(c) => match c.func.as_ref() {
-            Expr::Attribute(a) if !is_module_name(checker, &a.value) => {
-                collect_alias_source_names(checker, func_scope, &a.value, out);
+            Expr::Attribute(a) if is_consuming_mask_reduction(a.attr.as_str()) => {}
+            Expr::Name(n)
+                if matches!(
+                    n.id.as_str(),
+                    "len"
+                        | "int"
+                        | "float"
+                        | "bool"
+                        | "str"
+                        | "abs"
+                        | "round"
+                        | "min"
+                        | "max"
+                        | "sum"
+                        | "any"
+                        | "all"
+                        | "hash"
+                        | "id"
+                        | "isinstance"
+                        | "issubclass"
+                        | "type"
+                ) && is_unshadowed_builtin(checker, n, func_scope) => {}
+            Expr::Attribute(a) => {
+                if !is_module_name(checker, &a.value) {
+                    collect_alias_source_names(checker, func_scope, &a.value, out);
+                }
+                for arg in c
+                    .arguments
+                    .args
+                    .iter()
+                    .chain(c.arguments.keywords.iter().map(|kw| &kw.value))
+                {
+                    collect_alias_source_names(checker, func_scope, arg, out);
+                }
             }
             _ => {
                 for arg in c
@@ -1695,6 +1847,18 @@ fn collect_alias_source_names<'a>(
                 }
             }
         },
+        Expr::BinOp(b)
+            if matches!(
+                b.left.as_ref(),
+                Expr::List(_) | Expr::Tuple(_) | Expr::Dict(_)
+            ) || matches!(
+                b.right.as_ref(),
+                Expr::List(_) | Expr::Tuple(_) | Expr::Dict(_)
+            ) =>
+        {
+            collect_alias_source_names(checker, func_scope, &b.left, out);
+            collect_alias_source_names(checker, func_scope, &b.right, out);
+        }
         Expr::List(l) => {
             for elt in &l.elts {
                 collect_alias_source_names(checker, func_scope, elt, out);

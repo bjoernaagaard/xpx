@@ -583,9 +583,40 @@ def f(df, lo, hi):
     b = df[df[\"x\"].between(lo, hi)][\"b\"].sum()
     return a + c + b
 ",
+        "\
+def f(df):
+    n = len(df)
+    print(n)
+    a = df[df[\"x\"] > 0][\"a\"].sum()
+    k = df[df[\"d\"].between(0, n)][\"a\"].sum()
+    b = df[df[\"x\"] > 0][\"b\"].sum()
+    return a + k + b
+",
+        "\
+def f(df):
+    o = df[df[\"k\"] == 1]
+    a = df[df[\"x\"] > 0][\"a\"].sum()
+    k = df[df[\"d\"].isin(df[\"lo\"])][\"a\"].sum()
+    m = df[df[\"d\"].isin(o[\"id\"])][\"a\"].sum()
+    b = df[df[\"x\"] > 0][\"b\"].sum()
+    return a + k + m + b
+",
     ] {
         assert_eq!(check(pos).len(), 1, "expected hit for:\n{pos}");
         let _ = apply_unsafe(pos);
+    }
+
+    // Cyclic dict subscript, aliased/mutated dict subscript, and `dict(ids=g)["ids"]` must
+    // neither stack-overflow nor emit unsafe hoists.
+    for no_hoist in [
+        "def f(s):\n    d = {\"ids\": [1]}\n    d = {\"ids\": d[\"ids\"]}\n    return s.isin(d[\"ids\"]).sum(), s.isin(d[\"ids\"]).sum()\n",
+        "def f(s):\n    data = {\"ids\": iter([1])}\n    alias = data\n    return s.isin(alias[\"ids\"]).sum(), s.isin(alias[\"ids\"]).sum()\n",
+        "def f(s):\n    data = {\"ids\": [1]}\n    data[\"ids\"] = iter([1])\n    return s.isin(data[\"ids\"]).sum(), s.isin(data[\"ids\"]).sum()\n",
+        "def f(s, g):\n    return s.isin(dict(ids=g)[\"ids\"]).sum(), s.isin(dict(ids=g)[\"ids\"]).sum()\n",
+    ] {
+        let diags = check(no_hoist);
+        assert_eq!(diags.len(), 1, "{no_hoist}");
+        assert!(diags[0].fix.is_none(), "expected no fix for:\n{no_hoist}");
     }
 
     // Helper `.isin([x]).sum()`, multi-target/post-reset/nested-block aliases, annotated container
@@ -599,6 +630,12 @@ def f(df, lo, hi):
         "import pandas as pd\ndef f(x, g):\n    cols: dict[str, object] = {\"n\": g}\n    a = (x > 0).sum()\n    _ = pd.DataFrame(cols)\n    return a, (x > 0).sum()\n",
         "import pandas as pd\ndef f(x, g):\n    a = (x > 0).sum()\n    _ = pd.DataFrame(dict(n=g))\n    return a, (x > 0).sum()\n",
         "import pandas as pd\ndef f(x, ids: list[int], gen):\n    def swap():\n        nonlocal ids\n        ids = gen\n    swap()\n    a = (x > 0).sum()\n    _ = pd.Series(ids)\n    return a, (x > 0).sum()\n",
+        "from collections.abc import Iterator\ndef f(x, df, cols: dict[str, Iterator[int]]):\n    a = (x > 0).sum()\n    _ = df.isin(cols)\n    return a, (x > 0).sum()\n",
+        "def f(x, h):\n    _ = h.between(x, 0, 1)\n    a = (x > 0).sum()\n    _ = h.between(x, 0, 1)\n    return a, (x > 0).sum()\n",
+        "def f(x, box, h):\n    alias = box.get(\"missing\", x)\n    a = (x > 0).sum()\n    h.between(alias, 0, 1)\n    return a, (x > 0).sum()\n",
+        "def f(df, x):\n    a = (df[\"x\"] > x).sum()\n    _ = df[\"h\"].quantile(x)\n    return a, (df[\"x\"] > x).sum()\n",
+        "def f(df):\n    a = (df[\"a\"] > 0).sum()\n    _ = df[\"a\"].between(df, 1)\n    return a, (df[\"a\"] > 0).sum()\n",
+        "import pandas as pd\ndef f(x, g):\n    rows = [[1]]\n    rows.append(g)\n    a = (x > 0).sum()\n    _ = pd.DataFrame(rows)\n    return a, (x > 0).sum()\n",
     ] {
         assert!(check(clean).is_empty(), "expected clean for:\n{clean}");
     }

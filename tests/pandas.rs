@@ -7719,6 +7719,7 @@ import pandas as pd
 
 def read_chain_loc_tuple(df: pd.DataFrame, other: pd.DataFrame) -> pd.DataFrame:
     df = df[df[\"a\"].isin(other[\"id\"])]
+    _ = \"_\".join([\"a\", \"b\"])
     return df.assign(a=1).loc[pd.col(\"cost\") > 0, :].copy()
 
 def join(df: pd.DataFrame) -> pd.DataFrame:
@@ -7726,6 +7727,38 @@ def join(df: pd.DataFrame) -> pd.DataFrame:
 
 def p(df: pd.DataFrame, other: pd.DataFrame):
     return df.pipe(read_chain_loc_tuple, other).pipe(join)
+",
+        ),
+        (
+            "step-reads-later-column",
+            "\
+import pandas as pd
+
+def read_chained_literal(df: pd.DataFrame) -> pd.DataFrame:
+    df[\"y\"] = df.assign(a=1).loc[:, \"cost\"]
+    return df
+
+def join(df: pd.DataFrame) -> pd.DataFrame:
+    return df.join(pd.DataFrame({\"cost\": [2]}, index=df.index))
+
+def p(df: pd.DataFrame):
+    return df.pipe(read_chained_literal).pipe(join)
+",
+        ),
+        (
+            "step-reads-later-column",
+            "\
+import pandas as pd
+
+def read_copy_literal(df: pd.DataFrame) -> pd.DataFrame:
+    df[\"y\"] = df.copy()[\"cost\"]
+    return df
+
+def join(df: pd.DataFrame) -> pd.DataFrame:
+    return df.join(pd.DataFrame({\"cost\": [2]}, index=df.index))
+
+def p(df: pd.DataFrame):
+    return df.pipe(read_copy_literal).pipe(join)
 ",
         ),
         (
@@ -7937,11 +7970,6 @@ def p_gen_param_star(df: pd.DataFrame, g) -> pd.DataFrame:
     _ = pd.DataFrame(*g)
     return join_cost(df)
 
-def p_helper_merge(df: pd.DataFrame, helper) -> pd.DataFrame:
-    df = add_cost(df)
-    helper.merge(df)
-    return join_cost(df)
-
 def p_alias_round(df: pd.DataFrame, helper) -> pd.DataFrame:
     df = add_cost(df)
     other = df
@@ -8002,16 +8030,6 @@ def p_df_list_gen(df: pd.DataFrame, g) -> pd.DataFrame:
     _ = pd.DataFrame([g])
     return join_cost(df)
 
-def p_helper_list_wrapped(df: pd.DataFrame, helper) -> pd.DataFrame:
-    df = add_cost(df)
-    helper.join([df])
-    return join_cost(df)
-
-def p_helper_shallow_copy(df: pd.DataFrame, helper) -> pd.DataFrame:
-    df = add_cost(df)
-    helper.merge(df.copy(deep=False))
-    return join_cost(df)
-
 def p_inner_gen_iter(df: pd.DataFrame) -> pd.DataFrame:
     g = (b for _ in [1] for b in [df.pop(\"cost\")])
     df = add_cost_ip(df)
@@ -8024,13 +8042,25 @@ def p_min_default_gen(df: pd.DataFrame) -> pd.DataFrame:
 
 def p_helper_alias_box(df: pd.DataFrame, helper) -> pd.DataFrame:
     box = [df]
-    df = add_cost(df)
+    df = add_cost_ip(df)
     helper.join(box)
+    return join_cost(df)
+
+def p_helper_assign_tracked(df: pd.DataFrame, helper) -> pd.DataFrame:
+    df = add_cost_ip(df)
+    helper.assign(target=[df])
     return join_cost(df)
 
 def p_df_dict_call_gen(df: pd.DataFrame, g) -> pd.DataFrame:
     df = add_cost(df)
     _ = pd.DataFrame(dict(n=g))
+    return join_cost(df)
+
+def p_dict_mutated_sub(df: pd.DataFrame, g) -> pd.DataFrame:
+    data = {\"ids\": [1]}
+    data[\"ids\"] = g
+    df = add_cost(df)
+    _ = pd.DataFrame(data)
     return join_cost(df)
 ";
     assert!(
