@@ -1,6 +1,7 @@
 pub mod citation_outside_references;
 pub mod comprehension_among_arguments;
 pub mod comprehension_merges_dicts;
+pub mod comprehension_multi_line;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use std::fmt::Write;
@@ -15,11 +16,18 @@ pub const RULES: &[&RuleMeta] = &[
     &citation_outside_references::RULE,
     &comprehension_among_arguments::RULE,
     &comprehension_merges_dicts::RULE,
+    &comprehension_multi_line::RULE,
 ];
-pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
-    "python/comprehension-merges-dicts",
-    "The golden comprehension contains an inline marker comment that expanding the loop would discard. A comment-free rewrite is covered in tests/python.rs.",
-)];
+pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
+    (
+        "python/comprehension-multi-line",
+        "Both golden examples contain comments inside the comprehension. Comment-free rewrites are tested in tests/python.rs.",
+    ),
+    (
+        "python/comprehension-merges-dicts",
+        "The golden comprehension contains an inline marker comment that expanding the loop would discard. A comment-free rewrite is covered in tests/python.rs.",
+    ),
+];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
 #[inline]
@@ -106,6 +114,9 @@ fn check_comprehension(checker: &mut Checker<'_>, expr: &Expr) {
     if checker.is_rule_enabled(&comprehension_merges_dicts::RULE) {
         comprehension_merges_dicts::check(checker, expr);
     }
+    if checker.is_rule_enabled(&comprehension_multi_line::RULE) {
+        comprehension_multi_line::check(checker, expr);
+    }
 }
 
 fn render(checker: &Checker<'_>, expr: &Expr) -> String {
@@ -130,7 +141,23 @@ fn expand_loop(
         ),
         _ => return None,
     };
-    let stmt = direct_statement(checker, expr.range())?;
+    let stmt = direct_statement(checker, expr.range()).or_else(|| {
+        let Expr::Call(call) = checker.semantic().current_expression_parent()? else {
+            return None;
+        };
+        if call
+            .arguments
+            .iter_source_order()
+            .any(ruff_python_ast::ArgOrKeyword::is_variadic)
+            || call.arguments.iter_source_order().next()?.value().range() != expr.range()
+        {
+            return None;
+        }
+        direct_statement(checker, call.range())
+    })?;
+    if ruff_python_ast::helpers::any_over_expr(expr, Expr::is_named_expr) {
+        return None;
+    }
     if !free_local(checker, name) || checker.indexer().comment_ranges().intersects(expr.range()) {
         return None;
     }
@@ -182,4 +209,17 @@ fn write_generator(
         prefix.push_str(indent);
     }
     Some(())
+}
+
+fn collection_loop(checker: &Checker<'_>, expr: &Expr) -> Option<Fix> {
+    let name = match expr {
+        Expr::ListComp(comp) => plural(&comp.elt).filter(|s| free_local(checker, s)),
+        _ => None,
+    };
+    expand_loop(
+        checker,
+        expr,
+        name.as_deref().unwrap_or("found"),
+        |checker, _, _, value| Some(render(checker, value)),
+    )
 }

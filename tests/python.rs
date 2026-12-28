@@ -88,3 +88,39 @@ fn comprehension_merges_dicts() {
     );
     assert_eq!(marked(rule, "(f(**x) for x in xs)").len(), 1);
 }
+
+#[test]
+fn comprehension_multi_line() {
+    let rule = "comprehension-multi-line";
+    let before = r#"def stacks(trades):
+    return {
+        str(lot): Stack(group["spread"].to_numpy(), group["mw"].cumsum().to_numpy())
+        for lot, group in trades.groupby("lot", sort=False)
+    }"#;
+    let after = r#"def stacks(trades):
+    found = {}
+    for lot, group in trades.groupby("lot", sort=False):
+        spread = group["spread"].to_numpy()
+        depth = group["mw"].cumsum().to_numpy()
+        found[str(lot)] = Stack(spread, depth)
+    return found"#;
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+
+    assert!(fixed(rule, before).contains("found[str(lot)] = Stack("));
+    assert_eq!(
+        fixed(
+            rule,
+            "def f(rows):\n    return [row['name']\n            for row in rows if row]"
+        ),
+        "def f(rows):\n    names = []\n    for row in rows:\n        if row:\n            names.append(row['name'])\n    return names"
+    );
+    assert_eq!(
+        marked(
+            rule,
+            "x = {item\n for item in rows}\ny = sum(i\n for i in rows)"
+        )
+        .len(),
+        2
+    );
+}
