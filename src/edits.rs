@@ -286,9 +286,9 @@ impl ImportEdit {
 /// rebound, mixed across `SubmoduleImport` and direct `Import` kinds, non-NFKC normalized,
 /// subject to class-scope `_...__...` mangling/dunder/cell collisions, declared `global`,
 /// shadowed by an unbound local/module binding (`x: T`, `del x`, `del (x, ...)`, `except ... as x`)
-/// or PEP 695 type parameter, conflicted with a concurrent rename rule (`python/import-alias`,
-/// `numpy/numpy-import-alias`, or `python/module-private-name`), or declared after `offset`, or
-/// when an inserted/extended import edit would land after `offset`.
+/// or PEP 695 type parameter, or declared after `offset`. Insertions must precede the use.
+/// A conflicting rename can be isolated by the insertion edit. Without an edit, this
+/// helper defers reuse of an alias that may be renamed.
 #[must_use]
 pub fn resolve_or_import<'a>(
     checker: &Checker<'_>,
@@ -616,6 +616,22 @@ pub(crate) fn rename_allowed(
     }
     if let Some(&(count, single_range)) = index.idents.get(name)
         && (count > 1 || single_range != imported)
+    {
+        return false;
+    }
+    // Ruff treats deleted names as available, but a del using a different Unicode
+    // spelling can still remove the renamed binding or shadow it at a reference.
+    let deleted = |scope_id| {
+        sem.scopes.ancestor_ids(scope_id).any(|sid| {
+            sem.scopes[sid]
+                .get_all(name)
+                .any(|bid| matches!(sem.binding(bid).kind, BindingKind::Deletion))
+        })
+    };
+    if deleted(binding.scope)
+        || binding
+            .references()
+            .any(|r| deleted(sem.reference(r).scope_id()))
     {
         return false;
     }
@@ -1860,6 +1876,19 @@ chart = plt.scatter(df[\"a\"], df[\"b\"])
                 .find(|d| d.rule.id == "pandas/apply-condition")
                 .expect("expected a finding");
             assert!(finding.fix.is_none(), "{src}");
+        }
+    }
+
+    #[test]
+    fn alias_renames_respect_normalized_deletions() {
+        for src in [
+            "def f(ｍath, x):\n    import math as m\n    del (ｍath, x)\n    return m.sqrt(1)\n",
+            "def f(ｎp, x):\n    import numpy as onp\n    del [x, [ｎp]]\n    return onp.pi\n",
+            "import math as m\ndef f(ｍath, x):\n    del (ｍath, x)\n    return m.sqrt(1)\n",
+        ] {
+            let diags = check_rules(src, &["python/import-alias", "numpy/numpy-import-alias"]);
+            assert_eq!(diags.len(), 1, "{src}");
+            assert!(diags[0].fix.is_none(), "{src}");
         }
     }
 
