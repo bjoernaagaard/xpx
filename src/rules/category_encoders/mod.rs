@@ -8,6 +8,7 @@ mod named_cols_after_array_step;
 mod nan_into_pipeline;
 mod ordinal_mapping_pairs;
 mod ordinal_mapping_unknown;
+mod removed_in_category_encoders;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
     Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt, token::TokenKind,
@@ -18,6 +19,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &removed_in_category_encoders::RULE,
     &ordinal_mapping_unknown::RULE,
     &ordinal_mapping_pairs::RULE,
     &nan_into_pipeline::RULE,
@@ -44,6 +46,9 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if checker.is_rule_enabled(&removed_in_category_encoders::RULE) {
+        removed_in_category_encoders::check(checker, expr);
+    }
     if let Expr::Dict(dict) = expr
         && checker.is_rule_enabled(&ordinal_mapping_pairs::RULE)
     {

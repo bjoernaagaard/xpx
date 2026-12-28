@@ -244,3 +244,59 @@ ce.OrdinalEncoder(mapping=codes, \
     assert!(fixed.contains(r#"}], handle_unknown="error")"#));
     assert_eq!(check(rule, &fixed).len(), 3);
 }
+
+#[test]
+fn removed_options_and_array_methods() {
+    let rule = "removed-in-category-encoders";
+    let source = r#"import category_encoders as ce
+encoder = ce.OneHotEncoder(impute_missing=True)
+ce.OrdinalEncoder(impute_missing=False)
+ce.OneHotEncoder(impute_missing=True, handle_missing="value")
+ce.LeaveOneOutEncoder(randomized=False)
+ce.LeaveOneOutEncoder(randomized=True)
+ce.LeaveOneOutEncoder(randomized=True, sigma=0.1)
+encoder.feature_names_out_.count("a")
+encoder.feature_names_out_.append("b")
+encoder.get_feature_names_out().index("a")
+encoder.get_feature_names_out().pop()
+def shadow(list):
+    return encoder.feature_names_out_.count("a")
+"#;
+    let diagnostics = check(rule, source);
+    assert_eq!(diagnostics.len(), 11);
+    let (safe, count) = apply_fixes(source, &diagnostics, false);
+    assert_eq!(count, 2);
+    assert!(safe.contains("list(encoder.feature_names_out_).count"));
+    assert!(safe.contains("list(encoder.get_feature_names_out()).index"));
+    let (fixed, count) = apply_fixes(source, &diagnostics, true);
+    assert_eq!(count, 5);
+    assert!(fixed.contains(r#"ce.OneHotEncoder(handle_missing="value")"#));
+    assert!(fixed.contains("ce.LeaveOneOutEncoder(sigma=0.1)"));
+    assert_eq!(check(rule, &fixed).len(), 6);
+}
+
+#[test]
+fn contrast_columns_and_renamed_helpers() {
+    let rule = "removed-in-category-encoders";
+    let source = r#"import category_encoders as ce
+from category_encoders.utils import get_obj_cols as old
+from category_encoders import utils as u
+cols = old(X)
+mixin = u.TransformerWithTargetMixin
+df = ce.SumEncoder().fit_transform(X)
+del df["intercept"]
+df.pop('intercept')
+df.drop(columns=['intercept'], errors="ignore")
+other.insert(0, "intercept", values)
+other.drop(columns=["intercept"])
+with pytest.raises(KeyError):
+    df.pop("intercept")
+"#;
+    let diagnostics = check(rule, source);
+    assert_eq!(diagnostics.len(), 4);
+    let (fixed, count) = apply_fixes(source, &diagnostics, true);
+    assert_eq!(count, 2);
+    assert!(fixed.contains("import get_categorical_cols as old"));
+    assert!(fixed.contains("u.SupervisedTransformerMixin"));
+    assert!(check(rule, &format!("{fixed}df.assign(intercept=1)")).is_empty());
+}
