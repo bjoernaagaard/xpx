@@ -1,5 +1,6 @@
 mod axis_title_column_name;
 mod box_plot_ink;
+mod gauge_indicator;
 mod pandas_backend;
 
 use ruff_diagnostics::Edit;
@@ -11,7 +12,11 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&axis_title_column_name::RULE, &box_plot_ink::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &axis_title_column_name::RULE,
+    &box_plot_ink::RULE,
+    &gauge_indicator::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -21,6 +26,7 @@ type CallCheck = for<'a> fn(&mut Checker<'a>, &'a ExprCall, PlotlyCall<'a>);
 const CALL_CHECKS: &[(&RuleMeta, CallCheck)] = &[
     (&axis_title_column_name::RULE, axis_title_column_name::check),
     (&box_plot_ink::RULE, box_plot_ink::check),
+    (&gauge_indicator::RULE, gauge_indicator::check),
 ];
 
 #[inline]

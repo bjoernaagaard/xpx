@@ -228,3 +228,31 @@ fn box_plot_ink() {
     );
     assert_eq!(marked(RULE, "go.Box(y=V, color=c)").len(), 1);
 }
+
+#[test]
+fn gauge_indicator() {
+    const RULE: &str = "gauge-indicator";
+    assert_fixes(
+        RULE,
+        &[
+            (
+                "fig = go.Figure(go.Indicator(mode=\"gauge+number\", value=270, gauge=dict(axis=dict(range=[0, 500]))))",
+                "fig = go.Figure(go.Indicator(mode=\"gauge+number\", value=270, gauge=dict(axis=dict(range=[0, 500])), gauge_shape=\"bullet\"))",
+            ),
+            (
+                "go.Indicator(mode='gauge', gauge_shape='angular', value=1)",
+                "go.Indicator(mode='gauge', gauge_shape=\"bullet\", value=1)",
+            ),
+        ],
+    );
+    assert_unfixed(RULE, &["go.Indicator(mode='gauge', **options)"]);
+    assert_clean(
+        RULE,
+        &[
+            "go.Indicator(value=1, gauge=dict(axis=axis))",
+            "go.Indicator(mode='number+delta', value=1)",
+            "go.Indicator(mode=mode, value=1)",
+            "go.Indicator(mode='number+gauge', gauge={'shape': 'bullet'})",
+        ],
+    );
+}
