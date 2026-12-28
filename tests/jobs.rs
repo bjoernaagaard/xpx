@@ -228,11 +228,10 @@ fn invalid_jobs_values_exit_with_code_2() {
     let fixture = fresh_temp_dir("invalid");
     fs::write(fixture.join("ok.py"), "x = 1\n").expect("write ok.py");
 
+    // End-to-end exit-code smoke checks (full Clap matrix is unit-tested in src/cli.rs).
     for invalid_args in [
         vec!["check", "--jobs", "0", "ok.py"],
-        vec!["check", "-j", "0", "ok.py"],
         vec!["check", "--jobs", "-1", "ok.py"],
-        vec!["check", "--jobs", "not-a-number", "ok.py"],
     ] {
         let out = run_xpx(&fixture, &invalid_args, &["RAYON_NUM_THREADS"], &[]);
         assert_eq!(
@@ -252,10 +251,12 @@ fn invalid_jobs_values_exit_with_code_2() {
 }
 
 #[test]
-fn omitted_jobs_respects_rayon_num_threads_env() {
+fn omitted_jobs_allows_rayon_num_threads_env_and_matches_jobs_1() {
     let fixture = fresh_temp_dir("rayon-env");
     populate_multi_file_fixture(&fixture);
 
+    // When `--jobs` is omitted, `xpx` does not call `build_global()`, so Rayon reads
+    // `RAYON_NUM_THREADS` natively and produces identical diagnostics to `--jobs 1`.
     let out_env = run_xpx(
         &fixture,
         &["check", "--format", "json", "src"],

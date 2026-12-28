@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::Command;
 
 use serde::Deserialize;
-use xpx::registry::{FixSafety, META_RULES, all_rules};
+use xpx::registry::{FixSafety, META_RULES, RuleSet, all_rules};
 
 const RAW_RULE_DOCS_JSON: &str = include_str!("../assets/rule-docs.json");
 
@@ -58,6 +58,27 @@ fn contains_corpus_report_count(haystack_lower: &str) -> bool {
         start = abs + 1;
     }
     false
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn find_unknown_xpx_cli_subcommand(text: &str) -> Option<String> {
+    let mut start = 0;
+    while let Some(pos) = text[start..].find("`xpx ") {
+        let cmd_start = start + pos + "`xpx ".len();
+        let rest = &text[cmd_start..];
+        let subcmd: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if !subcmd.is_empty() && !matches!(subcmd.as_str(), "check" | "rules" | "rule") {
+            return Some(format!("`xpx {subcmd}`"));
+        }
+        start = cmd_start;
+    }
+    None
 }
 
 fn contains_relative_md_link(text: &str) -> bool {
@@ -134,13 +155,13 @@ fn every_discoverable_rule_and_prefilled_entry_has_non_empty_explanation_and_exa
     );
 
     // 3. Every pre-filled entry in assets/rule-docs.json (including unported fact_gated rules)
-    // must also be valid and non-empty.
+    // must also be valid, non-empty, and parse cleanly as Python (except directory-tree examples).
     assert!(
-        docs.len() >= expected_ids.len() + 91,
-        "expected all {} discoverable rules plus 91 pre-filled fact_gated rules, got {}",
-        expected_ids.len(),
+        docs.len() >= 697,
+        "expected at least 697 rule doc entries (606 baseline + 91 pre-filled fact_gated), got {}",
         docs.len()
     );
+    let empty_rules = RuleSet::from_optional_selectors(Some(&[]), &[]).expect("empty rule set");
     for (rule_id, doc) in &docs {
         assert!(
             !doc.explanation.trim().is_empty(),
@@ -156,6 +177,24 @@ fn every_discoverable_rule_and_prefilled_entry_has_non_empty_explanation_and_exa
                 !example.after.trim().is_empty(),
                 "{rule_id} has empty example.after"
             );
+            if rule_id != "python/vague-module-name" {
+                let before_res =
+                    xpx::check_source(&example.before, Path::new("example.py"), &empty_rules);
+                assert!(
+                    before_res.syntax_error.is_none(),
+                    "{rule_id} example.before has invalid Python syntax: {:?}\n{}",
+                    before_res.syntax_error,
+                    example.before
+                );
+                let after_res =
+                    xpx::check_source(&example.after, Path::new("example.py"), &empty_rules);
+                assert!(
+                    after_res.syntax_error.is_none(),
+                    "{rule_id} example.after has invalid Python syntax: {:?}\n{}",
+                    after_res.syntax_error,
+                    example.after
+                );
+            }
         }
     }
 }
@@ -171,6 +210,7 @@ fn rule_docs_contain_no_legacy_xpd_mcp_private_or_corpus_audit_artifacts() {
         "fix_apply_plan",
         "fixplan",
         "fix plan",
+        "review plan",
         "--plan",
         "--apply-plan",
         "refactor brief",
@@ -178,6 +218,9 @@ fn rule_docs_contain_no_legacy_xpd_mcp_private_or_corpus_audit_artifacts() {
         "replace-node",
         "inject-call-arg",
         "choose-kwarg-enum",
+        "ast-grep",
+        "recipe/",
+        "$splitter",
         "dynd/",
         "scikit-com",
         "curated-rules",
@@ -189,6 +232,9 @@ fn rule_docs_contain_no_legacy_xpd_mcp_private_or_corpus_audit_artifacts() {
         "initial corpus",
         "no longer on disk",
         "two sets of code",
+        "neither set of code",
+        "pack's sample file",
+        "| reports |",
         "saved rerun",
         "readers called",
         "reader a ",
@@ -202,6 +248,9 @@ fn rule_docs_contain_no_legacy_xpd_mcp_private_or_corpus_audit_artifacts() {
         "samples/",
         "safe-numeric",
         "since: \"",
+        "reads only the installed",
+        "skipped on scipy older",
+        "skipped on an older",
     ];
 
     let mut violations = Vec::new();
@@ -213,19 +262,24 @@ fn rule_docs_contain_no_legacy_xpd_mcp_private_or_corpus_audit_artifacts() {
             combined.push('\n');
             combined.push_str(&ex.after);
         }
-        let lower = combined.to_ascii_lowercase();
+        let normalized = collapse_whitespace(&combined).to_ascii_lowercase();
 
         for word in forbidden_words {
-            if contains_ascii_word(&lower, word) {
+            if contains_ascii_word(&normalized, word) {
                 violations.push(format!("{rule_id}: contains forbidden word `{word}`"));
             }
         }
         for sub in forbidden_substrings {
-            if lower.contains(sub) {
+            if normalized.contains(sub) {
                 violations.push(format!("{rule_id}: contains forbidden substring `{sub}`"));
             }
         }
-        if contains_corpus_report_count(&lower) {
+        if let Some(unknown_cmd) = find_unknown_xpx_cli_subcommand(&doc.explanation) {
+            violations.push(format!(
+                "{rule_id}: contains nonexistent CLI command {unknown_cmd}"
+            ));
+        }
+        if contains_corpus_report_count(&normalized) {
             violations.push(format!("{rule_id}: contains corpus report count"));
         }
         if contains_relative_md_link(&doc.explanation) {
@@ -249,30 +303,44 @@ fn rule_docs_prose_does_not_contradict_runtime_fix_safety() {
         let Some(doc) = docs.get(rule.id) else {
             continue;
         };
-        let lower = doc.explanation.to_ascii_lowercase();
+        let normalized = collapse_whitespace(&doc.explanation).to_ascii_lowercase();
         match rule.fix_safety {
             FixSafety::Unsafe => {
-                if lower.contains("the fix is safe")
-                    || lower.contains("the fixes are safe")
-                    || lower.contains("the safe fix")
-                    || (lower.contains("`xpx check --fix`")
-                        && !lower.contains("`xpx check --fix --unsafe-fixes`"))
+                if normalized.contains("the fix is safe")
+                    || normalized.contains("the fixes are safe")
+                    || normalized.contains("the safe fix")
+                    || normalized.contains("keyword is safe")
+                    || normalized.contains("the rule has no fix")
+                    || normalized.contains("the rule has no direct fix")
+                    || (normalized.contains("`xpx check --fix`")
+                        && !normalized.contains("`xpx check --fix --unsafe-fixes`"))
                 {
                     contradictions.push(format!(
-                        "{}: fix_safety=unsafe but explanation implies safe fix",
+                        "{}: fix_safety=unsafe but explanation contradicts unsafe autofix",
                         rule.id
                     ));
                 }
             }
             FixSafety::None => {
-                if lower.contains("`xpx check --fix") {
+                if normalized.contains("`xpx check --fix")
+                    || normalized.contains("an unsafe fix run")
+                {
                     contradictions.push(format!(
-                        "{}: fix_safety=none but explanation mentions `xpx check --fix`",
+                        "{}: fix_safety=none but explanation mentions an autofix run",
                         rule.id
                     ));
                 }
             }
-            FixSafety::Safe | FixSafety::Mixed => {}
+            FixSafety::Safe | FixSafety::Mixed => {
+                if normalized.contains("the rule has no fix")
+                    || normalized.contains("the rule has no direct fix")
+                {
+                    contradictions.push(format!(
+                        "{}: fix_safety={:?} but explanation claims rule has no fix",
+                        rule.id, rule.fix_safety
+                    ));
+                }
+            }
         }
     }
 
