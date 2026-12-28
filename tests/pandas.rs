@@ -6340,3 +6340,42 @@ fn strftime_round_trip() {
          pd.Timestamp(day)\n"
     );
 }
+
+#[test]
+fn subtract_shift() {
+    let rule = "subtract-shift";
+    for (before, after) in [
+        (
+            r#"change = df["load"] - df["load"].shift()"#,
+            r#"change = df["load"].diff()"#,
+        ),
+        ("(s - s.shift(1)).abs()", "(s.diff()).abs()"),
+        ("s - s.shift(periods=1)", "s.diff()"),
+        ("(a + b) - (a + b).shift()", "(a + b).diff()"),
+        (
+            r#"x = 2 * (df['a'] - df["a"].shift())"#,
+            r#"x = 2 * (df["a"].diff())"#,
+        ),
+    ] {
+        assert_fix(
+            rule,
+            before,
+            after,
+            "diff() is the difference from the previous row. Write ",
+        );
+    }
+    assert_manual(rule, "x = (s  # now\n    - s.shift())");
+    for line in [
+        "s - s.shift(2)",
+        "s - s.shift(-1)",
+        "s - s.shift(1, fill_value=0)",
+        "s - s.shift(freq=\"D\")",
+        "s - t.shift()",
+        "s.shift() - s",
+        "s + s.shift()",
+        "(s > 5) - (s > 5).shift()",
+        "(not s) - (not s).shift()",
+    ] {
+        assert_clean(rule, line);
+    }
+}

@@ -111,6 +111,7 @@ pub mod stack_then_reset_index;
 pub mod str_replace_regex_default;
 pub mod strftime_date_part;
 pub mod strftime_round_trip;
+pub mod subtract_shift;
 
 use std::path::{Component, Path};
 
@@ -250,6 +251,7 @@ pub const RULES: &[&RuleMeta] = &[
     &str_replace_regex_default::RULE,
     &strftime_date_part::RULE,
     &strftime_round_trip::RULE,
+    &subtract_shift::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -333,6 +335,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             divide_by_shift::check(checker, binary);
             epoch_from_int_cast::check(checker, binary);
             range_mask::check(checker, binary);
+            subtract_shift::check(checker, binary);
         }
         Expr::Compare(compare) => {
             compare_to_missing::check(checker, compare);
