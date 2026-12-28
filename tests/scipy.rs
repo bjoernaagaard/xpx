@@ -1684,3 +1684,28 @@ def f(method):
     );
     assert!(hits[1].fix.is_none());
 }
+
+#[test]
+fn row_ranks_require_matching_assignment_and_centering() {
+    let source = "
+from scipy.stats import rankdata, pearsonr
+def corr(left, right):
+    x = rankdata(left, axis=1)
+    y = rankdata(right, axis=1)
+    x -= x.mean(axis=1, keepdims=True)
+    y -= y.mean(axis=1, keepdims=True)
+    rho = np.einsum('ij,ij->i', x, y) / (np.linalg.norm(x, axis=1) * np.linalg.norm(y, axis=1))
+    return pearsonr(rankdata(left, axis=1), rankdata(right, axis=1), axis=1).statistic
+def other(x):
+    x -= x.mean(axis=1, keepdims=True)
+    z = rankdata(x)
+    z -= z.mean(axis=0, keepdims=True)
+    z -= x.mean(axis=1, keepdims=True)
+    a = custom.rankdata(x)
+    a -= a.mean(axis=1, keepdims=True)
+";
+    let hits = scipy_rule("row-wise-spearman", source);
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().all(|d| d.fix.is_none()));
+    assert_eq!(&source[hits[0].range], "x -= x.mean(axis=1, keepdims=True)");
+}

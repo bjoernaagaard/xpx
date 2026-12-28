@@ -28,6 +28,7 @@ mod removed_in_scipy;
 mod removed_keyword;
 mod removed_members;
 mod rng_keyword;
+mod row_wise_spearman;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
@@ -67,6 +68,7 @@ pub const RULES: &[&RuleMeta] = &[
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
     &rng_keyword::RULE,
+    &row_wise_spearman::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -80,6 +82,11 @@ pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if let Stmt::AugAssign(assign) = stmt
+        && checker.is_rule_enabled(&row_wise_spearman::RULE)
+    {
+        row_wise_spearman::check(checker, assign);
+    }
     if checker.is_rule_enabled(&legacy_fftpack::RULE) {
         legacy_fftpack::check(checker, stmt);
     }
