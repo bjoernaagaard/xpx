@@ -539,3 +539,39 @@ fn swapped_roles_change_places() {
         assert_silent(rule, &format!("{import}\n{silent}\n"));
     }
 }
+
+#[test]
+fn instrument_models_need_four_arguments() {
+    let rule = "iv-missing-arguments";
+    let import = "from linearmodels import IV2SLS";
+    for call in ["IV2SLS(y, X, Z)", "IV2SLS(y, X)", "IV2SLS(y, X, weights=w)"] {
+        assert_unfixed(
+            rule,
+            &format!("{import}\n{call}\n"),
+            "IV2SLS of linearmodels takes dependent, exog, endog and instruments",
+        );
+    }
+    assert_fixed(
+        rule,
+        &format!("{import}\nIV2SLS(y, X, x, instrument=Z)\n"),
+        &format!("{import}\nIV2SLS(y, X, x, instruments=Z)\n"),
+    );
+    assert_unfixed(
+        rule,
+        &format!("{import}\nIV2SLS(y, X, x, instrument=Z, instruments=Z)\n"),
+        "has no instrument argument",
+    );
+    for silent in [
+        "IV2SLS(y)",
+        "IV2SLS(y, X, instruments=Z)",
+        "IV2SLS(y, *parts)",
+        "IV2SLS(y, X, None, None)",
+        "with pytest.raises(TypeError):\n    IV2SLS(y, X, Z)",
+    ] {
+        assert_silent(rule, &format!("{import}\n{silent}\n"));
+    }
+    assert_silent(
+        rule,
+        "import linearmodels\nfrom statsmodels.sandbox.regression.gmm import IV2SLS\nIV2SLS(y, X, Z)\n",
+    );
+}
