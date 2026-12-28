@@ -30,4 +30,5 @@ manifest-path = "Cargo.toml"
 strip = true
 exclude = [
     ".github/**/*",
+    "tests/**/*",
 ]
