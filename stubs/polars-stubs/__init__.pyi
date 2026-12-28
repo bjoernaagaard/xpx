@@ -1,11 +1,43 @@
-from typing import Any
+from collections.abc import Iterable
+from typing import Any, TypeVar
 
 from polars.dataframe.frame import DataFrame
 from polars.expr.expr import Expr
 from polars.lazyframe.frame import LazyFrame
+from polars.series.series import Series
 
-__all__ = ["DataFrame", "Expr", "LazyFrame", "col", "read_parquet", "scan_parquet"]
+__all__ = [
+    "DataFrame",
+    "Expr",
+    "LazyFrame",
+    "Series",
+    "col",
+    "collect_all",
+    "concat",
+    "lit",
+    "read_csv",
+    "read_ipc",
+    "read_json",
+    "read_ndjson",
+    "read_parquet",
+    "scan_csv",
+    "scan_ipc",
+    "scan_ndjson",
+    "scan_parquet",
+]
+
+_PolarsT = TypeVar("_PolarsT", DataFrame, LazyFrame, Series, Expr)
 
 def col(*names: Any) -> Expr: ...
+def collect_all(lazy_frames: Iterable[LazyFrame], *args: Any, **kwargs: Any) -> list[DataFrame]: ...
+def concat(items: Iterable[_PolarsT], *args: Any, **kwargs: Any) -> _PolarsT: ...
+def lit(value: Any, *args: Any, **kwargs: Any) -> Expr: ...
+def read_csv(source: Any, *args: Any, **kwargs: Any) -> DataFrame: ...
+def read_ipc(source: Any, *args: Any, **kwargs: Any) -> DataFrame: ...
+def read_json(source: Any, *args: Any, **kwargs: Any) -> DataFrame: ...
+def read_ndjson(source: Any, *args: Any, **kwargs: Any) -> DataFrame: ...
 def read_parquet(source: Any, *args: Any, **kwargs: Any) -> DataFrame: ...
+def scan_csv(source: Any, *args: Any, **kwargs: Any) -> LazyFrame: ...
+def scan_ipc(source: Any, *args: Any, **kwargs: Any) -> LazyFrame: ...
+def scan_ndjson(source: Any, *args: Any, **kwargs: Any) -> LazyFrame: ...
 def scan_parquet(source: Any, *args: Any, **kwargs: Any) -> LazyFrame: ...

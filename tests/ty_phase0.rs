@@ -10,12 +10,15 @@ use ruff_python_ast as ast;
 use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_text_size::Ranged;
 use xpx::types::{
-    EnvironmentMode, FixLoopOutcome, OverlaySystem, ProbeId, TargetLoadError, TyConfig,
+    EnvironmentMode, FileFacts, FixLoopOutcome, OverlaySystem, ProbeId, TargetLoadError, TyConfig,
     TyTypeProvider, TypeProvider, TypeUncertainty, XpxDb, apply_fix_loop_with_db,
     build_ty_rayon_pool, collect_imported_side_effects, derive_src_roots,
     expr_matches_probe_with_caller_propagation, format_virtual_stub_path, has_prior_method_call,
     prove_parameter_via_callers, unique_reaching_call, virtual_stub_root_for,
 };
+
+#[path = "ty_phase0/phase2_helpers.rs"]
+mod phase2_helpers;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -173,6 +176,13 @@ fn find_name_loads<'ast>(stmts: &'ast [ast::Stmt], target: &str) -> Vec<&'ast as
         finder.visit_stmt(stmt);
     }
     finder.out
+}
+
+fn receiver_of(call: &ast::ExprCall) -> &ast::ExprName {
+    call.func
+        .as_attribute_expr()
+        .and_then(|attr| attr.value.as_name_expr())
+        .expect("method call on a variable")
 }
 
 fn create_fake_venv(ws: &TempWorkspace, venv_name: &str) -> (PathBuf, PathBuf) {
@@ -629,6 +639,7 @@ fn plotly_binding_stand_ins_and_engine_caller_propagation() {
         let db = offline_db(engine_path.parent().expect("parent"));
         let loaded = db.load_target_file(&engine_path, false).expect("parse");
         let provider = TyTypeProvider::new(&db, loaded.program_file);
+        let facts = FileFacts::new(&provider, loaded.parsed());
         let module = loaded.parsed().syntax();
 
         // Positive cases: annotated tilt, unannotated grid, cut, kw-only frame, outer->inner chain.
@@ -640,8 +651,7 @@ fn plotly_binding_stand_ins_and_engine_caller_propagation() {
                 panic!("expected attr");
             };
             let ev = expr_matches_probe_with_caller_propagation(
-                module,
-                &provider,
+                &facts,
                 Some(func),
                 &attr.value,
                 ProbeId::PlotlyFigure,
@@ -659,8 +669,7 @@ fn plotly_binding_stand_ins_and_engine_caller_propagation() {
             panic!("expected name");
         };
         let cut_prov = prove_parameter_via_callers(
-            module,
-            &provider,
+            &facts,
             cut_fn,
             cut_name,
             |arg| matches!(arg, ast::Expr::Call(c) if matches!(c.func.as_ref(), ast::Expr::Attribute(a) if a.attr.as_str() == "bar")),
@@ -680,8 +689,7 @@ fn plotly_binding_stand_ins_and_engine_caller_propagation() {
             panic!("expected name");
         };
         let nb_prov = prove_parameter_via_callers(
-            module,
-            &provider,
+            &facts,
             not_bars_fn,
             nb_name,
             |arg| matches!(arg, ast::Expr::Call(c) if matches!(c.func.as_ref(), ast::Expr::Attribute(a) if a.attr.as_str() == "bar")),
@@ -706,8 +714,7 @@ fn plotly_binding_stand_ins_and_engine_caller_propagation() {
                     panic!("expected attr");
                 };
                 let ev = expr_matches_probe_with_caller_propagation(
-                    module,
-                    &provider,
+                    &facts,
                     Some(func),
                     &attr.value,
                     ProbeId::PlotlyFigure,
@@ -808,23 +815,23 @@ fn plotly_engine_imports_and_package_init_real_module_resolution() {
         };
 
         let alone_fx = check_file("alone.py");
-        assert!(!alone_fx.plotly_global_template);
-        assert!(!alone_fx.plotly_express_template);
+        assert!(!alone_fx.plotly_global_template.may_be_set());
+        assert!(!alone_fx.plotly_express_template.may_be_set());
 
         let direct_fx = check_file("direct.py");
-        assert!(direct_fx.plotly_global_template);
+        assert!(direct_fx.plotly_global_template.is_definite());
 
         let two_steps_fx = check_file("two_steps.py");
-        assert!(two_steps_fx.plotly_global_template);
+        assert!(two_steps_fx.plotly_global_template.is_definite());
 
         let express_only_fx = check_file("express_only.py");
-        assert!(express_only_fx.plotly_express_template);
-        assert!(!express_only_fx.plotly_global_template);
+        assert!(express_only_fx.plotly_express_template.is_definite());
+        assert!(!express_only_fx.plotly_global_template.may_be_set());
 
         // express_misses_go.py sets px.defaults.template (express-only), NOT pio.templates.default!
         let misses_go_fx = check_file("express_misses_go.py");
-        assert!(misses_go_fx.plotly_express_template);
-        assert!(!misses_go_fx.plotly_global_template);
+        assert!(misses_go_fx.plotly_express_template.is_definite());
+        assert!(!misses_go_fx.plotly_global_template.may_be_set());
     }
 
     if let Some(charts) = curated_sample("plotly/engine_package/charts.py") {
@@ -844,7 +851,7 @@ fn plotly_engine_imports_and_package_init_real_module_resolution() {
                 .expect("parse");
             let fx = collect_imported_side_effects(&db, loaded.program_file);
             assert!(
-                fx.plotly_global_template,
+                fx.plotly_global_template.is_definite(),
                 "{file_name} should inherit pio.templates.default from engine_package/__init__.py: {fx:?}"
             );
         }
@@ -858,6 +865,7 @@ fn statsmodels_pandas_skfolio_and_cvxpy_proofs() {
         let db = offline_db(path.parent().expect("parent"));
         let loaded = db.load_target_file(&path, false).expect("parse");
         let provider = TyTypeProvider::new(&db, loaded.program_file);
+        let facts = FileFacts::new(&provider, loaded.parsed());
         let compare_fn = find_function(loaded.parsed().syntax(), "compare").expect("compare");
         let calls = find_method_calls(&compare_fn.body, "compare_f_test");
         assert_eq!(calls.len(), 6);
@@ -869,14 +877,14 @@ fn statsmodels_pandas_skfolio_and_cvxpy_proofs() {
                 .matches_probe(&attr_pinv.value, ProbeId::StatsmodelsRegressionResults)
                 .matched
         );
-        let origin_call = unique_reaching_call(&provider, loaded.parsed(), &attr_pinv.value)
-            .expect("reaching call for full");
+        let origin_call =
+            unique_reaching_call(&facts, &attr_pinv.value).expect("reaching call for full");
         assert_eq!(origin_call.arguments.args.len(), 2);
         let ast::Expr::Attribute(attr_robust) = calls[5].func.as_ref() else {
             panic!("expected attr");
         };
-        let robust_call = unique_reaching_call(&provider, loaded.parsed(), &attr_robust.value)
-            .expect("reaching call for robustcov");
+        let robust_call =
+            unique_reaching_call(&facts, &attr_robust.value).expect("reaching call for robustcov");
         assert!(robust_call.arguments.find_keyword("cov_type").is_some());
     }
 
@@ -897,8 +905,9 @@ fn statsmodels_pandas_skfolio_and_cvxpy_proofs() {
                 .matched
         );
         assert!(has_prior_method_call(
+            &provider,
             &shared_fn.body,
-            "made",
+            receiver_of(fillnas[0]),
             "groupby",
             fillnas[0].range(),
             |_| true,
@@ -910,6 +919,7 @@ fn statsmodels_pandas_skfolio_and_cvxpy_proofs() {
         let db = offline_db(path.parent().expect("parent"));
         let loaded = db.load_target_file(&path, false).expect("parse");
         let provider = TyTypeProvider::new(&db, loaded.program_file);
+        let facts = FileFacts::new(&provider, loaded.parsed());
         let meta_fn = find_function(loaded.parsed().syntax(), "metadata").expect("metadata");
         let fit_calls = find_method_calls(&meta_fn.body, "fit");
         assert_eq!(fit_calls.len(), 4);
@@ -926,8 +936,8 @@ fn statsmodels_pandas_skfolio_and_cvxpy_proofs() {
             .arguments
             .find_keyword("prior_estimator")
             .expect("prior_estimator");
-        let prior_origin = unique_reaching_call(&provider, loaded.parsed(), &prior_kw.value)
-            .expect("EmpiricalPrior(...)");
+        let prior_origin =
+            unique_reaching_call(&facts, &prior_kw.value).expect("EmpiricalPrior(...)");
         assert!(
             prior_origin
                 .arguments
@@ -985,6 +995,7 @@ fn lightgbm_xgboost_and_nixtla_contracts_proofs() {
         let db = offline_db(path.parent().expect("parent"));
         let loaded = db.load_target_file(&path, false).expect("parse");
         let provider = TyTypeProvider::new(&db, loaded.program_file);
+        let facts = FileFacts::new(&provider, loaded.parsed());
         let pred_fn =
             find_function(loaded.parsed().syntax(), "native_predictions").expect("native_preds");
         let preds = find_method_calls(&pred_fn.body, "predict");
@@ -996,8 +1007,7 @@ fn lightgbm_xgboost_and_nixtla_contracts_proofs() {
                 .matches_probe(&attr.value, ProbeId::XgboostBooster)
                 .matched
         );
-        let train_call =
-            unique_reaching_call(&provider, loaded.parsed(), &attr.value).expect("xgb.train");
+        let train_call = unique_reaching_call(&facts, &attr.value).expect("xgb.train");
         assert!(
             train_call
                 .arguments
@@ -1025,15 +1035,17 @@ fn lightgbm_xgboost_and_nixtla_contracts_proofs() {
                 .matched
         );
         assert!(!has_prior_method_call(
+            &provider,
             &ml_fn.body,
-            "forecaster",
+            receiver_of(ml_preds[0]),
             "fit",
             ml_preds[0].range(),
             |c| c.arguments.find_keyword("prediction_intervals").is_some(),
         ));
         assert!(has_prior_method_call(
+            &provider,
             &ml_fn.body,
-            "forecaster",
+            receiver_of(ml_preds[1]),
             "fit",
             ml_preds[1].range(),
             |c| c.arguments.find_keyword("prediction_intervals").is_some(),
@@ -1050,15 +1062,17 @@ fn lightgbm_xgboost_and_nixtla_contracts_proofs() {
                 .is_some_and(|kw| matches!(&kw.value, ast::Expr::BooleanLiteral(b) if b.value))
         };
         assert!(!has_prior_method_call(
+            &provider,
             &sf_bad.body,
-            "forecaster",
+            receiver_of(sf_bad_call),
             "forecast",
             sf_bad_call.range(),
             is_fitted_true,
         ));
         assert!(has_prior_method_call(
+            &provider,
             &sf_good.body,
-            "forecaster",
+            receiver_of(sf_good_call),
             "forecast",
             sf_good_call.range(),
             is_fitted_true,
@@ -1357,13 +1371,17 @@ fn hermetic_real_module_side_effects_proof() {
 
     let db = offline_db(ws.path());
     let l_pkg = db.load_target_file(&pkg_chart, false).expect("parse");
-    assert!(collect_imported_side_effects(&db, l_pkg.program_file).plotly_global_template);
+    assert!(
+        collect_imported_side_effects(&db, l_pkg.program_file)
+            .plotly_global_template
+            .is_definite()
+    );
     let l_go = db
         .load_target_file(&go_misses_express, false)
         .expect("parse");
     let go_fx = collect_imported_side_effects(&db, l_go.program_file);
-    assert!(go_fx.plotly_express_template);
-    assert!(!go_fx.plotly_global_template);
+    assert!(go_fx.plotly_express_template.is_definite());
+    assert!(!go_fx.plotly_global_template.may_be_set());
 }
 
 #[test]
@@ -1409,6 +1427,7 @@ def run_engine(a64: NDArray[np.float64], a32: NDArray[np.float32], train, y, X):
     let db = offline_db(ws.path());
     let loaded = db.load_target_file(&main_py, false).expect("parse");
     let provider = TyTypeProvider::new(&db, loaded.program_file);
+    let facts = FileFacts::new(&provider, loaded.parsed());
     let module = loaded.parsed().syntax();
 
     let inner_fn = find_function(module, "inner").expect("inner");
@@ -1418,8 +1437,7 @@ def run_engine(a64: NDArray[np.float64], a32: NDArray[np.float32], train, y, X):
     };
     assert!(
         expr_matches_probe_with_caller_propagation(
-            module,
-            &provider,
+            &facts,
             Some(inner_fn),
             &inner_attr.value,
             ProbeId::PlotlyFigure,
@@ -1434,8 +1452,7 @@ def run_engine(a64: NDArray[np.float64], a32: NDArray[np.float32], train, y, X):
     };
     assert!(
         !expr_matches_probe_with_caller_propagation(
-            module,
-            &provider,
+            &facts,
             Some(mixed_fn),
             &mixed_attr.value,
             ProbeId::PlotlyFigure,
@@ -1471,22 +1488,23 @@ def run_engine(a64: NDArray[np.float64], a32: NDArray[np.float32], train, y, X):
             .matches_probe(&res_attr.value, ProbeId::StatsmodelsRegressionResults)
             .matched
     );
-    let fit_origin =
-        unique_reaching_call(&provider, loaded.parsed(), &res_attr.value).expect("fit origin");
+    let fit_origin = unique_reaching_call(&facts, &res_attr.value).expect("fit origin");
     assert_eq!(fit_origin.arguments.args.len(), 2);
 
     let preds = find_method_calls(&run_fn.body, "predict");
     assert_eq!(preds.len(), 2);
     assert!(!has_prior_method_call(
+        &provider,
         &run_fn.body,
-        "mf",
+        receiver_of(preds[0]),
         "fit",
         preds[0].range(),
         |c| c.arguments.find_keyword("prediction_intervals").is_some(),
     ));
     assert!(has_prior_method_call(
+        &provider,
         &run_fn.body,
-        "mf",
+        receiver_of(preds[1]),
         "fit",
         preds[1].range(),
         |c| c.arguments.find_keyword("prediction_intervals").is_some(),
@@ -1788,12 +1806,21 @@ def caller(y, X, train):
 
     let db = offline_db(ws.path());
     let l_rel = db.load_target_file(&rel_import, false).expect("parse");
-    assert!(collect_imported_side_effects(&db, l_rel.program_file).plotly_global_template);
+    assert!(
+        collect_imported_side_effects(&db, l_rel.program_file)
+            .plotly_global_template
+            .is_definite()
+    );
     let l_sub = db.load_target_file(&subpkg_import, false).expect("parse");
-    assert!(collect_imported_side_effects(&db, l_sub.program_file).plotly_global_template);
+    assert!(
+        collect_imported_side_effects(&db, l_sub.program_file)
+            .plotly_global_template
+            .is_definite()
+    );
 
     let l_edge = db.load_target_file(&edge_py, false).expect("parse");
     let p_edge = TyTypeProvider::new(&db, l_edge.program_file);
+    let facts_edge = FileFacts::new(&p_edge, l_edge.parsed());
     let module = l_edge.parsed().syntax();
 
     // Explicit `fig: Drawing` annotation MUST NOT be overridden by caller `px.scatter()`!
@@ -1804,8 +1831,7 @@ def caller(y, X, train):
     };
     assert!(
         !expr_matches_probe_with_caller_propagation(
-            module,
-            &p_edge,
+            &facts_edge,
             Some(ann_fn),
             &ann_attr.value,
             ProbeId::PlotlyFigure,
@@ -1833,8 +1859,7 @@ def caller(y, X, train):
     };
     assert!(
         !expr_matches_probe_with_caller_propagation(
-            module,
-            &p_edge,
+            &facts_edge,
             Some(panel_draw),
             &panel_attr.value,
             ProbeId::PlotlyFigure,
@@ -1845,13 +1870,14 @@ def caller(y, X, train):
     // Tuple unpacking `other, res = sm.OLS(...).fit(...)` MUST return None from `unique_reaching_call`!
     let caller_fn = find_function(module, "caller").expect("caller");
     let other_load = find_name_loads(&caller_fn.body, "other")[0];
-    assert!(unique_reaching_call(&p_edge, l_edge.parsed(), other_load).is_none());
+    assert!(unique_reaching_call(&facts_edge, other_load).is_none());
 
     // Rebinding `mf = MLForecast(...)` between `fit(..., prediction_intervals=...)` and `predict` resets state!
     let pred = find_method_calls(&caller_fn.body, "predict")[0];
     assert!(!has_prior_method_call(
+        &p_edge,
         &caller_fn.body,
-        "mf",
+        receiver_of(pred),
         "fit",
         pred.range(),
         |c| c.arguments.find_keyword("prediction_intervals").is_some(),
@@ -2130,6 +2156,7 @@ def state_cases(cond: bool, train, items):
     let db = offline_db(ws.path());
     let loaded = db.load_target_file(&file, false).expect("parse");
     let provider = TyTypeProvider::new(&db, loaded.program_file);
+    let facts = FileFacts::new(&provider, loaded.parsed());
     let module = loaded.parsed().syntax();
 
     // Ambiguous conditional `global tilt` rebinding MUST fail caller propagation!
@@ -2140,8 +2167,7 @@ def state_cases(cond: bool, train, items):
     };
     assert!(
         !expr_matches_probe_with_caller_propagation(
-            module,
-            &provider,
+            &facts,
             Some(tilt_fn),
             &tilt_attr.value,
             ProbeId::PlotlyFigure,
@@ -2155,10 +2181,14 @@ def state_cases(cond: bool, train, items):
     assert_eq!(preds.len(), 3);
     for (idx, var_name) in ["mf1", "mf2", "mf3"].into_iter().enumerate() {
         assert!(
-            !has_prior_method_call(&state_fn.body, var_name, "fit", preds[idx].range(), |c| c
-                .arguments
-                .find_keyword("prediction_intervals")
-                .is_some(),),
+            !has_prior_method_call(
+                &provider,
+                &state_fn.body,
+                receiver_of(preds[idx]),
+                "fit",
+                preds[idx].range(),
+                |c| c.arguments.find_keyword("prediction_intervals").is_some(),
+            ),
             "{var_name} compound rebind/refit must invalidate prior fit"
         );
     }
@@ -2293,8 +2323,12 @@ fn round4_atomic_fix_write_and_rebinding_regressions() {
         assert!(ro_err.is_err(), "atomic write must refuse read-only target");
         assert_eq!(fs::read_to_string(&target).expect("ro intact"), "x = 2\n");
     }
+}
 
-    // 2. Extended rebinding, pattern-capture, exception-handler, and nested-refit invalidations.
+/// Extended rebinding, pattern-capture, exception-handler, and nested-refit invalidations.
+#[test]
+fn round4_rebinding_and_refit_regressions() {
+    let ws = TempWorkspace::new("round4_rebind");
     let rebind_file = ws.write(
         "rebind.py",
         r"
@@ -2345,6 +2379,7 @@ def cases(train, other):
     );
     let db_rb = offline_db(ws.path());
     let l_rb = db_rb.load_target_file(&rebind_file, false).expect("parse");
+    let p_rb = TyTypeProvider::new(&db_rb, l_rb.program_file);
     let cases_fn = find_function(l_rb.parsed().syntax(), "cases").expect("cases");
     let preds = find_method_calls(&cases_fn.body, "predict");
     assert_eq!(preds.len(), 7);
@@ -2352,11 +2387,19 @@ def cases(train, other):
         .into_iter()
         .enumerate()
     {
-        assert!(
-            !has_prior_method_call(&cases_fn.body, var_name, "fit", preds[idx].range(), |c| c
-                .arguments
-                .find_keyword("prediction_intervals")
-                .is_some()),
+        // Python deletes `m5` when the handler ends, so the fitted model is the only object that can
+        // reach `m5.predict`. Every other case can predict with something else.
+        let sees_fitted_model = var_name == "m5";
+        assert_eq!(
+            has_prior_method_call(
+                &p_rb,
+                &cases_fn.body,
+                receiver_of(preds[idx]),
+                "fit",
+                preds[idx].range(),
+                |c| c.arguments.find_keyword("prediction_intervals").is_some()
+            ),
+            sees_fitted_model,
             "{var_name} rebinding/capture/refit must invalidate prior fit"
         );
     }
