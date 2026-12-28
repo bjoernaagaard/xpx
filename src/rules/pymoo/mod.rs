@@ -7,6 +7,7 @@ mod evaluate_indexing;
 mod evaluate_returns_value;
 mod has_terminated_assignment;
 mod hv_reference_point;
+mod ignored_problem_keyword;
 mod removed_in_pymoo;
 mod removed_modules;
 mod removed_names;
@@ -36,6 +37,7 @@ pub const RULES: &[&RuleMeta] = &[
     &evaluate_returns_value::RULE,
     &has_terminated_assignment::RULE,
     &hv_reference_point::RULE,
+    &ignored_problem_keyword::RULE,
     &removed_in_pymoo::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
@@ -101,6 +103,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         elementwise_runner::check(checker, call);
     }
     check_pymoo_call(checker, call);
+    if !call.arguments.keywords.is_empty() && is_problem_init(checker, call) {
+        check_problem_init(checker, call);
+    }
 }
 
 /// Check a call of a class or function that pymoo defines.
@@ -120,6 +125,13 @@ fn check_pymoo_call(checker: &mut Checker<'_>, call: &ExprCall) {
             hv_reference_point::check(checker, call);
         }
         _ => {}
+    }
+}
+
+/// Check a call that sets up a `Problem` or an `ElementwiseProblem`.
+fn check_problem_init(checker: &mut Checker<'_>, call: &ExprCall) {
+    if checker.is_rule_enabled(&ignored_problem_keyword::RULE) {
+        ignored_problem_keyword::check(checker, call);
     }
 }
 
@@ -199,6 +211,20 @@ fn is_super_init(checker: &Checker<'_>, call: &ExprCall) -> bool {
             Expr::Call(parent) if parent.arguments.is_empty()
                 && checker.semantic().match_builtin_expr(&parent.func, "super")
         )
+}
+
+/// Match a call that sets up a problem, in a subclass or by the name of the class.
+fn is_problem_init(checker: &Checker<'_>, call: &ExprCall) -> bool {
+    let named_init = matches!(
+        &*call.func,
+        Expr::Attribute(init)
+            if init.attr.as_str() == "__init__" && problem_base(checker, &init.value).is_some()
+    );
+    if named_init || is_super_init(checker, call) {
+        enclosing_class(checker).is_some_and(|class| inherits_problem(checker, class))
+    } else {
+        problem_base(checker, &call.func).is_some()
+    }
 }
 
 /// Returns `true` if a call in the class, or the class statement itself, passes such a keyword.

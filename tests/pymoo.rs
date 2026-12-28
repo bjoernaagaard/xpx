@@ -786,3 +786,71 @@ fn hv_reference_point_forms() {
     .collect();
     assert_silent(rule, &silent);
 }
+
+#[test]
+fn ignored_problem_keyword_forms() {
+    let rule = "ignored-problem-keyword";
+    let init = |arguments: &str| {
+        problem(
+            "Problem",
+            &format!("super().__init__(n_var=3{arguments})"),
+            "pass",
+        )
+    };
+    for (before, spans_before, severity, after) in [
+        (
+            ", elementwise_evaluation=True, parallelization=('starmap', pool.starmap)",
+            vec![
+                "elementwise_evaluation=True",
+                "parallelization=('starmap', pool.starmap)",
+            ],
+            Severity::Error,
+            ", parallelization=('starmap', pool.starmap)",
+        ),
+        (
+            ", type_var=int",
+            vec!["type_var=int"],
+            Severity::Warning,
+            ", vtype=int",
+        ),
+        (
+            ", type_var=int, vtype=int",
+            vec!["type_var=int"],
+            Severity::Warning,
+            ", vtype=int",
+        ),
+        (
+            ", elementwise_evaluation=False",
+            vec![],
+            Severity::Error,
+            ", elementwise_evaluation=False",
+        ),
+    ] {
+        let source = init(before);
+        assert_eq!(spans(rule, &source), spans_before);
+        assert!(check(rule, &source).iter().all(|d| d.severity == severity));
+        assert_eq!(fix(rule, &source), init(after));
+    }
+}
+
+#[test]
+fn ignored_problem_keyword_finds_each_way_to_set_up_a_problem() {
+    let rule = "ignored-problem-keyword";
+    for init in [
+        "Problem.__init__(self, type_var=int)",
+        "ElementwiseProblem.__init__(self, type_var=int)",
+        "self.inner = Problem(type_var=int)",
+    ] {
+        let source = problem("Problem", init, "pass");
+        assert_eq!(spans(rule, &source), ["type_var=int"], "{init}");
+    }
+    let init = "super().__init__(type_var=int)";
+    assert_silent(
+        rule,
+        &[
+            problem("Other", init, "pass"),
+            problem("Problem", "Other(type_var=int)", "pass"),
+            problem("Problem", "super().setup(type_var=int)", "pass"),
+        ],
+    );
+}
