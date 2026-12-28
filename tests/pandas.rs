@@ -5885,3 +5885,28 @@ fn row_loop() {
     let result = xpx::check_source(&source, Path::new("tests/test_rows.py"), &rules);
     assert!(result.diagnostics.is_empty());
 }
+
+#[test]
+fn row_window_on_uneven_times() {
+    let rule = "row-window-on-uneven-times";
+    for line in [
+        r#"weekly = df.rolling(7, on="day")["sold"].sum()"#,
+        r#"df.rolling(window=3, on="day", min_periods=1).sum()"#,
+        r#"df.rolling(on="day", window=3).sum()"#,
+        r#"df.groupby("k").rolling(3, on="day").sum()"#,
+    ] {
+        assert_manual(rule, line);
+        let message = &check(rule, &format!("{IMPORTS}{line}\n"))[0].message;
+        assert!(message.starts_with("on=\"day\" names the time column"));
+        assert!(message.ends_with("as in rolling(\"7D\", on=\"day\")."));
+    }
+    for line in [
+        r#"df.rolling("7D", on="day")["sold"].sum()"#,
+        r#"df.rolling(width, on="day")["sold"].sum()"#,
+        "df.rolling(7).sum()",
+        "df.rolling(7, on=None).sum()",
+        r#"rolling(7, on="day")"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
