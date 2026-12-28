@@ -4,6 +4,7 @@ pub mod apply_axis_1;
 pub mod apply_cast;
 pub mod apply_comparison;
 pub mod apply_condition;
+pub mod apply_date_expression;
 pub mod apply_pd_series;
 
 use ruff_diagnostics::{Edit, Fix};
@@ -27,6 +28,7 @@ pub const RULES: &[&RuleMeta] = &[
     &apply_cast::RULE,
     &apply_comparison::RULE,
     &apply_condition::RULE,
+    &apply_date_expression::RULE,
     &apply_pd_series::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
@@ -71,6 +73,7 @@ fn check_value_callback<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     apply_cast::check(checker, &site);
     apply_comparison::check(checker, &site);
     apply_condition::check(checker, &site);
+    apply_date_expression::check(checker, &site);
 }
 
 #[inline]
@@ -153,6 +156,16 @@ impl<'a> ValueCallback<'a> {
             self.receiver,
             Expr::Attribute(attr) if matches!(attr.attr.as_str(), "index" | "columns")
         )
+    }
+
+    /// Source of the object that has the date parts and methods: `df["d"].dt`, or `df.index` itself.
+    pub fn date_accessor(&self, checker: &Checker<'a>) -> String {
+        let receiver = receiver_source(checker, self.call);
+        if self.is_index() {
+            receiver.to_string()
+        } else {
+            format!("{receiver}.dt")
+        }
     }
 }
 

@@ -325,3 +325,54 @@ fn apply_condition() {
     let source = "import pandas as pd\ns.apply(lambda v: 1 if v > 50 else 0)\n";
     assert!(check(rule, source)[0].fix.is_none());
 }
+
+#[test]
+fn apply_date_expression() {
+    let rule = "apply-date-expression";
+    let compares = "This reads a date part and compares it once per value in Python.";
+    let computes = "This computes with date parts once per value in Python.";
+    for (before, after, message) in [
+        (
+            r#"weekend = df["time"].apply(lambda time: time.weekday() >= 5)"#,
+            r#"weekend = df["time"].dt.weekday >= 5"#,
+            compares,
+        ),
+        (
+            r#"df["d"].map(lambda t: t.year == 2023).sum()"#,
+            r#"(df["d"].dt.year == 2023).sum()"#,
+            compares,
+        ),
+        (
+            r#"df["d"].apply(lambda t: t.month in (12, 1, 2))"#,
+            r#"df["d"].dt.month.isin((12, 1, 2))"#,
+            compares,
+        ),
+        (
+            r#"df["d"].apply(lambda t: t.hour * 60 + t.minute)"#,
+            r#"df["d"].dt.hour * 60 + df["d"].dt.minute"#,
+            computes,
+        ),
+        (
+            "df.index.map(lambda t: t.hour < 11)",
+            "df.index.hour < 11",
+            compares,
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"df["d"].apply(lambda t: t.isoweekday() > 5)"#,
+        r#"df["d"].apply(lambda t: t.month not in (1, 2))"#,
+        r#"df["d"].apply(lambda t: t.month in months[t.year])"#,
+        r#"df["d"].apply(lambda t: t.day == last_day(t))"#,
+        r#"df["d"].apply(lambda t: 8 <= t.hour < 17)"#,
+        r#"df["d"].apply(lambda t: t + pd.Timedelta(days=t.day))"#,
+        r#"df["d"].apply(lambda t: t.isoweekday() * 2)"#,
+        r#"df["d"].apply(lambda t: names[t.month] + "x")"#,
+        r#"next(frames)["d"].apply(lambda t: t.hour * 60 + t.minute)"#,
+    ] {
+        assert_manual(rule, line);
+    }
+    assert_clean(rule, r#"df["a"].apply(lambda v: limit.year + v)"#);
+    assert_clean(rule, r#"df["d"].apply(lambda t: t.year)"#);
+}
