@@ -376,3 +376,78 @@ fn apply_date_expression() {
     assert_clean(rule, r#"df["a"].apply(lambda v: limit.year + v)"#);
     assert_clean(rule, r#"df["d"].apply(lambda t: t.year)"#);
 }
+
+#[test]
+fn apply_date_method() {
+    let rule = "apply-date-method";
+    for (before, after, message) in [
+        (
+            r#"hours = df["time"].apply(lambda time: time.floor("h"))"#,
+            r#"hours = df["time"].dt.floor("h")"#,
+            r#"This calls floor once per value. Write df["time"].dt.floor(...)"#,
+        ),
+        (
+            r#"s.map(lambda t: t.tz_localize("UTC", ambiguous="NaT"))"#,
+            r#"s.dt.tz_localize("UTC", ambiguous="NaT")"#,
+            "This calls tz_localize once per value.",
+        ),
+        (
+            "s.map(lambda t: t.day_name())",
+            "s.dt.day_name()",
+            "Write s.dt.day_name(...)",
+        ),
+        (
+            "s.map(lambda t: t.weekday())",
+            "s.dt.weekday",
+            "Write s.dt.weekday on",
+        ),
+        (
+            "s.apply(lambda t: t.replace(tzinfo=None))",
+            "s.dt.tz_localize(None)",
+            "This calls replace once per value.",
+        ),
+        (
+            "s.apply(lambda t: t.astimezone(zone))",
+            "s.dt.tz_convert(zone)",
+            "This calls astimezone once per value.",
+        ),
+        (
+            "s.map(lambda t: t.date())",
+            "s.dt.date",
+            "or s.dt.normalize() to keep",
+        ),
+        (
+            "s.map(lambda t: t.isocalendar()[1])",
+            "s.dt.isocalendar().week",
+            "This calls isocalendar once per value.",
+        ),
+        (
+            "s.apply(lambda t: t.isocalendar().week)",
+            "s.dt.isocalendar().week",
+            "Call s.dt.isocalendar().week.",
+        ),
+        (
+            "s.map(lambda t: t.timestamp()).round()",
+            r#"((s - pd.Timestamp("1970-01-01")) / pd.Timedelta("1s")).round()"#,
+            "This calls timestamp once per value.",
+        ),
+        (
+            r#"df.index.map(lambda t: t.floor("h"))"#,
+            r#"df.index.floor("h")"#,
+            "Write df.index.floor(...) on",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    assert_manual(rule, "s.map(lambda t: t.toordinal())");
+    for line in [
+        r#"s.apply(lambda t: t.round("h"))"#,
+        "s.apply(lambda t: t.floor(t.freq))",
+        "s.apply(lambda t: t.replace(tzinfo=zone))",
+        "s.apply(lambda t: t.astimezone(tz=zone))",
+        "s.apply(lambda t: t.astimezone(zones[t.year]))",
+        "s.apply(lambda t: t.isocalendar()[0])",
+    ] {
+        assert_clean(rule, line);
+    }
+}

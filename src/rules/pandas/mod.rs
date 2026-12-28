@@ -5,6 +5,7 @@ pub mod apply_cast;
 pub mod apply_comparison;
 pub mod apply_condition;
 pub mod apply_date_expression;
+pub mod apply_date_method;
 pub mod apply_pd_series;
 
 use ruff_diagnostics::{Edit, Fix};
@@ -13,7 +14,7 @@ use ruff_python_ast::name::QualifiedName;
 use ruff_python_ast::token::{TokenKind, parenthesized_range};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
-    CmpOp, Expr, ExprAttribute, ExprCall, ExprLambda, ModModule, Operator, Stmt, UnaryOp,
+    Arguments, CmpOp, Expr, ExprAttribute, ExprCall, ExprLambda, ModModule, Operator, Stmt, UnaryOp,
 };
 use ruff_text_size::{Ranged, TextRange};
 
@@ -29,6 +30,7 @@ pub const RULES: &[&RuleMeta] = &[
     &apply_comparison::RULE,
     &apply_condition::RULE,
     &apply_date_expression::RULE,
+    &apply_date_method::RULE,
     &apply_pd_series::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
@@ -74,6 +76,7 @@ fn check_value_callback<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     apply_comparison::check(checker, &site);
     apply_condition::check(checker, &site);
     apply_date_expression::check(checker, &site);
+    apply_date_method::check(checker, &site);
 }
 
 #[inline]
@@ -200,6 +203,28 @@ impl<'a> ValueLambda<'a> {
         substitute(checker, self.body, |expr| {
             self.is_parameter(expr).then(|| column.to_string())
         })
+    }
+
+    /// The method and arguments when the body is `parameter.method(...)`.
+    pub fn method_call(&self) -> Option<(&'a str, &'a Arguments)> {
+        self.method_call_in(self.body)
+    }
+
+    pub fn method_call_in(&self, expr: &'a Expr) -> Option<(&'a str, &'a Arguments)> {
+        let Expr::Call(inner) = expr else {
+            return None;
+        };
+        let Expr::Attribute(attr) = inner.func.as_ref() else {
+            return None;
+        };
+        self.is_parameter(&attr.value)
+            .then_some((attr.attr.as_str(), &inner.arguments))
+    }
+
+    pub fn is_used_in_arguments(&self, arguments: &Arguments) -> bool {
+        arguments
+            .iter_source_order()
+            .any(|argument| self.mentions_parameter(argument.value()))
     }
 }
 
