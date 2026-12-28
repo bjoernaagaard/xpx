@@ -281,3 +281,19 @@ fn builtin_on_array() {
         .is_empty()
     );
 }
+
+#[test]
+fn char_module() {
+    let rule = "char-module";
+    for name in ["upper", "equal", "multiply", "partition"] {
+        rewrite(
+            rule,
+            &format!("np.char.{name}(x)"),
+            &format!("np.strings.{name}(x)"),
+        );
+    }
+    let source = "import numpy as np\nnp.char.upper(x)\nnp.char.split(x)\nother.char.upper(x)";
+    let diagnostics = check(rule, source);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(apply_fixes(source, &diagnostics, false).1, 0);
+}

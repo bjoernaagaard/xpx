@@ -8,6 +8,7 @@ pub mod array_truth_value;
 pub mod assert_on_arrays;
 pub mod axis_reduce_loop;
 pub mod builtin_on_array;
+pub mod char_module;
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
 };
@@ -28,9 +29,14 @@ pub const RULES: &[&RuleMeta] = &[
     &assert_on_arrays::RULE,
     &axis_reduce_loop::RULE,
     &builtin_on_array::RULE,
+    &char_module::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
+    "numpy/char-module",
+    FixSafety::Unsafe,
+    "numpy.strings was added in NumPy 2.0. Rewriting numpy.char breaks older installations.",
+)];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
@@ -120,7 +126,13 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 }
 
 #[inline]
-pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
+pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
+    if matches!(&*attr.value,Expr::Attribute(a) if a.attr.as_str()=="char")
+        && checker.is_rule_enabled(&char_module::RULE)
+    {
+        char_module::check(checker, attr);
+    }
+}
 
 // The semantic model records even unreachable wildcard imports. Only relax the
 // star guard when every module-level star must be in an unconditional dead branch.
