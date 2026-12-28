@@ -1,4 +1,5 @@
 mod bracket_doubling_loop;
+mod callable_metric;
 mod default_that_warns;
 mod dense_constraint_rows;
 mod deprecated_argument;
@@ -51,6 +52,7 @@ use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
     &bracket_doubling_loop::RULE,
+    &callable_metric::RULE,
     &default_that_warns::RULE,
     &dense_constraint_rows::RULE,
     &deprecated_argument::RULE,
@@ -467,6 +469,32 @@ fn replace_with_member(
     ))
 }
 
+// The metrics of scipy.spatial.distance that cdist and pdist also accept by name.
+fn is_named_metric(name: &str) -> bool {
+    matches!(
+        name,
+        "braycurtis"
+            | "canberra"
+            | "chebyshev"
+            | "cityblock"
+            | "correlation"
+            | "cosine"
+            | "dice"
+            | "euclidean"
+            | "hamming"
+            | "jaccard"
+            | "jensenshannon"
+            | "mahalanobis"
+            | "minkowski"
+            | "rogerstanimoto"
+            | "russellrao"
+            | "seuclidean"
+            | "sokalsneath"
+            | "sqeuclidean"
+            | "yule"
+    )
+}
+
 fn binary(expr: &Expr, op: ruff_python_ast::Operator) -> Option<(&Expr, &Expr)> {
     let Expr::BinOp(bin) = expr else {
         return None;
@@ -496,6 +524,11 @@ fn check_scipy_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if checker.in_loop() && checker.is_rule_enabled(&solve_in_loop::RULE) {
         solve_in_loop::check(checker, call, path);
+    }
+    if let ["spatial", "distance", function] = path
+        && checker.is_rule_enabled(&callable_metric::RULE)
+    {
+        callable_metric::check(checker, call, function);
     }
     let [module, member] = path else { return };
     if *module == "stats" && checker.is_rule_enabled(&ttest_constant_sample::RULE) {

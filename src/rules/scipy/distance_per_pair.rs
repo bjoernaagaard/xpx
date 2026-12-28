@@ -25,28 +25,8 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     let ["scipy", "spatial", "distance", metric] = name.segments() else {
         return;
     };
-    if !matches!(
-        *metric,
-        "braycurtis"
-            | "canberra"
-            | "chebyshev"
-            | "cityblock"
-            | "correlation"
-            | "cosine"
-            | "dice"
-            | "euclidean"
-            | "hamming"
-            | "jaccard"
-            | "jensenshannon"
-            | "mahalanobis"
-            | "minkowski"
-            | "rogerstanimoto"
-            | "russellrao"
-            | "seuclidean"
-            | "sokalsneath"
-            | "sqeuclidean"
-            | "yule"
-    ) || !checker.resolves_unambiguously_to_module(&call.func, "scipy")
+    if !super::is_named_metric(metric)
+        || !checker.resolves_unambiguously_to_module(&call.func, "scipy")
     {
         return;
     }

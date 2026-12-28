@@ -2253,3 +2253,47 @@ fn bracket_doubling_loops_need_a_sign_test_of_the_doubled_value() {
         assert_eq!(hits.len(), expected, "{body}");
     }
 }
+
+#[test]
+fn callable_metrics_become_names_and_keep_their_parameters() {
+    let imports = "import scipy as sp\nfrom scipy.spatial import distance\nfrom scipy.spatial.distance import cdist, cityblock, euclidean as euc, pdist";
+    for (before, after) in [
+        (
+            "D = cdist(X, Y, distance.euclidean)",
+            "D = cdist(X, Y, \"euclidean\")",
+        ),
+        (
+            "distance.pdist(X, metric=cityblock)",
+            "distance.pdist(X, metric=\"cityblock\")",
+        ),
+        ("pdist(X, cityblock)", "pdist(X, \"cityblock\")"),
+        ("cdist(X, Y, euc)", "cdist(X, Y, \"euclidean\")"),
+        (
+            "sp.spatial.distance.cdist(X, Y, sp.spatial.distance.mahalanobis, VI=VI)",
+            "sp.spatial.distance.cdist(X, Y, \"mahalanobis\", VI=VI)",
+        ),
+        (
+            "cdist(X, Y, distance.cosine, out=d['a'])",
+            "cdist(X, Y, 'cosine', out=d['a'])",
+        ),
+    ] {
+        scipy_rewrite("callable-metric", imports, before, after);
+    }
+    for clean in [
+        "cdist(X, Y, 'euclidean')",
+        "cdist(X, distance.euclidean)",
+        "cdist(X, *rest, distance.euclidean)",
+        "pdist(X, None, distance.euclidean)",
+        "cdist(X, Y, distance.directed_hausdorff)",
+        "cdist(X, Y, lambda u, v: distance.euclidean(u, v))",
+        "other.cdist(X, Y, distance.euclidean)",
+        "def f(cityblock):\n    return cdist(X, Y, cityblock)",
+    ] {
+        let source = format!("{imports}\n{clean}\n");
+        assert!(scipy_rule("callable-metric", &source).is_empty(), "{clean}");
+    }
+    let source = format!("{imports}\ns = f\"{{cdist(X, Y, cityblock)}}\"\n");
+    let hits = scipy_rule("callable-metric", &source);
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].fix.is_none());
+}
