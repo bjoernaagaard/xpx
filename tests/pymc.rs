@@ -110,3 +110,25 @@ ok = pm.Data("z", z_train)
     assert!(fixed.contains(r#"x = pm.Data("x", X_train)"#));
     assert!(fixed.contains(r#"y = pm.Data("y", y_train)"#));
 }
+
+#[test]
+fn removed_sd_parameter_rewrites_safely_and_skips_sigma_conflict() {
+    let source = r#"import pymc as pm
+from pymc import HalfNormal
+from other import Normal as OtherNormal
+
+a = pm.Normal("beta", mu=0.0, sd=1.0)
+b = HalfNormal("noise", sd=1.0)
+c = pm.Normal("both", mu=0.0, sd=1.0, sigma=2.0)
+d = OtherNormal("x", sd=1.0)
+ok = pm.Normal("ok", mu=0.0, sigma=1.0)
+"#;
+    let diags = check("removed-sd-parameter", source);
+    assert_eq!(diags.len(), 2);
+
+    let (fixed, count) = apply_fixes(source, &diags, false);
+    assert_eq!(count, 2);
+    assert!(fixed.contains(r#"a = pm.Normal("beta", mu=0.0, sigma=1.0)"#));
+    assert!(fixed.contains(r#"b = HalfNormal("noise", sigma=1.0)"#));
+    assert!(check("removed-sd-parameter", &fixed).is_empty());
+}

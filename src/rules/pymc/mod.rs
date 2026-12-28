@@ -2,6 +2,7 @@ pub mod deprecated_nuts_sampler_kwargs;
 pub mod deprecated_return_inferencedata_false;
 pub mod deprecated_root_namespace;
 pub mod removed_data_container;
+pub mod removed_sd_parameter;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -13,6 +14,7 @@ pub const RULES: &[&RuleMeta] = &[
     &deprecated_return_inferencedata_false::RULE,
     &deprecated_root_namespace::RULE,
     &removed_data_container::RULE,
+    &removed_sd_parameter::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
@@ -51,6 +53,23 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             | "sample_smc"
             | "find_MAP" => {
                 deprecated_return_inferencedata_false::check(checker, call);
+            }
+            "Normal"
+            | "HalfNormal"
+            | "LogNormal"
+            | "Lognormal"
+            | "StudentT"
+            | "TruncatedNormal"
+            | "ZeroSumNormal"
+            | "GaussianRandomWalk"
+            | "MvGaussianRandomWalk"
+            | "AR"
+            | "SkewNormal"
+            | "LogitNormal"
+            | "ExGaussian"
+            | "Rice"
+            | "InverseGaussian" => {
+                removed_sd_parameter::check(checker, call);
             }
             _ => {}
         }
