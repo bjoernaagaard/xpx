@@ -247,25 +247,95 @@ fn is_pipeline(name: &str) -> bool {
     )
 }
 
-// A conflicting binding makes it unsafe to introduce a bare name.
-fn needs_import(checker: &Checker<'_>, module: &str, name: &str) -> Option<bool> {
+fn is_unconditional_in_scope(
+    checker: &Checker<'_>,
+    scope: ruff_python_semantic::ScopeId,
+    stmt: &Stmt,
+) -> bool {
+    match &checker.semantic().scopes[scope].kind {
+        ruff_python_semantic::ScopeKind::Module => checker
+            .module_body()
+            .iter()
+            .any(|s| s.range() == stmt.range()),
+        ruff_python_semantic::ScopeKind::Function(f) => {
+            f.body.iter().any(|s| s.range() == stmt.range())
+        }
+        ruff_python_semantic::ScopeKind::Class(c) => {
+            c.body.iter().any(|s| s.range() == stmt.range())
+        }
+        _ => false,
+    }
+}
+
+fn import_edit_fits(
+    checker: &Checker<'_>,
+    scope_id: ruff_python_semantic::ScopeId,
+    at: ruff_text_size::TextSize,
+    edit: &Edit,
+) -> bool {
+    !matches!(
+        checker.semantic().scopes[scope_id].kind,
+        ruff_python_semantic::ScopeKind::Module | ruff_python_semantic::ScopeKind::Class(_)
+    ) || edit.start() <= at
+}
+
+// A conflicting, conditional, or late binding makes it unsafe to introduce a bare name.
+fn needs_import_in_scope(
+    checker: &Checker<'_>,
+    scope_id: ruff_python_semantic::ScopeId,
+    at: ruff_text_size::TextSize,
+    module: &str,
+    name: &str,
+) -> Option<bool> {
     let semantic = checker.semantic();
     if semantic
-        .current_scopes()
-        .any(ruff_python_semantic::Scope::uses_star_imports)
+        .scopes
+        .ancestor_ids(scope_id)
+        .any(|id| semantic.scopes[id].uses_star_imports())
     {
         return None;
     }
-    let Some(id) = semantic.lookup_symbol(name).binding_id() else {
+    let Some(id) = semantic
+        .lookup_symbol_in_scope(name, scope_id, false)
+        .binding_id()
+    else {
         return Some(true);
     };
-    let binding = semantic.binding(id);
-    let import = binding.as_any_import()?;
-    let (member, path) = import.qualified_name().segments().split_last()?;
-    (*member == name
-        && path.iter().copied().eq(module.split('.'))
-        && semantic.scopes[binding.scope].get_all(name).count() == 1)
+    let scope = semantic.binding(id).scope;
+    let in_class_body = matches!(
+        semantic.scopes[scope_id].kind,
+        ruff_python_semantic::ScopeKind::Class(_)
+    );
+    let runs_later =
+        |start: ruff_text_size::TextSize| (scope == scope_id || in_class_body) && start > at;
+    semantic.scopes[scope]
+        .get_all(name)
+        .all(|id| {
+            let binding = semantic.binding(id);
+            semantic.rebinding_scopes(id).is_none()
+                && !runs_later(binding.start())
+                && binding
+                    .statement(semantic)
+                    .is_some_and(|stmt| is_unconditional_in_scope(checker, scope, stmt))
+                && binding.as_any_import().is_some_and(|import| {
+                    import
+                        .qualified_name()
+                        .segments()
+                        .iter()
+                        .copied()
+                        .eq(module.split('.').chain([name]))
+                })
+        })
         .then_some(false)
+}
+
+fn needs_import(
+    checker: &Checker<'_>,
+    at: ruff_text_size::TextSize,
+    module: &str,
+    name: &str,
+) -> Option<bool> {
+    needs_import_in_scope(checker, checker.semantic().scope_id, at, module, name)
 }
 
 fn positive_decimal(checker: &Checker<'_>, expr: &Expr) -> bool {

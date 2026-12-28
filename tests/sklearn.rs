@@ -1718,3 +1718,51 @@ def other(vectorizer):
     assert!(out.contains("Z = vectorizer.fit(docs).transform(test)"));
     assert_eq!(marked(rule, &out), ["vectorizer.fit(docs)"]);
 }
+
+#[test]
+fn audit8c_sklearn_regressions() {
+    // 1. Multiline parenthesized alias in Imputer import split stays valid Python.
+    let multiline_import = "\
+from sklearn.preprocessing import (
+    Imputer,
+    StandardScaler as
+    SS,
+)
+";
+    let out = fixed("removed-in-sklearn", multiline_import);
+    assert!(out.contains("from sklearn.impute import SimpleImputer as Imputer"));
+    assert!(out.contains("from sklearn.preprocessing import StandardScaler as SS"));
+    assert!(ruff_python_parser::parse_module(&out).is_ok());
+
+    // 2. Trailing semicolon on scaled target assignment withholds unsafe deletion.
+    let semi = "\
+import numpy as np
+from sklearn.linear_model import Ridge
+y_log = np.log1p(y);
+Ridge().fit(X, y_log)
+";
+    assert_eq!(
+        marked("scaled-target-without-inverse", semi),
+        ["y_log = np.log1p(y)"]
+    );
+    assert_eq!(fixed("scaled-target-without-inverse", semi), semi);
+
+    // 3. Conditional / late imports in eager scope do not emit NameError fixes.
+    let conditional = "\
+from typing import TYPE_CHECKING
+from sklearn.linear_model import LogisticRegression
+if TYPE_CHECKING:
+    import numpy as np
+model = LogisticRegression(penalty=None)
+";
+    let cond_out = fixed("removed-in-sklearn", conditional);
+    assert_eq!(cond_out, conditional);
+
+    let late_from = "\
+import sklearn.preprocessing
+imp = sklearn.preprocessing.Imputer()
+from sklearn.impute import KNNImputer
+";
+    let late_out = fixed("removed-in-sklearn", late_from);
+    assert_eq!(late_out, late_from);
+}

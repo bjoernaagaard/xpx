@@ -76,6 +76,9 @@ fn with_colons(checker: &Checker<'_>, levels: &ExprTuple) -> Option<String> {
         }
         if let Some(call) = slice_call(checker, level) {
             let range = range_in_parent(checker, level, levels.into());
+            if has_comment(checker, range) {
+                return None;
+            }
             source.push_str(checker.slice(TextRange::new(position, range.start())));
             source.push_str(&colon_form(checker, call)?);
             position = range.end();

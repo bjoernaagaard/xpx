@@ -1,10 +1,10 @@
-use ruff_python_ast::{Expr, ExprCall};
+use ruff_python_ast::{Expr, ExprCall, FStringPartRef, InterpolatedStringElement, StringFlags};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{append_argument, lists_every_argument, substitute};
+use super::{append_argument, lists_every_argument};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/str-replace-regex-default",
@@ -47,22 +47,47 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 /// Returns `true` for a text whose source has regular expression syntax that is unlikely in plain
 /// text. `"."`, `"$"` and `"("` can be plain text.
 fn is_regular_expression<'a>(checker: &Checker<'a>, pattern: &'a Expr) -> bool {
-    // The code inside `{}` of an f-string is not a part of the pattern.
-    let source = match pattern {
-        Expr::StringLiteral(_) => checker.slice(pattern).to_string(),
-        Expr::FString(_) => {
-            substitute(checker, pattern, |inner| {
-                (!inner.is_f_string_expr()).then(String::new)
-            })
-            .0
+    let mut text = String::new();
+    match pattern {
+        Expr::StringLiteral(literal) => {
+            for part in &literal.value {
+                text.push_str(literal_content(checker.slice(part), part.flags));
+            }
+        }
+        Expr::FString(fstring) => {
+            for part in &fstring.value {
+                match part {
+                    FStringPartRef::Literal(part) => {
+                        text.push_str(literal_content(checker.slice(part), part.flags));
+                    }
+                    FStringPartRef::FString(fpart) => {
+                        for element in &fpart.elements {
+                            match element {
+                                InterpolatedStringElement::Literal(lit) => {
+                                    text.push_str(checker.slice(lit));
+                                }
+                                InterpolatedStringElement::Interpolation(_) => {
+                                    text.push_str("{}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         _ => return false,
-    };
-    let text = source
-        .trim_start_matches(|character: char| character.is_ascii_alphabetic())
-        .trim_matches(['"', '\'']);
+    }
     let is_anchored = text.strip_prefix('^').is_some_and(|rest| !rest.is_empty());
-    is_anchored || has_class_or_repeat(text) || has_character_set(text) || has_choice(text)
+    is_anchored || has_class_or_repeat(&text) || has_character_set(&text) || has_choice(&text)
+}
+
+/// Strip the exact string prefix and quote delimiters from one literal part.
+fn literal_content(raw: &str, flags: impl StringFlags) -> &str {
+    let quote_len = if flags.is_triple_quoted() { 3 } else { 1 };
+    let after_prefix = raw.trim_start_matches(|character: char| character.is_ascii_alphabetic());
+    after_prefix
+        .get(quote_len..after_prefix.len().saturating_sub(quote_len))
+        .unwrap_or("")
 }
 
 /// `\d`, `\W` or `\b`, or a `.`, set or group before `*` or `+`.
@@ -78,8 +103,22 @@ fn has_class_or_repeat(text: &str) -> bool {
 
 /// `[abc]`, with at least one character inside.
 fn has_character_set(text: &str) -> bool {
-    text.match_indices('[')
-        .any(|(index, _)| text[index + 1..].find(']').is_some_and(|length| length > 0))
+    let mut open = None;
+    for (index, byte) in text.bytes().enumerate() {
+        match byte {
+            b'[' => {
+                open = open.or(Some(index));
+            }
+            b']' => {
+                if open.is_some_and(|start| index > start + 1) {
+                    return true;
+                }
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// `a|b`, a pipe between two word characters.

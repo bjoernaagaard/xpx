@@ -179,7 +179,12 @@ fn calibrate(checker: &Checker<'_>, call: &ExprCall) -> Option<Fix> {
     if has_trivia(checker, call) || !call.arguments.args.is_empty() {
         return None;
     }
-    let imports = import_member(checker, "sklearn.calibration", "CalibratedClassifierCV")?;
+    let imports = import_member(
+        checker,
+        "sklearn.calibration",
+        "CalibratedClassifierCV",
+        call.start(),
+    )?;
     let kept = call
         .arguments
         .keywords
@@ -330,7 +335,7 @@ fn passive_fix(checker: &Checker<'_>, call: &ExprCall, new: &str, params: &str) 
             [append],
         ));
     }
-    let import = import_member(checker, "sklearn.linear_model", new)?;
+    let import = import_member(checker, "sklearn.linear_model", new, call.start())?;
     Some(Fix::unsafe_edits(
         Edit::range_replacement(new.into(), call.func.range()),
         import.chain([append]),

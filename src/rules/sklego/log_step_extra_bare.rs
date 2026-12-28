@@ -2,7 +2,7 @@ use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_text_size::Ranged;
 
-use super::{imported_name, needs_import};
+use super::{import_edit_fits, imported_name, needs_import};
 use crate::checker::Checker;
 use crate::edits::ensure_from_import;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
@@ -60,12 +60,14 @@ fn replace(checker: &Checker<'_>, call: &ExprCall) -> Option<Fix> {
     let range = match call.func.as_ref() {
         Expr::Attribute(a) => a.attr.range(),
         Expr::Name(n) => {
-            if needs_import(checker, "sklego.pandas_utils", "log_step")? {
-                edits.extend(ensure_from_import(
-                    checker,
-                    "sklego.pandas_utils",
-                    "log_step",
-                ));
+            if needs_import(checker, call.start(), "sklego.pandas_utils", "log_step")? {
+                let edit = ensure_from_import(checker, "sklego.pandas_utils", "log_step");
+                if let Some(ref e) = edit
+                    && !import_edit_fits(checker, checker.semantic().scope_id, call.start(), e)
+                {
+                    return None;
+                }
+                edits.extend(edit);
             }
             n.range()
         }

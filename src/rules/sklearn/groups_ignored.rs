@@ -80,7 +80,12 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let fix = edit.and_then(|e| {
         Some(Fix::unsafe_edits(
             e,
-            import_member(checker, "sklearn.model_selection", "GroupKFold")?,
+            import_member(
+                checker,
+                "sklearn.model_selection",
+                "GroupKFold",
+                call.start(),
+            )?,
         ))
     });
     checker.report_full(

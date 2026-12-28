@@ -120,7 +120,12 @@ fn merge(checker: &Checker<'_>, call: &ExprCall, next: &Stmt) -> Option<Fix> {
     );
     let results =
         format!(r#"{left}, {right} = scores["test_{one}"]{post1}, scores["test_{two}"]{post2}"#);
-    let import = import_member(checker, "sklearn.model_selection", "cross_validate")?;
+    let import = import_member(
+        checker,
+        "sklearn.model_selection",
+        "cross_validate",
+        a.start(),
+    )?;
     Some(Fix::unsafe_edits(
         Edit::range_replacement(combined, a.range()),
         import.chain([Edit::range_replacement(results, b.range())]),

@@ -161,7 +161,7 @@ fn pipeline(
     } else {
         "sklearn.pipeline"
     };
-    let import = import_member(checker, module, "make_pipeline")?;
+    let import = import_member(checker, module, "make_pipeline", fit.start())?;
     let pipe = format!(
         "make_pipeline({}, {})",
         checker.slice(&*method.value),

@@ -116,13 +116,17 @@ fn move_remover(checker: &mut Checker<'_>, import: &StmtImportFrom, name: &Ident
         None
     } else {
         // Keep the imports in the same suite, including a one-line if or def.
+        let format_alias = |alias: &ruff_python_ast::Alias| match &alias.asname {
+            Some(asname) => format!("{} as {asname}", alias.name),
+            None => alias.name.to_string(),
+        };
         let mut original = Vec::new();
         let mut moved = Vec::new();
         for alias in &import.names {
             if alias.name.as_str() == "OutlierRemover" {
-                moved.push(checker.slice(alias));
+                moved.push(format_alias(alias));
             } else {
-                original.push(checker.slice(alias));
+                original.push(format_alias(alias));
             }
         }
         let mut text = String::new();

@@ -3,11 +3,12 @@ use std::cell::Cell;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Expr, ExprCall};
+use ruff_python_semantic::ScopeId;
 use ruff_text_size::Ranged;
 
 use super::{
-    argument_text, fit_receiver, has_unpacking, imported_name, is_pipeline, model_name,
-    needs_import,
+    argument_text, fit_receiver, has_unpacking, import_edit_fits, imported_name, is_pipeline,
+    model_name, needs_import_in_scope,
 };
 use crate::checker::Checker;
 use crate::edits::insert_import_statement;
@@ -24,19 +25,32 @@ pub static RULE: RuleMeta = RuleMeta {
 
 pub fn check<'a>(checker: &mut Checker<'a>, call: &ExprCall, receiver: &'a Expr) {
     let found = Cell::new(None);
-    let inspect = |expr: &Expr| {
-        let Some((name, fix)) = selector(checker, expr) else {
-            return false;
-        };
-        // An edit to one of several possible assignments would leave the others broken.
-        let multiple = found.take().is_some();
-        found.set(Some((name, if multiple { None } else { fix })));
-        true
+    let checker_ref: &Checker<'a> = checker;
+    let inspect = |scope_id: ScopeId| {
+        let found = &found;
+        move |expr: &Expr| {
+            let Some((name, fix)) = selector(checker_ref, expr, scope_id) else {
+                return false;
+            };
+            // An edit to one of several possible assignments would leave the others broken.
+            let multiple = found.take().is_some();
+            found.set(Some((name, if multiple { None } else { fix })));
+            true
+        }
     };
+    let binding_scope = |expr: &Expr| {
+        expr.as_name_expr()
+            .and_then(|name| checker_ref.semantic().resolve_name(name))
+            .map_or(checker_ref.semantic().scope_id, |id| {
+                checker_ref.semantic().binding(id).scope
+            })
+    };
+    let current_scope = checker_ref.semantic().scope_id;
     let matches = if let Some(pipeline) = fit_receiver(receiver) {
-        checker.all_assignments_match(pipeline, inspect)
+        checker_ref.all_assignments_match(pipeline, inspect(binding_scope(pipeline)))
     } else {
-        inspect(receiver) || checker.all_assignments_match(receiver, inspect)
+        inspect(current_scope)(receiver)
+            || checker_ref.all_assignments_match(receiver, inspect(binding_scope(receiver)))
     };
     if matches && let Some((name, fix)) = found.into_inner() {
         let message = format!(
@@ -46,7 +60,11 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &ExprCall, receiver: &'a Expr)
     }
 }
 
-fn selector(checker: &Checker<'_>, expr: &Expr) -> Option<(&'static str, Option<Fix>)> {
+fn selector(
+    checker: &Checker<'_>,
+    expr: &Expr,
+    scope_id: ScopeId,
+) -> Option<(&'static str, Option<Fix>)> {
     let pipeline = expr.as_call_expr()?;
     if !is_pipeline(model_name(checker, pipeline)?) {
         return None;
@@ -61,19 +79,25 @@ fn selector(checker: &Checker<'_>, expr: &Expr) -> Option<(&'static str, Option<
             Some("PandasTypeSelector") => "PandasTypeSelector",
             _ => return false,
         };
-        found = Some((name, replace(checker, step, name)));
+        found = Some((name, replace(checker, step, name, scope_id)));
         true
     });
     found
 }
 
-fn replace(checker: &Checker<'_>, step: &ExprCall, name: &str) -> Option<Fix> {
+fn replace(checker: &Checker<'_>, step: &ExprCall, name: &str, scope_id: ScopeId) -> Option<Fix> {
     let args = &step.arguments;
     if checker.indexer().comment_ranges().intersects(step.range()) || has_unpacking(args) {
         return None;
     }
     let mut imports = Vec::new();
-    if needs_import(checker, "sklearn.compose", "ColumnTransformer")? {
+    if needs_import_in_scope(
+        checker,
+        scope_id,
+        step.start(),
+        "sklearn.compose",
+        "ColumnTransformer",
+    )? {
         imports.push("ColumnTransformer");
     }
     let replacement = match name {
@@ -89,7 +113,13 @@ fn replace(checker: &Checker<'_>, step: &ExprCall, name: &str) -> Option<Fix> {
             }
         }
         "TypeSelector" | "PandasTypeSelector" => {
-            if needs_import(checker, "sklearn.compose", "make_column_selector")? {
+            if needs_import_in_scope(
+                checker,
+                scope_id,
+                step.start(),
+                "sklearn.compose",
+                "make_column_selector",
+            )? {
                 imports.push("make_column_selector");
             }
             let mut options = Vec::new();
@@ -114,6 +144,11 @@ fn replace(checker: &Checker<'_>, step: &ExprCall, name: &str) -> Option<Fix> {
             &format!("from sklearn.compose import {}", imports.join(", ")),
         )
     });
+    if let Some(ref edit) = import
+        && !import_edit_fits(checker, scope_id, step.start(), edit)
+    {
+        return None;
+    }
     Some(Fix::unsafe_edits(
         Edit::range_replacement(replacement, step.range()),
         import,

@@ -233,10 +233,16 @@ fn imputer_import(checker: &Checker<'_>, import: &StmtImportFrom) -> Option<Fix>
         .names
         .iter()
         .filter(|a| a.name.as_str() != "Imputer")
-        .map(|a| checker.slice(a))
+        .map(|a| match &a.asname {
+            Some(asname) => format!("{} as {asname}", a.name),
+            None => a.name.to_string(),
+        })
         .collect();
     if !kept.is_empty() {
-        let indent = ruff_python_trivia::indentation_at_offset(import.start(), checker.source())?;
+        let indent = crate::rules::arch::own_line_indentation(
+            checker,
+            checker.semantic().current_statement(),
+        )?;
         replacement.push_str(checker.stylist().line_ending().as_str());
         replacement.push_str(indent);
         replacement.push_str("from sklearn.preprocessing import ");
@@ -378,8 +384,8 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         match qualified.segments() {
             ["sklearn", "datasets", "load_boston"] => checker.report(&RULE, call.range(), BOSTON),
             ["sklearn", "preprocessing", "Imputer"] => {
-                let fix =
-                    import_member(checker, "sklearn.impute", "SimpleImputer").map(|imports| {
+                let fix = import_member(checker, "sklearn.impute", "SimpleImputer", call.start())
+                    .map(|imports| {
                         Fix::unsafe_edits(
                             Edit::range_replacement("SimpleImputer".into(), call.func.range()),
                             imports,
@@ -753,7 +759,7 @@ fn wrap(
     module: &str,
     wrapper: &str,
 ) -> Option<Fix> {
-    let imports = import_member(checker, module, wrapper)?;
+    let imports = import_member(checker, module, wrapper, range.start())?;
     Some(Fix::unsafe_edits(
         drop,
         [

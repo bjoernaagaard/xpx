@@ -157,7 +157,7 @@ fn pipeline(checker: &Checker<'_>, cv: &ExprCall, step: &Expr, input: &Expr) -> 
     } else {
         lines
     };
-    let import = import_member(checker, "sklearn.pipeline", "make_pipeline")?;
+    let import = import_member(checker, "sklearn.pipeline", "make_pipeline", stmt.start())?;
     let pipe = format!(
         "make_pipeline({}, {})",
         checker.slice(step),

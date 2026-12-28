@@ -6,7 +6,7 @@ use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
     is_dict_name, is_integer_literal, is_repeatable_receiver, method_without_arguments,
-    range_in_parent, replacement, single_index,
+    parenthesized_if_multiline, range_in_parent, replacement, single_index,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -73,7 +73,11 @@ fn loc_target(checker: &Checker<'_>, write: &ExprSubscript, owner: &Expr) -> Opt
     {
         return None;
     }
-    let frame = checker.slice(range_in_parent(checker, frame, owner.into()));
+    let frame = parenthesized_if_multiline(
+        checker,
+        frame,
+        range_in_parent(checker, frame, owner.into()),
+    );
     Some(format!(
         "{frame}.loc[{frame}.index[{}], {}]",
         checker.slice(write.slice.as_ref()),

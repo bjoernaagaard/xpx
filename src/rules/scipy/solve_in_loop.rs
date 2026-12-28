@@ -68,22 +68,19 @@ fn loop_anchor<'a>(checker: &Checker<'a>, matrix: &Expr) -> Option<&'a Stmt> {
         .take_while(|s| !matches!(s, Stmt::FunctionDef(_) | Stmt::ClassDef(_)))
         .filter(|s| matches!(s, Stmt::For(_) | Stmt::While(_)))
         .last();
-    if let Some(stmt) = outer {
-        if any_over_stmt(stmt, |e| {
-            let writes = match e {
-                Expr::Name(n) => n.ctx.is_store(),
-                Expr::Attribute(a) => a.ctx.is_store(),
-                Expr::Subscript(s) => s.ctx.is_store(),
-                _ => false,
-            };
-            writes && any_over_expr(e, |target| super::same(target, matrix))
-        }) {
-            return None;
-        }
-        Some(stmt)
-    } else {
-        comprehension.then(|| semantic.current_statement())
+    let anchor = outer.or_else(|| comprehension.then(|| semantic.current_statement()))?;
+    if any_over_stmt(anchor, |e| {
+        let writes = match e {
+            Expr::Name(n) => n.ctx.is_store(),
+            Expr::Attribute(a) => a.ctx.is_store(),
+            Expr::Subscript(s) => s.ctx.is_store(),
+            _ => false,
+        };
+        writes && any_over_expr(e, |target| super::same(target, matrix))
+    }) {
+        return None;
     }
+    Some(anchor)
 }
 
 fn factor_once(

@@ -2444,3 +2444,12 @@ fn factorial_ratios_become_comb_in_all_four_orders() {
         assert!(hits[0].message.ends_with("comb(n, k)."));
     }
 }
+
+#[test]
+fn audit8c_scipy_solve_in_loop_walrus_comprehension() {
+    let source = "\
+from scipy import linalg
+results = [linalg.solve(A := make_matrix(), b) for b in rhs_list]
+";
+    assert!(scipy_rule("solve-in-loop", source).is_empty());
+}

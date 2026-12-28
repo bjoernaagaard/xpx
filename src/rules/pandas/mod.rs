@@ -1571,23 +1571,35 @@ pub fn replacement(checker: &Checker<'_>, range: TextRange, text: String) -> Opt
     if has_comment(checker, range) {
         return None;
     }
-    let idx = usize::from(range.start());
-    let prev_ident = idx > 0
-        && checker
-            .source()
-            .as_bytes()
-            .get(idx - 1)
-            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
-    let next_ident = text
-        .as_bytes()
-        .first()
-        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
-    let text = if prev_ident && next_ident {
-        format!(" {text}")
-    } else {
-        text
-    };
+    let text = pad_adjacent_identifiers(checker.source(), range, text);
     Some(Fix::unsafe_edit(Edit::range_replacement(text, range)))
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn pad_adjacent_identifiers(source: &str, range: TextRange, mut text: String) -> String {
+    let start = usize::from(range.start());
+    let prev_ident = start > 0
+        && source
+            .as_bytes()
+            .get(start - 1)
+            .is_some_and(|&b| is_ident_byte(b));
+    let first_ident = text.as_bytes().first().is_some_and(|&b| is_ident_byte(b));
+    if prev_ident && first_ident {
+        text.insert(0, ' ');
+    }
+    let end = usize::from(range.end());
+    let last_ident = text.as_bytes().last().is_some_and(|&b| is_ident_byte(b));
+    let next_ident = source
+        .as_bytes()
+        .get(end)
+        .is_some_and(|&b| is_ident_byte(b));
+    if last_ident && next_ident {
+        text.push(' ');
+    }
+    text
 }
 
 /// An unsafe fix that writes `code` in place of `method` and everything after it up to `end`, as in
@@ -1611,8 +1623,10 @@ pub fn chain_edit(
     code: String,
 ) -> Option<Edit> {
     let range = TextRange::new(method.attr.start(), end);
-    (has_balanced_brackets(checker, range) && !has_comment(checker, range))
-        .then(|| Edit::range_replacement(code, range))
+    (has_balanced_brackets(checker, range) && !has_comment(checker, range)).then(|| {
+        let code = pad_adjacent_identifiers(checker.source(), range, code);
+        Edit::range_replacement(code, range)
+    })
 }
 
 /// Returns `false` if `range` closes a bracket that it does not open.
@@ -1839,10 +1853,8 @@ pub fn report_rewrite(
     let fix = rewrite
         .filter(|_| !has_comment(checker, replaced))
         .map(|rewrite| {
-            Fix::unsafe_edits(
-                Edit::range_replacement(rewrite.text, call.range()),
-                rewrite.import,
-            )
+            let text = pad_adjacent_identifiers(checker.source(), call.range(), rewrite.text);
+            Fix::unsafe_edits(Edit::range_replacement(text, call.range()), rewrite.import)
         });
     checker.report_full(rule, rule.severity, call.range(), message, fix);
 }
@@ -2033,6 +2045,17 @@ fn has_bare_line_break(checker: &Checker<'_>, expr: &Expr) -> bool {
         }
     }
     false
+}
+
+/// Source text for `range`, parenthesized if `expr` has a bare line break not already enclosed by
+/// parentheses in `range`.
+pub fn parenthesized_if_multiline(checker: &Checker<'_>, expr: &Expr, range: TextRange) -> String {
+    let text = checker.slice(range);
+    if has_bare_line_break(checker, expr) && range == expr.range() {
+        format!("({text})")
+    } else {
+        text.to_string()
+    }
 }
 
 /// Source of `expr` with every outermost node that `replacement` maps to a text replaced, and the

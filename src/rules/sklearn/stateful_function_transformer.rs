@@ -44,7 +44,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         && !checker.indexer().comment_ranges().intersects(call.range())
     {
         scaler(checker, lambda).and_then(|name| {
-            let import = import_member(checker, "sklearn.preprocessing", name)?;
+            let import = import_member(checker, "sklearn.preprocessing", name, call.start())?;
             Some(Fix::unsafe_edits(
                 Edit::range_replacement(format!("{name}()"), call.range()),
                 import,

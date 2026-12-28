@@ -484,10 +484,31 @@ fn single_use(checker: &Checker<'_>, name: &str) -> bool {
     })
 }
 
+fn is_unconditional_in_scope(
+    checker: &Checker<'_>,
+    scope: ruff_python_semantic::ScopeId,
+    stmt: &Stmt,
+) -> bool {
+    match &checker.semantic().scopes[scope].kind {
+        ruff_python_semantic::ScopeKind::Module => checker
+            .module_body()
+            .iter()
+            .any(|s| s.range() == stmt.range()),
+        ruff_python_semantic::ScopeKind::Function(f) => {
+            f.body.iter().any(|s| s.range() == stmt.range())
+        }
+        ruff_python_semantic::ScopeKind::Class(c) => {
+            c.body.iter().any(|s| s.range() == stmt.range())
+        }
+        _ => false,
+    }
+}
+
 fn import_member(
     checker: &Checker<'_>,
     module: &str,
     name: &str,
+    at: ruff_text_size::TextSize,
 ) -> Option<std::option::IntoIter<ruff_diagnostics::Edit>> {
     let semantic = checker.semantic();
     if semantic
@@ -496,17 +517,44 @@ fn import_member(
     {
         return None;
     }
+    let in_eager_scope = matches!(
+        semantic.current_scope().kind,
+        ruff_python_semantic::ScopeKind::Module | ruff_python_semantic::ScopeKind::Class(_)
+    );
+    let in_class_body = matches!(
+        semantic.current_scope().kind,
+        ruff_python_semantic::ScopeKind::Class(_)
+    );
     if let Some(id) = semantic.lookup_symbol(name).binding_id() {
-        let binding = semantic.binding(id);
-        let import = binding.as_any_import()?;
-        let qualified = import.qualified_name();
-        let (last, path) = qualified.segments().split_last()?;
-        return (*last == name
-            && path.iter().copied().eq(module.split('.'))
-            && semantic.scopes[binding.scope].get_all(name).count() == 1)
+        let scope = semantic.binding(id).scope;
+        let runs_later = |start: ruff_text_size::TextSize| {
+            (scope == semantic.scope_id || in_class_body) && start > at
+        };
+        return semantic.scopes[scope]
+            .get_all(name)
+            .all(|id| {
+                let binding = semantic.binding(id);
+                semantic.rebinding_scopes(id).is_none()
+                    && !runs_later(binding.start())
+                    && binding
+                        .statement(semantic)
+                        .is_some_and(|stmt| is_unconditional_in_scope(checker, scope, stmt))
+                    && binding.as_any_import().is_some_and(|import| {
+                        import
+                            .qualified_name()
+                            .segments()
+                            .iter()
+                            .copied()
+                            .eq(module.split('.').chain([name]))
+                    })
+            })
             .then_some(None.into_iter());
     }
-    Some(crate::edits::ensure_from_import(checker, module, name).into_iter())
+    let edit = crate::edits::ensure_from_import(checker, module, name);
+    if in_eager_scope && edit.as_ref().is_some_and(|e| e.start() > at) {
+        return None;
+    }
+    Some(edit.into_iter())
 }
 
 fn has_unpacking(call: &ExprCall) -> bool {
@@ -696,17 +744,51 @@ fn compatibility(checker: &Checker<'_>, exceptions: &[&str], bare: bool) -> bool
 
 fn no_penalty(checker: &Checker<'_>, kw: &Keyword) -> Option<Fix> {
     let semantic = checker.semantic();
-    if let Some(id) = semantic.lookup_symbol("np").binding_id() {
-        let binding = semantic.binding(id);
-        if binding.as_any_import()?.qualified_name().segments() != ["numpy"]
-            || semantic.scopes[binding.scope].get_all("np").count() != 1
-        {
+    if semantic
+        .current_scopes()
+        .any(ruff_python_semantic::Scope::uses_star_imports)
+    {
+        return None;
+    }
+    let at = kw.start();
+    let in_eager_scope = matches!(
+        semantic.current_scope().kind,
+        ruff_python_semantic::ScopeKind::Module | ruff_python_semantic::ScopeKind::Class(_)
+    );
+    let in_class_body = matches!(
+        semantic.current_scope().kind,
+        ruff_python_semantic::ScopeKind::Class(_)
+    );
+    let import = if let Some(id) = semantic.lookup_symbol("np").binding_id() {
+        let scope = semantic.binding(id).scope;
+        let runs_later = |start: ruff_text_size::TextSize| {
+            (scope == semantic.scope_id || in_class_body) && start > at
+        };
+        let valid = semantic.scopes[scope].get_all("np").all(|id| {
+            let binding = semantic.binding(id);
+            semantic.rebinding_scopes(id).is_none()
+                && !runs_later(binding.start())
+                && binding
+                    .statement(semantic)
+                    .is_some_and(|stmt| is_unconditional_in_scope(checker, scope, stmt))
+                && binding
+                    .as_any_import()
+                    .is_some_and(|import| import.qualified_name().segments() == ["numpy"])
+        });
+        if !valid {
             return None;
         }
-    }
+        None
+    } else {
+        let edit = ensure_import(checker, "numpy", Some("np"));
+        if in_eager_scope && edit.as_ref().is_some_and(|e| e.start() > at) {
+            return None;
+        }
+        edit
+    };
     Some(Fix::unsafe_edits(
         Edit::range_replacement("C=np.inf".into(), kw.range()),
-        ensure_import(checker, "numpy", Some("np")),
+        import,
     ))
 }
 

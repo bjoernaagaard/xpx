@@ -673,3 +673,48 @@ def shadow(Zero):
         )
     );
 }
+
+#[test]
+fn audit8c_sklego_regressions() {
+    // 1. Multiline parenthesized alias in OutlierRemover split stays valid Python.
+    let multiline = "\
+from sklego.meta import (
+    OutlierRemover as
+    OR,
+    Thresholder,
+)
+";
+    let out = fixed("removed-in-sklego", multiline);
+    assert!(out.contains(
+        "from sklego.meta import Thresholder; from sklego.preprocessing import OutlierRemover as OR"
+    ));
+    assert!(ruff_python_parser::parse_module(&out).is_ok());
+
+    // 2. Late / conditional import in eager scope withholds IdentityTransformer fix.
+    let late_from = "\
+from sklego.preprocessing import IdentityTransformer
+x = IdentityTransformer()
+from sklearn.preprocessing import StandardScaler
+";
+    assert_eq!(
+        marked("superseded-estimator", late_from),
+        ["IdentityTransformer()"]
+    );
+    assert_eq!(fixed("superseded-estimator", late_from), late_from);
+
+    // 3. Pipeline assigned in module scope where ColumnTransformer is shadowed at module scope
+    //    must withhold fix even when `.set_output()` is called inside a function.
+    let shadowed = "\
+from sklearn.pipeline import make_pipeline
+from sklego.preprocessing import ColumnSelector
+ColumnTransformer = object
+pipe = make_pipeline(ColumnSelector(['a']))
+def run():
+    return pipe.set_output(transform='pandas')
+";
+    assert_eq!(
+        marked("selector-without-feature-names", shadowed),
+        ["pipe.set_output(transform='pandas')"]
+    );
+    assert_eq!(fixed("selector-without-feature-names", shadowed), shadowed);
+}

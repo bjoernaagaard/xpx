@@ -35,7 +35,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         }) {
         None
     } else {
-        import_member(checker, "sklearn.metrics", "accuracy_score").map(|imports| {
+        import_member(checker, "sklearn.metrics", "accuracy_score", call.start()).map(|imports| {
             Fix::unsafe_edits(
                 Edit::range_replacement(
                     format!("accuracy_score({}, {})", checker.slice(a), checker.slice(b)),

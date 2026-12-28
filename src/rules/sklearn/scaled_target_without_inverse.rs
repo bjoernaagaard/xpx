@@ -88,6 +88,9 @@ fn wrap_fit(
             Expr::Call(_) | Expr::Name(_) | Expr::Attribute(_)
         )
         || own_line_indentation(checker, stmt)? != own_line_indentation(checker, next)?
+        || checker
+            .indexer()
+            .in_multi_statement_line(stmt, checker.source())
         || checker.indexer().comment_ranges().intersects(stmt.range())
     {
         return None;
@@ -118,7 +121,12 @@ fn wrap_fit(
         }
         _ => return None,
     };
-    let import = import_member(checker, "sklearn.compose", "TransformedTargetRegressor")?;
+    let import = import_member(
+        checker,
+        "sklearn.compose",
+        "TransformedTargetRegressor",
+        stmt.start(),
+    )?;
     let wrapper = format!(
         "TransformedTargetRegressor(regressor={}, {options})",
         checker.slice(&*model.value)

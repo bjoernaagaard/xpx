@@ -7003,3 +7003,77 @@ fn zip_over_columns() {
         assert!(result.diagnostics.is_empty(), "{path}");
     }
 }
+
+#[test]
+fn audit9b_pandas_regressions() {
+    // P0: nested call trailing comma suppresses to-datetime-then-localize.
+    assert_clean(
+        "to-datetime-then-localize",
+        r#"pd.to_datetime(load(x,)).dt.tz_localize("UTC")"#,
+    );
+
+    // P0: f-string key in sorted(df[f"v_{k}"])[0].
+    assert_fix(
+        "sort-then-head",
+        r#"sorted(df[f"v_{k}"])[0]"#,
+        r#"df[f"v_{k}"].min()"#,
+        "",
+    );
+
+    // P0: embedded quote before ^ is not an anchor in str.replace.
+    assert_clean("str-replace-regex-default", r#"s.str.replace("'^x", "")"#);
+    assert_fix(
+        "str-replace-regex-default",
+        r#"s.str.replace("^x", "")"#,
+        r#"s.str.replace("^x", "", regex=True)"#,
+        "",
+    );
+
+    // P1: identifier-ending chain replacement separates from following keyword.
+    assert_fix(
+        "strftime-date-part",
+        r#"x = s.dt.strftime("%Y").astype(int)if ok else 0"#,
+        "x = s.dt.year if ok else 0",
+        "",
+    );
+
+    // P1: report_rewrite separates from preceding keyword like `return`.
+    assert_fix(
+        "timedelta-per-value",
+        "def f(s):\n    return(s).map(lambda d: pd.Timedelta(days=d))",
+        "def f(s):\n    return pd.to_timedelta((s), unit=\"D\")",
+        "",
+    );
+
+    // P1: copied receivers with bare line breaks are parenthesized.
+    assert_fix(
+        "sort-then-head",
+        "x = sorted(df\n    [\"a\"])[0]",
+        "x = (df\n    [\"a\"]).min()",
+        "",
+    );
+    assert_fix(
+        "subtract-shift",
+        "x = (\n    df\n    [\"a\"] - df\n    [\"a\"].shift()\n)",
+        "x = (\n    (df\n    [\"a\"]).diff()\n)",
+        "",
+    );
+    assert_fix(
+        "value-counts-share",
+        "x = (\n    df\n    [\"a\"].value_counts() / len(df\n    [\"a\"])\n)",
+        "x = (\n    (df\n    [\"a\"]).value_counts(normalize=True)\n)",
+        "",
+    );
+    assert_fix(
+        "zip-over-columns",
+        "x = [a * w for a, w in zip(df\n    [\"a\"], df[\"w\"])]",
+        "x = ((df\n    [\"a\"]) * df[\"w\"]).tolist()",
+        "",
+    );
+
+    // P1: safe tuple-slice-on-levels fix withholds when comment sits inside parenthesized slice.
+    assert_manual(
+        "tuple-slice-on-levels",
+        "x = df.loc[(\n    # keep\n    (  # keep\n        slice(None)\n    ),\n    \"a\",\n), :]",
+    );
+}

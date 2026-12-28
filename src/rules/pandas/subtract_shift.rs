@@ -5,7 +5,7 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{method_call, replacement, value_range};
+use super::{method_call, parenthesized_if_multiline, replacement, value_range};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/subtract-shift",
@@ -31,9 +31,13 @@ pub fn check<'a>(checker: &mut Checker<'a>, binary: &'a ExprBinOp) {
     {
         return;
     }
-    let text = format!("{}.diff()", checker.slice(value_range(checker, shift)));
-    let message = format!("diff() is the difference from the previous row. Write {text}.");
-    let fix = replacement(checker, binary.range(), text);
+    let range = value_range(checker, shift);
+    let message = format!(
+        "diff() is the difference from the previous row. Write {}.diff().",
+        checker.slice(range)
+    );
+    let receiver = parenthesized_if_multiline(checker, &shift.value, range);
+    let fix = replacement(checker, binary.range(), format!("{receiver}.diff()"));
     checker.report_full(&RULE, RULE.severity, binary.range(), message, fix);
 }
 

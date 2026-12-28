@@ -2,7 +2,7 @@ use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
-use super::needs_import;
+use super::{import_edit_fits, needs_import};
 use crate::checker::Checker;
 use crate::edits::ensure_from_import;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
@@ -46,8 +46,14 @@ fn replace_identity(checker: &Checker<'_>, call: &ExprCall) -> Option<Fix> {
     {
         return None;
     }
-    let import = if needs_import(checker, MODULE, NAME)? {
-        ensure_from_import(checker, MODULE, NAME)
+    let import = if needs_import(checker, call.start(), MODULE, NAME)? {
+        let edit = ensure_from_import(checker, MODULE, NAME);
+        if let Some(ref e) = edit
+            && !import_edit_fits(checker, checker.semantic().scope_id, call.start(), e)
+        {
+            return None;
+        }
+        edit
     } else {
         None
     };

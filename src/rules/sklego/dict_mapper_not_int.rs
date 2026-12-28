@@ -2,7 +2,7 @@ use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, Number, UnaryOp};
 use ruff_text_size::Ranged;
 
-use super::{argument_text, imported_name, needs_import};
+use super::{argument_text, import_edit_fits, imported_name, needs_import};
 use crate::checker::Checker;
 use crate::edits::insert_import_statement;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
@@ -98,8 +98,13 @@ fn transformer(
     }
     let nl = checker.stylist().line_ending().as_str();
     let imports = match (
-        needs_import(checker, "sklearn.preprocessing", "FunctionTransformer")?,
-        needs_import(checker, "numpy", "vectorize")?,
+        needs_import(
+            checker,
+            call.start(),
+            "sklearn.preprocessing",
+            "FunctionTransformer",
+        )?,
+        needs_import(checker, call.start(), "numpy", "vectorize")?,
     ) {
         (true, true) => Some(format!(
             "from sklearn.preprocessing import FunctionTransformer{nl}from numpy import vectorize"
@@ -108,14 +113,17 @@ fn transformer(
         (false, true) => Some("from numpy import vectorize".to_string()),
         _ => None,
     };
+    let import_edit = imports.map(|s| insert_import_statement(checker, &s));
+    if let Some(ref edit) = import_edit
+        && !import_edit_fits(checker, checker.semantic().scope_id, call.start(), edit)
+    {
+        return None;
+    }
     let replacement = format!(
         "FunctionTransformer(lambda X, mapping={}, default={}: vectorize(lambda value: mapping.get(value, default), otypes=[object])(X))",
         argument_text(checker, mapping),
         argument_text(checker, fallback)
     );
     let edit = Edit::range_replacement(replacement, call.range());
-    Some(Fix::unsafe_edits(
-        edit,
-        imports.map(|s| insert_import_statement(checker, &s)),
-    ))
+    Some(Fix::unsafe_edits(edit, import_edit))
 }

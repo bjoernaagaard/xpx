@@ -42,8 +42,10 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         || !is_pandas_function(checker, &parse.func, "to_datetime")
         || parse.arguments.is_empty()
         || parse.arguments.find_argument("utc", 4).is_some()
-        || any_over_expr(&call.func, sets_utc)
-        || has_trailing_comma(checker, &parse.arguments)
+        || any_over_expr(&call.func, |expr| {
+            sets_utc(expr)
+                || matches!(expr, Expr::Call(nested) if has_trailing_comma(checker, &nested.arguments))
+        })
         || has_trailing_comma(checker, &call.arguments)
         || has_comment(checker, call.range())
     {

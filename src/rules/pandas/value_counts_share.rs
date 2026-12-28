@@ -5,7 +5,10 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{builtin_argument, is_repeatable, method_call, replacement, value_range};
+use super::{
+    builtin_argument, is_repeatable, method_call, parenthesized_if_multiline, replacement,
+    value_range,
+};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/value-counts-share",
@@ -33,15 +36,21 @@ pub fn check<'a>(checker: &mut Checker<'a>, binary: &'a ExprBinOp) {
     if ComparableExpr::from(counted) != ComparableExpr::from(&counts.value) {
         return;
     }
-    let text = format!(
-        "{}.value_counts(normalize=True)",
-        checker.slice(value_range(checker, counts))
+    let range = value_range(checker, counts);
+    let message = format!(
+        "value_counts(normalize=True) returns the shares directly. Write {}.value_counts(normalize=True).",
+        checker.slice(range)
     );
-    let message =
-        format!("value_counts(normalize=True) returns the shares directly. Write {text}.");
+    let receiver = parenthesized_if_multiline(checker, &counts.value, range);
     // Two calls can give two values, and the length of a `groupby` is its number of groups.
     let fix = is_repeatable(counted)
-        .then(|| replacement(checker, binary.range(), text))
+        .then(|| {
+            replacement(
+                checker,
+                binary.range(),
+                format!("{receiver}.value_counts(normalize=True)"),
+            )
+        })
         .flatten();
     checker.report_full(&RULE, RULE.severity, binary.range(), message, fix);
 }

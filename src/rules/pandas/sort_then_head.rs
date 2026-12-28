@@ -6,7 +6,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    builtin_argument, chain_replacement, is_repeatable_receiver, is_string_subscript,
+    builtin_argument, chain_replacement, is_repeatable_receiver, parenthesized_if_multiline,
     range_in_parent, replacement, value_range,
 };
 
@@ -116,18 +116,25 @@ pub fn check_subscript<'a>(checker: &mut Checker<'a>, subscript: &'a ExprSubscri
 
 /// `sorted(df["load"])[0]` and `sorted(df["load"])[-1]`.
 fn check_sorted<'a>(checker: &mut Checker<'a>, subscript: &'a ExprSubscript, place: Place) {
-    let Some(column) = builtin_argument(checker, &subscript.value, "sorted")
-        .filter(|column| is_string_subscript(column))
-    else {
+    let Some(column) = builtin_argument(checker, &subscript.value, "sorted").filter(|column| {
+        matches!(
+            column,
+            Expr::Subscript(sub)
+                if matches!(sub.slice.as_ref(), Expr::StringLiteral(_) | Expr::FString(_))
+        )
+    }) else {
         return;
     };
     let method = match place {
         Place::First => "min",
         Place::Last => "max",
     };
-    let text = format!("{}.{method}()", checker.slice(column));
-    let message = format!("sorted builds a Python list of every value to read one. Write {text}.");
-    let fix = replacement(checker, subscript.range(), text);
+    let message = format!(
+        "sorted builds a Python list of every value to read one. Write {}.{method}().",
+        checker.slice(column)
+    );
+    let receiver = parenthesized_if_multiline(checker, column, column.range());
+    let fix = replacement(checker, subscript.range(), format!("{receiver}.{method}()"));
     checker.report_full(&RULE, RULE.severity, subscript.range(), message, fix);
 }
 

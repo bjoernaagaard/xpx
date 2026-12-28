@@ -141,7 +141,8 @@ fn on_columns<'a>(
         return None;
     }
     let (text, reads) = substitute(checker, value, |expr| {
-        column_of(expr).map(|column| checker.slice(column).to_string())
+        column_of(expr)
+            .map(|column| super::parenthesized_if_multiline(checker, column, column.range()))
     });
     match (reads, value) {
         (0, _) => None,

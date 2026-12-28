@@ -61,7 +61,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 checker.all_assignments_match(model, |v| score_metric(checker, v) == Some(name))
             })
             .and_then(|name| {
-                let import = import_member(checker, "sklearn.metrics", name)?;
+                let import = import_member(checker, "sklearn.metrics", name, call.start())?;
                 let range =
                     parenthesized_range(second.into(), (&call.arguments).into(), checker.tokens())
                         .unwrap_or_else(|| second.range());

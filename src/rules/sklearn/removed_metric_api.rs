@@ -127,7 +127,12 @@ fn squared(checker: &Checker<'_>, call: &ExprCall, kw: &Keyword, name: &str) -> 
     let mut edits = vec![drop];
     let range = match &*call.func {
         Expr::Name(n) => {
-            edits.extend(import_member(checker, "sklearn.metrics", &root)?);
+            edits.extend(import_member(
+                checker,
+                "sklearn.metrics",
+                &root,
+                call.start(),
+            )?);
             n.range()
         }
         Expr::Attribute(a) => a.attr.range(),
