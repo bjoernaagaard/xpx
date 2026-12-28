@@ -351,3 +351,51 @@ PooledOLS.from_formula(\"y ~ x + TimeEffects\", data)
         "from linearmodels import PooledOLS\nPooledOLS.from_formula(\"y ~ x + MyTimeEffects\", data)\n",
     );
 }
+
+#[test]
+fn first_difference_loses_its_constant() {
+    let rule = "first-difference-constant";
+    let import = "from linearmodels import FirstDifferenceOLS";
+    for (before, after) in [
+        (
+            ".from_formula(\"lwage ~ 1 + hours\", data)",
+            ".from_formula(\"lwage ~ hours\", data)",
+        ),
+        (
+            ".from_formula(formula='y ~ x + 1', data=data)",
+            ".from_formula(formula='y ~ x', data=data)",
+        ),
+        (
+            ".from_formula(\"y ~ x + 1 + z + 10\", data)",
+            ".from_formula(\"y ~ x + z + 10\", data)",
+        ),
+        ("(y, sm.add_constant(X))", "(y, X)"),
+        (
+            "(y, exog=add_constant(a if b else c, prepend=False))",
+            "(y, exog=a if b else c)",
+        ),
+    ] {
+        assert_fixed(
+            rule,
+            &format!("{import}\nFirstDifferenceOLS{before}\n"),
+            &format!("{import}\nFirstDifferenceOLS{after}\n"),
+        );
+    }
+    for (call, text) in [
+        (".from_formula(\"y ~ 1\", data)", "\"y ~ 1\" has a 1 term"),
+        (
+            "(y, sm.add_constant(data=X))",
+            "add_constant gives exog one",
+        ),
+    ] {
+        assert_unfixed(rule, &format!("{import}\nFirstDifferenceOLS{call}\n"), text);
+    }
+    for silent in [
+        "FirstDifferenceOLS.from_formula(\"y ~ x + 10\", data)",
+        "FirstDifferenceOLS.from_formula(f\"y ~ 1 + {x}\", data)",
+        "FirstDifferenceOLS(sm.add_constant(y), X)",
+        "with pytest.raises(ValueError):\n    FirstDifferenceOLS(y, sm.add_constant(X))",
+    ] {
+        assert_silent(rule, &format!("{import}\n{silent}\n"));
+    }
+}

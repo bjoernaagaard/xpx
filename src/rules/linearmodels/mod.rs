@@ -4,10 +4,12 @@ pub mod cov_option_without_cov_type;
 pub mod deprecated_in_linearmodels;
 pub mod effects_keyword_with_formula;
 pub mod effects_outside_panel_ols;
+pub mod first_difference_constant;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 use crate::rules::arch::{self, has_keyword_unpacking, keyword_value, last_identifier};
+use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt, StringFlags};
 use ruff_text_size::{Ranged, TextRange};
@@ -19,6 +21,7 @@ pub const RULES: &[&RuleMeta] = &[
     &deprecated_in_linearmodels::RULE,
     &effects_keyword_with_formula::RULE,
     &effects_outside_panel_ols::RULE,
+    &first_difference_constant::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -45,6 +48,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     match callee {
         Callee::Function(name) => {
             absorb_not_categorical::check(checker, call, name);
+            first_difference_constant::check_exog(checker, call, name);
         }
         Callee::Builder {
             class,
@@ -52,6 +56,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         } => {
             effects_keyword_with_formula::check(checker, call, class);
             effects_outside_panel_ols::check(checker, call, class);
+            first_difference_constant::check_formula(checker, call, class);
         }
         Callee::Builder { .. } => {}
         Callee::Fit(model) => {
@@ -157,6 +162,13 @@ pub struct Formula<'a> {
     range: TextRange,
 }
 
+impl Formula<'_> {
+    /// Replace the text between the quotes.
+    pub(crate) fn rewrite(self, text: String) -> Edit {
+        Edit::range_replacement(text, self.text_range)
+    }
+}
+
 impl Ranged for Formula<'_> {
     fn range(&self) -> TextRange {
         self.range
@@ -207,4 +219,42 @@ pub(crate) fn formulas<'a>(checker: &Checker<'a>, call: &ExprCall) -> Vec<Formul
             .into_iter()
             .collect(),
     }
+}
+
+/// A term of a formula, as byte offsets into its text.
+pub struct Term {
+    /// The `~` or `+` before the term.
+    pub operator: usize,
+    pub start: usize,
+    pub end: usize,
+    /// The start of what follows the term.
+    pub next: usize,
+}
+
+/// The terms after `~` or `+` that consist only of what `term_len` measures at their start.
+pub(crate) fn formula_terms(
+    text: &str,
+    term_len: fn(&str) -> Option<usize>,
+) -> impl Iterator<Item = Term> {
+    text.match_indices(['~', '+'])
+        .filter_map(move |(operator, _)| {
+            let start = skip_whitespace(text, operator + 1);
+            let end = start + term_len(&text[start..])?;
+            let next = skip_whitespace(text, end);
+            let is_whole = text[next..]
+                .chars()
+                .next()
+                .is_none_or(|c| matches!(c, '+' | '[' | ']' | '}' | '"' | '\''));
+            is_whole.then_some(Term {
+                operator,
+                start,
+                end,
+                next,
+            })
+        })
+}
+
+/// The offset of the first character at or after `offset` that is not whitespace.
+pub(crate) fn skip_whitespace(text: &str, offset: usize) -> usize {
+    text.len() - text[offset..].trim_start().len()
 }
