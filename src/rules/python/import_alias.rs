@@ -286,7 +286,7 @@ mod tests {
         let stub_diags = run(stub_src, "pkg.pyi");
         assert_eq!(stub_diags.len(), 1);
 
-        // Dotted multi-alias imports are not rename-eligible and never build a token index.
+        // Dotted multi-alias imports are not rename-eligible and withhold fixes.
         let dotted_src = "import foo.bar as a, baz.qux as b\n";
         let dotted_diags = run(dotted_src, "example.py");
         assert_eq!(dotted_diags.len(), 2);

@@ -367,53 +367,184 @@ fn oversized_pair_compatible(a: (&str, &str, &str), b: (&str, &str, &str)) -> bo
     min_ds <= max_ds
 }
 
-fn triple_has_compatible_splits(
-    window: &[StmtSig<'_>],
-    group_len: usize,
-    raw_varying: &[(usize, usize, bool, TextRange)],
-) -> bool {
-    let mut enumerable = Vec::new();
-    let mut oversized = Vec::new();
-    for &(so, ai, _, _) in raw_varying {
-        let (Some(b0), Some(b1), Some(b2)) = (
-            atom_text(window, group_len, 0, so, ai),
-            atom_text(window, group_len, 1, so, ai),
-            atom_text(window, group_len, 2, so, ai),
+type EnumerableCompat = Vec<((usize, usize), Vec<(usize, Vec<(usize, usize)>)>)>;
+
+enum CandidateFilter {
+    Tracked {
+        ref_idx: usize,
+        candidates: EnumerableCompat,
+        oversized: Vec<usize>,
+    },
+    Untracked,
+}
+
+fn oversized_group_matches_part(scan: &SlotScan<'_>, vg: &str, k_g: &[u8], g: usize) -> bool {
+    let Some(affix_len) = vg.len().checked_sub(k_g.len()) else {
+        return false;
+    };
+    if affix_len == 0 {
+        return false;
+    }
+    let max_prefix = scan.splits[g].0.min(affix_len);
+    let check_prefix = |p: usize| -> bool {
+        let s = affix_len - p;
+        let max_s = scan.full_raw_suffix.min(scan.min_len - p);
+        if s > max_s {
+            return false;
+        }
+        if s > 0
+            && !matches!(
+                scan.v0.as_bytes()[scan.v0.len() - s],
+                b'_' | b'-' | b'.' | b'/'
+            )
+        {
+            return false;
+        }
+        &vg.as_bytes()[p..p + k_g.len()] == k_g
+    };
+    if check_prefix(0) {
+        return true;
+    }
+    for (idx, ch) in scan.v0.char_indices() {
+        let end = idx + ch.len_utf8();
+        if end > max_prefix {
+            break;
+        }
+        if SEPARATORS.contains(&ch) && check_prefix(end) {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_valid_at_group(scan: &SlotScan<'_>, vg: &str, p: usize, s: usize, g: usize) -> bool {
+    p <= scan.splits[g].0 && s <= scan.full_raw_suffix.min(scan.min_len - p) && vg.len() > p + s
+}
+
+impl CandidateFilter {
+    fn retain_for_group(
+        &mut self,
+        scans: &[SlotScan<'_>],
+        window: &[StmtSig<'_>],
+        group_len: usize,
+        g: usize,
+    ) -> bool {
+        let Self::Tracked {
+            ref_idx,
+            candidates,
+            oversized,
+        } = self
+        else {
+            return true;
+        };
+        let ref_scan = &scans[*ref_idx];
+        let Some(ref_vg) = atom_text(
+            window,
+            group_len,
+            g,
+            ref_scan.stmt_offset,
+            ref_scan.atom_index,
         ) else {
             return false;
         };
+        candidates.retain_mut(|((p0, s0), others)| {
+            if !split_valid_at_group(ref_scan, ref_vg, *p0, *s0, g) {
+                return false;
+            }
+            let k_g = &ref_vg.as_bytes()[*p0..ref_vg.len() - *s0];
+            for (slot_idx, slot_splits) in others.iter_mut() {
+                let scan = &scans[*slot_idx];
+                let Some(vg) = atom_text(window, group_len, g, scan.stmt_offset, scan.atom_index)
+                else {
+                    return false;
+                };
+                slot_splits.retain(|&(p, s)| {
+                    split_valid_at_group(scan, vg, p, s, g)
+                        && &vg.as_bytes()[p..vg.len() - s] == k_g
+                });
+                if slot_splits.is_empty() {
+                    return false;
+                }
+            }
+            oversized.iter().all(|&slot_idx| {
+                let scan = &scans[slot_idx];
+                atom_text(window, group_len, g, scan.stmt_offset, scan.atom_index)
+                    .is_some_and(|vg| oversized_group_matches_part(scan, vg, k_g, g))
+            })
+        });
+        !candidates.is_empty()
+    }
+}
+
+fn build_candidate_filter(
+    window: &[StmtSig<'_>],
+    group_len: usize,
+    raw_varying: &[(usize, usize, bool, TextRange)],
+) -> Option<CandidateFilter> {
+    let mut enumerable = Vec::new();
+    let mut oversized = Vec::new();
+    for (slot_idx, &(so, ai, _, _)) in raw_varying.iter().enumerate() {
+        let (b0, b1, b2) = (
+            atom_text(window, group_len, 0, so, ai)?,
+            atom_text(window, group_len, 1, so, ai)?,
+            atom_text(window, group_len, 2, so, ai)?,
+        );
         match possible_splits_for_triple(b0, b1, b2) {
-            Some(splits) if splits.is_empty() => return false,
-            Some(splits) => enumerable.push((b0, b1, b2, splits)),
-            None => oversized.push((b0, b1, b2)),
+            Some(splits) if splits.is_empty() => return None,
+            Some(splits) => enumerable.push((slot_idx, b0, b1, b2, splits)),
+            None => oversized.push((slot_idx, b0, b1, b2)),
         }
     }
-    let Some(((a0, a1, a2, first_splits), rest_enumerable)) = enumerable.split_first() else {
+    let Some(((ref_idx, a0, a1, a2, first_splits), rest_enumerable)) = enumerable.split_first()
+    else {
         // Every varying slot exceeded MAX_FILTER_SPLITS: reject impossible pairs in O(|s|)
         // via differing-core and prefix/suffix slack bounds before falling back to full scan.
-        let Some((&first, rest)) = oversized.split_first() else {
-            return false;
-        };
-        return rest
+        let (_, b0, b1, b2) = *oversized.first()?;
+        let ok = oversized[1..]
             .iter()
-            .all(|&other| oversized_pair_compatible(first, other));
+            .all(|&(_, c0, c1, c2)| oversized_pair_compatible((b0, b1, b2), (c0, c1, c2)));
+        return ok.then_some(CandidateFilter::Untracked);
     };
     if rest_enumerable.is_empty() && oversized.is_empty() {
-        return true;
+        return Some(CandidateFilter::Untracked);
     }
-    first_splits.iter().any(|&(p0, s0)| {
+
+    let mut candidates = Vec::new();
+    'cand: for &(p0, s0) in first_splits {
         let k0 = &a0[p0..a0.len() - s0];
         let k1 = &a1[p0..a1.len() - s0];
         let k2 = &a2[p0..a2.len() - s0];
-        rest_enumerable.iter().all(|(b0, b1, b2, splits)| {
-            splits.iter().any(|&(p, s)| {
-                &b0[p..b0.len() - s] == k0
-                    && &b1[p..b1.len() - s] == k1
-                    && &b2[p..b2.len() - s] == k2
-            })
-        }) && oversized
+        let mut matched_others = Vec::with_capacity(rest_enumerable.len());
+        for &(slot_idx, b0, b1, b2, ref splits) in rest_enumerable {
+            let matching: Vec<(usize, usize)> = splits
+                .iter()
+                .copied()
+                .filter(|&(p, s)| {
+                    &b0[p..b0.len() - s] == k0
+                        && &b1[p..b1.len() - s] == k1
+                        && &b2[p..b2.len() - s] == k2
+                })
+                .collect();
+            if matching.is_empty() {
+                continue 'cand;
+            }
+            matched_others.push((slot_idx, matching));
+        }
+        if !oversized
             .iter()
-            .all(|&(b0, b1, b2)| oversized_triple_matches_parts(b0, b1, b2, k0, k1, k2))
+            .all(|&(_, b0, b1, b2)| oversized_triple_matches_parts(b0, b1, b2, k0, k1, k2))
+        {
+            continue 'cand;
+        }
+        candidates.push(((p0, s0), matched_others));
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    Some(CandidateFilter::Tracked {
+        ref_idx: *ref_idx,
+        candidates,
+        oversized: oversized.into_iter().map(|(idx, _, _, _)| idx).collect(),
     })
 }
 
@@ -456,9 +587,10 @@ fn collect_varying_slots(
             }
         }
     }
-    if raw_varying.is_empty() || !triple_has_compatible_splits(window, group_len, &raw_varying) {
+    if raw_varying.is_empty() {
         return None;
     }
+    let mut filter = build_candidate_filter(window, group_len, &raw_varying)?;
 
     let initial_cap = cap.min(16);
     let mut scans = Vec::with_capacity(raw_varying.len());
@@ -514,6 +646,10 @@ fn collect_varying_slots(
                 scan.breakpoints.push(g);
             }
             scan.splits.push((prefix_len, suffix_len));
+        }
+        if g >= 3 && !filter.retain_for_group(&scans, window, group_len, g) {
+            cap = g;
+            break 'groups;
         }
     }
     if cap < 3 {

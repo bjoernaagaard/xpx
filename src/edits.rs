@@ -287,7 +287,12 @@ fn effective_execution_scope(semantic: &SemanticModel<'_>) -> ScopeId {
     semantic
         .scopes
         .ancestor_ids(semantic.scope_id)
-        .find(|&id| !matches!(semantic.scopes[id].kind, ScopeKind::Generator { .. }))
+        .find(|&id| {
+            !matches!(
+                semantic.scopes[id].kind,
+                ScopeKind::Generator { .. } | ScopeKind::Lambda(_)
+            )
+        })
         .unwrap_or(semantic.scope_id)
 }
 
@@ -700,19 +705,6 @@ def f(np):
         assert_eq!(diags_del.len(), 1);
         assert!(diags_del[0].fix.is_none());
 
-        // Wildcard imports (even inside `if False:`) still withhold `resolve_or_import` edits.
-        let dead_star = "\
-if False:
-    from unrelated import *
-
-def f():
-    import scipy
-    return scipy.array([1])
-";
-        let diags_star = check_single_rule(dead_star, "scipy/removed-in-scipy");
-        assert_eq!(diags_star.len(), 1);
-        assert!(diags_star[0].fix.is_none());
-
         let except_local = "\
 import scipy
 
@@ -726,6 +718,30 @@ def f():
         let diags_exc = check_single_rule(except_local, "scipy/removed-in-scipy");
         assert_eq!(diags_exc.len(), 1);
         assert!(diags_exc[0].fix.is_none());
+
+        // Wildcard imports (even inside `if False:`) still withhold `resolve_or_import` edits.
+        let dead_star = "\
+if False:
+    from unrelated import *
+
+def f():
+    import scipy
+    return scipy.array([1])
+";
+        let diags_star = check_single_rule(dead_star, "scipy/removed-in-scipy");
+        assert_eq!(diags_star.len(), 1);
+        assert!(diags_star[0].fix.is_none());
+
+        // Immediately-invoked lambdas before a later import in the enclosing scope must withhold
+        // fixes that would read the later binding before it executes.
+        let lambda_later_import = "\
+from sklearn.linear_model import LogisticRegression
+model = (lambda np: LogisticRegression(penalty=None))(None)
+import numpy
+";
+        let diags_lambda = check_single_rule(lambda_later_import, "sklearn/deprecated-in-sklearn");
+        assert_eq!(diags_lambda.len(), 1);
+        assert!(diags_lambda[0].fix.is_none());
     }
 
     #[test]

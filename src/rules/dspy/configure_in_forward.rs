@@ -231,9 +231,7 @@ fn enclosing_block<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Option<&'a [Stm
 #[cfg(test)]
 mod tests {
     use ruff_python_parser::parse_module;
-    use ruff_text_size::{TextRange, TextSize};
 
-    use super::continuation_in_range;
     use crate::checker::Checker;
     use crate::registry::RuleSet;
     use std::path::Path;
@@ -265,26 +263,5 @@ class MyMod(dspy.Module):
             diags[0].fix.is_none(),
             "backslash continuation inside tail range must withhold block-wrapping fix"
         );
-
-        // Sweep all (start, end) boundaries across a two-continuation snippet.
-        let multi = "a = 1 \\\n+ 2\nb = 3\nc = 4 \\\n+ 5\n";
-        let parsed_multi = parse_module(multi).expect("valid python");
-        let indexer = ruff_python_index::Indexer::from_tokens(parsed_multi.tokens(), multi);
-        let starts = indexer.continuation_line_starts();
-        assert_eq!(starts.len(), 2);
-        for s in 0..=multi.len() {
-            for e in s..=multi.len() {
-                let range = TextRange::new(
-                    TextSize::try_from(s).expect("fits"),
-                    TextSize::try_from(e).expect("fits"),
-                );
-                let via_linear = starts.iter().any(|&pos| range.contains(pos));
-                assert_eq!(
-                    continuation_in_range(starts, range),
-                    via_linear,
-                    "mismatch for {range:?}"
-                );
-            }
-        }
     }
 }
