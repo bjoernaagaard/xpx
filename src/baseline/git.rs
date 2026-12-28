@@ -8,15 +8,27 @@ use anyhow::{Context, Result, ensure};
 use rustc_hash::FxHashMap;
 
 use super::{Checked, Counts, Targets, absolute, fingerprints, relative, scopes};
+use crate::CheckOptions;
+use crate::config::resolve_existing_or_lexical;
 use crate::references::ReferenceExtractFlags;
-use crate::{CheckOptions, check_source_with_options};
 
 fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new("git")
+    git_with_attrs(dir, args, None)
+}
+
+fn git_with_attrs(dir: &Path, args: &[&str], revision: Option<&str>) -> Result<Vec<u8>> {
+    let mut command = Command::new("git");
+    command.env_remove("GIT_ATTR_SOURCE");
+    if let Some(commit) = revision {
+        command.env("GIT_ATTR_SOURCE", commit);
+    }
+    let output = command
         // Hook environments may point at a different worktree or index.
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
+        // The conversion query uses an internal attribute pathspec.
+        .env_remove("GIT_LITERAL_PATHSPECS")
         .current_dir(dir)
         .args(args)
         .output()
@@ -51,9 +63,27 @@ fn relative_to_cwd(path: &Path) -> Result<PathBuf> {
     Ok(path.to_owned())
 }
 
+fn converted_paths(root: &Path, revision: Option<&str>) -> Result<BTreeSet<String>> {
+    let overlay = revision.map(|id| format!("--with-tree={id}"));
+    let mut args = vec!["ls-files", "-z"];
+    args.extend(overlay.as_deref());
+    args.extend([
+        "--",
+        ":(exclude,attr:!filter !working-tree-encoding !ident)",
+    ]);
+    let names = git_with_attrs(root, &args, revision)?;
+    Ok(names
+        .split(|&b| b == 0)
+        .filter(|name| !name.is_empty())
+        .filter_map(|name| std::str::from_utf8(name).ok())
+        .map(str::to_owned)
+        .collect())
+}
+
 pub(super) struct Revision {
     commit: String,
     tracked: BTreeSet<String>,
+    links: BTreeSet<PathBuf>,
     changed: BTreeSet<String>,
     converted: BTreeSet<String>,
     renamed: BTreeMap<String, String>,
@@ -81,14 +111,21 @@ impl Revision {
         let tree = git(root, &["ls-tree", "-rz", &commit, "--"])?;
         // Decode paths individually. Unrelated non-UTF-8 names must not
         // invalidate the inventory or desynchronize rename fields.
-        let tracked = tree
-            .split(|&b| b == 0)
-            // Regular files only. A symlink stores link text and a gitlink
-            // refers to another repository's commit.
-            .filter(|entry| entry.starts_with(b"100"))
-            .filter_map(|entry| std::str::from_utf8(entry).ok()?.split_once('\t'))
-            .map(|(_, path)| path.to_owned())
-            .collect();
+        let mut tracked = BTreeSet::new();
+        let mut links = BTreeSet::new();
+        for entry in tree.split(|&b| b == 0) {
+            let Some((mode, path)) = std::str::from_utf8(entry)
+                .ok()
+                .and_then(|s| s.split_once('\t'))
+            else {
+                continue;
+            };
+            if mode.starts_with("100") {
+                tracked.insert(path.to_owned());
+            } else if mode.starts_with("120000") {
+                links.insert(root.join(path));
+            }
+        }
         let diff = git(
             root,
             &[
@@ -144,28 +181,18 @@ impl Revision {
                 changed.insert(path.to_owned());
             }
         }
-        // Clean filters can remove code (e.g. development notebook cells).
-        // Ask Git for paths with content conversions even when the diff is clean.
-        let converted = git(
-            root,
-            &[
-                "ls-files",
-                "-z",
-                &format!("--with-tree={commit}"),
-                "--",
-                ":(exclude,attr:!filter !working-tree-encoding !ident)",
-            ],
-        )?;
-        let converted: BTreeSet<_> = converted
-            .split(|&b| b == 0)
-            .filter(|name| !name.is_empty())
-            .filter_map(|name| std::str::from_utf8(name).ok())
-            .map(str::to_owned)
-            .collect();
-        changed.extend(converted.iter().filter(|p| root.join(p).is_file()).cloned());
+        // A clean diff can hide a working-tree edit. Either side may
+        // have conversions, but only the old attributes decode old blobs.
+        let converted = converted_paths(root, Some(&commit))?;
+        for path in converted.iter().chain(&converted_paths(root, None)?) {
+            if root.join(path).is_file() {
+                changed.insert(path.clone());
+            }
+        }
         let mut revision = Self {
             commit,
             tracked,
+            links,
             changed,
             converted,
             renamed,
@@ -216,7 +243,11 @@ impl Revision {
         // Compare checkout content on both sides, including LFS notebooks
         // whose raw blobs are only pointers. Git applies configured filters.
         let bytes = if self.converted.contains(path) {
-            git(root, &["cat-file", "--filters", &object])
+            git_with_attrs(
+                root,
+                &["cat-file", "--filters", &object],
+                Some(&self.commit),
+            )
         } else {
             git(root, &["show", "--no-textconv", &object, "--"])
         }
@@ -326,7 +357,21 @@ impl Revision {
             _ => &original,
         };
         let (mut result, scopes) = scopes::with_scopes(false, || {
-            check_source_with_options(&source, check_path, options)
+            // The committed filename decides the parser. Today's path might
+            // now be a symlink to a different file type.
+            if original
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
+            {
+                return crate::notebook::check_notebook_with_options(&source, check_path, options);
+            }
+            let rules = options
+                .config
+                .rule_set_for_path(&options.rule_set, check_path);
+            let mut result =
+                crate::check_python_source(&source, check_path, &rules, &options.config);
+            result.source = Some(source);
+            crate::filter_min_severity(result, options.min_severity)
         });
         // As with historical Python syntax errors, malformed notebooks
         // contribute no findings and can be fixed or deleted.
@@ -336,42 +381,73 @@ impl Revision {
         Ok(())
     }
 
-    // Sibling docstrings can introduce a source-derived name in untouched code.
-    // Seed a separate reference cache using the old corpus, even for narrow checks.
+    // A configured reference root may itself be a link. Follow only links
+    // stored in the commit and never read an external path from a Git blob.
+    fn reference_roots(
+        &self,
+        root: &Path,
+        project: &Path,
+        entries: &[PathBuf],
+    ) -> Result<Vec<PathBuf>> {
+        let mut roots = Vec::new();
+        for entry in entries {
+            let mut path = resolve_existing_or_lexical(&project.join(entry));
+            let mut seen = BTreeSet::new();
+            while let Some(link) = path.ancestors().find(|p| self.links.contains(*p)) {
+                if !seen.insert(link.to_owned()) {
+                    break;
+                }
+                let object = format!("{}:{}", self.commit, relative(root, link)?);
+                let bytes = git(root, &["show", "--no-textconv", &object, "--"])?;
+                let target = link.with_file_name(std::str::from_utf8(&bytes)?);
+                path = resolve_existing_or_lexical(&target.join(path.strip_prefix(link)?));
+            }
+            if seen.is_empty() || path.starts_with(root) {
+                roots.push(path);
+            }
+        }
+        Ok(roots)
+    }
+
+    // Build the historical corpus from tracked names, not from canonical
+    // targets of working-tree symlinks. Only changed inputs need a Git read.
     fn seed_references(&self, targets: &Targets<'_>, options: &CheckOptions) -> Result<()> {
         let config = &options.config;
         let refs = config.references();
-        let mut files = config.reference_python_files_map();
-        files.retain(|p, _| {
-            p.strip_prefix(&targets.root).is_err()
-                || relative(&targets.root, p).is_ok_and(|k| self.tracked.contains(&k))
-        });
+        let root = &targets.root;
+        let project = absolute(config.project_root())?;
+        let titles = self.reference_roots(root, &project, &refs.title_acronym_paths)?;
+        let surnames = self.reference_roots(root, &project, &refs.surname_reference_paths)?;
+        let mut files = BTreeMap::new();
+        if titles.iter().chain(&surnames).any(|p| !p.starts_with(root)) {
+            files.extend(
+                config
+                    .reference_python_files_map()
+                    .into_iter()
+                    .filter(|(p, _)| !p.starts_with(root)),
+            );
+        }
         let mut sources = FxHashMap::default();
-        for old in self.changed.intersection(&self.tracked) {
-            let path = targets.root.join(old);
-            if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
-                let matches = |paths: &[PathBuf]| {
-                    paths.iter().any(|dir| {
-                        let Ok(dir) = absolute(&config.project_root().join(dir)) else {
-                            return false;
-                        };
-                        path == dir
-                            || (matches!(
-                                path.extension().and_then(|s| s.to_str()),
-                                Some("py" | "pyi")
-                            ) && targets.discoverable(&path, &dir, config))
-                    })
-                };
-                let flags = ReferenceExtractFlags {
-                    acronyms: matches(&refs.title_acronym_paths),
-                    surnames: matches(&refs.surname_reference_paths),
-                };
-                if flags.acronyms || flags.surnames {
-                    files.insert(path.clone(), flags);
+        for old in &self.tracked {
+            let path = root.join(old);
+            let matches = |paths: &[PathBuf]| {
+                paths.iter().any(|dir| {
+                    path == *dir
+                        || (matches!(
+                            path.extension().and_then(|s| s.to_str()),
+                            Some("py" | "pyi")
+                        ) && targets.discoverable(&path, dir, config))
+                })
+            };
+            let flags = ReferenceExtractFlags {
+                acronyms: matches(&titles),
+                surnames: matches(&surnames),
+            };
+            if flags.acronyms || flags.surnames {
+                if self.changed.contains(old) {
+                    sources.insert(path.clone(), self.show(root, old)?.unwrap_or_default());
                 }
-            }
-            if files.contains_key(&path) {
-                sources.insert(path, self.show(&targets.root, old)?.unwrap_or_default());
+                files.insert(path, flags);
             }
         }
         let borrowed = sources

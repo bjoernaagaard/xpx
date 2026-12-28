@@ -333,26 +333,34 @@ fn edited_import_and_sibling_reference_activate_unchanged_lines() {
         "[references]\nsurname-reference-paths = ['refs.py']\nname-paths = ['names.py']\n",
     );
     p.write("refs.py", "\"\"\"No citations.\"\"\"\n");
+    let citation = "\"\"\"Doc.\n\nReferences\n----------\nSmith, J. (2020).\n\"\"\"\n";
+    p.write("other.py", citation);
     p.write("names.py", "smith_rate = 1\n");
     p.commit();
     p.write("a.py", &format!("{IMPORT}{BAD}"));
     p.git(&["add", "a.py"]);
     p.since(&["a.py"], 1, 0, 0);
-    p.write(
-        "refs.py",
-        "\"\"\"Doc.\n\nReferences\n----------\nSmith, J. (2020).\n\"\"\"\n",
-    );
-    let out = p.run(
-        &[
-            "--since",
-            "HEAD",
-            "--select",
-            "python/source-derived-name",
-            "names.py",
-        ],
-        1,
-    );
-    assert!(String::from_utf8_lossy(&out.stderr).contains("1 new, 0 unchanged, 0 resolved"));
+    let check_names = || {
+        let out = p.run(
+            &[
+                "--since",
+                "HEAD",
+                "--select",
+                "python/source-derived-name",
+                "names.py",
+            ],
+            1,
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("1 new, 0 unchanged, 0 resolved"));
+    };
+    p.write("refs.py", citation);
+    check_names();
+    #[cfg(unix)]
+    {
+        fs::remove_file(p.0.join("refs.py")).expect("remove original");
+        std::os::unix::fs::symlink("other.py", p.0.join("refs.py")).expect("link citation");
+        check_names();
+    }
 }
 
 #[test]

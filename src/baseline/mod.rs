@@ -156,11 +156,8 @@ fn read_snapshot(path: &Path) -> Result<Snapshot> {
 
 fn write_snapshot(path: &Path, mut entries: Vec<Entry>) -> Result<()> {
     // Never truncate a source file, a symlink target or a malformed baseline.
-    if fs::symlink_metadata(path).is_ok() {
-        ensure!(
-            path.is_file() && !path.is_symlink(),
-            "expected a regular baseline file"
-        );
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        ensure!(meta.is_file(), "expected a regular baseline file");
         read_snapshot(path).context("refusing to overwrite an invalid baseline")?;
     }
     entries.sort_unstable();
