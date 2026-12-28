@@ -50,6 +50,7 @@ pub mod reduce_last;
 pub mod result_discarded;
 pub mod result_is_none;
 pub mod rng_in_loop;
+pub mod running_sum_loop;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -113,6 +114,7 @@ pub const RULES: &[&RuleMeta] = &[
     &result_discarded::RULE,
     &result_is_none::RULE,
     &rng_in_loop::RULE,
+    &running_sum_loop::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -148,6 +150,11 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         && checker.is_rule_enabled(&recurrence_loop::RULE)
     {
         recurrence_loop::check(checker, f);
+    }
+    if let Stmt::For(f) = stmt
+        && checker.is_rule_enabled(&running_sum_loop::RULE)
+    {
+        running_sum_loop::check(checker, f);
     }
     if let Stmt::FunctionDef(func) = stmt
         && checker.is_rule_enabled(&array_default_argument::RULE)
@@ -785,4 +792,29 @@ fn previous_index(checker: &Checker<'_>, expr: &Expr, index: &Expr) -> bool {
 }
 fn minus_one(checker: &Checker<'_>, expr: &Expr) -> bool {
     matches!(expr,Expr::UnaryOp(u) if u.op==ruff_python_ast::UnaryOp::USub && checker.slice(&*u.operand)=="1")
+}
+
+fn any_loop_statement(body: &[Stmt], predicate: impl Fn(&Stmt) -> bool) -> bool {
+    use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
+    struct Search<'p> {
+        predicate: &'p dyn Fn(&Stmt) -> bool,
+        found: bool,
+    }
+    impl<'a> StatementVisitor<'a> for Search<'_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if self.found || matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+                return;
+            }
+            self.found = (self.predicate)(stmt);
+            if !self.found {
+                walk_stmt(self, stmt);
+            }
+        }
+    }
+    let mut search = Search {
+        predicate: &predicate,
+        found: false,
+    };
+    search.visit_body(body);
+    search.found
 }

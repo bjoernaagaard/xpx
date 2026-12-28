@@ -1403,3 +1403,12 @@ fn rng_in_loop() {
     );
     assert_eq!(diagnostics.len(), 1);
 }
+
+#[test]
+fn running_sum_loop() {
+    let rule = "running-sum-loop";
+    let source = "import numpy as np\ntotal = 0.0\nfor i in range(g.size):\n    total += g[i]\n    left[i] = total\nfor i in range(1, g.shape[1]):\n    if ok: a[:,i] = a[:,i-1] + g[:,i]\nfor i in range(n): total += g[i]\nfor i in range(g.size): total += g[j]";
+    let diagnostics = check(rule, source);
+    assert_eq!(diagnostics.len(), 2);
+    assert!(diagnostics.iter().all(|d| d.fix.is_none()));
+}
