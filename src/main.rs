@@ -111,14 +111,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 }
             }
 
-            let rendered = format_diagnostics(
-                &summary.diagnostics,
-                &summary.syntax_errors,
-                &summary.io_errors,
-                &summary.sources,
-                format,
-                should_style_stdout(),
-            );
+            let rendered = format_diagnostics(&summary, format, should_style_stdout());
             if !rendered.is_empty() {
                 write_stdout(&rendered)?;
             }

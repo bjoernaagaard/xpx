@@ -29,8 +29,13 @@ pub use ruff_source_file as source_file;
 pub use ruff_text_size as text_size;
 
 use crate::checker::Checker;
-use crate::diagnostic::{Diagnostic, apply_fixes};
+use crate::diagnostic::{
+    Diagnostic, apply_fixes_refs_with_edits, apply_fixes_with_edits,
+    collect_import_from_ranges_from_body,
+};
 use crate::registry::RuleSet;
+use ruff_diagnostics::Edit;
+use ruff_text_size::{Ranged, TextRange, TextSize};
 
 const MAX_FIX_ITERATIONS: usize = 10;
 
@@ -47,6 +52,28 @@ pub struct FileIoError {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixWarning {
+    pub path: PathBuf,
+    pub rule: Option<&'static str>,
+    pub line: Option<usize>,
+    pub message: String,
+}
+
+impl std::fmt::Display for FixWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.path.display())?;
+        if let Some(line) = self.line {
+            write!(f, ":{line}")?;
+        }
+        if let Some(rule) = self.rule {
+            write!(f, ": [{rule}] {}", self.message)
+        } else {
+            write!(f, ": {}", self.message)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CheckOptions {
     pub rule_set: RuleSet,
@@ -61,7 +88,7 @@ pub struct CheckSummary {
     pub fixes_applied: usize,
     pub io_errors: Vec<FileIoError>,
     pub syntax_errors: Vec<SyntaxDiagnostic>,
-    pub fix_warnings: Vec<String>,
+    pub fix_warnings: Vec<FixWarning>,
     pub diagnostics: Vec<Diagnostic>,
     pub sources: FxHashMap<PathBuf, String>,
 }
@@ -70,10 +97,11 @@ pub struct CheckSummary {
 pub struct FileCheckResult {
     pub io_error: Option<FileIoError>,
     pub syntax_error: Option<SyntaxDiagnostic>,
-    pub fix_warnings: Vec<String>,
+    pub fix_warnings: Vec<FixWarning>,
     pub diagnostics: Vec<Diagnostic>,
     pub fixes_applied: usize,
     pub source: Option<String>,
+    pub(crate) import_from_ranges: Option<Vec<TextRange>>,
 }
 
 pub fn collect_python_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
@@ -157,15 +185,20 @@ pub fn check_source(source: &str, path: &Path, rule_set: &RuleSet) -> FileCheckR
 
     let diagnostics =
         Checker::check_module(parsed.syntax(), parsed.tokens(), source, path, rule_set);
+    let import_from_ranges = diagnostics
+        .iter()
+        .any(|diag| diag.fix.is_some())
+        .then(|| collect_import_from_ranges_from_body(&parsed.syntax().body));
 
     FileCheckResult {
         diagnostics,
+        import_from_ranges,
         ..FileCheckResult::default()
     }
 }
 
 pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
-    let mut current_source = match fs::read_to_string(path) {
+    let initial_source = match fs::read_to_string(path) {
         Ok(src) => src,
         Err(err) => {
             return FileCheckResult {
@@ -178,46 +211,26 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
         }
     };
 
-    let mut result = check_source(&current_source, path, &options.rule_set);
-    let mut total_applied = 0;
+    let (current_source, mut result) = if options.fix {
+        run_fix_loop(initial_source, path, options.unsafe_fixes, |src| {
+            check_source(src, path, &options.rule_set)
+        })
+    } else {
+        let res = check_source(&initial_source, path, &options.rule_set);
+        (initial_source, res)
+    };
 
-    if options.fix && result.syntax_error.is_none() {
-        for _ in 0..MAX_FIX_ITERATIONS {
-            if result.diagnostics.is_empty() {
-                break;
-            }
-            let (updated, applied) =
-                apply_fixes(&current_source, &result.diagnostics, options.unsafe_fixes);
-            if applied == 0 || updated == current_source {
-                break;
-            }
-            // Single parse+check pass: reject the iteration if it introduces any syntax error.
-            let next = check_source(&updated, path, &options.rule_set);
-            if let Some(err) = &next.syntax_error {
-                result.fix_warnings.push(format!(
-                    "skipped autofix pass for {} (produced invalid Python: {})",
-                    path.display(),
-                    err.message
-                ));
-                break;
-            }
-            current_source = updated;
-            total_applied += applied;
-            result = next;
-        }
-
-        if total_applied > 0 {
-            if let Err(err) = fs::write(path, &current_source) {
-                return FileCheckResult {
-                    io_error: Some(FileIoError {
-                        path: path.to_path_buf(),
-                        message: format!("failed to write fixed file: {err}"),
-                    }),
-                    ..FileCheckResult::default()
-                };
-            }
-            result.fixes_applied = total_applied;
-        }
+    if options.fix
+        && result.fixes_applied > 0
+        && let Err(err) = fs::write(path, &current_source)
+    {
+        return FileCheckResult {
+            io_error: Some(FileIoError {
+                path: path.to_path_buf(),
+                message: format!("failed to write fixed file: {err}"),
+            }),
+            ..FileCheckResult::default()
+        };
     }
 
     if options.capture_sources && !result.diagnostics.is_empty() {
@@ -225,6 +238,255 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
     }
 
     result
+}
+
+fn run_fix_loop<F>(
+    mut current_source: String,
+    path: &Path,
+    unsafe_fixes: bool,
+    mut check: F,
+) -> (String, FileCheckResult)
+where
+    F: FnMut(&str) -> FileCheckResult,
+{
+    let mut result = check(&current_source);
+    if result.syntax_error.is_some() {
+        return (current_source, result);
+    }
+
+    let mut total_applied = 0usize;
+    // Each warning is tracked alongside its diagnostic range (mapped across accepted edits) so
+    // only fixes that actually apply or fail again on retry clear/refresh their prior warning.
+    let mut tracked_warnings: Vec<(Option<TextRange>, FixWarning)> = Vec::new();
+
+    for _ in 0..MAX_FIX_ITERATIONS {
+        if result.diagnostics.is_empty() {
+            break;
+        }
+        let pass = apply_fixes_with_edits(
+            &current_source,
+            &result.diagnostics,
+            unsafe_fixes,
+            result.import_from_ranges.as_deref(),
+        );
+        if pass.applied == 0 || pass.source == current_source {
+            break;
+        }
+        // Single parse+check pass: if the combined pass introduces a syntax error, isolate and
+        // skip only the offending fix(es) so valid fixes in the same pass still apply.
+        let next = check(&pass.source);
+        if let Some(err) = next.syntax_error {
+            let isolated =
+                isolate_valid_fixes(&current_source, path, &result, unsafe_fixes, &err.message);
+            let mut resolved_keys: FxHashSet<(&'static str, TextRange)> =
+                isolated.keys.into_iter().collect();
+            for (range, warning) in &isolated.warnings {
+                if let (Some(r), Some(rule)) = (*range, warning.rule) {
+                    resolved_keys.insert((rule, r));
+                }
+            }
+            clear_resolved_warnings(&mut tracked_warnings, &resolved_keys);
+            tracked_warnings.extend(isolated.warnings);
+            if isolated.applied == 0 || isolated.source == current_source {
+                break;
+            }
+            remap_tracked_warnings(&mut tracked_warnings, &isolated.edits, &isolated.source);
+            current_source = isolated.source;
+            total_applied += isolated.applied;
+            result = check(&current_source);
+            if result.syntax_error.is_some() {
+                break;
+            }
+            continue;
+        }
+        let applied_keys: FxHashSet<(&'static str, TextRange)> = pass.keys.into_iter().collect();
+        clear_resolved_warnings(&mut tracked_warnings, &applied_keys);
+        remap_tracked_warnings(&mut tracked_warnings, &pass.edits, &pass.source);
+        current_source = pass.source;
+        total_applied += pass.applied;
+        result = next;
+    }
+
+    result
+        .fix_warnings
+        .extend(tracked_warnings.into_iter().map(|(_, warning)| warning));
+    result.fixes_applied = total_applied;
+    (current_source, result)
+}
+
+fn clear_resolved_warnings(
+    tracked: &mut Vec<(Option<TextRange>, FixWarning)>,
+    resolved_keys: &FxHashSet<(&'static str, TextRange)>,
+) {
+    tracked.retain(|(range, warning)| {
+        !range.is_some_and(|r| {
+            warning
+                .rule
+                .is_some_and(|rule| resolved_keys.contains(&(rule, r)))
+        })
+    });
+}
+
+fn remap_tracked_warnings(
+    warnings: &mut [(Option<TextRange>, FixWarning)],
+    applied_edits: &[Edit],
+    next_source: &str,
+) {
+    if warnings.is_empty() || applied_edits.is_empty() {
+        return;
+    }
+    let mut locator: Option<LineIndex> = None;
+    for (range, warning) in warnings.iter_mut() {
+        if let Some(current) = *range {
+            *range = remap_range_after_edits(current, applied_edits);
+            if let Some(remapped) = *range {
+                let idx = locator.get_or_insert_with(|| LineIndex::from_source_text(next_source));
+                warning.line = Some(idx.line_index(remapped.start()).get());
+            }
+        }
+    }
+}
+
+fn edit_byte_delta(edit: &Edit) -> Option<isize> {
+    let old_len = isize::try_from(edit.range().len().to_usize()).ok()?;
+    let new_len = isize::try_from(edit.content().map_or(0, str::len)).ok()?;
+    Some(new_len - old_len)
+}
+
+fn remap_range_after_edits(range: TextRange, applied_edits: &[Edit]) -> Option<TextRange> {
+    let mut start = isize::try_from(range.start().to_usize()).ok()?;
+    let mut end = isize::try_from(range.end().to_usize()).ok()?;
+    for edit in applied_edits {
+        if edit.end() <= range.start() {
+            let delta = edit_byte_delta(edit)?;
+            start += delta;
+            end += delta;
+        } else if edit.start() >= range.end() {
+            break;
+        } else if range.contains_range(edit.range()) {
+            end += edit_byte_delta(edit)?;
+        } else {
+            return None;
+        }
+    }
+    let new_start = TextSize::try_from(usize::try_from(start).ok()?).ok()?;
+    let new_end = TextSize::try_from(usize::try_from(end).ok()?).ok()?;
+    Some(TextRange::new(new_start, new_end))
+}
+
+fn is_fix_eligible(diag: &Diagnostic, unsafe_fixes: bool) -> bool {
+    diag.fix
+        .as_ref()
+        .is_some_and(|fix| match fix.applicability() {
+            ruff_diagnostics::Applicability::Safe => true,
+            ruff_diagnostics::Applicability::Unsafe => unsafe_fixes,
+            ruff_diagnostics::Applicability::DisplayOnly => false,
+        })
+}
+
+struct IsolatedPass {
+    source: String,
+    applied: usize,
+    edits: Vec<Edit>,
+    keys: Vec<(&'static str, TextRange)>,
+    warnings: Vec<(Option<TextRange>, FixWarning)>,
+}
+
+fn isolate_valid_fixes(
+    source: &str,
+    path: &Path,
+    result: &FileCheckResult,
+    unsafe_fixes: bool,
+    combined_error: &str,
+) -> IsolatedPass {
+    let eligible: Vec<&Diagnostic> = result
+        .diagnostics
+        .iter()
+        .filter(|d| is_fix_eligible(d, unsafe_fixes))
+        .collect();
+    let import_from_ranges = result.import_from_ranges.as_deref();
+
+    if eligible.len() == 1 {
+        let diag = eligible[0];
+        return IsolatedPass {
+            source: source.to_string(),
+            applied: 0,
+            edits: Vec::new(),
+            keys: Vec::new(),
+            warnings: vec![(
+                Some(diag.range),
+                FixWarning {
+                    path: path.to_path_buf(),
+                    rule: Some(diag.rule.id),
+                    line: Some(diag.location.line.get()),
+                    message: format!("skipped autofix (produced invalid Python: {combined_error})"),
+                },
+            )],
+        };
+    }
+
+    let mut accepted: Vec<&Diagnostic> = Vec::with_capacity(eligible.len());
+    let mut accepted_source = source.to_string();
+    let mut accepted_count = 0usize;
+    let mut accepted_edits = Vec::new();
+    let mut accepted_keys = Vec::new();
+    let mut warnings = Vec::new();
+
+    for &diag in &eligible {
+        accepted.push(diag);
+        let trial =
+            apply_fixes_refs_with_edits(source, &accepted, unsafe_fixes, import_from_ranges);
+        if trial.applied == accepted_count || trial.source == accepted_source {
+            // Conflicted with an already-accepted fix or was a no-op duplicate in this pass.
+            accepted.pop();
+            continue;
+        }
+        match parse_module(&trial.source) {
+            Ok(_) => {
+                accepted_source = trial.source;
+                accepted_count = trial.applied;
+                accepted_edits = trial.edits;
+                accepted_keys = trial.keys;
+            }
+            Err(err) => {
+                accepted.pop();
+                warnings.push((
+                    Some(diag.range),
+                    FixWarning {
+                        path: path.to_path_buf(),
+                        rule: Some(diag.rule.id),
+                        line: Some(diag.location.line.get()),
+                        message: format!(
+                            "skipped autofix (produced invalid Python: {})",
+                            err.error
+                        ),
+                    },
+                ));
+            }
+        }
+    }
+
+    if accepted_count == 0 && warnings.is_empty() {
+        warnings.push((
+            None,
+            FixWarning {
+                path: path.to_path_buf(),
+                rule: None,
+                line: None,
+                message: format!(
+                    "skipped autofix pass (produced invalid Python: {combined_error})"
+                ),
+            },
+        ));
+    }
+
+    IsolatedPass {
+        source: accepted_source,
+        applied: accepted_count,
+        edits: accepted_edits,
+        keys: accepted_keys,
+        warnings,
+    }
 }
 
 pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
@@ -259,6 +521,13 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
     summary
         .syntax_errors
         .sort_by(|a, b| a.path.cmp(&b.path).then(a.location.cmp(&b.location)));
+    summary.fix_warnings.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then(a.line.cmp(&b.line))
+            .then(a.rule.cmp(&b.rule))
+            .then(a.message.cmp(&b.message))
+    });
     summary.diagnostics.sort_by(|a, b| {
         a.path
             .cmp(&b.path)
@@ -294,5 +563,328 @@ mod tests {
             !active.contains(crate::registry::Pack::Arch),
             "relative import must not activate external packs"
         );
+    }
+
+    fn synthetic_check(
+        src: &str,
+        path: &Path,
+        build: impl FnOnce(&str) -> Vec<Diagnostic>,
+    ) -> FileCheckResult {
+        if let Err(err) = parse_module(src) {
+            let locator = LineIndex::from_source_text(src);
+            return FileCheckResult {
+                syntax_error: Some(SyntaxDiagnostic {
+                    path: path.to_path_buf(),
+                    location: locator.line_column(err.location.start(), src),
+                    message: err.error.to_string(),
+                }),
+                ..FileCheckResult::default()
+            };
+        }
+        FileCheckResult {
+            diagnostics: build(src),
+            ..FileCheckResult::default()
+        }
+    }
+
+    fn synthetic_diag(
+        path: &Path,
+        line: usize,
+        range: ruff_text_size::TextRange,
+        replacement: &str,
+    ) -> Diagnostic {
+        use ruff_diagnostics::{Edit, Fix};
+        use ruff_source_file::OneIndexed;
+        let rule = &crate::rules::arch::reindex_is_default::RULE;
+        let edit = if replacement.is_empty() {
+            Edit::range_deletion(range)
+        } else {
+            Edit::range_replacement(replacement.to_string(), range)
+        };
+        Diagnostic {
+            rule,
+            severity: rule.severity,
+            path: path.to_path_buf(),
+            range,
+            location: LineColumn {
+                line: OneIndexed::new(line).expect("non-zero"),
+                column: OneIndexed::MIN,
+            },
+            message: "synthetic".to_string(),
+            fix: Some(Fix::safe_edit(edit)),
+        }
+    }
+
+    #[test]
+    fn fix_loop_isolates_invalid_fix_and_preserves_valid_fixes_in_same_pass() {
+        use ruff_text_size::{TextRange, TextSize};
+
+        let path = Path::new("partial.py");
+        let initial = "a = 1\nb = 2\nc = 3\n".to_string();
+        let rule = &crate::rules::arch::reindex_is_default::RULE;
+
+        let (final_src, res) = run_fix_loop(initial, path, false, |src| {
+            synthetic_check(src, path, |src| {
+                let mut diags = Vec::new();
+                if let Some(pos) = src.find("a = 1\n") {
+                    let s = TextSize::try_from(pos).expect("offset");
+                    diags.push(synthetic_diag(
+                        path,
+                        1,
+                        TextRange::new(s, s + TextSize::from(5)),
+                        "a = 10",
+                    ));
+                }
+                if let Some(pos) = src.find("b = 2\n") {
+                    let s = TextSize::try_from(pos).expect("offset");
+                    diags.push(synthetic_diag(
+                        path,
+                        2,
+                        TextRange::new(s, s + TextSize::from(5)),
+                        "b = (invalid syntax",
+                    ));
+                }
+                if let Some(pos) = src.find("c = 3\n") {
+                    let s = TextSize::try_from(pos).expect("offset");
+                    diags.push(synthetic_diag(
+                        path,
+                        3,
+                        TextRange::new(s, s + TextSize::from(5)),
+                        "c = 30",
+                    ));
+                }
+                diags
+            })
+        });
+
+        assert!(res.syntax_error.is_none());
+        assert_eq!(final_src, "a = 10\nb = 2\nc = 30\n");
+        assert_eq!(res.fixes_applied, 2);
+        assert_eq!(res.diagnostics.len(), 1);
+        assert_eq!(res.diagnostics[0].location.line.get(), 2);
+        assert_eq!(res.fix_warnings.len(), 1);
+        assert_eq!(res.fix_warnings[0].path, path);
+        assert_eq!(res.fix_warnings[0].rule, Some(rule.id));
+        assert_eq!(res.fix_warnings[0].line, Some(2));
+        assert!(res.fix_warnings[0].message.contains("invalid Python"));
+    }
+
+    #[test]
+    fn fix_loop_records_warning_when_sole_fix_produces_invalid_syntax() {
+        use ruff_text_size::{TextRange, TextSize};
+
+        let path = Path::new("sole_bad.py");
+        let initial = "x = 1\n".to_string();
+        let rule = &crate::rules::arch::reindex_is_default::RULE;
+
+        let (final_src, res) = run_fix_loop(initial.clone(), path, false, |src| {
+            synthetic_check(src, path, |_| {
+                vec![synthetic_diag(
+                    path,
+                    1,
+                    TextRange::new(TextSize::from(0), TextSize::from(5)),
+                    "def broken(:",
+                )]
+            })
+        });
+
+        assert_eq!(final_src, initial);
+        assert_eq!(res.fixes_applied, 0);
+        assert!(res.syntax_error.is_none());
+        assert_eq!(res.fix_warnings.len(), 1);
+        assert_eq!(res.fix_warnings[0].rule, Some(rule.id));
+        assert_eq!(res.fix_warnings[0].line, Some(1));
+    }
+
+    #[test]
+    fn fix_loop_remaps_nested_edits_inside_warning_range() {
+        use ruff_text_size::{TextRange, TextSize};
+
+        let path = Path::new("nested.py");
+        let (src_ok, res_ok) = run_fix_loop("x = f(1)\n".to_string(), path, false, |src| {
+            synthetic_check(src, path, |src| {
+                let mut diags = Vec::new();
+                if let Some(pos) = src.find("f(1)") {
+                    let s = TextSize::try_from(pos).expect("offset");
+                    diags.push(synthetic_diag(
+                        path,
+                        1,
+                        TextRange::new(s, s + TextSize::from(4)),
+                        "g((broken",
+                    ));
+                    let inner_s = s + TextSize::from(2);
+                    diags.push(synthetic_diag(
+                        path,
+                        1,
+                        TextRange::new(inner_s, inner_s + TextSize::from(1)),
+                        "10",
+                    ));
+                } else if let Some(pos) = src.find("f(10)") {
+                    let s = TextSize::try_from(pos).expect("offset");
+                    diags.push(synthetic_diag(
+                        path,
+                        1,
+                        TextRange::new(s, s + TextSize::from(5)),
+                        "g(10)",
+                    ));
+                }
+                diags
+            })
+        });
+        assert_eq!(src_ok, "x = g(10)\n");
+        assert_eq!(res_ok.fixes_applied, 2);
+        assert_eq!(res_ok.fix_warnings, Vec::new());
+    }
+
+    #[test]
+    fn fix_loop_updates_lines_and_keeps_conflict_skipped_warnings() {
+        use ruff_diagnostics::IsolationLevel;
+        use ruff_text_size::{TextRange, TextSize};
+
+        let path = Path::new("shift.py");
+        let grouped = |line: usize, range: TextRange, replacement: &str| {
+            let mut diag = synthetic_diag(path, line, range, replacement);
+            diag.fix = diag.fix.map(|f| f.isolate(IsolationLevel::Group(9)));
+            diag
+        };
+        let (src_shift, res_shift) =
+            run_fix_loop("a = 1\nb = 2\nc = 3\n".to_string(), path, false, |src| {
+                synthetic_check(src, path, |src| {
+                    let mut diags = Vec::new();
+                    if let Some(pos) = src.find("a = 1\n") {
+                        let s = TextSize::try_from(pos).expect("offset");
+                        diags.push(synthetic_diag(
+                            path,
+                            1,
+                            TextRange::new(s, s + TextSize::from(5)),
+                            "import os\na = 10",
+                        ));
+                    }
+                    if src.contains("a = 1\n")
+                        && let Some(pos) = src.find("b = 2\n")
+                    {
+                        let s = TextSize::try_from(pos).expect("offset");
+                        diags.push(grouped(
+                            2,
+                            TextRange::new(s, s + TextSize::from(5)),
+                            "b = (broken",
+                        ));
+                    } else if src.contains("c = 3\n")
+                        && let Some(pos) = src.find("c = 3\n")
+                    {
+                        let s = TextSize::try_from(pos).expect("offset");
+                        diags.push(grouped(
+                            4,
+                            TextRange::new(s, s + TextSize::from(5)),
+                            "c = 30",
+                        ));
+                        // Still present on pass 2, but loses isolation group 9 to `c = 30` and
+                        // then vanishes on pass 3 — its warning must NOT be erased on pass 2.
+                        if let Some(b_pos) = src.find("b = 2\n") {
+                            let bs = TextSize::try_from(b_pos).expect("offset");
+                            diags.push(grouped(
+                                3,
+                                TextRange::new(bs, bs + TextSize::from(5)),
+                                "b = (broken",
+                            ));
+                        }
+                    }
+                    diags
+                })
+            });
+        assert_eq!(src_shift, "import os\na = 10\nb = 2\nc = 30\n");
+        assert_eq!(res_shift.fixes_applied, 2);
+        assert_eq!(res_shift.fix_warnings.len(), 1);
+        assert_eq!(res_shift.fix_warnings[0].line, Some(3));
+    }
+
+    #[test]
+    fn fix_loop_preserves_multiple_same_rule_warnings_and_clears_resolved_ones() {
+        use ruff_text_size::{TextRange, TextSize};
+
+        // Two broken fixes from the same rule with identical parse errors: `a = 1` disappears
+        // after `b = 2` is fixed while `c = 3` is retried and fails again. Both warnings must
+        // survive with accurate lines.
+        let path = Path::new("multi_bad.py");
+        let initial = "a = 1\nb = 2\nc = 3\n".to_string();
+        let (final_src, res) = run_fix_loop(initial, path, false, |src| {
+            synthetic_check(src, path, |src| {
+                let mut diags = Vec::new();
+                if src.contains("b = 2\n")
+                    && let Some(pos) = src.find("a = 1\n")
+                {
+                    let s = TextSize::try_from(pos).expect("offset");
+                    diags.push(synthetic_diag(
+                        path,
+                        1,
+                        TextRange::new(s, s + TextSize::from(5)),
+                        "def broken(:",
+                    ));
+                }
+                if let Some(pos) = src.find("b = 2\n") {
+                    let s = TextSize::try_from(pos).expect("offset");
+                    diags.push(synthetic_diag(
+                        path,
+                        2,
+                        TextRange::new(s, s + TextSize::from(5)),
+                        "b = 20",
+                    ));
+                }
+                if let Some(pos) = src.find("c = 3\n") {
+                    let s = TextSize::try_from(pos).expect("offset");
+                    diags.push(synthetic_diag(
+                        path,
+                        3,
+                        TextRange::new(s, s + TextSize::from(5)),
+                        "def broken(:",
+                    ));
+                }
+                diags
+            })
+        });
+        assert_eq!(final_src, "a = 1\nb = 20\nc = 3\n");
+        assert_eq!(res.fixes_applied, 1);
+        let warning_lines: Vec<Option<usize>> = res.fix_warnings.iter().map(|w| w.line).collect();
+        assert_eq!(warning_lines, vec![Some(1), Some(3)]);
+
+        // Two deletions valid individually (with `pass` on second pass) but invalid together on
+        // pass 1: pass 1 applies the first and skips the second; pass 2 replaces the second with
+        // `pass`, clearing the stale warning.
+        let path2 = Path::new("empty_block.py");
+        let initial2 = "if cond:\n    a = 1\n    b = 2\n".to_string();
+        let (final_src2, res2) = run_fix_loop(initial2, path2, false, |src| {
+            synthetic_check(src, path2, |src| {
+                let mut diags = Vec::new();
+                let has_a = src.find("    a = 1\n");
+                let has_b = src.find("    b = 2\n");
+                if let Some(pos) = has_a {
+                    let s = TextSize::try_from(pos).expect("offset");
+                    diags.push(synthetic_diag(
+                        path2,
+                        2,
+                        TextRange::new(s, s + TextSize::from(10)),
+                        "",
+                    ));
+                }
+                if let Some(pos) = has_b {
+                    let s = TextSize::try_from(pos).expect("offset");
+                    // On pass 1 (when `a = 1` still exists), deleting `b = 2` together with
+                    // `a = 1` empties the `if` block; on pass 2 (sole remaining stmt), it writes
+                    // `pass` cleanly.
+                    let repl = if has_a.is_some() { "" } else { "    pass\n" };
+                    diags.push(synthetic_diag(
+                        path2,
+                        3,
+                        TextRange::new(s, s + TextSize::from(10)),
+                        repl,
+                    ));
+                }
+                diags
+            })
+        });
+        assert_eq!(final_src2, "if cond:\n    pass\n");
+        assert_eq!(res2.fixes_applied, 2);
+        assert!(res2.diagnostics.is_empty());
+        assert_eq!(res2.fix_warnings, Vec::new());
     }
 }

@@ -17,7 +17,7 @@ fn baseline_rule_set() -> RuleSet {
 }
 
 #[test]
-fn arch_reindex_is_default_handles_fit_fix_and_safe_edits() {
+fn arch_reindex_is_default_handles_fit_fix_and_unsafe_edits() {
     let source = "\
 from arch import arch_model
 
@@ -41,7 +41,12 @@ def run(y):
         .collect();
     assert_eq!(lines, vec![7, 8]);
 
-    let (fixed, count) = apply_fixes(source, &result.diagnostics, false);
+    // `arch/reindex-is-default` is version-gated (`since: "6.2"`), so safe mode leaves it intact.
+    let (safe_out, safe_count) = apply_fixes(source, &result.diagnostics, false);
+    assert_eq!(safe_count, 0);
+    assert_eq!(safe_out, source);
+
+    let (fixed, count) = apply_fixes(source, &result.diagnostics, true);
     assert_eq!(count, 2);
     let after = xpx::check_source(&fixed, Path::new("sample.py"), &rule_set);
     assert!(after.syntax_error.is_none());
@@ -194,4 +199,200 @@ fn cli_json_output_exit_codes_and_error_resilience() {
     assert_eq!(parsed[0]["kind"], "io-error");
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_readme_commands_and_flags_work_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_xpx");
+    let tmp = std::env::temp_dir().join(format!("xpx-format-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create temp dir");
+
+    let sample = tmp.join("sample.py");
+    fs::write(
+        &sample,
+        "from arch import arch_model\nimport pandas as pd\n\ndef run(y, df):\n    _ = df[\"a\"].apply(pd.Series)\n    return arch_model(y).fit().forecast(horizon=3, reindex=False)\n",
+    )
+    .expect("write sample");
+
+    let concise = Command::new(bin)
+        .args([
+            "check",
+            "--select",
+            "arch/reindex-is-default",
+            "--format",
+            "concise",
+        ])
+        .arg(&sample)
+        .output()
+        .expect("run concise");
+    assert_eq!(concise.status.code(), Some(1));
+    let concise_out = String::from_utf8_lossy(&concise.stdout);
+    assert!(concise_out.contains("[arch/reindex-is-default]"));
+
+    let compact = Command::new(bin)
+        .args([
+            "check",
+            "--select",
+            "arch/reindex-is-default",
+            "--format",
+            "compact",
+        ])
+        .arg(&sample)
+        .output()
+        .expect("run compact alias");
+    assert_eq!(compact.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&compact.stdout), concise_out);
+
+    // Comma-delimited `--select` and `--ignore` work together (`pandas` survives while `arch` is ignored).
+    let ignored = Command::new(bin)
+        .args([
+            "check",
+            "--select",
+            "arch,pandas",
+            "--ignore",
+            "arch/reindex-is-default",
+            "--format",
+            "concise",
+        ])
+        .arg(&sample)
+        .output()
+        .expect("run ignore");
+    assert_eq!(ignored.status.code(), Some(1));
+    let ignored_out = String::from_utf8_lossy(&ignored.stdout);
+    assert!(!ignored_out.contains("[arch/reindex-is-default]"));
+    assert!(ignored_out.contains("[pandas/apply-pd-series]"));
+
+    let rules_out = Command::new(bin).arg("rules").output().expect("run rules");
+    assert_eq!(rules_out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&rules_out.stdout).contains("arch/reindex-is-default"));
+
+    // `--fix` leaves unsafe fixes untouched; `--fix --unsafe-fixes` applies and clears them.
+    let safe_fix = Command::new(bin)
+        .args(["check", "--select", "arch/reindex-is-default", "--fix"])
+        .arg(&sample)
+        .output()
+        .expect("run safe fix");
+    assert_eq!(safe_fix.status.code(), Some(1));
+    assert!(
+        fs::read_to_string(&sample)
+            .expect("read after safe fix")
+            .contains("reindex=False")
+    );
+
+    let unsafe_fix = Command::new(bin)
+        .args([
+            "check",
+            "--select",
+            "arch/reindex-is-default",
+            "--fix",
+            "--unsafe-fixes",
+        ])
+        .arg(&sample)
+        .output()
+        .expect("run unsafe fix");
+    assert_eq!(unsafe_fix.status.code(), Some(0));
+    assert!(
+        !fs::read_to_string(&sample)
+            .expect("read fixed")
+            .contains("reindex=False")
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn python_import_alias_preserves_pyi_stub_reexports() {
+    let rule_set =
+        RuleSet::from_selectors(&["python/import-alias".to_string()], &[]).expect("valid selector");
+    let stub = "\
+import typing as typing
+from lib import Foo as Foo
+from .sub import Bar as Bar
+";
+
+    for stub_name in ["pkg.pyi", "__init__.pyi", "UPPER.PYI"] {
+        let res = xpx::check_source(stub, Path::new(stub_name), &rule_set);
+        assert!(res.syntax_error.is_none());
+        assert!(
+            res.diagnostics.is_empty(),
+            "{stub_name} must preserve PEP 484 explicit re-exports, got: {:?}",
+            res.diagnostics
+        );
+    }
+
+    // Regular `.py` modules still flag and fix redundant same-name aliases.
+    let regular = xpx::check_source(stub, Path::new("module.py"), &rule_set);
+    assert_eq!(regular.diagnostics.len(), 3);
+    let (fixed, count) = apply_fixes(stub, &regular.diagnostics, false);
+    assert_eq!(count, 3);
+    assert_eq!(
+        fixed,
+        "import typing\nfrom lib import Foo\nfrom .sub import Bar\n"
+    );
+}
+
+#[test]
+fn version_gated_downgrades_require_unsafe_fixes() {
+    // Version-dependent replacements must NOT apply under default `--fix` (`include_unsafe=false`).
+    let unsafe_cases = [
+        (
+            "arch/removed-in-arch",
+            "from arch import arch_model\nres = arch_model(y).fit()\nres.hedgehog_plot(type=\"mean\")\n",
+            1,
+        ),
+        (
+            "category_encoders/deprecated-in-category-encoders",
+            "import category_encoders as ce\nhasher = ce.HashingEncoder(max_sample=1000)\n",
+            1,
+        ),
+        (
+            "numpy/removed-in-numpy-2",
+            "import numpy as np\nerr = np.AxisError\ny = np.trapz(a)\nz = np.quantile(a, 0.5, interpolation='linear')\n",
+            3,
+        ),
+        (
+            "sklego/removed-in-sklego",
+            "from sklego.datasets import load_arrests\ndf = load_arrests(give_pandas=True)\n",
+            1,
+        ),
+        (
+            "mapie/removed-in-mapie",
+            "from mapie._typing import ArrayLike, NDArray\n",
+            1,
+        ),
+    ];
+
+    for (selector, src, expected_fixes) in unsafe_cases {
+        let rules = RuleSet::from_selectors(&[selector.to_string()], &[]).expect("valid selector");
+        let res = xpx::check_source(src, Path::new("sample.py"), &rules);
+        assert_eq!(
+            res.diagnostics.len(),
+            expected_fixes,
+            "{selector} diagnostic count mismatch"
+        );
+        let (safe_out, safe_count) = apply_fixes(src, &res.diagnostics, false);
+        assert_eq!(
+            safe_count, 0,
+            "{selector} must not apply version-gated edits in safe mode"
+        );
+        assert_eq!(safe_out, src);
+        let (_, unsafe_count) = apply_fixes(src, &res.diagnostics, true);
+        assert_eq!(
+            unsafe_count, expected_fixes,
+            "{selector} should apply edits under unsafe mode"
+        );
+    }
+
+    // Genuinely version-independent safe fixes remain Safe.
+    let pymc_rules = RuleSet::from_selectors(&["pymc/removed-sd-parameter".to_string()], &[])
+        .expect("valid selector");
+    let pymc_src = "import pymc as pm\nx = pm.Normal('x', mu=0, sd=1)\n";
+    let pymc_res = xpx::check_source(pymc_src, Path::new("m.py"), &pymc_rules);
+    let (pymc_fixed, pymc_count) = apply_fixes(pymc_src, &pymc_res.diagnostics, false);
+    assert_eq!(pymc_count, 1);
+    assert_eq!(
+        pymc_fixed,
+        "import pymc as pm\nx = pm.Normal('x', mu=0, sigma=1)\n"
+    );
 }

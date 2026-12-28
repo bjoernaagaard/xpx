@@ -789,7 +789,7 @@ fig = res.hedgehog_plot(plot_type=\"mean\")
             Some(Applicability::Unsafe),
             None,
             Some(Applicability::Unsafe),
-            Some(Applicability::Safe),
+            Some(Applicability::Unsafe),
         ]
     );
 }

@@ -684,6 +684,15 @@ fn check_top_level_attribute(
         );
         return;
     }
+    if let Some((new, kind_msg)) = versioned_attr_rename(name) {
+        checker.report_with_fix(
+            &RULE,
+            attr.range(),
+            format!("{np}.{name} was removed in NumPy 2. Write {np}.{new}{kind_msg}"),
+            Fix::unsafe_edit(Edit::range_replacement(new.to_owned(), attr.attr.range())),
+        );
+        return;
+    }
     match name {
         "PZERO" => {
             let fix = (!has_comment(checker, attr))
@@ -697,24 +706,14 @@ fn check_top_level_attribute(
             );
         }
         "NINF" | "NZERO" => check_negative_constant(checker, attr, parent, np, name),
+        // `numpy.exceptions` was added in NumPy 1.25; rewriting raises AttributeError on older NumPy.
         "AxisError"
         | "ComplexWarning"
         | "VisibleDeprecationWarning"
         | "TooHardError"
-        | "ModuleDeprecationWarning" => {
-            checker.report_with_fix(
-                &RULE,
-                attr.range(),
-                format!(
-                    "{np}.{name} was removed in NumPy 2. Write {np}.exceptions.{name}, which is the same class."
-                ),
-                Fix::safe_edit(Edit::range_replacement(
-                    format!("exceptions.{name}"),
-                    attr.attr.range(),
-                )),
-            );
-        }
-        "DTypePromotionError" | "RankWarning" => {
+        | "ModuleDeprecationWarning"
+        | "DTypePromotionError"
+        | "RankWarning" => {
             checker.report_with_fix(
                 &RULE,
                 attr.range(),
@@ -864,6 +863,14 @@ fn safe_attr_rename(name: &str) -> Option<(&'static str, &'static str)> {
         "add_docstring" => Some(("lib.add_docstring", func)),
         "tracemalloc_domain" => Some(("lib.tracemalloc_domain", func)),
         "DataSource" => Some(("lib.npyio.DataSource", func)),
+        _ => None,
+    }
+}
+
+/// Replacements added in `NumPy` 2.0 that raise `AttributeError` on `NumPy` 1.x.
+fn versioned_attr_rename(name: &str) -> Option<(&'static str, &'static str)> {
+    let func = ", which takes the same arguments.";
+    match name {
         "trapz" => Some(("trapezoid", func)),
         "byte_bounds" => Some(("lib.array_utils.byte_bounds", func)),
         _ => None,
@@ -950,7 +957,7 @@ fn is_removed_numpy_import(name: &str) -> bool {
             name,
             "PZERO" | "NINF" | "NZERO" | "msort" | "asscalar" | "in1d"
         )
-        || (safe_attr_rename(name).is_some() && !matches!(name, "trapz" | "byte_bounds"))
+        || safe_attr_rename(name).is_some()
 }
 
 fn removed_name_hint(name: &str) -> &'static str {
@@ -1448,6 +1455,7 @@ fn check_interpolation_kw(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     }
     let Some(arg_id) = &kw.arg else { return };
+    // `method=` was added in NumPy 1.22 and raises TypeError on older releases.
     checker.report_with_fix(
         &RULE,
         kw.range(),
@@ -1456,7 +1464,7 @@ fn check_interpolation_kw(checker: &mut Checker<'_>, call: &ExprCall) {
             checker.slice(&*call.func),
             checker.slice(&kw.value)
         ),
-        Fix::safe_edit(Edit::range_replacement("method".into(), arg_id.range())),
+        Fix::unsafe_edit(Edit::range_replacement("method".into(), arg_id.range())),
     );
 }
 

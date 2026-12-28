@@ -14,7 +14,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::{
     BLOCK_BOOTSTRAPS, BOOTSTRAPS, COMPARISONS, Callee, DISTRIBUTIONS, callee, expected_to_raise,
-    is_arch_result, is_instance_of, keyword_value, last_identifier, own_line_indentation,
+    is_instance_of, keyword_value, last_identifier, own_line_indentation,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -324,21 +324,15 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str, r
             if is_compat_code(checker) {
                 return;
             }
-            // `plot_type` is in every release since 4.19 at least, so the fix is safe on a result
-            // when neither `**kwargs` nor positional arguments can already supply `plot_type`.
-            let can_safely_rename = !call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
+            // `plot_type` is rejected by older arch releases (e.g. 4.3), so renaming `type=` is
+            // unsafe even on proven arch results.
+            let can_rename = !call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
                 && !call.arguments.args.iter().any(Expr::is_starred_expr)
                 && call.arguments.args.len() < 7;
-            let fix = can_safely_rename
+            let fix = can_rename
                 .then(|| rename_keyword(call, keyword, "plot_type"))
                 .flatten()
-                .map(|edit| {
-                    if is_arch_result(checker, receiver) {
-                        Fix::safe_edit(edit)
-                    } else {
-                        Fix::unsafe_edit(edit)
-                    }
-                });
+                .map(Fix::unsafe_edit);
             report_keyword_name(checker, keyword, PLOT_TYPE_MESSAGE, fix);
         }
         "seed" | "get_state" | "set_state" => {

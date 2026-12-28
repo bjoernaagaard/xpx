@@ -41,6 +41,10 @@ pub fn check(checker: &mut Checker<'_>, stmt: &Stmt) {
                 .path()
                 .file_name()
                 .is_some_and(|p| p == "__init__.py")
+                || checker
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pyi"))
             {
                 continue;
             }

@@ -15,7 +15,7 @@ pub static RULE: RuleMeta = RuleMeta {
     name: "removed-in-mapie",
     pack: Pack::Mapie,
     severity: Severity::Error,
-    fix_safety: FixSafety::Mixed,
+    fix_safety: FixSafety::Unsafe,
     summary: "Migrate removed MAPIE imports, arguments and methods.",
 };
 
@@ -141,11 +141,12 @@ fn imports(checker: &mut Checker<'_>, import: &StmtImportFrom) {
     {
         checker.report(&RULE,module.range(),format!("{path} was removed in MAPIE 1.0. Use mapie.regression, mapie.risk_control or mapie.conformity_scores."));
     } else if path == "mapie._typing" && names().all(|n| matches!(n, "ArrayLike" | "NDArray")) {
+        // `numpy.typing.NDArray` requires NumPy 1.21+; `mapie._typing` was a shim for older NumPy.
         checker.report_with_fix(
             &RULE,
             module.range(),
             "Import ArrayLike and NDArray from numpy.typing.",
-            Fix::safe_edit(Edit::range_replacement(
+            Fix::unsafe_edit(Edit::range_replacement(
                 "numpy.typing".into(),
                 module.range(),
             )),

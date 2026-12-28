@@ -97,11 +97,18 @@ pub const RULES: &[&RuleMeta] = &[
     &ttest_constant_sample::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
-    "scipy/legacy-signal",
-    FixSafety::Unsafe,
-    "freqz_sos requires SciPy 1.15 and xpx does not check the installed version.",
-)];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
+    (
+        "scipy/default-that-warns",
+        FixSafety::Mixed,
+        "`hb_read`/`mmread` `spmatrix=` requires SciPy 1.18+ and raises TypeError on older releases, so those edits are unsafe while `gmres(..., callback_type='legacy')` remains safe.",
+    ),
+    (
+        "scipy/legacy-signal",
+        FixSafety::Unsafe,
+        "freqz_sos requires SciPy 1.15 and xpx does not check the installed version.",
+    ),
+];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}

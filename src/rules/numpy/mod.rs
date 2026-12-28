@@ -166,6 +166,13 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
         "Module-level import aliases may be imported by other modules, so renaming them at module \
          scope is unsafe; function-local renames remain safe.",
     ),
+    (
+        "numpy/removed-in-numpy-2",
+        FixSafety::Mixed,
+        "`np.exceptions.*` (NumPy 1.25), `np.trapezoid` and `np.lib.array_utils.byte_bounds` \
+         (NumPy 2.0), and `method=` on quantile/percentile (NumPy 1.22) raise on older NumPy \
+         releases, so those edits are unsafe alongside version-independent safe edits.",
+    ),
 ];
 
 #[inline]

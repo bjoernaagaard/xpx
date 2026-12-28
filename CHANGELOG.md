@@ -2,12 +2,25 @@
 
 Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Backward-compatible `--format compact` CLI alias for `--format concise`.
+- Structured `"kind": "fix-warning"` items in `--format json` output for skipped autofixes (keeping `[]` on clean runs).
+
+### Fixed
+
+- Downgraded version-gated `Safe` autofixes that can raise or change behavior on older library releases to `Unsafe` (`arch/reindex-is-default`, `arch/removed-in-arch` `plot_type=`, `category_encoders/deprecated-in-category-encoders` `max_sample=`, `mapie/removed-in-mapie` `mapie._typing`, `numpy/removed-in-numpy-2` `np.exceptions.*`/`np.trapezoid`/`np.lib.array_utils.byte_bounds`/`method=`, and `sklego/removed-in-sklego` `as_frame=`).
+- Exempted `.pyi` stub files from same-name re-export removal (`from lib import X as X` and `import X as X`) in `python/import-alias`.
+- Hardened `apply_fixes` to preserve intra-fix same-offset insertion order, restrict cross-fix zero-width deduplication to AST-verified import insertions, avoid double-counting duplicate fixes, and isolate invalid autofixes per fix in `check_file`.
+
 ## [0.1.0] - 2026-12-28
 
 ### Added
 
 - Standalone Rust binary (`xpx`) built on Astral's `0.0.25` Python parser and semantic crates, packaged as a Python wheel via `maturin`.
-- CLI commands `xpx check` (`--fix`, `--unsafe-fixes`, `--select`, `--ignore`, `--format pretty|compact|json`) and `xpx rules`.
+- CLI commands `xpx check` (`--fix`, `--unsafe-fixes`, `--select`, `--ignore`, `--format pretty|concise|json`) and `xpx rules`.
 - 557 registered rules across 35 active packs:
   - `pandas` (125), `numpy` (63), `sklearn` (43), `python` (42), `scipy` (41), `linearmodels` (24), `pymoo` (23), `sklego` (23), `category_encoders` (16), `mapie` (14), `arch` (13), `dspy` (11), `plotly` (11), `shap` (10), `effector` (8), `tslearn` (8), `fippy` (7), `optuna_integration` (7), `pymc` (7), `feature_engine` (6), `glum` (6), `optbinning` (6), `skrub` (6), `interpret` (5), `model_diagnostics` (5), `skore` (5), `venn_abers` (5), `optuna` (4), `quantile_forest` (4), `cvxpy` (3), `polars` (2), `hamilton` (1), `lightgbm` (1), `skfolio` (1), `xgboost` (1).
 - Import-gated pack execution via a `PackSet` bitmask so library packs skip files without matching imports (`python` runs on every file).

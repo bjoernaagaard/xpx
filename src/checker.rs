@@ -140,6 +140,21 @@ impl<'a> Checker<'a> {
         self.active_packs.contains(rule.pack) && self.rule_set.is_enabled(rule)
     }
 
+    /// Look up the [`ScopeId`] created by a scope-defining node (`FunctionDef`, `ClassDef`,
+    /// `Lambda`, or comprehension) by its range.
+    #[must_use]
+    pub fn scope_id_for_range(&self, range: TextRange) -> Option<ScopeId> {
+        self.scope_for_range.get(&range).copied()
+    }
+
+    /// Evaluate `f` with `eval_scope` temporarily bound to `scope_id`.
+    pub fn with_eval_scope<R>(&self, scope_id: ScopeId, f: impl FnOnce() -> R) -> R {
+        let prev = self.eval_scope.replace(Some(scope_id));
+        let out = f();
+        self.eval_scope.set(prev);
+        out
+    }
+
     /// Returns `true` if `name` is bound anywhere in the file as a parameter, loop var,
     /// `with` var, exception target, or walrus target.
     #[must_use]

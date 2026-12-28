@@ -44,8 +44,8 @@ pub const RULES: &[&RuleMeta] = &[
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
     "category_encoders/deprecated-in-category-encoders",
-    FixSafety::Mixed,
-    "get_feature_names_out requires 2.6 or later. Removing max_sample introduces no new API.",
+    FixSafety::Unsafe,
+    "get_feature_names_out requires 2.6+, and max_sample controlled HashingEncoder batching before 2.6.4.",
 )];
 
 #[inline]

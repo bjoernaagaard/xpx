@@ -34,11 +34,18 @@ pub const RULES: &[&RuleMeta] = &[
     &unseeded_resampling::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
-    "mapie/deprecated-in-mapie",
-    FixSafety::Unsafe,
-    "BinaryRisk and aggregate_point_predictions require MAPIE 1.4 and 1.4.1 respectively.",
-)];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
+    (
+        "mapie/deprecated-in-mapie",
+        FixSafety::Unsafe,
+        "BinaryRisk and aggregate_point_predictions require MAPIE 1.4 and 1.4.1 respectively.",
+    ),
+    (
+        "mapie/removed-in-mapie",
+        FixSafety::Unsafe,
+        "`numpy.typing` rewrites require NumPy 1.20/1.21+ (`mapie._typing` existed as a compatibility shim in MAPIE 0.3.x for older NumPy), so all fixes in this rule are unsafe.",
+    ),
+];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}

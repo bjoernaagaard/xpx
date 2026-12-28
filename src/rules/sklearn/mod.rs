@@ -112,6 +112,11 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
 ];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
     (
+        "sklearn/deprecated-in-sklearn",
+        FixSafety::Mixed,
+        "Replacements introduced in scikit-learn 1.8/1.9 (such as `C=np.inf`, `MDS(metric=/metric_mds=/init=)`, and integer `alphas=`) require newer releases and are unsafe; dropping default `SVC`/`NuSVC(probability=False)` remains safe.",
+    ),
+    (
         "sklearn/removed-metric-api",
         FixSafety::Mixed,
         "response_method and the ROC display keywords require scikit-learn 1.4 or 1.7. Only version-independent default removals are safe.",
