@@ -62,3 +62,23 @@ def tune(params, dtrain, dval, args, kwargs):
     let diags = check("lightgbm-tuner-missing-valid-sets", source);
     assert_eq!(diags.len(), 2);
 }
+
+#[test]
+fn lightgbm_tuner_deprecated_feature_args_deletes_both_kwargs() {
+    let source = r#"from optuna_integration import LightGBMTuner, LightGBMTunerCV
+
+def tune(params, dtrain, dval):
+    a = LightGBMTuner(params, dtrain, valid_sets=[dval], feature_name=["a"], categorical_feature=["b"])
+    b = LightGBMTunerCV(params, dtrain, categorical_feature=["cat"])
+    ok = LightGBMTuner(params, dtrain, valid_sets=[dval], feature_name=None, categorical_feature=None)
+    return a, b, ok
+"#;
+    let diags = check("lightgbm-tuner-deprecated-feature-args", source);
+    assert_eq!(diags.len(), 2);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 2);
+    assert!(fixed.contains("a = LightGBMTuner(params, dtrain, valid_sets=[dval])"));
+    assert!(fixed.contains("b = LightGBMTunerCV(params, dtrain)"));
+    assert!(check("lightgbm-tuner-deprecated-feature-args", &fixed).is_empty());
+}

@@ -1,4 +1,5 @@
 pub mod deprecated_integration_classes;
+pub mod lightgbm_tuner_deprecated_feature_args;
 pub mod lightgbm_tuner_missing_valid_sets;
 
 use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
@@ -8,6 +9,7 @@ use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
     &deprecated_integration_classes::RULE,
+    &lightgbm_tuner_deprecated_feature_args::RULE,
     &lightgbm_tuner_missing_valid_sets::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
@@ -25,8 +27,15 @@ pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if let Some(member) = integration_member(checker, &call.func) {
         deprecated_integration_classes::check(checker, call, member);
-        if member == "LightGBMTuner" {
-            lightgbm_tuner_missing_valid_sets::check(checker, call);
+        match member {
+            "LightGBMTuner" => {
+                lightgbm_tuner_deprecated_feature_args::check(checker, call);
+                lightgbm_tuner_missing_valid_sets::check(checker, call);
+            }
+            "LightGBMTunerCV" => {
+                lightgbm_tuner_deprecated_feature_args::check(checker, call);
+            }
+            _ => {}
         }
     }
 }
