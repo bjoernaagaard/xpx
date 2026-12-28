@@ -128,7 +128,11 @@ fn target_used(checker: &Checker<'_>, frame: &Expr, column: &Expr) -> bool {
     if !column.is_string_literal_expr() {
         return false;
     }
-    let target = |e: &Expr| matches!(e,Expr::Subscript(s) if ComparableExpr::from(&*s.value)==ComparableExpr::from(frame) && ComparableExpr::from(&*s.slice)==ComparableExpr::from(column));
+    let target = |e: &Expr| {
+        let Expr::Subscript(s) = e else { return false };
+        ComparableExpr::from(&*s.value) == ComparableExpr::from(frame)
+            && ComparableExpr::from(&*s.slice) == ComparableExpr::from(column)
+    };
     let later = following(checker);
     let assigned = later.iter().any(|stmt| {
         matches!(stmt,Stmt::Assign(a) if target(&a.value)

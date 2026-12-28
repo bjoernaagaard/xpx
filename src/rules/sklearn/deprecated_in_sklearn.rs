@@ -36,9 +36,15 @@ pub fn check_import(checker: &mut Checker<'_>, import: &StmtImportFrom) {
 
 pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
     match expr {
-        Expr::Attribute(a) if matches!(a.attr.as_str(),"probA_"|"probB_")=>checker.report(&RULE,a.range(),"SVM probability attributes are deprecated since 1.9 and removed in 1.11. Read the calibrators of CalibratedClassifierCV instead."),
-        Expr::Call(call)=>check_call(checker,call),
-        _=>{}
+        Expr::Attribute(a) if matches!(a.attr.as_str(), "probA_" | "probB_") => {
+            checker.report(
+                &RULE,
+                a.range(),
+                "SVM probability attributes are deprecated since 1.9 and removed in 1.11. Read the calibrators of CalibratedClassifierCV instead.",
+            );
+        }
+        Expr::Call(call) => check_call(checker, call),
+        _ => {}
     }
 }
 
@@ -142,14 +148,26 @@ fn remove(checker: &Checker<'_>, call: &ExprCall, kw: &Keyword) -> Option<Edit> 
 }
 
 fn compatibility(checker: &Checker<'_>) -> bool {
-    checker.semantic().current_statements().any(|stmt|match stmt{
-        Stmt::Try(t)=>t.handlers.iter().any(|handler|{
-            let ExceptHandler::ExceptHandler(h)=handler;
-            h.type_.as_deref().is_some_and(|ty|any_over_expr(ty,|expr|matches!(checker.slice(expr),"TypeError"|"ValueError") || matches!(expr,Expr::Attribute(a) if matches!(a.attr.as_str(),"TypeError"|"ValueError"))))
-        }),
-        Stmt::If(i)=>["__version__","parse_version","sklearn_version","SKLEARN"].iter().any(|needle|checker.slice(&*i.test).contains(needle)),
-        _=>false,
-    })
+    checker
+        .semantic()
+        .current_statements()
+        .any(|stmt| match stmt {
+            Stmt::Try(t) => t.handlers.iter().any(|handler| {
+                let ExceptHandler::ExceptHandler(h) = handler;
+                h.type_.as_deref().is_some_and(|ty| {
+                    any_over_expr(ty, |expr| {
+                        matches!(
+                            crate::rules::arch::last_identifier(expr),
+                            Some("TypeError" | "ValueError")
+                        )
+                    })
+                })
+            }),
+            Stmt::If(i) => ["__version__", "parse_version", "sklearn_version", "SKLEARN"]
+                .iter()
+                .any(|needle| checker.slice(&*i.test).contains(needle)),
+            _ => false,
+        })
 }
 
 fn svm(checker: &mut Checker<'_>, call: &ExprCall) {
@@ -244,19 +262,33 @@ fn penalty(checker: &mut Checker<'_>, call: &ExprCall, kw: &Keyword, ratio: Opti
     let direct = ratio.is_none() && !has_unpacking(call);
     let mut range = kw.range();
     // The replacement penalty semantics require sklearn 1.8.
-    let fix=match string(kw){
-        Some("none")=>return,
-        Some("l2") if direct=>{
-            range=call.range();
-            remove(checker,call,kw).map(Fix::unsafe_edit)
+    let fraction = ratio.is_some_and(|k| {
+        let Expr::NumberLiteral(n) = &k.value else {
+            return false;
+        };
+        matches!(n.value, Number::Float(v) if v > 0.0 && v < 1.0)
+    });
+    let fix = match string(kw) {
+        Some("none") => return,
+        Some("l2") if direct => {
+            range = call.range();
+            remove(checker, call, kw).map(Fix::unsafe_edit)
         }
-        Some("l1") if direct=>Some(Fix::unsafe_edit(Edit::range_replacement("l1_ratio=1".into(),kw.range()))),
-        Some("elasticnet") if !has_unpacking(call) && ratio.is_some_and(|k| matches!(&k.value,Expr::NumberLiteral(n) if matches!(n.value,Number::Float(v) if v>0.0 && v<1.0)))=>{
-            range=call.range();
-            remove(checker,call,kw).map(Fix::unsafe_edit)
+        Some("l1") if direct => Some(Fix::unsafe_edit(Edit::range_replacement(
+            "l1_ratio=1".into(),
+            kw.range(),
+        ))),
+        Some("elasticnet") if !has_unpacking(call) && fraction => {
+            range = call.range();
+            remove(checker, call, kw).map(Fix::unsafe_edit)
         }
-        None if kw.value.is_none_literal_expr() && direct && call.arguments.find_keyword("C").is_none()=>no_penalty(checker,kw),
-        _=>None,
+        None if kw.value.is_none_literal_expr()
+            && direct
+            && call.arguments.find_keyword("C").is_none() =>
+        {
+            no_penalty(checker, kw)
+        }
+        _ => None,
     };
     checker.report_full(&RULE,RULE.severity,range,"LogisticRegression removes penalty in 1.10. Since 1.8, set l1_ratio to 0 for L2, 1 for L1 or a fraction for elasticnet. Use C=np.inf for no penalty.",fix);
 }

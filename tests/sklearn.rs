@@ -387,3 +387,21 @@ model.partial_fit(np.r_[train, test], y)
         ["scaler.fit_transform(X_valid)"]
     );
 }
+
+#[test]
+fn transform_fixes_keep_parenthesized_receivers() {
+    let source = "
+import sklearn
+(scaler if flag else other).fit_transform(X_test)
+(selector if flag else other).fit_transform(X_test, y_test)
+";
+    let output = fixed("fit-on-test", source);
+    assert!(
+        output.contains("(scaler if flag else other).transform(X_test)"),
+        "{output}"
+    );
+    assert!(
+        output.contains("(selector if flag else other).transform(X_test)"),
+        "{output}"
+    );
+}

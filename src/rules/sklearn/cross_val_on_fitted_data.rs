@@ -50,7 +50,15 @@ fn search(checker: &Checker<'_>, call: &ExprCall) -> bool {
     let Some(Stmt::Assign(a)) = semantic.binding(id).statement(semantic) else {
         return false;
     };
-    matches!(&*a.value,Expr::Call(ctor) if matches!(member(checker,&ctor.func,"model_selection"),Some("GridSearchCV"|"RandomizedSearchCV"|"HalvingGridSearchCV"|"HalvingRandomSearchCV")))
+    let Expr::Call(ctor) = &*a.value else {
+        return false;
+    };
+    matches!(
+        member(checker, &ctor.func, "model_selection"),
+        Some(
+            "GridSearchCV" | "RandomizedSearchCV" | "HalvingGridSearchCV" | "HalvingRandomSearchCV"
+        )
+    )
 }
 
 pub fn check<'a>(checker: &mut Checker<'a>, fit: &'a ExprCall, method: &'a ExprAttribute) {

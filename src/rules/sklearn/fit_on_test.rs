@@ -25,23 +25,34 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &'a Expr
         return;
     }
     let step = &*method.value;
-    match name{
-        "fit" if call.arguments.find_positional(1).is_some()=>{
-            let input=checker.slice(x).to_ascii_lowercase();
-            if !["_and_","_all","full","combined"].iter().any(|part|input.contains(part))
-                && !checker.slice(step).to_ascii_lowercase().contains("permutation"){
-                checker.report(&RULE,call.range(),
-                    "Fitting on test rows invalidates the test score. Fit the model on the training rows.");
+    match name {
+        "fit" if call.arguments.find_positional(1).is_some() => {
+            let input = checker.slice(x).to_ascii_lowercase();
+            if !["_and_", "_all", "full", "combined"].iter().any(|part| input.contains(part))
+                && !checker.slice(step).to_ascii_lowercase().contains("permutation") {
+                checker.report(
+                    &RULE,
+                    call.range(),
+                    "Fitting on test rows invalidates the test score. Fit the model on the training rows.",
+                );
             }
         }
-        "fit" if call.arguments.len()==1 && !label_step(checker,step,call)=>{
-            checker.report_full(&RULE,Severity::Warning,call.range(),
-                "Fitting on test data can change the scale or encoding. Fit on training data and call transform on test rows.",None);
+        "fit" if call.arguments.len() == 1 && !label_step(checker, step, call) => {
+            checker.report_full(
+                &RULE,
+                Severity::Warning,
+                call.range(),
+                "Fitting on test data can change the scale or encoding. Fit on training data and call transform on test rows.",
+                None,
+            );
         }
-        "partial_fit"=>checker.report(&RULE,call.range(),
-            "partial_fit trains the model on these held-out rows. Call partial_fit only on training rows."),
-        "fit_transform"=>transform(checker,call,step,x),
-        _=>{}
+        "partial_fit" => checker.report(
+            &RULE,
+            call.range(),
+            "partial_fit trains the model on these held-out rows. Call partial_fit only on training rows.",
+        ),
+        "fit_transform" => transform(checker, call, method, x),
+        _ => {}
     }
 }
 
@@ -98,7 +109,13 @@ fn label_step<'a>(checker: &Checker<'a>, step: &'a Expr, call: &ExprCall) -> boo
             && matches!(checker.semantic().current_expression_parent(),Some(Expr::Call(parent)) if parent.func.range()!=call.range()))
 }
 
-fn transform<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, step: &'a Expr, x: &Expr) {
+fn transform<'a>(
+    checker: &mut Checker<'a>,
+    call: &'a ExprCall,
+    method: &'a ExprAttribute,
+    x: &Expr,
+) {
+    let step = &*method.value;
     let supervised = call.arguments.len() > 1;
     let text = checker.slice(step).to_ascii_lowercase();
     let relevant = if supervised {
@@ -131,17 +148,23 @@ fn transform<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, step: &'a Expr, 
     if !relevant {
         return;
     }
-    let fix = if step.is_call_expr() || checker.indexer().comment_ranges().intersects(call.range())
+    let rename = || Edit::range_replacement("transform".into(), method.attr.range());
+    let fix = if step.is_call_expr() {
+        None
+    } else if !supervised {
+        Some(Fix::unsafe_edit(rename()))
+    } else if checker
+        .indexer()
+        .comment_ranges()
+        .intersects(call.arguments.range())
     {
         None
     } else {
         let arg = parenthesized_range(x.into(), (&call.arguments).into(), checker.tokens())
             .unwrap_or_else(|| x.range());
-        let replacement = format!("{}.transform({})", checker.slice(step), checker.slice(arg));
-        Some(Fix::unsafe_edit(Edit::range_replacement(
-            replacement,
-            call.range(),
-        )))
+        let args =
+            Edit::range_replacement(format!("({})", checker.slice(arg)), call.arguments.range());
+        Some(Fix::unsafe_edits(rename(), [args]))
     };
     let message = if supervised {
         "fit_transform learns from held-out rows and labels. Call transform on the step fitted on training data."

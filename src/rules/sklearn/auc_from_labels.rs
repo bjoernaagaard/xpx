@@ -128,16 +128,28 @@ fn calibrating(checker: &Checker<'_>, pred: &ExprCall) -> bool {
 }
 
 fn returns_scores<'a>(checker: &Checker<'a>, receiver: &'a Expr) -> bool {
-    checker.all_assignments_match(receiver,|expr|{
-        let Expr::Call(ctor)=expr else {return false};
-        let Some(name)=checker.semantic().resolve_qualified_name(&ctor.func) else {return false};
-        matches!(name.segments(),[root @ ("xgboost"|"lightgbm"),"train"|"Booster"] if checker.resolves_unambiguously_to_module(&ctor.func,root))
+    checker.all_assignments_match(receiver, |expr| {
+        let Expr::Call(ctor) = expr else { return false };
+        let Some(name) = checker.semantic().resolve_qualified_name(&ctor.func) else {
+            return false;
+        };
+        let [root @ ("xgboost" | "lightgbm"), "train" | "Booster"] = name.segments() else {
+            return false;
+        };
+        checker.resolves_unambiguously_to_module(&ctor.func, root)
     }) || checker.module_body().iter().any(|stmt| {
-        let neural=|module:&str|["keras","tensorflow","torch"].iter().any(|lib|module.contains(lib));
+        let neural = |module: &str| {
+            ["keras", "tensorflow", "torch"]
+                .iter()
+                .any(|lib| module.contains(lib))
+        };
         match stmt {
-            Stmt::Import(i)=>i.names.iter().any(|a|neural(a.name.as_str())),
-            Stmt::ImportFrom(i)=>i.module.as_deref().is_some_and(neural) || i.names.iter().any(|a|neural(a.name.as_str())),
-            _=>false,
+            Stmt::Import(i) => i.names.iter().any(|a| neural(a.name.as_str())),
+            Stmt::ImportFrom(i) => {
+                i.module.as_deref().is_some_and(neural)
+                    || i.names.iter().any(|a| neural(a.name.as_str()))
+            }
+            _ => false,
         }
     })
 }
@@ -156,7 +168,18 @@ fn assigned<'a>(checker: &mut Checker<'a>, pred: &'a ExprCall, receiver: &'a Exp
         return;
     }
     let later = following(checker);
-    let end=later.iter().position(|stmt|matches!(stmt,Stmt::Assign(other) if other.targets.iter().any(|t| matches!(t,Expr::Name(n) if n.id==var.id)))).unwrap_or(later.len());
+    let end = later
+        .iter()
+        .position(|stmt| {
+            let Stmt::Assign(other) = stmt else {
+                return false;
+            };
+            other
+                .targets
+                .iter()
+                .any(|t| matches!(t, Expr::Name(n) if n.id == var.id))
+        })
+        .unwrap_or(later.len());
     for (matches_metric, severity, message) in [
         (
             ranking as fn(&str) -> bool,
