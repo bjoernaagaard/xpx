@@ -735,3 +735,33 @@ train_test_split(X, y)
         assert_eq!(marked(rule, &format!("{source}{seed}")).len(), 2);
     }
 }
+
+#[test]
+fn pandas_output_distinguishes_local_requests_from_global_configuration() {
+    let rule = "pandas-output-sparse";
+    let source = r#"
+from sklearn.preprocessing import OneHotEncoder as Encoder
+from sklearn.pipeline import make_union
+encoder = Encoder(handle_unknown="ignore")
+encoder.set_output(transform="pandas")
+make_union(Encoder(sparse=True)).set_output(transform="pandas")
+Encoder(sparse_output=False).set_output(transform="pandas")
+Encoder(**kw).set_output(transform="pandas")
+"#;
+    assert_eq!(marked(rule, source).len(), 2);
+    assert_eq!(fixed(rule, source), source);
+    let global = r#"
+from sklearn import set_config
+from sklearn.preprocessing import OneHotEncoder
+set_config(transform_output="pandas")
+OneHotEncoder(handle_unknown="ignore")
+OneHotEncoder(sparse=True)
+OneHotEncoder(sparse_output=True)
+OneHotEncoder(sparse=True, sparse_output=True)
+OneHotEncoder(sparse_output=flag)
+"#;
+    let output = fixed(rule, global);
+    assert!(output.contains(r#"OneHotEncoder(handle_unknown="ignore", sparse_output=False)"#));
+    assert_eq!(output.matches("sparse_output=False").count(), 4);
+    assert_eq!(marked(rule, &output), [] as [&str; 0]);
+}
