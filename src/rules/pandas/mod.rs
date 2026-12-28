@@ -63,6 +63,7 @@ pub mod inplace_result_assigned;
 pub mod integer_lag_on_datetime_index;
 pub mod lambda_in_assign;
 pub mod len_of_filter;
+pub mod level_values_unique;
 
 use std::path::{Component, Path};
 
@@ -153,6 +154,7 @@ pub const RULES: &[&RuleMeta] = &[
     &integer_lag_on_datetime_index::RULE,
     &lambda_in_assign::RULE,
     &len_of_filter::RULE,
+    &level_values_unique::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -334,6 +336,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "groupby" => date_part_key::check(checker, call),
         "to_csv" => csv_round_trip::check(checker, call),
         "to_numpy" => astype_then_to_numpy::check(checker, call),
+        "unique" | "nunique" => level_values_unique::check(checker, call),
         "shift" | "rolling" | "diff" | "pct_change" | "ewm" => {
             integer_lag_on_datetime_index::check(checker, call);
         }

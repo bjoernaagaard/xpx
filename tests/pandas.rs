@@ -3705,3 +3705,51 @@ fn assert_skips_tests(rule: &str, line: &str) {
         assert_eq!(result.diagnostics.len(), count, "{rule}: {path}");
     }
 }
+
+#[test]
+fn level_values_unique() {
+    let rule = "level-values-unique";
+    for (before, after, message) in [
+        (
+            r#"regions = df.index.get_level_values("region").unique()"#,
+            r#"regions = df.index.unique("region")"#,
+            r#"before unique runs. Write df.index.unique("region")."#,
+        ),
+        (
+            "df.index.get_level_values(1).nunique()",
+            "df.index.unique(1).nunique()",
+            "before nunique runs. Write df.index.unique(1).nunique().",
+        ),
+        (
+            r#"df.index.get_level_values(level="k").unique()"#,
+            r#"df.index.unique(level="k")"#,
+            r#"Write df.index.unique(level="k")."#,
+        ),
+        (
+            "x = (\n    df.index  # both levels\n    .get_level_values(0)\n    .unique()\n)",
+            "x = (\n    df.index  # both levels\n    .unique(0)\n)",
+            "before unique runs",
+        ),
+        (
+            "(df.index.get_level_values(0)).unique()",
+            "(df.index.unique(0))",
+            "before unique runs",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    assert_manual(
+        rule,
+        "(\n    index.get_level_values(0)  # shop\n    .unique()\n)",
+    );
+    for line in [
+        "df.index.get_level_values(0)",
+        "df.index.get_level_values(0).nunique(dropna=False)",
+        "df.index.get_level_values(*levels).unique()",
+        "df.index.unique(0)",
+        r#"df["a"].unique()"#,
+    ] {
+        assert_clean(rule, line);
+    }
+    assert_skips_tests(rule, "df.index.get_level_values(0).unique()");
+}
