@@ -4184,3 +4184,54 @@ fn merge_indicator_anti_join() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn merge_on_both_indexes() {
+    let rule = "merge-on-both-indexes";
+    for (before, after) in [
+        (
+            "both = left.merge(right, left_index=True, right_index=True)",
+            r#"both = left.join(right, how="inner")"#,
+        ),
+        (
+            r#"left.merge(right, how="outer", left_index=True, right_index=True, validate="1:1")"#,
+            r#"left.join(right, how="outer", validate="1:1")"#,
+        ),
+        (
+            "pd.merge(left, right, left_index=True, sort=True, right_index=True)",
+            r#"left.join(right, sort=True, how="inner")"#,
+        ),
+        (
+            "pd.merge(left, right, left_index=True, right_index=True, how=how)",
+            "left.join(right, how=how)",
+        ),
+        (
+            "pd.merge(a if x else b, right, left_index=True, right_index=True)",
+            r#"(a if x else b).join(right, how="inner")"#,
+        ),
+    ] {
+        assert_fix(
+            rule,
+            before,
+            after,
+            "A merge on both indexes is a join. Write ",
+        );
+    }
+    for line in [
+        r#"left.merge(right, left_index=True, right_index=True, suffixes=("_l", "_r"))"#,
+        r#"left.merge(right, "outer", left_index=True, right_index=True)"#,
+        "left.merge(right=right, left_index=True, right_index=True)",
+        "left.merge(right,  # prices\n    left_index=True, right_index=True)",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"left.merge(right, left_on="x", right_index=True)"#,
+        "left.merge(right, left_index=True, right_index=False)",
+        r#"left.merge(right, on="k")"#,
+        r#"pd.merge(left, right, left_index=True, right_index=True, suffixes=("_l", "_r"))"#,
+        r#"left.join(right, how="inner")"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}

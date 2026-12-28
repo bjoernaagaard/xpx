@@ -72,6 +72,7 @@ pub mod matplotlib_on_frame;
 pub mod melt_default_names;
 pub mod merge_asof_unsorted;
 pub mod merge_indicator_anti_join;
+pub mod merge_on_both_indexes;
 
 use std::path::{Component, Path};
 
@@ -171,6 +172,7 @@ pub const RULES: &[&RuleMeta] = &[
     &melt_default_names::RULE,
     &merge_asof_unsorted::RULE,
     &merge_indicator_anti_join::RULE,
+    &merge_on_both_indexes::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -314,7 +316,10 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             check_value_callback(checker, call);
         }
         "replace" => enumerate_map_encoding::check(checker, call),
-        "merge" => aggregate_then_merge_back::check(checker, call),
+        "merge" => {
+            aggregate_then_merge_back::check(checker, call);
+            merge_on_both_indexes::check(checker, call);
+        }
         "agg" | "aggregate" => {
             apply_axis_1::check(checker, call);
             groupby_lambda::check(checker, call);
