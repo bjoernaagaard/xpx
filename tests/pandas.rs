@@ -5539,3 +5539,45 @@ fn reindex_to_date_range() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn rename_after_agg() {
+    let rule = "rename-after-agg";
+    for (before, after) in [
+        (
+            r#"summary = df.groupby("region").agg({"load": "mean"}).rename(columns={"load": "mean_load"})"#,
+            r#"summary = df.groupby("region").agg(mean_load=("load", "mean"))"#,
+        ),
+        (
+            r#"g.aggregate({"b": "mean", "w": "sum"}).rename(columns={"b": "b_mean", "w": "w_total"}).head()"#,
+            r#"g.aggregate(b_mean=("b", "mean"), w_total=("w", "sum")).head()"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, "Name the result columns in agg itself");
+    }
+    for line in [
+        r#"g.agg({"b": "mean"}).rename(columns={"b": "class"})"#,
+        r#"g.agg({"b": "mean"}).rename(columns={"b": "b mean"})"#,
+        r#"g.agg({"b": "mean"}).rename(columns={"b": "func"})"#,
+        r#"g.agg({"b": "mean"}).rename(columns={"c": "d"})"#,
+        r#"g.agg({"b": np.mean}).rename(columns={"b": "x"})"#,
+        r#"g.agg({"b": "mean"}).rename(columns=names)"#,
+        r#"g.agg({"b": "mean"}).rename(columns={"b": "x"}, index=str)"#,
+        r#"g.agg({"b": "mean", "c": "sum"}).rename(columns={"b": "x", "c": "x"})"#,
+        r#"g.agg({"b": "mean", "c": "sum"}).rename(columns={"b": "x"})"#,
+        r#"g.agg({"b": "mean", "c": "sum", "d": "min"}).rename(columns={"b": "x", "c": "y", "d": "z"})"#,
+        r#"(g.agg({"b": "mean"})).rename(columns={"b": "x"})"#,
+        "g.agg({\"b\": \"mean\"}).rename(  # name\n    columns={\"b\": \"x\"})",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"g.agg({"b": "mean"}).rename(index=str.upper)"#,
+        r#"g.agg({"b": ["mean", "sum"]}).rename(columns={"b": "x"})"#,
+        r#"g.agg(functions).rename(columns={"b": "x"})"#,
+        r#"g.agg("mean").rename(columns={"b": "x"})"#,
+        r#"df.rename(columns={"b": "x"})"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}

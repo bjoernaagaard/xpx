@@ -96,6 +96,7 @@ pub mod read_then_head;
 pub mod reassign_ladder;
 pub mod reduction_level_argument;
 pub mod reindex_to_date_range;
+pub mod rename_after_agg;
 
 use std::path::{Component, Path};
 
@@ -219,6 +220,7 @@ pub const RULES: &[&RuleMeta] = &[
     &reassign_ladder::RULE,
     &reduction_level_argument::RULE,
     &reindex_to_date_range::RULE,
+    &rename_after_agg::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -422,7 +424,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             copy_in_chain::check(checker, call);
             groupby_then_reset_index::check(checker, call);
         }
-        "rename" | "set_index" | "fillna" | "drop" => copy_in_chain::check(checker, call),
+        "rename" => {
+            copy_in_chain::check(checker, call);
+            rename_after_agg::check(checker, call);
+        }
+        "set_index" | "fillna" | "drop" => copy_in_chain::check(checker, call),
         "tz_localize" => {
             convert_then_drop_zone::check(checker, call);
             date_range_then_localize::check(checker, call);
