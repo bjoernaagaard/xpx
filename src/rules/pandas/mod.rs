@@ -17,6 +17,7 @@ pub mod apply_text_method;
 pub mod assign_drops_alignment;
 pub mod astype_then_to_numpy;
 pub mod copy_after_indexing;
+pub mod copy_in_chain;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{any_over_expr, map_subscript};
@@ -25,8 +26,8 @@ use ruff_python_ast::name::QualifiedName;
 use ruff_python_ast::token::{TokenKind, parenthesized_range};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
-    AnyNodeRef, Arguments, CmpOp, Expr, ExprAttribute, ExprCall, ExprLambda, ModModule, Operator,
-    Stmt, UnaryOp,
+    AnyNodeRef, Arguments, CmpOp, Expr, ExprAttribute, ExprCall, ExprLambda, Int, ModModule,
+    Number, Operator, Stmt, UnaryOp,
 };
 use ruff_python_semantic::analyze::typing;
 use ruff_python_semantic::{Binding, BindingKind};
@@ -56,6 +57,7 @@ pub const RULES: &[&RuleMeta] = &[
     &assign_drops_alignment::RULE,
     &astype_then_to_numpy::RULE,
     &copy_after_indexing::RULE,
+    &copy_in_chain::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -90,7 +92,13 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
         "merge" => aggregate_then_merge_back::check(checker, call),
         "agg" | "aggregate" | "transform" => apply_axis_1::check(checker, call),
-        "copy" => copy_after_indexing::check(checker, call),
+        "copy" => {
+            copy_after_indexing::check(checker, call);
+            copy_in_chain::check(checker, call);
+        }
+        "rename" | "assign" | "reset_index" | "set_index" | "astype" | "fillna" | "drop" => {
+            copy_in_chain::check(checker, call);
+        }
         "to_numpy" => astype_then_to_numpy::check(checker, call),
         _ => {}
     }
@@ -357,6 +365,27 @@ pub fn single_index(expr: &Expr) -> Option<(&Expr, &Expr)> {
         Expr::Tuple(tuple) if !tuple.parenthesized
     );
     (!has_many).then_some((subscript.value.as_ref(), subscript.slice.as_ref()))
+}
+
+/// Returns `true` if `function` is the function `name` of pandas.
+pub fn is_pandas_function<'a>(checker: &Checker<'a>, function: &'a Expr, name: &str) -> bool {
+    checker
+        .semantic()
+        .matches_qualified_name(function, &["pandas", name])
+        && checker.resolves_unambiguously_to_module(function, "pandas")
+}
+
+/// Returns `true` if `arguments` has `axis=1` or `axis="columns"`.
+pub fn has_column_axis(arguments: &Arguments) -> bool {
+    arguments
+        .find_keyword("axis")
+        .is_some_and(|axis| match &axis.value {
+            Expr::NumberLiteral(number) => {
+                matches!(&number.value, Number::Int(axis) if *axis == Int::ONE)
+            }
+            Expr::StringLiteral(axis) => axis.value.to_str() == "columns",
+            _ => false,
+        })
 }
 
 /// Returns `true` for a row mask: a comparison, `&`, `|`, `^` or `~`, or a method such as `isin`.

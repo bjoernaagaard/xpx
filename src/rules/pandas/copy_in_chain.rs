@@ -1,0 +1,104 @@
+use ruff_python_ast::helpers::is_const_true;
+use ruff_python_ast::{Arguments, Expr, ExprCall};
+use ruff_text_size::{Ranged, TextRange};
+
+use crate::checker::Checker;
+use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+
+use super::{deletion, has_column_axis, is_pandas_function, method_call, value_range};
+
+pub static RULE: RuleMeta = RuleMeta {
+    id: "pandas/copy-in-chain",
+    name: "copy-in-chain",
+    pack: Pack::Pandas,
+    severity: Severity::Warning,
+    fix_safety: FixSafety::Unsafe,
+    summary: "Drop `.copy()` next to a method that returns a new frame.",
+};
+
+pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if !checker.is_rule_enabled(&RULE) {
+        return;
+    }
+    let Expr::Attribute(attr) = call.func.as_ref() else {
+        return;
+    };
+    let finding = if attr.attr.as_str() == "copy" {
+        call.arguments
+            .is_empty()
+            .then(|| copy_after(checker, &attr.value))
+            .flatten()
+            .map(|message| {
+                let copy = TextRange::new(value_range(checker, attr).end(), call.end());
+                (message, copy)
+            })
+    } else {
+        copy_before(checker, attr.attr.as_str(), &attr.value, &call.arguments)
+    };
+    if let Some((message, copy)) = finding {
+        let fix = deletion(checker, copy);
+        checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
+    }
+}
+
+/// `df.rename(...).copy()`, `df.drop(columns=...).copy()` or `pd.concat(...).copy()`.
+fn copy_after<'a>(checker: &Checker<'a>, copied: &'a Expr) -> Option<String> {
+    let Expr::Call(inner) = copied else {
+        return None;
+    };
+    if is_pandas_function(checker, &inner.func, "concat") {
+        return Some(
+            "concat builds a new frame, so the copy after it does the work twice. Drop .copy()."
+                .to_string(),
+        );
+    }
+    let (attr, arguments) = method_call(copied)?;
+    let method = attr.attr.as_str();
+    if !returns_new_frame(method, arguments) {
+        return None;
+    }
+    Some(if method == "drop" {
+        "drop returns a new frame, so the copy after it does the work twice. Drop .copy()."
+            .to_string()
+    } else {
+        format!(
+            "{method} returns a new frame that shares nothing you can write through, so the copy \
+             after it does the work twice. Drop .copy()."
+        )
+    })
+}
+
+/// `df.copy().rename(...)` or `df.copy().drop(columns=...)`, with the range of `.copy()`.
+fn copy_before<'a>(
+    checker: &Checker<'a>,
+    method: &str,
+    receiver: &'a Expr,
+    arguments: &Arguments,
+) -> Option<(String, TextRange)> {
+    let (copy, copy_arguments) = method_call(receiver)?;
+    (copy.attr.as_str() == "copy"
+        && (copy_arguments.is_empty() || method != "drop")
+        && returns_new_frame(method, arguments))
+    .then(|| {
+        (
+            format!(
+                "{method} returns a new frame, so the copy before it is thrown away. Drop .copy()."
+            ),
+            TextRange::new(value_range(checker, copy).end(), receiver.end()),
+        )
+    })
+}
+
+/// A call with `inplace=True` changes its own frame, so the copy before it protects the original.
+fn returns_new_frame(method: &str, arguments: &Arguments) -> bool {
+    let is_inplace = arguments
+        .find_keyword("inplace")
+        .is_some_and(|inplace| is_const_true(&inplace.value));
+    !is_inplace
+        && match method {
+            "rename" | "assign" | "reset_index" | "set_index" | "astype" | "fillna" => true,
+            // Dropping rows by label is slow enough that the copy hardly counts.
+            "drop" => arguments.find_keyword("columns").is_some() || has_column_axis(arguments),
+            _ => false,
+        }
+}

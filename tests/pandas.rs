@@ -922,3 +922,66 @@ fn copy_after_indexing() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn copy_in_chain() {
+    let rule = "copy-in-chain";
+    for (before, after, message) in [
+        (
+            "clean = df.copy().rename(columns=names)",
+            "clean = df.rename(columns=names)",
+            "rename returns a new frame, so the copy before it",
+        ),
+        (
+            "tidy = df.reset_index(drop=True).copy()",
+            "tidy = df.reset_index(drop=True)",
+            "reset_index returns a new frame that shares nothing",
+        ),
+        (
+            "df.copy(deep=True).assign(z=1)",
+            "df.assign(z=1)",
+            "assign returns",
+        ),
+        (
+            r#"df.copy().drop(columns=["s"])"#,
+            r#"df.drop(columns=["s"])"#,
+            "drop returns a new frame, so the copy before it",
+        ),
+        (
+            r#"df.drop("s", axis=1).copy()"#,
+            r#"df.drop("s", axis=1)"#,
+            "drop returns a new frame, so the copy after it",
+        ),
+        (
+            r#"df.drop("s", axis="columns").copy()"#,
+            r#"df.drop("s", axis="columns")"#,
+            "drop returns",
+        ),
+        (
+            "pd.concat([a, b]).copy()",
+            "pd.concat([a, b])",
+            "concat builds a new frame",
+        ),
+        (
+            "x = (\n    df.copy()\n    .set_index(\"a\")\n)",
+            "x = (\n    df\n    .set_index(\"a\")\n)",
+            "set_index returns",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    assert_manual(rule, "x = (df  # raw\n    .copy().fillna(0))");
+    for line in [
+        "df.copy()",
+        r#"df.sort_values("b").copy()"#,
+        "df.copy().pipe(f)",
+        "df.drop(index=[0, 1]).copy()",
+        r#"df.copy().drop("s", axis=0)"#,
+        r#"df.copy(deep=True).drop(columns=["s"])"#,
+        "df.rename(columns=names).copy(deep=False)",
+        "df.copy().rename(columns=names, inplace=True)",
+        "np.concat([a, b]).copy()",
+    ] {
+        assert_clean(rule, line);
+    }
+}
