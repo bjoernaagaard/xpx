@@ -31,6 +31,7 @@ pub mod record_without_namedtuple;
 pub mod setdefault_without_defaultdict;
 pub mod slotted_base_without_slots;
 pub mod strptime_without_fromisoformat;
+pub mod symbol_alias;
 pub mod test_rerun;
 pub mod test_skip;
 pub mod test_suppressed_health_check;
@@ -83,6 +84,7 @@ pub const RULES: &[&RuleMeta] = &[
     &setdefault_without_defaultdict::RULE,
     &slotted_base_without_slots::RULE,
     &strptime_without_fromisoformat::RULE,
+    &symbol_alias::RULE,
     &test_rerun::RULE,
     &test_skip::RULE,
     &test_suppressed_health_check::RULE,
@@ -163,6 +165,12 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             if c.arguments.is_some() && checker.is_rule_enabled(&slotted_base_without_slots::RULE) {
                 slotted_base_without_slots::check(checker, c);
             }
+            if c.decorator_list.is_empty()
+                && c.arguments.is_some()
+                && checker.is_rule_enabled(&symbol_alias::RULE)
+            {
+                symbol_alias::check(checker, stmt);
+            }
         }
         Stmt::Import(_) | Stmt::ImportFrom(_) => {
             if checker.is_rule_enabled(&import_alias::RULE) {
@@ -198,6 +206,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             if !func.decorator_list.is_empty() && checker.is_rule_enabled(&test_skip::RULE) {
                 test_skip::check_stmt(checker, stmt);
             }
+            if func.decorator_list.len() == 1 && checker.is_rule_enabled(&symbol_alias::RULE) {
+                symbol_alias::check(checker, stmt);
+            }
         }
         Stmt::For(loop_stmt) => {
             if checker.is_rule_enabled(&counting_loop_without_counter::RULE) {
@@ -212,6 +223,11 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         }
         Stmt::Try(stmt) if checker.is_rule_enabled(&fallback_on_exception::RULE) => {
             fallback_on_exception::check(checker, stmt);
+        }
+        Stmt::Assign(_) | Stmt::AnnAssign(_) | Stmt::TypeAlias(_)
+            if checker.is_rule_enabled(&symbol_alias::RULE) =>
+        {
+            symbol_alias::check(checker, stmt);
         }
         _ => {}
     }

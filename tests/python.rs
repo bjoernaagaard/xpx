@@ -1375,3 +1375,39 @@ fn slotted_base_without_slots() {
         assert_eq!(marked(rule, ok), [""; 0], "{ok}");
     }
 }
+
+#[test]
+fn symbol_alias() {
+    let rule = "symbol-alias";
+    // Variant 0 (assignment) and Variant 2 (empty subclass) with caller rewriting.
+    let before = "class OrderClient:\n    pass\n\ndef load_orders(c):\n    return c\n\nclass LegacyClient(OrderClient):\n    pass\n\nfetch_orders = load_orders\n\nclient = LegacyClient()\norders = fetch_orders(client)\n";
+    let out = fixed(rule, before);
+    assert!(out.contains("client = OrderClient()"), "{out}");
+    assert!(out.contains("orders = load_orders(client)"), "{out}");
+    assert!(!out.contains("LegacyClient"), "{out}");
+    assert!(!out.contains("fetch_orders"), "{out}");
+
+    // Variant 1 (PEP 695 type alias).
+    let pep695 = "class Order:\n    pass\n\ntype OldOrder = Order\nx: OldOrder\n";
+    let out = fixed(rule, pep695);
+    assert!(out.contains("x: Order"), "{out}");
+    assert!(!out.contains("OldOrder"), "{out}");
+
+    // Variant 3 (@property returning public self.attr), Variant 4 (TypeAlias), Variant 5 (dotted base).
+    let extra = "from typing import TypeAlias\n\nOldName: TypeAlias = pkg.Canonical\n\nclass Sub(pkg.Service):\n    \"\"\"doc\"\"\"\n    ...\n\nclass Holder:\n    @property\n    def price(self):\n        return self.amount\n";
+    assert_eq!(marked(rule, extra).len(), 3);
+
+    // Exemptions: uppercase constants, discard, dunder, script var from earlier non-name assign,
+    // compound type alias, exception/protocol/ABC/BaseModel/Enum subclasses, private @property.
+    for ok in [
+        "DEFAULT_TIMEOUT = 30\nTIMEOUT = DEFAULT_TIMEOUT\n",
+        "_ = OrderClient\n__all__ = ['OrderClient']\n",
+        "df = load()\nresult = df\n",
+        "type Row = tuple[str, float]\n",
+        "class MyError(Exception):\n    pass\n",
+        "class MyProto(Protocol):\n    pass\n",
+        "class Holder:\n    @property\n    def price(self):\n        return self._price\n",
+    ] {
+        assert_eq!(marked(rule, ok), [""; 0], "{ok}");
+    }
+}
