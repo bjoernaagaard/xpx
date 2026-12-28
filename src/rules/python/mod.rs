@@ -147,6 +147,9 @@ pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
     if checker.is_rule_enabled(&vague_module_name::RULE) {
         vague_module_name::check(checker);
     }
+    if checker.is_rule_enabled(&import_side_effect::RULE) {
+        import_side_effect::check_module(checker);
+    }
 }
 
 #[inline]
@@ -240,14 +243,6 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
-    if (matches!(expr, Expr::Call(_))
-        && matches!(checker.semantic().current_scope().kind, ScopeKind::Module)
-        && matches!(checker.semantic().current_statement(), Stmt::Expr(_))
-        || matches!(expr,Expr::Attribute(a) if matches!(a.attr.as_str(),"environ"|"getenv")))
-        && checker.is_rule_enabled(&import_side_effect::RULE)
-    {
-        import_side_effect::check(checker, expr);
-    }
     match expr {
         Expr::FString(s) if checker.is_rule_enabled(&interpolated_key::RULE) => {
             interpolated_key::check(checker, s);
@@ -449,7 +444,14 @@ fn check_comprehension(checker: &mut Checker<'_>, expr: &Expr) {
 }
 
 fn render(checker: &Checker<'_>, expr: &Expr) -> String {
-    ruff_python_codegen::Generator::from(checker.stylist()).expr(expr)
+    let rendered = ruff_python_codegen::Generator::from(checker.stylist()).expr(expr);
+    if matches!(expr, Expr::Tuple(t) if !t.is_empty())
+        || matches!(expr, Expr::Yield(_) | Expr::YieldFrom(_))
+    {
+        format!("({rendered})")
+    } else {
+        rendered
+    }
 }
 
 fn expand_loop(
@@ -546,7 +548,12 @@ fn write_generator(
         return None;
     }
     let indent = checker.stylist().indentation().as_str();
-    let target = checker.slice(&generator.target);
+    let raw_target = checker.slice(&generator.target);
+    let target = if raw_target.contains(['\n', '\r']) {
+        ruff_python_codegen::Generator::from(checker.stylist()).expr(&generator.target)
+    } else {
+        raw_target.to_owned()
+    };
     if !generator.is_async
         && let Expr::List(list) = &generator.iter
         && let [value] = list.elts.as_slice()
@@ -734,12 +741,79 @@ fn deprecation_category(expr: &Expr) -> bool {
     )
 }
 
+struct TokenRenameIndex<'a> {
+    has_dynamic_string: bool,
+    idents: rustc_hash::FxHashMap<&'a str, (usize, Option<TextRange>)>,
+    strings: Vec<&'a str>,
+}
+
+impl<'a> TokenRenameIndex<'a> {
+    fn build(checker: &Checker<'a>) -> Self {
+        use ruff_python_ast::token::TokenKind;
+        let mut has_dynamic_string = false;
+        let mut idents: rustc_hash::FxHashMap<&'a str, (usize, Option<TextRange>)> =
+            rustc_hash::FxHashMap::default();
+        let mut strings = Vec::new();
+        for token in checker.tokens() {
+            match token.kind() {
+                kind if kind == TokenKind::Identifier || kind.is_soft_keyword() => {
+                    let slice = checker.slice(token);
+                    let entry = idents.entry(slice).or_insert((0, Some(token.range())));
+                    entry.0 += 1;
+                    if entry.0 > 1 {
+                        entry.1 = None;
+                    }
+                }
+                TokenKind::String => strings.push(checker.slice(token)),
+                TokenKind::FStringStart | TokenKind::TStringStart => has_dynamic_string = true,
+                _ => {}
+            }
+        }
+        Self {
+            has_dynamic_string,
+            idents,
+            strings,
+        }
+    }
+
+    fn count_and_check_conflict(
+        &self,
+        old: &str,
+        name: &str,
+        imported: Option<TextRange>,
+    ) -> Option<usize> {
+        if self.has_dynamic_string {
+            return None;
+        }
+        if let Some(&(count, single_range)) = self.idents.get(name)
+            && (count > 1 || single_range != imported)
+        {
+            return None;
+        }
+        if self.strings.iter().any(|s| s.contains(old)) {
+            return None;
+        }
+        Some(self.idents.get(old).map_or(0, |&(count, _)| count))
+    }
+}
+
 fn rename_references(
     checker: &Checker<'_>,
     old: &str,
     old_range: TextRange,
     name: &str,
     imported: Option<TextRange>,
+) -> Option<Vec<Edit>> {
+    rename_references_with_index(checker, old, old_range, name, imported, None)
+}
+
+fn rename_references_with_index(
+    checker: &Checker<'_>,
+    old: &str,
+    old_range: TextRange,
+    name: &str,
+    imported: Option<TextRange>,
+    index: Option<&TokenRenameIndex<'_>>,
 ) -> Option<Vec<Edit>> {
     use ruff_python_ast::token::TokenKind;
     let sem = checker.semantic();
@@ -766,20 +840,28 @@ fn rename_references(
     }
     // A reference in another scope could capture an existing binding. Refuse
     // string annotations, exports and spellings the resolver cannot account for.
-    let mut uses = 0;
-    for token in checker.tokens() {
-        match token.kind() {
-            TokenKind::Identifier
-                if checker.slice(token) == name && Some(token.range()) != imported =>
-            {
-                return None;
+    let uses = if let Some(index) = index {
+        index.count_and_check_conflict(old, name, imported)?
+    } else {
+        let mut uses = 0;
+        for token in checker.tokens() {
+            match token.kind() {
+                kind if kind == TokenKind::Identifier || kind.is_soft_keyword() => {
+                    let slice = checker.slice(token);
+                    if slice == name && Some(token.range()) != imported {
+                        return None;
+                    }
+                    if slice == old {
+                        uses += 1;
+                    }
+                }
+                TokenKind::String if checker.slice(token).contains(old) => return None,
+                TokenKind::FStringStart | TokenKind::TStringStart => return None,
+                _ => {}
             }
-            TokenKind::Identifier if checker.slice(token) == old => uses += 1,
-            TokenKind::String if checker.slice(token).contains(old) => return None,
-            TokenKind::FStringStart | TokenKind::TStringStart => return None,
-            _ => {}
         }
-    }
+        uses
+    };
     if uses != binding.references().count() + 1 {
         return None;
     }

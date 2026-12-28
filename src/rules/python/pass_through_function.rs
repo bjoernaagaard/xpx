@@ -200,6 +200,10 @@ fn inline(checker: &Checker<'_>, func: &StmtFunctionDef, call: &ExprCall) -> Opt
     {
         return None;
     }
+    let target_id = scope.get(target);
+    if target_id.is_some_and(|tid| sem.rebinding_scopes(tid).is_some()) {
+        return None;
+    }
     let source = checker.source();
     let lines = source.full_lines_range(func.range());
     if checker.indexer().comment_ranges().intersects(lines) {
@@ -213,9 +217,24 @@ fn inline(checker: &Checker<'_>, func: &StmtFunctionDef, call: &ExprCall) -> Opt
             || sem
                 .lookup_symbol_in_scope(target, r.scope_id(), false)
                 .binding_id()
-                != scope.get(target)
+                != target_id
         {
             return None;
+        }
+        if r.scope_id().is_global()
+            && let Some(tid) = target_id
+        {
+            let target_binding = sem.binding(tid);
+            if target_binding.end() > r.start()
+                || !target_binding.statement(sem).is_some_and(|s| {
+                    checker
+                        .module_body()
+                        .iter()
+                        .any(|top| top.range() == s.range())
+                })
+            {
+                return None;
+            }
         }
         edits.push(Edit::range_replacement(target.to_owned(), r.range()));
     }

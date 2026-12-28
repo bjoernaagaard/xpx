@@ -68,8 +68,18 @@ fn bind(
     }
     let nl = checker.stylist().line_ending().as_str();
     let value = checker.slice(inner);
+    let rhs = if checker
+        .source()
+        .contains_line_break(ruff_text_size::TextRange::new(
+            inner.start(),
+            inner.arguments.start(),
+        )) {
+        format!("({value})")
+    } else {
+        value.to_owned()
+    };
     Some(Fix::unsafe_edits(
-        Edit::insertion(format!("{name} = {value}{nl}{indent}"), stmt.start()),
+        Edit::insertion(format!("{name} = {rhs}{nl}{indent}"), stmt.start()),
         [Edit::range_replacement(name, inner.range())],
     ))
 }

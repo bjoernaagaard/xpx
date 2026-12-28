@@ -1452,3 +1452,56 @@ fn repeated_block() {
         assert_eq!(marked(rule, ok), [""; 0], "{ok}");
     }
 }
+
+#[test]
+fn audit6_python_regressions() {
+    let check_one_no_fix = |rule: &str, src: &str| {
+        let res = xpx::check_source(src, Path::new("example.py"), &rules(rule));
+        assert!(res.syntax_error.is_none());
+        assert_eq!(res.diagnostics.len(), 1, "{rule}: {src}");
+        assert!(res.diagnostics[0].fix.is_none(), "{rule}: expected no fix");
+    };
+
+    // 1. Safe import-alias must not capture shadowed soft-keyword local `match`.
+    check_one_no_fix(
+        "import-alias",
+        "from re import match as m\n\ndef f(text):\n    match = 'prefix'\n    return m(match, text)\n",
+    );
+
+    // 2. render() preserves parens on top-level tuples in comprehensions/insert/parameter-alias.
+    let tup_comp = "def f(pairs):\n    return [\n        (a, b)\n        for a,\n            b in pairs\n    ]\n";
+    let fixed_comp = fixed("comprehension-multi-line", tup_comp);
+    assert!(fixed_comp.contains("found.append((a, b))"), "{fixed_comp}");
+    assert!(fixed_comp.contains("for a, b in pairs:"), "{fixed_comp}");
+
+    let tup_insert = "def f(pairs):\n    out = []\n    for a, b in pairs:\n        out.insert(0, (a, b))\n    return out\n";
+    let fixed_ins = fixed("front-insert-in-loop", tup_insert);
+    assert!(fixed_ins.contains("out.append((a, b))"), "{fixed_ins}");
+
+    let tup_alias = "def f(**kw):\n    return kw.pop('a', None) or kw.pop('b', (1, 2))\n";
+    let fixed_pa = fixed("parameter-alias", tup_alias);
+    assert!(fixed_pa.contains("kw.pop('a', (1, 2))"), "{fixed_pa}");
+
+    // 3. Multiline call receiver hoisted out of outer call gets parenthesized.
+    let ml_call = "def f(df):\n    return consume(\n        df\n        .dropna()\n        .reset_index()\n    )\n";
+    let fixed_ml = fixed("multi-line-call-argument", ml_call);
+    assert!(fixed_ml.contains("reset_index_result = ("), "{fixed_ml}");
+
+    // 4. elapsed-without-perf-counter withholds fix when start has multiple bindings.
+    check_one_no_fix(
+        "elapsed-without-perf-counter",
+        "import time\ndef f(start=None):\n    if start is None:\n        start = time.time()\n    return time.time() - start\n",
+    );
+
+    // 5. pass-through-function withholds inline when module-level reference precedes target definition.
+    check_one_no_fix(
+        "pass-through-function",
+        "def wrapper(x):\n    return target(x)\nalias = wrapper\ndef target(x):\n    return x + 1\n",
+    );
+
+    // 6. record-without-namedtuple withholds fix when NamedTuple is only imported under TYPE_CHECKING.
+    check_one_no_fix(
+        "record-without-namedtuple",
+        "from typing import TYPE_CHECKING\nfrom dataclasses import dataclass\nif TYPE_CHECKING:\n    from typing import NamedTuple\n@dataclass(frozen=True)\nclass Order:\n    id: int\n    total: float\n",
+    );
+}

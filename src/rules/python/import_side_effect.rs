@@ -1,6 +1,10 @@
-use ruff_python_ast::{Expr, Stmt, helpers::any_over_body};
+use ruff_python_ast::{
+    Expr, Stmt,
+    helpers::any_over_body,
+    visitor::{self, Visitor},
+};
 use ruff_source_file::LineRanges;
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
@@ -17,31 +21,60 @@ pub static RULE: RuleMeta = RuleMeta {
 const CALL: &str = "$CALL runs when the module is imported. Move it into a function that main() or the caller runs.";
 const ENVIRONMENT: &str = "This reads or sets the environment when the module is imported. Read it once in main() and pass the value down.";
 
-pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
-    let sem = checker.semantic();
-    if sem.current_statement_parent().is_some() {
+pub fn check_module(checker: &mut Checker<'_>) {
+    if !importable(checker) {
         return;
     }
-    let stmt = sem.current_statement();
-    match expr {
-        Expr::Call(call) if matches!(stmt,Stmt::Expr(e) if e.value.range()==call.range()) => {
-            if !exempt(checker, &call.func) && importable(checker) {
-                let msg = CALL.replace("$CALL", checker.slice(call.func.as_ref()));
-                checker.report(&RULE, call.range(), msg);
-            }
-        }
-        Expr::Attribute(a)
-            if matches!(
-                stmt,
-                Stmt::Expr(_) | Stmt::Assign(_) | Stmt::AnnAssign(_) | Stmt::AugAssign(_)
-            ) && !sem.current_expressions().any(Expr::is_lambda_expr)
-                && super::module_member(checker, expr, "os", a.attr.as_str())
-                && importable(checker) =>
+    let mut hits: Vec<(TextRange, String)> = Vec::new();
+    for stmt in checker.module_body() {
+        if let Stmt::Expr(e) = stmt
+            && let Expr::Call(call) = e.value.as_ref()
+            && !exempt(checker, &call.func)
         {
-            checker.report(&RULE, a.range(), ENVIRONMENT);
+            hits.push((
+                call.range(),
+                CALL.replace("$CALL", checker.slice(call.func.as_ref())),
+            ));
         }
-        _ => {}
+        if matches!(
+            stmt,
+            Stmt::Expr(_) | Stmt::Assign(_) | Stmt::AnnAssign(_) | Stmt::AugAssign(_)
+        ) {
+            collect_env_accesses(checker, stmt, &mut hits);
+        }
     }
+    for (range, msg) in hits {
+        checker.report(&RULE, range, msg);
+    }
+}
+
+fn collect_env_accesses<'a>(
+    checker: &Checker<'a>,
+    stmt: &'a Stmt,
+    out: &mut Vec<(TextRange, String)>,
+) {
+    struct EnvFinder<'c, 'a> {
+        checker: &'c Checker<'a>,
+        out: &'c mut Vec<(TextRange, String)>,
+    }
+
+    impl<'a> Visitor<'a> for EnvFinder<'_, 'a> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if expr.is_lambda_expr() {
+                return;
+            }
+            if let Expr::Attribute(a) = expr
+                && matches!(a.attr.as_str(), "environ" | "getenv")
+                && super::module_member(self.checker, expr, "os", a.attr.as_str())
+            {
+                self.out.push((a.range(), ENVIRONMENT.to_owned()));
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+
+    let mut finder = EnvFinder { checker, out };
+    finder.visit_stmt(stmt);
 }
 
 fn importable(checker: &Checker<'_>) -> bool {

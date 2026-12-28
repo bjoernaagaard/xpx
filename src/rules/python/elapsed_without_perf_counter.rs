@@ -40,7 +40,11 @@ pub fn check(checker: &mut Checker<'_>, sub: &ExprBinOp) {
     let Some(start) = clock(checker, &assign.value) else {
         return;
     };
-    let fix = if binding.references().count() == 1 && start.start() < end.start() {
+    let fix = if binding.references().count() == 1
+        && sem.scopes[binding.scope].get_all(name.id.as_str()).count() == 1
+        && sem.rebinding_scopes(id).is_none()
+        && start.start() < end.start()
+    {
         endpoint(checker, &assign.value)
             .zip(endpoint(checker, &sub.left))
             .map(|(a, b)| Fix::unsafe_edits(a, [b]))

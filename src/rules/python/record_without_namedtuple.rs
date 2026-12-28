@@ -163,6 +163,12 @@ fn convert(checker: &Checker<'_>, class: &StmtClassDef, range: TextRange) -> Opt
         if binding.as_any_import()?.qualified_name().segments() != ["typing", "NamedTuple"]
             || binding.start() > class.start()
             || sem.global_scope().get_all("NamedTuple").count() != 1
+            || !binding.statement(sem).is_some_and(|s| {
+                checker
+                    .module_body()
+                    .iter()
+                    .any(|top| top.range() == s.range())
+            })
         {
             return None;
         }
