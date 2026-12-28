@@ -1313,3 +1313,15 @@ fn random_draw_loop() {
     );
     assert_eq!(check(rule,"import numpy\nfor _ in range(n): self.rs.choice(xs)\nfor i in range(n): rng.normal()\nfor _ in range(n): x.random()").len(),1);
 }
+
+#[test]
+fn read_uninitialized() {
+    let rule = "read-uninitialized";
+    rewrite(
+        rule,
+        "total = np.empty(n) + offset",
+        "total = np.zeros(n) + offset",
+    );
+    rewrite(rule, "np.empty_like(x) == y", "np.zeros_like(x) == y");
+    assert!(check(rule,"import numpy as xp\nxp.empty((n,0)).item()\nxp.nan * xp.empty(n)\nf(xp.empty(n).sum)\ndef f(xp): return xp.empty(n).sum()").is_empty());
+}

@@ -44,6 +44,7 @@ pub mod power_half;
 pub mod printoptions_restore;
 pub mod randint_single_value;
 pub mod random_draw_loop;
+pub mod read_uninitialized;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -101,6 +102,7 @@ pub const RULES: &[&RuleMeta] = &[
     &printoptions_restore::RULE,
     &randint_single_value::RULE,
     &random_draw_loop::RULE,
+    &read_uninitialized::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -316,6 +318,10 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 }
 
 fn check_numeric_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
+    if matches!(name, "empty" | "empty_like") && checker.is_rule_enabled(&read_uninitialized::RULE)
+    {
+        read_uninitialized::check(checker, call, name);
+    }
     if name == "log" && checker.is_rule_enabled(&log_of_det::RULE) {
         log_of_det::check(checker, call);
     }
