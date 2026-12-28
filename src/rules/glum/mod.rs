@@ -1,9 +1,11 @@
+pub mod deprecated_alphas_param;
+
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[];
+pub const RULES: &[&RuleMeta] = &[&deprecated_alphas_param::RULE];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -16,8 +18,22 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 #[inline]
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
-#[inline]
-pub fn check_call<'a>(_checker: &mut Checker<'a>, _call: &'a ExprCall) {}
+pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if glum_member(checker, &call.func) == Some("GeneralizedLinearRegressor") {
+        deprecated_alphas_param::check(checker, call);
+    }
+}
 
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
+
+pub(crate) fn glum_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
+    if !checker.resolves_unambiguously_to_module(expr, "glum") {
+        return None;
+    }
+    let qname = checker.semantic().resolve_qualified_name(expr)?;
+    let segments = qname.segments();
+    (segments.first() == Some(&"glum"))
+        .then(|| segments.last().copied())
+        .flatten()
+}
