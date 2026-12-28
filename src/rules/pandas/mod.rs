@@ -98,6 +98,7 @@ pub mod reduction_level_argument;
 pub mod reindex_to_date_range;
 pub mod rename_after_agg;
 pub mod repeat_rows_by_index;
+pub mod repeated_reset_index;
 
 use std::path::{Component, Path};
 
@@ -111,7 +112,8 @@ use ruff_python_ast::traversal::{self, EnclosingSuite};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
     AnyNodeRef, ArgOrKeyword, Arguments, CmpOp, Comprehension, Expr, ExprAttribute, ExprCall,
-    ExprLambda, ExprList, ExprSubscript, Int, ModModule, Number, Operator, Stmt, StmtFor, UnaryOp,
+    ExprLambda, ExprList, ExprSubscript, Int, ModModule, Number, Operator, Stmt, StmtFor,
+    StmtFunctionDef, UnaryOp,
 };
 use ruff_python_semantic::analyze::typing;
 use ruff_python_semantic::{Binding, BindingKind, NodeId, ResolvedReferenceId};
@@ -223,6 +225,7 @@ pub const RULES: &[&RuleMeta] = &[
     &reindex_to_date_range::RULE,
     &rename_after_agg::RULE,
     &repeat_rows_by_index::RULE,
+    &repeated_reset_index::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -283,7 +286,10 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             index_loop::check(checker, Loop::For(statement));
             list_over_column::check_loop(checker, statement);
         }
-        Stmt::FunctionDef(function) => numpy_round_trip::check(checker, function),
+        Stmt::FunctionDef(function) => {
+            numpy_round_trip::check(checker, function);
+            repeated_reset_index::check(checker, function);
+        }
         _ => {}
     }
 }
@@ -1583,6 +1589,21 @@ fn is_numpy_call<'a>(checker: &Checker<'a>, value: &'a Expr) -> bool {
             call.func.as_ref(),
             Expr::Attribute(attr) if is_numpy_call(checker, &attr.value)
         )
+}
+
+/// Range of a function from its `def` or `async def`.
+pub fn range_without_decorators(checker: &Checker<'_>, function: &StmtFunctionDef) -> TextRange {
+    let Some(decorator) = function.decorator_list.last() else {
+        return function.range();
+    };
+    let header = TextRange::new(decorator.end(), function.name.start());
+    let start = checker
+        .tokens()
+        .in_range(header)
+        .iter()
+        .find(|token| matches!(token.kind(), TokenKind::Def | TokenKind::Async))
+        .map_or(function.start(), Ranged::start);
+    TextRange::new(start, function.end())
 }
 
 /// Range of `expr`, including the parentheses that it has inside `parent`.

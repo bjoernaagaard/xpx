@@ -5632,3 +5632,60 @@ long = keys.merge(positions, how="cross")"#,
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn repeated_reset_index() {
+    let rule = "repeated-reset-index";
+    let message = "This function calls reset_index three times or more.";
+    for (before, after) in [
+        (
+            r"def summary(rows):
+    group = rows.groupby(KEY, sort=False)
+    keys = group.size().reset_index()[KEY]
+    labels = group[LABELS].first().reset_index(drop=True)
+    return keys.join(labels).reset_index(drop=True)",
+            r"def summary(rows):
+    return rows.groupby(KEY, sort=False, as_index=False)[LABELS].first()",
+        ),
+        (
+            r#"@cached
+def summary(rows):  # one row per shop
+    """Return totals."""
+    g = rows.groupby("shop",)
+    k = g.size().reset_index()[["shop"]]
+    t = g[["sold"]].sum().reset_index(drop=True)
+    return k.join(t).reset_index(drop=True)"#,
+            r#"@cached
+def summary(rows):  # one row per shop
+    """Return totals."""
+    return rows.groupby("shop", as_index=False)[["sold"]].sum()"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        "def f(a):\n    if a:\n        a = a.reset_index()\n    b = a.reset_index()\n    return b.reset_index()",
+        "async def f(a):\n    return a.reset_index().reset_index(), a.reset_index()",
+        "def f(a):\n    b = a.reset_index()\n    return a.reset_index(), b.reset_index()",
+        "def f(a):\n    def g(b):\n        return b.reset_index()\n    return g(a.reset_index()).reset_index()",
+        // Only the inner function is reported.
+        "def f(a):\n    def g(b):\n        return b.reset_index().reset_index().reset_index()\n    return g(a).reset_index()",
+        // Another key, or a comment in the body.
+        "def f(rows):\n    g = rows.groupby(\"a\")\n    k = g.size().reset_index()[[\"b\"]]\n    t = g[[\"c\"]].sum().reset_index(drop=True)\n    return k.join(t).reset_index(drop=True)",
+        "def f(rows):\n    g = rows.groupby(\"a\")\n    k = g.size().reset_index()[[\"a\"]]  # keys\n    t = g[[\"c\"]].sum().reset_index(drop=True)\n    return k.join(t).reset_index(drop=True)",
+    ] {
+        assert_manual(rule, line);
+    }
+    let decorated = format!(
+        "{IMPORTS}@cached\ndef f(a):\n    return a.reset_index().reset_index().reset_index()\n"
+    );
+    assert_eq!(check(rule, &decorated)[0].location.line.get(), 7);
+    for line in [
+        "def f(a):\n    return a.reset_index().reset_index()",
+        "def f(a):\n    if a:\n        return a.reset_index(), a.reset_index(), a.reset_index()\n    return ()",
+        "a.reset_index().reset_index().reset_index()",
+        "def f(a):\n    # .reset_index( .reset_index( .reset_index(\n    return a",
+    ] {
+        assert_clean(rule, line);
+    }
+}

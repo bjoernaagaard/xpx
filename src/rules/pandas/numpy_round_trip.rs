@@ -1,17 +1,16 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
     Expr, ExprCall, ExprContext, ExprName, ExprSubscript, Stmt, StmtFunctionDef,
 };
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
     grouping_method, has_comment, is_arithmetic, is_dict_name, is_name, is_string_subscript,
-    method_call, method_suffix_range,
+    method_call, method_suffix_range, range_without_decorators,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -46,20 +45,6 @@ pub fn check<'a>(checker: &mut Checker<'a>, function: &'a StmtFunctionDef) {
          arrays, so that the row order is not kept by hand.",
         fix,
     );
-}
-
-fn range_without_decorators(checker: &Checker<'_>, function: &StmtFunctionDef) -> TextRange {
-    let Some(decorator) = function.decorator_list.last() else {
-        return function.range();
-    };
-    let header = TextRange::new(decorator.end(), function.name.start());
-    let start = checker
-        .tokens()
-        .in_range(header)
-        .iter()
-        .find(|token| matches!(token.kind(), TokenKind::Def | TokenKind::Async))
-        .map_or(function.start(), Ranged::start);
-    TextRange::new(start, function.end())
 }
 
 #[derive(Default)]
