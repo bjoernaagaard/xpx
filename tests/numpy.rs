@@ -1446,3 +1446,12 @@ fn sliding_window_loop() {
     assert_eq!(diagnostics.len(), 2);
     assert!(diagnostics.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn stick_breaking_loop() {
+    let rule = "stick-breaking-loop";
+    let source = "import numpy as np\nremaining = 1.0\nfor i, frac in enumerate(fractions):\n    gaps[i] = remaining * frac\n    remaining -= gaps[i]\nfor i in range(n):\n    if ok: fractions[i] = x[i] / remaining\n    remaining -= x[i]\nfor i in range(n):\n    x[i] = remaining * a[i]\n    other -= x[i]";
+    let diagnostics = check(rule, source);
+    assert_eq!(diagnostics.len(), 2);
+    assert!(diagnostics.iter().all(|d| d.fix.is_none()));
+}
