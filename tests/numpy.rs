@@ -884,3 +884,22 @@ def f(np): return np.log1p(np.exp(z))",
     assert_eq!(ds.len(), 2);
     assert!(ds.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn manual_covariance() {
+    let rule = "manual-covariance";
+    let ds = check(
+        rule,
+        "import numpy as np
+def f(x,n,ddof):
+    centered = x - x.mean(axis=0)
+    cov = (centered.T @ centered) / (n - ddof)
+    return centered.T @ centered / (n - 1)
+def gram(x,n): return (x.T @ x) / (n - 1)
+def g(x,n):
+    centered=x-1
+    return (centered.T @ centered)/(n-1)",
+    );
+    assert_eq!(ds.len(), 2);
+    assert!(ds.iter().all(|d| d.fix.is_none()));
+}

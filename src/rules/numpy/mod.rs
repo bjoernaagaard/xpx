@@ -29,6 +29,7 @@ pub mod legacy_testing_helper;
 pub mod log_of_det;
 pub mod log_of_product;
 pub mod logaddexp;
+pub mod manual_covariance;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -71,6 +72,7 @@ pub const RULES: &[&RuleMeta] = &[
     &log_of_det::RULE,
     &log_of_product::RULE,
     &logaddexp::RULE,
+    &manual_covariance::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -167,6 +169,12 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
     }
     if matches!(expr, Expr::Call(_) | Expr::BinOp(_)) && checker.is_rule_enabled(&logaddexp::RULE) {
         logaddexp::check(checker, expr);
+    }
+    if let Expr::BinOp(div) = expr
+        && div.op == ruff_python_ast::Operator::Div
+        && checker.is_rule_enabled(&manual_covariance::RULE)
+    {
+        manual_covariance::check(checker, div);
     }
 }
 
