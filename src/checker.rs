@@ -3,6 +3,7 @@ use std::cell::{Cell, OnceCell};
 use std::path::Path;
 
 use ruff_diagnostics::Fix;
+use ruff_python_ast::helpers::any_over_body;
 use ruff_python_ast::token::Tokens;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Comprehension, Expr, ModModule, Pattern, Stmt, TypeParam, TypeParams};
@@ -32,6 +33,7 @@ pub struct Checker<'a> {
     locator: OnceCell<LineIndex>,
     indexer: OnceCell<Indexer>,
     stylist: OnceCell<Stylist<'a>>,
+    enables_metadata_routing: OnceCell<bool>,
     semantic: SemanticModel<'a>,
     scope_for_range: FxHashMap<TextRange, ScopeId>,
     non_assign_names: FxHashSet<&'a str>,
@@ -95,6 +97,7 @@ impl<'a> Checker<'a> {
             locator: OnceCell::new(),
             indexer: OnceCell::new(),
             stylist: OnceCell::new(),
+            enables_metadata_routing: OnceCell::new(),
             semantic: build.semantic,
             scope_for_range: build.scope_for_range,
             non_assign_names: build.non_assign_names,
@@ -250,6 +253,24 @@ impl<'a> Checker<'a> {
     pub fn indexer(&self) -> &Indexer {
         self.indexer
             .get_or_init(|| Indexer::from_tokens(self.tokens, self.source))
+    }
+
+    /// Cached check for whether the module passes a non-`False` `enable_metadata_routing` keyword.
+    #[must_use]
+    pub fn enables_sklearn_metadata_routing(&self) -> bool {
+        *self.enables_metadata_routing.get_or_init(|| {
+            self.source.contains("enable_metadata_routing")
+                && any_over_body(self.module_body, |expr| {
+                    let Expr::Call(call) = expr else {
+                        return false;
+                    };
+                    call.arguments
+                        .find_keyword("enable_metadata_routing")
+                        .is_some_and(
+                            |kw| !matches!(kw.value, Expr::BooleanLiteral(ref b) if !b.value),
+                        )
+                })
+        })
     }
 
     #[must_use]

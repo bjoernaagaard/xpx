@@ -67,10 +67,12 @@ fn offline_db(root: &Path) -> XpxDb {
 
 fn curated_sample(rel: &str) -> Option<PathBuf> {
     let require = std::env::var("XPX_REQUIRE_GOLDEN").is_ok_and(|v| v == "1");
-    let base = std::env::var("XPX_CURATED_RULES_DIR").map_or_else(
-        |_| PathBuf::from("/home/bsa/Code/curated-rules"),
-        PathBuf::from,
-    );
+    let base = std::env::var_os("XPX_CURATED_RULES_DIR")
+        .filter(|v| !v.is_empty())
+        .map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/curated"),
+            PathBuf::from,
+        );
     let path = base.join("samples").join(rel);
     if path.exists() {
         Some(path)

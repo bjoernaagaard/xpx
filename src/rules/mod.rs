@@ -1,5 +1,6 @@
 pub mod arch;
 pub mod category_encoders;
+pub mod coreforecast;
 pub mod cvxpy;
 pub mod dspy;
 pub mod effector;
@@ -8,10 +9,12 @@ pub mod feature_engineering;
 pub mod fippy;
 pub mod glum;
 pub mod hamilton;
+pub mod hierarchicalforecast;
 pub mod interpret;
 pub mod lightgbm;
 pub mod linearmodels;
 pub mod mapie;
+pub mod mlforecast;
 pub mod model_diagnostics;
 pub mod numpy;
 pub mod optbinning;
@@ -31,8 +34,11 @@ pub mod sklearn;
 pub mod sklego;
 pub mod skore;
 pub mod skrub;
+pub mod statsforecast;
+pub mod statsmodels;
 pub mod time_series;
 pub mod tslearn;
+pub mod utilsforecast;
 pub mod venn_abers;
 pub mod xgboost;
 
@@ -42,12 +48,13 @@ use crate::checker::Checker;
 use crate::registry::Pack;
 
 macro_rules! define_hook_dispatch {
-    ($hook:ident, $node_ty:ty, $g1:ident, $g2:ident, $g3:ident, $g4:ident) => {
+    ($hook:ident, $node_ty:ty, $g1:ident, $g2:ident, $g3:ident, $g4:ident, $g5:ident) => {
         pub fn $hook<'a>(checker: &mut Checker<'a>, node: &'a $node_ty) {
             $g1(checker, node);
             $g2(checker, node);
             $g3(checker, node);
             $g4(checker, node);
+            $g5(checker, node);
         }
 
         fn $g1<'a>(checker: &mut Checker<'a>, node: &'a $node_ty) {
@@ -172,6 +179,27 @@ macro_rules! define_hook_dispatch {
                 xgboost::$hook(checker, node);
             }
         }
+
+        fn $g5<'a>(checker: &mut Checker<'a>, node: &'a $node_ty) {
+            if checker.is_pack_active(Pack::Coreforecast) {
+                coreforecast::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Hierarchicalforecast) {
+                hierarchicalforecast::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Mlforecast) {
+                mlforecast::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Statsforecast) {
+                statsforecast::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Statsmodels) {
+                statsmodels::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Utilsforecast) {
+                utilsforecast::$hook(checker, node);
+            }
+        }
     };
 }
 
@@ -181,7 +209,8 @@ define_hook_dispatch!(
     check_module_g1,
     check_module_g2,
     check_module_g3,
-    check_module_g4
+    check_module_g4,
+    check_module_g5
 );
 define_hook_dispatch!(
     check_stmt,
@@ -189,7 +218,8 @@ define_hook_dispatch!(
     check_stmt_g1,
     check_stmt_g2,
     check_stmt_g3,
-    check_stmt_g4
+    check_stmt_g4,
+    check_stmt_g5
 );
 define_hook_dispatch!(
     check_expr,
@@ -197,7 +227,8 @@ define_hook_dispatch!(
     check_expr_g1,
     check_expr_g2,
     check_expr_g3,
-    check_expr_g4
+    check_expr_g4,
+    check_expr_g5
 );
 define_hook_dispatch!(
     check_call,
@@ -205,7 +236,8 @@ define_hook_dispatch!(
     check_call_g1,
     check_call_g2,
     check_call_g3,
-    check_call_g4
+    check_call_g4,
+    check_call_g5
 );
 define_hook_dispatch!(
     check_attribute,
@@ -213,5 +245,6 @@ define_hook_dispatch!(
     check_attribute_g1,
     check_attribute_g2,
     check_attribute_g3,
-    check_attribute_g4
+    check_attribute_g4,
+    check_attribute_g5
 );

@@ -37,13 +37,14 @@ pub use ruff_source_file as source_file;
 pub use ruff_text_size as text_size;
 
 use crate::checker::Checker;
-use crate::config::Config;
+use crate::config::{Config, TypeCheckMode};
 use crate::diagnostic::{
     Diagnostic, apply_fixes_refs_with_edits, apply_fixes_with_edits,
     collect_import_from_ranges_from_body,
 };
 use crate::registry::{RuleSet, Severity};
 use ruff_diagnostics::Edit;
+use ruff_python_ast::PythonVersion;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 const MAX_FIX_ITERATIONS: usize = 10;
@@ -90,6 +91,9 @@ pub struct CheckOptions {
     pub fix: bool,
     pub unsafe_fixes: bool,
     pub capture_sources: bool,
+    pub python: Option<PathBuf>,
+    pub python_version: Option<PythonVersion>,
+    pub type_check: TypeCheckMode,
     pub config: Config,
 }
 
@@ -101,6 +105,9 @@ impl Default for CheckOptions {
             fix: false,
             unsafe_fixes: false,
             capture_sources: false,
+            python: None,
+            python_version: None,
+            type_check: TypeCheckMode::Auto,
             config: Config::default(),
         }
     }
