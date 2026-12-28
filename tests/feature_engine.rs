@@ -113,3 +113,26 @@ ok4 = Winsorizer(capping_method="iqr", fold=1.5)
     assert!(fixed.contains(r#"e = OutlierTrimmer(capping_method="quantiles", fold="auto")"#));
     assert!(check("quantiles-capping-invalid-fold", &fixed).is_empty());
 }
+
+#[test]
+fn smart_corr_missing_values_raise_handles_default_and_explicit_method() {
+    let source = r#"from feature_engine.selection import SmartCorrelatedSelection
+
+a = SmartCorrelatedSelection(missing_values="raise")
+b = SmartCorrelatedSelection(selection_method="missing_values", missing_values="raise")
+ok1 = SmartCorrelatedSelection(selection_method="variance", missing_values="raise")
+ok2 = SmartCorrelatedSelection(missing_values="ignore")
+ok3 = SmartCorrelatedSelection(missing_values="raise", **kwargs)
+ok4 = SmartCorrelatedSelection(selection_method=method, missing_values="raise")
+"#;
+    let diags = check("smart-corr-missing-values-raise", source);
+    assert_eq!(diags.len(), 2);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 2);
+    assert!(fixed.contains(r#"a = SmartCorrelatedSelection(missing_values="ignore")"#));
+    assert!(fixed.contains(
+        r#"b = SmartCorrelatedSelection(selection_method="missing_values", missing_values="ignore")"#
+    ));
+    assert!(check("smart-corr-missing-values-raise", &fixed).is_empty());
+}
