@@ -28,6 +28,7 @@ pub mod orjson_loads_decoded;
 pub mod parameter_alias;
 pub mod pass_through_function;
 pub mod record_without_namedtuple;
+pub mod test_rerun;
 pub mod test_suppressed_health_check;
 pub mod vague_module_name;
 pub mod wildcard_import;
@@ -73,6 +74,7 @@ pub const RULES: &[&RuleMeta] = &[
     &parameter_alias::RULE,
     &pass_through_function::RULE,
     &record_without_namedtuple::RULE,
+    &test_rerun::RULE,
     &test_suppressed_health_check::RULE,
     &vague_module_name::RULE,
     &wildcard_import::RULE,
@@ -126,11 +128,15 @@ pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     match stmt {
-        Stmt::ClassDef(c)
+        Stmt::ClassDef(c) => {
             if !c.decorator_list.is_empty()
-                && checker.is_rule_enabled(&record_without_namedtuple::RULE) =>
-        {
-            record_without_namedtuple::check(checker, c);
+                && checker.is_rule_enabled(&record_without_namedtuple::RULE)
+            {
+                record_without_namedtuple::check(checker, c);
+            }
+            if !c.decorator_list.is_empty() && checker.is_rule_enabled(&test_rerun::RULE) {
+                test_rerun::check_stmt(checker, stmt);
+            }
         }
         Stmt::Import(_) | Stmt::ImportFrom(_) => {
             if checker.is_rule_enabled(&import_alias::RULE) {
@@ -140,6 +146,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
                 && checker.is_rule_enabled(&wildcard_import::RULE)
             {
                 wildcard_import::check(checker, import_from);
+            }
+            if checker.is_rule_enabled(&test_rerun::RULE) {
+                test_rerun::check_stmt(checker, stmt);
             }
         }
         Stmt::FunctionDef(func) => {
@@ -153,6 +162,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             }
             if checker.is_rule_enabled(&id_without_newtype::RULE) {
                 id_without_newtype::check(checker, func);
+            }
+            if !func.decorator_list.is_empty() && checker.is_rule_enabled(&test_rerun::RULE) {
+                test_rerun::check_stmt(checker, stmt);
             }
         }
         Stmt::For(loop_stmt) => {
@@ -279,7 +291,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 }
 
 #[inline]
-pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
+pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
+    if attr.attr.as_str() == "flaky" && checker.is_rule_enabled(&test_rerun::RULE) {
+        test_rerun::check_attribute(checker, attr);
+    }
+}
 
 fn direct_statement<'a>(checker: &Checker<'a>, range: TextRange) -> Option<&'a Stmt> {
     if !matches!(
@@ -524,6 +540,40 @@ fn test_path(path: &std::path::Path) -> bool {
                     || s.ends_with("_test.py")
                     || s.starts_with("test_") && path.extension().is_some_and(|ext| ext == "py")
             })
+}
+
+fn is_direct_decorator_target(checker: &Checker<'_>, range: TextRange) -> bool {
+    let decorators = match checker.semantic().current_statement() {
+        Stmt::FunctionDef(func) => func.decorator_list.as_slice(),
+        Stmt::ClassDef(cls) => cls.decorator_list.as_slice(),
+        _ => return false,
+    };
+    decorators.iter().any(|dec| {
+        dec.expression.range() == range
+            || matches!(&dec.expression, Expr::Call(c) if c.func.range() == range)
+    })
+}
+
+fn delete_decorator(checker: &Checker<'_>, dec: &ruff_python_ast::Decorator) -> Option<Fix> {
+    use ruff_source_file::LineRanges;
+    let source = checker.source();
+    let line_start = source.line_start(dec.start());
+    let line_end = source.line_end(dec.end());
+    let full_end = source.full_line_end(dec.end());
+    let before = &source[usize::from(line_start)..usize::from(dec.start())];
+    let after = &source[usize::from(dec.end())..usize::from(line_end)];
+    if !before.bytes().all(|b| matches!(b, b' ' | b'\t')) {
+        return None;
+    }
+    if after.bytes().all(|b| matches!(b, b' ' | b'\t')) {
+        Some(Fix::unsafe_edit(Edit::range_deletion(TextRange::new(
+            line_start, full_end,
+        ))))
+    } else if after.trim_start().starts_with('#') {
+        Some(Fix::unsafe_edit(Edit::range_deletion(dec.range())))
+    } else {
+        None
+    }
 }
 
 fn definition_range(

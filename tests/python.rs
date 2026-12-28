@@ -1116,3 +1116,34 @@ fn test_suppressed_health_check() {
             .is_empty()
     );
 }
+
+#[test]
+fn test_rerun() {
+    let rule_set = rules("test-rerun");
+    let test_file = Path::new("test_worker.py");
+    let before = "@pytest.mark.flaky(reruns=3)\ndef test_worker():\n    pass\n";
+    let res = xpx::check_source(before, test_file, &rule_set);
+    assert_eq!(res.diagnostics.len(), 1);
+    let (out, applied) = apply_fixes(before, &res.diagnostics, true);
+    assert_eq!(applied, 1);
+    assert_eq!(out, "def test_worker():\n    pass\n");
+
+    for src in [
+        "@mark.flaky\ndef test_a(): pass\n",
+        "pytestmark = pytest.mark.flaky(reruns=2)\n",
+        "import flaky\n",
+        "import flaky.flaky_decorator\n",
+        "from flaky import flaky\n",
+        "from flaky.utils import helper\n",
+    ] {
+        let res = xpx::check_source(src, test_file, &rule_set);
+        assert_eq!(res.diagnostics.len(), 1, "{src}");
+    }
+
+    // Non-test file is ignored.
+    assert!(
+        xpx::check_source(before, Path::new("worker.py"), &rule_set)
+            .diagnostics
+            .is_empty()
+    );
+}
