@@ -481,3 +481,85 @@ from pymoo.mcdm.pseudo_weights import PseudoWeights
         assert_eq!(spans(rule, &source), expected, "{call}");
     }
 }
+
+#[test]
+fn deprecated_in_pymoo_moves_the_runner_import() {
+    let rule = "deprecated-in-pymoo";
+    let name = "StarmapParallelization";
+    for (before, span, after) in [
+        (
+            "from pymoo.core.problem import (StarmapParallelization,)",
+            "from pymoo.core.problem import (StarmapParallelization,)",
+            "from pymoo.parallelization import (StarmapParallelization,)",
+        ),
+        (
+            "from pymoo.core.problem import StarmapParallelization as S",
+            name,
+            "from pymoo.parallelization import StarmapParallelization as S",
+        ),
+        (
+            "from pymoo.core.problem import Problem, StarmapParallelization as S",
+            name,
+            "from pymoo.core.problem import Problem\nfrom pymoo.parallelization import StarmapParallelization as S",
+        ),
+        (
+            "from pymoo.core.problem import (\n    StarmapParallelization,  # runner\n)",
+            name,
+            "from pymoo.parallelization import (\n    StarmapParallelization,  # runner\n)",
+        ),
+    ] {
+        assert_eq!(spans(rule, before), [span], "{before}");
+        assert_eq!(fix(rule, before), after);
+    }
+    let import = "from pymoo.core.problem import StarmapParallelization";
+    let handled = |error: &str| format!("try:\n    {import}\nexcept {error}:\n    pass\n");
+    assert_eq!(spans(rule, &handled("ValueError")), [import]);
+    assert_silent(
+        rule,
+        &[
+            handled("ImportError"),
+            format!("with pytest.warns(DeprecationWarning):\n    {import}\n"),
+            format!("if pymoo.__version__ < '0.6.1.6':\n    {import}\n"),
+            "from pymoo.core.problem import Problem as StarmapParallelization".into(),
+        ],
+    );
+}
+
+#[test]
+fn deprecated_in_pymoo_feasible_key() {
+    let rule = "deprecated-in-pymoo";
+    let imports = "from pymoo.optimize import minimize\nres = minimize(problem, algorithm)\n";
+    for (call, reports, after) in [
+        ("res.pop.get(\"feasible\")", 1, "res.pop.get(\"FEAS\")"),
+        (
+            "f\"{res.opt.get('F', 'feasible')}\"",
+            1,
+            "f\"{res.opt.get('F', 'FEAS')}\"",
+        ),
+        ("pop.get('feasible')", 1, "pop.get('feasible')"),
+        (
+            "run.population.get('feasible')",
+            1,
+            "run.population.get('feasible')",
+        ),
+    ] {
+        let source = format!("{imports}{call}\n");
+        assert_eq!(check(rule, &source).len(), reports, "{call}");
+        assert_eq!(fix(rule, &source), format!("{imports}{after}\n"));
+    }
+    let silent: Vec<String> = [
+        "res.pop.get('feasible', None)",
+        "res.pop.get('feasible', default=1)",
+        "res.pop.get(key)",
+        "res.pop.set('feasible')",
+        "settings.get('feasible')",
+        "with pytest.warns(DeprecationWarning):\n    res.pop.get('feasible')",
+        "pop = {}\npop.get('feasible')",
+        "pop = json.load(f)\nimport json\npop.get('feasible')",
+        "opt = dict(feasible=1)\nopt.get('feasible')",
+    ]
+    .iter()
+    .map(|code| format!("{imports}{code}\n"))
+    .collect();
+    assert_silent(rule, &silent);
+}

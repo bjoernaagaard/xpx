@@ -1,14 +1,12 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{Alias, Expr, ExprCall, Stmt, StmtImportFrom};
-use ruff_python_trivia::indentation_at_offset;
 use ruff_source_file::LineRanges;
-use ruff_text_size::{Ranged, TextRange};
-use rustc_hash::FxHashSet;
+use ruff_text_size::Ranged;
 
-use super::in_compat_code;
 use super::removed_modules::{Move, removed_module};
 use super::removed_names::{Change, factory_home, factory_replacement, removed_name};
+use super::{in_compat_code, replace_import_module, split_import};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
@@ -91,7 +89,7 @@ fn check_import_from(checker: &mut Checker<'_>, import: &StmtImportFrom) {
             Some(Move { new, .. }) => format!("{removed} Import from {new}."),
             None => format!("{removed} {}", release.hint),
         };
-        let fix = new_home.map(|entry| replace_module(module.range(), entry.new));
+        let fix = new_home.and_then(|entry| replace_import_module(import, entry.new));
         checker.report_full(&RULE, RULE.severity, module.range(), message, fix);
         return;
     }
@@ -105,7 +103,7 @@ fn check_import_from(checker: &mut Checker<'_>, import: &StmtImportFrom) {
             .collect()
     };
     if !findings.is_empty() && !in_compat_code(checker) {
-        report_names(checker, import, module.range(), findings);
+        report_names(checker, import, findings);
     }
 }
 
@@ -148,19 +146,19 @@ fn name_finding<'a>(module: &str, alias: &'a Alias) -> Option<Finding<'a>> {
 }
 
 /// Report each finding, or the whole statement if one new module on one line can serve it.
-fn report_names(
-    checker: &mut Checker<'_>,
-    import: &StmtImportFrom,
-    module: TextRange,
-    findings: Vec<Finding<'_>>,
-) {
+fn report_names(checker: &mut Checker<'_>, import: &StmtImportFrom, findings: Vec<Finding<'_>>) {
     let new_home = findings[0].target.filter(|target| {
         findings.len() == import.names.len() && findings.iter().all(|f| f.target == Some(*target))
     });
     // One replacement serves every moved name, so only the first of them carries it.
     let mut fix = match new_home {
-        Some(target) => Some(replace_module(module, target)),
-        None => split_import(checker, import, module, &findings),
+        Some(target) => replace_import_module(import, target),
+        None => split_import(checker, import, |alias| {
+            findings
+                .iter()
+                .find(|finding| finding.alias.range() == alias.range())
+                .and_then(|finding| finding.target)
+        }),
     };
     if let Some(target) = new_home {
         let whole_statement = if import
@@ -201,78 +199,6 @@ fn is_one_plain_line(checker: &Checker<'_>, import: &StmtImportFrom) -> bool {
             .in_range(import.range())
             .iter()
             .any(|token| token.kind() == TokenKind::Lpar)
-}
-
-fn replace_module(module: TextRange, target: &str) -> Fix {
-    Fix::unsafe_edit(Edit::range_replacement(target.to_owned(), module))
-}
-
-/// Import every moved name from its new module, and leave the other names in place.
-fn split_import(
-    checker: &Checker<'_>,
-    import: &StmtImportFrom,
-    module: TextRange,
-    findings: &[Finding<'_>],
-) -> Option<Fix> {
-    if checker
-        .indexer()
-        .comment_ranges()
-        .intersects(import.range())
-    {
-        return None;
-    }
-    let old_module = checker.slice(module);
-    let mut groups: Vec<(&str, Vec<String>)> = Vec::new();
-    let mut bound_names = FxHashSet::default();
-    let target_of = |alias: &Alias| {
-        findings
-            .iter()
-            .find(|finding| finding.alias.range() == alias.range())
-            .and_then(|finding| finding.target)
-    };
-    for alias in &import.names {
-        // Two imports of one name would swap which of them wins.
-        if alias.name.as_str() == "*"
-            || !bound_names.insert(alias.asname.as_ref().unwrap_or(&alias.name).as_str())
-        {
-            return None;
-        }
-        let target = target_of(alias).unwrap_or(old_module);
-        let imported = match &alias.asname {
-            Some(asname) => format!("{} as {asname}", alias.name),
-            None => alias.name.to_string(),
-        };
-        match groups.iter_mut().find(|(group, _)| *group == target) {
-            Some((_, names)) => names.push(imported),
-            None => groups.push((target, vec![imported])),
-        }
-    }
-    if groups.iter().all(|(group, _)| *group == old_module) {
-        return None;
-    }
-    let statements: Vec<String> = groups
-        .iter()
-        .map(|(group, names)| format!("from {group} import {}", names.join(", ")))
-        .collect();
-    Some(Fix::unsafe_edit(Edit::range_replacement(
-        statements.join(&statement_separator(checker, import)),
-        import.range(),
-    )))
-}
-
-fn statement_separator(checker: &Checker<'_>, import: &StmtImportFrom) -> String {
-    let source = checker.source();
-    match indentation_at_offset(import.start(), source) {
-        Some(indentation)
-            if checker
-                .indexer()
-                .preceded_by_continuations(import.start(), source)
-                .is_none() =>
-        {
-            format!("{}{indentation}", checker.stylist().line_ending().as_str())
-        }
-        _ => "; ".to_owned(),
-    }
 }
 
 /// Report a name that `get_termination` and `minimize` no longer accept.

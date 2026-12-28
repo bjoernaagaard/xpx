@@ -1,15 +1,22 @@
 mod algorithm_read_after_minimize;
 mod constraint_not_declared;
 mod decision_weights;
+mod deprecated_in_pymoo;
 mod removed_in_pymoo;
 mod removed_modules;
 mod removed_names;
 
+use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::name::QualifiedName;
 use ruff_python_ast::{
-    Arguments, ExceptHandler, Expr, ExprAttribute, ExprCall, ModModule, Stmt, StmtClassDef,
+    Alias, Arguments, ExceptHandler, Expr, ExprAttribute, ExprCall, ModModule, Stmt, StmtClassDef,
+    StmtImportFrom,
 };
+use ruff_python_semantic::BindingKind;
+use ruff_python_trivia::indentation_at_offset;
+use ruff_text_size::Ranged;
+use rustc_hash::FxHashSet;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -18,6 +25,7 @@ pub const RULES: &[&RuleMeta] = &[
     &algorithm_read_after_minimize::RULE,
     &constraint_not_declared::RULE,
     &decision_weights::RULE,
+    &deprecated_in_pymoo::RULE,
     &removed_in_pymoo::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
@@ -25,7 +33,12 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
     "Both variants have only a legacy fix plan, which asks for the number of constraints. A guessed \
      count can still raise.",
 )];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
+    "pymoo/deprecated-in-pymoo",
+    FixSafety::Unsafe,
+    "xpx does not know the installed release: pymoo.parallelization came in pymoo 0.6.1.6 and \
+         the key FEAS in 0.6.0, so the variants that the spec calls safe break older releases.",
+)];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
@@ -35,10 +48,14 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     if checker.is_rule_enabled(&removed_in_pymoo::RULE) {
         removed_in_pymoo::check_import(checker, stmt);
     }
-    if let Stmt::Assign(assign) = stmt
-        && checker.is_rule_enabled(&constraint_not_declared::RULE)
-    {
-        constraint_not_declared::check(checker, assign);
+    match stmt {
+        Stmt::ImportFrom(import) if checker.is_rule_enabled(&deprecated_in_pymoo::RULE) => {
+            deprecated_in_pymoo::check_import(checker, import);
+        }
+        Stmt::Assign(assign) if checker.is_rule_enabled(&constraint_not_declared::RULE) => {
+            constraint_not_declared::check(checker, assign);
+        }
+        _ => {}
     }
 }
 
@@ -52,6 +69,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if checker.is_rule_enabled(&decision_weights::RULE) {
         decision_weights::check_asf(checker, call);
+    }
+    if checker.is_rule_enabled(&deprecated_in_pymoo::RULE) {
+        deprecated_in_pymoo::check_key(checker, call);
     }
     check_pymoo_call(checker, call);
 }
@@ -140,6 +160,109 @@ fn is_super_init(checker: &Checker<'_>, call: &ExprCall) -> bool {
             Expr::Call(parent) if parent.arguments.is_empty()
                 && checker.semantic().match_builtin_expr(&parent.func, "super")
         )
+}
+
+/// The values that statements anywhere in the file assign to `name`, also by unpacking.
+fn assigned_values<'c, 'a>(
+    checker: &'c Checker<'a>,
+    name: &'c str,
+) -> impl Iterator<Item = &'a Expr> + 'c {
+    let semantic = checker.semantic();
+    semantic
+        .scopes
+        .iter()
+        .flat_map(move |scope| scope.get_all(name))
+        .map(|id| semantic.binding(id))
+        .filter(|binding| matches!(binding.kind, BindingKind::Assignment))
+        .filter_map(|binding| match binding.statement(semantic)? {
+            Stmt::Assign(assign) => Some(&*assign.value),
+            Stmt::AnnAssign(assign) => assign.value.as_deref(),
+            _ => None,
+        })
+}
+
+fn replace_import_module(import: &StmtImportFrom, target: &str) -> Option<Fix> {
+    let module = import.module.as_ref()?;
+    Some(Fix::unsafe_edit(Edit::range_replacement(
+        target.to_owned(),
+        module.range(),
+    )))
+}
+
+/// Import every name that `target_of` moves from its new module, and leave the others in place.
+fn split_import<'n>(
+    checker: &Checker<'_>,
+    import: &'n StmtImportFrom,
+    target_of: impl Fn(&Alias) -> Option<&'n str>,
+) -> Option<Fix> {
+    if checker
+        .indexer()
+        .comment_ranges()
+        .intersects(import.range())
+    {
+        return None;
+    }
+    let old_module = import.module.as_deref()?;
+    let mut groups: Vec<(&str, Vec<String>)> = Vec::new();
+    let mut bound_names = FxHashSet::default();
+    for alias in &import.names {
+        // Two imports of one name would swap which of them wins.
+        if alias.name.as_str() == "*"
+            || !bound_names.insert(alias.asname.as_ref().unwrap_or(&alias.name).as_str())
+        {
+            return None;
+        }
+        let target = target_of(alias).unwrap_or(old_module);
+        let imported = match &alias.asname {
+            Some(asname) => format!("{} as {asname}", alias.name),
+            None => alias.name.to_string(),
+        };
+        match groups.iter_mut().find(|(group, _)| *group == target) {
+            Some((_, names)) => names.push(imported),
+            None => groups.push((target, vec![imported])),
+        }
+    }
+    if groups.iter().all(|(group, _)| *group == old_module) {
+        return None;
+    }
+    let statements: Vec<String> = groups
+        .iter()
+        .map(|(group, names)| format!("from {group} import {}", names.join(", ")))
+        .collect();
+    Some(Fix::unsafe_edit(Edit::range_replacement(
+        statements.join(&statement_separator(checker, import)),
+        import.range(),
+    )))
+}
+
+fn statement_separator(checker: &Checker<'_>, import: &StmtImportFrom) -> String {
+    let source = checker.source();
+    match indentation_at_offset(import.start(), source) {
+        Some(indentation)
+            if checker
+                .indexer()
+                .preceded_by_continuations(import.start(), source)
+                .is_none() =>
+        {
+            format!("{}{indentation}", checker.stylist().line_ending().as_str())
+        }
+        _ => "; ".to_owned(),
+    }
+}
+
+/// Like [`in_compat_code`], but a handler of `TypeError` or `ValueError` does not count, because a
+/// deprecated form raises neither.
+fn in_deprecated_compat_code(checker: &Checker<'_>) -> bool {
+    in_code_for_several_versions(checker, |name| {
+        [
+            "ImportError",
+            "ModuleNotFoundError",
+            "AttributeError",
+            "Exception",
+        ]
+        .iter()
+        .any(|caught| name.contains(caught))
+    })
 }
 
 /// Returns `true` if the current node is in code that supports several `pymoo` versions, or that
