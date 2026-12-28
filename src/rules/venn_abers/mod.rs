@@ -1,6 +1,7 @@
 pub mod cross_missing_n_splits;
 pub mod inductive_missing_cal_size;
 pub mod stratify_without_shuffle;
+pub mod unseeded_calibration_split;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::token::TokenKind;
@@ -14,6 +15,7 @@ pub const RULES: &[&RuleMeta] = &[
     &cross_missing_n_splits::RULE,
     &inductive_missing_cal_size::RULE,
     &stratify_without_shuffle::RULE,
+    &unseeded_calibration_split::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -34,14 +36,17 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 cross_missing_n_splits::check(checker, call);
                 inductive_missing_cal_size::check(checker, call);
                 stratify_without_shuffle::check(checker, call, name);
+                unseeded_calibration_split::check(checker, call, name);
             }
             "VennAbersRegressor" => {
                 cross_missing_n_splits::check(checker, call);
                 inductive_missing_cal_size::check(checker, call);
+                unseeded_calibration_split::check(checker, call, name);
             }
             "VennAbersCV" => {
                 cross_missing_n_splits::check(checker, call);
                 stratify_without_shuffle::check(checker, call, name);
+                unseeded_calibration_split::check(checker, call, name);
             }
             _ => {}
         }
