@@ -6579,3 +6579,45 @@ fn to_csv_index() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn to_datetime_then_localize() {
+    let rule = "to-datetime-then-localize";
+    for (before, after) in [
+        (
+            r#"when = pd.to_datetime(df["raw"]).dt.tz_localize("UTC")"#,
+            r#"when = pd.to_datetime(df["raw"], utc=True)"#,
+        ),
+        (
+            r#"pd.to_datetime(values, format="%Y-%m-%d").tz_localize("utc")"#,
+            r#"pd.to_datetime(values, format="%Y-%m-%d", utc=True)"#,
+        ),
+        (
+            "x = (\n    pd.to_datetime(s)\n    .dt.tz_localize(\"UTC\")\n    .max()\n)",
+            "x = (\n    pd.to_datetime(s, utc=True)\n    .max()\n)",
+        ),
+    ] {
+        assert_fix(
+            rule,
+            before,
+            after,
+            "to_datetime takes utc=True, which also reads text that carries an offset",
+        );
+    }
+    assert_manual(
+        rule,
+        r#"pd.to_datetime(s, **options).dt.tz_localize("UTC")"#,
+    );
+    assert_manual(rule, r#"(pd.to_datetime(s).dt).tz_localize("UTC")"#);
+    for line in [
+        r#"pd.to_datetime(s).dt.tz_localize("Europe/Copenhagen")"#,
+        r#"pd.to_datetime(s, utc=False).dt.tz_localize("UTC")"#,
+        r#"pd.to_datetime(s,).dt.tz_localize("UTC")"#,
+        "pd.to_datetime(s).dt.tz_localize(None)",
+        "pd.to_datetime(  # raw\n    s).dt.tz_localize(\"UTC\")",
+        r#"df["d"].dt.tz_localize("UTC")"#,
+        r#"parser.to_datetime(s).tz_localize("UTC")"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}

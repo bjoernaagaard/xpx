@@ -116,6 +116,7 @@ pub mod text_time_key;
 pub mod timedelta_per_value;
 pub mod to_csv_append_header;
 pub mod to_csv_index;
+pub mod to_datetime_then_localize;
 
 use std::path::{Component, Path};
 
@@ -261,6 +262,7 @@ pub const RULES: &[&RuleMeta] = &[
     &timedelta_per_value::RULE,
     &to_csv_append_header::RULE,
     &to_csv_index::RULE,
+    &to_datetime_then_localize::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -536,6 +538,7 @@ fn check_date_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: 
         "tz_localize" => {
             convert_then_drop_zone::check(checker, call);
             date_range_then_localize::check(checker, call);
+            to_datetime_then_localize::check(checker, call);
         }
         "strftime" => {
             strftime_date_part::check(checker, call);
