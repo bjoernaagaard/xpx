@@ -2,6 +2,7 @@ mod bracket_doubling_loop;
 mod callable_metric;
 mod cdf_complement;
 mod ckdtree;
+mod comb_by_factorials;
 mod default_that_warns;
 mod dense_constraint_rows;
 mod deprecated_argument;
@@ -57,6 +58,7 @@ pub const RULES: &[&RuleMeta] = &[
     &callable_metric::RULE,
     &cdf_complement::RULE,
     &ckdtree::RULE,
+    &comb_by_factorials::RULE,
     &default_that_warns::RULE,
     &dense_constraint_rows::RULE,
     &deprecated_argument::RULE,
@@ -171,6 +173,9 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
     if let Expr::BinOp(bin) = expr
         && bin.op == ruff_python_ast::Operator::Div
     {
+        if checker.is_rule_enabled(&comb_by_factorials::RULE) {
+            comb_by_factorials::check(checker, bin);
+        }
         if checker.is_rule_enabled(&hand_rolled_expectile::RULE) {
             hand_rolled_expectile::check(checker, bin);
         }

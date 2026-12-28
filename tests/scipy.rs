@@ -2383,3 +2383,58 @@ fn ckdtree_calls_are_renamed_where_kdtree_is_in_scope() {
         assert!(scipy_rule("ckdtree", clean).is_empty(), "{clean}");
     }
 }
+
+#[test]
+fn factorial_ratios_become_comb_in_all_four_orders() {
+    let imports = "from scipy import special\nfrom scipy.special import comb, factorial";
+    for (before, after) in [
+        (
+            "ways = special.factorial(n) / (special.factorial(k) * special.factorial(n - k))",
+            "ways = special.comb(n, k)",
+        ),
+        (
+            "special.factorial(n) / (special.factorial(n - k) * special.factorial(k))",
+            "special.comb(n, k)",
+        ),
+        (
+            "factorial(n) / factorial(k) / factorial(n - k)",
+            "comb(n, k)",
+        ),
+        (
+            "factorial(n) / factorial(n - k) / factorial(k)",
+            "comb(n, k)",
+        ),
+        (
+            "p**k * (factorial(n - 1) / (factorial(k + 1) * factorial(n - 1 - (k + 1))))",
+            "p**k * comb(n - 1, k + 1)",
+        ),
+    ] {
+        scipy_rewrite("comb-by-factorials", imports, before, after);
+    }
+    for clean in [
+        "factorial(n) / factorial(k)",
+        "factorial(n) / factorial(k) * factorial(n - k)",
+        "factorial(n) / (factorial(k) * factorial(k - n))",
+        "factorial(n) / (factorial(k) * factorial(n - j))",
+        "factorial(n) / (factorial(k) + factorial(n - k))",
+        "factorial(n) / (special.factorial(k) * factorial(n - k))",
+        "factorial(n, exact=True) / (factorial(k) * factorial(n - k))",
+        "gamma(n) / (gamma(k) * gamma(n - k))",
+        "special.factorial(n) / (  # ways\n    special.factorial(k) * special.factorial(n - k))",
+    ] {
+        let source = format!("{imports}\n{clean}\n");
+        assert!(
+            scipy_rule("comb-by-factorials", &source).is_empty(),
+            "{clean}"
+        );
+    }
+    for unfixed in [
+        "from scipy.special import factorial\nfactorial(n) / factorial(k) / factorial(n - k)\n",
+        "from scipy.special import comb, factorial\nfactorial(n) / (  # ways\n    factorial(k) * factorial(n - k))\n",
+    ] {
+        let hits = scipy_rule("comb-by-factorials", unfixed);
+        assert_eq!(hits.len(), 1, "{unfixed}");
+        assert!(hits[0].fix.is_none(), "{unfixed}");
+        assert!(hits[0].message.ends_with("comb(n, k)."));
+    }
+}
