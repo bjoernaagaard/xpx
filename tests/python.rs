@@ -308,3 +308,50 @@ fn dual_key_fallback() {
         assert_eq!(marked(rule, source), [""; 0], "{source}");
     }
 }
+
+#[test]
+fn elapsed_without_perf_counter() {
+    let rule = "elapsed-without-perf-counter";
+    let before = "import time
+
+
+def timed_fit(model: Model, rows: Rows) -> float:
+    start = time.time()
+    model.fit(rows)
+    return time.time() - start";
+    let after = "import time
+
+
+def timed_fit(model: Model, rows: Rows) -> float:
+    start = time.perf_counter()
+    model.fit(rows)
+    return time.perf_counter() - start";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    assert_eq!(fixed(rule, before), after);
+    assert_eq!(
+        fixed(
+            rule,
+            "import time as t\nstart=t.time()\nelapsed=t.time()-start"
+        ),
+        "import time as t\nstart=t.perf_counter()\nelapsed=t.perf_counter()-start"
+    );
+    assert_eq!(
+        marked(
+            rule,
+            "import time\nstart=time.time()\ndef f(): return time.time()-start"
+        ),
+        [""; 0]
+    );
+    assert_eq!(
+        marked(
+            rule,
+            "import time\ndef f(time):\n    start=time.time()\n    return time.time()-start"
+        ),
+        [""; 0]
+    );
+    let mixed = "import time\nstart=time.time()\nprint(start)\nprint(time.time()-start)";
+    let result = xpx::check_source(mixed, Path::new("example.py"), &rules(rule));
+    assert_eq!(result.diagnostics.len(), 1);
+    assert!(result.diagnostics[0].fix.is_none());
+}

@@ -7,6 +7,7 @@ pub mod counting_loop_without_counter;
 pub mod deprecated_without_decorator;
 pub mod dict_str_any;
 pub mod dual_key_fallback;
+pub mod elapsed_without_perf_counter;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use std::fmt::Write;
@@ -27,8 +28,13 @@ pub const RULES: &[&RuleMeta] = &[
     &deprecated_without_decorator::RULE,
     &dict_str_any::RULE,
     &dual_key_fallback::RULE,
+    &elapsed_without_perf_counter::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
+    (
+        "python/elapsed-without-perf-counter",
+        "The star import in style.py prevents proving both time references unambiguous. The two-edit fix is exercised in tests/python.rs.",
+    ),
     (
         "python/deprecated-without-decorator",
         "A star import in style.py prevents proving that warnings still names the standard library module. The decorator edit is tested with an explicit unambiguous import.",
@@ -77,6 +83,12 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         }
         Expr::If(_) | Expr::BoolOp(_) if checker.is_rule_enabled(&dual_key_fallback::RULE) => {
             dual_key_fallback::check(checker, expr);
+        }
+        Expr::BinOp(sub)
+            if sub.op == ruff_python_ast::Operator::Sub
+                && checker.is_rule_enabled(&elapsed_without_perf_counter::RULE) =>
+        {
+            elapsed_without_perf_counter::check(checker, sub);
         }
         _ => {}
     }
