@@ -48,3 +48,24 @@ def local(TimeSeriesDBSCAN):
         &fixed,
     );
 }
+
+#[test]
+fn dtw_conflicting_constraints() {
+    let source = r#"from tslearn.metrics import dtw, compute_mask as mask
+dist = dtw(s1, s2, sakoe_chiba_radius=2, itakura_max_slope=2.0)
+mask(a,b,global_constraint=0, itakura_max_slope=y, sakoe_chiba_radius=x)
+dtw(a,b,global_constraint=1, itakura_max_slope=y, sakoe_chiba_radius=x)
+dtw(a,b,sakoe_chiba_radius=None,itakura_max_slope=y)
+dist = dtw(s1, s2, global_constraint="sakoe_chiba", sakoe_chiba_radius=2)
+"#;
+    let fixed = source.replace(", itakura_max_slope=2.0", "").replace(
+        "global_constraint=0, itakura_max_slope=y",
+        "global_constraint=0",
+    );
+    check(
+        "tslearn/dtw-conflicting-constraints",
+        source,
+        &[2, 3],
+        &fixed,
+    );
+}

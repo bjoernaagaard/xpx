@@ -1,11 +1,15 @@
 pub mod dbscan_unnormalized_softdtw;
+pub mod dtw_conflicting_constraints;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&dbscan_unnormalized_softdtw::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &dbscan_unnormalized_softdtw::RULE,
+    &dtw_conflicting_constraints::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -19,8 +23,34 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if let Some("TimeSeriesDBSCAN") = imported_name(checker, &call.func) {
-        dbscan_unnormalized_softdtw::check(checker, call);
+    let Some(name) = imported_name(checker, &call.func) else {
+        return;
+    };
+    match name {
+        "TimeSeriesDBSCAN" => dbscan_unnormalized_softdtw::check(checker, call),
+        "dtw"
+        | "dtw_path"
+        | "dtw_path_from_metric"
+        | "cdist_dtw"
+        | "soft_dtw"
+        | "soft_dtw_normalized"
+        | "soft_dtw_alignment"
+        | "cdist_soft_dtw"
+        | "cdist_soft_dtw_normalized"
+        | "lcss"
+        | "lcss_path"
+        | "lcss_path_from_metric"
+        | "ctw"
+        | "ctw_path"
+        | "cdist_ctw"
+        | "frechet"
+        | "frechet_path"
+        | "frechet_path_from_metric"
+        | "cdist_frechet"
+        | "compute_mask" => {
+            dtw_conflicting_constraints::check(checker, call);
+        }
+        _ => {}
     }
 }
 
@@ -36,4 +66,10 @@ fn imported_name<'a, 'ast: 'a>(checker: &Checker<'ast>, expr: &'a Expr) -> Optio
         ["tslearn", .., name] => Some(name),
         _ => None,
     }
+}
+
+fn non_none<'a>(call: &'a ExprCall, name: &str) -> Option<&'a ruff_python_ast::Keyword> {
+    call.arguments
+        .find_keyword(name)
+        .filter(|kw| !kw.value.is_none_literal_expr())
 }
