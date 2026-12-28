@@ -769,6 +769,12 @@ fn canonicalize_existing_ancestor(path: &Path) -> Option<PathBuf> {
     }
 }
 
+fn canonicalize_parent_preserving_leaf(path: &Path) -> Option<PathBuf> {
+    let leaf = path.file_name()?;
+    let parent = path.parent()?;
+    Some(canonicalize_existing_ancestor(parent)?.join(leaf))
+}
+
 fn encode_relative_uri(path: &Path) -> String {
     let mut out = String::new();
     for comp in path.components() {
@@ -858,17 +864,19 @@ fn sarif_artifact_uri(path: &Path, cwd: Option<&Path>, canonical_cwd: Option<&Pa
     {
         return encode_relative_uri(rel);
     }
-    if let Some(canon_cwd) = canonical_cwd {
-        if let Ok(rel) = resolved.strip_prefix(canon_cwd) {
-            return encode_relative_uri(rel);
-        }
-        if let Some(canon_path) = canonicalize_existing_ancestor(&resolved)
-            && let Ok(rel) = canon_path.strip_prefix(canon_cwd)
-        {
-            return encode_relative_uri(rel);
-        }
+    if let Some(canon_cwd) = canonical_cwd
+        && let Ok(rel) = resolved.strip_prefix(canon_cwd)
+    {
+        return encode_relative_uri(rel);
     }
-    encode_file_uri(&resolved)
+    let canonical = canonicalize_parent_preserving_leaf(&resolved);
+    if let Some(canon_cwd) = canonical_cwd
+        && let Some(ref canon_path) = canonical
+        && let Ok(rel) = canon_path.strip_prefix(canon_cwd)
+    {
+        return encode_relative_uri(rel);
+    }
+    encode_file_uri(canonical.as_deref().unwrap_or(&resolved))
 }
 
 fn cached_sarif_uri<'a>(
@@ -1081,6 +1089,8 @@ fn build_sarif_rules_and_results<'a>(
     }
 
     let mut line_indices: FxHashMap<&PathBuf, LineIndex> = FxHashMap::default();
+    let mut line_hash_cache: FxHashMap<(&PathBuf, OneIndexed, &'static str), u64> =
+        FxHashMap::default();
     let mut prepared: Vec<PreparedDiag<'a>> = Vec::with_capacity(summary.diagnostics.len());
 
     for diag in &summary.diagnostics {
@@ -1090,12 +1100,19 @@ fn build_sarif_rules_and_results<'a>(
                 Some((s, e)) => (s, Some(e)),
                 None => (diag.location, None),
             };
-        let line_text =
-            primary_line_text(&diag.path, diag.range, &summary.sources, &mut line_indices)
-                .map_or(diag.message.as_str(), |line| {
-                    line.strip_prefix('\u{feff}').unwrap_or(line).trim()
-                });
-        let base_hash = sarif_line_hash(diag.rule.id, &uri, line_text);
+        let base_hash =
+            if let Some(&cached) = line_hash_cache.get(&(&diag.path, start.line, diag.rule.id)) {
+                cached
+            } else if let Some(line) =
+                primary_line_text(&diag.path, diag.range, &summary.sources, &mut line_indices)
+            {
+                let trimmed = line.strip_prefix('\u{feff}').unwrap_or(line).trim();
+                let hash = sarif_line_hash(diag.rule.id, &uri, trimmed);
+                line_hash_cache.insert((&diag.path, start.line, diag.rule.id), hash);
+                hash
+            } else {
+                sarif_line_hash(diag.rule.id, &uri, &diag.message)
+            };
         prepared.push(PreparedDiag {
             uri,
             start,

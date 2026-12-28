@@ -557,6 +557,29 @@ fn sarif_resolves_parent_through_symlink_without_lexical_misattribution() {
         "symlink parent must resolve to out/a.py, not work/a.py: {uri}"
     );
 
+    // Outside-CWD file reached via a symlinked ancestor must produce byte-identical SARIF for
+    // both absolute-via-symlink and relative `../` invocations.
+    let link_root = tmp.join("root_link");
+    symlink(&tmp, &link_root).expect("create root symlink");
+    let via_abs_symlink = Command::new(bin)
+        .current_dir(link_root.join("work"))
+        .args([
+            "check",
+            "--no-config",
+            "--select",
+            "python/import-alias",
+            "--format",
+            "sarif",
+        ])
+        .arg(link_root.join("out/a.py"))
+        .output()
+        .expect("run sarif via symlinked absolute path");
+    assert_eq!(via_abs_symlink.status.code(), Some(1));
+    assert_eq!(
+        via_abs_symlink.stdout, out.stdout,
+        "symlinked absolute path must match canonical `../` URI and fingerprint"
+    );
+
     let _ = fs::remove_dir_all(&tmp);
 }
 
