@@ -17,6 +17,7 @@ pub mod regression_outlier_column_name;
 pub mod removed_in_sklego;
 pub mod scorer_called_as_metric;
 pub mod selector_without_feature_names;
+pub mod superseded_estimator;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Arguments, token::TokenKind};
@@ -47,6 +48,7 @@ pub const RULES: &[&RuleMeta] = &[
     &removed_in_sklego::RULE,
     &scorer_called_as_metric::RULE,
     &selector_without_feature_names::RULE,
+    &superseded_estimator::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -164,6 +166,16 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             if checker.is_rule_enabled(&regression_outlier_column_name::RULE) =>
         {
             regression_outlier_column_name::check(checker, call);
+        }
+        "QuantileRegression"
+        | "LADRegression"
+        | "RepeatingBasisFunction"
+        | "DemographicParityClassifier"
+        | "EqualOpportunityClassifier"
+        | "IdentityTransformer"
+            if checker.is_rule_enabled(&superseded_estimator::RULE) =>
+        {
+            superseded_estimator::check(checker, call, name);
         }
         _ => {}
     }

@@ -524,3 +524,38 @@ def shadow(pipeline):
         typed.contains(r#"ColumnTransformer([("drop", "drop", ["id"])], remainder="passthrough")"#)
     );
 }
+
+#[test]
+fn superseded_estimator() {
+    let rule = "superseded-estimator";
+    let source = r#"from sklego.linear_model import QuantileRegression
+import sklego.preprocessing as prep
+model = QuantileRegression(quantile=0.8)
+season = prep.RepeatingBasisFunction(n_periods=12, column="day_of_year")
+keep = prep.IdentityTransformer()
+prep.IdentityTransformer(check_X=False)
+def conflict(FunctionTransformer):
+    return prep.IdentityTransformer()
+"#;
+    assert_eq!(
+        marked(rule, source),
+        [
+            "QuantileRegression(quantile=0.8)",
+            r#"prep.RepeatingBasisFunction(n_periods=12, column="day_of_year")"#,
+            "prep.IdentityTransformer()",
+            "prep.IdentityTransformer()"
+        ]
+    );
+    assert_eq!(
+        fixed(rule, source),
+        source
+            .replace(
+                "model =",
+                "from sklearn.preprocessing import FunctionTransformer\nmodel ="
+            )
+            .replace(
+                "keep = prep.IdentityTransformer()",
+                "keep = FunctionTransformer()"
+            )
+    );
+}
