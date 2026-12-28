@@ -78,6 +78,7 @@ pub mod mixed_offsets_without_utc;
 pub mod multiindex_from_tuples;
 pub mod named_agg_lambda;
 pub mod nested_np_where;
+pub mod numpy_round_trip;
 
 use std::path::{Component, Path};
 
@@ -183,6 +184,7 @@ pub const RULES: &[&RuleMeta] = &[
     &multiindex_from_tuples::RULE,
     &named_agg_lambda::RULE,
     &nested_np_where::RULE,
+    &numpy_round_trip::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -234,6 +236,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             index_loop::check(checker, Loop::For(statement));
             list_over_column::check_loop(checker, statement);
         }
+        Stmt::FunctionDef(function) => numpy_round_trip::check(checker, function),
         _ => {}
     }
 }

@@ -4535,3 +4535,52 @@ fn nested_np_where() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn numpy_round_trip() {
+    let rule = "numpy-round-trip";
+    assert_fix(
+        rule,
+        r#"@case
+def with_share(rows):
+    load = rows["load"].to_numpy()
+    total = rows.groupby("region")["load"].transform("sum").to_numpy()
+    unit = rows["unit_mw"].to_numpy()
+    rows["share"] = load / total * unit
+    return rows"#,
+        r#"@case
+def with_share(rows):
+    load = rows["load"]
+    total = rows.groupby("region")["load"].transform("sum")
+    unit = rows["unit_mw"]
+    rows["share"] = load / total * unit
+    return rows"#,
+        "This function takes columns out with to_numpy three times or more",
+    );
+    let arrays = "    a = df[\"a\"].to_numpy()\n    b = df[\"b\"].to_numpy()\n    c = df[\"c\"].to_numpy()\n";
+    for source in [
+        format!("def f(df):\n{arrays}    df[\"d\"] = np.cumsum(a) + b + c"),
+        format!("def f(df):\n{arrays}    df[\"d\"] = a + b + c\n    return a"),
+        format!("def f(df, out):\n{arrays}    out[\"d\"] = a + b + c"),
+        format!("def f(df):\n{arrays}    a = a[::-1]\n    df[\"d\"] = a + b + c"),
+        format!("def f(df):\n{arrays}    df = df.sort_values(\"a\")\n    df[\"d\"] = a + b + c"),
+        "def f(df):\n    df[\"d\"] = df[\"a\"].to_numpy() + df[\"b\"].to_numpy() + df[\"c\"].to_numpy()".to_string(),
+        "def f(df):\n    a = df[\"a\"].to_numpy(copy=True)\n    b = df[\"b\"].to_numpy()\n    c = df[\"c\"].to_numpy()\n    df[\"d\"] = a + b + c".to_string(),
+    ] {
+        assert_manual(rule, &source);
+    }
+    for source in [
+        format!("def f(df):\n{arrays}    return a + b + c"),
+        format!(
+            "def f(df):\n{arrays}    result = {{}}\n    result[\"d\"] = a + b + c\n    return result"
+        ),
+        format!("def f(df):\n{arrays}    df[name] = a + b + c"),
+        "def f(df):\n    df[\"d\"] = df[\"a\"].to_numpy() + df[\"b\"].to_numpy()".to_string(),
+    ] {
+        assert_clean(rule, &source);
+    }
+    // The report starts at `def` and not at the decorator.
+    let source = format!("{IMPORTS}@case\nasync def f(df):\n{arrays}    df[\"d\"] = a + b + c\n");
+    let start = usize::from(check(rule, &source)[0].range.start());
+    assert!(source[start..].starts_with("async def f"));
+}
