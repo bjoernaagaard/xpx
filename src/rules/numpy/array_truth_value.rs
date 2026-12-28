@@ -1,11 +1,8 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{
-    BoolOp, Expr, ExprSubscript, Number, Operator, UnaryOp,
-    helpers::{any_over_expr, is_dotted_name},
-};
+use ruff_python_ast::{BoolOp, Expr, ExprSubscript, Operator, UnaryOp, helpers::any_over_expr};
 use ruff_text_size::Ranged;
 
-use super::{elementwise_comparison, has_comment};
+use super::{elementwise_comparison, has_comment, simple_operand};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
@@ -74,7 +71,7 @@ fn replacement(checker: &Checker<'_>, mask: &Expr) -> Option<String> {
             };
             if ![left, middle, right]
                 .into_iter()
-                .all(|e| simple(checker, e))
+                .all(|e| simple_operand(checker, e))
             {
                 return None;
             }
@@ -86,16 +83,5 @@ fn replacement(checker: &Checker<'_>, mask: &Expr) -> Option<String> {
             Some(format!("({a} {first} {b}) & ({b} {second} {d})"))
         }
         _ => None,
-    }
-}
-
-fn simple(checker: &Checker<'_>, expr: &Expr) -> bool {
-    match expr {
-        Expr::NumberLiteral(n) => match n.value {
-            Number::Int(_) => true,
-            Number::Float(_) => !checker.slice(expr).contains(['-', '+', '_']),
-            Number::Complex { .. } => false,
-        },
-        _ => is_dotted_name(expr),
     }
 }

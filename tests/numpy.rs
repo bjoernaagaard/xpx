@@ -903,3 +903,25 @@ def g(x,n):
     assert_eq!(ds.len(), 2);
     assert!(ds.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn mask_operator_precedence() {
+    let rule = "mask-operator-precedence";
+    rewrite(
+        rule,
+        "inside = x[x > 2 & x < 8]",
+        "inside = x[(x > 2) & (x < 8)]",
+    );
+    rewrite(rule, "a.x==2|b.y>=1", "(a.x == 2) | (b.y >= 1)");
+    let ds = check(
+        rule,
+        "import numpy
+x > f() & y < 8
+x > (2 & y) < 8
+x in y & z == 1
+x > 2 & y < 3 | z == 1",
+    );
+    assert_eq!(ds.len(), 2);
+    assert!(ds.iter().all(|d| d.fix.is_none()));
+    assert!(check(rule, "import numpy, pandas\nx > 2 & y < 8").is_empty());
+}

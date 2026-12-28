@@ -30,6 +30,7 @@ pub mod log_of_det;
 pub mod log_of_product;
 pub mod logaddexp;
 pub mod manual_covariance;
+pub mod mask_operator_precedence;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -73,6 +74,7 @@ pub const RULES: &[&RuleMeta] = &[
     &log_of_product::RULE,
     &logaddexp::RULE,
     &manual_covariance::RULE,
+    &mask_operator_precedence::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -175,6 +177,11 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         && checker.is_rule_enabled(&manual_covariance::RULE)
     {
         manual_covariance::check(checker, div);
+    }
+    if let Expr::Compare(c) = expr
+        && checker.is_rule_enabled(&mask_operator_precedence::RULE)
+    {
+        mask_operator_precedence::check(checker, c);
     }
 }
 
@@ -524,5 +531,17 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for StatementExpressions<'_, 'a> 
         ruff_python_ast::visitor::walk_expr(self, expr);
         self.parent = old;
         self.deprecated = previous;
+    }
+}
+
+fn simple_operand(checker: &Checker<'_>, expr: &Expr) -> bool {
+    use ruff_python_ast::{Number, helpers::is_dotted_name};
+    match expr {
+        Expr::NumberLiteral(n) => match n.value {
+            Number::Int(_) => true,
+            Number::Float(_) => !checker.slice(expr).contains(['-', '+', '_']),
+            Number::Complex { .. } => false,
+        },
+        _ => is_dotted_name(expr),
     }
 }
