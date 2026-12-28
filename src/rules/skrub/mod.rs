@@ -3,6 +3,7 @@ pub mod joiner_conflicting_keys;
 pub mod minhash_murmur_with_minmax;
 pub mod minhash_odd_components_minmax;
 pub mod string_encoder_hashing_vocabulary;
+pub mod unfitted_keep_subsampling;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -15,6 +16,7 @@ pub const RULES: &[&RuleMeta] = &[
     &minhash_murmur_with_minmax::RULE,
     &minhash_odd_components_minmax::RULE,
     &string_encoder_hashing_vocabulary::RULE,
+    &unfitted_keep_subsampling::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -29,6 +31,15 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if let Expr::Attribute(attr) = call.func.as_ref()
+        && matches!(
+            attr.attr.as_str(),
+            "make_learner" | "make_grid_search" | "make_randomized_search"
+        )
+    {
+        unfitted_keep_subsampling::check(checker, call);
+        return;
+    }
     let Some(name) = imported_name(checker, &call.func) else {
         return;
     };

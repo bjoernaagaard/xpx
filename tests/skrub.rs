@@ -117,3 +117,25 @@ StringEncoder(vectorizer=method, vocabulary=words)
         &fixed,
     );
 }
+
+#[test]
+fn unfitted_keep_subsampling() {
+    let source = r"import skrub
+learner = pred.skb.make_learner(keep_subsampling=True)
+pred.skb.make_grid_search(fitted=False, keep_subsampling=True)
+pred.skb.make_randomized_search(keep_subsampling=True, **options)
+pred.skb.make_grid_search(fitted=flag, keep_subsampling=True)
+learner = pred.skb.make_learner(fitted=True, keep_subsampling=True)
+make_learner(keep_subsampling=True)
+";
+    let fixed = source
+        .replace(
+            "skb.make_learner(keep_subsampling=True)",
+            "skb.make_learner(keep_subsampling=False)",
+        )
+        .replace(
+            "fitted=False, keep_subsampling=True",
+            "fitted=False, keep_subsampling=False",
+        );
+    check("skrub/unfitted-keep-subsampling", source, &[2, 3], &fixed);
+}
