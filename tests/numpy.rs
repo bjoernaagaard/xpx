@@ -990,3 +990,30 @@ def f(np): return np.array([np.nan]).astype(int)",
     assert_eq!(ds.len(), 1);
     assert!(ds[0].fix.is_none());
 }
+
+#[test]
+fn needless_copy() {
+    let rule = "needless-copy";
+    for (before, after) in [
+        (
+            "flat = np.concatenate([a, b]).flatten()",
+            "flat = np.concatenate([a, b]).ravel()",
+        ),
+        ("np.random.rand(5).flatten()", "np.random.rand(5).ravel()"),
+        ("(a + b).copy().astype(int)", "(a + b).astype(int)"),
+        ("np.array(x).copy()", "np.array(x)"),
+    ] {
+        rewrite(rule, before, after);
+    }
+    assert!(
+        check(
+            rule,
+            "import numpy as np
+np.array(x, copy=True).copy()
+np.add(a,b,out=x).flatten()
+np.asarray(x).flatten()
+x.copy().astype(int,copy=False)"
+        )
+        .is_empty()
+    );
+}

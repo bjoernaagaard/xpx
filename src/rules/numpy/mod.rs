@@ -34,6 +34,7 @@ pub mod mask_operator_precedence;
 pub mod mask_per_label;
 pub mod mergesort_kind;
 pub mod nan_to_int;
+pub mod needless_copy;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -81,6 +82,7 @@ pub const RULES: &[&RuleMeta] = &[
     &mask_per_label::RULE,
     &mergesort_kind::RULE,
     &nan_to_int::RULE,
+    &needless_copy::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -272,6 +274,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if name == "astype" && checker.is_rule_enabled(&nan_to_int::RULE) {
         nan_to_int::check(checker, call);
+    }
+    if matches!(name, "flatten" | "astype" | "copy")
+        && checker.is_rule_enabled(&needless_copy::RULE)
+    {
+        needless_copy::check(checker, call, name);
     }
 }
 
