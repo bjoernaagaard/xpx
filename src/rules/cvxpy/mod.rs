@@ -8,7 +8,7 @@ mod star_matmul;
 pub mod unchecked_solver_status;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
-use ruff_python_semantic::{BindingKind, ScopeKind};
+use std::cell::Cell;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -87,60 +87,12 @@ pub(crate) fn is_cvxpy_symbol(checker: &Checker<'_>, expr: &Expr, symbol: &str) 
 
 /// Resolve a bare local `Name` to its unique assignment RHS expression in its owning scope.
 pub(crate) fn unique_local_rhs<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a Expr> {
-    let Expr::Name(name) = expr else {
-        return None;
-    };
-    let s = name.id.as_str();
-    let active_scope = checker.semantic().scope_id;
-    let binding_id = checker
-        .semantic()
-        .scopes
-        .ancestor_ids(active_scope)
-        .find_map(|sid| {
-            let scope = &checker.semantic().scopes[sid];
-            match scope.kind {
-                ScopeKind::Generator { .. } | ScopeKind::Function(_) | ScopeKind::Lambda(_) => {
-                    scope.get(s)
-                }
-                _ => None,
-            }
-        })
-        .or_else(|| checker.semantic().resolve_name(name))?;
-
-    let owning_scope = checker.semantic().binding(binding_id).scope;
-    let mut rhs_found: Option<&'a Expr> = None;
-
-    for bid in checker.semantic().scopes[owning_scope].get_all(s) {
-        if checker.semantic().rebinding_scopes(bid).is_some() {
-            return None;
-        }
-        let binding = checker.semantic().binding(bid);
-        match &binding.kind {
-            BindingKind::Annotation => {}
-            BindingKind::Assignment => {
-                if rhs_found.is_some() {
-                    return None;
-                }
-                let stmt = binding.statement(checker.semantic())?;
-                let rhs = match stmt {
-                    Stmt::Assign(assign)
-                        if assign.targets.len() == 1
-                            && matches!(assign.targets[0], Expr::Name(ref t) if t.id == name.id) =>
-                    {
-                        assign.value.as_ref()
-                    }
-                    Stmt::AnnAssign(ann) if matches!(ann.target.as_ref(), Expr::Name(t) if t.id == name.id) => {
-                        ann.value.as_deref()?
-                    }
-                    _ => return None,
-                };
-                rhs_found = Some(rhs);
-            }
-            _ => return None,
-        }
+    let rhs = Cell::new(None);
+    if checker.all_assignments_match(expr, |value| rhs.replace(Some(value)).is_none()) {
+        rhs.get()
+    } else {
+        None
     }
-
-    rhs_found
 }
 
 /// Resolve inline constructors or a single earlier assignment in this scope.

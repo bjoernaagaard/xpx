@@ -302,3 +302,37 @@ def shadow(bool):
             .is_none()
     );
 }
+
+#[test]
+fn cvxpy_constructors_respect_class_bindings_inside_functions() {
+    let source = "import cvxpy as cp
+import numpy as np
+def f():
+    x = cp.Variable(3)
+    a = cp.Parameter((2, 3))
+    p = cp.Problem(cp.Minimize(0))
+    class C:
+        x = np.ones((2, 3))
+        a = other_a()
+        p = Other()
+        y = x.flatten()
+        z = cp.quad_form(x, np.eye(3))
+        w = a * x
+        p.constraints.append(1)
+        if p.solve():
+            pass
+";
+    let result = xpx::check_source(source, Path::new("shadow.py"), &cvxpy_rules("cvxpy"));
+    assert!(result.syntax_error.is_none() && result.diagnostics.is_empty());
+}
+
+#[test]
+fn reshape_order_does_not_insert_conflicting_quotes_in_f_strings() {
+    let source = r#"import cvxpy as cp
+f"{cp.vec(x)} {cp.reshape(x, (3,), order=None)}"
+"#;
+    let rules = cvxpy_rules("cvxpy/implicit-reshape-order");
+    let result = xpx::check_source(source, Path::new("format.py"), &rules);
+    assert_eq!(result.diagnostics.len(), 2);
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+}

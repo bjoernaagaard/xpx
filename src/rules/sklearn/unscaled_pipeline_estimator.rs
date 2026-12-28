@@ -69,8 +69,17 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     } else {
         "StandardScaler(), "
     };
-    let fix = import_member(checker, "sklearn.preprocessing", "StandardScaler", start)
-        .map(|imports| Fix::unsafe_edits(Edit::insertion(insert.into(), start), imports));
+    let fix = if named
+        && checker
+            .semantic()
+            .current_expressions()
+            .any(Expr::is_f_string_expr)
+    {
+        None
+    } else {
+        import_member(checker, "sklearn.preprocessing", "StandardScaler", start)
+            .map(|imports| Fix::unsafe_edits(Edit::insertion(insert.into(), start), imports))
+    };
     checker.report_full(&RULE, RULE.severity, step.range(),
         "This estimator is sensitive to feature scale. Add a scaler such as StandardScaler or RobustScaler before it in the pipeline.", fix);
 }

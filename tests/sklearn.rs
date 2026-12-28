@@ -1833,3 +1833,14 @@ def conflict(StandardScaler):
     assert!(output.contains(r#"P(steps=[("scaler", StandardScaler()), ('model', Model())])"#));
     assert_eq!(marked(rule, &output), ["Model()"]);
 }
+
+#[test]
+fn named_pipeline_steps_do_not_insert_quotes_in_f_strings() {
+    let src = r#"from sklearn.pipeline import Pipeline
+from sklearn.svm import SVC
+f"{Pipeline([('svc', SVC())])}"
+"#;
+    let rule = "unscaled-pipeline-estimator";
+    assert_eq!(marked(rule, src), ["('svc', SVC())"]);
+    assert_eq!(fixed(rule, src), src);
+}

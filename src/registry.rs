@@ -959,7 +959,7 @@ fn validate_no_explicit_typed_selection(
             bail!("rule {rule_id} requires type checking (remove `--type-check off`)");
         }
         bail!(
-            "rule {rule_id} requires the typed build (build from source with --features typed or run `cargo install --locked --features typed xpx`)"
+            "rule {rule_id} requires the typed build (from the xpx source directory, run `cargo install --locked --features typed --path .`)"
         );
     };
 
@@ -1152,7 +1152,7 @@ mod tests {
         .expect_err("explicit typed rule must error in pure build");
         assert_eq!(
             err_full.to_string(),
-            "rule statsmodels/compare-f-test-robust-covariance requires the typed build (build from source with --features typed or run `cargo install --locked --features typed xpx`)"
+            "rule statsmodels/compare-f-test-robust-covariance requires the typed build (from the xpx source directory, run `cargo install --locked --features typed --path .`)"
         );
 
         let err_short = RuleSet::from_catalog(
@@ -1165,7 +1165,7 @@ mod tests {
         )
         .expect_err("explicit typed short name must error in pure build");
         assert!(err_short.to_string().contains(
-            "requires the typed build (build from source with --features typed or run `cargo install --locked --features typed xpx`)"
+            "requires the typed build (from the xpx source directory, run `cargo install --locked --features typed --path .`)"
         ));
 
         // Selecting a typed-only pack fails loudly in a pure build.
