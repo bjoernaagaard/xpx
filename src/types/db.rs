@@ -73,8 +73,15 @@ impl Default for TyConfig {
 /// (`pyproject.toml` / `.git`, plus `src/` layout), explicit project root, and nearest
 /// non-package parent for standalone scripts. Skips nonexistent targets cleanly.
 pub fn derive_src_roots(project_root: Option<&Path>, targets: &[PathBuf]) -> Vec<SystemPathBuf> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let cwd_sys = SystemPathBuf::from_path_buf(cwd).unwrap_or_default();
+    let Ok(cwd) = std::env::current_dir() else {
+        return Vec::new();
+    };
+    let Ok(cwd_sys) = SystemPathBuf::from_path_buf(cwd) else {
+        return Vec::new();
+    };
+    if !cwd_sys.is_absolute() {
+        return Vec::new();
+    }
     let os = OsSystem::new(&cwd_sys);
 
     let mut seen: FxHashSet<SystemPathBuf> = FxHashSet::default();
@@ -86,7 +93,7 @@ pub fn derive_src_roots(project_root: Option<&Path>, targets: &[PathBuf]) -> Vec
     };
 
     if let Some(root) = project_root
-        && let Ok(sys) = canonical_system_path(root, &os)
+        && let Ok(sys) = canonical_existing_system_path(root, &os)
     {
         let src_dir = sys.join("src");
         if os.is_directory(&src_dir) {
@@ -96,12 +103,9 @@ pub fn derive_src_roots(project_root: Option<&Path>, targets: &[PathBuf]) -> Vec
     }
 
     for target in targets {
-        let Ok(abs_sys) = canonical_system_path(target, &os) else {
+        let Ok(abs_sys) = canonical_existing_system_path(target, &os) else {
             continue;
         };
-        if !os.path_exists(&abs_sys) {
-            continue;
-        }
         let dir = if os.is_file(&abs_sys) {
             abs_sys.parent().unwrap_or(&abs_sys).to_path_buf()
         } else {
@@ -120,8 +124,11 @@ pub fn derive_src_roots(project_root: Option<&Path>, targets: &[PathBuf]) -> Vec
         }
     }
 
-    if roots.is_empty() && os.is_directory(&cwd_sys) {
-        roots.push(cwd_sys);
+    if roots.is_empty() {
+        let canon_cwd = os.canonicalize_path(&cwd_sys).unwrap_or(cwd_sys);
+        if os.is_directory(&canon_cwd) {
+            roots.push(canon_cwd);
+        }
     }
 
     roots
@@ -133,10 +140,23 @@ fn absolute_preserving_symlinks(path: &Path, cwd: &SystemPath) -> Result<SystemP
     Ok(SystemPath::absolute(&raw, cwd))
 }
 
-/// Canonicalizes a path through `OsSystem::canonicalize_path` (which strips Windows `\\?\`
-/// verbatim prefixes via `dunce` and resolves symlinks + `..` per OS semantics BEFORE any
-/// lexical `..` collapsing).
-fn canonical_system_path(path: &Path, system: &dyn System) -> Result<SystemPathBuf> {
+/// Strictly canonicalizes an existing path through `OsSystem::canonicalize_path` (strips Windows
+/// `\\?\` verbatim prefixes via `dunce` and resolves symlinks + `..` per OS semantics). Fails
+/// closed if the path does not exist, preventing `missing/../existing.py` lexical redirection.
+fn canonical_existing_system_path(path: &Path, system: &dyn System) -> Result<SystemPathBuf> {
+    let raw = SystemPathBuf::from_path_buf(path.to_path_buf())
+        .map_err(|p| anyhow!("non-UTF-8 path: {}", p.display()))?;
+    let os_path = if raw.is_absolute() {
+        raw
+    } else {
+        system.current_directory().join(&raw)
+    };
+    system
+        .canonicalize_path(&os_path)
+        .with_context(|| format!("failed to canonicalize path `{}`", path.display()))
+}
+
+fn canonical_or_absolute_path(path: &Path, system: &dyn System) -> Result<SystemPathBuf> {
     let raw = SystemPathBuf::from_path_buf(path.to_path_buf())
         .map_err(|p| anyhow!("non-UTF-8 path: {}", p.display()))?;
     let os_path = if raw.is_absolute() {
@@ -199,6 +219,7 @@ pub struct XpxDb {
     analysis_settings: Arc<AnalysisSettings>,
     rule_selection: Arc<RuleSelection>,
     project_root: SystemPathBuf,
+    extra_paths: Arc<Vec<SystemPathBuf>>,
     mounted_stub_libraries: Arc<BTreeSet<&'static str>>,
     probes_file: Arc<OnceLock<Option<File>>>,
 }
@@ -212,7 +233,7 @@ impl XpxDb {
         let os = OsSystem::new(&cwd_sys);
 
         let project_root = match &config.project_root {
-            Some(root) => canonical_system_path(root, &os)?,
+            Some(root) => canonical_or_absolute_path(root, &os)?,
             None => os.canonicalize_path(&cwd_sys).unwrap_or(cwd_sys),
         };
 
@@ -237,7 +258,7 @@ impl XpxDb {
 
         let vendored = ty_vendored::file_system().clone();
         let search_settings = SearchPathSettings {
-            extra_paths,
+            extra_paths: extra_paths.clone(),
             src_roots,
             custom_typeshed: None,
             site_packages_paths,
@@ -270,6 +291,7 @@ impl XpxDb {
             analysis_settings: Arc::new(analysis_settings),
             rule_selection: Arc::new(rule_selection),
             project_root,
+            extra_paths: Arc::new(extra_paths),
             mounted_stub_libraries: Arc::new(mounted_stub_libraries),
             probes_file: Arc::new(OnceLock::new()),
         };
@@ -307,6 +329,11 @@ impl XpxDb {
         self.system.virtual_root()
     }
 
+    /// Returns configured `extra_paths` (canonicalized).
+    pub fn extra_paths(&self) -> &[SystemPathBuf] {
+        &self.extra_paths
+    }
+
     /// Returns the Salsa [`File`] for the internal `_xpx_probes.pyi` module.
     pub fn probes_file(&self) -> Option<File> {
         *self.probes_file.get_or_init(|| {
@@ -320,7 +347,7 @@ impl XpxDb {
     /// import and parse a target first with `TokenRetention::Defer`.
     pub fn register_explicit_targets(&self, paths: &[PathBuf]) {
         for path in paths {
-            if let Ok(sys_path) = canonical_system_path(path, &self.system) {
+            if let Ok(sys_path) = canonical_existing_system_path(path, &self.system) {
                 self.promote_site_packages_target(&sys_path);
             }
         }
@@ -337,17 +364,18 @@ impl XpxDb {
         }
     }
 
-    /// Resolves a filesystem path to its canonical [`SystemPathBuf`] via `OverlaySystem`
-    /// (matching `src_roots` and `SitePackages` roots across Unix, macOS symlinks, and Windows)
-    /// and returns `(File, canonical_path)`.
+    /// Resolves an existing filesystem path to its canonical [`SystemPathBuf`] via `OverlaySystem`
+    /// (fails closed if canonicalization fails so `missing/../existing.py` cannot redirect to
+    /// `existing.py`) and returns `(File, canonical_path)`.
     pub fn open_target_file_with_path(
         &self,
         path: &Path,
     ) -> Result<(File, SystemPathBuf), FileIoError> {
-        let sys_path = canonical_system_path(path, &self.system).map_err(|err| FileIoError {
-            path: path.to_path_buf(),
-            message: err.to_string(),
-        })?;
+        let sys_path =
+            canonical_existing_system_path(path, &self.system).map_err(|err| FileIoError {
+                path: path.to_path_buf(),
+                message: err.to_string(),
+            })?;
         self.promote_site_packages_target(&sys_path);
 
         let file = system_path_to_file(self, &sys_path).map_err(|err| FileIoError {
@@ -522,11 +550,16 @@ where
         return Ok(FixLoopOutcome::RejectedNotebook);
     }
 
+    // Sync Salsa with live disk state BEFORE capturing revision & initial source so a reused
+    // XpxDb cannot overwrite an external edit made after an earlier check pass.
+    db.clear_source_override(file);
+    file.sync(db);
+
     let initial_revision = db
         .system()
         .path_metadata(&canonical_path)
-        .ok()
-        .map(|m| m.revision());
+        .with_context(|| format!("failed to stat file before fix: {canonical_path}"))?
+        .revision();
     let initial_source = source_text(db, file);
     if initial_source.is_notebook() {
         return Ok(FixLoopOutcome::RejectedNotebook);
@@ -578,12 +611,17 @@ where
     }
 
     if iterations_applied > 0 {
-        let current_revision = db
-            .system()
-            .path_metadata(&canonical_path)
-            .ok()
-            .map(|m| m.revision());
-        if initial_revision.is_some() && current_revision != initial_revision {
+        let current_revision = match db.system().path_metadata(&canonical_path) {
+            Ok(meta) => meta.revision(),
+            Err(err) => {
+                db.clear_source_override(file);
+                file.sync(db);
+                return Err(err).with_context(|| {
+                    format!("failed to stat file before write: {canonical_path}")
+                });
+            }
+        };
+        if current_revision != initial_revision {
             db.clear_source_override(file);
             file.sync(db);
             anyhow::bail!("refusing to overwrite externally modified file {canonical_path}");
@@ -713,7 +751,7 @@ fn resolve_system_paths(
 fn resolve_optional_paths(paths: &[PathBuf], system: &dyn System) -> Result<Vec<SystemPathBuf>> {
     let mut out = Vec::with_capacity(paths.len());
     for path in paths {
-        out.push(canonical_system_path(path, system)?);
+        out.push(canonical_or_absolute_path(path, system)?);
     }
     Ok(out)
 }

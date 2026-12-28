@@ -16,7 +16,6 @@ typed = [
     "dep:ty_module_resolver",
     "dep:ty_python_core",
     "dep:ty_python_semantic",
-    "dep:ty_site_packages",
     "dep:ty_vendored",
 ]
 
@@ -48,7 +47,6 @@ toml = { version = "1.2", default-features = false, features = ["std", "parse", 
 ty_module_resolver = { version = "=0.0.25", optional = true }
 ty_python_core = { version = "=0.0.25", optional = true }
 ty_python_semantic = { version = "=0.0.25", optional = true }
-ty_site_packages = { version = "=0.0.25", optional = true }
 ty_vendored = { version = "=0.0.25", features = ["deflate"], optional = true }
 
 [dev-dependencies]

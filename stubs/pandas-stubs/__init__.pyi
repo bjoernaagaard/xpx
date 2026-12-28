@@ -1,4 +1,5 @@
-from typing import Any
+from collections.abc import Sequence
+from typing import Any, overload
 
 from pandas.core.frame import DataFrame
 from pandas.core.series import Series
@@ -13,6 +14,11 @@ class _Options:
 
 options: _Options
 
-def concat(objs: Any, *args: Any, **kwargs: Any) -> DataFrame: ...
+@overload
+def concat(objs: Sequence[DataFrame], *args: Any, **kwargs: Any) -> DataFrame: ...
+@overload
+def concat(objs: Sequence[Series], *args: Any, **kwargs: Any) -> Series: ...
+@overload
+def concat(objs: Any, *args: Any, **kwargs: Any) -> Any: ...
 def merge(left: DataFrame, right: DataFrame, *args: Any, **kwargs: Any) -> DataFrame: ...
 def set_option(pat: str, value: Any) -> None: ...

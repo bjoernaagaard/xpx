@@ -5,7 +5,7 @@ use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_python_ast as ast;
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
-use ty_module_resolver::{SearchPath, file_to_module};
+use ty_module_resolver::{ModuleName, file_to_module, resolve_module_confident};
 use ty_python_core::ProgramFile;
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_semantic::types::{ProgramEnvironment, Type, TypeDefinition, TypeDetail};
@@ -14,6 +14,7 @@ use ty_python_semantic::{Db as SemanticDb, HasType, SemanticModel};
 use crate::types::db::XpxDb;
 
 const MAX_TYPE_UNWRAP_DEPTH: usize = 8;
+const MAX_PROBE_TYPE_VISITS: usize = 128;
 
 /// Canonical nominal class fully-qualified name (`module`, `name`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -166,6 +167,39 @@ impl ProbeId {
             Self::MlforecastMLForecast => "_probe_mlf_mlforecast",
             Self::StatsforecastStatsForecast => "_probe_sf_statsforecast",
             Self::HierarchicalforecastReconciliation => "_probe_hf_reconciliation",
+        }
+    }
+
+    const fn library_root(self) -> Option<&'static str> {
+        match self {
+            Self::Sentinel => None,
+            Self::PolarsLazyFrame | Self::PolarsDataFrame | Self::PolarsExpr => Some("polars"),
+            Self::NumpyNdarrayFloat64
+            | Self::NumpyNdarrayFloat32
+            | Self::NumpyNdarrayFloat16
+            | Self::NumpyNdarrayInt64
+            | Self::NumpyNdarrayInt32
+            | Self::NumpyNdarrayBool
+            | Self::NumpyFloat64
+            | Self::NumpyFloat32
+            | Self::NumpyFloat16
+            | Self::NumpyInt64
+            | Self::NumpyInt32
+            | Self::NumpyBool => Some("numpy"),
+            Self::PandasDataFrame | Self::PandasSeries => Some("pandas"),
+            Self::PlotlyFigure => Some("plotly"),
+            Self::StatsmodelsOls | Self::StatsmodelsRegressionResults => Some("statsmodels"),
+            Self::SkfolioMeanRisk => Some("skfolio"),
+            Self::CvxpyExpression | Self::CvxpyVariable => Some("cvxpy"),
+            Self::LightgbmDataset
+            | Self::LightgbmBooster
+            | Self::LightgbmClassifier
+            | Self::LightgbmRegressor => Some("lightgbm"),
+            Self::XgboostDMatrix | Self::XgboostBooster | Self::XgboostRegressor => Some("xgboost"),
+            Self::CoreforecastGroupedArray => Some("coreforecast"),
+            Self::MlforecastMLForecast => Some("mlforecast"),
+            Self::StatsforecastStatsForecast => Some("statsforecast"),
+            Self::HierarchicalforecastReconciliation => Some("hierarchicalforecast"),
         }
     }
 
@@ -336,6 +370,8 @@ struct ProbeContext<'a, 'db> {
     target: Type<'db>,
     sentinel: Type<'db>,
     conflicts: &'a [Type<'db>],
+    remaining_budget: usize,
+    memo: FxHashMap<Type<'db>, MemberMatch>,
 }
 
 impl<'db> TyTypeProvider<'db> {
@@ -393,6 +429,16 @@ impl<'db> TyTypeProvider<'db> {
     }
 
     fn compute_probe_type(&self, probe: ProbeId) -> Option<Type<'db>> {
+        let env = self.db.program_environment();
+        // Verify the probe's root library itself is not shadowed by first-party code or a
+        // non-stub runtime module in `extra_paths` (catches `polars.py` re-exporting `LazyFrame = int`
+        // as well as `extra_paths/polars.py`, while allowing `extra_paths/polars-stubs/`).
+        if let Some(lib_root) = probe.library_root()
+            && is_shadowed_library_module(self.db, lib_root)
+        {
+            return None;
+        }
+
         let probes_file = self.db.probes_file()?;
         let probes_program_file = self.db.program_file(probes_file);
         let parsed = parsed_module(self.db, probes_program_file.python_file(self.db)).load(self.db);
@@ -407,7 +453,6 @@ impl<'db> TyTypeProvider<'db> {
                 continue;
             }
             let param = func.parameters.args.first()?;
-            let env = self.db.program_environment();
             let ty = unwrap_alias_and_recursive(
                 self.db,
                 &env,
@@ -419,9 +464,9 @@ impl<'db> TyTypeProvider<'db> {
             if is_internal_extension_type(self.db, &env, ty) {
                 return None;
             }
-            // Reject non-sentinel probes whose resolved definition originates from first-party
-            // `src_roots` / `extra_paths` (prevents local `polars.py` shadowing from hijacking probes).
-            if probe != ProbeId::Sentinel && is_first_party_defined_type(self.db, &env, ty) {
+            // Reject non-sentinel probes whose resolved class definition originates from first-party
+            // code or a non-stub runtime file in `extra_paths`.
+            if probe != ProbeId::Sentinel && is_shadowed_defined_type(self.db, &env, ty) {
                 return None;
             }
             return Some(ty);
@@ -430,52 +475,57 @@ impl<'db> TyTypeProvider<'db> {
     }
 
     /// Evaluates a type (unwrapping `TypeAlias`/`Recursive`, decomposing `Union` and
-    /// `Intersection`) against `target` under sentinel and conflicting-dtype guards.
-    fn eval_probe_match(&self, ctx: &ProbeContext<'_, 'db>, raw_ty: Type<'db>) -> MemberMatch {
+    /// `Intersection`) against `target` under sentinel and conflicting-dtype guards, with a
+    /// query-wide visit budget and memoization against shared alias DAG blowups.
+    fn eval_probe_match(&self, ctx: &mut ProbeContext<'_, 'db>, raw_ty: Type<'db>) -> MemberMatch {
+        if let Some(&cached) = ctx.memo.get(&raw_ty) {
+            return cached;
+        }
+        if ctx.remaining_budget == 0 {
+            return MemberMatch::Dynamic;
+        }
+        ctx.remaining_budget -= 1;
+
         let Some(member) = unwrap_alias_and_recursive(self.db, ctx.env, raw_ty) else {
+            ctx.memo.insert(raw_ty, MemberMatch::Dynamic);
             return MemberMatch::Dynamic;
         };
-        if is_dynamic_or_unresolved(member) || matches!(member, Type::TypeVar(_)) {
-            return MemberMatch::Dynamic;
-        }
-        if is_class_object_type(member) {
-            return MemberMatch::ClassObject;
-        }
-        if let Type::Union(union) = member {
-            return self.eval_union_match(ctx, union);
-        }
-        if let Type::Intersection(intersection) = member {
-            return self.eval_intersection_match(ctx, member, intersection);
-        }
-
-        // Mandatory gradual-typing sentinel guard: rejects Unknown, Any, and `class C(Unresolved)`.
-        if member.is_assignable_to(self.db, ctx.env, ctx.sentinel) {
-            return MemberMatch::Dynamic;
-        }
-        if !member.is_assignable_to(self.db, ctx.env, ctx.target) {
-            return MemberMatch::Unmatched;
-        }
-        // Conflicting-dtype guard: rejects `NDArray[Any]`, bare `np.ndarray`, `NDArray[np.floating]`, etc.
-        if ctx
+        let result = if is_dynamic_or_unresolved(member) || matches!(member, Type::TypeVar(_)) {
+            MemberMatch::Dynamic
+        } else if is_class_object_type(member) {
+            MemberMatch::ClassObject
+        } else if let Type::Union(union) = member {
+            self.eval_union_match(ctx, union)
+        } else if let Type::Intersection(intersection) = member {
+            self.eval_intersection_match(ctx, member, intersection)
+        } else if member.is_assignable_to(self.db, ctx.env, ctx.sentinel) {
+            // Mandatory gradual-typing sentinel guard: rejects Unknown, Any, `class C(Unresolved)`.
+            MemberMatch::Dynamic
+        } else if !member.is_assignable_to(self.db, ctx.env, ctx.target) {
+            MemberMatch::Unmatched
+        } else if ctx
             .conflicts
             .iter()
             .any(|&conflict| member.is_assignable_to(self.db, ctx.env, conflict))
         {
-            return MemberMatch::Dynamic;
-        }
-        // Guard against covariant gradual union inside dtype (e.g., `NDArray[np.float64 | Any]`):
-        // inspect inner `TypeDetail::Type` entries and reject any inner union or extra dynamic dtype.
-        if ctx.probe_id.is_ndarray_dtype_probe()
+            // Conflicting-dtype guard: rejects `NDArray[Any]`, bare `np.ndarray`, `NDArray[np.floating]`, etc.
+            MemberMatch::Dynamic
+        } else if ctx.probe_id.is_ndarray_dtype_probe()
             && has_gradual_union_in_dtype_details(self.db, ctx.env, member)
         {
-            return MemberMatch::Dynamic;
-        }
-        MemberMatch::Matched
+            // Guard against covariant gradual union inside dtype (e.g., `NDArray[np.float64 | Any]`).
+            MemberMatch::Dynamic
+        } else {
+            MemberMatch::Matched
+        };
+
+        ctx.memo.insert(raw_ty, result);
+        result
     }
 
     fn eval_union_match(
         &self,
-        ctx: &ProbeContext<'_, 'db>,
+        ctx: &mut ProbeContext<'_, 'db>,
         union: ty_python_semantic::types::UnionType<'db>,
     ) -> MemberMatch {
         let elements = union.elements(self.db);
@@ -511,7 +561,7 @@ impl<'db> TyTypeProvider<'db> {
 
     fn eval_intersection_match(
         &self,
-        ctx: &ProbeContext<'_, 'db>,
+        ctx: &mut ProbeContext<'_, 'db>,
         whole: Type<'db>,
         intersection: ty_python_semantic::types::IntersectionType<'db>,
     ) -> MemberMatch {
@@ -665,14 +715,16 @@ impl TypeProvider for TyTypeProvider<'_> {
         let mut fqns = Vec::new();
         let _ = self.collect_member_fqns(&env, ty, &mut fqns);
 
-        let ctx = ProbeContext {
+        let mut ctx = ProbeContext {
             env: &env,
             probe_id: probe,
             target,
             sentinel,
             conflicts: &conflicts,
+            remaining_budget: MAX_PROBE_TYPE_VISITS,
+            memo: FxHashMap::default(),
         };
-        match self.eval_probe_match(&ctx, ty) {
+        match self.eval_probe_match(&mut ctx, ty) {
             MemberMatch::Matched => TypeEvidence::matched_with(fqns, display, None),
             MemberMatch::Dynamic => TypeEvidence::unmatched(
                 TypeUncertainty::Dynamic,
@@ -867,7 +919,10 @@ fn has_gradual_union_in_dtype_details<'db>(
 }
 
 fn is_dynamic_or_unresolved(ty: Type<'_>) -> bool {
-    matches!(ty, Type::Dynamic(_) | Type::Divergent(_) | Type::Never)
+    matches!(
+        ty,
+        Type::Dynamic(_) | Type::Divergent(_) | Type::Never | Type::RecursiveVar(_)
+    )
 }
 
 fn is_class_object_type(ty: Type<'_>) -> bool {
@@ -898,8 +953,34 @@ fn is_internal_extension_type<'db>(
     is_internal_extension_module(module.name(db).as_str())
 }
 
-fn is_first_party_defined_type<'db>(
-    db: &'db dyn SemanticDb,
+fn is_shadowed_module_origin(db: &XpxDb, module: ty_module_resolver::Module<'_>) -> bool {
+    let Some(sp) = module.search_path(db) else {
+        return false;
+    };
+    if sp.is_first_party() {
+        return true;
+    }
+    // Reject non-stub runtime `.py` files loaded from `extra_paths`, while still allowing
+    // legitimate stub directories (`.pyi` / `*-stubs`) mounted via `extra_paths`.
+    let is_extra_root = sp
+        .as_system_path()
+        .is_some_and(|sys| db.extra_paths().iter().any(|extra| extra.as_path() == sys));
+    is_extra_root && module.file(db).is_some_and(|f| !f.is_stub(db))
+}
+
+fn is_shadowed_library_module(db: &XpxDb, lib_root: &str) -> bool {
+    let Some(mod_name) = ModuleName::new(lib_root) else {
+        return false;
+    };
+    let resolver_env = db.program().resolver_environment(db);
+    let Some(module) = resolve_module_confident(db, resolver_env, &mod_name) else {
+        return false;
+    };
+    is_shadowed_module_origin(db, module)
+}
+
+fn is_shadowed_defined_type<'db>(
+    db: &'db XpxDb,
     env: &ProgramEnvironment<'db>,
     ty: Type<'db>,
 ) -> bool {
@@ -912,9 +993,7 @@ fn is_first_party_defined_type<'db>(
     let Some(module) = file_to_module(db, def.program_file(db).resolver_file(db)) else {
         return false;
     };
-    module
-        .search_path(db)
-        .is_some_and(SearchPath::is_first_party)
+    is_shadowed_module_origin(db, module)
 }
 
 fn nominal_class_fqn_of_type<'db>(

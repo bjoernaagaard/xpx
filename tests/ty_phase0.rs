@@ -1202,9 +1202,12 @@ fn site_packages_explicit_target_retains_tokens_single_parse() {
     })
     .expect("init db");
 
-    // Before opening as explicit target, its enclosing root is `SitePackages`.
-    let sys_target =
-        SystemPathBuf::from_path_buf(fs::canonicalize(&target).expect("canon")).expect("utf8");
+    // Before registering as explicit target, its enclosing root is `SitePackages`.
+    let raw_sys = SystemPathBuf::from_path_buf(target.clone()).expect("utf8");
+    let sys_target = db
+        .system()
+        .canonicalize_path(&raw_sys)
+        .expect("canonicalize via System");
     let before_root = db
         .files()
         .root(&db, &sys_target)
@@ -1214,14 +1217,15 @@ fn site_packages_explicit_target_retains_tokens_single_parse() {
         FileRootKind::SitePackages
     );
 
-    // Opening as an explicit target upgrades the exact path's root to `Project`, so
-    // `parsed_module` selects `TokenRetention::Keep` (zero reparse on `.tokens(&db)`).
-    let loaded = db.load_target_file(&target, false).expect("parse");
+    // Pre-registering explicit targets upgrades the exact path's root to `Project` BEFORE any
+    // worker imports or parses it, ensuring `TokenRetention::Keep` (zero reparse on `.tokens()`).
+    db.register_explicit_targets(std::slice::from_ref(&target));
     let after_root = db.files().root(&db, &sys_target).expect("project root");
     assert_eq!(
         after_root.kind_at_time_of_creation(&db),
         FileRootKind::Project
     );
+    let loaded = db.load_target_file(&target, false).expect("parse");
     assert!(!loaded.parsed().tokens(&db).is_empty());
 }
 
@@ -1949,6 +1953,183 @@ fn round1_symlink_fix_safety_post_write_sync_and_venv_python_symlink() {
         assert!(
             !venv_db.mounted_stub_libraries().contains("polars"),
             "venv site-packages polars-stubs should be discovered through symlinked bin/python"
+        );
+    }
+}
+
+#[test]
+fn round2_stale_cache_fix_missing_parent_and_extra_path_probe_hijack() {
+    let ws = TempWorkspace::new("r2_safety");
+
+    // 1. Check -> external disk edit -> apply_fix_loop_with_db MUST sync first and preserve
+    // the external edit rather than overwriting it with stale Salsa-cached source!
+    let target = ws.write("edited.py", "x = 1\n");
+    let mut db = XpxDb::new(&TyConfig {
+        environment: EnvironmentMode::OfflineHermetic,
+        project_root: Some(ws.path().to_path_buf()),
+        src_roots: vec![ws.path().to_path_buf()],
+        disable_eviction: false,
+        ..TyConfig::default()
+    })
+    .expect("init db");
+    let initial = db.load_target_file(&target, false).expect("initial check");
+    assert_eq!(initial.source.as_str(), "x = 1\n");
+    drop(initial);
+
+    // External user edit lands on disk after the initial check phase.
+    fs::write(&target, "x = 1\nUSER_EDIT = True\n").expect("external edit");
+    let outcome = apply_fix_loop_with_db(&mut db, &target, 3, |_, loaded| {
+        loaded
+            .source
+            .as_str()
+            .contains("x = 1")
+            .then(|| loaded.source.as_str().replace("x = 1", "x = 2"))
+    })
+    .expect("fix loop");
+    assert!(matches!(
+        outcome,
+        FixLoopOutcome::Completed {
+            iterations_applied: 1,
+            ..
+        }
+    ));
+    let on_disk = fs::read_to_string(&target).expect("read");
+    assert_eq!(
+        on_disk, "x = 2\nUSER_EDIT = True\n",
+        "external user edit must be preserved"
+    );
+
+    // 2. Nonexistent parent + `..` MUST fail closed (never lexically redirect to `edited.py`).
+    let bogus = ws.path().join("missing_dir").join("..").join("edited.py");
+    assert!(matches!(
+        db.load_target_file(&bogus, false),
+        Err(TargetLoadError::Io(_))
+    ));
+    assert!(
+        apply_fix_loop_with_db(&mut db, &bogus, 2, |_, _| Some("clobbered = 1\n".into())).is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(&target).expect("read"),
+        "x = 2\nUSER_EDIT = True\n"
+    );
+
+    // 3. Local `polars.py` re-exporting `LazyFrame = int` AND `extra_paths/polars.py` runtime
+    // module MUST both be rejected as probe sources (`MissingProbe`).
+    let ws_reexport = TempWorkspace::new("r2_reexport");
+    ws_reexport.write("polars.py", "LazyFrame = int\n");
+    let app_re = ws_reexport.write(
+        "app.py",
+        "import polars as pl\nx = pl.LazyFrame(1)\n_ = x\n",
+    );
+    let db_re = offline_db(ws_reexport.path());
+    let l_re = db_re.load_target_file(&app_re, false).expect("parse");
+    let p_re = TyTypeProvider::new(&db_re, l_re.program_file);
+    let x_re = find_name_loads(&l_re.parsed().syntax().body, "x")[0];
+    assert_eq!(
+        p_re.matches_probe(x_re, ProbeId::PolarsLazyFrame)
+            .uncertainty,
+        TypeUncertainty::MissingProbe
+    );
+
+    let ws_extra = TempWorkspace::new("r2_extra_py");
+    let extra_dir = ws_extra.path().join("extra");
+    fs::create_dir_all(&extra_dir).expect("extra");
+    fs::write(extra_dir.join("polars.py"), "class LazyFrame: pass\n").expect("write extra polars");
+    let app_ex = ws_extra.write(
+        "app.py",
+        "import polars as pl\nlf = pl.LazyFrame()\n_ = lf\n",
+    );
+    let db_ex = XpxDb::new(&TyConfig {
+        environment: EnvironmentMode::OfflineHermetic,
+        project_root: Some(ws_extra.path().to_path_buf()),
+        src_roots: vec![ws_extra.path().to_path_buf()],
+        extra_paths: vec![extra_dir],
+        ..TyConfig::default()
+    })
+    .expect("db_ex");
+    let l_ex = db_ex.load_target_file(&app_ex, false).expect("parse");
+    let p_ex = TyTypeProvider::new(&db_ex, l_ex.program_file);
+    let lf_ex = find_name_loads(&l_ex.parsed().syntax().body, "lf")[0];
+    assert!(!p_ex.matches_probe(lf_ex, ProbeId::PolarsLazyFrame).matched);
+}
+
+#[test]
+fn round2_ambiguous_caller_and_compound_rebinding_regressions() {
+    let ws = TempWorkspace::new("r2_prov");
+    let file = ws.write(
+        "ambig.py",
+        r"
+import plotly.express as px
+from mlforecast import MLForecast
+from mlforecast.utils import PredictionIntervals
+
+class Drawing:
+    def update_xaxes(self, **kw): return self
+
+def tilt(fig):
+    return fig.update_xaxes(tickangle=-90)
+
+def calls(cond: bool):
+    tilt(px.scatter())
+    if cond:
+        global tilt
+        tilt = None
+    tilt(Drawing())
+
+def state_cases(cond: bool, train, items):
+    mf1 = MLForecast(models=[], freq='D')
+    mf1.fit(train, prediction_intervals=PredictionIntervals(n_windows=2, h=7))
+    if cond:
+        mf1 = MLForecast(models=[], freq='D')
+    mf1.predict(h=7, level=[95])
+
+    mf2 = MLForecast(models=[], freq='D')
+    mf2.fit(train, prediction_intervals=PredictionIntervals(n_windows=2, h=7))
+    if cond:
+        mf2.fit(train)
+    mf2.predict(h=7, level=[95])
+
+    mf3 = MLForecast(models=[], freq='D')
+    mf3.fit(train, prediction_intervals=PredictionIntervals(n_windows=2, h=7))
+    for mf3 in items:
+        pass
+    mf3.predict(h=7, level=[95])
+",
+    );
+
+    let db = offline_db(ws.path());
+    let loaded = db.load_target_file(&file, false).expect("parse");
+    let provider = TyTypeProvider::new(&db, loaded.program_file);
+    let module = loaded.parsed().syntax();
+
+    // Ambiguous conditional `global tilt` rebinding MUST fail caller propagation!
+    let tilt_fn = find_function(module, "tilt").expect("tilt");
+    let tilt_call = find_method_calls(&tilt_fn.body, "update_xaxes")[0];
+    let ast::Expr::Attribute(tilt_attr) = tilt_call.func.as_ref() else {
+        panic!("attr");
+    };
+    assert!(
+        !expr_matches_probe_with_caller_propagation(
+            module,
+            &provider,
+            Some(tilt_fn),
+            &tilt_attr.value,
+            ProbeId::PlotlyFigure,
+        )
+        .matched
+    );
+
+    // Compound-statement rebinding / conditional refit / loop target all reset `has_prior_method_call`!
+    let state_fn = find_function(module, "state_cases").expect("state_cases");
+    let preds = find_method_calls(&state_fn.body, "predict");
+    assert_eq!(preds.len(), 3);
+    for (idx, var_name) in ["mf1", "mf2", "mf3"].into_iter().enumerate() {
+        assert!(
+            !has_prior_method_call(&state_fn.body, var_name, "fit", preds[idx].range(), |c| c
+                .arguments
+                .find_keyword("prediction_intervals")
+                .is_some(),),
+            "{var_name} compound rebind/refit must invalidate prior fit"
         );
     }
 }
