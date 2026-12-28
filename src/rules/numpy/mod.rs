@@ -43,6 +43,7 @@ pub mod positional_tolerance;
 pub mod power_half;
 pub mod printoptions_restore;
 pub mod randint_single_value;
+pub mod random_draw_loop;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -99,11 +100,18 @@ pub const RULES: &[&RuleMeta] = &[
     &power_half::RULE,
     &printoptions_restore::RULE,
     &randint_single_value::RULE,
+    &random_draw_loop::RULE,
 ];
-pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
-    "numpy/numpy-import-alias",
-    "The sample already binds np, and wildcard imports require identifying which names came from NumPy.",
-)];
+pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
+    (
+        "numpy/random-draw-loop",
+        "The sample loop headers contain comments that a batch replacement would remove.",
+    ),
+    (
+        "numpy/numpy-import-alias",
+        "The sample already binds np, and wildcard imports require identifying which names came from NumPy.",
+    ),
+];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
     "numpy/char-module",
     FixSafety::Unsafe,
@@ -115,6 +123,11 @@ pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if let Stmt::For(f) = stmt
+        && checker.is_rule_enabled(&random_draw_loop::RULE)
+    {
+        random_draw_loop::check(checker, f);
+    }
     if let Stmt::FunctionDef(func) = stmt
         && checker.is_rule_enabled(&array_default_argument::RULE)
     {
@@ -705,4 +718,12 @@ fn elementwise(checker: &Checker<'_>, func: &Expr) -> bool {
                 .semantic()
                 .matches_qualified_name(&a.value, &["math"])
     }
+}
+
+fn range_call<'a>(checker: &Checker<'_>, f: &'a ruff_python_ast::StmtFor) -> Option<&'a ExprCall> {
+    let iter = f.iter.as_call_expr()?;
+    checker
+        .semantic()
+        .match_builtin_expr(&iter.func, "range")
+        .then_some(iter)
 }

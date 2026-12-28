@@ -1302,3 +1302,14 @@ fn audit2_numpy_regressions() {
     let r_diags = check("legacy-random", nested_rng);
     assert!(r_diags.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn random_draw_loop() {
+    let rule = "random-draw-loop";
+    rewrite(
+        rule,
+        "errors = []\nfor _ in range(units):\n    base = rng.uniform(20, 60)\n    errors.append(base * grid - cost)",
+        "base = rng.uniform(20, 60, size=(units, 1))\nerrors = base * grid - cost",
+    );
+    assert_eq!(check(rule,"import numpy\nfor _ in range(n): self.rs.choice(xs)\nfor i in range(n): rng.normal()\nfor _ in range(n): x.random()").len(),1);
+}
