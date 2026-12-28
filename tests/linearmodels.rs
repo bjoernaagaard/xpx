@@ -800,6 +800,89 @@ test = result.wald_test(restriction, value)
 }
 
 #[test]
+fn statsmodels_result_names_are_translated() {
+    let rule = "statsmodels-result-name";
+    assert_fixed(
+        rule,
+        "\
+from linearmodels import SUR, PanelOLS, TradedFactorModel
+result = PanelOLS(y, X, entity_effects=True).fit()
+print(result.summary())
+errors = result.bse, result.tvalues, result.resid, result.fittedvalues
+others = result.ssr, result.mse_resid, result.fvalue, result.f_pvalue
+system = SUR(equations).fit()
+print(system.summary(), system.resid)
+print(TradedFactorModel(p, f).fit().tvalues)
+",
+        "\
+from linearmodels import SUR, PanelOLS, TradedFactorModel
+result = PanelOLS(y, X, entity_effects=True).fit()
+print(result.summary)
+errors = result.std_errors, result.tstats, result.resids, result.fitted_values
+others = result.resid_ss, result.s2, result.f_statistic.stat, result.f_statistic.pval
+system = SUR(equations).fit()
+print(system.summary, system.resids)
+print(TradedFactorModel(p, f).fit().tstats)
+",
+    );
+}
+
+#[test]
+fn statsmodels_result_names_without_an_equal_have_no_fix() {
+    let rule = "statsmodels-result-name";
+    let import = "from linearmodels import OLS, SUR, LinearFactorModel";
+    for (read, text) in [
+        ("OLS(y, X).fit().aic", "There is no aic or bic."),
+        (
+            "OLS(y, X).fit().cov_params()",
+            "Read cov for the covariance matrix.",
+        ),
+        (
+            "OLS(y, X).fit().summary(  # table\n)",
+            "summary is a property",
+        ),
+        (
+            "SUR(equations).fit().ssr",
+            "expose neither s2 nor f_statistic",
+        ),
+        (
+            "LinearFactorModel(p, f).fit().fvalue",
+            "expose neither s2 nor f_statistic",
+        ),
+        // The variable holds the results of two kinds of model.
+        (
+            "r = OLS(y, X).fit()\nr = SUR(e).fit()\nr.ssr",
+            "expose neither s2 nor f_statistic",
+        ),
+    ] {
+        assert_unfixed(rule, &format!("{import}\n{read}\n"), text);
+    }
+    let source = format!("{import}\nresult = OLS(y, X).fit()\nresult.summary()\n");
+    assert!(
+        reports(rule, &source)[0]
+            .0
+            .ends_with("Write result.summary, as in print(result.summary).")
+    );
+    for silent in [
+        "OLS(y, X).fit().summary",
+        "OLS(y, X).fit().summary(1)",
+        "OLS(y, X).fit().summary.as_text()",
+        "OLS(y, X).fit().std_errors",
+        "OLS(y, X).bse",
+        "LinearFactorModel(p, f).fit().resid",
+        "LinearFactorModel(p, f).fit().fittedvalues",
+        "sm.OLS(y, X).fit().summary()",
+        "def f(result):\n    return result.bse",
+        "r = OLS(y, X).fit()\nt = r.tvalues if hasattr(r, \"tvalues\") else r.tstats",
+        "r = OLS(y, X).fit()\nr = sm.OLS(y, X).fit()\nr.bse",
+        "for r in (OLS(y, X).fit(),):\n    r.bse",
+        "with pytest.raises(AttributeError):\n    OLS(y, X).fit().bse",
+    ] {
+        assert_silent(rule, &format!("{import}\n{silent}\n"));
+    }
+}
+
+#[test]
 fn audit3_linearmodels_regressions() {
     // P0: adjacent operators in formula must not panic.
     let adjacent = "from linearmodels.panel import FirstDifferenceOLS\nFirstDifferenceOLS.from_formula(\"y ~ 1 + + 1\", data)\n";

@@ -16,6 +16,7 @@ pub mod manual_two_stage;
 pub mod panel_default_covariance;
 pub mod panel_ols_without_effects;
 pub mod removed_in_linearmodels;
+pub mod statsmodels_result_name;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -44,6 +45,7 @@ pub const RULES: &[&RuleMeta] = &[
     &panel_default_covariance::RULE,
     &panel_ols_without_effects::RULE,
     &removed_in_linearmodels::RULE,
+    &statsmodels_result_name::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -105,6 +107,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
     deprecated_in_linearmodels::check_attribute(checker, attr);
     removed_in_linearmodels::check_attribute(checker, attr);
+    statsmodels_result_name::check(checker, attr);
 }
 
 /// The panel models that default to the unadjusted covariance and can cluster by entity or time.
@@ -113,6 +116,29 @@ const PANEL_MODELS: &[&str] = &[
     "PooledOLS",
     "RandomEffects",
     "FirstDifferenceOLS",
+];
+
+/// Every model of `linearmodels`.
+const ALL_MODELS: &[&str] = &[
+    "PanelOLS",
+    "PooledOLS",
+    "RandomEffects",
+    "BetweenOLS",
+    "FirstDifferenceOLS",
+    "FamaMacBeth",
+    "OLS",
+    "IV2SLS",
+    "IVLIML",
+    "IVGMM",
+    "IVGMMCUE",
+    "IVJIVE",
+    "AbsorbingLS",
+    "SUR",
+    "IV3SLS",
+    "IVSystemGMM",
+    "TradedFactorModel",
+    "LinearFactorModel",
+    "LinearFactorModelGMM",
 ];
 
 /// The models that take `dependent`, `exog`, `endog` and `instruments`, in that order.
