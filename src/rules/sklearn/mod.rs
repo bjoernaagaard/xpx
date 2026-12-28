@@ -28,6 +28,7 @@ mod pipeline_step_form;
 mod predict_and_predict_proba;
 mod predict_per_row;
 mod prefit_before_cross_validation;
+mod random_state_without_shuffle;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -65,6 +66,7 @@ pub const RULES: &[&RuleMeta] = &[
     &predict_and_predict_proba::RULE,
     &predict_per_row::RULE,
     &prefit_before_cross_validation::RULE,
+    &random_state_without_shuffle::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -144,6 +146,12 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&random_state_without_shuffle::RULE)
+        && call.arguments.find_keyword("random_state").is_some()
+    {
+        random_state_without_shuffle::check(checker, call);
+    }
+
     if let Expr::Attribute(method) = &*call.func {
         check_estimator_method(checker, call, method);
     }

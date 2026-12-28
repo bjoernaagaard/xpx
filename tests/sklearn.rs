@@ -988,3 +988,50 @@ cv(m, skip)
         ]
     );
 }
+
+#[test]
+fn fold_shuffle_fixes_only_omitted_keywords_without_trivia() {
+    let rule = "random-state-without-shuffle";
+    let source = r"
+from sklearn.model_selection import GroupKFold, KFold, StratifiedGroupKFold as SG
+folds = KFold(n_splits=5, random_state=42)
+SG(3, random_state=0,)
+GroupKFold(3, shuffle=False, random_state=42)
+KFold(3,  # keep
+      random_state=42)
+GroupKFold(3, \
+    random_state=42)
+KFold(*args, random_state=42)
+KFold(random_state=42, **options)
+KFold(random_state=None)
+KFold(shuffle=flag, random_state=42)
+def other(KFold):
+    return KFold(random_state=0)
+";
+    let output = fixed(rule, source);
+    assert!(output.contains("KFold(n_splits=5, random_state=42, shuffle=True)"));
+    assert!(output.contains("SG(3, random_state=0, shuffle=True)"));
+    assert_eq!(
+        marked(rule, &output),
+        [
+            "GroupKFold(3, shuffle=False, random_state=42)",
+            "KFold(3,  # keep\n      random_state=42)",
+            "GroupKFold(3, \\\n    random_state=42)"
+        ]
+    );
+}
+
+#[test]
+fn old_cross_validation_requires_explicit_split_count() {
+    let source = "
+from sklearn import cross_validation as old
+from sklearn.model_selection import KFold
+old.KFold(len(y), random_state=1)
+KFold(5, random_state=1)
+KFold(n_splits=5, random_state=1)
+";
+    assert_eq!(
+        marked("random-state-without-shuffle", source),
+        ["KFold(n_splits=5, random_state=1)"]
+    );
+}
