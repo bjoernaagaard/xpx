@@ -87,3 +87,26 @@ ok4 = pm.pytensorf.floatX(arr)
     assert!(all_fixed.contains("d = pm.pytensorf.floatX(arr)"));
     assert!(check("deprecated-root-namespace", &all_fixed).is_empty());
 }
+
+#[test]
+fn removed_data_container_covers_attributes_and_imports() {
+    let source = r#"import pymc as pm
+from pymc import MutableData
+from pymc.data import ConstantData
+
+x = pm.MutableData("x", X_train)
+y = pm.ConstantData("y", y_train)
+ok = pm.Data("z", z_train)
+"#;
+    let diags = check("removed-data-container", source);
+    assert_eq!(diags.len(), 4);
+    assert!(diags[0].fix.is_none());
+    assert!(diags[1].fix.is_none());
+    assert!(diags[2].fix.is_some());
+    assert!(diags[3].fix.is_some());
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 2);
+    assert!(fixed.contains(r#"x = pm.Data("x", X_train)"#));
+    assert!(fixed.contains(r#"y = pm.Data("y", y_train)"#));
+}

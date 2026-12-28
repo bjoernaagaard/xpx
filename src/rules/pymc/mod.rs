@@ -1,6 +1,7 @@
 pub mod deprecated_nuts_sampler_kwargs;
 pub mod deprecated_return_inferencedata_false;
 pub mod deprecated_root_namespace;
+pub mod removed_data_container;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -11,6 +12,7 @@ pub const RULES: &[&RuleMeta] = &[
     &deprecated_nuts_sampler_kwargs::RULE,
     &deprecated_return_inferencedata_false::RULE,
     &deprecated_root_namespace::RULE,
+    &removed_data_container::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
@@ -30,7 +32,9 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
-pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
+pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    removed_data_container::check_stmt(checker, stmt);
+}
 
 #[inline]
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
@@ -55,6 +59,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 
 pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
     deprecated_root_namespace::check(checker, attr);
+    removed_data_container::check_attribute(checker, attr);
 }
 
 pub(crate) fn is_pymc_root_module(checker: &Checker<'_>, expr: &Expr) -> bool {
