@@ -429,3 +429,33 @@ with pytest.raises(AttributeError):
     );
     assert_eq!(check(rule, &fixed).len(), 4);
 }
+
+#[test]
+fn zero_regularization_and_smoothing() {
+    let rule = "zero-regularization";
+    let source = r#"import category_encoders as ce
+
+a = ce.WOEEncoder(cols=["city"], regularization=0)
+b = ce.WOEEncoder(regularization=0.0)
+c = ce.CountTargetEncoder(cols=["city"], smoothing=0)
+d = ce.CountTargetEncoder(smoothing=0.00)
+ok1 = ce.WOEEncoder(regularization=0.5)
+ok2 = ce.CountTargetEncoder(smoothing=0.5)
+ok3 = ce.TargetEncoder(smoothing=0)
+try:
+    ce.WOEEncoder(regularization=0)
+except ValueError:
+    pass
+with pytest.raises(ValueError):
+    ce.CountTargetEncoder(smoothing=0)
+"#;
+    let diags = check(rule, source);
+    assert_eq!(diags.len(), 4);
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 4);
+    assert!(fixed.contains(r#"a = ce.WOEEncoder(cols=["city"], regularization=1.0)"#));
+    assert!(fixed.contains("b = ce.WOEEncoder(regularization=1.0)"));
+    assert!(fixed.contains(r#"c = ce.CountTargetEncoder(cols=["city"], smoothing=1.0)"#));
+    assert!(fixed.contains("d = ce.CountTargetEncoder(smoothing=1.0)"));
+    assert!(check(rule, &fixed).is_empty());
+}

@@ -13,6 +13,7 @@ mod sklearn_ships_encoder;
 mod supervised_encoder_without_target;
 mod transform_with_test_target;
 mod wrapper_fit_returns_none;
+mod zero_regularization;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
     Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt, token::TokenKind,
@@ -38,6 +39,7 @@ pub const RULES: &[&RuleMeta] = &[
     &supervised_encoder_without_target::RULE,
     &transform_with_test_target::RULE,
     &wrapper_fit_returns_none::RULE,
+    &zero_regularization::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -109,6 +111,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if checker.is_rule_enabled(&cols_left_to_dtype::RULE) {
         cols_left_to_dtype::check(checker, call, name);
+    }
+    if matches!(name, "WOEEncoder" | "CountTargetEncoder")
+        && checker.is_rule_enabled(&zero_regularization::RULE)
+    {
+        zero_regularization::check(checker, call, name);
     }
 }
 
