@@ -1415,3 +1415,49 @@ fn log_special_preserves_arguments_and_checks_direct_imports() {
     assert_eq!(hits.len(), 1);
     assert!(hits[0].fix.is_none());
 }
+
+#[test]
+fn minimize_option_forms_and_solver_groups() {
+    let imports = "from scipy.optimize import minimize";
+    scipy_rewrite(
+        "minimize-unknown-option",
+        imports,
+        r#"res = minimize(f, x0, method="L-BFGS-B", options={"disp": True, "maxiter": 200})"#,
+        r#"res = minimize(f, x0, method="L-BFGS-B", options={"maxiter": 200})"#,
+    );
+    for (method, invalid, valid) in [
+        ("Nelder-Mead", "xtol", "xatol"),
+        ("POWELL", "gtol", "direc"),
+        ("cg", "xrtol", "norm"),
+        ("bfgs", "maxfun", "hess_inv0"),
+        ("newton-CG", "gtol", "xtol"),
+        ("L-BFGS-B", "iprint", "maxcor"),
+        ("tnc", "maxiter", "maxCGit"),
+        ("cobyla", "scale", "tol"),
+        ("cobyqa", "tol", "scale"),
+        ("SLSQP", "gtol", "iprint"),
+        ("trust-constr", "ftol", "verbose"),
+        ("dogleg", "ftol", "eta"),
+    ] {
+        let source = format!(
+            "{imports}\nminimize(f,x,method='{method}',options=dict({valid}=1, {invalid}=2, typo=3))"
+        );
+        let hits = scipy_rule("minimize-unknown-option", &source);
+        assert_eq!(hits.len(), 1, "{source}");
+        assert_eq!(&source[hits[0].range], format!("{invalid}=2"));
+        assert_eq!(
+            hits[0].severity == Severity::Error,
+            method == "trust-constr"
+        );
+        assert_eq!(
+            apply_fixes(&source, &hits, true).0,
+            source.replace(&format!(", {invalid}=2"), "")
+        );
+    }
+    scipy_rewrite(
+        "minimize-unknown-option",
+        imports,
+        "minimize(f,x,method='BFGS',options={'gtol': (g), 'maxfun': (f()),})",
+        "minimize(f,x,method='BFGS',options={'gtol': (g),})",
+    );
+}

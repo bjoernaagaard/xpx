@@ -16,6 +16,7 @@ mod legacy_signal;
 mod log_of_dist_method;
 mod log_of_scipy_det;
 mod log_of_special;
+mod minimize_unknown_option;
 mod numpy_reexports;
 mod private_modules;
 mod removed_in_scipy;
@@ -51,6 +52,7 @@ pub const RULES: &[&RuleMeta] = &[
     &log_of_dist_method::RULE,
     &log_of_scipy_det::RULE,
     &log_of_special::RULE,
+    &minimize_unknown_option::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
 ];
@@ -372,6 +374,19 @@ fn check_scipy_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     match *module {
         "signal" if checker.is_rule_enabled(&legacy_signal::RULE) => {
             legacy_signal::check(checker, call, member);
+        }
+        "optimize" if *member == "minimize" => {
+            if let Some(method) = call.arguments.find_keyword("method")
+                && let Expr::StringLiteral(s) = &method.value
+                && plain_string(&method.value, s.value.to_str())
+                && checker.is_rule_enabled(&minimize_unknown_option::RULE)
+            {
+                minimize_unknown_option::check(
+                    checker,
+                    call,
+                    &s.value.to_str().to_ascii_lowercase(),
+                );
+            }
         }
         "optimize" if checker.is_rule_enabled(&legacy_optimize::RULE) => {
             legacy_optimize::check(checker, call, member);
