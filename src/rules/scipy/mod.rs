@@ -7,6 +7,7 @@ mod expm1_over_rate;
 mod hand_rolled_expectile;
 mod hand_rolled_permutation_test;
 mod hand_written_normal_pdf;
+mod legacy_api;
 mod numpy_reexports;
 mod private_modules;
 mod removed_in_scipy;
@@ -32,6 +33,7 @@ pub const RULES: &[&RuleMeta] = &[
     &hand_rolled_expectile::RULE,
     &hand_rolled_permutation_test::RULE,
     &hand_written_normal_pdf::RULE,
+    &legacy_api::RULE,
     &deprecated_in_scipy::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
@@ -71,6 +73,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    check_legacy_call(checker, call);
     if matches!(&*call.func,Expr::Attribute(attr) if attr.attr.as_str()=="permuted")
         && checker.is_rule_enabled(&hand_rolled_permutation_test::RULE)
     {
@@ -284,4 +287,21 @@ fn binary(expr: &Expr, op: ruff_python_ast::Operator) -> Option<(&Expr, &Expr)> 
 
 fn two(checker: &Checker<'_>, expr: &Expr) -> bool {
     expr.is_number_literal_expr() && matches!(checker.slice(expr), "2" | "2.0")
+}
+fn check_legacy_call(checker: &mut Checker<'_>, call: &ExprCall) {
+    let Some(name) = checker.semantic().resolve_qualified_name(&call.func) else {
+        return;
+    };
+    let ["scipy", module, member] = name.segments() else {
+        return;
+    };
+    if !checker.resolves_unambiguously_to_module(&call.func, "scipy") {
+        return;
+    }
+    match *module {
+        "ndimage" | "stats" if checker.is_rule_enabled(&legacy_api::RULE) => {
+            legacy_api::check(checker, call, module, member);
+        }
+        _ => {}
+    }
 }

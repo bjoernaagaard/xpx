@@ -1051,3 +1051,31 @@ wrong = np.exp(-0.5 * z * u) / np.sqrt(2 * np.pi)
         assert!(fixed.contains("= norm.pdf(z)"));
     }
 }
+
+#[test]
+fn legacy_api_only_renames_qualified_sum_calls() {
+    let source = "from scipy import ndimage, stats
+from scipy.ndimage import sum
+totals = ndimage.sum(image, labels, index)
+stat, p = stats.ranksums(x, y)
+callback = ndimage.sum
+sum(image)
+def f(ndimage):
+    return ndimage.sum(image)
+";
+    let diagnostics = scipy_rule("legacy-api", source);
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|d| &source[d.range])
+            .collect::<Vec<_>>(),
+        ["ndimage.sum", "stats.ranksums(x, y)"]
+    );
+    assert_eq!(
+        apply_fixes(source, &diagnostics, false),
+        (
+            source.replace("ndimage.sum(image,", "ndimage.sum_labels(image,"),
+            1
+        )
+    );
+}
