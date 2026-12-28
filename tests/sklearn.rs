@@ -1606,3 +1606,28 @@ metrics.accuracy_score(y_train, saved)
         assert_eq!(marked(rule, &format!("{source}{other}")), [""; 0]);
     }
 }
+
+#[test]
+fn function_transformer_only_replaces_complete_scaling_lambdas() {
+    let source = "
+import numpy as np
+from sklearn.preprocessing import FunctionTransformer as FT
+pipe = make_pipeline(FT(lambda X: (X - X.mean(axis=0)) / X.std(axis=0)), model)
+a = FT(func=lambda x: (x - np.min(x, axis=0)) / (np.max(x, axis=0) - np.min(x, axis=0)))
+b = FT(lambda X: X / np.nanmax(X))
+c = FT(lambda X: X / X.std(axis=-1))
+d = FT(lambda X: X / X.mean(axis=1))
+e = FT(lambda X: (X - X.mean()) / X.std(), validate=True)
+";
+    let rule = "stateful-function-transformer";
+    let out = fixed(rule, &fixed(rule, source));
+    assert!(out.contains("make_pipeline(StandardScaler(), model)"));
+    assert!(out.contains("a = MinMaxScaler()"));
+    assert_eq!(
+        marked(rule, &out),
+        [
+            "FT(lambda X: X / np.nanmax(X))",
+            "FT(lambda X: (X - X.mean()) / X.std(), validate=True)"
+        ]
+    );
+}
