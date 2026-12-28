@@ -2032,3 +2032,40 @@ fn deprecated_in_pandas_3() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn divide_by_shift() {
+    let rule = "divide-by-shift";
+    let message = "is the change from the earlier row as a share of it. Write ";
+    for (before, after) in [
+        (
+            r#"change = df["load"] / df["load"].shift(96) - 1"#,
+            r#"change = df["load"].pct_change(96)"#,
+        ),
+        ("s / s.shift() - 1", "s.pct_change()"),
+        ("-(s / s.shift(n) - 1).abs()", "-(s.pct_change(n)).abs()"),
+        (
+            "((a + b) - (a + b).shift(2)) / (a + b).shift(2) * 100",
+            "(a + b).pct_change(2) * 100",
+        ),
+        (
+            "x = (\n    s\n    / s.shift(1)\n    - 1\n)",
+            "x = (\n    s.pct_change(1)\n)",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    assert_manual(rule, "x = (s / s.shift()  # ratio\n    - 1)");
+    for line in [
+        "s / t.shift() - 1",
+        "s / s.shift() - 2",
+        "s / s.shift() + 1",
+        "s / s.shift(fill_value=1) - 1",
+        "s / s.shift(-1) - 1",
+        "s / s.diff() - 1",
+        "(s - s.shift(1)) / s.shift(2)",
+        "2 * s / s.shift() - 1",
+    ] {
+        assert_clean(rule, line);
+    }
+}
