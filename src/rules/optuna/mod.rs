@@ -1,4 +1,5 @@
 pub mod deprecated_suggest_api;
+pub mod log_distribution_nonpositive_low;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::token::TokenKind;
@@ -8,7 +9,10 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&deprecated_suggest_api::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &deprecated_suggest_api::RULE,
+    &log_distribution_nonpositive_low::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -22,13 +26,16 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if let Expr::Attribute(attr) = call.func.as_ref()
-        && matches!(
-            attr.attr.as_str(),
-            "suggest_uniform" | "suggest_loguniform" | "suggest_discrete_uniform"
-        )
-    {
-        deprecated_suggest_api::check(checker, call, attr);
+    if let Expr::Attribute(attr) = call.func.as_ref() {
+        match attr.attr.as_str() {
+            "suggest_uniform" | "suggest_loguniform" | "suggest_discrete_uniform" => {
+                deprecated_suggest_api::check(checker, call, attr);
+            }
+            "suggest_float" | "suggest_int" => {
+                log_distribution_nonpositive_low::check(checker, call, attr);
+            }
+            _ => {}
+        }
     }
 }
 
