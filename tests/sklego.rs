@@ -101,3 +101,36 @@ fn debug_pipeline_default_log() {
         assert_eq!(marked(rule, &format!("{source}\n{setup}")), [""; 0]);
     }
 }
+
+#[test]
+fn decay_on_shuffled_rows() {
+    let rule = "decay-on-shuffled-rows";
+    let source = "from sklearn.model_selection import train_test_split as split
+from sklego.meta import DecayEstimator as Decay
+split(X, y, random_state=0)
+split(X, shuffle=True, stratify=None)
+split(X, stratify=y)
+split(X, shuffle=flag)
+split(X, shuffle=False)
+split(X, **options)
+model = Decay(Ridge()).fit(X_train, y_train)";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "split(X, y, random_state=0)",
+            "True",
+            "split(X, stratify=y)",
+            "split(X, shuffle=flag)"
+        ]
+    );
+    assert_eq!(
+        fixed(rule, source),
+        source
+            .replace("random_state=0", "random_state=0, shuffle=False")
+            .replace("shuffle=True", "shuffle=False")
+    );
+    assert_eq!(
+        marked(rule, source.split("model =").next().unwrap()),
+        [""; 0]
+    );
+}

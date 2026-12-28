@@ -2,7 +2,11 @@ pub mod add_lags_positive;
 pub mod column_capper_fraction;
 pub mod dataset_frame_and_xy;
 pub mod debug_pipeline_default_log;
+pub mod decay_on_shuffled_rows;
+use ruff_diagnostics::Edit;
+use ruff_python_ast::{Arguments, token::TokenKind};
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -12,6 +16,7 @@ pub const RULES: &[&RuleMeta] = &[
     &column_capper_fraction::RULE,
     &dataset_frame_and_xy::RULE,
     &debug_pipeline_default_log::RULE,
+    &decay_on_shuffled_rows::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -28,6 +33,11 @@ pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let Some(name) = imported_name(checker, &call.func, "sklego") else {
+        if checker.is_rule_enabled(&decay_on_shuffled_rows::RULE)
+            && imported_name(checker, &call.func, "sklearn") == Some("train_test_split")
+        {
+            decay_on_shuffled_rows::check(checker, call);
+        }
         return;
     };
     match name {
@@ -55,7 +65,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
-fn imported_name<'a>(checker: &Checker<'a>, expr: &'a Expr, root: &str) -> Option<&'a str> {
+fn imported_name<'a, 'ast: 'a>(
+    checker: &Checker<'ast>,
+    expr: &'a Expr,
+    root: &str,
+) -> Option<&'a str> {
     if !checker.resolves_unambiguously_to_module(expr, root) {
         return None;
     }
@@ -64,4 +78,23 @@ fn imported_name<'a>(checker: &Checker<'a>, expr: &'a Expr, root: &str) -> Optio
         [module, .., name] if *module == root => Some(name),
         _ => None,
     }
+}
+
+fn append_keyword(checker: &Checker<'_>, args: &Arguments, keyword: &str) -> Option<Edit> {
+    if matches!(args.args.as_ref(),[Expr::Generator(gen_expr)] if !gen_expr.parenthesized) {
+        return None;
+    }
+    let last = checker
+        .tokens()
+        .in_range(args.range())
+        .iter()
+        .rev()
+        .skip(1)
+        .find(|token| !token.kind().is_trivia())?;
+    let prefix = match last.kind() {
+        TokenKind::Lpar => "",
+        TokenKind::Comma => " ",
+        _ => ", ",
+    };
+    Some(Edit::insertion(format!("{prefix}{keyword}"), last.end()))
 }
