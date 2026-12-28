@@ -1229,22 +1229,6 @@ fn numpy_seed_ignored_operator_draws() {
                 "{rng}\n        return [rng.random() + rng.standard_normal() for _ in range(n)]"
             ),
         ),
-        (
-            "self, problem, n, random_state=None",
-            "return np.random.random(), (lambda: ((rng := 0), np.random.random()))()",
-            "self, problem, n, random_state=None",
-            format!(
-                "{rng}\n        return rng.random(), (lambda: ((rng := 0), np.random.random()))()"
-            ),
-        ),
-        (
-            "self, problem, n, random_state=None",
-            "return (lambda: ((rng := 0), np.random.random()))(), np.random.random()",
-            "self, problem, n, random_state=None",
-            format!(
-                "{rng}\n        return (lambda: ((rng := 0), np.random.random()))(), rng.random()"
-            ),
-        ),
     ] {
         let source = sampling(parameters, body);
         assert_eq!(
@@ -1283,6 +1267,56 @@ fn numpy_seed_ignored_operator_draws() {
     silent.push(sampling("self, n", "return np.random.random(n)").replace("(Sampling)", "(Other)"));
     silent.push(sampling("self, n", "return np.random.random(n)").replace("_do", "draw"));
     assert_silent(rule, &silent);
+}
+
+#[test]
+fn numpy_seed_ignored_operator_draw_scoping() {
+    let rule = "numpy-seed-ignored";
+    let rng = "rng = np.random.default_rng() if random_state is None else random_state";
+    for (body, fixed_body) in [
+        (
+            "return np.random.random(), (lambda: ((rng := 0), np.random.random()))()",
+            format!(
+                "{rng}\n        return rng.random(), (lambda: ((rng := 0), np.random.random()))()"
+            ),
+        ),
+        (
+            "return (lambda: ((rng := 0), np.random.random()))(), np.random.random()",
+            format!(
+                "{rng}\n        return (lambda: ((rng := 0), np.random.random()))(), rng.random()"
+            ),
+        ),
+        (
+            "return [1 for a[np.random.randint(5)] in range(n)]",
+            format!("{rng}\n        return [1 for a[rng.integers(5)] in range(n)]"),
+        ),
+    ] {
+        let params = "self, problem, n, random_state=None";
+        assert_eq!(
+            fix(rule, &sampling(params, body)),
+            sampling(params, &fixed_body),
+            "{body}"
+        );
+    }
+
+    let class_attr_rng = format!(
+        "{SEEDED_IMPORTS}class D(Sampling):\n    rng = None\n    def _do(self, n): return np.random.random(n)\n"
+    );
+    assert_eq!(
+        fix(rule, &class_attr_rng),
+        format!(
+            "{SEEDED_IMPORTS}class D(Sampling):\n    rng = None\n    def _do(self, n, random_state=None): {rng}; return rng.random(n)\n"
+        )
+    );
+
+    for body in [
+        "rng = None\n        del rng\n        return np.random.random(n)",
+        "try:\n            pass\n        except ValueError as rng:\n            return np.random.random(n)",
+    ] {
+        let diagnostics = check(rule, &sampling("self, n", body));
+        assert_eq!(diagnostics.len(), 1, "{body}");
+        assert!(diagnostics[0].fix.is_none(), "{body}");
+    }
 }
 
 #[test]

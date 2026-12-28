@@ -29,7 +29,10 @@ pub use ruff_source_file as source_file;
 pub use ruff_text_size as text_size;
 
 use crate::checker::Checker;
-use crate::diagnostic::{Diagnostic, apply_fixes_refs_with_edits, apply_fixes_with_edits};
+use crate::diagnostic::{
+    Diagnostic, apply_fixes_refs_with_edits, apply_fixes_with_edits,
+    collect_import_from_ranges_from_body,
+};
 use crate::registry::RuleSet;
 use ruff_diagnostics::Edit;
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -98,6 +101,7 @@ pub struct FileCheckResult {
     pub diagnostics: Vec<Diagnostic>,
     pub fixes_applied: usize,
     pub source: Option<String>,
+    pub(crate) import_from_ranges: Option<Vec<TextRange>>,
 }
 
 pub fn collect_python_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
@@ -181,9 +185,14 @@ pub fn check_source(source: &str, path: &Path, rule_set: &RuleSet) -> FileCheckR
 
     let diagnostics =
         Checker::check_module(parsed.syntax(), parsed.tokens(), source, path, rule_set);
+    let import_from_ranges = diagnostics
+        .iter()
+        .any(|diag| diag.fix.is_some())
+        .then(|| collect_import_from_ranges_from_body(&parsed.syntax().body));
 
     FileCheckResult {
         diagnostics,
+        import_from_ranges,
         ..FileCheckResult::default()
     }
 }
@@ -254,7 +263,12 @@ where
         if result.diagnostics.is_empty() {
             break;
         }
-        let pass = apply_fixes_with_edits(&current_source, &result.diagnostics, unsafe_fixes);
+        let pass = apply_fixes_with_edits(
+            &current_source,
+            &result.diagnostics,
+            unsafe_fixes,
+            result.import_from_ranges.as_deref(),
+        );
         if pass.applied == 0 || pass.source == current_source {
             break;
         }
@@ -262,13 +276,8 @@ where
         // skip only the offending fix(es) so valid fixes in the same pass still apply.
         let next = check(&pass.source);
         if let Some(err) = next.syntax_error {
-            let isolated = isolate_valid_fixes(
-                &current_source,
-                path,
-                &result.diagnostics,
-                unsafe_fixes,
-                &err.message,
-            );
+            let isolated =
+                isolate_valid_fixes(&current_source, path, &result, unsafe_fixes, &err.message);
             let mut resolved_keys: FxHashSet<(&'static str, TextRange)> =
                 isolated.keys.into_iter().collect();
             for (range, warning) in &isolated.warnings {
@@ -281,7 +290,7 @@ where
             if isolated.applied == 0 || isolated.source == current_source {
                 break;
             }
-            remap_tracked_warnings(&mut tracked_warnings, &isolated.edits);
+            remap_tracked_warnings(&mut tracked_warnings, &isolated.edits, &isolated.source);
             current_source = isolated.source;
             total_applied += isolated.applied;
             result = check(&current_source);
@@ -292,21 +301,15 @@ where
         }
         let applied_keys: FxHashSet<(&'static str, TextRange)> = pass.keys.into_iter().collect();
         clear_resolved_warnings(&mut tracked_warnings, &applied_keys);
-        remap_tracked_warnings(&mut tracked_warnings, &pass.edits);
+        remap_tracked_warnings(&mut tracked_warnings, &pass.edits, &pass.source);
         current_source = pass.source;
         total_applied += pass.applied;
         result = next;
     }
 
-    if !tracked_warnings.is_empty() {
-        let locator = LineIndex::from_source_text(&current_source);
-        for (range, mut warning) in tracked_warnings {
-            if let Some(r) = range {
-                warning.line = Some(locator.line_index(r.start()).get());
-            }
-            result.fix_warnings.push(warning);
-        }
-    }
+    result
+        .fix_warnings
+        .extend(tracked_warnings.into_iter().map(|(_, warning)| warning));
     result.fixes_applied = total_applied;
     (current_source, result)
 }
@@ -327,15 +330,27 @@ fn clear_resolved_warnings(
 fn remap_tracked_warnings(
     warnings: &mut [(Option<TextRange>, FixWarning)],
     applied_edits: &[Edit],
+    next_source: &str,
 ) {
-    if applied_edits.is_empty() {
+    if warnings.is_empty() || applied_edits.is_empty() {
         return;
     }
-    for (range, _) in warnings.iter_mut() {
+    let mut locator: Option<LineIndex> = None;
+    for (range, warning) in warnings.iter_mut() {
         if let Some(current) = *range {
             *range = remap_range_after_edits(current, applied_edits);
+            if let Some(remapped) = *range {
+                let idx = locator.get_or_insert_with(|| LineIndex::from_source_text(next_source));
+                warning.line = Some(idx.line_index(remapped.start()).get());
+            }
         }
     }
+}
+
+fn edit_byte_delta(edit: &Edit) -> Option<isize> {
+    let old_len = isize::try_from(edit.range().len().to_usize()).ok()?;
+    let new_len = isize::try_from(edit.content().map_or(0, str::len)).ok()?;
+    Some(new_len - old_len)
 }
 
 fn remap_range_after_edits(range: TextRange, applied_edits: &[Edit]) -> Option<TextRange> {
@@ -343,18 +358,15 @@ fn remap_range_after_edits(range: TextRange, applied_edits: &[Edit]) -> Option<T
     let mut end = isize::try_from(range.end().to_usize()).ok()?;
     for edit in applied_edits {
         if edit.end() <= range.start() {
-            let old_len = isize::try_from(edit.range().len().to_usize()).ok()?;
-            let new_len = isize::try_from(edit.content().map_or(0, str::len)).ok()?;
-            let delta = new_len - old_len;
+            let delta = edit_byte_delta(edit)?;
             start += delta;
             end += delta;
-        } else if edit.start() < range.end() {
-            if !range.contains_range(edit.range()) {
-                return None;
-            }
-            let old_len = isize::try_from(edit.range().len().to_usize()).ok()?;
-            let new_len = isize::try_from(edit.content().map_or(0, str::len)).ok()?;
-            end += new_len - old_len;
+        } else if edit.start() >= range.end() {
+            break;
+        } else if range.contains_range(edit.range()) {
+            end += edit_byte_delta(edit)?;
+        } else {
+            return None;
         }
     }
     let new_start = TextSize::try_from(usize::try_from(start).ok()?).ok()?;
@@ -383,14 +395,16 @@ struct IsolatedPass {
 fn isolate_valid_fixes(
     source: &str,
     path: &Path,
-    diagnostics: &[Diagnostic],
+    result: &FileCheckResult,
     unsafe_fixes: bool,
     combined_error: &str,
 ) -> IsolatedPass {
-    let eligible: Vec<&Diagnostic> = diagnostics
+    let eligible: Vec<&Diagnostic> = result
+        .diagnostics
         .iter()
         .filter(|d| is_fix_eligible(d, unsafe_fixes))
         .collect();
+    let import_from_ranges = result.import_from_ranges.as_deref();
 
     if eligible.len() == 1 {
         let diag = eligible[0];
@@ -420,7 +434,8 @@ fn isolate_valid_fixes(
 
     for &diag in &eligible {
         accepted.push(diag);
-        let trial = apply_fixes_refs_with_edits(source, &accepted, unsafe_fixes);
+        let trial =
+            apply_fixes_refs_with_edits(source, &accepted, unsafe_fixes, import_from_ranges);
         if trial.applied == accepted_count || trial.source == accepted_source {
             // Conflicted with an already-accepted fix or was a no-op duplicate in this pass.
             accepted.pop();

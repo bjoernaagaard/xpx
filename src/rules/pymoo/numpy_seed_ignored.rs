@@ -334,7 +334,13 @@ fn draw_from_random_state<'a>(
     method: &'a StmtFunctionDef,
 ) -> Option<Fix> {
     let first_statement = method.body.iter().find(|stmt| !is_docstring_stmt(stmt))?;
-    if !checker.semantic().is_available("rng") {
+    let method_scope = checker.scope_id_for_range(method.range())?;
+    // Ruff's `is_available` treats deleted or exception-bound names as available, so also reject
+    // any existing `rng` binding in the method or active scope.
+    if !checker.semantic().is_available("rng")
+        || checker.semantic().scopes[method_scope].has("rng")
+        || checker.semantic().scopes[checker.semantic().scope_id].has("rng")
+    {
         return None;
     }
     let param_edit = if method.parameters.includes("random_state") {
@@ -349,7 +355,6 @@ fn draw_from_random_state<'a>(
     // Confirm this call is itself fixable before scanning the enclosing method.
     draw_call_edits(checker, call, member, method, first_statement)?;
 
-    let method_scope = checker.scope_id_for_range(method.range())?;
     let mut collector = MethodDraws {
         checker,
         method,
@@ -422,11 +427,13 @@ impl<'a> MethodDraws<'_, 'a> {
             return;
         }
         self.visit_in_child_scope(range, |this| {
+            this.visit_expr(&first.target);
             for cond in &first.ifs {
                 this.visit_expr(cond);
             }
             for generator in rest {
                 this.visit_expr(&generator.iter);
+                this.visit_expr(&generator.target);
                 for cond in &generator.ifs {
                     this.visit_expr(cond);
                 }
@@ -511,6 +518,7 @@ impl<'a> Visitor<'a> for MethodDraws<'_, 'a> {
                     .checker
                     .semantic()
                     .is_available_in_scope("rng", self.scope_id)
+                    && !self.checker.semantic().scopes[self.scope_id].has("rng")
                     && let Some(member) = self.checker.with_eval_scope(self.scope_id, || {
                         numpy_random_member(self.checker, &call.func)
                     })

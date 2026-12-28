@@ -274,7 +274,7 @@ fn is_python_identifier(s: &str) -> bool {
         })
 }
 
-fn collect_import_from_ranges(source: &str) -> Vec<TextRange> {
+pub(crate) fn collect_import_from_ranges_from_body(body: &[Stmt]) -> Vec<TextRange> {
     struct ImportFromCollector {
         ranges: Vec<TextRange>,
     }
@@ -287,12 +287,30 @@ fn collect_import_from_ranges(source: &str) -> Vec<TextRange> {
             }
         }
     }
+    let mut collector = ImportFromCollector { ranges: Vec::new() };
+    collector.visit_body(body);
+    collector.ranges
+}
+
+fn collect_import_from_ranges(source: &str) -> Vec<TextRange> {
     let Ok(parsed) = parse_module(source) else {
         return Vec::new();
     };
-    let mut collector = ImportFromCollector { ranges: Vec::new() };
-    collector.visit_body(&parsed.syntax().body);
-    collector.ranges
+    collect_import_from_ranges_from_body(&parsed.syntax().body)
+}
+
+enum ImportFromRanges<'a> {
+    Precomputed(&'a [TextRange]),
+    Lazy(Option<Vec<TextRange>>),
+}
+
+impl ImportFromRanges<'_> {
+    fn as_slice(&mut self, source: &str) -> &[TextRange] {
+        match self {
+            Self::Precomputed(ranges) => ranges,
+            Self::Lazy(cached) => cached.get_or_insert_with(|| collect_import_from_ranges(source)),
+        }
+    }
 }
 
 /// Returns `true` only for zero-width import insertions that are safe to deduplicate across
@@ -302,7 +320,7 @@ fn collect_import_from_ranges(source: &str) -> Vec<TextRange> {
 fn is_idempotent_import_insertion(
     edit: &Edit,
     source: &str,
-    import_from_ranges: &mut Option<Vec<TextRange>>,
+    import_from_ranges: &mut ImportFromRanges<'_>,
 ) -> bool {
     if !edit.range().is_empty() {
         return false;
@@ -333,7 +351,7 @@ fn is_idempotent_import_insertion(
     if let Some(ident) = candidate_ident
         && is_python_identifier(ident)
     {
-        let ranges = import_from_ranges.get_or_insert_with(|| collect_import_from_ranges(source));
+        let ranges = import_from_ranges.as_slice(source);
         let offset = edit.start();
         if ranges
             .iter()
@@ -351,7 +369,7 @@ fn check_against_sorted(
     sorted: &[Edit],
     candidate: &Edit,
     source: &str,
-    import_from_ranges: &mut Option<Vec<TextRange>>,
+    import_from_ranges: &mut ImportFromRanges<'_>,
 ) -> EditCheck {
     let pos =
         sorted.partition_point(|e| (e.start(), e.end()) < (candidate.start(), candidate.end()));
@@ -414,7 +432,7 @@ pub fn apply_fixes(
     diagnostics: &[Diagnostic],
     include_unsafe: bool,
 ) -> (String, usize) {
-    let pass = apply_fixes_iter(source, diagnostics.iter(), include_unsafe);
+    let pass = apply_fixes_iter(source, diagnostics.iter(), include_unsafe, None);
     (pass.source, pass.applied)
 }
 
@@ -422,27 +440,43 @@ pub(crate) fn apply_fixes_with_edits(
     source: &str,
     diagnostics: &[Diagnostic],
     include_unsafe: bool,
+    import_from_ranges: Option<&[TextRange]>,
 ) -> AppliedPass {
-    apply_fixes_iter(source, diagnostics.iter(), include_unsafe)
+    apply_fixes_iter(
+        source,
+        diagnostics.iter(),
+        include_unsafe,
+        import_from_ranges,
+    )
 }
 
 pub(crate) fn apply_fixes_refs_with_edits(
     source: &str,
     diagnostics: &[&Diagnostic],
     include_unsafe: bool,
+    import_from_ranges: Option<&[TextRange]>,
 ) -> AppliedPass {
-    apply_fixes_iter(source, diagnostics.iter().copied(), include_unsafe)
+    apply_fixes_iter(
+        source,
+        diagnostics.iter().copied(),
+        include_unsafe,
+        import_from_ranges,
+    )
 }
 
 fn apply_fixes_iter<'a>(
     source: &str,
     diagnostics: impl IntoIterator<Item = &'a Diagnostic>,
     include_unsafe: bool,
+    precomputed_import_from_ranges: Option<&[TextRange]>,
 ) -> AppliedPass {
     // Maintained sorted by `(start, end)` and pairwise non-overlapping.
     let mut accepted_edits: Vec<Edit> = Vec::new();
     let mut seen_groups: FxHashSet<u32> = FxHashSet::default();
-    let mut import_from_ranges: Option<Vec<TextRange>> = None;
+    let mut import_from_ranges = match precomputed_import_from_ranges {
+        Some(ranges) => ImportFromRanges::Precomputed(ranges),
+        None => ImportFromRanges::Lazy(None),
+    };
     let mut applied_fixes = 0;
     let mut applied_keys: Vec<(&'static str, TextRange)> = Vec::new();
 
@@ -700,9 +734,22 @@ mod tests {
                 TextRange::new(31.into(), 32.into()),
             )],
         );
-        let (out_from, count_from) = apply_fixes(from_src, &[make_diag(e1), make_diag(e2)], false);
+        let diags = [make_diag(e1), make_diag(e2)];
+        let (out_from, count_from) = apply_fixes(from_src, &diags, false);
         assert_eq!(count_from, 2);
         assert_eq!(out_from, "from math import sin, cos\na = 10\nb = 20\n");
+
+        // Precomputed `Stmt::ImportFrom` ranges are authoritative without reparsing `source`.
+        let with_ranges = apply_fixes_with_edits(
+            from_src,
+            &diags,
+            false,
+            Some(&[TextRange::new(0.into(), 20.into())]),
+        );
+        assert_eq!(with_ranges.applied, 2);
+        assert_eq!(with_ranges.source, out_from);
+        let without_ranges = apply_fixes_with_edits(from_src, &diags, false, Some(&[]));
+        assert_eq!(without_ranges.applied, 1);
 
         // Multiline parenthesized `from ... import (...)` extensions also deduplicate cleanly.
         let multiline_from = "from math import (\n    sin,\n)\na = 1\nb = 2\n";
