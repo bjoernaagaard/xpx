@@ -38,6 +38,7 @@ pub mod deprecated_in_pandas_3;
 pub mod divide_by_shift;
 pub mod empty_guard;
 pub mod enumerate_map_encoding;
+pub mod epoch_from_int_cast;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{any_over_body, any_over_expr, map_subscript};
@@ -99,6 +100,7 @@ pub const RULES: &[&RuleMeta] = &[
     &divide_by_shift::RULE,
     &empty_guard::RULE,
     &enumerate_map_encoding::RULE,
+    &epoch_from_int_cast::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
     "pandas/column-loop",
@@ -138,6 +140,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         Expr::BinOp(binary) => {
             day_frequency_with_time_zone::check(checker, expr);
             divide_by_shift::check(checker, binary);
+            epoch_from_int_cast::check(checker, binary);
         }
         Expr::Compare(compare) => {
             compare_to_missing::check(checker, compare);

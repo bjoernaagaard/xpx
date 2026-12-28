@@ -2164,3 +2164,68 @@ fn enumerate_map_encoding() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn epoch_from_int_cast() {
+    let rule = "epoch-from-int-cast";
+    let cast = "this cast no longer gives nanoseconds";
+    let counts = "this no longer counts nanoseconds";
+    for (before, after, message) in [
+        (
+            r#"seconds = df["time"].astype("int64") // 10**9"#,
+            r#"seconds = (df["time"] - pd.Timestamp("1970-01-01")) // pd.Timedelta("1s")"#,
+            cast,
+        ),
+        (
+            "s.astype(int) / 1e6 + 1",
+            r#"(s - pd.Timestamp("1970-01-01")) / pd.Timedelta("1ms") + 1"#,
+            cast,
+        ),
+        (
+            "s.view(np.int64) // 1_000_000_000",
+            r#"(s - pd.Timestamp("1970-01-01")) // pd.Timedelta("1s")"#,
+            cast,
+        ),
+        (
+            "index.asi8 // 10**3",
+            r#"(index - pd.Timestamp("1970-01-01")) // pd.Timedelta("1us")"#,
+            counts,
+        ),
+        (
+            r#"df["d"].values.astype("float64") / 1e9"#,
+            r#"(df["d"] - pd.Timestamp("1970-01-01")) / pd.Timedelta("1s")"#,
+            counts,
+        ),
+        (
+            "x = (\n    s.dt.floor(\"h\")\n    .astype(\"i8\")\n    # seconds\n    // 10**9\n)",
+            "x = (\n    (s.dt.floor(\"h\") - pd.Timestamp(\"1970-01-01\"))\n    # seconds\n    // pd.Timedelta(\"1s\")\n)",
+            cast,
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    assert_manual(
+        rule,
+        r#"(df["end"] - df["start"]).astype("int64") // 10**9"#,
+    );
+    assert_manual(rule, "x = (s  # dates\n    .astype(int) // 10**9)");
+    for line in [
+        r#"df["a"].astype("int64") // 10"#,
+        r#"df["a"].astype("int64") // 10**3"#,
+        r#"df["a"].astype("int64") * 10**9"#,
+        r#"df["a"].astype("int32") // 10**9"#,
+        r#"df["a"].astype("float64") / 1e9"#,
+        r#"df["a"].astype("int64", copy=False) // 10**9"#,
+        "index.asi8 // 60",
+        "def int(x): ...\ns.astype(int) // 10**9",
+    ] {
+        assert_clean(rule, line);
+    }
+
+    let source = "from pandas import Timestamp\nx = s.astype(int) // 10**9\n";
+    let (fixed, _) = apply_fixes(source, &check(rule, source), true);
+    assert_eq!(
+        fixed,
+        "from pandas import Timestamp\nimport pandas as pd\nx = (s - Timestamp(\"1970-01-01\")) // pd.Timedelta(\"1s\")\n"
+    );
+}
