@@ -331,3 +331,33 @@ make_column_transformer((ce.OneHotEncoder(), ["city"]))
     let source = "import category_encoders as ce\ndef f(sklearn): return ce.TargetEncoder()";
     assert!(check(rule, source)[0].fix.is_none());
 }
+
+#[test]
+fn supervised_encoder_requires_target() {
+    let rule = "supervised-encoder-without-target";
+    let source = r#"import category_encoders as ce
+from sklearn.preprocessing import TargetEncoder as SkTarget
+
+X_encoded = ce.TargetEncoder(cols=["city"]).fit_transform(X)
+ce.CatBoostEncoder(cols=["city"]).fit(X)
+enc = ce.JamesSteinEncoder(cols=["city"])
+enc.fit_transform(X)
+rebound = ce.WOEEncoder()
+rebound = ce.OrdinalEncoder()
+rebound.fit(X)
+ce.OrdinalEncoder().fit(X)
+SkTarget().fit(X)
+ce.TargetEncoder().fit(X, y)
+ce.WOEEncoder().fit(*args)
+ce.WOEEncoder().fit(X=X)
+try:
+    ce.CatBoostEncoder().fit(X)
+except ValueError:
+    pass
+with pytest.raises(TypeError):
+    ce.TargetEncoder().fit_transform(X)
+"#;
+    let diags = check(rule, source);
+    assert_eq!(diags.len(), 3);
+    assert!(diags.iter().all(|d| d.fix.is_none()));
+}

@@ -10,6 +10,7 @@ mod ordinal_mapping_pairs;
 mod ordinal_mapping_unknown;
 mod removed_in_category_encoders;
 mod sklearn_ships_encoder;
+mod supervised_encoder_without_target;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
     Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt, token::TokenKind,
@@ -32,6 +33,7 @@ pub const RULES: &[&RuleMeta] = &[
     &ordinal_mapping_unknown::RULE,
     &removed_in_category_encoders::RULE,
     &sklearn_ships_encoder::RULE,
+    &supervised_encoder_without_target::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -59,10 +61,14 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 }
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if function_name(&call.func) == Some("fit_transform")
-        && checker.is_rule_enabled(&encode_before_split::RULE)
-    {
+    let fname = function_name(&call.func);
+    if fname == Some("fit_transform") && checker.is_rule_enabled(&encode_before_split::RULE) {
         encode_before_split::check(checker, call);
+    }
+    if matches!(fname, Some("fit" | "fit_transform"))
+        && checker.is_rule_enabled(&supervised_encoder_without_target::RULE)
+    {
+        supervised_encoder_without_target::check(checker, call);
     }
     if checker.is_rule_enabled(&deprecated_in_category_encoders::RULE) {
         deprecated_in_category_encoders::check(checker, call);
@@ -98,6 +104,21 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
+
+fn is_supervised_encoder(name: &str) -> bool {
+    matches!(
+        name,
+        "CatBoostEncoder"
+            | "CountTargetEncoder"
+            | "GLMMEncoder"
+            | "JamesSteinEncoder"
+            | "LeaveOneOutEncoder"
+            | "MEstimateEncoder"
+            | "QuantileEncoder"
+            | "SummaryEncoder"
+            | "WOEEncoder"
+    )
+}
 
 fn category_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
     if !checker.resolves_unambiguously_to_module(expr, "category_encoders") {
