@@ -142,3 +142,39 @@ TimeSeriesKMeans(metric="dtw", metric_params={"other": {"gamma": 1}})
         &fixed,
     );
 }
+
+#[test]
+fn kmeans_unseeded_random_state() {
+    let source = r#"from tslearn.clustering import TimeSeriesKMeans, KShape as Shape, KernelKMeans
+km = TimeSeriesKMeans(n_clusters=3, metric="dtw")
+Shape()
+KernelKMeans(3,)
+KernelKMeans(*args)
+Shape(**kwargs)
+Shape(random_state=None)
+"#;
+    let fixed = source
+        .replace("metric=\"dtw\")", "metric=\"dtw\", random_state=0)")
+        .replace("Shape()", "Shape(random_state=0)")
+        .replace("(3,)", "(3, random_state=0,)");
+    check(
+        "tslearn/kmeans-unseeded-random-state",
+        source,
+        &[2, 3, 4],
+        &fixed,
+    );
+    let rules =
+        RuleSet::from_selectors(&["tslearn/kmeans-unseeded-random-state".to_owned()], &[]).unwrap();
+    for path in [
+        "a/tests/km.py",
+        "test_cluster.py",
+        "a/km_test.py",
+        "conftest.py",
+    ] {
+        assert!(
+            xpx::check_source(source, Path::new(path), &rules)
+                .diagnostics
+                .is_empty()
+        );
+    }
+}
