@@ -330,13 +330,49 @@ impl PackSet {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Error,
     Warning,
     Info,
     Hint,
+}
+
+impl Severity {
+    /// Monotonic severity rank where higher values are more severe
+    /// (`Hint = 0 < Info = 1 < Warning = 2 < Error = 3`).
+    ///
+    /// Prefer [`Self::meets`] over raw `<` / `>` comparisons because `Severity`'s
+    /// derived `Ord` sorts `Error` first.
+    #[inline]
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Hint => 0,
+            Self::Info => 1,
+            Self::Warning => 2,
+            Self::Error => 3,
+        }
+    }
+
+    /// Returns `true` when `self` is at least as severe as `minimum`.
+    #[inline]
+    #[must_use]
+    pub const fn meets(self, minimum: Self) -> bool {
+        self.rank() >= minimum.rank()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::Info => "info",
+            Self::Hint => "hint",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -640,5 +676,47 @@ mod tests {
     fn rejects_unknown_selector() {
         assert!(RuleSet::from_selectors(&["nonexistent-rule".to_string()], &[]).is_err());
         assert!(RuleSet::from_selectors(&[], &["no-such-pack".to_string()]).is_err());
+    }
+
+    #[test]
+    fn severity_rank_and_meets_truth_table() {
+        use Severity::{Error, Hint, Info, Warning};
+
+        assert_eq!(Hint.rank(), 0);
+        assert_eq!(Info.rank(), 1);
+        assert_eq!(Warning.rank(), 2);
+        assert_eq!(Error.rank(), 3);
+
+        assert_eq!(Error.as_str(), "error");
+        assert_eq!(Warning.as_str(), "warning");
+        assert_eq!(Info.as_str(), "info");
+        assert_eq!(Hint.as_str(), "hint");
+
+        let cases = [
+            // (candidate, minimum, expected)
+            (Error, Error, true),
+            (Error, Warning, true),
+            (Error, Info, true),
+            (Error, Hint, true),
+            (Warning, Error, false),
+            (Warning, Warning, true),
+            (Warning, Info, true),
+            (Warning, Hint, true),
+            (Info, Error, false),
+            (Info, Warning, false),
+            (Info, Info, true),
+            (Info, Hint, true),
+            (Hint, Error, false),
+            (Hint, Warning, false),
+            (Hint, Info, false),
+            (Hint, Hint, true),
+        ];
+        for (candidate, minimum, expected) in cases {
+            assert_eq!(
+                candidate.meets(minimum),
+                expected,
+                "{candidate:?}.meets({minimum:?}) should be {expected}"
+            );
+        }
     }
 }

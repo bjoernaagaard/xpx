@@ -6,11 +6,14 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ### Added
 
+- `--min-severity <error|warning|info|hint>`, `--fail-on <error|warning|info|hint|never>`, and `--exit-zero` flags on `xpx check` to separate diagnostic visibility and autofix eligibility from CI exit gating (#32).
 - Backward-compatible `--format compact` CLI alias for `--format concise`.
 - Structured `"kind": "fix-warning"` items in `--format json` output for skipped autofixes (keeping `[]` on clean runs).
 
 ### Fixed
 
+- Restricted `python/multi-line-call-argument` to direct unparenthesized positional call arguments, eliminating false positives on keyword arguments, unpacked arguments, and parenthesized calls (#30).
+- Rejected explicitly supplied `.ipynb` files with an `io-error` and exit code `2` instead of parsing notebook JSON as Python (#28).
 - Downgraded version-gated `Safe` autofixes that can raise or change behavior on older library releases to `Unsafe` (`arch/reindex-is-default`, `arch/removed-in-arch` `plot_type=`, `category_encoders/deprecated-in-category-encoders` `max_sample=`, `mapie/removed-in-mapie` `mapie._typing`, `numpy/removed-in-numpy-2` `np.exceptions.*`/`np.trapezoid`/`np.lib.array_utils.byte_bounds`/`method=`, and `sklego/removed-in-sklego` `as_frame=`).
 - Exempted `.pyi` stub files from same-name re-export removal (`from lib import X as X` and `import X as X`) in `python/import-alias`.
 - Hardened `apply_fixes` to preserve intra-fix same-offset insertion order, restrict cross-fix zero-width deduplication to AST-verified import insertions, avoid double-counting duplicate fixes, and isolate invalid autofixes per fix in `check_file`.
