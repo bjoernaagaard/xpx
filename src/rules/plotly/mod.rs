@@ -1,6 +1,7 @@
 mod axis_title_column_name;
 mod box_plot_ink;
 mod gauge_indicator;
+mod marker_size_diameter;
 mod pandas_backend;
 
 use ruff_diagnostics::Edit;
@@ -16,6 +17,7 @@ pub const RULES: &[&RuleMeta] = &[
     &axis_title_column_name::RULE,
     &box_plot_ink::RULE,
     &gauge_indicator::RULE,
+    &marker_size_diameter::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -27,6 +29,7 @@ const CALL_CHECKS: &[(&RuleMeta, CallCheck)] = &[
     (&axis_title_column_name::RULE, axis_title_column_name::check),
     (&box_plot_ink::RULE, box_plot_ink::check),
     (&gauge_indicator::RULE, gauge_indicator::check),
+    (&marker_size_diameter::RULE, marker_size_diameter::check),
 ];
 
 #[inline]
@@ -43,6 +46,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let Expr::Attribute(callee) = &*call.func else {
         return;
     };
+    if callee.attr.as_str() == "update_traces"
+        && checker.is_rule_enabled(&marker_size_diameter::RULE)
+    {
+        marker_size_diameter::check_update(checker, call);
+    }
     let Some(target) = plotly_call(checker, callee, &call.arguments) else {
         return;
     };
@@ -122,6 +130,35 @@ fn append_keywords(checker: &Checker<'_>, arguments: &Arguments, keywords: &str)
     ))
 }
 
+/// The value of `key` in `dict(key=value)` or `{"key": value}`.
+fn mapping_value<'e>(checker: &Checker<'_>, mapping: &'e Expr, key: &str) -> Option<&'e Expr> {
+    match mapping {
+        Expr::Call(call) if checker.semantic().match_builtin_expr(&call.func, "dict") => call
+            .arguments
+            .find_keyword(key)
+            .map(|keyword| &keyword.value),
+        Expr::Dict(dict) => dict
+            .items
+            .iter()
+            .find(|item| {
+                item.key
+                    .as_ref()
+                    .is_some_and(|written| is_string(written, key))
+            })
+            .map(|item| &item.value),
+        _ => None,
+    }
+}
+
 fn is_string(expr: &Expr, text: &str) -> bool {
     matches!(expr, Expr::StringLiteral(literal) if literal.value.to_str() == text)
+}
+
+/// The last name of a callee, such as `sqrt` in `np.sqrt`.
+fn last_name(callee: &Expr) -> Option<&str> {
+    match callee {
+        Expr::Name(name) => Some(name.id.as_str()),
+        Expr::Attribute(attr) => Some(attr.attr.as_str()),
+        _ => None,
+    }
 }

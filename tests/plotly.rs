@@ -256,3 +256,108 @@ fn gauge_indicator() {
         ],
     );
 }
+
+#[test]
+fn marker_size_diameter_on_traces() {
+    const RULE: &str = "marker-size-diameter";
+    let example = "fig = go.Figure(go.Scatter(x=df[\"area\"], y=df[\"rain\"], mode=\"markers\", marker=dict(size=df[\"pop\"])))";
+    assert_unfixed(RULE, &[example]);
+    assert!(message(RULE, example).starts_with("plotly reads df[\"pop\"] as the diameter"));
+    assert_unfixed(
+        RULE,
+        &[
+            "go.Scattergl(x=df.a, marker={'size': df.people / 3})",
+            "go.Scatter(x=df.a, marker_size=df.loc[:, 'people'])",
+            "go.Splom(a=df.a, marker_size=df.groupby('k').sum()['people'])",
+            "go.Scatter(x=np.log(df.a), marker=go.scatter.Marker(size=df.people.abs()))",
+            "go.Scatter(x=df.a, marker_size=df.people, marker_sizemode='diameter')",
+            "go.Scatter(x=df.a, marker=dict(size=df.people, sizemode=\"diameter\"))",
+        ],
+    );
+    let after = "go.Scatter(x=df[\"area\"], marker=dict(size=df[\"pop\"], sizemode=\"area\", sizeref=sizeref))";
+    assert_clean(
+        RULE,
+        &[
+            after,
+            "go.Bar(x=df.a, marker_size=df.people)",
+            "go.Scatter(x=other.a, marker_size=df.people)",
+            "go.Scatter(x=df.a, text=df.a, marker_size=12)",
+            "go.Scatter(x=df.a, marker_size=df.mean())",
+            "go.Scatter(x=df.a, marker_size=df.index)",
+            "go.Scatter(x=df.a, marker_size=[df.people[0]])",
+            "go.Scatter(x=df.a, marker_size=df['people'] if big else 9)",
+            "go.Scatter(x=df.a, marker_size=df['people'].map(sizes))",
+            "go.Scatter(x=df.a, marker_size=np.log1p(df['people']))",
+            "go.Scatter(x=df.a, marker_size=df['Marker_Size'])",
+            "go.Scatter(x=df.a, marker_size=df.loc[:, 'size'])",
+            "go.Scatter(x=df.a, marker_size=df['people'], **options)",
+            "go.Scatter(x=df.a, marker_size=df['people'])\nfig.update_traces(marker_sizemode=mode)",
+            "go.Scatter(x=df.a, marker_size=df['people'])\nsizemode = 'diameter'",
+            "go.Scatter(x=df.a, marker_size=df['people'])\nf(sizemode='diameter' if a else 'area')",
+        ],
+    );
+    // A comment sets no size mode.
+    assert_eq!(
+        marked(
+            RULE,
+            "go.Scatter(x=df.a, marker_size=df.people)  # no sizemode"
+        )
+        .len(),
+        1
+    );
+}
+
+#[test]
+fn marker_size_diameter_on_px_figures() {
+    const RULE: &str = "marker-size-diameter";
+    let bubbles = "fig = px.scatter(df, x='a', y='b', size='pop')\n";
+    for (before, after) in [
+        (
+            "fig.update_traces(marker_sizemode=\"diameter\")",
+            "fig.update_traces()",
+        ),
+        (
+            "fig.update_traces(marker=dict(opacity=1, sizemode='diameter'))",
+            "fig.update_traces(marker=dict(opacity=1))",
+        ),
+        (
+            "fig.update_traces(marker={'sizemode': 'diameter'})",
+            "fig.update_traces(marker={})",
+        ),
+        (
+            "fig.update_traces(marker={'sizemode': 'diameter', 'opacity': 1})",
+            "fig.update_traces(marker={'opacity': 1})",
+        ),
+        (
+            "fig.update_traces({'marker': {'opacity': 1, 'sizemode': 'diameter',}})",
+            "fig.update_traces({'marker': {'opacity': 1,}})",
+        ),
+    ] {
+        assert_fixes(
+            RULE,
+            &[(&format!("{bubbles}{before}"), &format!("{bubbles}{after}"))],
+        );
+    }
+    assert_eq!(
+        marked(
+            RULE,
+            &format!("{bubbles}fig.update_traces(marker={{'sizemode': 'diameter'}})")
+        ),
+        ["'sizemode': 'diameter'"]
+    );
+    assert_unfixed(
+        RULE,
+        &[&format!(
+            "{bubbles}fig.update_traces(marker={{\n    # wide\n    'sizemode': 'diameter',\n}})"
+        )],
+    );
+    assert_clean(
+        RULE,
+        &[
+            "fig = px.scatter(df, x='a')\nfig.update_traces(marker_sizemode='diameter')",
+            "fig = px.scatter(df, size='pop')\nfig.update_traces(marker_sizemode='area')",
+            "fig = px.scatter(df, size='pop')\nfig.update_layout(sizemode='diameter')",
+            "fig = px.bar(df, size='pop')\nfig.update_traces(marker_sizemode='diameter')",
+        ],
+    );
+}
