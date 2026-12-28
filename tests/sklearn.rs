@@ -1579,3 +1579,30 @@ other.score(X,y)
     assert_eq!(marked("score-after-predict", source), ["model.score(X,y)"]);
     assert_eq!(fixed("score-after-predict", source), source);
 }
+
+#[test]
+fn training_scores_suppress_held_out_and_sibling_evaluations() {
+    let source = "
+import sklearn.metrics as metrics
+model.fit(X_train, y_train)
+print(model.score(X_train, y_train))
+metrics.roc_auc_score(y_train, model.predict_proba(X_train)[:, 1])
+metrics.accuracy_score(y_train, saved)
+";
+    let rule = "score-on-training-rows";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "model.score(X_train, y_train)",
+            "metrics.roc_auc_score(y_train, model.predict_proba(X_train)[:, 1])"
+        ]
+    );
+    for other in [
+        "model.score(train_validation, y)",
+        "model.score(X_test, y_test)",
+        "def evaluate():\n    model.predict(X_te)",
+        "from sklearn.model_selection import cross_validate as cv\ncv(model,X,y)",
+    ] {
+        assert_eq!(marked(rule, &format!("{source}{other}")), [""; 0]);
+    }
+}

@@ -35,6 +35,7 @@ mod removed_metric_api;
 mod scaled_target_without_inverse;
 mod scaler_fit_before_split;
 mod score_after_predict;
+mod score_on_training_rows;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::token::parenthesized_range;
@@ -83,6 +84,7 @@ pub const RULES: &[&RuleMeta] = &[
     &random_state_without_shuffle::RULE,
     &refit_per_n_estimators::RULE,
     &removed_in_sklearn::RULE,
+    &score_on_training_rows::RULE,
     &score_after_predict::RULE,
     &scaler_fit_before_split::RULE,
     &scaled_target_without_inverse::RULE,
@@ -292,6 +294,10 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 }
 
 fn check_metrics<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&score_on_training_rows::RULE) {
+        score_on_training_rows::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&score_after_predict::RULE) && call.arguments.args.len() == 2 {
         score_after_predict::check(checker, call);
     }
