@@ -2891,3 +2891,52 @@ fn groupby_lambda_arithmetic() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn groupby_lambda_window() {
+    let rule = "groupby-lambda-window";
+    for (before, after) in [
+        (
+            r#"previous = df.groupby("region")["load"].transform(lambda group: group.shift(1))"#,
+            r#"previous = df.groupby("region")["load"].shift(1)"#,
+        ),
+        ("g.transform(lambda v: v.cumsum())", "g.cumsum()"),
+        (
+            r#"g.transform(lambda v: v.rank(method="first", pct=True)) > 1"#,
+            r#"g.rank(method="first", pct=True) > 1"#,
+        ),
+        (
+            "g.transform(lambda v: v.shift(periods=n, fill_value=0))",
+            "g.shift(periods=n, fill_value=0)",
+        ),
+        (
+            "g.transform(lambda v: v.ffill(limit=2))",
+            "g.ffill(limit=2)",
+        ),
+    ] {
+        assert_fix(rule, before, after, "A lambda in transform runs in Python");
+    }
+    for line in [
+        // The groupby methods have no `axis`.
+        "g.transform(lambda v: v.rank(0))",
+        "g.transform(lambda v: v.cumsum(axis=0))",
+        "g.transform(lambda v: v.shift(  # previous\n    1))",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "g.transform(lambda v: v.shift(len(v) // 2))",
+        r#"g.transform(lambda v: v.shift(1, freq="D"))"#,
+        r#"g.transform(lambda v: v.shift(1, "D"))"#,
+        r#"g.transform(lambda v: v.shift("D"))"#,
+        "g.transform(lambda v: v.shift(*args))",
+        "g.transform(lambda v: v.shift(**options))",
+        "g.transform(lambda v: v.cumsum() / v.sum())",
+        "g.transform(lambda v: v.rolling(7).mean())",
+        r#"ts.resample("D").transform(lambda v: v.cumsum())"#,
+        r#"ts.resample("D")["b"].transform(lambda v: v.rank())"#,
+        "g.apply(lambda v: v.shift(1))",
+    ] {
+        assert_clean(rule, line);
+    }
+}

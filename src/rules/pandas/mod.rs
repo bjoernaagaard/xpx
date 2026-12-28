@@ -49,6 +49,7 @@ pub mod groupby_filter_lambda;
 pub mod groupby_first_skips_missing;
 pub mod groupby_lambda;
 pub mod groupby_lambda_arithmetic;
+pub mod groupby_lambda_window;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
@@ -123,6 +124,7 @@ pub const RULES: &[&RuleMeta] = &[
     &groupby_first_skips_missing::RULE,
     &groupby_lambda::RULE,
     &groupby_lambda_arithmetic::RULE,
+    &groupby_lambda_window::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -235,6 +237,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             apply_axis_1::check(checker, call);
             groupby_lambda::check(checker, call);
             groupby_lambda_arithmetic::check(checker, call);
+            groupby_lambda_window::check(checker, call);
         }
         "pivot_table" => groupby_lambda::check(checker, call),
         "copy" => {
