@@ -671,3 +671,39 @@ fn inv_then_multiply() {
         .is_empty()
     );
 }
+
+#[test]
+fn iterator_to_array() {
+    let rule = "iterator-to-array";
+    for (before, after) in [
+        (
+            "lengths = np.array(len(word) for word in words)",
+            "lengths = np.array([len(word) for word in words])",
+        ),
+        ("np.mean(d.items())", "np.mean(list(d.items()))"),
+        (
+            "np.asarray(zip(x,y),dtype=object)",
+            "np.asarray(list(zip(x,y)),dtype=object)",
+        ),
+        (
+            "np.array({x for x in y})",
+            "np.array(sorted({x for x in y}))",
+        ),
+        (
+            "np.asanyarray(frozenset(xs), int)",
+            "np.asanyarray(sorted(frozenset(xs)), int)",
+        ),
+        (
+            "np.sum((x for x in xs),axis=0)",
+            "np.sum(list((x for x in xs)),axis=0)",
+        ),
+    ] {
+        rewrite(rule, before, after);
+    }
+    let d = check(
+        rule,
+        "import numpy as np\ndef f(map): return np.array(map(x))\ndef g(list): return np.array(iter(x))\nnp.sum({1,2})",
+    );
+    assert_eq!(d.len(), 1);
+    assert!(d[0].fix.is_none());
+}

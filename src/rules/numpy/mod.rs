@@ -22,6 +22,7 @@ pub mod file_roundtrip;
 pub mod growth_in_loop;
 pub mod int_mask_as_index;
 pub mod inv_then_multiply;
+pub mod iterator_to_array;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -57,6 +58,7 @@ pub const RULES: &[&RuleMeta] = &[
     &growth_in_loop::RULE,
     &int_mask_as_index::RULE,
     &inv_then_multiply::RULE,
+    &iterator_to_array::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -207,6 +209,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         && checker.is_rule_enabled(&file_roundtrip::RULE)
     {
         file_roundtrip::check(checker, call, name);
+    }
+    if iterator_to_array::accepts(name) && checker.is_rule_enabled(&iterator_to_array::RULE) {
+        iterator_to_array::check(checker, call, name);
     }
 }
 
