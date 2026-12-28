@@ -5,6 +5,7 @@ mod marker_size_diameter;
 mod mercator_choropleth;
 mod pandas_backend;
 mod pattern_fill;
+mod polar_bar_area;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::name::QualifiedName;
@@ -22,6 +23,7 @@ pub const RULES: &[&RuleMeta] = &[
     &marker_size_diameter::RULE,
     &mercator_choropleth::RULE,
     &pattern_fill::RULE,
+    &polar_bar_area::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -36,6 +38,7 @@ const CALL_CHECKS: &[(&RuleMeta, CallCheck)] = &[
     (&marker_size_diameter::RULE, marker_size_diameter::check),
     (&mercator_choropleth::RULE, mercator_choropleth::check),
     (&pattern_fill::RULE, pattern_fill::check),
+    (&polar_bar_area::RULE, polar_bar_area::check),
 ];
 
 #[inline]
@@ -133,6 +136,15 @@ fn append_keywords(checker: &Checker<'_>, arguments: &Arguments, keywords: &str)
     Some(Edit::insertion(
         format!("{separator}{keywords}"),
         last.end(),
+    ))
+}
+
+/// Replace the last name of a dotted callee, such as `sunburst` in `px.sunburst`.
+fn rename_callee(call: &ExprCall, name: &str) -> Option<Edit> {
+    let callee = call.func.as_attribute_expr()?;
+    Some(Edit::range_replacement(
+        name.to_owned(),
+        callee.attr.range(),
     ))
 }
 

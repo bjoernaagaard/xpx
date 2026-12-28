@@ -461,3 +461,38 @@ fn pattern_fill() {
         ],
     );
 }
+
+#[test]
+fn polar_bar_area() {
+    const RULE: &str = "polar-bar-area";
+    assert_fixes(
+        RULE,
+        &[
+            (
+                "fig = px.bar_polar(wind, r=\"hours\", theta=\"direction\")",
+                "fig = px.bar(wind, y=\"hours\", x=\"direction\")",
+            ),
+            (
+                "px.bar_polar(wind, r='hours', color='c', range_r=[0, 9], log_r=False)",
+                "px.bar(wind, y='hours', color='c', range_y=[0, 9], log_y=False)",
+            ),
+            (
+                "go.Barpolar(r=[1, 2], theta0=0, dtheta=90, marker=dict(color='red'))",
+                "go.Bar(y=[1, 2], x0=0, dx=90, marker=dict(color='red'))",
+            ),
+        ],
+    );
+    assert_unfixed(
+        RULE,
+        &[
+            "px.bar_polar(wind, 'hours', 'direction')",
+            "px.bar_polar(*rows)",
+            "px.bar_polar(wind, r='hours', start_angle=0)",
+            "px.bar_polar(wind, r='hours', **options)",
+            "go.Barpolar({'r': [1, 2]})",
+            "go.Barpolar(r=[1, 2], subplot='polar2')",
+            "go.Barpolar(r=[1, 2], hovertemplate='%{r}')",
+        ],
+    );
+    assert_clean(RULE, &["px.scatter_polar(wind)", "go.Scatterpolar(r=r)"]);
+}
