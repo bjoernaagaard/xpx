@@ -15,6 +15,7 @@ mod mutation_prob_per_individual;
 mod n_constr_keyword;
 mod numpy_seed_ignored;
 mod objectives_stacked_by_row;
+mod positional_problem_bounds;
 mod removed_in_pymoo;
 mod removed_modules;
 mod removed_names;
@@ -22,7 +23,7 @@ mod removed_names;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{any_over_body, any_over_expr, is_const_false};
 use ruff_python_ast::name::QualifiedName;
-use ruff_python_ast::token::TokenKind;
+use ruff_python_ast::token::{TokenKind, parenthesized_range};
 use ruff_python_ast::{
     Alias, Arguments, ExceptHandler, Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt,
     StmtClassDef, StmtImportFrom,
@@ -53,6 +54,7 @@ pub const RULES: &[&RuleMeta] = &[
     &n_constr_keyword::RULE,
     &numpy_seed_ignored::RULE,
     &objectives_stacked_by_row::RULE,
+    &positional_problem_bounds::RULE,
     &removed_in_pymoo::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
@@ -132,7 +134,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         numpy_seed_ignored::check(checker, call);
     }
     check_pymoo_call(checker, call);
-    if !call.arguments.keywords.is_empty() && is_problem_init(checker, call) {
+    if !call.arguments.is_empty() && is_problem_init(checker, call) {
         check_problem_init(checker, call);
     }
 }
@@ -191,6 +193,9 @@ fn check_problem_init(checker: &mut Checker<'_>, call: &ExprCall) {
     }
     if checker.is_rule_enabled(&n_constr_keyword::RULE) {
         n_constr_keyword::check(checker, call);
+    }
+    if checker.is_rule_enabled(&positional_problem_bounds::RULE) {
+        positional_problem_bounds::check(checker, call);
     }
 }
 
@@ -270,6 +275,22 @@ fn append_keyword(checker: &Checker<'_>, arguments: &Arguments, keyword: &str) -
     Some(Edit::insertion(format!("{separator}{keyword}"), last.end()))
 }
 
+/// Pass a positional argument under `name`.
+fn name_argument(
+    checker: &Checker<'_>,
+    arguments: &Arguments,
+    value: &Expr,
+    name: &str,
+) -> Option<Edit> {
+    let parenthesized = parenthesized_range(value.into(), arguments.into(), checker.tokens());
+    // `f(x := 1)` is invalid after `name=`.
+    if value.is_named_expr() && parenthesized.is_none() {
+        return None;
+    }
+    let start = parenthesized.unwrap_or(value.range()).start();
+    Some(Edit::insertion(format!("{name}="), start))
+}
+
 fn has_unpacked_keywords(arguments: &Arguments) -> bool {
     arguments.keywords.iter().any(|kw| kw.arg.is_none())
 }
@@ -325,14 +346,18 @@ fn is_super_init(checker: &Checker<'_>, call: &ExprCall) -> bool {
         )
 }
 
-/// Match a call that sets up a problem, in a subclass or by the name of the class.
-fn is_problem_init(checker: &Checker<'_>, call: &ExprCall) -> bool {
-    let named_init = matches!(
+/// Match `Problem.__init__(...)` and `ElementwiseProblem.__init__(...)`.
+fn is_named_problem_init(checker: &Checker<'_>, call: &ExprCall) -> bool {
+    matches!(
         &*call.func,
         Expr::Attribute(init)
             if init.attr.as_str() == "__init__" && problem_base(checker, &init.value).is_some()
-    );
-    if named_init || is_super_init(checker, call) {
+    )
+}
+
+/// Match a call that sets up a problem, in a subclass or by the name of the class.
+fn is_problem_init(checker: &Checker<'_>, call: &ExprCall) -> bool {
+    if is_named_problem_init(checker, call) || is_super_init(checker, call) {
         enclosing_class(checker).is_some_and(|class| inherits_problem(checker, class))
     } else {
         problem_base(checker, &call.func).is_some()

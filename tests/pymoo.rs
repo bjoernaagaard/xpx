@@ -1278,3 +1278,67 @@ fn objectives_stacked_by_row_forms() {
     sources.push(class("Other", init, stacked));
     assert_silent(rule, &sources);
 }
+
+#[test]
+fn positional_problem_bounds_fixes() {
+    let rule = "positional-problem-bounds";
+    for (before, after) in [
+        (
+            "super().__init__(2, 1, 0, np.zeros(2), np.ones(2))",
+            "super().__init__(2, 1, 0, xl=np.zeros(2), xu=np.ones(2))",
+        ),
+        (
+            "super().__init__(2, 1, 0, lower, xu=upper, vtype=int)",
+            "super().__init__(2, 1, 0, xl=lower, xu=upper, vtype=int)",
+        ),
+        (
+            "super().__init__(2, 1, 0, (low), 1.0, **kwargs)",
+            "super().__init__(2, 1, 0, xl=(low), xu=1.0, **kwargs)",
+        ),
+        (
+            "Problem.__init__(self, 2, 1, 0, -1, 1)",
+            "Problem.__init__(self, 2, 1, 0, xl=-1, xu=1)",
+        ),
+        (
+            "ElementwiseProblem.__init__(self, 2, 1, 0, low, xu=1)",
+            "ElementwiseProblem.__init__(self, 2, 1, 0, xl=low, xu=1)",
+        ),
+        (
+            "p = Problem(2, 1, 0, low, high)",
+            "p = Problem(2, 1, 0, xl=low, xu=high)",
+        ),
+        (
+            "p = ElementwiseProblem(2, 1, 0, low, # keep\n high)",
+            "p = ElementwiseProblem(2, 1, 0, xl=low, # keep\n xu=high)",
+        ),
+    ] {
+        let source = problem("Problem", before, "pass");
+        let found = spans(rule, &source);
+        assert_eq!(found.len(), 1, "{before}");
+        assert!(found[0].starts_with('(') && before.ends_with(found[0]));
+        let result = fix(rule, &source);
+        assert_eq!(result, problem("Problem", after, "pass"));
+        assert_silent(rule, &[result]);
+    }
+    let walrus = problem("Problem", "Problem(2, 1, 0, low := 0.0, 1)", "pass");
+    assert!(check(rule, &walrus)[0].fix.is_none());
+
+    let mut sources: Vec<String> = [
+        "super().__init__(2, 1, 0, 0, xl)",
+        "super().__init__(2, 1, 0, n_eq, xl, xu)",
+        "super().__init__(2, 1, 0, n_eq)",
+        "super().__init__(2, 1, 0, low, high, xu=1)",
+        "super().__init__(2, 1, 0, n_eq, xl=0, xu=1)",
+        "super().__init__(2, 1, 0, xl=0, xu=1)",
+        "super().__init__(*counts, low, high)",
+        "Problem.__init__(self, 2, 1, low, xu=1)",
+        "Problem.__init__(self, 2, 1, 0, 0, xu=1)",
+        "Other(2, 1, 0, low, high)",
+    ]
+    .iter()
+    .map(|init| problem("Problem", init, "pass"))
+    .collect();
+    let init = "super().__init__(2, 1, 0, low, high)";
+    sources.push(problem("Other", init, "pass"));
+    assert_silent(rule, &sources);
+}
