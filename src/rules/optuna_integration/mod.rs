@@ -2,6 +2,7 @@ pub mod deprecated_integration_classes;
 pub mod lightgbm_tuner_cv_regression_stratified;
 pub mod lightgbm_tuner_deprecated_feature_args;
 pub mod lightgbm_tuner_missing_valid_sets;
+pub mod optuna_search_cv_nonpositive_max_iter;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::token::TokenKind;
@@ -16,6 +17,7 @@ pub const RULES: &[&RuleMeta] = &[
     &lightgbm_tuner_cv_regression_stratified::RULE,
     &lightgbm_tuner_deprecated_feature_args::RULE,
     &lightgbm_tuner_missing_valid_sets::RULE,
+    &optuna_search_cv_nonpositive_max_iter::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -40,6 +42,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             "LightGBMTunerCV" => {
                 lightgbm_tuner_cv_regression_stratified::check(checker, call);
                 lightgbm_tuner_deprecated_feature_args::check(checker, call);
+            }
+            "OptunaSearchCV" => {
+                optuna_search_cv_nonpositive_max_iter::check(checker, call);
             }
             _ => {}
         }

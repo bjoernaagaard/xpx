@@ -109,3 +109,23 @@ def tune(dtrain, folds, kwargs):
     ));
     assert!(check("lightgbm-tuner-cv-regression-stratified", &fixed).is_empty());
 }
+
+#[test]
+fn optuna_search_cv_nonpositive_max_iter_rewrites_zero_and_negative() {
+    let source = r"from optuna_integration import OptunaSearchCV
+
+def run(est, dists):
+    a = OptunaSearchCV(est, dists, max_iter=0)
+    b = OptunaSearchCV(est, dists, max_iter=-5)
+    ok = OptunaSearchCV(est, dists, max_iter=200)
+    return a, b, ok
+";
+    let diags = check("optuna-search-cv-nonpositive-max-iter", source);
+    assert_eq!(diags.len(), 2);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 2);
+    assert!(fixed.contains("a = OptunaSearchCV(est, dists, max_iter=100)"));
+    assert!(fixed.contains("b = OptunaSearchCV(est, dists, max_iter=100)"));
+    assert!(check("optuna-search-cv-nonpositive-max-iter", &fixed).is_empty());
+}
