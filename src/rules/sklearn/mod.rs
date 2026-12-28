@@ -3,6 +3,7 @@ mod auc_from_labels;
 mod column_transformer_removed;
 mod cross_val_on_fitted_data;
 mod cross_val_score_per_metric;
+mod deprecated_in_sklearn;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -15,6 +16,7 @@ pub const RULES: &[&RuleMeta] = &[
     &column_transformer_removed::RULE,
     &cross_val_on_fitted_data::RULE,
     &cross_val_score_per_metric::RULE,
+    &deprecated_in_sklearn::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -23,7 +25,15 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
-pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
+pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if checker.is_rule_enabled(&deprecated_in_sklearn::RULE) {
+        if let Stmt::ImportFrom(import) = stmt {
+            deprecated_in_sklearn::check_import(checker, import);
+        } else {
+            ruff_python_ast::visitor::walk_stmt(&mut Deprecations(checker), stmt);
+        }
+    }
+}
 
 #[inline]
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
@@ -150,4 +160,34 @@ fn import_member(
             .then_some(None.into_iter());
     }
     Some(crate::edits::ensure_from_import(checker, module, name).into_iter())
+}
+
+// Import and expression deprecations share the statement hook. Nested suites are
+// dispatched by Checker in their own scope.
+struct Deprecations<'c, 'a>(&'c mut Checker<'a>);
+impl<'a> ruff_python_ast::visitor::Visitor<'a> for Deprecations<'_, 'a> {
+    fn visit_stmt(&mut self, _: &'a Stmt) {}
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        deprecated_in_sklearn::check(self.0, expr);
+        ruff_python_ast::visitor::walk_expr(self, expr);
+    }
+}
+
+fn has_unpacking(call: &ExprCall) -> bool {
+    call.arguments.keywords.iter().any(|k| k.arg.is_none())
+}
+
+fn has_trivia(checker: &Checker<'_>, call: &ExprCall) -> bool {
+    use ruff_text_size::Ranged;
+    let args = &call.arguments;
+    checker.indexer().comment_ranges().intersects(args.range())
+        || checker
+            .indexer()
+            .continuation_line_starts()
+            .iter()
+            .any(|&start| {
+                start < args.end()
+                    && checker.locator().line_index(start)
+                        >= checker.locator().line_index(args.start())
+            })
 }

@@ -172,3 +172,80 @@ e = score(m, X, y, cv=j)
         ["score(m, X, y, scoring='recall')", "score(m, X, y, cv=k)"]
     );
 }
+
+#[test]
+fn deprecated_models_and_criteria() {
+    let source = r#"
+from sklearn.linear_model import LogisticRegression
+from sklearn.svm import SVC
+from sklearn.tree import DecisionTreeRegressor
+model = LogisticRegression(penalty="l1", solver="liblinear", n_jobs=-1)
+svm = SVC(probability=True, random_state=0).fit(X_train, y_train)
+tree = DecisionTreeRegressor(criterion="friedman_mse", random_state=0)
+"#;
+    let output = fixed("deprecated-in-sklearn", source);
+    assert!(output.contains("from sklearn.calibration import CalibratedClassifierCV"));
+    assert!(
+        output.contains(
+            r#"model = LogisticRegression(l1_ratio=1, solver="liblinear")
+svm = CalibratedClassifierCV(SVC(), ensemble=False).fit(X_train, y_train)
+tree = DecisionTreeRegressor(criterion="squared_error", random_state=0)"#
+        ),
+        "{output}"
+    );
+}
+
+#[test]
+fn deprecated_dynamic_and_compatibility_variants() {
+    let source = "
+import sklearn.svm as svm
+from sklearn.linear_model import PassiveAggressiveRegressor, PassiveAggressiveClassifier, enet_path
+import sklearn.utils.extmath
+svm.SVC(probability=flag)
+if sklearn_version < limit:
+    svm.SVC(probability=True)
+try:
+    svm.NuSVC(probability=flag)
+except (TypeError, ValueError):
+    pass
+PassiveAggressiveClassifier(C=2)
+PassiveAggressiveRegressor(loss='epsilon_insensitive')
+enet_path(X, y, n_alphas=3, # comment
+          alphas=None)
+sklearn.utils.extmath.stable_cumsum(values)
+";
+    let rule = "deprecated-in-sklearn";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "svm.SVC(probability=flag)",
+            "PassiveAggressiveClassifier(C=2)",
+            "PassiveAggressiveRegressor(loss='epsilon_insensitive')",
+            "n_alphas=3",
+            "sklearn.utils.extmath.stable_cumsum(values)"
+        ]
+    );
+    assert_eq!(fixed(rule, source), source);
+}
+
+#[test]
+fn version_sensitive_replacements_require_unsafe_fixes() {
+    let source = "
+from sklearn.manifold import MDS
+from sklearn.linear_model import LogisticRegression, lasso_path
+MDS(dissimilarity='precomputed')
+LogisticRegression(penalty=None)
+lasso_path(X, y, n_alphas=5, alphas=None)
+";
+    let rule = "deprecated-in-sklearn";
+    let result = xpx::check_source(source, Path::new("sample.py"), &rule_set(rule));
+    assert_eq!(
+        xpx::diagnostic::apply_fixes(source, &result.diagnostics, false).0,
+        source
+    );
+    let output = fixed(rule, source);
+    assert!(output.contains("MDS(metric='precomputed', init=\"random\")"));
+    assert!(output.contains("import numpy as np"));
+    assert!(output.contains("LogisticRegression(C=np.inf)"));
+    assert!(output.contains("lasso_path(X, y, alphas=5)"));
+}
