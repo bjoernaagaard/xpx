@@ -4349,3 +4349,68 @@ fn mixed_offsets_without_utc() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn multiindex_from_tuples() {
+    let rule = "multiindex-from-tuples";
+    let arrays = "Pass the columns to pd.MultiIndex.from_arrays([...]).";
+    let product = "Pass the iterables to pd.MultiIndex.from_product([...]).";
+    let pairs = "Pass the two iterables to pd.MultiIndex.from_product([keys, range(3)]).";
+    for (before, after, message) in [
+        (
+            r#"index = pd.MultiIndex.from_tuples(list(zip(df["region"], df["year"])), names=["region", "year"])"#,
+            r#"index = pd.MultiIndex.from_arrays([df["region"], df["year"]], names=["region", "year"])"#,
+            arrays,
+        ),
+        (
+            "pd.MultiIndex.from_tuples(zip(*columns, strict=True))",
+            "pd.MultiIndex.from_arrays([*columns])",
+            arrays,
+        ),
+        (
+            "import itertools\npd.MultiIndex.from_tuples(list(itertools.product(a, (b))), names=n)",
+            "import itertools\npd.MultiIndex.from_product([a, (b)], names=n)",
+            product,
+        ),
+        (
+            "from itertools import product\npd.MultiIndex.from_tuples(product(a, b))",
+            "from itertools import product\npd.MultiIndex.from_product([a, b])",
+            product,
+        ),
+        (
+            "pd.MultiIndex.from_tuples([(k, n) for k in keys for n in range(3)], names=n)",
+            "pd.MultiIndex.from_product([keys, range(3)], names=n)",
+            pairs,
+        ),
+        (
+            "pd.MultiIndex.from_tuples([(k, n) for k in keys for n in range(3)])",
+            "pd.MultiIndex.from_product([keys, range(3)])",
+            pairs,
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        "pd.MultiIndex.from_tuples(zip(a, b, strict=strict))",
+        "pd.MultiIndex.from_tuples(zip(a for a in b))",
+        "pd.MultiIndex.from_tuples(zip(\n    a,  # first\n    b))",
+        "pd.MultiIndex.from_tuples(zip())",
+        // `from_arrays` and `from_product` refuse a text.
+        r#"pd.MultiIndex.from_tuples(zip("ab", values))"#,
+        r#"pd.MultiIndex.from_tuples([(k, n) for k in "ab" for n in numbers])"#,
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"pd.MultiIndex.from_tuples([("a", 1), ("b", 2)])"#,
+        "pd.MultiIndex.from_tuples(pairs)",
+        "import itertools\npd.MultiIndex.from_tuples(itertools.product(a, repeat=2))",
+        "pd.MultiIndex.from_tuples([(n, k) for k in keys for n in numbers])",
+        "pd.MultiIndex.from_tuples([(k, n) for k in keys for n in table[k]])",
+        "pd.MultiIndex.from_tuples([(k, n) for k in keys for n in numbers if n])",
+        "zip = other\npd.MultiIndex.from_tuples(zip(a, b))",
+        "Other.MultiIndex.from_tuples(zip(a, b))",
+    ] {
+        assert_clean(rule, line);
+    }
+}
