@@ -8,6 +8,7 @@ pub mod deprecated_in_sklego;
 pub mod dict_mapper_not_int;
 pub mod estimator_transformer_proba;
 pub mod group_time_series_split_folds;
+pub mod grouped_shrinkage_arguments;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::{Arguments, token::TokenKind};
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
@@ -28,6 +29,7 @@ pub const RULES: &[&RuleMeta] = &[
     &dict_mapper_not_int::RULE,
     &estimator_transformer_proba::RULE,
     &group_time_series_split_folds::RULE,
+    &grouped_shrinkage_arguments::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -94,6 +96,16 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
         "GroupTimeSeriesSplit" if checker.is_rule_enabled(&group_time_series_split_folds::RULE) => {
             group_time_series_split_folds::check(checker, call);
+        }
+        "GroupedClassifier"
+        | "GroupedPredictor"
+        | "GroupedRegressor"
+        | "HierarchicalPredictor"
+        | "HierarchicalRegressor"
+        | "HierarchicalClassifier"
+            if checker.is_rule_enabled(&grouped_shrinkage_arguments::RULE) =>
+        {
+            grouped_shrinkage_arguments::check(checker, call, name);
         }
         _ => {}
     }

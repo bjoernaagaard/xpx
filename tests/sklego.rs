@@ -237,3 +237,22 @@ fn group_time_series_split_folds() {
             .replace("Split(10)", "Split(5)")
     );
 }
+
+#[test]
+fn grouped_shrinkage_arguments() {
+    let rule = "grouped-shrinkage-arguments";
+    let source = r#"from sklego.meta import GroupedClassifier, GroupedRegressor
+GroupedClassifier(est, groups=["shop"], shrinkage="relative")
+GroupedClassifier(est, groups=g, mystery=1)
+GroupedRegressor(est, groups=g, shrinkage="constant", alpha=0.1)
+GroupedRegressor(est, groups=g, shrinkage="constant", **options)
+GroupedRegressor(est, groups=g, shrinkage="min_n_obs")
+GroupedRegressor(est, groups=g, min_n_obs=20, alpha=.5)
+"#;
+    assert_eq!(marked(rule, source).len(), 6);
+    let after = fixed(rule, source);
+    assert!(after.contains(r#"GroupedClassifier(est, groups=["shop"])"#));
+    assert!(after.contains(r#"shrinkage_kwargs={"alpha": 0.1}"#));
+    assert!(after.contains(r#"shrinkage_kwargs={"min_n_obs": 20, "alpha": .5}"#));
+    assert_eq!(marked(rule, &after).len(), 2);
+}
