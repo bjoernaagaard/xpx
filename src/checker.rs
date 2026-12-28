@@ -5,6 +5,7 @@ use ruff_diagnostics::Fix;
 use ruff_python_ast::token::Tokens;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Comprehension, Expr, ModModule, Stmt};
+use ruff_python_codegen::Stylist;
 use ruff_python_index::Indexer;
 use ruff_python_semantic::{BindingId, BindingKind, Imported, ScopeId, ScopeKind, SemanticModel};
 use ruff_source_file::LineIndex;
@@ -20,8 +21,10 @@ pub struct Checker<'a> {
     source: &'a str,
     tokens: &'a Tokens,
     path: &'a Path,
+    module_body: &'a [Stmt],
     locator: OnceCell<LineIndex>,
     indexer: OnceCell<Indexer>,
+    stylist: OnceCell<Stylist<'a>>,
     semantic: SemanticModel<'a>,
     scope_for_range: FxHashMap<TextRange, ScopeId>,
     non_assign_names: FxHashSet<&'a str>,
@@ -52,8 +55,10 @@ impl<'a> Checker<'a> {
             source,
             tokens,
             path,
+            module_body: &module.body,
             locator: OnceCell::new(),
             indexer: OnceCell::new(),
+            stylist: OnceCell::new(),
             semantic: build.semantic,
             scope_for_range: build.scope_for_range,
             non_assign_names: build.non_assign_names,
@@ -83,6 +88,22 @@ impl<'a> Checker<'a> {
     #[must_use]
     pub fn tokens(&self) -> &'a Tokens {
         self.tokens
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &'a Path {
+        self.path
+    }
+
+    #[must_use]
+    pub fn module_body(&self) -> &'a [Stmt] {
+        self.module_body
+    }
+
+    #[must_use]
+    pub fn stylist(&self) -> &Stylist<'a> {
+        self.stylist
+            .get_or_init(|| Stylist::from_tokens(self.tokens, self.source))
     }
 
     #[must_use]
@@ -178,7 +199,7 @@ impl<'a> Checker<'a> {
         {
             return false;
         }
-        let mut saw_any = false;
+        let mut expected_qname: Option<Vec<&str>> = None;
         for candidate_id in self.semantic.scopes[owning_scope].get_all(head.id.as_str()) {
             let b = self.semantic.binding(candidate_id);
             if matches!(b.kind, BindingKind::Annotation) {
@@ -191,12 +212,25 @@ impl<'a> Checker<'a> {
                 return false;
             };
             let qname = import.qualified_name();
-            if qname.segments().first() != Some(&root_module) {
+            let segments = qname.segments();
+            if segments.first() != Some(&root_module) {
                 return false;
             }
-            saw_any = true;
+            // `import a.b` binds `a` to the top-level package `a`, matching `import a` or `import a.c`.
+            let effective = if matches!(b.kind, BindingKind::SubmoduleImport(_)) {
+                &segments[..1]
+            } else {
+                segments
+            };
+            if let Some(ref prev) = expected_qname {
+                if prev.as_slice() != effective {
+                    return false;
+                }
+            } else {
+                expected_qname = Some(effective.to_vec());
+            }
         }
-        saw_any
+        expected_qname.is_some()
     }
 
     /// Returns `true` if `expr` is a variable whose resolved binding scope binds it solely via

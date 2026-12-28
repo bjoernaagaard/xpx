@@ -162,6 +162,7 @@ fn format_pretty<S: BuildHasher>(
             Severity::Error => Level::ERROR,
             Severity::Warning => Level::WARNING,
             Severity::Info => Level::INFO,
+            Severity::Hint => Level::HELP,
         };
         let title = format!("[{}] {}", diag.rule.id, diag.message);
         let start = diag.range.start().to_usize();
@@ -264,6 +265,23 @@ fn check_against_sorted(sorted: &[Edit], candidate: &Edit) -> (bool, bool) {
     (false, false)
 }
 
+fn intra_fix_edits_overlap(a: &Edit, b: &Edit) -> bool {
+    if a.range().is_empty() && b.range().is_empty() {
+        return false;
+    }
+    if a.range().is_empty() {
+        return b.start() < a.start() && a.start() < b.end();
+    }
+    if b.range().is_empty() {
+        return a.start() < b.start() && b.start() < a.end();
+    }
+    a.start() < b.end() && b.start() < a.end()
+}
+
+/// Isolation group shared by import-aliasing rewrites and fixes that reference an existing
+/// non-canonical import alias, preventing both from applying in the same pass.
+pub(crate) const IMPORT_ALIAS_ISOLATION_GROUP: u32 = 0x494D_5041;
+
 /// Apply one conflict-free pass of eligible fixes in O(N) forward order, respecting
 /// [`Fix::isolation`] and deduplicating identical edits.
 #[must_use]
@@ -305,6 +323,13 @@ pub fn apply_fixes(
                 break;
             }
             if !duplicate {
+                if to_insert
+                    .iter()
+                    .any(|prev| intra_fix_edits_overlap(prev, candidate))
+                {
+                    has_conflict = true;
+                    break;
+                }
                 to_insert.push(candidate);
             }
         }

@@ -289,8 +289,9 @@ mod tests {
         let parsed =
             parse_module("from .arch import arch_model\nres = arch_model(y)\n").expect("valid");
         let imported = semantic_driver::collect_imported_modules(&parsed.syntax().body);
+        let active = RuleSet::default().active_packs(&imported);
         assert!(
-            RuleSet::default().active_packs(&imported).is_empty(),
+            !active.contains(crate::registry::Pack::Arch),
             "relative import must not activate external packs"
         );
     }

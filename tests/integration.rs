@@ -5,6 +5,17 @@ use std::process::Command;
 use xpx::diagnostic::apply_fixes;
 use xpx::registry::RuleSet;
 
+fn baseline_rule_set() -> RuleSet {
+    RuleSet::from_selectors(
+        &[
+            "arch/reindex-is-default".to_string(),
+            "pandas/apply-pd-series".to_string(),
+        ],
+        &[],
+    )
+    .expect("baseline rule selectors must be valid")
+}
+
 #[test]
 fn arch_reindex_is_default_handles_fit_fix_and_safe_edits() {
     let source = "\
@@ -20,7 +31,8 @@ def run(y):
     return a, b, c
 ";
 
-    let result = xpx::check_source(source, Path::new("sample.py"), &RuleSet::default());
+    let rule_set = baseline_rule_set();
+    let result = xpx::check_source(source, Path::new("sample.py"), &rule_set);
     assert!(result.syntax_error.is_none());
     let lines: Vec<usize> = result
         .diagnostics
@@ -31,7 +43,7 @@ def run(y):
 
     let (fixed, count) = apply_fixes(source, &result.diagnostics, false);
     assert_eq!(count, 2);
-    let after = xpx::check_source(&fixed, Path::new("sample.py"), &RuleSet::default());
+    let after = xpx::check_source(&fixed, Path::new("sample.py"), &rule_set);
     assert!(after.syntax_error.is_none());
     assert!(after.diagnostics.is_empty());
 }
@@ -77,7 +89,7 @@ fn semantic_scoping_blocks_false_positives_across_edge_cases() {
         "import pandas as pd\ndef f(df, xs):\n    return [df['a'].apply(pd.Series) for pd in xs]\n",
     ];
 
-    let rule_set = RuleSet::default();
+    let rule_set = baseline_rule_set();
     for (idx, src) in cases.iter().enumerate() {
         let result = xpx::check_source(src, Path::new("case.py"), &rule_set);
         assert!(result.syntax_error.is_none(), "case {idx} syntax error");
@@ -97,28 +109,29 @@ def run(df):
 
 import pandas as pd
 ";
-    let result = xpx::check_source(source, Path::new("late_import.py"), &RuleSet::default());
+    let result = xpx::check_source(source, Path::new("late_import.py"), &baseline_rule_set());
     assert_eq!(result.diagnostics.len(), 1);
     assert_eq!(result.diagnostics[0].rule.id, "pandas/apply-pd-series");
 }
 
 #[test]
 fn pandas_apply_pd_series_preserves_alias_and_guards_unsafe_fixes() {
+    let rule_set = baseline_rule_set();
     let aliased = "import pandas as p\ndef f(df):\n    return df[\"pair\"].apply(p.Series)\n";
-    let res = xpx::check_source(aliased, Path::new("aliased.py"), &RuleSet::default());
+    let res = xpx::check_source(aliased, Path::new("aliased.py"), &rule_set);
     assert_eq!(res.diagnostics.len(), 1);
     let (fixed, count) = apply_fixes(aliased, &res.diagnostics, true);
     assert_eq!(count, 1);
     assert!(fixed.contains("p.DataFrame("));
 
     let direct = "from pandas import Series\ndef f(df):\n    return df[\"pair\"].apply(Series)\n";
-    let res2 = xpx::check_source(direct, Path::new("direct.py"), &RuleSet::default());
+    let res2 = xpx::check_source(direct, Path::new("direct.py"), &rule_set);
     assert_eq!(res2.diagnostics.len(), 1);
     assert!(res2.diagnostics[0].fix.is_none());
 
     let side_effect =
         "import pandas as pd\ndef f(frames):\n    return next(frames)[\"pair\"].apply(pd.Series)\n";
-    let res3 = xpx::check_source(side_effect, Path::new("se.py"), &RuleSet::default());
+    let res3 = xpx::check_source(side_effect, Path::new("se.py"), &rule_set);
     assert_eq!(res3.diagnostics.len(), 1);
     assert!(
         res3.diagnostics[0].fix.is_none(),

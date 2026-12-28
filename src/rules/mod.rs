@@ -1,24 +1,217 @@
 pub mod arch;
+pub mod category_encoders;
+pub mod cvxpy;
+pub mod dspy;
+pub mod effector;
+pub mod feature_engine;
+pub mod feature_engineering;
+pub mod fippy;
+pub mod glum;
+pub mod hamilton;
+pub mod interpret;
+pub mod lightgbm;
+pub mod linearmodels;
+pub mod mapie;
+pub mod model_diagnostics;
+pub mod numpy;
+pub mod optbinning;
+pub mod optuna;
+pub mod optuna_integration;
 pub mod pandas;
+pub mod plotly;
+pub mod polars;
+pub mod pymc;
+pub mod pymoo;
+pub mod python;
+pub mod quantile_forest;
+pub mod scipy;
+pub mod shap;
+pub mod skfolio;
+pub mod sklearn;
+pub mod sklego;
+pub mod skore;
+pub mod skrub;
+pub mod time_series;
+pub mod tslearn;
+pub mod venn_abers;
+pub mod xgboost;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::Pack;
 
-pub fn check_module(_checker: &mut Checker<'_>, _module: &ModModule) {}
+macro_rules! define_hook_dispatch {
+    ($hook:ident, $node_ty:ty, $g1:ident, $g2:ident, $g3:ident, $g4:ident) => {
+        pub fn $hook<'a>(checker: &mut Checker<'a>, node: &'a $node_ty) {
+            $g1(checker, node);
+            $g2(checker, node);
+            $g3(checker, node);
+            $g4(checker, node);
+        }
 
-pub fn check_stmt(_checker: &mut Checker<'_>, _stmt: &Stmt) {}
+        fn $g1<'a>(checker: &mut Checker<'a>, node: &'a $node_ty) {
+            if checker.is_pack_active(Pack::Arch) {
+                arch::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::CategoryEncoders) {
+                category_encoders::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Cvxpy) {
+                cvxpy::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Dspy) {
+                dspy::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Effector) {
+                effector::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::FeatureEngineering) {
+                feature_engineering::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::FeatureEngine) {
+                feature_engine::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Fippy) {
+                fippy::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Glum) {
+                glum::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Hamilton) {
+                hamilton::$hook(checker, node);
+            }
+        }
 
-pub fn check_expr(_checker: &mut Checker<'_>, _expr: &Expr) {}
+        fn $g2<'a>(checker: &mut Checker<'a>, node: &'a $node_ty) {
+            if checker.is_pack_active(Pack::Interpret) {
+                interpret::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Lightgbm) {
+                lightgbm::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Linearmodels) {
+                linearmodels::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Mapie) {
+                mapie::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::ModelDiagnostics) {
+                model_diagnostics::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Numpy) {
+                numpy::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Optbinning) {
+                optbinning::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Optuna) {
+                optuna::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::OptunaIntegration) {
+                optuna_integration::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Pandas) {
+                pandas::$hook(checker, node);
+            }
+        }
 
-pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if checker.is_pack_active(Pack::Arch) {
-        arch::check_call(checker, call);
-    }
-    if checker.is_pack_active(Pack::Pandas) {
-        pandas::check_call(checker, call);
-    }
+        fn $g3<'a>(checker: &mut Checker<'a>, node: &'a $node_ty) {
+            if checker.is_pack_active(Pack::Plotly) {
+                plotly::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Polars) {
+                polars::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Pymc) {
+                pymc::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Pymoo) {
+                pymoo::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Python) {
+                python::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::QuantileForest) {
+                quantile_forest::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Scipy) {
+                scipy::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Shap) {
+                shap::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Skfolio) {
+                skfolio::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Sklearn) {
+                sklearn::$hook(checker, node);
+            }
+        }
+
+        fn $g4<'a>(checker: &mut Checker<'a>, node: &'a $node_ty) {
+            if checker.is_pack_active(Pack::Sklego) {
+                sklego::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Skore) {
+                skore::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Skrub) {
+                skrub::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::TimeSeries) {
+                time_series::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Tslearn) {
+                tslearn::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::VennAbers) {
+                venn_abers::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Xgboost) {
+                xgboost::$hook(checker, node);
+            }
+        }
+    };
 }
 
-pub fn check_attribute(_checker: &mut Checker<'_>, _attr: &ExprAttribute) {}
+define_hook_dispatch!(
+    check_module,
+    ModModule,
+    check_module_g1,
+    check_module_g2,
+    check_module_g3,
+    check_module_g4
+);
+define_hook_dispatch!(
+    check_stmt,
+    Stmt,
+    check_stmt_g1,
+    check_stmt_g2,
+    check_stmt_g3,
+    check_stmt_g4
+);
+define_hook_dispatch!(
+    check_expr,
+    Expr,
+    check_expr_g1,
+    check_expr_g2,
+    check_expr_g3,
+    check_expr_g4
+);
+define_hook_dispatch!(
+    check_call,
+    ExprCall,
+    check_call_g1,
+    check_call_g2,
+    check_call_g3,
+    check_call_g4
+);
+define_hook_dispatch!(
+    check_attribute,
+    ExprAttribute,
+    check_attribute_g1,
+    check_attribute_g2,
+    check_attribute_g3,
+    check_attribute_g4
+);

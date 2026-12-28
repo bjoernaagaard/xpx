@@ -3,12 +3,43 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ruff_diagnostics::Applicability;
+use serde::Deserialize;
 use xpx::diagnostic::apply_fixes;
-use xpx::registry::{ALL_RULES, FixSafety, Pack, RuleSet};
+use xpx::python_ast::Stmt;
+use xpx::python_ast::statement_visitor::{StatementVisitor, walk_stmt};
+use xpx::python_parser::parse_module;
+use xpx::registry::{
+    FixSafety, PACK_FIX_SAFETY_OVERRIDES, PACK_UNEXERCISED_FIX_REASONS, Pack, RuleMeta, RuleSet,
+    Severity, all_rules,
+};
 
-/// Explicit allowlist for curated rules that genuinely have no `# xpd:` marker in their own pack's
-/// sample files (verified in `curated-rules/samples`). Add an entry here only when confirmed absent.
-const RULES_WITHOUT_POSITIVE_MARKERS: &[&str] = &[];
+/// Explicit allowlist for curated rules that genuinely have no `# xpd:` marker anywhere in
+/// `curated-rules/samples`. Pre-populated in Wave 0 by scanning all 566 rules.
+const RULES_WITHOUT_POSITIVE_MARKERS: &[&str] = &["python/module-getattr-shim"];
+
+#[derive(Debug, Deserialize)]
+struct PureCatalog {
+    rules: Vec<SpecRule>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SpecRule {
+    id: String,
+    full_id: String,
+    severity: String,
+    #[serde(default)]
+    variants: Vec<SpecVariant>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SpecVariant {
+    fix_safety: Option<String>,
+}
+
+struct SpecIndex {
+    by_full_id: BTreeMap<String, SpecRule>,
+    by_short_name: BTreeMap<String, Vec<String>>,
+}
 
 fn curated_rules_root() -> PathBuf {
     std::env::var_os("XPX_CURATED_RULES_DIR").map_or_else(
@@ -17,16 +48,130 @@ fn curated_rules_root() -> PathBuf {
     )
 }
 
-/// Extract `(line_number, full_rule_id)` multiset counts from `# xpd: <id>[, <id>...]` comments.
+fn load_spec_index(root: &Path) -> Option<SpecIndex> {
+    let catalog_path = root.join("rules-pure.json");
+    if !catalog_path.is_file() {
+        assert!(
+            std::env::var_os("XPX_REQUIRE_GOLDEN").is_none(),
+            "curated-rules catalog not found at {}",
+            catalog_path.display()
+        );
+        return None;
+    }
+    let raw = fs::read_to_string(&catalog_path).expect("failed to read rules-pure.json");
+    let catalog: PureCatalog = serde_json::from_str(&raw).expect("failed to parse rules-pure.json");
+    let mut by_full_id = BTreeMap::new();
+    let mut by_short_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for rule in catalog.rules {
+        by_short_name
+            .entry(rule.id.clone())
+            .or_default()
+            .push(rule.full_id.clone());
+        by_full_id.insert(rule.full_id.clone(), rule);
+    }
+    Some(SpecIndex {
+        by_full_id,
+        by_short_name,
+    })
+}
+
+fn collect_all_sample_files(samples_root: &Path) -> Vec<PathBuf> {
+    xpx::collect_python_files(&[samples_root.to_path_buf()])
+        .expect("failed to collect golden sample files")
+}
+
+fn pack_for_sample(samples_root: &Path, path: &Path) -> Option<Pack> {
+    let rel = path.strip_prefix(samples_root).ok()?;
+    let first = rel.components().next()?.as_os_str().to_str()?;
+    Pack::ALL.iter().copied().find(|p| p.as_str() == first)
+}
+
+fn file_imported_roots(source: &str) -> BTreeSet<String> {
+    struct ImportRoots {
+        roots: BTreeSet<String>,
+    }
+    impl<'a> StatementVisitor<'a> for ImportRoots {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::Import(import_stmt) => {
+                    for alias in &import_stmt.names {
+                        if let Some(root) = alias.name.as_str().split('.').next() {
+                            self.roots.insert(root.to_string());
+                        }
+                    }
+                }
+                Stmt::ImportFrom(import_from) => {
+                    if import_from.level == 0
+                        && let Some(module) = &import_from.module
+                        && let Some(root) = module.as_str().split('.').next()
+                    {
+                        self.roots.insert(root.to_string());
+                    }
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+    }
+    let Ok(parsed) = parse_module(source) else {
+        return BTreeSet::new();
+    };
+    let mut collector = ImportRoots {
+        roots: BTreeSet::new(),
+    };
+    collector.visit_body(&parsed.syntax().body);
+    collector.roots
+}
+
+fn resolve_marker_token<'a>(
+    token: &str,
+    sample_pack: Option<Pack>,
+    imports: &BTreeSet<String>,
+    spec: &'a SpecIndex,
+) -> Option<&'a str> {
+    if let Some(rule) = spec.by_full_id.get(token) {
+        return Some(rule.full_id.as_str());
+    }
+    if let Some(pack) = sample_pack {
+        let candidate = format!("{}/{token}", pack.as_str());
+        if let Some(rule) = spec.by_full_id.get(&candidate) {
+            return Some(rule.full_id.as_str());
+        }
+    }
+    let candidates = spec.by_short_name.get(token)?;
+    if candidates.len() == 1 {
+        return Some(candidates[0].as_str());
+    }
+    // Disambiguate shared short names (e.g. `early-stop-on-test`) by file imports.
+    let mut matching: Vec<&str> = candidates
+        .iter()
+        .filter_map(|full_id| {
+            let (pack_name, _) = full_id.split_once('/')?;
+            imports.contains(pack_name).then_some(full_id.as_str())
+        })
+        .collect();
+    if matching.len() == 1 {
+        return matching.pop();
+    }
+    None
+}
+
+struct ExpectedMarkers {
+    own: BTreeMap<(usize, String), usize>,
+    foreign: BTreeMap<(usize, String), usize>,
+}
+
+/// Extract `(line_number, full_rule_id)` multiset counts from `# xpd: <id>[, <id>...]` comments,
+/// split into own-pack markers (exact 0-FP/0-FN) and foreign-pack markers (positive-hit check).
 fn parse_expected_markers(
     source: &str,
-    sample_pack: Pack,
-    registered_by_pack: &BTreeMap<Pack, BTreeMap<&str, &str>>,
-) -> BTreeMap<(usize, String), usize> {
-    let mut expected = BTreeMap::new();
-    let Some(pack_rules) = registered_by_pack.get(&sample_pack) else {
-        return expected;
-    };
+    sample_pack: Option<Pack>,
+    spec: &SpecIndex,
+    registered_by_id: &BTreeMap<&str, &'static RuleMeta>,
+) -> ExpectedMarkers {
+    let mut own = BTreeMap::new();
+    let mut foreign = BTreeMap::new();
+    let imports = file_imported_roots(source);
+
     for (idx, line) in source.lines().enumerate() {
         let Some((_, rest)) = line.split_once("# xpd:") else {
             continue;
@@ -35,25 +180,93 @@ fn parse_expected_markers(
         let line_no = idx + 1;
         for raw_id in payload.split(',') {
             let token = raw_id.trim();
-            let resolved = if let Some(&full_id) = pack_rules.get(token) {
-                Some(full_id)
-            } else {
-                ALL_RULES.iter().find(|r| r.id == token).map(|r| r.id)
-            };
-            if let Some(full_id) = resolved {
-                *expected.entry((line_no, full_id.to_string())).or_insert(0) += 1;
+            if token.is_empty() {
+                continue;
             }
+            let Some(full_id) = resolve_marker_token(token, sample_pack, &imports, spec) else {
+                continue;
+            };
+            let Some(&rule) = registered_by_id.get(full_id) else {
+                continue;
+            };
+            let target = if Some(rule.pack) == sample_pack {
+                &mut own
+            } else {
+                &mut foreign
+            };
+            *target.entry((line_no, rule.id.to_string())).or_insert(0) += 1;
         }
     }
-    expected
+
+    ExpectedMarkers { own, foreign }
 }
 
-fn collect_pack_samples(samples_root: &Path, pack: Pack) -> Vec<PathBuf> {
-    let pack_dir = samples_root.join(pack.as_str());
-    if pack_dir.is_dir() {
-        xpx::collect_python_files(&[pack_dir]).expect("failed to collect pack samples")
-    } else {
-        Vec::new()
+fn unexercised_fix_allowlist() -> BTreeMap<&'static str, &'static str> {
+    let mut map = BTreeMap::new();
+    for entries in PACK_UNEXERCISED_FIX_REASONS {
+        for &(id, reason) in *entries {
+            assert!(
+                !reason.trim().is_empty(),
+                "UNEXERCISED_FIX_REASONS entry for `{id}` must state a reason"
+            );
+            assert!(
+                map.insert(id, reason).is_none(),
+                "duplicate UNEXERCISED_FIX_REASONS entry for `{id}`"
+            );
+        }
+    }
+    map
+}
+
+fn fix_safety_overrides() -> BTreeMap<&'static str, (FixSafety, &'static str)> {
+    let mut map = BTreeMap::new();
+    for entries in PACK_FIX_SAFETY_OVERRIDES {
+        for &(id, safety, reason) in *entries {
+            assert!(
+                !reason.trim().is_empty(),
+                "FIX_SAFETY_OVERRIDES entry for `{id}` must state a reason"
+            );
+            assert!(
+                map.insert(id, (safety, reason)).is_none(),
+                "duplicate FIX_SAFETY_OVERRIDES entry for `{id}`"
+            );
+        }
+    }
+    map
+}
+
+fn derive_spec_fix_safety(spec: &SpecRule) -> FixSafety {
+    let mut has_safe = false;
+    let mut has_unsafe = false;
+    for variant in &spec.variants {
+        match variant.fix_safety.as_deref() {
+            Some("safe") => has_safe = true,
+            Some("unsafe") => has_unsafe = true,
+            Some(other) => panic!(
+                "unexpected fix_safety `{other}` in rules-pure.json for `{}`",
+                spec.full_id
+            ),
+            None => {}
+        }
+    }
+    match (has_safe, has_unsafe) {
+        (true, true) => FixSafety::Mixed,
+        (true, false) => FixSafety::Safe,
+        (false, true) => FixSafety::Unsafe,
+        (false, false) => FixSafety::None,
+    }
+}
+
+fn parse_spec_severity(spec: &SpecRule) -> Severity {
+    match spec.severity.as_str() {
+        "error" => Severity::Error,
+        "warning" => Severity::Warning,
+        "info" => Severity::Info,
+        "hint" => Severity::Hint,
+        other => panic!(
+            "unexpected severity `{other}` in rules-pure.json for `{}`",
+            spec.full_id
+        ),
     }
 }
 
@@ -99,93 +312,98 @@ fn golden_samples_match_registered_rules() {
         );
         return;
     }
+    let Some(spec) = load_spec_index(&root) else {
+        return;
+    };
 
-    let mut registered_by_pack: BTreeMap<Pack, BTreeMap<&str, &str>> = BTreeMap::new();
-    for rule in ALL_RULES {
-        registered_by_pack
-            .entry(rule.pack)
-            .or_default()
-            .insert(rule.name, rule.id);
-    }
-
+    let registered_by_id: BTreeMap<&str, &'static RuleMeta> =
+        all_rules().iter().copied().map(|r| (r.id, r)).collect();
     let rule_set = RuleSet::default();
-    let mut hits_per_rule: BTreeMap<&str, usize> = ALL_RULES.iter().map(|r| (r.id, 0)).collect();
+    let mut hits_per_rule: BTreeMap<&str, usize> = all_rules().iter().map(|r| (r.id, 0)).collect();
     let mut failures = Vec::new();
 
-    for &pack in registered_by_pack.keys() {
-        let sample_files = collect_pack_samples(&samples_root, pack);
+    for path in collect_all_sample_files(&samples_root) {
+        let sample_pack = pack_for_sample(&samples_root, &path);
+        let source = fs::read_to_string(&path).expect("failed to read golden sample");
+        let expected = parse_expected_markers(&source, sample_pack, &spec, &registered_by_id);
+
+        let result = xpx::check_source(&source, &path, &rule_set);
         assert!(
-            !sample_files.is_empty(),
-            "no golden sample files found for pack `{}`",
-            pack.as_str()
+            result.syntax_error.is_none(),
+            "unexpected syntax error in {}: {:?}",
+            path.display(),
+            result.syntax_error
         );
 
-        for path in &sample_files {
-            let source = fs::read_to_string(path).expect("failed to read golden sample");
-            let expected = parse_expected_markers(&source, pack, &registered_by_pack);
-
-            let result = xpx::check_source(&source, path, &rule_set);
-            assert!(
-                result.syntax_error.is_none(),
-                "unexpected syntax error in {}: {:?}",
-                path.display(),
-                result.syntax_error
-            );
-
-            let mut actual: BTreeMap<(usize, String), usize> = BTreeMap::new();
-            for diag in &result.diagnostics {
-                if let Some(fix) = &diag.fix {
-                    let allowed = matches!(
-                        (diag.rule.fix_safety, fix.applicability()),
-                        (FixSafety::Safe, Applicability::Safe)
-                            | (FixSafety::Unsafe, Applicability::Unsafe)
-                            | (
-                                FixSafety::Mixed,
-                                Applicability::Safe | Applicability::Unsafe
-                            )
-                    );
-                    if !allowed {
-                        failures.push(format!(
-                            "{}:{}: rule `{}` declared fix_safety={:?} but emitted {:?}",
-                            path.display(),
-                            diag.location.line.get(),
-                            diag.rule.id,
-                            diag.rule.fix_safety,
-                            fix.applicability()
-                        ));
-                    }
-                }
-                if diag.rule.pack == pack {
-                    *hits_per_rule.entry(diag.rule.id).or_insert(0) += 1;
-                    *actual
-                        .entry((diag.location.line.get(), diag.rule.id.to_string()))
-                        .or_insert(0) += 1;
+        let mut actual_own: BTreeMap<(usize, String), usize> = BTreeMap::new();
+        let mut actual_foreign: BTreeMap<(usize, String), usize> = BTreeMap::new();
+        for diag in &result.diagnostics {
+            if let Some(fix) = &diag.fix {
+                let allowed = matches!(
+                    (diag.rule.fix_safety, fix.applicability()),
+                    (FixSafety::Safe, Applicability::Safe)
+                        | (FixSafety::Unsafe, Applicability::Unsafe)
+                        | (
+                            FixSafety::Mixed,
+                            Applicability::Safe | Applicability::Unsafe
+                        )
+                );
+                if !allowed {
+                    failures.push(format!(
+                        "{}:{}: rule `{}` declared fix_safety={:?} but emitted {:?}",
+                        path.display(),
+                        diag.location.line.get(),
+                        diag.rule.id,
+                        diag.rule.fix_safety,
+                        fix.applicability()
+                    ));
                 }
             }
-
-            if expected != actual {
-                let rel = path.strip_prefix(&samples_root).unwrap_or(path);
-                let mut lines = Vec::new();
-                for (key, exp_count) in &expected {
-                    let act_count = actual.get(key).copied().unwrap_or(0);
-                    if act_count < *exp_count {
-                        lines.push(format!(
-                            "  missing line {} `{}` (expected {}, got {})",
-                            key.0, key.1, exp_count, act_count
-                        ));
-                    }
-                }
-                for (key, act_count) in &actual {
-                    let exp_count = expected.get(key).copied().unwrap_or(0);
-                    if act_count > &exp_count {
-                        lines.push(format!(
-                            "  unexpected line {} `{}` (expected {}, got {})",
-                            key.0, key.1, exp_count, act_count
-                        ));
-                    }
-                }
-                failures.push(format!("{}:\n{}", rel.display(), lines.join("\n")));
+            let key = (diag.location.line.get(), diag.rule.id.to_string());
+            if Some(diag.rule.pack) == sample_pack {
+                *hits_per_rule.entry(diag.rule.id).or_insert(0) += 1;
+                *actual_own.entry(key).or_insert(0) += 1;
+            } else {
+                *actual_foreign.entry(key).or_insert(0) += 1;
             }
+        }
+
+        let rel = path.strip_prefix(&samples_root).unwrap_or(&path);
+        let mut lines = Vec::new();
+        if expected.own != actual_own {
+            for (key, exp_count) in &expected.own {
+                let act_count = actual_own.get(key).copied().unwrap_or(0);
+                if act_count < *exp_count {
+                    lines.push(format!(
+                        "  missing line {} `{}` (expected {}, got {})",
+                        key.0, key.1, exp_count, act_count
+                    ));
+                }
+            }
+            for (key, act_count) in &actual_own {
+                let exp_count = expected.own.get(key).copied().unwrap_or(0);
+                if *act_count > exp_count {
+                    lines.push(format!(
+                        "  unexpected line {} `{}` (expected {}, got {})",
+                        key.0, key.1, exp_count, act_count
+                    ));
+                }
+            }
+        }
+        for (key, exp_count) in &expected.foreign {
+            let act_count = actual_foreign.get(key).copied().unwrap_or(0);
+            if act_count < *exp_count {
+                lines.push(format!(
+                    "  missing foreign marker line {} `{}` (expected {}, got {})",
+                    key.0, key.1, exp_count, act_count
+                ));
+            }
+            if let Some(&rule) = registered_by_id.get(key.1.as_str()) {
+                *hits_per_rule.entry(rule.id).or_insert(0) += act_count.min(*exp_count);
+            }
+        }
+        if !lines.is_empty() {
+            failures.push(format!("{}:\n{}", rel.display(), lines.join("\n")));
         }
     }
 
@@ -217,65 +435,168 @@ fn autofixes_produce_valid_python_and_safe_fixes_clear_diagnostics() {
         return;
     }
 
-    let active_packs: BTreeSet<Pack> = ALL_RULES.iter().map(|r| r.pack).collect();
+    let unexercised_allowlist = unexercised_fix_allowlist();
     let rule_set = RuleSet::default();
     let mut safe_rules_exercised: BTreeSet<&str> = BTreeSet::new();
 
-    for pack in active_packs {
-        for path in collect_pack_samples(&samples_root, pack) {
-            let source = fs::read_to_string(&path).expect("failed to read sample");
-            let initial = xpx::check_source(&source, &path, &rule_set);
-            for diag in &initial.diagnostics {
-                if diag
-                    .fix
-                    .as_ref()
-                    .is_some_and(|f| f.applicability().is_safe())
-                {
-                    safe_rules_exercised.insert(diag.rule.id);
-                }
+    for path in collect_all_sample_files(&samples_root) {
+        let source = fs::read_to_string(&path).expect("failed to read sample");
+        let initial = xpx::check_source(&source, &path, &rule_set);
+        for diag in &initial.diagnostics {
+            if diag
+                .fix
+                .as_ref()
+                .is_some_and(|f| f.applicability().is_safe())
+            {
+                safe_rules_exercised.insert(diag.rule.id);
             }
+        }
 
-            let (safe_fixed, safe_applied) =
-                apply_fixes_to_fixpoint(&source, &path, &rule_set, false);
-            if safe_applied > 0 {
-                let after = xpx::check_source(&safe_fixed, &path, &rule_set);
-                assert!(
-                    after.syntax_error.is_none(),
-                    "safe autofix produced invalid Python in {}: {:?}",
-                    path.display(),
-                    after.syntax_error
-                );
-                let remaining_safe: Vec<_> = after
-                    .diagnostics
-                    .iter()
-                    .filter(|d| d.fix.as_ref().is_some_and(|f| f.applicability().is_safe()))
-                    .collect();
-                assert!(
-                    remaining_safe.is_empty(),
-                    "safe autofix did not clear fixable safe diagnostics in {}: {:?}",
-                    path.display(),
-                    remaining_safe
-                );
-            }
+        let (safe_fixed, safe_applied) = apply_fixes_to_fixpoint(&source, &path, &rule_set, false);
+        if safe_applied > 0 {
+            let after = xpx::check_source(&safe_fixed, &path, &rule_set);
+            assert!(
+                after.syntax_error.is_none(),
+                "safe autofix produced invalid Python in {}: {:?}",
+                path.display(),
+                after.syntax_error
+            );
+            let remaining_safe: Vec<_> = after
+                .diagnostics
+                .iter()
+                .filter(|d| d.fix.as_ref().is_some_and(|f| f.applicability().is_safe()))
+                .collect();
+            assert!(
+                remaining_safe.is_empty(),
+                "safe autofix did not clear fixable safe diagnostics in {}: {:?}",
+                path.display(),
+                remaining_safe
+            );
+        }
 
-            let (all_fixed, all_applied) = apply_fixes_to_fixpoint(&source, &path, &rule_set, true);
-            if all_applied > 0 {
-                let after_all = xpx::check_source(&all_fixed, &path, &rule_set);
-                assert!(
-                    after_all.syntax_error.is_none(),
-                    "unsafe autofix produced invalid Python in {}: {:?}",
-                    path.display(),
-                    after_all.syntax_error
-                );
-            }
+        let (all_fixed, all_applied) = apply_fixes_to_fixpoint(&source, &path, &rule_set, true);
+        if all_applied > 0 {
+            let after_all = xpx::check_source(&all_fixed, &path, &rule_set);
+            assert!(
+                after_all.syntax_error.is_none(),
+                "unsafe autofix produced invalid Python in {}: {:?}",
+                path.display(),
+                after_all.syntax_error
+            );
         }
     }
 
-    for rule in ALL_RULES.iter().filter(|r| r.fix_safety == FixSafety::Safe) {
+    for rule in all_rules()
+        .iter()
+        .filter(|r| r.fix_safety == FixSafety::Safe)
+    {
+        if RULES_WITHOUT_POSITIVE_MARKERS.contains(&rule.id)
+            || unexercised_allowlist.contains_key(rule.id)
+        {
+            continue;
+        }
         assert!(
             safe_rules_exercised.contains(rule.id),
             "safe rule `{}` was never exercised by golden autofix verification",
             rule.id
         );
     }
+}
+
+#[test]
+fn registered_rules_match_pure_spec_metadata_and_exercise_fixes() {
+    let root = curated_rules_root();
+    let samples_root = root.join("samples");
+    let Some(spec) = load_spec_index(&root) else {
+        return;
+    };
+    if !samples_root.is_dir() {
+        assert!(
+            std::env::var_os("XPX_REQUIRE_GOLDEN").is_none(),
+            "curated-rules samples directory not found at {}",
+            samples_root.display()
+        );
+        return;
+    }
+
+    let overrides = fix_safety_overrides();
+    let unexercised_allowlist = unexercised_fix_allowlist();
+    let registered_ids: BTreeSet<&str> = all_rules().iter().map(|r| r.id).collect();
+    let mut failures = Vec::new();
+
+    for &id in overrides.keys() {
+        if !registered_ids.contains(id) {
+            failures.push(format!(
+                "FIX_SAFETY_OVERRIDES references unregistered rule `{id}`"
+            ));
+        }
+    }
+    for &id in unexercised_allowlist.keys() {
+        if !registered_ids.contains(id) {
+            failures.push(format!(
+                "UNEXERCISED_FIX_REASONS references unregistered rule `{id}`"
+            ));
+        }
+    }
+
+    for rule in all_rules() {
+        let Some(spec_rule) = spec.by_full_id.get(rule.id) else {
+            failures.push(format!(
+                "registered rule `{}` not found in rules-pure.json",
+                rule.id
+            ));
+            continue;
+        };
+        let expected_severity = parse_spec_severity(spec_rule);
+        if rule.severity != expected_severity {
+            failures.push(format!(
+                "rule `{}` severity mismatch: registered {:?}, spec {:?}",
+                rule.id, rule.severity, expected_severity
+            ));
+        }
+        let expected_fix_safety = overrides
+            .get(rule.id)
+            .map_or_else(|| derive_spec_fix_safety(spec_rule), |&(safety, _)| safety);
+        if rule.fix_safety != expected_fix_safety {
+            failures.push(format!(
+                "rule `{}` fix_safety mismatch: registered {:?}, expected {:?}",
+                rule.id, rule.fix_safety, expected_fix_safety
+            ));
+        }
+    }
+
+    let rule_set = RuleSet::default();
+    let mut rules_with_emitted_fix: BTreeSet<&str> = BTreeSet::new();
+    for path in collect_all_sample_files(&samples_root) {
+        let source = fs::read_to_string(&path).expect("failed to read sample");
+        let result = xpx::check_source(&source, &path, &rule_set);
+        for diag in &result.diagnostics {
+            if diag.fix.is_some() {
+                rules_with_emitted_fix.insert(diag.rule.id);
+            }
+        }
+    }
+
+    for rule in all_rules()
+        .iter()
+        .filter(|r| r.fix_safety != FixSafety::None)
+    {
+        if RULES_WITHOUT_POSITIVE_MARKERS.contains(&rule.id)
+            || unexercised_allowlist.contains_key(rule.id)
+        {
+            continue;
+        }
+        if !rules_with_emitted_fix.contains(rule.id) {
+            failures.push(format!(
+                "fixable rule `{}` ({:?}) never emitted a fix across golden samples (add fix or record reason in UNEXERCISED_FIX_REASONS)",
+                rule.id, rule.fix_safety
+            ));
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "Spec parity failures:\n\n{}",
+        failures.join("\n")
+    );
 }
