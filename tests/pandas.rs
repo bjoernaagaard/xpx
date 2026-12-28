@@ -4310,3 +4310,42 @@ fn audit5_pandas_regressions() {
         "if ready: \\\n    x = df[[\"a\", \"b\", \"c\"]]",
     );
 }
+
+#[test]
+fn mixed_offsets_without_utc() {
+    let rule = "mixed-offsets-without-utc";
+    let message = "Pass utc=True, then convert with dt.tz_convert.";
+    for (before, after) in [
+        (
+            r#"times = pd.to_datetime(df["time"], format="%Y-%m-%d %H:%M%z")"#,
+            r#"times = pd.to_datetime(df["time"], format="%Y-%m-%d %H:%M%z", utc=True)"#,
+        ),
+        (
+            "pd.to_datetime(\n    s,\n    format='%H%z',\n)",
+            "pd.to_datetime(\n    s,\n    format='%H%z', utc=True,\n)",
+        ),
+        (
+            "from pandas import to_datetime\nto_datetime(s, format=f\"{day} %H%z\")",
+            "from pandas import to_datetime\nto_datetime(s, format=f\"{day} %H%z\", utc=True)",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"pd.to_datetime(s, format="%H%z", **options)"#,
+        r#"pd.to_datetime(*parts, format="%H%z")"#,
+        "pd.to_datetime(\n    s,  # local\n    format=\"%H%z\")",
+        "pd.to_datetime(s, \\\n    format=\"%H%z\")",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"pd.to_datetime(s, format="%H%z", utc=False)"#,
+        r#"pd.to_datetime(s, format="%H:%M")"#,
+        "pd.to_datetime(s, format=layout)",
+        "pd.to_datetime(s)",
+        r#"other.to_datetime(s, format="%H%z")"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}

@@ -74,6 +74,7 @@ pub mod merge_asof_unsorted;
 pub mod merge_indicator_anti_join;
 pub mod merge_on_both_indexes;
 pub mod merge_without_on;
+pub mod mixed_offsets_without_utc;
 
 use std::path::{Component, Path};
 
@@ -175,6 +176,7 @@ pub const RULES: &[&RuleMeta] = &[
     &merge_indicator_anti_join::RULE,
     &merge_on_both_indexes::RULE,
     &merge_without_on::RULE,
+    &mixed_offsets_without_utc::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -301,6 +303,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         // `pivot_table(...)` after `from pandas import pivot_table`.
         groupby_lambda::check(checker, call);
         len_of_filter::check(checker, call);
+        if checker.resolves_unambiguously_to_module(&call.func, "pandas") {
+            check_pandas_function(checker, call);
+        }
         return;
     };
     match attr.attr.as_str() {
@@ -333,7 +338,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             groupby_lambda_arithmetic::check(checker, call);
             groupby_lambda_window::check(checker, call);
         }
-        "pivot_table" => groupby_lambda::check(checker, call),
+        "pivot_table" => {
+            groupby_lambda::check(checker, call);
+        }
+        "to_datetime" | "is_object_dtype" | "read_pickle" | "read_hdf" | "HDFStore"
+        | "read_csv" | "read_table" => check_pandas_function(checker, call),
         "copy" => {
             copy_after_indexing::check(checker, call);
             copy_in_chain::check(checker, call);
@@ -376,6 +385,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
         _ => {}
     }
+}
+
+/// Dispatch the rules that look for one function of pandas, called with or without `pd.`.
+fn check_pandas_function<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    mixed_offsets_without_utc::check(checker, call);
 }
 
 /// Dispatch the rules that read a single callback given to `apply` or `map`.
@@ -1196,6 +1210,23 @@ pub fn add_argument(
             [Edit::range_deletion(rest)],
         )
     })
+}
+
+/// An unsafe fix that gives a call one more argument after the ones that it has.
+pub fn append_argument(
+    checker: &Checker<'_>,
+    arguments: &Arguments,
+    argument: &str,
+) -> Option<Fix> {
+    let edit = if arguments.is_empty() {
+        Edit::insertion(argument.to_string(), arguments.inner_range().start())
+    } else {
+        Edit::insertion(
+            format!(", {argument}"),
+            last_argument_end(checker, arguments)?,
+        )
+    };
+    Some(Fix::unsafe_edit(edit))
 }
 
 /// Where another argument can follow the last one.
