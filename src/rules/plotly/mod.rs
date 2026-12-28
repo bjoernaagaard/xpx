@@ -4,6 +4,7 @@ mod gauge_indicator;
 mod marker_size_diameter;
 mod mercator_choropleth;
 mod pandas_backend;
+mod pattern_fill;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::name::QualifiedName;
@@ -20,6 +21,7 @@ pub const RULES: &[&RuleMeta] = &[
     &gauge_indicator::RULE,
     &marker_size_diameter::RULE,
     &mercator_choropleth::RULE,
+    &pattern_fill::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -33,6 +35,7 @@ const CALL_CHECKS: &[(&RuleMeta, CallCheck)] = &[
     (&gauge_indicator::RULE, gauge_indicator::check),
     (&marker_size_diameter::RULE, marker_size_diameter::check),
     (&mercator_choropleth::RULE, mercator_choropleth::check),
+    (&pattern_fill::RULE, pattern_fill::check),
 ];
 
 #[inline]

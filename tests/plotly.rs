@@ -398,3 +398,66 @@ fn mercator_choropleth() {
         ],
     );
 }
+
+#[test]
+fn pattern_fill() {
+    const RULE: &str = "pattern-fill";
+    assert_fixes(
+        RULE,
+        &[
+            (
+                "fig = px.bar(df, x=\"day\", y=\"tip\", pattern_shape=\"shop\")",
+                "fig = px.bar(df, x=\"day\", y=\"tip\")",
+            ),
+            (
+                "go.Pie(marker_pattern_shape=['', '/'], values=V)",
+                "go.Pie(values=V)",
+            ),
+            ("go.Scatter(x=X, fillpattern_shape='x')", "go.Scatter(x=X)"),
+        ],
+    );
+    for (code, start) in [
+        (
+            "px.area(df, pattern_shape='shop')",
+            "pattern_shape='shop' tells",
+        ),
+        (
+            "go.Bar(marker_pattern_shape='/')",
+            "The pattern shape '/' fills the marks",
+        ),
+        (
+            "go.Scatter(fillpattern={'shape': 'x'})",
+            "The fill pattern 'x' fills the area",
+        ),
+        (
+            "go.Bar(marker={'pattern': {'shape': ['x']}})",
+            "The pattern shape ['x'] fills",
+        ),
+    ] {
+        assert!(message(RULE, code).starts_with(start), "{code}");
+    }
+    assert_unfixed(
+        RULE,
+        &[
+            "go.Bar(marker=dict(pattern=dict(shape='/')))",
+            "go.Bar(marker_pattern=dict(shape='/'))",
+            "go.Bar({'marker': {'pattern': {'shape': '/'}}})",
+            "go.Bar(marker=go.bar.Marker(pattern={'shape': '/'}))",
+            "go.Bar(marker_pattern_shape='', marker=dict(pattern=dict(shape='/')))",
+            "go.Scatter(fillpattern=dict(shape='x'))",
+        ],
+    );
+    assert_clean(
+        RULE,
+        &[
+            "px.bar(df, pattern_shape=column)",
+            "px.line(df, pattern_shape='shop')",
+            "go.Bar(marker_pattern_shape='')",
+            "go.Bar(marker_pattern_shape=['', ''])",
+            "go.Bar(marker=dict(line=dict(shape='/')))",
+            "go.Bar(marker=dict(pattern=dict(shape='')))",
+            "go.Scatter(line=dict(shape='hv'), fillpattern=dict(size=3))",
+            "go.Scatter(marker_pattern_shape='/')",
+        ],
+    );
+}
