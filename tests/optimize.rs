@@ -479,6 +479,9 @@ fn repeated_mask_escaping_views_callbacks_and_nested_lambdas() {
         "def f(x, new_x):\n    d = {}\n    x, d[(x > 0).sum()] = (new_x, 1)\n    return d[(x > 0).sum()]\n",
         "def f(df, allowed):\n    return len(df[df[\"x\"].isin(allowed)]), len(df[df[\"x\"].isin(allowed)])\n",
         "def f(df, it):\n    return df[\"x\"].isin(values=it).sum(), df[\"x\"].isin(values=it).sum()\n",
+        "def f(df, p, q):\n    a = df[df[\"x\"].isin(p) & df[\"y\"].isin(q)][\"a\"].sum()\n    b = df[df[\"x\"].isin(p) & df[\"y\"].isin(q)][\"b\"].sum()\n    return a + b\n",
+        "def f(s):\n    data = {\"ids\": iter([1])}\n    return s.isin(data[\"ids\"]).sum(), s.isin(data[\"ids\"]).sum()\n",
+        "def f(df, ids):\n    return df.isin({\"a\": ids}).sum(), df.isin({\"a\": ids}).sum()\n",
         "def f(x):\n    a = (x > 0).sum()\n    return t\"{(x > 0).sum()}\", a\n",
         "def f(x, flag):\n    if flag:\n        a = 1; \\\n    b = (x > 0).sum(); c = (x > 0).mean()\n    return 0\n",
         "def f(x):\n    assert (x > 0).sum() == (x > 0).sum()\n",
@@ -522,7 +525,7 @@ fn repeated_mask_escaping_views_callbacks_and_nested_lambdas() {
         "def f(x, df, cb, flag):\n    a = x[x > 0].sum()\n    _ = df.loc[flag and cb]\n    return a + x[x > 0].sum()\n",
         "def f(x):\n    a = x[x > 0].sum()\n    _ = f\"{0:{0:{x.fill(0)}}}\"\n    return a + x[x > 0].sum()\n",
         "class C:\n    def run(self):\n        a = self.df[self.df[\"x\"] > 0][\"a\"].sum()\n        self.drop(\"x\")\n        return a + self.df[self.df[\"x\"] > 0][\"b\"].sum()\n",
-        "def f(x):\n    g = (x.fill(0) for _ in [1])\n    a = (x > 0).sum()\n    _ = [*g]\n    return a, (x > 0).sum()\n",
+        "def f(x):\n    g = (x.fill(0) for _ in [1])\n    a = (x > 0).sum()\n    return a, (x > 0).sum()\n",
         "def f(x, g):\n    a = (x > 0).sum()\n    _ = [v for v in g]\n    return a, (x > 0).sum()\n",
         "def f(x, g):\n    a = (x > 0).sum()\n    _ = [*g]\n    return a, (x > 0).sum()\n",
         "import pandas as pd\ndef f(x, g):\n    a = (x > 0).sum()\n    pd.Series(g)\n    return a, (x > 0).sum()\n",
@@ -539,7 +542,7 @@ fn repeated_mask_escaping_views_callbacks_and_nested_lambdas() {
         "def f(x, g):\n    a = (x > 0).sum()\n    assert \"foo\" in g\n    return a, (x > 0).sum()\n",
         "def f(x, g):\n    a = (x > 0).sum()\n    _, (_b,) = [0, g]\n    return a, (x > 0).sum()\n",
         "def f(x, g):\n    out = []\n    a = (x > 0).sum()\n    out[:] = g\n    return a, (x > 0).sum()\n",
-        "def f(x):\n    g = (b for _ in [1] for b in [x.fill(0)])\n    a = (x > 0).sum()\n    _ = [*g]\n    return a, (x > 0).sum()\n",
+        "def f(x):\n    g = (b for _ in [1] for b in [x.fill(0)])\n    a = (x > 0).sum()\n    return a, (x > 0).sum()\n",
         "def f(x, g):\n    d = {**g[(x > 0).sum()], \"k\": (x > 0).sum()}\n    return d\n",
         "def f(x, idx):\n    m = map(x.__setitem__, idx, [-1])\n    a = x[x > 0].sum()\n    _ = [*m]\n    return a, x[x > 0].sum()\n",
         "def f(s, it):\n    a = s.isin(list(it)).sum()\n    return a, s.isin(list(it)).sum()\n",
@@ -560,4 +563,43 @@ fn repeated_mask_escaping_views_callbacks_and_nested_lambdas() {
     }
     let deep_src = format!("def f(x):\n    return {nested}\n");
     assert!(check(&deep_src).is_empty());
+}
+
+#[test]
+fn repeated_mask_shared_bounds_and_alias_regressions() {
+    // Shared scalar bounds on columns of the same live subscripted frame remain reportable.
+    for pos in [
+        "\
+def f(df, cut, end):
+    a = df[df[\"d\"] < cut][\"a\"].sum()
+    k = df[df[\"d\"].between(cut, end)][\"a\"].sum()
+    b = df[df[\"d\"] < cut][\"b\"].sum()
+    return a + k + b
+",
+        "\
+def f(df, lo, hi):
+    a = df[df[\"x\"].between(lo, hi)][\"a\"].sum()
+    c = df[df[\"y\"].between(lo, hi)][\"a\"].sum()
+    b = df[df[\"x\"].between(lo, hi)][\"b\"].sum()
+    return a + c + b
+",
+    ] {
+        assert_eq!(check(pos).len(), 1, "expected hit for:\n{pos}");
+        let _ = apply_unsafe(pos);
+    }
+
+    // Helper `.isin([x]).sum()`, multi-target/post-reset/nested-block aliases, annotated container
+    // DataFrame data, `dict(n=g)`, `nonlocal` rebound annotated params, and impure `.isin` args.
+    for clean in [
+        "def f(x, h):\n    a = (x > 0).sum()\n    _ = h.isin([x]).sum()\n    return a, (x > 0).sum()\n",
+        "def f(x: list[int], h):\n    a = (x > 0).sum()\n    _ = h.isin(x).sum()\n    return a, (x > 0).sum()\n",
+        "def f(x, h):\n    y = z = x\n    print(\"ok\")\n    a = (x > 0).sum()\n    h.between(y, 0, 1)\n    return a, (x > 0).sum(), z\n",
+        "def f(x, h, flag):\n    alias = x or []\n    if flag:\n        a = (x > 0).sum()\n        h.between(alias, 0, 1)\n        return a, (x > 0).sum()\n",
+        "def f(x, df, g):\n    a = (x > 0).sum()\n    _ = df[\"x\"].isin(g or [v for v in [1]])\n    return a, (x > 0).sum()\n",
+        "import pandas as pd\ndef f(x, g):\n    cols: dict[str, object] = {\"n\": g}\n    a = (x > 0).sum()\n    _ = pd.DataFrame(cols)\n    return a, (x > 0).sum()\n",
+        "import pandas as pd\ndef f(x, g):\n    a = (x > 0).sum()\n    _ = pd.DataFrame(dict(n=g))\n    return a, (x > 0).sum()\n",
+        "import pandas as pd\ndef f(x, ids: list[int], gen):\n    def swap():\n        nonlocal ids\n        ids = gen\n    swap()\n    a = (x > 0).sum()\n    _ = pd.Series(ids)\n    return a, (x > 0).sum()\n",
+    ] {
+        assert!(check(clean).is_empty(), "expected clean for:\n{clean}");
+    }
 }

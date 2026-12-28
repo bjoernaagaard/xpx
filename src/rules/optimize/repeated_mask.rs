@@ -17,8 +17,8 @@ use crate::rules::pandas::{
     body_has_mutating_generator, call_consumes_unproven_iterable, comprehension_iter_may_mutate,
     has_comment, helper_object_call_suspicious, is_module_name, is_non_generator_iterable,
     is_non_pandas_numpy_module, is_safe_builtin_call, is_safe_query_arguments,
-    is_unshadowed_builtin, pad_adjacent_identifiers, parenthesized_if_multiline,
-    slice_may_invoke_callable,
+    is_scalar_literal_expr, is_unshadowed_builtin, pad_adjacent_identifiers,
+    parenthesized_if_multiline, slice_may_invoke_callable, target_root_name,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -36,6 +36,8 @@ struct TrackedMask<'a> {
     comparable: ComparableExpr<'a>,
     first_expr: &'a Expr,
     first_stmt: &'a Stmt,
+    roots: FxHashSet<&'a str>,
+    subscript_roots: Vec<&'a str>,
     occurrences: Vec<TextRange>,
     can_hoist: bool,
 }
@@ -55,7 +57,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, func: &'a StmtFunctionDef) {
     let mut findings = Vec::new();
     let mut run = || {
         if !body_has_mutating_generator(checker, scope_id, &func.body) {
-            scan_suite(checker, scope_id, &func.body, &mut findings);
+            let aliases = AliasGraph::from_body(checker, scope_id, &func.body);
+            scan_suite(checker, scope_id, &aliases, &func.body, &mut findings);
         }
     };
     if let Some(sid) = scope_id {
@@ -80,13 +83,116 @@ pub fn check<'a>(checker: &mut Checker<'a>, func: &'a StmtFunctionDef) {
     }
 }
 
+/// Function-wide O(N) alias graph connecting locally assigned/stored variables so alias
+/// relationships survive unrelated barriers and nested blocks.
+#[derive(Default)]
+struct AliasGraph<'a> {
+    edges: FxHashMap<&'a str, FxHashSet<&'a str>>,
+}
+
+impl<'a> AliasGraph<'a> {
+    fn from_body(checker: &Checker<'a>, func_scope: Option<ScopeId>, body: &'a [Stmt]) -> Self {
+        struct AliasCollector<'a, 'b> {
+            checker: &'b Checker<'a>,
+            func_scope: Option<ScopeId>,
+            graph: AliasGraph<'a>,
+        }
+        impl<'a> AliasCollector<'a, '_> {
+            fn link_target(&mut self, target: &'a Expr, value: &'a Expr) {
+                let mut sources = Vec::new();
+                collect_alias_source_names(self.checker, self.func_scope, value, &mut sources);
+                if sources.is_empty() {
+                    return;
+                }
+                let mut targets = Vec::new();
+                collect_alias_target_names(target, &mut targets);
+                for lhs in targets {
+                    for &rhs in &sources {
+                        self.graph.link(lhs, rhs);
+                    }
+                }
+            }
+        }
+        impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
+            fn visit_stmt(&mut self, stmt: &'a Stmt) {
+                if matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+                    return;
+                }
+                match stmt {
+                    Stmt::Assign(assign) => {
+                        for target in &assign.targets {
+                            self.link_target(target, &assign.value);
+                        }
+                    }
+                    Stmt::AnnAssign(ann) => {
+                        if let Some(value) = ann.value.as_deref() {
+                            self.link_target(&ann.target, value);
+                        }
+                    }
+                    _ => {}
+                }
+                visitor::walk_stmt(self, stmt);
+            }
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                if matches!(expr, Expr::Lambda(_)) {
+                    return;
+                }
+                match expr {
+                    Expr::Named(n) => self.link_target(&n.target, &n.value),
+                    Expr::Call(call) => {
+                        if let Expr::Attribute(attr) = call.func.as_ref()
+                            && matches!(
+                                attr.attr.as_str(),
+                                "append" | "extend" | "insert" | "add" | "update"
+                            )
+                            && let Some(root) = target_root_name(&attr.value)
+                        {
+                            for arg in call
+                                .arguments
+                                .args
+                                .iter()
+                                .chain(call.arguments.keywords.iter().map(|kw| &kw.value))
+                            {
+                                let mut sources = Vec::new();
+                                collect_alias_source_names(
+                                    self.checker,
+                                    self.func_scope,
+                                    arg,
+                                    &mut sources,
+                                );
+                                for src in sources {
+                                    self.graph.link(root, src);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                visitor::walk_expr(self, expr);
+            }
+        }
+        let mut collector = AliasCollector {
+            checker,
+            func_scope,
+            graph: Self::default(),
+        };
+        collector.visit_body(body);
+        collector.graph
+    }
+
+    fn link(&mut self, a: &'a str, b: &'a str) {
+        if a != b {
+            self.edges.entry(a).or_default().insert(b);
+            self.edges.entry(b).or_default().insert(a);
+        }
+    }
+}
+
 #[derive(Default)]
 struct BlockState<'a> {
     active: Vec<Option<TrackedMask<'a>>>,
     by_expr: FxHashMap<ComparableExpr<'a>, usize>,
     by_root: FxHashMap<&'a str, Vec<usize>>,
-    alias_deps: FxHashMap<&'a str, Vec<&'a str>>,
-    alias_rev: FxHashMap<&'a str, Vec<&'a str>>,
     fresh_containers: FxHashSet<&'a str>,
     fresh_scalars: FxHashSet<&'a str>,
 }
@@ -102,29 +208,15 @@ impl<'a> BlockState<'a> {
 
     fn reset_all(&mut self, findings: &mut Vec<RepeatedMaskFinding<'a>>) {
         self.flush_active(findings);
-        self.alias_deps.clear();
-        self.alias_rev.clear();
         self.fresh_containers.clear();
         self.fresh_scalars.clear();
-    }
-
-    fn record_alias(&mut self, target: &'a str, rhs_names: Vec<&'a str>) {
-        self.alias_deps.remove(target);
-        if rhs_names.is_empty() {
-            return;
-        }
-        for &dep in &rhs_names {
-            if dep != target {
-                self.alias_rev.entry(dep).or_default().push(target);
-            }
-        }
-        self.alias_deps.insert(target, rhs_names);
     }
 }
 
 fn scan_suite<'a>(
     checker: &Checker<'a>,
     func_scope: Option<ScopeId>,
+    aliases: &AliasGraph<'a>,
     suite: &'a [Stmt],
     findings: &mut Vec<RepeatedMaskFinding<'a>>,
 ) {
@@ -139,50 +231,50 @@ fn scan_suite<'a>(
             }
             Stmt::If(if_stmt) => {
                 let mut tracker =
-                    BlockTracker::new(checker, func_scope, stmt, &mut state, findings);
+                    BlockTracker::new(checker, func_scope, aliases, stmt, &mut state, findings);
                 tracker.scan_condition(&if_stmt.test);
                 state.reset_all(findings);
-                scan_suite(checker, func_scope, &if_stmt.body, findings);
+                scan_suite(checker, func_scope, aliases, &if_stmt.body, findings);
                 for clause in &if_stmt.elif_else_clauses {
-                    scan_suite(checker, func_scope, &clause.body, findings);
+                    scan_suite(checker, func_scope, aliases, &clause.body, findings);
                 }
             }
             Stmt::For(for_stmt) => {
                 let mut tracker =
-                    BlockTracker::new(checker, func_scope, stmt, &mut state, findings);
+                    BlockTracker::new(checker, func_scope, aliases, stmt, &mut state, findings);
                 tracker.scan_expr(&for_stmt.iter);
                 state.reset_all(findings);
-                scan_suite(checker, func_scope, &for_stmt.body, findings);
-                scan_suite(checker, func_scope, &for_stmt.orelse, findings);
+                scan_suite(checker, func_scope, aliases, &for_stmt.body, findings);
+                scan_suite(checker, func_scope, aliases, &for_stmt.orelse, findings);
             }
             Stmt::While(while_stmt) => {
                 state.reset_all(findings);
-                scan_suite(checker, func_scope, &while_stmt.body, findings);
-                scan_suite(checker, func_scope, &while_stmt.orelse, findings);
+                scan_suite(checker, func_scope, aliases, &while_stmt.body, findings);
+                scan_suite(checker, func_scope, aliases, &while_stmt.orelse, findings);
             }
             Stmt::With(with_stmt) => {
                 state.reset_all(findings);
-                scan_suite(checker, func_scope, &with_stmt.body, findings);
+                scan_suite(checker, func_scope, aliases, &with_stmt.body, findings);
             }
             Stmt::Try(try_stmt) => {
                 state.reset_all(findings);
-                scan_suite(checker, func_scope, &try_stmt.body, findings);
+                scan_suite(checker, func_scope, aliases, &try_stmt.body, findings);
                 for handler in &try_stmt.handlers {
                     let ExceptHandler::ExceptHandler(h) = handler;
-                    scan_suite(checker, func_scope, &h.body, findings);
+                    scan_suite(checker, func_scope, aliases, &h.body, findings);
                 }
-                scan_suite(checker, func_scope, &try_stmt.orelse, findings);
-                scan_suite(checker, func_scope, &try_stmt.finalbody, findings);
+                scan_suite(checker, func_scope, aliases, &try_stmt.orelse, findings);
+                scan_suite(checker, func_scope, aliases, &try_stmt.finalbody, findings);
             }
             Stmt::Match(match_stmt) => {
                 state.reset_all(findings);
                 for case in &match_stmt.cases {
-                    scan_suite(checker, func_scope, &case.body, findings);
+                    scan_suite(checker, func_scope, aliases, &case.body, findings);
                 }
             }
             _ => {
                 let mut tracker =
-                    BlockTracker::new(checker, func_scope, stmt, &mut state, findings);
+                    BlockTracker::new(checker, func_scope, aliases, stmt, &mut state, findings);
                 tracker.scan_simple_stmt(stmt);
             }
         }
@@ -203,6 +295,7 @@ enum MaskUse {
 struct BlockTracker<'a, 'b> {
     checker: &'b Checker<'a>,
     func_scope: Option<ScopeId>,
+    aliases: &'b AliasGraph<'a>,
     current_stmt: &'a Stmt,
     state: &'b mut BlockState<'a>,
     findings: &'b mut Vec<RepeatedMaskFinding<'a>>,
@@ -214,6 +307,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
     fn new(
         checker: &'b Checker<'a>,
         func_scope: Option<ScopeId>,
+        aliases: &'b AliasGraph<'a>,
         current_stmt: &'a Stmt,
         state: &'b mut BlockState<'a>,
         findings: &'b mut Vec<RepeatedMaskFinding<'a>>,
@@ -221,6 +315,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         Self {
             checker,
             func_scope,
+            aliases,
             current_stmt,
             state,
             findings,
@@ -252,31 +347,41 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
     }
 
     fn flush_other_active(&mut self, keep: &ComparableExpr<'a>) {
-        for slot in &mut self.state.active {
-            if slot.as_ref().is_some_and(|entry| &entry.comparable != keep)
-                && let Some(entry) = slot.take()
-            {
-                self.state.by_expr.remove(&entry.comparable);
+        let mut kept: Option<TrackedMask<'a>> = None;
+        for entry in self.state.active.drain(..).flatten() {
+            if &entry.comparable == keep {
+                kept = Some(entry);
+            } else {
                 push_if_repeated(entry, self.findings);
             }
+        }
+        self.state.by_expr.clear();
+        self.state.by_root.clear();
+        if let Some(entry) = kept {
+            for &root in &entry.roots {
+                self.state.by_root.entry(root).or_default().push(0);
+            }
+            self.state.by_expr.insert(entry.comparable, 0);
+            self.state.active.push(Some(entry));
         }
     }
 
     fn record_mask(&mut self, expr: &'a Expr, mask_use: MaskUse) {
+        let comparable = ComparableExpr::from(expr);
+        let consumes_iter = mask_may_consume_iterator(self.checker, self.func_scope, expr);
+        if consumes_iter {
+            // Iterating an unproven iterable (e.g. `.isin(g)`) may mutate operands of other
+            // active masks, while still allowing repeated `.isin(allowed)` to report without fix.
+            // Run this before purity/empty-root returns so impure `.isin` args still flush.
+            self.stmt_had_effect = true;
+            self.flush_other_active(&comparable);
+        }
         if !is_pure_repeatable_mask(self.checker, self.func_scope, expr) {
             return;
         }
         let roots = collect_expr_names(expr);
         if roots.is_empty() {
             return;
-        }
-        let comparable = ComparableExpr::from(expr);
-        let consumes_iter = mask_may_consume_iterator(self.checker, self.func_scope, expr);
-        if consumes_iter {
-            // Iterating an unproven iterable (e.g. `.isin(g)`) may mutate operands of other
-            // active masks, while still allowing repeated `.isin(allowed)` to report without fix.
-            self.stmt_had_effect = true;
-            self.flush_other_active(&comparable);
         }
         let hoistable_use = mask_use == MaskUse::Consumed
             && !self.in_debug_fstring
@@ -294,10 +399,13 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             for &root in &roots {
                 self.state.by_root.entry(root).or_default().push(idx);
             }
+            let subscript_roots = collect_string_subscript_roots(expr);
             self.state.active.push(Some(TrackedMask {
                 comparable,
                 first_expr: expr,
                 first_stmt: self.current_stmt,
+                roots,
+                subscript_roots,
                 occurrences: vec![expr.range()],
                 can_hoist: !self.stmt_had_effect && hoistable_use,
             }));
@@ -378,11 +486,9 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 if value
                     .is_some_and(|v| is_fresh_container_literal(self.checker, self.func_scope, v))
                 {
-                    self.state.alias_deps.remove(id);
                     self.state.fresh_containers.insert(id);
                     self.state.fresh_scalars.remove(id);
-                } else if value.is_some_and(is_scalar_literal) {
-                    self.state.alias_deps.remove(id);
+                } else if value.is_some_and(is_scalar_literal_expr) {
                     self.state.fresh_scalars.insert(id);
                     self.state.fresh_containers.remove(id);
                 } else {
@@ -390,16 +496,6 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                     self.state.fresh_scalars.remove(id);
                     if let Some(val) = value {
                         self.escape_containers_in(val);
-                        let mut alias_sources = Vec::new();
-                        collect_alias_source_names(
-                            self.checker,
-                            self.func_scope,
-                            val,
-                            &mut alias_sources,
-                        );
-                        self.state.record_alias(id, alias_sources);
-                    } else {
-                        self.state.alias_deps.remove(id);
                     }
                 }
             }
@@ -464,7 +560,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         {
             self.stmt_had_effect = true;
             self.invalidate_name(name.id.as_str());
-            if !is_scalar_literal(value) {
+            if !is_scalar_literal_expr(value) {
                 self.state.fresh_scalars.remove(name.id.as_str());
             }
             return;
@@ -478,7 +574,6 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 let id = name.id.as_str();
                 self.stmt_had_effect = true;
                 self.invalidate_name(id);
-                self.state.alias_deps.remove(id);
                 self.state.fresh_containers.remove(id);
                 self.state.fresh_scalars.remove(id);
             }
@@ -512,30 +607,21 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
     }
 
     fn expr_mutates(&self, expr: &'a Expr) -> bool {
-        expr_may_mutate_with_state(self.checker, self.func_scope, Some(self.state), expr)
+        expr_may_mutate_with_state(
+            self.checker,
+            self.func_scope,
+            Some((self.state, self.aliases)),
+            expr,
+        )
     }
 
     fn expr_mutates_mask(&self, expr: &'a Expr) -> bool {
         let state = if is_live_mask(self.state, expr) {
             None
         } else {
-            Some(&*self.state)
+            Some((&*self.state, self.aliases))
         };
-        if let Expr::Call(call) = expr
-            && is_isin_mask_call(self.checker, call)
-            && let Expr::Attribute(attr) = call.func.as_ref()
-        {
-            return expr_may_mutate_with_state(self.checker, self.func_scope, state, &attr.value)
-                || call
-                    .arguments
-                    .args
-                    .iter()
-                    .any(|a| expr_may_mutate_with_state(self.checker, self.func_scope, state, a))
-                || call.arguments.keywords.iter().any(|kw| {
-                    expr_may_mutate_with_state(self.checker, self.func_scope, state, &kw.value)
-                });
-        }
-        expr_may_mutate_with_state(self.checker, self.func_scope, state, expr)
+        expr_mutates_mask_inner(self.checker, self.func_scope, state, expr)
     }
 
     fn scan_condition(&mut self, expr: &'a Expr) {
@@ -780,10 +866,10 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             let check_state = if already_live {
                 None
             } else {
-                Some(&*self.state)
+                Some((&*self.state, self.aliases))
             };
-            let takes_active =
-                !already_live && call_takes_active_root(self.checker, call, self.state);
+            let takes_active = !already_live
+                && call_takes_active_root(self.checker, call, self.state, self.aliases);
             let args_mutate = call
                 .arguments
                 .args
@@ -809,7 +895,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         // without exposing its identity or returning a mutable view (`to_numpy` / `astype` escape).
         if let Expr::Attribute(attr) = call.func.as_ref()
             && is_readonly_method_shallow(self.checker, self.func_scope, call, attr)
-            && !call_takes_active_root(self.checker, call, self.state)
+            && !call_takes_active_root(self.checker, call, self.state, self.aliases)
             && is_boolean_mask_expr(self.checker, &attr.value)
             && !self.expr_mutates_mask(&attr.value)
         {
@@ -860,7 +946,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             return;
         }
         if !is_readonly_call_shallow(self.checker, self.func_scope, call)
-            || call_takes_active_root(self.checker, call, self.state)
+            || call_takes_active_root(self.checker, call, self.state, self.aliases)
         {
             self.reset_all();
         }
@@ -1099,20 +1185,6 @@ fn mask_may_consume_iterator<'a>(
     check.found
 }
 
-fn is_scalar_literal(expr: &Expr) -> bool {
-    match expr {
-        Expr::NumberLiteral(_)
-        | Expr::StringLiteral(_)
-        | Expr::BytesLiteral(_)
-        | Expr::BooleanLiteral(_)
-        | Expr::NoneLiteral(_) => true,
-        Expr::UnaryOp(u) => {
-            matches!(u.op, UnaryOp::UAdd | UnaryOp::USub) && u.operand.is_number_literal_expr()
-        }
-        _ => false,
-    }
-}
-
 fn fresh_container_append_name<'a>(
     call: &'a ExprCall,
     fresh_containers: &FxHashSet<&'a str>,
@@ -1133,8 +1205,8 @@ fn has_non_none_key_arg(arguments: &Arguments) -> bool {
         .is_some_and(|kw| !kw.value.is_none_literal_expr())
 }
 
-/// Shallow read-only check on a method call (strictly O(1) — does not recursively walk argument
-/// subtrees, keeping mutation analysis O(N) on deeply nested expressions).
+/// Shallow read-only check on a method call (does not recursively walk argument subtrees, keeping
+/// mutation analysis linear on deeply nested expressions).
 fn is_readonly_method_shallow<'a>(
     checker: &Checker<'a>,
     func_scope: Option<ScopeId>,
@@ -1252,24 +1324,22 @@ fn has_live_mask(state: &BlockState<'_>, root: &str) -> bool {
         .is_some_and(|indices| indices.iter().any(|&idx| state.active[idx].is_some()))
 }
 
-fn has_live_root_or_alias<'a>(state: &BlockState<'a>, start: &'a str) -> bool {
+fn has_live_root_or_alias<'a>(
+    state: &BlockState<'a>,
+    aliases: &AliasGraph<'a>,
+    start: &'a str,
+) -> bool {
     if has_live_mask(state, start) {
         return true;
     }
-    if !state.alias_deps.contains_key(start) && !state.alias_rev.contains_key(start) {
+    if !aliases.edges.contains_key(start) {
         return false;
     }
     let mut visited: FxHashSet<&'a str> = FxHashSet::default();
     let mut stack = vec![start];
     visited.insert(start);
     while let Some(name) = stack.pop() {
-        for next in state
-            .alias_deps
-            .get(name)
-            .into_iter()
-            .flatten()
-            .chain(state.alias_rev.get(name).into_iter().flatten())
-        {
+        for &next in aliases.edges.get(name).into_iter().flatten() {
             if has_live_mask(state, next) {
                 return true;
             }
@@ -1281,24 +1351,95 @@ fn has_live_root_or_alias<'a>(state: &BlockState<'a>, start: &'a str) -> bool {
     false
 }
 
+/// Extracts the base frame name when `expr` is rooted at a string-key subscript (e.g. `df["d"]`,
+/// `df["d"].abs()`, `df["s"].str.lower()`).
+fn string_subscript_frame_root(expr: &Expr) -> Option<&str> {
+    let mut cursor = expr;
+    let mut saw_str_subscript = false;
+    loop {
+        match cursor {
+            Expr::Name(n) => return saw_str_subscript.then_some(n.id.as_str()),
+            Expr::Subscript(s) => {
+                if s.slice.is_string_literal_expr() {
+                    saw_str_subscript = true;
+                }
+                cursor = &s.value;
+            }
+            Expr::Attribute(a) => cursor = &a.value,
+            Expr::Call(c) => {
+                let Expr::Attribute(a) = c.func.as_ref() else {
+                    return None;
+                };
+                cursor = &a.value;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn collect_string_subscript_roots(expr: &Expr) -> Vec<&str> {
+    struct SubRootFinder<'a> {
+        roots: Vec<&'a str>,
+    }
+    impl<'a> Visitor<'a> for SubRootFinder<'a> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if let Expr::Subscript(sub) = expr
+                && sub.slice.is_string_literal_expr()
+                && let Some(root) = target_root_name(&sub.value)
+                && !self.roots.contains(&root)
+            {
+                self.roots.push(root);
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+    let mut finder = SubRootFinder { roots: Vec::new() };
+    finder.visit_expr(expr);
+    finder.roots
+}
+
+fn shares_live_subscript_frame(state: &BlockState<'_>, frame_root: &str, arg_name: &str) -> bool {
+    let Some(indices) = state.by_root.get(frame_root) else {
+        return false;
+    };
+    indices.iter().any(|&idx| {
+        state.active[idx]
+            .as_ref()
+            .is_some_and(|m| m.subscript_roots.contains(&frame_root) && m.roots.contains(arg_name))
+    })
+}
+
 /// Returns `true` when a non-module method call receives any argument containing a live mask
 /// operand or a local alias of one (blocking `h.between(x, 0, 1)`, `h.between(alias, 0, 1)`,
-/// `h.between([x], 0, 1)`, and `h["k"].quantile([x])`).
-fn call_takes_active_root(checker: &Checker<'_>, call: &ExprCall, state: &BlockState<'_>) -> bool {
+/// `h.between([x], 0, 1)`, and `h["k"].quantile([x])`), while still permitting shared scalar
+/// bounds across columns of the same live subscripted frame (`df["d"].between(cut, end)`).
+fn call_takes_active_root(
+    checker: &Checker<'_>,
+    call: &ExprCall,
+    state: &BlockState<'_>,
+    aliases: &AliasGraph<'_>,
+) -> bool {
     let Expr::Attribute(attr) = call.func.as_ref() else {
         return false;
     };
     if is_module_name(checker, &attr.value) {
         return false;
     }
+    let recv_frame = string_subscript_frame_root(&attr.value);
     call.arguments
         .args
         .iter()
         .chain(call.arguments.keywords.iter().map(|kw| &kw.value))
         .any(|arg| {
+            if let Expr::Name(n) = arg
+                && let Some(frame_root) = recv_frame
+                && shares_live_subscript_frame(state, frame_root, n.id.as_str())
+            {
+                return false;
+            }
             any_over_expr(
                 arg,
-                |e| matches!(e, Expr::Name(n) if has_live_root_or_alias(state, n.id.as_str())),
+                |e| matches!(e, Expr::Name(n) if has_live_root_or_alias(state, aliases, n.id.as_str())),
             )
         })
 }
@@ -1307,7 +1448,7 @@ fn call_takes_active_root(checker: &Checker<'_>, call: &ExprCall, state: &BlockS
 struct MutationCheck<'a, 'b> {
     checker: &'b Checker<'a>,
     func_scope: Option<ScopeId>,
-    state: Option<&'b BlockState<'a>>,
+    state: Option<(&'b BlockState<'a>, &'b AliasGraph<'a>)>,
     reject_impure_constructs: bool,
     found: bool,
 }
@@ -1401,9 +1542,9 @@ impl<'a> Visitor<'a> for MutationCheck<'a, '_> {
             }
             Expr::Call(call) => {
                 if !is_readonly_call_shallow(self.checker, self.func_scope, call)
-                    || self
-                        .state
-                        .is_some_and(|st| call_takes_active_root(self.checker, call, st))
+                    || self.state.is_some_and(|(st, aliases)| {
+                        call_takes_active_root(self.checker, call, st, aliases)
+                    })
                 {
                     self.found = true;
                     return;
@@ -1418,7 +1559,7 @@ impl<'a> Visitor<'a> for MutationCheck<'a, '_> {
 fn expr_may_mutate_with_state<'a>(
     checker: &Checker<'a>,
     func_scope: Option<ScopeId>,
-    state: Option<&BlockState<'a>>,
+    state: Option<(&BlockState<'a>, &AliasGraph<'a>)>,
     expr: &'a Expr,
 ) -> bool {
     let mut check = MutationCheck {
@@ -1432,22 +1573,66 @@ fn expr_may_mutate_with_state<'a>(
     check.found
 }
 
+fn expr_mutates_mask_inner<'a>(
+    checker: &Checker<'a>,
+    func_scope: Option<ScopeId>,
+    state: Option<(&BlockState<'a>, &AliasGraph<'a>)>,
+    expr: &'a Expr,
+) -> bool {
+    match expr {
+        Expr::BinOp(b) if matches!(b.op, Operator::BitAnd | Operator::BitOr | Operator::BitXor) => {
+            expr_mutates_mask_inner(checker, func_scope, state, &b.left)
+                || expr_mutates_mask_inner(checker, func_scope, state, &b.right)
+        }
+        Expr::UnaryOp(u) if u.op == UnaryOp::Invert => {
+            expr_mutates_mask_inner(checker, func_scope, state, &u.operand)
+        }
+        Expr::Call(call) if is_isin_mask_call(checker, call) => {
+            if state.is_some_and(|(st, aliases)| call_takes_active_root(checker, call, st, aliases))
+            {
+                return true;
+            }
+            let Expr::Attribute(attr) = call.func.as_ref() else {
+                return true;
+            };
+            expr_may_mutate_with_state(checker, func_scope, state, &attr.value)
+                || call
+                    .arguments
+                    .args
+                    .iter()
+                    .chain(call.arguments.keywords.iter().map(|kw| &kw.value))
+                    .any(|a| expr_may_mutate_with_state(checker, func_scope, state, a))
+        }
+        _ => expr_may_mutate_with_state(checker, func_scope, state, expr),
+    }
+}
+
 fn is_pure_repeatable_mask<'a>(
     checker: &Checker<'a>,
     func_scope: Option<ScopeId>,
     expr: &'a Expr,
 ) -> bool {
-    if let Expr::Call(call) = expr
-        && is_isin_mask_call(checker, call)
-        && let Expr::Attribute(attr) = call.func.as_ref()
-    {
-        return is_pure_repeatable_mask(checker, func_scope, &attr.value)
-            && call
-                .arguments
-                .args
-                .iter()
-                .chain(call.arguments.keywords.iter().map(|kw| &kw.value))
-                .all(|a| is_pure_repeatable_mask(checker, func_scope, a));
+    match expr {
+        Expr::BinOp(b) if matches!(b.op, Operator::BitAnd | Operator::BitOr | Operator::BitXor) => {
+            return is_pure_repeatable_mask(checker, func_scope, &b.left)
+                && is_pure_repeatable_mask(checker, func_scope, &b.right);
+        }
+        Expr::UnaryOp(u) if u.op == UnaryOp::Invert => {
+            return is_pure_repeatable_mask(checker, func_scope, &u.operand);
+        }
+        Expr::Call(call) if is_isin_mask_call(checker, call) => {
+            let Expr::Attribute(attr) = call.func.as_ref() else {
+                return false;
+            };
+            return is_pure_repeatable_mask(checker, func_scope, &attr.value)
+                && call
+                    .arguments
+                    .args
+                    .iter()
+                    .chain(call.arguments.keywords.iter().map(|kw| &kw.value))
+                    .all(|a| is_pure_repeatable_mask(checker, func_scope, a));
+        }
+        _ => {}
     }
     let mut check = MutationCheck {
         checker,
@@ -1458,6 +1643,29 @@ fn is_pure_repeatable_mask<'a>(
     };
     check.visit_expr(expr);
     !check.found
+}
+
+fn collect_alias_target_names<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+    match expr {
+        Expr::Name(n) => out.push(n.id.as_str()),
+        Expr::Tuple(t) => {
+            for elt in &t.elts {
+                collect_alias_target_names(elt, out);
+            }
+        }
+        Expr::List(l) => {
+            for elt in &l.elts {
+                collect_alias_target_names(elt, out);
+            }
+        }
+        Expr::Starred(s) => collect_alias_target_names(&s.value, out),
+        Expr::Subscript(s) => {
+            if let Some(root) = target_root_name(&s.value) {
+                out.push(root);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn collect_alias_source_names<'a>(
@@ -1477,7 +1685,12 @@ fn collect_alias_source_names<'a>(
                 collect_alias_source_names(checker, func_scope, &a.value, out);
             }
             _ => {
-                for arg in &c.arguments.args {
+                for arg in c
+                    .arguments
+                    .args
+                    .iter()
+                    .chain(c.arguments.keywords.iter().map(|kw| &kw.value))
+                {
                     collect_alias_source_names(checker, func_scope, arg, out);
                 }
             }
@@ -1507,6 +1720,12 @@ fn collect_alias_source_names<'a>(
             collect_alias_source_names(checker, func_scope, &t.body, out);
             collect_alias_source_names(checker, func_scope, &t.orelse, out);
         }
+        Expr::BoolOp(b) => {
+            for val in &b.values {
+                collect_alias_source_names(checker, func_scope, val, out);
+            }
+        }
+        Expr::Named(n) => collect_alias_source_names(checker, func_scope, &n.value, out),
         _ => {}
     }
 }

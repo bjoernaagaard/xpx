@@ -7719,7 +7719,7 @@ import pandas as pd
 
 def read_chain_loc_tuple(df: pd.DataFrame, other: pd.DataFrame) -> pd.DataFrame:
     df = df[df[\"a\"].isin(other[\"id\"])]
-    return df.assign(a=1).loc[pd.col(\"cost\") > 0, :]
+    return df.assign(a=1).loc[pd.col(\"cost\") > 0, :].copy()
 
 def join(df: pd.DataFrame) -> pd.DataFrame:
     return df.join(pd.DataFrame({\"cost\": [2]}, index=df.index))
@@ -8015,7 +8015,22 @@ def p_helper_shallow_copy(df: pd.DataFrame, helper) -> pd.DataFrame:
 def p_inner_gen_iter(df: pd.DataFrame) -> pd.DataFrame:
     g = (b for _ in [1] for b in [df.pop(\"cost\")])
     df = add_cost_ip(df)
-    _ = pd.DataFrame([g])
+    return join_cost(df)
+
+def p_min_default_gen(df: pd.DataFrame) -> pd.DataFrame:
+    g = min([], default=(df.pop(\"cost\") for _ in [1]))
+    df = add_cost_ip(df)
+    return join_cost(df)
+
+def p_helper_alias_box(df: pd.DataFrame, helper) -> pd.DataFrame:
+    box = [df]
+    df = add_cost(df)
+    helper.join(box)
+    return join_cost(df)
+
+def p_df_dict_call_gen(df: pd.DataFrame, g) -> pd.DataFrame:
+    df = add_cost(df)
+    _ = pd.DataFrame(dict(n=g))
     return join_cost(df)
 ";
     assert!(
@@ -8063,7 +8078,13 @@ def step_loc_after_assign(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 def step_fstr_and_list_col(df: pd.DataFrame) -> pd.DataFrame:
-    return df.assign(text=f\"{pd.col('cost')}\", note=[pd.col(\"cost\")], is_none=pd.col(\"cost\") is None)
+    return df.assign(
+        text=f\"{pd.col('cost')}\",
+        note=[pd.col(\"cost\")],
+        is_none=pd.col(\"cost\") is None,
+        in_empty=pd.col(\"cost\") in (),
+        as_str=\"x\" + str(pd.col(\"cost\")),
+    )
 
 def step_join_then_read(df: pd.DataFrame, r: pd.DataFrame) -> pd.DataFrame:
     df = df.join(r)
