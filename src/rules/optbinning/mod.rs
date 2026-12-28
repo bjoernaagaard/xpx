@@ -1,5 +1,6 @@
 mod binning_before_split;
 mod continuous_binning_woe_metric;
+mod invalid_bin_size;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -9,6 +10,7 @@ use crate::registry::{FixSafety, RuleMeta};
 pub const RULES: &[&RuleMeta] = &[
     &binning_before_split::RULE,
     &continuous_binning_woe_metric::RULE,
+    &invalid_bin_size::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -33,6 +35,12 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         && checker.is_rule_enabled(&continuous_binning_woe_metric::RULE)
     {
         continuous_binning_woe_metric::check(checker, call);
+    }
+    let Some(name) = optbinning_member(checker, &call.func) else {
+        return;
+    };
+    if invalid_bin_size::accepts(name) && checker.is_rule_enabled(&invalid_bin_size::RULE) {
+        invalid_bin_size::check(checker, call);
     }
 }
 

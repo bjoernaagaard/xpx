@@ -73,3 +73,31 @@ ok2 = optb.transform(x_val, metric="woe")
     ));
     assert!(check(rule, &fixed).is_empty());
 }
+
+#[test]
+fn invalid_bin_size_variants_and_fixes() {
+    let rule = "invalid-bin-size";
+    let source = r#"from optbinning import BinningProcess, OptimalBinning
+
+b1 = OptimalBinning(min_prebin_size=5, min_bin_size=0.6)
+b2 = OptimalBinning(min_bin_size=0.0)
+b3 = OptimalBinning(min_bin_size=-0.05)
+b4 = BinningProcess(["x0"], max_bin_size=1.5)
+b5 = BinningProcess(["x0"], max_bin_size=0)
+b6 = BinningProcess(["x0"], max_bin_size=-0.2)
+ok1 = OptimalBinning(min_prebin_size=0.05, min_bin_size=0.5, max_bin_size=1.0)
+ok2 = BinningProcess(["x0"], max_bin_size=1)
+ok3 = OptimalBinning(min_bin_size=var_size)
+"#;
+    let diags = check(rule, source);
+    assert_eq!(diags.len(), 6);
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 6);
+    assert!(fixed.contains("b1 = OptimalBinning(min_prebin_size=0.05, min_bin_size=0.05)"));
+    assert!(fixed.contains("b2 = OptimalBinning(min_bin_size=0.05)"));
+    assert!(fixed.contains("b3 = OptimalBinning(min_bin_size=0.05)"));
+    assert!(fixed.contains(r#"b4 = BinningProcess(["x0"], max_bin_size=1.0)"#));
+    assert!(fixed.contains(r#"b5 = BinningProcess(["x0"], max_bin_size=1.0)"#));
+    assert!(fixed.contains(r#"b6 = BinningProcess(["x0"], max_bin_size=1.0)"#));
+    assert!(check(rule, &fixed).is_empty());
+}
