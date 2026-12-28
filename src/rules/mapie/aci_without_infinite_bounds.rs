@@ -1,10 +1,10 @@
 use std::cell::Cell;
 
 use ruff_diagnostics::Fix;
-use ruff_python_ast::{Expr, ExprCall, ExprName};
+use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
-use super::{constructor, has_unpacking, keyword, member, methods};
+use super::{constructor, has_unpacking, keyword, member, methods, scope_methods};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::set_keyword;
@@ -31,19 +31,30 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let Some(receiver) = attr.value.as_name_expr() else {
         return;
     };
-    let saw_aci_ctor = Cell::new(false);
+    let ctor_count = Cell::new(0usize);
+    let saw_chained_adapt = Cell::new(false);
     let all_aci_or_self_update = checker.all_assignments_match(&attr.value, |rhs| {
         if is_aci_constructor(checker, rhs) {
-            saw_aci_ctor.set(true);
+            ctor_count.set(ctor_count.get() + 1);
+            if chains_adapt_call(rhs) {
+                saw_chained_adapt.set(true);
+            }
             true
         } else {
-            is_self_chained_update(rhs, receiver.id.as_str())
+            is_self_chained_update(rhs, receiver.id.as_str(), &saw_chained_adapt)
         }
     });
-    if !all_aci_or_self_update
-        || !saw_aci_ctor.get()
-        || !has_adapt_call(checker, &attr.value, receiver)
-    {
+    let ctors = ctor_count.get();
+    if !all_aci_or_self_update || ctors == 0 {
+        return;
+    }
+    let adapted = if ctors == 1 {
+        saw_chained_adapt.get()
+            || scope_methods(checker, receiver).any(|(name, _)| name == "adapt_conformal_inference")
+    } else {
+        methods(checker, &attr.value).any(|(name, _)| name == "adapt_conformal_inference")
+    };
+    if !adapted {
         return;
     }
     let fix = set_keyword(checker, &call.arguments, "allow_infinite_bounds", "True")
@@ -66,17 +77,36 @@ fn is_aci_constructor<'a>(checker: &Checker<'a>, rhs: &'a Expr) -> bool {
     })
 }
 
-fn is_self_chained_update(mut expr: &Expr, name: &str) -> bool {
+fn chains_adapt_call(mut expr: &Expr) -> bool {
+    while let Some(call) = expr.as_call_expr() {
+        let Expr::Attribute(attr) = &*call.func else {
+            break;
+        };
+        if attr.attr.as_str() == "adapt_conformal_inference" {
+            return true;
+        }
+        expr = &attr.value;
+    }
+    false
+}
+
+fn is_self_chained_update(mut expr: &Expr, name: &str, saw_chained_adapt: &Cell<bool>) -> bool {
     let mut saw_call = false;
+    let mut chained_adapt = false;
     loop {
         let Some(call) = expr.as_call_expr() else {
-            return saw_call && matches!(expr, Expr::Name(n) if n.id.as_str() == name);
+            let ok = saw_call && matches!(expr, Expr::Name(n) if n.id.as_str() == name);
+            if ok && chained_adapt {
+                saw_chained_adapt.set(true);
+            }
+            return ok;
         };
         let Expr::Attribute(attr) = &*call.func else {
             return false;
         };
+        let method = attr.attr.as_str();
         if !matches!(
-            attr.attr.as_str(),
+            method,
             "fit"
                 | "conformalize"
                 | "fit_conformalize"
@@ -86,50 +116,10 @@ fn is_self_chained_update(mut expr: &Expr, name: &str) -> bool {
         ) {
             return false;
         }
+        if method == "adapt_conformal_inference" {
+            chained_adapt = true;
+        }
         saw_call = true;
         expr = &attr.value;
     }
-}
-
-fn has_adapt_call(checker: &Checker<'_>, receiver_expr: &Expr, receiver: &ExprName) -> bool {
-    if methods(checker, receiver_expr).any(|(name, _)| name == "adapt_conformal_inference") {
-        return true;
-    }
-    let semantic = checker.semantic();
-    let Some(resolved) = semantic.resolve_name(receiver) else {
-        return false;
-    };
-    let owning_scope = semantic.binding(resolved).scope;
-    semantic.scopes[owning_scope]
-        .get_all(receiver.id.as_str())
-        .flat_map(|bid| semantic.binding(bid).references())
-        .any(|ref_id| {
-            let reference = semantic.reference(ref_id);
-            if reference.scope_id() != semantic.scope_id {
-                return false;
-            }
-            let Some(expr_id) = reference.expression_id() else {
-                return false;
-            };
-            let Some(parent) = semantic.parent_expression_id(expr_id) else {
-                return false;
-            };
-            let Some(attr) = semantic
-                .expression(parent)
-                .and_then(Expr::as_attribute_expr)
-            else {
-                return false;
-            };
-            if attr.attr.as_str() != "adapt_conformal_inference" {
-                return false;
-            }
-            let Some(grandparent) = semantic.parent_expression_id(parent) else {
-                return false;
-            };
-            semantic
-                .expression(grandparent)
-                .and_then(Expr::as_call_expr)
-                .and_then(|c| c.func.as_attribute_expr())
-                .is_some_and(|func_attr| std::ptr::eq(func_attr, attr))
-        })
 }

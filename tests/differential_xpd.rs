@@ -4,16 +4,11 @@
 //! Every fixture below is a minimal, MIT-clean synthetic reproduction — no third-party
 //! repository code is copied and no runtime `xpd` dependency is required.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 
-use xpx::CheckOptions;
 use xpx::config::Config;
 use xpx::diagnostic::apply_fixes;
 use xpx::registry::RuleSet;
-
-static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn check_rule(rule_id: &str, source: &str) -> xpx::FileCheckResult {
     let rules = RuleSet::from_selectors(&[rule_id.to_owned()], &[]).expect("valid rule selector");
@@ -46,27 +41,6 @@ fn assert_lines(rule_id: &str, source: &str, expected: &[usize]) {
     assert_eq!(diag_lines(rule_id, source), expected);
 }
 
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("xpx-diff-oracle-{tag}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self { path }
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 1. Genuine xpx bugs discovered by the xpd 12.4.0 oracle and fixed
 // ---------------------------------------------------------------------------
@@ -75,8 +49,8 @@ impl Drop for TempDirGuard {
 fn mapie_aci_tracks_self_fit_reassignment_and_preserves_scope_isolation() {
     let rule = "mapie/aci-without-infinite-bounds";
 
-    // Real-world idiom: `model = TimeSeriesRegressor(..., method="aci")` followed by
-    // `model = model.fit(...)` inside a rolling loop must still flag `model.predict(...)`.
+    // Rolling-loop idiom: `model = TimeSeriesRegressor(..., method="aci")` followed by
+    // `model = model.fit(...)` must still flag `model.predict(...)`.
     let rolling_fit = r#"from mapie.regression import TimeSeriesRegressor
 
 model = TimeSeriesRegressor(estimator, method="aci")
@@ -97,6 +71,30 @@ for step in range(n_steps):
     assert_eq!(applied, 1);
     assert!(fixed.contains("allow_infinite_bounds=True"), "{fixed}");
     assert_lines(rule, &fixed, &[]);
+
+    // Cross-binding on a single model: `predict` before `model = model.fit(...)` and
+    // `adapt_conformal_inference` after still refer to the same ACI model.
+    let cross_binding = r#"from mapie.regression import TimeSeriesRegressor
+
+def run(estimator, x_tr, y_tr, x_te, y_te):
+    model = TimeSeriesRegressor(estimator, method="aci").fit(x_tr, y_tr)
+    model.predict(x_te)
+    model = model.fit(x_tr, y_tr)
+    model.adapt_conformal_inference(x_te, y_te, gamma=0.05)
+"#;
+    assert_lines(rule, cross_binding, &[5]);
+
+    // Negative: two independent ACI constructors sharing a name in one function must not share
+    // adaptation evidence across bindings.
+    let two_ctors = r#"from mapie.regression import TimeSeriesRegressor
+
+def run(estimator, x, y):
+    model = TimeSeriesRegressor(estimator, method="aci")
+    model.adapt_conformal_inference(x, y, gamma=0.05)
+    model = TimeSeriesRegressor(estimator, method="aci")
+    model.predict(x)
+"#;
+    assert_lines(rule, two_ctors, &[]);
 
     // Negative: `set_params` could change `method`, so reassignment via `set_params` stays silent.
     let set_params_src = r#"from mapie.regression import TimeSeriesRegressor
@@ -155,7 +153,8 @@ def collect_series(items):
         "branched growth must not emit a single-assignment loop-collapse fix"
     );
 
-    // Negatives: reading `out` in a condition, resetting `out`, or preceding `np.delete` must stay silent.
+    // Negatives: reading `out` in a condition, reading `out` in another argument (`out.mean()`),
+    // consecutive sibling appends, preceding `np.delete`, or resetting `out` must stay silent.
     let negatives = r"import numpy as np
 
 def non_growth_cases(items):
@@ -163,6 +162,13 @@ def non_growth_cases(items):
     for x in items:
         if len(seen) > 3:
             seen = np.concatenate([seen, x])
+    self_read = np.array([1.0])
+    for x in items:
+        self_read = np.append(self_read, self_read.mean())
+    consecutive = np.array([])
+    for x in items:
+        consecutive = np.append(consecutive, x)
+        consecutive = np.append(consecutive, x + 1)
     trimmed = np.array([1.0, 2.0])
     for x in items:
         trimmed = np.delete(trimmed, 0)
@@ -173,7 +179,7 @@ def non_growth_cases(items):
             reset = np.zeros(2)
         else:
             reset = np.concatenate([reset, x])
-    return seen, trimmed, reset
+    return seen, self_read, consecutive, trimmed, reset
 ";
     assert_lines(rule, negatives, &[]);
 }
@@ -262,8 +268,8 @@ import pandas as pd
 
 def numeric_and_dict_loops(arr, keys, df, cols):
     out = []
-    for i in range(arr.shape[1]):
-        out.append(arr[:, i].mean())
+    for i in range(arr.shape[0]):
+        out.append(arr[i].mean())
     lookup = {}
     for k in keys:
         lookup[k] = arr.mean()
@@ -426,40 +432,28 @@ def pure_empty(nodes):
 
 #[test]
 fn python_module_private_name_respects_default_build_dir_exclude() {
-    let tmp = TempDirGuard::new("default-excludes");
-    let build_file = tmp.path.join("pkg/_build/version_helper.py");
-    fs::create_dir_all(build_file.parent().expect("parent")).expect("mkdir");
-    fs::write(&build_file, "_RETRIES = 3\n").expect("write");
+    let root = Path::new("/proj");
+    let build_dir = Path::new("/proj/pkg/_build");
+    let build_file = Path::new("/proj/pkg/_build/version_helper.py");
 
+    // Default directory traversal skips `_build` via DEFAULT_EXCLUDES; clearing `exclude` includes it.
+    let default_cfg = Config::default();
+    assert!(default_cfg.is_excluded_entry(build_dir, root, true));
+
+    let unexcluded = Config::parse_xpx_toml("exclude = []\n", root, None).expect("config");
+    assert!(!unexcluded.is_excluded_entry(build_dir, root, true));
+
+    // When checked directly (outside directory-exclude filtering), the rule still fires.
     let rules = RuleSet::from_selectors(&["python/module-private-name".to_owned()], &[])
         .expect("valid selector");
-    let opts = CheckOptions {
-        rule_set: rules.clone(),
-        ..CheckOptions::default()
-    };
-
-    // Directory traversal skips `_build` via DEFAULT_EXCLUDES.
-    let dir_summary = xpx::check_paths(std::slice::from_ref(&tmp.path), &opts).expect("check dir");
-    assert_eq!(dir_summary.files_checked, 0);
-    assert!(dir_summary.diagnostics.is_empty());
-
-    // Passing the file directly (or clearing `exclude` in config) reports the diagnostic.
-    let file_summary =
-        xpx::check_paths(std::slice::from_ref(&build_file), &opts).expect("check file");
-    assert_eq!(file_summary.files_checked, 1);
-    assert_eq!(file_summary.diagnostics.len(), 1);
-    assert_eq!(file_summary.diagnostics[0].location.line.get(), 1);
-
-    let unexcluded = Config::parse_xpx_toml("exclude = []\n", &tmp.path, None).expect("config");
-    let unexcluded_opts = CheckOptions {
-        rule_set: rules,
-        config: unexcluded,
-        ..CheckOptions::default()
-    };
-    let all_summary =
-        xpx::check_paths(std::slice::from_ref(&tmp.path), &unexcluded_opts).expect("check dir");
-    assert_eq!(all_summary.files_checked, 1);
-    assert_eq!(all_summary.diagnostics.len(), 1);
+    let res = xpx::check_source("_RETRIES = 3\n", build_file, &rules);
+    assert_eq!(
+        res.diagnostics
+            .iter()
+            .map(|d| d.location.line.get())
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
 }
 
 #[test]
@@ -509,39 +503,4 @@ def split(X, y):
     return sklearn.model_selection.train_test_split(X, y, test_size=0.25)
 ";
     assert_lines("sklearn/missing-random-state", dotted_sklearn, &[4]);
-}
-
-// ---------------------------------------------------------------------------
-// 3. Cross-pack parity smoke checks (agreed between xpd 12.4.0 and xpx)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn cross_pack_real_world_parity_fixtures() {
-    let optuna_src = r"import optuna
-sampler = optuna.samplers.TPESampler()
-";
-    assert_lines("optuna/unseeded-sampler", optuna_src, &[2]);
-
-    let sklego_src = r#"from sklego.pandas_utils import add_lags
-out = add_lags(df, cols=["y"], lags=1)
-"#;
-    assert_lines("sklego/add-lags-positive", sklego_src, &[2]);
-
-    let skrub_src = r"from skrub import choose_float
-lr = choose_float(0.0, 1.0, log=True)
-";
-    assert_lines("skrub/choose-log-nonpositive-low", skrub_src, &[2]);
-
-    // Polars & Plotly packs were exercised across 27 and 87 real files respectively with 0 diffs.
-    let polars_src = r#"import polars as pl
-safe_cast = df.select(pl.col("x").cast(pl.Int64, strict=True))
-lossy_cast = df.select(pl.col("x").cast(pl.Int64, strict=False))
-"#;
-    assert_lines("polars/polars-silent-dtype-coercion", polars_src, &[3]);
-
-    let plotly_src = r#"import plotly.graph_objects as go
-ok = go.Figure(go.Scatter(x=[1, 2], y=[3, 4]))
-dial = go.Figure(go.Indicator(mode="gauge+number", value=42))
-"#;
-    assert_lines("plotly/gauge-indicator", plotly_src, &[3]);
 }

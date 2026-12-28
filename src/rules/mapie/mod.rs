@@ -201,10 +201,39 @@ fn methods<'a>(
     receiver: &Expr,
 ) -> impl Iterator<Item = (&'a str, &'a ExprCall)> {
     let semantic = checker.semantic();
-    receiver
+    let binding_ids = receiver
         .as_name_expr()
         .and_then(|name| semantic.resolve_name(name))
-        .into_iter()
+        .into_iter();
+    methods_on_bindings(checker, binding_ids)
+}
+
+fn scope_methods<'a>(
+    checker: &Checker<'a>,
+    receiver: &'a ruff_python_ast::ExprName,
+) -> impl Iterator<Item = (&'a str, &'a ExprCall)> {
+    let semantic = checker.semantic();
+    let resolved = semantic.resolve_name(receiver).or_else(|| {
+        matches!(
+            semantic.current_scope().kind,
+            ruff_python_semantic::ScopeKind::Function(_)
+        )
+        .then(|| semantic.current_scope().get(receiver.id.as_str()))
+        .flatten()
+    });
+    let binding_ids = resolved.into_iter().flat_map(move |id| {
+        let owning_scope = semantic.binding(id).scope;
+        semantic.scopes[owning_scope].get_all(receiver.id.as_str())
+    });
+    methods_on_bindings(checker, binding_ids)
+}
+
+fn methods_on_bindings<'a>(
+    checker: &Checker<'a>,
+    binding_ids: impl Iterator<Item = ruff_python_semantic::BindingId>,
+) -> impl Iterator<Item = (&'a str, &'a ExprCall)> {
+    let semantic = checker.semantic();
+    binding_ids
         .flat_map(|id| semantic.binding(id).references())
         .filter_map(move |id| {
             let reference = semantic.reference(id);

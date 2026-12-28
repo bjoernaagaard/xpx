@@ -16,9 +16,12 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 pub fn check<'a>(checker: &mut Checker<'a>, assign: &'a StmtAssign) {
-    let Some((out, call, name)) = growth_call(checker, assign) else {
+    let Some((out, call, name, _)) = growth_call(checker, assign) else {
         return;
     };
+    if has_sibling_assignment(checker, assign, out) {
+        return;
+    }
     let mut stmts = checker.semantic().current_statements();
     let Some(stmt) = stmts.find(|s| matches!(s, Stmt::For(_) | Stmt::While(_))) else {
         return;
@@ -28,7 +31,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, assign: &'a StmtAssign) {
         Stmt::While(w) => &w.body,
         _ => return,
     };
-    if has_disqualifying_use(checker, body, out, assign.range()) {
+    if has_disqualifying_use(checker, body, out) {
         return;
     }
     let fix = collapse(checker, stmt, stmts.next(), out, call);
@@ -42,10 +45,29 @@ pub fn check<'a>(checker: &mut Checker<'a>, assign: &'a StmtAssign) {
     );
 }
 
+fn has_sibling_assignment(checker: &Checker<'_>, assign: &StmtAssign, out: &Expr) -> bool {
+    let semantic = checker.semantic();
+    suite(
+        checker,
+        semantic.current_statement(),
+        semantic.current_statement_parent(),
+    )
+    .is_some_and(|block| {
+        block.iter().any(|stmt| {
+            matches!(
+                stmt,
+                Stmt::Assign(other)
+                    if other.range() != assign.range()
+                        && other.targets.iter().any(|t| same(t, out))
+            )
+        })
+    })
+}
+
 fn growth_call<'a>(
     checker: &Checker<'a>,
     assign: &'a StmtAssign,
-) -> Option<(&'a Expr, &'a ExprCall, &'a str)> {
+) -> Option<(&'a Expr, &'a ExprCall, &'a str, TextRange)> {
     let [out] = assign.targets.as_slice() else {
         return None;
     };
@@ -71,32 +93,26 @@ fn growth_call<'a>(
         return None;
     }
     let first = call.arguments.find_positional(0)?;
-    let grows = match first {
-        Expr::Tuple(t) => t.elts.iter().any(|e| same(e, out)),
-        Expr::List(l) => l.elts.iter().any(|e| same(e, out)),
-        e => name == "append" && same(e, out),
-    };
-    if !grows
-        || any_over_expr(
-            &assign.value,
-            |e| matches!(e, Expr::Subscript(s) if same(&s.value, out)),
-        )
-    {
+    let allowed_out_range = match first {
+        Expr::Tuple(t) => t.elts.iter().find(|e| same(e, out)).map(Ranged::range),
+        Expr::List(l) => l.elts.iter().find(|e| same(e, out)).map(Ranged::range),
+        e if name == "append" && same(e, out) => Some(e.range()),
+        _ => None,
+    }?;
+    if any_over_expr(
+        &assign.value,
+        |e| matches!(e, Expr::Subscript(s) if same(&s.value, out)),
+    ) {
         return None;
     }
-    Some((out, call, name))
+    Some((out, call, name, allowed_out_range))
 }
 
-fn has_disqualifying_use<'a>(
-    checker: &Checker<'a>,
-    body: &'a [Stmt],
-    out: &'a Expr,
-    current_assign: TextRange,
-) -> bool {
+fn has_disqualifying_use<'a>(checker: &Checker<'a>, body: &'a [Stmt], out: &'a Expr) -> bool {
     struct DisqualifyingUse<'a, 'b> {
         checker: &'b Checker<'a>,
         out: &'a Expr,
-        current_assign: TextRange,
+        skip_range: Option<TextRange>,
         found: bool,
     }
 
@@ -106,17 +122,19 @@ fn has_disqualifying_use<'a>(
                 return;
             }
             if let Stmt::Assign(other) = stmt
-                && (other.range() == self.current_assign
-                    || growth_call(self.checker, other)
-                        .is_some_and(|(other_out, _, _)| same(other_out, self.out)))
+                && let Some((other_out, _, _, allowed_out_range)) = growth_call(self.checker, other)
+                && same(other_out, self.out)
             {
+                let prev = self.skip_range.replace(allowed_out_range);
+                self.visit_expr(&other.value);
+                self.skip_range = prev;
                 return;
             }
             visitor::walk_stmt(self, stmt);
         }
 
         fn visit_expr(&mut self, expr: &'a Expr) {
-            if self.found {
+            if self.found || self.skip_range == Some(expr.range()) {
                 return;
             }
             if same(expr, self.out) {
@@ -130,7 +148,7 @@ fn has_disqualifying_use<'a>(
     let mut finder = DisqualifyingUse {
         checker,
         out,
-        current_assign,
+        skip_range: None,
         found: false,
     };
     finder.visit_body(body);
