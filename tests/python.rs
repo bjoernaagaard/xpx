@@ -355,3 +355,36 @@ def timed_fit(model: Model, rows: Rows) -> float:
     assert_eq!(result.diagnostics.len(), 1);
     assert!(result.diagnostics[0].fix.is_none());
 }
+
+#[test]
+fn error_message_prefix() {
+    let rule = "error-message-prefix";
+    let before = "def require_column(columns: list[str], column: str) -> None:
+    if column not in columns:
+        msg = f\"{column}: missing from the frame\"
+        raise KeyError(msg)";
+    let after = "def require_column(columns: list[str], column: str) -> None:
+    if column not in columns:
+        msg = f\"Column missing from the frame: {column}\"
+        raise KeyError(msg)";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+
+    assert_eq!(
+        marked(rule, "raise ValueError(f'{n}: too low', 2)"),
+        ["f'{n}: too low'"]
+    );
+    assert_eq!(
+        marked(rule, "msg=f'{x}'\naudit()\nraise Error(msg)"),
+        ["f'{x}'"]
+    );
+    for source in [
+        "msg=f'{x}'\nmsg='text'\nraise Error(msg)",
+        "msg=f'{x}'\nmsg+='!'\nraise Error(msg)",
+        "msg=f'{x}'\nif bad: raise Error(msg)",
+        "raise Error('text',f'{x}')",
+        "raise Error(f'{{name}} {x}')",
+    ] {
+        assert_eq!(marked(rule, source), [""; 0], "{source}");
+    }
+}
