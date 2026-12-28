@@ -391,3 +391,67 @@ Detector(model, 2)
             .replace(".fit(frame)", ".fit(frame.to_numpy())")
     );
 }
+
+#[test]
+fn removed_in_sklego() {
+    let rule = "removed-in-sklego";
+    let source = "from sklego.meta import GroupedEstimator
+from sklego.meta import OutlierRemover
+from sklego.meta import Thresholder, OutlierRemover as Remover
+from sklego.datasets import load_chicken as load
+from sklego.meta import DecayEstimator
+frame = load(give_pandas=True)
+model = DecayEstimator(Ridge(), decay=0.99)
+GroupedEstimator(model)
+DecayEstimator(model, decay=.2, decay_kwargs=settings)
+load(give_pandas=False, as_frame=True)
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "GroupedEstimator",
+            "from sklego.meta import OutlierRemover",
+            "OutlierRemover",
+            "give_pandas=True",
+            "decay=0.99",
+            "GroupedEstimator",
+            "decay=.2",
+            "give_pandas=False"
+        ]
+    );
+    assert_eq!(
+        fixed(rule, source),
+        source
+            .replace("GroupedEstimator", "GroupedPredictor")
+            .replace(
+                "Thresholder, OutlierRemover",
+                "Thresholder; from sklego.meta import OutlierRemover"
+            )
+            .replace(
+                "sklego.meta import OutlierRemover",
+                "sklego.preprocessing import OutlierRemover"
+            )
+            .replace("give_pandas=True", "as_frame=True")
+            .replace("decay=0.99", r#"decay_kwargs={"decay_rate": 0.99}"#)
+    );
+    let source = "import sklego.meta.grouped_estimator as old
+from sklego.preprocessing.patsytransformer import PatsyTransformer as Formula
+try:
+    from sklego.linear_model import FairClassifier
+except (TypeError, AttributeError):
+    from sklego.meta import GroupedEstimator
+try:
+    import sklego.meta.grouped_estimator
+except ValueError:
+    pass";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "sklego.meta.grouped_estimator",
+            "sklego.preprocessing.patsytransformer",
+            "PatsyTransformer",
+            "sklego.meta.grouped_estimator"
+        ]
+    );
+    assert_eq!(fixed(rule, source), source);
+}

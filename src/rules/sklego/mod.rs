@@ -14,6 +14,7 @@ pub mod monotonic_spline_without_positive;
 pub mod outlier_threshold;
 pub mod pca_outlier_after_scaler;
 pub mod regression_outlier_column_name;
+pub mod removed_in_sklego;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Arguments, token::TokenKind};
@@ -41,6 +42,7 @@ pub const RULES: &[&RuleMeta] = &[
     &outlier_threshold::RULE,
     &pca_outlier_after_scaler::RULE,
     &regression_outlier_column_name::RULE,
+    &removed_in_sklego::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -54,6 +56,9 @@ pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if checker.is_rule_enabled(&removed_in_sklego::RULE) {
+        removed_in_sklego::check_import(checker, stmt);
+    }
     if let Stmt::ImportFrom(import) = stmt
         && checker.is_rule_enabled(&deprecated_in_sklego::RULE)
     {
@@ -63,6 +68,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if checker.is_rule_enabled(&removed_in_sklego::RULE) {
+        removed_in_sklego::check(checker, expr);
+    }
     if checker.is_rule_enabled(&log_step_extra_bare::RULE) {
         log_step_extra_bare::check(checker, expr);
     }
