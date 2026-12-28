@@ -649,3 +649,32 @@ def requested():
         ["m.set_partial_fit_request(sample_weight=True)"]
     );
 }
+
+#[test]
+fn metric_swaps_preserve_keywords_and_distinguish_severities() {
+    use xpx::registry::Severity::{Error, Warning};
+    let source = "
+from sklearn.metrics import precision_score, recall_score, log_loss, roc_auc_score
+precision = precision_score(y_pred, y_test)
+recall_score(YHat, targets, average='macro')
+log_loss(m.predict_proba(X)[:, 1], labels, normalize=True)
+roc_auc_score(pred_score, y)
+recall_score(pred_score, y)
+precision_score(y_pred, y_val_pred)
+";
+    let rule = "metric-arguments-swapped";
+    let result = xpx::check_source(source, Path::new("sample.py"), &rule_set(rule));
+    assert_eq!(
+        result
+            .diagnostics
+            .iter()
+            .map(|d| d.severity)
+            .collect::<Vec<_>>(),
+        [Error, Warning, Error, Error]
+    );
+    let output = fixed(rule, source);
+    assert!(output.contains("precision = precision_score(y_test, y_pred)"));
+    assert!(output.contains("recall_score(targets, YHat, average='macro')"));
+    assert!(output.contains("log_loss(labels, m.predict_proba(X)[:, 1], normalize=True)"));
+    assert_eq!(marked(rule, &output), [] as [&str; 0]);
+}

@@ -18,6 +18,7 @@ mod manual_importance_loop;
 mod manual_precision;
 mod manual_standardization;
 mod metadata_routing;
+mod metric_arguments_swapped;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -45,6 +46,7 @@ pub const RULES: &[&RuleMeta] = &[
     &manual_precision::RULE,
     &manual_standardization::RULE,
     &metadata_routing::RULE,
+    &metric_arguments_swapped::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -118,6 +120,10 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&metric_arguments_swapped::RULE) {
+        metric_arguments_swapped::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&metadata_routing::RULE) {
         metadata_routing::check(checker, call);
     }
