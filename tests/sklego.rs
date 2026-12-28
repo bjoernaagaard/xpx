@@ -154,3 +154,38 @@ DecayEstimator(make_pipeline(A(), B()), decay_kwargs={})";
         )
     );
 }
+
+#[test]
+fn deprecated_in_sklego() {
+    let rule = "deprecated-in-sklego";
+    let source = "from sklego.model_selection import KlusterFoldValidation, TimeGapSplit
+from sklego.preprocessing import ColumnCapper as C
+folds = KlusterFoldValidation(cluster_method=KMeans(3))
+splitter = TimeGapSplit(date_serie=dates)
+capper = C().fit(X)
+width = capper.n_columns_
+C().fit(X).n_columns_
+capper.n_columns_ = 1
+del capper.n_columns_
+TimeGapSplit(date_serie=x, date_series=y)
+other.n_columns_";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "KlusterFoldValidation",
+            "KlusterFoldValidation",
+            "date_serie=dates",
+            "capper.n_columns_",
+            "C().fit(X).n_columns_"
+        ]
+    );
+    assert_eq!(
+        fixed(rule, source),
+        source
+            .replace("Kluster", "Cluster")
+            .replace("date_serie=dates", "date_series=dates")
+            .replacen("n_columns_", "n_features_in_", 2)
+    );
+    let mlp = "from sklego.linear_model import DeadZoneRegressor\nfrom sklearn.neural_network import MLPRegressor\nmodel.coefs_";
+    assert_eq!(marked(rule, mlp), [""; 0]);
+}

@@ -4,6 +4,7 @@ pub mod dataset_frame_and_xy;
 pub mod debug_pipeline_default_log;
 pub mod decay_on_shuffled_rows;
 pub mod decay_without_sample_weight;
+pub mod deprecated_in_sklego;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::{Arguments, token::TokenKind};
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
@@ -19,18 +20,33 @@ pub const RULES: &[&RuleMeta] = &[
     &debug_pipeline_default_log::RULE,
     &decay_on_shuffled_rows::RULE,
     &decay_without_sample_weight::RULE,
+    &deprecated_in_sklego::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
+    "sklego/deprecated-in-sklego",
+    FixSafety::Unsafe,
+    "The replacement names and arguments require newer scikit-lego releases, including ClusterFoldValidation (0.8.2), TypeSelector (0.9) and date_series (0.9.9).",
+)];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
-pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
+pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if let Stmt::ImportFrom(import) = stmt
+        && checker.is_rule_enabled(&deprecated_in_sklego::RULE)
+    {
+        deprecated_in_sklego::check_import(checker, import);
+    }
+}
 
 #[inline]
-pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
+pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if checker.is_rule_enabled(&deprecated_in_sklego::RULE) {
+        deprecated_in_sklego::check(checker, expr);
+    }
+}
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
