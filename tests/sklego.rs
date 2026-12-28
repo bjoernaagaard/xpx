@@ -487,3 +487,40 @@ def local(wrap):
         source.replacen(r#"wrap(fairness("sex"))"#, r#"fairness("sex")"#, 1)
     );
 }
+
+#[test]
+fn selector_without_feature_names() {
+    let rule = "selector-without-feature-names";
+    let source = r#"from sklearn.pipeline import make_pipeline
+from sklego.pipeline import DebugPipeline
+from sklego.preprocessing import ColumnSelector, ColumnDropper, PandasTypeSelector as Types
+pipeline = make_pipeline(ColumnSelector(["age", "fare"]), StandardScaler())
+pipeline.set_output(transform="pandas")
+DebugPipeline([("pick", Types(include="number", exclude=skip))]).get_feature_names_out()
+dropper = make_pipeline(ColumnDropper(columns=["id"]))
+dropper.fit(frame).get_feature_names_out()
+def shadow(pipeline):
+    pipeline.set_output()
+"#;
+    assert_eq!(
+        marked(rule, source),
+        [
+            r#"pipeline.set_output(transform="pandas")"#,
+            r#"DebugPipeline([("pick", Types(include="number", exclude=skip))]).get_feature_names_out()"#,
+            "dropper.fit(frame).get_feature_names_out()"
+        ]
+    );
+    let after = fixed(rule, source);
+    assert!(after.contains(r#"ColumnTransformer([("keep", "passthrough", ["age", "fare"])])"#));
+    let typed = fixed(
+        rule,
+        &source.replace(
+            "from sklearn.pipeline",
+            "from sklearn.compose import ColumnTransformer\nfrom sklearn.pipeline",
+        ),
+    );
+    assert!(typed.contains(r#"make_column_selector(dtype_include="number", dtype_exclude=skip)"#));
+    assert!(
+        typed.contains(r#"ColumnTransformer([("drop", "drop", ["id"])], remainder="passthrough")"#)
+    );
+}

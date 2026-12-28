@@ -16,6 +16,7 @@ pub mod pca_outlier_after_scaler;
 pub mod regression_outlier_column_name;
 pub mod removed_in_sklego;
 pub mod scorer_called_as_metric;
+pub mod selector_without_feature_names;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Arguments, token::TokenKind};
@@ -45,6 +46,7 @@ pub const RULES: &[&RuleMeta] = &[
     &regression_outlier_column_name::RULE,
     &removed_in_sklego::RULE,
     &scorer_called_as_metric::RULE,
+    &selector_without_feature_names::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -83,6 +85,12 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if let Expr::Attribute(method) = call.func.as_ref()
+        && matches!(method.attr.as_str(), "set_output" | "get_feature_names_out")
+        && checker.is_rule_enabled(&selector_without_feature_names::RULE)
+    {
+        selector_without_feature_names::check(checker, call, &method.value);
+    }
     if checker.is_rule_enabled(&scorer_called_as_metric::RULE) {
         scorer_called_as_metric::check(checker, call);
     }
