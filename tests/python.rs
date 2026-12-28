@@ -1059,3 +1059,28 @@ fn vague_module_name() {
         assert!(res.diagnostics.is_empty(), "{path}");
     }
 }
+
+#[test]
+fn wildcard_import() {
+    let rule = "wildcard-import";
+    let before = "from billing.models import *\n\nx = Order()\ny = Invoice()\n";
+    let after = "from billing.models import Invoice, Order\n\nx = Order()\ny = Invoice()\n";
+    assert_eq!(marked(rule, before), ["from billing.models import *"]);
+    assert_eq!(marked(rule, after), [""; 0]);
+    assert_eq!(fixed(rule, before), after);
+
+    // NumPy star import is handled by numpy/numpy-import-alias, not python/wildcard-import.
+    assert_eq!(marked(rule, "from numpy import *\n"), [""; 0]);
+
+    // Relative star imports are flagged.
+    assert_eq!(
+        marked(rule, "from .models import *\n"),
+        ["from .models import *"]
+    );
+
+    // Multiple star imports withhold autofix.
+    let multi = "from a import *\nfrom b import *\nx = Foo()\n";
+    let res = xpx::check_source(multi, Path::new("example.py"), &rules(rule));
+    assert_eq!(res.diagnostics.len(), 2);
+    assert!(res.diagnostics.iter().all(|d| d.fix.is_none()));
+}
