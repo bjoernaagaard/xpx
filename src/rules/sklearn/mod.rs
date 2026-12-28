@@ -34,6 +34,7 @@ mod removed_in_sklearn;
 mod removed_metric_api;
 mod scaled_target_without_inverse;
 mod scaler_fit_before_split;
+mod score_after_predict;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::token::parenthesized_range;
@@ -82,6 +83,7 @@ pub const RULES: &[&RuleMeta] = &[
     &random_state_without_shuffle::RULE,
     &refit_per_n_estimators::RULE,
     &removed_in_sklearn::RULE,
+    &score_after_predict::RULE,
     &scaler_fit_before_split::RULE,
     &scaled_target_without_inverse::RULE,
     &removed_metric_api::RULE,
@@ -206,12 +208,10 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    check_metrics(checker, call);
+
     if checker.is_rule_enabled(&deprecated_in_sklearn::RULE) {
         deprecated_in_sklearn::check_call(checker, call);
-    }
-
-    if checker.is_rule_enabled(&deprecated_metric_api::RULE) {
-        deprecated_metric_api::check(checker, call);
     }
 
     if checker.is_rule_enabled(&removed_in_sklearn::RULE) {
@@ -250,20 +250,12 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         missing_groups::check(checker, call);
     }
 
-    if checker.is_rule_enabled(&metric_arguments_swapped::RULE) {
-        metric_arguments_swapped::check(checker, call);
-    }
-
     if checker.is_rule_enabled(&metadata_routing::RULE) {
         metadata_routing::check(checker, call);
     }
 
     if checker.is_rule_enabled(&manual_standardization::RULE) {
         manual_standardization::check(checker, call);
-    }
-
-    if checker.is_rule_enabled(&manual_accuracy::RULE) {
-        manual_accuracy::check(checker, call);
     }
 
     if checker.is_rule_enabled(&leave_one_out_score::RULE) {
@@ -292,14 +284,32 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         column_transformer_removed::check(checker, call);
     }
 
-    if checker.is_rule_enabled(&auc_from_labels::RULE) {
-        auc_from_labels::check(checker, call);
-    }
-
     if checker.is_rule_enabled(&array_split_rolling_origin::RULE)
         && matches!(&*call.func, Expr::Attribute(a) if a.attr.as_str() == "array_split")
     {
         array_split_rolling_origin::check(checker, call);
+    }
+}
+
+fn check_metrics<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&score_after_predict::RULE) && call.arguments.args.len() == 2 {
+        score_after_predict::check(checker, call);
+    }
+
+    if checker.is_rule_enabled(&deprecated_metric_api::RULE) {
+        deprecated_metric_api::check(checker, call);
+    }
+
+    if checker.is_rule_enabled(&metric_arguments_swapped::RULE) {
+        metric_arguments_swapped::check(checker, call);
+    }
+
+    if checker.is_rule_enabled(&manual_accuracy::RULE) {
+        manual_accuracy::check(checker, call);
+    }
+
+    if checker.is_rule_enabled(&auc_from_labels::RULE) {
+        auc_from_labels::check(checker, call);
     }
 }
 

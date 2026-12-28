@@ -1535,3 +1535,47 @@ other_train, other_test = split(other)
     assert!(out.contains("X_test = scaler.transform(X_test)"));
     assert!(out.contains("split(X, random_state=1)\nimputer.fit(train)"));
 }
+
+#[test]
+fn score_reuses_predictions_for_known_estimator_families() {
+    let source = "
+from sklearn.ensemble import RandomForestClassifier as Forest
+from sklearn.svm import NuSVR
+from sklearn.metrics import f1_score
+forest = Forest(random_state=0).fit(X_train, y_train)
+y_pred = forest.predict(X_test)
+accuracy = forest.score(X_test, y_test)
+f1 = f1_score(y_test, forest.predict(X_test))
+reg = NuSVR()
+p = reg.fit(X, y).predict(Z)
+s = reg.score(Z, actual)
+s2 = reg.score(other, actual)
+";
+    let out = fixed("score-after-predict", source);
+    // Both metrics extend the same import. The second edit applies on the next pass.
+    let out = fixed("score-after-predict", &out);
+    assert!(out.contains("accuracy = accuracy_score(y_test, y_pred)"));
+    assert!(out.contains("f1 = f1_score(y_test, y_pred)"));
+    assert!(out.contains("s = r2_score(actual, p)"));
+    assert!(out.contains("s2 = reg.score(other, actual)"));
+}
+
+#[test]
+fn ambiguous_estimator_scores_have_no_automatic_metric() {
+    let source = "
+from sklearn.svm import SVC, SVR
+from sklearn.tree import DecisionTreeClassifier
+if classify:
+    model = SVC()
+    other = SVC()
+else:
+    model = SVR()
+    other = DecisionTreeClassifier()
+p = model.predict(X)
+q = other.predict(X)
+model.score(X,y)
+other.score(X,y)
+";
+    assert_eq!(marked("score-after-predict", source), ["model.score(X,y)"]);
+    assert_eq!(fixed("score-after-predict", source), source);
+}
