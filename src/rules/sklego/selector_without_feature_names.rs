@@ -5,7 +5,7 @@ use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
-use super::{argument_text, imported_name, is_pipeline, model_name, needs_import};
+use super::{argument_text, fit_receiver, imported_name, is_pipeline, model_name, needs_import};
 use crate::checker::Checker;
 use crate::edits::insert_import_statement;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
@@ -30,16 +30,10 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &ExprCall, receiver: &'a Expr)
         found.set(Some((name, if multiple { None } else { fix })));
         true
     };
-    let matches = match receiver {
-        Expr::Call(fit) if matches!(fit.func.as_ref(), Expr::Attribute(a) if a.attr.as_str() == "fit") =>
-        {
-            let Expr::Attribute(method) = fit.func.as_ref() else {
-                return;
-            };
-            checker.all_assignments_match(&method.value, inspect)
-        }
-        Expr::Call(_) => inspect(receiver),
-        _ => checker.all_assignments_match(receiver, inspect),
+    let matches = if let Some(pipeline) = fit_receiver(receiver) {
+        checker.all_assignments_match(pipeline, inspect)
+    } else {
+        inspect(receiver) || checker.all_assignments_match(receiver, inspect)
     };
     if matches && let Some((name, fix)) = found.into_inner() {
         let message = format!(

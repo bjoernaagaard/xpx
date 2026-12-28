@@ -18,6 +18,7 @@ pub mod removed_in_sklego;
 pub mod scorer_called_as_metric;
 pub mod selector_without_feature_names;
 pub mod superseded_estimator;
+pub mod thresholder_score;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Arguments, token::TokenKind};
@@ -49,6 +50,7 @@ pub const RULES: &[&RuleMeta] = &[
     &scorer_called_as_metric::RULE,
     &selector_without_feature_names::RULE,
     &superseded_estimator::RULE,
+    &thresholder_score::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -97,6 +99,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         scorer_called_as_metric::check(checker, call);
     }
     let Some(name) = imported_name(checker, &call.func, "sklego") else {
+        if checker.is_rule_enabled(&thresholder_score::RULE) {
+            thresholder_score::check(checker, call);
+        }
         if checker.is_rule_enabled(&decay_on_shuffled_rows::RULE)
             && imported_name(checker, &call.func, "sklearn") == Some("train_test_split")
         {
@@ -290,4 +295,9 @@ fn argument_text<'a>(checker: &Checker<'a>, value: &Expr) -> std::borrow::Cow<'a
     } else {
         text.into()
     }
+}
+
+fn fit_receiver(expr: &Expr) -> Option<&Expr> {
+    let method = expr.as_call_expr()?.func.as_attribute_expr()?;
+    (method.attr.as_str() == "fit").then_some(&method.value)
 }

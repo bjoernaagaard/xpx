@@ -559,3 +559,38 @@ def conflict(FunctionTransformer):
             )
     );
 }
+
+#[test]
+fn thresholder_score() {
+    let rule = "thresholder-score";
+    let source = r#"from sklego.meta import Thresholder as T
+from sklearn.model_selection import GridSearchCV, cross_validate as cv
+from sklearn.inspection import permutation_importance
+search = GridSearchCV(T(LogisticRegression(), threshold=0.5), {"threshold": [0.1, 0.5, 0.9]})
+accuracy = T(LogisticRegression(), threshold=0.1).fit(X_train, y_train).score(X_test, y_test)
+T(model).score(X, y)
+wrapped = T(model)
+wrapped.score(X, y)
+cv(pipeline(T(model)), X, y,)
+permutation_importance(T(model), X, y)
+cv(T(model), *data)
+cv(T(model), X, **options)
+cv(T(model), X, scoring=None)
+def shadow(wrapped):
+    return wrapped.score(X, y)
+"#;
+    assert_eq!(
+        marked(rule, source),
+        [
+            r#"GridSearchCV(T(LogisticRegression(), threshold=0.5), {"threshold": [0.1, 0.5, 0.9]})"#,
+            "T(LogisticRegression(), threshold=0.1).fit(X_train, y_train).score(X_test, y_test)",
+            "T(model).score(X, y)",
+            "wrapped.score(X, y)",
+            "cv(pipeline(T(model)), X, y,)",
+            "permutation_importance(T(model), X, y)"
+        ]
+    );
+    let after = fixed(rule, source);
+    assert_eq!(after.matches(r#"scoring="accuracy""#).count(), 3);
+    assert_eq!(marked(rule, &after).len(), 3);
+}
