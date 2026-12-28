@@ -367,6 +367,29 @@ fn edited_import_and_sibling_reference_activate_unchanged_lines() {
 
 #[cfg(unix)]
 #[test]
+fn explicit_links_preserve_walk_filters_and_prior_scope() {
+    use std::os::unix::fs::symlink;
+
+    let p = Project::new("link-scope");
+    p.write("xpx.toml", "extend-exclude = ['link/skip.py']\n");
+    for name in ["src/skip.py", "src/keep.py", "other/keep.py"] {
+        p.write(name, &format!("{IMPORT}{BAD}"));
+    }
+    let link = p.0.join("link");
+    symlink("src", &link).expect("old directory");
+    p.commit();
+    symlink("other/keep.py", p.0.join("added.py")).expect("new alias");
+    p.since(&["added.py"], 0, 1, 0);
+    p.git(&["mv", "src/skip.py", "src/visible.py"]);
+    p.since(&["link"], 1, 1, 0);
+    fs::remove_file(&link).expect("unlink");
+    symlink("other", link).expect("retarget");
+    p.since(&["link"], 1, 0, 1);
+    p.since(&["link", "other"], 0, 1, 1);
+}
+
+#[cfg(unix)]
+#[test]
 fn citation_link_selects_the_rule_and_its_suppressions_at_each_revision() {
     let p = Project::new("citation-link");
     p.write(

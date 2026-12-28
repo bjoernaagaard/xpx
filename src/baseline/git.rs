@@ -88,6 +88,12 @@ struct Selection {
     spelling: PathBuf,
 }
 
+#[derive(Default)]
+struct InputChanges {
+    previous: Vec<PathBuf>,
+    added: Vec<PathBuf>,
+}
+
 pub(super) struct Revision {
     commit: String,
     tracked: BTreeSet<String>,
@@ -279,29 +285,42 @@ impl Revision {
             .and_then(|p| relative(root, &p))
             .is_ok_and(|rel| {
                 !path.exists()
-                    && self
-                        .changed
-                        .intersection(&self.tracked)
-                        .any(|old| Path::new(old).starts_with(&rel))
+                    && (self.links.contains_key(&root.join(&rel))
+                        || self
+                            .changed
+                            .intersection(&self.tracked)
+                            .any(|old| Path::new(old).starts_with(&rel)))
             })
     }
 
     // Deduplication keeps the first input spelling, with notebook aliases
     // taking precedence. A retargeted link can change that choice even
     // when the underlying Python files are byte-for-byte unchanged.
-    fn restore_inputs(&self, targets: &mut Targets<'_>) -> Result<bool> {
+    fn restore_inputs(&self, targets: &mut Targets<'_>) -> Result<InputChanges> {
         let cwd = std::env::current_dir()?;
-        let mut changed = false;
+        let mut changes = InputChanges::default();
         for (physical, input) in targets.paths.iter_mut().zip(targets.inputs) {
             let path = cwd.join(input);
-            if let Some((old, _)) = self.resolve_reference(&targets.root, &path, &mut 40)?
-                && old != *physical
+            let committed = path.ancestors().any(|dir| self.links.contains_key(dir));
+            let old = self
+                .resolve_reference(&targets.root, &path, &mut 40)?
+                .map_or(path, |(old, _)| old);
+            if old == *physical {
+                continue;
+            }
+            // An added link can expose a file already checked by a repository
+            // walk. A retargeted or repaired link has its own prior scope.
+            let current = std::mem::replace(physical, old);
+            if !committed
+                && let Ok(key) = relative(&targets.root, physical)
+                && !self.tracks(&key)
             {
-                *physical = old;
-                changed = true;
+                changes.added.push(current);
+            } else {
+                changes.previous.push(physical.clone());
             }
         }
-        Ok(changed)
+        Ok(changes)
     }
 
     pub(super) fn counts(
@@ -310,7 +329,7 @@ impl Revision {
         options: &CheckOptions,
         checked: &[Checked<'_>],
     ) -> Result<Counts> {
-        let retargeted = self.restore_inputs(targets)?;
+        let changes = self.restore_inputs(targets)?;
         let mut prior = options.clone();
         let cross_file = options.config.has_source_reference_config()
             && options
@@ -334,17 +353,28 @@ impl Revision {
                 continue;
             }
             consumed.insert(old);
-            if !file.valid() || (old != path && !targets.rename_source(old, path, &prior.config)) {
+            if !file.valid() {
                 continue;
             }
             let previous;
-            let input = if retargeted && old == path {
-                let Some(spelling) = targets.historical_path(&targets.root.join(old), config)
-                else {
-                    // This target entered the requested scope via the new link.
+            let input = if old != path || !changes.previous.is_empty() || !changes.added.is_empty()
+            {
+                let original = targets.root.join(old);
+                let spelling = if old != path {
+                    targets.predecessor(&original, &targets.root.join(path), config)
+                } else if changes.added.iter().any(|root| original.starts_with(root)) {
+                    targets.predecessor(&original, &original, config)
+                } else {
+                    targets.historical_path(&original, config)
+                };
+                let Some(spelling) = spelling else {
                     continue;
                 };
-                previous = spelling;
+                previous = if file.path.is_relative() && spelling == original {
+                    relative_to_cwd(&original)?
+                } else {
+                    spelling
+                };
                 previous.as_path()
             } else {
                 file.path
@@ -360,15 +390,32 @@ impl Revision {
                     *counts.entry(entry.clone()).or_default() += 1;
                 }
             } else {
-                self.add_file(targets, old, Some((path, input)), &prior, &mut counts)?;
+                self.add_file(targets, old, (path, input), &prior, &mut counts)?;
             }
         }
-        for old in self.changed.intersection(&self.tracked) {
-            if !consumed.contains(old)
-                && !targets.files.contains_key(old)
-                && targets.includes(old, &prior.config)
+        // A link can move away from a whole directory without changing
+        // any of the old files. Count those files once even if still on disk.
+        let candidates = if changes.previous.is_empty() {
+            &self.changed
+        } else {
+            &self.tracked
+        };
+        for old in candidates {
+            if consumed.contains(old) || !self.tracked.contains(old) {
+                continue;
+            }
+            let original = targets.root.join(old);
+            if !changes
+                .previous
+                .iter()
+                .any(|root| original.starts_with(root))
+                && (!self.changed.contains(old)
+                    || original.symlink_metadata().is_ok_and(|meta| meta.is_file()))
             {
-                self.add_file(targets, old, None, &prior, &mut counts)?;
+                continue;
+            }
+            if let Some(input) = targets.historical_path(&original, config) {
+                self.add_file(targets, old, (old, &input), &prior, &mut counts)?;
             }
         }
         Ok(counts)
@@ -378,14 +425,14 @@ impl Revision {
         &self,
         targets: &Targets<'_>,
         old: &str,
-        current: Option<(&str, &Path)>,
+        (path, check_path): (&str, &Path),
         options: &CheckOptions,
         counts: &mut Counts,
     ) -> Result<()> {
         let root = &targets.root;
         // An unchanged name target may need re-evaluation under the old
         // reference corpus. Its bytes are already available locally.
-        let source = if self.changed.contains(old) {
+        let source = if self.changed.contains(old) || !root.join(old).is_file() {
             let Some(text) = self.show(root, old)? else {
                 return Ok(());
             };
@@ -396,18 +443,6 @@ impl Revision {
         };
         // Path-sensitive rules must see the same spelling on both sides.
         let original = root.join(old);
-        let path = current.map_or(old, |(key, _)| key);
-        let spelling = targets.historical_path(&original, &options.config);
-        let sibling;
-        let check_path = match (current, spelling.as_deref()) {
-            (Some((_, input)), _) if old == path => input,
-            (_, Some(path)) => path,
-            (Some((_, input)), _) if input.is_relative() => {
-                sibling = relative_to_cwd(&original)?;
-                &sibling
-            }
-            _ => &original,
-        };
         let mode = scopes::Mode::Historical(scopes::Historical {
             check_names: self
                 .selected(root, &original, check_path, &self.name_roots)?
@@ -611,18 +646,21 @@ impl Revision {
         // A live link replacing a committed file or directory cannot
         // supply historical contents, even if it is now ignored.
         let others = self.untracked(root)?;
-        let prefix = format!("{key}/");
-        Ok(!self.tracked.contains(&key)
+        Ok(!self.tracks(&key)
             && !self.changed.contains(&key)
             && !self.renamed.contains_key(&key)
             && !Path::new(&key)
                 .ancestors()
-                .any(|dir| self.added.contains(dir) || others.contains(dir))
-            && !self
+                .any(|dir| self.added.contains(dir) || others.contains(dir)))
+    }
+
+    fn tracks(&self, key: &str) -> bool {
+        self.tracked.contains(key)
+            || self
                 .tracked
-                .range(prefix..)
+                .range(format!("{key}/")..)
                 .next()
-                .is_some_and(|p| Path::new(p).starts_with(&key)))
+                .is_some_and(|p| Path::new(p).starts_with(key))
     }
 
     fn reference_roots(

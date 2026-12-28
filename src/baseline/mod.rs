@@ -291,13 +291,9 @@ impl<'a> Targets<'a> {
             let candidate = if suffix.as_os_str().is_empty() {
                 input.to_owned()
             } else {
-                let candidate = input.join(suffix);
-                if !self.types.matched(suffix, false).is_whitelist()
-                    || config.is_excluded_entry(&candidate, input, false)
-                    || self.ignored(full, physical)
-                {
+                let Some(candidate) = self.discoverable(physical, input, suffix, config) else {
                     continue;
-                }
+                };
                 candidate
             };
             if [full, &candidate].iter().any(|path| {
@@ -311,51 +307,48 @@ impl<'a> Targets<'a> {
         first
     }
 
-    fn rename_source(&self, old: &str, new: &str, config: &Config) -> bool {
-        let old = self.root.join(old);
-        // Explicit files bypass type filters, just like a normal check.
-        if self.paths.contains(&old) {
-            return true;
+    // A rename can originate outside the requested directories. An explicit
+    // file shares its parent's filters with its predecessor, including the
+    // spelling of directory links. Never retry an excluded path at repo scope.
+    fn predecessor(&self, old: &Path, new: &Path, config: &Config) -> Option<PathBuf> {
+        if self.paths.iter().any(|root| old.starts_with(root)) {
+            return self.historical_path(old, config);
         }
-        let new = self.root.join(new);
-        // Any requested directory may have supplied the predecessor. A single
-        // file target shares its parent, and other moves use the repository walk.
-        self.paths
-            .iter()
-            .filter_map(|target| {
-                if *target == new {
-                    target.parent()
-                } else {
-                    Some(target.as_path())
+        let mut sibling = false;
+        for (physical, input) in self.paths.iter().zip(self.inputs) {
+            if physical == new
+                && let (Some(parent), Some(dir)) = (physical.parent(), input.parent())
+                && let Ok(rel) = old.strip_prefix(parent)
+            {
+                sibling = true;
+                if let Some(path) = self.discoverable(parent, dir, rel, config) {
+                    return Some(path);
                 }
-            })
-            .chain([self.root.as_path()])
-            .any(|root| self.discoverable(&old, root, config))
-    }
-
-    /// Missing files can't be enumerated by the working-tree walk.
-    fn includes(&self, path: &str, config: &Config) -> bool {
-        if self.files.contains_key(path) {
-            return true;
-        }
-        let full = self.root.join(path);
-        if fs::symlink_metadata(&full).is_ok_and(|meta| meta.is_file()) {
-            return false;
-        }
-        self.paths.iter().any(|target| {
-            if full == *target {
-                return true;
             }
-            self.discoverable(&full, target, config)
-        })
+        }
+        if sibling {
+            return None;
+        }
+        self.discoverable(
+            &self.root,
+            &self.root,
+            old.strip_prefix(&self.root).ok()?,
+            config,
+        )
     }
 
-    fn discoverable(&self, full: &Path, root: &Path, config: &Config) -> bool {
-        full.strip_prefix(root).is_ok_and(|rel| {
-            self.types.matched(rel, false).is_whitelist()
-                && !config.is_excluded_entry(full, root, false)
-                && !self.ignored(full, root)
-        })
+    fn discoverable(
+        &self,
+        physical: &Path,
+        input: &Path,
+        rel: &Path,
+        config: &Config,
+    ) -> Option<PathBuf> {
+        let candidate = input.join(rel);
+        (self.types.matched(rel, false).is_whitelist()
+            && !config.is_excluded_entry(&candidate, input, false)
+            && !self.ignored(&physical.join(rel), physical))
+        .then_some(candidate)
     }
 
     // A walker never reaches a negation inside an ignored directory. Test
@@ -406,19 +399,22 @@ impl<'a> Targets<'a> {
             .collect();
         for mut entry in snapshot.entries {
             let key = &entry.fingerprint;
-            if !self.includes(&key.path, &options.config) {
-                continue;
-            }
+            let historical;
+            let path = if let Some(&path) = self.files.get(&key.path) {
+                path
+            } else {
+                let full = self.root.join(&key.path);
+                if fs::symlink_metadata(&full).is_ok_and(|meta| meta.is_file()) {
+                    continue;
+                }
+                let Some(input) = self.historical_path(&full, &options.config) else {
+                    continue;
+                };
+                historical = input;
+                &historical
+            };
             if let Some(rule) = rules.get(key.rule.as_str()) {
                 entry.severity = options.config.effective_severity(rule, entry.severity);
-                let full = self.root.join(&key.path);
-                let historical;
-                let path = if let Some(&path) = self.files.get(&key.path) {
-                    path
-                } else {
-                    historical = self.historical_path(&full, &options.config);
-                    historical.as_deref().unwrap_or(&full)
-                };
                 let enabled = options.config.rule_set_for_path(&options.rule_set, path);
                 let selected = if rule.pack == crate::registry::Pack::Xpx {
                     enabled.is_meta_rule_enabled(rule)
