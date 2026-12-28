@@ -1,11 +1,15 @@
 pub mod comparison_report_too_few;
+pub mod confusion_matrix_data_source_both;
 
 use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&comparison_report_too_few::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &comparison_report_too_few::RULE,
+    &confusion_matrix_data_source_both::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -23,6 +27,13 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         && matches!(name, "ComparisonReport" | "compare")
     {
         comparison_report_too_few::check(checker, call);
+        return;
+    }
+
+    if let Expr::Attribute(attr) = call.func.as_ref()
+        && attr.attr.as_str() == "confusion_matrix"
+    {
+        confusion_matrix_data_source_both::check(checker, call);
     }
 }
 

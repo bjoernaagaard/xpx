@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use xpx::diagnostic::apply_fixes;
 use xpx::registry::RuleSet;
 
 fn skore_rule(id: &str) -> RuleSet {
@@ -30,4 +31,37 @@ compare({\"a\": rep_a, \"b\": rep_b})
         .map(|d| d.location.line.get())
         .collect();
     assert_eq!(lines, vec![4, 5, 6, 7]);
+}
+
+#[test]
+fn confusion_matrix_data_source_both_detects_and_fixes() {
+    let source = "\
+import skore
+
+cm_bad_double = report.metrics.confusion_matrix(data_source=\"both\")
+cm_bad_single = report.metrics.confusion_matrix(data_source='both')
+cm_good_test = report.metrics.confusion_matrix(data_source=\"test\")
+cm_good_train = report.metrics.confusion_matrix(data_source=\"train\")
+";
+    let rule_set = skore_rule("skore/confusion-matrix-data-source-both");
+    let res = xpx::check_source(source, Path::new("reports.py"), &rule_set);
+    assert!(res.syntax_error.is_none());
+    let lines: Vec<usize> = res
+        .diagnostics
+        .iter()
+        .map(|d| d.location.line.get())
+        .collect();
+    assert_eq!(lines, vec![3, 4]);
+
+    let (fixed, applied) = apply_fixes(source, &res.diagnostics, true);
+    assert_eq!(applied, 2);
+    assert!(
+        fixed.contains("cm_bad_double = report.metrics.confusion_matrix(data_source=\"test\")")
+    );
+    assert!(
+        fixed.contains("cm_bad_single = report.metrics.confusion_matrix(data_source=\"test\")")
+    );
+    let after = xpx::check_source(&fixed, Path::new("reports.py"), &rule_set);
+    assert!(after.syntax_error.is_none());
+    assert!(after.diagnostics.is_empty());
 }
