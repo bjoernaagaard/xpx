@@ -7,6 +7,7 @@ mod linear_explainer_removed_feature_dependence;
 mod plot_raw_shap_values;
 mod tree_explainer_deprecated_approximate;
 mod tree_explainer_interventional_without_data;
+mod tree_explainer_path_dependent_model_output;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::any_over_expr;
@@ -29,6 +30,7 @@ pub const RULES: &[&RuleMeta] = &[
     &plot_raw_shap_values::RULE,
     &tree_explainer_deprecated_approximate::RULE,
     &tree_explainer_interventional_without_data::RULE,
+    &tree_explainer_path_dependent_model_output::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -85,6 +87,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
         if checker.is_rule_enabled(&tree_explainer_interventional_without_data::RULE) {
             tree_explainer_interventional_without_data::check(checker, call);
+        }
+        if checker.is_rule_enabled(&tree_explainer_path_dependent_model_output::RULE) {
+            tree_explainer_path_dependent_model_output::check(checker, call);
         }
     }
 }

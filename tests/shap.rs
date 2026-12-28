@@ -418,3 +418,40 @@ fn tree_explainer_interventional_without_data() {
         ],
     );
 }
+
+#[test]
+fn tree_explainer_path_dependent_model_output() {
+    let rule = "tree-explainer-path-dependent-model-output";
+    for (before, after) in [
+        (
+            "shap.TreeExplainer(model, model_output=\"probability\")",
+            "shap.TreeExplainer(model, model_output=\"raw\")",
+        ),
+        (
+            "shap.TreeExplainer(model, data=None, model_output='log_loss')",
+            "shap.TreeExplainer(model, data=None, model_output=\"raw\")",
+        ),
+        (
+            "shap.TreeExplainer(model, bg, feature_perturbation=\"tree_path_dependent\", model_output=\"predict_proba\")",
+            "shap.TreeExplainer(model, bg, feature_perturbation=\"tree_path_dependent\", model_output=\"raw\")",
+        ),
+        (
+            "shap.TreeExplainer(model, model_output=f\"{kind}\")",
+            "shap.TreeExplainer(model, model_output=\"raw\")",
+        ),
+    ] {
+        assert_rewrite(rule, IMPORTS, before, after);
+    }
+    assert_clean(
+        rule,
+        IMPORTS,
+        &[
+            "shap.TreeExplainer(model, model_output=\"raw\")",
+            "shap.TreeExplainer(model, model_output=output)",
+            "shap.TreeExplainer(model, bg, model_output=\"probability\")",
+            "shap.TreeExplainer(model, data=bg, model_output=\"probability\")",
+            "shap.TreeExplainer(*args, model_output=\"probability\")",
+            "shap.TreeExplainer(model, model_output=\"probability\", **options)",
+        ],
+    );
+}
