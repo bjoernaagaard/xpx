@@ -166,3 +166,37 @@ compute_permutation_importance(model.predict, X_val, y_val, **kwargs)
         );
     }
 }
+
+#[test]
+fn weights_keyword_argument_renames_sample_weight_and_random_state() {
+    let source = "\
+from model_diagnostics.scoring import SquaredError, decompose
+from model_diagnostics.xai import compute_permutation_importance
+
+decompose(y_val, y_pred, sample_weight=w_val, scoring_function=SquaredError())
+compute_permutation_importance(model.predict, X_val, y_val, sample_weight=w_val, random_state=0)
+decompose(y_val, y_pred, weights=w_val, sample_weight=w_val)
+compute_permutation_importance(model.predict, X_val, y_val, rng=0, random_state=0)
+";
+    let rule_set = md_rule("model_diagnostics/weights-keyword-argument");
+    let res = xpx::check_source(source, Path::new("eval.py"), &rule_set);
+    assert!(res.syntax_error.is_none());
+    let lines: Vec<usize> = res
+        .diagnostics
+        .iter()
+        .map(|d| d.location.line.get())
+        .collect();
+    assert_eq!(lines, vec![4, 5, 5]);
+
+    let (fixed, applied) = apply_fixes(source, &res.diagnostics, true);
+    assert_eq!(applied, 3);
+    assert!(
+        fixed.contains("decompose(y_val, y_pred, weights=w_val, scoring_function=SquaredError())")
+    );
+    assert!(fixed.contains(
+        "compute_permutation_importance(model.predict, X_val, y_val, weights=w_val, rng=0)"
+    ));
+    let after = xpx::check_source(&fixed, Path::new("eval.py"), &rule_set);
+    assert!(after.syntax_error.is_none());
+    assert!(after.diagnostics.is_empty());
+}

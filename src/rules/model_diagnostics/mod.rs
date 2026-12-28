@@ -2,6 +2,7 @@ pub mod decompose_custom_missing_functional;
 pub mod diagnostics_on_training_rows;
 pub mod invalid_functional_or_level;
 pub mod unseeded_stochastic_diagnostics;
+pub mod weights_keyword_argument;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::token::TokenKind;
@@ -16,6 +17,7 @@ pub const RULES: &[&RuleMeta] = &[
     &diagnostics_on_training_rows::RULE,
     &invalid_functional_or_level::RULE,
     &unseeded_stochastic_diagnostics::RULE,
+    &weights_keyword_argument::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -38,10 +40,12 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             decompose_custom_missing_functional::check(checker, call);
             diagnostics_on_training_rows::check(checker, call, name);
             invalid_functional_or_level::check(checker, call, name);
+            weights_keyword_argument::check(checker, call, name);
         }
         "plot_murphy_diagram" | "compute_bias" | "plot_bias" | "plot_reliability_diagram" => {
             diagnostics_on_training_rows::check(checker, call, name);
             invalid_functional_or_level::check(checker, call, name);
+            weights_keyword_argument::check(checker, call, name);
         }
         "ElementaryScore"
         | "identification_function"
@@ -56,9 +60,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         | "plot_permutation_importance" => {
             diagnostics_on_training_rows::check(checker, call, name);
             unseeded_stochastic_diagnostics::check(checker, call, name);
+            weights_keyword_argument::check(checker, call, name);
         }
         "compute_partial_dependence" => {
             unseeded_stochastic_diagnostics::check(checker, call, name);
+            weights_keyword_argument::check(checker, call, name);
         }
         _ => {}
     }
