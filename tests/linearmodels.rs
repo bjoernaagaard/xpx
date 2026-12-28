@@ -575,3 +575,29 @@ fn instrument_models_need_four_arguments() {
         "import linearmodels\nfrom statsmodels.sandbox.regression.gmm import IV2SLS\nIV2SLS(y, X, Z)\n",
     );
 }
+
+#[test]
+fn missing_exog_becomes_a_column_of_ones() {
+    let rule = "iv-without-exog";
+    assert_fixed(
+        rule,
+        "from linearmodels import IV2SLS\nmodel = IV2SLS(data.y, None, x, z)\n",
+        "from linearmodels import IV2SLS\nimport numpy as np\nmodel = IV2SLS(data.y, np.ones((len(data.y), 1)), x, z)\n",
+    );
+    assert_unfixed(
+        rule,
+        "from linearmodels import IV2SLS\nnp = 1\nIV2SLS(y, None, x, z)\n",
+        "exog is None here",
+    );
+    for silent in [
+        "IV2SLS(y, None, None, None)",
+        "IV2SLS(y, None, endog=x, instruments=z)",
+        "IV2SLS(y, None, *parts)",
+        "IV2SLS(y, X, x, z)",
+    ] {
+        assert_silent(
+            rule,
+            &format!("from linearmodels import IV2SLS\n{silent}\n"),
+        );
+    }
+}

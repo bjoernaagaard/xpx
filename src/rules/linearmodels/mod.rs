@@ -10,6 +10,7 @@ pub mod formula_without_constant;
 pub mod invalid_compare_precision;
 pub mod iv_arguments_swapped;
 pub mod iv_missing_arguments;
+pub mod iv_without_exog;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -32,6 +33,7 @@ pub const RULES: &[&RuleMeta] = &[
     &invalid_compare_precision::RULE,
     &iv_arguments_swapped::RULE,
     &iv_missing_arguments::RULE,
+    &iv_without_exog::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -62,6 +64,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             invalid_compare_precision::check(checker, call, name);
             iv_arguments_swapped::check(checker, call, name);
             iv_missing_arguments::check(checker, call, name);
+            iv_without_exog::check(checker, call, name);
         }
         Callee::Builder {
             class,
