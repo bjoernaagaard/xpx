@@ -146,3 +146,27 @@ fn array_construction() {
             .contains("np.zeros((2,3), dtype=np.float32)")
     );
 }
+
+#[test]
+fn array_default_argument() {
+    let rule = "array-default-argument";
+    rewrite(
+        rule,
+        "def add_one(acc=np.zeros(2)):\n    acc += 1\n    return acc",
+        "def add_one(acc=None):\n    acc = np.zeros(2) if acc is None else acc\n    acc += 1\n    return acc",
+    );
+    rewrite(
+        rule,
+        "def f(*, a: T=np.eye(2)):\n    'doc'\n    a.fill(1)",
+        "def f(*, a: T=None):\n    'doc'\n    a = np.eye(2) if a is None else a\n    a.fill(1)",
+    );
+    let source = "import numpy as np
+def f(x=np.ones(1)):
+    def g(): x.sort()
+    return x
+def h(y=np.ones(1)):
+    y[0] += 1
+    y.sort()
+";
+    assert_eq!(check(rule, source).len(), 1);
+}

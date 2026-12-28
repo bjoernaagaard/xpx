@@ -3,6 +3,7 @@ pub mod append_flattens;
 pub mod arange_float_step;
 pub mod argument_in_wrong_slot;
 pub mod array_construction;
+pub mod array_default_argument;
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
 };
@@ -18,6 +19,7 @@ pub const RULES: &[&RuleMeta] = &[
     &arange_float_step::RULE,
     &argument_in_wrong_slot::RULE,
     &array_construction::RULE,
+    &array_default_argument::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -26,7 +28,13 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
-pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
+pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if let Stmt::FunctionDef(func) = stmt
+        && checker.is_rule_enabled(&array_default_argument::RULE)
+    {
+        array_default_argument::check(checker, func);
+    }
+}
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
