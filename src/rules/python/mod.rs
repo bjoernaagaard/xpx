@@ -26,6 +26,7 @@ pub mod multi_line_call_argument;
 pub mod optional_numpy_scalar;
 pub mod orjson_loads_decoded;
 pub mod parameter_alias;
+pub mod pass_through_function;
 
 use std::fmt::Write;
 
@@ -66,8 +67,13 @@ pub const RULES: &[&RuleMeta] = &[
     &optional_numpy_scalar::RULE,
     &orjson_loads_decoded::RULE,
     &parameter_alias::RULE,
+    &pass_through_function::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
+    (
+        "python/pass-through-function",
+        "The samples use wildcard imports or have no local callers eligible for a direct rewrite. Forwarding and deprecated wrappers with callers are tested in tests/python.rs.",
+    ),
     (
         "python/orjson-loads-decoded",
         "The wildcard import in style.py prevents proving that orjson is unambiguous. Tests in tests/python.rs cover explicit imports.",
@@ -113,6 +119,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             import_alias::check(checker, stmt);
         }
         Stmt::FunctionDef(func) => {
+            if checker.is_rule_enabled(&pass_through_function::RULE) {
+                pass_through_function::check(checker, func);
+            }
             if func.name.as_str() == "__getattr__"
                 && checker.is_rule_enabled(&module_getattr_shim::RULE)
             {

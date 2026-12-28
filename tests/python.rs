@@ -932,3 +932,35 @@ fn parenthesized_keyword_fallback() {
         "kw.pop('a', 42)"
     );
 }
+
+#[test]
+fn pass_through_function() {
+    let rule = "pass-through-function";
+    let before = "def fetch_orders(*args: object, **kwargs: object) -> list[str]:\n    return load_orders(*args, **kwargs)\n\n\norders = fetch_orders(region=\"eu\")";
+    let after = "orders = load_orders(region=\"eu\")";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    assert_eq!(fixed(rule, before), after);
+    let deprecated = "def old(x):\n    warnings.warn('old', PendingDeprecationWarning)\n    return new(x)\nold(1)";
+    assert_eq!(fixed(rule, deprecated), "new(1)");
+    for src in [
+        "def wrap(x): return float(curve(x))",
+        "def w(x): return f(y=x)",
+        "@deprecated('old')\ndef f(x): return g(x)",
+        "class C:\n    def run(self): return self.go()",
+        "class C:\n    def f(cls,x): return cls.g(x)",
+    ] {
+        assert_eq!(marked(rule, src).len(), 1, "{src}");
+    }
+    for src in [
+        "__all__=['f']\ndef f(x): return g(x)",
+        "def f(): return g()",
+        "def f(x): return g(x, 2)",
+        "def f(x): return x.pipe(x).pipe(x)",
+        "@cache\ndef f(x): return g(x)",
+        "class C:\n    def f(self): return self.g(self)",
+        "class C:\n    def __len__(self): return self.size()",
+    ] {
+        assert_eq!(marked(rule, src), [""; 0], "{src}");
+    }
+}
