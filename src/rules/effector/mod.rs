@@ -3,6 +3,7 @@ pub mod deprecated_get_feature_types;
 pub mod deprecated_greedy_binning;
 pub mod feature_effect_uncentered_plot;
 pub mod find_regions_feature_conflict;
+pub mod invalid_shap_backend;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -15,6 +16,7 @@ pub const RULES: &[&RuleMeta] = &[
     &deprecated_greedy_binning::RULE,
     &feature_effect_uncentered_plot::RULE,
     &find_regions_feature_conflict::RULE,
+    &invalid_shap_backend::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -40,8 +42,10 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
     }
 
-    if effector_member(checker, &call.func) == Some("get_feature_types") {
-        deprecated_get_feature_types::check(checker, call);
+    match effector_member(checker, &call.func) {
+        Some("get_feature_types") => deprecated_get_feature_types::check(checker, call),
+        Some("ShapDP") => invalid_shap_backend::check(checker, call),
+        _ => {}
     }
 }
 

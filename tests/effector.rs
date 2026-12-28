@@ -171,3 +171,25 @@ ok9 = ale.find_regions(**region_kwargs)
     assert!(fixed.contains(r#"b = ale.find_regions(features="heterogeneous")"#));
     assert_eq!(check("find-regions-feature-conflict", &fixed).len(), 4);
 }
+
+#[test]
+fn invalid_shap_backend_detects_unknown_strings_and_fixes_to_shap() {
+    let source = r#"import effector
+from effector import ShapDP
+
+a = ShapDP(X_val, model.predict, backend="tree")
+b = effector.ShapDP(X_val, model.predict, backend="kernel")
+ok1 = ShapDP(X_val, model.predict, backend="shap")
+ok2 = ShapDP(X_val, model.predict, backend="shapiq")
+ok3 = ShapDP(X_val, model.predict)
+ok4 = ShapDP(X_val, model.predict, backend=chosen_backend)
+"#;
+    let diags = check("invalid-shap-backend", source);
+    assert_eq!(diags.len(), 2);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 2);
+    assert!(fixed.contains(r#"a = ShapDP(X_val, model.predict, backend="shap")"#));
+    assert!(fixed.contains(r#"b = effector.ShapDP(X_val, model.predict, backend="shap")"#));
+    assert!(check("invalid-shap-backend", &fixed).is_empty());
+}
