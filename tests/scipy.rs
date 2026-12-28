@@ -1778,3 +1778,40 @@ sp.sparse.linalg.inv(A) @ (b # keep
     assert_eq!(hits.len(), 1);
     assert!(hits[0].fix.is_none());
 }
+
+#[test]
+fn sparse_matrix_rewrites_only_qualified_constructors() {
+    scipy_rewrite(
+        "sparse-matrix-api",
+        "from scipy import sparse",
+        "X = sparse.csr_matrix(X)",
+        "X = sparse.csr_array(X)",
+    );
+    let source = "
+from scipy import sparse
+from scipy.sparse import coo_matrix, random as random_sparse
+I = sparse.eye(n)
+I = sparse.eye_array(n)
+coo_matrix(X)
+sparse.spdiags(data, d, n, n)
+sparse.bmat(blocks)
+random_sparse(3, 3)
+(sparse.bsr_matrix(d), sparse.bsr_array(d))
+{'a': sparse.csr_matrix(d), 'b': sparse.csr_array(d)}
+if other:
+    pass
+elif want_matrix:
+    sparse.dia_matrix(d)
+def intentional(sparray):
+    return sparse.csc_matrix(d)
+";
+    let hits = scipy_rule("sparse-matrix-api", source);
+    assert_eq!(hits.len(), 4);
+    assert!(hits.iter().all(|d| d.fix.is_none()));
+    for (hit, name) in hits
+        .iter()
+        .zip(["eye_array", "coo_array", "dia_array", "block_array"])
+    {
+        assert!(hit.message.contains(name));
+    }
+}

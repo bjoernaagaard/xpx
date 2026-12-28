@@ -31,6 +31,7 @@ mod rng_keyword;
 mod row_wise_spearman;
 mod solve_in_loop;
 mod sparse_inv_then_multiply;
+mod sparse_matrix_api;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
@@ -73,6 +74,7 @@ pub const RULES: &[&RuleMeta] = &[
     &row_wise_spearman::RULE,
     &solve_in_loop::RULE,
     &sparse_inv_then_multiply::RULE,
+    &sparse_matrix_api::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -434,6 +436,9 @@ fn check_scipy_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         deprecated_argument::check(checker, call, module, member);
     }
     match *module {
+        "sparse" if checker.is_rule_enabled(&sparse_matrix_api::RULE) => {
+            sparse_matrix_api::check(checker, call, member);
+        }
         "signal" if checker.is_rule_enabled(&legacy_signal::RULE) => {
             legacy_signal::check(checker, call, member);
         }
