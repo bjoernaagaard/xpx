@@ -1,5 +1,6 @@
 pub mod cross_missing_n_splits;
 pub mod inductive_missing_cal_size;
+pub mod stratify_without_shuffle;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::token::TokenKind;
@@ -12,6 +13,7 @@ use crate::registry::{FixSafety, RuleMeta};
 pub const RULES: &[&RuleMeta] = &[
     &cross_missing_n_splits::RULE,
     &inductive_missing_cal_size::RULE,
+    &stratify_without_shuffle::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -28,12 +30,18 @@ pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if let Some(name) = imported_name(checker, &call.func) {
         match name {
-            "VennAbersCalibrator" | "VennAbersMultiClass" | "VennAbersRegressor" => {
+            "VennAbersCalibrator" | "VennAbersMultiClass" => {
+                cross_missing_n_splits::check(checker, call);
+                inductive_missing_cal_size::check(checker, call);
+                stratify_without_shuffle::check(checker, call, name);
+            }
+            "VennAbersRegressor" => {
                 cross_missing_n_splits::check(checker, call);
                 inductive_missing_cal_size::check(checker, call);
             }
             "VennAbersCV" => {
                 cross_missing_n_splits::check(checker, call);
+                stratify_without_shuffle::check(checker, call, name);
             }
             _ => {}
         }

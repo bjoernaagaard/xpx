@@ -72,3 +72,36 @@ ok6 = VennAbersCalibrator(estimator=clf, **kwargs)
     assert!(after.syntax_error.is_none());
     assert!(after.diagnostics.is_empty());
 }
+
+#[test]
+fn stratify_without_shuffle_handles_explicit_and_default_false() {
+    let source = "\
+from venn_abers import VennAbersCalibrator, VennAbersCV, VennAbersMultiClass
+
+s1 = VennAbersCalibrator(estimator=clf, inductive=True, cal_size=0.2, shuffle=False, stratify=y_train)
+s2 = VennAbersCV(estimator=clf, inductive=True, cal_size=0.2, stratify=y_train)
+s3 = VennAbersMultiClass(estimator=clf, inductive=True, cal_size=0.2, stratify=y_train, random_state=7)
+ok1 = VennAbersCalibrator(estimator=clf, inductive=True, cal_size=0.2, stratify=y_train, random_state=0)
+ok2 = VennAbersCV(estimator=clf, inductive=True, cal_size=0.2, shuffle=True, stratify=y_train, random_state=0)
+ok3 = VennAbersCV(estimator=clf, inductive=True, cal_size=0.2, stratify=None)
+ok4 = VennAbersCV(estimator=clf, inductive=True, cal_size=0.2, stratify=y_train, **kwargs)
+";
+    let rule_set = va_rule("venn_abers/stratify-without-shuffle");
+    let res = xpx::check_source(source, Path::new("cal.py"), &rule_set);
+    assert!(res.syntax_error.is_none());
+    let lines: Vec<usize> = res
+        .diagnostics
+        .iter()
+        .map(|d| d.location.line.get())
+        .collect();
+    assert_eq!(lines, vec![3, 4, 5]);
+
+    let (fixed, applied) = apply_fixes(source, &res.diagnostics, true);
+    assert_eq!(applied, 3);
+    assert!(fixed.contains("shuffle=True, stratify=y_train, random_state=0)"));
+    assert!(fixed.contains("cal_size=0.2, stratify=y_train, shuffle=True, random_state=0)"));
+    assert!(fixed.contains("stratify=y_train, random_state=7, shuffle=True)"));
+    let after = xpx::check_source(&fixed, Path::new("cal.py"), &rule_set);
+    assert!(after.syntax_error.is_none());
+    assert!(after.diagnostics.is_empty());
+}
