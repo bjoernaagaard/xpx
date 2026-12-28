@@ -257,16 +257,19 @@ fn fix_and_diff_refuse_notebooks_and_never_write_them() {
         assert_eq!(out.stdout, b"");
     }
 
-    // A link without the extension reaches the same protection.
+    // Links reach the same protection, even next to an extensionless name for the same file.
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&nb, dir.join("alias.py")).expect("create link");
-        let out = xpx(
-            &dir,
-            &["--no-config", "--fix", "--unsafe-fixes", "alias.py"],
-        );
-        assert_eq!(out.status.code(), Some(2));
-        assert_eq!(fs::read_to_string(&nb).expect("read notebook"), bytes);
+        fs::write(dir.join("storage"), &bytes).expect("write extensionless notebook");
+        std::os::unix::fs::symlink(dir.join("storage"), dir.join("view.ipynb"))
+            .expect("create link");
+        for paths in [&["alias.py"][..], &["storage", "view.ipynb"]] {
+            let flags = ["--no-config", "--fix", "--unsafe-fixes"];
+            let out = xpx(&dir, &[&flags, paths].concat());
+            assert_eq!(out.status.code(), Some(2), "{paths:?}: {out:?}");
+            assert_eq!(fs::read_to_string(&nb).expect("read notebook"), bytes);
+        }
     }
 
     let _ = fs::remove_dir_all(&dir);
@@ -282,6 +285,7 @@ fn directory_scans_apply_excludes_and_per_file_ignores_to_notebooks() {
     };
     for rel in [
         "found.ipynb",
+        "UPPER.IPYNB",
         "gitignored.ipynb",
         "excluded/nb.ipynb",
         "allowed/nb.ipynb",
@@ -305,7 +309,7 @@ fn directory_scans_apply_excludes_and_per_file_ignores_to_notebooks() {
         .iter()
         .map(|item| item["path"].as_str().expect("path"))
         .collect();
-    assert_eq!(paths, ["./found.ipynb"]);
+    assert_eq!(paths, ["./UPPER.IPYNB", "./found.ipynb"]);
 
     let _ = fs::remove_dir_all(&dir);
 }

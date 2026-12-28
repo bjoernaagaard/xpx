@@ -107,9 +107,9 @@ Use `--format github` for GitHub Actions annotations. For a count by rule, use `
 
 `xpx check` analyzes `.ipynb` files (nbformat 4) passed directly, found in a directory or read from stdin with `--stdin-filename <NAME>.ipynb`.
 
-- **Scope:** All Python cells are checked together, so `import pandas as pd` in cell 1 applies to cell 8. IPython magics and shell escapes are understood. Cells in other languages, including `%%bash` cells, are skipped, as are notebooks for other kernels.
+- **Scope:** All Python cells are checked together, so `import pandas as pd` in cell 1 applies to cell 8. IPython magics and shell escapes are understood. Cells in other languages are skipped, as are cells with a magic that Ruff does not treat as Python, such as `%%bash` or `%%memit`. A notebook is skipped if its metadata names another language, or has a `kernelspec` without a `language` and no `language_info`.
 - **Read-only:** `--fix` and `--diff` never modify a notebook. They report an `io-error` for each notebook and exit with code `2`, while Python files in the same run are still processed. To fix a directory that contains notebooks, add `extend-exclude = ["*.ipynb"]`. Notebook findings do not include suggested fixes.
-- **Rules:** `python/import-side-effect` does not run on notebooks because they are not imported.
+- **Rules:** `python/import-side-effect` and `python/vague-module-name` do not run on notebooks because they are not imported.
 
 Locations use `cell N:line:column`. `N` counts all cells from 1, including Markdown cells, and lines restart in each cell.
 
@@ -117,7 +117,7 @@ Locations use `cell N:line:column`. `N` counts all cells from 1, including Markd
 |---|---|
 | `pretty`, `concise` | `notebook.ipynb:cell 4:3:9` |
 | `json` | `cell` and, if stored in the file, `cell_id`. `line`, `column`, `start` and `end` are relative to the cell. |
-| `sarif` | `logicalLocations` names the cell and `locations[].properties` holds the exact position. `region` points to the start of the file because SARIF regions describe the notebook's JSON text. |
+| `sarif` | `logicalLocations` names the cell and `locations[].properties` holds the exact position. For findings, `region` points to the start of the file because SARIF regions describe the notebook's JSON text. |
 | `github` | In the message only, because annotations cannot target a cell. |
 
 ### Configuration

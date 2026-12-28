@@ -33,7 +33,10 @@ const FIX_UNSUPPORTED: &str = "autofix is not supported for Jupyter notebooks (.
 
 /// Rules that assume the file can be imported. `python/import-side-effect` already exempts scripts
 /// exported from notebooks, which it recognizes by their `# %%` and `# In[1]:` markers.
-const IMPORTABLE_MODULE_RULES: &[&str] = &[crate::rules::python::import_side_effect::RULE.id];
+const IMPORTABLE_MODULE_RULES: &[&str] = &[
+    crate::rules::python::import_side_effect::RULE.id,
+    crate::rules::python::vague_module_name::RULE.id,
+];
 
 /// Returns `true` if `path`, or the file it links to, has an `.ipynb` extension in any case.
 pub(crate) fn is_notebook_path(path: &Path) -> bool {
@@ -163,7 +166,8 @@ fn use_cell_line_in_message(diagnostic: &mut Diagnostic, map: &NotebookMap) {
     }
 }
 
-/// Check notebook JSON without fixes. Notebooks for other languages produce an empty result.
+/// Check notebook JSON without fixes. Notebooks for other languages and notebooks without Python
+/// cells produce an empty result.
 ///
 /// The returned `source` is the concatenated Python source that diagnostic ranges refer to.
 pub(crate) fn check_notebook_source(
@@ -179,7 +183,7 @@ pub(crate) fn check_notebook_source(
         Ok(parsed) => parsed,
         Err(err) => return io_failure(path, err.to_string()),
     };
-    if !notebook.is_python_notebook() {
+    if !notebook.is_python_notebook() || notebook.index().iter().next().is_none() {
         return FileCheckResult::default();
     }
 

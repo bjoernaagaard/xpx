@@ -398,7 +398,7 @@ fn version_gated_downgrades_require_unsafe_fixes() {
 }
 
 #[test]
-fn cli_checks_notebooks_read_only_and_analyzes_explicit_scripts_and_stubs() {
+fn cli_checks_notebooks_and_analyzes_explicit_scripts_and_stubs() {
     let bin = env!("CARGO_BIN_EXE_xpx");
     let tmp = std::env::temp_dir().join(format!("xpx-ipynb-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -427,15 +427,6 @@ fn cli_checks_notebooks_read_only_and_analyzes_explicit_scripts_and_stubs() {
         assert_eq!(code, Some(0));
         assert_eq!(items.as_array().map(Vec::len), Some(0));
     }
-
-    // `--fix --unsafe-fixes` refuses the notebook without modifying its bytes.
-    let fix_nb = Command::new(bin)
-        .args(["check", "--fix", "--unsafe-fixes"])
-        .arg(&nb_lower)
-        .output()
-        .expect("run xpx --fix on ipynb");
-    assert_eq!(fix_nb.status.code(), Some(2));
-    assert_eq!(fs::read(&nb_lower).expect("read notebook"), nb_bytes);
 
     // A malformed notebook exits 2, and `valid.py` next to it is still checked.
     let nb_bad = tmp.join("bad.ipynb");

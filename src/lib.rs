@@ -186,7 +186,7 @@ pub fn collect_python_files_with_config(
     let mut types = TypesBuilder::new();
     types.add_defaults();
     types
-        .add("ipynb", "*.ipynb")
+        .add("ipynb", "*.[iI][pP][yY][nN][bB]")
         .context("failed to register the notebook file type")?;
     types.select("py");
     types.select("ipynb");
@@ -196,11 +196,13 @@ pub fn collect_python_files_with_config(
 
     let mut files = Vec::new();
     let mut io_errors = Vec::new();
-    let mut seen_canonical: FxHashSet<PathBuf> = FxHashSet::default();
+    // A notebook and an extensionless alias of the same file are separate inputs, so the alias
+    // cannot hide the notebook from its `--fix` protection.
+    let mut seen_canonical: FxHashSet<(PathBuf, bool)> = FxHashSet::default();
 
     let mut push_unique = |path: PathBuf| {
         let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if seen_canonical.insert(key) {
+        if seen_canonical.insert((key, notebook::is_notebook_path(&path))) {
             files.push(path);
         }
     };
