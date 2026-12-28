@@ -850,6 +850,12 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         expr: &'ast ast::Expr,
         visited: &mut Vec<Definition<'db>>,
     ) -> bool {
+        if expr.is_literal_expr() {
+            return false;
+        }
+        if !self.take_step() {
+            return true;
+        }
         match expr {
             ast::Expr::Name(name) => {
                 let definitions = self.facts.local_definitions(name).unwrap_or_default();
@@ -864,9 +870,6 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 })
             }
             ast::Expr::Call(call) => {
-                if !self.take_step() {
-                    return true;
-                }
                 let arguments = &call.arguments;
                 let adds_levels = method_parts(call).is_some_and(|(receiver, method, _)| {
                     let has_levels = match method {
@@ -877,7 +880,11 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                                 .all(|item| self.reduces_groups(&item.value)),
                             function => function.is_some_and(|f| !self.reduces_groups(f)),
                         },
-                        _ => matches!(method, "describe" | "pivot" | "pivot_table" | "unstack"),
+                        "concat" => arguments.find_keyword("axis").is_some(),
+                        _ => matches!(
+                            method,
+                            "crosstab" | "describe" | "ohlc" | "pivot" | "pivot_table" | "unstack"
+                        ),
                     };
                     has_levels || self.may_have_column_levels(receiver, visited)
                 });
@@ -1142,8 +1149,10 @@ fn is_column(expr: &ast::Expr, frame: &str) -> bool {
             !matches!(attr.attr.as_str(), "T" | "values" | "iloc" | "loc")
         }
         // An array, unlike a `Series`, broadcasts against a two-dimensional array.
+        // `dt.components` is a frame.
         ast::Expr::Attribute(attr) => {
-            !matches!(attr.attr.as_str(), "values" | "array") && is_column(&attr.value, frame)
+            !matches!(attr.attr.as_str(), "array" | "components" | "values")
+                && is_column(&attr.value, frame)
         }
         ast::Expr::Call(_) => method_call(expr).is_some_and(|(receiver, method, _)| {
             COLUMN_METHODS.contains(&method) && is_column(receiver, frame)

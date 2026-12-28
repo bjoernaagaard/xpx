@@ -2,6 +2,7 @@
 //! `NumPy` array facts, checked against the curated fixtures and against soundness counterexamples.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -221,6 +222,9 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "r = b.groupby('k', as_index=False).agg('head')\na.merge(r, on='k', how='left')",
             "r = b.groupby('k', as_index=False).agg({'v': ['sum', 'max']})\nr = r[r['v'] > 0]\na.merge(r, on='k', how='left')",
             // A guard or a second grouping proves the keys but keeps the two column levels.
+            "r = b.groupby('k').ohlc().reset_index()\nassert r['k'].is_unique\nr = r[r['v'] > 0]\na.merge(r, on='k', how='left')",
+            "r = pd.concat({'v': b, 'w': c}, axis=1).reset_index()\nassert r['k'].is_unique\nr = r[r['v'] > 0]\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nr = r[r['v'].dt.components > 0]\na.merge(r, on='k', how='left')",
             "r = b.groupby('k', as_index=False).agg({'v': ['sum', 'max']})\nassert r['k'].is_unique\nr = r[r['v'] > 0]\na.merge(r, on='k', how='left')",
             "r = b.groupby('k', as_index=False).agg({'v': ['sum', 'max']})\nr = r.groupby('k', as_index=False).sum()\nr = r.loc[r['v'].notna()]\na.merge(r, on='k', how='left')",
             "r = b.groupby('k', as_index=False).agg({'v': ['sum', 'max']})\nr = c.merge(r, on='k', validate='1:1')\nr = r[r['v'] > 0]\na.merge(r, on='k', how='left')",
@@ -327,6 +331,17 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "r = b.drop_duplicates('k')\na.merge(r, on=('k', 'd'), how='left')",
         ],
     );
+}
+
+#[test]
+fn key_proofs_stop_on_long_chains_of_variables() {
+    let mut body = String::from("r0 = b\n");
+    for i in 1..=3000 {
+        writeln!(body, "r{i} = r{}", i - 1).unwrap();
+    }
+    body.push_str("assert r3000['k'].is_unique\nr = r3000[r3000['v'] > 0]\n");
+    body.push_str("a.merge(r, on='k', how='left')");
+    assert!(!join_is_proven(ObjectLibrary::Pandas, &body));
 }
 
 #[test]
