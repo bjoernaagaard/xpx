@@ -264,3 +264,64 @@ fn apply_comparison() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn apply_condition() {
+    let rule = "apply-condition";
+    let message = "A condition per value runs in Python.";
+    for (before, after) in [
+        (
+            r#"level = df["load"].apply(lambda value: "high" if value > 50 else "low")"#,
+            r#"level = pd.Series(np.where(df["load"] > 50, "high", "low"), index=df["load"].index)"#,
+        ),
+        (
+            r#"df["a"].map(lambda v: 1 if np.log(v) + 1 >= 2 else 0)"#,
+            r#"pd.Series(np.where(np.log(df["a"]) + 1 >= 2, 1, 0), index=df["a"].index)"#,
+        ),
+        (
+            r#"df["b"].apply(lambda v: min(v, 1.0))"#,
+            r#"df["b"].clip(upper=1.0)"#,
+        ),
+        (
+            r#"df["b"].map(lambda v: min(top, v))"#,
+            r#"df["b"].clip(upper=top)"#,
+        ),
+        (
+            r#"df["b"].apply(lambda v: max(0, v))"#,
+            r#"df["b"].clip(lower=0)"#,
+        ),
+        (
+            r#"df["b"].map(lambda v: max(v, 0))"#,
+            r#"df["b"].clip(lower=0)"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"df["a"].apply(lambda v: v if v > 0 else 0)"#,
+        r#"df["a"].apply(lambda v: 1 if v in wanted else 0)"#,
+        r#"df["a"].apply(lambda v: 1 if v else 0)"#,
+        // These tests do not work on a whole column.
+        r#"df["a"].apply(lambda v: 1 if len(v) > 3 else 0)"#,
+        r#"df["a"].apply(lambda v: 1 if 0 < v < 3 else 0)"#,
+        r#"df["a"].apply(lambda v: min(v, 1, 2))"#,
+        r#"df["a"].apply(lambda v: max(v, key=len))"#,
+        // An Index has no `clip` and no `index`.
+        "df.index.map(lambda v: min(v, 10))",
+        "df.index.map(lambda v: 1 if v > 3 else 0)",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "g.apply(lambda x: 1 if x.isnull().all() else 0)",
+        r#"df["a"].map(lambda v: min(v, 1, 2))"#,
+        r#"df["a"].map(lambda v: min(v, v * 2))"#,
+        r#"df["a"].map(lambda v: 1 if v > 0 else 0, na_action="ignore")"#,
+        r#"df.groupby("k")["a"].apply(lambda v: max(v, 0))"#,
+    ] {
+        assert_clean(rule, line);
+    }
+    // Without an import of NumPy the condition stays manual.
+    let source = "import pandas as pd\ns.apply(lambda v: 1 if v > 50 else 0)\n";
+    assert!(check(rule, source)[0].fix.is_none());
+}

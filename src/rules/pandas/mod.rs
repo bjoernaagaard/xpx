@@ -3,18 +3,21 @@ pub mod apply_arithmetic;
 pub mod apply_axis_1;
 pub mod apply_cast;
 pub mod apply_comparison;
+pub mod apply_condition;
 pub mod apply_pd_series;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::any_over_expr;
+use ruff_python_ast::name::QualifiedName;
 use ruff_python_ast::token::{TokenKind, parenthesized_range};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
-    Expr, ExprAttribute, ExprCall, ExprLambda, ModModule, Operator, Stmt, UnaryOp,
+    CmpOp, Expr, ExprAttribute, ExprCall, ExprLambda, ModModule, Operator, Stmt, UnaryOp,
 };
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
+use crate::edits::ensure_import;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
@@ -23,6 +26,7 @@ pub const RULES: &[&RuleMeta] = &[
     &apply_axis_1::RULE,
     &apply_cast::RULE,
     &apply_comparison::RULE,
+    &apply_condition::RULE,
     &apply_pd_series::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
@@ -66,6 +70,7 @@ fn check_value_callback<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     apply_arithmetic::check(checker, &site);
     apply_cast::check(checker, &site);
     apply_comparison::check(checker, &site);
+    apply_condition::check(checker, &site);
 }
 
 #[inline]
@@ -139,6 +144,15 @@ impl<'a> ValueCallback<'a> {
     /// by a text label, because `DataFrame.apply` hands the function whole columns.
     pub fn runs_per_value(&self) -> bool {
         self.lambda.is_some() || self.is_map || is_column(self.receiver)
+    }
+
+    /// Returns `true` for `df.index` and `df.columns`. An Index lacks `.dt`, `.index`, `.clip` and
+    /// `.abs`.
+    pub fn is_index(&self) -> bool {
+        matches!(
+            self.receiver,
+            Expr::Attribute(attr) if matches!(attr.attr.as_str(), "index" | "columns")
+        )
     }
 }
 
@@ -290,6 +304,119 @@ impl From<String> for Rewrite {
     fn from(text: String) -> Self {
         Self { text, import: None }
     }
+}
+
+/// How to write `module.member` at the current position, with the import edit that it needs.
+///
+/// Returns `None` when `module` is not imported here and `alias` already names something else.
+pub fn module_member(
+    checker: &Checker<'_>,
+    module: &str,
+    alias: &str,
+    member: &str,
+) -> Option<(String, Option<Edit>)> {
+    let semantic = checker.semantic();
+    if let Some(imported) = semantic.resolve_qualified_import_name(module, member) {
+        return Some((imported.into_name(), None));
+    }
+    semantic.is_available(alias).then(|| {
+        (
+            format!("{alias}.{member}"),
+            ensure_import(checker, module, Some(alias)),
+        )
+    })
+}
+
+/// The qualified name of `expr` when it unambiguously refers to something in `module`.
+pub fn qualified_in<'a>(
+    checker: &Checker<'a>,
+    expr: &'a Expr,
+    module: &str,
+) -> Option<QualifiedName<'a>> {
+    if !checker.resolves_unambiguously_to_module(expr, module) {
+        return None;
+    }
+    checker.semantic().resolve_qualified_name(expr)
+}
+
+/// Returns `true` if `expr` keeps its meaning when every node that `is_leaf` accepts becomes a
+/// whole column: arithmetic, one comparison, and `NumPy` functions work value by value, whereas
+/// `len(v)`, `v[0]`, `v and w` or `1 < v < 5` do not.
+pub fn is_elementwise<'a>(
+    checker: &Checker<'a>,
+    expr: &'a Expr,
+    lambda: ValueLambda<'a>,
+    is_leaf: &dyn Fn(&'a Expr) -> bool,
+) -> bool {
+    if is_leaf(expr) || !lambda.mentions_parameter(expr) {
+        return true;
+    }
+    let nested = |inner: &'a Expr| is_elementwise(checker, inner, lambda, is_leaf);
+    match expr {
+        Expr::UnaryOp(unary) => unary.op != UnaryOp::Not && nested(&unary.operand),
+        // `"%d" % column` formats the column as one value.
+        Expr::BinOp(binary) => {
+            !binary.left.is_string_literal_expr() && nested(&binary.left) && nested(&binary.right)
+        }
+        Expr::Compare(compare) => match (compare.ops.as_ref(), compare.operands.as_ref()) {
+            ([op], [left, right]) => is_value_comparison(*op) && nested(left) && nested(right),
+            _ => false,
+        },
+        Expr::Call(inner) => {
+            inner.arguments.keywords.is_empty()
+                && inner.arguments.args.len() == 1
+                && is_numpy_value_function(checker, &inner.func)
+                && nested(&inner.arguments.args[0])
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` for `<`, `<=`, `>`, `>=`, `==` and `!=`, which pandas applies value by value.
+pub fn is_value_comparison(op: CmpOp) -> bool {
+    !matches!(op, CmpOp::In | CmpOp::NotIn | CmpOp::Is | CmpOp::IsNot)
+}
+
+/// Returns `true` for a `NumPy` function that takes one array and works value by value.
+pub fn is_numpy_value_function<'a>(checker: &Checker<'a>, function: &'a Expr) -> bool {
+    const FUNCTIONS: &[&str] = &[
+        "abs",
+        "absolute",
+        "arccos",
+        "arcsin",
+        "arctan",
+        "cbrt",
+        "ceil",
+        "cos",
+        "cosh",
+        "degrees",
+        "exp",
+        "expm1",
+        "fabs",
+        "floor",
+        "isfinite",
+        "isinf",
+        "isnan",
+        "log",
+        "log10",
+        "log1p",
+        "log2",
+        "negative",
+        "radians",
+        "reciprocal",
+        "rint",
+        "sign",
+        "sin",
+        "sinh",
+        "sqrt",
+        "square",
+        "tan",
+        "tanh",
+        "trunc",
+    ];
+    qualified_in(checker, function, "numpy").is_some_and(
+        |name| matches!(name.segments(), ["numpy", function] if FUNCTIONS.contains(function)),
+    )
 }
 
 /// Parenthesize `text`, which replaces `call` and was built from `body`, when its place needs it:
