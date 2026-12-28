@@ -3849,3 +3849,68 @@ fn literal_contains() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn lookup_per_row() {
+    let rule = "lookup-per-row";
+    for (before, after, message) in [
+        (
+            r#"df["price"] = df["item"].apply(lambda item: prices.loc[item, "price"])"#,
+            r#"df["price"] = df["item"].map(prices["price"])"#,
+            r#"looks one key up in prices per row, in Python. Look the whole column up at once with df["item"].map(prices["price"])."#,
+        ),
+        (
+            r#"df["k"].map(lambda key: self.table.at[key, column])"#,
+            r#"df["k"].map(self.table[column])"#,
+            "looks one key up in self.table per row",
+        ),
+        (
+            r#"df["k"].apply(lambda key: codes.get(key))"#,
+            r#"df["k"].map(codes)"#,
+            "This reads codes once per value",
+        ),
+        (
+            r#"df["k"].map(lambda key: codes.get(key, None))"#,
+            r#"df["k"].map(codes)"#,
+            r#"Pass the dict to map, as in df["k"].map(codes)."#,
+        ),
+        (
+            r#"df["k"].map(lambda key: codes.get(key, np.nan))"#,
+            r#"df["k"].map(codes)"#,
+            "This reads codes once per value",
+        ),
+        (
+            r#"df["k"].map(lambda key: codes.get(key, float("nan")))"#,
+            r#"df["k"].map(codes)"#,
+            "This reads codes once per value",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"df["k"].apply(lambda key: flat[flat["k"] == key]["v"].iloc[0])"#,
+        r#"df["k"].map(lambda key: flat.loc[key == flat["k"], "v"].values[0])"#,
+        r#"df["k"].map(lambda key: flat.loc[(flat["k"] == key) & flat["on"], "v"].sum())"#,
+        "df[\"k\"].map(  # price\n    lambda key: table.loc[key, \"v\"])",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"df["k"].map(table["v"])"#,
+        r#"df["k"].map(lambda key: codes.get(key, 0))"#,
+        r#"df["k"].map(lambda key: codes.get(key, pd.NA))"#,
+        r#"df["k"].map(lambda key: codes.get("a"))"#,
+        r#"df["k"].map(lambda key: key.get(key))"#,
+        r#"df["k"].map(lambda key: table.loc[key])"#,
+        r#"df["k"].map(lambda key: table.loc[key, key])"#,
+        r#"df["k"].map(lambda key: table.loc[key, ["a", "b"]])"#,
+        r#"df["k"].map(lambda key: table.loc[key, :])"#,
+        r#"df["k"].map(lambda key: table.iloc[key, 0])"#,
+        r#"df["k"].map(lambda key: flat["k"] == key)"#,
+        r#"df["k"].map(lambda key: flat[flat["k"] == 1]["v"].iloc[0])"#,
+        r#"df.groupby("k").apply(lambda g: table.loc[g, "v"])"#,
+        "import requests\ndf[\"url\"].map(lambda url: requests.get(url))",
+    ] {
+        assert_clean(rule, line);
+    }
+}

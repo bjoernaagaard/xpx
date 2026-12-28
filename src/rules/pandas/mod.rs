@@ -66,6 +66,7 @@ pub mod len_of_filter;
 pub mod level_values_unique;
 pub mod list_over_column;
 pub mod literal_contains;
+pub mod lookup_per_row;
 
 use std::path::{Component, Path};
 
@@ -159,6 +160,7 @@ pub const RULES: &[&RuleMeta] = &[
     &level_values_unique::RULE,
     &list_over_column::RULE,
     &literal_contains::RULE,
+    &lookup_per_row::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -369,6 +371,7 @@ fn check_value_callback<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     apply_parse_date::check(checker, &site);
     apply_recomputes_aggregate::check(checker, &site);
     apply_text_method::check(checker, &site);
+    lookup_per_row::check(checker, &site);
 }
 
 #[inline]
@@ -1267,6 +1270,19 @@ pub fn module_member(
             ensure_import(checker, module, Some(alias)),
         )
     })
+}
+
+/// Returns `true` for a name that `import` binds to a module, such as `requests`.
+pub fn is_module_name(checker: &Checker<'_>, expr: &Expr) -> bool {
+    let semantic = checker.semantic();
+    expr.as_name_expr()
+        .and_then(|name| semantic.resolve_name(name))
+        .is_some_and(|id| {
+            matches!(
+                semantic.binding(id).kind,
+                BindingKind::Import(_) | BindingKind::SubmoduleImport(_)
+            )
+        })
 }
 
 /// The qualified name of `expr` when it unambiguously refers to something in `module`.
