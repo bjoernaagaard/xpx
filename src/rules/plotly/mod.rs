@@ -2,6 +2,7 @@ mod axis_title_column_name;
 mod box_plot_ink;
 mod gauge_indicator;
 mod marker_size_diameter;
+mod mercator_choropleth;
 mod pandas_backend;
 
 use ruff_diagnostics::Edit;
@@ -18,6 +19,7 @@ pub const RULES: &[&RuleMeta] = &[
     &box_plot_ink::RULE,
     &gauge_indicator::RULE,
     &marker_size_diameter::RULE,
+    &mercator_choropleth::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -30,6 +32,7 @@ const CALL_CHECKS: &[(&RuleMeta, CallCheck)] = &[
     (&box_plot_ink::RULE, box_plot_ink::check),
     (&gauge_indicator::RULE, gauge_indicator::check),
     (&marker_size_diameter::RULE, marker_size_diameter::check),
+    (&mercator_choropleth::RULE, mercator_choropleth::check),
 ];
 
 #[inline]

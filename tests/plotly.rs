@@ -361,3 +361,40 @@ fn marker_size_diameter_on_px_figures() {
         ],
     );
 }
+
+#[test]
+fn mercator_choropleth() {
+    const RULE: &str = "mercator-choropleth";
+    assert_fixes(
+        RULE,
+        &[
+            (
+                "fig = px.choropleth(df, locations=\"iso_alpha\", color=\"lifeExp\", projection=\"mercator\")",
+                "fig = px.choropleth(df, locations=\"iso_alpha\", color=\"lifeExp\", projection=\"eckert4\")",
+            ),
+            (
+                "px.choropleth(df, projection='equirectangular')",
+                "px.choropleth(df, projection=\"eckert4\")",
+            ),
+            (
+                "px.choropleth(\n    df,\n    color='lifeExp',\n)",
+                "px.choropleth(\n    df,\n    color='lifeExp', projection=\"eckert4\",\n)",
+            ),
+        ],
+    );
+    assert!(message(RULE, "px.choropleth(df)").starts_with("px.choropleth sets no projection"));
+    assert!(
+        message(RULE, "px.choropleth(df, projection='mercator')")
+            .starts_with("projection='mercator' stretches")
+    );
+    assert_unfixed(RULE, &["px.choropleth(df, **options)"]);
+    assert_clean(
+        RULE,
+        &[
+            "px.choropleth(df, projection='albers usa')",
+            "px.choropleth(df, projection=name)",
+            "px.choropleth(df).update_geos(projection_type='eckert4')",
+            "px.scatter_geo(df, projection='mercator')",
+        ],
+    );
+}
