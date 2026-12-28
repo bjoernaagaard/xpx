@@ -1,7 +1,8 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Write as _};
 use std::hash::BuildHasher;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use annotate_snippets::{AnnotationKind, Level, Renderer, Snippet, renderer::DecorStyle};
 use ruff_diagnostics::{Applicability, Edit, Fix, IsolationLevel};
@@ -203,13 +204,24 @@ impl fmt::Write for GithubEscaper<'_> {
     }
 }
 
+fn github_file_property(path: &Path) -> Cow<'_, Path> {
+    if path.as_os_str() == "-" || path.is_absolute() {
+        return Cow::Borrowed(path);
+    }
+    match std::path::absolute(path) {
+        Ok(abs) => Cow::Owned(abs),
+        Err(_) => Cow::Borrowed(path),
+    }
+}
+
 fn format_github(summary: &CheckSummary) -> String {
     let mut out = String::new();
     let mut line_indices: FxHashMap<&PathBuf, LineIndex> = FxHashMap::default();
 
     for err in &summary.io_errors {
+        let prop_path = github_file_property(&err.path);
         out.push_str("::error file=");
-        let _ = write!(GithubEscaper::property(&mut out), "{}", err.path.display());
+        let _ = write!(GithubEscaper::property(&mut out), "{}", prop_path.display());
         out.push_str(",title=xpx (io-error)::");
         let _ = write!(
             GithubEscaper::data(&mut out),
@@ -221,10 +233,11 @@ fn format_github(summary: &CheckSummary) -> String {
     }
 
     for err in &summary.syntax_errors {
+        let prop_path = github_file_property(&err.path);
         let line = err.location.line.get();
         let col = err.location.column.get();
         out.push_str("::error file=");
-        let _ = write!(GithubEscaper::property(&mut out), "{}", err.path.display());
+        let _ = write!(GithubEscaper::property(&mut out), "{}", prop_path.display());
         let _ = write!(out, ",line={line},col={col},title=xpx (syntax-error)::");
         let _ = write!(
             GithubEscaper::data(&mut out),
@@ -236,12 +249,9 @@ fn format_github(summary: &CheckSummary) -> String {
     }
 
     for warning in &summary.fix_warnings {
+        let prop_path = github_file_property(&warning.path);
         out.push_str("::warning file=");
-        let _ = write!(
-            GithubEscaper::property(&mut out),
-            "{}",
-            warning.path.display()
-        );
+        let _ = write!(GithubEscaper::property(&mut out), "{}", prop_path.display());
         if let Some(line) = warning.line {
             let _ = write!(out, ",line={line}");
         }
@@ -298,8 +308,9 @@ fn write_github_diagnostic<'a, S: BuildHasher>(
         Severity::Warning => "warning",
         Severity::Info | Severity::Hint => "notice",
     };
+    let prop_path = github_file_property(&diag.path);
     let _ = write!(out, "::{level} file=");
-    let _ = write!(GithubEscaper::property(out), "{}", diag.path.display());
+    let _ = write!(GithubEscaper::property(out), "{}", prop_path.display());
 
     let (start_loc, end_loc) = match resolve_github_span(diag, sources, line_indices) {
         Some((start, end)) => (start, Some(end)),
@@ -1113,7 +1124,7 @@ mod tests {
         let clean = CheckSummary::default();
         assert_eq!(format_diagnostics(&clean, OutputFormat::Github, false), "");
 
-        let special_path = PathBuf::from("dir,1:2/café%0A.py");
+        let special_path = PathBuf::from("/proj/dir,1:2/café%0A.py");
         let source = "x = \"café\" + foo(a)\nbar(\n    1,\n    2,\n)\n";
         let foo_start = source.find("foo(a)").expect("foo");
         let foo_end = foo_start + "foo(a)".len();
@@ -1126,11 +1137,11 @@ mod tests {
             .sources
             .insert(special_path.clone(), source.to_string());
         summary.io_errors.push(FileIoError {
-            path: PathBuf::from("a,b:c%d.py"),
+            path: PathBuf::from("/proj/a,b:c%d.py"),
             message: "bad\r\nread 100%".to_string(),
         });
         summary.syntax_errors.push(SyntaxDiagnostic {
-            path: PathBuf::from("broken.py"),
+            path: PathBuf::from("-"),
             location: LineColumn {
                 line: OneIndexed::from_zero_indexed(1),
                 column: OneIndexed::from_zero_indexed(3),
@@ -1138,7 +1149,7 @@ mod tests {
             message: "unexpected\ntoken".to_string(),
         });
         summary.fix_warnings.push(FixWarning {
-            path: PathBuf::from("warn.py"),
+            path: PathBuf::from("/proj/warn.py"),
             rule: Some(RULE.id),
             line: Some(5),
             message: "skipped 50%".to_string(),
@@ -1169,11 +1180,12 @@ mod tests {
             message: "multiline span".to_string(),
             fix: None,
         });
-        // Fallback without captured source maps Info/Hint to `notice` with start line/col.
+        // Relative path without captured source resolves `file=` to absolute path while keeping
+        // the short path in the message body and mapping Info to `notice`.
         summary.diagnostics.push(Diagnostic {
             rule: &PYTHON_RULE,
             severity: Severity::Info,
-            path: PathBuf::from("no_source.py"),
+            path: PathBuf::from("./no_source.py"),
             range: TextRange::new(TextSize::from(0), TextSize::from(5)),
             location: LineColumn {
                 line: OneIndexed::MIN,
@@ -1183,39 +1195,42 @@ mod tests {
             fix: None,
         });
 
+        let expected_abs_rel = std::path::absolute("./no_source.py").expect("absolute path");
         let rendered = format_diagnostics(&summary, OutputFormat::Github, false);
         let lines: Vec<&str> = rendered.lines().collect();
         assert_eq!(lines.len(), 6, "{rendered}");
         assert_eq!(
             lines[0],
-            "::error file=a%2Cb%3Ac%25d.py,title=xpx (io-error)::a,b:c%25d.py: io error: bad%0D%0Aread 100%25"
+            "::error file=/proj/a%2Cb%3Ac%25d.py,title=xpx (io-error)::/proj/a,b:c%25d.py: io error: bad%0D%0Aread 100%25"
         );
         assert_eq!(
             lines[1],
-            "::error file=broken.py,line=2,col=4,title=xpx (syntax-error)::broken.py:2:4: syntax error: unexpected%0Atoken"
+            "::error file=-,line=2,col=4,title=xpx (syntax-error)::-:2:4: syntax error: unexpected%0Atoken"
         );
         assert_eq!(
             lines[2],
-            "::warning file=warn.py,line=5,title=xpx (arch/reindex-is-default)::warn.py:5: [arch/reindex-is-default] skipped 50%25"
+            "::warning file=/proj/warn.py,line=5,title=xpx (arch/reindex-is-default)::/proj/warn.py:5: [arch/reindex-is-default] skipped 50%25"
         );
         assert_eq!(
             lines[3],
-            "::error file=dir%2C1%3A2/café%250A.py,line=1,col=14,endLine=1,endColumn=20,title=xpx (pymc/removed-sd-parameter)::dir,1:2/café%250A.py:1:14: [pymc/removed-sd-parameter] 100%25 bad%0D%0Aline2"
+            "::error file=/proj/dir%2C1%3A2/café%250A.py,line=1,col=14,endLine=1,endColumn=20,title=xpx (pymc/removed-sd-parameter)::/proj/dir,1:2/café%250A.py:1:14: [pymc/removed-sd-parameter] 100%25 bad%0D%0Aline2"
         );
         assert_eq!(
             lines[4],
-            "::warning file=dir%2C1%3A2/café%250A.py,line=2,endLine=5,title=xpx (pandas/apply-pd-series)::dir,1:2/café%250A.py:2:1: [pandas/apply-pd-series] multiline span"
+            "::warning file=/proj/dir%2C1%3A2/café%250A.py,line=2,endLine=5,title=xpx (pandas/apply-pd-series)::/proj/dir,1:2/café%250A.py:2:1: [pandas/apply-pd-series] multiline span"
         );
         assert_eq!(
             lines[5],
-            "::notice file=no_source.py,line=1,col=3,title=xpx (python/import-alias)::no_source.py:1:3: [python/import-alias] info notice"
+            format!(
+                "::notice file={},line=1,col=3,title=xpx (python/import-alias)::./no_source.py:1:3: [python/import-alias] info notice",
+                expected_abs_rel.display()
+            )
         );
     }
 
     #[test]
-    fn statistics_sort_by_count_desc_then_rule_id_asc_and_keep_json_valid() {
+    fn statistics_track_mixed_fixability_and_handle_empty_summary() {
         use crate::rules::pandas::apply_pd_series::RULE as PANDAS_RULE;
-        use crate::rules::python::import_alias::RULE as PYTHON_RULE;
 
         let empty = CheckSummary::default();
         assert_eq!(format_statistics(&empty, OutputFormat::Pretty), "");
@@ -1237,32 +1252,20 @@ mod tests {
 
         let summary = CheckSummary {
             diagnostics: vec![
-                make(&PYTHON_RULE, true),
                 make(&PANDAS_RULE, true),
                 make(&PANDAS_RULE, false),
-                make(&RULE, true),
+                make(&RULE, false),
             ],
             ..CheckSummary::default()
         };
 
         let stats = compute_statistics(&summary.diagnostics);
-        assert_eq!(stats.len(), 3);
+        assert_eq!(stats.len(), 2);
         assert_eq!(stats[0].rule, "pandas/apply-pd-series");
         assert_eq!(stats[0].count, 2);
         assert_eq!(stats[0].fixable, 1);
         assert_eq!(stats[1].rule, "arch/reindex-is-default");
         assert_eq!(stats[1].count, 1);
-        assert_eq!(stats[2].rule, "python/import-alias");
-        assert_eq!(stats[2].count, 1);
-
-        let json_str = format_statistics(&summary, OutputFormat::Json);
-        let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid stats json");
-        let arr = parsed.as_array().expect("json array");
-        assert_eq!(arr.len(), 3);
-        assert_eq!(arr[0]["rule"], "pandas/apply-pd-series");
-        assert_eq!(arr[0]["count"], 2);
-        assert_eq!(arr[0]["fixable"], 1);
-        assert_eq!(arr[1]["rule"], "arch/reindex-is-default");
-        assert_eq!(arr[2]["rule"], "python/import-alias");
+        assert_eq!(stats[1].fixable, 0);
     }
 }

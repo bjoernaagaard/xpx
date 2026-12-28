@@ -1628,6 +1628,25 @@ fn cli_github_format_escaping_multiline_unicode_and_severity_mapping() {
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).expect("create temp dir");
 
+    let run_gh =
+        |cwd: Option<&Path>, extra: &[&str], target: Option<&Path>| -> (Option<i32>, String) {
+            let mut cmd = Command::new(bin);
+            cmd.args(["check", "--no-config", "--format", "github"])
+                .args(extra);
+            if let Some(dir) = cwd {
+                cmd.current_dir(dir);
+            }
+            if let Some(path) = target {
+                cmd.arg(path);
+            }
+            let out = cmd.output().expect("run github format");
+            assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
+        };
+
     // Filename with `,` and `%` verifies property escaping cross-platform.
     let target = tmp.join("mod,100%.py");
     fs::write(
@@ -1647,34 +1666,26 @@ def run(y):
     )
     .expect("write target");
 
-    let out = Command::new(bin)
-        .args([
-            "check",
-            "--no-config",
+    let (code, stdout) = run_gh(
+        None,
+        &[
             "--select",
             "python/import-alias,pymc/removed-sd-parameter,arch/reindex-is-default",
-            "--format",
-            "github",
-        ])
-        .arg(&target)
-        .output()
-        .expect("run github format");
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        out.stderr.is_empty(),
-        "github format must not emit stderr chatter: {}",
-        String::from_utf8_lossy(&out.stderr)
+        ],
+        Some(&target),
     );
-
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(code, Some(1));
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 3, "{stdout}");
 
-    // Line 1: Info -> `::notice`, escaped filename in properties, unescaped comma in message.
+    // Line 1: Info -> `::notice`, escaped filename in properties.
     assert!(lines[0].starts_with("::notice file="), "{}", lines[0]);
     assert!(lines[0].contains("mod%2C100%25.py"), "{}", lines[0]);
-    assert!(lines[0].contains(",line=1,col="), "{}", lines[0]);
-    assert!(lines[0].contains(",endLine=1,endColumn="), "{}", lines[0]);
+    assert!(
+        lines[0].contains(",line=1,col=") && lines[0].contains(",endLine=1,endColumn="),
+        "{}",
+        lines[0]
+    );
     assert!(
         lines[0].contains(",title=xpx (python/import-alias)::"),
         "{}",
@@ -1699,63 +1710,44 @@ def run(y):
         lines[2]
     );
 
-    // Multi-line span (`df["a"].apply(\n    pd.Series\n)`) omits `col`/`endColumn` per GitHub Actions spec.
+    // Multi-line span omits `col`/`endColumn`; running from `tmp` with default `.` verifies
+    // `file=` resolves to an absolute path (no `./` prefix) for GitHub Actions workspace matching.
     let multiline = tmp.join("multi.py");
     fs::write(
         &multiline,
         "import pandas as pd\ndef f(df):\n    return df[\"a\"].apply(\n        pd.Series\n    )\n",
     )
     .expect("write multi.py");
-    let ml_out = Command::new(bin)
-        .args([
-            "check",
-            "--no-config",
-            "--select",
-            "pandas/apply-pd-series",
-            "--format",
-            "github",
-        ])
-        .arg(&multiline)
-        .output()
-        .expect("run github multiline");
-    assert_eq!(ml_out.status.code(), Some(1));
-    assert_eq!(String::from_utf8_lossy(&ml_out.stderr), "");
-    let ml_stdout = String::from_utf8_lossy(&ml_out.stdout);
+    let (ml_code, ml_stdout) = run_gh(Some(&tmp), &["--select", "pandas/apply-pd-series"], None);
+    assert_eq!(ml_code, Some(1));
+    let expected_ml_abs = std::path::absolute(&multiline).expect("abs multiline path");
     assert!(
-        ml_stdout.contains(",line=3,endLine=5,title=xpx (pandas/apply-pd-series)::"),
+        ml_stdout.starts_with(&format!(
+            "::warning file={},line=3,endLine=5,title=xpx (pandas/apply-pd-series)::",
+            expected_ml_abs.display()
+        )),
         "{ml_stdout}"
     );
-    assert!(!ml_stdout.contains(",col="), "{ml_stdout}");
-    assert!(!ml_stdout.contains(",endColumn="), "{ml_stdout}");
+    assert!(
+        !ml_stdout.contains("file=./")
+            && !ml_stdout.contains(",col=")
+            && !ml_stdout.contains(",endColumn="),
+        "{ml_stdout}"
+    );
 
     // Syntax error and IO error emit distinct `::error` annotations and keep stderr silent.
     let broken = tmp.join("broken.py");
     fs::write(&broken, "def broken(:\n    pass\n").expect("write broken.py");
-    let syn_out = Command::new(bin)
-        .args(["check", "--no-config", "--format", "github"])
-        .arg(&broken)
-        .output()
-        .expect("run github syntax error");
-    assert_eq!(syn_out.status.code(), Some(1));
-    assert_eq!(String::from_utf8_lossy(&syn_out.stderr), "");
+    let (syn_code, syn_stdout) = run_gh(None, &[], Some(&broken));
+    assert_eq!(syn_code, Some(1));
     assert!(
-        String::from_utf8_lossy(&syn_out.stdout).contains(",title=xpx (syntax-error)::"),
-        "{}",
-        String::from_utf8_lossy(&syn_out.stdout)
+        syn_stdout.contains(",title=xpx (syntax-error)::"),
+        "{syn_stdout}"
     );
 
-    let io_out = Command::new(bin)
-        .args(["check", "--no-config", "--format", "github"])
-        .arg(tmp.join("missing.py"))
-        .output()
-        .expect("run github io error");
-    assert_eq!(io_out.status.code(), Some(2));
-    assert_eq!(String::from_utf8_lossy(&io_out.stderr), "");
-    assert!(
-        String::from_utf8_lossy(&io_out.stdout).contains(",title=xpx (io-error)::"),
-        "{}",
-        String::from_utf8_lossy(&io_out.stdout)
-    );
+    let (io_code, io_stdout) = run_gh(None, &[], Some(&tmp.join("missing.py")));
+    assert_eq!(io_code, Some(2));
+    assert!(io_stdout.contains(",title=xpx (io-error)::"), "{io_stdout}");
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -1793,12 +1785,13 @@ select = ["python/import-alias", "arch/reindex-is-default"]
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn xpx");
-        child
-            .stdin
-            .as_mut()
-            .expect("piped stdin")
-            .write_all(input)
-            .expect("write stdin");
+        if let Err(err) = child.stdin.as_mut().expect("piped stdin").write_all(input) {
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe,
+                "write stdin: {err}"
+            );
+        }
         child.wait_with_output().expect("wait xpx")
     };
 
@@ -1885,24 +1878,48 @@ select = ["python/import-alias", "arch/reindex-is-default"]
         serde_json::from_slice(&bad_utf8.stdout).expect("valid io-error json");
     assert_eq!(bad_items[0]["kind"], "io-error");
 
-    // `--fix` (and `--fix --unsafe-fixes`) with stdin or `--stdin-filename` exit 2.
-    for invalid_fix in [
-        vec!["check", "-", "--stdin-filename", virtual_src_str, "--fix"],
-        vec!["check", "--stdin-filename", virtual_src_str, "--fix"],
-        vec!["check", "-", "--fix", "--unsafe-fixes"],
-    ] {
-        let res = run_stdin(&invalid_fix, sample);
-        assert_eq!(
-            res.status.code(),
-            Some(2),
-            "expected exit 2 for {invalid_fix:?}"
+    // `.ipynb` virtual filenames (any case) are rejected with `io-error` and exit 2,
+    // matching explicit disk notebook handling even when valid notebook JSON is piped.
+    let nb_json = br#"{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}"#;
+    for nb_name in ["demo.ipynb", "REPORT.IPYNB"] {
+        let nb_out = run_stdin(
+            &[
+                "check",
+                "--no-config",
+                "--stdin-filename",
+                nb_name,
+                "--format",
+                "json",
+            ],
+            nb_json,
         );
+        assert_eq!(
+            nb_out.status.code(),
+            Some(2),
+            "expected exit 2 for {nb_name}"
+        );
+        let nb_items: serde_json::Value =
+            serde_json::from_slice(&nb_out.stdout).expect("valid ipynb io-error json");
+        assert_eq!(nb_items[0]["kind"], "io-error");
         assert!(
-            String::from_utf8_lossy(&res.stderr).contains("--fix"),
-            "stderr: {}",
-            String::from_utf8_lossy(&res.stderr)
+            nb_items[0]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(".ipynb")),
+            "{nb_items}"
         );
     }
+
+    // `--fix` with `--stdin-filename` exits 2 before reading stdin (full combination matrix in unit tests).
+    let fix_res = Command::new(bin)
+        .args(["check", "--stdin-filename", virtual_src_str, "--fix"])
+        .output()
+        .expect("run stdin --fix");
+    assert_eq!(fix_res.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&fix_res.stderr).contains("--fix"),
+        "stderr: {}",
+        String::from_utf8_lossy(&fix_res.stderr)
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

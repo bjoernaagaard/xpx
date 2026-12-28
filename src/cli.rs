@@ -151,10 +151,11 @@ pub struct CheckArgs {
     pub config: ConfigArgs,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum InputMode {
-    Paths(Vec<PathBuf>),
-    Stdin(PathBuf),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputMode<'a> {
+    DefaultCwd,
+    Paths(&'a [PathBuf]),
+    Stdin(&'a Path),
 }
 
 #[derive(Debug)]
@@ -278,7 +279,7 @@ pub fn resolve_fail_on(
     }
 }
 
-fn resolve_input_mode(args: &CheckArgs) -> Result<InputMode> {
+fn resolve_input_mode(args: &CheckArgs) -> Result<InputMode<'_>> {
     if let Some(ref filename) = args.stdin_filename
         && (filename.as_os_str().is_empty()
             || filename.to_str().is_some_and(|raw| raw.trim().is_empty()))
@@ -291,18 +292,15 @@ fn resolve_input_mode(args: &CheckArgs) -> Result<InputMode> {
         if args.paths.len() > 1 {
             bail!("cannot combine stdin (`-`) with other input paths");
         }
-        let virtual_path = args
-            .stdin_filename
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("-"));
+        let virtual_path = args.stdin_filename.as_deref().unwrap_or(Path::new("-"));
         return Ok(InputMode::Stdin(virtual_path));
     }
 
     if args.paths.is_empty() {
-        if let Some(ref filename) = args.stdin_filename {
-            return Ok(InputMode::Stdin(filename.clone()));
+        if let Some(filename) = args.stdin_filename.as_deref() {
+            return Ok(InputMode::Stdin(filename));
         }
-        return Ok(InputMode::Paths(vec![PathBuf::from(".")]));
+        return Ok(InputMode::DefaultCwd);
     }
 
     if args.stdin_filename.is_some() {
@@ -311,23 +309,24 @@ fn resolve_input_mode(args: &CheckArgs) -> Result<InputMode> {
         );
     }
 
-    Ok(InputMode::Paths(args.paths.clone()))
+    Ok(InputMode::Paths(&args.paths))
 }
 
-fn load_config(args: &CheckArgs, input: &InputMode) -> Result<Config> {
+fn load_config(args: &CheckArgs, input: InputMode<'_>) -> Result<Config> {
     if args.config.no_config {
         Ok(Config::default())
     } else if let Some(path) = &args.config.config {
         Config::load_file(path)
     } else {
         match input {
+            InputMode::DefaultCwd => Config::discover(&[PathBuf::from(".")]),
             InputMode::Paths(paths) => Config::discover(paths),
-            InputMode::Stdin(virtual_path) => Config::discover(std::slice::from_ref(virtual_path)),
+            InputMode::Stdin(virtual_path) => Config::discover(&[virtual_path.to_path_buf()]),
         }
     }
 }
 
-fn resolve_check(args: &CheckArgs, input: &InputMode, config: Config) -> Result<ResolvedCheck> {
+fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Result<ResolvedCheck> {
     if args.fix.unsafe_fixes && !args.fix.fix {
         bail!("`--unsafe-fixes` requires `--fix`");
     }
@@ -340,7 +339,9 @@ fn resolve_check(args: &CheckArgs, input: &InputMode, config: Config) -> Result<
         .or_else(|| config.format())
         .unwrap_or(OutputFormat::Pretty);
     if args.statistics && format == OutputFormat::Github {
-        bail!("`--statistics` is not supported with `--format github`");
+        bail!(
+            "`--statistics` is not supported with `github` output format (pass `--format pretty`, `--format concise`, or `--format json`)"
+        );
     }
     let min_severity = args
         .min_severity
@@ -392,11 +393,31 @@ fn resolve_check(args: &CheckArgs, input: &InputMode, config: Config) -> Result<
     })
 }
 
+fn is_ipynb_path(path: &Path) -> bool {
+    let has_ipynb_ext = |candidate: &Path| {
+        candidate
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
+    };
+    has_ipynb_ext(path)
+        || std::fs::canonicalize(path).is_ok_and(|resolved| has_ipynb_ext(&resolved))
+}
+
 fn check_stdin_reader(
     mut reader: impl io::Read,
     virtual_path: &Path,
     options: &CheckOptions,
 ) -> CheckSummary {
+    if is_ipynb_path(virtual_path) {
+        return CheckSummary {
+            io_errors: vec![FileIoError {
+                path: virtual_path.to_path_buf(),
+                message: "Jupyter notebooks (.ipynb) are not yet supported".to_string(),
+            }],
+            ..CheckSummary::default()
+        };
+    }
+
     let mut summary = CheckSummary {
         files_checked: 1,
         ..CheckSummary::default()
@@ -425,12 +446,9 @@ fn check_stdin_reader(
     }
     summary.fix_warnings.extend(result.fix_warnings);
     summary.diagnostics = result.diagnostics;
-    summary.diagnostics.sort_by(|a, b| {
-        a.path
-            .cmp(&b.path)
-            .then(a.location.cmp(&b.location))
-            .then(a.rule.id.cmp(b.rule.id))
-    });
+    summary
+        .diagnostics
+        .sort_by(|a, b| a.location.cmp(&b.location).then(a.rule.id.cmp(b.rule.id)));
     if options.capture_sources && !summary.diagnostics.is_empty() {
         summary.sources.insert(virtual_path.to_path_buf(), source);
     }
@@ -447,17 +465,17 @@ pub fn run(cli: &Cli) -> Result<ExitCode> {
 
 pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
     let input = resolve_input_mode(args)?;
-    let config = load_config(args, &input)?;
-    let resolved = resolve_check(args, &input, config)?;
-    let summary = match &input {
+    let config = load_config(args, input)?;
+    let resolved = resolve_check(args, input, config)?;
+    let summary = match input {
+        InputMode::DefaultCwd => xpx::check_paths(&[PathBuf::from(".")], &resolved.options)?,
         InputMode::Paths(paths) => xpx::check_paths(paths, &resolved.options)?,
         InputMode::Stdin(virtual_path) => {
             check_stdin_reader(io::stdin().lock(), virtual_path, &resolved.options)
         }
     };
 
-    let emit_stderr_errors = !resolved.format.is_structured()
-        || (args.statistics && resolved.format == OutputFormat::Json);
+    let emit_stderr_errors = !resolved.format.is_structured() || args.statistics;
     if emit_stderr_errors {
         for warning in &summary.fix_warnings {
             eprintln!("warning: {warning}");
@@ -624,7 +642,7 @@ mod tests {
 
     fn resolve_for_test(args: &CheckArgs, config: Config) -> Result<ResolvedCheck> {
         let input = resolve_input_mode(args)?;
-        resolve_check(args, &input, config)
+        resolve_check(args, input, config)
     }
 
     #[test]
@@ -799,28 +817,28 @@ python-version = "3.11"
 
     #[test]
     fn stdin_and_format_validation_rules() {
-        // Default with no paths resolves to `.`.
+        // Default with no paths resolves to CWD.
         let bare = parse_check(&[]).expect("parses");
         assert_eq!(
             resolve_input_mode(&bare).expect("ok"),
-            InputMode::Paths(vec![PathBuf::from(".")])
+            InputMode::DefaultCwd
         );
 
         // `-` and `--stdin-filename` resolve to Stdin mode.
         let dash_only = parse_check(&["-"]).expect("parses");
         assert_eq!(
             resolve_input_mode(&dash_only).expect("ok"),
-            InputMode::Stdin(PathBuf::from("-"))
+            InputMode::Stdin(Path::new("-"))
         );
         let with_name = parse_check(&["--stdin-filename", "src/app.py"]).expect("parses");
         assert_eq!(
             resolve_input_mode(&with_name).expect("ok"),
-            InputMode::Stdin(PathBuf::from("src/app.py"))
+            InputMode::Stdin(Path::new("src/app.py"))
         );
         let dash_and_name = parse_check(&["-", "--stdin-filename", "src/app.py"]).expect("parses");
         assert_eq!(
             resolve_input_mode(&dash_and_name).expect("ok"),
-            InputMode::Stdin(PathBuf::from("src/app.py"))
+            InputMode::Stdin(Path::new("src/app.py"))
         );
 
         // Reject combining `-` with other paths, `--stdin-filename` with disk paths, blank filename, or `--fix`.
