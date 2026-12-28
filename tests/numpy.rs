@@ -1497,3 +1497,158 @@ fn vecdot() {
     );
     assert!(check(rule,"import numpy as xp\nxp.sum(f() ** 2, axis=-1)\nxp.sum(xp.square(f()), axis=-1)\nxp.sum(a**2,-1)\nxp.sum(a*b,axis=0)\nxp.sum(a*2,axis=-1)\ndef f(xp): return xp.sum(a*b,-1)").is_empty());
 }
+
+#[test]
+fn removed_in_numpy_2_examples_and_rewrites() {
+    let rule = "removed-in-numpy-2";
+    // Spec example (combines array copy=False, scalar alias, interpolation=, NaN, ComplexWarning).
+    let example_before = "import numpy as np
+values = np.array(rows, dtype=np.float_, copy=False)
+low = np.quantile(values, 0.1, interpolation=\"nearest\")
+clean = np.where(values > 0, values, np.NaN)
+warning = np.ComplexWarning
+";
+    let example_after = "import numpy as np
+values = np.asarray(rows, dtype=np.float64)
+low = np.quantile(values, 0.1, method=\"nearest\")
+clean = np.where(values > 0, values, np.nan)
+warning = np.exceptions.ComplexWarning
+";
+    let diags = check(rule, example_before);
+    assert_eq!(diags.len(), 5);
+    let (fixed, _) = apply_fixes(example_before, &diags, true);
+    assert_eq!(fixed, example_after);
+    assert!(check(rule, &fixed).is_empty());
+
+    for (before, after) in [
+        ("x = np.unicode", "x = str"),
+        ("x = np.PZERO", "x = 0.0"),
+        ("x = np.NINF", "x = -np.inf"),
+        ("x = np.NINF ** 2", "x = (-np.inf) ** 2"),
+        ("x = np.NZERO.hex()", "x = (-0.0).hex()"),
+        (
+            "x = np.DTypePromotionError",
+            "x = np.exceptions.DTypePromotionError",
+        ),
+        ("x = np.lib.RankWarning", "x = np.exceptions.RankWarning"),
+        ("x = np.lib.pad(a, 1)", "x = np.pad(a, 1)"),
+        ("x = np.lib.function_base.median(a)", "x = np.median(a)"),
+        (
+            "x = np.testing.utils.assert_equal",
+            "x = np.testing.assert_equal",
+        ),
+        ("x = np.msort(a)", "x = np.sort(a, axis=0)"),
+        ("x = np.asscalar(a)", "x = a.item()"),
+        ("x = np.asscalar(a + 1)", "x = (a + 1).item()"),
+        ("x = np.in1d(a, b)", "x = np.isin(a, b)"),
+        ("x = a.ptp()", "x = np.ptp(a)"),
+        ("x = a.ptp(axis=0)", "x = np.ptp(a, axis=0)"),
+        ("x = a.tostring()", "x = a.tobytes()"),
+        ("x = a.tostring(order='F')", "x = a.tobytes(order='F')"),
+        ("a.itemset((1, 2), 3.0)", "a[1, 2] = 3.0"),
+        ("a.itemset(0, 1, 2, 3.0)", "a[0, 1, 2] = 3.0"),
+        ("a.itemset(4, 1.0)", "a.flat[4] = 1.0"),
+        ("x = np.reshape(a, newshape=-1)", "x = np.reshape(a, -1)"),
+        (
+            "x = np.reshape(a, newshape=(-1,), order='F')",
+            "x = np.reshape(a, (-1,), order='F')",
+        ),
+        (
+            "x = np.reshape(a, order='C', newshape=(-1,))",
+            "x = np.reshape(a, (-1,), order='C')",
+        ),
+        (
+            "x = np.histogram2d(a, b, normed=True)",
+            "x = np.histogram2d(a, b, density=True)",
+        ),
+        (
+            "x = np.bincount(a, minlength=None)",
+            "x = np.bincount(a, minlength=0)",
+        ),
+        (
+            "x = np.array(a, copy=False, ndmin=2)",
+            "x = np.array(a, copy=None, ndmin=2)",
+        ),
+        ("x = np.dtype(b'<a8')", "x = np.dtype(b'<S8')"),
+        (
+            "x = np.fromstring(buf, dtype=np.float64, sep='')",
+            "x = np.frombuffer(buf, dtype=np.float64)",
+        ),
+        (
+            "x = np.fromstring(buf, np.float64, -1, '')",
+            "x = np.frombuffer(buf, np.float64, -1)",
+        ),
+    ] {
+        rewrite(rule, before, after);
+    }
+}
+
+#[test]
+fn removed_in_numpy_2_imports_and_edge_cases() {
+    let rule = "removed-in-numpy-2";
+
+    // np.math.factorial(5) must emit exactly 1 diagnostic (on np.math, not np.math.factorial).
+    let math_diags = check(rule, "import numpy as np\nx = np.math.factorial(5)\n");
+    assert_eq!(math_diags.len(), 1);
+    assert!(math_diags[0].fix.is_none());
+
+    // Mixed from-import moves: numpy.lib and numpy exceptions.
+    let mixed_lib = "from numpy.lib import pad, NumpyVersion\n";
+    let d1 = check(rule, mixed_lib);
+    assert_eq!(d1.len(), 1);
+    let (fixed1, count1) = apply_fixes(mixed_lib, &d1, true);
+    assert_eq!(count1, 1);
+    assert_eq!(
+        fixed1,
+        "from numpy.lib import NumpyVersion\nfrom numpy import pad\n"
+    );
+    assert!(check(rule, &fixed1).is_empty());
+
+    let mixed_exc = "from numpy import isin, AxisError as AE\n";
+    let d2 = check(rule, mixed_exc);
+    assert_eq!(d2.len(), 1);
+    let (fixed2, count2) = apply_fixes(mixed_exc, &d2, true);
+    assert_eq!(count2, 1);
+    assert_eq!(
+        fixed2,
+        "from numpy import isin\nfrom numpy.exceptions import AxisError as AE\n"
+    );
+    assert!(check(rule, &fixed2).is_empty());
+
+    // Single-name byte_bounds and submodule from-imports.
+    let bb = "from numpy import byte_bounds\n";
+    let (fixed_bb, _) = apply_fixes(bb, &check(rule, bb), true);
+    assert_eq!(fixed_bb, "from numpy.lib.array_utils import byte_bounds\n");
+
+    let submod = "from numpy.lib.function_base import median\n";
+    let (fixed_sub, _) = apply_fixes(submod, &check(rule, submod), true);
+    assert_eq!(fixed_sub, "from numpy import median\n");
+
+    // Diagnostic-only cases: itemset with variable index, core.umath_tests, ERR_* constant, unparenthesized generator msort.
+    let diag_only = "import numpy as np
+a.itemset(idx, 1.0)
+x = np.core.umath_tests
+y = np.ERR_IGNORE
+z = np.msort(v for v in items)
+";
+    let d3 = check(rule, diag_only);
+    assert_eq!(d3.len(), 4);
+    assert!(d3.iter().all(|d| d.fix.is_none()));
+
+    // Suppressions: compat-code, copy-test, assignment target, non-binary fromstring, shadowed np.
+    let clean = "import numpy as np
+np.float_ = np.float64
+parsed = np.fromstring('1 2', sep=' ')
+def shadowed(np):
+    return np.float_
+def compat():
+    if np.__version__ < '2':
+        return np.int
+    return int
+def tests_copy(x):
+    a = np.array(x, copy=True)
+    b = np.array(x, copy=False)
+    return a, b
+";
+    assert!(check(rule, clean).is_empty());
+}

@@ -47,6 +47,7 @@ pub mod random_draw_loop;
 pub mod read_uninitialized;
 pub mod recurrence_loop;
 pub mod reduce_last;
+pub mod removed_in_numpy_2;
 pub mod result_discarded;
 pub mod result_is_none;
 pub mod rng_in_loop;
@@ -117,6 +118,7 @@ pub const RULES: &[&RuleMeta] = &[
     &read_uninitialized::RULE,
     &recurrence_loop::RULE,
     &reduce_last::RULE,
+    &removed_in_numpy_2::RULE,
     &result_discarded::RULE,
     &result_is_none::RULE,
     &rng_in_loop::RULE,
@@ -197,14 +199,18 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     {
         assert_on_arrays::check(checker, assertion);
     }
-    let deprecated = checker.is_rule_enabled(&deprecated_in_numpy_2::RULE)
-        && !checker
-            .semantic()
-            .current_statements()
-            .any(deprecated_in_numpy_2::compat_statement);
+    let in_compat = checker
+        .semantic()
+        .current_statements()
+        .any(deprecated_in_numpy_2::compat_statement);
+    let deprecated = checker.is_rule_enabled(&deprecated_in_numpy_2::RULE) && !in_compat;
+    let removed = checker.is_rule_enabled(&removed_in_numpy_2::RULE) && !in_compat;
     let random = checker.is_rule_enabled(&legacy_random::RULE);
     if deprecated {
         deprecated_in_numpy_2::check(checker, stmt);
+    }
+    if removed {
+        removed_in_numpy_2::check(checker, stmt);
     }
     if matches!(stmt, Stmt::For(_) | Stmt::While(_)) && checker.is_rule_enabled(&element_loop::RULE)
     {
@@ -306,8 +312,13 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 }
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if checker.is_rule_enabled(&deprecated_in_numpy_2::RULE) && !in_numpy_compat_context(checker) {
-        deprecated_in_numpy_2::call(checker, call);
+    if !in_numpy_compat_context(checker) {
+        if checker.is_rule_enabled(&deprecated_in_numpy_2::RULE) {
+            deprecated_in_numpy_2::call(checker, call);
+        }
+        if checker.is_rule_enabled(&removed_in_numpy_2::RULE) {
+            removed_in_numpy_2::call(checker, call);
+        }
     }
     if checker.is_rule_enabled(&legacy_random::RULE) {
         legacy_random::call(checker, call);
@@ -504,9 +515,14 @@ fn check_array_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
 
 #[inline]
 pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
-    if checker.is_rule_enabled(&deprecated_in_numpy_2::RULE) && !in_numpy_compat_context(checker) {
+    if !in_numpy_compat_context(checker) {
         let parent = checker.semantic().current_expression_parent();
-        deprecated_in_numpy_2::attribute(checker, attr, parent);
+        if checker.is_rule_enabled(&deprecated_in_numpy_2::RULE) {
+            deprecated_in_numpy_2::attribute(checker, attr, parent);
+        }
+        if checker.is_rule_enabled(&removed_in_numpy_2::RULE) {
+            removed_in_numpy_2::attribute(checker, attr, parent);
+        }
     }
     if matches!(&*attr.value,Expr::Attribute(a) if a.attr.as_str()=="char")
         && checker.is_rule_enabled(&char_module::RULE)
