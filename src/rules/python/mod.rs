@@ -19,6 +19,7 @@ pub mod import_alias;
 pub mod import_side_effect;
 pub mod interpolated_key;
 pub mod json_without_type;
+pub mod module_getattr_shim;
 
 use std::fmt::Write;
 
@@ -52,6 +53,7 @@ pub const RULES: &[&RuleMeta] = &[
     &import_side_effect::RULE,
     &interpolated_key::RULE,
     &json_without_type::RULE,
+    &module_getattr_shim::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -88,6 +90,11 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             import_alias::check(checker, stmt);
         }
         Stmt::FunctionDef(func) => {
+            if func.name.as_str() == "__getattr__"
+                && checker.is_rule_enabled(&module_getattr_shim::RULE)
+            {
+                module_getattr_shim::check(checker, func);
+            }
             if checker.is_rule_enabled(&id_without_newtype::RULE) {
                 id_without_newtype::check(checker, func);
             }
@@ -488,4 +495,11 @@ fn module_member(checker: &Checker<'_>, func: &Expr, module: &str, member: &str)
     }
     sem.matches_qualified_name(func, &[module, member])
         && (literal || checker.resolves_unambiguously_to_module(func, module))
+}
+
+fn deprecation_category(expr: &Expr) -> bool {
+    matches!(
+        leaf_name(expr),
+        Some("DeprecationWarning" | "PendingDeprecationWarning")
+    )
 }

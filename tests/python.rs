@@ -700,3 +700,57 @@ fn json_without_type() {
     let src = "import json as j\nclass Shape(typing.TypedDict): pass\ndef f(x)->Shape: return j.load(x)\ndef g(x)->Shape: return j.loads(x)['a'][0]\ndef h(x): return j.load(x)[0][0][0]\ndef k(j): return j.loads(1)";
     assert_eq!(marked(rule, src), ["j.loads(x)"]);
 }
+
+#[test]
+fn module_getattr_shim() {
+    let rule = "module-getattr-shim";
+    let before = "def __getattr__(name: str) -> object:\n    if name == \"old_fn\":\n        return new_fn\n    raise AttributeError(name)";
+    let after = "from .target import new_fn";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    let run = |path: &str, src: &str| xpx::check_source(src, Path::new(path), &rules(rule));
+    let package = "src/pkg/__init__.py";
+    assert_eq!(run(package, before).diagnostics.len(), 0);
+    for expr in [
+        "warnings.warn('old')",
+        "warn(name)",
+        "notice(DeprecationWarning)",
+        "raise builtins.PendingDeprecationWarning",
+    ] {
+        let src = format!(
+            "def __getattr__(name):\n    if name == 'a':\n        {expr}\n    return load(name)"
+        );
+        let result = run(package, &src);
+        assert_eq!(result.diagnostics.len(), 1);
+        assert!(result.diagnostics[0].message.contains("__init__.py"));
+        assert!(result.diagnostics[0].fix.is_none());
+        for path in [
+            "test/__init__.py",
+            "pkg/tests/__init__.py",
+            "tests/foo.py",
+            "test/foo.py",
+            "test_mod.py",
+            "pkg/mod_test.py",
+            "conftest.py",
+        ] {
+            assert_eq!(run(path, &src).diagnostics.len(), 0, "{path}");
+        }
+    }
+    for expr in [
+        "return 'DeprecationWarning'",
+        "return warnings.warn",
+        "return load(name)",
+    ] {
+        let src = format!("def __getattr__(name): {expr}");
+        assert_eq!(run(package, &src).diagnostics.len(), 0);
+        assert_eq!(marked(rule, &src), [src.as_str()]);
+    }
+    for src in [
+        "class C:\n    def __getattr__(self, name): pass",
+        "def f():\n    def __getattr__(name): pass",
+        "if flag:\n    def __getattr__(name): pass",
+        "@cache\ndef __getattr__(name): pass",
+    ] {
+        assert_eq!(marked(rule, src), [""; 0]);
+    }
+}
