@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use xpx::diagnostic::{Diagnostic, apply_fixes};
-use xpx::registry::RuleSet;
+use xpx::registry::{RuleSet, Severity};
 
 const IMPORTS: &str = "\
 import numpy as np
@@ -663,4 +663,99 @@ fn table_for_small_data_imports_graph_objects() {
     );
     assert_eq!(taken.len(), 1);
     assert!(taken[0].fix.is_none());
+}
+
+#[test]
+fn three_d_without_z() {
+    const RULE: &str = "three-d-for-two-d";
+    assert_fixes(
+        RULE,
+        &[
+            (
+                "fig = px.scatter_3d(df, x=\"area\", y=\"rain\")",
+                "fig = px.scatter(df, x=\"area\", y=\"rain\")",
+            ),
+            (
+                "px.line_3d(df, x='area', y='rain')",
+                "px.line(df, x='area', y='rain')",
+            ),
+            (
+                "go.Scatter3d(x=a, y=b, mode='markers')",
+                "go.Scatter(x=a, y=b, mode='markers')",
+            ),
+        ],
+    );
+    assert_unfixed(
+        RULE,
+        &[
+            "px.scatter_3d(df, x='a', y='b', range_z=[0, 1])",
+            "go.Scatter3d(x=a, y=b, scene='scene2')",
+            "go.Scatter3d(x=a, y=b, projection_x_show=True)",
+        ],
+    );
+    assert_clean(
+        RULE,
+        &[
+            "px.scatter_3d(df, 'a', 'b', 'c')",
+            "px.scatter_3d(df, x='a', y='b', z='c')",
+            "px.scatter_3d(df, x='a')",
+            "px.scatter_3d(df, x='a', y='b', **options)",
+            "t = go.Scatter3d(x=a, y=b)\nt.z = c",
+            "t = go.Scatter3d(x=a, y=b)\nt['z'] = c",
+            "t = go.Scatter3d(x=a, y=b)\nt.update(z=c)",
+        ],
+    );
+    // Reading z sets nothing.
+    assert_eq!(
+        marked(RULE, "go.Scatter3d(x=a, y=b)\nprint(p.z, z=1)").len(),
+        1
+    );
+}
+
+#[test]
+fn three_d_with_a_constant_axis() {
+    const RULE: &str = "three-d-for-two-d";
+    assert_fixes(
+        RULE,
+        &[
+            (
+                "flat = go.Figure(go.Scatter3d(x=df[\"area\"], y=df[\"rain\"], z=np.zeros(len(df)), mode=\"markers\"))",
+                "flat = go.Figure(go.Scatter(x=df[\"area\"], y=df[\"rain\"], mode=\"markers\"))",
+            ),
+            (
+                "px.scatter_3d(df, z=n * [0.5], x='a', y='b')",
+                "px.scatter(df, x='a', y='b')",
+            ),
+        ],
+    );
+    assert_unfixed(
+        RULE,
+        &[
+            "go.Scatter3d(x=np.ones(3), y=b, z=c)",
+            "go.Scatter3d(x=[c] * 3, y=b, z=[0] * 3)",
+            "go.Scatter3d(x=a, y=b, z=np.full(3, 1), scene='scene2')",
+            "go.Scatter3d(x=a, y=b, z=np.zeros_like(a), **options)",
+            "px.scatter_3d(df, 'a', y='b', z=[0] * 3)",
+            "go.Scatter3d(y=b, z=[0] * 3)",
+        ],
+    );
+    assert_clean(
+        RULE,
+        &[
+            "go.Scatter3d(x=a, y=b, z=[level] * 3)",
+            "go.Scatter3d(x=a, y=b, z=[0, 1] * 3)",
+            "go.Scatter3d(x=a, y=b, z=[0] + c)",
+            "go.Scatter3d(x=a, y=b, z=np.arange(3))",
+            "go.Scatter3d(x=a, y=b, z=torch.zeros(3))",
+        ],
+    );
+    let severity = |code: &str| check(RULE, &format!("{IMPORTS}{code}"))[0].severity;
+    assert_eq!(
+        severity("go.Scatter3d(x=a, y=b, z=[0] * 3)"),
+        Severity::Warning
+    );
+    assert_eq!(severity("go.Scatter3d(x=a, y=b)"), Severity::Error);
+    assert!(
+        message(RULE, "go.Scatter3d(x=[1] * 3, y=b, z=c)").starts_with("x=[1] * 3 is the same")
+    );
 }

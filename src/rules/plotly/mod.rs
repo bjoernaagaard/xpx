@@ -9,6 +9,7 @@ mod polar_bar_area;
 mod redundant_color;
 mod sunburst_as_pie;
 mod table_for_small_data;
+mod three_d_for_two_d;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::comparable::ComparableExpr;
@@ -31,6 +32,7 @@ pub const RULES: &[&RuleMeta] = &[
     &redundant_color::RULE,
     &sunburst_as_pie::RULE,
     &table_for_small_data::RULE,
+    &three_d_for_two_d::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -49,6 +51,7 @@ const CALL_CHECKS: &[(&RuleMeta, CallCheck)] = &[
     (&redundant_color::RULE, redundant_color::check),
     (&sunburst_as_pie::RULE, sunburst_as_pie::check),
     (&table_for_small_data::RULE, table_for_small_data::check),
+    (&three_d_for_two_d::RULE, three_d_for_two_d::check),
 ];
 
 #[inline]
