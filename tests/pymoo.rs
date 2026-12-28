@@ -1508,3 +1508,42 @@ fn unread_history_forms() {
     ));
     assert_silent(rule, &silent);
 }
+
+#[test]
+fn unseeded_run_forms() {
+    let rule = "unseeded-run";
+    let imports = "import numpy as np\nfrom pymoo.optimize import minimize\n";
+    for (before, after) in [
+        (
+            "minimize(problem, NSGA2(pop_size=100), ('n_gen', 200))",
+            "minimize(problem, NSGA2(pop_size=100), ('n_gen', 200), seed=1)",
+        ),
+        (
+            "minimize(\n    problem,\n    a,  # fast\n)",
+            "minimize(\n    problem,\n    a, seed=1,  # fast\n)",
+        ),
+        ("minimize(p, (a))", "minimize(p, (a), seed=1)"),
+        ("minimize()", "minimize(seed=1)"),
+    ] {
+        let source = format!("{imports}res = {before}\n");
+        assert_eq!(spans(rule, &source), [before]);
+        let result = fix(rule, &source);
+        assert_eq!(result, format!("{imports}res = {after}\n"));
+        assert_silent(rule, &[result]);
+    }
+    let silent = [
+        "minimize(p, a, seed=1)",
+        "minimize(p, a, seed=None)",
+        "minimize(p, a, random_state=1)",
+        "minimize(p, a, random_seed=1)",
+        "minimize(p, a, **options)",
+        "minimize(p, *rest)",
+        "minimize(p, NSGA2(pop_size=20, seed=1))",
+        "a = NSGA2(seed=1)\nminimize(p, a)",
+        "a = NSGA2(seed=1)\nminimize(p, algorithm=a)",
+        "np.random.seed(1)\nminimize(p, a)",
+        "from scipy.optimize import minimize\nminimize(f, x)",
+    ]
+    .map(|run| format!("{imports}{run}\n"));
+    assert_silent(rule, &silent);
+}

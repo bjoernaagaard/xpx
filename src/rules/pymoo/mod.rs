@@ -22,6 +22,7 @@ mod removed_names;
 mod reused_algorithm_without_copy;
 mod setup_positional_termination;
 mod unread_history;
+mod unseeded_run;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{any_over_body, any_over_expr, is_const_false};
@@ -62,6 +63,7 @@ pub const RULES: &[&RuleMeta] = &[
     &reused_algorithm_without_copy::RULE,
     &setup_positional_termination::RULE,
     &unread_history::RULE,
+    &unseeded_run::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
     "pymoo/constraint-not-declared",
@@ -201,6 +203,9 @@ fn check_minimize(checker: &mut Checker<'_>, call: &ExprCall) {
     }
     if checker.is_rule_enabled(&unread_history::RULE) {
         unread_history::check(checker, call);
+    }
+    if checker.is_rule_enabled(&unseeded_run::RULE) {
+        unseeded_run::check(checker, call);
     }
 }
 
