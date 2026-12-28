@@ -363,3 +363,40 @@ fn compare_to_nan() {
         .is_empty()
     );
 }
+
+#[test]
+fn count_nonzero() {
+    let rule = "count-nonzero";
+    rewrite(
+        rule,
+        "np.sum(before != after)",
+        "np.count_nonzero(before != after)",
+    );
+    for expr in [
+        "np.where(x > 0)[0]",
+        "np.nonzero(x > 0)[0]",
+        "np.flatnonzero(x > 0)",
+        "np.argwhere(x > 0)",
+        "x[x > 0]",
+    ] {
+        rewrite(rule, &format!("len({expr})"), "np.count_nonzero(x > 0)");
+    }
+    let source = "import numpy as np
+np.sum(x > 2) > 0
+np.sum(x > 2) > 0 == flag
+np.sum(x > 2) > 1
+np.sum(x is None)
+";
+    let diagnostics = check(rule, source);
+    assert_eq!(diagnostics.len(), 2);
+    let (fixed, count) = apply_fixes(source, &diagnostics, false);
+    assert_eq!(count, 1);
+    assert!(fixed.contains("np.any(x > 2)\n"));
+    assert!(
+        check(
+            rule,
+            "import numpy as np\nimport pandas as pd\nlen(x[x > 0])"
+        )
+        .is_empty()
+    );
+}

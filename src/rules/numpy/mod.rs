@@ -12,6 +12,7 @@ pub mod char_module;
 pub mod clock_seed;
 pub mod compare_reductions;
 pub mod compare_to_nan;
+pub mod count_nonzero;
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
 };
@@ -36,6 +37,7 @@ pub const RULES: &[&RuleMeta] = &[
     &clock_seed::RULE,
     &compare_reductions::RULE,
     &compare_to_nan::RULE,
+    &count_nonzero::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -145,6 +147,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     ) && checker.is_rule_enabled(&clock_seed::RULE)
     {
         clock_seed::check(checker, call, name);
+    }
+    if matches!(name, "sum" | "len") && checker.is_rule_enabled(&count_nonzero::RULE) {
+        count_nonzero::check(checker, call, name);
     }
 }
 
