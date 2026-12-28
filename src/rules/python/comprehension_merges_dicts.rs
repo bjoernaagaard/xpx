@@ -14,6 +14,8 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Expand comprehensions that merge dictionaries for each item.",
 };
 
+const MESSAGE: &str = "This comprehension merges dicts with ** for every item. Write a loop that builds each item and fills it with update().";
+
 pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
     if !any_over_expr(expr, |node| match node {
         Expr::Dict(d) => d
@@ -30,7 +32,7 @@ pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
         return;
     }
     let fix = super::expand_loop(checker, expr, "rows", write_row);
-    checker.report_full(&RULE,RULE.severity,expr.range(),"This comprehension merges dicts with ** for every item. Write a loop that builds each item and fills it with update().",fix);
+    checker.report_full(&RULE, RULE.severity, expr.range(), MESSAGE, fix);
 }
 
 fn write_row(

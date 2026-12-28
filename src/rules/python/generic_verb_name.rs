@@ -13,6 +13,8 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Give public functions a name that says what they act on.",
 };
 
+const MESSAGE: &str = "$NAME is only a verb, so a search for $NAME also finds every other function with that verb. Add what it acts on, such as load_orders or clean_title.";
+
 pub fn check(checker: &mut Checker<'_>) {
     let body = checker.module_body();
     if body.iter().any(imports_hamilton) {
@@ -74,7 +76,7 @@ pub fn check(checker: &mut Checker<'_>) {
         {
             range = TextRange::new(token.start(), func.end());
         }
-        let message="$NAME is only a verb, so a search for $NAME also finds every other function with that verb. Add what it acts on, such as load_orders or clean_title.".replace("$NAME",name);
+        let message = MESSAGE.replace("$NAME", name);
         checker.report(&RULE, range, message);
     }
 }

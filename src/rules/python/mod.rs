@@ -13,10 +13,11 @@ pub mod fallback_on_exception;
 pub mod fraction_to_float;
 pub mod front_insert_in_loop;
 pub mod generic_verb_name;
-use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+
 use std::fmt::Write;
 
+use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::{Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::ScopeKind;
 use ruff_text_size::{Ranged, TextRange};
 
@@ -253,7 +254,7 @@ fn expand_loop(
     if ruff_python_ast::helpers::any_over_expr(expr, Expr::is_named_expr) {
         return None;
     }
-    if !free_local(checker, name) || checker.indexer().comment_ranges().intersects(expr.range()) {
+    if checker.indexer().comment_ranges().intersects(expr.range()) || !free_local(checker, name) {
         return None;
     }
     let indent = ruff_python_ast::whitespace::indentation(checker.source(), stmt)?;
@@ -268,7 +269,7 @@ fn expand_loop(
         (generators, value)
     };
     for generator in loops {
-        write_generator(checker, &mut out, &mut prefix, generator)?;
+        write_generator(checker, &mut out, &mut prefix, generator, expr.range())?;
     }
     out.push_str(&prefix);
     let item = write_item(checker, &mut out, &prefix, item)?;
@@ -294,11 +295,21 @@ fn write_generator(
     out: &mut String,
     prefix: &mut String,
     generator: &Comprehension,
+    comprehension: TextRange,
 ) -> Option<()> {
-    if ruff_python_ast::helpers::any_over_expr(
-        &generator.target,
-        |e| matches!(e,Expr::Name(n) if !checker.semantic().is_available(&n.id)),
-    ) {
+    let ScopeKind::Function(func) = checker.semantic().current_scope().kind else {
+        return None;
+    };
+    // A comprehension has its own scope. A for statement leaks its targets
+    // into the function, including into reads before this statement.
+    if ruff_python_ast::helpers::any_over_expr(&generator.target, |e| {
+        let Expr::Name(target) = e else { return false };
+        !checker.semantic().is_available(&target.id)
+            || ruff_python_ast::helpers::any_over_body(
+                &func.body,
+                |node| matches!(node, Expr::Name(n) if n.id == target.id && !comprehension.contains_range(n.range())),
+            )
+    }) {
         return None;
     }
     let indent = checker.stylist().indentation().as_str();
@@ -324,9 +335,7 @@ fn write_generator(
 
 fn collection_loop(checker: &Checker<'_>, expr: &Expr) -> Option<Fix> {
     let name = match expr {
-        Expr::ListComp(comp) if !can_extend(&comp.generators, &comp.elt) => {
-            plural(&comp.elt).filter(|s| free_local(checker, s))
-        }
+        Expr::ListComp(comp) if !can_extend(&comp.generators, &comp.elt) => plural(&comp.elt),
         _ => None,
     };
     expand_loop(

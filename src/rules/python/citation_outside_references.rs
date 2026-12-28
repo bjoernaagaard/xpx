@@ -32,16 +32,10 @@ pub fn check(checker: &mut Checker<'_>) {
         }
     }
     docstring(checker, checker.module_body());
-    for idx in 0..checker.semantic().scopes.len() {
-        let body = match checker
-            .semantic()
-            .scopes
-            .raw
-            .get(idx)
-            .map(|scope| scope.kind)
-        {
-            Some(ScopeKind::Class(c)) => &c.body,
-            Some(ScopeKind::Function(f)) => &f.body,
+    for idx in checker.semantic().scopes.indices() {
+        let body = match checker.semantic().scopes[idx].kind {
+            ScopeKind::Class(c) => &c.body,
+            ScopeKind::Function(f) => &f.body,
             _ => continue,
         };
         docstring(checker, body);
@@ -95,7 +89,7 @@ fn year_len(text: &str) -> Option<usize> {
     }
 }
 
-fn scan(checker: &mut Checker<'_>, range: TextRange, part: Option<&StringLiteral>) {
+fn scan(checker: &mut Checker<'_>, range: TextRange, mut part: Option<&StringLiteral>) {
     let text = checker.slice(range);
     if !text.contains("et al.")
         && !text
@@ -127,6 +121,19 @@ fn scan(checker: &mut Checker<'_>, range: TextRange, part: Option<&StringLiteral
         let len = if let Some(rest) = et_al.strip_prefix("et al.") {
             tail.len() - rest.len() + year_len(rest).unwrap_or_default()
         } else if name.len() > 1
+            && !matches!(
+                name,
+                "In" | "Since"
+                    | "From"
+                    | "Before"
+                    | "After"
+                    | "Until"
+                    | "By"
+                    | "During"
+                    | "For"
+                    | "Copyright"
+                    | "Year"
+            )
             && suffix.starts_with([' ', ',', '('])
             && let Some(n) = year_len(suffix)
         {
@@ -136,7 +143,10 @@ fn scan(checker: &mut Checker<'_>, range: TextRange, part: Option<&StringLiteral
         };
         consumed = i + len;
         let citation = TextRange::at(range.start() + text[..i].text_len(), tail[..len].text_len());
-        let fix = part.and_then(|p| move_citation(checker, p, citation));
+        // Do not build multiple full replacement strings for one docstring.
+        let fix = part
+            .take()
+            .and_then(|p| move_citation(checker, p, citation));
         checker.report_full(
             &RULE,
             RULE.severity,
@@ -159,6 +169,10 @@ fn move_citation(checker: &Checker<'_>, part: &StringLiteral, citation: TextRang
         .slice(TextRange::new(content.start(), citation.start()))
         .trim_end();
     let after = checker.slice(TextRange::new(citation.end(), content.end()));
+    // Joining adjacent quotes can close a triple-quoted string early.
+    if before.ends_with(['\'', '"']) && after.starts_with(['\'', '"']) {
+        return None;
+    }
     let reference = checker.slice(citation);
     let new = format!(
         "{before}{after}{nl}{nl}{indent}References{nl}{indent}----------{nl}{indent}{reference}{nl}{indent}"

@@ -21,6 +21,8 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Avoid repeatedly shifting list contents by inserting at the front.",
 };
 
+const MESSAGE: &str = "Each insert at index 0 moves every item already in $L. Append in the loop and call $L.reverse() once after it, or start $L as collections.deque() and call $L.appendleft($X).";
+
 pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, attr: &'a ExprAttribute) {
     let [index, item] = call.arguments.args.as_ref() else {
         return;
@@ -37,8 +39,18 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, attr: &'a ExprAt
     }
     let sem = checker.semantic();
     let name = list.id.as_str();
-    if !matches!(sem.current_scope().kind,ScopeKind::Function(_)|ScopeKind::Module) || !sem.current_scope().has(name)
-        || !checker.all_assignments_match(&attr.value,|e|matches!(e,Expr::List(l) if l.elts.is_empty()) || matches!(e,Expr::Call(c) if c.arguments.is_empty() && sem.match_builtin_expr(&c.func,"list"))){return}
+    if !matches!(
+        sem.current_scope().kind,
+        ScopeKind::Function(_) | ScopeKind::Module
+    ) || !sem.current_scope().has(name)
+        || !checker.all_assignments_match(&attr.value, |e| match e {
+            Expr::List(l) => l.elts.is_empty(),
+            Expr::Call(c) => c.arguments.is_empty() && sem.match_builtin_expr(&c.func, "list"),
+            _ => false,
+        })
+    {
+        return;
+    }
     let Some(loop_stmt) = sem.current_statements().find(|stmt| {
         let body = match stmt {
             Stmt::For(f) => &f.body,
@@ -50,7 +62,9 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, attr: &'a ExprAt
     }) else {
         return;
     };
-    let message="Each insert at index 0 moves every item already in $L. Append in the loop and call $L.reverse() once after it, or start $L as collections.deque() and call $L.appendleft($X).".replace("$L",name).replace("$X",checker.slice(item));
+    let message = MESSAGE
+        .replace("$L", name)
+        .replace("$X", checker.slice(item));
     let fix = reverse_after(checker, loop_stmt, call, name, item);
     checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
 }

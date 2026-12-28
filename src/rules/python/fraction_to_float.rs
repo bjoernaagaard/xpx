@@ -14,6 +14,8 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Convert a fraction directly with float().",
 };
 
+const MESSAGE: &str = "float($F) converts a Fraction with one correctly rounded division. Write float($F) instead of dividing its numerator by its denominator.";
+
 pub fn check(checker: &mut Checker<'_>, division: &ExprBinOp) {
     let Some((left, right)) = operands(checker, division) else {
         return;
@@ -25,7 +27,7 @@ pub fn check(checker: &mut Checker<'_>, division: &ExprBinOp) {
         return;
     }
     let fraction = left.value.as_ref();
-    let message="float($F) converts a Fraction with one correctly rounded division. Write float($F) instead of dividing its numerator by its denominator.".replace("$F",checker.slice(fraction));
+    let message = MESSAGE.replace("$F", checker.slice(fraction));
     let fix = (checker.semantic().has_builtin_binding("float")
         && !checker
             .indexer()

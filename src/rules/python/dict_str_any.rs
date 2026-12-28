@@ -13,6 +13,8 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Replace unstructured mapping types in function signatures with named fields.",
 };
 
+const MESSAGE: &str = "$TYPE in a signature hides which keys and values the function works with. Name the fields in a NamedTuple, or in a TypedDict when the value has to stay a dict, and pass that.";
+
 pub fn check(checker: &mut Checker<'_>, sub: &ExprSubscript) {
     let Stmt::FunctionDef(func) = checker.semantic().current_statement() else {
         return;
@@ -41,7 +43,7 @@ pub fn check(checker: &mut Checker<'_>, sub: &ExprSubscript) {
     {
         return;
     }
-    let message="$TYPE in a signature hides which keys and values the function works with. Name the fields in a NamedTuple, or in a TypedDict when the value has to stay a dict, and pass that.".replace("$TYPE",checker.slice(sub));
+    let message = MESSAGE.replace("$TYPE", checker.slice(sub));
     checker.report(&RULE, sub.range(), message);
 }
 

@@ -13,6 +13,8 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Use explicit loops for comprehensions with multiple for clauses.",
 };
 
+const MESSAGE: &str = "This comprehension has more than one for. Write a nested loop, or flatten with [*xs for xs in lists] on Python 3.15.";
+
 pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
     let count = match expr {
         Expr::ListComp(c) => c.generators.len(),
@@ -23,6 +25,6 @@ pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
     };
     if count > 1 {
         let fix = super::collection_loop(checker, expr);
-        checker.report_full(&RULE,RULE.severity,expr.range(),"This comprehension has more than one for. Write a nested loop, or flatten with [*xs for xs in lists] on Python 3.15.",fix);
+        checker.report_full(&RULE, RULE.severity, expr.range(), MESSAGE, fix);
     }
 }

@@ -14,6 +14,8 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Measure durations with time.perf_counter at both endpoints.",
 };
 
+const MESSAGE: &str = "This measures a duration with the clock of the system, which can be set back. Read time.perf_counter() in both places, which only moves forward.";
+
 pub fn check(checker: &mut Checker<'_>, sub: &ExprBinOp) {
     let Expr::Name(name) = sub.right.as_ref() else {
         return;
@@ -45,7 +47,7 @@ pub fn check(checker: &mut Checker<'_>, sub: &ExprBinOp) {
     } else {
         None
     };
-    checker.report_full(&RULE,RULE.severity,sub.range(),"This measures a duration with the clock of the system, which can be set back. Read time.perf_counter() in both places, which only moves forward.",fix);
+    checker.report_full(&RULE, RULE.severity, sub.range(), MESSAGE, fix);
 }
 
 fn clock(checker: &Checker<'_>, expr: &Expr) -> Option<TextRange> {

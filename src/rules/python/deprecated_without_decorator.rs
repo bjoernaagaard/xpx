@@ -15,6 +15,8 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Mark deprecated functions with a decorator.",
 };
 
+const MESSAGE: &str = "This function warns that it is deprecated only when it runs. Mark it with @deprecated from warnings or typing_extensions, so the type checker reports every call to it.";
+
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     let sem = checker.semantic();
     let Stmt::Expr(stmt) = sem.current_statement() else {
@@ -49,7 +51,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     } else {
         None
     };
-    checker.report_full(&RULE,RULE.severity,call.range(),"This function warns that it is deprecated only when it runs. Mark it with @deprecated from warnings or typing_extensions, so the type checker reports every call to it.",fix);
+    checker.report_full(&RULE, RULE.severity, call.range(), MESSAGE, fix);
 }
 
 fn decorate(

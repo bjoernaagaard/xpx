@@ -14,6 +14,8 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Name comprehensions passed alongside other arguments.",
 };
 
+const MESSAGE: &str = "This comprehension is one of several arguments of a call. Give it a name on the line above, and pass the name.";
+
 pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
     let Some(Expr::Call(call)) = checker.semantic().current_expression_parent() else {
         return;
@@ -30,7 +32,7 @@ pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
         return;
     }
     let fix = bind(checker, expr, call, keyword.and_then(|k| k.arg.as_deref()));
-    checker.report_full(&RULE,RULE.severity,expr.range(),"This comprehension is one of several arguments of a call. Give it a name on the line above, and pass the name.",fix);
+    checker.report_full(&RULE, RULE.severity, expr.range(), MESSAGE, fix);
 }
 
 fn bind(checker: &Checker<'_>, expr: &Expr, call: &ExprCall, keyword: Option<&str>) -> Option<Fix> {

@@ -14,9 +14,11 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Expand multi-line comprehensions into loops.",
 };
 
+const MESSAGE: &str = "This comprehension runs over more than one line. Write a loop, or give the expression for one item a name and a function.";
+
 pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
     if checker.source().contains_line_break(expr.range()) {
         let fix = super::collection_loop(checker, expr);
-        checker.report_full(&RULE,RULE.severity,expr.range(),"This comprehension runs over more than one line. Write a loop, or give the expression for one item a name and a function.",fix);
+        checker.report_full(&RULE, RULE.severity, expr.range(), MESSAGE, fix);
     }
 }

@@ -527,3 +527,31 @@ fn generic_verb_name() {
         assert_eq!(marked(rule, &source), [""; 0]);
     }
 }
+
+#[test]
+fn keep_calendar_years_and_quoted_prose() {
+    let rule = "citation-outside-references";
+    assert_eq!(
+        marked(rule, "# In 2024, sales grew.\n# Copyright 2023\n"),
+        [""; 0]
+    );
+    let quoted = r#""""See ""Smith (2020)" today.""""#;
+    let result = xpx::check_source(quoted, Path::new("example.py"), &rules(rule));
+    assert!(result.syntax_error.is_none());
+    assert!(result.diagnostics[0].fix.is_none());
+}
+
+#[test]
+fn preserve_loop_comments_and_names_used_outside_comprehensions() {
+    let rule = "counting-loop-without-counter";
+    let source = "d={}\nfor x in xs:  # count all events\n    d[x]=d.get(x, 0)+1";
+    assert!(fixed(rule, source).contains("# count all events"));
+    let source = "def f(xs):\n    print(item)\n    return [item\n            for item in xs]";
+    let result = xpx::check_source(
+        source,
+        Path::new("example.py"),
+        &rules("comprehension-multi-line"),
+    );
+    assert_eq!(result.diagnostics.len(), 1);
+    assert!(result.diagnostics[0].fix.is_none());
+}

@@ -13,6 +13,8 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Start exception messages with searchable text.",
 };
 
+const MESSAGE: &str = "This error message starts with a value, so a line copied from a log does not search back to this raise. Start it with fixed words, and put the values after them.";
+
 pub fn check(checker: &mut Checker<'_>, raise: &StmtRaise) {
     let Some(Expr::Call(call)) = raise.exc.as_deref() else {
         return;
@@ -51,6 +53,6 @@ pub fn check(checker: &mut Checker<'_>, raise: &StmtRaise) {
             .next()
             .is_some_and(ruff_python_ast::InterpolatedStringElement::is_interpolation)
     {
-        checker.report(&RULE,value.range(),"This error message starts with a value, so a line copied from a log does not search back to this raise. Start it with fixed words, and put the values after them.");
+        checker.report(&RULE, value.range(), MESSAGE);
     }
 }

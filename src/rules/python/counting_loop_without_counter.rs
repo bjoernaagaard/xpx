@@ -1,6 +1,7 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, Operator, Stmt, StmtFor};
 use ruff_python_semantic::{Imported, ScopeKind};
+use ruff_source_file::LineRanges;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -90,6 +91,19 @@ fn counter_fix(checker: &Checker<'_>, stmt: &StmtFor, name: &str) -> Option<Fix>
     }
     let import = crate::edits::ensure_from_import(checker, "collections", "Counter");
     let items = super::render(checker, &stmt.iter);
-    let edit = Edit::range_replacement(format!("{name} = Counter(iter({items}))"), stmt.range());
+    let mut replacement = format!("{name} = Counter(iter({items}))");
+    match checker
+        .indexer()
+        .comment_ranges()
+        .comments_in_range(stmt.range())
+    {
+        [] => {}
+        [comment] if comment.start() < checker.source().line_end(stmt.start()) => {
+            replacement.push_str("  ");
+            replacement.push_str(checker.slice(*comment));
+        }
+        _ => return None,
+    }
+    let edit = Edit::range_replacement(replacement, stmt.range());
     Some(Fix::unsafe_edits(edit, import))
 }

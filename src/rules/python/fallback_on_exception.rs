@@ -17,6 +17,8 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Surface failures hidden by a broad exception and a fallback call.",
 };
 
+const MESSAGE: &str = "Catching a broad exception without logging or re-raising and calling a fallback implementation hides failures behind a legacy code path. Fix or fail loudly on the primary path.";
+
 pub fn check(checker: &mut Checker<'_>, stmt: &StmtTry) {
     if stmt.is_star
         || !stmt
@@ -31,7 +33,7 @@ pub fn check(checker: &mut Checker<'_>, stmt: &StmtTry) {
     {
         return;
     }
-    checker.report(&RULE,stmt.range(),"Catching a broad exception without logging or re-raising and calling a fallback implementation hides failures behind a legacy code path. Fix or fail loudly on the primary path.");
+    checker.report(&RULE, stmt.range(), MESSAGE);
 }
 
 fn silent_fallback(checker: &Checker<'_>, handler: &ExceptHandler) -> bool {
