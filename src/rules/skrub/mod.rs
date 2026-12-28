@@ -1,6 +1,7 @@
 pub mod choose_log_nonpositive_low;
 pub mod joiner_conflicting_keys;
 pub mod minhash_murmur_with_minmax;
+pub mod minhash_odd_components_minmax;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -11,6 +12,7 @@ pub const RULES: &[&RuleMeta] = &[
     &choose_log_nonpositive_low::RULE,
     &joiner_conflicting_keys::RULE,
     &minhash_murmur_with_minmax::RULE,
+    &minhash_odd_components_minmax::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -31,6 +33,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     match name {
         "MinHashEncoder" if is_true(call, "minmax_hash") => {
             minhash_murmur_with_minmax::check(checker, call);
+            minhash_odd_components_minmax::check(checker, call);
         }
         "choose_int" | "choose_float" => choose_log_nonpositive_low::check(checker, call, name),
         "Joiner" | "AggJoiner" | "InterpolationJoiner" | "MultiAggJoiner" | "fuzzy_join" => {

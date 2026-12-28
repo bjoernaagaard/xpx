@@ -78,3 +78,23 @@ MinHashEncoder(hashing='murmur')
         .replace("True, hashing='murmur'", "True, hashing=\"fast\"");
     check("skrub/minhash-murmur-with-minmax", source, &[2, 3], &fixed);
 }
+
+#[test]
+fn minhash_odd_components_minmax() {
+    let source = r"from skrub import MinHashEncoder
+enc = MinHashEncoder(n_components=31, minmax_hash=True)
+MinHashEncoder(n_components=18446744073709551615, minmax_hash=True)
+MinHashEncoder(n_components=0x1f, minmax_hash=True)
+MinHashEncoder(n_components=3_1, minmax_hash=True)
+MinHashEncoder(n_components=3, minmax_hash=flag)
+";
+    let fixed = source
+        .replace("=31,", "=32,")
+        .replace("=18446744073709551615,", "=18446744073709551616,");
+    check(
+        "skrub/minhash-odd-components-minmax",
+        source,
+        &[2, 3],
+        &fixed,
+    );
+}
