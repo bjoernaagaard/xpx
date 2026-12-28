@@ -99,6 +99,7 @@ pub mod reindex_to_date_range;
 pub mod rename_after_agg;
 pub mod repeat_rows_by_index;
 pub mod repeated_reset_index;
+pub mod replace_with_mapping;
 
 use std::path::{Component, Path};
 
@@ -226,6 +227,7 @@ pub const RULES: &[&RuleMeta] = &[
     &rename_after_agg::RULE,
     &repeat_rows_by_index::RULE,
     &repeated_reset_index::RULE,
+    &replace_with_mapping::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -390,7 +392,10 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             enumerate_map_encoding::check(checker, call);
             check_value_callback(checker, call);
         }
-        "replace" => enumerate_map_encoding::check(checker, call),
+        "replace" => {
+            enumerate_map_encoding::check(checker, call);
+            replace_with_mapping::check(checker, call);
+        }
         "merge" => {
             aggregate_then_merge_back::check(checker, call);
             merge_on_both_indexes::check(checker, call);

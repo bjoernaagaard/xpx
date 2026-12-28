@@ -5689,3 +5689,37 @@ def summary(rows):  # one row per shop
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn replace_with_mapping() {
+    let rule = "replace-with-mapping";
+    for (before, after) in [
+        (
+            "mapping = {\"a\": \"b\"}\nnames = df[\"name\"].replace(mapping)",
+            "mapping = {\"a\": \"b\"}\nnames = df[\"name\"].map(lambda v: mapping.get(v, v))",
+        ),
+        (
+            "def f(s, v: dict[str, str]):\n    return s.replace(v)",
+            "def f(s, v: dict[str, str]):\n    return s.map(lambda value: v.get(value, value))",
+        ),
+    ] {
+        assert_fix(
+            rule,
+            before,
+            after,
+            "replace takes longer with every key in the mapping. Write ",
+        );
+    }
+    assert_manual(rule, "m = {}\ns.replace(  # names\n    m)");
+    for line in [
+        "s.replace(mapping)",
+        "def f(s, names):\n    return s.replace(names)",
+        "from pathlib import Path\ntarget = Path(\"b\")\nsource.replace(target)",
+        "m = {}\nm = load()\ns.replace(m)",
+        "m = {}\ns.str.replace(m)",
+        "m = {}\ns.replace(m, regex=True)",
+        r#"s.replace({"a": "b"})"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
