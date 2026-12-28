@@ -1,5 +1,6 @@
 pub mod constraint_unit_mismatch;
 pub mod non_dcp_problem;
+pub mod unchecked_solver_status;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::{BindingKind, ScopeKind};
@@ -7,7 +8,11 @@ use ruff_python_semantic::{BindingKind, ScopeKind};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&constraint_unit_mismatch::RULE, &non_dcp_problem::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &constraint_unit_mismatch::RULE,
+    &non_dcp_problem::RULE,
+    &unchecked_solver_status::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -15,7 +20,9 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
-pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
+pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    unchecked_solver_status::check_stmt(checker, stmt);
+}
 
 #[inline]
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}

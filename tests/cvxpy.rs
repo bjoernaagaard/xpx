@@ -88,3 +88,53 @@ def good_dcp():
     assert_eq!(count, 1);
     assert!(fixed.contains("cp.Minimize(cp.abs(x))"));
 }
+
+#[test]
+fn unchecked_solver_status_tracks_problem_and_owned_vars_with_fix() {
+    let source = "\
+import cvxpy as cp
+
+def unchecked_var():
+    x = cp.Variable()
+    prob = cp.Problem(cp.Minimize(cp.abs(x)))
+    prob.solve()
+    return x.value
+
+def checked_status():
+    x = cp.Variable()
+    prob = cp.Problem(cp.Minimize(cp.abs(x)))
+    prob.solve()
+    assert prob.status == cp.OPTIMAL
+    return x.value
+
+def rebound_before_use():
+    x = cp.Variable()
+    prob = cp.Problem(cp.Minimize(cp.abs(x)))
+    prob.solve()
+    prob = cp.Problem(cp.Minimize(x))
+    return prob.value
+
+def control_flow_stop(flag):
+    x = cp.Variable()
+    prob = cp.Problem(cp.Minimize(cp.abs(x)))
+    prob.solve()
+    if flag:
+        return None
+    return prob.value
+";
+    let rule_set = cvxpy_rules("cvxpy/unchecked-solver-status");
+    let res = xpx::check_source(source, Path::new("status.py"), &rule_set);
+    assert!(res.syntax_error.is_none());
+    let lines: Vec<usize> = res
+        .diagnostics
+        .iter()
+        .map(|d| d.location.line.get())
+        .collect();
+    assert_eq!(lines, vec![6]);
+
+    let (fixed, count) = apply_fixes(source, &res.diagnostics, true);
+    assert_eq!(count, 1);
+    let after = xpx::check_source(&fixed, Path::new("status.py"), &rule_set);
+    assert!(after.syntax_error.is_none());
+    assert!(after.diagnostics.is_empty());
+}
