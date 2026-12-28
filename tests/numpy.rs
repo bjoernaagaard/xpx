@@ -1684,3 +1684,57 @@ def f(np):
 ";
     assert!(check(rule, clean).is_empty());
 }
+
+#[test]
+fn where_tuple_length() {
+    let rule = "where-tuple-length";
+    rewrite(
+        rule,
+        "matches = len(np.where(z > 0))",
+        "matches = np.count_nonzero(z > 0)",
+    );
+    rewrite(
+        rule,
+        "matches = len(np.nonzero(z))",
+        "matches = np.count_nonzero(z)",
+    );
+    rewrite(
+        rule,
+        "found = 'yes' if np.where(z > 9) else 'no'",
+        "found = 'yes' if np.any(z > 9) else 'no'",
+    );
+    rewrite(
+        rule,
+        "if np.nonzero(z > 9):\n    pass",
+        "if np.any(z > 9):\n    pass",
+    );
+    rewrite(
+        rule,
+        "if flag:\n    pass\nelif np.where(z > 9):\n    pass",
+        "if flag:\n    pass\nelif np.any(z > 9):\n    pass",
+    );
+    rewrite(
+        rule,
+        "while np.where(z > 0):\n    break",
+        "while np.any(z > 0):\n    break",
+    );
+    rewrite(
+        rule,
+        "empty = not np.where(z > 0)",
+        "empty = not np.any(z > 0)",
+    );
+    rewrite(
+        rule,
+        "both = flag and np.nonzero(z)",
+        "both = flag and np.any(z)",
+    );
+    let clean = "import numpy as np
+len(np.where(z > 0, z, 0))
+len(np.where(z > 0)[0])
+x = np.where(z > 0) if cond else y
+np.where(z > 9)[0].size > 0
+def f(len, np):
+    return len(np.where(z > 0))
+";
+    assert!(check(rule, clean).is_empty());
+}

@@ -59,6 +59,7 @@ pub mod stick_breaking_loop;
 pub mod unpackbits_popcount;
 pub mod vecdot;
 pub mod weighted_quantile_method;
+pub mod where_tuple_length;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -131,6 +132,7 @@ pub const RULES: &[&RuleMeta] = &[
     &unpackbits_popcount::RULE,
     &vecdot::RULE,
     &weighted_quantile_method::RULE,
+    &where_tuple_length::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -450,6 +452,11 @@ fn check_numeric_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     ) && checker.is_rule_enabled(&weighted_quantile_method::RULE)
     {
         weighted_quantile_method::check(checker, call, name);
+    }
+    if matches!(name, "len" | "where" | "nonzero")
+        && checker.is_rule_enabled(&where_tuple_length::RULE)
+    {
+        where_tuple_length::check(checker, call, name);
     }
 }
 
