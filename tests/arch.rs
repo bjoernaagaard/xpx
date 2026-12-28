@@ -172,3 +172,55 @@ arch_model(frame[\"ret\"].dropna())
     let filled = decimal.replace("dropna()", "fillna(2 * k)");
     assert_silent(rule, &filled);
 }
+
+#[test]
+fn reads_of_a_rescaled_result_are_divided() {
+    let source = "\
+from arch import arch_model
+res = arch_model(returns, rescale=True).fit(disp=\"off\")
+variance = res.forecast(horizon=1).variance.iloc[-1, 0]
+forecasts = res.forecast(horizon=2)
+mean = forecasts.mean
+volatility = res.conditional_volatility
+";
+    assert_eq!(
+        fixed("rescaled-units", source),
+        "\
+from arch import arch_model
+res = arch_model(returns, rescale=True).fit(disp=\"off\")
+variance = (res.forecast(horizon=1).variance.iloc[-1, 0] / res.scale**2)
+forecasts = res.forecast(horizon=2)
+mean = (forecasts.mean / res.scale)
+volatility = (res.conditional_volatility / res.scale)
+"
+    );
+}
+
+#[test]
+fn rescaled_fix_keeps_reads_of_other_results() {
+    let source = "\
+from arch import arch_model
+def one(y):
+    am = arch_model(y, rescale=True)
+    res = am.fit()
+    return res.conditional_volatility
+def two(y):
+    res = arch_model(y).fit()
+    return res.conditional_volatility
+";
+    let output = fixed("rescaled-units", source);
+    assert_eq!(output.matches("/ res.scale)").count(), 1);
+    assert!(output.ends_with("    return res.conditional_volatility\n"));
+}
+
+#[test]
+fn rescale_needs_a_unit_read_and_no_scale_read() {
+    let rule = "rescaled-units";
+    let model = "from arch import arch_model\nres = arch_model(y, rescale=True).fit()\n";
+    assert_silent(rule, model);
+    assert_eq!(
+        marked(rule, &format!("{model}f = other.forecast()\n")),
+        ["rescale=True"]
+    );
+    assert_silent(rule, &format!("{model}f = res.forecast()\ns = res.scale\n"));
+}

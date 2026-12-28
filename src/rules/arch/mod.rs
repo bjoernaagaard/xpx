@@ -1,6 +1,7 @@
 pub mod fit_output_in_loop;
 pub mod opt_bandwidth_as_bandwidth;
 pub mod reindex_is_default;
+pub mod rescaled_units;
 pub mod unscaled_returns;
 
 use ruff_diagnostics::Edit;
@@ -15,6 +16,7 @@ pub const RULES: &[&RuleMeta] = &[
     &fit_output_in_loop::RULE,
     &opt_bandwidth_as_bandwidth::RULE,
     &reindex_is_default::RULE,
+    &rescaled_units::RULE,
     &unscaled_returns::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
@@ -39,6 +41,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     match callee {
         Callee::Arch(name) => {
             opt_bandwidth_as_bandwidth::check(checker, call, name);
+            rescaled_units::check(checker, call, name);
             unscaled_returns::check(checker, call, name);
         }
         Callee::Method { name, receiver } => match name {
