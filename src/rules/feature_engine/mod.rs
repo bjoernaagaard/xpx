@@ -1,6 +1,7 @@
 pub mod arbitrary_outlier_capper_empty;
 pub mod decision_tree_encoder_unseen_no_fill;
 pub mod forecasting_nonpositive_periods;
+pub mod quantiles_capping_invalid_fold;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::token::TokenKind;
@@ -14,6 +15,7 @@ pub const RULES: &[&RuleMeta] = &[
     &arbitrary_outlier_capper_empty::RULE,
     &decision_tree_encoder_unseen_no_fill::RULE,
     &forecasting_nonpositive_periods::RULE,
+    &quantiles_capping_invalid_fold::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -33,6 +35,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         Some("DecisionTreeEncoder") => decision_tree_encoder_unseen_no_fill::check(checker, call),
         Some(callee @ ("LagFeatures" | "WindowFeatures")) => {
             forecasting_nonpositive_periods::check(checker, call, callee);
+        }
+        Some("Winsorizer" | "OutlierTrimmer") => {
+            quantiles_capping_invalid_fold::check(checker, call);
         }
         _ => {}
     }

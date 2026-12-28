@@ -89,3 +89,27 @@ ok2 = WindowFeatures(variables=["sales"], window=7, periods=-offset)
     assert!(fixed.contains(r#"c = LagFeatures(variables=["sales"], periods=[1, 7])"#));
     assert!(fixed.contains(r#"d = LagFeatures(variables=["sales"], periods=[+3, 7])"#));
 }
+
+#[test]
+fn quantiles_capping_invalid_fold_checks_bounds_and_rewrites_to_auto() {
+    let source = r#"from feature_engine.outliers import OutlierTrimmer, Winsorizer
+
+a = Winsorizer(capping_method="quantiles", fold=1.5)
+b = OutlierTrimmer(capping_method="quantiles", fold=0.25)
+c = Winsorizer(capping_method="quantiles", fold=0.0)
+d = Winsorizer(capping_method="quantiles", fold=1)
+e = OutlierTrimmer(capping_method="quantiles", fold=-0.05)
+ok1 = Winsorizer(capping_method="quantiles", fold=0.05)
+ok2 = Winsorizer(capping_method="quantiles", fold=0.20)
+ok3 = Winsorizer(capping_method="quantiles", fold="auto")
+ok4 = Winsorizer(capping_method="iqr", fold=1.5)
+"#;
+    let diags = check("quantiles-capping-invalid-fold", source);
+    assert_eq!(diags.len(), 5);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 5);
+    assert!(fixed.contains(r#"a = Winsorizer(capping_method="quantiles", fold="auto")"#));
+    assert!(fixed.contains(r#"e = OutlierTrimmer(capping_method="quantiles", fold="auto")"#));
+    assert!(check("quantiles-capping-invalid-fold", &fixed).is_empty());
+}
