@@ -156,3 +156,108 @@ fn legacy_bar_plot() {
         &["shap.plots.bar(explanation)", "charts.bar_plot(values)"],
     );
 }
+
+#[test]
+fn linear_explainer_deprecated_perturbation_variants() {
+    let rule = "linear-explainer-deprecated-perturbation";
+    for (before, after) in [
+        // Variants 0 to 3: raw background data.
+        (
+            "shap.LinearExplainer(model, X_train, feature_perturbation=\"interventional\")",
+            "shap.LinearExplainer(model, shap.maskers.Independent(X_train))",
+        ),
+        (
+            "shap.LinearExplainer(model, feature_perturbation='interventional', masker=X_train)",
+            "shap.LinearExplainer(model, masker=shap.maskers.Independent(X_train))",
+        ),
+        (
+            "shap.LinearExplainer(model, X[:50], feature_perturbation=\"correlation_dependent\", **options)",
+            "shap.LinearExplainer(model, shap.maskers.Impute(X[:50]), **options)",
+        ),
+        (
+            "shap.LinearExplainer(model, masker=(X), feature_perturbation=\"correlation_dependent\")",
+            "shap.LinearExplainer(model, masker=shap.maskers.Impute((X)))",
+        ),
+        // Variant 4: an explicit masker decides, whatever the value of the keyword.
+        (
+            "shap.LinearExplainer(model, shap.maskers.Impute(X), feature_perturbation=mode)",
+            "shap.LinearExplainer(model, shap.maskers.Impute(X))",
+        ),
+        (
+            "shap.LinearExplainer(model, masker=maskers.Partition(X), feature_perturbation=\"interventional\")",
+            "shap.LinearExplainer(model, masker=maskers.Partition(X))",
+        ),
+    ] {
+        assert_rewrite(rule, IMPORTS, before, after);
+    }
+    // Variant 5: manual.
+    assert_manual(
+        rule,
+        IMPORTS,
+        &[
+            "shap.LinearExplainer(model, X, feature_perturbation=mode)",
+            "shap.LinearExplainer(model, X, feature_perturbation=\"unknown\")",
+            "shap.LinearExplainer(*args, feature_perturbation=\"interventional\")",
+            "shap.LinearExplainer(model, feature_perturbation=\"interventional\")",
+            // Independent((mean, cov)) raises, and LinearExplainer((mean, cov)) does not.
+            "shap.LinearExplainer(model, (mean, cov), feature_perturbation=\"interventional\")",
+            "shap.LinearExplainer(model, X,  # rows\n    feature_perturbation=\"interventional\")",
+        ],
+    );
+    assert_clean(
+        rule,
+        IMPORTS,
+        &[
+            "shap.LinearExplainer(model, X)",
+            "shap.LinearExplainer(model, X, feature_perturbation=None)",
+            "shap.TreeExplainer(model, X, feature_perturbation=\"interventional\")",
+        ],
+    );
+}
+
+#[test]
+fn linear_explainer_recognizes_maskers_that_the_call_does_not_spell_out() {
+    let rule = "linear-explainer-deprecated-perturbation";
+    assert_rewrite(
+        rule,
+        "import shap\nfrom shap.maskers import Independent\n",
+        "shap.LinearExplainer(model, Independent(X), feature_perturbation=\"interventional\")",
+        "shap.LinearExplainer(model, Independent(X))",
+    );
+    assert_rewrite(
+        rule,
+        "import shap\nbackground = shap.maskers.Impute(X)\n",
+        "shap.LinearExplainer(model, background, feature_perturbation=\"interventional\")",
+        "shap.LinearExplainer(model, background)",
+    );
+}
+
+#[test]
+fn linear_explainer_fix_names_the_shap_module() {
+    let rule = "linear-explainer-deprecated-perturbation";
+    assert_rewrite(
+        rule,
+        "import shap as sh\n",
+        "sh.LinearExplainer(model, X, feature_perturbation=\"interventional\")",
+        "sh.LinearExplainer(model, sh.maskers.Independent(X))",
+    );
+
+    let call = "LinearExplainer(model, X, feature_perturbation=\"interventional\")\n";
+    let source = format!("from shap import LinearExplainer\n\n{call}");
+    let (fixed, count) = apply_fixes(&source, &check(rule, &source), true);
+    assert_eq!(count, 1);
+    assert_eq!(
+        fixed,
+        "from shap import LinearExplainer\nimport shap\n\nLinearExplainer(model, shap.maskers.Independent(X))\n"
+    );
+
+    assert_manual(
+        rule,
+        "from shap import LinearExplainer\nshap = load()\n",
+        &[call],
+    );
+    let late_import = format!("from shap import LinearExplainer\n{call}import shap\n");
+    let diagnostics = check(rule, &late_import);
+    assert_eq!(diagnostics.len(), 1);
+    assert!(diagnostics[0].fix.is_none());
+}
