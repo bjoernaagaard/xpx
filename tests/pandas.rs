@@ -985,3 +985,51 @@ fn copy_in_chain() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn convert_then_drop_zone() {
+    let rule = "convert-then-drop-zone";
+    let source = |line: &str| format!("{IMPORTS}{line}\n");
+    for (before, after) in [
+        (
+            r#"plain = df["time"].dt.tz_convert("UTC").dt.tz_localize(None)"#,
+            r#"plain = df["time"].dt.tz_convert(None)"#,
+        ),
+        (
+            r#"ts.tz_convert("UTC").tz_localize(None)"#,
+            "ts.tz_convert(None)",
+        ),
+        (
+            "ts.index.tz_convert('utc').tz_localize(None)",
+            "ts.index.tz_convert(None)",
+        ),
+        (
+            "x = (\n    (a + b)\n    .tz_convert(\"UTC\")\n    .tz_localize(None)\n)",
+            "x = (\n    (a + b)\n    .tz_convert(None)\n)",
+        ),
+    ] {
+        let source = source(before);
+        let diagnostics = check(rule, &source);
+        assert_eq!(diagnostics.len(), 1, "{before}");
+        assert!(diagnostics[0].message.contains("in one call. Write"));
+        let (fixed, _) = apply_fixes(&source, &diagnostics, false);
+        assert_eq!(fixed, format!("{IMPORTS}{after}\n"));
+        assert!(check(rule, &fixed).is_empty(), "{before}");
+    }
+    for line in [
+        r#"(ts.tz_convert("UTC")).tz_localize(None)"#,
+        "x = (ts.tz_convert(\"UTC\")  # plain\n    .tz_localize(None))",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"s.dt.tz_convert("Europe/London").dt.tz_localize(None)"#,
+        r#"s.dt.tz_convert("UTC").dt.tz_localize("UTC")"#,
+        "s.dt.tz_convert(None)",
+        "s.dt.tz_localize(None)",
+        // tz_localize without .dt changes the index of the series.
+        r#"s.dt.tz_convert("UTC").tz_localize(None)"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
