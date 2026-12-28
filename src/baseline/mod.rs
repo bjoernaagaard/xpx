@@ -243,7 +243,7 @@ impl Targets {
             return true;
         }
         let full = self.root.join(path);
-        if full.is_file() {
+        if full.exists() {
             return false;
         }
         self.paths.iter().any(|target| {
@@ -265,26 +265,37 @@ impl Targets {
         })
     }
 
-    // The working-tree walker can't visit removed or renamed paths. Apply
-    // ignore files from the nearest directory first, including negations.
+    // A walker never reaches a negation inside an ignored directory. Test
+    // each component against the rules in effect on the way down.
     fn ignored(&self, path: &Path) -> bool {
-        for name in [".ignore", ".gitignore"] {
-            if name == ".gitignore" && !self.root.join(".git").exists() {
-                continue;
+        use ignore::gitignore::{Gitignore, GitignoreBuilder};
+        let git = self.root.join(".git");
+        let mut rules = Vec::new();
+        let info = git.join("info/exclude");
+        if info.is_file() {
+            let mut builder = GitignoreBuilder::new(&self.root);
+            builder.add(info);
+            if let Ok(excludes) = builder.build() {
+                rules.push(excludes);
             }
-            for dir in path
-                .ancestors()
-                .skip(1)
-                .take_while(|d| d.starts_with(&self.root))
-            {
+        }
+        let mut dir = self.root.clone();
+        for part in path.strip_prefix(&self.root).into_iter().flatten() {
+            for name in [".gitignore", ".ignore"] {
                 let file = dir.join(name);
-                if file.is_file() {
-                    let (rules, _) = ignore::gitignore::Gitignore::new(file);
-                    let matched = rules.matched_path_or_any_parents(path, false);
-                    if !matched.is_none() {
-                        return matched.is_ignore();
-                    }
+                if file.is_file() && (name == ".ignore" || git.exists()) {
+                    rules.push(Gitignore::new(file).0);
                 }
+            }
+            dir.push(part);
+            if rules
+                .iter()
+                .rev()
+                .map(|r| r.matched(&dir, dir != path))
+                .find(|m| !m.is_none())
+                .is_some_and(|m| m.is_ignore())
+            {
+                return true;
             }
         }
         false

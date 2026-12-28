@@ -82,20 +82,42 @@ impl Scopes {
     /// a token (e.g. a suppression), so clip to the diagnostic range.
     pub(super) fn snippet_hash(&self, d: &Diagnostic, source: &str) -> u64 {
         let start = self.tokens.partition_point(|t| t.end() <= d.range.start());
-        let mut tokens = TokenIterWithContext::new(&self.tokens[start..]);
-        // Some rules underline an entire definition for a name or signature.
-        // Body-sensitive rules such as repeated-block keep the full snippet.
-        let header = matches!(
-            d.rule.id,
-            "python/id-without-newtype" | "python/generic-verb-name" | "python/module-private-name"
-        ) || tokens
-            .peek()
-            .is_some_and(|t| matches!(t.kind(), TokenKind::For | TokenKind::While));
-        let mut hash = 0xcbf2_9ce4_8422_2325;
-        while let Some(token) = tokens.next() {
-            if token.start() >= d.range.end() {
-                break;
+        let end = self.tokens.partition_point(|t| t.start() < d.range.end());
+        let snippet = &self.tokens[start..end.max(start)];
+        // A definition-level finding belongs to the named declaration.
+        // Repeated blocks and element-wise loops depend on the actual body.
+        let header = d.rule.id != "python/repeated-block"
+            && matches!(
+                snippet
+                    .iter()
+                    .map(Token::kind)
+                    .find(|kind| *kind != TokenKind::Async),
+                Some(TokenKind::Def | TokenKind::Class | TokenKind::At)
+            );
+        let snippet = if header {
+            let mut context = TokenIterWithContext::new(snippet);
+            let mut len = 0;
+            while let Some(t) = context.next() {
+                len += 1;
+                if t.kind() == TokenKind::Colon && context.nesting() == 0 {
+                    break;
+                }
             }
+            &snippet[..len]
+        } else {
+            snippet
+        };
+        // A random-draw loop is identified by its header and statements
+        // containing attribute access (rng.normal, rng.uniform, etc.).
+        let draws = d.rule.id == "numpy/random-draw-loop";
+        let statements = snippet
+            .split(|t| t.kind() == TokenKind::Newline)
+            .enumerate()
+            .filter(|(i, line)| {
+                !draws || *i == 0 || line.iter().any(|t| t.kind() == TokenKind::Dot)
+            });
+        let mut hash = 0xcbf2_9ce4_8422_2325;
+        for token in statements.flat_map(|(_, line)| line) {
             if matches!(
                 token.kind(),
                 TokenKind::Indent | TokenKind::Dedent | TokenKind::NonLogicalNewline
@@ -115,9 +137,6 @@ impl Scopes {
                 };
                 hash = fnv1a_64_update(hash, &[0]);
             }
-            if header && token.kind() == TokenKind::Colon && tokens.nesting() == 0 {
-                break;
-            }
         }
         hash
     }
@@ -127,6 +146,9 @@ impl Scopes {
         let mut pending = self.named.iter().peekable();
         let mut stack: Vec<(TextRange, &str)> = Vec::new();
         move |range| {
+            if range.is_empty() {
+                return String::new();
+            }
             while let Some((scope, name)) = pending.next_if(|(s, _)| s.start() <= range.start()) {
                 while stack
                     .last()

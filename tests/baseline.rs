@@ -350,15 +350,35 @@ fn only_previously_checkable_sources_can_supply_matches() {
 }
 
 #[test]
-fn signature_findings_survive_unrelated_body_edits() {
+fn module_and_definition_findings_survive_unrelated_edits() {
     let p = Project::new("header");
     let signature = "def f(user_id: int, order_id: int):";
-    p.write("a.py", &format!("{signature}\n    return 1\n"));
+    p.write("utils.py", &format!("{signature}\n    return 1\n"));
     p.commit();
-    p.write("a.py", &format!("{signature}\n    return 2\n"));
+    p.write("utils.py", &format!("\n{signature}\n    return 2\n"));
     let out = p.run(
-        &["--since", "HEAD", "--select", "python/id-without-newtype"],
+        &[
+            "--since",
+            "HEAD",
+            "--select",
+            "python/id-without-newtype,python/vague-module-name",
+        ],
         0,
     );
-    assert!(String::from_utf8_lossy(&out.stderr).contains("1 unchanged"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("2 unchanged"));
+}
+
+#[test]
+fn matching_loop_headers_cannot_mask_new_element_computations() {
+    let p = Project::new("loop");
+    let code = |body: &str| {
+        format!(
+            "import numpy as np\na = np.empty(n)\nb = np.empty(n)\nfor i in range(n):\n    {body}\n"
+        )
+    };
+    p.write("a.py", &code("a[i] = x[i] + 1"));
+    p.commit();
+    p.write("a.py", &code("b[i] = y[i] * 5"));
+    let out = p.run(&["--since", "HEAD", "--select", "numpy/element-loop"], 1);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("1 new, 0 unchanged, 1 resolved"));
 }

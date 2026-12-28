@@ -63,13 +63,16 @@ impl Revision {
             matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid Git ref {reference:?} for --since"
         );
-        let tree = git(root, &["ls-tree", "-rz", "--name-only", &commit, "--"])?;
+        let tree = git(root, &["ls-tree", "-rz", &commit, "--"])?;
         // Decode paths individually. Unrelated non-UTF-8 names must not
         // invalidate the inventory or desynchronize rename fields.
         let tracked = tree
             .split(|&b| b == 0)
-            .filter(|p| !p.is_empty())
-            .filter_map(|p| std::str::from_utf8(p).ok().map(str::to_owned))
+            // Regular files only. A symlink stores link text and a gitlink
+            // refers to another repository's commit.
+            .filter(|entry| entry.starts_with(b"100"))
+            .filter_map(|entry| std::str::from_utf8(entry).ok()?.split_once('\t'))
+            .map(|(_, path)| path.to_owned())
             .collect();
         let diff = git(
             root,
@@ -78,6 +81,7 @@ impl Revision {
                 "--no-ext-diff",
                 "--no-textconv",
                 "--find-renames",
+                "-l1000",
                 "--name-status",
                 "-z",
                 &commit,
@@ -118,7 +122,7 @@ impl Revision {
         })
     }
 
-    fn show(&self, root: &Path, path: &str) -> Result<String> {
+    fn show(&self, root: &Path, path: &str) -> Result<Option<String>> {
         let bytes = git(
             root,
             &[
@@ -131,7 +135,7 @@ impl Revision {
         .with_context(|| format!("cannot read {path:?} at {}", self.commit))?;
         // Invalid historical input has no comparable diagnostics. A Git
         // failure above is still fatal, as are errors in the current file.
-        Ok(String::from_utf8(bytes).unwrap_or_default())
+        Ok(String::from_utf8(bytes).ok())
     }
 
     pub(super) fn was_deleted(&self, root: &Path, path: &Path) -> bool {
@@ -174,7 +178,8 @@ impl Revision {
             consumed.insert(old);
             if !file.valid()
                 || (old != path
-                    && !targets.discoverable(&targets.root.join(old), &targets.root, &prior.config))
+                    && !targets.discoverable(&targets.root.join(old), &targets.root, &prior.config)
+                    && targets.discoverable(&targets.root.join(path), &targets.root, &prior.config))
             {
                 continue;
             }
@@ -188,7 +193,7 @@ impl Revision {
                     *counts.entry(entry.fingerprint.clone()).or_default() += 1;
                 }
             } else {
-                self.add_file(&targets.root, old, path, &prior, &mut counts)?;
+                self.add_file(&targets.root, old, Some(file), &prior, &mut counts)?;
             }
         }
         for old in self.changed.intersection(&self.tracked) {
@@ -196,7 +201,7 @@ impl Revision {
                 && !targets.files.contains(old)
                 && targets.includes(old, &prior.config)
             {
-                self.add_file(&targets.root, old, old, &prior, &mut counts)?;
+                self.add_file(&targets.root, old, None, &prior, &mut counts)?;
             }
         }
         Ok(counts)
@@ -206,20 +211,33 @@ impl Revision {
         &self,
         root: &Path,
         old: &str,
-        path: &str,
+        current: Option<&Checked<'_>>,
         options: &CheckOptions,
         counts: &mut Counts,
     ) -> Result<()> {
         // An unchanged name target may need re-evaluation under the old
         // reference corpus. Its bytes are already available locally.
         let source = if self.changed.contains(old) {
-            self.show(root, old)?
+            let Some(text) = self.show(root, old)? else {
+                return Ok(());
+            };
+            text
         } else {
             std::fs::read_to_string(root.join(old))
                 .with_context(|| format!("cannot read {old:?}"))?
         };
+        // Path-sensitive rules must see the same spelling on both sides.
+        let original = root.join(old);
+        let path = current.map_or(old, |file| file.relative.as_str());
+        let check_path = match current {
+            Some(file) if old == path => file.path,
+            Some(file) if file.path.is_relative() => original
+                .strip_prefix(std::env::current_dir()?)
+                .unwrap_or(&original),
+            _ => &original,
+        };
         let (mut result, scopes) =
-            scopes::with_scopes(|| check_source_with_options(&source, &root.join(old), options));
+            scopes::with_scopes(|| check_source_with_options(&source, check_path, options));
         // As with historical Python syntax errors, malformed notebooks
         // contribute no findings and can be fixed or deleted.
         for entry in fingerprints(path, &mut result, &scopes) {
@@ -244,14 +262,14 @@ impl Revision {
             if !path.exists() {
                 let matches = |paths: &[PathBuf]| {
                     paths.iter().any(|dir| {
-                        let dir = config.project_root().join(dir);
+                        let Ok(dir) = absolute(&config.project_root().join(dir)) else {
+                            return false;
+                        };
                         path == dir
-                            || (path.starts_with(&dir)
-                                && matches!(
-                                    path.extension().and_then(|s| s.to_str()),
-                                    Some("py" | "pyi")
-                                )
-                                && !config.is_excluded_entry(&path, &dir, false))
+                            || (matches!(
+                                path.extension().and_then(|s| s.to_str()),
+                                Some("py" | "pyi")
+                            ) && targets.discoverable(&path, &dir, config))
                     })
                 };
                 let flags = ReferenceExtractFlags {
@@ -263,7 +281,7 @@ impl Revision {
                 }
             }
             if files.contains_key(&path) {
-                sources.insert(path, self.show(&targets.root, old)?);
+                sources.insert(path, self.show(&targets.root, old)?.unwrap_or_default());
             }
         }
         let borrowed = sources
