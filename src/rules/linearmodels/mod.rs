@@ -15,6 +15,7 @@ pub mod kernel_default_bandwidth;
 pub mod manual_two_stage;
 pub mod panel_default_covariance;
 pub mod panel_ols_without_effects;
+pub mod removed_in_linearmodels;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -42,6 +43,7 @@ pub const RULES: &[&RuleMeta] = &[
     &manual_two_stage::RULE,
     &panel_default_covariance::RULE,
     &panel_ols_without_effects::RULE,
+    &removed_in_linearmodels::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -56,6 +58,7 @@ pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     deprecated_in_linearmodels::check_stmt(checker, stmt);
+    removed_in_linearmodels::check_stmt(checker, stmt);
 }
 
 #[inline]
@@ -101,6 +104,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 #[inline]
 pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
     deprecated_in_linearmodels::check_attribute(checker, attr);
+    removed_in_linearmodels::check_attribute(checker, attr);
 }
 
 /// The panel models that default to the unadjusted covariance and can cluster by entity or time.
@@ -157,6 +161,17 @@ pub(crate) fn is_model<'a>(checker: &Checker<'a>, expr: &'a Expr, classes: &[&st
         ))
     };
     is_built(expr) || checker.all_assignments_match(expr, is_built)
+}
+
+/// Returns `true` if `expr` is `<model>.fit(...)` for a model of one of `classes`, or is a variable
+/// that is only assigned such results.
+pub(crate) fn is_result<'a>(checker: &Checker<'a>, expr: &'a Expr, classes: &[&str]) -> bool {
+    let is_fit = |value: &'a Expr| {
+        matches!(value, Expr::Call(call)
+            if matches!(callee(checker, call), Some(Callee::Fit(model))
+                if is_model(checker, model, classes)))
+    };
+    is_fit(expr) || checker.all_assignments_match(expr, is_fit)
 }
 
 /// Returns `true` if a call unpacks `*args` or `**kwargs`, which can hold any argument.

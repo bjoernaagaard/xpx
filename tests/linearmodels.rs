@@ -759,6 +759,47 @@ named = PanelOLS.from_formula(data=data, formula=\"\"\"y ~ x + EntityEffects\"\"
 }
 
 #[test]
+fn removed_forms_are_reported() {
+    let rule = "removed-in-linearmodels";
+    assert_fixed(
+        rule,
+        "\
+from linearmodels.iv import IV2SLS
+result = IV2SLS(a, b, c, d).fit()
+test = result.test_linear_constraint(restriction, value)
+",
+        "\
+from linearmodels.iv import IV2SLS
+result = IV2SLS(a, b, c, d).fit()
+test = result.wald_test(restriction, value)
+",
+    );
+    for import in [
+        "from linearmodels.utility import MissingValueWarning, WaldTestStatistic",
+        "import linearmodels.utility",
+        "import os, linearmodels.utility as utility",
+    ] {
+        assert_unfixed(
+            rule,
+            &format!("{import}\n"),
+            "linearmodels.utility was removed in linearmodels 4.18",
+        );
+    }
+    for silent in [
+        "from linearmodels.shared.utility import AttrDict",
+        "import linearmodels.utility_functions",
+        "from linearmodels import OLS\nfrom .linearmodels.utility import AttrDict",
+        "try:\n    from linearmodels.utility import AttrDict\nexcept ImportError:\n    pass",
+        "from linearmodels import OLS\nwith pytest.raises(AttributeError):\n    OLS(y, X).fit().test_linear_constraint",
+        "from linearmodels import PanelOLS\nPanelOLS(y, X).fit().test_linear_constraint(r, v)",
+        "import linearmodels\nresult.test_linear_constraint(r, v)",
+        "from linearmodels import OLS\nfrom statsmodels.api import OLS\nOLS(y, X).fit().test_linear_constraint(r, v)",
+    ] {
+        assert_silent(rule, &format!("{silent}\n"));
+    }
+}
+
+#[test]
 fn audit3_linearmodels_regressions() {
     // P0: adjacent operators in formula must not panic.
     let adjacent = "from linearmodels.panel import FirstDifferenceOLS\nFirstDifferenceOLS.from_formula(\"y ~ 1 + + 1\", data)\n";
