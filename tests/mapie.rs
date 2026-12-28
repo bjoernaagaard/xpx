@@ -219,3 +219,82 @@ other = (Cross(model, confidence_level=q) for q in values)
     assert!(fixed.contains("confidence_level=levels"));
     assert!(fixed.contains("intervals[level] = y_pis[:, :, level_index]"));
 }
+#[test]
+fn removed_imports_and_guards() {
+    let fixed = verify(
+        "removed-in-mapie",
+        "import mapie.regression as reg
+from mapie._typing import ArrayLike as Array
+from mapie.metrics import hsic, regression_ssc
+from mapie.metrics import hsic, top_label_ece
+import mapie.estimator.estimator
+reg.MapieRegressor()
+if mapie_version < 1:
+    reg.MapieRegressor()
+try:
+    from mapie.classification import MapieClassifier
+except (AttributeError, ImportError):
+    pass
+from mapie.metrics import uncertainty, conditional
+",
+        &[2, 3, 4, 5, 6],
+    );
+    assert!(fixed.contains("from numpy.typing import ArrayLike as Array"));
+    assert!(fixed.contains("from mapie.metrics.regression import hsic"));
+}
+
+#[test]
+fn removed_argument_variants() {
+    let fixed=verify("removed-in-mapie","from mapie.regression import SplitConformalRegressor as Split, TimeSeriesRegressor as Series
+from mapie.metrics.regression import regression_mwi_score, regression_coverage_score
+Split(model, alpha=compute())
+Split(model, alpha=[0.1, 0.05])
+regression_mwi_score(y, intervals, alpha=[0.1])
+regression_coverage_score(y, low, high)
+series = Series(model)
+series.predict(X, alpha=alphas())
+series.predict(X, alpha=cfg.level)
+series.predict(X, alpha=[0.1, 0.2])
+series.fit(X, y, sample_weight=w)
+series.partial_fit(X, y)
+wrapped.predict_set(X, alpha=0.1)
+with pytest.raises(TypeError):
+    wrapped.predict_set(X, alpha=0.1)
+",&[3,4,5,6,8,9,10,11,12,13]);
+    assert!(fixed.contains("alpha=compute()"));
+    assert!(fixed.contains("alpha=[0.1]"));
+    assert!(fixed.contains("confidence_level=[1 - 0.1, 1 - 0.05]"));
+    assert!(fixed.contains("confidence_level=1 - cfg.level"));
+    assert!(fixed.contains("series.update(X, y)"));
+    assert!(fixed.contains(r#"fit_params={"sample_weight": w}"#));
+    assert!(fixed.contains("wrapped.predict_set(X)"));
+    assert!(!fixed.contains("np.column_stack"));
+}
+
+#[test]
+fn removed_metric_stacking_and_keywords() {
+    let fixed = verify(
+        "removed-in-mapie",
+        "import numpy as np
+from mapie.metrics.regression import regression_mean_width_score, regression_coverage_score
+from mapie.classification import SplitConformalClassifier
+from mapie.regression import CrossConformalRegressor
+regression_coverage_score(y, low, up)
+regression_mean_width_score(low, up)
+SplitConformalClassifier(model, method='top_k')
+SplitConformalClassifier(model, method='aps', **options)
+cross = CrossConformalRegressor(model)
+cross.fit(X, y)
+cross.fit_conformalize(X, y, sample_weight=w)
+",
+        &[5, 6, 7, 8, 10, 11],
+    );
+    assert!(fixed.contains("regression_coverage_score(y, np.column_stack([low, up]))[0]"));
+    assert!(
+        fixed.contains(
+            "regression_mean_width_score(np.column_stack([low, up])[:, :, np.newaxis])[0]"
+        )
+    );
+    assert!(fixed.contains("conformity_score='top_k'"));
+    assert!(fixed.contains("cross.fit_conformalize(X, y)"));
+}

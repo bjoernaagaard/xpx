@@ -8,12 +8,14 @@ mod predict_function_returns_labels;
 mod prefit_estimator_not_fitted;
 mod quantile_estimator_loss;
 mod refit_per_confidence_level;
+mod removed_in_mapie;
 use ruff_python_ast::{AnyNodeRef, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &removed_in_mapie::RULE,
     &refit_per_confidence_level::RULE,
     &quantile_estimator_loss::RULE,
     &prefit_estimator_not_fitted::RULE,
@@ -52,6 +54,9 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 // Imports have no expression node. Route them and expression variants through
 // one hook, without revisiting calls or attributes in the specialized hooks.
 fn check_migrations<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
+    if checker.is_rule_enabled(&removed_in_mapie::RULE) {
+        removed_in_mapie::check(checker, node);
+    }
     if checker.is_rule_enabled(&deprecated_in_mapie::RULE) {
         deprecated_in_mapie::check(checker, node);
     }
