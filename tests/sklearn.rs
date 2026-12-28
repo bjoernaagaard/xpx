@@ -897,3 +897,48 @@ y_score = proba[:, 1]
 ";
     assert_eq!(marked(rule, after), [""; 0]);
 }
+
+#[test]
+fn single_row_predictions_batch_only_simple_comprehensions() {
+    let rule = "predict-per-row";
+    let source = "
+import sklearn
+import numpy as np
+labels = [model.predict([row])[0] for row in X_test]
+labels = model.predict(X_test)
+filtered = [m.predict([r])[0] for r in X if keep(r)]
+scores = (m.predict_log_proba(np.array([r])) for r in X)
+for i, row in enumerate(X):
+    m.predict(row.to_frame().T)
+    m.predict(row.values.reshape(1, -1))
+    m.predict(np.array(row).reshape(1, -1))
+    m.predict(X.iloc[[i]])
+    m.predict(X.iloc[i].to_numpy().reshape(1, -1))
+    m.predict(X[i:i + 1])
+    m.predict(X.iloc[i:i + 1])
+    m.predict(X[i:i + 2])
+    recursive[i+1] = m.predict([recursive[i]])
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "[model.predict([row])[0] for row in X_test]",
+            "m.predict([r])",
+            "m.predict_log_proba(np.array([r]))",
+            "m.predict(row.to_frame().T)",
+            "m.predict(row.values.reshape(1, -1))",
+            "m.predict(np.array(row).reshape(1, -1))",
+            "m.predict(X.iloc[[i]])",
+            "m.predict(X.iloc[i].to_numpy().reshape(1, -1))",
+            "m.predict(X[i:i + 1])",
+            "m.predict(X.iloc[i:i + 1])",
+        ]
+    );
+    assert_eq!(
+        fixed(rule, source),
+        source.replace(
+            "[model.predict([row])[0] for row in X_test]",
+            "model.predict(X_test).tolist()"
+        )
+    );
+}

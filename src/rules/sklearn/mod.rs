@@ -26,6 +26,7 @@ mod pinball_linprog;
 mod pipeline_fit_params;
 mod pipeline_step_form;
 mod predict_and_predict_proba;
+mod predict_per_row;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -61,6 +62,7 @@ pub const RULES: &[&RuleMeta] = &[
     &pipeline_fit_params::RULE,
     &pipeline_step_form::RULE,
     &predict_and_predict_proba::RULE,
+    &predict_per_row::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -218,6 +220,15 @@ fn check_estimator_method<'a>(
     call: &'a ExprCall,
     method: &'a ExprAttribute,
 ) {
+    if checker.is_rule_enabled(&predict_per_row::RULE)
+        && matches!(
+            method.attr.as_str(),
+            "predict" | "predict_proba" | "predict_log_proba" | "decision_function"
+        )
+    {
+        predict_per_row::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&predict_and_predict_proba::RULE)
         && method.attr.as_str() == "predict"
     {
