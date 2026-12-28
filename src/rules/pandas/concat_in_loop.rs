@@ -1,5 +1,6 @@
 use ruff_diagnostics::Fix;
 use ruff_python_ast::comparable::ComparableExpr;
+use ruff_python_ast::helpers::{any_over_expr, side_effect};
 use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_python_trivia::indentation_at_offset;
 use ruff_text_size::{Ranged, TextRange};
@@ -111,7 +112,13 @@ fn concat_once(checker: &Checker<'_>, stmt: &Stmt, grown: &Expr, concat: &ExprCa
         if !matches!(
             keyword.arg.as_deref()?,
             "ignore_index" | "sort" | "join" | "copy"
-        ) {
+        ) || mentions(&keyword.value, grown)
+            || mentions_loop_target(&keyword.value, &statement.target)
+            || !side_effect(&keyword.value, |id| {
+                checker.semantic().has_builtin_binding(id)
+            })
+            .is_absent()
+        {
             return None;
         }
         options.push_str(", ");
@@ -143,5 +150,12 @@ fn concat_once(checker: &Checker<'_>, stmt: &Stmt, grown: &Expr, concat: &ExprCa
         checker,
         parent.range(),
         format!("{grown_source} = {function}([{grown_source}, *{parts}]{options})"),
+    )
+}
+
+fn mentions_loop_target(expr: &Expr, target: &Expr) -> bool {
+    any_over_expr(
+        target,
+        |bound| matches!(bound, Expr::Name(name) if super::mentions_name(expr, name.id.as_str())),
     )
 }

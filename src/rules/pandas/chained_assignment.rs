@@ -6,8 +6,8 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    is_dict_name, is_mask, is_repeatable_receiver, mentions_name, range_in_parent, replacement,
-    single_index,
+    is_dict_name, is_mask, is_numpy_value, is_repeatable_receiver, mentions_name, range_in_parent,
+    replacement, single_index,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -83,7 +83,7 @@ impl<'a> Chain<'a> {
         value: Option<&Expr>,
         frame_source: &str,
     ) -> Option<Finding> {
-        if is_dict_name(checker, self.frame) {
+        if is_dict_name(checker, self.frame) || is_numpy_value(checker, self.frame) {
             return None;
         }
         if let Expr::Attribute(attr) = self.frame
@@ -149,13 +149,17 @@ fn one_loc_call(checker: &Checker<'_>, frame: &str, rows: &Expr, column: &Expr) 
 }
 
 /// `df["a"].loc[rows]`, `.at[row]`, `.iloc[position]` or `.iat[position]`.
-fn write_through_indexer(
-    checker: &Checker<'_>,
-    attr: &ExprAttribute,
-    rows: &Expr,
+fn write_through_indexer<'a>(
+    checker: &Checker<'a>,
+    attr: &'a ExprAttribute,
+    rows: &'a Expr,
 ) -> Option<Finding> {
     let (frame, column) = single_index(&attr.value)?;
-    if !is_indexer(attr) || !is_text(column) || is_dict_name(checker, frame) {
+    if !is_indexer(attr)
+        || !is_text(column)
+        || is_dict_name(checker, frame)
+        || is_numpy_value(checker, frame)
+    {
         return None;
     }
     let source = checker.slice(range_in_parent(checker, frame, attr.value.as_ref().into()));
@@ -216,8 +220,9 @@ fn check_update<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     };
     let source = checker.slice(range_in_parent(checker, frame, attr.value.as_ref().into()));
     // `state["seen"].update(extra)` is how code updates a dict of dicts.
-    let is_frame = column.is_list_expr()
-        || (is_text(column) && is_frame_name(source) && !is_dict_name(checker, frame));
+    let is_frame = !is_numpy_value(checker, frame)
+        && (column.is_list_expr()
+            || (is_text(column) && is_frame_name(source) && !is_dict_name(checker, frame)));
     if attr.attr.as_str() != "update" || !is_frame {
         return;
     }

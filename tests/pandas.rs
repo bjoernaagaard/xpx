@@ -2466,3 +2466,76 @@ fn groupby_apply() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn audit2_pandas_regressions() {
+    // (1) apply-date-method keeps `import pandas as pd` when only `Timestamp` is imported.
+    let src = "from pandas import Timestamp\ns.map(lambda t: t.timestamp())\n";
+    let rules = RuleSet::from_selectors(&["pandas/apply-date-method".to_string()], &[]).unwrap();
+    let result = xpx::check_source(src, Path::new("example.py"), &rules);
+    assert_eq!(result.diagnostics.len(), 1);
+    let (fixed, count) = apply_fixes(src, &result.diagnostics, true);
+    assert_eq!(count, 1);
+    assert!(fixed.contains("import pandas as pd\n"));
+    assert!(fixed.contains("pd.Timedelta(\"1s\")"));
+
+    // (2) concat-in-loop withholds fix when kwargs reference loop target or side effect.
+    assert_manual(
+        "concat-in-loop",
+        "for frame, flag in batches:\n    out = pd.concat([out, frame], ignore_index=flag)",
+    );
+
+    // (3) copy-in-chain ignores **opts on inplace-capable methods and non-literal deep=.
+    assert_clean("copy-in-chain", "df.copy().rename(columns=names, **opts)");
+    assert_clean(
+        "copy-in-chain",
+        "df.copy(deep=compute_flag()).rename(columns=names)",
+    );
+
+    // (4) csv-round-trip skips non-path dict subscripts and nested defs.
+    assert_manual(
+        "csv-round-trip",
+        "def f(df, config):\n    path = config[\"clean.csv\"]\n    df.to_csv(path, index=False)\n    return pd.read_csv(path)",
+    );
+    assert_clean(
+        "csv-round-trip",
+        "def f(df, path):\n    df.to_csv(path, index=False)\n    def inner():\n        return pd.read_csv(path)",
+    );
+
+    // (5) Parenthesized receivers and callables produce valid syntax or withhold suffix deletion.
+    assert_fix(
+        "apply-axis-1",
+        "df.apply(lambda r: (r)[\"a\"] + 1, axis=1)",
+        "df[\"a\"] + 1",
+        "apply(axis=1)",
+    );
+    assert_manual("copy-after-indexing", "(df.loc[:, \"a\"].copy)()");
+    assert_fix(
+        "aggregate-then-merge-back",
+        "(a + b)[\"k\"].map((a + b).groupby(\"k\")[\"v\"].sum())",
+        "(a + b).groupby(\"k\")[\"v\"].transform(\"sum\")",
+        "transform returns the group result",
+    );
+
+    // (6) Manual-only variants withhold fixes for side effects and nested conditionals.
+    assert_manual(
+        "apply-date-expression",
+        "s.map(lambda t: t.year + next(it))",
+    );
+    assert_manual(
+        "apply-recomputes-aggregate",
+        "s.map(lambda x: x - (df[\"b\"].mean() if flag else 0))",
+    );
+
+    // (7) column-loop withholds fix on single-use iterators.
+    assert_manual(
+        "column-loop",
+        "cols = iter([\"a\", \"b\"])\nfor c in cols:\n    df[c] = df[c].shift(1)",
+    );
+
+    // (8) chained-assignment skips known NumPy structured arrays.
+    assert_clean(
+        "chained-assignment",
+        "arr = np.zeros(3, dtype=[(\"value\", float)])\narr[\"value\"][0] = 1",
+    );
+}

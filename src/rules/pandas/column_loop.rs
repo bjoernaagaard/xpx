@@ -222,7 +222,7 @@ impl<'a> StatementVisitor<'a> for Assignments<'a> {
 ///
 /// This writes to the same frame as the loop. A `join` would bind a new one, which a caller that
 /// passed the frame does not see.
-fn columns_at_once(checker: &Checker<'_>, statement: &StmtFor) -> Option<Fix> {
+fn columns_at_once<'a>(checker: &Checker<'a>, statement: &'a StmtFor) -> Option<Fix> {
     let ([Stmt::Assign(assign)], Expr::Name(column)) =
         (statement.body.as_slice(), statement.target.as_ref())
     else {
@@ -236,7 +236,11 @@ fn columns_at_once(checker: &Checker<'_>, statement: &StmtFor) -> Option<Fix> {
     let method = attr.attr.as_str();
     let works_on_frames =
         is_transform(method) || matches!(method, "fillna" | "abs" | "isna" | "astype");
-    if !works_on_frames || !has_literals_only(arguments) || !is_repeatable(&statement.iter) {
+    if !works_on_frames
+        || !has_literals_only(arguments)
+        || !is_repeatable(&statement.iter)
+        || is_single_use_iterator(checker, &statement.iter)
+    {
         return None;
     }
     let clause = comprehension_clause(checker, statement)?;
@@ -316,6 +320,22 @@ fn is_repeatable(iterable: &Expr) -> bool {
         Expr::List(list) => list.elts.iter().all(is_repeatable_receiver),
         _ => is_repeatable_receiver(iterable),
     }
+}
+
+/// Returns `true` when `iterable` is known to be a single-use iterator (which cannot be iterated
+/// twice across the target and value of `columns_at_once`).
+fn is_single_use_iterator<'a>(checker: &Checker<'a>, iterable: &'a Expr) -> bool {
+    let is_iter_expr = |expr: &'a Expr| match expr {
+        Expr::Generator(_) => true,
+        Expr::Call(call) => {
+            matches!(
+                checker.semantic().resolve_builtin_symbol(&call.func),
+                Some("iter" | "map" | "filter" | "zip" | "enumerate" | "reversed")
+            ) || checker.resolves_unambiguously_to_module(&call.func, "itertools")
+        }
+        _ => false,
+    };
+    is_iter_expr(iterable) || checker.all_assignments_match(iterable, is_iter_expr)
 }
 
 /// Source of the names as a list, because a frame reads a tuple as one label.

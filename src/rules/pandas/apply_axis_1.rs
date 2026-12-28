@@ -7,7 +7,7 @@ use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
     Rewrite, can_write_receiver, column_expression, is_arithmetic, is_name, is_string_subscript,
-    receiver_source, report_rewrite, single_parameter, substitute,
+    range_in_parent, receiver_source, report_rewrite, single_parameter, substitute,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -104,7 +104,8 @@ fn rewrite_row_arithmetic<'a>(
     let frame_source = receiver_source(checker, call);
     let (text, uses) = substitute(checker, body, |expr| {
         let column = row_column(expr, row)?;
-        let label = checker.slice(TextRange::new(column.value.end(), column.end()));
+        let value_end = range_in_parent(checker, &column.value, column.into()).end();
+        let label = checker.slice(TextRange::new(value_end, column.end()));
         Some(format!("{frame_source}{label}"))
     });
     can_write_receiver(frame, uses).then(|| column_expression(checker, call, body, text))

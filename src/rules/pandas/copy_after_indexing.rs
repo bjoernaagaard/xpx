@@ -1,10 +1,10 @@
 use ruff_python_ast::{Expr, ExprCall};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{deletion, is_mask, single_index, value_range};
+use super::{deletion, is_mask, method_suffix_range, single_index};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/copy-after-indexing",
@@ -25,10 +25,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if !is_frame_selection(&copy.value) {
         return;
     }
-    let fix = deletion(
-        checker,
-        TextRange::new(value_range(checker, copy).end(), call.end()),
-    );
+    let fix = method_suffix_range(checker, call).and_then(|range| deletion(checker, range));
     checker.report_full(
         &RULE,
         RULE.severity,

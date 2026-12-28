@@ -1,4 +1,4 @@
-use ruff_python_ast::helpers::any_over_expr;
+use ruff_python_ast::helpers::{any_over_expr, side_effect};
 use ruff_python_ast::{CmpOp, Expr};
 
 use crate::checker::Checker;
@@ -62,10 +62,14 @@ fn rewrite_date_parts<'a>(
         && let ([CmpOp::In], [value, values]) = (compare.ops.as_ref(), compare.operands.as_ref())
     {
         let part = accessor_part(value, lambda)?;
-        return (!lambda.mentions_parameter(values))
-            .then(|| Rewrite::from(format!("{dates}.{part}.isin({})", checker.slice(values))));
+        return (!lambda.mentions_parameter(values)
+            && side_effect(values, |id| checker.semantic().has_builtin_binding(id)).is_absent())
+        .then(|| Rewrite::from(format!("{dates}.{part}.isin({})", checker.slice(values))));
     }
-    if !is_elementwise(checker, lambda.body, lambda, &|expr| {
+    if any_over_expr(lambda.body, |expr| {
+        !lambda.mentions_parameter(expr)
+            && !side_effect(expr, |id| checker.semantic().has_builtin_binding(id)).is_absent()
+    }) || !is_elementwise(checker, lambda.body, lambda, &|expr| {
         accessor_part(expr, lambda).is_some()
     }) {
         return None;

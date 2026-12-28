@@ -6,8 +6,8 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    Rewrite, has_comment, is_column, is_missing, method_call, module_member, range_in_parent,
-    value_range,
+    Rewrite, has_comment, is_column, is_missing, is_numpy_value, method_call, module_member,
+    range_in_parent, value_range,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -162,22 +162,4 @@ fn none_in_mask<'a>(
         ),
         Some(Rewrite::from(text)),
     ))
-}
-
-/// Returns `true` for the result of a `NumPy` call, or a name that holds nothing else.
-fn is_numpy_value<'a>(checker: &Checker<'a>, value: &'a Expr) -> bool {
-    is_numpy_call(checker, value)
-        || checker.all_assignments_match(value, |assigned| is_numpy_call(checker, assigned))
-}
-
-/// `np.arange(3)` or a method of one, such as `np.arange(3).reshape(3, 1)`.
-fn is_numpy_call<'a>(checker: &Checker<'a>, value: &'a Expr) -> bool {
-    let Expr::Call(call) = value else {
-        return false;
-    };
-    checker.resolves_unambiguously_to_module(&call.func, "numpy")
-        || matches!(
-            call.func.as_ref(),
-            Expr::Attribute(attr) if is_numpy_call(checker, &attr.value)
-        )
 }

@@ -178,10 +178,10 @@ fn seconds_since_epoch<'a>(
     column: &str,
 ) -> Option<Rewrite> {
     let (timestamp, import) = module_member(checker, "pandas", "pd", "Timestamp")?;
-    let (timedelta, _) = module_member(checker, "pandas", "pd", "Timedelta")?;
+    let (timedelta, timedelta_import) = module_member(checker, "pandas", "pd", "Timedelta")?;
     let text = format!("({column} - {timestamp}(\"1970-01-01\")) / {timedelta}(\"1s\")");
     Some(Rewrite {
         text: column_expression(checker, site.call, lambda.body, text),
-        import,
+        import: import.or(timedelta_import),
     })
 }

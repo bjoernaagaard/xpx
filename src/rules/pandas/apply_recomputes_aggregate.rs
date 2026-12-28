@@ -35,7 +35,21 @@ pub fn check<'a>(checker: &mut Checker<'a>, site: &ValueCallback<'a>) {
         "This lambda computes {aggregate} again for every row. Compute it once and use it on the \
          whole column, as in {column} - {aggregate}."
     );
+    let has_excluded = any_over_expr(lambda.body, |expr| {
+        expr.is_if_expr()
+            || (!lambda.mentions_parameter(expr)
+                && !is_column_aggregate(expr)
+                && matches!(
+                    expr,
+                    Expr::Call(_)
+                        | Expr::Named(_)
+                        | Expr::Yield(_)
+                        | Expr::YieldFrom(_)
+                        | Expr::Await(_)
+                ))
+    });
     let rewrite = (matches!(lambda.body, Expr::BinOp(_) | Expr::Compare(_))
+        && !has_excluded
         && is_elementwise(checker, lambda.body, lambda, &|expr| {
             lambda.is_parameter(expr)
         }))

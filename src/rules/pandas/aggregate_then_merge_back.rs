@@ -5,7 +5,10 @@ use ruff_python_ast::{Expr, ExprCall};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{Rewrite, is_identifier, method_without_arguments, receiver_source, report_rewrite};
+use super::{
+    Rewrite, is_identifier, method_without_arguments, range_in_parent, receiver_source,
+    report_rewrite,
+};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/aggregate-then-merge-back",
@@ -31,7 +34,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     };
     let (frame, mapped_column) = match (attr.attr.as_str(), attr.value.as_ref()) {
         ("merge", frame) => (frame, None),
-        ("map", Expr::Subscript(column)) => (column.value.as_ref(), Some(column.slice.as_ref())),
+        ("map", Expr::Subscript(column)) => (column.value.as_ref(), Some(column)),
         _ => return,
     };
     let groups_frame = |expr: &Expr| is_groupby_of(expr, frame);
@@ -44,7 +47,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
 
     let rewrite = match mapped_column {
-        Some(column) => transform_for_map(checker, call, frame, column),
+        Some(column) => transform_for_map(checker, call, column),
         None => assign_for_merge(checker, call, frame),
     };
     report_rewrite(
@@ -114,8 +117,7 @@ impl<'a> GroupAggregate<'a> {
 fn transform_for_map<'a>(
     checker: &Checker<'a>,
     call: &'a ExprCall,
-    frame: &'a Expr,
-    column: &'a Expr,
+    subscript: &'a ruff_python_ast::ExprSubscript,
 ) -> Option<String> {
     let ([lookup], []) = (
         call.arguments.args.as_ref(),
@@ -123,9 +125,11 @@ fn transform_for_map<'a>(
     ) else {
         return None;
     };
+    let frame = subscript.value.as_ref();
     let group = GroupAggregate::parse(lookup, frame)?;
-    (ComparableExpr::from(group.key) == ComparableExpr::from(column))
-        .then(|| group.transform(checker, checker.slice(frame)))
+    let frame_source = checker.slice(range_in_parent(checker, frame, subscript.into()));
+    (ComparableExpr::from(group.key) == ComparableExpr::from(subscript.slice.as_ref()))
+        .then(|| group.transform(checker, frame_source))
 }
 
 /// `df.merge(df.groupby("k")["b"].sum().rename("total").reset_index(), on="k", how="left")` ->

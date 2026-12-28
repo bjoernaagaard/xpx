@@ -4,7 +4,10 @@ use ruff_text_size::{Ranged, TextRange};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{deletion, is_dict_name, method_without_arguments, single_index, value_range};
+use super::{
+    deletion, is_dict_name, method_suffix_range, method_without_arguments, single_index,
+    value_range,
+};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/assign-drops-alignment",
@@ -40,8 +43,11 @@ pub fn check<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
          column.",
         other = other.id
     );
-    let dropped = TextRange::new(value_range(checker, attr).end(), expr.end());
-    let fix = deletion(checker, dropped);
+    let dropped = match expr {
+        Expr::Call(call) => method_suffix_range(checker, call),
+        _ => Some(TextRange::new(value_range(checker, attr).end(), expr.end())),
+    };
+    let fix = dropped.and_then(|range| deletion(checker, range));
     checker.report_full(&RULE, RULE.severity, reported, message, fix);
 }
 

@@ -902,6 +902,34 @@ pub fn value_range(checker: &Checker<'_>, attr: &ExprAttribute) -> TextRange {
     range_in_parent(checker, &attr.value, attr.into())
 }
 
+/// Range of the `.method(...)` suffix on `call`, returning `None` when `call.func` itself is
+/// parenthesized (e.g. `(df.loc[:, "a"].copy)()`) so suffix deletion cannot leave unmatched `(`.
+pub fn method_suffix_range(checker: &Checker<'_>, call: &ExprCall) -> Option<TextRange> {
+    let Expr::Attribute(attr) = call.func.as_ref() else {
+        return None;
+    };
+    (range_in_parent(checker, &call.func, call.into()) == call.func.range())
+        .then(|| TextRange::new(value_range(checker, attr).end(), call.end()))
+}
+
+/// Returns `true` for the result of a `NumPy` call, or a name that holds nothing else.
+pub fn is_numpy_value<'a>(checker: &Checker<'a>, value: &'a Expr) -> bool {
+    is_numpy_call(checker, value)
+        || checker.all_assignments_match(value, |assigned| is_numpy_call(checker, assigned))
+}
+
+/// `np.arange(3)` or a method of one, such as `np.arange(3).reshape(3, 1)`.
+fn is_numpy_call<'a>(checker: &Checker<'a>, value: &'a Expr) -> bool {
+    let Expr::Call(call) = value else {
+        return false;
+    };
+    checker.resolves_unambiguously_to_module(&call.func, "numpy")
+        || matches!(
+            call.func.as_ref(),
+            Expr::Attribute(attr) if is_numpy_call(checker, &attr.value)
+        )
+}
+
 /// Range of `expr`, including the parentheses that it has inside `parent`.
 pub fn range_in_parent(checker: &Checker<'_>, expr: &Expr, parent: AnyNodeRef<'_>) -> TextRange {
     parenthesized_range(expr.into(), parent, checker.tokens()).unwrap_or_else(|| expr.range())

@@ -1,10 +1,10 @@
 use ruff_python_ast::{Expr, ExprCall};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{add_argument, is_pandas_function, value_range};
+use super::{add_argument, is_pandas_function, method_suffix_range};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/concat-then-category",
@@ -38,8 +38,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     {
         return;
     }
-    let cast = TextRange::new(value_range(checker, astype).end(), call.end());
-    let fix = add_argument(checker, concat, "union_categories=True", cast);
+    let fix = method_suffix_range(checker, call)
+        .and_then(|cast| add_argument(checker, concat, "union_categories=True", cast));
     checker.report_full(
         &RULE,
         RULE.severity,

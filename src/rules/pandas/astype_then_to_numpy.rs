@@ -1,11 +1,11 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{has_comment, method_call, qualified_in, value_range};
+use super::{has_comment, method_call, method_suffix_range, qualified_in, value_range};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/astype-then-to-numpy",
@@ -46,18 +46,23 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
          {}.to_numpy(dtype={dtype_source}).",
         checker.slice(receiver)
     );
-    let dropped = TextRange::new(receiver.end(), to_numpy.value.end());
-    let can_fix = !is_pandas_only_dtype(checker, dtype)
-        && !has_comment(checker, dropped)
-        && !has_comment(checker, call.arguments.range());
-    let fix = can_fix.then(|| {
-        Fix::unsafe_edits(
-            Edit::range_deletion(dropped),
-            [Edit::range_replacement(
-                format!("(dtype={dtype_source})"),
-                call.arguments.range(),
-            )],
-        )
+    let dropped = to_numpy
+        .value
+        .as_call_expr()
+        .and_then(|astype_call| method_suffix_range(checker, astype_call));
+    let fix = dropped.and_then(|dropped| {
+        let can_fix = !is_pandas_only_dtype(checker, dtype)
+            && !has_comment(checker, dropped)
+            && !has_comment(checker, call.arguments.range());
+        can_fix.then(|| {
+            Fix::unsafe_edits(
+                Edit::range_deletion(dropped),
+                [Edit::range_replacement(
+                    format!("(dtype={dtype_source})"),
+                    call.arguments.range(),
+                )],
+            )
+        })
     });
     checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
 }

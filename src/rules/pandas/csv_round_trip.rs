@@ -60,6 +60,7 @@ fn reads_of<'a>(checker: &Checker<'a>, path: &'a Expr) -> Vec<&'a ExprCall> {
     if path.is_string_literal_expr() {
         scan.visit_body(checker.module_body());
     } else if let Some(function) = function {
+        scan.skips_functions = true;
         scan.visit_body(&function.body);
     } else {
         scan.skips_functions = true;
@@ -209,12 +210,11 @@ fn parquet_path<'a>(
             let Some(Stmt::Assign(assign)) = binding.statement(semantic) else {
                 return None;
             };
-            let mut scan = Scan::default();
-            scan.visit_expr(&assign.value);
-            let [text] = scan.texts.as_slice() else {
+            if assign.targets.len() != 1 {
                 return None;
-            };
-            let edit = Edit::range_replacement(parquet_suffix(checker.slice(*text))?, text.range());
+            }
+            let text = path_filename_literal(&assign.value)?;
+            let edit = Edit::range_replacement(parquet_suffix(checker.slice(text))?, text.range());
             (read, (name.to_string(), Some(edit)))
         }
         _ => return None,
@@ -223,6 +223,38 @@ fn parquet_path<'a>(
     found.sort_by_key(by_start);
     uses.sort_by_key(by_start);
     (found == *uses).then_some(result)
+}
+
+/// Extract the filename string literal from recognized path constructions only
+/// (`"a.csv"`, `Path("a.csv")`, `dir / "a.csv"`, `os.path.join(..., "a.csv")`).
+fn path_filename_literal(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::StringLiteral(_) => Some(expr),
+        Expr::BinOp(binary) if binary.op == ruff_python_ast::Operator::Div => binary
+            .right
+            .is_string_literal_expr()
+            .then_some(&binary.right),
+        Expr::Call(call) if call.arguments.keywords.is_empty() => {
+            let callee_name = match call.func.as_ref() {
+                Expr::Name(n) => n.id.as_str(),
+                Expr::Attribute(a) => a.attr.as_str(),
+                _ => return None,
+            };
+            match callee_name {
+                "Path" | "PurePath" | "PosixPath" | "WindowsPath" | "PurePosixPath"
+                | "PureWindowsPath" => {
+                    let last = call.arguments.args.last()?;
+                    last.is_string_literal_expr().then_some(last)
+                }
+                "join" => {
+                    let last = call.arguments.args.last()?;
+                    last.is_string_literal_expr().then_some(last)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// `"clean.csv"` -> `"clean.parquet"`.
