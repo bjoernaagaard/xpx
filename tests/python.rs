@@ -1678,3 +1678,78 @@ fn council_python_import_alias_regressions() {
     assert_eq!(mangled_res.diagnostics.len(), 1);
     assert!(mangled_res.diagnostics[0].fix.is_none());
 }
+
+#[test]
+fn source_derived_name_checks_declarations_literals_word_splitting_and_allowlists() {
+    use std::path::PathBuf;
+    use xpx::config::ReferencesConfig;
+
+    let rule_set = rules("source-derived-name");
+    let source = r#"from typing import Literal
+
+class WebelModel:
+    pass
+
+def compute_mstl_score(hynd_man_rate: float, ok: int) -> Literal["box-cox", "webbing", "mstl_" "fast", "distortion"]:
+    hynd_man_rate = float(hynd_man_rate)
+    webel_value = hynd_man_rate + 1
+    webel_value += 2
+    webel_value = 3
+    mullerian = 1
+    web_el = 2
+    distortion = 3
+    webel_compat = 4
+    fn = lambda webel_arg: webel_arg
+    for webel_item in [1]:
+        pass
+    return "webbing"
+"#;
+
+    // Silent when unconfigured.
+    let unconfigured = xpx::check_source(source, Path::new("src/model.py"), &rule_set);
+    assert!(unconfigured.diagnostics.is_empty());
+
+    let cfg = Config::with_references(
+        Path::new("/proj"),
+        ReferencesConfig {
+            name_paths: vec![PathBuf::from("src")],
+            banned_words: vec![
+                "webel".to_string(),
+                "mstl".to_string(),
+                "hyndman".to_string(),
+                "boxcox".to_string(),
+                "muller".to_string(),
+                "distortion".to_string(),
+            ],
+            allowed_names: vec!["distortion".to_string(), "webel_compat".to_string()],
+            ..ReferencesConfig::default()
+        },
+    );
+
+    // Outside `name-paths`: stays silent.
+    let outside =
+        xpx::check_source_with_config(source, Path::new("/proj/tests/test_m.py"), &rule_set, &cfg);
+    assert!(outside.diagnostics.is_empty());
+
+    let res =
+        xpx::check_source_with_config(source, Path::new("/proj/src/model.py"), &rule_set, &cfg);
+    assert!(res.syntax_error.is_none());
+    let spans: Vec<&str> = res
+        .diagnostics
+        .iter()
+        .map(|d| &source[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect();
+    assert_eq!(
+        spans,
+        vec![
+            "WebelModel",
+            "compute_mstl_score",
+            "hynd_man_rate",
+            "\"box-cox\"",
+            "\"mstl_\" \"fast\"",
+            "webel_value",
+            "webel_arg",
+            "webel_item",
+        ]
+    );
+}

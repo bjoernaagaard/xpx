@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use ruff_diagnostics::Applicability;
 use serde::Deserialize;
-use xpx::config::Config;
+use xpx::config::{Config, ReferencesConfig};
 use xpx::diagnostic::apply_fixes;
 use xpx::python_ast::Stmt;
 use xpx::python_ast::statement_visitor::{StatementVisitor, walk_stmt};
@@ -306,6 +306,21 @@ fn apply_fixes_to_fixpoint(
     (current, total)
 }
 
+fn golden_sample_config(samples_root: &Path) -> Config {
+    let source_names = samples_root.join("python/source_names.py");
+    Config::with_references(
+        Path::new("samples"),
+        ReferencesConfig {
+            citation_paths: vec![PathBuf::from(".")],
+            name_paths: vec![PathBuf::from(".")],
+            banned_words: vec!["webel".to_string()],
+            title_acronym_paths: vec![source_names.clone()],
+            surname_reference_paths: vec![source_names],
+            ..ReferencesConfig::default()
+        },
+    )
+}
+
 #[test]
 fn golden_samples_match_registered_rules() {
     let root = curated_rules_root();
@@ -329,7 +344,7 @@ fn golden_samples_match_registered_rules() {
     let registered_by_id: BTreeMap<&str, &'static RuleMeta> =
         all_rules().iter().copied().map(|r| (r.id, r)).collect();
     let rule_set = RuleSet::default();
-    let sample_config = Config::with_citation_paths(Path::new("samples"), ["."]);
+    let sample_config = golden_sample_config(&samples_root);
     let mut hits_per_rule: BTreeMap<&str, usize> = all_rules().iter().map(|r| (r.id, 0)).collect();
     let mut failures = Vec::new();
 
@@ -450,7 +465,7 @@ fn autofixes_produce_valid_python_and_safe_fixes_clear_diagnostics() {
 
     let unexercised_allowlist = unexercised_fix_allowlist();
     let rule_set = RuleSet::default();
-    let sample_config = Config::with_citation_paths(Path::new("samples"), ["."]);
+    let sample_config = golden_sample_config(&samples_root);
     let mut safe_rules_exercised: BTreeSet<&str> = BTreeSet::new();
 
     for path in collect_all_sample_files(&samples_root) {
@@ -590,7 +605,7 @@ fn registered_rules_match_pure_spec_metadata_and_exercise_fixes() {
     }
 
     let rule_set = RuleSet::default();
-    let sample_config = Config::with_citation_paths(Path::new("samples"), ["."]);
+    let sample_config = golden_sample_config(&samples_root);
     let mut rules_with_emitted_fix: BTreeSet<&str> = BTreeSet::new();
     for path in collect_all_sample_files(&samples_root) {
         let virtual_path = virtual_sample_path(&samples_root, &path);
@@ -652,6 +667,29 @@ fn citation_outside_references_stays_silent_without_citation_paths_on_golden_sam
     assert!(
         unconfigured.diagnostics.is_empty(),
         "citation-outside-references must stay silent when citation-paths is unconfigured, got: {:?}",
+        unconfigured.diagnostics
+    );
+}
+
+#[test]
+fn source_derived_name_stays_silent_when_unconfigured_on_golden_sample() {
+    let root = curated_rules_root();
+    let sample = root.join("samples/python/source_names.py");
+    if !sample.is_file() {
+        assert!(
+            std::env::var_os("XPX_REQUIRE_GOLDEN").is_none(),
+            "golden sample not found at {}",
+            sample.display()
+        );
+        return;
+    }
+    let source = fs::read_to_string(&sample).expect("read source_names.py");
+    let rule_set = RuleSet::from_selectors(&["python/source-derived-name".to_string()], &[])
+        .expect("valid selector");
+    let unconfigured = xpx::check_source(&source, &sample, &rule_set);
+    assert!(
+        unconfigured.diagnostics.is_empty(),
+        "source-derived-name must stay silent when no source words are configured, got: {:?}",
         unconfigured.diagnostics
     );
 }

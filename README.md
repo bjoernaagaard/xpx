@@ -1,6 +1,6 @@
 # xpx
 
-`xpx` is a standalone Python static analyzer written in Rust on Astral's `ruff_python_parser` and `ruff_python_semantic` crates. `xpx` ships 557 rules across 35 active packs covering Python and scientific libraries such as `pandas` and `numpy`. Each library pack runs only when a file imports one of its root modules, keeping analysis fast on unrelated files.
+`xpx` is a standalone Python static analyzer written in Rust on Astral's `ruff_python_parser` and `ruff_python_semantic` crates. `xpx` ships 558 rules across 35 active packs covering Python and scientific libraries such as `pandas` and `numpy`. Each library pack runs only when a file imports one of its root modules, keeping analysis fast on unrelated files.
 
 ## Installation
 
@@ -91,7 +91,7 @@ python = ".venv/bin/python"
 [tool.xpx.references]
 # Default empty list disables `python/citation-outside-references`.
 citation-paths = ["src"]
-# Parsed and validated now; reserved for upcoming `python/source-derived-name` (#6).
+# Project-wide source-word collection for `python/source-derived-name` (off until at least one source word is configured).
 name-paths = ["src", "tests"]
 surname-reference-paths = ["src"]
 title-acronym-paths = ["src"]
@@ -104,6 +104,21 @@ allowed-names = ["distortion"]
 - `[tool.xpx.rules]` overrides severities per rule or pack (`<pack>/<rule>` > `<rule>` > `<pack>`), feeding into `--min-severity`, `--fail-on`, and `--fix`.
 - `exclude` replaces the default directory exclusions (`build`, `dist`, `venv`, `.venv`, `__pycache__`, `node_modules`, `site-packages`, `.tox`, `.nox`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `_build`, `buck-out`, `.eggs`, `.git`, `.hg`, `.svn`, etc.) and `extend-exclude` appends to them during directory traversal. Hidden files/directories and `.gitignore` rules are still filtered by the directory walker independently, and explicitly passed file paths or target directories are still checked.
 - `python/citation-outside-references` stays disabled by default until `[tool.xpx.references].citation-paths` lists project-relative files or directories to check.
+- `python/source-derived-name` stays disabled by default until at least one source word is collected from `banned-words`, immediate `<surname><4-digit-year>...` subdirectories of `surname-directory`, quoted title acronyms in numpydoc `References` sections under `title-acronym-paths`, or NFKD ASCII-folded first-author surnames under `surname-reference-paths`. Reference sources are collected project-wide from the config root even when checking a single file. Without `name-paths`, the rule checks all files; `allowed-names` (case-insensitive) exempts both exact identifiers/`Literal[...]` values and derived source words.
+
+### Inline Suppressions
+
+Suppress individual diagnostics inline with `# xpx: ignore[<pack>/<rule>]` (Ruff-safe — avoids `# noqa` / `RUF105` conflicts and coexists with `# type: ignore[...]` and `# noqa: ...`):
+
+```python
+df["pair"].apply(pd.Series)  # xpx: ignore[pandas/apply-pd-series] -- legacy caller
+import typing as typing  # noqa: PLC0414  # xpx: ignore[python/import-alias]
+```
+
+- Multiple rule IDs are comma-separated inside `[...]`. Full `<pack>/<rule>` IDs are recommended; unambiguous bare rule names are also accepted, while ambiguous bare names, pack names, unknown rule IDs, and malformed directives emit `xpx/invalid-suppression` (warning).
+- Unused or duplicate suppressions for enabled rules emit `xpx/unused-suppression` (warning). Suppressions for rules disabled via `--select`, `--ignore`, or `per-file-ignores` are not reported as unused.
+- Suppressions match on a diagnostic's start or end line (including backslash continuation lines and the closing line of multiline strings) and prevent both reporting and `--fix` rewrites.
+- `xpx/unused-suppression` and `xpx/invalid-suppression` can be silenced with `ignore` / `per-file-ignores` (or `xpx`) and adjusted in `[tool.xpx.rules]`.
 
 ### Exit codes
 
@@ -130,7 +145,7 @@ allowed-names = ["distortion"]
 | `hamilton` | 1 | `polars` | 2 | `tslearn` | 8 |
 | `interpret` | 5 | `pymc` | 7 | `venn_abers` | 5 |
 | `lightgbm` | 1 | `pymoo` | 23 | `xgboost` | 1 |
-| `linearmodels` | 24 | `python` | 42 | | |
+| `linearmodels` | 24 | `python` | 43 | | |
 
 ## Pre-commit
 

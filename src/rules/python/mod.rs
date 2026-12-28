@@ -31,6 +31,7 @@ pub mod record_without_namedtuple;
 pub mod repeated_block;
 pub mod setdefault_without_defaultdict;
 pub mod slotted_base_without_slots;
+pub mod source_derived_name;
 pub mod strptime_without_fromisoformat;
 pub mod symbol_alias;
 pub mod test_rerun;
@@ -85,6 +86,7 @@ pub const RULES: &[&RuleMeta] = &[
     &repeated_block::RULE,
     &setdefault_without_defaultdict::RULE,
     &slotted_base_without_slots::RULE,
+    &source_derived_name::RULE,
     &strptime_without_fromisoformat::RULE,
     &symbol_alias::RULE,
     &test_rerun::RULE,
@@ -147,6 +149,7 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
 #[inline]
 pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
     citation_outside_references::check(checker);
+    source_derived_name::check(checker);
     if checker.is_rule_enabled(&module_private_name::RULE) {
         module_private_name::check(checker);
     }

@@ -1187,3 +1187,116 @@ fn cli_inline_suppressions_respect_fix_min_severity_and_fail_on() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_source_derived_name_collects_project_references_for_single_file_check() {
+    let bin = env!("CARGO_BIN_EXE_xpx");
+    let tmp = std::env::temp_dir().join(format!("xpx-refs-project-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("src")).expect("create src");
+    fs::create_dir_all(tmp.join("other")).expect("create other");
+    fs::create_dir_all(tmp.join("papers/webel2025study")).expect("create webel2025study");
+    fs::create_dir_all(tmp.join("papers/kim2025short")).expect("create kim2025short");
+    fs::create_dir_all(tmp.join("papers/Webel2025Upper")).expect("create upper");
+    fs::write(tmp.join("papers/smith2025file.txt"), "not a dir").expect("write file");
+
+    fs::write(
+        tmp.join("pyproject.toml"),
+        r#"[tool.xpx]
+select = ["python/source-derived-name"]
+format = "json"
+
+[tool.xpx.references]
+name-paths = ["src"]
+surname-directory = "papers"
+title-acronym-paths = ["src/refs.py"]
+surname-reference-paths = ["src/refs.py"]
+allowed-names = ["distortion"]
+"#,
+    )
+    .expect("write pyproject.toml");
+
+    // Reference docstring lives in `src/refs.py` (a different file from the single checked target!).
+    fs::write(
+        tmp.join("src/refs.py"),
+        r#""""Model notes.
+
+References
+----------
+.. [1] Müller, A., & Lee, B. (2019). "MSTL: A Seasonal-Trend
+   Decomposition Algorithm."
+   Journal of Forecasting, 10(2), 1-20.
+.. [2] Distortion, X. (2020). "Forecasting: Principles and Practice."
+"""
+"#,
+    )
+    .expect("write src/refs.py");
+
+    // Target file `src/model.py` uses words derived from `papers/webel2025study` and `src/refs.py`.
+    let target = tmp.join("src/model.py");
+    fs::write(
+        &target,
+        r#"from typing import Literal
+
+def webel_step(mstl_window: int, muller_alpha: float) -> Literal["webbing", "distortion"]:
+    kim_ok = 1
+    journal_ok = 2
+    forecasting_ok = 3
+    distortion_ok = 4
+    return "distortion"
+"#,
+    )
+    .expect("write src/model.py");
+
+    // File outside `name-paths` should stay silent even when checked directly.
+    let outside = tmp.join("other/scratch.py");
+    fs::write(&outside, "def webel_step():\n    pass\n").expect("write outside");
+
+    // Check ONLY the single file `src/model.py`: project-wide collection still discovers `webel`,
+    // `mstl`, and `muller` from `papers/` and `src/refs.py`!
+    let single = Command::new(bin)
+        .args(["check"])
+        .arg(&target)
+        .output()
+        .expect("run single-file check");
+    assert_eq!(single.status.code(), Some(1));
+    let items: serde_json::Value = serde_json::from_slice(&single.stdout).expect("valid json");
+    let arr = items.as_array().expect("json array");
+    assert_eq!(
+        arr.len(),
+        3,
+        "expected webel_step, mstl_window, muller_alpha: {items}"
+    );
+    assert!(
+        arr.iter()
+            .all(|v| v["rule"] == "python/source-derived-name")
+    );
+    assert!(arr.iter().all(|v| v["line"] == 3));
+
+    // Outside `name-paths` stays silent.
+    let outside_out = Command::new(bin)
+        .args(["check"])
+        .arg(&outside)
+        .output()
+        .expect("run outside check");
+    assert_eq!(outside_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&outside_out.stdout).trim(), "[]");
+
+    // `--no-config` keeps `python/source-derived-name` silent.
+    let no_cfg = Command::new(bin)
+        .args([
+            "check",
+            "--no-config",
+            "--select",
+            "python/source-derived-name",
+            "--format",
+            "json",
+        ])
+        .arg(&target)
+        .output()
+        .expect("run unconfigured check");
+    assert_eq!(no_cfg.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&no_cfg.stdout).trim(), "[]");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
