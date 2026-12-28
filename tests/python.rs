@@ -1232,3 +1232,55 @@ fn toml_without_tomllib() {
         assert_eq!(marked(rule, ok), [""; 0], "{ok}");
     }
 }
+
+#[test]
+fn strptime_without_fromisoformat() {
+    let rule = "strptime-without-fromisoformat";
+    // Variant 0: module-qualified .date()
+    assert_eq!(
+        fixed(
+            rule,
+            "import datetime as dt\n\ndef f(text: str):\n    return dt.datetime.strptime(text, \"%Y-%m-%d\").date()\n"
+        ),
+        "import datetime as dt\n\ndef f(text: str):\n    return dt.date.fromisoformat(text)\n"
+    );
+    // Variant 1: bare datetime with `date` imported from `datetime`
+    assert_eq!(
+        fixed(
+            rule,
+            "from datetime import date, datetime\n\ndef trading_day(text: str) -> date:\n    return datetime.strptime(text, \"%Y-%m-%d\").date()\n"
+        ),
+        "from datetime import date, datetime\n\ndef trading_day(text: str) -> date:\n    return date.fromisoformat(text)\n"
+    );
+    // Variant 2: bare datetime without `date` imported (even with `.date()`!)
+    assert_eq!(
+        fixed(
+            rule,
+            "from datetime import datetime\n\ndef f(text: str):\n    return datetime.strptime(text, \"%Y-%m-%d\").date()\n"
+        ),
+        "from datetime import datetime\n\ndef f(text: str):\n    return datetime.fromisoformat(text).date()\n"
+    );
+    // Variant 2 & 3: full ISO datetime formats with T/space, .%f, %z
+    assert_eq!(
+        fixed(
+            rule,
+            "from datetime import datetime\ndatetime.strptime(s, \"%Y-%m-%dT%H:%M:%S.%f%z\")\n"
+        ),
+        "from datetime import datetime\ndatetime.fromisoformat(s)\n"
+    );
+    assert_eq!(
+        fixed(
+            rule,
+            "import datetime\ndatetime.datetime.strptime(s, \"%Y-%m-%d %H:%M:%S\")\n"
+        ),
+        "import datetime\ndatetime.datetime.fromisoformat(s)\n"
+    );
+    // Non-ISO formats and dynamic format strings are ignored.
+    for ok in [
+        "datetime.strptime(text, \"%d-%m-%Y\").date()\n",
+        "datetime.strptime(text, \"%Y/%m/%d\")\n",
+        "datetime.strptime(text, fmt)\n",
+    ] {
+        assert_eq!(marked(rule, ok), [""; 0], "{ok}");
+    }
+}

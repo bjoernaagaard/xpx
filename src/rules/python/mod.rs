@@ -28,6 +28,7 @@ pub mod orjson_loads_decoded;
 pub mod parameter_alias;
 pub mod pass_through_function;
 pub mod record_without_namedtuple;
+pub mod strptime_without_fromisoformat;
 pub mod test_rerun;
 pub mod test_skip;
 pub mod test_suppressed_health_check;
@@ -76,6 +77,7 @@ pub const RULES: &[&RuleMeta] = &[
     &parameter_alias::RULE,
     &pass_through_function::RULE,
     &record_without_namedtuple::RULE,
+    &strptime_without_fromisoformat::RULE,
     &test_rerun::RULE,
     &test_skip::RULE,
     &test_suppressed_health_check::RULE,
@@ -311,6 +313,12 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 && checker.is_rule_enabled(&front_insert_in_loop::RULE) =>
         {
             front_insert_in_loop::check(checker, call, a);
+        }
+        Expr::Attribute(a)
+            if matches!(a.attr.as_str(), "date" | "strptime")
+                && checker.is_rule_enabled(&strptime_without_fromisoformat::RULE) =>
+        {
+            strptime_without_fromisoformat::check(checker, call, a);
         }
         _ => {}
     }
