@@ -1,4 +1,5 @@
 pub mod constraint_unit_mismatch;
+pub mod non_dcp_problem;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::{BindingKind, ScopeKind};
@@ -6,7 +7,7 @@ use ruff_python_semantic::{BindingKind, ScopeKind};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&constraint_unit_mismatch::RULE];
+pub const RULES: &[&RuleMeta] = &[&constraint_unit_mismatch::RULE, &non_dcp_problem::RULE];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -22,6 +23,10 @@ pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if is_cvxpy_symbol(checker, &call.func, "Problem") {
         constraint_unit_mismatch::check_problem_call(checker, call);
+    } else if let Expr::Attribute(attr) = call.func.as_ref()
+        && attr.attr.as_str() == "solve"
+    {
+        non_dcp_problem::check_solve_call(checker, call);
     }
 }
 

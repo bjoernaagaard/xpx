@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use xpx::diagnostic::apply_fixes;
 use xpx::registry::RuleSet;
 
 fn cvxpy_rules(id: &str) -> RuleSet {
@@ -35,4 +36,55 @@ def cases():
         .map(|d| d.location.line.get())
         .collect();
     assert_eq!(lines, vec![12, 13]);
+}
+
+#[test]
+fn non_dcp_problem_detects_violations_and_skips_qcp_gp() {
+    let source = "\
+import cvxpy as cp
+
+def bad_sqrt_square():
+    x = cp.Variable()
+    prob = cp.Problem(cp.Minimize(cp.sqrt(cp.square(x))))
+    prob.solve()
+
+def bad_maximize_convex():
+    x = cp.Variable()
+    cp.Problem(cp.Maximize(cp.square(x))).solve()
+
+def bad_constraint_ineq():
+    x = cp.Variable()
+    cp.Problem(cp.Minimize(x), [cp.sqrt(x) <= 1]).solve()
+
+def bad_constraint_eq():
+    x = cp.Variable()
+    cp.Problem(cp.Minimize(x), [cp.square(x) == 1]).solve()
+
+def good_qcp():
+    x = cp.Variable()
+    prob = cp.Problem(cp.Minimize(cp.sqrt(cp.square(x))))
+    prob.solve(qcp=True)
+
+def good_gp():
+    x = cp.Variable(pos=True)
+    prob = cp.Problem(cp.Minimize(cp.sqrt(cp.square(x))))
+    prob.solve(gp=True)
+
+def good_dcp():
+    x = cp.Variable()
+    cp.Problem(cp.Minimize(cp.square(x)), [cp.square(x) <= 1, cp.sqrt(x) >= 1]).solve()
+";
+    let rule_set = cvxpy_rules("cvxpy/non-dcp-problem");
+    let res = xpx::check_source(source, Path::new("dcp.py"), &rule_set);
+    assert!(res.syntax_error.is_none());
+    let lines: Vec<usize> = res
+        .diagnostics
+        .iter()
+        .map(|d| d.location.line.get())
+        .collect();
+    assert_eq!(lines, vec![5, 10, 14, 18]);
+
+    let (fixed, count) = apply_fixes(source, &res.diagnostics, true);
+    assert_eq!(count, 1);
+    assert!(fixed.contains("cp.Minimize(cp.abs(x))"));
 }
