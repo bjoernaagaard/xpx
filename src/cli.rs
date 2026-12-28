@@ -1,11 +1,14 @@
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write as _};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
+
+use crate::rule_docs::{self, RuleExample};
 
 pub use xpx::config::FailOn;
 use xpx::config::{Config, TypeCheckMode, parse_python_version};
@@ -158,6 +161,10 @@ pub struct CheckArgs {
     #[arg(long, value_enum, default_value_t = TypeCheckMode::Auto)]
     pub type_check: TypeCheckMode,
 
+    /// Maximum number of worker threads (defaults to `RAYON_NUM_THREADS` or available CPU count)
+    #[arg(short = 'j', long, value_name = "N")]
+    pub jobs: Option<NonZeroUsize>,
+
     #[command(flatten)]
     pub config: ConfigArgs,
 }
@@ -209,6 +216,15 @@ impl RuleInfo {
             summary: rule.summary,
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+struct RuleDetail {
+    #[serde(flatten)]
+    info: RuleInfo,
+    fix_advice: &'static str,
+    explanation: &'static str,
+    examples: &'static [RuleExample],
 }
 
 const fn fix_safety_str(safety: FixSafety) -> &'static str {
@@ -578,10 +594,21 @@ pub fn run(cli: &Cli) -> Result<ExitCode> {
     }
 }
 
+fn configure_rayon_jobs(jobs: Option<NonZeroUsize>) -> Result<()> {
+    if let Some(num_threads) = jobs {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads.get())
+            .build_global()
+            .map_err(|err| anyhow!("failed to configure `--jobs {num_threads}`: {err}"))?;
+    }
+    Ok(())
+}
+
 pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
     let input = resolve_input_mode(args)?;
     let config = load_config(args, input)?;
     let resolved = resolve_check(args, input, config)?;
+    configure_rayon_jobs(args.jobs)?;
     let stdin_fix = matches!(input, InputMode::Stdin(_)) && args.fix.fix;
     let (summary, stdin_fixed_source) = match input {
         InputMode::DefaultCwd => (
@@ -737,6 +764,7 @@ fn run_rule(args: &RuleArgs) -> Result<ExitCode> {
     };
 
     let info = RuleInfo::from_meta(rule);
+    let doc = rule_docs::lookup(rule.id);
     let out = match args.format {
         RulesFormat::Text => {
             let mut buf = String::new();
@@ -748,10 +776,17 @@ fn run_rule(args: &RuleArgs) -> Result<ExitCode> {
             let _ = writeln!(buf, "tier:           {}", rule_tier_str(info.tier));
             let _ = writeln!(buf, "requires-types: {}", info.requires_types);
             let _ = writeln!(buf, "summary:        {}", info.summary);
+            rule_docs::append_terminal_sections(&mut buf, info.fix_safety, doc);
             buf
         }
         RulesFormat::Json => {
-            let mut json = serde_json::to_string_pretty(&info)?;
+            let detail = RuleDetail {
+                fix_advice: rule_docs::fix_advice(info.fix_safety),
+                explanation: doc.map_or("", |entry| entry.explanation.as_str()),
+                examples: doc.map_or(&[], |entry| entry.examples.as_slice()),
+                info,
+            };
+            let mut json = serde_json::to_string_pretty(&detail)?;
             json.push('\n');
             json
         }
@@ -1061,5 +1096,27 @@ python-version = "3.11"
         assert!(!diff_res.options.fix);
         assert!(diff_res.options.unsafe_fixes);
         assert!(!diff_res.options.capture_sources);
+    }
+
+    #[test]
+    fn jobs_flag_parsing_validates_positive_integers() {
+        let omitted = parse_check(&[]).expect("default check parses");
+        assert_eq!(omitted.jobs, None);
+
+        let long_jobs = parse_check(&["--jobs", "4"]).expect("--jobs 4 parses");
+        assert_eq!(long_jobs.jobs, NonZeroUsize::new(4));
+
+        let short_jobs = parse_check(&["-j", "1"]).expect("-j 1 parses");
+        assert_eq!(short_jobs.jobs, NonZeroUsize::new(1));
+
+        for invalid in [
+            ["--jobs", "0"],
+            ["-j", "0"],
+            ["--jobs", "-1"],
+            ["--jobs", "abc"],
+        ] {
+            let err = parse_check(&invalid).expect_err("invalid --jobs must fail");
+            assert_eq!(err.exit_code(), i32::from(EXIT_ERROR), "{invalid:?}");
+        }
     }
 }
