@@ -33,6 +33,7 @@ mod solve_in_loop;
 mod sparse_inv_then_multiply;
 mod sparse_matrix_api;
 mod special_complement;
+mod stats_in_column_loop;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
@@ -77,6 +78,7 @@ pub const RULES: &[&RuleMeta] = &[
     &sparse_inv_then_multiply::RULE,
     &sparse_matrix_api::RULE,
     &special_complement::RULE,
+    &stats_in_column_loop::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -291,6 +293,15 @@ fn numpy_namespace(
     checker: &Checker<'_>,
     offset: TextSize,
 ) -> Option<(&'static str, Option<Edit>)> {
+    module_namespace(checker, offset, "numpy", "np")
+}
+
+fn module_namespace(
+    checker: &Checker<'_>,
+    offset: TextSize,
+    module: &'static str,
+    alias: &'static str,
+) -> Option<(&'static str, Option<Edit>)> {
     let semantic = checker.semantic();
     if semantic
         .current_scopes()
@@ -316,7 +327,7 @@ fn numpy_namespace(
         semantic.current_scope().kind,
         ruff_python_semantic::ScopeKind::Class(_)
     );
-    let is_numpy = |name: &str| {
+    let is_module = |name: &str| {
         let Some(id) = semantic.lookup_symbol(name).binding_id() else {
             return false;
         };
@@ -332,15 +343,15 @@ fn numpy_namespace(
                     .is_some_and(|stmt| is_unconditional_in_scope(scope, stmt))
                 && binding
                     .as_any_import()
-                    .is_some_and(|import| import.qualified_name().segments() == ["numpy"])
+                    .is_some_and(|import| import.qualified_name().segments() == [module])
         })
     };
-    if let Some(name) = ["np", "numpy"].into_iter().find(|name| is_numpy(name)) {
+    if let Some(name) = [alias, module].into_iter().find(|name| is_module(name)) {
         return Some((name, None));
     }
     semantic
-        .is_available("np")
-        .then(|| ("np", ensure_import(checker, "numpy", Some("np"))))
+        .is_available(alias)
+        .then(|| (alias, ensure_import(checker, module, Some(alias))))
 }
 
 // The spec matches only plain, single-token strings without prefixes or escapes.
@@ -443,6 +454,12 @@ fn check_scipy_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         solve_in_loop::check(checker, call, path);
     }
     let [module, member] = path else { return };
+    if *module == "stats"
+        && checker.in_loop()
+        && checker.is_rule_enabled(&stats_in_column_loop::RULE)
+    {
+        stats_in_column_loop::check(checker, call, member);
+    }
     if checker.is_rule_enabled(&deprecated_argument::RULE) {
         deprecated_argument::check(checker, call, module, member);
     }

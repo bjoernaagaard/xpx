@@ -1848,3 +1848,39 @@ from scipy.special import erf
     assert_eq!(hits.len(), 1);
     assert!(hits[0].fix.is_none());
 }
+
+#[test]
+fn column_loop_batches_only_complete_columns() {
+    scipy_rewrite(
+        "stats-in-column-loop",
+        "import pandas as pd\nfrom scipy.stats import ttest_ind",
+        "pvalues = {col: ttest_ind(a[col], b[col]).pvalue for col in features}",
+        "pvalues = pd.Series(ttest_ind(a[features], b[features], axis=0, nan_policy=\"omit\").pvalue, index=features)",
+    );
+    scipy_rewrite(
+        "stats-in-column-loop",
+        "from scipy import stats",
+        "[stats.pearsonr(X[:, j], y).statistic for j in range(X.shape[1])]",
+        "list(stats.pearsonr(X, y[:, None], axis=0).statistic)",
+    );
+    scipy_rewrite(
+        "stats-in-column-loop",
+        "from scipy.stats import spearmanr",
+        "{c: spearmanr(df[c], y).statistic for c in features}",
+        "df[features].corrwith(y, method=\"spearman\")",
+    );
+    let source = "
+import scipy.stats as s
+[s.skew(df[col]) for col in df.columns]
+[s.ttest_rel(a[col], b[col]).pvalue for col in predictors if good(col)]
+[s.sem(df.iloc[:, j]) for j, name in enumerate(keys)]
+sum(s.moment(a[c].values) for c in VarNames)
+[s.pearsonr(y[i], p[i]) for _, i in folds]
+[s.pearsonr(y[i], p[i]) for i in rows]
+[s.somersd(X[:, j], y) for j in indices]
+[s.skew(X[:, j]) for k in indices]
+";
+    let hits = scipy_rule("stats-in-column-loop", source);
+    assert_eq!(hits.len(), 4);
+    assert!(hits.iter().all(|d| d.fix.is_none()));
+}
