@@ -602,3 +602,98 @@ with self.assertWarns(UserWarning):
 ";
     assert_silent("arch-unknown-option", source);
 }
+
+#[test]
+fn ignored_arguments_are_dropped() {
+    // The spec rewrites by dropping the argument, where its example picks another model.
+    let source = "\
+from arch import arch_model
+from arch.unitroot import ADF
+ar = arch_model(returns, lags=2)
+with_regressors = arch_model(returns, x=x, vol=\"garch\", p=1, q=1)
+positional = arch_model(returns, x, vol=\"garch\")
+arch3 = arch_model(returns, vol=\"arch\", q=3)
+adf = ADF(prices, lags=4, method=\"bic\")
+paths = res.forecast(horizon=5, method=\"simulation\", random_state=np.random.RandomState(0))
+";
+    assert_eq!(
+        fixed("arch-ignored-argument", source),
+        "\
+from arch import arch_model
+from arch.unitroot import ADF
+ar = arch_model(returns)
+with_regressors = arch_model(returns, vol=\"garch\", p=1, q=1)
+positional = arch_model(returns, None, vol=\"garch\")
+arch3 = arch_model(returns, vol=\"arch\")
+adf = ADF(prices, lags=4)
+paths = res.forecast(horizon=5, method=\"simulation\")
+"
+    );
+}
+
+#[test]
+fn each_ignored_argument_needs_its_model() {
+    let rule = "arch-ignored-argument";
+    let header = "\
+import pytest
+from arch import arch_model
+from arch.unitroot import ADF, DFGLS, KPSS
+";
+    let check = |line: &str| {
+        let source = format!("{header}{line}\n");
+        marked(rule, &source)
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        check("arch_model(y, vol='HARCH', o=1, q=2, power=1)"),
+        ["o=1", "q=2", "power=1"]
+    );
+    assert_eq!(
+        check("arch_model(y, vol='ngarch', o=1, power=1.0)"),
+        ["power=1.0"]
+    );
+    assert_eq!(
+        check("arch_model(y, vol='figarch', o=1, power=1.0)"),
+        ["o=1"]
+    );
+    assert_eq!(
+        check("arch_model(y, mean='LS', x=x, lags=[1, 5])"),
+        ["lags=[1, 5]"]
+    );
+    assert_eq!(
+        check("arch_model(y, mean='har', x=x, lags=[1, 5])"),
+        ["x=x"]
+    );
+    assert_eq!(
+        check("DFGLS(y, 4, method='aic', max_lags=9)"),
+        ["method='aic'", "max_lags=9"]
+    );
+    assert_eq!(
+        check("anything.forecast(method='BOOTSTRAP', rng=r)"),
+        ["rng=r"]
+    );
+    assert_eq!(
+        check("with pytest.raises(TypeError):\n    ADF(y, 4, method='aic', max_lags=2.5)"),
+        ["method='aic'"]
+    );
+    for silent in [
+        "arch_model(y, x, 'ar', lags=2)",
+        "arch_model(y, lags=2, **options)",
+        "arch_model(*args, lags=2)",
+        "arch_model(y, None)",
+        "arch_model(y, mean=mean, x=x, lags=2)",
+        "arch_model(y, vol='arch', q=0, o=0, power=2)",
+        "arch_model(y, vol=vol, power=1.0)",
+        "ADF(y, lags=None, method='aic')",
+        "ADF(y, lags=4, method=None)",
+        "KPSS(y, lags=4, method='aic')",
+        "res.forecast(method='simulation', random_state=None)",
+        "res.forecast(method='simulation', random_state=s, rng=r)",
+        "res.forecast(method='analytic', random_state=s)",
+        "vol.forecast(p, r, b, v, method='simulation', random_state=s)",
+    ] {
+        assert_eq!(check(silent), [""; 0], "{silent}");
+    }
+}
