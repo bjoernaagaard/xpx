@@ -25,6 +25,7 @@ mod pandas_output_sparse;
 mod pinball_linprog;
 mod pipeline_fit_params;
 mod pipeline_step_form;
+mod predict_and_predict_proba;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -59,6 +60,7 @@ pub const RULES: &[&RuleMeta] = &[
     &pinball_linprog::RULE,
     &pipeline_fit_params::RULE,
     &pipeline_step_form::RULE,
+    &predict_and_predict_proba::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -132,15 +134,12 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if checker.is_rule_enabled(&pipeline_step_form::RULE) {
-        pipeline_step_form::check(checker, call);
+    if let Expr::Attribute(method) = &*call.func {
+        check_estimator_method(checker, call, method);
     }
 
-    if checker.is_rule_enabled(&pipeline_fit_params::RULE)
-        && method(call) == Some("fit")
-        && !call.arguments.keywords.is_empty()
-    {
-        pipeline_fit_params::check(checker, call);
+    if checker.is_rule_enabled(&pipeline_step_form::RULE) {
+        pipeline_step_form::check(checker, call);
     }
 
     if checker.is_rule_enabled(&pinball_linprog::RULE)
@@ -189,16 +188,6 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         fit_params_keyword::check(checker, call);
     }
 
-    if checker.is_rule_enabled(&fit_on_test::RULE)
-        && let Expr::Attribute(method) = &*call.func
-        && matches!(
-            method.attr.as_str(),
-            "fit" | "partial_fit" | "fit_transform"
-        )
-    {
-        fit_on_test::check(checker, call, method);
-    }
-
     if checker.is_rule_enabled(&fit_before_split::RULE) {
         fit_before_split::check(checker, call);
     }
@@ -207,13 +196,6 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         && member(checker, &call.func, "model_selection") == Some("cross_val_score")
     {
         cross_val_score_per_metric::check(checker, call);
-    }
-
-    if checker.is_rule_enabled(&cross_val_on_fitted_data::RULE)
-        && let Expr::Attribute(method) = &*call.func
-        && matches!(method.attr.as_str(), "fit_transform" | "fit_resample")
-    {
-        cross_val_on_fitted_data::check(checker, call, method);
     }
 
     if checker.is_rule_enabled(&column_transformer_removed::RULE) {
@@ -228,6 +210,40 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         && matches!(&*call.func, Expr::Attribute(a) if a.attr.as_str() == "array_split")
     {
         array_split_rolling_origin::check(checker, call);
+    }
+}
+
+fn check_estimator_method<'a>(
+    checker: &mut Checker<'a>,
+    call: &'a ExprCall,
+    method: &'a ExprAttribute,
+) {
+    if checker.is_rule_enabled(&predict_and_predict_proba::RULE)
+        && method.attr.as_str() == "predict"
+    {
+        predict_and_predict_proba::check(checker, call);
+    }
+
+    if checker.is_rule_enabled(&pipeline_fit_params::RULE)
+        && method.attr.as_str() == "fit"
+        && !call.arguments.keywords.is_empty()
+    {
+        pipeline_fit_params::check(checker, call);
+    }
+
+    if checker.is_rule_enabled(&fit_on_test::RULE)
+        && matches!(
+            method.attr.as_str(),
+            "fit" | "partial_fit" | "fit_transform"
+        )
+    {
+        fit_on_test::check(checker, call, method);
+    }
+
+    if checker.is_rule_enabled(&cross_val_on_fitted_data::RULE)
+        && matches!(method.attr.as_str(), "fit_transform" | "fit_resample")
+    {
+        cross_val_on_fitted_data::check(checker, call, method);
     }
 }
 

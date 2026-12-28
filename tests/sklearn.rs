@@ -861,3 +861,39 @@ pipe = Pipeline([('smote', SMOTE()), ('model', LogisticRegression())])
 ";
     assert_eq!(marked(rule, other), [""; 0]);
 }
+
+#[test]
+fn reuse_only_an_immediately_saved_probability_matrix() {
+    let rule = "predict-and-predict-proba";
+    let source = "
+from sklearn.ensemble import RandomForestClassifier, BaggingClassifier as Bag
+forest = RandomForestClassifier(random_state=0).fit(X_train, y_train)
+y_pred = forest.predict(X_test)
+y_score = forest.predict_proba(X_test)[:, 1]
+bag = Bag()
+proba = bag.predict_proba(X)
+labels = bag.predict(X)
+other = bag.predict(Y)
+_ = bag.predict_proba(Z)
+more = bag.predict(Z)
+def shadowed(forest):
+    p = forest.predict_proba(X)
+    labels = forest.predict(X)
+";
+    assert_eq!(
+        marked(rule, source),
+        ["forest.predict(X_test)", "bag.predict(X)", "bag.predict(Z)"]
+    );
+    assert_eq!(
+        fixed(rule, source),
+        source.replace("bag.predict(X)", "bag.classes_[proba.argmax(axis=1)]")
+    );
+    let after = "
+from sklearn.ensemble import RandomForestClassifier
+forest = RandomForestClassifier(random_state=0).fit(X_train, y_train)
+proba = forest.predict_proba(X_test)
+y_pred = forest.classes_[proba.argmax(axis=1)]
+y_score = proba[:, 1]
+";
+    assert_eq!(marked(rule, after), [""; 0]);
+}
