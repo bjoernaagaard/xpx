@@ -213,8 +213,9 @@ pub fn has_only_dead_star_imports(checker: &Checker<'_>) -> bool {
 /// rebound, mixed across `SubmoduleImport` and direct `Import` kinds, non-NFKC normalized,
 /// subject to class-scope `_...__...` mangling/dunder/cell collisions, declared `global`,
 /// shadowed by an unbound local/module binding (`x: T`, `del x`, `del (x, ...)`, `except ... as x`)
-/// or PEP 695 type parameter, conflicted with a concurrent `python/import-alias` rename, or
-/// declared after `offset`, or when an inserted/extended import edit would land after `offset`.
+/// or PEP 695 type parameter, conflicted with a concurrent rename rule (`python/import-alias`,
+/// `numpy/numpy-import-alias`, or `python/module-private-name`), or declared after `offset`, or
+/// when an inserted/extended import edit would land after `offset`.
 #[must_use]
 pub fn resolve_or_import<'a>(
     checker: &Checker<'_>,
@@ -245,6 +246,7 @@ pub fn resolve_or_import<'a>(
             }
             if allow_bare
                 && !module.contains('.')
+                && !alias_will_be_renamed(checker, module, alias, module)
                 && is_valid_import_binding(
                     checker,
                     module,
@@ -597,16 +599,36 @@ fn is_shadowed_by_unbound_binding(
     false
 }
 
-/// Returns `(target_name, import_stmt_range)` if `head` is an alias binding that an enabled
-/// alias-rename rule (`numpy/numpy-import-alias` or `python/import-alias`) is eligible to rename
-/// before token-level conflict checks.
+fn find_alias_imported_range(
+    checker: &Checker<'_>,
+    binding: &ruff_python_semantic::Binding<'_>,
+) -> Option<TextRange> {
+    let stmt = binding.statement(checker.semantic())?;
+    let names = match stmt {
+        Stmt::Import(i) => &i.names,
+        Stmt::ImportFrom(i) => &i.names,
+        _ => return None,
+    };
+    let alias = names
+        .iter()
+        .find(|a| a.asname.as_ref().map(Ranged::range) == Some(binding.range()))?;
+    let suffix = TextRange::new(alias.name.end(), alias.end());
+    if checker.indexer().comment_ranges().intersects(suffix) {
+        return None;
+    }
+    Some(alias.name.range())
+}
+
+/// Returns `(target_name, imported_name_range, is_numpy_rule)` if `head` is an alias binding that
+/// an enabled alias-rename rule (`numpy/numpy-import-alias` or `python/import-alias`) is eligible
+/// to rename before token-level conflict checks.
 fn alias_rename_target<'a>(
     checker: &'a Checker<'_>,
     id: ruff_python_semantic::BindingId,
     module: &'a str,
-    alias: &str,
+    alias: Option<&str>,
     head: &str,
-) -> Option<(&'a str, Option<TextRange>)> {
+) -> Option<(&'a str, Option<TextRange>, bool)> {
     let semantic = checker.semantic();
     let binding = semantic.binding(id);
     if !binding.is_alias() {
@@ -623,9 +645,8 @@ fn alias_rename_target<'a>(
     {
         return None;
     }
-    if module == "numpy" {
+    if module == "numpy" && matches!(binding.kind, BindingKind::Import(_)) {
         if !checker.is_rule_enabled(&crate::rules::numpy::numpy_import_alias::RULE)
-            || !matches!(binding.kind, BindingKind::Import(_))
             || matches!(head, "np" | "xp")
             || semantic.bindings.iter_enumerated().any(|(other, other_b)| {
                 other != id
@@ -636,9 +657,11 @@ fn alias_rename_target<'a>(
         {
             return None;
         }
-        return Some(("np", None));
+        return Some(("np", None, true));
     }
-    if !checker.is_rule_enabled(&crate::rules::python::import_alias::RULE) || head == alias {
+    if !checker.is_rule_enabled(&crate::rules::python::import_alias::RULE)
+        || alias.is_some_and(|a| head == a)
+    {
         return None;
     }
     let target = match &binding.kind {
@@ -649,37 +672,39 @@ fn alias_rename_target<'a>(
     if target == head || semantic.has_builtin_binding(target) {
         return None;
     }
-    Some((target, binding.statement(semantic).map(Ranged::range)))
+    let imported_range = find_alias_imported_range(checker, binding)?;
+    Some((target, Some(imported_range), false))
 }
 
-fn alias_will_be_renamed(checker: &Checker<'_>, module: &str, alias: &str, head: &str) -> bool {
+/// Checks token-level conflict rules shared by `python/import-alias`, `numpy/numpy-import-alias`,
+/// and `python/module-private-name`.
+fn rename_tokens_allow(
+    checker: &Checker<'_>,
+    binding: &ruff_python_semantic::Binding<'_>,
+    old: &str,
+    target_name: &str,
+    imported_range: Option<TextRange>,
+    include_soft_keywords: bool,
+) -> bool {
     let semantic = checker.semantic();
-    let Some(id) = semantic.lookup_symbol(head).binding_id() else {
-        return false;
-    };
-    let Some((target_name, stmt_range)) = alias_rename_target(checker, id, module, alias, head)
-    else {
-        return false;
-    };
-    let binding = semantic.binding(id);
     if semantic.scopes[binding.scope].get(target_name).is_some() {
         return false;
     }
     let mut uses = 0usize;
     for token in checker.tokens() {
         match token.kind() {
-            kind if kind == TokenKind::Identifier || kind.is_soft_keyword() => {
+            kind if kind == TokenKind::Identifier
+                || (include_soft_keywords && kind.is_soft_keyword()) =>
+            {
                 let slice = checker.slice(token);
-                if slice == target_name
-                    && !stmt_range.is_some_and(|r| r.contains_range(token.range()))
-                {
+                if slice == target_name && Some(token.range()) != imported_range {
                     return false;
                 }
-                if slice == head {
+                if slice == old {
                     uses += 1;
                 }
             }
-            TokenKind::String if checker.slice(token).contains(head) => return false,
+            TokenKind::String if checker.slice(token).contains(old) => return false,
             TokenKind::FStringStart | TokenKind::TStringStart => return false,
             _ => {}
         }
@@ -687,8 +712,38 @@ fn alias_will_be_renamed(checker: &Checker<'_>, module: &str, alias: &str, head:
     uses == binding.references().count() + 1
 }
 
+fn alias_will_be_renamed_binding(
+    checker: &Checker<'_>,
+    id: ruff_python_semantic::BindingId,
+    module: &str,
+    alias: Option<&str>,
+    head: &str,
+) -> bool {
+    let Some((target_name, imported_range, is_numpy_rule)) =
+        alias_rename_target(checker, id, module, alias, head)
+    else {
+        return false;
+    };
+    let binding = checker.semantic().binding(id);
+    rename_tokens_allow(
+        checker,
+        binding,
+        head,
+        target_name,
+        imported_range,
+        !is_numpy_rule,
+    )
+}
+
+fn alias_will_be_renamed(checker: &Checker<'_>, module: &str, alias: &str, head: &str) -> bool {
+    let Some(id) = checker.semantic().lookup_symbol(head).binding_id() else {
+        return false;
+    };
+    alias_will_be_renamed_binding(checker, id, module, Some(alias), head)
+}
+
 /// Returns `true` when an enabled rename rule (`python/import-alias`, `numpy/numpy-import-alias`,
-/// or `python/module-private-name`) could introduce `bound_name` in a visible scope during the
+/// or `python/module-private-name`) can introduce `bound_name` in a visible scope during the
 /// same fix pass, shadowing or overwriting a newly inserted module-level import.
 fn shadowed_by_concurrent_rename(checker: &Checker<'_>, bound_name: &str) -> bool {
     let import_alias_on = checker.is_rule_enabled(&crate::rules::python::import_alias::RULE);
@@ -706,23 +761,45 @@ fn shadowed_by_concurrent_rename(checker: &Checker<'_>, bound_name: &str) -> boo
         }
         let is_module = matches!(scope.kind, ScopeKind::Module);
         let introduces_name = scope.bindings().any(|(alias_name, bid)| {
-            if is_module && private_name_on && alias_name.strip_prefix('_') == Some(bound_name) {
+            let binding = semantic.binding(bid);
+            if is_module
+                && private_name_on
+                && alias_name.strip_prefix('_') == Some(bound_name)
+                && matches!(
+                    binding.kind,
+                    BindingKind::FunctionDefinition(_)
+                        | BindingKind::ClassDefinition(_)
+                        | BindingKind::Assignment
+                        | BindingKind::Annotation
+                )
+                && rename_tokens_allow(checker, binding, alias_name, bound_name, None, true)
+            {
                 return true;
             }
-            let binding = semantic.binding(bid);
             if !binding.is_alias() {
                 return false;
             }
             match &binding.kind {
                 BindingKind::FromImport(fi) => {
-                    import_alias_on && fi.qualified_name().segments().last() == Some(&bound_name)
+                    import_alias_on
+                        && fi.qualified_name().segments().last() == Some(&bound_name)
+                        && alias_will_be_renamed_binding(checker, bid, "", None, alias_name)
                 }
                 BindingKind::Import(im) => {
                     let segs = im.qualified_name().segments();
-                    (import_alias_on && segs == [bound_name])
-                        || (numpy_alias_on
-                            && segs == ["numpy"]
-                            && !matches!(alias_name, "np" | "xp"))
+                    // At module scope, renaming `import numpy as onp` -> `import numpy as np`
+                    // binds the same `numpy` module; only function-local renames shadow it.
+                    let matches_numpy = !is_module
+                        && numpy_alias_on
+                        && segs == ["numpy"]
+                        && !matches!(alias_name, "np" | "xp")
+                        && alias_will_be_renamed_binding(checker, bid, "numpy", None, alias_name);
+                    let matches_import = import_alias_on
+                        && segs == [bound_name]
+                        && alias_will_be_renamed_binding(
+                            checker, bid, bound_name, None, alias_name,
+                        );
+                    matches_numpy || matches_import
                 }
                 _ => false,
             }
@@ -1582,6 +1659,62 @@ print(f())
         assert_eq!(applied_priv, 1, "{fixed_priv}");
         assert!(fixed_priv.contains("\nnp = 1\n"), "{fixed_priv}");
         assert!(!fixed_priv.contains("np.array"), "{fixed_priv}");
+
+        // 4. Module-level `import numpy as onp` (same module; Unsafe rename), `import numpy as _np`
+        // (imports are not renamed by `module-private-name`), and f-string-refused local renames
+        // must NOT block valid Safe SciPy fixes.
+        let module_onp_src = "\
+import scipy
+import numpy as onp
+
+y = scipy.array([1])
+z = onp.arange(3)
+";
+        let (fixed_onp, applied_onp) = apply_fixes(
+            module_onp_src,
+            &check_rules(
+                module_onp_src,
+                &["scipy/removed-in-scipy", "numpy/numpy-import-alias"],
+            ),
+            false,
+        );
+        assert_eq!(applied_onp, 1, "{fixed_onp}");
+        assert!(fixed_onp.contains("import numpy as np"), "{fixed_onp}");
+        assert!(fixed_onp.contains("y = np.array([1])"), "{fixed_onp}");
+
+        let import_private_np = "import scipy\nimport numpy as _np\nx = scipy.array([1])\n";
+        let (fixed_imp_priv, applied_imp_priv) = apply_fixes(
+            import_private_np,
+            &check_rules(
+                import_private_np,
+                &["scipy/removed-in-scipy", "python/module-private-name"],
+            ),
+            false,
+        );
+        assert_eq!(applied_imp_priv, 1, "{fixed_imp_priv}");
+        assert!(
+            fixed_imp_priv.contains("x = np.array([1])"),
+            "{fixed_imp_priv}"
+        );
+
+        let local_fstr_np = "\
+import scipy
+def f():
+    x = scipy.array([1])
+    import numpy as num
+    print(f\"{num}\")
+    return x
+";
+        let (fixed_lf, applied_lf) = apply_fixes(
+            local_fstr_np,
+            &check_rules(
+                local_fstr_np,
+                &["scipy/removed-in-scipy", "numpy/numpy-import-alias"],
+            ),
+            false,
+        );
+        assert_eq!(applied_lf, 1, "{fixed_lf}");
+        assert!(fixed_lf.contains("x = np.array([1])"), "{fixed_lf}");
     }
 
     #[test]
@@ -1591,18 +1724,21 @@ print(f())
         // 1. `pandas/tuple-slice-on-levels` preserves Safe-only fixes on `import pandas as p`
         // (it already isolates via IMPORT_ALIAS_ISOLATION_GROUP when unsafe fixes run).
         let safe_p_src = "import pandas as p\nx = df.loc[(\"a\", slice(None), 1), :]\n";
-        let diags_safe_p = check_rules(
+        let (fixed_safe_p, applied_safe_p) = apply_fixes(
             safe_p_src,
-            &["pandas/tuple-slice-on-levels", "python/import-alias"],
+            &check_rules(
+                safe_p_src,
+                &["pandas/tuple-slice-on-levels", "python/import-alias"],
+            ),
+            false,
         );
-        let (fixed_safe_p, applied_safe_p) = apply_fixes(safe_p_src, &diags_safe_p, false);
         assert_eq!(applied_safe_p, 1, "{fixed_safe_p}");
         assert!(
             fixed_safe_p.contains("p.IndexSlice[\"a\", :, 1]"),
             "{fixed_safe_p}"
         );
 
-        // 5. Dotted imports (`import plotly.express as pex`) and refused renames (`f"{p}"`) are
+        // 2. Dotted imports (`import plotly.express as pex`) and refused renames (`f"{p}"`) are
         // not renamed by `python/import-alias`, so fixes remain available.
         let dotted_pex = "\
 import pandas as pd
@@ -1610,76 +1746,83 @@ import matplotlib.pyplot as plt
 import plotly.express as pex
 chart = plt.scatter(df[\"a\"], df[\"b\"])
 ";
-        let diags_pex = check_rules(
+        let (fixed_pex, applied_pex) = apply_fixes(
             dotted_pex,
-            &["pandas/matplotlib-on-frame", "python/import-alias"],
+            &check_rules(
+                dotted_pex,
+                &["pandas/matplotlib-on-frame", "python/import-alias"],
+            ),
+            true,
         );
-        let (fixed_pex, applied_pex) = apply_fixes(dotted_pex, &diags_pex, true);
         assert_eq!(applied_pex, 1, "{fixed_pex}");
         assert!(fixed_pex.contains("pex.scatter("), "{fixed_pex}");
 
         let fstring_p =
             "import pandas as p\nimport numpy as np\nmsg = f\"{p}\"\nx = np.arange(10) == np.nan\n";
-        let diags_fstr = check_rules(
+        let (fixed_fstr, applied_fstr) = apply_fixes(
             fstring_p,
-            &["pandas/compare-to-missing", "python/import-alias"],
-        );
-        let (fixed_fstr, applied_fstr) = apply_fixes(fstring_p, &diags_fstr, true);
-        assert_eq!(applied_fstr, 1, "{fixed_fstr}");
-        assert!(fixed_fstr.contains("p.isna("), "{fixed_fstr}");
-
-        // 6. Active concurrent renames (`import pandas as p` -> `pandas`, `import numpy as num` ->
-        // `np`, `from pandas import isna as missing` -> `isna`) never leave undefined aliases.
-        let missing_src =
-            "from pandas import isna as missing\nimport numpy as np\nx = np.arange(10) == np.nan\n";
-        let diags_m = check_rules(
-            missing_src,
-            &["pandas/compare-to-missing", "python/import-alias"],
-        );
-        let (fixed_m, applied_m) = apply_fixes(missing_src, &diags_m, true);
-        assert_eq!(applied_m, 2, "{fixed_m}");
-        assert!(!fixed_m.contains("missing("), "{fixed_m}");
-        assert!(fixed_m.contains("pd.isna("), "{fixed_m}");
-
-        let p_src = "import pandas as p\nimport numpy as np\nx = np.arange(10) == np.nan\n";
-        let (after_p1, _) = apply_fixes(
-            p_src,
-            &check_rules(p_src, &["pandas/compare-to-missing", "python/import-alias"]),
-            true,
-        );
-        assert!(!after_p1.contains("p.isna("), "{after_p1}");
-        let (after_p2, _) = apply_fixes(
-            &after_p1,
             &check_rules(
-                &after_p1,
+                fstring_p,
                 &["pandas/compare-to-missing", "python/import-alias"],
             ),
             true,
         );
-        assert!(after_p2.contains("import pandas\n"), "{after_p2}");
-        assert!(after_p2.contains("pandas.isna("), "{after_p2}");
+        assert_eq!(applied_fstr, 1, "{fixed_fstr}");
+        assert!(fixed_fstr.contains("p.isna("), "{fixed_fstr}");
 
-        let num_src =
-            "import pandas as pd\nimport numpy as num\nimport math\ns = df[\"x\"].map(math.sqrt)\n";
-        let (after_n1, _) = apply_fixes(
-            num_src,
+        // 3. Active concurrent renames (`from pandas import isna as missing`, `import pandas as p`,
+        // `import numpy as num`, soft-keyword `import numpy as match`, and fullwidth
+        // `import ｎumpy as numpy`) never leave undefined aliases.
+        let missing_src =
+            "from pandas import isna as missing\nimport numpy as np\nx = np.arange(10) == np.nan\n";
+        let (fixed_m, applied_m) = apply_fixes(
+            missing_src,
             &check_rules(
-                num_src,
-                &["pandas/apply-math-function", "numpy/numpy-import-alias"],
+                missing_src,
+                &["pandas/compare-to-missing", "python/import-alias"],
             ),
             true,
         );
-        assert!(!after_n1.contains("num.sqrt("), "{after_n1}");
-        let (after_n2, _) = apply_fixes(
-            &after_n1,
-            &check_rules(
-                &after_n1,
-                &["pandas/apply-math-function", "numpy/numpy-import-alias"],
+        assert_eq!(applied_m, 2, "{fixed_m}");
+        assert!(!fixed_m.contains("missing("), "{fixed_m}");
+        assert!(fixed_m.contains("pd.isna("), "{fixed_m}");
+
+        let two_pass_cases: &[(&str, &[&str], bool, &str, &str)] = &[
+            (
+                "import pandas as p\nimport numpy as np\nx = np.arange(10) == np.nan\n",
+                &["pandas/compare-to-missing", "python/import-alias"],
+                true,
+                "p.isna(",
+                "pandas.isna(",
             ),
-            true,
-        );
-        assert!(after_n2.contains("import numpy as np\n"), "{after_n2}");
-        assert!(after_n2.contains("np.sqrt("), "{after_n2}");
+            (
+                "import pandas as pd\nimport numpy as num\nimport math\ns = df[\"x\"].map(math.sqrt)\n",
+                &["pandas/apply-math-function", "numpy/numpy-import-alias"],
+                true,
+                "num.sqrt(",
+                "np.sqrt(",
+            ),
+            (
+                "import pandas as pd\nimport numpy as match\nimport math\ndef f(df):\n    match len(df):\n        case _:\n            return df[\"x\"].map(math.sqrt)\n",
+                &["pandas/apply-math-function", "numpy/numpy-import-alias"],
+                true,
+                "match.sqrt(",
+                "np.sqrt(",
+            ),
+            (
+                "import scipy\ndef f():\n    import \u{ff4e}umpy as numpy\n    return scipy.array([1])\n",
+                &["scipy/removed-in-scipy", "numpy/numpy-import-alias"],
+                false,
+                "numpy.array(",
+                "return np.array([1])",
+            ),
+        ];
+        for &(src, rules, unsafe_fixes, forbidden_p1, expected_p2) in two_pass_cases {
+            let (after1, _) = apply_fixes(src, &check_rules(src, rules), unsafe_fixes);
+            assert!(!after1.contains(forbidden_p1), "{after1}");
+            let (after2, _) = apply_fixes(&after1, &check_rules(&after1, rules), unsafe_fixes);
+            assert!(after2.contains(expected_p2), "{after2}");
+        }
     }
 
     #[test]
