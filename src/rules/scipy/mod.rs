@@ -13,6 +13,7 @@ mod legacy_interpolate;
 mod legacy_odeint;
 mod legacy_optimize;
 mod legacy_signal;
+mod log_of_dist_method;
 mod numpy_reexports;
 mod private_modules;
 mod removed_in_scipy;
@@ -45,6 +46,7 @@ pub const RULES: &[&RuleMeta] = &[
     &legacy_odeint::RULE,
     &legacy_optimize::RULE,
     &legacy_signal::RULE,
+    &log_of_dist_method::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
 ];
@@ -91,6 +93,16 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     check_scipy_call(checker, call);
+    if let Expr::Attribute(attr) = &*call.func
+        && attr.attr.as_str() == "log"
+        && matches!(&*attr.value, Expr::Name(n) if matches!(n.id.as_str(), "np" | "numpy"))
+        && call.arguments.keywords.is_empty()
+        && let [Expr::Call(inner)] = &*call.arguments.args
+        && module_member(checker, &call.func, "numpy", "log")
+        && checker.is_rule_enabled(&log_of_dist_method::RULE)
+    {
+        log_of_dist_method::check(checker, call, inner);
+    }
     if matches!(&*call.func, Expr::Attribute(attr) if attr.attr.as_str() == "permuted")
         && checker.is_rule_enabled(&hand_rolled_permutation_test::RULE)
     {
@@ -407,4 +419,18 @@ fn keyword_value<'a>(checker: &Checker<'a>, kw: &ruff_python_ast::Keyword) -> &'
     )
     .unwrap_or_else(|| kw.value.range());
     checker.slice(range)
+}
+
+fn distribution_matches(
+    checker: &Checker<'_>,
+    receiver: &Expr,
+    measured: impl FnOnce(&str) -> bool,
+) -> bool {
+    let dist = match receiver {
+        Expr::Call(frozen) => &*frozen.func,
+        _ => receiver,
+    };
+    checker.semantic().resolve_qualified_name(dist).is_some_and(
+        |name| matches!(name.segments(), ["scipy", "stats", member] if measured(member)),
+    ) && checker.resolves_unambiguously_to_module(dist, "scipy")
 }

@@ -1343,3 +1343,22 @@ def local(s):
     assert_eq!(hits.len(), 3);
     assert!(hits.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn log_distribution_methods_use_separate_measured_lists() {
+    let imports = "import numpy as np\nfrom scipy import stats\nfrom scipy.stats import t";
+    for (before, after) in [
+        (
+            "ll = np.log(stats.norm.pdf(resid, scale=sigma)).sum()",
+            "ll = stats.norm.logpdf(resid, scale=sigma).sum()",
+        ),
+        ("np.log(t(3).cdf(x))", "t(3).logcdf(x)"),
+        ("np.log(stats.f.sf(x, a, b))", "stats.f.logsf(x, a, b)"),
+    ] {
+        scipy_rewrite("log-of-dist-method", imports, before, after);
+    }
+    let skipped = format!(
+        "{imports}\nnp.log(stats.binom.pmf(k,n,p))\nnp.log(stats.f.cdf(x,a,b))\nnp.log(stats.beta.sf(x,a,b))\ndef local(stats): return np.log(stats.norm.pdf(x))"
+    );
+    assert!(scipy_rule("log-of-dist-method", &skipped).is_empty());
+}
