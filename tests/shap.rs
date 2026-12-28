@@ -80,3 +80,35 @@ fn beeswarm_ax_with_plot_size() {
         ],
     );
 }
+
+#[test]
+fn explainer_background_from_test() {
+    let rule = "explainer-background-from-test";
+    assert_manual(
+        rule,
+        IMPORTS,
+        &[
+            "shap.TreeExplainer(model, X_test)",
+            "shap.Explainer(model, masker=x_holdout)",
+            "shap.KernelExplainer(model.predict, data=XTest)",
+            "shap.LinearExplainer(model, test_rows, link=link)",
+            "shap.PermutationExplainer(model, xtest_scaled)",
+            "shap.explainers.TreeExplainer(model=model, data=HOLDOUT)",
+        ],
+    );
+    assert_clean(
+        rule,
+        IMPORTS,
+        &[
+            "shap.TreeExplainer(model, X_train)",
+            "shap.TreeExplainer(model, shap.sample(X_test, 100))",
+            "shap.TreeExplainer(model, X_test_bg)",
+            "shap.TreeExplainer(model, train_test)",
+            "shap.TreeExplainer(model, latest)",
+            "shap.TreeExplainer(X_test)",
+            "shap.TreeExplainer(model, feature_names=X_test)",
+            "shap.DeepExplainer(model, X_test)",
+            "other.TreeExplainer(model, X_test)",
+        ],
+    );
+}

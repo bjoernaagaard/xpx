@@ -1,4 +1,5 @@
 mod beeswarm_ax_with_plot_size;
+mod explainer_background_from_test;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt};
@@ -7,7 +8,10 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&beeswarm_ax_with_plot_size::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &beeswarm_ax_with_plot_size::RULE,
+    &explainer_background_from_test::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -26,6 +30,17 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     };
     if member == "beeswarm" && checker.is_rule_enabled(&beeswarm_ax_with_plot_size::RULE) {
         beeswarm_ax_with_plot_size::check(checker, call);
+    }
+    if matches!(
+        member,
+        "Explainer"
+            | "KernelExplainer"
+            | "LinearExplainer"
+            | "PermutationExplainer"
+            | "TreeExplainer"
+    ) && checker.is_rule_enabled(&explainer_background_from_test::RULE)
+    {
+        explainer_background_from_test::check(checker, call);
     }
 }
 
