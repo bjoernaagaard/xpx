@@ -1557,3 +1557,28 @@ sum(gammaln(v) for v in x)
     assert_eq!(hits.len(), 4);
     assert!(hits.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn inverse_tails_keep_remaining_arguments_and_precedence() {
+    let imports = "from scipy import stats, special\nfrom scipy.special import ndtri";
+    for (before, after) in [
+        (
+            "crit = stats.norm.ppf(1 - alpha / 2)",
+            "crit = stats.norm.isf(alpha / 2)",
+        ),
+        (
+            "stats.t.ppf(1 - (p + q), 10, loc=mu)",
+            "stats.t.isf((p + q), 10, loc=mu)",
+        ),
+        ("stats.beta.isf(1 - p, a, b)", "stats.beta.ppf(p, a, b)"),
+        ("stats.f(a,b).isf(1.0 - 1e-07)", "stats.f(a,b).ppf(1e-07)"),
+        ("ndtri(1. - p) ** 2", "(-ndtri(p)) ** 2"),
+        ("special.ndtri(1 - 1E-20)", "(-special.ndtri(1E-20))"),
+    ] {
+        scipy_rewrite("ppf-of-complement", imports, before, after);
+    }
+    let source = format!(
+        "{imports}\nstats.norm.ppf(1 - 0.05)\nstats.f.ppf(1 - p, a,b)\nstats.pareto.isf(1 - p, x)\nstats.binom.ppf(1 - p,n,k)\nndtri(1 - 1e-6)"
+    );
+    assert!(scipy_rule("ppf-of-complement", &source).is_empty());
+}

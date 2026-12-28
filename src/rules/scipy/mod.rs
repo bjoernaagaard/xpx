@@ -21,6 +21,7 @@ mod minimize_unused_argument;
 mod normal_consistent_mad;
 mod numpy_reexports;
 mod per_value_scipy_call;
+mod ppf_of_complement;
 mod private_modules;
 mod removed_in_scipy;
 mod removed_keyword;
@@ -59,6 +60,7 @@ pub const RULES: &[&RuleMeta] = &[
     &minimize_unused_argument::RULE,
     &normal_consistent_mad::RULE,
     &per_value_scipy_call::RULE,
+    &ppf_of_complement::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
 ];
@@ -114,6 +116,11 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     check_scipy_call(checker, call);
+    if checker.is_rule_enabled(&ppf_of_complement::RULE)
+        && matches!(call.arguments.args.first(), Some(Expr::BinOp(_)))
+    {
+        ppf_of_complement::check(checker, call);
+    }
     if checker.in_loop() && checker.is_rule_enabled(&per_value_scipy_call::RULE) {
         per_value_scipy_call::check(checker, call);
     }
