@@ -152,7 +152,7 @@ impl Revision {
 
     pub(super) fn counts(
         &self,
-        targets: &Targets,
+        targets: &Targets<'_>,
         options: &CheckOptions,
         checked: &[Checked<'_>],
     ) -> Result<Counts> {
@@ -176,11 +176,7 @@ impl Revision {
                 continue;
             }
             consumed.insert(old);
-            if !file.valid()
-                || (old != path
-                    && !targets.discoverable(&targets.root.join(old), &targets.root, &prior.config)
-                    && targets.discoverable(&targets.root.join(path), &targets.root, &prior.config))
-            {
+            if !file.valid() || (old != path && !targets.rename_source(old, path, &prior.config)) {
                 continue;
             }
             // A clean tracked file under identical settings has exactly the same
@@ -193,7 +189,7 @@ impl Revision {
                     *counts.entry(entry.fingerprint.clone()).or_default() += 1;
                 }
             } else {
-                self.add_file(&targets.root, old, Some(file), &prior, &mut counts)?;
+                self.add_file(targets, old, Some(file), &prior, &mut counts)?;
             }
         }
         for old in self.changed.intersection(&self.tracked) {
@@ -201,7 +197,7 @@ impl Revision {
                 && !targets.files.contains(old)
                 && targets.includes(old, &prior.config)
             {
-                self.add_file(&targets.root, old, None, &prior, &mut counts)?;
+                self.add_file(targets, old, None, &prior, &mut counts)?;
             }
         }
         Ok(counts)
@@ -209,12 +205,13 @@ impl Revision {
 
     fn add_file(
         &self,
-        root: &Path,
+        targets: &Targets<'_>,
         old: &str,
         current: Option<&Checked<'_>>,
         options: &CheckOptions,
         counts: &mut Counts,
     ) -> Result<()> {
+        let root = &targets.root;
         // An unchanged name target may need re-evaluation under the old
         // reference corpus. Its bytes are already available locally.
         let source = if self.changed.contains(old) {
@@ -229,10 +226,12 @@ impl Revision {
         // Path-sensitive rules must see the same spelling on both sides.
         let original = root.join(old);
         let path = current.map_or(old, |file| file.relative.as_str());
-        let check_path = match current {
-            Some(file) if old == path => file.path,
-            Some(file) if file.path.is_relative() => original
-                .strip_prefix(std::env::current_dir()?)
+        let spelling = targets.historical_path(&original);
+        let check_path = match (current, spelling.as_deref()) {
+            (Some(file), _) if old == path => file.path,
+            (_, Some(path)) => path,
+            (Some(file), _) if file.path.is_relative() => original
+                .strip_prefix(absolute(Path::new("."))?)
                 .unwrap_or(&original),
             _ => &original,
         };
@@ -248,7 +247,7 @@ impl Revision {
 
     // Sibling docstrings can introduce a source-derived name in untouched code.
     // Seed a separate reference cache using the old corpus, even for narrow checks.
-    fn seed_references(&self, targets: &Targets, options: &CheckOptions) -> Result<()> {
+    fn seed_references(&self, targets: &Targets<'_>, options: &CheckOptions) -> Result<()> {
         let config = &options.config;
         let refs = config.references();
         let mut files = config.reference_python_files_map();

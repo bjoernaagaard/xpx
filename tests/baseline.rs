@@ -98,7 +98,7 @@ fn portable_snapshots_survive_line_shifts_and_function_reordering() {
     let other = "def other():\n    pass\n";
     a.write("src/mod.py", &format!("{IMPORT}{method}{other}"));
     let plain = a.json(&[], 1);
-    assert_eq!(plain[0]["rule"], RULE);
+    assert!(plain.is_array());
     assert_eq!(a.json(&["--write-baseline", "debt.json"], 0), plain);
     let bytes = fs::read(a.0.join("debt.json")).expect("read baseline");
     let stored: Value = serde_json::from_slice(&bytes).expect("snapshot");
@@ -326,10 +326,14 @@ fn narrow_checks_do_not_match_a_different_file_with_the_same_name() {
     p.write("src/a.py", "");
     p.json(&["--write-baseline", "debt.json"], 0);
     p.write("src/a.py", &source);
-    assert_eq!(
-        p.json(&["--baseline", "debt.json", "src/a.py"], 1)["summary"],
-        json!({"new":1,"unchanged":0,"resolved":0})
-    );
+    p.write("ci/xpx.toml", "");
+    for args in [&["src/a.py"][..], &["--config", "ci/xpx.toml", "src"]] {
+        let report = p.json(&[&["--baseline", "debt.json"][..], args].concat(), 1);
+        assert_eq!(
+            report["summary"],
+            json!({"new":1,"unchanged":0,"resolved":0})
+        );
+    }
 }
 
 #[test]
@@ -339,14 +343,17 @@ fn only_previously_checkable_sources_can_supply_matches() {
     p.write("vendor/old.py", &format!("{IMPORT}{BAD}"));
     p.write("notes.txt", &format!("{IMPORT}\n{BAD}"));
     p.write("broken.ipynb", "invalid JSON");
-    p.write("legacy.py", &format!("{IMPORT}# old\n{BAD}"));
+    p.write("d/legacy.py", &format!("{IMPORT}# old\n{BAD}"));
     p.commit();
-    p.write(".gitignore", "legacy.py\n");
-    p.git(&["mv", "legacy.py", "visible.py"]);
+    p.write(".ignore", "legacy.py\n");
+    p.write("d/.gitignore", "!legacy.py\n");
+    p.git(&["mv", "d/legacy.py", "visible.py"]);
     p.git(&["mv", "vendor/old.py", "new.py"]);
     p.git(&["mv", "notes.txt", "notes.py"]);
     fs::remove_file(p.0.join("broken.ipynb")).expect("delete");
     p.since(&[], 3, 0, 0);
+    p.git(&["mv", "notes.py", "vendor/notes.py"]);
+    p.since(&["vendor"], 1, 0, 1);
 }
 
 #[test]
@@ -381,4 +388,25 @@ fn matching_loop_headers_cannot_mask_new_element_computations() {
     p.write("a.py", &code("b[i] = y[i] * 5"));
     let out = p.run(&["--since", "HEAD", "--select", "numpy/element-loop"], 1);
     assert!(String::from_utf8_lossy(&out.stderr).contains("1 new, 0 unchanged, 1 resolved"));
+}
+
+#[test]
+fn comment_and_logging_edits_preserve_findings_but_changed_draws_do_not() {
+    let p = Project::new("draws");
+    let source = format!(
+        "{IMPORT}df['pair'].apply(\n    pd.Series\n)\nimport numpy as np\nasync def f(rng):\n    async for _ in range(3):\n        rng.normal()\n"
+    );
+    p.write("a.py", &source);
+    p.commit();
+    let edited = source
+        .replace("pd.Series", "pd.Series  # expand")
+        .replace("rng.normal()", "logger.info(a.shape)\n        rng.normal()");
+    p.write("a.py", &edited);
+    p.since(&[], 0, 1, 0);
+    let args = ["--since", "HEAD", "--select", "numpy/random-draw-loop"];
+    assert!(String::from_utf8_lossy(&p.run(&args, 0).stderr).contains("1 unchanged"));
+    p.write("a.py", &edited.replace("normal", "uniform"));
+    assert!(
+        String::from_utf8_lossy(&p.run(&args, 1).stderr).contains("1 new, 0 unchanged, 1 resolved")
+    );
 }

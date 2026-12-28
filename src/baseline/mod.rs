@@ -9,6 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -199,16 +200,45 @@ fn relative(root: &Path, path: &Path) -> Result<String> {
     })
 }
 
-struct Targets {
+// Match the walker's repository-wide filters once, including a linked
+// worktree's shared info/exclude. Portable baselines do not require Git.
+fn repository_ignores(root: &Path) -> Vec<Gitignore> {
+    let git = root.join(".git");
+    if !git.exists() {
+        return Vec::new();
+    }
+    let mut rules = vec![Gitignore::global().0];
+    let common = if git.is_file() {
+        fs::read_to_string(&git).ok().and_then(|line| {
+            let dir = root.join(line.lines().next()?.strip_prefix("gitdir: ")?);
+            let common = fs::read_to_string(dir.join("commondir")).ok()?;
+            Some(dir.join(common.lines().next()?))
+        })
+    } else {
+        Some(git)
+    };
+    if let Some(dir) = common {
+        let mut builder = GitignoreBuilder::new(root);
+        builder.add(dir.join("info/exclude"));
+        if let Ok(excludes) = builder.build() {
+            rules.push(excludes);
+        }
+    }
+    rules
+}
+
+struct Targets<'a> {
+    inputs: &'a [PathBuf],
+    ignores: Vec<Gitignore>,
     root: PathBuf,
     paths: Vec<PathBuf>,
     files: BTreeSet<String>,
     types: ignore::types::Types,
 }
 
-impl Targets {
-    fn new(paths: &[PathBuf], config: &Config, since: bool) -> Result<Self> {
-        let paths = paths
+impl<'a> Targets<'a> {
+    fn new(inputs: &'a [PathBuf], config: &Config, since: bool) -> Result<Self> {
+        let paths = inputs
             .iter()
             .map(|p| absolute(p))
             .collect::<Result<Vec<_>>>()?;
@@ -223,18 +253,61 @@ impl Targets {
         } else if let project = absolute(config.project_root())?
             && common.starts_with(&project)
         {
-            // With no config the project root is empty, so this anchors
-            // narrowed checks to the same working directory as a full scan.
             project
+        } else if let cwd = absolute(Path::new("."))?
+            && common.starts_with(&cwd)
+        {
+            // An explicit config may live outside the tree being checked.
+            cwd
         } else {
             common.to_owned()
         };
         Ok(Self {
+            inputs,
+            ignores: repository_ignores(&root),
             root,
             paths,
             files: BTreeSet::new(),
             types: crate::python_file_types()?,
         })
+    }
+
+    // Rules can inspect parent directory names. Preserve the spelling the
+    // walker would have used even when the file no longer exists.
+    fn historical_path(&self, full: &Path) -> Option<PathBuf> {
+        self.paths
+            .iter()
+            .zip(self.inputs)
+            .find_map(|(root, input)| {
+                let suffix = full.strip_prefix(root).ok()?;
+                Some(if suffix.as_os_str().is_empty() {
+                    input.to_owned()
+                } else {
+                    input.join(suffix)
+                })
+            })
+    }
+
+    fn rename_source(&self, old: &str, new: &str, config: &Config) -> bool {
+        let old = self.root.join(old);
+        let new = self.root.join(new);
+        // Keep a shared explicit directory (including hidden directories).
+        // Moves from outside the walk still need an eligible predecessor.
+        let root = self
+            .paths
+            .iter()
+            .filter(|target| new.starts_with(target))
+            .filter_map(|target| {
+                if *target == new {
+                    target.parent()
+                } else {
+                    Some(target.as_path())
+                }
+            })
+            .filter(|root| old.starts_with(root))
+            .max_by_key(|root| root.components().count())
+            .unwrap_or(&self.root);
+        self.discoverable(&old, root, config)
     }
 
     /// Missing files can't be enumerated by the working-tree walk.
@@ -261,39 +334,36 @@ impl Targets {
                     .iter()
                     .any(|part| part.as_encoded_bytes().starts_with(b"."))
                 && !config.is_excluded_entry(full, root, false)
-                && !self.ignored(full)
+                && !self.ignored(full, root)
         })
     }
 
     // A walker never reaches a negation inside an ignored directory. Test
     // each component against the rules in effect on the way down.
-    fn ignored(&self, path: &Path) -> bool {
-        use ignore::gitignore::{Gitignore, GitignoreBuilder};
-        let git = self.root.join(".git");
-        let mut rules = Vec::new();
-        let info = git.join("info/exclude");
-        if info.is_file() {
-            let mut builder = GitignoreBuilder::new(&self.root);
-            builder.add(info);
-            if let Ok(excludes) = builder.build() {
-                rules.push(excludes);
-            }
-        }
+    fn ignored(&self, path: &Path, walk_root: &Path) -> bool {
+        let mut ignores = Vec::new();
+        let mut gitignores = Vec::new();
         let mut dir = self.root.clone();
         for part in path.strip_prefix(&self.root).into_iter().flatten() {
-            for name in [".gitignore", ".ignore"] {
-                let file = dir.join(name);
-                if file.is_file() && (name == ".ignore" || git.exists()) {
-                    rules.push(Gitignore::new(file).0);
-                }
+            let file = dir.join(".ignore");
+            if file.is_file() {
+                ignores.push(Gitignore::new(file).0);
+            }
+            let file = dir.join(".gitignore");
+            if !self.ignores.is_empty() && file.is_file() {
+                gitignores.push(Gitignore::new(file).0);
             }
             dir.push(part);
-            if rules
-                .iter()
-                .rev()
-                .map(|r| r.matched(&dir, dir != path))
-                .find(|m| !m.is_none())
-                .is_some_and(|m| m.is_ignore())
+            // .ignore has priority over even a more deeply nested .gitignore.
+            if !walk_root.starts_with(&dir)
+                && ignores
+                    .iter()
+                    .rev()
+                    .chain(gitignores.iter().rev())
+                    .chain(self.ignores.iter().rev())
+                    .map(|r| r.matched(&dir, dir != path))
+                    .find(|m| !m.is_none())
+                    .is_some_and(|m| m.is_ignore())
             {
                 return true;
             }
@@ -415,7 +485,7 @@ impl BaselineArgs {
         if let Some(rev) = &git {
             errors.retain(|e| !rev.was_deleted(&targets.root, &e.path));
         }
-        let mut options = options.clone();
+        let mut options = crate::options_with_fresh_references(options).into_owned();
         options.capture_sources = true;
         let (_, cache) = crate::precollect_overlapping_references(&files, &options);
         let mut checked = files

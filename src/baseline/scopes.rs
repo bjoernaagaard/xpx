@@ -76,6 +76,24 @@ impl<'a> StatementVisitor<'a> for Scopes {
     }
 }
 
+fn uses_draw_receiver(line: &[Token], source: &str) -> bool {
+    let mut receiver = false;
+    for token in line {
+        if token.kind().is_trivia() || token.kind() == TokenKind::Rpar {
+            continue;
+        }
+        if receiver && token.kind() == TokenKind::Dot {
+            return true;
+        }
+        receiver = token.kind() == TokenKind::Identifier
+            && matches!(
+                &source[token.range()],
+                "rng" | "generator" | "random_state" | "rs"
+            );
+    }
+    false
+}
+
 impl Scopes {
     /// Hash token contents and boundaries, ignoring indentation changes but
     /// preserving whitespace inside literals. A diagnostic can start inside
@@ -108,20 +126,20 @@ impl Scopes {
             snippet
         };
         // A random-draw loop is identified by its header and statements
-        // containing attribute access (rng.normal, rng.uniform, etc.).
+        // using a draw receiver. Logging and other attributes are unrelated.
         let draws = d.rule.id == "numpy/random-draw-loop";
         let statements = snippet
             .split(|t| t.kind() == TokenKind::Newline)
             .enumerate()
-            .filter(|(i, line)| {
-                !draws || *i == 0 || line.iter().any(|t| t.kind() == TokenKind::Dot)
-            });
+            .filter(|(i, line)| !draws || *i == 0 || uses_draw_receiver(line, source));
         let mut hash = 0xcbf2_9ce4_8422_2325;
         for token in statements.flat_map(|(_, line)| line) {
             if matches!(
                 token.kind(),
                 TokenKind::Indent | TokenKind::Dedent | TokenKind::NonLogicalNewline
-            ) {
+            ) || (token.kind() == TokenKind::Comment && token.start() > d.range.start())
+            {
+                // A suppression diagnostic can itself be inside a comment.
                 continue;
             }
             let part = TextRange::new(
