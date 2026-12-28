@@ -43,6 +43,7 @@ pub mod filter_before_frame;
 pub mod filter_items;
 pub mod frame_growth_in_loop;
 pub mod frame_rebuilt_from_columns;
+pub mod groupby_apply;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
@@ -111,6 +112,7 @@ pub const RULES: &[&RuleMeta] = &[
     &filter_items::RULE,
     &frame_growth_in_loop::RULE,
     &frame_rebuilt_from_columns::RULE,
+    &groupby_apply::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -201,6 +203,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "apply" => {
             apply_pd_series::check(checker, call);
             apply_axis_1::check(checker, call);
+            groupby_apply::check(checker, call);
             check_value_callback(checker, call);
         }
         "map" => {

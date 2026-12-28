@@ -2422,3 +2422,47 @@ lots = lots.assign(side=lots["side"].str.lower())"#,
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn groupby_apply() {
+    let rule = "groupby-apply";
+    for (before, after) in [
+        (
+            r#"totals = df.groupby("region")["load"].apply(lambda group: group.sum())"#,
+            r#"totals = df.groupby("region")["load"].sum()"#,
+        ),
+        (
+            r#"df.groupby("k").apply(lambda g: g["a"].mean()).max()"#,
+            r#"df.groupby("k")["a"].mean().max()"#,
+        ),
+        (
+            r#"df.groupby("k").resample("D").apply(lambda g: g.count())"#,
+            r#"df.groupby("k").resample("D").count()"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, "groupby.apply runs a Python function");
+    }
+    for line in [
+        r#"df.groupby("k").apply(lambda g: g.loc[g["b"].idxmax()])"#,
+        r#"df.groupby("k").apply(lambda g: g.name + str(len(g)))"#,
+        r#"df.groupby("k").apply(lambda g: g.sum(), include_groups=False)"#,
+        r#"df.groupby("k").apply(lambda g: g["a"].std(ddof=0))"#,
+        r#"df.groupby("k").apply(lambda g: g[["a", "b"]].sum())"#,
+        r#"df.groupby("k")["a"].apply(lambda v: v["b"].sum())"#,
+        r#"df.groupby("k").a.apply(lambda v, w: v * w, 2)"#,
+        "x = (\n    df.groupby(\"k\")  # by key\n    .apply(lambda g: g.size())\n)",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"df.groupby("k").apply(summary)"#,
+        r#"df.groupby("k").apply(lambda g: g.sort_values("a"))"#,
+        r#"df.groupby("k").apply(lambda g: g["a"].tolist())"#,
+        r#"df.groupby("k")["s"].apply(lambda v: ", ".join(v))"#,
+        r#"df.groupby("k").sum().apply(lambda column: column.max())"#,
+        r#"df.groupby("k")["a"].rolling(3).apply(lambda v: v.mean())"#,
+        "df.apply(lambda column: column.sum())",
+    ] {
+        assert_clean(rule, line);
+    }
+}
