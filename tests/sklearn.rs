@@ -104,3 +104,38 @@ def custom(CT):
         source.replace(", force_int_remainder_cols=False", "")
     );
 }
+
+#[test]
+fn pipeline_wraps_the_selector_before_cross_validation() {
+    let source = "
+from sklearn.model_selection import cross_val_score
+X_picked = selector.fit_transform(X, y)
+scores = cross_val_score(model, X_picked, y, cv=5)
+";
+    let output = fixed("cross-val-on-fitted-data", source);
+    assert!(output.contains("from sklearn.pipeline import make_pipeline"));
+    assert!(output.contains("pipeline = make_pipeline(selector, model)\nscores = cross_val_score(pipeline, X, y, cv=5)"),"{output}");
+}
+
+#[test]
+fn validation_excludes_unsupervised_steps_and_under_samplers() {
+    let source = "
+from sklearn.model_selection import learning_curve as curve, RandomizedSearchCV
+curve(model, selector.fit_transform(X, y), y)
+curve(model, scaler.fit_transform(X, y), y)
+curve(model, selector.fit_transform(X, None), y)
+sampler = TomekLinks()
+xs, ys = sampler.fit_resample(X, y)
+curve(model, xs, ys)
+search = RandomizedSearchCV(model, params)
+more, labels = EditedNearestNeighbours().fit_resample(X, y)
+search.fit(more, labels)
+";
+    assert_eq!(
+        marked("cross-val-on-fitted-data", source),
+        [
+            "curve(model, selector.fit_transform(X, y), y)",
+            "more, labels = EditedNearestNeighbours().fit_resample(X, y)"
+        ]
+    );
+}

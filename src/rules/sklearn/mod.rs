@@ -1,7 +1,9 @@
 mod array_split_rolling_origin;
 mod auc_from_labels;
 mod column_transformer_removed;
+mod cross_val_on_fitted_data;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_semantic::Imported;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -10,6 +12,7 @@ pub const RULES: &[&RuleMeta] = &[
     &array_split_rolling_origin::RULE,
     &auc_from_labels::RULE,
     &column_transformer_removed::RULE,
+    &cross_val_on_fitted_data::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -25,6 +28,13 @@ pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&cross_val_on_fitted_data::RULE)
+        && let Expr::Attribute(method) = &*call.func
+        && matches!(method.attr.as_str(), "fit_transform" | "fit_resample")
+    {
+        cross_val_on_fitted_data::check(checker, call, method);
+    }
+
     if checker.is_rule_enabled(&column_transformer_removed::RULE) {
         column_transformer_removed::check(checker, call);
     }
@@ -60,4 +70,76 @@ fn following<'a>(checker: &Checker<'a>) -> &'a [Stmt] {
         None => EnclosingSuite::new(checker.module_body(), stmt.into()),
     };
     suite.map_or(&[], |s| s.next_siblings())
+}
+
+fn supervised_step(checker: &Checker<'_>, step: &Expr) -> bool {
+    let text = checker.slice(step).to_ascii_lowercase();
+    text != "le"
+        && ![
+            "label",
+            "scal",
+            "standard",
+            "minmax",
+            "norm",
+            "imput",
+            "pca",
+            "svd",
+            "poly",
+            "vectori",
+            "tfidf",
+            "preprocess",
+            "pipe",
+            "column",
+        ]
+        .iter()
+        .any(|name| text.contains(name))
+}
+
+fn target_name(name: &str) -> bool {
+    matches!(
+        name.split('_').next(),
+        Some("y" | "Y" | "target" | "targets" | "label" | "labels")
+    )
+}
+
+fn under_sampler<'a>(checker: &Checker<'a>, step: &'a Expr) -> bool {
+    let excluded = |expr: &Expr| {
+        let Expr::Call(call) = expr else { return false };
+        let name = match &*call.func {
+            Expr::Name(n) => n.id.as_str(),
+            Expr::Attribute(a) => a.attr.as_str(),
+            _ => return false,
+        };
+        matches!(name, "RandomUnderSampler" | "NearMiss" | "TomekLinks")
+    };
+    matches!(step,Expr::Name(n) if n.id=="rus")
+        || excluded(step)
+        || checker.all_assignments_match(step, excluded)
+}
+
+fn single_use(checker: &Checker<'_>, name: &str) -> bool {
+    let semantic = checker.semantic();
+    semantic.lookup_symbol(name).binding_id().is_some_and(|id| {
+        let binding = semantic.binding(id);
+        binding.references.len() == 1 && semantic.scopes[binding.scope].get_all(name).count() == 1
+    })
+}
+
+fn import_member(
+    checker: &Checker<'_>,
+    module: &str,
+    name: &str,
+) -> Option<std::option::IntoIter<ruff_diagnostics::Edit>> {
+    let semantic = checker.semantic();
+    if let Some(id) = semantic.lookup_symbol(name).binding_id() {
+        let binding = semantic.binding(id);
+        let import = binding.as_any_import()?;
+        let qualified = import.qualified_name();
+        let (last, path) = qualified.segments().split_last()?;
+        return (*last == name
+            && path.iter().copied().eq(module.split('.'))
+            && semantic.scopes[binding.scope].get_all(name).count() == 1)
+            .then_some(None.into_iter());
+    }
+    Some(crate::edits::ensure_from_import(checker, module, name).into_iter())
 }
