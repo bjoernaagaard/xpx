@@ -14,6 +14,7 @@ mod leave_one_out_score;
 mod manual_accuracy;
 mod manual_bootstrap_loop;
 mod manual_cv_loop;
+mod manual_importance_loop;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -37,11 +38,18 @@ pub const RULES: &[&RuleMeta] = &[
     &manual_accuracy::RULE,
     &manual_bootstrap_loop::RULE,
     &manual_cv_loop::RULE,
+    &manual_importance_loop::RULE,
 ];
-pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
-    "sklearn/manual-cv-loop",
-    "All variants provide only a legacy structural refactoring plan. There is no declarative edit.",
-)];
+pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
+    (
+        "sklearn/manual-importance-loop",
+        "The legacy structural plan requires choosing an estimator, scoring method and features.",
+    ),
+    (
+        "sklearn/manual-cv-loop",
+        "All variants provide only a legacy structural refactoring plan. There is no declarative edit.",
+    ),
+];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
     "sklearn/deprecated-metric-api",
     FixSafety::Unsafe,
@@ -53,6 +61,12 @@ pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if checker.is_rule_enabled(&manual_importance_loop::RULE)
+        && let Stmt::For(loop_) = stmt
+    {
+        manual_importance_loop::check(checker, loop_);
+    }
+
     if checker.is_rule_enabled(&manual_cv_loop::RULE)
         && matches!(stmt, Stmt::For(_) | Stmt::While(_))
     {

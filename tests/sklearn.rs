@@ -551,3 +551,27 @@ for p in grid:
     assert!(hits[2].contains("set_params"));
     assert_eq!(fixed("manual-cv-loop", source), source);
 }
+
+#[test]
+fn feature_perturbations_match_the_evaluated_frame() {
+    let source = "
+import sklearn
+for j in columns:
+    rng.shuffle(X[:, j])
+    other[:, j] = rng.permutation(other[:, j])
+    drops.append(model.predict(X))
+for v in grid:
+    X[:, 0] = v
+    est.predict_proba(X)
+for col in features:
+    est.fit(df.drop([col], axis=1), y)
+for group in groups:
+    est.fit(df.drop(columns=group), y)
+for col in features:
+    est.fit(df.drop(columns=[col]), df[col])
+";
+    let hits = marked("manual-importance-loop", source);
+    assert_eq!(hits.len(), 4);
+    assert_eq!(&hits[..2], ["rng.shuffle(X[:, j])", "X[:, 0] = v"]);
+    assert_eq!(fixed("manual-importance-loop", source), source);
+}
