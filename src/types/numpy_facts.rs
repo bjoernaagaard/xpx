@@ -49,7 +49,17 @@ struct ValueRange {
 }
 
 impl ValueRange {
+    /// Widens the bounds so that they hold after rounding to any dtype from `float16` up. Without
+    /// this, `np.float32(0.7) - 0.7` would count as zero although it is negative.
     fn new(low: f64, high: f64) -> Option<Self> {
+        const RELATIVE: f64 = 1.0 / 1024.0;
+        const SUBNORMAL: f64 = 1e-7;
+        let low = if low.is_sign_positive() {
+            (low - low * RELATIVE - SUBNORMAL).max(0.0)
+        } else {
+            low + low * RELATIVE - SUBNORMAL
+        };
+        let high = high + high.abs() * RELATIVE + SUBNORMAL;
         (low >= -MAX_TRACKED_VALUE && high <= MAX_TRACKED_VALUE).then_some(Self { low, high })
     }
 
@@ -186,6 +196,8 @@ pub enum ShapeCompatibility {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiagonalRewriteEvidence {
     /// A pure 2-D and a pure 1-D real float array: the fact predicate of `numpy/matmul-diagonal`.
+    /// It assumes that nobody reshapes them in place through another reference. The other fields
+    /// do not: any such reference ends `finite`.
     pub operands_match: bool,
     pub shape: ShapeCompatibility,
     /// Every element of both operands is finite.
@@ -337,6 +349,14 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
         } else {
             (ValueKind::Unknown, ArrayDtype::Unknown)
         };
+        // `np.matrix` is an `ndarray` with a different `*`, so subclasses do not count as arrays.
+        let is_plain_array = || {
+            let (classes, _) = provider.nominal_fqns(expr);
+            classes.iter().all(|class| class.name == "ndarray")
+        };
+        if kind == ValueKind::Array && !is_plain_array() {
+            return facts;
+        }
         if facts.kind == ValueKind::Unknown {
             facts.kind = kind;
         }
@@ -507,7 +527,10 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
             return if dtype == ArrayDtype::Unknown || binary.op == ast::Operator::Pow {
                 ArrayFacts::unknown(false)
             } else {
-                ArrayFacts::scalar(dtype, None)
+                ArrayFacts {
+                    pure: left.pure && right.pure,
+                    ..ArrayFacts::scalar(dtype, None)
+                }
             };
         }
         let range = match (left.range, right.range) {
@@ -682,8 +705,13 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
             .args
             .iter()
             .chain(arguments.keywords.iter().map(|keyword| &keyword.value))
-            .filter(|value| !dtype.is_some_and(|dtype| std::ptr::eq(*value, dtype)))
-            .all(|value| self.is_pure_argument(value, depth));
+            .all(|value| {
+                if dtype.is_some_and(|dtype| std::ptr::eq(value, dtype)) {
+                    self.is_pure_dtype(value)
+                } else {
+                    self.is_pure_argument(value, depth)
+                }
+            });
         facts
     }
 
@@ -695,6 +723,15 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
             ast::Expr::NoneLiteral(_) | ast::Expr::StringLiteral(_) => true,
             _ => facts.pure && (facts.kind != ValueKind::Unknown || self.is_integer(expr, depth)),
         }
+    }
+
+    fn is_pure_dtype(&self, expr: &ast::Expr) -> bool {
+        let provider = self.facts.provider();
+        expr.is_name_expr()
+            || expr.is_literal_expr()
+            || provider
+                .library_member(expr, ObjectLibrary::Numpy.root())
+                .is_some()
     }
 
     /// `np.array(x)` and `np.asarray(x)` keep the shape and values of `x`.
@@ -873,11 +910,11 @@ fn promote(left: ArrayDtype, right: ArrayDtype) -> ArrayDtype {
 
 /// Combines two operands elementwise. Shapes that cannot broadcast raise, so they stay unknown.
 fn broadcast(dtype: ArrayDtype, left: &ArrayFacts, right: &ArrayFacts) -> ArrayFacts {
-    let shape = left
-        .shape
-        .as_ref()
-        .zip(right.shape.as_ref())
-        .and_then(|(left, right)| broadcast_shapes(left, right));
+    let shapes = left.shape.as_ref().zip(right.shape.as_ref());
+    let shape = shapes.and_then(|(left, right)| broadcast_shapes(left, right));
+    if shapes.is_some() && shape.is_none() {
+        return ArrayFacts::unknown(false);
+    }
     let rank = left
         .ndim
         .zip(right.ndim)
@@ -970,7 +1007,11 @@ fn diagonal(source: &ArrayFacts) -> ArrayFacts {
         low: 0.0,
         high: 0.0,
     };
-    let range = source.range.map(|range| range.cover(zero));
+    // The diagonal of a matrix is a view, so a later write to the matrix changes it.
+    let range = source
+        .range
+        .filter(|_| source.ndim == Some(1))
+        .map(|range| range.cover(zero));
     ArrayFacts::array(source.dtype, shape).with_range(range)
 }
 

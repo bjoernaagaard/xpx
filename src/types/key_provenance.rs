@@ -124,12 +124,9 @@ impl<'q, 'ast> Query<'q, 'ast> {
 /// Methods that return some rows of a frame, each at most once, or all rows in another order.
 const PANDAS_ROW_METHODS: &[&str] = &[
     "copy",
-    "drop",
-    "dropna",
     "head",
     "nlargest",
     "nsmallest",
-    "query",
     "sort_index",
     "sort_values",
     "tail",
@@ -154,29 +151,16 @@ const POLARS_ROW_METHODS: &[&str] = &[
 
 /// Aggregations that return exactly one row per group.
 const PANDAS_AGGREGATIONS: &[&str] = &[
-    "agg",
-    "aggregate",
-    "all",
-    "any",
-    "count",
-    "first",
-    "last",
-    "max",
-    "mean",
-    "median",
-    "min",
-    "nunique",
-    "prod",
-    "sem",
-    "size",
-    "std",
-    "sum",
-    "var",
+    "all", "any", "count", "first", "last", "max", "mean", "median", "min", "nunique", "prod",
+    "sem", "size", "std", "sum", "var",
 ];
 const POLARS_AGGREGATIONS: &[&str] = &[
     "agg", "all", "count", "first", "last", "len", "max", "mean", "median", "min", "n_unique",
     "sum",
 ];
+
+/// Aggregations that take the function to apply as an argument.
+const PANDAS_GENERIC_AGGREGATIONS: &[&str] = &["agg", "aggregate"];
 
 /// Column methods that return one column of the same length.
 const COLUMN_METHODS: &[&str] = &[
@@ -276,19 +260,28 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
     ) -> bool {
         self.facts.dominating_guards(query.at).any(|guard| {
             let checked = match guard {
-                ast::Stmt::Assert(assert) => {
-                    self.checked_frame(&assert.test, true, name.id.as_str(), query)
-                }
+                ast::Stmt::Assert(assert) => Some((assert.test.as_ref(), true)),
                 ast::Stmt::If(if_stmt) if ends_control_flow(&if_stmt.body) => {
-                    self.checked_frame(&if_stmt.test, false, name.id.as_str(), query)
+                    Some((if_stmt.test.as_ref(), false))
                 }
                 _ => None,
             };
-            checked.is_some_and(|frame| {
+            let frame = checked.and_then(|(test, holds)| {
+                let frame = self.checked_frame(test, holds, name.id.as_str(), query)?;
+                Some((frame, test.range()))
+            });
+            // The anchor is the test alone, because an `else` branch can still write to the frame.
+            frame.is_some_and(|(frame, checked_at)| {
                 self.facts
                     .local_definitions(frame)
                     .is_some_and(|seen| seen == definitions)
-                    && self.is_undisturbed(name, guard.range(), query.at)
+                    && self.is_undisturbed(name, checked_at, query.at)
+                    && !definitions.iter().any(|&definition| {
+                        // `b = a` leaves the frame reachable through `a`.
+                        self.facts
+                            .definition_value(definition)
+                            .is_some_and(ast::Expr::is_name_expr)
+                    })
                     && !self.facts.is_aliased_before(name, self.library, query.at)
             })
         })
@@ -372,10 +365,16 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 "drop_duplicates" => columns && self.deduplicates(receiver, arguments, query),
                 "assign" => writes_no_key(arguments, query) && self.is_unique(receiver, query),
                 "reset_index" => self.reset_index_is_unique(receiver, arguments, query),
+                "drop" | "dropna" => {
+                    self.drops_no_key(arguments, query) && self.is_unique(receiver, query)
+                }
                 _ if PANDAS_ROW_METHODS.contains(&method) => self.is_unique(receiver, query),
+                _ if PANDAS_GENERIC_AGGREGATIONS.contains(&method) => {
+                    aggregates_other_columns(arguments, query)
+                        && self.pandas_group_is_unique(receiver, query)
+                }
                 _ => {
                     PANDAS_AGGREGATIONS.contains(&method)
-                        && Self::aggregation_keeps_keys(method, arguments, query)
                         && self.pandas_group_is_unique(receiver, query)
                 }
             },
@@ -397,6 +396,16 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
             },
             ObjectLibrary::Numpy => false,
         }
+    }
+
+    /// Whether `drop` or `dropna` keeps the key columns. After a dropped key, `reset_index()` can
+    /// add an index of the same name in its place.
+    fn drops_no_key(&self, arguments: &'ast ast::Arguments, query: Query<'_, 'ast>) -> bool {
+        arguments.find_keyword("axis").is_none()
+            && arguments.find_keyword("columns").is_none_or(|columns| {
+                self.key_list(&columns.value)
+                    .is_some_and(|dropped| !dropped.iter().any(|key| query.contains(key)))
+            })
     }
 
     fn deduplicates(
@@ -444,35 +453,6 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                             ..query
                         },
                     )))
-    }
-
-    /// pandas lets an aggregation replace the key column with an aggregate of the same name, for
-    /// example `groupby("k", as_index=False).agg(k=("v", "count"))`.
-    fn aggregation_keeps_keys(
-        method: &str,
-        arguments: &ast::Arguments,
-        query: Query<'_, 'ast>,
-    ) -> bool {
-        if !matches!(method, "agg" | "aggregate") {
-            return true;
-        }
-        let names_no_key = |expr: &ast::Expr| {
-            expr.as_string_literal_expr()
-                .is_some_and(|name| !query.contains(name.value.to_str()))
-        };
-        arguments
-            .keywords
-            .iter()
-            .all(|keyword| keyword.arg.as_ref().is_some_and(|arg| !query.contains(arg)))
-            && arguments.args.iter().all(|argument| match argument {
-                ast::Expr::StringLiteral(_) | ast::Expr::Lambda(_) => true,
-                ast::Expr::List(list) => list.elts.iter().all(ast::Expr::is_string_literal_expr),
-                ast::Expr::Dict(dict) => dict
-                    .items
-                    .iter()
-                    .all(|item| item.key.as_ref().is_some_and(names_no_key)),
-                _ => false,
-            })
     }
 
     /// Matches `frame.groupby(keys, ...)`, optionally followed by a selection of other columns.
@@ -548,8 +528,14 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
             && join.shares_keys
             && query.place == KeyPlace::Columns
             && query.covers(&join.left_keys)
-            && (join.validated_one_to_one
-                || (self.is_unique(join.left, query) && self.is_unique(join.right, query)))
+            && (join.validated_one_to_one || {
+                // Both sides must be unique on what the join matches, not on all queried keys.
+                let matched = Query {
+                    keys: &join.left_keys,
+                    ..query
+                };
+                self.is_unique(join.left, matched) && self.is_unique(join.right, matched)
+            })
     }
 
     fn subscript_is_unique(
@@ -560,7 +546,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         let slice = subscript.slice.as_ref();
         if let ast::Expr::Attribute(indexer) = subscript.value.as_ref() {
             let selects_rows = match indexer.attr.as_str() {
-                "loc" => slice.is_slice_expr() || self.is_row_mask(slice, 0),
+                "loc" => slice.is_slice_expr() || self.is_row_mask(slice, &indexer.value, 0),
                 "iloc" => slice.is_slice_expr(),
                 _ => false,
             };
@@ -575,27 +561,35 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
             }),
             // One column of an aggregated frame keeps its group keys in the index.
             ast::Expr::StringLiteral(_) => query.place == KeyPlace::Index,
-            _ => self.library == ObjectLibrary::Pandas && self.is_row_mask(slice, 0),
+            _ => {
+                self.library == ObjectLibrary::Pandas
+                    && self.is_row_mask(slice, &subscript.value, 0)
+            }
         };
         keeps_keys && self.is_unique(&subscript.value, query)
     }
 
-    /// Whether `expr` is a boolean column. A boolean frame is not a row filter: `df[df > 1]`
-    /// keeps every row and replaces values, keys included, with NaN.
-    fn is_row_mask(&self, expr: &'ast ast::Expr, depth: usize) -> bool {
+    /// Whether `expr` is a boolean column computed from `frame`. A boolean frame is not a row
+    /// filter: `df[df > 1]` keeps every row and replaces values, keys included, with NaN.
+    fn is_row_mask(&self, expr: &'ast ast::Expr, frame: &ast::Expr, depth: usize) -> bool {
+        let Some(frame_name) = frame.as_name_expr().map(|name| name.id.as_str()) else {
+            return false;
+        };
         if depth >= MAX_PROOF_DEPTH || !self.take_step() {
             return false;
         }
         match expr {
             ast::Expr::Compare(compare) => {
-                let mut operands = compare.operands.iter();
-                operands.clone().any(is_column)
-                    && !operands.any(|operand| {
-                        self.facts
+                let is_frame = |operand: &ast::Expr| {
+                    matches!(operand, ast::Expr::Name(name) if name.id.as_str() == frame_name)
+                        || self
+                            .facts
                             .provider()
                             .matches_probe(operand, ProbeId::PandasDataFrame)
                             .matched
-                    })
+                };
+                compare.operands.iter().any(|e| is_column(e, frame_name))
+                    && !compare.operands.iter().any(is_frame)
             }
             ast::Expr::BinOp(binary)
                 if matches!(
@@ -603,18 +597,18 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                     ast::Operator::BitAnd | ast::Operator::BitOr | ast::Operator::BitXor
                 ) =>
             {
-                self.is_row_mask(&binary.left, depth + 1)
-                    && self.is_row_mask(&binary.right, depth + 1)
+                self.is_row_mask(&binary.left, frame, depth + 1)
+                    && self.is_row_mask(&binary.right, frame, depth + 1)
             }
             ast::Expr::UnaryOp(unary) if unary.op == ast::UnaryOp::Invert => {
-                self.is_row_mask(&unary.operand, depth + 1)
+                self.is_row_mask(&unary.operand, frame, depth + 1)
             }
             ast::Expr::Call(_) => method_call(expr).is_some_and(|(receiver, method, _)| {
                 method == "duplicated"
                     || (matches!(
                         method,
                         "between" | "isin" | "isna" | "isnull" | "notna" | "notnull"
-                    ) && is_column(receiver))
+                    ) && is_column(receiver, frame_name))
             }),
             ast::Expr::Name(name) => {
                 self.facts
@@ -623,7 +617,10 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                         definitions.iter().all(|&definition| {
                             self.facts
                                 .definition_value(definition)
-                                .is_some_and(|value| self.is_row_mask(value, depth + 1))
+                                .is_some_and(|value| {
+                                    self.is_undisturbed(name, value.range(), name.range())
+                                        && self.is_row_mask(value, frame, depth + 1)
+                                })
                         })
                     })
             }
@@ -783,17 +780,60 @@ fn column_of(expr: &ast::Expr) -> Option<(&ast::Expr, Vec<&str>)> {
     Some((&subscript.value, vec![key]))
 }
 
-/// Whether `expr` reads one column, such as `df["v"]`, `df.v` or `df["v"].str.len()`.
-fn is_column(expr: &ast::Expr) -> bool {
+/// Whether `expr` reads one column of the variable `frame`, such as `df["v"]`, `df.v` or
+/// `df["v"].str.len()`.
+fn is_column(expr: &ast::Expr, frame: &str) -> bool {
+    let is_frame = |base: &ast::Expr| matches!(base, ast::Expr::Name(name) if name.id == *frame);
     match expr {
-        ast::Expr::Subscript(subscript) => subscript.slice.is_string_literal_expr(),
-        ast::Expr::Attribute(attr) => match attr.value.as_ref() {
-            ast::Expr::Name(_) => !matches!(attr.attr.as_str(), "T" | "values" | "iloc" | "loc"),
-            value => is_column(value),
-        },
+        ast::Expr::Subscript(subscript) => {
+            subscript.slice.is_string_literal_expr() && is_frame(&subscript.value)
+        }
+        ast::Expr::Attribute(attr) if is_frame(&attr.value) => {
+            !matches!(attr.attr.as_str(), "T" | "values" | "iloc" | "loc")
+        }
+        ast::Expr::Attribute(attr) => is_column(&attr.value, frame),
         ast::Expr::Call(_) => method_call(expr).is_some_and(|(receiver, method, _)| {
-            COLUMN_METHODS.contains(&method) && is_column(receiver)
+            COLUMN_METHODS.contains(&method) && is_column(receiver, frame)
         }),
+        _ => false,
+    }
+}
+
+/// Whether `agg(...)` returns one row per group and names no key as an output. pandas lets an
+/// aggregate replace the key column, for example `groupby("k", as_index=False).agg(k=("v",
+/// "count"))`, and it accepts functions such as `"head"` that return several rows per group.
+fn aggregates_other_columns(arguments: &ast::Arguments, query: Query<'_, '_>) -> bool {
+    let named_outputs_are_understood = arguments.keywords.iter().all(|keyword| {
+        let is_other_column = keyword.arg.as_ref().is_some_and(|arg| !query.contains(arg));
+        let function = match &keyword.value {
+            ast::Expr::Tuple(tuple) => tuple.elts.get(1),
+            ast::Expr::Call(call) => call.arguments.find_argument_value("aggfunc", 1),
+            _ => None,
+        };
+        is_other_column && function.is_some_and(|function| reduces_groups(function, true))
+    });
+    match &*arguments.args {
+        [] => !arguments.keywords.is_empty() && named_outputs_are_understood,
+        [ast::Expr::Dict(dict)] => dict.items.iter().all(|item| {
+            item.key
+                .as_ref()
+                .and_then(|key| key.as_string_literal_expr())
+                .is_some_and(|key| !query.contains(key.value.to_str()))
+                && reduces_groups(&item.value, true)
+        }),
+        [function] => reduces_groups(function, false),
+        _ => false,
+    }
+}
+
+/// Whether an aggregation function returns one value per group. pandas raises when a callable
+/// does not. With `allow_names`, `expr` cannot be a dict, so a variable is a callable.
+fn reduces_groups(expr: &ast::Expr, allow_names: bool) -> bool {
+    match expr {
+        ast::Expr::StringLiteral(name) => PANDAS_AGGREGATIONS.contains(&name.value.to_str()),
+        ast::Expr::List(list) => list.elts.iter().all(|e| reduces_groups(e, allow_names)),
+        ast::Expr::Lambda(_) => true,
+        ast::Expr::Name(_) | ast::Expr::Attribute(_) => allow_names,
         _ => false,
     }
 }

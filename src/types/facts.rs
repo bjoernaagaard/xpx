@@ -64,30 +64,58 @@ struct FileLayout<'ast> {
     functions: Vec<&'ast ast::StmtFunctionDef>,
     suites: Vec<TextRange>,
     loops: Vec<TextRange>,
-    guards: Vec<&'ast ast::Stmt>,
+    /// `assert` and `if` statements by the range of their function or module.
+    guards: FxHashMap<TextRange, Vec<Guard<'ast>>>,
+    scope: TextRange,
+    suite: TextRange,
+}
+
+struct Guard<'ast> {
+    stmt: &'ast ast::Stmt,
+    /// The block that holds the statement. A later statement in it runs after the guard.
+    suite: TextRange,
 }
 
 impl<'ast> Visitor<'ast> for FileLayout<'ast> {
     fn visit_body(&mut self, body: &'ast [ast::Stmt]) {
-        if let (Some(first), Some(last)) = (body.first(), body.last()) {
-            self.suites.push(first.range().cover(last.range()));
-        }
+        let Some(suite) = body_range(body) else {
+            return;
+        };
+        self.suites.push(suite);
+        let outer = std::mem::replace(&mut self.suite, suite);
         for stmt in body {
             self.visit_stmt(stmt);
         }
+        self.suite = outer;
     }
 
     fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
         match stmt {
-            ast::Stmt::FunctionDef(function) => self.functions.push(function),
+            ast::Stmt::FunctionDef(function) => {
+                self.functions.push(function);
+                let outer = std::mem::replace(&mut self.scope, function.range());
+                self.visit_body(&function.body);
+                self.scope = outer;
+                return;
+            }
             ast::Stmt::For(_) | ast::Stmt::While(_) => self.loops.push(stmt.range()),
-            ast::Stmt::Assert(_) | ast::Stmt::If(_) => self.guards.push(stmt),
+            ast::Stmt::Assert(_) | ast::Stmt::If(_) => {
+                let suite = self.suite;
+                self.guards
+                    .entry(self.scope)
+                    .or_default()
+                    .push(Guard { stmt, suite });
+            }
             _ => {}
         }
         walk_stmt(self, stmt);
     }
 
     fn visit_expr(&mut self, _: &'ast ast::Expr) {}
+}
+
+fn body_range(body: &[ast::Stmt]) -> Option<TextRange> {
+    Some(body.first()?.range().cover(body.last()?.range()))
 }
 
 impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
@@ -116,7 +144,10 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
 
     fn layout(&self) -> &FileLayout<'ast> {
         self.layout.get_or_init(|| {
-            let mut layout = FileLayout::default();
+            let mut layout = FileLayout {
+                scope: self.parsed.syntax().range(),
+                ..FileLayout::default()
+            };
             layout.visit_body(&self.parsed.syntax().body);
             layout
         })
@@ -124,10 +155,13 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
 
     /// `assert` and `if` statements that run before `at` whenever `at` runs.
     pub(crate) fn dominating_guards(&self, at: TextRange) -> impl Iterator<Item = &'ast ast::Stmt> {
-        let scope = self.scope_range(at);
-        self.layout().guards.iter().copied().filter(move |guard| {
-            self.dominates(guard.range(), at) && self.scope_range(guard.range()) == scope
-        })
+        self.layout()
+            .guards
+            .get(&self.scope_range(at))
+            .into_iter()
+            .flatten()
+            .filter(move |guard| guard.stmt.end() <= at.start() && guard.suite.contains_range(at))
+            .map(|guard| guard.stmt)
     }
 
     /// Range of the function body around `at`, or of the module.
@@ -139,17 +173,14 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
     /// Returns the innermost function whose body contains `at`. Decorators, annotations and
     /// defaults run in the scope around the function, so they do not count.
     fn enclosing_function(&self, at: TextRange) -> Option<&'ast ast::StmtFunctionDef> {
-        let body_contains = |function: &ast::StmtFunctionDef| match function.body.as_slice() {
-            [first, .., last] => first.range().cover(last.range()).contains_range(at),
-            [only] => only.range().contains_range(at),
-            [] => false,
-        };
-        self.layout()
-            .functions
+        let functions = &self.layout().functions;
+        // Functions are stored by start, so the last one that contains `at` is the innermost.
+        let started = functions.partition_point(|function| function.start() <= at.start());
+        functions[..started]
             .iter()
+            .rev()
             .copied()
-            .filter(|function| body_contains(function))
-            .min_by_key(|function| function.range().len())
+            .find(|function| body_range(&function.body).is_some_and(|body| body.contains_range(at)))
     }
 
     /// Whether `earlier` always runs before `later` within one pass through their shared block.
@@ -262,7 +293,8 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
     }
 
     /// Whether `ty` proves that `expr` is an object of another library, such as a local class with
-    /// the method names of a frame. Unknown types are not foreign.
+    /// the method names of a frame. Unknown types are not foreign, unless a first-party module
+    /// replaces the library itself.
     pub(crate) fn is_foreign_frame(&self, expr: &ast::Expr, library: ObjectLibrary) -> bool {
         let (root, probes): (&str, &[ProbeId]) = match library {
             ObjectLibrary::Pandas => ("pandas", &[ProbeId::PandasDataFrame]),
@@ -272,6 +304,9 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
             ),
             ObjectLibrary::Numpy => return false,
         };
+        if self.provider.is_shadowed(root) {
+            return true;
+        }
         let (fqns, uncertainty) = self.provider.nominal_fqns(expr);
         let is_library_class =
             |module: &str| module == root || module.split('.').next() == Some(root);
@@ -427,11 +462,11 @@ const POLARS_READING_METHODS: &[&str] = &[
 
 /// `ndarray` methods that return a new array or a scalar.
 const NUMPY_READING_METHODS: &[&str] = &[
-    "all", "any", "argmax", "argmin", "argsort", "astype", "conj", "copy", "cumsum", "dot", "item",
-    "max", "mean", "min", "nonzero", "prod", "round", "std", "sum", "tolist", "trace", "var",
+    "all", "any", "argmax", "argmin", "argsort", "astype", "copy", "cumsum", "dot", "item", "max",
+    "mean", "min", "nonzero", "prod", "round", "std", "sum", "tolist", "trace", "var",
 ];
 
-/// `NumPy` functions that only read their arguments and never return a writable view of them.
+/// `NumPy` functions that only read their inputs and never return a writable view of them.
 const NUMPY_READING_FUNCTIONS: &[&str] = &[
     "abs",
     "absolute",
@@ -446,7 +481,6 @@ const NUMPY_READING_FUNCTIONS: &[&str] = &[
     "cumsum",
     "diag",
     "dot",
-    "einsum",
     "exp",
     "full_like",
     "hstack",
@@ -479,6 +513,11 @@ const NUMPY_READING_FUNCTIONS: &[&str] = &[
     "vstack",
     "where",
     "zeros_like",
+];
+
+/// Functions in the list above that take one array. Their second positional argument is `out`.
+const NUMPY_UNARY_UFUNCS: &[&str] = &[
+    "abs", "absolute", "exp", "isfinite", "isnan", "log", "sqrt", "square",
 ];
 
 /// Frame attributes that expose the frame itself or its buffers. All others read a column or
@@ -515,9 +554,18 @@ impl ObjectLibrary {
         }
     }
 
+    /// Whether reading an attribute, without calling it, gives no way to change the object later.
+    /// A saved bound method does: `fill = df.fillna` allows `fill(0, inplace=True)`.
     fn reads_attribute(self, attr: &str) -> bool {
         match self {
-            Self::Pandas | Self::Polars => !FRAME_WRITERS.contains(&attr) && !attr.starts_with('_'),
+            Self::Pandas | Self::Polars => {
+                let methods = if self == Self::Pandas {
+                    PANDAS_READING_METHODS
+                } else {
+                    POLARS_READING_METHODS
+                };
+                !FRAME_WRITERS.contains(&attr) && !methods.contains(&attr) && !attr.starts_with('_')
+            }
             Self::Numpy => NUMPY_METADATA.contains(&attr),
         }
     }
@@ -535,7 +583,8 @@ impl ObjectLibrary {
                 .as_ref()
                 .is_some_and(|arg| !matches!(arg.as_str(), "inplace" | "in_place" | "copy" | "out"))
         });
-        if reads.contains(&method) && is_plain {
+        // The fifth positional parameter of `ndarray.astype` is `copy`.
+        if reads.contains(&method) && is_plain && arguments.args.len() <= 4 {
             None
         } else if self == Self::Numpy && method == "resize" {
             Some(DisturbanceKind::Reshaped)
@@ -632,11 +681,8 @@ impl<'ast> DisturbanceFinder<'_, '_, '_, 'ast> {
     }
 
     fn visit_call(&mut self, call: &'ast ast::ExprCall) {
-        let argument_context = if self.call_only_reads(call) {
-            None
-        } else {
-            Some(DisturbanceKind::Mutated)
-        };
+        let inputs = self.count_read_arguments(call);
+        let context_of = |is_input: bool| (!is_input).then_some(DisturbanceKind::Mutated);
         match call.func.as_ref() {
             ast::Expr::Attribute(attr) if self.is_tracked(&attr.value) => {
                 let effect = self
@@ -647,42 +693,54 @@ impl<'ast> DisturbanceFinder<'_, '_, '_, 'ast> {
             ast::Expr::Attribute(attr) => self.visit_in(&attr.value, None),
             callee => self.visit_expr(callee),
         }
-        for argument in &call.arguments.args {
-            self.visit_in(argument, argument_context);
+        for (index, argument) in call.arguments.args.iter().enumerate() {
+            self.visit_in(argument, context_of(index < inputs));
         }
         for keyword in &call.arguments.keywords {
             let writes = keyword.arg.as_ref().is_some_and(|arg| arg == "out");
-            let context = if writes {
-                Some(DisturbanceKind::Mutated)
-            } else {
-                argument_context
-            };
-            self.visit_in(&keyword.value, context);
+            self.visit_in(&keyword.value, context_of(inputs > 0 && !writes));
         }
     }
 
-    /// Whether a call only reads the objects it receives as arguments.
-    fn call_only_reads(&self, call: &ast::ExprCall) -> bool {
+    /// Returns how many leading positional arguments a call only reads. Zero means that it may
+    /// change or keep any argument.
+    fn count_read_arguments(&self, call: &ast::ExprCall) -> usize {
+        let all_or_none = |reads: bool| if reads { usize::MAX } else { 0 };
         if let ast::Expr::Name(name) = call.func.as_ref() {
-            return READING_BUILTINS.contains(&name.id.as_str()) && self.facts.is_builtin(name);
+            return all_or_none(
+                READING_BUILTINS.contains(&name.id.as_str()) && self.facts.is_builtin(name),
+            );
         }
         let ast::Expr::Attribute(attr) = call.func.as_ref() else {
-            return false;
+            return 0;
         };
         let member = self
             .facts
             .provider
             .library_member(&call.func, self.library.root());
         match (self.library, member) {
-            (ObjectLibrary::Numpy, member) => {
-                member.is_some_and(|member| NUMPY_READING_FUNCTIONS.contains(&member.as_str()))
+            (ObjectLibrary::Numpy, None) => 0,
+            (ObjectLibrary::Numpy, Some(member)) => {
+                let member = member.as_str();
+                // `np.array(a, copy=False)` returns `a` itself.
+                if !NUMPY_READING_FUNCTIONS.contains(&member)
+                    || call.arguments.find_keyword("copy").is_some()
+                {
+                    0
+                } else if NUMPY_UNARY_UFUNCS.contains(&member) {
+                    1
+                } else if member == "where" {
+                    3
+                } else {
+                    2
+                }
             }
             // Top-level pandas and Polars functions return new objects.
-            (_, Some(member)) => !member.contains('.'),
-            (_, None) => {
+            (_, Some(member)) => all_or_none(!member.contains('.')),
+            (_, None) => all_or_none(
                 matches!(attr.attr.as_str(), "merge" | "join" | "equals")
-                    && !self.facts.is_foreign_frame(&attr.value, self.library)
-            }
+                    && !self.facts.is_foreign_frame(&attr.value, self.library),
+            ),
         }
     }
 }
@@ -715,6 +773,13 @@ impl<'ast> Visitor<'ast> for DisturbanceFinder<'_, '_, '_, 'ast> {
             }
             ast::Stmt::Assign(assign) => {
                 self.visit_expr(&assign.value);
+                let binds_name = assign.targets.iter().any(|target| {
+                    matches!(target, ast::Expr::Name(name) if name.id.as_str() == self.name)
+                });
+                if binds_name && assign.targets.len() > 1 {
+                    // `a = b = value` gives the object a second name.
+                    self.record(DisturbanceKind::Aliased, assign.value.end());
+                }
                 for target in &assign.targets {
                     self.visit_target(target, assign.value.end());
                 }
@@ -744,6 +809,16 @@ impl<'ast> Visitor<'ast> for DisturbanceFinder<'_, '_, '_, 'ast> {
 
     fn visit_expr(&mut self, expr: &'ast ast::Expr) {
         let context = self.context.replace(DisturbanceKind::Aliased);
+        let is_store = match expr {
+            ast::Expr::Attribute(attr) => !attr.ctx.is_load(),
+            ast::Expr::Subscript(subscript) => !subscript.ctx.is_load(),
+            _ => false,
+        };
+        if is_store {
+            // The target of a `for`, `with` or comprehension.
+            self.visit_target(expr, expr.end());
+            return;
+        }
         if self.is_tracked(expr) {
             if let Some(kind) = context {
                 self.record(kind, expr.start());

@@ -11,7 +11,7 @@ use ruff_db::files::File;
 use ruff_db::parsed::parsed_module;
 use ruff_db::source::source_text;
 use ruff_python_ast as ast;
-use ruff_python_ast::visitor::{Visitor, walk_expr, walk_pattern, walk_stmt};
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_pattern};
 use rustc_hash::FxHashMap;
 use ty_module_resolver::{Module, ModuleName, SearchPath, file_to_module, resolve_real_module};
 use ty_python_core::ProgramFile;
@@ -93,7 +93,8 @@ pub struct ImportedSideEffects {
 /// Walks executable first-party imports and enclosing package `__init__.py` files using
 /// `resolve_real_module` (NOT typing-mode `resolve_module`). Cached by Salsa per file and revision.
 ///
-/// Skips third-party `site-packages`, stubs and the standard library, and caps visited modules at
+/// Follows import-time statements only: effects inside functions that a module calls while it is
+/// imported are not reported. Skips third-party `site-packages`, stubs and the standard library, and caps visited modules at
 /// `MAX_IMPORT_MODULES`.
 pub fn collect_imported_side_effects<'db>(
     db: &'db XpxDb,
@@ -266,7 +267,7 @@ fn first_party_runtime_file(db: &dyn SemanticDb, module: Module<'_>) -> Option<F
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct ModuleSummary {
     steps: Vec<Step>,
-    /// The module could not be read or parsed, or imports inside a class body.
+    /// The module could not be read or parsed.
     blocked: bool,
 }
 
@@ -360,6 +361,8 @@ const PANDAS_OPTIONS: Refs = 1 << 7;
 const PANDAS_PLOTTING: Refs = 1 << 8;
 const PANDAS_SET_OPTION: Refs = 1 << 9;
 const PANDAS_RESET_OPTION: Refs = 1 << 10;
+/// An object from another first-party module, which may re-export any library object.
+const IMPORTED: Refs = 1 << 11;
 
 /// Attribute steps between tracked library objects.
 const ATTRIBUTE_STEPS: &[(Refs, &str, Refs)] = &[
@@ -371,6 +374,14 @@ const ATTRIBUTE_STEPS: &[(Refs, &str, Refs)] = &[
     (PANDAS_OPTIONS, "plotting", PANDAS_PLOTTING),
     (PANDAS, "set_option", PANDAS_SET_OPTION),
     (PANDAS, "reset_option", PANDAS_RESET_OPTION),
+    (IMPORTED, "io", IMPORTED),
+    (IMPORTED, "express", IMPORTED),
+    (IMPORTED, "options", IMPORTED),
+    (IMPORTED, "templates", PLOTLY_TEMPLATES | OTHER),
+    (IMPORTED, "defaults", EXPRESS_DEFAULTS | OTHER),
+    (IMPORTED, "plotting", PANDAS_PLOTTING | OTHER),
+    (IMPORTED, "set_option", PANDAS_SET_OPTION | OTHER),
+    (IMPORTED, "reset_option", PANDAS_RESET_OPTION | OTHER),
 ];
 
 fn attribute_refs(base: Refs, attr: &str) -> Refs {
@@ -428,6 +439,10 @@ impl<'ast> AliasEnv<'ast> {
             ast::Expr::Attribute(attr) => {
                 attribute_refs(self.resolve(&attr.value), attr.attr.as_str())
             }
+            ast::Expr::If(conditional) => {
+                self.resolve(&conditional.body) | self.resolve(&conditional.orelse)
+            }
+            ast::Expr::Named(named) => self.resolve(&named.value),
             _ => OTHER,
         }
     }
@@ -549,9 +564,10 @@ impl<'ast> SummaryWalker<'ast> {
             }
             ast::Stmt::Match(match_stmt) => self.walk_match(match_stmt, when),
             ast::Stmt::ClassDef(class) => {
-                if stmts_contain_import(&class.body) {
-                    self.summary.blocked = true;
-                }
+                // A class body runs at import time, and its names stay inside the class.
+                let outer = self.env.clone();
+                self.walk(&class.body, when);
+                self.env = outer;
                 self.env.bind(class.name.as_str(), OTHER);
             }
             ast::Stmt::FunctionDef(function) => self.env.bind(function.name.as_str(), OTHER),
@@ -619,6 +635,9 @@ impl<'ast> SummaryWalker<'ast> {
             for handler in &try_stmt.handlers {
                 let ast::ExceptHandler::ExceptHandler(handler) = handler;
                 self.env = raised.clone();
+                if let Some(name) = &handler.name {
+                    self.env.bind(name.as_str(), OTHER);
+                }
                 self.walk(&handler.body, when.conditional());
                 if let Some(name) = &handler.name {
                     self.env.bind(name.as_str(), OTHER);
@@ -747,7 +766,7 @@ impl<'ast> SummaryWalker<'ast> {
                 continue;
             }
             let local = alias.asname.as_ref().map_or(name, ast::Identifier::as_str);
-            let refs = tracked_base.map_or(OTHER, |base| attribute_refs(base, name));
+            let refs = tracked_base.map_or(IMPORTED, |base| attribute_refs(base, name));
             self.env.bind(local, refs);
             if tracked_base.is_none() {
                 // `name` may be an ordinary symbol instead of a submodule, so it is optional.
@@ -776,6 +795,12 @@ fn backend_of(value: &ast::Expr) -> PandasPlottingBackend {
     }
 }
 
+/// Whether pandas reads an option name as more than plain text. Which options such a pattern
+/// matches stays unknown. The `.` in every option name matches itself.
+fn is_regex(pattern: &str) -> bool {
+    pattern.contains(['\\', '^', '$', '*', '+', '?', '|', '(', '[', '{'])
+}
+
 /// Returns the backend that `pd.set_option(...)` or `pd.reset_option(...)` selects, or `None` when
 /// the call names only other options. pandas matches option names case-insensitively, accepts a
 /// unique part of a name, several name/value pairs, and a dict.
@@ -783,10 +808,12 @@ fn option_call_backend(call: &ast::ExprCall, is_reset: bool) -> Option<PandasPlo
     let arguments = &call.arguments;
     let names_backend = |pattern: &ast::Expr| match pattern {
         ast::Expr::StringLiteral(literal) => {
-            "plotting.backend".contains(&literal.value.to_str().to_ascii_lowercase())
+            let pattern = literal.value.to_str().to_ascii_lowercase();
+            "plotting.backend".contains(&pattern) || is_regex(&pattern)
         }
         _ => true,
     };
+    let is_exact = |pattern: &ast::Expr| matches!(pattern, ast::Expr::StringLiteral(s) if !is_regex(s.value.to_str()));
     let has_spread = arguments.args.iter().any(ast::Expr::is_starred_expr)
         || arguments.keywords.iter().any(|kw| kw.arg.is_none());
     if has_spread {
@@ -796,7 +823,11 @@ fn option_call_backend(call: &ast::ExprCall, is_reset: bool) -> Option<PandasPlo
         let pattern = arguments.find_argument_value("pat", 0)?;
         let resets = names_backend(pattern)
             || matches!(pattern, ast::Expr::StringLiteral(s) if s.value.to_str() == "all");
-        return resets.then_some(PandasPlottingBackend::Other);
+        return resets.then_some(if is_exact(pattern) {
+            PandasPlottingBackend::Other
+        } else {
+            PandasPlottingBackend::Unknown
+        });
     }
 
     let mut pairs: Vec<(&ast::Expr, &ast::Expr)> = Vec::new();
@@ -834,7 +865,7 @@ fn option_call_backend(call: &ast::ExprCall, is_reset: bool) -> Option<PandasPlo
         .into_iter()
         .rfind(|(pattern, _)| names_backend(pattern))
         .map(|(pattern, value)| {
-            if pattern.is_string_literal_expr() {
+            if is_exact(pattern) {
                 backend_of(value)
             } else {
                 PandasPlottingBackend::Unknown
@@ -870,21 +901,4 @@ impl<'ast> Visitor<'ast> for Unbinder<'_, 'ast> {
         }
         walk_pattern(self, pattern);
     }
-}
-
-fn stmts_contain_import(stmts: &[ast::Stmt]) -> bool {
-    struct ImportFinder(bool);
-    impl<'ast> Visitor<'ast> for ImportFinder {
-        fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
-            match stmt {
-                ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_) => self.0 = true,
-                ast::Stmt::FunctionDef(_) => {}
-                _ if self.0 => {}
-                _ => walk_stmt(self, stmt),
-            }
-        }
-    }
-    let mut finder = ImportFinder(false);
-    finder.visit_body(stmts);
-    finder.0
 }

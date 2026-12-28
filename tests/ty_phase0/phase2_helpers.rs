@@ -177,6 +177,9 @@ fn pandas_key_proofs_accept_sound_producers_and_preservers() {
             "r = b.drop_duplicates('k').copy()\nr = r[(r['v'] > 0) & ~r['w'].isna()]\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nmask = r['v'] > 0\nr = r.loc[mask]\na.merge(r[:5], on='k', how='left')",
             "r = b.drop_duplicates('k').assign(v=1)\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k').drop(columns=['v']).dropna(subset=['w'])\na.merge(r, on='k', how='left')",
+            "r = b.groupby('k', as_index=False).agg({'v': ['sum', 'max'], 'w': lambda s: s.iloc[0]})\na.merge(r, on='k', how='left')",
+            "if b.duplicated('k').any():\n    raise ValueError\nelse:\n    print(b)\na.merge(b, on='k', how='left')",
             // Both branches prove the key.
             "if flag:\n    r = b.drop_duplicates('k')\nelse:\n    r = c.drop_duplicates('k')\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k') if flag else c.drop_duplicates('k')\na.merge(r, on='k', how='left')",
@@ -206,10 +209,19 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "r = b.groupby('k', axis=1)['v'].sum().reset_index()\na.merge(r, on='k', how='left')",
             "r = b.groupby('k')['v'].sum().reset_index(drop=True)\na.merge(r, on='k', how='left')",
             "r = b.groupby(items)['v'].sum().reset_index()\na.merge(r, on='k', how='left')",
+            "r = b.groupby('k', as_index=False).agg('head')\na.merge(r, on='k', how='left')",
+            "r = b.groupby('k', as_index=False).agg({'v': 'cumsum'})\na.merge(r, on='k', how='left')",
+            "r = b.groupby('k', as_index=False).agg(v=('v', 'head'))\na.merge(r, on='k', how='left')",
             // `df[frame_mask]` replaces values with NaN and keeps every row.
             "r = b.drop_duplicates('k')\nr = r[r > 1]\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nr = r[r.isna()]\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nr = r[f]\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nr = r[c.scores > 0]\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nr = r[r > r['v']]\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nmask = r['v'] > 0\nmask[:] = f\na.merge(r[mask], on='k', how='left')",
+            // A dropped key can come back from an index of the same name.
+            "r = b.drop_duplicates('k').drop(columns='k').reset_index()\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k').dropna(axis=1).reset_index()\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k').iloc[[0, 0]]\na.merge(r, on='k', how='left')",
             // Whole rows, part of a key, or a projection that drops a key.
             "r = b.drop_duplicates()\na.merge(r, on='k', how='left')",
@@ -232,6 +244,9 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "r = b.drop_duplicates('k')\nlater = lambda: f(r)\nlater()\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\ndef later():\n    nonlocal r\n    r = c\nlater()\na.merge(r, on='k', how='left')",
             "r = r['k'] = b.drop_duplicates('k')\na.merge(r, on='k', how='left')",
+            "r = other = b.drop_duplicates('k')\nother['k'] = 1\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nfill = r.fillna\nfill(0, inplace=True)\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nfor r['k'] in items:\n    pass\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nr = r.assign(**f)\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nr = r.replace(1, 2)\na.merge(r, on='k', how='left')",
             // Control flow.
@@ -244,6 +259,9 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "try:\n    assert b['k'].is_unique\nexcept AssertionError:\n    pass\na.merge(b, on='k', how='left')",
             "assert b['k'].is_unique\nb = c\na.merge(b, on='k', how='left')",
             "assert b['k'].is_unique\nb['k'] = 1\na.merge(b, on='k', how='left')",
+            "if b.duplicated('k').any():\n    raise ValueError\nelse:\n    b.update(c)\na.merge(b, on='k', how='left')",
+            "if b.duplicated('k').any():\n    raise ValueError\nelif flag:\n    b.fillna(0, inplace=True)\na.merge(b, on='k', how='left')",
+            "r = b\nassert r['k'].is_unique\nb['k'] = 1\na.merge(r, on='k', how='left')",
             "alias = b\nassert b['k'].is_unique\nalias['k'] = 1\na.merge(b, on='k', how='left')",
             "assert flag or b['k'].is_unique\na.merge(b, on='k', how='left')",
             "assert not b['k'].is_unique\na.merge(b, on='k', how='left')",
@@ -257,6 +275,8 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "r = b.drop_duplicates('k')\na.merge(r, how='left')",
             "r = b.drop_duplicates('k')\na.merge(r, left_index=True, right_index=True, how='left')",
             "x = a.merge(b, on='k', validate='one_to_many')\nc.merge(x, on='k', how='left')",
+            // Unique `d` on both sides does not make the matches on `k` unique.
+            "r = b.drop_duplicates('d').merge(c.drop_duplicates('d'), on='k', suffixes=('', '_c'))\na.merge(r, on=['k', 'd'], how='left')",
             // A tuple names one column in pandas.
             "r = b.drop_duplicates('k')\na.merge(r, on=('k', 'd'), how='left')",
         ],
@@ -291,6 +311,7 @@ fn polars_key_proofs_are_sound() {
             "r = b.group_by('k').head(2)\na.join(r, on='k', how='left')",
             "r = b.group_by(pl.col('k') // 2).agg(pl.len())\na.join(r, on='k', how='left')",
             "r = b.unique('k').explode('tags')\na.join(r, on='k', how='left')",
+            "r = b.unique(['k', 'd']).join(c.unique(['k', 'd']), on='k')\na.join(r, on=['k', 'd'], how='left')",
             // Validation ignores null keys, and an outer join adds them.
             "x = a.join(b, on='k', how='full', validate='1:1')\nc.join(x, on='k', how='left')",
             "x = a.join(b, on='k', how='left', validate='1:1')\nc.join(x, on='k', how='left')",
@@ -329,6 +350,23 @@ pd.DataFrame().merge(shared, on="k", how="left")
     with_source(source, |facts, source| {
         let unproven = unproven_join_lines(facts, source, ObjectLibrary::Pandas);
         assert_eq!(unproven, BTreeSet::from([12, 15, 19, 22]));
+    });
+}
+
+#[test]
+fn key_proofs_reject_a_local_module_named_like_the_library() {
+    let ws = TempWorkspace::new("shadow");
+    ws.write(
+        "pandas.py",
+        "class DataFrame:\n    def drop_duplicates(self, key): return self\n    def merge(self, *a, **k): return self\n",
+    );
+    let path = ws.write(
+        "case.py",
+        "import pandas as pd\ndef case(a: pd.DataFrame, b: pd.DataFrame):\n    r = b.drop_duplicates('k')\n    a.merge(r, on='k', how='left')\n",
+    );
+    with_facts(&offline_db(ws.path()), &path, |facts, source| {
+        let unproven = unproven_join_lines(facts, source, ObjectLibrary::Pandas);
+        assert_eq!(unproven, BTreeSet::from([4]));
     });
 }
 
@@ -419,7 +457,8 @@ def case(any_: Any, unknown, bare: np.ndarray, anydtype: NDArray[Any], ints: NDA
          flat: np.ndarray[tuple[int], np.dtype[np.float64]],
          grid: np.ndarray[tuple[int, int], np.dtype[np.float32]],
          loose: np.ndarray[tuple[Any, ...], np.dtype[np.float64]],
-         floats: NDArray[np.float64]):
+                  floats: NDArray[np.float64], matrix: np.matrix[tuple[int, int], np.dtype[np.float64]]):
+    matrix
     (any_, unknown, bare, anydtype, ints, floats, loose, flat, grid)
     grid.shape = (6,)
 ";
@@ -429,7 +468,7 @@ def case(any_: Any, unknown, bare: np.ndarray, anydtype: NDArray[Any], ints: NDA
     with_source(&source, |facts, _| {
         let case = find_function(facts.parsed().syntax(), "case").expect("case");
         let check = |name: &str| array_facts(facts, find_name_loads(&case.body, name)[0]);
-        for name in ["any_", "unknown", "bare", "anydtype"] {
+        for name in ["any_", "unknown", "bare", "anydtype", "matrix"] {
             let found = check(name);
             assert_eq!(found.dtype, ArrayDtype::Unknown, "{name}: {found:?}");
             assert!(
@@ -475,6 +514,9 @@ def case(any_: Any, unknown, bare: np.ndarray, anydtype: NDArray[Any], ints: NDA
         ("", "print(1)"),
         ("a = np.ones(3)", "a[print(1)]"),
         ("a = np.ones(3)", "np.exp(a, out=a)"),
+        ("def f(): return 1.0", "f() + 1.0"),
+        ("", "np.ones(3, dtype=input())"),
+        ("a = np.ones((2, 3))\nb = np.ones((2, 4))", "a + b"),
         ("rng = np.random.default_rng()", "np.array(rng.random(3))"),
         ("def make(): return np.ones(3)", "make() + 1"),
         ("", "np.full(3, float(input()))"),
@@ -566,6 +608,48 @@ fn diagonal_rewrite_requires_finite_signless_operands_of_matching_length() {
             "v",
             "unknown call",
         ),
+        (
+            "v = np.zeros(2)\nnp.log(v, v)",
+            "np.ones((2, 2))",
+            "v",
+            "positional out",
+        ),
+        (
+            "v = np.ones(2)\nnp.dot(m, n, v)",
+            "np.ones((2, 2))",
+            "v",
+            "third positional out",
+        ),
+        (
+            "v = w = np.ones(2)\nw[0] = np.inf",
+            "np.ones((2, 2))",
+            "v",
+            "second name",
+        ),
+        (
+            "v = np.ones(2)\nw = v.conj()\nw[0] = np.inf",
+            "np.ones((2, 2))",
+            "v",
+            "real conj",
+        ),
+        (
+            "v = np.ones(2)\nw = np.array(v, copy=False)\nw[0] = np.inf",
+            "np.ones((2, 2))",
+            "v",
+            "uncopied",
+        ),
+        (
+            "m = np.eye(2)\nv = np.diag(m)\nm[0, 0] = np.inf",
+            "np.ones((2, 2))",
+            "v",
+            "diagonal view",
+        ),
+        (
+            "v = np.ones(2)",
+            "np.full((2, 2), 0.7, dtype=np.float32) - 0.7",
+            "v",
+            "rounding",
+        ),
         ("v = np.ones(2)", "np.ones((2, 2)) / 0.0", "v", "division"),
         (
             "n = int(input())\nv = np.ones(n)",
@@ -577,6 +661,10 @@ fn diagonal_rewrite_requires_finite_signless_operands_of_matching_length() {
         let evidence = right_product(setup, matrix, vector);
         assert!(!evidence.is_value_preserving(), "{reason}: {evidence:?}");
     }
+}
+
+#[test]
+fn diagonal_rewrite_rejects_other_dtypes_and_ranks() {
     for (setup, matrix, vector) in [
         ("v = np.ones(2)", "np.ones((2, 2), dtype=int)", "v"),
         ("v = np.ones(2, dtype=bool)", "np.ones((2, 2))", "v"),
@@ -613,11 +701,13 @@ fn shared_operands_do_not_multiply_the_work() {
 
 #[test]
 fn matmul_diagonal_fixture_matches_markers_with_safe_evidence() {
-    let Some(path) = curated_sample("numpy/reductions-and-linalg.py") else {
-        return;
-    };
-    let db = offline_db(path.parent().expect("parent"));
-    with_facts(&db, &path, |facts, source| {
+    if let Some(path) = curated_sample("numpy/reductions-and-linalg.py") {
+        assert_matmul_fixture(&offline_db(path.parent().expect("parent")), &path);
+    }
+}
+
+fn assert_matmul_fixture(db: &XpxDb, path: &Path) {
+    with_facts(db, path, |facts, source| {
         let case = find_function(facts.parsed().syntax(), "matmul_diagonal").expect("case");
         let returned = case
             .body
@@ -702,6 +792,24 @@ fn plotting_backend_distinguishes_plotly_from_other_values() {
         ("pd.set_option('display.width', 80)", Unset),
         ("pd.set_option(name, 'plotly')", Unknown),
         ("pd.set_option(*pair)", Unknown),
+        // Patterns that pandas reads as regular expressions, and names that are not literals.
+        ("pd.set_option('plotting.*backend', 'plotly')", Unknown),
+        (
+            "pd.options.plotting.backend = 'plotly'\npd.reset_option('^plotting')",
+            Unknown,
+        ),
+        (
+            "pd.options.plotting.backend = 'plotly'\npd.reset_option(name)",
+            Unknown,
+        ),
+        (
+            "class Setup:\n    pd.options.plotting.backend = 'plotly'",
+            Plotly,
+        ),
+        (
+            "options = pd.options if flag else fake\noptions.plotting.backend = 'plotly'",
+            Unknown,
+        ),
         // The last write wins.
         (
             "pd.options.plotting.backend = 'plotly'\npd.options.plotting.backend = 'matplotlib'",
@@ -831,6 +939,14 @@ fn conditional_and_rebound_template_aliases_are_not_definite() {
             format!("import plotly.io as pio\nfrom look import *\n{set}"),
             Maybe,
         ),
+        (
+            format!(
+                "import plotly.io as pio\ntry:\n    work()\nexcept Exception as pio:\n    {set}"
+            ),
+            NotSet,
+        ),
+        // Another module may re-export the library.
+        (format!("from common import pio\n{set}"), Maybe),
         // Aliases that still hold the module.
         (format!("import plotly\npio = plotly.io\n{set}"), Definite),
         (
@@ -1169,6 +1285,12 @@ fn real_venv_helper_parity_when_configured() {
         assert!(matched, "{expression}");
     }
 
+    if let Some(path) = curated_sample("numpy/reductions-and-linalg.py") {
+        for enable_bundled_stubs in [true, false] {
+            let db = database(path.parent().expect("parent"), enable_bundled_stubs);
+            assert_matmul_fixture(&db, &path);
+        }
+    }
     for (sample, library, rule) in [
         (
             "pandas/key_guarantees.py",

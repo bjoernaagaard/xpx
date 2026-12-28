@@ -465,6 +465,11 @@ impl<'db> TyTypeProvider<'db> {
         Some(path.join("."))
     }
 
+    /// Whether a first-party module replaces the library `root`.
+    pub(crate) fn is_shadowed(&self, root: &str) -> bool {
+        is_shadowed_library_module(self.db, root)
+    }
+
     /// Resolves a nominal instance probe [`Type`] from `_xpx_probes.pyi` using public `HasType`
     /// on the probe function's typed parameter. Rejects probes hijacked by first-party shadowing
     /// (e.g., a local `polars.py` defining `class LazyFrame`).
