@@ -4414,3 +4414,62 @@ fn multiindex_from_tuples() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn named_agg_lambda() {
+    let rule = "named-agg-lambda";
+    let message = "This lambda runs in Python once per group.";
+    for (before, after) in [
+        (
+            r#"df.groupby("region").agg(share=("load", lambda v: (v <= 1).mean()))"#,
+            r#"df.assign(share=df["load"] <= 1).groupby("region").agg(share=("share", "mean"))"#,
+        ),
+        (
+            r#"self.df.groupby(["a", "b"], sort=False).aggregate(load=("load", lambda v: (np.log(v) * 2).sum()), n=("k", "size"))"#,
+            r#"self.df.assign(load=np.log(self.df["load"]) * 2).groupby(["a", "b"], sort=False).aggregate(load=("load", "sum"), n=("k", "size"))"#,
+        ),
+        (
+            r#"g.agg(low=("b", lambda v: v.min()))"#,
+            r#"g.agg(low=("b", "min"))"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"df.groupby("k").agg(rmse=("error", lambda e: np.sqrt((e**2).mean())))"#,
+        r#"df.groupby("k").agg(spread=("b", lambda v: v.max() - v.min()))"#,
+        r#"df.groupby("k").agg(top=("b", lambda v: (v - v.mean()).max()))"#,
+        r#"df.groupby("k").agg(top=("b", lambda v: (v > 1).quantile()))"#,
+        // The groupby or the frame is written elsewhere, or a key can have the new name.
+        r#"g.agg(share=("load", lambda v: (v <= 1).mean()))"#,
+        r#"load().groupby("k").agg(share=("load", lambda v: (v <= 1).mean()))"#,
+        r#"df.groupby(keys).agg(share=("load", lambda v: (v <= 1).mean()))"#,
+        r#"df.groupby("share").agg(share=("load", lambda v: (v <= 1).mean()))"#,
+        r#"df.groupby("k").agg(share=("load", lambda v: (v <= 1).mean()), n=("share", "sum"))"#,
+        "df.groupby(\"k\").agg(share=(\"load\", lambda v: (  # low\n    v <= 1).mean()))",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"df.groupby("k")["b"].agg(lambda v: v.max() - v.min())"#,
+        r#"df.groupby("k").agg({"b": lambda v: v.max()})"#,
+        r#"df.groupby("k").agg(b=("b", "max"))"#,
+        r#"df.groupby("k").apply(low=("b", lambda v: v.min()))"#,
+    ] {
+        assert_clean(rule, line);
+    }
+
+    // Each pass adds one column, and the second goes into the same `assign`.
+    let mut source = format!(
+        "{IMPORTS}df.groupby(\"k\").agg(low=(\"a\", lambda v: (v < 1).mean()), high=(\"b\", lambda v: (v > 9).sum()))\n"
+    );
+    for _ in 0..2 {
+        source = apply_fixes(&source, &check(rule, &source), true).0;
+    }
+    assert_eq!(
+        source,
+        format!(
+            "{IMPORTS}df.assign(low=df[\"a\"] < 1, high=df[\"b\"] > 9).groupby(\"k\").agg(low=(\"low\", \"mean\"), high=(\"high\", \"sum\"))\n"
+        )
+    );
+}

@@ -76,6 +76,7 @@ pub mod merge_on_both_indexes;
 pub mod merge_without_on;
 pub mod mixed_offsets_without_utc;
 pub mod multiindex_from_tuples;
+pub mod named_agg_lambda;
 
 use std::path::{Component, Path};
 
@@ -179,6 +180,7 @@ pub const RULES: &[&RuleMeta] = &[
     &merge_without_on::RULE,
     &mixed_offsets_without_utc::RULE,
     &multiindex_from_tuples::RULE,
+    &named_agg_lambda::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -333,6 +335,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "agg" | "aggregate" => {
             apply_axis_1::check(checker, call);
             groupby_lambda::check(checker, call);
+            named_agg_lambda::check(checker, call);
         }
         "transform" => {
             apply_axis_1::check(checker, call);
