@@ -883,6 +883,74 @@ fn statsmodels_result_names_without_an_equal_have_no_fix() {
 }
 
 #[test]
+fn entity_goes_before_time_in_a_panel_index() {
+    let rule = "time-before-entity-index";
+    assert_fixed(
+        rule,
+        "\
+from linearmodels import PanelOLS, PooledOLS
+data = wage.set_index([\"year\", \"nr\"])
+model = PanelOLS(data.lwage, data[[\"hours\", \"married\"]], entity_effects=True)
+direct = PooledOLS.from_formula(\"y ~ 1 + x\", raw.set_index(['Date', 'firm'], drop=False).sort_index())
+def fit(frame):
+    frame.set_index([\"t\", \"id\"], inplace=True)
+    return PooledOLS(frame.y, frame.x)
+",
+        "\
+from linearmodels import PanelOLS, PooledOLS
+data = wage.set_index([\"nr\", \"year\"])
+model = PanelOLS(data.lwage, data[[\"hours\", \"married\"]], entity_effects=True)
+direct = PooledOLS.from_formula(\"y ~ 1 + x\", raw.set_index(['firm', 'Date'], drop=False).sort_index())
+def fit(frame):
+    frame.set_index([\"id\", \"t\"], inplace=True)
+    return PooledOLS(frame.y, frame.x)
+",
+    );
+    let import = "from linearmodels import PanelOLS";
+    let model = "PanelOLS(d.y, d.x)";
+    assert_unfixed(
+        rule,
+        &format!(
+            "{import}\nd = raw.set_index([\n    \"year\",  # time\n    \"nr\",\n])\n{model}\n"
+        ),
+        "Put the entity first, as in [\"nr\", \"year\"].",
+    );
+    // A merge before the index is set does not change it.
+    let merged = format!("{import}\nd = a.merge(b).set_index([\"year\", \"nr\"])\n{model}\n");
+    assert_eq!(reports(rule, &merged).len(), 1);
+}
+
+#[test]
+fn index_that_no_panel_model_reads_is_left_alone() {
+    let rule = "time-before-entity-index";
+    let index = "d = raw.set_index([\"year\", \"nr\"])";
+    let model = "PanelOLS(d.y, d.x)";
+    for silent in [
+        index,
+        &format!("d = raw.set_index([\"nr\", \"year\"])\n{model}"),
+        &format!("d = raw.set_index([\"year\", \"month\"])\n{model}"),
+        &format!("d = raw.set_index([\"year\", \"nr\", \"x\"])\n{model}"),
+        &format!("d = raw.set_index([\"year\", nr])\n{model}"),
+        &format!("d = raw.set_index([\"year\", \"nr\"]).swaplevel()\n{model}"),
+        &format!("{index}\nd = d.swaplevel()\n{model}"),
+        &format!("{index}\nd = other\n{model}"),
+        &format!("{index}\nd, e = other\n{model}"),
+        &format!("{index}\nd.index = other\n{model}"),
+        &format!("{index}\nd.reset_index(inplace=True)\n{model}"),
+        &format!("d = a.merge(b)\n{index}\n{model}"),
+        &format!("d = pd.concat([raw.set_index([\"year\", \"nr\"])])\n{model}"),
+        "raw.set_index([\"year\", \"nr\"])\nPanelOLS(raw.y, raw.x)",
+        &format!("{index}\nsm.OLS(d.y, d.x)"),
+        &format!("def f():\n    {index}\ndef g(d):\n    {model}"),
+    ] {
+        assert_silent(
+            rule,
+            &format!("from linearmodels import PanelOLS\n{silent}\n"),
+        );
+    }
+}
+
+#[test]
 fn audit3_linearmodels_regressions() {
     // P0: adjacent operators in formula must not panic.
     let adjacent = "from linearmodels.panel import FirstDifferenceOLS\nFirstDifferenceOLS.from_formula(\"y ~ 1 + + 1\", data)\n";

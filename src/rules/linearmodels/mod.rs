@@ -17,6 +17,7 @@ pub mod panel_default_covariance;
 pub mod panel_ols_without_effects;
 pub mod removed_in_linearmodels;
 pub mod statsmodels_result_name;
+pub mod time_before_entity_index;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -46,6 +47,7 @@ pub const RULES: &[&RuleMeta] = &[
     &panel_ols_without_effects::RULE,
     &removed_in_linearmodels::RULE,
     &statsmodels_result_name::RULE,
+    &time_before_entity_index::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -67,6 +69,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    time_before_entity_index::check(checker, call);
     let Some(callee) = callee(checker, call) else {
         return;
     };
