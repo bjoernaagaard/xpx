@@ -112,7 +112,17 @@ fn broadcast(
     }
     let mask = format!("{} == {np}.arange({n})[:, None]", checker.slice(labels));
     Some(if let Some(w) = weights {
-        format!("({mask}) * {w}")
+        // The current expression is the comprehension, one level below
+        // the array call being replaced.
+        if checker
+            .semantic()
+            .current_expression_grandparent()
+            .is_some()
+        {
+            format!("(({mask}) * {w})")
+        } else {
+            format!("({mask}) * {w}")
+        }
     } else {
         format!("({mask})")
     })

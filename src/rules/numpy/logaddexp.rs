@@ -90,7 +90,14 @@ fn exponential<'a>(checker: &Checker<'a>, expr: &Expr, np: &str) -> Option<&'a s
         return None;
     }
     let c = expr.as_call_expr()?;
-    Some(checker.slice(argument_range(checker, one_arg(c)?, &c.arguments)))
+    let x = one_arg(c)?;
+    // A generator can omit its own parentheses only as the sole argument.
+    let range = if matches!(x, Expr::Generator(g) if !g.parenthesized) {
+        c.arguments.range()
+    } else {
+        argument_range(checker, x, &c.arguments)
+    };
+    Some(checker.slice(range))
 }
 
 fn pair(checker: &mut Checker<'_>, log: &ExprCall, np: &str, a: &str, b: &str) {

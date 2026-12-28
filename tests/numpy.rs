@@ -1244,3 +1244,21 @@ def f(np): return np.random.randint(1)"
         .is_empty()
     );
 }
+
+#[test]
+fn logaddexp_generator_argument() {
+    rewrite(
+        "logaddexp",
+        "np.log1p(np.exp(x for x in items))",
+        "np.logaddexp(0, (x for x in items))",
+    );
+}
+
+#[test]
+fn mask_per_label_chained_call() {
+    rewrite(
+        "mask-per-label",
+        "np.array([np.where(labels == i, w, 0) for i in range(n)]).sum()",
+        "((labels == np.arange(n)[:, None]) * w).sum()",
+    );
+}
