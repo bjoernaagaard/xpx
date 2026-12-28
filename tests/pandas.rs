@@ -5723,3 +5723,85 @@ fn replace_with_mapping() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn rolling_apply() {
+    let rule = "rolling-apply";
+    for (name, is_safe) in [
+        ("min", true),
+        ("max", true),
+        ("median", true),
+        ("sum", false),
+        ("mean", false),
+        ("std", false),
+        ("var", false),
+    ] {
+        for window in ["rolling(20, min_periods=1)", "expanding()"] {
+            let before = format!("s = df[\"load\"].{window}.apply(lambda w: w.{name}())");
+            let source = format!("{IMPORTS}{before}\n");
+            let diagnostics = check(rule, &source);
+            assert_eq!(diagnostics.len(), 1, "{before}");
+            assert!(
+                diagnostics[0]
+                    .message
+                    .starts_with(&format!("Call df[\"load\"].{window}.{name}() directly."))
+            );
+            let applied = apply_fixes(&source, &diagnostics, false).1;
+            assert_eq!(applied == 1, is_safe, "{before}");
+            let fixed = apply_fixes(&source, &diagnostics, true).0;
+            assert_eq!(
+                fixed,
+                format!("{IMPORTS}s = df[\"load\"].{window}.{name}()\n")
+            );
+        }
+    }
+    for (before, after) in [
+        ("s.rolling(20).agg(np.max)", "s.rolling(20).max()"),
+        ("s.rolling(20).aggregate(np.sum)", "s.rolling(20).sum()"),
+        (
+            "x = (\n    s.rolling(20)\n    .apply(np.mean, raw=True)\n)",
+            "x = (\n    s.rolling(20)\n    .mean()\n)",
+        ),
+    ] {
+        assert_fix(rule, before, after, "A NumPy function passed to a rolling");
+    }
+    for (line, message) in [
+        ("s.rolling(20).agg(np.std)", "Call the window method"),
+        (
+            "s.rolling(20).apply(np.var, raw=True)",
+            "Call the window method",
+        ),
+        ("s.rolling(20).apply(spread)", "Without raw=True"),
+        ("s.expanding().apply(np.mean)", "Without raw=True"),
+        (
+            "s.rolling(20).apply(lambda w: w.max() - w.min())",
+            "Without raw=True",
+        ),
+        (
+            "s.rolling(20).apply(lambda w: w.quantile(0.9))",
+            "Without raw=True",
+        ),
+        (
+            "s.rolling(20).apply(lambda w:  # peak\n    w.max())",
+            "Call s.rolling(20).max()",
+        ),
+    ] {
+        assert_manual(rule, line);
+        let found = &check(rule, &format!("{IMPORTS}{line}\n"))[0].message;
+        assert!(found.contains(message), "{line}: {found}");
+    }
+    for line in [
+        "s.rolling(20).apply(spread, raw=True)",
+        "s.rolling(20).apply(spread, raw=False)",
+        "s.rolling(20).apply(spread, engine=\"numba\")",
+        "s.rolling(20).apply(spread, True)",
+        "s.rolling(20).apply(spread, **options)",
+        "s.rolling(20).apply(lambda w: w.count())",
+        "s.rolling(20).agg(\"max\")",
+        "s.rolling(20).agg(np.ptp)",
+        "s.expanding().agg(np.max)",
+        "s.apply(spread)",
+    ] {
+        assert_clean(rule, line);
+    }
+}

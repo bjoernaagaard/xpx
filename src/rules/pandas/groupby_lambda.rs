@@ -1,13 +1,13 @@
 use ruff_python_ast::helpers::any_over_expr;
-use ruff_python_ast::{Arguments, Expr, ExprCall, ExprLambda, Number};
+use ruff_python_ast::{Arguments, Expr, ExprCall, Number};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    Rewrite, ValueLambda, grouping_method, is_pandas_function, method_without_arguments,
-    qualified_in, receiver_source, replacement, report_rewrite, single_parameter,
+    Rewrite, grouping_method, is_pandas_function, method_without_arguments, numpy_member,
+    receiver_source, reduction_in_lambda, replacement, report_rewrite, value_lambda,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -217,28 +217,6 @@ fn check_whole_lambda<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, counts_
             "This lambda runs in Python once per group. Build the mask on the whole column and sum \
              it by group, as in (df[\"b\"] > 0).groupby(df[\"k\"]).sum().",
         );
-    }
-}
-
-fn value_lambda(lambda: &ExprLambda) -> Option<ValueLambda<'_>> {
-    Some(ValueLambda {
-        parameter: single_parameter(lambda)?,
-        body: &lambda.body,
-    })
-}
-
-/// The method in `lambda v: v.max()`.
-fn reduction_in_lambda(function: &Expr) -> Option<&str> {
-    let value = value_lambda(function.as_lambda_expr()?)?;
-    let (reduced, method) = method_without_arguments(value.body)?;
-    value.is_parameter(reduced).then_some(method)
-}
-
-/// `max` in `np.max`.
-fn numpy_member<'a>(checker: &Checker<'a>, function: &'a Expr) -> Option<&'a str> {
-    match qualified_in(checker, function, "numpy")?.segments() {
-        [_, member] => Some(*member),
-        _ => None,
     }
 }
 

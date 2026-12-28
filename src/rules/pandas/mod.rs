@@ -100,6 +100,7 @@ pub mod rename_after_agg;
 pub mod repeat_rows_by_index;
 pub mod repeated_reset_index;
 pub mod replace_with_mapping;
+pub mod rolling_apply;
 
 use std::path::{Component, Path};
 
@@ -228,6 +229,7 @@ pub const RULES: &[&RuleMeta] = &[
     &repeat_rows_by_index::RULE,
     &repeated_reset_index::RULE,
     &replace_with_mapping::RULE,
+    &rolling_apply::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -378,13 +380,19 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
         return;
     };
-    match attr.attr.as_str() {
+    check_method(checker, call, attr.attr.as_str());
+}
+
+/// Dispatch the rules that look for one attribute, called on a frame or on a module.
+fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str) {
+    match method {
         "apply" => {
             apply_pd_series::check(checker, call);
             apply_axis_1::check(checker, call);
             groupby_apply::check(checker, call);
             groupby_apply_reads_key::check(checker, call);
             groupby_lambda::check(checker, call);
+            rolling_apply::check(checker, call);
             check_value_callback(checker, call);
         }
         "map" => {
@@ -405,6 +413,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             apply_axis_1::check(checker, call);
             groupby_lambda::check(checker, call);
             named_agg_lambda::check(checker, call);
+            rolling_apply::check(checker, call);
         }
         "transform" => {
             apply_axis_1::check(checker, call);
@@ -726,6 +735,29 @@ pub fn single_parameter(lambda: &ExprLambda) -> Option<&str> {
     };
     (parameters.len() == 1 && parameter.default.is_none())
         .then(|| parameter.parameter.name.as_str())
+}
+
+/// The parameter and the body of a lambda with one plain parameter.
+pub fn value_lambda(lambda: &ExprLambda) -> Option<ValueLambda<'_>> {
+    Some(ValueLambda {
+        parameter: single_parameter(lambda)?,
+        body: &lambda.body,
+    })
+}
+
+/// The method in `lambda v: v.max()`.
+pub fn reduction_in_lambda(function: &Expr) -> Option<&str> {
+    let value = value_lambda(function.as_lambda_expr()?)?;
+    let (reduced, method) = method_without_arguments(value.body)?;
+    value.is_parameter(reduced).then_some(method)
+}
+
+/// `max` in `np.max`.
+pub fn numpy_member<'a>(checker: &Checker<'a>, function: &'a Expr) -> Option<&'a str> {
+    match qualified_in(checker, function, "numpy")?.segments() {
+        [_, member] => Some(*member),
+        _ => None,
+    }
 }
 
 pub fn is_name(expr: &Expr, name: &str) -> bool {
