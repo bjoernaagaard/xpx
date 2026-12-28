@@ -6,7 +6,7 @@ use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
     Rewrite, ValueCallback, ValueLambda, can_write_receiver, is_elementwise, is_value_comparison,
-    module_member, receiver_source, report_rewrite, substitute,
+    isolated_module_member, receiver_source, report_rewrite, substitute,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -122,7 +122,11 @@ fn rewrite_condition<'a>(
         .semantic()
         .resolve_qualified_import_name("numpy", "where")?
         .into_name();
-    let (series, import) = module_member(checker, "pandas", "pd", "Series")?;
+    let (series, import) = isolated_module_member(checker, "pandas", "pd", "Series")?;
+    let head = np_where
+        .split_once('.')
+        .map_or(np_where.as_str(), |(head, _)| head);
+    let import = import.combine(crate::edits::ImportEdit::reuse(checker, head));
     let column = receiver_source(checker, site.call);
     let (test, uses) = substitute(checker, &condition.test, |expr| {
         lambda.is_parameter(expr).then(|| column.to_string())

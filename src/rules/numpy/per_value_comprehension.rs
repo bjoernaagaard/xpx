@@ -1,5 +1,5 @@
 use super::{
-    argument_range, elementwise, imported_as, numpy_attr, numpy_fix, one_arg, resolves_to,
+    argument_range, elementwise, numpy_attr, numpy_replacement, one_arg, resolves_to,
     unsafe_replacement,
 };
 use crate::checker::Checker;
@@ -233,21 +233,10 @@ fn check_map(checker: &mut Checker<'_>, call: &ExprCall) {
     } else {
         return;
     };
-    let np = namespace.unwrap_or_else(|| {
-        if imported_as(checker, "numpy", &["numpy"]) && !imported_as(checker, "np", &["numpy"]) {
-            "numpy"
-        } else {
-            "np"
-        }
-    });
     let input = checker.slice(argument_range(checker, items, &call.arguments));
-    let fix = numpy_fix(
-        checker,
-        call.range(),
-        namespace,
-        "",
-        &format!("{name}({np}.asarray({input}))"),
-    );
+    let fix = numpy_replacement(checker, call.range(), namespace, |np| {
+        format!("{np}.{name}({np}.asarray({input}))")
+    });
     checker.report_full(
         &RULE,
         RULE.severity,

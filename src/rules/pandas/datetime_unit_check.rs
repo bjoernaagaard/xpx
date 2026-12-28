@@ -8,8 +8,8 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    has_comment, has_name_word, is_repeatable_receiver, method_call, module_member, qualified_in,
-    replacement, value_range,
+    has_comment, has_name_word, is_repeatable_receiver, isolated_module_member, method_call,
+    qualified_in, replacement, value_range,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -247,15 +247,18 @@ fn compared_dtype_fix(
     } else {
         "api"
     };
-    let (function, import) = module_member(checker, "pandas", "pd", member)?;
+    let (function, import) = isolated_module_member(checker, "pandas", "pd", member)?;
     let column = checker.slice(value_range(checker, attr));
-    Some(Fix::unsafe_edits(
-        Edit::range_replacement(
-            any_unit_test(column, zone, is_equal, &function, &function),
-            compare.range(),
-        ),
-        import,
-    ))
+    Some(
+        Fix::unsafe_edits(
+            Edit::range_replacement(
+                any_unit_test(column, zone, is_equal, &function, &function),
+                compare.range(),
+            ),
+            import.edit,
+        )
+        .isolate(import.isolation),
+    )
 }
 
 /// The test for datetimes of every unit. `api` and `zone_dtype` are the names of `pandas.api` and
@@ -289,14 +292,15 @@ fn nanosecond_test<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> Option<Find
             attr.attr.range(),
             "is_datetime64_any_dtype".to_string(),
         ),
-        function => module_member(checker, "pandas", "pd", "api").map(|(api, import)| {
+        function => isolated_module_member(checker, "pandas", "pd", "api").map(|(api, import)| {
             Fix::unsafe_edits(
                 Edit::range_replacement(
                     format!("{api}.types.is_datetime64_any_dtype"),
                     function.range(),
                 ),
-                import,
+                import.edit,
             )
+            .isolate(import.isolation)
         }),
     };
     Some(Finding {

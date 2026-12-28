@@ -6,7 +6,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    Rewrite, ValueCallback, ValueLambda, is_pandas_function, method_call, module_member,
+    Rewrite, ValueCallback, ValueLambda, is_pandas_function, isolated_module_member, method_call,
     qualified_in, receiver_source, report_rewrite, value_range,
 };
 
@@ -31,11 +31,12 @@ pub fn check<'a>(checker: &mut Checker<'a>, site: &ValueCallback<'a>) {
     let message = format!(
         "This builds one {built} per value. Write pd.to_timedelta{arguments} on the whole column."
     );
-    let rewrite =
-        module_member(checker, "pandas", "pd", "to_timedelta").map(|(function, import)| Rewrite {
+    let rewrite = isolated_module_member(checker, "pandas", "pd", "to_timedelta").map(
+        |(function, import)| Rewrite {
             text: format!("{function}{arguments}"),
             import,
-        });
+        },
+    );
     report_rewrite(checker, &RULE, site.call, message, rewrite);
 }
 

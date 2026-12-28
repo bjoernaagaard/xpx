@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::Path;
 
 use ruff_python_ast::helpers::collect_import_from_member;
@@ -57,7 +58,7 @@ pub struct SemanticBuild<'a> {
     pub semantic: SemanticModel<'a>,
     pub scope_for_range: FxHashMap<TextRange, ScopeId>,
     pub non_assign_names: FxHashSet<&'a str>,
-    pub externally_rebound: FxHashSet<(ScopeId, &'a str)>,
+    pub externally_rebound: FxHashMap<ScopeId, FxHashSet<Cow<'a, str>>>,
 }
 
 enum DeferredScope<'a> {
@@ -102,7 +103,7 @@ pub fn build_semantic_model<'a>(module: &'a ModModule, path: &'a Path) -> Semant
         semantic,
         scope_for_range: FxHashMap::default(),
         non_assign_names: FxHashSet::default(),
-        externally_rebound: FxHashSet::default(),
+        externally_rebound: FxHashMap::default(),
         deferred: Vec::new(),
     };
 
@@ -121,7 +122,7 @@ struct SemanticBuilder<'a> {
     semantic: SemanticModel<'a>,
     scope_for_range: FxHashMap<TextRange, ScopeId>,
     non_assign_names: FxHashSet<&'a str>,
-    externally_rebound: FxHashSet<(ScopeId, &'a str)>,
+    externally_rebound: FxHashMap<ScopeId, FxHashSet<Cow<'a, str>>>,
     deferred: Vec<DeferredScope<'a>>,
 }
 
@@ -412,7 +413,26 @@ impl<'a> SemanticBuilder<'a> {
         let current_scope = self.semantic.scope_id;
         for name in &global_stmt.names {
             let s = name.as_str();
-            self.externally_rebound.insert((ScopeId::global(), s));
+            // Include module-level declarations even when no binding exists yet.
+            let globals = self
+                .externally_rebound
+                .entry(ScopeId::global())
+                .or_default();
+            globals.insert(Cow::Borrowed(s));
+            // Ruff retains the source spelling of class-private global declarations.
+            if s.starts_with("__")
+                && !s.ends_with("__")
+                && let Some(class) =
+                    self.semantic
+                        .current_scopes()
+                        .find_map(|scope| match scope.kind {
+                            ScopeKind::Class(cls) => Some(cls.name.trim_start_matches('_')),
+                            _ => None,
+                        })
+                && !class.is_empty()
+            {
+                globals.insert(Cow::Owned(format!("_{class}{s}")));
+            }
             let global_bid = self.semantic.global_scope().get(s);
             if let Some(bid) = global_bid {
                 self.semantic.add_rebinding_scope(bid, current_scope);
@@ -445,7 +465,10 @@ impl<'a> SemanticBuilder<'a> {
                     scope.get(s).map(|bid| (sid, bid))
                 });
             if let Some((target_scope, target_bid)) = target {
-                self.externally_rebound.insert((target_scope, s));
+                self.externally_rebound
+                    .entry(target_scope)
+                    .or_default()
+                    .insert(Cow::Borrowed(s));
                 self.semantic.add_rebinding_scope(target_bid, current_scope);
                 self.add_binding(
                     s,
@@ -494,16 +517,8 @@ impl<'a> Visitor<'a> for SemanticBuilder<'a> {
             }
             Stmt::Delete(del_stmt) => {
                 for target in &del_stmt.targets {
-                    if let Expr::Name(name) = target {
-                        self.add_binding(
-                            name.id.as_str(),
-                            name.range(),
-                            BindingKind::Deletion,
-                            BindingFlags::empty(),
-                        );
-                    } else {
-                        self.visit_expr(target);
-                    }
+                    self.visit_expr(target);
+                    self.bind_target(target, BindingKind::Deletion);
                 }
             }
             Stmt::FunctionDef(func) => self.bind_function_def(func),

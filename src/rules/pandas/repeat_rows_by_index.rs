@@ -9,8 +9,8 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    enclosing_suite, has_comment, is_name, is_repeatable_receiver, mentions_name, method_call,
-    module_member, qualified_in, range_in_parent, single_index,
+    enclosing_suite, has_comment, is_name, is_repeatable_receiver, isolated_module_member,
+    mentions_name, method_call, qualified_in, range_in_parent, single_index,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -129,7 +129,7 @@ fn cross_merge<'a>(
     if has_comment(checker, range) {
         return None;
     }
-    let (constructor, import) = module_member(checker, "pandas", "pd", "DataFrame")?;
+    let (constructor, import) = isolated_module_member(checker, "pandas", "pd", "DataFrame")?;
     let text = format!(
         "{POSITIONS} = {constructor}({{{}: {}}}){}{}{result} = {}.merge({POSITIONS}, \
          how=\"cross\")",
@@ -139,10 +139,10 @@ fn cross_merge<'a>(
         indentation_at_offset(statement.start(), checker.source())?,
         checker.slice(frame),
     );
-    Some(Fix::unsafe_edits(
-        Edit::range_replacement(text, range),
-        import,
-    ))
+    Some(
+        Fix::unsafe_edits(Edit::range_replacement(text, range), import.edit)
+            .isolate(import.isolation),
+    )
 }
 
 /// `np.arange(n)` in `np.tile(np.arange(n), len(frame))`.

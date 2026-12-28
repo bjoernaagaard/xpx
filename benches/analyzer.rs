@@ -1,3 +1,4 @@
+use std::fmt::Write;
 use std::hint::black_box;
 use std::path::Path;
 
@@ -75,6 +76,23 @@ fn bench_analyzer(c: &mut Criterion) {
     group.bench_function("check_active_packs", |b| {
         let path = Path::new("active.py");
         b.iter(|| xpx::check_source(black_box(&active_src), path, &all_rule_set));
+    });
+
+    let repeated_block = RuleSet::from_selectors(&["python/repeated-block".to_owned()], &[])
+        .expect("valid repeated-block selector");
+    let mut separators = String::from("def copy(source, sink):\n");
+    for i in 0..300 {
+        let key = "_".repeat(40 + i);
+        writeln!(
+            separators,
+            "    value = source['{key}']\n    sink['{key}'] = value"
+        )
+        .expect("writing to a String cannot fail");
+    }
+    group.throughput(Throughput::Bytes(separators.len() as u64));
+    group.bench_function("repeated_block_separator_only", |b| {
+        let path = Path::new("separators.py");
+        b.iter(|| xpx::check_source(black_box(&separators), path, &repeated_block));
     });
 
     group.finish();

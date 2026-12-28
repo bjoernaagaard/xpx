@@ -6,8 +6,8 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    Rewrite, has_comment, is_column, is_missing, is_numpy_value, method_call, module_member,
-    range_in_parent, value_range,
+    Rewrite, has_comment, is_column, is_missing, is_numpy_value, isolated_module_member,
+    method_call, range_in_parent, value_range,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -46,8 +46,9 @@ pub fn check<'a>(checker: &mut Checker<'a>, compare: &'a ExprCompare) {
     let fix = rewrite.filter(|_| !drops_comment).map(|rewrite| {
         Fix::unsafe_edits(
             Edit::range_replacement(rewrite.text, compare.range()),
-            rewrite.import,
+            rewrite.import.edit,
         )
+        .isolate(rewrite.import.isolation)
     });
     checker.report_full(&RULE, RULE.severity, compare.range(), message, fix);
 }
@@ -80,9 +81,11 @@ fn missing_value<'a>(
                 "A comparison with a missing value is {outcome}. Write pd.{test}({source}) \
                  instead, which works on a NumPy array."
             ),
-            module_member(checker, "pandas", "pd", test).map(|(function, import)| Rewrite {
-                text: format!("{function}({source})"),
-                import,
+            isolated_module_member(checker, "pandas", "pd", test).map(|(function, import)| {
+                Rewrite {
+                    text: format!("{function}({source})"),
+                    import,
+                }
             }),
         );
     }

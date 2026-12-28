@@ -759,138 +759,17 @@ fn deprecation_category(expr: &Expr) -> bool {
     )
 }
 
-struct TokenRenameIndex<'a> {
-    has_dynamic_string: bool,
-    idents: rustc_hash::FxHashMap<&'a str, (usize, Option<TextRange>)>,
-    strings: Vec<&'a str>,
-}
-
-impl<'a> TokenRenameIndex<'a> {
-    fn build(checker: &Checker<'a>) -> Self {
-        use ruff_python_ast::token::TokenKind;
-        let mut has_dynamic_string = false;
-        let mut idents: rustc_hash::FxHashMap<&'a str, (usize, Option<TextRange>)> =
-            rustc_hash::FxHashMap::default();
-        let mut strings = Vec::new();
-        for token in checker.tokens() {
-            match token.kind() {
-                kind if kind == TokenKind::Identifier || kind.is_soft_keyword() => {
-                    let slice = checker.slice(token);
-                    let entry = idents.entry(slice).or_insert((0, Some(token.range())));
-                    entry.0 += 1;
-                    if entry.0 > 1 {
-                        entry.1 = None;
-                    }
-                }
-                TokenKind::String => strings.push(checker.slice(token)),
-                TokenKind::FStringStart | TokenKind::TStringStart => has_dynamic_string = true,
-                _ => {}
-            }
-        }
-        Self {
-            has_dynamic_string,
-            idents,
-            strings,
-        }
-    }
-
-    fn count_and_check_conflict(
-        &self,
-        old: &str,
-        name: &str,
-        imported: Option<TextRange>,
-    ) -> Option<usize> {
-        if self.has_dynamic_string {
-            return None;
-        }
-        if let Some(&(count, single_range)) = self.idents.get(name)
-            && (count > 1 || single_range != imported)
-        {
-            return None;
-        }
-        if self.strings.iter().any(|s| s.contains(old)) {
-            return None;
-        }
-        Some(self.idents.get(old).map_or(0, |&(count, _)| count))
-    }
-}
-
 fn rename_references(
     checker: &Checker<'_>,
     old: &str,
     old_range: TextRange,
     name: &str,
-    imported: Option<TextRange>,
 ) -> Option<Vec<Edit>> {
-    rename_references_with_index(checker, old, old_range, name, imported, None)
-}
-
-fn rename_references_with_index(
-    checker: &Checker<'_>,
-    old: &str,
-    old_range: TextRange,
-    name: &str,
-    imported: Option<TextRange>,
-    index: Option<&TokenRenameIndex<'_>>,
-) -> Option<Vec<Edit>> {
-    use ruff_python_ast::token::TokenKind;
     let sem = checker.semantic();
-
-    let scope = sem.current_scope();
-    if name.contains('.')
-        || matches!(scope.kind, ScopeKind::Class(_))
-        || !sem.is_available(name)
-        || sem.has_builtin_binding(name)
-        || sem
-            .scopes
-            .iter()
-            .any(ruff_python_semantic::Scope::uses_star_imports)
-    {
-        return None;
-    }
-    let id = scope.get(old)?;
+    let id = sem.current_scope().get(old)?;
     let binding = sem.binding(id);
     if binding.range() != old_range
-        || scope.get_all(old).count() != 1
-        || sem.rebinding_scopes(id).is_some()
-    {
-        return None;
-    }
-    // A reference in another scope could capture an existing binding. Refuse
-    // string annotations, exports and spellings the resolver cannot account for.
-    let uses = if let Some(index) = index {
-        index.count_and_check_conflict(old, name, imported)?
-    } else {
-        let mut uses = 0;
-        for token in checker.tokens() {
-            match token.kind() {
-                kind if kind == TokenKind::Identifier || kind.is_soft_keyword() => {
-                    let slice = checker.slice(token);
-                    if slice == name && Some(token.range()) != imported {
-                        return None;
-                    }
-                    if slice == old {
-                        uses += 1;
-                    }
-                }
-                TokenKind::String if checker.slice(token).contains(old) => return None,
-                TokenKind::FStringStart | TokenKind::TStringStart => return None,
-                _ => {}
-            }
-        }
-        uses
-    };
-    if uses != binding.references().count() + 1 {
-        return None;
-    }
-    // Python mangles `__name` (without trailing `__`) inside class lexical scopes.
-    let mangled = name.starts_with("__") && !name.ends_with("__");
-    if mangled
-        && binding.references().any(|r| {
-            sem.scopes
-                .ancestor_ids(sem.reference(r).scope_id())
-                .any(|sid| matches!(sem.scopes[sid].kind, ScopeKind::Class(_)))
-        })
+        || !crate::edits::rename_allowed(checker, id, old, name, None, true)
     {
         return None;
     }

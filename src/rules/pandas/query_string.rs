@@ -9,7 +9,9 @@ use ruff_text_size::TextRange;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{Rewrite, is_value_comparison, module_member, receiver_source, report_rewrite};
+use super::{
+    Rewrite, is_value_comparison, isolated_module_member, receiver_source, report_rewrite,
+};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/query-string",
@@ -75,7 +77,7 @@ fn selection<'a>(checker: &Checker<'a>, call: &'a ExprCall, query: &Expr) -> Opt
     if condition.is_name_expr() {
         return None;
     }
-    let (col, import) = module_member(checker, "pandas", "pd", "col")?;
+    let (col, import) = isolated_module_member(checker, "pandas", "pd", "col")?;
     condition_on_columns(&mut condition, &col)?;
     Some(Rewrite {
         text: format!(

@@ -19,8 +19,8 @@ const FROM_ALIAS: &str = "Renaming $NAME to $ALIAS on import gives one symbol tw
 const MODULE_ALIAS: &str = "Aliasing $NAME as $ALIAS uses a non-standard module alias. Import $NAME without an alias so every file uses the same module name.";
 const REEXPORT: &str = "Redundant re-export alias $SAME as $SAME outside __init__.py creates a second import path. Import $SAME from its defining module directly.";
 
-pub fn check(checker: &mut Checker<'_>, stmt: &Stmt) {
-    let (aliases, from) = match stmt {
+pub(crate) fn aliases(stmt: &Stmt) -> Option<(&[Alias], Option<&str>)> {
+    Some(match stmt {
         Stmt::Import(i) => (&i.names, None),
         Stmt::ImportFrom(i) => (
             &i.names,
@@ -30,60 +30,26 @@ pub fn check(checker: &mut Checker<'_>, stmt: &Stmt) {
                 ""
             }),
         ),
-        _ => return,
+        _ => return None,
+    })
+}
+
+pub fn check(checker: &mut Checker<'_>, stmt: &Stmt) {
+    let Some((aliases, from)) = aliases(stmt) else {
+        return;
     };
-    let mut pending = Vec::new();
-    let mut rename_count = 0usize;
-    let in_class_scope = matches!(checker.semantic().current_scope().kind, ScopeKind::Class(_));
     for alias in aliases {
-        let Some((message, range, needs_rename)) =
-            classify_alias(checker, stmt, alias, from, !in_class_scope)
-        else {
+        let Some((message, range)) = classify_alias(checker, stmt, alias, from) else {
             continue;
         };
-        if needs_rename {
-            rename_count += 1;
-        }
-        pending.push((alias, message, range));
-    }
-    let index = (rename_count > 1
-        && !checker
-            .semantic()
-            .scopes
-            .iter()
-            .any(ruff_python_semantic::Scope::uses_star_imports))
-    .then(|| super::TokenRenameIndex::build(checker));
-    for (alias, message, range) in pending {
-        let fix = unalias(checker, alias, index.as_ref());
+        let fix = unalias(checker, alias);
         checker.report_full(&RULE, RULE.severity, range, message, fix);
     }
 }
 
-fn classify_alias(
-    checker: &Checker<'_>,
-    stmt: &Stmt,
-    alias: &Alias,
-    from: Option<&str>,
-    scope_can_rename: bool,
-) -> Option<(String, TextRange, bool)> {
-    let asname = alias.asname.as_ref()?;
-    let name = alias.name.as_str();
-    let old = asname.as_str();
-    let (message, range) = if old == name {
-        if checker
-            .path()
-            .file_name()
-            .is_some_and(|p| p == "__init__.py")
-            || checker
-                .path()
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("pyi"))
-        {
-            return None;
-        }
-        (REEXPORT.replace("$SAME", name), stmt.range())
-    } else if let Some(module) = from {
-        if matches!(
+pub(crate) fn is_conventional(from: Option<&str>, name: &str, old: &str) -> bool {
+    if let Some(module) = from {
+        matches!(
             (module, name, old),
             ("matplotlib", "pyplot", "plt")
                 | ("plotly", "express", "px")
@@ -98,15 +64,9 @@ fn classify_alias(
                 | ("statsmodels.formula", "api", "smf")
                 | ("polars", "selectors", "cs")
                 | ("array_api_compat", "numpy", "xp")
-        ) {
-            return None;
-        }
-        (
-            FROM_ALIAS.replace("$NAME", name).replace("$ALIAS", old),
-            alias.range(),
         )
     } else {
-        if name == "numpy"
+        name == "numpy"
             || matches!(
                 (name, old),
                 ("pandas", "pd")
@@ -139,46 +99,48 @@ fn classify_alias(
                     | ("torch.nn.functional", "F")
                     | ("jax.numpy", "jnp")
             )
+    }
+}
+
+fn classify_alias(
+    checker: &Checker<'_>,
+    stmt: &Stmt,
+    alias: &Alias,
+    from: Option<&str>,
+) -> Option<(String, TextRange)> {
+    let asname = alias.asname.as_ref()?;
+    let name = alias.name.as_str();
+    let old = asname.as_str();
+    let (message, range) = if old == name {
+        if checker
+            .path()
+            .file_name()
+            .is_some_and(|p| p == "__init__.py")
+            || checker
+                .path()
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pyi"))
         {
             return None;
         }
+        (REEXPORT.replace("$SAME", name), stmt.range())
+    } else if is_conventional(from, name, old) {
+        return None;
+    } else if from.is_some() {
+        (
+            FROM_ALIAS.replace("$NAME", name).replace("$ALIAS", old),
+            alias.range(),
+        )
+    } else {
         (
             MODULE_ALIAS.replace("$NAME", name).replace("$ALIAS", old),
             alias.range(),
         )
     };
-    let suffix = TextRange::new(alias.name.end(), alias.end());
-    let needs_rename = scope_can_rename
-        && old != name
-        && !name.contains('.')
-        && !checker.indexer().comment_ranges().intersects(suffix)
-        && alias_binding_eligible(checker, name, old, asname.range());
-    Some((message, range, needs_rename))
+    Some((message, range))
 }
 
-fn alias_binding_eligible(
-    checker: &Checker<'_>,
-    name: &str,
-    old: &str,
-    old_range: TextRange,
-) -> bool {
-    let sem = checker.semantic();
-    let scope = sem.current_scope();
-    if !sem.is_available(name) || sem.has_builtin_binding(name) {
-        return false;
-    }
-    scope.get(old).is_some_and(|id| {
-        sem.binding(id).range() == old_range
-            && scope.get_all(old).count() == 1
-            && sem.rebinding_scopes(id).is_none()
-    })
-}
-
-fn unalias(
-    checker: &Checker<'_>,
-    alias: &Alias,
-    index: Option<&super::TokenRenameIndex<'_>>,
-) -> Option<Fix> {
+fn unalias(checker: &Checker<'_>, alias: &Alias) -> Option<Fix> {
     let name = alias.name.as_str();
     let old = alias.asname.as_ref()?;
     let suffix = TextRange::new(alias.name.end(), alias.end());
@@ -189,24 +151,7 @@ fn unalias(
     if name == old.as_str() {
         return Some(Fix::safe_edit(remove));
     }
-    // Single-alias statements skip index allocation and scan tokens directly.
-    let refs = match index {
-        Some(index) => super::rename_references_with_index(
-            checker,
-            old.as_str(),
-            old.range(),
-            name,
-            Some(alias.name.range()),
-            Some(index),
-        )?,
-        None => super::rename_references(
-            checker,
-            old.as_str(),
-            old.range(),
-            name,
-            Some(alias.name.range()),
-        )?,
-    };
+    let refs = checker.alias_renames().edits(checker, old, name)?;
     let fix = if matches!(checker.semantic().current_scope().kind, ScopeKind::Module) {
         Fix::unsafe_edits(remove, refs)
     } else {

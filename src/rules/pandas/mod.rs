@@ -146,7 +146,7 @@ use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::checker::Checker;
-use crate::edits::{ImportTarget, resolve_or_import};
+use crate::edits::{ImportEdit, ImportTarget, resolve_import};
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
@@ -1877,7 +1877,11 @@ pub fn report_rewrite(
         .filter(|_| !has_comment(checker, replaced))
         .map(|rewrite| {
             let text = pad_adjacent_identifiers(checker.source(), call.range(), rewrite.text);
-            Fix::unsafe_edits(Edit::range_replacement(text, call.range()), rewrite.import)
+            Fix::unsafe_edits(
+                Edit::range_replacement(text, call.range()),
+                rewrite.import.edit,
+            )
+            .isolate(rewrite.import.isolation)
         });
     checker.report_full(rule, rule.severity, call.range(), message, fix);
 }
@@ -1885,12 +1889,15 @@ pub fn report_rewrite(
 /// The text that replaces a call, and the import it needs.
 pub struct Rewrite {
     pub text: String,
-    pub import: Option<Edit>,
+    pub(crate) import: ImportEdit,
 }
 
 impl From<String> for Rewrite {
     fn from(text: String) -> Self {
-        Self { text, import: None }
+        Self {
+            text,
+            import: ImportEdit::default(),
+        }
     }
 }
 
@@ -1944,21 +1951,33 @@ pub fn is_proven_pandas_receiver<'a>(checker: &Checker<'a>, expr: &'a Expr) -> b
     direct(expr) || checker.all_assignments_match(root, direct)
 }
 
-/// How to write `module.member` at the current position, with the import edit that it needs.
-///
-/// Delegates to [`resolve_or_import`] and returns `None` when blocked by star imports, post-offset
-/// bindings or edits, shadowing, `global`, or class-scope mangling collisions.
+/// For callers outside this pack that cannot isolate their fixes.
 pub fn module_member(
     checker: &Checker<'_>,
     module: &str,
     alias: &str,
     member: &str,
 ) -> Option<(String, Option<Edit>)> {
+    let (name, import) = isolated_module_member(checker, module, alias, member)?;
+    (import.isolation == ruff_diagnostics::IsolationLevel::NonOverlapping)
+        .then_some((name, import.edit))
+}
+
+/// How to write `module.member` at the current position, with the import edit that it needs.
+///
+/// Delegates to [`resolve_import`] and returns `None` when blocked by star imports, post-offset
+/// bindings or edits, shadowing, `global`, or class-scope mangling collisions.
+fn isolated_module_member(
+    checker: &Checker<'_>,
+    module: &str,
+    alias: &str,
+    member: &str,
+) -> Option<(String, ImportEdit)> {
     let semantic = checker.semantic();
     let at = semantic
         .current_expression()
         .map_or_else(|| semantic.current_statement().start(), Ranged::start);
-    resolve_or_import(
+    resolve_import(
         checker,
         ImportTarget::ModuleMember {
             module,
