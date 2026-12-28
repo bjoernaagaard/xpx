@@ -1,11 +1,10 @@
-use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{ArgOrKeyword, Expr, ExprCall};
+use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{has_comment, is_pandas_function, range_in_parent, value_range};
+use super::{add_argument, is_pandas_function, value_range};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/concat-then-category",
@@ -39,7 +38,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     {
         return;
     }
-    let fix = union_categories(checker, concat, value_range(checker, astype), call);
+    let cast = TextRange::new(value_range(checker, astype).end(), call.end());
+    let fix = add_argument(checker, concat, "union_categories=True", cast);
     checker.report_full(
         &RULE,
         RULE.severity,
@@ -48,27 +48,4 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
          the data. This needs pandas 3.1 or later.",
         fix,
     );
-}
-
-fn union_categories(
-    checker: &Checker<'_>,
-    concat: &ExprCall,
-    concat_range: TextRange,
-    call: &ExprCall,
-) -> Option<Fix> {
-    let last = match concat.arguments.iter_source_order().last()? {
-        // A generator without its own parentheses must be the only argument.
-        ArgOrKeyword::Arg(Expr::Generator(generator)) if !generator.parenthesized => return None,
-        ArgOrKeyword::Arg(argument) => {
-            range_in_parent(checker, argument, (&concat.arguments).into())
-        }
-        ArgOrKeyword::Keyword(keyword) => keyword.range(),
-    };
-    let cast = TextRange::new(concat_range.end(), call.end());
-    (!has_comment(checker, cast)).then(|| {
-        Fix::unsafe_edits(
-            Edit::insertion(", union_categories=True".to_string(), last.end()),
-            [Edit::range_deletion(cast)],
-        )
-    })
 }

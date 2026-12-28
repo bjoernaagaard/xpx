@@ -30,6 +30,7 @@ pub mod copy_after_indexing;
 pub mod copy_in_chain;
 pub mod csv_round_trip;
 pub mod date_part_key;
+pub mod date_range_slice;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{any_over_body, any_over_expr, map_subscript};
@@ -39,8 +40,8 @@ use ruff_python_ast::token::{TokenKind, parenthesized_range};
 use ruff_python_ast::traversal::{self, EnclosingSuite};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
-    AnyNodeRef, Arguments, CmpOp, Comprehension, Expr, ExprAttribute, ExprCall, ExprLambda, Int,
-    ModModule, Number, Operator, Stmt, StmtFor, UnaryOp,
+    AnyNodeRef, ArgOrKeyword, Arguments, CmpOp, Comprehension, Expr, ExprAttribute, ExprCall,
+    ExprLambda, Int, ModModule, Number, Operator, Stmt, StmtFor, UnaryOp,
 };
 use ruff_python_semantic::analyze::typing;
 use ruff_python_semantic::{Binding, BindingKind, NodeId, ResolvedReferenceId};
@@ -83,6 +84,7 @@ pub const RULES: &[&RuleMeta] = &[
     &copy_in_chain::RULE,
     &csv_round_trip::RULE,
     &date_part_key::RULE,
+    &date_range_slice::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
     "pandas/column-loop",
@@ -114,6 +116,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
     match expr {
         Expr::Attribute(_) | Expr::Call(_) => assign_drops_alignment::check(checker, expr),
         Expr::Compare(compare) => compare_to_missing::check(checker, compare),
+        Expr::Subscript(subscript) => date_range_slice::check(checker, subscript),
         Expr::ListComp(comprehension) => {
             let comprehension = Loop::Comprehension(expr, &comprehension.generators);
             column_loop::check(checker, comprehension);
@@ -693,6 +696,52 @@ pub fn has_comment(checker: &Checker<'_>, range: TextRange) -> bool {
         .in_range(range)
         .iter()
         .any(|token| token.kind() == TokenKind::Comment)
+}
+
+/// Returns `true` if the last argument has a comma after it.
+pub fn has_trailing_comma(checker: &Checker<'_>, arguments: &Arguments) -> bool {
+    checker
+        .tokens()
+        .in_range(arguments.inner_range())
+        .iter()
+        .rfind(|token| {
+            !matches!(
+                token.kind(),
+                TokenKind::NonLogicalNewline | TokenKind::Comment
+            )
+        })
+        .is_some_and(|token| token.kind() == TokenKind::Comma)
+}
+
+/// Returns `false` for a call with `*args` or `**kwargs`, which can hold any argument.
+pub fn lists_every_argument(arguments: &Arguments) -> bool {
+    !arguments.args.iter().any(Expr::is_starred_expr)
+        && arguments
+            .keywords
+            .iter()
+            .all(|keyword| keyword.arg.is_some())
+}
+
+/// An unsafe fix that gives `call` one more argument and deletes `rest`, the code after the call
+/// that did the same.
+pub fn add_argument(
+    checker: &Checker<'_>,
+    call: &ExprCall,
+    argument: &str,
+    rest: TextRange,
+) -> Option<Fix> {
+    let last = match call.arguments.iter_source_order().last()? {
+        // A generator without its own parentheses must be the only argument.
+        ArgOrKeyword::Arg(Expr::Generator(generator)) if !generator.parenthesized => return None,
+        ArgOrKeyword::Arg(argument) => range_in_parent(checker, argument, (&call.arguments).into()),
+        ArgOrKeyword::Keyword(keyword) => keyword.range(),
+    };
+    (!has_comment(checker, rest)).then(|| {
+        Fix::unsafe_edits(
+            Edit::insertion(format!(", {argument}"), last.end()),
+            [Edit::range_deletion(rest)],
+        )
+    })
 }
 
 /// Source of `call`'s receiver, including its parentheses.

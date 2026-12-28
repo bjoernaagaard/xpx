@@ -1651,3 +1651,41 @@ fn date_part_key() {
         "from pandas import DataFrame\nimport pandas as pd\nts.groupby(pd.Grouper(freq=\"MS\"))\n"
     );
 }
+
+#[test]
+fn date_range_slice() {
+    let rule = "date-range-slice";
+    let message = "date_range takes inclusive=\"left\", which leaves out the end point. Write ";
+    for (before, after) in [
+        (
+            r#"steps = pd.date_range("2024-03-30", "2024-04-01", freq="15min")[:-1]"#,
+            r#"steps = pd.date_range("2024-03-30", "2024-04-01", freq="15min", inclusive="left")"#,
+        ),
+        (
+            "(pd.date_range(start, (end)))[:-1].size",
+            r#"(pd.date_range(start, (end), inclusive="left")).size"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        "pd.date_range(*bounds)[:-1]",
+        "pd.date_range(start, end, **options)[:-1]",
+        "pd.date_range(start, end, closed=None)[:-1]",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"pd.date_range("2024-03-30", periods=10, freq="15min")[:-1]"#,
+        "pd.date_range(start, None, 10)[:-1]",
+        "pd.date_range(start, end, inclusive='both')[:-1]",
+        "pd.date_range(start, end,)[:-1]",
+        "pd.date_range(\n    start,\n    end,  # last\n)[:-1]",
+        "pd.date_range(start, end)[1:-1]",
+        "pd.date_range(start, end)[:-2]",
+        "pd.date_range(start, end)[:-1:2]",
+        "other.date_range(start, end)[:-1]",
+    ] {
+        assert_clean(rule, line);
+    }
+}
