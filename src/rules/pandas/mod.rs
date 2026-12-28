@@ -17,6 +17,7 @@ pub mod apply_text_method;
 pub mod assign_drops_alignment;
 pub mod astype_then_to_numpy;
 pub mod chunked_csv_concat;
+pub mod compare_to_missing;
 pub mod concat_columns_unchecked;
 pub mod concat_then_category;
 pub mod convert_then_drop_zone;
@@ -61,6 +62,7 @@ pub const RULES: &[&RuleMeta] = &[
     &assign_drops_alignment::RULE,
     &astype_then_to_numpy::RULE,
     &chunked_csv_concat::RULE,
+    &compare_to_missing::RULE,
     &concat_columns_unchecked::RULE,
     &concat_then_category::RULE,
     &convert_then_drop_zone::RULE,
@@ -78,8 +80,10 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
-    if matches!(expr, Expr::Attribute(_) | Expr::Call(_)) {
-        assign_drops_alignment::check(checker, expr);
+    match expr {
+        Expr::Attribute(_) | Expr::Call(_) => assign_drops_alignment::check(checker, expr),
+        Expr::Compare(compare) => compare_to_missing::check(checker, compare),
+        _ => {}
     }
 }
 

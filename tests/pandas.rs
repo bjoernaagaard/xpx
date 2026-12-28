@@ -1125,3 +1125,62 @@ fn chunked_csv_concat() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn compare_to_missing() {
+    let rule = "compare-to-missing";
+    let never = "A comparison with a missing value is never true.";
+    let always = "A comparison with a missing value is always true";
+    let text = "astype(str) keeps missing values missing in pandas 3";
+    for (before, after, message) in [
+        (
+            r#"missing = df["load"] == np.nan"#,
+            r#"missing = df["load"].isna()"#,
+            never,
+        ),
+        ("(a) != pd.NA", "(a).notna()", always),
+        ("a + b == math.nan", "(a + b).isna()", never),
+        ("a + b != pd.NaT", "(a + b).notna()", always),
+        (r#"f(a) == float("nan")"#, "f(a).isna()", never),
+        (
+            "x = np.arange(3.0)\nx == np.nan",
+            "x = np.arange(3.0)\npd.isna(x)",
+            "Write pd.isna(x) instead, which works on a NumPy array",
+        ),
+        (
+            "np.arange(3.0).reshape(3, 1) != np.nan",
+            "pd.notna(np.arange(3.0).reshape(3, 1))",
+            "Write pd.notna(np",
+        ),
+        (r#"df["k"].astype(str) == "nan""#, r#"df["k"].isna()"#, text),
+        ("a.astype(str) != '<NA>'", "a.notna()", text),
+        (
+            r#"df[df["b"] == None]"#,
+            r#"df[df["b"].isna()]"#,
+            "A comparison with None is False",
+        ),
+        (
+            r#"df.loc[a & (df["b"] != None), "a"]"#,
+            r#"df.loc[a & (df["b"].notna()), "a"]"#,
+            "A comparison with None is True",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    assert_manual(rule, "x = (a  # load\n    == np.nan)");
+    for line in [
+        r#"config["mode"] == None"#,
+        "df[a == None]",
+        r#"df["b"].isna()"#,
+        r#"df["k"] == "nan""#,
+        r#"df["k"].astype("str") == "nan""#,
+        r#"df["k"].astype(str) == "none""#,
+        "a < np.nan",
+        "a is np.nan",
+        "a == np.nan == b",
+        "a == np.inf",
+        r#"a == float("inf")"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
