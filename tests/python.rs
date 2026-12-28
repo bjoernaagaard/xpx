@@ -184,3 +184,50 @@ def word_counts(words: list[str]) -> Counter[str]:
         [""; 0]
     );
 }
+
+#[test]
+fn deprecated_without_decorator() {
+    let rule = "deprecated-without-decorator";
+    let before = "import warnings
+
+
+def load_orders_csv(path: str) -> str:
+    warnings.warn(\"Use load_orders_parquet\", DeprecationWarning, stacklevel=2)
+    return path";
+    let after = "import warnings
+
+
+@warnings.deprecated(\"Use load_orders_parquet\")
+def load_orders_csv(path: str) -> str:
+    return path";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    assert_eq!(fixed(rule, before), after);
+    assert_eq!(marked(rule,"from warnings import warn\ndef f():\n    warn('old', category=PendingDeprecationWarning)").len(),1);
+    assert_eq!(
+        marked(
+            rule,
+            "import warnings\ndef f(warnings):\n    warnings.warn('old', DeprecationWarning)"
+        ),
+        [""; 0]
+    );
+    assert!(
+        fixed(
+            rule,
+            "import warnings\ndef f():\n    warnings.warn('old', PendingDeprecationWarning)"
+        )
+        .ends_with("def f():\n    pass")
+    );
+}
+
+#[test]
+fn ambiguous_warning_is_diagnostic_only() {
+    let source = "import warnings\nfrom pathlib import *\ndef old():\n    warnings.warn('old', DeprecationWarning)";
+    let result = xpx::check_source(
+        source,
+        Path::new("example.py"),
+        &rules("deprecated-without-decorator"),
+    );
+    assert_eq!(result.diagnostics.len(), 1);
+    assert!(result.diagnostics[0].fix.is_none());
+}

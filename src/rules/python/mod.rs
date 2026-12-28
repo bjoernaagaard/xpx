@@ -4,6 +4,7 @@ pub mod comprehension_merges_dicts;
 pub mod comprehension_multi_line;
 pub mod comprehension_two_fors;
 pub mod counting_loop_without_counter;
+pub mod deprecated_without_decorator;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use std::fmt::Write;
@@ -21,8 +22,13 @@ pub const RULES: &[&RuleMeta] = &[
     &comprehension_multi_line::RULE,
     &comprehension_two_fors::RULE,
     &counting_loop_without_counter::RULE,
+    &deprecated_without_decorator::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
+    (
+        "python/deprecated-without-decorator",
+        "A star import in style.py prevents proving that warnings still names the standard library module. The decorator edit is tested with an explicit unambiguous import.",
+    ),
     (
         "python/comprehension-multi-line",
         "Both golden examples contain comments inside the comprehension. Comment-free rewrites are tested in tests/python.rs.",
@@ -60,7 +66,22 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 }
 
 #[inline]
-pub fn check_call<'a>(_checker: &mut Checker<'a>, _call: &'a ExprCall) {}
+pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    match call.func.as_ref() {
+        Expr::Name(n)
+            if n.id == "warn" && checker.is_rule_enabled(&deprecated_without_decorator::RULE) =>
+        {
+            deprecated_without_decorator::check(checker, call);
+        }
+        Expr::Attribute(a)
+            if a.attr.as_str() == "warn"
+                && checker.is_rule_enabled(&deprecated_without_decorator::RULE) =>
+        {
+            deprecated_without_decorator::check(checker, call);
+        }
+        _ => {}
+    }
+}
 
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
