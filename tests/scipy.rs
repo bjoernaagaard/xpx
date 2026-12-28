@@ -1079,3 +1079,26 @@ def f(ndimage):
         )
     );
 }
+
+#[test]
+fn legacy_fftpack_requires_all_imports_to_be_compatible() {
+    let source = "from scipy import fftpack
+y = fftpack.dct(x)
+from scipy.fftpack import dct as transform, fft2
+from scipy.fftpack import fft, irfft
+from scipy.fftpack import *
+import scipy.fftpack as old
+from .scipy.fftpack import fft
+from scipy import fft
+y = fft.dct(x)
+";
+    let diagnostics = scipy_rule("legacy-fftpack", source);
+    assert_eq!(diagnostics.len(), 5);
+    assert_eq!(
+        apply_fixes(source, &diagnostics, true),
+        (
+            source.replace("scipy.fftpack import dct", "scipy.fft import dct"),
+            1
+        )
+    );
+}

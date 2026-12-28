@@ -8,6 +8,7 @@ mod hand_rolled_expectile;
 mod hand_rolled_permutation_test;
 mod hand_written_normal_pdf;
 mod legacy_api;
+mod legacy_fftpack;
 mod numpy_reexports;
 mod private_modules;
 mod removed_in_scipy;
@@ -34,6 +35,7 @@ pub const RULES: &[&RuleMeta] = &[
     &hand_rolled_permutation_test::RULE,
     &hand_written_normal_pdf::RULE,
     &legacy_api::RULE,
+    &legacy_fftpack::RULE,
     &deprecated_in_scipy::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
@@ -46,6 +48,9 @@ pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if checker.is_rule_enabled(&legacy_fftpack::RULE) {
+        legacy_fftpack::check(checker, stmt);
+    }
     if checker.is_rule_enabled(&empty_csr_write::RULE) {
         empty_csr_write::check(checker, stmt);
     }
