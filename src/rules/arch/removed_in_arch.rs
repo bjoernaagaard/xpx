@@ -384,7 +384,7 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str, r
                     (message, None)
                 },
                 |(message, edit)| {
-                    let fix = if checker.indexer().comment_ranges().intersects(call.range()) {
+                    let fix = if checker.indexer().comment_ranges().intersects(edit.range()) {
                         Fix::unsafe_edit(edit)
                     } else {
                         checker.version_gated_edit("arch", &[5, 0], edit)

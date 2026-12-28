@@ -1,4 +1,7 @@
-use super::{compatibility, has_trivia, has_unpacking, import_member, no_penalty, remove, string};
+use super::{
+    compatibility, has_trivia, has_unpacking, import_member, is_pure_drop_value, no_penalty,
+    remove, string,
+};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::append_keyword;
@@ -232,8 +235,7 @@ fn logistic(checker: &mut Checker<'_>, call: &ExprCall) {
     if let Some(kw) = args.find_keyword("n_jobs")
         && !kw.value.is_none_literal_expr()
     {
-        let pure = !has_unpacking(call)
-            && !contains_effect(&kw.value, |s| checker.semantic().has_builtin_binding(s));
+        let pure = !has_unpacking(call) && is_pure_drop_value(checker, &kw.value);
         let fix = remove(checker, call, kw).map(|edit| {
             if pure {
                 checker.version_gated_edit("scikit-learn", &[1, 8], edit)

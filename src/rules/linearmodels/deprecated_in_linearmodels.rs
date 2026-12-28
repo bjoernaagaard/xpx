@@ -1,7 +1,6 @@
 use ruff_diagnostics::{Edit, Fix, IsolationLevel};
 use ruff_python_ast::traversal::suite;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Stmt};
-use ruff_python_semantic::Imported;
 use ruff_source_file::LineRanges;
 use ruff_text_size::Ranged;
 
@@ -130,23 +129,55 @@ fn is_binding_needless(checker: &Checker<'_>, stmt: &Stmt, name: &str) -> bool {
     if this_binding.is_unused() {
         return true;
     }
-    // Safe to remove if an earlier non-ordering import of `linearmodels` in the same scope already
-    // dominates every reference to this binding (never treat an arbitrary assignment as equivalent).
-    scope
-        .get_all(name)
-        .map(|id| semantic.binding(id))
-        .any(|other| {
-            other.start() < stmt.start()
-                && other.as_any_import().is_some_and(|imp| {
-                    imp.qualified_name().segments().first() == Some(&"linearmodels")
-                })
-                && other
+    // Only `import linearmodels.__future__.ordering` (binding `"linearmodels"`) can be dominated
+    // by an earlier unconditional sibling `import linearmodels[...]` in the exact same statement
+    // suite with no intervening rebinding or deletion of `linearmodels`.
+    if name != "linearmodels" {
+        return false;
+    }
+    let enclosing = semantic
+        .current_statement_parent()
+        .map(|parent| suite(stmt, parent));
+    let block: &[Stmt] = match &enclosing {
+        Some(Some(block)) => block,
+        Some(None) => return false,
+        None => checker.module_body(),
+    };
+    let Some(prior_import) = block
+        .iter()
+        .rev()
+        .find(|s| s.start() < stmt.start() && is_unconditional_linearmodels_import(s))
+    else {
+        return false;
+    };
+    let has_conflicting_intervening_binding =
+        scope.get_all(name).map(|id| semantic.binding(id)).any(|b| {
+            b.start() > prior_import.start()
+                && b.start() < stmt.start()
+                && !b
                     .statement(semantic)
-                    .is_some_and(|s| ordering_import(s).is_none())
-                && this_binding
-                    .references()
-                    .all(|ref_id| semantic.reference(ref_id).start() > other.start())
-        })
+                    .is_some_and(is_any_linearmodels_import)
+        });
+    !has_conflicting_intervening_binding
+        && this_binding
+            .references()
+            .all(|ref_id| semantic.reference(ref_id).start() > prior_import.start())
+}
+
+fn is_any_linearmodels_import(stmt: &Stmt) -> bool {
+    matches!(
+        stmt,
+        Stmt::Import(import)
+            if import.names.iter().any(|alias| {
+                alias.asname.is_none()
+                    && (alias.name.as_str() == "linearmodels"
+                        || alias.name.as_str().starts_with("linearmodels."))
+            })
+    )
+}
+
+fn is_unconditional_linearmodels_import(stmt: &Stmt) -> bool {
+    ordering_import(stmt).is_none() && is_any_linearmodels_import(stmt)
 }
 
 fn delete_ordering_import<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Option<Fix> {

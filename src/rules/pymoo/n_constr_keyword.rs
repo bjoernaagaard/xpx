@@ -2,7 +2,7 @@ use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
-use super::has_unpacked_keywords;
+use super::{has_unpacked_keywords, is_unambiguous_problem_init};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
@@ -32,8 +32,9 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     }
     let edit = Edit::range_replacement("n_ieq_constr".to_owned(), name.range());
     // `n_ieq_constr` sits at positional index 2 on `Problem(...)` (index 3 with `self`), so guard
-    // against positional or `**kwargs` collisions.
+    // against positional, `**kwargs`, or multiple-inheritance `super()` dispatch ambiguity.
     let collision_risk = has_unpacked_keywords(&call.arguments)
+        || !is_unambiguous_problem_init(checker, call)
         || call.arguments.args.len() > 2
         || call
             .arguments

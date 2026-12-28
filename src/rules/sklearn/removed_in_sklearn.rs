@@ -460,6 +460,41 @@ fn check_positional(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     }
 }
 
+fn check_renamed_keyword(
+    checker: &mut Checker<'_>,
+    call: &ExprCall,
+    name: &str,
+    key: &Identifier,
+    kw: &Keyword,
+    info: &RenamedKeyword,
+) {
+    let args = &call.arguments;
+    if info.new == "alphas"
+        && let Some(alphas) = args.find_keyword("alphas")
+    {
+        paired_alphas(checker, call, kw, alphas, key);
+    } else if args.find_keyword(info.new).is_none()
+        && (info.new != "n_splits" || (args.args.is_empty() && !data_keyword(call)))
+    {
+        // The renamed keywords require newer sklearn versions. The old splitters also took data.
+        let positional_collision = info.max_positional.is_some_and(|max| {
+            args.args.len() > max || args.args.iter().any(Expr::is_starred_expr)
+        });
+        let safety = match info.min_sklearn {
+            Some(floor) if !has_unpacking(call) && !positional_collision => {
+                checker.version_gated_applicability("scikit-learn", floor)
+            }
+            _ => Applicability::Unsafe,
+        };
+        checker.report_with_fix(
+            &RULE,
+            key.range(),
+            format!("{name} no longer takes {key}=. Write {}=.", info.new),
+            replace(key.range(), info.new, safety),
+        );
+    }
+}
+
 fn check_keyword(
     checker: &mut Checker<'_>,
     call: &ExprCall,
@@ -468,28 +503,8 @@ fn check_keyword(
     kw: &Keyword,
 ) {
     let args = &call.arguments;
-    if let Some((new, min_sklearn)) = renamed(name, key) {
-        if new == "alphas"
-            && let Some(alphas) = args.find_keyword("alphas")
-        {
-            paired_alphas(checker, call, kw, alphas, key);
-        } else if args.find_keyword(new).is_none()
-            && (new != "n_splits" || (args.args.is_empty() && !data_keyword(call)))
-        {
-            // The renamed keywords require newer sklearn versions. The old splitters also took data.
-            let safety = match min_sklearn {
-                Some(floor) if !has_unpacking(call) => {
-                    checker.version_gated_applicability("scikit-learn", floor)
-                }
-                _ => Applicability::Unsafe,
-            };
-            checker.report_with_fix(
-                &RULE,
-                key.range(),
-                format!("{name} no longer takes {key}=. Write {new}=."),
-                replace(key.range(), new, safety),
-            );
-        }
+    if let Some(info) = renamed(name, key) {
+        check_renamed_keyword(checker, call, name, key, kw, &info);
         return;
     }
     let value = string(kw);
@@ -786,33 +801,47 @@ fn wrap(
     ))
 }
 
-fn renamed(name: &str, key: &str) -> Option<(&'static str, Option<&'static [u64]>)> {
-    match (name, key) {
-        ("OneHotEncoder", "sparse") => Some(("sparse_output", Some(&[1, 2]))),
+struct RenamedKeyword {
+    new: &'static str,
+    min_sklearn: Option<&'static [u64]>,
+    max_positional: Option<usize>,
+}
+
+fn renamed(name: &str, key: &str) -> Option<RenamedKeyword> {
+    let (new, min_sklearn, max_positional) = match (name, key) {
+        ("OneHotEncoder", "sparse") => ("sparse_output", Some(&[1, 2][..]), None),
         (
-            "BaggingClassifier" | "BaggingRegressor" | "AdaBoostClassifier" | "AdaBoostRegressor",
+            "BaggingClassifier"
+            | "BaggingRegressor"
+            | "AdaBoostClassifier"
+            | "AdaBoostRegressor"
+            | "CalibratedClassifierCV",
             "base_estimator",
-        ) => Some(("estimator", Some(&[1, 2]))),
-        ("CalibratedClassifierCV", "base_estimator") => Some(("estimator", Some(&[1, 2]))),
-        ("TSNE", "n_iter") => Some(("max_iter", Some(&[1, 5]))),
+        ) => ("estimator", Some(&[1, 2][..]), Some(0)),
+        ("TSNE", "n_iter") => ("max_iter", Some(&[1, 5][..]), None),
         ("RidgeCV" | "RidgeClassifierCV", "store_cv_values") => {
-            Some(("store_cv_results", Some(&[1, 5])))
+            ("store_cv_results", Some(&[1, 5][..]), None)
         }
         ("check_array" | "check_X_y", "force_all_finite") => {
-            Some(("ensure_all_finite", Some(&[1, 6])))
+            ("ensure_all_finite", Some(&[1, 6][..]), None)
         }
         ("AgglomerativeClustering" | "FeatureAgglomeration", "affinity") => {
-            Some(("metric", Some(&[1, 2])))
+            ("metric", Some(&[1, 2][..]), None)
         }
         ("LassoCV" | "ElasticNetCV" | "MultiTaskLassoCV" | "MultiTaskElasticNetCV", "n_alphas") => {
-            Some(("alphas", Some(&[1, 7])))
+            ("alphas", Some(&[1, 7][..]), None)
         }
-        ("KFold" | "StratifiedKFold" | "GroupKFold", "n_folds") => Some(("n_splits", None)),
+        ("KFold" | "StratifiedKFold" | "GroupKFold", "n_folds") => ("n_splits", None, None),
         ("ShuffleSplit" | "StratifiedShuffleSplit" | "GroupShuffleSplit", "n_iter") => {
-            Some(("n_splits", None))
+            ("n_splits", None, None)
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(RenamedKeyword {
+        new,
+        min_sklearn,
+        max_positional,
+    })
 }
 
 fn replacement(

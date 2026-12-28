@@ -3,7 +3,10 @@ use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{Expr, ExprCall, helpers::contains_effect};
+use ruff_python_ast::{
+    Expr, ExprCall,
+    helpers::{any_over_expr, contains_effect},
+};
 use ruff_python_semantic::{BindingKind, Imported};
 use ruff_text_size::Ranged;
 
@@ -35,11 +38,14 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }) {
             return;
         }
-        let fix = checker.version_gated_edit(
-            "category-encoders",
-            &[2, 6],
-            Edit::range_replacement("get_feature_names_out".into(), attr.attr.range()),
-        );
+        let strict_encoder = is_strict_encoder(checker, &attr.value)
+            || checker.all_assignments_match(&attr.value, |expr| is_strict_encoder(checker, expr));
+        let edit = Edit::range_replacement("get_feature_names_out".into(), attr.attr.range());
+        let fix = if strict_encoder {
+            checker.version_gated_edit("category-encoders", &[2, 6], edit)
+        } else {
+            Fix::unsafe_edit(edit)
+        };
         checker.report_with_fix(
             &RULE,
             call.range(),
@@ -51,7 +57,10 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         && category_member(checker, &call.func) == Some("HashingEncoder")
     {
         // `max_sample=` controlled multiprocessing batch sizes before category_encoders 2.6.4.
-        let pure = !contains_effect(&kw.value, |s| checker.semantic().has_builtin_binding(s));
+        let pure = !contains_effect(&kw.value, |s| checker.semantic().has_builtin_binding(s))
+            && !any_over_expr(&kw.value, |e| {
+                matches!(e, Expr::Attribute(_) | Expr::Subscript(_))
+            });
         let fix = remove_keyword_argument(&call.arguments, kw, checker.tokens(), checker.source())
             .map(|edit| {
                 if pure {
@@ -68,6 +77,22 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             fix,
         );
     }
+}
+
+fn is_strict_encoder<'a>(checker: &Checker<'a>, mut expr: &'a Expr) -> bool {
+    while let Expr::Call(call) = expr {
+        if let Some(member) = category_member(checker, &call.func) {
+            return member.ends_with("Encoder") || member.ends_with("Wrapper");
+        }
+        let Expr::Attribute(attr) = &*call.func else {
+            break;
+        };
+        if !matches!(attr.attr.as_str(), "fit" | "set_params" | "set_output") {
+            return false;
+        }
+        expr = &attr.value;
+    }
+    false
 }
 
 fn is_encoder<'a>(checker: &Checker<'a>, mut expr: &'a Expr) -> bool {

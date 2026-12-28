@@ -1,5 +1,5 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::helpers::{any_over_expr, contains_effect};
+use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Expr, ExprCall, ExprLambda, ExprSubscript, Operator, UnaryOp};
 use ruff_text_size::{Ranged, TextRange};
 
@@ -74,7 +74,7 @@ fn check_value<'a>(checker: &mut Checker<'a>, value: &'a Expr, proven_receiver: 
          Write {text}, which gave an equal frame."
     );
     let min_pandas = if proven_receiver {
-        safe_pd_col_floor(checker, &lambda.body, frame)
+        safe_pd_col_floor(&lambda.body, frame)
     } else {
         None
     };
@@ -105,13 +105,20 @@ fn is_proven_pandas_dataframe<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool
         };
         match *name {
             "DataFrame" | "merge" | "merge_asof" | "merge_ordered" | "pivot" | "pivot_table"
-            | "crosstab" | "melt" | "read_parquet" | "read_feather" | "read_orc" | "read_fwf"
-            | "read_stata" | "read_xml" | "read_sql_table" | "read_clipboard" => true,
-            "read_csv" | "read_table" | "read_json" | "read_sql" | "read_sql_query" => {
+            | "crosstab" | "melt" | "read_parquet" | "read_feather" | "read_orc" | "read_xml"
+            | "read_clipboard" => true,
+            "read_csv" | "read_table" | "read_fwf" | "read_stata" | "read_sql"
+            | "read_sql_query" | "read_sql_table" => {
                 !call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
                     && call.arguments.find_keyword("chunksize").is_none()
                     && call.arguments.find_keyword("iterator").is_none()
             }
+            "read_json" => !call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
+                && call.arguments.find_keyword("chunksize").is_none()
+                && call.arguments.find_keyword("iterator").is_none()
+                && call.arguments.find_keyword("typ").is_none_or(
+                    |kw| matches!(&kw.value, Expr::StringLiteral(s) if s.value.to_str() == "frame"),
+                ),
             _ => false,
         }
     };
@@ -119,34 +126,34 @@ fn is_proven_pandas_dataframe<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool
 }
 
 /// Returns the minimum pandas release required to safely promote a `pd.col` rewrite, or `None`
-/// if eager evaluation, dynamic column labels, or a non-literal left operand makes it unsafe.
+/// if eager evaluation, dynamic column labels, or an unsupported left operand makes it unsafe.
 ///
-/// `pd.col` added unary `+`/`-` in pandas 3.0.1 and `**`/`@` in pandas 3.0.2; a non-literal left
-/// operand like `series + pd.col("a")` raises `TypeError` even on pandas 3.1.
-fn safe_pd_col_floor(checker: &Checker<'_>, expr: &Expr, frame: &str) -> Option<&'static [u64]> {
+/// `pd.col` added unary `+`/`-` in pandas 3.0.1 and `**`/`@` in pandas 3.0.2; a non-literal
+/// external operand can change eager-vs-lazy evaluation order (e.g. walrus `k := 2`) or raise
+/// `TypeError` (`series + pd.col("a")`), and `"%s" % pd.col("a")` eagerly formats the `Expression`.
+fn safe_pd_col_floor(expr: &Expr, frame: &str) -> Option<&'static [u64]> {
     if let Some(label) = column_label(expr, frame) {
         return matches!(label, Expr::StringLiteral(_)).then_some(&[3, 0]);
     }
     if !mentions_name(expr, frame) {
-        let pure = !contains_effect(expr, |s| checker.semantic().has_builtin_binding(s));
-        return pure.then_some(&[3, 0]);
+        return is_scalar_literal(expr).then_some(&[3, 0]);
     }
     let merge = |a: &'static [u64], b: &'static [u64]| if a >= b { a } else { b };
     match expr {
-        Expr::Attribute(attr) => safe_pd_col_floor(checker, &attr.value, frame),
+        Expr::Attribute(attr) => safe_pd_col_floor(&attr.value, frame),
         Expr::Subscript(sub) => Some(merge(
-            safe_pd_col_floor(checker, &sub.value, frame)?,
-            safe_pd_col_floor(checker, &sub.slice, frame)?,
+            safe_pd_col_floor(&sub.value, frame)?,
+            safe_pd_col_floor(&sub.slice, frame)?,
         )),
         Expr::Call(call) => {
-            let mut floor = safe_pd_col_floor(checker, &call.func, frame)?;
+            let mut floor = safe_pd_col_floor(&call.func, frame)?;
             for arg in call.arguments.iter_source_order() {
-                floor = merge(floor, safe_pd_col_floor(checker, arg.value(), frame)?);
+                floor = merge(floor, safe_pd_col_floor(arg.value(), frame)?);
             }
             Some(floor)
         }
         Expr::UnaryOp(unary) => {
-            let inner = safe_pd_col_floor(checker, &unary.operand, frame)?;
+            let inner = safe_pd_col_floor(&unary.operand, frame)?;
             let op_floor: &'static [u64] = match unary.op {
                 UnaryOp::UAdd | UnaryOp::USub => &[3, 0, 1],
                 _ => &[3, 0],
@@ -154,11 +161,23 @@ fn safe_pd_col_floor(checker: &Checker<'_>, expr: &Expr, frame: &str) -> Option<
             Some(merge(inner, op_floor))
         }
         Expr::BinOp(binary) => {
-            if !mentions_name(&binary.left, frame) && !is_scalar_literal(&binary.left) {
-                return None;
+            if !mentions_name(&binary.left, frame) {
+                if !is_scalar_literal(&binary.left) {
+                    return None;
+                }
+                // `str.__mod__` / `bytes.__mod__` eagerly format the `pd.col` `Expression` object
+                // instead of delegating to `Expression.__rmod__`.
+                if matches!(binary.op, Operator::Mod)
+                    && matches!(
+                        binary.left.as_ref(),
+                        Expr::StringLiteral(_) | Expr::BytesLiteral(_)
+                    )
+                {
+                    return None;
+                }
             }
-            let left = safe_pd_col_floor(checker, &binary.left, frame)?;
-            let right = safe_pd_col_floor(checker, &binary.right, frame)?;
+            let left = safe_pd_col_floor(&binary.left, frame)?;
+            let right = safe_pd_col_floor(&binary.right, frame)?;
             let op_floor: &'static [u64] = match binary.op {
                 Operator::Pow | Operator::MatMult => &[3, 0, 2],
                 _ => &[3, 0],
@@ -171,8 +190,8 @@ fn safe_pd_col_floor(checker: &Checker<'_>, expr: &Expr, frame: &str) -> Option<
                 return None;
             }
             Some(merge(
-                safe_pd_col_floor(checker, left, frame)?,
-                safe_pd_col_floor(checker, right, frame)?,
+                safe_pd_col_floor(left, frame)?,
+                safe_pd_col_floor(right, frame)?,
             ))
         }
         _ => None,

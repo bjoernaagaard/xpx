@@ -40,17 +40,20 @@ df.assign(b=lambda d: d['a'] * 2)
 df.assign(c=lambda d: -d['a'])
 df.assign(d=lambda d: d['a'] ** 2)
 df.assign(e=lambda d: k + d['a'])
-df.assign(f=lambda d: d['a'] + next(seq))
-unknown_frame.assign(g=lambda d: d['a'] * 2)
+df.assign(f=lambda d: d['a'] + k)
+df.assign(g=lambda d: '%s' % d['a'])
+pd.read_json('x.json', typ='series')[lambda d: d['a'] > 0]
+unknown_frame.assign(h=lambda d: d['a'] * 2)
 ";
     let rule = "pandas/lambda-in-assign";
 
     assert_eq!(
         fix_applicabilities(rule, src, &Config::default()),
-        vec![Applicability::Unsafe; 6]
+        vec![Applicability::Unsafe; 8]
     );
-    // 3.0.0 promotes plain `d['a'] * 2` on proven frame; unary `-` needs 3.0.1, `**` needs 3.0.2;
-    // non-literal left `k + d['a']`, effectful `next(seq)`, and unverified receiver stay Unsafe.
+    // 3.0.0 promotes plain `d['a'] * 2` on proven DataFrame; unary `-` needs 3.0.1, `**` needs
+    // 3.0.2; captured variables, `'%s' % ...`, `read_json(typ='series')`, and unverified frames
+    // stay Unsafe.
     assert_eq!(
         fix_applicabilities(
             rule,
@@ -59,6 +62,8 @@ unknown_frame.assign(g=lambda d: d['a'] * 2)
         ),
         vec![
             Applicability::Safe,
+            Applicability::Unsafe,
+            Applicability::Unsafe,
             Applicability::Unsafe,
             Applicability::Unsafe,
             Applicability::Unsafe,
@@ -79,6 +84,8 @@ unknown_frame.assign(g=lambda d: d['a'] * 2)
             Applicability::Unsafe,
             Applicability::Unsafe,
             Applicability::Unsafe,
+            Applicability::Unsafe,
+            Applicability::Unsafe,
         ]
     );
     assert_eq!(
@@ -91,6 +98,8 @@ unknown_frame.assign(g=lambda d: d['a'] * 2)
             Applicability::Safe,
             Applicability::Safe,
             Applicability::Safe,
+            Applicability::Unsafe,
+            Applicability::Unsafe,
             Applicability::Unsafe,
             Applicability::Unsafe,
             Applicability::Unsafe,
@@ -461,12 +470,17 @@ DecisionTreeRegressor(criterion='friedman_mse')
         ),
         vec![Applicability::Safe; 3]
     );
+}
 
-    // Metric API rules: `from_cv_results` stays Unsafe; reordered effectful kwargs stay Unsafe.
+#[test]
+fn sklearn_metric_api_rules_respect_floors_and_positional_guards() {
+    // Metric API rules: `from_cv_results`, reordered effectful kwargs, and positional collisions
+    // stay Unsafe.
     let rem_metric = "\
 from sklearn.metrics import make_scorer, RocCurveDisplay
 make_scorer(f, needs_proba=True)
 RocCurveDisplay(fpr=a, tpr=b, estimator_name='m')
+RocCurveDisplay.from_predictions(y, None, y_pred=p)
 RocCurveDisplay.from_cv_results(cv_res, X, y, color='red')
 RocCurveDisplay.from_estimator(est, X, y, color=get_color(), ax=get_ax())
 ";
@@ -481,6 +495,7 @@ RocCurveDisplay.from_estimator(est, X, y, color=get_color(), ax=get_ax())
             Applicability::Safe,
             Applicability::Unsafe,
             Applicability::Unsafe,
+            Applicability::Unsafe,
         ]
     );
 
@@ -488,6 +503,7 @@ RocCurveDisplay.from_estimator(est, X, y, color=get_color(), ax=get_ax())
 from sklearn.metrics import log_loss, PrecisionRecallDisplay
 PrecisionRecallDisplay(precision=p, recall=r, estimator_name='m')
 log_loss(y, y_pred=proba)
+log_loss(y, None, y_pred=proba)
 ";
     assert_eq!(
         fix_applicabilities(
@@ -495,7 +511,11 @@ log_loss(y, y_pred=proba)
             dep_metric,
             &config_from_toml("[library-versions]\nscikit-learn = \">=1.8\"\n")
         ),
-        vec![Applicability::Safe, Applicability::Unsafe]
+        vec![
+            Applicability::Safe,
+            Applicability::Unsafe,
+            Applicability::Unsafe,
+        ]
     );
     assert_eq!(
         fix_applicabilities(
@@ -503,7 +523,11 @@ log_loss(y, y_pred=proba)
             dep_metric,
             &config_from_toml("[library-versions]\nscikit-learn = \">=1.9\"\n")
         ),
-        vec![Applicability::Safe, Applicability::Safe]
+        vec![
+            Applicability::Safe,
+            Applicability::Safe,
+            Applicability::Unsafe,
+        ]
     );
 }
 
@@ -529,7 +553,8 @@ HashingEncoder(max_sample=next(it))
         ]
     );
 
-    // `linearmodels`: `ordering` import promotes at 5.0; `lsmr_options` stays Unsafe (solver change).
+    // `linearmodels`: unused `ordering` import promotes at 5.0; conditional prior import and
+    // `lsmr_options` stay Unsafe.
     let lm_src = "\
 from linearmodels.__future__ import ordering
 from linearmodels.iv.absorbing import AbsorbingLS
@@ -542,6 +567,20 @@ AbsorbingLS(y, x).fit(lsmr_options={'atol': 1e-6})
             &config_from_toml("[library-versions]\nlinearmodels = \">=5.0\"\n")
         ),
         vec![Applicability::Safe, Applicability::Unsafe]
+    );
+    let lm_cond = "\
+if enabled:
+    import linearmodels
+import linearmodels.__future__.ordering
+print(linearmodels.__version__)
+";
+    assert_eq!(
+        fix_applicabilities(
+            "linearmodels/deprecated-in-linearmodels",
+            lm_cond,
+            &config_from_toml("[library-versions]\nlinearmodels = \">=5.0\"\n")
+        ),
+        vec![]
     );
 
     // `mapie._typing` -> `numpy.typing` depends on `numpy` (1.20/1.21), NOT `mapie`.
@@ -563,10 +602,13 @@ AbsorbingLS(y, x).fit(lsmr_options={'atol': 1e-6})
         vec![Applicability::Safe]
     );
 
-    // `mapie/deprecated-in-mapie`: aliased import & proven receiver promote; unaliased & unknown stay Unsafe.
+    // `mapie/deprecated-in-mapie`: aliased import & proven receiver promote; unaliased, store
+    // target, and unknown receiver stay Unsafe.
     let mapie_dep = "\
 from mapie.risk_control import BinaryClassificationRisk as BCR
 from mapie.risk_control import BinaryClassificationRisk
+import mapie.risk_control as rc
+rc.BinaryClassificationRisk = Fake
 from mapie.regression import CrossConformalRegressor
 est = CrossConformalRegressor()
 est.predict(X, aggregate_predictions='mean')
@@ -580,6 +622,7 @@ unknown_m.predict(X, aggregate_predictions='mean')
         ),
         vec![
             Applicability::Safe,
+            Applicability::Unsafe,
             Applicability::Unsafe,
             Applicability::Safe,
             Applicability::Unsafe,
@@ -822,7 +865,15 @@ fn cli_monorepo_project_boundaries_never_leak_parent_floors() {
     let bin = env!("CARGO_BIN_EXE_xpx");
     let tmp = std::env::temp_dir().join(format!("xpx-lib-versions-mono-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
-    for dir in ["src", "pkgs/legacy", "pkgs/dynamic", "pkgs/poetry"] {
+    for dir in [
+        "src",
+        "pkgs/legacy",
+        "pkgs/dynamic",
+        "pkgs/poetry",
+        "pkgs/buildsys",
+        "pkgs/malformed",
+        "pkgs/setuptools",
+    ] {
         fs::create_dir_all(tmp.join(dir)).expect("create subpackage dir");
     }
 
@@ -847,12 +898,38 @@ fn cli_monorepo_project_boundaries_never_leak_parent_floors() {
         "[tool.poetry]\nname = \"poetry-pkg\"\n",
     )
     .expect("write poetry pyproject");
+    fs::write(
+        tmp.join("pkgs/buildsys/pyproject.toml"),
+        "[build-system]\nrequires = [\"setuptools\"]\n",
+    )
+    .expect("write build-system pyproject");
+    fs::write(
+        tmp.join("pkgs/malformed/pyproject.toml"),
+        "[project\nnot valid toml",
+    )
+    .expect("write malformed pyproject");
+    fs::write(
+        tmp.join("pkgs/setuptools/setup.cfg"),
+        "[metadata]\nname = old-pkg\n",
+    )
+    .expect("write setup.cfg");
 
     let root_py = tmp.join("src/root_mod.py");
     let legacy_py = tmp.join("pkgs/legacy/old.py");
     let dynamic_py = tmp.join("pkgs/dynamic/dyn.py");
     let poetry_py = tmp.join("pkgs/poetry/poet.py");
-    for f in [&root_py, &legacy_py, &dynamic_py, &poetry_py] {
+    let buildsys_py = tmp.join("pkgs/buildsys/bs.py");
+    let malformed_py = tmp.join("pkgs/malformed/bad.py");
+    let setuptools_py = tmp.join("pkgs/setuptools/st.py");
+    for f in [
+        &root_py,
+        &legacy_py,
+        &dynamic_py,
+        &poetry_py,
+        &buildsys_py,
+        &malformed_py,
+        &setuptools_py,
+    ] {
         fs::write(f, sample).expect("write python sample");
     }
 
@@ -869,11 +946,14 @@ fn cli_monorepo_project_boundaries_never_leak_parent_floors() {
             .expect("read root")
             .contains("pd.col('a') * 2")
     );
-    // All three nested project boundaries must NOT inherit root's `pandas>=3.0`.
+    // Every nested project boundary must NOT inherit root's `pandas>=3.0`.
     for (label, path) in [
         ("legacy", &legacy_py),
         ("dynamic", &dynamic_py),
         ("poetry", &poetry_py),
+        ("buildsys", &buildsys_py),
+        ("malformed", &malformed_py),
+        ("setuptools", &setuptools_py),
     ] {
         assert_eq!(
             fs::read_to_string(path).expect("read subpackage"),

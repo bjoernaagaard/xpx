@@ -117,12 +117,12 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
     (
         "sklearn/deprecated-in-sklearn",
         FixSafety::Mixed,
-        "Replacements introduced in scikit-learn 1.8/1.9 (such as `C=np.inf`, `MDS(metric=/metric_mds=/init=)`, and integer `alphas=`) require newer releases and are unsafe; dropping default `SVC`/`NuSVC(probability=False)` remains safe.",
+        "Replacements introduced in scikit-learn 1.8/1.9 (such as `C=np.inf`, `MDS(metric=/metric_mds=/init=)`, and integer `alphas=`) require newer releases and stay unsafe until a declared floor satisfies them; dropping default `SVC`/`NuSVC(probability=False)` remains safe.",
     ),
     (
         "sklearn/removed-metric-api",
         FixSafety::Mixed,
-        "response_method and the ROC display keywords require scikit-learn 1.4 or 1.7. Only version-independent default removals are safe.",
+        "response_method and the ROC display keywords require scikit-learn 1.4 or 1.7 and stay unsafe until a declared floor satisfies them; only version-independent default removals are always safe.",
     ),
     (
         "sklearn/removed-in-sklearn",
@@ -132,7 +132,7 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
     (
         "sklearn/deprecated-metric-api",
         FixSafety::Unsafe,
-        "The replacement metric and display keywords require scikit-learn 1.8 or 1.9. Older versions can reject them.",
+        "The replacement metric and display keywords require scikit-learn 1.8 or 1.9 and stay unsafe until a declared floor satisfies them.",
     ),
 ];
 
@@ -687,6 +687,9 @@ fn compatibility(checker: &Checker<'_>, exceptions: &[&str], bare: bool) -> bool
 }
 
 fn no_penalty(checker: &Checker<'_>, kw: &Keyword) -> Option<Fix> {
+    if checker.indexer().comment_ranges().intersects(kw.range()) {
+        return None;
+    }
     let (_, import) = resolve_or_import(
         checker,
         ImportTarget::ModuleAlias {
@@ -703,18 +706,31 @@ fn no_penalty(checker: &Checker<'_>, kw: &Keyword) -> Option<Fix> {
     ))
 }
 
+/// Returns `true` when `expr` can be dropped without discarding calls, `@property` getters, or
+/// `__getitem__` lookups.
+fn is_pure_drop_value(checker: &Checker<'_>, expr: &Expr) -> bool {
+    !contains_effect(expr, |s| checker.semantic().has_builtin_binding(s))
+        && !any_over_expr(expr, |e| {
+            matches!(e, Expr::Attribute(_) | Expr::Subscript(_))
+        })
+}
+
 fn rename(
     checker: &Checker<'_>,
     call: &ExprCall,
     kw: &Keyword,
     name: &str,
     min_sklearn: &[u64],
+    max_positional: Option<usize>,
 ) -> Option<Fix> {
     if call.arguments.find_keyword(name).is_some() {
         return None;
     }
+    let positional_collision = max_positional.is_some_and(|max| {
+        call.arguments.args.len() > max || call.arguments.args.iter().any(Expr::is_starred_expr)
+    });
     let edit = Edit::range_replacement(name.into(), kw.arg.as_ref()?.range());
-    Some(if has_unpacking(call) {
+    Some(if has_unpacking(call) || positional_collision {
         Fix::unsafe_edit(edit)
     } else {
         checker.version_gated_edit("scikit-learn", min_sklearn, edit)

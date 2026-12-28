@@ -160,13 +160,13 @@ fn attribute<'a>(checker: &mut Checker<'a>, a: &'a ExprAttribute) {
         "coefs_" => ("coef_", "0.7.0", &[0, 7, 0]),
         _ => ("n_features_in_", "0.7.0", &[0, 7, 0]),
     };
-    let proven_receiver = if classes.is_empty() {
-        let coef_classes = &["ProbWeightRegression", "DeadZoneRegressor"];
-        let is_coef = |expr| from_class(checker, expr, coef_classes);
-        is_coef(&a.value) || checker.all_assignments_match(&a.value, is_coef)
+    let strict_classes = if classes.is_empty() {
+        &["ProbWeightRegression", "DeadZoneRegressor"][..]
     } else {
-        true
+        classes
     };
+    let is_strict = |expr| from_class_strict(checker, expr, strict_classes);
+    let proven_receiver = is_strict(&a.value) || checker.all_assignments_match(&a.value, is_strict);
     let message = format!(
         "{attr} warns since scikit-lego {since} and returns {replacement}. Read {replacement} instead."
     );
@@ -177,6 +177,25 @@ fn attribute<'a>(checker: &mut Checker<'a>, a: &'a ExprAttribute) {
         Fix::unsafe_edit(edit)
     };
     checker.report_with_fix(&RULE, a.range(), message, fix);
+}
+
+fn from_class_strict(checker: &Checker<'_>, mut expr: &Expr, classes: &[&str]) -> bool {
+    while let Expr::Call(call) = expr {
+        if let Some(name) = imported_name(checker, &call.func, "sklego") {
+            return classes.contains(&name);
+        }
+        let Expr::Attribute(method) = call.func.as_ref() else {
+            return false;
+        };
+        if !matches!(
+            method.attr.as_str(),
+            "fit" | "partial_fit" | "set_params" | "set_output"
+        ) {
+            return false;
+        }
+        expr = &method.value;
+    }
+    false
 }
 
 fn from_class(checker: &Checker<'_>, mut expr: &Expr, classes: &[&str]) -> bool {

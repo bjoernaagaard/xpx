@@ -38,10 +38,12 @@ pub fn normalize_distribution_name(raw: &str) -> Result<PackageName, pep508_rs::
 }
 
 /// Returns `true` if a parsed `pyproject.toml` table defines a Python project boundary
-/// (`[project]` or `[tool.poetry]`), stopping parent dependency floor inheritance.
+/// (`[project]`, `[tool.poetry]`, or `[build-system]`), stopping parent dependency floor
+/// inheritance.
 #[must_use]
 pub fn has_project_boundary(doc: &toml::Value) -> bool {
     doc.get("project").is_some_and(toml::Value::is_table)
+        || doc.get("build-system").is_some_and(toml::Value::is_table)
         || doc
             .get("tool")
             .and_then(toml::Value::as_table)
@@ -158,6 +160,14 @@ impl LibraryVersions {
             let Some(raw) = item.as_str() else {
                 continue;
             };
+            // Guard upstream `pep508_rs 0.9.2` marker algebra issues before parsing:
+            // (1) `python_version > '3.<u64::MAX>'` overflows/wraps `minor + 1` inside marker
+            //     simplification, and
+            // (2) `python_version ~= '3.11.0'` strips trailing zeros to `~=3.11`, broadening it
+            //     to cover `3.12`. Conservatively skip any requirement with such a marker clause.
+            if has_unsafe_marker_clause(raw) {
+                continue;
+            }
             // Record parser warnings: `pep508_rs` discards unsupported/malformed marker
             // expressions (turning them into `MarkerTree::TRUE`), so any warning must suppress
             // floor extraction for that requirement.
@@ -236,6 +246,22 @@ impl LibraryVersions {
         }
         base
     }
+}
+
+/// Guard against upstream `pep508_rs 0.9.2` marker algebra bugs before parsing a requirement:
+/// - `u64::MAX` segments inside a marker overflow/wrap `minor + 1` in `python_version_to_full_version`.
+/// - `~=` inside a marker strips trailing zeros (e.g. `~= '3.11.0'` becomes `~= '3.11'`).
+fn has_unsafe_marker_clause(raw: &str) -> bool {
+    let Some((_, marker)) = raw.split_once(';') else {
+        return false;
+    };
+    marker.contains("~=") || contains_u64_max_component(marker)
+}
+
+fn contains_u64_max_component(text: &str) -> bool {
+    const U64_MAX_STR: &str = "18446744073709551615";
+    text.split(|c: char| !c.is_ascii_digit())
+        .any(|run| run.trim_start_matches('0') == U64_MAX_STR)
 }
 
 /// Guard against `u64::MAX` overflow inside `pep440_rs`'s `Ranges<Version>` conversion
@@ -499,6 +525,25 @@ dependencies = [
         .expect("dependencies present");
         assert_eq!(combined.floor_satisfies("numpy", &ver("2.0")), None);
         assert_eq!(combined.floor_satisfies("pandas", &ver("3.0")), Some(true));
+
+        // Upstream `pep508_rs 0.9.2` marker algebra guards:
+        // (1) `u64::MAX` inside a marker must not panic or wrap to `>=3.0`, and
+        // (2) `~=` inside a marker (`~= '3.11.0'`) must not broaden across 3.12.
+        let marker_edge = r#"
+[project]
+name = "demo"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "numpy>=2 ; python_version > '3.18446744073709551615'",
+    "pandas>=2",
+    "pandas>=3 ; python_version ~= '3.11.0'",
+]
+"#;
+        let guarded = LibraryVersions::from_pyproject_str(marker_edge, Path::new(""), None)
+            .expect("dependencies present");
+        assert_eq!(guarded.floor_satisfies("numpy", &ver("2.0")), None);
+        assert_eq!(guarded.floor_satisfies("pandas", &ver("2.0")), Some(true));
+        assert_eq!(guarded.floor_satisfies("pandas", &ver("3.0")), Some(false));
     }
 
     #[test]

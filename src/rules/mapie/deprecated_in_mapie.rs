@@ -42,7 +42,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
                 && !expected_to_raise(checker)
             {
                 let (range, promotable) = match expr.as_attribute_expr() {
-                    Some(a) => (a.attr.range(), true),
+                    Some(a) => (a.attr.range(), a.ctx.is_load()),
                     None => (expr.range(), false),
                 };
                 risk(checker, range, promotable);

@@ -388,6 +388,7 @@ impl Config {
             std::env::current_dir().context("failed to determine current working directory")?;
         let start_dir = discovery_start_dir(paths, &cwd);
         let mut nearest_project: Option<(PathBuf, toml::Value)> = None;
+        let mut saw_boundary = false;
 
         for dir in start_dir.ancestors() {
             let xpx_toml = dir.join("xpx.toml");
@@ -396,7 +397,7 @@ impl Config {
                 config.auto_discover_pyproject_deps = true;
                 if let Some((dep_dir, dep_doc)) = &nearest_project {
                     config.apply_pyproject_doc(dep_doc, dep_dir);
-                } else {
+                } else if !saw_boundary {
                     let sibling = dir.join("pyproject.toml");
                     if probe_config_file(&sibling)?
                         && let Ok(raw) = fs::read_to_string(&sibling)
@@ -423,12 +424,23 @@ impl Config {
                     config.auto_discover_pyproject_deps = true;
                     if let Some((dep_dir, dep_doc)) = &nearest_project {
                         config.apply_pyproject_doc(dep_doc, dep_dir);
+                    } else if saw_boundary {
+                        config.library_versions = Arc::new(LibraryVersions::merge(
+                            LibraryVersions::default(),
+                            &config.library_version_overrides,
+                        ));
                     }
                     return Ok(config);
                 }
-                if nearest_project.is_none() && has_project_boundary(&doc) {
+                if !saw_boundary && has_project_boundary(&doc) {
                     nearest_project = Some((dir.to_path_buf(), doc));
+                    saw_boundary = true;
                 }
+            } else if !saw_boundary
+                && (fs::symlink_metadata(dir.join("setup.cfg")).is_ok()
+                    || fs::symlink_metadata(dir.join("setup.py")).is_ok())
+            {
+                saw_boundary = true;
             }
         }
 
@@ -724,9 +736,11 @@ impl Config {
     /// Resolve the effective [`LibraryVersions`] for `path`.
     ///
     /// For filesystem-discovered configurations (`discover` / `load_file`), resolves automatic
-    /// `[project].dependencies` from `path`'s nearest Python project boundary (`[project]` or
-    /// `[tool.poetry]`)—cached per directory—so a root `pyproject.toml` never leaks higher version
-    /// floors into nested subpackages, while explicit `[library-versions]` overrides still apply.
+    /// `[project].dependencies` from `path`'s nearest Python project boundary (`pyproject.toml`
+    /// with `[project]` / `[tool.poetry]` / `[build-system]`, an unreadable or malformed
+    /// `pyproject.toml`, or a legacy `setup.cfg` / `setup.py`)—cached per directory—so a root
+    /// `pyproject.toml` never leaks higher version floors into nested subpackages, while explicit
+    /// `[library-versions]` overrides still apply.
     #[must_use]
     pub fn library_versions_for_path(&self, path: &Path) -> Arc<LibraryVersions> {
         if !self.auto_discover_pyproject_deps {
@@ -744,15 +758,38 @@ impl Config {
         let mut resolved: Option<Arc<LibraryVersions>> = None;
         for dir in file_dir.ancestors() {
             let pyproject = dir.join("pyproject.toml");
-            if pyproject.is_file()
-                && let Ok(raw) = fs::read_to_string(&pyproject)
-                && let Ok(doc) = toml::from_str::<toml::Value>(&raw)
-                && has_project_boundary(&doc)
+            if fs::symlink_metadata(&pyproject).is_ok() {
+                match fs::read_to_string(&pyproject)
+                    .ok()
+                    .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
+                {
+                    Some(doc) if has_project_boundary(&doc) => {
+                        let base =
+                            LibraryVersions::from_pyproject_doc(&doc, dir, self.python_version)
+                                .unwrap_or_default();
+                        resolved = Some(Arc::new(LibraryVersions::merge(
+                            base,
+                            &self.library_version_overrides,
+                        )));
+                        break;
+                    }
+                    Some(_) => {}
+                    None => {
+                        // Unreadable or malformed nested `pyproject.toml`: stop upward
+                        // inheritance rather than leaking a parent project's floors.
+                        resolved = Some(Arc::new(LibraryVersions::merge(
+                            LibraryVersions::default(),
+                            &self.library_version_overrides,
+                        )));
+                        break;
+                    }
+                }
+            }
+            if fs::symlink_metadata(dir.join("setup.cfg")).is_ok()
+                || fs::symlink_metadata(dir.join("setup.py")).is_ok()
             {
-                let base = LibraryVersions::from_pyproject_doc(&doc, dir, self.python_version)
-                    .unwrap_or_default();
                 resolved = Some(Arc::new(LibraryVersions::merge(
-                    base,
+                    LibraryVersions::default(),
                     &self.library_version_overrides,
                 )));
                 break;
@@ -760,14 +797,10 @@ impl Config {
         }
 
         let effective = resolved.unwrap_or_else(|| {
-            if self.source_file.is_some() {
-                Arc::clone(&self.library_versions)
-            } else {
-                Arc::new(LibraryVersions::merge(
-                    LibraryVersions::default(),
-                    &self.library_version_overrides,
-                ))
-            }
+            Arc::new(LibraryVersions::merge(
+                LibraryVersions::default(),
+                &self.library_version_overrides,
+            ))
         });
 
         if let Ok(mut cache) = self.compiled.pyproject_deps_cache.lock() {
