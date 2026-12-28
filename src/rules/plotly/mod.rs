@@ -1,11 +1,21 @@
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+mod axis_title_column_name;
+mod pandas_backend;
+
+use ruff_python_ast::name::QualifiedName;
+use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[];
+pub const RULES: &[&RuleMeta] = &[&axis_title_column_name::RULE];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
+
+/// A rule that reads one call of a plotly function or class.
+type CallCheck = for<'a> fn(&mut Checker<'a>, &'a ExprCall, PlotlyCall<'a>);
+
+const CALL_CHECKS: &[(&RuleMeta, CallCheck)] =
+    &[(&axis_title_column_name::RULE, axis_title_column_name::check)];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
@@ -17,7 +27,69 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
-pub fn check_call<'a>(_checker: &mut Checker<'a>, _call: &'a ExprCall) {}
+pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    let Expr::Attribute(callee) = &*call.func else {
+        return;
+    };
+    let Some(target) = plotly_call(checker, callee, &call.arguments) else {
+        return;
+    };
+    for &(rule, check) in CALL_CHECKS {
+        if checker.is_rule_enabled(rule) {
+            check(checker, call, target);
+        }
+    }
+}
 
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
+
+/// A function or class that a call reads from a plotly module.
+#[derive(Clone, Copy)]
+pub enum PlotlyCall<'a> {
+    /// `px.<name>(...)`, or `df.plot.<name>(...)` in a file where pandas draws with plotly.
+    Express(&'a str),
+    /// `go.<name>(...)`.
+    GraphObjects(&'a str),
+}
+
+fn plotly_call<'e>(
+    checker: &Checker<'_>,
+    callee: &'e ExprAttribute,
+    arguments: &Arguments,
+) -> Option<PlotlyCall<'e>> {
+    let name = callee.attr.as_str();
+    if let Some(module) = plotly_path(checker, &callee.value) {
+        return match module.segments() {
+            ["plotly", "express"] => Some(PlotlyCall::Express(name)),
+            ["plotly", "graph_objects" | "graph_objs"] => Some(PlotlyCall::GraphObjects(name)),
+            _ => None,
+        };
+    }
+    // `df.plot.bar("a", "b")` passes x and y where `px.bar` takes the data frame.
+    let is_plot = matches!(&*callee.value, Expr::Attribute(plot) if plot.attr.as_str() == "plot");
+    (is_plot && arguments.args.is_empty() && pandas_backend::is_plotly(checker))
+        .then_some(PlotlyCall::Express(name))
+}
+
+/// Resolve `expr` to its dotted path if its first name can only come from a `plotly` import.
+fn plotly_path<'a: 'e, 'e>(checker: &Checker<'a>, expr: &'e Expr) -> Option<QualifiedName<'e>> {
+    checker
+        .semantic()
+        .resolve_qualified_name(expr)
+        .filter(|path| {
+            path.segments().first() == Some(&"plotly")
+                && checker.resolves_unambiguously_to_module(expr, "plotly")
+        })
+}
+
+fn has_unpacked_keywords(arguments: &Arguments) -> bool {
+    arguments
+        .keywords
+        .iter()
+        .any(|keyword| keyword.arg.is_none())
+}
+
+fn is_string(expr: &Expr, text: &str) -> bool {
+    matches!(expr, Expr::StringLiteral(literal) if literal.value.to_str() == text)
+}
