@@ -7,6 +7,7 @@ pub mod fit_output_in_loop;
 pub mod forecast_per_origin;
 pub mod opt_bandwidth_as_bandwidth;
 pub mod reindex_is_default;
+pub mod removed_in_arch;
 pub mod rescaled_units;
 pub mod results_before_compute;
 pub mod unscaled_returns;
@@ -31,21 +32,30 @@ pub const RULES: &[&RuleMeta] = &[
     &forecast_per_origin::RULE,
     &opt_bandwidth_as_bandwidth::RULE,
     &reindex_is_default::RULE,
+    &removed_in_arch::RULE,
     &rescaled_units::RULE,
     &results_before_compute::RULE,
     &unscaled_returns::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
+    "arch/removed-in-arch",
+    FixSafety::Mixed,
+    "`seed=`, `.state` and `.generator` came in arch 5.0 and raise on 4.19, so the variants that write them are unsafe here although the spec calls them safe; `plot_type=` and `arch.utility.cov` exist in 4.19 and stay safe",
+)];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
-pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
+pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    removed_in_arch::check_stmt(checker, stmt);
+}
 
 #[inline]
-pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
+pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    removed_in_arch::check(checker, expr);
+}
 
 #[inline]
 pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
@@ -95,6 +105,13 @@ const MODEL_CONSTRUCTORS: &[&str] = &[
 const BOOTSTRAPS: &[&str] = &[
     "IIDBootstrap",
     "IndependentSamplesBootstrap",
+    "StationaryBootstrap",
+    "CircularBlockBootstrap",
+    "MovingBlockBootstrap",
+    "LocalBlockBootstrap",
+];
+
+const BLOCK_BOOTSTRAPS: &[&str] = &[
     "StationaryBootstrap",
     "CircularBlockBootstrap",
     "MovingBlockBootstrap",

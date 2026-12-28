@@ -751,3 +751,200 @@ fn draws_that_have_a_seed_are_left_alone() {
     let other_attribute = format!("{header}bs = IIDBootstrap(x)\nother.state = s\n");
     assert_eq!(marked(rule, &other_attribute), ["IIDBootstrap(x)"]);
 }
+
+#[test]
+fn removed_forms_are_rewritten() {
+    // The spec has no fix for `bs.seed(...)`, where its example moves the seed.
+    let source = "\
+from arch import arch_model
+from arch.__future__ import reindexing
+from arch.bootstrap import IIDBootstrap
+from arch.univariate import Normal
+
+bs = IIDBootstrap(x, random_state=np.random.RandomState(0))
+bs.seed(1234)
+dist = Normal(random_state=np.random.RandomState(0))
+res = arch_model(y).fit()
+fig = res.hedgehog_plot(type=\"mean\")
+";
+    let rule = "removed-in-arch";
+    assert_eq!(
+        fixed(rule, source),
+        "\
+from arch import arch_model
+from arch.bootstrap import IIDBootstrap
+from arch.univariate import Normal
+
+bs = IIDBootstrap(x, seed=np.random.RandomState(0))
+bs.seed(1234)
+dist = Normal(seed=np.random.RandomState(0))
+res = arch_model(y).fit()
+fig = res.hedgehog_plot(plot_type=\"mean\")
+"
+    );
+    assert_eq!(
+        applicabilities(rule, source),
+        [
+            Some(Applicability::Unsafe),
+            Some(Applicability::Unsafe),
+            None,
+            Some(Applicability::Unsafe),
+            Some(Applicability::Safe),
+        ]
+    );
+}
+
+#[test]
+fn bootstrap_state_methods_become_properties() {
+    let source = "\
+from arch.bootstrap import LocalBlockBootstrap
+bs = LocalBlockBootstrap(5, 9, x)
+state = bs.get_state()
+bs.set_state(
+    first
+    or state
+)
+bs.random_state = rs
+done = bs.set_state(state)
+bs.get_state(True)
+";
+    let rule = "removed-in-arch";
+    assert_eq!(
+        fixed(rule, source),
+        "\
+from arch.bootstrap import LocalBlockBootstrap
+bs = LocalBlockBootstrap(5, 9, x)
+state = bs.state
+bs.state = (first
+    or state)
+bs.generator = rs
+done = bs.set_state(state)
+bs.get_state(True)
+"
+    );
+    assert_eq!(marked(rule, source).len(), 5);
+}
+
+#[test]
+fn distributions_take_no_positional_argument() {
+    let rule = "removed-in-arch";
+    let source = "\
+import arch.univariate
+from arch.univariate.distribution import SkewStudent
+from scipy.stats import Normal
+a = SkewStudent((rs))
+b = arch.univariate.StudentsT(rs, 1)
+c = Normal(rs)
+d = SkewStudent(*args)
+";
+    assert_eq!(
+        applicabilities(rule, source),
+        [Some(Applicability::Unsafe), None]
+    );
+    assert!(fixed(rule, source).contains("a = SkewStudent(seed=(rs))\n"));
+}
+
+#[test]
+fn removed_imports_leave_valid_blocks() {
+    let rule = "removed-in-arch";
+    let source = "\
+import os; import arch.__future__.reindexing
+def only():
+    from arch.__future__ import reindexing
+    import arch.__future__
+def mixed():
+    import os, arch.__future__
+def moved():
+    from arch.utility import test, cov_nw as long_run
+    from arch.utility import (cov_nw)
+    from arch.utility import (
+        test,  # runner
+        cov_nw,
+    )
+    from arch.utility import test as cov_nw
+";
+    assert_eq!(
+        fixed(rule, source),
+        "\
+import os; pass
+def only():
+    pass
+    pass
+def mixed():
+    import os, arch.__future__
+def moved():
+    from arch.utility import test
+    from arch.utility.cov import cov_nw as long_run
+    from arch.utility.cov import (cov_nw)
+    from arch.utility import (
+        test,  # runner
+        cov_nw,
+    )
+    from arch.utility import test as cov_nw
+"
+    );
+    assert_eq!(marked(rule, source).len(), 7);
+}
+
+#[test]
+fn read_only_attributes_and_the_nested_pair_have_no_fix() {
+    let rule = "removed-in-arch";
+    let source = "\
+from arch.bootstrap import IIDBootstrap, MovingBlockBootstrap, StepM
+bs = MovingBlockBootstrap(5, x)
+bs.block_size = 9
+test = StepM(b, m, nested=True, studentize=False)
+test.bootstrap = bs
+test.set_state(s)
+StepM(b, m, nested=True, studentize=True)
+iid = IIDBootstrap(x)
+iid.block_size = 9
+other.block_size = 9
+rng.seed(1)
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "bs.block_size = 9",
+            "nested=True",
+            "test.bootstrap = bs",
+            "test.set_state(s)",
+        ]
+    );
+    assert_eq!(applicabilities(rule, source), [None; 4]);
+}
+
+#[test]
+fn code_for_old_releases_is_left_alone() {
+    let source = "\
+import arch
+import pytest
+from arch.bootstrap import IIDBootstrap
+bs = IIDBootstrap(x)
+try:
+    import arch.__future__.reindexing
+except (KeyError, ModuleNotFoundError):
+    pass
+try:
+    bs.seed(1)
+except:
+    pass
+if arch.__version__ < \"8\":
+    bs.get_state()
+elif PARSED < parse_version(\"9\"):
+    bs.random_state
+with pytest.warns(FutureWarning):
+    IIDBootstrap(x, random_state=rs)
+";
+    let rule = "removed-in-arch";
+    assert_silent(rule, source);
+    let unrelated = "\
+from arch.bootstrap import IIDBootstrap
+bs = IIDBootstrap(x)
+try:
+    bs.seed(1)
+except KeyError:
+    pass
+";
+    assert_eq!(marked(rule, unrelated), ["bs.seed(1)"]);
+}
