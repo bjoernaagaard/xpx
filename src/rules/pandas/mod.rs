@@ -12,6 +12,7 @@ pub mod apply_math_function;
 pub mod apply_on_dates;
 pub mod apply_parse_date;
 pub mod apply_pd_series;
+pub mod apply_recomputes_aggregate;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::any_over_expr;
@@ -42,6 +43,7 @@ pub const RULES: &[&RuleMeta] = &[
     &apply_on_dates::RULE,
     &apply_parse_date::RULE,
     &apply_pd_series::RULE,
+    &apply_recomputes_aggregate::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -92,6 +94,7 @@ fn check_value_callback<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     apply_math_function::check(checker, &site);
     apply_on_dates::check(checker, &site);
     apply_parse_date::check(checker, &site);
+    apply_recomputes_aggregate::check(checker, &site);
 }
 
 #[inline]

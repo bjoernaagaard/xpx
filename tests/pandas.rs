@@ -714,3 +714,47 @@ fn apply_parse_date() {
                   s.map(lambda v: datetime.datetime.strptime(v, \"%Y\"))\n";
     assert_eq!(check(rule, module).len(), 1);
 }
+
+#[test]
+fn apply_recomputes_aggregate() {
+    let rule = "apply-recomputes-aggregate";
+    for (before, after) in [
+        (
+            r#"centered = df["load"].apply(lambda value: value - df["load"].mean())"#,
+            r#"centered = df["load"] - df["load"].mean()"#,
+        ),
+        (
+            r#"df["b"].map(lambda v: v > df["b"].median()).sum()"#,
+            r#"(df["b"] > df["b"].median()).sum()"#,
+        ),
+        (
+            r#"df["b"].map(lambda v: (np.log(v) - df["b"].min()) / v)"#,
+            r#"(np.log(df["b"]) - df["b"].min()) / df["b"]"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, "again for every row. Compute it once");
+    }
+    let source = format!("{IMPORTS}s.map(lambda v: v / df[\"b\"].std() - df[\"c\"].max())\n");
+    assert!(
+        check(rule, &source)[0]
+            .message
+            .ends_with(r#"as in s - df["b"].std()."#)
+    );
+    for line in [
+        r#"df["b"].apply(lambda v: 1 if v > df["b"].mean() else 0)"#,
+        r#"df["b"].apply(lambda v: v > 0 and v < df["b"].max())"#,
+        r#"df["b"].apply(lambda v: 0 < v < df["b"].max())"#,
+        r#"df["b"].apply(lambda v: score(v) - df["b"].mean())"#,
+        r#"df["b"].apply(lambda v: df["b"].mean())"#,
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"df.apply(lambda v: v["scores"].mean())"#,
+        r#"df["b"].apply(lambda v: v - s.mean())"#,
+        r#"df["b"].apply(lambda v: v - df["b"].std(ddof=0))"#,
+        r#"df["b"].apply(lambda v: v - df["b"].iloc[0])"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
