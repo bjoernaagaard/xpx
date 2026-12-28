@@ -1187,3 +1187,30 @@ def f(np): return np.power(x,.5)"
         .is_empty()
     );
 }
+
+#[test]
+fn printoptions_restore() {
+    let rule = "printoptions-restore";
+    rewrite(
+        rule,
+        "saved = np.get_printoptions()
+np.set_printoptions(precision=3)
+text = repr(table)
+np.set_printoptions(**saved)",
+        "saved = np.get_printoptions()
+with np.printoptions(precision=3):
+    text = repr(table)",
+    );
+    let ds = check(
+        rule,
+        "import numpy as np
+saved = np.get_printoptions()
+np.set_printoptions(precision=3)
+print(table)
+np.set_printoptions(**saved)
+np.set_printoptions(**saved, precision=2)
+def f(np): np.set_printoptions(**saved)",
+    );
+    assert_eq!(ds.len(), 1);
+    assert!(ds[0].fix.is_none());
+}

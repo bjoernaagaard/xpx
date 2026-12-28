@@ -41,6 +41,7 @@ pub mod per_value_comprehension;
 pub mod percentile_of_fraction;
 pub mod positional_tolerance;
 pub mod power_half;
+pub mod printoptions_restore;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -95,6 +96,7 @@ pub const RULES: &[&RuleMeta] = &[
     &percentile_of_fraction::RULE,
     &positional_tolerance::RULE,
     &power_half::RULE,
+    &printoptions_restore::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
     "numpy/numpy-import-alias",
@@ -327,6 +329,9 @@ fn check_numeric_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     }
     if name == "power" && checker.is_rule_enabled(&power_half::RULE) {
         power_half::check(checker, call);
+    }
+    if name == "set_printoptions" && checker.is_rule_enabled(&printoptions_restore::RULE) {
+        printoptions_restore::check(checker, call);
     }
 }
 
