@@ -5,6 +5,7 @@ mod deprecated_in_pymoo;
 mod elementwise_runner;
 mod evaluate_indexing;
 mod evaluate_returns_value;
+mod has_terminated_assignment;
 mod removed_in_pymoo;
 mod removed_modules;
 mod removed_names;
@@ -32,6 +33,7 @@ pub const RULES: &[&RuleMeta] = &[
     &elementwise_runner::RULE,
     &evaluate_indexing::RULE,
     &evaluate_returns_value::RULE,
+    &has_terminated_assignment::RULE,
     &removed_in_pymoo::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
@@ -58,8 +60,13 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         Stmt::ImportFrom(import) if checker.is_rule_enabled(&deprecated_in_pymoo::RULE) => {
             deprecated_in_pymoo::check_import(checker, import);
         }
-        Stmt::Assign(assign) if checker.is_rule_enabled(&constraint_not_declared::RULE) => {
-            constraint_not_declared::check(checker, assign);
+        Stmt::Assign(assign) => {
+            if checker.is_rule_enabled(&constraint_not_declared::RULE) {
+                constraint_not_declared::check(checker, assign);
+            }
+            if checker.is_rule_enabled(&has_terminated_assignment::RULE) {
+                has_terminated_assignment::check(checker, assign);
+            }
         }
         Stmt::FunctionDef(function)
             if function.name.as_str() == "_evaluate"

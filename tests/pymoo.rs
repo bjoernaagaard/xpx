@@ -721,3 +721,29 @@ fn evaluate_returns_value_writes_to_out() {
     sources.push(problem("Problem", "pass", read).replace("x, out", "x"));
     assert_silent(rule, &sources);
 }
+
+#[test]
+fn has_terminated_assignment_on_a_loaded_object() {
+    let rule = "has-terminated-assignment";
+    let set = "checkpoint.has_terminated = False";
+    for load in [
+        "(checkpoint,) = np.load('c.npy', allow_pickle=True).flatten()",
+        "checkpoint = pickle.load(f)",
+        "checkpoint, other = dill.load(f), 1",
+        "from joblib import load\ncheckpoint = load('c')",
+    ] {
+        let source = format!("import dill, pickle, pymoo\nimport numpy as np\n{load}\n{set}\n");
+        assert_eq!(spans(rule, &source), [set], "{load}");
+        assert!(check(rule, &source)[0].fix.is_none());
+    }
+    let loaded = "import pickle, pymoo\ncheckpoint = pickle.load(f)\n";
+    assert_silent(
+        rule,
+        &[
+            format!("import pymoo\ncheckpoint = Job()\n{set}\n"),
+            format!("{loaded}checkpoint.has_terminated = True\n"),
+            format!("{loaded}job.has_terminated = False\n"),
+            format!("{loaded}checkpoint.other = False\n"),
+        ],
+    );
+}
