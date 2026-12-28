@@ -20,6 +20,7 @@ pub mod selector_without_feature_names;
 pub mod superseded_estimator;
 pub mod thresholder_score;
 pub mod unseeded_random_estimator;
+pub mod zero_inflated_roles;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Arguments, token::TokenKind};
@@ -53,6 +54,7 @@ pub const RULES: &[&RuleMeta] = &[
     &superseded_estimator::RULE,
     &thresholder_score::RULE,
     &unseeded_random_estimator::RULE,
+    &zero_inflated_roles::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -188,6 +190,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             if checker.is_rule_enabled(&unseeded_random_estimator::RULE) =>
         {
             unseeded_random_estimator::check(checker, call, name);
+        }
+        "ZeroInflatedRegressor" if checker.is_rule_enabled(&zero_inflated_roles::RULE) => {
+            zero_inflated_roles::check(checker, call);
         }
         _ => {}
     }

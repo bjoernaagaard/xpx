@@ -635,3 +635,41 @@ RandomRegressor(random_state=None)
         );
     }
 }
+
+#[test]
+fn zero_inflated_roles() {
+    let rule = "zero-inflated-roles";
+    let source = "from sklego.meta import ZeroInflatedRegressor as Zero
+from sklearn.linear_model import LinearRegression as Linear
+model = Zero(Linear(), LogisticRegression())
+Zero(classifier=KernelRidge(), regressor=Ridge())
+Zero(CustomClassifier(), regressor=nb.GaussianNB())
+Zero(classifier=NuSVR(), regressor=LinearSVC())
+Zero(LogisticRegressionCV(), ElasticNetCV())
+Zero(classifier, regressor)
+Zero(LassoCV(),  # keep
+     SVC())
+def shadow(Zero):
+    return Zero(Linear(), LogisticRegression())
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "Zero(Linear(), LogisticRegression())",
+            "Zero(classifier=KernelRidge(), regressor=Ridge())",
+            "Zero(CustomClassifier(), regressor=nb.GaussianNB())",
+            "Zero(classifier=NuSVR(), regressor=LinearSVC())",
+            "Zero(classifier=NuSVR(), regressor=LinearSVC())",
+            "Zero(LassoCV(),  # keep\n     SVC())",
+            "Zero(LassoCV(),  # keep\n     SVC())"
+        ]
+    );
+    assert_eq!(
+        fixed(rule, source),
+        source.replacen(
+            "Zero(Linear(), LogisticRegression())",
+            "Zero(classifier=LogisticRegression(), regressor=Linear())",
+            1
+        )
+    );
+}
