@@ -1,3 +1,4 @@
+mod default_that_warns;
 mod deprecated_argument;
 mod deprecated_in_scipy;
 mod distance_per_pair;
@@ -47,6 +48,7 @@ use crate::edits::ensure_import;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &default_that_warns::RULE,
     &deprecated_argument::RULE,
     &deprecated_in_scipy::RULE,
     &distance_per_pair::RULE,
@@ -448,6 +450,9 @@ fn check_scipy_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     };
     if !checker.resolves_unambiguously_to_module(&call.func, "scipy") {
         return;
+    }
+    if checker.is_rule_enabled(&default_that_warns::RULE) {
+        default_that_warns::check(checker, call, path);
     }
     if checker.is_rule_enabled(&rng_keyword::RULE) {
         rng_keyword::check(checker, call, path);

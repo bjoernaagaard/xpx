@@ -1954,3 +1954,109 @@ fn scipy_rewrites_keep_adjacent_keywords_separate() {
         "def f(X, y): return list(stats.pearsonr(X, y[:, None], axis=0).statistic)",
     );
 }
+
+#[test]
+fn default_that_warns_examples_and_fix_safety() {
+    let source = r#"from scipy.sparse.linalg import gmres
+from scipy.io import mmread, hb_read
+from scipy import stats, ndimage
+x, info = gmres(A, b, callback=log)
+A = mmread("matrix.mtx")
+result = stats.anderson(sample)
+B = hb_read(path=(filename),)  # keep this
+stats.anderson_ksamp(samples)
+ndimage.zoom(image, 2, grid_mode=True)
+ndimage.zoom(image, 2, mode='wrap', grid_mode=True)
+"#;
+    let diagnostics = scipy_rule("default-that-warns", source);
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|d| (
+                &source[d.range],
+                d.fix.as_ref().map(ruff_diagnostics::Fix::applicability)
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("callback=log", Some(Safe)),
+            ("\"matrix.mtx\"", Some(Unsafe)),
+            ("stats.anderson(sample)", None),
+            ("path=(filename)", Some(Unsafe)),
+            ("stats.anderson_ksamp(samples)", None),
+            ("grid_mode=True", Some(Unsafe)),
+            ("grid_mode=True", None),
+        ]
+    );
+    let (fixed, count) = apply_fixes(source, &diagnostics, false);
+    assert_eq!(count, 1);
+    assert_eq!(
+        fixed,
+        source.replace("callback=log", "callback=log, callback_type='legacy'")
+    );
+    let (all, count) = apply_fixes(source, &diagnostics, true);
+    assert_eq!(count, 4);
+    assert_eq!(
+        all,
+        fixed
+            .replace("mtx\")", "mtx\", spmatrix=True)")
+            .replace("path=(filename),", "path=(filename), spmatrix=True,")
+            .replacen("grid_mode=True", "grid_mode=True, mode='grid-constant'", 1)
+    );
+    let after = all
+        .replace("anderson(sample)", "anderson(sample, method='interpolate')")
+        .replace("ksamp(samples)", "ksamp(samples, variant='right')")
+        .replace("mode='wrap'", "mode='grid-wrap'");
+    assert!(scipy_rule("default-that-warns", &after).is_empty());
+}
+
+#[test]
+fn default_that_warns_aliases_splats_and_positions() {
+    let source = r#"import scipy as sp
+from scipy.sparse.linalg import gmres as solve
+from scipy.ndimage import zoom as resize
+from scipy.io import mmread as read
+solve(A, b, callback=log, **opts)
+solve(A, b, callback_type='x', callback=log)
+sp.stats.anderson(x, method='interpolate')
+sp.stats.anderson_ksamp(samples, midrank=True)
+sp.stats.anderson_ksamp(samples, False)
+sp.stats.anderson_ksamp(*samples, arg)
+read()
+read(path, **kw)
+read(path, spmatrix=False)
+resize(image, 2, None, 1, 'wrap', grid_mode=True)
+resize(image, 2, grid_mode=False)
+resize(image, 2, grid_mode=True, mode='nearest')
+resize(image, 2, grid_mode=True, **opts)
+resize(image, 2, mode="constant", grid_mode=True)
+def shadow(resize, read, solve):
+    resize(image, 2, grid_mode=True)
+    read(path)
+    solve(A, b, callback=f)
+"#;
+    let diagnostics = scipy_rule("default-that-warns", source);
+    assert!(diagnostics.iter().all(|d| d.fix.is_none()));
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|d| &source[d.range])
+            .collect::<Vec<_>>(),
+        [
+            "sp.stats.anderson_ksamp(*samples, arg)",
+            "grid_mode=True",
+            "grid_mode=True"
+        ]
+    );
+    scipy_rewrite(
+        "default-that-warns",
+        "import scipy.io as io",
+        "io.mmread((path),  # source\n)",
+        "io.mmread((path), spmatrix=True,  # source\n)",
+    );
+    scipy_rewrite(
+        "default-that-warns",
+        "from scipy.sparse.linalg import gmres as solve",
+        "solve(A, b, callback=(log), atol=tol)",
+        "solve(A, b, callback=(log), callback_type='legacy', atol=tol)",
+    );
+}
