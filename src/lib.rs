@@ -57,16 +57,14 @@ pub struct FixWarning {
 
 impl std::fmt::Display for FixWarning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match (self.line, self.rule) {
-            (Some(line), Some(rule)) => {
-                write!(
-                    f,
-                    "{}:{line}: [{rule}] {}",
-                    self.path.display(),
-                    self.message
-                )
-            }
-            _ => write!(f, "{}: {}", self.path.display(), self.message),
+        write!(f, "{}", self.path.display())?;
+        if let Some(line) = self.line {
+            write!(f, ":{line}")?;
+        }
+        if let Some(rule) = self.rule {
+            write!(f, ": [{rule}] {}", self.message)
+        } else {
+            write!(f, ": {}", self.message)
         }
     }
 }
@@ -267,15 +265,14 @@ where
                 unsafe_fixes,
                 &err.message,
             );
+            record_fix_warnings(&mut fix_warnings, skipped_warnings);
             if isolated_applied == 0 || isolated_source == current_source {
-                fix_warnings.extend(skipped_warnings);
                 break;
             }
             current_source = isolated_source;
             total_applied += isolated_applied;
             result = check(&current_source);
             if result.syntax_error.is_some() || iter + 1 == MAX_FIX_ITERATIONS {
-                fix_warnings.extend(skipped_warnings);
                 break;
             }
             continue;
@@ -288,6 +285,18 @@ where
     result.fixes_applied = total_applied;
     result.fix_warnings.extend(fix_warnings);
     (current_source, result)
+}
+
+fn record_fix_warnings(target: &mut Vec<FixWarning>, incoming: Vec<FixWarning>) {
+    for warning in incoming {
+        if let Some(existing) = target.iter_mut().find(|w| {
+            w.path == warning.path && w.rule == warning.rule && w.message == warning.message
+        }) {
+            existing.line = warning.line;
+        } else {
+            target.push(warning);
+        }
+    }
 }
 
 fn isolate_valid_fixes(
@@ -569,5 +578,78 @@ mod tests {
         assert_eq!(res.fix_warnings.len(), 1);
         assert_eq!(res.fix_warnings[0].rule, Some(rule.id));
         assert_eq!(res.fix_warnings[0].line, Some(1));
+    }
+
+    #[test]
+    fn fix_loop_retains_warning_when_later_pass_clears_offending_diagnostic() {
+        use ruff_diagnostics::{Edit, Fix};
+        use ruff_source_file::OneIndexed;
+        use ruff_text_size::{TextRange, TextSize};
+
+        let path = Path::new("retain.py");
+        let initial = "a = 1\nb = 2\n".to_string();
+        let rule = &crate::rules::arch::reindex_is_default::RULE;
+
+        let (final_src, res) = run_fix_loop(initial, path, false, |src| {
+            if let Err(err) = parse_module(src) {
+                let locator = LineIndex::from_source_text(src);
+                return FileCheckResult {
+                    syntax_error: Some(SyntaxDiagnostic {
+                        path: path.to_path_buf(),
+                        location: locator.line_column(err.location.start(), src),
+                        message: err.error.to_string(),
+                    }),
+                    ..FileCheckResult::default()
+                };
+            }
+            // Only emit diagnostics before `a = 1` is fixed, simulating an accepted edit that
+            // causes the skipped diagnostic to disappear on the next iteration.
+            if let Some(pos) = src.find("a = 1\n") {
+                let a_start = TextSize::try_from(pos).expect("offset");
+                let b_start = TextSize::try_from(src.find("b = 2\n").expect("b")).expect("offset");
+                FileCheckResult {
+                    diagnostics: vec![
+                        Diagnostic {
+                            rule,
+                            severity: rule.severity,
+                            path: path.to_path_buf(),
+                            range: TextRange::new(a_start, a_start + TextSize::from(5)),
+                            location: LineColumn {
+                                line: OneIndexed::MIN,
+                                column: OneIndexed::MIN,
+                            },
+                            message: "valid".to_string(),
+                            fix: Some(Fix::safe_edit(Edit::range_replacement(
+                                "a = 10".to_string(),
+                                TextRange::new(a_start, a_start + TextSize::from(5)),
+                            ))),
+                        },
+                        Diagnostic {
+                            rule,
+                            severity: rule.severity,
+                            path: path.to_path_buf(),
+                            range: TextRange::new(b_start, b_start + TextSize::from(5)),
+                            location: LineColumn {
+                                line: OneIndexed::new(2).expect("non-zero"),
+                                column: OneIndexed::MIN,
+                            },
+                            message: "broken".to_string(),
+                            fix: Some(Fix::safe_edit(Edit::range_replacement(
+                                "b = (broken".to_string(),
+                                TextRange::new(b_start, b_start + TextSize::from(5)),
+                            ))),
+                        },
+                    ],
+                    ..FileCheckResult::default()
+                }
+            } else {
+                FileCheckResult::default()
+            }
+        });
+
+        assert_eq!(final_src, "a = 10\nb = 2\n");
+        assert_eq!(res.fixes_applied, 1);
+        assert_eq!(res.fix_warnings.len(), 1);
+        assert_eq!(res.fix_warnings[0].line, Some(2));
     }
 }

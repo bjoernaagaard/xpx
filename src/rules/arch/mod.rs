@@ -47,7 +47,7 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
     (
         "arch/removed-in-arch",
         FixSafety::Mixed,
-        "`seed=`, `.state` and `.generator` came in arch 5.0 and raise on 4.19, so the variants that write them are unsafe here although the spec calls them safe; `plot_type=` and `arch.utility.cov` exist in 4.19 and stay safe",
+        "`seed=`, `.state`, `.generator` (arch 5.0) and `plot_type=` (rejected on arch 4.3) raise on older arch releases, so those variants are unsafe here although the spec calls them safe; `arch.utility.cov` stays safe",
     ),
 ];
 

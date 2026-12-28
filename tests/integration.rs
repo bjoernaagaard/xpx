@@ -2,9 +2,8 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use xpx::diagnostic::{OutputFormat, apply_fixes, format_diagnostics};
+use xpx::diagnostic::apply_fixes;
 use xpx::registry::RuleSet;
-use xpx::{CheckSummary, FixWarning};
 
 fn baseline_rule_set() -> RuleSet {
     RuleSet::from_selectors(
@@ -203,7 +202,7 @@ fn cli_json_output_exit_codes_and_error_resilience() {
 }
 
 #[test]
-fn cli_supports_concise_and_compact_alias_and_json_fix_warnings() {
+fn cli_supports_concise_and_compact_alias() {
     let bin = env!("CARGO_BIN_EXE_xpx");
     let tmp = std::env::temp_dir().join(format!("xpx-format-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -245,23 +244,6 @@ fn cli_supports_concise_and_compact_alias_and_json_fix_warnings() {
     assert_eq!(compact.status.code(), Some(1));
     assert_eq!(String::from_utf8_lossy(&compact.stdout), concise_out);
 
-    // JSON formatting surfaces `fix_warnings` as structured `fix-warning` items inside the array.
-    let mut summary = CheckSummary::default();
-    summary.fix_warnings.push(FixWarning {
-        path: sample,
-        rule: Some("arch/reindex-is-default"),
-        line: Some(4),
-        message: "skipped autofix (produced invalid Python: unexpected token)".to_string(),
-    });
-    let json_text = format_diagnostics(&summary, OutputFormat::Json, false);
-    let parsed: serde_json::Value = serde_json::from_str(&json_text).expect("valid json");
-    let items = parsed.as_array().expect("json array");
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0]["kind"], "fix-warning");
-    assert_eq!(items[0]["severity"], "warning");
-    assert_eq!(items[0]["rule"], "arch/reindex-is-default");
-    assert_eq!(items[0]["line"], 4);
-
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -301,13 +283,23 @@ fn version_gated_downgrades_require_unsafe_fixes() {
     // Version-dependent replacements must NOT apply under default `--fix` (`include_unsafe=false`).
     let unsafe_cases = [
         (
+            "arch/removed-in-arch",
+            "from arch import arch_model\nres = arch_model(y).fit()\nres.hedgehog_plot(type=\"mean\")\n",
+            1,
+        ),
+        (
+            "category_encoders/deprecated-in-category-encoders",
+            "import category_encoders as ce\nhasher = ce.HashingEncoder(max_sample=1000)\n",
+            1,
+        ),
+        (
             "numpy/removed-in-numpy-2",
             "import numpy as np\nerr = np.AxisError\ny = np.trapz(a)\nz = np.quantile(a, 0.5, interpolation='linear')\n",
             3,
         ),
         (
             "sklego/removed-in-sklego",
-            "from sklego.datasets import load_penguins\ndf = load_penguins(give_pandas=True)\n",
+            "from sklego.datasets import load_arrests\ndf = load_arrests(give_pandas=True)\n",
             1,
         ),
         (

@@ -2,6 +2,19 @@
 
 Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Backward-compatible `--format compact` CLI alias for `--format concise`.
+- Structured `"kind": "fix-warning"` items in `--format json` output for skipped autofixes (keeping `[]` on clean runs).
+
+### Fixed
+
+- Downgraded version-gated `Safe` autofixes that can raise or change behavior on older library releases to `Unsafe` (`arch/reindex-is-default`, `arch/removed-in-arch` `plot_type=`, `category_encoders/deprecated-in-category-encoders` `max_sample=`, `mapie/removed-in-mapie` `mapie._typing`, `numpy/removed-in-numpy-2` `np.exceptions.*`/`np.trapezoid`/`np.lib.array_utils.byte_bounds`/`method=`, and `sklego/removed-in-sklego` `as_frame=`).
+- Exempted `.pyi` stub files from same-name re-export removal (`from lib import X as X` and `import X as X`) in `python/import-alias`.
+- Hardened `apply_fixes` to preserve intra-fix same-offset insertion order, restrict cross-fix zero-width deduplication to AST-verified import insertions, avoid double-counting duplicate fixes, and isolate invalid autofixes per fix in `check_file`.
+
 ## [0.1.0] - 2026-12-28
 
 ### Added

@@ -1121,9 +1121,14 @@ fn numpy_seed_ignored_moves_the_seed() {
             "def f():\n    np.random.seed(3)\n    return minimize(p, a)\nminimize(p, b)\n",
             "def f():\n    return minimize(p, a, seed=3)\nminimize(p, b)\n",
         ),
+        (
+            "np.random.seed(1)\nr1 = minimize(p, a)\nnp.random.seed(1)\nr2 = minimize(p, b)\n",
+            "r1 = minimize(p, a, seed=1)\nr2 = minimize(p, b, seed=1)\n",
+        ),
     ] {
         let source = format!("{SEEDED_IMPORTS}{before}");
-        assert_eq!(spans(rule, &source).len(), 1, "{before}");
+        let expected_diags = before.matches("np.random.seed(").count();
+        assert_eq!(spans(rule, &source).len(), expected_diags, "{before}");
         assert_eq!(fix(rule, &source), format!("{SEEDED_IMPORTS}{after}"));
     }
     for body in [
@@ -1175,6 +1180,20 @@ fn numpy_seed_ignored_operator_draws() {
             "\"\"\"Draw.\"\"\"\n        return np.random.randint(0, 2, size=n)",
             "self, problem, *args, random_state=None",
             format!("\"\"\"Draw.\"\"\"\n        {rng}\n        return rng.integers(0, 2, size=n)"),
+        ),
+        (
+            "self, problem, n, random_state=None",
+            "return np.random.random(), (lambda rng: np.random.random())(0)",
+            "self, problem, n, random_state=None",
+            format!("{rng}\n        return rng.random(), (lambda rng: np.random.random())(0)"),
+        ),
+        (
+            "self, problem, n, random_state=None",
+            "b = [np.random.random() for rng in range(n)]\n        return np.random.random(n)",
+            "self, problem, n, random_state=None",
+            format!(
+                "{rng}\n        b = [np.random.random() for rng in range(n)]\n        return rng.random(n)"
+            ),
         ),
     ] {
         let source = sampling(parameters, body);

@@ -12,7 +12,7 @@ pub static RULE: RuleMeta = RuleMeta {
     name: "deprecated-in-category-encoders",
     pack: Pack::CategoryEncoders,
     severity: Severity::Warning,
-    fix_safety: FixSafety::Mixed,
+    fix_safety: FixSafety::Unsafe,
     summary: "Replace deprecated feature names access and remove max_sample.",
 };
 
@@ -42,22 +42,9 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         && !call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
         && category_member(checker, &call.func) == Some("HashingEncoder")
     {
-        let is_pure = matches!(
-            kw.value,
-            Expr::NumberLiteral(_)
-                | Expr::StringLiteral(_)
-                | Expr::BooleanLiteral(_)
-                | Expr::NoneLiteral(_)
-                | Expr::Name(_)
-        );
+        // `max_sample=` controlled multiprocessing batch sizes before category_encoders 2.6.4.
         let fix = remove_keyword_argument(&call.arguments, kw, checker.tokens(), checker.source())
-            .map(|edit| {
-                if is_pure {
-                    Fix::safe_edit(edit)
-                } else {
-                    Fix::unsafe_edit(edit)
-                }
-            });
+            .map(Fix::unsafe_edit);
         checker.report_full(
             &RULE,
             RULE.severity,

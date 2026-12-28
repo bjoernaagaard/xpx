@@ -31,13 +31,15 @@ xpx check --fix --unsafe-fixes path/to/project
 # Filter by pack or rule ID
 xpx check --select pandas,numpy --ignore pandas/plot-kind-argument path/to/project
 
-# Emit machine-readable JSON or concise output
+# Emit machine-readable JSON or concise output (`--format compact` is accepted as an alias)
 xpx check --format json path/to/project
 xpx check --format concise path/to/project
 
 # List all registered rules
 xpx rules
 ```
+
+`--format json` writes a JSON array (`[]` on clean runs) whose elements carry a `"kind"` of `"diagnostic"`, `"syntax-error"`, `"io-error"`, or `"fix-warning"`.
 
 ### Exit codes
 

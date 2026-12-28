@@ -4,6 +4,7 @@ use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_ast::traversal::{EnclosingSuite, suite};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Expr, ExprCall, Parameters, Stmt, StmtClassDef, StmtFunctionDef};
+use ruff_python_semantic::ScopeKind;
 use ruff_python_trivia::indentation_at_offset;
 use ruff_source_file::LineRanges;
 use ruff_text_size::Ranged;
@@ -137,11 +138,70 @@ fn check_seed<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     checker.report_full(&RULE, RULE.severity, call.range(), SEED, fix);
 }
 
-/// Give the number to every run in the function or file of the seed, and drop the call that seeds
-/// `NumPy` if nothing else in the file draws from it.
-fn seed_runs(checker: &Checker<'_>, call: &ExprCall, uses: &SeedUses<'_, '_>) -> Option<Fix> {
+/// Give the number to every run in the function or file of the seed, and drop the call(s) that
+/// seed `NumPy` if nothing else in the file draws from it.
+///
+/// When a scope contains multiple fixable `np.random.seed(N)` statements with the same integer
+/// literal, only the first one emits an atomic fix covering all unseeded runs and all matching
+/// seed deletions in that scope.
+fn seed_runs<'a>(
+    checker: &Checker<'a>,
+    call: &'a ExprCall,
+    uses: &SeedUses<'_, 'a>,
+) -> Option<Fix> {
     let semantic = checker.semantic();
     let stmt = semantic.current_statement();
+    let seed_text = fixable_seed_literal(checker, stmt, call)?;
+    let keyword = format!("seed={seed_text}");
+    let function = semantic
+        .current_statements()
+        .find_map(Stmt::as_function_def_stmt);
+    let (scope_stmt, scope_body) = semantic
+        .current_statements()
+        .find_map(|s| match s {
+            Stmt::FunctionDef(f) => Some((Some(s), f.body.as_slice())),
+            Stmt::ClassDef(c) => Some((Some(s), c.body.as_slice())),
+            _ => None,
+        })
+        .unwrap_or((None, checker.module_body()));
+
+    let mut matching_seeds = MatchingSeeds {
+        checker,
+        seed_text,
+        parent_stack: scope_stmt.into_iter().collect(),
+        seeds: Vec::new(),
+    };
+    matching_seeds.visit_body(scope_body);
+    let (first_stmt, _) = matching_seeds.seeds.first()?;
+    if first_stmt.range() != stmt.range() {
+        return None;
+    }
+
+    let mut edits = uses
+        .unseeded_runs
+        .iter()
+        .filter(|run| function.is_none_or(|function| function.range().contains_range(run.range())))
+        .map(|run| append_keyword(checker, &run.arguments, &keyword))
+        .collect::<Option<Vec<Edit>>>()?
+        .into_iter();
+    let first = edits.next()?;
+    let deletions: Vec<Edit> = if uses.has_other_draw {
+        Vec::new()
+    } else {
+        matching_seeds
+            .seeds
+            .iter()
+            .map(|&(seed_stmt, parent)| delete_seed(checker, seed_stmt, parent))
+            .collect()
+    };
+    Some(Fix::unsafe_edits(first, edits.chain(deletions)))
+}
+
+fn fixable_seed_literal<'a>(
+    checker: &Checker<'a>,
+    stmt: &Stmt,
+    call: &ExprCall,
+) -> Option<&'a str> {
     if !matches!(stmt, Stmt::Expr(statement) if statement.value.range() == call.range())
         || call.arguments.len() != 1
     {
@@ -151,26 +211,39 @@ fn seed_runs(checker: &Checker<'_>, call: &ExprCall, uses: &SeedUses<'_, '_>) ->
         .arguments
         .find_argument_value("seed", 0)
         .filter(|seed| matches!(seed, Expr::NumberLiteral(number) if number.value.is_int()))?;
-    let keyword = format!("seed={}", checker.slice(seed));
-    let function = semantic
-        .current_statements()
-        .find_map(Stmt::as_function_def_stmt);
-    let mut edits = uses
-        .unseeded_runs
-        .iter()
-        .filter(|run| function.is_none_or(|function| function.range().contains_range(run.range())))
-        .map(|run| append_keyword(checker, &run.arguments, &keyword))
-        .collect::<Option<Vec<Edit>>>()?
-        .into_iter();
-    let first = edits.next()?;
-    let deletion = (!uses.has_other_draw).then(|| delete_seed(checker, stmt));
-    Some(Fix::unsafe_edits(first, edits.chain(deletion)))
+    Some(checker.slice(seed))
+}
+
+struct MatchingSeeds<'c, 'a> {
+    checker: &'c Checker<'a>,
+    seed_text: &'a str,
+    parent_stack: Vec<&'a Stmt>,
+    seeds: Vec<(&'a Stmt, Option<&'a Stmt>)>,
+}
+
+impl<'a> StatementVisitor<'a> for MatchingSeeds<'_, 'a> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+            return;
+        }
+        if let Stmt::Expr(expr_stmt) = stmt
+            && let Expr::Call(call) = &*expr_stmt.value
+            && numpy_random_member(self.checker, &call.func) == Some("seed")
+            && fixable_seed_literal(self.checker, stmt, call) == Some(self.seed_text)
+        {
+            self.seeds.push((stmt, self.parent_stack.last().copied()));
+            return;
+        }
+        self.parent_stack.push(stmt);
+        walk_stmt(self, stmt);
+        self.parent_stack.pop();
+    }
 }
 
 /// Delete the statement, or write `pass` where a block or a line needs a statement.
-fn delete_seed(checker: &Checker<'_>, stmt: &Stmt) -> Edit {
+fn delete_seed(checker: &Checker<'_>, stmt: &Stmt, parent: Option<&Stmt>) -> Edit {
     let source = checker.source();
-    let block = match checker.semantic().current_statement_parent() {
+    let block = match parent {
         Some(parent) => suite(stmt, parent),
         None => EnclosingSuite::new(checker.module_body(), stmt.into()),
     };
@@ -226,16 +299,41 @@ fn draw_from_random_state<'a>(
     };
 
     // Confirm this call is itself fixable before scanning the enclosing method.
-    draw_call_edits(checker, call, member, method, first_statement)?;
+    let (self_module, self_edits) =
+        draw_call_edits(checker, call, member, method, first_statement)?;
+
+    // Calls inside nested expression scopes (`lambda`, comprehensions) evaluate `is_available`
+    // and name resolution in that inner scope, so emit an isolated single-call fix for them.
+    if !matches!(
+        checker.semantic().current_scope().kind,
+        ScopeKind::Function(_)
+    ) {
+        let init_rng = Edit::insertion(
+            format!(
+                "rng = {self_module}.default_rng() if random_state is None else random_state{}",
+                statement_separator(checker, first_statement)
+            ),
+            first_statement.start(),
+        );
+        return Some(Fix::unsafe_edits(
+            init_rng,
+            param_edit.into_iter().chain(self_edits),
+        ));
+    }
 
     let mut collector = MethodDraws {
         checker,
         method,
         first_statement,
+        target_range: call.range(),
+        found_earlier: false,
         draws: Vec::new(),
     };
     collector.visit_body(&method.body);
 
+    if collector.found_earlier {
+        return None;
+    }
     let (first_range, module, _) = collector.draws.first()?;
     if *first_range != call.range() {
         return None;
@@ -262,18 +360,32 @@ struct MethodDraws<'c, 'a> {
     checker: &'c Checker<'a>,
     method: &'a StmtFunctionDef,
     first_statement: &'a Stmt,
+    target_range: ruff_text_size::TextRange,
+    found_earlier: bool,
     draws: Vec<(ruff_text_size::TextRange, &'a str, Vec<Edit>)>,
 }
 
 impl<'a> Visitor<'a> for MethodDraws<'_, 'a> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
-        if matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+        if self.found_earlier || matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
             return;
         }
         visitor::walk_stmt(self, stmt);
     }
 
     fn visit_expr(&mut self, expr: &'a Expr) {
+        if self.found_earlier
+            || matches!(
+                expr,
+                Expr::Lambda(_)
+                    | Expr::ListComp(_)
+                    | Expr::SetComp(_)
+                    | Expr::DictComp(_)
+                    | Expr::Generator(_)
+            )
+        {
+            return;
+        }
         if let Expr::Call(call) = expr
             && let Some(member) = numpy_random_member(self.checker, &call.func)
             && is_global_draw(member)
@@ -285,6 +397,10 @@ impl<'a> Visitor<'a> for MethodDraws<'_, 'a> {
                 self.first_statement,
             )
         {
+            if self.draws.is_empty() && call.range() != self.target_range {
+                self.found_earlier = true;
+                return;
+            }
             self.draws.push((call.range(), module, edits));
         }
         visitor::walk_expr(self, expr);

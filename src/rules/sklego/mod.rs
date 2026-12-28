@@ -66,7 +66,7 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
     (
         "sklego/removed-in-sklego",
         FixSafety::Unsafe,
-        "`as_frame=` on dataset loaders requires scikit-lego 0.6.x+ and raises TypeError on older versions, so all fixes in this rule are unsafe.",
+        "`as_frame=` on dataset loaders requires scikit-lego 0.5.1+ and raises TypeError on older versions, so all fixes in this rule are unsafe.",
     ),
 ];
 

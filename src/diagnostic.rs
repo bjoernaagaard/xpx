@@ -5,6 +5,9 @@ use std::path::PathBuf;
 
 use annotate_snippets::{AnnotationKind, Level, Renderer, Snippet, renderer::DecorStyle};
 use ruff_diagnostics::{Applicability, Edit, Fix, IsolationLevel};
+use ruff_python_ast::Stmt;
+use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
+use ruff_python_parser::parse_module;
 use ruff_source_file::{LineColumn, LineIndex, OneIndexed};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -271,51 +274,36 @@ fn is_python_identifier(s: &str) -> bool {
     (first == '_' || first.is_alphabetic()) && chars.all(|c| c == '_' || c.is_alphanumeric())
 }
 
-fn is_import_statement_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.contains(';') {
-        return false;
+fn collect_import_from_ranges(source: &str) -> Vec<TextRange> {
+    struct ImportFromCollector {
+        ranges: Vec<TextRange>,
     }
-    if let Some(rest) = trimmed.strip_prefix("import ") {
-        return !rest.trim().is_empty();
-    }
-    if let Some(rest) = trimmed.strip_prefix("from ") {
-        return rest.contains(" import ");
-    }
-    false
-}
-
-/// Returns `true` if `offset` sits inside a top-level or indented `from ... import ...` statement.
-fn offset_in_from_import(source: &str, offset: usize) -> bool {
-    let Some(prefix) = source.get(..offset) else {
-        return false;
-    };
-    let mut depth = 0usize;
-    let mut line_anchor = offset;
-    for (idx, ch) in prefix.char_indices().rev() {
-        match ch {
-            ')' => depth += 1,
-            '(' => depth = depth.saturating_sub(1),
-            '\n' if depth == 0 => {
-                line_anchor = idx + 1;
-                break;
+    impl<'a> StatementVisitor<'a> for ImportFromCollector {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if let Stmt::ImportFrom(imp) = stmt {
+                self.ranges.push(imp.range());
+            } else {
+                walk_stmt(self, stmt);
             }
-            _ => {}
-        }
-        if idx == 0 {
-            line_anchor = 0;
         }
     }
-    let header_slice = &source[line_anchor..offset];
-    let first_line = header_slice.lines().next().unwrap_or("");
-    let trimmed = first_line.trim_start();
-    trimmed.starts_with("from ") && trimmed.contains(" import ")
+    let Ok(parsed) = parse_module(source) else {
+        return Vec::new();
+    };
+    let mut collector = ImportFromCollector { ranges: Vec::new() };
+    collector.visit_body(&parsed.syntax().body);
+    collector.ranges
 }
 
 /// Returns `true` only for zero-width import insertions that are safe to deduplicate across
-/// distinct fixes (standalone `import`/`from ... import` lines or `Insertion::existing_import`
-/// symbol additions). Non-idempotent insertions such as closing `)` never match.
-fn is_idempotent_import_insertion(edit: &Edit, source: &str) -> bool {
+/// distinct fixes: standalone `import`/`from ... import` statements or `Insertion::existing_import`
+/// symbol additions inside a parsed `Stmt::ImportFrom`. Non-idempotent insertions such as closing
+/// `)` never match.
+fn is_idempotent_import_insertion(
+    edit: &Edit,
+    source: &str,
+    import_from_ranges: &mut Option<Vec<TextRange>>,
+) -> bool {
     if !edit.range().is_empty() {
         return false;
     }
@@ -325,23 +313,18 @@ fn is_idempotent_import_insertion(edit: &Edit, source: &str) -> bool {
     }
 
     // Standalone import statement(s) emitted with a line boundary.
-    if content.contains('\n') {
-        let mut saw_line = false;
-        let all_imports = content.lines().all(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                true
-            } else {
-                saw_line = true;
-                is_import_statement_line(trimmed)
-            }
-        });
-        if saw_line && all_imports {
-            return true;
-        }
+    if content.contains('\n')
+        && let Ok(parsed) = parse_module(content.trim())
+        && !parsed.suite().is_empty()
+        && parsed
+            .suite()
+            .iter()
+            .all(|stmt| matches!(stmt, Stmt::Import(_) | Stmt::ImportFrom(_)))
+    {
+        return true;
     }
 
-    // Existing `from <mod> import ...` extension (e.g. `, Foo` or `,\n    Foo` or `\n    Foo,`).
+    // Existing `from <mod> import ...` extension (e.g. `, Foo`, `,\n    Foo`, or `\n    Foo,`).
     let trimmed = content.trim();
     let candidate_ident = trimmed
         .strip_prefix(',')
@@ -349,27 +332,37 @@ fn is_idempotent_import_insertion(edit: &Edit, source: &str) -> bool {
         .map(str::trim);
     if let Some(ident) = candidate_ident
         && is_python_identifier(ident)
-        && offset_in_from_import(source, edit.start().to_usize())
     {
-        return true;
+        let ranges = import_from_ranges.get_or_insert_with(|| collect_import_from_ranges(source));
+        let offset = edit.start();
+        if ranges
+            .iter()
+            .any(|range| range.start() < offset && offset <= range.end())
+        {
+            return true;
+        }
     }
 
     false
 }
 
 /// Checks conflict/duplicate against a sorted list of non-overlapping accepted edits in O(log K).
-fn check_against_sorted(sorted: &[Edit], candidate: &Edit, source: &str) -> EditCheck {
+fn check_against_sorted(
+    sorted: &[Edit],
+    candidate: &Edit,
+    source: &str,
+    import_from_ranges: &mut Option<Vec<TextRange>>,
+) -> EditCheck {
     let pos =
         sorted.partition_point(|e| (e.start(), e.end()) < (candidate.start(), candidate.end()));
 
-    if is_idempotent_import_insertion(candidate, source) {
-        for entry in &sorted[pos..] {
-            if (entry.start(), entry.end()) != (candidate.start(), candidate.end()) {
-                break;
-            }
-            if entry == candidate {
-                return EditCheck::Duplicate;
-            }
+    if candidate.range().is_empty() {
+        let has_exact = sorted[pos..]
+            .iter()
+            .take_while(|e| (e.start(), e.end()) == (candidate.start(), candidate.end()))
+            .any(|e| e == candidate);
+        if has_exact && is_idempotent_import_insertion(candidate, source, import_from_ranges) {
+            return EditCheck::Duplicate;
         }
     }
 
@@ -433,6 +426,7 @@ fn apply_fixes_iter<'a>(
     // Maintained sorted by `(start, end)` and pairwise non-overlapping.
     let mut accepted_edits: Vec<Edit> = Vec::new();
     let mut seen_groups: FxHashSet<u32> = FxHashSet::default();
+    let mut import_from_ranges: Option<Vec<TextRange>> = None;
     let mut applied_fixes = 0;
 
     for diag in diagnostics {
@@ -466,7 +460,8 @@ fn apply_fixes_iter<'a>(
                 has_conflict = true;
                 break;
             }
-            match check_against_sorted(&accepted_edits, candidate, source) {
+            match check_against_sorted(&accepted_edits, candidate, source, &mut import_from_ranges)
+            {
                 EditCheck::Conflict => {
                     has_conflict = true;
                     break;
@@ -678,6 +673,59 @@ mod tests {
         let (out_from, count_from) = apply_fixes(from_src, &[make_diag(e1), make_diag(e2)], false);
         assert_eq!(count_from, 2);
         assert_eq!(out_from, "from math import sin, cos\na = 10\nb = 20\n");
+
+        // Multiline parenthesized `from ... import (...)` extensions also deduplicate cleanly.
+        let multiline_from = "from math import (\n    sin,\n)\na = 1\nb = 2\n";
+        let ml_offset =
+            TextSize::try_from(multiline_from.find(")\n").expect("rparen")).expect("u32");
+        let ml_ext = Edit::insertion("    cos,\n".to_string(), ml_offset);
+        let a_pos = TextSize::try_from(multiline_from.find('1').expect("1")).expect("u32");
+        let b_pos = TextSize::try_from(multiline_from.find('2').expect("2")).expect("u32");
+        let m1 = Fix::safe_edits(
+            ml_ext.clone(),
+            [Edit::range_replacement(
+                "10".to_string(),
+                TextRange::new(a_pos, a_pos + TextSize::from(1)),
+            )],
+        );
+        let m2 = Fix::safe_edits(
+            ml_ext,
+            [Edit::range_replacement(
+                "20".to_string(),
+                TextRange::new(b_pos, b_pos + TextSize::from(1)),
+            )],
+        );
+        let (out_ml, count_ml) =
+            apply_fixes(multiline_from, &[make_diag(m1), make_diag(m2)], false);
+        assert_eq!(count_ml, 2);
+        assert_eq!(
+            out_ml,
+            "from math import (\n    sin,\n    cos,\n)\na = 10\nb = 20\n"
+        );
+
+        // Semicolon-chained call after `from ... import ...` must NOT be treated as an import extension.
+        let semi_src = "from math import sin; foo(a)\nx = 1\ny = 2\n";
+        let semi_arg_pos = TextSize::try_from(semi_src.find(")\n").expect("rparen")).expect("u32");
+        let semi_ins = Edit::insertion(", b".to_string(), semi_arg_pos);
+        let sx1 = TextSize::try_from(semi_src.find('1').expect("1")).expect("u32");
+        let sy2 = TextSize::try_from(semi_src.find('2').expect("2")).expect("u32");
+        let s1 = Fix::safe_edits(
+            semi_ins.clone(),
+            [Edit::range_replacement(
+                "10".to_string(),
+                TextRange::new(sx1, sx1 + TextSize::from(1)),
+            )],
+        );
+        let s2 = Fix::safe_edits(
+            semi_ins,
+            [Edit::range_replacement(
+                "20".to_string(),
+                TextRange::new(sy2, sy2 + TextSize::from(1)),
+            )],
+        );
+        let (out_semi, count_semi) = apply_fixes(semi_src, &[make_diag(s1), make_diag(s2)], false);
+        assert_eq!(count_semi, 1);
+        assert_eq!(out_semi, "from math import sin; foo(a, b)\nx = 10\ny = 2\n");
 
         // Comma-ident outside a `from ... import ...` is NOT deduplicated.
         let call_src = "foo(a)\nx = 1\ny = 2\n";

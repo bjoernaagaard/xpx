@@ -43,7 +43,7 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
     (
         "mapie/removed-in-mapie",
         FixSafety::Unsafe,
-        "`numpy.typing.NDArray` requires NumPy 1.21+ (`mapie._typing` existed as a compatibility shim on older NumPy), so all fixes in this rule are unsafe.",
+        "`numpy.typing` rewrites require NumPy 1.20/1.21+ (`mapie._typing` existed as a compatibility shim in MAPIE 0.3.x for older NumPy), so all fixes in this rule are unsafe.",
     ),
 ];
 

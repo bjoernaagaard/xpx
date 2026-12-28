@@ -42,14 +42,13 @@ ce.HashingEncoder(max_sample=10, **opts)
     let rule = "deprecated-in-category-encoders";
     let diagnostics = check(rule, source);
     assert_eq!(diagnostics.len(), 2);
-    let (fixed, count) = apply_fixes(source, &diagnostics, false);
-    assert_eq!(count, 1);
-    assert!(fixed.contains(r#"ce.HashingEncoder(cols=["city"], n_components=64)"#));
-    assert!(
-        apply_fixes(source, &diagnostics, true)
-            .0
-            .contains("encoder.get_feature_names_out()")
-    );
+    let (safe_fixed, safe_count) = apply_fixes(source, &diagnostics, false);
+    assert_eq!(safe_count, 0);
+    assert_eq!(safe_fixed, source);
+    let (all_fixed, all_count) = apply_fixes(source, &diagnostics, true);
+    assert_eq!(all_count, 2);
+    assert!(all_fixed.contains(r#"ce.HashingEncoder(cols=["city"], n_components=64)"#));
+    assert!(all_fixed.contains("encoder.get_feature_names_out()"));
     for prefix in ["import sklearn as sk", "def get_feature_names(): pass"] {
         assert_eq!(check(rule, &format!("{prefix}\n{source}")).len(), 1);
     }
