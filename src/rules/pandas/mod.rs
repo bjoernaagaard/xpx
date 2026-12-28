@@ -64,6 +64,7 @@ pub mod integer_lag_on_datetime_index;
 pub mod lambda_in_assign;
 pub mod len_of_filter;
 pub mod level_values_unique;
+pub mod list_over_column;
 
 use std::path::{Component, Path};
 
@@ -155,6 +156,7 @@ pub const RULES: &[&RuleMeta] = &[
     &lambda_in_assign::RULE,
     &len_of_filter::RULE,
     &level_values_unique::RULE,
+    &list_over_column::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -204,6 +206,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             column_loop_to_long::check(checker, Loop::For(statement));
             groupby_loop_collects::check(checker, statement);
             index_loop::check(checker, Loop::For(statement));
+            list_over_column::check_loop(checker, statement);
         }
         _ => {}
     }
@@ -237,6 +240,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         }
         Expr::If(conditional) => empty_guard::check(checker, conditional),
         Expr::ListComp(comprehension) => {
+            list_over_column::check_comprehension(checker, comprehension);
             let comprehension = Loop::Comprehension(expr, &comprehension.generators);
             column_loop::check(checker, comprehension);
             column_loop_to_long::check(checker, comprehension);

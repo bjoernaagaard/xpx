@@ -3753,3 +3753,61 @@ fn level_values_unique() {
     }
     assert_skips_tests(rule, "df.index.get_level_values(0).unique()");
 }
+
+#[test]
+fn list_over_column() {
+    let rule = "list-over-column";
+    for (before, after) in [
+        (
+            r#"names = [name.upper() for name in df["name"]]"#,
+            r#"names = df["name"].str.upper().tolist()"#,
+        ),
+        (
+            r#"[v.isdigit() for v in self.raw_df["s"]]"#,
+            r#"self.raw_df["s"].str.isdigit().tolist()"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, "A list comprehension over a column");
+    }
+    for line in [
+        r#"[v * 2 for v in df["a"]]"#,
+        r#"[v.upper() for v in df["s"] if v]"#,
+        r#"[v.split() for v in df["s"]]"#,
+        r#"[v.strip("_") for v in df["s"]]"#,
+        r#"[w.upper() for v in df["s"]]"#,
+        r#"[v.upper() for v in df["s"] for _ in range(2)]"#,
+        r#"[(k, v) for k in keys for v in frame2["s"]]"#,
+        "[v.upper()  # loud\n for v in df[\"s\"]]",
+    ] {
+        assert_manual(rule, line);
+    }
+    for source in [
+        "for v in df[\"a\"]:\n    out.append(v * 2)",
+        "for k, v in df[\"a\"].items():\n    if v:\n        out.append(k)",
+        "for i, v in enumerate(df[\"a\"]):\n    out.append(i * v)",
+    ] {
+        let diagnostics = check(rule, &format!("{IMPORTS}{source}\n"));
+        assert_eq!(diagnostics.len(), 1, "{source}");
+        assert!(
+            diagnostics[0].message.contains("appends one value per row"),
+            "{source}"
+        );
+        assert!(diagnostics[0].fix.is_none(), "{source}");
+    }
+    for line in [
+        "[c.upper() for c in df.columns]",
+        r#"[v.upper() for v in config["names"]]"#,
+        r#"[v.upper() for v in df["s"].head()]"#,
+        "[v.upper() for v in df[column]]",
+        r#"{v.upper() for v in df["s"]}"#,
+        "df = {\"s\": [\"a\"]}\n[v.upper() for v in df[\"s\"]]",
+        "for v in df[\"a\"]:\n    total += v",
+        "for v in config[\"a\"]:\n    out.append(v)",
+        "for i, v in enumerate(df[\"a\"], 1):\n    out.append(v)",
+        "for v in df[\"a\"]:\n    total += v\nelse:\n    out.append(total)",
+    ] {
+        assert_clean(rule, line);
+    }
+    assert_skips_tests(rule, r#"[v.upper() for v in df["s"]]"#);
+    assert_skips_tests(rule, "for v in df[\"a\"]:\n    out.append(v)");
+}
