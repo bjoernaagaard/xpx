@@ -226,7 +226,21 @@ def f(frame):
     return low + high
 ";
     let fixed_ml = apply_unsafe(multiline);
-    assert!(fixed_ml.contains("mask = (\n") || fixed_ml.contains("mask = ((frame[\"a\"] > 1)"));
+    assert_eq!(
+        fixed_ml,
+        "\
+def f(frame):
+    mask = ((frame[\"a\"] > 1)
+        & (frame[\"b\"] < 5))
+    low = frame[
+        mask
+    ][\"x\"].sum()
+    high = frame[
+        mask
+    ][\"y\"].sum()
+    return low + high
+"
+    );
 
     // Comment inside second occurrence withholds the fix rather than deleting the comment.
     let comment_in_second = "\
@@ -275,7 +289,10 @@ def f(frame):
         fixed_global.contains("mask_2 = frame[\"a\"] > 1"),
         "{fixed_global}"
     );
+}
 
+#[test]
+fn repeated_mask_council_mutation_barrier_regressions() {
     // Mutations that must invalidate tracked masks:
     for clean in [
         // Tracked container mutated via append
@@ -287,7 +304,7 @@ def f(df):
     b = df[df[\"x\"].isin(seen)][\"b\"].sum()
     return a + b
 ",
-        // In-place AugAssign on aliased view
+        // In-place AugAssign on aliased view or stored container element
         "\
 def f(arr):
     view = arr[:]
@@ -296,7 +313,16 @@ def f(arr):
     b = arr[arr > 0].mean()
     return a + b
 ",
-        // Positional `out` ufunc and inplace `where`
+        "\
+def f(arr):
+    cols = {}
+    cols[\"a\"] = arr
+    a = arr[arr > 1].sum()
+    cols[\"a\"] += 10
+    b = arr[arr > 1].sum()
+    return a + b
+",
+        // Positional `out` ufunc/reduction and inplace `where`
         "\
 import numpy as np
 
@@ -307,11 +333,34 @@ def f(x, y):
     return a + b
 ",
         "\
+import numpy as np
+
+def f(x):
+    a = x[x > 0].sum()
+    np.abs(x, x)
+    b = x[x > 0].sum()
+    return a + b
+",
+        "\
+def f(x, y):
+    a = x[x > 0].sum()
+    y.max(0, x)
+    b = x[x > 0].sum()
+    return a + b
+",
+        "\
 def f(x):
     a = x[x > 0].sum()
     x.where(x > 0, 5, inplace=True)
     b = x[x > 0].mean()
     return a + b
+",
+        // LHS subscript receiver mutation before index
+        "\
+def f(x, mutate):
+    a = x[x > 0].sum()
+    mutate(x)[x > 0] = 3
+    return a
 ",
         // F-string interpolation and lambda default mutations
         "\
@@ -342,4 +391,56 @@ def f(x):
     ] {
         assert!(check(clean).is_empty(), "expected clean for:\n{clean}");
     }
+}
+
+#[test]
+fn repeated_mask_token_padding_escaping_aliases_and_nested_lambdas() {
+    // Token boundary padding prevents fusing `return` / `and` with `mask`.
+    let tight_tokens = "\
+def f(x):
+    a = (x > 0).sum()
+    return(x > 0).mean()
+";
+    let fixed_tight = apply_unsafe(tight_tokens);
+    assert!(
+        fixed_tight.contains("return (mask).mean()") || fixed_tight.contains("return(mask).mean()"),
+        "{fixed_tight}"
+    );
+
+    let tight_and = "\
+def f(x):
+    a = x.isna().sum()
+    return x.isna().any()and True
+";
+    let fixed_and = apply_unsafe(tight_and);
+    assert!(fixed_and.contains("mask.any()and True"), "{fixed_and}");
+
+    // Tuple/list/return escaping masks withhold hoisting to avoid aliasing mutable arrays.
+    for escaping in [
+        "def f(x):\n    a, b = x.isna(), x.isna()\n    return a, b\n",
+        "def f(x):\n    return [x.isna(), x.isna()]\n",
+        "def f(x):\n    a = ((x > 0) & (x < 3)).sum()\n    return(x > 0) & (x < 3)\n",
+    ] {
+        let diags = check(escaping);
+        assert_eq!(diags.len(), 1, "{escaping}");
+        assert!(diags[0].fix.is_none(), "expected no fix for:\n{escaping}");
+    }
+
+    // Debug f-string interpolation withholds fix so debug label is preserved.
+    let debug_fstr = "\
+def f(x):
+    a = (x > 0).sum()
+    return f\"{(x > 0).sum()=}\", a
+";
+    let debug_diags = check(debug_fstr);
+    assert_eq!(debug_diags.len(), 1);
+    assert!(debug_diags[0].fix.is_none());
+
+    // Deeply nested lambdas stay O(N) (no exponential blowup).
+    let mut nested = String::from("x");
+    for _ in 0..20 {
+        nested = format!("x.assign(c=lambda x: {nested})");
+    }
+    let deep_src = format!("def f(x):\n    return {nested}\n");
+    assert!(check(&deep_src).is_empty());
 }

@@ -7310,12 +7310,16 @@ def p_unknown(frame: pd.DataFrame, external_step) -> pd.DataFrame:
     assert!(check("step-joins-existing-column", with_drop_or_unknown).is_empty());
     assert!(check("step-reads-later-column", with_drop_or_unknown).is_empty());
 
-    // Computed column names (with a later join) and later `assign` (not `join`) are left alone.
+    // Computed column names (with a later join) and literal reads with later `assign` (not `join`)
+    // are each left alone independently.
     let assign_and_computed = "\
 import pandas as pd
 
-def add_margin(frame: pd.DataFrame, col: str) -> pd.DataFrame:
+def read_computed(frame: pd.DataFrame, col: str) -> pd.DataFrame:
     return frame.assign(margin=frame[\"price\"] - frame[col])
+
+def read_literal(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(margin=frame[\"price\"] - frame[\"cost\"])
 
 def add_cost_join(frame: pd.DataFrame) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
@@ -7325,10 +7329,10 @@ def add_cost_assign(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.assign(cost=frame[\"unit_cost\"])
 
 def p1(frame: pd.DataFrame) -> pd.DataFrame:
-    return frame.pipe(add_margin).pipe(add_cost_join)
+    return frame.pipe(read_computed).pipe(add_cost_join)
 
 def p2(frame: pd.DataFrame) -> pd.DataFrame:
-    return frame.pipe(add_margin).pipe(add_cost_assign)
+    return frame.pipe(read_literal).pipe(add_cost_assign)
 ";
     assert!(check("step-reads-later-column", assign_and_computed).is_empty());
     assert!(check("step-joins-existing-column", assign_and_computed).is_empty());
@@ -7443,6 +7447,21 @@ def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
 def p(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.pipe(unrelated_col).pipe(join_cost)
 ",
+    ] {
+        assert!(
+            check("step-reads-later-column", clean).is_empty(),
+            "unexpected read hit for:\n{clean}"
+        );
+        assert!(
+            check("step-joins-existing-column", clean).is_empty(),
+            "unexpected join hit for:\n{clean}"
+        );
+    }
+}
+
+#[test]
+fn step_order_council_rebinding_and_mutation_regressions() {
+    for clean in [
         // Conditional module rebinding of step function
         "\
 import pandas as pd
@@ -7461,21 +7480,59 @@ def add_margin(frame: pd.DataFrame) -> pd.DataFrame:
 def p(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.pipe(add_margin).pipe(add_cost)
 ",
-        // Bare helper call invalidates pipeline lineage
+        // Bare helper call (both parameter and same-module unknown step) invalidates lineage
         "\
 import pandas as pd
 
 def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.assign(cost=frame[\"unit_cost\"])
 
+def strip(frame: pd.DataFrame) -> None:
+    del frame[\"cost\"]
+
 def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
     return frame.join(cost)
 
-def p(frame: pd.DataFrame, strip) -> pd.DataFrame:
+def p_param(frame: pd.DataFrame, ext) -> pd.DataFrame:
+    frame = add_cost(frame)
+    ext(frame)
+    return join_cost(frame)
+
+def p_local(frame: pd.DataFrame) -> pd.DataFrame:
     frame = add_cost(frame)
     strip(frame)
     return join_cost(frame)
+",
+        // In-expression pop in return, compound target rebinding, and aliased local frame pop
+        "\
+import pandas as pd
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(cost=frame[\"unit_cost\"])
+
+def join_cost(frame: pd.DataFrame, _extra=None) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return frame.join(cost)
+
+def join_aliased_pop(frame: pd.DataFrame) -> pd.DataFrame:
+    part = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    alias = part
+    alias.pop(\"cost\")
+    return frame.join(part)
+
+def p_return_pop(frame: pd.DataFrame) -> pd.DataFrame:
+    frame = add_cost(frame)
+    return join_cost(frame, frame.pop(\"cost\"))
+
+def p_for_rebind(frame: pd.DataFrame, frames) -> pd.DataFrame:
+    frame = add_cost(frame)
+    for frame in frames:
+        pass
+    return join_cost(frame)
+
+def p_alias_pop(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.pipe(add_cost).pipe(join_aliased_pop)
 ",
     ] {
         assert!(
