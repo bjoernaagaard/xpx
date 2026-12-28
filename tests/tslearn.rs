@@ -204,3 +204,26 @@ other.inverse_transform(y)
         &fixed,
     );
 }
+
+#[test]
+fn soft_dtw_negative_gamma() {
+    let source = r"from tslearn.metrics import soft_dtw_normalized
+from tslearn.barycenters import softdtw_barycenter as center
+from tslearn.metrics import SoftDTWLossPyTorch
+score = soft_dtw_normalized(s1, s2, gamma=-1.0)
+center(X,gamma=-(2))
+SoftDTWLossPyTorch(gamma=-0.25)
+center(X,gamma=0)
+other.soft_dtw(X,gamma=-3)
+";
+    let fixed = source
+        .replace("gamma=-1.0", "gamma=1.0")
+        .replace("gamma=-(2)", "gamma=(2)")
+        .replace("gamma=-0.25", "gamma=0.25");
+    check(
+        "tslearn/soft-dtw-negative-gamma",
+        source,
+        &[4, 5, 6],
+        &fixed,
+    );
+}

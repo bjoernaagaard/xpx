@@ -5,6 +5,7 @@ pub mod imputer_constant_missing_value;
 pub mod kmeans_metric_params_mismatch;
 pub mod kmeans_unseeded_random_state;
 pub mod scaler_inverse_per_timeseries;
+pub mod soft_dtw_negative_gamma;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -19,6 +20,7 @@ pub const RULES: &[&RuleMeta] = &[
     &kmeans_metric_params_mismatch::RULE,
     &kmeans_unseeded_random_state::RULE,
     &scaler_inverse_per_timeseries::RULE,
+    &soft_dtw_negative_gamma::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -42,6 +44,19 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let Some(name) = imported_name(checker, &call.func) else {
         return;
     };
+    if matches!(
+        name,
+        "soft_dtw"
+            | "soft_dtw_normalized"
+            | "soft_dtw_alignment"
+            | "cdist_soft_dtw"
+            | "cdist_soft_dtw_normalized"
+            | "SoftDTW"
+            | "SoftDTWLossPyTorch"
+            | "softdtw_barycenter"
+    ) {
+        soft_dtw_negative_gamma::check(checker, call);
+    }
     match name {
         "TimeSeriesKMeans" | "KShape" | "KernelKMeans" => {
             if name == "TimeSeriesKMeans" {
