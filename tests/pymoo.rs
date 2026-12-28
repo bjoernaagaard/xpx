@@ -854,3 +854,29 @@ fn ignored_problem_keyword_finds_each_way_to_set_up_a_problem() {
         ],
     );
 }
+
+#[test]
+fn indicator_normalize_ignored_forms() {
+    let rule = "indicator-normalize-ignored";
+    let imports = "from pymoo.indicators.gd import GD\nfrom pymoo.indicators.igd import IGD\n";
+    let source = format!("{imports}igd = IGD(pf, normalize=True)(res.F)\n");
+    assert_eq!(spans(rule, &source), ["normalize"]);
+    assert!(
+        check(rule, &source)[0]
+            .message
+            .starts_with("normalize is not read by IGD,")
+    );
+    assert_eq!(
+        fix(rule, &source),
+        source.replace("normalize=", "zero_to_one=")
+    );
+    let silent: Vec<String> = [
+        "GD(pf, normalize=False)",
+        "GD(pf, normalize=True, zero_to_one=True)",
+        "scale(pf, normalize=True)",
+    ]
+    .iter()
+    .map(|call| format!("{imports}{call}\n"))
+    .collect();
+    assert_silent(rule, &silent);
+}
