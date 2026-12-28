@@ -1512,3 +1512,26 @@ other = scaler.fit_transform(labels)
         [""; 0]
     );
 }
+
+#[test]
+fn scalers_move_after_splitting_the_matching_input() {
+    let source = "
+from sklearn.model_selection import train_test_split as split
+from sklearn.preprocessing import StandardScaler
+scaled = StandardScaler().fit_transform(X)
+X_train, X_test = split(scaled)
+imputer.fit(X)
+train, test = split(X, random_state=1)
+scaler.fit(X)
+other_train, other_test = split(other)
+";
+    let rule = "scaler-fit-before-split";
+    assert_eq!(
+        marked(rule, source),
+        ["StandardScaler().fit_transform(X)", "imputer.fit(X)"]
+    );
+    let out = fixed(rule, source);
+    assert!(out.contains("X_train, X_test = split(X)\nscaler = StandardScaler().fit(X_train)"));
+    assert!(out.contains("X_test = scaler.transform(X_test)"));
+    assert!(out.contains("split(X, random_state=1)\nimputer.fit(train)"));
+}

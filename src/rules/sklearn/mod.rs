@@ -33,6 +33,7 @@ mod refit_per_n_estimators;
 mod removed_in_sklearn;
 mod removed_metric_api;
 mod scaled_target_without_inverse;
+mod scaler_fit_before_split;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::token::parenthesized_range;
@@ -81,6 +82,7 @@ pub const RULES: &[&RuleMeta] = &[
     &random_state_without_shuffle::RULE,
     &refit_per_n_estimators::RULE,
     &removed_in_sklearn::RULE,
+    &scaler_fit_before_split::RULE,
     &scaled_target_without_inverse::RULE,
     &removed_metric_api::RULE,
 ];
@@ -306,6 +308,12 @@ fn check_estimator_method<'a>(
     call: &'a ExprCall,
     method: &'a ExprAttribute,
 ) {
+    if checker.is_rule_enabled(&scaler_fit_before_split::RULE)
+        && matches!(method.attr.as_str(), "fit" | "fit_transform")
+    {
+        scaler_fit_before_split::check(checker, call, method);
+    }
+
     if checker.is_rule_enabled(&predict_per_row::RULE)
         && matches!(
             method.attr.as_str(),
