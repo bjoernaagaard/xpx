@@ -1,11 +1,13 @@
 pub mod cache_disabled_in_module;
+pub mod configure_in_forward;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_semantic::Imported;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&cache_disabled_in_module::RULE];
+pub const RULES: &[&RuleMeta] = &[&cache_disabled_in_module::RULE, &configure_in_forward::RULE];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -19,10 +21,13 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if let Some(member) = dspy_member(checker, &call.func)
-        && matches!(member, "configure_cache" | "context")
-    {
-        cache_disabled_in_module::check(checker, call, member);
+    let Some(member) = dspy_member(checker, &call.func) else {
+        return;
+    };
+    match member {
+        "configure_cache" | "context" => cache_disabled_in_module::check(checker, call, member),
+        "configure" => configure_in_forward::check(checker, call),
+        _ => {}
     }
 }
 
@@ -49,4 +54,14 @@ pub(crate) fn is_inside_dspy_module(checker: &Checker<'_>) -> bool {
             .iter()
             .any(|base| dspy_member(checker, base) == Some("Module"))
     })
+}
+
+pub(crate) fn can_use_dspy_module(checker: &Checker<'_>) -> bool {
+    let Some(bid) = checker.semantic().lookup_symbol("dspy").binding_id() else {
+        return true;
+    };
+    let binding = checker.semantic().binding(bid);
+    binding
+        .as_any_import()
+        .is_some_and(|imp| imp.qualified_name().segments() == ["dspy"])
 }
