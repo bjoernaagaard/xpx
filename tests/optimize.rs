@@ -406,11 +406,10 @@ fn repeated_mask_escaping_views_callbacks_and_nested_lambdas() {
         "def f(x):\n    a = (x > 0).sum()\n    return f\"{(x > 0).sum()=}\", a\n",
         "def f(x, vals):\n    d = {}\n    x, d[(x > 0).sum()] = vals\n    return d[(x > 0).sum()]\n",
         "def f(df, allowed):\n    return len(df[df[\"x\"].isin(allowed)]), len(df[df[\"x\"].isin(allowed)])\n",
-        "def f(s, it):\n    a = s.isin(list(it)).sum()\n    return a, s.isin(list(it)).sum()\n",
         "def f(s, it):\n    a = s.isin([*it]).sum()\n    return a, s.isin([*it]).sum()\n",
-        "def f(x, it):\n    a = (x > max(it)).sum()\n    return a, (x > max(it)).sum()\n",
-        "def f(x, iters):\n    a = (x > sum(iters[0])).sum()\n    return a, (x > sum(iters[0])).sum()\n",
-        "def f(x, it):\n    a = (x > len(dict(it))).sum()\n    return a, (x > len(dict(it))).sum()\n",
+        "import pandas as pd\ndef f(it):\n    a = (pd.Series(it) > 0).sum()\n    return a, (pd.Series(it) > 0).sum()\n",
+        "def f(x, flag):\n    if flag:\n        a = 1; \\\n    b = (x > 0).sum(); c = (x > 0).mean()\n    return 0\n",
+        "def f(x):\n    assert (x > 0).sum() == (x > 0).sum()\n",
     ] {
         let diags = check(no_hoist);
         assert_eq!(diags.len(), 1, "{no_hoist}");
@@ -451,6 +450,15 @@ fn repeated_mask_escaping_views_callbacks_and_nested_lambdas() {
         "def f(x, df, cb, flag):\n    a = x[x > 0].sum()\n    _ = df.loc[flag and cb]\n    return a + x[x > 0].sum()\n",
         "def f(x):\n    a = x[x > 0].sum()\n    _ = f\"{0:{0:{x.fill(0)}}}\"\n    return a + x[x > 0].sum()\n",
         "class C:\n    def run(self):\n        a = self.df[self.df[\"x\"] > 0][\"a\"].sum()\n        self.drop(\"x\")\n        return a + self.df[self.df[\"x\"] > 0][\"b\"].sum()\n",
+        "def f(x):\n    g = (x.fill(0) for _ in [1])\n    a = (x > 0).sum()\n    list(g)\n    return a, (x > 0).sum()\n",
+        "def f(s, it):\n    a = s.isin(list(it)).sum()\n    return a, s.isin(list(it)).sum()\n",
+        "def f(x, it):\n    a = (x > max(it)).sum()\n    return a, (x > max(it)).sum()\n",
+        "def f(x, iters):\n    a = (x > sum(iters[0])).sum()\n    return a, (x > sum(iters[0])).sum()\n",
+        "def f(x, it):\n    a = (x > len(dict(it))).sum()\n    return a, (x > len(dict(it))).sum()\n",
+        "def f(x, it):\n    sep = \",\"\n    a = (x == sep.join(it)).sum()\n    return a, (x == sep.join(it)).sum()\n",
+        "def f(x, worker):\n    a = x[x > 0].sum()\n    worker.join(timeout=5)\n    return a + x[x > 0].sum()\n",
+        "def f(x, helper):\n    a = (x > 0).sum()\n    _ = helper.between(x, 0, 1)\n    return a + (x > 0).sum()\n",
+        "def f(x, helper):\n    a = (x > 0).sum()\n    b = (helper.select(x) > 0).sum()\n    return a + b + (x > 0).sum()\n",
         "def f(n):\n    return (\"neg\", \"pos\")[n > 0], (\"neg\", \"pos\")[n > 0]\n",
     ] {
         assert!(check(clean).is_empty(), "expected clean for:\n{clean}");

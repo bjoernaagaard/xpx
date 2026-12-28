@@ -2328,7 +2328,11 @@ fn is_non_callable_index_rhs(expr: &Expr) -> bool {
     }
 }
 
-fn is_non_callable_slice_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
+fn is_non_callable_slice_call(
+    checker: &Checker<'_>,
+    scope: Option<ScopeId>,
+    call: &ExprCall,
+) -> bool {
     match call.func.as_ref() {
         Expr::Attribute(attr) => {
             !is_non_pandas_numpy_module(checker, &attr.value)
@@ -2360,13 +2364,17 @@ fn is_non_callable_slice_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
         }
         Expr::Name(n) => {
             matches!(n.id.as_str(), "len" | "int" | "str" | "bool" | "slice")
-                && is_unshadowed_builtin(checker, n, None)
+                && is_unshadowed_builtin(checker, n, scope)
         }
         _ => false,
     }
 }
 
-fn is_provably_non_callable_slice<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
+fn is_provably_non_callable_slice<'a>(
+    checker: &Checker<'a>,
+    scope: Option<ScopeId>,
+    expr: &'a Expr,
+) -> bool {
     match expr {
         Expr::NumberLiteral(_)
         | Expr::StringLiteral(_)
@@ -2380,29 +2388,129 @@ fn is_provably_non_callable_slice<'a>(checker: &Checker<'a>, expr: &'a Expr) -> 
         Expr::List(l) => l
             .elts
             .iter()
-            .all(|e| is_provably_non_callable_slice(checker, e)),
+            .all(|e| is_provably_non_callable_slice(checker, scope, e)),
         Expr::Tuple(t) => t
             .elts
             .iter()
-            .all(|e| is_provably_non_callable_slice(checker, e)),
+            .all(|e| is_provably_non_callable_slice(checker, scope, e)),
         Expr::Name(_) => checker.all_assignments_match(expr, is_non_callable_index_rhs),
         Expr::If(if_e) => {
-            is_provably_non_callable_slice(checker, &if_e.body)
-                && is_provably_non_callable_slice(checker, &if_e.orelse)
+            is_provably_non_callable_slice(checker, scope, &if_e.body)
+                && is_provably_non_callable_slice(checker, scope, &if_e.orelse)
         }
         Expr::BoolOp(b) => b
             .values
             .iter()
-            .all(|v| is_provably_non_callable_slice(checker, v)),
-        Expr::Call(call) => is_non_callable_slice_call(checker, call),
+            .all(|v| is_provably_non_callable_slice(checker, scope, v)),
+        Expr::Call(call) => is_non_callable_slice_call(checker, scope, call),
         _ => false,
     }
 }
 
 /// Returns `true` if a subscript slice could invoke a callable indexer (`df.loc[cb]`,
 /// `df.loc[:, cb]`, `df[cb]`, `df.loc[flag and cb]`, `df.loc[cb if flag else 0]`, etc.).
-pub(crate) fn slice_may_invoke_callable<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
-    !is_provably_non_callable_slice(checker, expr)
+pub(crate) fn slice_may_invoke_callable<'a>(
+    checker: &Checker<'a>,
+    scope: Option<ScopeId>,
+    expr: &'a Expr,
+) -> bool {
+    !is_provably_non_callable_slice(checker, scope, expr)
+}
+
+fn is_non_generator_iterable_rhs(
+    checker: &Checker<'_>,
+    scope: Option<ScopeId>,
+    expr: &Expr,
+) -> bool {
+    match expr {
+        Expr::List(_) | Expr::Tuple(_) | Expr::Set(_) | Expr::Dict(_) | Expr::StringLiteral(_) => {
+            true
+        }
+        Expr::Call(call) => matches!(
+            call.func.as_ref(),
+            Expr::Name(n)
+                if matches!(
+                    n.id.as_str(),
+                    "list" | "tuple" | "set" | "frozenset" | "dict" | "range"
+                ) && is_unshadowed_builtin(checker, n, scope)
+        ),
+        _ => false,
+    }
+}
+
+fn is_non_generator_iterable<'a>(
+    checker: &Checker<'a>,
+    scope: Option<ScopeId>,
+    expr: &'a Expr,
+) -> bool {
+    match expr {
+        Expr::List(_) | Expr::Tuple(_) | Expr::Set(_) | Expr::Dict(_) | Expr::StringLiteral(_) => {
+            true
+        }
+        Expr::Call(call) => matches!(
+            call.func.as_ref(),
+            Expr::Name(n) if n.id.as_str() == "range" && is_unshadowed_builtin(checker, n, scope)
+        ),
+        Expr::Name(_) => checker.all_assignments_match(expr, |rhs| {
+            is_non_generator_iterable_rhs(checker, scope, rhs)
+        }),
+        _ => false,
+    }
+}
+
+/// Returns `true` for unshadowed builtin calls that cannot execute a deferred generator or
+/// arbitrary callback (rejects `list(gen)`, `sum(gen)`, `sorted(xs, key=fn)`, etc.).
+pub(crate) fn is_safe_builtin_call<'a>(
+    checker: &Checker<'a>,
+    scope: Option<ScopeId>,
+    name: &'a ExprName,
+    arguments: &'a Arguments,
+) -> bool {
+    if !lists_every_argument(arguments) || !is_unshadowed_builtin(checker, name, scope) {
+        return false;
+    }
+    match name.id.as_str() {
+        "len" | "abs" | "round" | "int" | "float" | "bool" | "str" | "range" | "isinstance"
+        | "issubclass" | "type" | "hasattr" => true,
+        "min" | "max" => {
+            if arguments
+                .find_keyword("key")
+                .is_some_and(|kw| !kw.value.is_none_literal_expr())
+            {
+                return false;
+            }
+            arguments.args.len() >= 2
+                || arguments
+                    .args
+                    .first()
+                    .is_some_and(|a| is_non_generator_iterable(checker, scope, a))
+        }
+        "sorted" => {
+            arguments
+                .find_keyword("key")
+                .is_none_or(|kw| kw.value.is_none_literal_expr())
+                && arguments
+                    .args
+                    .first()
+                    .is_some_and(|a| is_non_generator_iterable(checker, scope, a))
+        }
+        "sum" | "any" | "all" | "reversed" | "enumerate" => arguments
+            .args
+            .first()
+            .is_some_and(|a| is_non_generator_iterable(checker, scope, a)),
+        "zip" => arguments
+            .args
+            .iter()
+            .all(|a| is_non_generator_iterable(checker, scope, a)),
+        "list" | "tuple" | "set" | "frozenset" | "dict" => {
+            arguments.args.is_empty()
+                || arguments
+                    .args
+                    .first()
+                    .is_some_and(|a| is_non_generator_iterable(checker, scope, a))
+        }
+        _ => false,
+    }
 }
 
 fn is_literal_or_dtype_arg(expr: &Expr) -> bool {
@@ -2457,6 +2565,53 @@ pub(crate) fn helper_object_call_suspicious(
             | "astype"
             | "head"
             | "tail"
+            | "round"
+            | "clip"
+            | "shift"
+            | "diff"
+            | "pct_change"
+            | "describe"
+            | "count"
+            | "nunique"
+            | "unique"
+            | "value_counts"
+            | "sum"
+            | "mean"
+            | "std"
+            | "var"
+            | "min"
+            | "max"
+            | "median"
+            | "quantile"
+            | "abs"
+            | "any"
+            | "all"
+            | "argmin"
+            | "argmax"
+            | "idxmin"
+            | "idxmax"
+            | "prod"
+            | "cumsum"
+            | "cumprod"
+            | "cummin"
+            | "cummax"
+            | "to_numpy"
+            | "to_dict"
+            | "to_list"
+            | "tolist"
+            | "to_records"
+            | "to_frame"
+            | "item"
+            | "rolling"
+            | "expanding"
+            | "ewm"
+            | "resample"
+            | "select"
+            | "duplicated"
+            | "isna"
+            | "isnull"
+            | "notna"
+            | "notnull"
     ) {
         return arguments
             .args
@@ -2487,6 +2642,7 @@ struct StepSummary<'a> {
     added_assign: Vec<&'a str>,
     added_join: Vec<(&'a str, TextRange)>,
     unknown_columns: bool,
+    mutates_frame_inplace: bool,
 }
 
 /// Incremental per-variable pipeline state with O(1) column lookup and move-on-reassign semantics.
@@ -2690,6 +2846,9 @@ impl<'a> PipelineAnalysis<'a> {
                 Stmt::Expr(expr_stmt) => {
                     if !invalidate_pipeline_expr_effects(ctx, &expr_stmt.value, &mut states) {
                         let _ = self.eval_expr_pipeline(ctx, &expr_stmt.value, &mut states, hint);
+                        if expr_calls_inplace_step(ctx, &expr_stmt.value) {
+                            states.clear();
+                        }
                     }
                 }
                 Stmt::Return(ret) => {
@@ -2756,6 +2915,8 @@ impl<'a> PipelineAnalysis<'a> {
                     } else {
                         states.clear();
                     }
+                } else {
+                    states.clear();
                 }
             }
             [Expr::Attribute(_)] => {
@@ -2975,12 +3136,51 @@ fn invalidate_func_def_in_pipeline<'a>(
     }
 }
 
+fn expr_calls_inplace_step<'a>(ctx: &PipelineCtx<'a, '_>, expr: &'a Expr) -> bool {
+    struct InplaceStepFinder<'a, 'b> {
+        ctx: &'b PipelineCtx<'a, 'b>,
+        found: bool,
+    }
+    impl<'a> Visitor<'a> for InplaceStepFinder<'a, '_> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found {
+                return;
+            }
+            if let Expr::Call(call) = expr {
+                let step_name = match call.func.as_ref() {
+                    Expr::Name(n) => Some(n),
+                    Expr::Attribute(attr) if attr.attr.as_str() == "pipe" => {
+                        call.arguments.args.first().and_then(Expr::as_name_expr)
+                    }
+                    _ => None,
+                };
+                if let Some(n) = step_name
+                    && !is_step_shadowed(self.ctx.checker, self.ctx.func_scope, n)
+                    && self
+                        .ctx
+                        .steps
+                        .get(n.id.as_str())
+                        .is_some_and(|s| s.mutates_frame_inplace)
+                {
+                    self.found = true;
+                    return;
+                }
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+    let mut finder = InplaceStepFinder { ctx, found: false };
+    finder.visit_expr(expr);
+    finder.found
+}
+
 fn invalidate_compound_in_pipeline<'a>(
     ctx: &PipelineCtx<'a, '_>,
     stmt: &'a Stmt,
     states: &mut FxHashMap<&'a str, PipelineState<'a>>,
 ) {
-    let effects = collect_stmt_effects(ctx.checker, ctx.func_scope, stmt);
+    let tracked: FxHashSet<&'a str> = states.keys().copied().collect();
+    let effects = collect_stmt_effects(ctx.checker, ctx.func_scope, stmt, &tracked);
     if effects.has_alias_mutation {
         states.clear();
         return;
@@ -2997,7 +3197,7 @@ fn invalidate_target_subexprs_in_pipeline<'a>(
 ) -> bool {
     match target {
         Expr::Subscript(sub) => {
-            if slice_may_invoke_callable(ctx.checker, &sub.slice) {
+            if slice_may_invoke_callable(ctx.checker, ctx.func_scope, &sub.slice) {
                 states.clear();
                 return true;
             }
@@ -3056,7 +3256,13 @@ fn invalidate_pipeline_expr_effects<'a>(
                     *self.alias_mutated = true;
                     return;
                 }
-                Expr::Subscript(sub) if slice_may_invoke_callable(self.ctx.checker, &sub.slice) => {
+                Expr::Subscript(sub)
+                    if slice_may_invoke_callable(
+                        self.ctx.checker,
+                        self.ctx.func_scope,
+                        &sub.slice,
+                    ) =>
+                {
                     *self.alias_mutated = true;
                     return;
                 }
@@ -3240,12 +3446,7 @@ fn helper_method_takes_tracked_arg(
     arguments: &Arguments,
     is_tracked: impl Fn(&str) -> bool,
 ) -> bool {
-    if is_module_name(checker, &attr.value)
-        || matches!(
-            attr.attr.as_str(),
-            "join" | "merge" | "isin" | "pipe" | "assign"
-        )
-    {
+    if is_module_name(checker, &attr.value) || matches!(attr.attr.as_str(), "pipe" | "assign") {
         return false;
     }
     arguments
@@ -3273,16 +3474,7 @@ fn is_safe_pipeline_call<'a>(
             if is_direct_pandas_constructor_or_col(ctx.checker, &call.func) {
                 return !has_inplace_or_variadic_kwargs(&call.arguments);
             }
-            lists_every_argument(&call.arguments)
-                && matches!(
-                    n.id.as_str(),
-                    "len" | "sum" | "min" | "max" | "abs" | "round"
-                )
-                && is_unshadowed_builtin(ctx.checker, n, ctx.func_scope)
-                && call
-                    .arguments
-                    .find_keyword("key")
-                    .is_none_or(|kw| kw.value.is_none_literal_expr())
+            is_safe_builtin_call(ctx.checker, ctx.func_scope, n, &call.arguments)
         }
         Expr::Attribute(attr) => {
             if is_non_pandas_numpy_module(ctx.checker, &attr.value)
@@ -3313,12 +3505,13 @@ fn is_safe_pipeline_call<'a>(
                     &call.arguments,
                     target_root_name(&attr.value),
                 ),
+                "join" => call.arguments.find_argument_value("other", 0).is_some(),
                 "sort_values" | "sort_index" => call
                     .arguments
                     .find_keyword("key")
                     .is_none_or(|kw| kw.value.is_none_literal_expr()),
-                "copy" | "join" | "merge" | "drop" | "reset_index" | "set_index" | "head"
-                | "tail" | "fillna" | "dropna" | "astype" | "to_numpy" | "to_dict" | "to_list"
+                "copy" | "merge" | "drop" | "reset_index" | "set_index" | "head" | "tail"
+                | "fillna" | "dropna" | "astype" | "to_numpy" | "to_dict" | "to_list"
                 | "tolist" | "to_records" | "to_frame" | "DataFrame" | "Series" | "col" | "sum"
                 | "mean" | "std" | "var" | "min" | "max" | "median" | "abs" | "round" | "isna"
                 | "notna" | "isin" => true,
@@ -3405,10 +3598,12 @@ struct StepSummaryBuilder<'a> {
     reads: Vec<&'a str>,
     read_set: FxHashSet<&'a str>,
     local_added: FxHashSet<&'a str>,
+    temp_chain_added: FxHashSet<&'a str>,
     added_assign: Vec<&'a str>,
     added_join: Vec<(&'a str, TextRange)>,
     local_frames: FxHashMap<&'a str, LocalFrame<'a>>,
     unknown_columns: bool,
+    mutates_frame_inplace: bool,
 }
 
 impl<'a> StepSummaryBuilder<'a> {
@@ -3419,15 +3614,26 @@ impl<'a> StepSummaryBuilder<'a> {
             reads: Vec::new(),
             read_set: FxHashSet::default(),
             local_added: FxHashSet::default(),
+            temp_chain_added: FxHashSet::default(),
             added_assign: Vec::new(),
             added_join: Vec::new(),
             local_frames: FxHashMap::default(),
             unknown_columns: false,
+            mutates_frame_inplace: false,
         }
     }
 
     fn record_read(&mut self, col: &'a str) {
         if !self.local_added.contains(col) && self.read_set.insert(col) {
+            self.reads.push(col);
+        }
+    }
+
+    fn record_deferred_col_read(&mut self, col: &'a str) {
+        if !self.local_added.contains(col)
+            && !self.temp_chain_added.contains(col)
+            && self.read_set.insert(col)
+        {
             self.reads.push(col);
         }
     }
@@ -3455,7 +3661,9 @@ impl<'a> StepSummaryBuilder<'a> {
                     Expr::SetComp(c) => generators_may_mutate(&c.generators),
                     Expr::DictComp(c) => generators_may_mutate(&c.generators),
                     Expr::Generator(c) => generators_may_mutate(&c.generators),
-                    Expr::Subscript(sub) => slice_may_invoke_callable(self.checker, &sub.slice),
+                    Expr::Subscript(sub) => {
+                        slice_may_invoke_callable(self.checker, self.builder.step_scope, &sub.slice)
+                    }
                     _ => false,
                 };
                 if mutates {
@@ -3483,6 +3691,7 @@ impl<'a> StepSummaryBuilder<'a> {
                             self.builder.step_scope,
                             call,
                             Some(self.builder.frame_name),
+                            &|name| name == self.builder.frame_name,
                         )
                     {
                         self.builder.unknown_columns = true;
@@ -3502,7 +3711,7 @@ impl<'a> StepSummaryBuilder<'a> {
     fn check_target_subexpr_mutations(&mut self, checker: &Checker<'a>, target: &'a Expr) {
         match target {
             Expr::Subscript(sub) => {
-                if slice_may_invoke_callable(checker, &sub.slice) {
+                if slice_may_invoke_callable(checker, self.step_scope, &sub.slice) {
                     self.unknown_columns = true;
                     self.local_frames.clear();
                     return;
@@ -3668,16 +3877,16 @@ impl<'a> StepSummaryBuilder<'a> {
             && call.arguments.keywords.is_empty()
             && let [Expr::StringLiteral(s)] = call.arguments.args.as_ref()
         {
-            self.record_read(s.value.to_str());
+            self.record_deferred_col_read(s.value.to_str());
             return;
         }
         if let Expr::Attribute(attr) = call.func.as_ref() {
             let roots_at_frame = expr_chain_roots_at(&attr.value, self.frame_name);
-            if attr.attr.as_str() == "assign" && roots_at_frame {
+            if roots_at_frame && chain_has_assign(&attr.value, attr.attr.as_str()) {
                 let mut chain_added = Vec::new();
-                self.scan_frame_assign_chain(checker, call, &mut chain_added);
+                self.scan_frame_method_chain(checker, call, &mut chain_added);
                 for name in chain_added {
-                    self.local_added.remove(name);
+                    self.temp_chain_added.remove(name);
                 }
                 return;
             }
@@ -3700,7 +3909,7 @@ impl<'a> StepSummaryBuilder<'a> {
         }
     }
 
-    fn scan_frame_assign_chain(
+    fn scan_frame_method_chain(
         &mut self,
         checker: &Checker<'a>,
         call: &'a ExprCall,
@@ -3710,11 +3919,10 @@ impl<'a> StepSummaryBuilder<'a> {
             return;
         };
         if let Expr::Call(prev_call) = attr.value.as_ref()
-            && let Expr::Attribute(prev_attr) = prev_call.func.as_ref()
-            && prev_attr.attr.as_str() == "assign"
-            && expr_chain_roots_at(&prev_attr.value, self.frame_name)
+            && matches!(prev_call.func.as_ref(), Expr::Attribute(_))
+            && expr_chain_roots_at(&attr.value, self.frame_name)
         {
-            self.scan_frame_assign_chain(checker, prev_call, chain_added);
+            self.scan_frame_method_chain(checker, prev_call, chain_added);
         } else {
             self.scan_unconditional_reads(checker, &attr.value, false);
         }
@@ -3723,9 +3931,11 @@ impl<'a> StepSummaryBuilder<'a> {
         }
         for kw in &call.arguments.keywords {
             self.scan_unconditional_reads(checker, &kw.value, true);
-            if let Some(arg) = &kw.arg {
+            if attr.attr.as_str() == "assign"
+                && let Some(arg) = &kw.arg
+            {
                 let name = arg.as_str();
-                if self.local_added.insert(name) {
+                if self.temp_chain_added.insert(name) {
                     chain_added.push(name);
                 }
             }
@@ -3812,9 +4022,10 @@ impl<'a> StepSummaryBuilder<'a> {
                 if let Some(local) = extract_constructed_frame(
                     checker,
                     other,
-                    &self.local_frames,
+                    &mut self.local_frames,
                     self.step_scope,
                     self.frame_name,
+                    None,
                 ) {
                     for (col, site) in local.cols {
                         self.added_join.push((col, site));
@@ -3848,7 +4059,13 @@ impl<'a> StepSummaryBuilder<'a> {
         }
     }
 
-    fn handle_assign(&mut self, checker: &Checker<'a>, targets: &'a [Expr], value: &'a Expr) {
+    fn handle_assign(
+        &mut self,
+        checker: &Checker<'a>,
+        targets: &'a [Expr],
+        value: &'a Expr,
+        move_hint: Option<MoveHint<'_, 'a>>,
+    ) {
         self.scan_unconditional_reads(checker, value, false);
         self.check_expr_mutations(checker, value);
         for target in targets {
@@ -3859,20 +4076,26 @@ impl<'a> StepSummaryBuilder<'a> {
                 let name = target.id.as_str();
                 if name == self.frame_name {
                     self.apply_frame_expr(checker, value);
-                } else if let Some(local) = extract_constructed_frame(
-                    checker,
-                    value,
-                    &self.local_frames,
-                    self.step_scope,
-                    self.frame_name,
-                ) {
-                    self.local_frames.insert(name, local);
                 } else {
-                    self.local_frames.remove(name);
+                    let hint =
+                        move_hint.map(|h| MoveHint::new(h.stmt_idx, h.last_uses, Some(name)));
+                    if let Some(local) = extract_constructed_frame(
+                        checker,
+                        value,
+                        &mut self.local_frames,
+                        self.step_scope,
+                        self.frame_name,
+                        hint,
+                    ) {
+                        self.local_frames.insert(name, local);
+                    } else {
+                        self.local_frames.remove(name);
+                    }
                 }
             }
             [Expr::Subscript(sub)] => {
                 if let Some(col) = frame_write_literal_column(sub, self.frame_name) {
+                    self.mutates_frame_inplace = true;
                     self.record_assign_col(col);
                 } else if let Expr::Name(target) = sub.value.as_ref()
                     && let Some(local) = self.local_frames.get_mut(target.id.as_str())
@@ -3880,12 +4103,7 @@ impl<'a> StepSummaryBuilder<'a> {
                     if local.is_series {
                         // Index assignment on a `Series` mutates rows, not its column name.
                     } else if let Expr::StringLiteral(s) = sub.slice.as_ref() {
-                        let col = s.value.to_str();
-                        if let Some(existing) = local.cols.iter_mut().find(|(c, _)| *c == col) {
-                            existing.1 = sub.range();
-                        } else {
-                            local.cols.push((col, sub.range()));
-                        }
+                        upsert_local_col(&mut local.cols, s.value.to_str(), sub.range());
                     } else {
                         self.local_frames.remove(target.id.as_str());
                     }
@@ -3980,7 +4198,9 @@ impl<'a> StepSummaryBuilder<'a> {
     }
 
     fn handle_compound_stmt(&mut self, checker: &Checker<'a>, stmt: &'a Stmt) -> bool {
-        let effects = collect_stmt_effects(checker, self.step_scope, stmt);
+        let mut tracked: FxHashSet<&'a str> = FxHashSet::default();
+        tracked.insert(self.frame_name);
+        let effects = collect_stmt_effects(checker, self.step_scope, stmt, &tracked);
         if effects.has_alias_mutation || effects.mutated_names.contains(self.frame_name) {
             self.unknown_columns = true;
         }
@@ -3999,6 +4219,31 @@ impl<'a> StepSummaryBuilder<'a> {
     }
 }
 
+fn chain_has_assign(expr: &Expr, outer_method: &str) -> bool {
+    if outer_method == "assign" {
+        return true;
+    }
+    let mut cursor = expr;
+    while let Expr::Call(call) = cursor {
+        let Expr::Attribute(attr) = call.func.as_ref() else {
+            break;
+        };
+        if attr.attr.as_str() == "assign" {
+            return true;
+        }
+        cursor = &attr.value;
+    }
+    false
+}
+
+fn upsert_local_col<'a>(cols: &mut Vec<(&'a str, TextRange)>, col: &'a str, site: TextRange) {
+    if let Some(existing) = cols.iter_mut().find(|(c, _)| *c == col) {
+        existing.1 = site;
+    } else {
+        cols.push((col, site));
+    }
+}
+
 fn summarize_step_function<'a>(
     checker: &Checker<'a>,
     func: &'a StmtFunctionDef,
@@ -4013,14 +4258,17 @@ fn summarize_step_function<'a>(
             added_assign: builder.added_assign,
             added_join: builder.added_join,
             unknown_columns: true,
+            mutates_frame_inplace: false,
         };
     }
 
+    let last_uses = collect_suite_last_uses(&func.body);
     let mut returned_value = false;
     for (idx, stmt) in func.body.iter().enumerate() {
         if idx == 0 && is_docstring_stmt(stmt) {
             continue;
         }
+        let hint = MoveHint::new(idx, &last_uses, None);
         match stmt {
             Stmt::Pass(_) => {}
             Stmt::Import(_) | Stmt::ImportFrom(_) => {
@@ -4044,7 +4292,7 @@ fn summarize_step_function<'a>(
             Stmt::FunctionDef(inner) => builder.handle_func_def(checker, inner),
             Stmt::Delete(del) => builder.handle_delete(checker, &del.targets),
             Stmt::Assign(assign) => {
-                builder.handle_assign(checker, &assign.targets, &assign.value);
+                builder.handle_assign(checker, &assign.targets, &assign.value, Some(hint));
             }
             Stmt::AnnAssign(ann) => {
                 builder.check_expr_mutations(checker, &ann.annotation);
@@ -4053,6 +4301,7 @@ fn summarize_step_function<'a>(
                         checker,
                         std::slice::from_ref(ann.target.as_ref()),
                         value,
+                        Some(hint),
                     );
                 } else {
                     builder.check_target_subexpr_mutations(checker, &ann.target);
@@ -4087,6 +4336,11 @@ fn summarize_step_function<'a>(
                 builder.local_frames.clear();
             }
         }
+        builder.local_frames.retain(|name, _| {
+            last_uses
+                .get(name)
+                .is_some_and(|&(last_idx, _)| last_idx > idx)
+        });
     }
 
     if !returned_value {
@@ -4099,6 +4353,7 @@ fn summarize_step_function<'a>(
         added_assign: builder.added_assign,
         added_join: builder.added_join,
         unknown_columns: builder.unknown_columns,
+        mutates_frame_inplace: builder.mutates_frame_inplace,
     }
 }
 
@@ -4107,28 +4362,28 @@ fn is_safe_step_helper_call<'a>(
     scope: Option<ScopeId>,
     call: &'a ExprCall,
     frame_name: Option<&str>,
+    is_tracked: &dyn Fn(&str) -> bool,
 ) -> bool {
     match call.func.as_ref() {
         Expr::Attribute(attr) => {
             if is_non_pandas_numpy_module(checker, &attr.value)
                 || has_inplace_or_variadic_kwargs(&call.arguments)
                 || helper_object_call_suspicious(checker, attr, &call.arguments)
-                || helper_method_takes_tracked_arg(checker, attr, &call.arguments, |name| {
-                    frame_name == Some(name)
-                })
+                || helper_method_takes_tracked_arg(checker, attr, &call.arguments, is_tracked)
             {
                 return false;
             }
             match attr.attr.as_str() {
                 "assign" => is_safe_assign_arguments(checker, scope, &call.arguments, frame_name),
+                "join" => call.arguments.find_argument_value("other", 0).is_some(),
                 "sort_values" | "sort_index" => call
                     .arguments
                     .find_keyword("key")
                     .is_none_or(|kw| kw.value.is_none_literal_expr()),
                 "query" => is_safe_query_arguments(&call.arguments),
-                "join" | "copy" | "head" | "tail" | "fillna" | "dropna" | "astype"
-                | "DataFrame" | "Series" | "col" | "sum" | "mean" | "std" | "var" | "min"
-                | "max" | "median" | "abs" | "round" | "clip" | "isna" | "notna" | "isin" => true,
+                "copy" | "head" | "tail" | "fillna" | "dropna" | "astype" | "DataFrame"
+                | "Series" | "col" | "sum" | "mean" | "std" | "var" | "min" | "max" | "median"
+                | "abs" | "round" | "clip" | "isna" | "notna" | "isin" => true,
                 _ => false,
             }
         }
@@ -4136,16 +4391,7 @@ fn is_safe_step_helper_call<'a>(
             if is_direct_pandas_constructor_or_col(checker, &call.func) {
                 return !has_inplace_or_variadic_kwargs(&call.arguments);
             }
-            lists_every_argument(&call.arguments)
-                && matches!(
-                    n.id.as_str(),
-                    "len" | "sum" | "min" | "max" | "abs" | "round"
-                )
-                && is_unshadowed_builtin(checker, n, scope)
-                && call
-                    .arguments
-                    .find_keyword("key")
-                    .is_none_or(|kw| kw.value.is_none_literal_expr())
+            is_safe_builtin_call(checker, scope, n, &call.arguments)
         }
         _ => false,
     }
@@ -4215,12 +4461,20 @@ fn extract_unconditional_overlap_join_target(arguments: &Arguments) -> Option<&E
 fn extract_constructed_frame<'a>(
     checker: &Checker<'a>,
     expr: &'a Expr,
-    local_frames: &FxHashMap<&'a str, LocalFrame<'a>>,
+    local_frames: &mut FxHashMap<&'a str, LocalFrame<'a>>,
     scope: Option<ScopeId>,
     frame_name: &str,
+    move_hint: Option<MoveHint<'_, 'a>>,
 ) -> Option<LocalFrame<'a>> {
     match expr {
-        Expr::Name(name) => local_frames.get(name.id.as_str()).cloned(),
+        Expr::Name(name) => {
+            let id = name.id.as_str();
+            if move_hint.is_some_and(|h| h.can_move(id)) {
+                local_frames.remove(id)
+            } else {
+                local_frames.get(id).cloned()
+            }
+        }
         Expr::Call(call) => {
             if is_pandas_function(checker, &call.func, "DataFrame") {
                 return extract_dataframe_constructor_columns(&call.arguments).map(|cols| {
@@ -4247,8 +4501,14 @@ fn extract_constructed_frame<'a>(
             let Expr::Attribute(attr) = call.func.as_ref() else {
                 return None;
             };
-            let mut local =
-                extract_constructed_frame(checker, &attr.value, local_frames, scope, frame_name)?;
+            let mut local = extract_constructed_frame(
+                checker,
+                &attr.value,
+                local_frames,
+                scope,
+                frame_name,
+                move_hint,
+            )?;
             match attr.attr.as_str() {
                 "assign"
                     if !local.is_series
@@ -4261,7 +4521,7 @@ fn extract_constructed_frame<'a>(
                 {
                     for kw in &call.arguments.keywords {
                         if let Some(arg) = &kw.arg {
-                            local.cols.push((arg.as_str(), kw.range()));
+                            upsert_local_col(&mut local.cols, arg.as_str(), kw.range());
                         }
                     }
                     Some(local)
@@ -4346,7 +4606,7 @@ fn expr_chain_roots_at(expr: &Expr, name: &str) -> bool {
     }
 }
 
-fn target_root_name(expr: &Expr) -> Option<&str> {
+pub(crate) fn target_root_name(expr: &Expr) -> Option<&str> {
     let mut cursor = expr;
     loop {
         match cursor {
@@ -4504,6 +4764,7 @@ struct StmtEffects<'a> {
 struct EffectVisitor<'a, 'b> {
     checker: &'b Checker<'a>,
     scope: Option<ScopeId>,
+    tracked: &'b FxHashSet<&'a str>,
     mutated_names: FxHashSet<&'a str>,
     has_alias_mutation: bool,
 }
@@ -4557,7 +4818,7 @@ impl<'a> Visitor<'a> for EffectVisitor<'a, '_> {
                 }
             }
             Stmt::For(f) => {
-                if !is_name_only_comp_target(&f.target) {
+                if f.is_async || !is_name_only_comp_target(&f.target) {
                     self.has_alias_mutation = true;
                 }
                 collect_target_names(&f.target, &mut |n| {
@@ -4626,7 +4887,7 @@ impl<'a> Visitor<'a> for EffectVisitor<'a, '_> {
             Expr::SetComp(c) => generators_may_mutate(&c.generators),
             Expr::DictComp(c) => generators_may_mutate(&c.generators),
             Expr::Generator(c) => generators_may_mutate(&c.generators),
-            Expr::Subscript(sub) => slice_may_invoke_callable(self.checker, &sub.slice),
+            Expr::Subscript(sub) => slice_may_invoke_callable(self.checker, self.scope, &sub.slice),
             _ => false,
         };
         if mutates {
@@ -4642,7 +4903,9 @@ impl<'a> Visitor<'a> for EffectVisitor<'a, '_> {
             self.mutated_names.insert(name);
         }
         if let Expr::Call(call) = expr
-            && !is_safe_step_helper_call(self.checker, self.scope, call, None)
+            && !is_safe_step_helper_call(self.checker, self.scope, call, None, &|name| {
+                self.tracked.contains(name)
+            })
         {
             self.has_alias_mutation = true;
         }
@@ -4654,10 +4917,12 @@ fn collect_stmt_effects<'a>(
     checker: &Checker<'a>,
     scope: Option<ScopeId>,
     stmt: &'a Stmt,
+    tracked: &FxHashSet<&'a str>,
 ) -> StmtEffects<'a> {
     let mut visitor = EffectVisitor {
         checker,
         scope,
+        tracked,
         mutated_names: FxHashSet::default(),
         has_alias_mutation: false,
     };

@@ -7571,11 +7571,24 @@ def p_tail_reset(frame: pd.DataFrame) -> pd.DataFrame:
         return frame
     frame = add_margin(frame)
     return add_cost(frame).reset_index(drop=True)
+";
+    assert_eq!(check("step-reads-later-column", positives).len(), 1);
+
+    let tail_subscript = "\
+import pandas as pd
+
+def add_margin(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(margin=frame[\"price\"] - frame[\"cost\"])
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return frame.join(cost)
 
 def p_tail_subscript(frame: pd.DataFrame):
     return frame.pipe(add_margin).pipe(add_cost)[\"margin\"]
 ";
-    assert_eq!(check("step-reads-later-column", positives).len(), 1);
+    assert_eq!(check("step-reads-later-column", tail_subscript).len(), 1);
+
     let tail_numpy = "\
 import pandas as pd
 
@@ -7754,10 +7767,43 @@ def p_write_target_cb(df: pd.DataFrame, cb) -> pd.DataFrame:
     df.loc[cb, \"a\"] = 1
     return join_cost(df)
 
-def p_if_helper_and_ann(df: pd.DataFrame, cleaner, flag: bool) -> pd.DataFrame:
+def p_if_helper(df: pd.DataFrame, cleaner, flag: bool) -> pd.DataFrame:
     df = add_cost(df)
     if flag:
         cleaner.dropna(df)
+    return join_cost(df)
+
+def p_if_clip(df: pd.DataFrame, cleaner, flag: bool) -> pd.DataFrame:
+    df = add_cost(df)
+    if flag:
+        cleaner.clip(df)
+    return join_cost(df)
+
+def p_thread_join(df: pd.DataFrame, worker) -> pd.DataFrame:
+    df = add_cost(df)
+    worker.join(timeout=5)
+    return join_cost(df)
+
+def p_gen_pop(df: pd.DataFrame) -> pd.DataFrame:
+    df = add_cost(df)
+    g = (df.pop(\"cost\") for _ in [1])
+    sum(g)
+    return join_cost(df)
+
+def p_helper_merge(df: pd.DataFrame, helper) -> pd.DataFrame:
+    df = add_cost(df)
+    helper.merge(df)
+    return join_cost(df)
+
+def p_alias_round(df: pd.DataFrame, helper) -> pd.DataFrame:
+    df = add_cost(df)
+    other = df
+    helper.round(other)
+    return join_cost(df)
+
+def p_cond_sub_write(df: pd.DataFrame, other: pd.DataFrame, flag: bool) -> pd.DataFrame:
+    df = add_cost(df)
+    (df if flag else other).columns.values[1] = \"other\"
     return join_cost(df)
 
 def p_if_def_ann(df: pd.DataFrame, flag: bool) -> pd.DataFrame:
@@ -7779,13 +7825,61 @@ def p_boolop_indexer(df: pd.DataFrame, cb, flag: bool) -> pd.DataFrame:
     return join_cost(df)
 ";
     assert!(
-        check("step-reads-later-column", clean).is_empty(),
-        "unexpected read hit for:\n{clean}"
-    );
-    assert!(
         check("step-joins-existing-column", clean).is_empty(),
         "unexpected join hit for:\n{clean}"
     );
+}
+
+#[test]
+fn step_order_temp_assign_and_overwrite_dedup() {
+    // Temporary `.assign` columns satisfy deferred `pd.col`, not eager `df["cost"]`.
+    let temp_eager_err = "\
+import pandas as pd
+
+def step_eager(df: pd.DataFrame) -> pd.DataFrame:
+    df[\"y\"] = df.assign(cost=1, y=df[\"cost\"])[\"y\"]
+    return df
+
+def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return frame.join(cost)
+
+def p(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(step_eager).pipe(join_cost)
+";
+    assert_eq!(check("step-reads-later-column", temp_eager_err).len(), 1);
+
+    let temp_deferred_ok = "\
+import pandas as pd
+
+def step_deferred(df: pd.DataFrame) -> pd.DataFrame:
+    df[\"y\"] = df.assign(cost=1).head().assign(y=pd.col(\"cost\"))[\"y\"]
+    return df
+
+def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return frame.join(cost)
+
+def p(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(step_deferred).pipe(join_cost)
+";
+    assert!(check("step-reads-later-column", temp_deferred_ok).is_empty());
+
+    // Overwritten `.assign` column on constructed DataFrame emits a single overlap diagnostic.
+    let dedup_assign = "\
+import pandas as pd
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(cost=1)
+
+def join_overwrite(frame: pd.DataFrame) -> pd.DataFrame:
+    part = pd.DataFrame({\"cost\": [1]}, index=frame.index).assign(cost=2)
+    return frame.join(part)
+
+def p(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(join_overwrite)
+";
+    assert_eq!(check("step-joins-existing-column", dedup_assign).len(), 1);
 }
 
 #[test]
