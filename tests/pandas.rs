@@ -791,3 +791,50 @@ fn apply_text_method() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn assign_drops_alignment() {
+    let rule = "assign-drops-alignment";
+    for (before, after) in [
+        (
+            r#"df["region"] = other["region"].values"#,
+            r#"df["region"] = other["region"]"#,
+        ),
+        (
+            r#"df["a"] = other["b"].to_numpy()"#,
+            r#"df["a"] = other["b"]"#,
+        ),
+        (
+            r#"df["a"] = other["b"].tolist()"#,
+            r#"df["a"] = other["b"]"#,
+        ),
+        (
+            r#"df.loc[:, "a"] = other["b"].values"#,
+            r#"df.loc[:, "a"] = other["b"]"#,
+        ),
+        (
+            r#"out = df.assign(x=1, a=other["b"].to_numpy())"#,
+            r#"out = df.assign(x=1, a=other["b"])"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, "paired with df by position");
+    }
+    assert_manual(
+        rule,
+        "df[\"a\"] = (\n    other[\"b\"]  # sorted\n    .values\n)",
+    );
+    for line in [
+        r#"df["a"] = df["b"].values"#,
+        r#"df["a"] = other["b"].values * 2"#,
+        r#"df["a"] = other["b"].to_numpy(dtype=float)"#,
+        r#"df.loc[mask, "a"] = other["b"].values"#,
+        r#"df["a"] = self.other["b"].values"#,
+        r#"plot(df, a=other["b"].values)"#,
+        r#"df.assign(a=df["b"].values)"#,
+        "a = other[\"b\"].values",
+        // A dict has no index to pair rows with.
+        "out = {}\nout[\"a\"] = other[\"b\"].tolist()",
+    ] {
+        assert_clean(rule, line);
+    }
+}

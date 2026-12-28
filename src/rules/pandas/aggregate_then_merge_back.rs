@@ -7,7 +7,7 @@ use ruff_text_size::{TextRange, TextSize};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{Rewrite, receiver_source, report_rewrite};
+use super::{Rewrite, method_without_arguments, receiver_source, report_rewrite};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/aggregate-then-merge-back",
@@ -195,18 +195,6 @@ fn named_aggregate(expr: &Expr) -> Option<(&Expr, &str)> {
         return None;
     };
     Some((&attr.value, name.value.to_str()))
-}
-
-fn method_without_arguments(expr: &Expr) -> Option<(&Expr, &str)> {
-    let Expr::Call(call) = expr else {
-        return None;
-    };
-    let Expr::Attribute(attr) = call.func.as_ref() else {
-        return None;
-    };
-    call.arguments
-        .is_empty()
-        .then_some((attr.value.as_ref(), attr.attr.as_str()))
 }
 
 fn is_label_or_labels(expr: &Expr) -> bool {

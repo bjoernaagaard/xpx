@@ -14,15 +14,20 @@ pub mod apply_parse_date;
 pub mod apply_pd_series;
 pub mod apply_recomputes_aggregate;
 pub mod apply_text_method;
+pub mod assign_drops_alignment;
 
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::helpers::any_over_expr;
+use ruff_python_ast::helpers::{any_over_expr, map_subscript};
+use ruff_python_ast::identifier::Identifier;
 use ruff_python_ast::name::QualifiedName;
 use ruff_python_ast::token::{TokenKind, parenthesized_range};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
-    Arguments, CmpOp, Expr, ExprAttribute, ExprCall, ExprLambda, ModModule, Operator, Stmt, UnaryOp,
+    AnyNodeRef, Arguments, CmpOp, Expr, ExprAttribute, ExprCall, ExprLambda, ModModule, Operator,
+    Stmt, UnaryOp,
 };
+use ruff_python_semantic::analyze::typing;
+use ruff_python_semantic::{Binding, BindingKind};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
@@ -46,6 +51,7 @@ pub const RULES: &[&RuleMeta] = &[
     &apply_pd_series::RULE,
     &apply_recomputes_aggregate::RULE,
     &apply_text_method::RULE,
+    &assign_drops_alignment::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -57,7 +63,11 @@ pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 
 #[inline]
-pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
+pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if matches!(expr, Expr::Attribute(_) | Expr::Call(_)) {
+        assign_drops_alignment::check(checker, expr);
+    }
+}
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
@@ -312,6 +322,110 @@ pub fn can_write_receiver(receiver: &Expr, uses: usize) -> bool {
     uses == 1 || (uses > 1 && is_repeatable_receiver(receiver))
 }
 
+/// Split `receiver.method(arguments)`.
+pub fn method_call(expr: &Expr) -> Option<(&ExprAttribute, &Arguments)> {
+    let Expr::Call(call) = expr else {
+        return None;
+    };
+    let Expr::Attribute(attr) = call.func.as_ref() else {
+        return None;
+    };
+    Some((attr, &call.arguments))
+}
+
+/// Split `receiver.method()` into the receiver and the method name.
+pub fn method_without_arguments(expr: &Expr) -> Option<(&Expr, &str)> {
+    let (attr, arguments) = method_call(expr)?;
+    arguments
+        .is_empty()
+        .then_some((attr.value.as_ref(), attr.attr.as_str()))
+}
+
+/// Split `value[index]`. `value[a, b]` has two indexes, so it gives `None`.
+pub fn single_index(expr: &Expr) -> Option<(&Expr, &Expr)> {
+    let Expr::Subscript(subscript) = expr else {
+        return None;
+    };
+    let has_many = matches!(
+        subscript.slice.as_ref(),
+        Expr::Tuple(tuple) if !tuple.parenthesized
+    );
+    (!has_many).then_some((subscript.value.as_ref(), subscript.slice.as_ref()))
+}
+
+/// Returns `true` for a name that the file shows holds a dict: every binding in the scope that
+/// owns it is a dict value or has a dict annotation.
+pub fn is_dict_name(checker: &Checker<'_>, expr: &Expr) -> bool {
+    let semantic = checker.semantic();
+    let Expr::Name(name) = expr else {
+        return false;
+    };
+    let Some(binding) = semantic.resolve_name(name).map(|id| semantic.binding(id)) else {
+        return false;
+    };
+    semantic.scopes[binding.scope]
+        .get_all(name.id.as_str())
+        .map(|id| semantic.binding(id))
+        .filter(|binding| !matches!(binding.kind, BindingKind::Annotation))
+        .all(|binding| typing::is_dict(binding, semantic) || is_mapping(checker, binding))
+}
+
+/// `defaultdict`, `OrderedDict` and the abstract mappings, which `typing::is_dict` does not know.
+fn is_mapping(checker: &Checker<'_>, binding: &Binding<'_>) -> bool {
+    let semantic = checker.semantic();
+    let names_mapping = |expr: &Expr| {
+        semantic
+            .resolve_qualified_name(map_subscript(expr))
+            .is_some_and(|name| {
+                matches!(
+                    name.segments(),
+                    [
+                        "collections" | "typing",
+                        "defaultdict"
+                            | "DefaultDict"
+                            | "OrderedDict"
+                            | "Mapping"
+                            | "MutableMapping"
+                    ] | ["collections", "abc", "Mapping" | "MutableMapping"]
+                )
+            })
+    };
+    match (&binding.kind, binding.statement(semantic)) {
+        (BindingKind::Assignment, Some(Stmt::Assign(assign))) => {
+            matches!(assign.targets.as_slice(), [Expr::Name(_)])
+                && matches!(assign.value.as_ref(), Expr::Call(call) if names_mapping(&call.func))
+        }
+        (BindingKind::Assignment, Some(Stmt::AnnAssign(assign))) => {
+            names_mapping(&assign.annotation)
+        }
+        (BindingKind::Argument, Some(Stmt::FunctionDef(function))) => function
+            .parameters
+            .iter_non_variadic_params()
+            .find(|parameter| parameter.identifier() == binding.range)
+            .and_then(|parameter| parameter.annotation())
+            .is_some_and(names_mapping),
+        _ => false,
+    }
+}
+
+/// An unsafe fix that writes `text` in place of `range`, unless that would drop a comment.
+pub fn replacement(checker: &Checker<'_>, range: TextRange, text: String) -> Option<Fix> {
+    (!has_comment(checker, range)).then(|| Fix::unsafe_edit(Edit::range_replacement(text, range)))
+}
+
+/// An unsafe fix that deletes `range`, unless that would drop a comment.
+pub fn deletion(checker: &Checker<'_>, range: TextRange) -> Option<Fix> {
+    (!has_comment(checker, range)).then(|| Fix::unsafe_edit(Edit::range_deletion(range)))
+}
+
+pub fn has_comment(checker: &Checker<'_>, range: TextRange) -> bool {
+    checker
+        .tokens()
+        .in_range(range)
+        .iter()
+        .any(|token| token.kind() == TokenKind::Comment)
+}
+
 /// Source of `call`'s receiver, including its parentheses.
 pub fn receiver_source<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> &'a str {
     checker.slice(receiver_range(checker, call))
@@ -319,12 +433,19 @@ pub fn receiver_source<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> &'a str
 
 fn receiver_range(checker: &Checker<'_>, call: &ExprCall) -> TextRange {
     match call.func.as_ref() {
-        Expr::Attribute(attr) => {
-            parenthesized_range(attr.value.as_ref().into(), attr.into(), checker.tokens())
-                .unwrap_or_else(|| attr.value.range())
-        }
+        Expr::Attribute(attr) => value_range(checker, attr),
         func => func.range(),
     }
+}
+
+/// Range of `value` in `value.attribute`, including its parentheses.
+pub fn value_range(checker: &Checker<'_>, attr: &ExprAttribute) -> TextRange {
+    range_in_parent(checker, &attr.value, attr.into())
+}
+
+/// Range of `expr`, including the parentheses that it has inside `parent`.
+pub fn range_in_parent(checker: &Checker<'_>, expr: &Expr, parent: AnyNodeRef<'_>) -> TextRange {
+    parenthesized_range(expr.into(), parent, checker.tokens()).unwrap_or_else(|| expr.range())
 }
 
 /// Report `call` with an unsafe fix that replaces it.
@@ -339,17 +460,14 @@ pub fn report_rewrite(
     rewrite: Option<Rewrite>,
 ) {
     let replaced = TextRange::new(receiver_range(checker, call).end(), call.end());
-    let drops_comment = checker
-        .tokens()
-        .in_range(replaced)
-        .iter()
-        .any(|token| token.kind() == TokenKind::Comment);
-    let fix = rewrite.filter(|_| !drops_comment).map(|rewrite| {
-        Fix::unsafe_edits(
-            Edit::range_replacement(rewrite.text, call.range()),
-            rewrite.import,
-        )
-    });
+    let fix = rewrite
+        .filter(|_| !has_comment(checker, replaced))
+        .map(|rewrite| {
+            Fix::unsafe_edits(
+                Edit::range_replacement(rewrite.text, call.range()),
+                rewrite.import,
+            )
+        });
     checker.report_full(rule, rule.severity, call.range(), message, fix);
 }
 
