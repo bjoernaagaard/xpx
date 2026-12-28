@@ -151,3 +151,36 @@ fn comprehension_two_fors() {
         .contains("k,v = line.split(")
     );
 }
+
+#[test]
+fn counting_loop_without_counter() {
+    let rule = "counting-loop-without-counter";
+    let before = "def word_counts(words: list[str]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for word in words:
+        counts[word] = counts.get(word, 0) + 1
+    return counts";
+    let after = "from collections import Counter
+
+
+def word_counts(words: list[str]) -> Counter[str]:
+    return Counter(words)";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+
+    let output = fixed(rule, before);
+    assert!(output.starts_with("from collections import Counter"));
+    assert!(output.contains("counts = Counter(iter(words))"));
+    let separate =
+        "def f(xs):\n    d = dict()\n    log(xs)\n    for x in xs:\n        d[x] = d.get(x, 0) + 1";
+    let result = xpx::check_source(separate, Path::new("example.py"), &rules(rule));
+    assert_eq!(result.diagnostics.len(), 1);
+    assert!(result.diagnostics[0].fix.is_none());
+    assert_eq!(
+        marked(
+            rule,
+            "def f(d,xs):\n    for x in xs:\n        d[x] = d.get(x, 0) + 1"
+        ),
+        [""; 0]
+    );
+}

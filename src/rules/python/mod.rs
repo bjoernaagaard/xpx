@@ -3,6 +3,7 @@ pub mod comprehension_among_arguments;
 pub mod comprehension_merges_dicts;
 pub mod comprehension_multi_line;
 pub mod comprehension_two_fors;
+pub mod counting_loop_without_counter;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use std::fmt::Write;
@@ -19,6 +20,7 @@ pub const RULES: &[&RuleMeta] = &[
     &comprehension_merges_dicts::RULE,
     &comprehension_multi_line::RULE,
     &comprehension_two_fors::RULE,
+    &counting_loop_without_counter::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -38,7 +40,14 @@ pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
 }
 
 #[inline]
-pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
+pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    match stmt {
+        Stmt::For(loop_stmt) if checker.is_rule_enabled(&counting_loop_without_counter::RULE) => {
+            counting_loop_without_counter::check(checker, loop_stmt);
+        }
+        _ => {}
+    }
+}
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
@@ -254,4 +263,29 @@ fn can_extend(generators: &[Comprehension], value: &Expr) -> bool {
     !last.is_async
         && last.ifs.is_empty()
         && matches!((&last.target,value),(Expr::Name(a),Expr::Name(b)) if a.id==b.id)
+}
+
+fn current_suite<'a>(
+    checker: &Checker<'a>,
+) -> Option<ruff_python_ast::traversal::EnclosingSuite<'a>> {
+    let sem = checker.semantic();
+    let stmt = sem.current_statement();
+    if let Some(parent) = sem.current_statement_parent() {
+        ruff_python_ast::traversal::suite(stmt, parent)
+    } else {
+        ruff_python_ast::traversal::EnclosingSuite::new(checker.module_body(), stmt.into())
+    }
+}
+
+fn assignment(stmt: &Stmt) -> Option<(&str, &Expr)> {
+    let (target, value) = match stmt {
+        Stmt::Assign(a) if a.targets.len() == 1 => (&a.targets[0], a.value.as_ref()),
+        Stmt::AnnAssign(a) => (a.target.as_ref(), a.value.as_deref()?),
+        _ => return None,
+    };
+    Some((&target.as_name_expr()?.id, value))
+}
+
+fn integer(expr: &Expr, expected: u8) -> bool {
+    matches!(expr,Expr::NumberLiteral(n) if matches!(&n.value,ruff_python_ast::Number::Int(i) if i.as_u8()==Some(expected)))
 }
