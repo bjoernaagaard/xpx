@@ -1,0 +1,54 @@
+use std::path::Path;
+use xpx::diagnostic::{Diagnostic, apply_fixes};
+use xpx::registry::RuleSet;
+
+fn check(rule: &str, source: &str) -> Vec<Diagnostic> {
+    let rules = RuleSet::from_selectors(&[format!("numpy/{rule}")], &[]).unwrap();
+    let result = xpx::check_source(source, Path::new("example.py"), &rules);
+    assert!(result.syntax_error.is_none(), "{:?}", result.syntax_error);
+    result.diagnostics
+}
+
+fn rewrite(rule: &str, before: &str, after: &str) {
+    let source = format!("import numpy as np\n{before}\n");
+    let diagnostics = check(rule, &source);
+    assert_eq!(diagnostics.len(), 1, "{source}");
+    let (fixed, count) = apply_fixes(&source, &diagnostics, true);
+    assert_eq!(count, 1);
+    assert_eq!(fixed, format!("import numpy as np\n{after}\n"));
+    assert!(check(rule, &fixed).is_empty());
+}
+
+#[test]
+fn almost_equal_assert() {
+    let rule = "almost-equal-assert";
+    rewrite(
+        rule,
+        "np.testing.assert_array_almost_equal(result, expected, decimal=4)",
+        "np.testing.assert_allclose(result, expected, rtol=0, atol=1.5e-4)",
+    );
+    let source = "from numpy.testing import assert_approx_equal, assert_allclose\nassert_approx_equal(a,b)\nassert_approx_equal(a,b, significant=4)\nif False:\n    from numpy import *\n";
+    let diagnostics = check(rule, source);
+    assert_eq!(diagnostics.len(), 2);
+    assert!(
+        apply_fixes(source, &diagnostics, true)
+            .0
+            .contains("assert_allclose(a, b, rtol=1e-6)")
+    );
+    assert!(diagnostics[1].fix.is_none());
+    assert!(
+        check(
+            rule,
+            "import numpy as np\nfrom other import *\nnp.testing.assert_almost_equal(a,b)"
+        )
+        .is_empty()
+    );
+    assert!(
+        check(
+            rule,
+            "from numpy.testing import assert_almost_equal\nassert_almost_equal(a,b)"
+        )[0]
+        .fix
+        .is_none()
+    );
+}

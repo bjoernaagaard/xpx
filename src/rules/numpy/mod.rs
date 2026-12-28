@@ -1,9 +1,14 @@
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+pub mod almost_equal_assert;
+use ruff_python_ast::{
+    Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
+};
+use ruff_python_semantic::Imported;
+use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[];
+pub const RULES: &[&RuleMeta] = &[&almost_equal_assert::RULE];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -16,8 +21,81 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 #[inline]
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
-#[inline]
-pub fn check_call<'a>(_checker: &mut Checker<'a>, _call: &'a ExprCall) {}
+pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    let name = match call.func.as_ref() {
+        Expr::Name(n) => n.id.as_str(),
+        Expr::Attribute(a) => a.attr.as_str(),
+        _ => return,
+    };
+    if matches!(
+        name,
+        "assert_almost_equal" | "assert_array_almost_equal" | "assert_approx_equal"
+    ) && checker.is_rule_enabled(&almost_equal_assert::RULE)
+    {
+        almost_equal_assert::check(checker, call, name);
+    }
+}
 
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
+
+// The semantic model records even unreachable wildcard imports. Only relax the
+// star guard when every module-level star must be in an unconditional dead branch.
+fn dead_stars_only(checker: &Checker<'_>) -> bool {
+    checker.semantic().global_scope().uses_star_imports()
+        && checker.module_body().iter().all(|stmt| match stmt {
+            Stmt::ImportFrom(import) => !import.names.iter().any(|a| a.name.as_str() == "*"),
+            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => true,
+            Stmt::If(branch) => {
+                matches!(&*branch.test, Expr::BooleanLiteral(b) if !b.value)
+                    && branch.elif_else_clauses.is_empty()
+            }
+            _ => !is_compound_statement(stmt),
+        })
+}
+
+fn resolves_to(checker: &Checker<'_>, expr: &Expr, module: &str) -> bool {
+    if checker.resolves_unambiguously_to_module(expr, module) {
+        return true;
+    }
+    let semantic = checker.semantic();
+    let mut head = expr;
+    while let Expr::Attribute(a) = head {
+        head = &a.value;
+    }
+    let Expr::Name(name) = head else {
+        return false;
+    };
+    let Some(id) = semantic.resolve_name(name) else {
+        return false;
+    };
+    let scope = semantic.global_scope();
+    scope.get(name.id.as_str()) == Some(id)
+        && scope.get_all(name.id.as_str()).all(|bid| {
+            semantic.rebinding_scopes(bid).is_none()
+                && semantic.binding(bid).as_any_import().is_some_and(|import| {
+                    import.qualified_name().segments().first() == Some(&module)
+                })
+        })
+        && dead_stars_only(checker)
+}
+
+fn imported_as(checker: &Checker<'_>, name: &str, path: &[&str]) -> bool {
+    let semantic = checker.semantic();
+    let Some(id) = semantic.lookup_symbol(name).binding_id() else {
+        return false;
+    };
+    let scope = &semantic.scopes[semantic.binding(id).scope];
+    (!scope.uses_star_imports() || dead_stars_only(checker))
+        && scope.get_all(name).all(|bid| {
+            semantic.rebinding_scopes(bid).is_none()
+                && semantic
+                    .binding(bid)
+                    .as_any_import()
+                    .is_some_and(|import| import.qualified_name().segments() == path)
+        })
+}
+
+fn has_comment(checker: &Checker<'_>, node: impl Ranged) -> bool {
+    checker.indexer().comment_ranges().intersects(node.range())
+}
