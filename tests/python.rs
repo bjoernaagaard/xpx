@@ -820,10 +820,9 @@ fn multi_line_call_argument() {
         fixed(rule, "def f(x):\n    return save(build(\n        x))"),
         "def f(x):\n    build_result = build(\n        x)\n    return save(build_result)"
     );
-    assert!(
-        fixed(rule, "def f(x):\n    out.append(row=build(\n        x))")
-            .contains("out.append(row=row)")
-    );
+    let kw_src = "def f(x):\n    out.append(row=build(\n        x))";
+    assert_eq!(marked(rule, kw_src), [""; 0]);
+    assert_eq!(fixed(rule, kw_src), kw_src);
     for src in [
         "def f():\n    get().add(load(\n        x))",
         "def f():\n    save(earlier(), load(\n        x))",
@@ -833,7 +832,24 @@ fn multi_line_call_argument() {
         assert_eq!(result.diagnostics.len(), 1);
         assert!(result.diagnostics[0].fix.is_none());
     }
-    assert_eq!(marked(rule, "outer(inner())\nfactory(\n  x)()"), [""; 0]);
+    for reported in [
+        "f(g(\n    1,\n))",
+        "f(g(\n    1,\n)(2))",
+        "f(g(1).h(\n    2,\n))",
+    ] {
+        assert_eq!(marked(rule, reported).len(), 1, "{reported}");
+    }
+    assert_eq!(marked(rule, "f(g(\n    h(\n        1,\n    )\n))").len(), 2);
+    for silent in [
+        "outer(inner())\nfactory(\n  x)()",
+        "f(x=g(\n    1,\n))",
+        "f(*g(\n    1,\n))",
+        "f(**g(\n    1,\n))",
+        "f((g(\n    1,\n)))",
+        "f(1 + g(\n    1,\n))",
+    ] {
+        assert_eq!(marked(rule, silent), [""; 0], "{silent}");
+    }
 }
 
 #[test]
