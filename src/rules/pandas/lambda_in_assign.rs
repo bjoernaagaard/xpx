@@ -74,7 +74,7 @@ fn check_value<'a>(checker: &mut Checker<'a>, value: &'a Expr, proven_receiver: 
         "pd.col names a column without a lambda, so the expression reads as what it computes. \
          Write {text}, which gave an equal frame."
     );
-    let min_pandas = if proven_receiver && !in_try_statement(checker) {
+    let min_pandas = if proven_receiver && !in_exception_handler(checker) {
         safe_pd_col_floor(&lambda.body, frame)
     } else {
         None
@@ -91,13 +91,14 @@ fn check_value<'a>(checker: &mut Checker<'a>, value: &'a Expr, proven_receiver: 
     checker.report_full(&RULE, RULE.severity, lambda.range(), message, fix);
 }
 
-/// Returns `true` when the current expression is inside a `try` statement, where catching
-/// `KeyError` distinguishes `d["missing"]` (`KeyError`) from `pd.col("missing")` (`ValueError`).
-fn in_try_statement(checker: &Checker<'_>) -> bool {
+/// Returns `true` when the current expression is inside a `try` or `with` statement, where
+/// `except KeyError`, `contextlib.suppress(KeyError)`, or `assertRaises(KeyError)` distinguishes
+/// `d["missing"]` (`KeyError`) from `pd.col("missing")` (`ValueError`).
+fn in_exception_handler(checker: &Checker<'_>) -> bool {
     checker
         .semantic()
         .current_statements()
-        .any(|stmt| matches!(stmt, Stmt::Try(_)))
+        .any(|stmt| matches!(stmt, Stmt::Try(_) | Stmt::With(_)))
 }
 
 /// Returns `true` when `expr` is proven to be a `pandas.DataFrame` (never a `Series`, `Index`,

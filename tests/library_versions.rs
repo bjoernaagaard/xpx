@@ -51,15 +51,17 @@ try:
     df.assign(m=lambda d: d['a'] + d['optional'])
 except KeyError:
     pass
+with suppress(KeyError):
+    df.assign(n=lambda d: d['optional'])
 pd.read_json('x.json', typ='series')[lambda d: d['a'] > 0]
-unknown_frame.assign(n=lambda d: d['a'] * 2)
+unknown_frame.assign(o=lambda d: d['a'] * 2)
 ";
     let rule = "pandas/lambda-in-assign";
 
-    // Table of (optional config, expected Safe indices among the 14 expressions above):
+    // Table of (optional config, expected Safe indices among the 15 expressions above):
     // 0: `d['a'] * 2` (3.0), 1: `-d['a']` (3.0.1), 2: `d['a'] ** 2` (3.0.2);
-    // 3..14 stay Unsafe (captured vars, `'%s' % ...`, scalar-left `Expression._with_op`
-    // reductions and `@`, dunder attributes, `**` unpacking, `try`/`except KeyError`,
+    // 3..15 stay Unsafe (captured vars, `'%s' % ...`, scalar-left `Expression._with_op`
+    // reductions and `@`, dunder attributes, `**` unpacking, `try`/`with` exception contexts,
     // `read_json(typ='series')`, and unverified receivers).
     for (spec, expected_safe) in [
         (None, &[][..]),
@@ -71,7 +73,7 @@ unknown_frame.assign(n=lambda d: d['a'] * 2)
             config_from_toml(&format!("[library-versions]\npandas = \"{s}\"\n"))
         });
         let got = fix_applicabilities(rule, src, &cfg);
-        assert_eq!(got.len(), 14);
+        assert_eq!(got.len(), 15);
         let safe_indices: Vec<usize> = got
             .iter()
             .enumerate()
@@ -613,6 +615,19 @@ print(ordering)
         fix_applicabilities(
             "linearmodels/deprecated-in-linearmodels",
             lm_rebind,
+            &config_from_toml("[library-versions]\nlinearmodels = \">=5.0\"\n")
+        ),
+        vec![Applicability::Unsafe]
+    );
+    let lm_class = "\
+class Holder:
+    from linearmodels.__future__ import ordering
+print(Holder.ordering)
+";
+    assert_eq!(
+        fix_applicabilities(
+            "linearmodels/deprecated-in-linearmodels",
+            lm_class,
             &config_from_toml("[library-versions]\nlinearmodels = \">=5.0\"\n")
         ),
         vec![Applicability::Unsafe]
