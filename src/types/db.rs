@@ -644,9 +644,11 @@ where
     })
 }
 
-/// Persists `contents` via a same-directory temporary file and atomic `rename`, preserving
-/// existing permissions so a partial or failed write (e.g., `EFBIG` / `ENOSPC`) never truncates
-/// or corrupts the original target file on disk.
+/// Persists `contents` via a same-directory temporary file (created `0600` on Unix before any
+/// bytes are written) and atomic `rename`, preserving existing permissions and refusing read-only
+/// targets so a partial or failed write (e.g., `EFBIG` / `ENOSPC`) never truncates or corrupts
+/// the original file on disk. Note: atomic replace-by-rename breaks existing hard links, matching
+/// standard editor/formatter semantics.
 fn write_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -657,6 +659,15 @@ fn write_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
         )
     })?;
     let existing_perms = fs::metadata(path).ok().map(|meta| meta.permissions());
+    if existing_perms
+        .as_ref()
+        .is_some_and(fs::Permissions::readonly)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to overwrite read-only file",
+        ));
+    }
     let pid = std::process::id();
 
     let (tmp_path, mut tmp_file) = create_unique_temp_file(parent, pid, &TMP_COUNTER)?;
@@ -693,11 +704,14 @@ fn create_unique_temp_file(
     for _ in 0..64 {
         let seq = counter.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".xpx-fix-tmp-{pid}-{seq}"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 last_err = Some(err);

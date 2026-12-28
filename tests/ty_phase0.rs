@@ -2257,17 +2257,39 @@ fn round4_atomic_fix_write_and_rebinding_regressions() {
         let mode = fs::metadata(&target).expect("meta").permissions().mode() & 0o777;
         assert_eq!(mode, 0o640, "atomic write must preserve file permissions");
 
-        // Make parent directory read-only so creating the same-directory temp file fails;
-        // the original file MUST stay intact and no temp file may remain.
+        // Make parent directory read-only so creating the same-directory temp file fails
+        // (skipped when running as root where mode 0o555 still permits directory writes).
         fs::set_permissions(ws.path(), fs::Permissions::from_mode(0o555)).expect("chmod ro");
-        let err = apply_fix_loop_with_db(&mut db, &target, 2, |_, _| Some("x = 3\n".to_string()));
-        fs::set_permissions(ws.path(), fs::Permissions::from_mode(0o755)).expect("chmod rw");
-        assert!(err.is_err(), "write in read-only directory must fail");
-        assert_eq!(
-            fs::read_to_string(&target).expect("intact"),
-            "x = 2\n",
-            "failed atomic write must not truncate or alter original file"
-        );
+        let probe = ws.path().join(".root-probe");
+        let dir_is_enforced_ro = fs::write(&probe, "").is_err();
+        let _ = fs::remove_file(&probe);
+        if dir_is_enforced_ro {
+            let err =
+                apply_fix_loop_with_db(&mut db, &target, 2, |_, _| Some("x = 3\n".to_string()));
+            fs::set_permissions(ws.path(), fs::Permissions::from_mode(0o755)).expect("chmod rw");
+            assert!(err.is_err(), "write in read-only directory must fail");
+            assert_eq!(
+                fs::read_to_string(&target).expect("intact"),
+                "x = 2\n",
+                "failed atomic write must not truncate or alter original file"
+            );
+            let stray_tmps: Vec<_> = fs::read_dir(ws.path())
+                .expect("read_dir")
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".xpx-fix-tmp-"))
+                .collect();
+            assert_eq!(stray_tmps.len(), 0, "no temp files may remain");
+        } else {
+            fs::set_permissions(ws.path(), fs::Permissions::from_mode(0o755)).expect("chmod rw");
+        }
+
+        // Read-only target file MUST be refused even in a writable directory.
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+        let ro_err =
+            apply_fix_loop_with_db(&mut db, &target, 2, |_, _| Some("x = 4\n".to_string()));
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+        assert!(ro_err.is_err(), "atomic write must refuse read-only target");
+        assert_eq!(fs::read_to_string(&target).expect("ro intact"), "x = 2\n");
     }
 
     // 2. Extended rebinding, pattern-capture, exception-handler, and nested-refit invalidations.
@@ -2336,4 +2358,23 @@ def cases(train, other):
             "{var_name} rebinding/capture/refit must invalidate prior fit"
         );
     }
+}
+
+#[test]
+fn relative_symbol_import_walk_status_completeness() {
+    let ws_rel = TempWorkspace::new("r5_rel_status");
+    ws_rel.write("pkg/__init__.py", "PKG_CONST = 1\n");
+    ws_rel.write("pkg/settings.py", "FLAG = True\n");
+    let ok_rel = ws_rel.write(
+        "pkg/ok.py",
+        "from .settings import FLAG\nfrom . import PKG_CONST\n_ = (FLAG, PKG_CONST)\n",
+    );
+    let bad_rel = ws_rel.write("pkg/bad.py", "from .missing_mod import x\n_ = x\n");
+    let db_rel = offline_db(ws_rel.path());
+    let l_ok = db_rel.load_target_file(&ok_rel, false).expect("ok");
+    let eff_ok = collect_imported_side_effects(&db_rel, l_ok.program_file);
+    assert_eq!(eff_ok.status, xpx::types::ImportWalkStatus::Complete);
+    let l_bad = db_rel.load_target_file(&bad_rel, false).expect("bad");
+    let eff_bad = collect_imported_side_effects(&db_rel, l_bad.program_file);
+    assert_eq!(eff_bad.status, xpx::types::ImportWalkStatus::Incomplete);
 }

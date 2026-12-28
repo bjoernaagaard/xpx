@@ -48,6 +48,12 @@ pub struct ImportedSideEffects {
     pub status: ImportWalkStatus,
 }
 
+struct ImportTarget {
+    module: Option<String>,
+    level: u32,
+    required: bool,
+}
+
 #[derive(Default)]
 struct ModuleAliases {
     pio: BTreeSet<String>,
@@ -112,7 +118,7 @@ pub fn collect_imported_side_effects(
         }
 
         let mut aliases = ModuleAliases::default();
-        let mut import_targets: Vec<(Option<String>, u32)> = Vec::new();
+        let mut import_targets: Vec<ImportTarget> = Vec::new();
         collect_stmts_imports_and_effects(
             &parsed_ref.syntax().body,
             &mut aliases,
@@ -121,20 +127,20 @@ pub fn collect_imported_side_effects(
         );
 
         let importing_file = current_pf.as_importing_file(db);
-        for (mod_name_str, level) in import_targets {
+        for target in import_targets {
             let Ok(mod_name) = ModuleName::from_identifier_parts(
                 db,
                 importing_file,
-                mod_name_str.as_deref(),
-                level,
+                target.module.as_deref(),
+                target.level,
             ) else {
-                if level > 0 {
+                if target.level > 0 && target.required {
                     effects.status = ImportWalkStatus::Incomplete;
                 }
                 continue;
             };
             let Some(resolved) = resolve_real_module(db, importing_file, &mod_name) else {
-                if level > 0 {
+                if target.level > 0 && target.required {
                     effects.status = ImportWalkStatus::Incomplete;
                 }
                 continue;
@@ -203,7 +209,7 @@ fn enqueue_ancestor_packages(
 fn collect_stmts_imports_and_effects(
     stmts: &[ast::Stmt],
     aliases: &mut ModuleAliases,
-    import_targets: &mut Vec<(Option<String>, u32)>,
+    import_targets: &mut Vec<ImportTarget>,
     effects: &mut ImportedSideEffects,
 ) {
     for stmt in stmts {
@@ -349,7 +355,7 @@ fn is_type_checking_guard(test: &ast::Expr) -> bool {
 fn record_import_stmt(
     imp: &ast::StmtImport,
     aliases: &mut ModuleAliases,
-    import_targets: &mut Vec<(Option<String>, u32)>,
+    import_targets: &mut Vec<ImportTarget>,
 ) {
     for alias in &imp.names {
         let target = alias.name.as_str();
@@ -372,7 +378,11 @@ fn record_import_stmt(
                 aliases.pd.insert(local.to_string());
             }
             _ => {
-                import_targets.push((Some(target.to_string()), 0));
+                import_targets.push(ImportTarget {
+                    module: Some(target.to_string()),
+                    level: 0,
+                    required: false,
+                });
             }
         }
     }
@@ -381,7 +391,7 @@ fn record_import_stmt(
 fn record_import_from_stmt(
     imp: &ast::StmtImportFrom,
     aliases: &mut ModuleAliases,
-    import_targets: &mut Vec<(Option<String>, u32)>,
+    import_targets: &mut Vec<ImportTarget>,
 ) {
     let module_str = imp.module.as_ref().map(|m| m.as_str().to_string());
     match module_str.as_deref() {
@@ -415,10 +425,16 @@ fn record_import_from_stmt(
             }
         }
         _ => {
-            if module_str.is_some() {
-                import_targets.push((module_str.clone(), imp.level));
+            if module_str.is_some() || imp.level > 0 {
+                import_targets.push(ImportTarget {
+                    module: module_str.clone(),
+                    level: imp.level,
+                    required: true,
+                });
             }
-            // Also queue candidate submodules for `from . import theme` and `from pkg import theme`.
+            // Speculatively queue candidate submodules for `from . import theme` and
+            // `from pkg import theme`; these are optional because `alias.name` may be an
+            // ordinary symbol rather than a submodule.
             for alias in &imp.names {
                 if alias.name.as_str() == "*" {
                     continue;
@@ -427,7 +443,11 @@ fn record_import_from_stmt(
                     Some(base) => format!("{base}.{}", alias.name.as_str()),
                     None => alias.name.as_str().to_string(),
                 };
-                import_targets.push((Some(candidate), imp.level));
+                import_targets.push(ImportTarget {
+                    module: Some(candidate),
+                    level: imp.level,
+                    required: false,
+                });
             }
         }
     }
