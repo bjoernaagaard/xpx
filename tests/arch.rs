@@ -415,3 +415,78 @@ fn analytic_forecast_reads_vol_and_power() {
     let expected = "with pytest.raises(ValueError):\n    res.forecast(horizon=5)";
     assert_eq!(count(egarch, expected), 0);
 }
+
+#[test]
+fn rejected_numbers_are_rewritten() {
+    let source = "\
+from arch import arch_model
+from arch.bootstrap import IIDBootstrap
+from arch.unitroot import ADF
+test = ADF(prices, lags=5.0)
+model = arch_model(returns, vol=\"ngarch\")
+interval = IIDBootstrap(returns, seed=0).conf_int(np.mean, reps=1000, size=95)
+";
+    let output = fixed("arch-rejected-number", source);
+    assert!(output.contains("ADF(prices, lags=5)\n"));
+    assert!(output.contains("arch_model(returns, vol=\"ngarch\", o=1)\n"));
+    assert!(output.contains(".conf_int(np.mean, reps=1000, size=0.95)\n"));
+}
+
+#[test]
+fn each_counted_keyword_is_read_where_arch_checks_it() {
+    let rule = "arch-rejected-number";
+    let header = "\
+from arch import arch_model
+from arch.bootstrap import SPA
+from arch.univariate import ARCH, ARX, FIGARCH, GARCH
+from arch.unitroot import DFGLS, KPSS
+import pytest
+res = arch_model(y).fit()
+";
+    let check = |line: &str| applicabilities(rule, &format!("{header}{line}\n"));
+    let unsafe_fix = [Some(Applicability::Unsafe)];
+    let no_fix = [None];
+    for line in [
+        "FIGARCH(p=1.)",
+        "ARX(y, lags=2.0)",
+        "DFGLS(y, max_lags=1_0.0)",
+        "arch_model(y, vol='aparch', o=01.0)",
+        "SPA(b, m, reps=100.0)",
+        "anything.apply(f, reps=10.0)",
+        "res.hedgehog_plot(horizon=2.0)",
+        "res.forecast(method='simulation', simulations=100.0)",
+    ] {
+        assert_eq!(check(line), unsafe_fix, "{line}");
+    }
+    for line in [
+        "GARCH(q=1.5)",
+        "KPSS(y, lags=1e1)",
+        "SPA(b, m, reps=2.5)",
+        "res.forecast(horizon=2.5)",
+        "bs.conf_int(f, size=1)",
+        "bs.conf_int(f, size=90.0)",
+        "bs.conf_int(f, size=100)",
+        "arch_model(y, vol='NGARCH', o=0)",
+    ] {
+        assert_eq!(check(line), no_fix, "{line}");
+    }
+    for line in [
+        "ARCH(p=1, o=1.0)",
+        "KPSS(y, max_lags=1.0)",
+        "arch_model(y, vol='harch', p=1.0)",
+        "arch_model(y, vol=vol, p=1.0)",
+        "arch_model(y, p=1.0, **options)",
+        "arch_model(y, x, 'ar', 1, 'arch', o=1.0)",
+        "arch_model(y, vol='ngarch', o=order)",
+        "arch_model(y, vol='ngarch', **options)",
+        "other.forecast(horizon=2.0)",
+        "bs.conf_int(f, size=0.95)",
+        "bs.conf_int(f, size=0)",
+        "with pytest.raises(TypeError):\n    GARCH(p=1.0)",
+        "with pytest.raises(ValueError):\n    arch_model(y, vol='ngarch')",
+    ] {
+        assert_eq!(check(line), [], "{line}");
+    }
+    let source = format!("{header}arch_model(y, vol='aparch', o=01.0)\n");
+    assert!(fixed(rule, &source).ends_with("arch_model(y, vol='aparch', o=1)\n"));
+}

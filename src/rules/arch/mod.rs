@@ -1,4 +1,5 @@
 pub mod analytic_forecast_horizon;
+pub mod arch_rejected_number;
 pub mod fit_output_in_loop;
 pub mod forecast_per_origin;
 pub mod opt_bandwidth_as_bandwidth;
@@ -19,6 +20,7 @@ use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
     &analytic_forecast_horizon::RULE,
+    &arch_rejected_number::RULE,
     &fit_output_in_loop::RULE,
     &forecast_per_origin::RULE,
     &opt_bandwidth_as_bandwidth::RULE,
@@ -48,6 +50,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let Some(callee) = callee(checker, call) else {
         return;
     };
+    arch_rejected_number::check(checker, call, callee);
     match callee {
         Callee::Arch(name) => {
             opt_bandwidth_as_bandwidth::check(checker, call, name);
