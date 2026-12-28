@@ -2438,19 +2438,36 @@ fn is_non_generator_iterable_rhs(
     }
 }
 
-fn is_non_generator_iterable<'a>(
+pub(crate) fn is_non_generator_iterable<'a>(
     checker: &Checker<'a>,
     scope: Option<ScopeId>,
     expr: &'a Expr,
 ) -> bool {
     match expr {
-        Expr::List(_) | Expr::Tuple(_) | Expr::Set(_) | Expr::Dict(_) | Expr::StringLiteral(_) => {
-            true
-        }
-        Expr::Call(call) => matches!(
-            call.func.as_ref(),
-            Expr::Name(n) if n.id.as_str() == "range" && is_unshadowed_builtin(checker, n, scope)
-        ),
+        Expr::List(l) => !l.elts.iter().any(Expr::is_starred_expr),
+        Expr::Tuple(t) => !t.elts.iter().any(Expr::is_starred_expr),
+        Expr::Set(s) => !s.elts.iter().any(Expr::is_starred_expr),
+        Expr::Dict(d) => d.items.iter().all(|item| item.key.is_some()),
+        Expr::StringLiteral(_) => true,
+        Expr::Call(call) => match call.func.as_ref() {
+            Expr::Name(n) if is_unshadowed_builtin(checker, n, scope) => match n.id.as_str() {
+                "range" => true,
+                "list" | "tuple" | "set" | "frozenset" => {
+                    call.arguments.keywords.is_empty()
+                        && match call.arguments.args.as_slice() {
+                            [] => true,
+                            [arg] => is_non_generator_iterable(checker, scope, arg),
+                            _ => false,
+                        }
+                }
+                "dict" => {
+                    call.arguments.args.is_empty()
+                        && call.arguments.keywords.iter().all(|kw| kw.arg.is_some())
+                }
+                _ => false,
+            },
+            _ => false,
+        },
         Expr::Name(_) => checker.all_assignments_match(expr, |rhs| {
             is_non_generator_iterable_rhs(checker, scope, rhs)
         }),
@@ -2612,6 +2629,14 @@ pub(crate) fn helper_object_call_suspicious(
             | "isnull"
             | "notna"
             | "notnull"
+            | "keys"
+            | "items"
+            | "values"
+            | "lower"
+            | "upper"
+            | "strip"
+            | "slice"
+            | "len"
     ) {
         return arguments
             .args
@@ -2779,6 +2804,9 @@ impl<'a> PipelineAnalysis<'a> {
     }
 
     fn check_pipeline_suite(&mut self, ctx: &PipelineCtx<'a, '_>, body: &'a [Stmt]) {
+        if body_has_mutating_generator(ctx.checker, ctx.func_scope, body) {
+            return;
+        }
         let last_uses = collect_suite_last_uses(body);
         let mut states: FxHashMap<&'a str, PipelineState<'a>> = FxHashMap::default();
 
@@ -2844,18 +2872,16 @@ impl<'a> PipelineAnalysis<'a> {
                     }
                 }
                 Stmt::Expr(expr_stmt) => {
-                    if !invalidate_pipeline_expr_effects(ctx, &expr_stmt.value, &mut states) {
-                        let _ = self.eval_expr_pipeline(ctx, &expr_stmt.value, &mut states, hint);
-                        if expr_calls_inplace_step(ctx, &expr_stmt.value) {
-                            states.clear();
-                        }
-                    }
+                    self.eval_expr_with_prefix_and_effects(
+                        ctx,
+                        &expr_stmt.value,
+                        &mut states,
+                        hint,
+                    );
                 }
                 Stmt::Return(ret) => {
-                    if let Some(value) = ret.value.as_deref()
-                        && !invalidate_pipeline_expr_effects(ctx, value, &mut states)
-                    {
-                        let _ = self.eval_expr_pipeline(ctx, value, &mut states, hint);
+                    if let Some(value) = ret.value.as_deref() {
+                        self.eval_expr_with_prefix_and_effects(ctx, value, &mut states, hint);
                     }
                     break;
                 }
@@ -2869,6 +2895,24 @@ impl<'a> PipelineAnalysis<'a> {
                     .get(name)
                     .is_some_and(|&(last_idx, _)| last_idx > stmt_idx)
             });
+        }
+    }
+
+    fn eval_expr_with_prefix_and_effects(
+        &mut self,
+        ctx: &PipelineCtx<'a, '_>,
+        expr: &'a Expr,
+        states: &mut FxHashMap<&'a str, PipelineState<'a>>,
+        hint: MoveHint<'_, 'a>,
+    ) {
+        let tracked: FxHashSet<&'a str> = states.keys().copied().collect();
+        if let Some(prefix) = find_safe_pipeline_prefix(ctx, expr, &tracked) {
+            let _ = self.eval_expr_pipeline(ctx, prefix, states, hint);
+        }
+        if !invalidate_pipeline_expr_effects(ctx, expr, states)
+            && expr_calls_inplace_step(ctx, expr)
+        {
+            states.clear();
         }
     }
 
@@ -2900,6 +2944,17 @@ impl<'a> PipelineAnalysis<'a> {
                 MoveHint::new(hint.stmt_idx, hint.last_uses, consume_name),
             )
         };
+        if !invalidated && expr_calls_inplace_step(ctx, value) {
+            // An in-place step assigned to another variable (e.g. `_ = add_cost_ip(df)`)
+            // also mutates the argument frame in place.
+            match targets {
+                [Expr::Name(t)] if target_root_name(value) != Some(t.id.as_str()) => {
+                    states.clear();
+                }
+                [Expr::Name(_)] => {}
+                _ => states.clear(),
+            }
+        }
         match targets {
             [Expr::Name(target)] => {
                 if new_state.is_empty() {
@@ -2924,7 +2979,9 @@ impl<'a> PipelineAnalysis<'a> {
                 states.clear();
             }
             _ => {
-                if targets.iter().any(|t| !t.is_name_expr()) {
+                if targets.iter().any(|t| !t.is_name_expr())
+                    || !matches!(value, Expr::Tuple(_) | Expr::List(_))
+                {
                     states.clear();
                 } else {
                     for target in targets {
@@ -2956,6 +3013,10 @@ impl<'a> PipelineAnalysis<'a> {
             Expr::Subscript(sub) => {
                 // Evaluate any completed pipeline prefix before discarding downstream column state.
                 let _ = self.eval_expr_pipeline(ctx, &sub.value, states, move_hint);
+                PipelineState::default()
+            }
+            Expr::Attribute(attr) => {
+                let _ = self.eval_expr_pipeline(ctx, &attr.value, states, move_hint);
                 PipelineState::default()
             }
             Expr::Call(call) => {
@@ -3217,6 +3278,201 @@ fn invalidate_target_subexprs_in_pipeline<'a>(
     }
 }
 
+fn body_has_mutating_generator<'a>(
+    checker: &Checker<'a>,
+    scope: Option<ScopeId>,
+    body: &'a [Stmt],
+) -> bool {
+    struct GenFinder<'a, 'b> {
+        checker: &'b Checker<'a>,
+        scope: Option<ScopeId>,
+        found: bool,
+    }
+    impl<'a> Visitor<'a> for GenFinder<'a, '_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if self.found || matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+                return;
+            }
+            visitor::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found || matches!(expr, Expr::Lambda(_)) {
+                return;
+            }
+            if let Expr::Generator(_) = expr
+                && !expr_is_pure_generator_body(self.checker, self.scope, expr)
+            {
+                self.found = true;
+                return;
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+    let mut finder = GenFinder {
+        checker,
+        scope,
+        found: false,
+    };
+    finder.visit_body(body);
+    finder.found
+}
+
+fn expr_is_pure_generator_body<'a>(
+    checker: &Checker<'a>,
+    scope: Option<ScopeId>,
+    expr: &'a Expr,
+) -> bool {
+    struct PureCheck<'a, 'b> {
+        checker: &'b Checker<'a>,
+        scope: Option<ScopeId>,
+        impure: bool,
+    }
+    impl<'a> Visitor<'a> for PureCheck<'a, '_> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.impure {
+                return;
+            }
+            if matches!(
+                expr,
+                Expr::Named(_) | Expr::Await(_) | Expr::Yield(_) | Expr::YieldFrom(_)
+            ) || inplace_mutated_name(expr).is_some()
+            {
+                self.impure = true;
+                return;
+            }
+            if let Expr::Call(call) = expr
+                && !is_safe_step_helper_call(self.checker, self.scope, call, None, &|_| false)
+            {
+                self.impure = true;
+                return;
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+    let mut check = PureCheck {
+        checker,
+        scope,
+        impure: false,
+    };
+    check.visit_expr(expr);
+    !check.impure
+}
+
+fn find_safe_pipeline_prefix<'a>(
+    ctx: &PipelineCtx<'a, '_>,
+    expr: &'a Expr,
+    tracked: &FxHashSet<&'a str>,
+) -> Option<&'a Expr> {
+    let mut cursor = expr;
+    loop {
+        if !expr_has_pipeline_effects(ctx, cursor, tracked) {
+            return Some(cursor);
+        }
+        cursor = match cursor {
+            Expr::Call(call) => {
+                let Expr::Attribute(attr) = call.func.as_ref() else {
+                    return None;
+                };
+                &attr.value
+            }
+            Expr::Subscript(sub) => &sub.value,
+            Expr::Attribute(attr) => &attr.value,
+            _ => return None,
+        };
+    }
+}
+
+fn expr_has_pipeline_effects<'a>(
+    ctx: &PipelineCtx<'a, '_>,
+    expr: &'a Expr,
+    tracked: &FxHashSet<&'a str>,
+) -> bool {
+    let mut alias_mutated = false;
+    let mut walrus_targets = Vec::new();
+    let mut scan = PipelineExprEffectScan {
+        ctx,
+        tracked,
+        alias_mutated: &mut alias_mutated,
+        walrus_targets: &mut walrus_targets,
+    };
+    scan.visit_expr(expr);
+    alias_mutated || !walrus_targets.is_empty()
+}
+
+struct PipelineExprEffectScan<'a, 'b> {
+    ctx: &'b PipelineCtx<'a, 'b>,
+    tracked: &'b FxHashSet<&'a str>,
+    alias_mutated: &'b mut bool,
+    walrus_targets: &'b mut Vec<&'a str>,
+}
+
+impl<'a> Visitor<'a> for PipelineExprEffectScan<'a, '_> {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if *self.alias_mutated {
+            return;
+        }
+        if expr_has_implicit_iter_or_control_effect(self.ctx.checker, self.ctx.func_scope, expr) {
+            *self.alias_mutated = true;
+            return;
+        }
+        if let Expr::Named(named) = expr {
+            collect_target_names(&named.target, &mut |name| {
+                self.walrus_targets.push(name);
+            });
+        }
+        if inplace_mutated_name(expr).is_some() {
+            *self.alias_mutated = true;
+            return;
+        }
+        if let Expr::Call(call) = expr
+            && !is_safe_pipeline_call(self.ctx, call, self.tracked)
+        {
+            *self.alias_mutated = true;
+            return;
+        }
+        visitor::walk_expr(self, expr);
+    }
+}
+
+fn comprehension_iter_may_mutate<'a>(
+    checker: &Checker<'a>,
+    scope: Option<ScopeId>,
+    generators: &'a [ruff_python_ast::Comprehension],
+) -> bool {
+    generators_may_mutate(generators)
+        || generators
+            .iter()
+            .any(|g| !is_non_generator_iterable(checker, scope, &g.iter))
+}
+
+fn expr_has_implicit_iter_or_control_effect<'a>(
+    checker: &Checker<'a>,
+    scope: Option<ScopeId>,
+    expr: &'a Expr,
+) -> bool {
+    match expr {
+        Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Await(_) => true,
+        Expr::Starred(s) => !is_non_generator_iterable(checker, scope, &s.value),
+        Expr::Dict(d) => d.items.iter().any(|item| {
+            item.key.is_none() && !is_non_generator_iterable(checker, scope, &item.value)
+        }),
+        Expr::Compare(cmp) => cmp
+            .ops
+            .iter()
+            .zip(cmp.operands.iter().skip(1))
+            .any(|(op, rhs)| {
+                matches!(op, CmpOp::In | CmpOp::NotIn)
+                    && !is_non_generator_iterable(checker, scope, rhs)
+            }),
+        Expr::ListComp(c) => comprehension_iter_may_mutate(checker, scope, &c.generators),
+        Expr::SetComp(c) => comprehension_iter_may_mutate(checker, scope, &c.generators),
+        Expr::DictComp(c) => comprehension_iter_may_mutate(checker, scope, &c.generators),
+        Expr::Generator(c) => comprehension_iter_may_mutate(checker, scope, &c.generators),
+        Expr::Subscript(sub) => slice_may_invoke_callable(checker, scope, &sub.slice),
+        _ => false,
+    }
+}
+
 /// Reset-by-default expression effect check for pipelines: clears tracked state on any in-place
 /// mutation, walrus rebinding, or non-allowlisted call (including closures and unknown helpers).
 fn invalidate_pipeline_expr_effects<'a>(
@@ -3224,72 +3480,10 @@ fn invalidate_pipeline_expr_effects<'a>(
     expr: &'a Expr,
     states: &mut FxHashMap<&'a str, PipelineState<'a>>,
 ) -> bool {
-    struct ExprEffectScan<'a, 'b> {
-        ctx: &'b PipelineCtx<'a, 'b>,
-        tracked: &'b FxHashSet<&'a str>,
-        alias_mutated: &'b mut bool,
-        walrus_targets: &'b mut Vec<&'a str>,
-    }
-    impl<'a> Visitor<'a> for ExprEffectScan<'a, '_> {
-        fn visit_expr(&mut self, expr: &'a Expr) {
-            if *self.alias_mutated {
-                return;
-            }
-            match expr {
-                Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Await(_) => {
-                    *self.alias_mutated = true;
-                    return;
-                }
-                Expr::ListComp(c) if generators_may_mutate(&c.generators) => {
-                    *self.alias_mutated = true;
-                    return;
-                }
-                Expr::SetComp(c) if generators_may_mutate(&c.generators) => {
-                    *self.alias_mutated = true;
-                    return;
-                }
-                Expr::DictComp(c) if generators_may_mutate(&c.generators) => {
-                    *self.alias_mutated = true;
-                    return;
-                }
-                Expr::Generator(c) if generators_may_mutate(&c.generators) => {
-                    *self.alias_mutated = true;
-                    return;
-                }
-                Expr::Subscript(sub)
-                    if slice_may_invoke_callable(
-                        self.ctx.checker,
-                        self.ctx.func_scope,
-                        &sub.slice,
-                    ) =>
-                {
-                    *self.alias_mutated = true;
-                    return;
-                }
-                _ => {}
-            }
-            if let Expr::Named(named) = expr {
-                collect_target_names(&named.target, &mut |name| {
-                    self.walrus_targets.push(name);
-                });
-            }
-            if inplace_mutated_name(expr).is_some() {
-                *self.alias_mutated = true;
-                return;
-            }
-            if let Expr::Call(call) = expr
-                && !is_safe_pipeline_call(self.ctx, call, self.tracked)
-            {
-                *self.alias_mutated = true;
-                return;
-            }
-            visitor::walk_expr(self, expr);
-        }
-    }
     let tracked: FxHashSet<&'a str> = states.keys().copied().collect();
     let mut alias_mutated = false;
     let mut walrus_targets: Vec<&'a str> = Vec::new();
-    let mut scan = ExprEffectScan {
+    let mut scan = PipelineExprEffectScan {
         ctx,
         tracked: &tracked,
         alias_mutated: &mut alias_mutated,
@@ -3506,15 +3700,21 @@ fn is_safe_pipeline_call<'a>(
                     target_root_name(&attr.value),
                 ),
                 "join" => call.arguments.find_argument_value("other", 0).is_some(),
+                "merge" => call.arguments.find_argument_value("right", 0).is_some(),
+                "DataFrame" | "Series" | "col" => {
+                    is_module_name(ctx.checker, &attr.value)
+                        && ctx
+                            .checker
+                            .resolves_unambiguously_to_module(&attr.value, "pandas")
+                }
                 "sort_values" | "sort_index" => call
                     .arguments
                     .find_keyword("key")
                     .is_none_or(|kw| kw.value.is_none_literal_expr()),
-                "copy" | "merge" | "drop" | "reset_index" | "set_index" | "head" | "tail"
-                | "fillna" | "dropna" | "astype" | "to_numpy" | "to_dict" | "to_list"
-                | "tolist" | "to_records" | "to_frame" | "DataFrame" | "Series" | "col" | "sum"
-                | "mean" | "std" | "var" | "min" | "max" | "median" | "abs" | "round" | "isna"
-                | "notna" | "isin" => true,
+                "copy" | "drop" | "reset_index" | "set_index" | "head" | "tail" | "fillna"
+                | "dropna" | "astype" | "to_numpy" | "to_dict" | "to_list" | "tolist"
+                | "to_records" | "to_frame" | "sum" | "mean" | "std" | "var" | "min" | "max"
+                | "median" | "abs" | "round" | "isna" | "notna" | "isin" => true,
                 _ => false,
             }
         }
@@ -3599,6 +3799,7 @@ struct StepSummaryBuilder<'a> {
     read_set: FxHashSet<&'a str>,
     local_added: FxHashSet<&'a str>,
     temp_chain_added: FxHashSet<&'a str>,
+    temp_chain_joined: bool,
     added_assign: Vec<&'a str>,
     added_join: Vec<(&'a str, TextRange)>,
     local_frames: FxHashMap<&'a str, LocalFrame<'a>>,
@@ -3615,6 +3816,7 @@ impl<'a> StepSummaryBuilder<'a> {
             read_set: FxHashSet::default(),
             local_added: FxHashSet::default(),
             temp_chain_added: FxHashSet::default(),
+            temp_chain_joined: false,
             added_assign: Vec::new(),
             added_join: Vec::new(),
             local_frames: FxHashMap::default(),
@@ -3630,7 +3832,8 @@ impl<'a> StepSummaryBuilder<'a> {
     }
 
     fn record_deferred_col_read(&mut self, col: &'a str) {
-        if !self.local_added.contains(col)
+        if !self.temp_chain_joined
+            && !self.local_added.contains(col)
             && !self.temp_chain_added.contains(col)
             && self.read_set.insert(col)
         {
@@ -3655,18 +3858,11 @@ impl<'a> StepSummaryBuilder<'a> {
         }
         impl<'a> Visitor<'a> for StepMutationScan<'a, '_> {
             fn visit_expr(&mut self, inner: &'a Expr) {
-                let mutates = match inner {
-                    Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Await(_) => true,
-                    Expr::ListComp(c) => generators_may_mutate(&c.generators),
-                    Expr::SetComp(c) => generators_may_mutate(&c.generators),
-                    Expr::DictComp(c) => generators_may_mutate(&c.generators),
-                    Expr::Generator(c) => generators_may_mutate(&c.generators),
-                    Expr::Subscript(sub) => {
-                        slice_may_invoke_callable(self.checker, self.builder.step_scope, &sub.slice)
-                    }
-                    _ => false,
-                };
-                if mutates {
+                if expr_has_implicit_iter_or_control_effect(
+                    self.checker,
+                    self.builder.step_scope,
+                    inner,
+                ) {
                     self.builder.unknown_columns = true;
                     self.builder.local_frames.clear();
                 } else {
@@ -3803,12 +3999,36 @@ impl<'a> StepSummaryBuilder<'a> {
             }
             Expr::Starred(s) => self.scan_unconditional_reads(checker, &s.value, in_frame_context),
             Expr::Named(n) => self.scan_unconditional_reads(checker, &n.value, in_frame_context),
+            Expr::FString(fstr) => {
+                for part in fstr.value.f_strings() {
+                    self.scan_interpolated_reads(checker, &part.elements, in_frame_context);
+                }
+            }
+            Expr::TString(tstr) => {
+                for part in &tstr.value {
+                    self.scan_interpolated_reads(checker, &part.elements, in_frame_context);
+                }
+            }
             Expr::Slice(s) => {
                 for bound in [&s.lower, &s.upper, &s.step].into_iter().flatten() {
                     self.scan_unconditional_reads(checker, bound, in_frame_context);
                 }
             }
             _ => {}
+        }
+    }
+
+    fn scan_interpolated_reads(
+        &mut self,
+        checker: &Checker<'a>,
+        elements: &'a ruff_python_ast::InterpolatedStringElements,
+        in_frame_context: bool,
+    ) {
+        for interp in elements.interpolations() {
+            self.scan_unconditional_reads(checker, &interp.expression, in_frame_context);
+            if let Some(spec) = &interp.format_spec {
+                self.scan_interpolated_reads(checker, &spec.elements, in_frame_context);
+            }
         }
     }
 
@@ -3836,6 +4056,13 @@ impl<'a> StepSummaryBuilder<'a> {
             }
         }
         let target_is_frame = expr_chain_roots_at(&sub.value, self.frame_name);
+        if target_is_frame && chain_modifies_temp_columns(&sub.value, "") {
+            self.with_frame_chain(checker, |this, chain_added| {
+                this.scan_frame_chain_expr(checker, &sub.value, chain_added);
+                this.scan_unconditional_reads(checker, &sub.slice, true);
+            });
+            return;
+        }
         if let Expr::Attribute(attr) = sub.value.as_ref()
             && attr.attr.as_str() == "loc"
             && is_name(&attr.value, self.frame_name)
@@ -3882,12 +4109,10 @@ impl<'a> StepSummaryBuilder<'a> {
         }
         if let Expr::Attribute(attr) = call.func.as_ref() {
             let roots_at_frame = expr_chain_roots_at(&attr.value, self.frame_name);
-            if roots_at_frame && chain_has_assign(&attr.value, attr.attr.as_str()) {
-                let mut chain_added = Vec::new();
-                self.scan_frame_method_chain(checker, call, &mut chain_added);
-                for name in chain_added {
-                    self.temp_chain_added.remove(name);
-                }
+            if roots_at_frame && chain_modifies_temp_columns(&attr.value, attr.attr.as_str()) {
+                self.with_frame_chain(checker, |this, chain_added| {
+                    this.scan_frame_chain_call(checker, call, chain_added);
+                });
                 return;
             }
             self.scan_unconditional_reads(checker, &attr.value, in_frame_context);
@@ -3909,7 +4134,52 @@ impl<'a> StepSummaryBuilder<'a> {
         }
     }
 
-    fn scan_frame_method_chain(
+    fn with_frame_chain(
+        &mut self,
+        _checker: &Checker<'a>,
+        f: impl FnOnce(&mut Self, &mut Vec<&'a str>),
+    ) {
+        let prev_joined = self.temp_chain_joined;
+        let mut chain_added = Vec::new();
+        f(self, &mut chain_added);
+        for name in chain_added {
+            self.temp_chain_added.remove(name);
+        }
+        self.temp_chain_joined = prev_joined;
+    }
+
+    fn scan_frame_chain_expr(
+        &mut self,
+        checker: &Checker<'a>,
+        expr: &'a Expr,
+        chain_added: &mut Vec<&'a str>,
+    ) {
+        match expr {
+            Expr::Call(call)
+                if matches!(call.func.as_ref(), Expr::Attribute(_))
+                    && expr_chain_roots_at(expr, self.frame_name) =>
+            {
+                self.scan_frame_chain_call(checker, call, chain_added);
+            }
+            Expr::Subscript(sub) if expr_chain_roots_at(&sub.value, self.frame_name) => {
+                let receiver = match sub.value.as_ref() {
+                    Expr::Attribute(attr) if attr.attr.as_str() == "loc" => &attr.value,
+                    other => other,
+                };
+                self.scan_frame_chain_expr(checker, receiver, chain_added);
+                self.scan_unconditional_reads(checker, &sub.slice, true);
+            }
+            Expr::Attribute(attr)
+                if attr.attr.as_str() == "loc"
+                    && expr_chain_roots_at(&attr.value, self.frame_name) =>
+            {
+                self.scan_frame_chain_expr(checker, &attr.value, chain_added);
+            }
+            _ => self.scan_unconditional_reads(checker, expr, false),
+        }
+    }
+
+    fn scan_frame_chain_call(
         &mut self,
         checker: &Checker<'a>,
         call: &'a ExprCall,
@@ -3918,14 +4188,7 @@ impl<'a> StepSummaryBuilder<'a> {
         let Expr::Attribute(attr) = call.func.as_ref() else {
             return;
         };
-        if let Expr::Call(prev_call) = attr.value.as_ref()
-            && matches!(prev_call.func.as_ref(), Expr::Attribute(_))
-            && expr_chain_roots_at(&attr.value, self.frame_name)
-        {
-            self.scan_frame_method_chain(checker, prev_call, chain_added);
-        } else {
-            self.scan_unconditional_reads(checker, &attr.value, false);
-        }
+        self.scan_frame_chain_expr(checker, &attr.value, chain_added);
         for arg in &call.arguments.args {
             self.scan_unconditional_reads(checker, arg, true);
         }
@@ -3939,6 +4202,9 @@ impl<'a> StepSummaryBuilder<'a> {
                     chain_added.push(name);
                 }
             }
+        }
+        if matches!(attr.attr.as_str(), "join" | "merge") {
+            self.temp_chain_joined = true;
         }
     }
 
@@ -4118,7 +4384,9 @@ impl<'a> StepSummaryBuilder<'a> {
                 self.local_frames.clear();
             }
             _ => {
-                if targets.iter().any(|t| !t.is_name_expr()) {
+                if targets.iter().any(|t| !t.is_name_expr())
+                    || !matches!(value, Expr::Tuple(_) | Expr::List(_))
+                {
                     self.unknown_columns = true;
                     self.local_frames.clear();
                 } else {
@@ -4219,21 +4487,34 @@ impl<'a> StepSummaryBuilder<'a> {
     }
 }
 
-fn chain_has_assign(expr: &Expr, outer_method: &str) -> bool {
-    if outer_method == "assign" {
+fn chain_modifies_temp_columns(expr: &Expr, outer_method: &str) -> bool {
+    if matches!(outer_method, "assign" | "join" | "merge") {
         return true;
     }
     let mut cursor = expr;
-    while let Expr::Call(call) = cursor {
-        let Expr::Attribute(attr) = call.func.as_ref() else {
-            break;
-        };
-        if attr.attr.as_str() == "assign" {
-            return true;
+    loop {
+        match cursor {
+            Expr::Call(call) => {
+                let Expr::Attribute(attr) = call.func.as_ref() else {
+                    return false;
+                };
+                if matches!(attr.attr.as_str(), "assign" | "join" | "merge") {
+                    return true;
+                }
+                cursor = &attr.value;
+            }
+            Expr::Subscript(sub) => {
+                cursor = match sub.value.as_ref() {
+                    Expr::Attribute(attr) if attr.attr.as_str() == "loc" => &attr.value,
+                    other => other,
+                };
+            }
+            Expr::Attribute(attr) if attr.attr.as_str() == "loc" => {
+                cursor = &attr.value;
+            }
+            _ => return false,
         }
-        cursor = &attr.value;
     }
-    false
 }
 
 fn upsert_local_col<'a>(cols: &mut Vec<(&'a str, TextRange)>, col: &'a str, site: TextRange) {
@@ -4251,7 +4532,7 @@ fn summarize_step_function<'a>(
     step_scope: Option<ScopeId>,
 ) -> StepSummary<'a> {
     let mut builder = StepSummaryBuilder::new(frame_name, step_scope);
-    if body_has_yield(&func.body) {
+    if body_has_yield(&func.body) || body_has_mutating_generator(checker, step_scope, &func.body) {
         return StepSummary {
             func,
             reads: builder.reads,
@@ -4376,14 +4657,18 @@ fn is_safe_step_helper_call<'a>(
             match attr.attr.as_str() {
                 "assign" => is_safe_assign_arguments(checker, scope, &call.arguments, frame_name),
                 "join" => call.arguments.find_argument_value("other", 0).is_some(),
+                "DataFrame" | "Series" | "col" => {
+                    is_module_name(checker, &attr.value)
+                        && checker.resolves_unambiguously_to_module(&attr.value, "pandas")
+                }
                 "sort_values" | "sort_index" => call
                     .arguments
                     .find_keyword("key")
                     .is_none_or(|kw| kw.value.is_none_literal_expr()),
                 "query" => is_safe_query_arguments(&call.arguments),
-                "copy" | "head" | "tail" | "fillna" | "dropna" | "astype" | "DataFrame"
-                | "Series" | "col" | "sum" | "mean" | "std" | "var" | "min" | "max" | "median"
-                | "abs" | "round" | "clip" | "isna" | "notna" | "isin" => true,
+                "copy" | "head" | "tail" | "fillna" | "dropna" | "astype" | "sum" | "mean"
+                | "std" | "var" | "min" | "max" | "median" | "abs" | "round" | "clip" | "isna"
+                | "notna" | "isin" => true,
                 _ => false,
             }
         }
@@ -4398,11 +4683,12 @@ fn is_safe_step_helper_call<'a>(
 }
 
 fn has_inplace_or_variadic_kwargs(arguments: &Arguments) -> bool {
-    arguments.keywords.iter().any(|kw| {
-        kw.arg.is_none()
-            || (kw.arg.as_deref() == Some("inplace")
-                && !matches!(kw.value, Expr::BooleanLiteral(ref b) if !b.value))
-    })
+    arguments.args.iter().any(Expr::is_starred_expr)
+        || arguments.keywords.iter().any(|kw| {
+            kw.arg.is_none()
+                || (kw.arg.as_deref() == Some("inplace")
+                    && !matches!(kw.value, Expr::BooleanLiteral(ref b) if !b.value))
+        })
 }
 
 fn is_column_preserving_sort(arguments: &Arguments, axis_pos: usize) -> bool {
@@ -4818,7 +5104,10 @@ impl<'a> Visitor<'a> for EffectVisitor<'a, '_> {
                 }
             }
             Stmt::For(f) => {
-                if f.is_async || !is_name_only_comp_target(&f.target) {
+                if f.is_async
+                    || !is_name_only_comp_target(&f.target)
+                    || !is_non_generator_iterable(self.checker, self.scope, &f.iter)
+                {
                     self.has_alias_mutation = true;
                 }
                 collect_target_names(&f.target, &mut |n| {
@@ -4881,16 +5170,7 @@ impl<'a> Visitor<'a> for EffectVisitor<'a, '_> {
     }
 
     fn visit_expr(&mut self, expr: &'a Expr) {
-        let mutates = match expr {
-            Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Await(_) => true,
-            Expr::ListComp(c) => generators_may_mutate(&c.generators),
-            Expr::SetComp(c) => generators_may_mutate(&c.generators),
-            Expr::DictComp(c) => generators_may_mutate(&c.generators),
-            Expr::Generator(c) => generators_may_mutate(&c.generators),
-            Expr::Subscript(sub) => slice_may_invoke_callable(self.checker, self.scope, &sub.slice),
-            _ => false,
-        };
-        if mutates {
+        if expr_has_implicit_iter_or_control_effect(self.checker, self.scope, expr) {
             self.has_alias_mutation = true;
         }
         if let Expr::Named(named) = expr {

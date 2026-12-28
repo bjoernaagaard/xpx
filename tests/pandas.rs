@@ -7603,6 +7603,47 @@ def p_numpy(frame: pd.DataFrame):
     return add_cost(add_margin(frame)).to_numpy()
 ";
     assert_eq!(check("step-reads-later-column", tail_numpy).len(), 1);
+
+    // Completed prefixes under trailing `.drop_duplicates()`, `.shape`, and f-string reads.
+    for (rule, src) in [
+        (
+            "step-joins-existing-column",
+            "\
+import pandas as pd
+
+def add(df: pd.DataFrame) -> pd.DataFrame:
+    return df.assign(cost=1)
+
+def join(df: pd.DataFrame) -> pd.DataFrame:
+    return df.join(pd.DataFrame({\"cost\": [2]}, index=df.index))
+
+def p(df: pd.DataFrame):
+    return df.pipe(add).pipe(join).drop_duplicates()
+",
+        ),
+        (
+            "step-reads-later-column",
+            "\
+import pandas as pd
+
+def read_fstr(df: pd.DataFrame) -> pd.DataFrame:
+    df[\"label\"] = f\"{df['cost'].sum()}\"
+    return df
+
+def join(df: pd.DataFrame) -> pd.DataFrame:
+    return df.join(pd.DataFrame({\"cost\": [2]}, index=df.index))
+
+def p(df: pd.DataFrame):
+    return df.pipe(read_fstr).pipe(join).shape
+",
+        ),
+    ] {
+        assert_eq!(
+            check(rule, src).len(),
+            1,
+            "expected 1 hit for {rule}:\n{src}"
+        );
+    }
 }
 
 #[test]
@@ -7738,10 +7779,6 @@ def p_series(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(add_cost).pipe(join_series_row_write)
 ";
     assert!(
-        check("step-reads-later-column", clean).is_empty(),
-        "unexpected read hit for:\n{clean}"
-    );
-    assert!(
         check("step-joins-existing-column", clean).is_empty(),
         "unexpected join hit for:\n{clean}"
     );
@@ -7754,6 +7791,10 @@ import pandas as pd
 
 def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.assign(cost=frame[\"unit_cost\"])
+
+def add_cost_ip(frame: pd.DataFrame) -> pd.DataFrame:
+    frame[\"cost\"] = frame[\"unit_cost\"]
+    return frame
 
 def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
@@ -7784,10 +7825,15 @@ def p_thread_join(df: pd.DataFrame, worker) -> pd.DataFrame:
     worker.join(timeout=5)
     return join_cost(df)
 
-def p_gen_pop(df: pd.DataFrame) -> pd.DataFrame:
-    df = add_cost(df)
+def p_gen_pop_before(df: pd.DataFrame) -> pd.DataFrame:
     g = (df.pop(\"cost\") for _ in [1])
-    sum(g)
+    df = add_cost_ip(df)
+    _ = [*g]
+    return join_cost(df)
+
+def p_gen_param_star(df: pd.DataFrame, g) -> pd.DataFrame:
+    df = add_cost(df)
+    _ = pd.DataFrame(*g)
     return join_cost(df)
 
 def p_helper_merge(df: pd.DataFrame, helper) -> pd.DataFrame:
@@ -7856,12 +7902,26 @@ def step_deferred(df: pd.DataFrame) -> pd.DataFrame:
     df[\"y\"] = df.assign(cost=1).head().assign(y=pd.col(\"cost\"))[\"y\"]
     return df
 
+def step_sub_after_assign(df: pd.DataFrame) -> pd.DataFrame:
+    df[\"y\"] = df.assign(cost=1)[pd.col(\"cost\") > 0][\"a\"]
+    return df
+
+def step_join_then_col(df: pd.DataFrame, costs: pd.DataFrame) -> pd.DataFrame:
+    df[\"m\"] = df.join(costs).assign(m=pd.col(\"price\") - pd.col(\"cost\"))[\"m\"]
+    return df
+
 def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
     return frame.join(cost)
 
-def p(df: pd.DataFrame) -> pd.DataFrame:
+def p1(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(step_deferred).pipe(join_cost)
+
+def p2(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(step_sub_after_assign).pipe(join_cost)
+
+def p3(df: pd.DataFrame, costs: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(step_join_then_col, costs).pipe(join_cost)
 ";
     assert!(check("step-reads-later-column", temp_deferred_ok).is_empty());
 

@@ -15,9 +15,9 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::pandas::{
     generators_may_mutate, has_comment, helper_object_call_suspicious, is_module_name,
-    is_non_pandas_numpy_module, is_safe_builtin_call, is_safe_query_arguments,
-    is_unshadowed_builtin, pad_adjacent_identifiers, parenthesized_if_multiline,
-    slice_may_invoke_callable, target_root_name,
+    is_non_generator_iterable, is_non_pandas_numpy_module, is_safe_builtin_call,
+    is_safe_query_arguments, is_unshadowed_builtin, pad_adjacent_identifiers,
+    parenthesized_if_multiline, slice_may_invoke_callable, target_root_name,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -52,7 +52,11 @@ pub fn check<'a>(checker: &mut Checker<'a>, func: &'a StmtFunctionDef) {
     }
     let scope_id = checker.scope_id_for_range(func.range());
     let mut findings = Vec::new();
-    let mut run = || scan_suite(checker, scope_id, &func.body, &mut findings);
+    let mut run = || {
+        if !body_has_mutating_generator(checker, scope_id, &func.body) {
+            scan_suite(checker, scope_id, &func.body, &mut findings);
+        }
+    };
     if let Some(sid) = scope_id {
         checker.with_eval_scope(sid, run);
     } else {
@@ -353,6 +357,9 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             Expr::Tuple(t) => {
                 if let Some(val) = value {
                     self.escape_containers_in(val);
+                    if !matches!(val, Expr::Tuple(_) | Expr::List(_)) {
+                        self.reset_all();
+                    }
                 }
                 for elt in &t.elts {
                     self.apply_write_target(elt, None);
@@ -361,6 +368,9 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             Expr::List(l) => {
                 if let Some(val) = value {
                     self.escape_containers_in(val);
+                    if !matches!(val, Expr::Tuple(_) | Expr::List(_)) {
+                        self.reset_all();
+                    }
                 }
                 for elt in &l.elts {
                     self.apply_write_target(elt, None);
@@ -516,7 +526,15 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 for operand in c.operands.iter().take(2) {
                     self.scan_expr(operand);
                 }
-                if c.operands.iter().skip(2).any(|op| self.expr_mutates(op)) {
+                let consumes_iter = c
+                    .ops
+                    .iter()
+                    .zip(c.operands.iter().skip(1))
+                    .any(|(op, rhs)| {
+                        matches!(op, CmpOp::In | CmpOp::NotIn)
+                            && !is_non_generator_iterable(self.checker, self.func_scope, rhs)
+                    });
+                if consumes_iter || c.operands.iter().skip(2).any(|op| self.expr_mutates(op)) {
                     self.reset_all();
                 }
             }
@@ -528,11 +546,19 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 for item in &d.items {
                     if let Some(key) = &item.key {
                         self.scan_expr(key);
+                    } else if !is_non_generator_iterable(self.checker, self.func_scope, &item.value)
+                    {
+                        self.reset_all();
                     }
                     self.scan_expr(&item.value);
                 }
             }
-            Expr::Starred(s) => self.scan_expr(&s.value),
+            Expr::Starred(s) => {
+                self.scan_expr(&s.value);
+                if !is_non_generator_iterable(self.checker, self.func_scope, &s.value) {
+                    self.reset_all();
+                }
+            }
             Expr::Slice(s) => {
                 for bound in [&s.lower, &s.upper, &s.step].into_iter().flatten() {
                     self.scan_expr(bound);
@@ -608,9 +634,14 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
     }
 
     fn scan_tstring(&mut self, tstr: &'a ruff_python_ast::ExprTString) {
+        // Template strings expose interpolation expression text at runtime (`.expression`),
+        // so hoisting a mask inside any t-string interpolation changes observable metadata.
+        let prev = self.in_debug_fstring;
+        self.in_debug_fstring = true;
         for part in &tstr.value {
             self.scan_interpolated_elements(&part.elements);
         }
+        self.in_debug_fstring = prev;
     }
 
     fn scan_interpolated_elements(
@@ -931,62 +962,9 @@ fn is_fresh_container_literal(
     }
 }
 
-fn is_inline_repeatable_collection<'a>(
-    checker: &Checker<'a>,
-    func_scope: Option<ScopeId>,
-    expr: &'a Expr,
-) -> bool {
-    match expr {
-        Expr::List(l) => !l.elts.iter().any(Expr::is_starred_expr),
-        Expr::Tuple(t) => !t.elts.iter().any(Expr::is_starred_expr),
-        Expr::Set(s) => !s.elts.iter().any(Expr::is_starred_expr),
-        Expr::Dict(d) => d.items.iter().all(|item| item.key.is_some()),
-        Expr::Call(call) => match call.func.as_ref() {
-            Expr::Name(n) if is_unshadowed_builtin(checker, n, func_scope) => match n.id.as_str() {
-                "range" => true,
-                "list" | "tuple" | "set" | "frozenset" => {
-                    call.arguments.keywords.is_empty()
-                        && match call.arguments.args.as_slice() {
-                            [] => true,
-                            [arg] => is_inline_repeatable_collection(checker, func_scope, arg),
-                            _ => false,
-                        }
-                }
-                "dict" => {
-                    call.arguments.args.is_empty()
-                        && call.arguments.keywords.iter().all(|kw| kw.arg.is_some())
-                }
-                _ => false,
-            },
-            _ => false,
-        },
-        Expr::Name(_) => checker.all_assignments_match(expr, |rhs| {
-            is_materialized_collection_rhs(checker, func_scope, rhs)
-        }),
-        _ => false,
-    }
-}
-
-fn is_materialized_collection_rhs(
-    checker: &Checker<'_>,
-    func_scope: Option<ScopeId>,
-    expr: &Expr,
-) -> bool {
-    match expr {
-        Expr::List(_) | Expr::Tuple(_) | Expr::Set(_) | Expr::Dict(_) => true,
-        Expr::Call(call) => matches!(
-            call.func.as_ref(),
-            Expr::Name(n)
-                if matches!(n.id.as_str(), "list" | "tuple" | "set" | "frozenset" | "range")
-                    && is_unshadowed_builtin(checker, n, func_scope)
-        ),
-        _ => false,
-    }
-}
-
 /// Returns `true` if `expr` contains an inline iterator-consuming operation (`.isin(it)`,
-/// `.isin(list(it))`, `[*it]`, `sum(it)`, `max(it)`, etc.) where hoisting would change
-/// evaluation from consuming twice to consuming once.
+/// `.isin(values=it)`, `pd.Series(data=it)`, `",".join(it)`, `3 in it`, `[*it]`) where hoisting
+/// would change evaluation from consuming twice to consuming once.
 fn mask_may_consume_iterator<'a>(
     checker: &Checker<'a>,
     func_scope: Option<ScopeId>,
@@ -1009,65 +987,29 @@ fn mask_may_consume_iterator<'a>(
             if let Expr::Compare(cmp) = expr {
                 for (op, rhs) in cmp.ops.iter().zip(cmp.operands.iter().skip(1)) {
                     if matches!(op, CmpOp::In | CmpOp::NotIn)
-                        && !rhs.is_string_literal_expr()
-                        && !is_inline_repeatable_collection(self.checker, self.func_scope, rhs)
+                        && !is_non_generator_iterable(self.checker, self.func_scope, rhs)
                     {
                         self.found = true;
                         return;
                     }
                 }
             }
-            if let Expr::Call(call) = expr {
-                match call.func.as_ref() {
-                    Expr::Attribute(attr)
-                        if matches!(
-                            attr.attr.as_str(),
-                            "isin" | "join" | "array" | "asarray" | "Series" | "DataFrame"
-                        ) =>
-                    {
-                        let repeatable = call.arguments.args.first().is_none_or(|arg| {
-                            is_inline_repeatable_collection(self.checker, self.func_scope, arg)
-                        });
-                        if !repeatable {
-                            self.found = true;
-                            return;
-                        }
-                    }
-                    Expr::Name(n)
-                        if matches!(
-                            n.id.as_str(),
-                            "sum"
-                                | "min"
-                                | "max"
-                                | "any"
-                                | "all"
-                                | "list"
-                                | "tuple"
-                                | "set"
-                                | "frozenset"
-                                | "dict"
-                                | "sorted"
-                                | "reversed"
-                                | "enumerate"
-                                | "zip"
-                        ) =>
-                    {
-                        let multi_arg_extrema = matches!(n.id.as_str(), "min" | "max")
-                            && call.arguments.args.len() >= 2;
-                        let empty_dict = n.id.as_str() == "dict"
-                            && call.arguments.args.is_empty()
-                            && call.arguments.keywords.iter().all(|kw| kw.arg.is_some());
-                        let repeatable = multi_arg_extrema
-                            || empty_dict
-                            || call.arguments.args.first().is_some_and(|arg| {
-                                is_inline_repeatable_collection(self.checker, self.func_scope, arg)
-                            });
-                        if !repeatable {
-                            self.found = true;
-                            return;
-                        }
-                    }
-                    _ => {}
+            if let Expr::Call(call) = expr
+                && let Expr::Attribute(attr) = call.func.as_ref()
+            {
+                let iter_arg = match attr.attr.as_str() {
+                    "isin" => call.arguments.find_argument_value("values", 0),
+                    "Series" | "DataFrame" => call.arguments.find_argument_value("data", 0),
+                    "array" => call.arguments.find_argument_value("object", 0),
+                    "asarray" => call.arguments.find_argument_value("a", 0),
+                    "join" => call.arguments.args.first(),
+                    _ => None,
+                };
+                if let Some(arg) = iter_arg
+                    && !is_non_generator_iterable(self.checker, self.func_scope, arg)
+                {
+                    self.found = true;
+                    return;
                 }
             }
             visitor::walk_expr(self, expr);
@@ -1106,9 +1048,8 @@ fn fresh_container_append_name<'a>(
     let Expr::Name(name) = attr.value.as_ref() else {
         return None;
     };
-    (fresh_containers.contains(name.id.as_str())
-        && matches!(attr.attr.as_str(), "append" | "extend" | "add"))
-    .then_some(name.id.as_str())
+    (fresh_containers.contains(name.id.as_str()) && matches!(attr.attr.as_str(), "append" | "add"))
+        .then_some(name.id.as_str())
 }
 
 fn has_non_none_key_arg(arguments: &Arguments) -> bool {
@@ -1171,14 +1112,23 @@ fn is_readonly_method_shallow(
         "query" => is_safe_query_arguments(arguments),
         // Allow only string-literal joins so `worker.join(timeout=5)` / `h.join(x)` act as barriers.
         "join" => attr.value.is_string_literal_expr(),
+        // Require `.str.<method>` so arbitrary `helper.match(other)` never looks read-only.
+        "contains" | "startswith" | "endswith" | "match" | "fullmatch" => {
+            matches!(attr.value.as_ref(), Expr::Attribute(inner) if inner.attr.as_str() == "str")
+        }
+        // Require resolved NumPy / pandas modules for module-only constructors and helpers.
+        "count_nonzero" | "nonzero" | "argwhere" | "flatnonzero" | "array" | "asarray" => {
+            on_module && checker.resolves_unambiguously_to_module(&attr.value, "numpy")
+        }
+        "Series" | "DataFrame" => {
+            on_module && checker.resolves_unambiguously_to_module(&attr.value, "pandas")
+        }
         "count" | "nunique" | "unique" | "describe" | "value_counts" | "head" | "tail" | "copy"
         | "astype" | "to_numpy" | "to_list" | "tolist" | "item" | "idxmin" | "idxmax" | "isna"
         | "isnull" | "notna" | "notnull" | "isin" | "between" | "duplicated" | "diff" | "shift"
         | "pct_change" | "fillna" | "dropna" | "reset_index" | "rolling" | "expanding" | "ewm"
-        | "resample" | "select" | "drop" | "contains" | "startswith" | "endswith" | "match"
-        | "fullmatch" | "lower" | "upper" | "strip" | "slice" | "len" | "keys" | "items"
-        | "values" | "count_nonzero" | "nonzero" | "argwhere" | "flatnonzero" | "array"
-        | "asarray" | "Series" | "DataFrame" => true,
+        | "resample" | "select" | "drop" | "lower" | "upper" | "strip" | "slice" | "len"
+        | "keys" | "items" | "values" => true,
         _ => false,
     }
 }
@@ -1204,7 +1154,7 @@ fn call_takes_active_root(
         return false;
     };
     if is_module_name(checker, &attr.value)
-        || (attr.attr.as_str() == "isin" && attr.value.is_subscript_expr())
+        || target_root_name(&attr.value).is_some_and(|root| by_root.contains_key(root))
     {
         return false;
     }
@@ -1213,6 +1163,57 @@ fn call_takes_active_root(
         .iter()
         .chain(call.arguments.keywords.iter().map(|kw| &kw.value))
         .any(|arg| target_root_name(arg).is_some_and(|root| by_root.contains_key(root)))
+}
+
+fn body_has_mutating_generator<'a>(
+    checker: &Checker<'a>,
+    func_scope: Option<ScopeId>,
+    body: &'a [Stmt],
+) -> bool {
+    struct GenFinder<'a, 'b> {
+        checker: &'b Checker<'a>,
+        func_scope: Option<ScopeId>,
+        found: bool,
+    }
+    impl<'a> Visitor<'a> for GenFinder<'a, '_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if self.found || matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+                return;
+            }
+            visitor::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found || matches!(expr, Expr::Lambda(_)) {
+                return;
+            }
+            if let Expr::Generator(_) = expr
+                && expr_may_mutate(self.checker, self.func_scope, expr)
+            {
+                self.found = true;
+                return;
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+    let mut finder = GenFinder {
+        checker,
+        func_scope,
+        found: false,
+    };
+    finder.visit_body(body);
+    finder.found
+}
+
+fn expr_may_mutate<'a>(checker: &Checker<'a>, func_scope: Option<ScopeId>, expr: &'a Expr) -> bool {
+    let mut check = MutationCheck {
+        checker,
+        func_scope,
+        active_roots: None,
+        reject_impure_constructs: false,
+        found: false,
+    };
+    check.visit_expr(expr);
+    check.found
 }
 
 /// Single-pass O(N) mutation detector.
@@ -1233,29 +1234,71 @@ impl<'a> Visitor<'a> for MutationCheck<'a, '_> {
             Expr::Named(_) | Expr::Await(_) | Expr::Yield(_) | Expr::YieldFrom(_) => {
                 self.found = true;
             }
+            Expr::Starred(s) => {
+                if !is_non_generator_iterable(self.checker, self.func_scope, &s.value) {
+                    self.found = true;
+                    return;
+                }
+                visitor::walk_expr(self, expr);
+            }
+            Expr::Compare(cmp) => {
+                if cmp
+                    .ops
+                    .iter()
+                    .zip(cmp.operands.iter().skip(1))
+                    .any(|(op, rhs)| {
+                        matches!(op, CmpOp::In | CmpOp::NotIn)
+                            && !is_non_generator_iterable(self.checker, self.func_scope, rhs)
+                    })
+                {
+                    self.found = true;
+                    return;
+                }
+                visitor::walk_expr(self, expr);
+            }
             Expr::ListComp(c) => {
-                if self.reject_impure_constructs || generators_may_mutate(&c.generators) {
+                if self.reject_impure_constructs
+                    || generators_may_mutate(&c.generators)
+                    || c.generators
+                        .iter()
+                        .any(|g| !is_non_generator_iterable(self.checker, self.func_scope, &g.iter))
+                {
                     self.found = true;
                     return;
                 }
                 visitor::walk_expr(self, expr);
             }
             Expr::SetComp(c) => {
-                if self.reject_impure_constructs || generators_may_mutate(&c.generators) {
+                if self.reject_impure_constructs
+                    || generators_may_mutate(&c.generators)
+                    || c.generators
+                        .iter()
+                        .any(|g| !is_non_generator_iterable(self.checker, self.func_scope, &g.iter))
+                {
                     self.found = true;
                     return;
                 }
                 visitor::walk_expr(self, expr);
             }
             Expr::DictComp(c) => {
-                if self.reject_impure_constructs || generators_may_mutate(&c.generators) {
+                if self.reject_impure_constructs
+                    || generators_may_mutate(&c.generators)
+                    || c.generators
+                        .iter()
+                        .any(|g| !is_non_generator_iterable(self.checker, self.func_scope, &g.iter))
+                {
                     self.found = true;
                     return;
                 }
                 visitor::walk_expr(self, expr);
             }
             Expr::Generator(c) => {
-                if self.reject_impure_constructs || generators_may_mutate(&c.generators) {
+                if self.reject_impure_constructs
+                    || generators_may_mutate(&c.generators)
+                    || c.generators
+                        .iter()
+                        .any(|g| !is_non_generator_iterable(self.checker, self.func_scope, &g.iter))
+                {
                     self.found = true;
                     return;
                 }
