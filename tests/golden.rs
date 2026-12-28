@@ -10,16 +10,25 @@ use xpx::python_ast::Stmt;
 use xpx::python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use xpx::python_parser::parse_module;
 use xpx::registry::{
-    FixSafety, PACK_FIX_SAFETY_OVERRIDES, PACK_UNEXERCISED_FIX_REASONS, Pack, RuleMeta, RuleSet,
-    Severity, all_rules,
+    FixSafety, PACK_FIX_SAFETY_OVERRIDES, PACK_UNEXERCISED_FIX_REASONS, Pack, PackSet, RuleMeta,
+    RuleSet, Severity, all_rules,
 };
 
 /// Explicit allowlist for curated rules that genuinely have no `# xpd:` marker anywhere in
 /// `curated-rules/samples`. Pre-populated in Wave 0 by scanning all 566 rules.
 const RULES_WITHOUT_POSITIVE_MARKERS: &[&str] = &["python/module-getattr-shim"];
 
+/// Packs exercised together in the shared `samples/nixtla/` fixture directory.
+const NIXTLA_PACKS: &[Pack] = &[
+    Pack::Coreforecast,
+    Pack::Hierarchicalforecast,
+    Pack::Mlforecast,
+    Pack::Statsforecast,
+    Pack::Utilsforecast,
+];
+
 #[derive(Debug, Deserialize)]
-struct PureCatalog {
+struct SpecCatalog {
     rules: Vec<SpecRule>,
 }
 
@@ -51,27 +60,56 @@ fn curated_rules_root() -> PathBuf {
         )
 }
 
-fn load_spec_index(root: &Path) -> Option<SpecIndex> {
-    let catalog_path = root.join("rules-pure.json");
-    if !catalog_path.is_file() {
-        assert!(
-            std::env::var_os("XPX_REQUIRE_GOLDEN").is_none(),
-            "curated-rules catalog not found at {}",
-            catalog_path.display()
-        );
-        return None;
-    }
-    let raw = fs::read_to_string(&catalog_path).expect("failed to read rules-pure.json");
-    let catalog: PureCatalog = serde_json::from_str(&raw).expect("failed to parse rules-pure.json");
-    let mut by_full_id = BTreeMap::new();
-    let mut by_short_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
+fn insert_catalog_rules(
+    catalog_path: &Path,
+    by_full_id: &mut BTreeMap<String, SpecRule>,
+    by_short_name: &mut BTreeMap<String, Vec<String>>,
+) {
+    let raw = fs::read_to_string(catalog_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", catalog_path.display()));
+    let catalog: SpecCatalog = serde_json::from_str(&raw)
+        .unwrap_or_else(|e| panic!("failed to parse {}: {e}", catalog_path.display()));
     for rule in catalog.rules {
+        if by_full_id.contains_key(&rule.full_id) {
+            continue;
+        }
         by_short_name
             .entry(rule.id.clone())
             .or_default()
             .push(rule.full_id.clone());
         by_full_id.insert(rule.full_id.clone(), rule);
     }
+}
+
+fn load_spec_index(root: &Path) -> Option<SpecIndex> {
+    let pure_path = root.join("rules-pure.json");
+    if !pure_path.is_file() {
+        assert!(
+            std::env::var_os("XPX_REQUIRE_GOLDEN").is_none(),
+            "curated-rules catalog not found at {}",
+            pure_path.display()
+        );
+        return None;
+    }
+    let mut by_full_id = BTreeMap::new();
+    let mut by_short_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    insert_catalog_rules(&pure_path, &mut by_full_id, &mut by_short_name);
+
+    let fact_gated_path = root.join("rules-fact-gated.json");
+    let all_path = root.join("rules-all.json");
+    if fact_gated_path.is_file() {
+        insert_catalog_rules(&fact_gated_path, &mut by_full_id, &mut by_short_name);
+    } else if all_path.is_file() {
+        insert_catalog_rules(&all_path, &mut by_full_id, &mut by_short_name);
+    } else {
+        assert!(
+            std::env::var_os("XPX_REQUIRE_GOLDEN").is_none(),
+            "fact-gated catalog not found at {} or {}",
+            fact_gated_path.display(),
+            all_path.display()
+        );
+    }
+
     Some(SpecIndex {
         by_full_id,
         by_short_name,
@@ -89,10 +127,24 @@ fn collect_all_sample_files(samples_root: &Path) -> Vec<PathBuf> {
         .expect("failed to collect golden sample files")
 }
 
-fn pack_for_sample(samples_root: &Path, path: &Path) -> Option<Pack> {
-    let rel = path.strip_prefix(samples_root).ok()?;
-    let first = rel.components().next()?.as_os_str().to_str()?;
-    Pack::ALL.iter().copied().find(|p| p.as_str() == first)
+fn packs_for_sample(samples_root: &Path, path: &Path) -> PackSet {
+    let mut set = PackSet::default();
+    let Some(rel) = path.strip_prefix(samples_root).ok() else {
+        return set;
+    };
+    let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str()) else {
+        return set;
+    };
+    if first == "nixtla" {
+        for &pack in NIXTLA_PACKS {
+            set.insert(pack);
+        }
+        return set;
+    }
+    if let Some(pack) = Pack::ALL.iter().copied().find(|p| p.as_str() == first) {
+        set.insert(pack);
+    }
+    set
 }
 
 fn file_imported_roots(source: &str) -> BTreeSet<String> {
@@ -133,18 +185,24 @@ fn file_imported_roots(source: &str) -> BTreeSet<String> {
 
 fn resolve_marker_token<'a>(
     token: &str,
-    sample_pack: Option<Pack>,
+    sample_packs: PackSet,
     imports: &BTreeSet<String>,
     spec: &'a SpecIndex,
 ) -> Option<&'a str> {
     if let Some(rule) = spec.by_full_id.get(token) {
         return Some(rule.full_id.as_str());
     }
-    if let Some(pack) = sample_pack {
-        let candidate = format!("{}/{token}", pack.as_str());
-        if let Some(rule) = spec.by_full_id.get(&candidate) {
-            return Some(rule.full_id.as_str());
-        }
+    let mut own_matches: Vec<&'a str> = Pack::ALL
+        .iter()
+        .copied()
+        .filter(|&pack| sample_packs.contains(pack))
+        .filter_map(|pack| {
+            let candidate = format!("{}/{token}", pack.as_str());
+            spec.by_full_id.get(&candidate).map(|r| r.full_id.as_str())
+        })
+        .collect();
+    if own_matches.len() == 1 {
+        return own_matches.pop();
     }
     let candidates = spec.by_short_name.get(token)?;
     if candidates.len() == 1 {
@@ -173,7 +231,7 @@ struct ExpectedMarkers {
 /// split into own-pack markers (exact 0-FP/0-FN) and foreign-pack markers (positive-hit check).
 fn parse_expected_markers(
     source: &str,
-    sample_pack: Option<Pack>,
+    sample_packs: PackSet,
     spec: &SpecIndex,
     registered_by_id: &BTreeMap<&str, &'static RuleMeta>,
 ) -> ExpectedMarkers {
@@ -192,13 +250,13 @@ fn parse_expected_markers(
             if token.is_empty() {
                 continue;
             }
-            let Some(full_id) = resolve_marker_token(token, sample_pack, &imports, spec) else {
+            let Some(full_id) = resolve_marker_token(token, sample_packs, &imports, spec) else {
                 continue;
             };
             let Some(&rule) = registered_by_id.get(full_id) else {
                 continue;
             };
-            let target = if Some(rule.pack) == sample_pack {
+            let target = if sample_packs.contains(rule.pack) {
                 &mut own
             } else {
                 &mut foreign
@@ -350,10 +408,10 @@ fn golden_samples_match_registered_rules() {
     let mut failures = Vec::new();
 
     for path in collect_all_sample_files(&samples_root) {
-        let sample_pack = pack_for_sample(&samples_root, &path);
+        let sample_packs = packs_for_sample(&samples_root, &path);
         let virtual_path = virtual_sample_path(&samples_root, &path);
         let source = fs::read_to_string(&path).expect("failed to read golden sample");
-        let expected = parse_expected_markers(&source, sample_pack, &spec, &registered_by_id);
+        let expected = parse_expected_markers(&source, sample_packs, &spec, &registered_by_id);
 
         let result =
             xpx::check_source_with_config(&source, &virtual_path, &rule_set, &sample_config);
@@ -389,7 +447,7 @@ fn golden_samples_match_registered_rules() {
                 }
             }
             let key = (diag.location.line.get(), diag.rule.id.to_string());
-            if Some(diag.rule.pack) == sample_pack {
+            if sample_packs.contains(diag.rule.pack) {
                 *hits_per_rule.entry(diag.rule.id).or_insert(0) += 1;
                 *actual_own.entry(key).or_insert(0) += 1;
             } else {
@@ -582,7 +640,7 @@ fn registered_rules_match_pure_spec_metadata_and_exercise_fixes() {
     for rule in all_rules() {
         let Some(spec_rule) = spec.by_full_id.get(rule.id) else {
             failures.push(format!(
-                "registered rule `{}` not found in rules-pure.json",
+                "registered rule `{}` not found in rules-pure.json or rules-fact-gated.json",
                 rule.id
             ));
             continue;

@@ -48,6 +48,23 @@ jobs:
       - name: Run doc tests
         run: cargo test --doc
 
+  check-typed:
+    name: Clippy & Tests (--all-features)
+    runs-on: ubicloud-standard-4
+    env:
+      XPX_REQUIRE_GOLDEN: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: typed
+
+      - name: Run Clippy (--all-features)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run ty Phase 0 proofs (--all-features)
+        run: cargo test --all-features --test ty_phase0
+
   perf:
     name: Build Timings, Binary Size & Benchmarks
     if: ${{ inputs.check_only != true }}
@@ -59,14 +76,19 @@ jobs:
       - name: Release build with compile timings
         run: cargo build --release --timings
 
-      - name: Report binary size
+      - name: Report and gate pure release binary size
         run: |
           size_bytes=$(stat -c%s target/release/xpx)
+          max_bytes=12582912
           size_mb=$(awk "BEGIN { printf \"%.2f\", ${size_bytes} / 1048576 }")
           {
             echo "### Release Binary Size"
-            echo "- \`xpx\`: **${size_mb} MiB** (${size_bytes} bytes)"
+            echo "- \`xpx\` (pure default): **${size_mb} MiB** (${size_bytes} bytes; limit 12.00 MiB / ${max_bytes} bytes)"
           } >> "$GITHUB_STEP_SUMMARY"
+          if (( size_bytes > max_bytes )); then
+            echo "::error::Pure release binary size ${size_bytes} bytes (${size_mb} MiB) exceeds 12 MiB (${max_bytes} bytes) limit"
+            exit 1
+          fi
 
       - name: Run Criterion microbenchmarks
         run: |

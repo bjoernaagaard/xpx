@@ -7,9 +7,10 @@ use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 
 use xpx::CheckOptions;
-use xpx::config::Config;
 pub use xpx::config::FailOn;
+use xpx::config::{Config, TypeCheckMode, parse_python_version};
 use xpx::diagnostic::{OutputFormat, format_diagnostics};
+use xpx::python_ast::PythonVersion;
 use xpx::registry::{RuleSet, Severity, all_rules};
 
 pub const EXIT_OK: u8 = 0;
@@ -79,6 +80,18 @@ pub struct CheckArgs {
     /// Exit with code 0 even when diagnostics remain (equivalent to `--fail-on never`)
     #[arg(long, conflicts_with = "fail_on")]
     pub exit_zero: bool,
+
+    /// Path to a Python interpreter or environment (defaults to configured `python` or auto-discovery)
+    #[arg(long, value_name = "PATH")]
+    pub python: Option<PathBuf>,
+
+    /// Target Python version as `major.minor` (e.g. `3.12`; defaults to configured `python-version`)
+    #[arg(long, value_name = "VER", value_parser = parse_python_version)]
+    pub python_version: Option<PythonVersion>,
+
+    /// Control type-aware analysis (`auto` or `off`)
+    #[arg(long, value_enum, default_value_t = TypeCheckMode::Auto)]
+    pub type_check: TypeCheckMode,
 
     #[command(flatten)]
     pub config: ConfigArgs,
@@ -169,6 +182,14 @@ fn resolve_check(args: &CheckArgs, config: Config) -> Result<ResolvedCheck> {
         .unwrap_or(Severity::Hint);
     let fail_on = resolve_fail_on(min_severity, args.fail_on, config.fail_on(), args.exit_zero)?;
 
+    if let Some(ref python_path) = args.python
+        && python_path
+            .to_str()
+            .is_some_and(|raw| raw.trim().is_empty())
+    {
+        bail!("`--python` cannot be empty");
+    }
+
     let select = if args.select.is_empty() {
         config.select()
     } else {
@@ -179,8 +200,13 @@ fn resolve_check(args: &CheckArgs, config: Config) -> Result<ResolvedCheck> {
     } else {
         &args.ignore[..]
     };
-    let rule_set = RuleSet::from_optional_selectors(select, ignore)?;
+    let rule_set = RuleSet::from_optional_selectors_with_mode(select, ignore, args.type_check)?;
     let unsafe_fixes = args.fix && (args.unsafe_fixes || config.unsafe_fixes().unwrap_or(false));
+    let python = args
+        .python
+        .clone()
+        .or_else(|| config.python().map(std::path::Path::to_path_buf));
+    let python_version = args.python_version.or_else(|| config.python_version());
 
     Ok(ResolvedCheck {
         options: CheckOptions {
@@ -189,6 +215,9 @@ fn resolve_check(args: &CheckArgs, config: Config) -> Result<ResolvedCheck> {
             fix: args.fix,
             unsafe_fixes,
             capture_sources: format == OutputFormat::Pretty,
+            python,
+            python_version,
+            type_check: args.type_check,
             config,
         },
         format,
@@ -417,5 +446,54 @@ unsafe-fixes = true
 
         // `--config` and `--no-config` conflict.
         assert!(parse_check(&["--config", "xpx.toml", "--no-config"]).is_err());
+    }
+
+    #[test]
+    fn python_and_type_check_cli_flags_override_config_and_validate() {
+        let cfg = Config::parse_xpx_toml(
+            r#"
+python = "/env/bin/python"
+python-version = "3.11"
+"#,
+            std::path::Path::new("/proj"),
+            None,
+        )
+        .expect("valid config");
+
+        let bare = parse_check(&[]).expect("parses");
+        let inherited = resolve_check(&bare, cfg.clone()).expect("ok");
+        assert_eq!(
+            inherited.options.python.as_deref(),
+            Some(std::path::Path::new("/env/bin/python"))
+        );
+        assert_eq!(inherited.options.python_version, Some(PythonVersion::PY311));
+        assert_eq!(inherited.options.type_check, TypeCheckMode::Auto);
+
+        let cli_args = parse_check(&[
+            "--python",
+            "/override/bin/python",
+            "--python-version",
+            "3.12",
+            "--type-check",
+            "off",
+        ])
+        .expect("parses");
+        let overridden = resolve_check(&cli_args, cfg).expect("ok");
+        assert_eq!(
+            overridden.options.python.as_deref(),
+            Some(std::path::Path::new("/override/bin/python"))
+        );
+        assert_eq!(
+            overridden.options.python_version,
+            Some(PythonVersion::PY312)
+        );
+        assert_eq!(overridden.options.type_check, TypeCheckMode::Off);
+
+        // Invalid `--python-version` and empty/whitespace `--python` fail cleanly.
+        assert!(parse_check(&["--python-version", "3.12.1"]).is_err());
+        assert!(parse_check(&["--python-version", "not-a-version"]).is_err());
+        assert!(parse_check(&["--python", ""]).is_err());
+        let blank_python = parse_check(&["--python", "   "]).expect("clap parses whitespace path");
+        assert!(resolve_check(&blank_python, Config::default()).is_err());
     }
 }

@@ -89,6 +89,16 @@ impl FailOn {
     }
 }
 
+/// Control whether type-aware (`requires_types`) rules run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum TypeCheckMode {
+    /// Run type-aware rules when enabled and supported by this build.
+    #[default]
+    Auto,
+    /// Disable type-aware rules and run pure AST/semantic checks only.
+    Off,
+}
+
 /// Configuration under `[references]` (`xpx.toml`) or `[tool.xpx.references]` (`pyproject.toml`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReferencesConfig {
@@ -462,7 +472,7 @@ impl Config {
         let python_version = raw
             .python_version
             .as_deref()
-            .map(|v| parse_python_version(v, &label))
+            .map(|v| parse_config_python_version(v, &label))
             .transpose()?;
 
         let python = raw
@@ -954,33 +964,34 @@ fn validate_selectors(selectors: &[String], field: &str, label: &str) -> Result<
     Ok(())
 }
 
-fn parse_python_version(raw: &str, label: &str) -> Result<PythonVersion> {
+/// Parse and validate a `major.minor` Python version string (e.g. `"3.12"`).
+pub fn parse_python_version(raw: &str) -> Result<PythonVersion> {
     let trimmed = raw.trim();
     let Some((major_s, minor_s)) = trimmed.split_once('.') else {
-        bail!(
-            "invalid {label}: invalid `python-version` `{raw}`: expected `major.minor` (e.g. `3.12`)"
-        );
+        bail!("invalid `python-version` `{raw}`: expected `major.minor` (e.g. `3.12`)");
     };
     if major_s.is_empty()
         || minor_s.is_empty()
         || !major_s.bytes().all(|b| b.is_ascii_digit())
         || !minor_s.bytes().all(|b| b.is_ascii_digit())
     {
-        bail!(
-            "invalid {label}: invalid `python-version` `{raw}`: expected `major.minor` (e.g. `3.12`)"
-        );
+        bail!("invalid `python-version` `{raw}`: expected `major.minor` (e.g. `3.12`)");
     }
-    let version: PythonVersion = trimmed.parse().map_err(|err| {
-        anyhow::anyhow!("invalid {label}: invalid `python-version` `{raw}`: {err}")
-    })?;
+    let version: PythonVersion = trimmed
+        .parse()
+        .map_err(|err| anyhow::anyhow!("invalid `python-version` `{raw}`: {err}"))?;
     if version < PythonVersion::lowest() || version > PythonVersion::latest() {
         bail!(
-            "invalid {label}: unsupported `python-version` `{version}`: expected {} through {}",
+            "unsupported `python-version` `{version}`: expected {} through {}",
             PythonVersion::lowest(),
             PythonVersion::latest()
         );
     }
     Ok(version)
+}
+
+fn parse_config_python_version(raw: &str, label: &str) -> Result<PythonVersion> {
+    parse_python_version(raw).map_err(|err| anyhow::anyhow!("invalid {label}: {err}"))
 }
 
 fn validate_nonempty_path(raw: &str, field: &str, label: &str) -> Result<PathBuf> {
