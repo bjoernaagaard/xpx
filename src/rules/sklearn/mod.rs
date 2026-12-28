@@ -8,6 +8,7 @@ mod deprecated_metric_api;
 mod fit_before_split;
 mod fit_on_test;
 mod fit_params_keyword;
+mod graphical_lasso_loop;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -25,6 +26,7 @@ pub const RULES: &[&RuleMeta] = &[
     &fit_before_split::RULE,
     &fit_on_test::RULE,
     &fit_params_keyword::RULE,
+    &graphical_lasso_loop::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -53,7 +55,14 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 }
 
 #[inline]
-pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
+pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if checker.is_rule_enabled(&graphical_lasso_loop::RULE)
+        && checker.in_loop()
+        && let Expr::Subscript(sub) = expr
+    {
+        graphical_lasso_loop::check(checker, sub);
+    }
+}
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
@@ -239,4 +248,19 @@ fn supervised_transform(checker: &Checker<'_>, step: &Expr, fit: &ExprCall) -> b
         && fit.arguments.keywords.is_empty()
         && supervised_step(checker, step)
         && !matches!(step,Expr::Call(c) if matches!(&*c.func,Expr::Name(n) if n.id=="TargetEncoder"))
+}
+fn same(a: &Expr, b: &Expr) -> bool {
+    use ruff_python_ast::comparable::ComparableExpr;
+    ComparableExpr::from(a) == ComparableExpr::from(b)
+}
+
+fn full_slice(expr: &Expr) -> bool {
+    matches!(expr,Expr::Slice(s) if s.lower.is_none() && s.upper.is_none() && s.step.is_none())
+}
+
+fn numpy_call(checker: &Checker<'_>, call: &ExprCall, name: &str) -> bool {
+    checker
+        .semantic()
+        .matches_qualified_name(&call.func, &["numpy", name])
+        && checker.resolves_unambiguously_to_module(&call.func, "numpy")
 }

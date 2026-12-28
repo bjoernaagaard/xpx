@@ -424,3 +424,24 @@ def run(ms):
     assert!(output.contains("HalvingRandomSearchCV(m, grid)"));
     assert_eq!(output.matches("fit_params=").count(), 3);
 }
+
+#[test]
+fn graphical_lasso_requires_writing_back_to_the_same_matrix() {
+    let source = "
+import sklearn
+import numpy as arrays
+for i in indices:
+    gram = covariance[other][:, other]
+    copy = covariance[arrays.ix_(other, other)]
+    wrong = sample[other][:, other]
+    wrong = covariance[arrays.ix_(other, cols)]
+    covariance[i, other] = covariance[other, i] = gram @ beta
+";
+    assert_eq!(
+        marked("graphical-lasso-loop", source),
+        [
+            "covariance[other][:, other]",
+            "covariance[arrays.ix_(other, other)]"
+        ]
+    );
+}
