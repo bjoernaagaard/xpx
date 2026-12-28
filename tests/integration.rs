@@ -779,6 +779,18 @@ fn cli_config_discovery_precedence_and_unknown_key_errors() {
         .expect("run cli override");
     assert_eq!(cli_override.status.code(), Some(1));
 
+    // CLI `--min-severity error` clamps a lower inherited config `fail-on = "warning"` instead of erroring.
+    let cli_stricter_min = Command::new(bin)
+        .args(["check", "--min-severity", "error"])
+        .arg(&target)
+        .output()
+        .expect("run cli --min-severity error against config fail-on warning");
+    assert_eq!(cli_stricter_min.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&cli_stricter_min.stdout).trim(),
+        "[]"
+    );
+
     // Adding `xpx.toml` in the same directory takes precedence over `pyproject.toml`.
     fs::write(
         tmp.join("xpx.toml"),
@@ -796,23 +808,30 @@ fn cli_config_discovery_precedence_and_unknown_key_errors() {
     assert_eq!(xpx_items.as_array().map(Vec::len), Some(1));
     assert_eq!(xpx_items[0]["rule"], "arch/reindex-is-default");
 
-    // `--no-config` ignores both `xpx.toml` and `pyproject.toml`.
+    // `--no-config` ignores both `xpx.toml` (`select = ["arch/reindex-is-default"]`) and `pyproject.toml`,
+    // so both `python/import-alias` and `arch/reindex-is-default` are reported without `--select`.
     let no_cfg = Command::new(bin)
-        .args([
-            "check",
-            "--no-config",
-            "--select",
-            "python/import-alias",
-            "--format",
-            "json",
-        ])
+        .args(["check", "--no-config", "--format", "json"])
         .arg(&target)
         .output()
         .expect("run --no-config");
     assert_eq!(no_cfg.status.code(), Some(1));
     let no_cfg_items: serde_json::Value =
         serde_json::from_slice(&no_cfg.stdout).expect("valid json");
-    assert_eq!(no_cfg_items[0]["rule"], "python/import-alias");
+    let no_cfg_rules: Vec<&str> = no_cfg_items
+        .as_array()
+        .expect("json array")
+        .iter()
+        .filter_map(|v| v["rule"].as_str())
+        .collect();
+    assert!(
+        no_cfg_rules.contains(&"python/import-alias"),
+        "{no_cfg_rules:?}"
+    );
+    assert!(
+        no_cfg_rules.contains(&"arch/reindex-is-default"),
+        "{no_cfg_rules:?}"
+    );
 
     // `--config <PATH>` loads an explicit config file (here `pyproject.toml`, bypassing `xpx.toml`).
     let explicit_cfg = Command::new(bin)
@@ -826,10 +845,42 @@ fn cli_config_discovery_precedence_and_unknown_key_errors() {
         serde_json::from_slice(&explicit_cfg.stdout).expect("valid json");
     assert_eq!(explicit_items[0]["rule"], "python/import-alias");
 
+    // `unsafe-fixes = true` in `xpx.toml` activates unsafe autofixes when `--fix` is passed.
+    let fix_run = Command::new(bin)
+        .args(["check", "--fix"])
+        .arg(&target)
+        .output()
+        .expect("run --fix with config unsafe-fixes");
+    assert_eq!(fix_run.status.code(), Some(0));
+    assert!(
+        !fs::read_to_string(&target)
+            .expect("read fixed target")
+            .contains("reindex=False")
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_config_rejects_unknown_keys_and_missing_pyproject_table_with_exit_2() {
+    let bin = env!("CARGO_BIN_EXE_xpx");
+    let tmp = std::env::temp_dir().join(format!("xpx-config-err-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create temp dir");
+
+    let target = tmp.join("mod.py");
+    fs::write(&target, "x = 1\n").expect("write target");
+
     // Explicit `--config` pointing at a `pyproject.toml` without `[tool.xpx]` exits 2.
+    let no_xpx = tmp.join("pyproject.toml");
+    fs::write(
+        &no_xpx,
+        "[project]\nname = \"demo\"\n[tool.xpd]\nselect = [\"pandas\"]\n",
+    )
+    .expect("write pyproject without [tool.xpx]");
     let missing_table = Command::new(bin)
         .args(["check", "--config"])
-        .arg(tmp.join("pkg/pyproject.toml"))
+        .arg(&no_xpx)
         .arg(&target)
         .output()
         .expect("run --config without [tool.xpx]");
@@ -849,19 +900,6 @@ fn cli_config_discovery_precedence_and_unknown_key_errors() {
     let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
     assert!(bad_stderr.contains("bad_xpx.toml"), "{bad_stderr}");
     assert!(bad_stderr.contains("unknown-option"), "{bad_stderr}");
-
-    // `unsafe-fixes = true` in `xpx.toml` activates unsafe autofixes when `--fix` is passed.
-    let fix_run = Command::new(bin)
-        .args(["check", "--fix"])
-        .arg(&target)
-        .output()
-        .expect("run --fix with config unsafe-fixes");
-    assert_eq!(fix_run.status.code(), Some(0));
-    assert!(
-        !fs::read_to_string(&target)
-            .expect("read fixed target")
-            .contains("reindex=False")
-    );
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -964,6 +1002,26 @@ exclude = ["generated"]
     );
     assert!(paths.iter().any(|p| p.ends_with("src/app.py")));
     assert!(paths.iter().any(|p| p.ends_with("build/out.py")));
+
+    // Explicitly checking a directory named `build` under `--no-config` still checks its files.
+    let explicit_build = Command::new(bin)
+        .current_dir(&tmp)
+        .args([
+            "check",
+            "--no-config",
+            "--select",
+            "python/import-alias",
+            "--format",
+            "json",
+            "build",
+        ])
+        .output()
+        .expect("run xpx check --no-config build");
+    assert_eq!(explicit_build.status.code(), Some(1));
+    let build_items: serde_json::Value =
+        serde_json::from_slice(&explicit_build.stdout).expect("valid json");
+    assert_eq!(build_items.as_array().map(Vec::len), Some(1));
+    assert_eq!(build_items[0]["rule"], "python/import-alias");
 
     let _ = fs::remove_dir_all(&tmp);
 }

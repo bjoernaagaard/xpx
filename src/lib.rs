@@ -132,7 +132,7 @@ pub fn collect_python_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
 pub fn collect_python_files_with_errors(
     paths: &[PathBuf],
 ) -> Result<(Vec<PathBuf>, Vec<FileIoError>)> {
-    collect_python_files_with_config(paths, &Config::default())
+    collect_python_files_with_config(paths, Config::shared_default())
 }
 
 pub fn collect_python_files_with_config(
@@ -209,7 +209,7 @@ pub fn collect_python_files_with_config(
 }
 
 pub fn check_source(source: &str, path: &Path, rule_set: &RuleSet) -> FileCheckResult {
-    check_source_with_resolved_rules(source, path, rule_set, None)
+    check_source_with_resolved_rules(source, path, rule_set, Config::shared_default())
 }
 
 pub fn check_source_with_config(
@@ -219,14 +219,14 @@ pub fn check_source_with_config(
     config: &Config,
 ) -> FileCheckResult {
     let effective_rules = config.rule_set_for_path(rule_set, path);
-    check_source_with_resolved_rules(source, path, effective_rules.as_ref(), Some(config))
+    check_source_with_resolved_rules(source, path, effective_rules.as_ref(), config)
 }
 
 fn check_source_with_resolved_rules(
     source: &str,
     path: &Path,
     rule_set: &RuleSet,
-    config: Option<&Config>,
+    config: &Config,
 ) -> FileCheckResult {
     let parsed = match parse_module(source) {
         Ok(parsed) => parsed,
@@ -244,17 +244,14 @@ fn check_source_with_resolved_rules(
         }
     };
 
-    let diagnostics = match config {
-        Some(cfg) => Checker::check_module_with_config(
-            parsed.syntax(),
-            parsed.tokens(),
-            source,
-            path,
-            rule_set,
-            cfg,
-        ),
-        None => Checker::check_module(parsed.syntax(), parsed.tokens(), source, path, rule_set),
-    };
+    let diagnostics = Checker::check_module_with_config(
+        parsed.syntax(),
+        parsed.tokens(),
+        source,
+        path,
+        rule_set,
+        config,
+    );
     let import_from_ranges = diagnostics
         .iter()
         .any(|diag| diag.fix.is_some())
@@ -298,7 +295,7 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
                     src,
                     path,
                     effective_rules.as_ref(),
-                    Some(&options.config),
+                    &options.config,
                 ),
                 options.min_severity,
             )
@@ -309,7 +306,7 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
                 &initial_source,
                 path,
                 effective_rules.as_ref(),
-                Some(&options.config),
+                &options.config,
             ),
             options.min_severity,
         );

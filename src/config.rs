@@ -3,10 +3,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context, Result, bail};
-use globset::{GlobBuilder, GlobMatcher};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ruff_python_ast::PythonVersion;
 use serde::Deserialize;
 
@@ -153,15 +153,15 @@ struct PyProjectTool {
 
 #[derive(Debug, Clone)]
 struct CompiledPerFileIgnore {
-    matcher: GlobMatcher,
+    matcher: GlobSet,
     match_basename: bool,
     selectors: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 struct CompiledExcludeEntry {
-    matcher: GlobMatcher,
-    has_separator: bool,
+    matcher: GlobSet,
+    match_full_prefix: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -205,11 +205,19 @@ impl Default for Config {
     }
 }
 
+static SHARED_DEFAULT: LazyLock<Config> = LazyLock::new(Config::default);
+
 impl Config {
+    /// Return a shared reference to the default (unconfigured) [`Config`].
+    #[must_use]
+    pub fn shared_default() -> &'static Self {
+        &SHARED_DEFAULT
+    }
+
     /// Construct a default configuration anchored at `project_root`.
     #[must_use]
     pub fn default_with_root(project_root: &Path) -> Self {
-        let project_root = normalize_lexical(project_root);
+        let project_root = resolve_existing_or_lexical(project_root);
         let canonical_project_root = canonicalize_if_nonempty(&project_root);
         let excludes = compile_default_excludes();
         Self {
@@ -237,13 +245,6 @@ impl Config {
         }
     }
 
-    /// Construct a default configuration anchored at the current working directory.
-    #[must_use]
-    pub fn default_for_cwd() -> Self {
-        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        Self::default_with_root(&root)
-    }
-
     /// Construct a default configuration with explicit `[references].citation-paths`.
     #[must_use]
     pub fn with_citation_paths<I, P>(project_root: impl Into<PathBuf>, paths: I) -> Self
@@ -251,41 +252,22 @@ impl Config {
         I: IntoIterator<Item = P>,
         P: Into<PathBuf>,
     {
-        let project_root = normalize_lexical(&project_root.into());
-        let canonical_project_root = canonicalize_if_nonempty(&project_root);
+        let root_buf = project_root.into();
+        let mut config = Self::default_with_root(&root_buf);
         let citation_paths: Vec<PathBuf> = paths.into_iter().map(Into::into).collect();
         let compiled_citations = compile_reference_paths(
-            &project_root,
-            canonical_project_root.as_deref(),
+            &config.project_root,
+            config.compiled.canonical_project_root.as_deref(),
             &citation_paths,
         );
-        let excludes = compile_default_excludes();
-        Self {
-            project_root,
-            source_file: None,
-            select: None,
-            ignore: None,
-            per_file_ignores: BTreeMap::new(),
-            rules: BTreeMap::new(),
-            fail_on: None,
-            min_severity: None,
-            unsafe_fixes: None,
-            format: None,
-            exclude: None,
-            extend_exclude: Vec::new(),
-            python_version: None,
-            python: None,
-            references: ReferencesConfig {
-                citation_paths,
-                ..ReferencesConfig::default()
-            },
-            compiled: Arc::new(CompiledMatchers {
-                per_file_ignores: Vec::new(),
-                excludes,
-                citation_paths: compiled_citations,
-                canonical_project_root,
-            }),
-        }
+        config.references.citation_paths = citation_paths;
+        config.compiled = Arc::new(CompiledMatchers {
+            per_file_ignores: Vec::new(),
+            excludes: config.compiled.excludes.clone(),
+            citation_paths: compiled_citations,
+            canonical_project_root: config.compiled.canonical_project_root.clone(),
+        });
+        config
     }
 
     /// Discover configuration by walking up from `paths` (or CWD when checking default `.`/stdin).
@@ -317,7 +299,7 @@ impl Config {
             }
         }
 
-        Ok(Self::default_with_root(&cwd))
+        Ok(Self::default())
     }
 
     /// Load configuration explicitly from `path` (`xpx.toml` or `pyproject.toml`).
@@ -330,11 +312,12 @@ impl Config {
 
         let cwd =
             std::env::current_dir().context("failed to determine current working directory")?;
-        let abs_path = if path.is_absolute() {
-            normalize_lexical(path)
+        let raw_abs = if path.is_absolute() {
+            path.to_path_buf()
         } else {
-            normalize_lexical(&cwd.join(path))
+            cwd.join(path)
         };
+        let abs_path = resolve_existing_or_lexical(&raw_abs);
         let project_root = abs_path
             .parent()
             .map_or_else(|| cwd.clone(), Path::to_path_buf);
@@ -604,7 +587,7 @@ impl Config {
         if self.compiled.excludes.is_empty() {
             return false;
         }
-        let Some(rel) = exclude_relative_path(
+        let Some((rel, skip_components)) = exclude_relative_path(
             &self.project_root,
             self.compiled.canonical_project_root.as_deref(),
             path,
@@ -612,7 +595,7 @@ impl Config {
         ) else {
             return false;
         };
-        matches_exclude_entries(&self.compiled.excludes, &rel)
+        matches_exclude_entries(&self.compiled.excludes, &rel, skip_components)
     }
 }
 
@@ -635,7 +618,13 @@ fn validate_raw_config(raw: &RawConfig, label: &str) -> Result<()> {
         validate_selectors(ignore, "ignore", label)?;
     }
     for (pattern, selectors) in &raw.per_file_ignores {
-        validate_selectors(selectors, &format!("per-file-ignores.\"{pattern}\""), label)?;
+        for selector in selectors {
+            if !is_known_selector(selector) {
+                bail!(
+                    "invalid {label}: unknown rule or pack selector `{selector}` in `per-file-ignores.\"{pattern}\"`"
+                );
+            }
+        }
     }
     for selector in raw.rules.keys() {
         if !is_known_selector(selector) {
@@ -742,28 +731,68 @@ fn validate_references(raw: RawReferencesConfig, label: &str) -> Result<Referenc
     })
 }
 
-fn normalize_glob_pattern(raw: &str, expand_trailing_slash: bool) -> Option<String> {
-    let replaced = raw.replace('\\', "/");
-    let mut s = replaced.as_str();
+fn normalize_glob_pattern(
+    raw: &str,
+    field: &str,
+    label: &str,
+    expand_trailing_slash: bool,
+) -> Result<(String, bool)> {
+    #[cfg(windows)]
+    let normalized_sep = raw.replace('\\', "/");
+    #[cfg(windows)]
+    let mut s = normalized_sep.as_str();
+    #[cfg(not(windows))]
+    let mut s = raw;
+
+    if s.starts_with('!') {
+        bail!("invalid {label}: negation glob pattern `{raw}` is not supported in `{field}`");
+    }
+    if s.starts_with('/') {
+        bail!(
+            "invalid {label}: absolute glob pattern `{raw}` is not supported in `{field}` (use a project-relative pattern)"
+        );
+    }
+
+    let mut anchored = false;
     while let Some(stripped) = s.strip_prefix("./") {
+        anchored = true;
         s = stripped;
     }
-    if expand_trailing_slash {
+
+    let pattern = if expand_trailing_slash {
         if let Some(dir) = s.strip_suffix('/') {
             let trimmed = dir.trim_end_matches('/');
             if trimmed.is_empty() {
-                return None;
+                bail!("invalid {label}: empty glob pattern in `{field}`");
             }
-            return Some(format!("{trimmed}/**"));
+            format!("{trimmed}/**")
+        } else {
+            s.to_string()
         }
     } else {
-        s = s.trim_end_matches('/');
+        s.trim_end_matches('/').to_string()
+    };
+
+    if pattern.is_empty() {
+        bail!("invalid {label}: empty glob pattern in `{field}`");
     }
-    if s.is_empty() {
-        None
-    } else {
-        Some(s.to_string())
-    }
+    Ok((pattern, anchored))
+}
+
+fn compile_single_glob(pattern: &str, raw: &str, field: &str, label: &str) -> Result<GlobSet> {
+    let glob = GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .build()
+        .map_err(|err| {
+            anyhow::anyhow!("invalid {label}: invalid glob pattern `{raw}` in `{field}`: {err}")
+        })?;
+    let mut builder = GlobSetBuilder::new();
+    builder.add(glob);
+    builder.build().map_err(|err| {
+        anyhow::anyhow!(
+            "invalid {label}: failed to compile glob pattern `{raw}` in `{field}`: {err}"
+        )
+    })
 }
 
 fn compile_per_file_ignores(
@@ -772,19 +801,10 @@ fn compile_per_file_ignores(
 ) -> Result<Vec<CompiledPerFileIgnore>> {
     let mut compiled = Vec::with_capacity(entries.len());
     for (pattern, selectors) in entries {
-        let Some(normalized) = normalize_glob_pattern(pattern, true) else {
-            bail!("invalid {label}: empty glob pattern in `per-file-ignores`");
-        };
-        let match_basename = !normalized.contains('/');
-        let matcher = GlobBuilder::new(&normalized)
-            .literal_separator(true)
-            .build()
-            .map_err(|err| {
-                anyhow::anyhow!(
-                    "invalid {label}: invalid glob pattern `{pattern}` in `per-file-ignores`: {err}"
-                )
-            })?
-            .compile_matcher();
+        let (normalized, anchored) =
+            normalize_glob_pattern(pattern, "per-file-ignores", label, true)?;
+        let match_basename = !anchored && !normalized.contains('/');
+        let matcher = compile_single_glob(&normalized, pattern, "per-file-ignores", label)?;
         compiled.push(CompiledPerFileIgnore {
             matcher,
             match_basename,
@@ -799,20 +819,12 @@ fn compile_exclude_pattern(
     field: &str,
     label: &str,
 ) -> Result<CompiledExcludeEntry> {
-    let Some(normalized) = normalize_glob_pattern(pattern, false) else {
-        bail!("invalid {label}: empty glob pattern in `{field}`");
-    };
-    let has_separator = normalized.contains('/');
-    let matcher = GlobBuilder::new(&normalized)
-        .literal_separator(true)
-        .build()
-        .map_err(|err| {
-            anyhow::anyhow!("invalid {label}: invalid glob pattern `{pattern}` in `{field}`: {err}")
-        })?
-        .compile_matcher();
+    let (normalized, anchored) = normalize_glob_pattern(pattern, field, label, false)?;
+    let match_full_prefix = anchored || normalized.contains('/');
+    let matcher = compile_single_glob(&normalized, pattern, field, label)?;
     Ok(CompiledExcludeEntry {
         matcher,
-        has_separator,
+        match_full_prefix,
     })
 }
 
@@ -855,10 +867,11 @@ fn compile_reference_paths(
             } else {
                 project_root.join(entry)
             };
-            let lexical = normalize_lexical(&joined);
-            let canonical = fs::canonicalize(&lexical).ok().or_else(|| {
+            let lexical = resolve_existing_or_lexical(&joined);
+            let canonical = fs::canonicalize(&joined).ok().or_else(|| {
                 if entry.is_relative() {
-                    canonical_project_root.map(|root| normalize_lexical(&root.join(entry)))
+                    canonical_project_root
+                        .map(|root| resolve_existing_or_lexical(&root.join(entry)))
                 } else {
                     None
                 }
@@ -893,20 +906,22 @@ fn discovery_start_dir(paths: &[PathBuf], cwd: &Path) -> PathBuf {
         if path.as_os_str() == "-" {
             continue;
         }
-        let abs = if path.is_absolute() {
-            normalize_lexical(path)
+        let raw_abs = if path.is_absolute() {
+            path.clone()
         } else {
-            normalize_lexical(&cwd.join(path))
+            cwd.join(path)
         };
-        match fs::metadata(&abs) {
-            Ok(meta) if meta.is_dir() => existing_dirs.push(abs),
+        match fs::metadata(&raw_abs) {
+            Ok(meta) if meta.is_dir() => existing_dirs.push(resolve_existing_or_lexical(&raw_abs)),
             Ok(_) => {
-                if let Some(parent) = abs.parent() {
+                let resolved = resolve_existing_or_lexical(&raw_abs);
+                if let Some(parent) = resolved.parent() {
                     existing_dirs.push(parent.to_path_buf());
                 }
             }
             Err(_) => {
-                if let Some(ancestor) = abs.ancestors().find(|a| a.is_dir()) {
+                let resolved = resolve_existing_or_lexical(&raw_abs);
+                if let Some(ancestor) = resolved.ancestors().find(|a| a.is_dir()) {
                     fallback_dirs.push(ancestor.to_path_buf());
                 }
             }
@@ -956,6 +971,26 @@ fn canonicalize_if_nonempty(path: &Path) -> Option<PathBuf> {
     }
 }
 
+fn has_parent_dir(path: &Path) -> bool {
+    path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+/// Resolve `path` via the filesystem when it contains `..` (preserving symlink semantics),
+/// falling back to lexical normalization for virtual or nonexistent paths.
+fn resolve_existing_or_lexical(path: &Path) -> PathBuf {
+    if has_parent_dir(path) {
+        if let Ok(canon) = fs::canonicalize(path) {
+            return canon;
+        }
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && let Ok(canon_parent) = fs::canonicalize(parent)
+        {
+            return canon_parent.join(name);
+        }
+    }
+    normalize_lexical(path)
+}
+
 fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     let mut has_root = false;
@@ -981,6 +1016,12 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
+fn normal_component_count(path: &Path) -> usize {
+    path.components()
+        .filter(|comp| matches!(comp, Component::Normal(_)))
+        .count()
+}
+
 fn path_to_slash_str(path: &Path) -> String {
     let mut out = String::new();
     for comp in path.components() {
@@ -999,9 +1040,9 @@ fn resolve_candidate_lexical(project_root: &Path, path: &Path) -> PathBuf {
         && path.is_relative()
         && let Ok(cwd) = std::env::current_dir()
     {
-        return normalize_lexical(&cwd.join(path));
+        return resolve_existing_or_lexical(&cwd.join(path));
     }
-    normalize_lexical(path)
+    resolve_existing_or_lexical(path)
 }
 
 fn lexical_starts_with(candidate: &Path, prefix: &Path) -> bool {
@@ -1017,7 +1058,7 @@ fn project_relative_path(
     canonical_project_root: Option<&Path>,
     path: &Path,
 ) -> Option<PathBuf> {
-    let norm_path = normalize_lexical(path);
+    let norm_path = resolve_existing_or_lexical(path);
     if project_root.as_os_str().is_empty() {
         return (norm_path.is_relative()
             && !matches!(norm_path.components().next(), Some(Component::ParentDir)))
@@ -1032,7 +1073,7 @@ fn project_relative_path(
         && norm_path.is_relative()
         && let Ok(cwd) = std::env::current_dir()
     {
-        let abs = normalize_lexical(&cwd.join(&norm_path));
+        let abs = resolve_existing_or_lexical(&cwd.join(path));
         if let Ok(rel) = abs.strip_prefix(project_root) {
             return Some(rel.to_path_buf());
         }
@@ -1059,18 +1100,30 @@ fn exclude_relative_path(
     canonical_project_root: Option<&Path>,
     path: &Path,
     walk_root: &Path,
-) -> Option<PathBuf> {
-    if let Some(rel) = project_relative_path(project_root, canonical_project_root, path) {
-        return (!rel.as_os_str().is_empty()).then_some(rel);
+) -> Option<(PathBuf, usize)> {
+    if !project_root.as_os_str().is_empty()
+        && let Some(rel) = project_relative_path(project_root, canonical_project_root, path)
+    {
+        if rel.as_os_str().is_empty() {
+            return None;
+        }
+        let skip = project_relative_path(project_root, canonical_project_root, walk_root)
+            .map_or(0, |walk_rel| normal_component_count(&walk_rel));
+        return Some((rel, skip));
     }
-    let norm_path = normalize_lexical(path);
-    let norm_walk = normalize_lexical(walk_root);
+    let norm_path = resolve_existing_or_lexical(path);
+    let norm_walk = resolve_existing_or_lexical(walk_root);
     let rel = norm_path.strip_prefix(&norm_walk).ok()?;
-    (!rel.as_os_str().is_empty()).then(|| rel.to_path_buf())
+    (!rel.as_os_str().is_empty()).then(|| (rel.to_path_buf(), 0))
 }
 
-fn matches_exclude_entries(entries: &[CompiledExcludeEntry], rel_path: &Path) -> bool {
+fn matches_exclude_entries(
+    entries: &[CompiledExcludeEntry],
+    rel_path: &Path,
+    skip_components: usize,
+) -> bool {
     let mut prefix = String::new();
+    let mut comp_idx = 0usize;
     for comp in rel_path.components() {
         let Component::Normal(part) = comp else {
             continue;
@@ -1081,16 +1134,19 @@ fn matches_exclude_entries(entries: &[CompiledExcludeEntry], rel_path: &Path) ->
         }
         prefix.push_str(&part_str);
 
-        for entry in entries {
-            let matched = if entry.has_separator {
-                entry.matcher.is_match(&prefix)
-            } else {
-                entry.matcher.is_match(part_str.as_ref())
-            };
-            if matched {
-                return true;
+        if comp_idx >= skip_components {
+            for entry in entries {
+                let matched = if entry.match_full_prefix {
+                    entry.matcher.is_match(&prefix)
+                } else {
+                    entry.matcher.is_match(part_str.as_ref())
+                };
+                if matched {
+                    return true;
+                }
             }
         }
+        comp_idx += 1;
     }
     false
 }
@@ -1334,27 +1390,141 @@ allowed-names = ["distortion"]
 
     #[test]
     fn excludes_handle_glob_patterns_and_do_not_match_ancestors_outside_project_root() {
-        // Default config (`project_root == ""`) must not exclude files just because an ancestor
-        // directory outside the walked root happens to be named `build`.
+        // Default config (`project_root == ""`) must not exclude files under an explicitly walked
+        // directory named `build` (relative or absolute).
         let default_cfg = Config::default();
-        let walk_root = Path::new("/tmp/build/myproj");
-        assert!(!default_cfg.is_excluded(Path::new("/tmp/build/myproj/src/app.py"), walk_root));
-        assert!(default_cfg.is_excluded(Path::new("/tmp/build/myproj/build/out.py"), walk_root));
+        let abs_walk_root = Path::new("/tmp/build/myproj");
+        assert!(!default_cfg.is_excluded(Path::new("/tmp/build/myproj/src/app.py"), abs_walk_root));
+        assert!(
+            default_cfg.is_excluded(Path::new("/tmp/build/myproj/build/out.py"), abs_walk_root)
+        );
+        assert!(!default_cfg.is_excluded(Path::new("build/m.py"), Path::new("build")));
+        assert!(default_cfg.is_excluded(Path::new("build/dist/m.py"), Path::new("build")));
 
+        // Even with a project config, walking explicitly inside an excluded dir (`build`) still
+        // checks its direct children while excluding nested excluded subdirectories.
         let cfg = Config::parse_xpx_toml(
             r#"
-extend-exclude = ["generated/**", "tests/*.py"]
+extend-exclude = ["generated/**", "tests/*.py", "./root_only.py"]
 "#,
             Path::new("/tmp/build/myproj"),
             None,
         )
         .expect("valid config");
-        assert!(!cfg.is_excluded(Path::new("/tmp/build/myproj/src/app.py"), walk_root));
+        assert!(!cfg.is_excluded(Path::new("/tmp/build/myproj/src/app.py"), abs_walk_root));
         assert!(cfg.is_excluded(
             Path::new("/tmp/build/myproj/generated/sub/mod.py"),
-            walk_root
+            abs_walk_root
         ));
-        assert!(cfg.is_excluded(Path::new("/tmp/build/myproj/tests/a.py"), walk_root));
-        assert!(!cfg.is_excluded(Path::new("/tmp/build/myproj/tests/sub/b.py"), walk_root));
+        assert!(cfg.is_excluded(Path::new("/tmp/build/myproj/tests/a.py"), abs_walk_root));
+        assert!(!cfg.is_excluded(Path::new("/tmp/build/myproj/tests/sub/b.py"), abs_walk_root));
+        assert!(cfg.is_excluded(Path::new("/tmp/build/myproj/root_only.py"), abs_walk_root));
+        assert!(!cfg.is_excluded(
+            Path::new("/tmp/build/myproj/sub/root_only.py"),
+            abs_walk_root
+        ));
+        // Explicitly walking `/tmp/build/myproj/build` does not skip `build/m.py`.
+        let build_walk = Path::new("/tmp/build/myproj/build");
+        assert!(!cfg.is_excluded(Path::new("/tmp/build/myproj/build/m.py"), build_walk));
+        assert!(cfg.is_excluded(Path::new("/tmp/build/myproj/build/dist/m.py"), build_walk));
+    }
+
+    #[test]
+    fn glob_validation_rejects_pathological_absolute_and_negation_patterns_and_anchors_dot_slash() {
+        // Pathological brace expansion must return an error instead of panicking.
+        let pathological = format!("{}x{}", "{a,b".repeat(90), "}".repeat(90));
+        assert!(
+            Config::parse_xpx_toml(
+                &format!("exclude = [\"{pathological}\"]\n"),
+                Path::new("/proj"),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse_xpx_toml(
+                &format!("[per-file-ignores]\n\"{pathological}\" = [\"python/import-alias\"]\n"),
+                Path::new("/proj"),
+                None,
+            )
+            .is_err()
+        );
+
+        // Leading `/` and `!` are rejected strictly.
+        for bad in ["/gen", "!gen/**"] {
+            assert!(
+                Config::parse_xpx_toml(
+                    &format!("exclude = [\"{bad}\"]\n"),
+                    Path::new("/proj"),
+                    None,
+                )
+                .is_err(),
+                "exclude `{bad}` should be rejected"
+            );
+            assert!(
+                Config::parse_xpx_toml(
+                    &format!("[per-file-ignores]\n\"{bad}\" = [\"python/import-alias\"]\n"),
+                    Path::new("/proj"),
+                    None,
+                )
+                .is_err(),
+                "per-file-ignores `{bad}` should be rejected"
+            );
+        }
+
+        // `./style.py` stays root-anchored and must not match nested `sub/style.py`.
+        let anchored = Config::parse_xpx_toml(
+            "[per-file-ignores]\n\"./style.py\" = [\"python/import-alias\"]\n",
+            Path::new("/proj"),
+            None,
+        )
+        .expect("valid config");
+        let base = RuleSet::default();
+        let rule = &crate::rules::python::import_alias::RULE;
+        assert!(
+            !anchored
+                .rule_set_for_path(&base, Path::new("/proj/style.py"))
+                .is_enabled(rule)
+        );
+        assert!(
+            anchored
+                .rule_set_for_path(&base, Path::new("/proj/sub/style.py"))
+                .is_enabled(rule)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_parent_dir_resolves_through_filesystem_for_citations_and_discovery() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = std::env::temp_dir().join(format!("xpx-symlink-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let real_pkg = tmp.join("real/pkg");
+        let real_src = tmp.join("real/src");
+        let fake_proj = tmp.join("fake");
+        let fake_src = fake_proj.join("src");
+        fs::create_dir_all(&real_pkg).expect("create real/pkg");
+        fs::create_dir_all(&real_src).expect("create real/src");
+        fs::create_dir_all(&fake_src).expect("create fake/src");
+        symlink(&real_pkg, fake_proj.join("link")).expect("create symlink");
+
+        let real_file = real_src.join("a.py");
+        let fake_file = fake_src.join("a.py");
+        fs::write(&real_file, "x = 1\n").expect("write real a.py");
+        fs::write(&fake_file, "x = 1\n").expect("write fake a.py");
+
+        // `fake/link/../src` resolves on disk to `real/src`, NOT `fake/src`.
+        let cfg = Config::with_citation_paths(&fake_proj, ["link/../src"]);
+        assert!(cfg.matches_citation_path(&real_file));
+        assert!(!cfg.matches_citation_path(&fake_file));
+
+        // Config discovery through `fake/link/../src/a.py` finds `real/xpx.toml`.
+        fs::write(tmp.join("real/xpx.toml"), "format = \"json\"\n").expect("write real xpx.toml");
+        let discovered =
+            Config::discover(&[fake_proj.join("link/../src/a.py")]).expect("discover via symlink");
+        assert_eq!(discovered.format(), Some(OutputFormat::Json));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

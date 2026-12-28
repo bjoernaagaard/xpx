@@ -1,6 +1,5 @@
 use std::cell::{Cell, OnceCell};
 use std::path::Path;
-use std::sync::LazyLock;
 
 use ruff_diagnostics::Fix;
 use ruff_python_ast::token::Tokens;
@@ -18,8 +17,6 @@ use crate::diagnostic::Diagnostic;
 use crate::registry::{Pack, PackSet, RuleMeta, RuleSet, Severity};
 use crate::rules;
 use crate::semantic_driver::{build_semantic_model, collect_imported_modules};
-
-static DEFAULT_CONFIG: LazyLock<Config> = LazyLock::new(Config::default);
 
 pub struct Checker<'a> {
     source: &'a str,
@@ -49,7 +46,14 @@ impl<'a> Checker<'a> {
         path: &'a Path,
         rule_set: &'a RuleSet,
     ) -> Vec<Diagnostic> {
-        Self::check_module_with_config(module, tokens, source, path, rule_set, &DEFAULT_CONFIG)
+        Self::check_module_with_config(
+            module,
+            tokens,
+            source,
+            path,
+            rule_set,
+            Config::shared_default(),
+        )
     }
 
     pub fn check_module_with_config(

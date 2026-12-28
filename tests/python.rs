@@ -41,9 +41,6 @@ fn citations_are_scoped_to_each_docstring() {
     };
 
     let source = "\"\"\"See Smith et al. (2020).\"\"\"\n";
-    // Unconfigured default stays silent.
-    assert_eq!(marked(rule, source), [""; 0]);
-    // Configured citation-paths reports and fixes the citation.
     assert_eq!(marked_cit(source), ["Smith et al. (2020)"]);
     let res = xpx::check_source_with_config(source, Path::new("example.py"), &rule_set, &cfg);
     let (output, _) = apply_fixes(source, &res.diagnostics, true);

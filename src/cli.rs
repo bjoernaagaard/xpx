@@ -48,7 +48,7 @@ pub struct CheckArgs {
     #[arg(default_value = ".")]
     pub paths: Vec<PathBuf>,
 
-    /// Apply safe autofixes in place
+    /// Apply autofixes in place (safe only unless `--unsafe-fixes` or config `unsafe-fixes = true` is set)
     #[arg(long)]
     pub fix: bool,
 
@@ -106,33 +106,47 @@ fn should_style_stdout() -> bool {
 
 pub fn resolve_fail_on(
     min_severity: Severity,
-    fail_on: Option<FailOn>,
+    cli_fail_on: Option<FailOn>,
+    config_fail_on: Option<FailOn>,
     exit_zero: bool,
 ) -> Result<Option<Severity>> {
     if exit_zero {
         return Ok(None);
     }
-    match fail_on {
+    if let Some(fail_on) = cli_fail_on {
+        let threshold = fail_on.threshold();
+        if let Some(threshold) = threshold
+            && !threshold.meets(min_severity)
+        {
+            bail!(
+                "`fail-on` (`{}`) cannot be less severe than `min-severity` (`{}`)",
+                fail_on.as_str(),
+                min_severity.as_str(),
+            );
+        }
+        return Ok(threshold);
+    }
+    match config_fail_on {
         None => Ok(Some(min_severity)),
+        Some(FailOn::Never) => Ok(None),
         Some(fail_on) => {
-            let threshold = fail_on.threshold();
-            if let Some(threshold) = threshold
-                && !threshold.meets(min_severity)
-            {
-                bail!(
-                    "`--fail-on {}` cannot be less severe than `--min-severity {}`",
-                    fail_on.as_str(),
-                    min_severity.as_str(),
-                );
-            }
-            Ok(threshold)
+            let Some(threshold) = fail_on.threshold() else {
+                return Ok(None);
+            };
+            // Clamp an inherited configured `fail-on` threshold up to `min_severity` when CLI
+            // `--min-severity` is stricter, because diagnostics below `min_severity` are omitted.
+            Ok(Some(if threshold.meets(min_severity) {
+                threshold
+            } else {
+                min_severity
+            }))
         }
     }
 }
 
 fn load_config(args: &CheckArgs) -> Result<Config> {
     if args.config.no_config {
-        Ok(Config::default_for_cwd())
+        Ok(Config::default())
     } else if let Some(path) = &args.config.config {
         Config::load_file(path)
     } else {
@@ -153,20 +167,19 @@ fn resolve_check(args: &CheckArgs, config: Config) -> Result<ResolvedCheck> {
         .min_severity
         .or_else(|| config.min_severity())
         .unwrap_or(Severity::Hint);
-    let effective_fail_on = args.fail_on.or_else(|| config.fail_on());
-    let fail_on = resolve_fail_on(min_severity, effective_fail_on, args.exit_zero)?;
+    let fail_on = resolve_fail_on(min_severity, args.fail_on, config.fail_on(), args.exit_zero)?;
 
     let select = if args.select.is_empty() {
-        config.select().unwrap_or(&[])
+        config.select()
     } else {
-        &args.select[..]
+        Some(&args.select[..])
     };
     let ignore = if args.ignore.is_empty() {
         config.ignore().unwrap_or(&[])
     } else {
         &args.ignore[..]
     };
-    let rule_set = RuleSet::from_selectors(select, ignore)?;
+    let rule_set = RuleSet::from_optional_selectors(select, ignore)?;
     let unsafe_fixes = args.fix && (args.unsafe_fixes || config.unsafe_fixes().unwrap_or(false));
 
     Ok(ResolvedCheck {
@@ -370,8 +383,37 @@ unsafe-fixes = true
 
         // `--exit-zero` overrides configured `fail-on`.
         let ez = parse_check(&["--exit-zero"]).expect("parses");
-        let res_ez = resolve_check(&ez, cfg).expect("ok");
+        let res_ez = resolve_check(&ez, cfg.clone()).expect("ok");
         assert_eq!(res_ez.fail_on, None);
+
+        // CLI `--min-severity error` clamps a less severe inherited config `fail-on = "warning"`.
+        let stricter_min = parse_check(&["--min-severity", "error"]).expect("parses");
+        let res_clamped = resolve_check(&stricter_min, cfg).expect("clamps config fail-on");
+        assert_eq!(res_clamped.options.min_severity, Severity::Error);
+        assert_eq!(res_clamped.fail_on, Some(Severity::Error));
+
+        // Explicit CLI `--fail-on` below configured `min-severity` still errors.
+        let cfg_err_min = Config::parse_xpx_toml(
+            "min-severity = \"error\"\n",
+            std::path::Path::new("/proj"),
+            None,
+        )
+        .expect("valid config");
+        let bad_cli_fail = parse_check(&["--fail-on", "warning"]).expect("parses");
+        assert!(resolve_check(&bad_cli_fail, cfg_err_min).is_err());
+
+        // `select = []` in config selects zero rules (not all rules).
+        let empty_select_cfg =
+            Config::parse_xpx_toml("select = []\n", std::path::Path::new("/proj"), None)
+                .expect("valid config");
+        let res_empty = resolve_check(&bare, empty_select_cfg).expect("ok");
+        assert!(res_empty.options.rule_set.enabled_packs().is_empty());
+        assert!(
+            !res_empty
+                .options
+                .rule_set
+                .is_enabled(&xpx::rules::python::import_alias::RULE)
+        );
 
         // `--config` and `--no-config` conflict.
         assert!(parse_check(&["--config", "xpx.toml", "--no-config"]).is_err());

@@ -271,17 +271,6 @@ fn parse_spec_severity(spec: &SpecRule) -> Severity {
     }
 }
 
-fn config_for_sample(samples_root: &Path, path: &Path) -> Config {
-    if path
-        .strip_prefix(samples_root)
-        .is_ok_and(|rel| rel == Path::new("python/source_names.py"))
-    {
-        Config::with_citation_paths(samples_root, ["python/source_names.py"])
-    } else {
-        Config::default()
-    }
-}
-
 fn apply_fixes_to_fixpoint(
     initial: &str,
     path: &Path,
@@ -332,6 +321,7 @@ fn golden_samples_match_registered_rules() {
     let registered_by_id: BTreeMap<&str, &'static RuleMeta> =
         all_rules().iter().copied().map(|r| (r.id, r)).collect();
     let rule_set = RuleSet::default();
+    let sample_config = Config::with_citation_paths(&samples_root, ["."]);
     let mut hits_per_rule: BTreeMap<&str, usize> = all_rules().iter().map(|r| (r.id, 0)).collect();
     let mut failures = Vec::new();
 
@@ -340,7 +330,6 @@ fn golden_samples_match_registered_rules() {
         let source = fs::read_to_string(&path).expect("failed to read golden sample");
         let expected = parse_expected_markers(&source, sample_pack, &spec, &registered_by_id);
 
-        let sample_config = config_for_sample(&samples_root, &path);
         let result = xpx::check_source_with_config(&source, &path, &rule_set, &sample_config);
         assert!(
             result.syntax_error.is_none(),
@@ -451,11 +440,11 @@ fn autofixes_produce_valid_python_and_safe_fixes_clear_diagnostics() {
 
     let unexercised_allowlist = unexercised_fix_allowlist();
     let rule_set = RuleSet::default();
+    let sample_config = Config::with_citation_paths(&samples_root, ["."]);
     let mut safe_rules_exercised: BTreeSet<&str> = BTreeSet::new();
 
     for path in collect_all_sample_files(&samples_root) {
         let source = fs::read_to_string(&path).expect("failed to read sample");
-        let sample_config = config_for_sample(&samples_root, &path);
         let initial = xpx::check_source_with_config(&source, &path, &rule_set, &sample_config);
         for diag in &initial.diagnostics {
             if diag
@@ -585,10 +574,10 @@ fn registered_rules_match_pure_spec_metadata_and_exercise_fixes() {
     }
 
     let rule_set = RuleSet::default();
+    let sample_config = Config::with_citation_paths(&samples_root, ["."]);
     let mut rules_with_emitted_fix: BTreeSet<&str> = BTreeSet::new();
     for path in collect_all_sample_files(&samples_root) {
         let source = fs::read_to_string(&path).expect("failed to read sample");
-        let sample_config = config_for_sample(&samples_root, &path);
         let result = xpx::check_source_with_config(&source, &path, &rule_set, &sample_config);
         for diag in &result.diagnostics {
             if diag.fix.is_some() {
