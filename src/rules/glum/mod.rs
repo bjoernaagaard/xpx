@@ -1,5 +1,6 @@
 pub mod deprecated_alphas_param;
 pub mod monotonic_constraints_conflict;
+pub mod monotonic_constraints_without_formula;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -9,6 +10,7 @@ use crate::registry::{FixSafety, RuleMeta};
 pub const RULES: &[&RuleMeta] = &[
     &deprecated_alphas_param::RULE,
     &monotonic_constraints_conflict::RULE,
+    &monotonic_constraints_without_formula::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -27,9 +29,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         Some("GeneralizedLinearRegressor") => {
             deprecated_alphas_param::check(checker, call);
             monotonic_constraints_conflict::check(checker, call);
+            monotonic_constraints_without_formula::check(checker, call);
         }
         Some("GeneralizedLinearRegressorCV") => {
             monotonic_constraints_conflict::check(checker, call);
+            monotonic_constraints_without_formula::check(checker, call);
         }
         _ => {}
     }

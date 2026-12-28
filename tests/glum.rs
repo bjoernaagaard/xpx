@@ -63,3 +63,18 @@ ok4 = GeneralizedLinearRegressor(formula="x1 + x2", monotonic_constraints={"x1":
     ));
     assert!(check("monotonic-constraints-conflict", &fixed).is_empty());
 }
+
+#[test]
+fn monotonic_constraints_without_formula_checks_missing_none_and_splats() {
+    let source = r#"from glum import GeneralizedLinearRegressor, GeneralizedLinearRegressorCV
+
+a = GeneralizedLinearRegressor(monotonic_constraints={"age": "increasing"})
+b = GeneralizedLinearRegressorCV(monotonic_constraints={"age": "increasing"}, formula=None)
+ok1 = GeneralizedLinearRegressor(formula="age + income", monotonic_constraints={"age": "increasing"})
+ok2 = GeneralizedLinearRegressor(monotonic_constraints=None)
+ok3 = GeneralizedLinearRegressor(monotonic_constraints={"age": "increasing"}, **kwargs)
+"#;
+    let diags = check("monotonic-constraints-without-formula", source);
+    assert_eq!(diags.len(), 2);
+    assert!(diags.iter().all(|d| d.fix.is_none()));
+}
