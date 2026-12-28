@@ -10,6 +10,7 @@ pub mod dual_key_fallback;
 pub mod elapsed_without_perf_counter;
 pub mod error_message_prefix;
 pub mod fallback_on_exception;
+pub mod fraction_to_float;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use std::fmt::Write;
@@ -33,6 +34,7 @@ pub const RULES: &[&RuleMeta] = &[
     &elapsed_without_perf_counter::RULE,
     &error_message_prefix::RULE,
     &fallback_on_exception::RULE,
+    &fraction_to_float::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -99,6 +101,12 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
                 && checker.is_rule_enabled(&elapsed_without_perf_counter::RULE) =>
         {
             elapsed_without_perf_counter::check(checker, sub);
+        }
+        Expr::BinOp(div)
+            if div.op == ruff_python_ast::Operator::Div
+                && checker.is_rule_enabled(&fraction_to_float::RULE) =>
+        {
+            fraction_to_float::check(checker, div);
         }
         _ => {}
     }

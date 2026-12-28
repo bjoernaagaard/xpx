@@ -428,3 +428,30 @@ fn fallback_on_exception() {
         [""; 0]
     );
 }
+
+#[test]
+fn fraction_to_float() {
+    let rule = "fraction-to-float";
+    let before = "price = tick.numerator / tick.denominator";
+    let after = "price = float(tick)";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    assert_eq!(fixed(rule, before), after);
+    assert_eq!(
+        fixed(rule, "int(obj.x.numerator) / int(obj.x.denominator)"),
+        "float(obj.x)"
+    );
+    assert_eq!(
+        marked(
+            rule,
+            "x.numerator / y.denominator\nint(x.numerator) / x.denominator"
+        ),
+        [""; 0]
+    );
+    let result = xpx::check_source(
+        "def f(x,float): return x.numerator / x.denominator",
+        Path::new("example.py"),
+        &rules(rule),
+    );
+    assert!(result.diagnostics[0].fix.is_none());
+}
