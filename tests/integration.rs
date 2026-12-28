@@ -962,7 +962,7 @@ extend-exclude = ["generated"]
     assert!(
         arr[0]["path"]
             .as_str()
-            .is_some_and(|p| p.ends_with("src/app.py")),
+            .is_some_and(|p| Path::new(p).ends_with("src/app.py")),
         "unexpected path: {}",
         arr[0]["path"]
     );
@@ -1000,8 +1000,8 @@ exclude = ["generated"]
         2,
         "expected src/app.py and build/out.py: {paths:?}"
     );
-    assert!(paths.iter().any(|p| p.ends_with("src/app.py")));
-    assert!(paths.iter().any(|p| p.ends_with("build/out.py")));
+    assert!(paths.iter().any(|p| Path::new(p).ends_with("src/app.py")));
+    assert!(paths.iter().any(|p| Path::new(p).ends_with("build/out.py")));
 
     // Explicitly checking a directory named `build` under `--no-config` still checks its files.
     let explicit_build = Command::new(bin)
@@ -1076,7 +1076,7 @@ fn cli_citation_outside_references_gated_by_citation_paths() {
     assert!(
         arr[0]["path"]
             .as_str()
-            .is_some_and(|p| p.ends_with("src/model.py")),
+            .is_some_and(|p| Path::new(p).ends_with("src/model.py")),
         "unexpected path: {}",
         arr[0]["path"]
     );
