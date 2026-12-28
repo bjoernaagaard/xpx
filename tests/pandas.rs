@@ -5948,3 +5948,34 @@ fn set_index_then_resample() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn silent_dtype_coercion() {
+    let rule = "silent-dtype-coercion";
+    for line in [
+        "amount = pd.to_numeric(raw_amount, errors='coerce')",
+        "amount = raw.astype(\"int64\", errors=\"ignore\")",
+        "amount = pd.to_numeric(raw).astype(int)",
+        "amount = pd.to_numeric(raw).astype(\"uint8\")",
+        "amount = pd.to_numeric(raw).astype(np.int32)",
+        "s = pd.to_numeric(raw)\nprint(s)\ncounts = s.astype(\"int32\")",
+        "df[\"a\"] = pd.to_numeric(df[\"a\"])\ndf[\"a\"] = df[\"a\"].astype(int)",
+        "from pandas import to_numeric\namount = to_numeric(raw, errors=\"coerce\")",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "amount = pd.to_numeric(raw_amount, errors='raise')",
+        "amount = pd.to_numeric(raw_amount, errors=errors)",
+        "when = pd.to_datetime(raw, errors=\"coerce\")",
+        "when = pd.to_datetime(raw, errors=\"ignore\")",
+        "amount = pd.to_numeric(raw).astype(\"Int64\")",
+        "amount = pd.to_numeric(raw).astype(float)",
+        "amount = raw.astype(int)",
+        "counts = s.astype(int)\ns = pd.to_numeric(raw)",
+        "s = pd.to_numeric(raw)\ndef f():\n    return s.astype(int)",
+        "amount = parser.to_numeric(raw, errors=\"coerce\")",
+    ] {
+        assert_clean(rule, line);
+    }
+}

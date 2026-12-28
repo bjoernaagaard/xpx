@@ -104,6 +104,7 @@ pub mod rolling_apply;
 pub mod row_loop;
 pub mod row_window_on_uneven_times;
 pub mod set_index_then_resample;
+pub mod silent_dtype_coercion;
 
 use std::path::{Component, Path};
 
@@ -236,6 +237,7 @@ pub const RULES: &[&RuleMeta] = &[
     &row_loop::RULE,
     &row_window_on_uneven_times::RULE,
     &set_index_then_resample::RULE,
+    &silent_dtype_coercion::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -440,8 +442,8 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str)
         "where" => nested_np_where::check(checker, call),
         "select_dtypes" => object_dtype_check::check_call(checker, call),
         "to_pickle" | "to_hdf" => pickle_or_hdf_storage::check(checker, call),
-        "to_datetime" | "is_object_dtype" | "read_pickle" | "read_hdf" | "HDFStore"
-        | "read_csv" | "read_table" | "read_json" | "DataFrame" => {
+        "to_datetime" | "to_numeric" | "is_object_dtype" | "read_pickle" | "read_hdf"
+        | "HDFStore" | "read_csv" | "read_table" | "read_json" | "DataFrame" => {
             check_pandas_function(checker, call);
         }
         "copy" => {
@@ -451,6 +453,7 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str)
         "astype" => {
             concat_then_category::check(checker, call);
             copy_in_chain::check(checker, call);
+            silent_dtype_coercion::check(checker, call);
         }
         "assign" => {
             assign_echo_keywords::check(checker, call);
@@ -509,6 +512,7 @@ fn check_pandas_function<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     read_csv_converters::check(checker, call);
     read_csv_slow_option::check(checker, call);
     read_json_lines_engine::check(checker, call);
+    silent_dtype_coercion::check(checker, call);
 }
 
 /// Dispatch the rules that read a single callback given to `apply` or `map`.
