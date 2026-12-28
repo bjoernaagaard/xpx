@@ -1,5 +1,6 @@
 pub mod almost_equal_assert;
 pub mod append_flattens;
+pub mod arange_float_step;
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
 };
@@ -9,7 +10,11 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&almost_equal_assert::RULE, &append_flattens::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &almost_equal_assert::RULE,
+    &append_flattens::RULE,
+    &arange_float_step::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -37,6 +42,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if matches!(name, "append" | "insert") && checker.is_rule_enabled(&append_flattens::RULE) {
         append_flattens::check(checker, call);
+    }
+    if name == "arange" && checker.is_rule_enabled(&arange_float_step::RULE) {
+        arange_float_step::check(checker, call);
     }
 }
 

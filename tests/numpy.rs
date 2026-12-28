@@ -68,3 +68,27 @@ def f(xp): xp.append(m, [[5, 5]])",
     assert_eq!(diagnostics.len(), 2);
     assert!(diagnostics.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn arange_float_step() {
+    let rule = "arange-float-step";
+    rewrite(
+        rule,
+        "ticks = np.arange(0, 1, 0.1)",
+        "ticks = np.linspace(0, 1, int(round((1 - 0) / 0.1)), endpoint=False)",
+    );
+    rewrite(
+        rule,
+        "np.arange(1, 0, step=-0.1)",
+        "np.linspace(1, 0, int(round((0 - 1) / -0.1)), endpoint=False)",
+    );
+    let diagnostics = check(
+        rule,
+        "import numpy as np
+np.arange(0, 1, .015625)
+np.arange(0, 1, step=1e-1, dtype=float)
+np.arange(0, 1, 0.50)",
+    );
+    assert_eq!(diagnostics.len(), 1);
+    assert!(diagnostics[0].fix.is_none());
+}
