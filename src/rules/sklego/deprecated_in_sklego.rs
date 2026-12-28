@@ -74,24 +74,26 @@ fn reference(
 }
 
 fn renamed(checker: &mut Checker<'_>, name: &str, range: TextRange, promotable: bool) {
-    let (replacement, min_sklego, message): (&str, &[u64], &str) = match name {
+    // `PandasTypeSelector` is a subclass of `TypeSelector` (so renaming constructors changes
+    // `isinstance(..., PandasTypeSelector)` and `make_pipeline` step names), whereas
+    // `KlusterFoldValidation` is a forwarding function returning `ClusterFoldValidation(**kwargs)`.
+    let (replacement, min_sklego, message): (&str, Option<&[u64]>, &str) = match name {
         "KlusterFoldValidation" => (
             "ClusterFoldValidation",
-            &[0, 8, 2],
+            Some(&[0, 8, 2]),
             "KlusterFoldValidation warns since scikit-lego 0.8.2 and only calls ClusterFoldValidation. Use ClusterFoldValidation.",
         ),
         "PandasTypeSelector" => (
             "TypeSelector",
-            &[0, 9, 0],
+            None,
             "PandasTypeSelector warns since scikit-lego 0.9.0 and is a subclass of TypeSelector that adds nothing. Use TypeSelector, which also takes Polars frames.",
         ),
         _ => return,
     };
     let edit = Edit::range_replacement(replacement.into(), range);
-    let fix = if promotable {
-        checker.version_gated_edit("scikit-lego", min_sklego, edit)
-    } else {
-        Fix::unsafe_edit(edit)
+    let fix = match (promotable, min_sklego) {
+        (true, Some(floor)) => checker.version_gated_edit("scikit-lego", floor, edit),
+        _ => Fix::unsafe_edit(edit),
     };
     checker.report_with_fix(&RULE, range, message, fix);
 }

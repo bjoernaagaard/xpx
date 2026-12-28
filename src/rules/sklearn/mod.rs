@@ -45,8 +45,8 @@ mod vectorizer_fit_then_transform;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::token::parenthesized_range;
 use ruff_python_ast::{
-    ExceptHandler, Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt,
-    helpers::{any_over_expr, contains_effect},
+    ExceptHandler, Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt, UnaryOp,
+    helpers::any_over_expr,
 };
 use ruff_python_semantic::Imported;
 use ruff_text_size::{Ranged, TextRange};
@@ -706,13 +706,25 @@ fn no_penalty(checker: &Checker<'_>, kw: &Keyword) -> Option<Fix> {
     ))
 }
 
-/// Returns `true` when `expr` can be dropped without discarding calls, `@property` getters, or
-/// `__getitem__` lookups.
-fn is_pure_drop_value(checker: &Checker<'_>, expr: &Expr) -> bool {
-    !contains_effect(expr, |s| checker.semantic().has_builtin_binding(s))
-        && !any_over_expr(expr, |e| {
-            matches!(e, Expr::Attribute(_) | Expr::Subscript(_))
-        })
+/// Returns `true` when `expr` is a pure constant literal (never triggering `__bool__`, division,
+/// `@property` getters, `__getitem__`, or `NameError` when dropped or reordered).
+fn is_pure_drop_value(expr: &Expr) -> bool {
+    match expr {
+        Expr::NumberLiteral(_)
+        | Expr::StringLiteral(_)
+        | Expr::BytesLiteral(_)
+        | Expr::BooleanLiteral(_)
+        | Expr::NoneLiteral(_) => true,
+        Expr::UnaryOp(unary) if matches!(unary.op, UnaryOp::UAdd | UnaryOp::USub) => {
+            matches!(unary.operand.as_ref(), Expr::NumberLiteral(_))
+        }
+        Expr::Tuple(tuple) => tuple.elts.iter().all(is_pure_drop_value),
+        Expr::List(list) => list.elts.iter().all(is_pure_drop_value),
+        Expr::Dict(dict) => dict.items.iter().all(|item| {
+            item.key.as_ref().is_some_and(is_pure_drop_value) && is_pure_drop_value(&item.value)
+        }),
+        _ => false,
+    }
 }
 
 fn rename(
@@ -784,7 +796,7 @@ fn curve_kwargs(
     let mut reordered = false;
     let mut tail_has_effect = false;
     for kw in args.keywords.iter().filter(|k| k.start() >= first.start()) {
-        if !is_pure_drop_value(checker, &kw.value) {
+        if !is_pure_drop_value(&kw.value) {
             tail_has_effect = true;
         }
         if plot_arg(kw) {

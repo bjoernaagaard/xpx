@@ -35,7 +35,7 @@ fn fix_applicabilities(rule: &str, source: &str, config: &Config) -> Vec<Applica
 fn pandas_lambda_in_assign_respects_receiver_proof_and_operator_floors() {
     let src = "\
 import pandas as pd
-df = pd.DataFrame({'a': [1, 2]})
+df = pd.DataFrame({'a': [1, 2], 'b': [3, 4]})
 df.assign(b=lambda d: d['a'] * 2)
 df.assign(c=lambda d: -d['a'])
 df.assign(d=lambda d: d['a'] ** 2)
@@ -44,15 +44,17 @@ df.assign(f=lambda d: d['a'] + k)
 df.assign(g=lambda d: '%s' % d['a'])
 df.assign(h=lambda d: d['a'].max() - d['a'])
 df.assign(i=lambda d: 0.5 - d['a'].size)
+df.assign(j=lambda d: (d['a'] @ d['b']) - d['a'])
+df.assign(k=lambda d: d['a'].__class__.__name__)
 pd.read_json('x.json', typ='series')[lambda d: d['a'] > 0]
-unknown_frame.assign(j=lambda d: d['a'] * 2)
+unknown_frame.assign(m=lambda d: d['a'] * 2)
 ";
     let rule = "pandas/lambda-in-assign";
 
-    // Table of (optional config, expected Safe indices among the 10 expressions above):
+    // Table of (optional config, expected Safe indices among the 12 expressions above):
     // 0: `d['a'] * 2` (3.0), 1: `-d['a']` (3.0.1), 2: `d['a'] ** 2` (3.0.2);
-    // 3..10 stay Unsafe (captured vars, `'%s' % ...`, scalar-left `Expression._with_op`
-    // reductions, `read_json(typ='series')`, and unverified receivers).
+    // 3..12 stay Unsafe (captured vars, `'%s' % ...`, scalar-left `Expression._with_op`
+    // reductions and `@`, dunder attributes, `read_json(typ='series')`, and unverified receivers).
     for (spec, expected_safe) in [
         (None, &[][..]),
         (Some(">=3.0"), &[0][..]),
@@ -63,7 +65,7 @@ unknown_frame.assign(j=lambda d: d['a'] * 2)
             config_from_toml(&format!("[library-versions]\npandas = \"{s}\"\n"))
         });
         let got = fix_applicabilities(rule, src, &cfg);
-        assert_eq!(got.len(), 10);
+        assert_eq!(got.len(), 12);
         let safe_indices: Vec<usize> = got
             .iter()
             .enumerate()
@@ -549,12 +551,26 @@ print(linearmodels.__future__.ordering)
     );
     let lm_all = "\
 from linearmodels.__future__ import ordering
-__all__ = ['ordering']
+__all__ = []
+__all__.append('ordering')
 ";
     assert_eq!(
         fix_applicabilities(
             "linearmodels/deprecated-in-linearmodels",
             lm_all,
+            &config_from_toml("[library-versions]\nlinearmodels = \">=5.0\"\n")
+        ),
+        vec![Applicability::Unsafe]
+    );
+    let lm_rev = "\
+import linearmodels.__future__.ordering
+import linearmodels
+print(linearmodels.__future__.ordering)
+";
+    assert_eq!(
+        fix_applicabilities(
+            "linearmodels/deprecated-in-linearmodels",
+            lm_rev,
             &config_from_toml("[library-versions]\nlinearmodels = \">=5.0\"\n")
         ),
         vec![Applicability::Unsafe]
@@ -573,7 +589,10 @@ print(linearmodels.__version__)
         ),
         vec![]
     );
+}
 
+#[test]
+fn mapie_rules_respect_floors_and_guards() {
     // `mapie._typing` -> `numpy.typing` depends on `numpy` (1.20/1.21), NOT `mapie`.
     let mapie_typing = "from mapie._typing import ArrayLike, NDArray\n";
     assert_eq!(
@@ -593,8 +612,8 @@ print(linearmodels.__version__)
         vec![Applicability::Safe]
     );
 
-    // `mapie/deprecated-in-mapie`: direct constructor attribute calls & proven receiver promote;
-    // imports, `isinstance` class uses, store targets, and unknown receivers stay Unsafe.
+    // `mapie/deprecated-in-mapie`: `BinaryClassificationRisk` (subclass of `BinaryRisk`) stays
+    // Unsafe everywhere; proven `CrossConformalRegressor.predict(aggregate_predictions=)` promotes.
     let mapie_dep = "\
 from mapie.risk_control import BinaryClassificationRisk as BCR
 import mapie.risk_control as rc
@@ -614,7 +633,7 @@ unknown_m.predict(X, aggregate_predictions='mean')
         ),
         vec![
             Applicability::Unsafe,
-            Applicability::Safe,
+            Applicability::Unsafe,
             Applicability::Unsafe,
             Applicability::Unsafe,
             Applicability::Safe,
@@ -677,8 +696,12 @@ load_penguins(True, False, give_pandas=True)
         vec![Applicability::Safe, Applicability::Unsafe]
     );
     let sklego_dep = "\
+import sklego.preprocessing as prep
+import sklego.model_selection as ms
 from sklego.model_selection import TimeGapSplit
 from sklego.linear_model import DeadZoneRegressor
+prep.PandasTypeSelector(include='number')
+ms.KlusterFoldValidation()
 TimeGapSplit(date_serie=s)
 reg = DeadZoneRegressor().fit(X, y)
 _ = reg.coefs_
@@ -691,6 +714,8 @@ _ = other_obj.coefs_
             &config_from_toml("[library-versions]\nscikit-lego = \">=0.9.9\"\n")
         ),
         vec![
+            Applicability::Unsafe,
+            Applicability::Safe,
             Applicability::Safe,
             Applicability::Safe,
             Applicability::Unsafe,

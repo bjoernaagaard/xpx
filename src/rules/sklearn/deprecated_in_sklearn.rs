@@ -97,7 +97,7 @@ pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
             "GradientBoostingClassifier" | "GradientBoostingRegressor",
         ] => {
             if let Some(kw) = args.find_keyword("criterion") {
-                let pure = !has_unpacking(call) && is_pure_drop_value(checker, &kw.value);
+                let pure = !has_unpacking(call) && is_pure_drop_value(&kw.value);
                 let fix = remove(checker, call, kw).map(|edit| {
                     if pure {
                         checker.version_gated_edit("scikit-learn", &[1, 9], edit)
@@ -233,7 +233,7 @@ fn logistic(checker: &mut Checker<'_>, call: &ExprCall) {
     if let Some(kw) = args.find_keyword("n_jobs")
         && !kw.value.is_none_literal_expr()
     {
-        let pure = !has_unpacking(call) && is_pure_drop_value(checker, &kw.value);
+        let pure = !has_unpacking(call) && is_pure_drop_value(&kw.value);
         let fix = remove(checker, call, kw).map(|edit| {
             if pure {
                 checker.version_gated_edit("scikit-learn", &[1, 8], edit)

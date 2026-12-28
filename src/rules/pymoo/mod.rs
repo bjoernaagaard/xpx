@@ -80,8 +80,7 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
     (
         "pymoo/n-constr-keyword",
         FixSafety::Unsafe,
-        "n_ieq_constr came in pymoo 0.6.0. Without a declared floor >= 0.6.0, older Problem \
-         releases store it unread with no constraints, so the fix defaults to unsafe.",
+        "In pymoo 0.6.x, `Problem(n_constr=...)` populates `self.data[\"n_constr\"]` while `n_ieq_constr=` leaves `self.data` empty, so this rename remains unconditionally unsafe.",
     ),
 ];
 

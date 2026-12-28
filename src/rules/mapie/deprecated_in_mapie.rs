@@ -3,7 +3,7 @@ use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{expected_to_raise, has_unpacking, instance, leaf, member, time_series};
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{AnyNodeRef, Expr, ExprCall};
+use ruff_python_ast::{AnyNodeRef, ExprCall};
 use ruff_text_size::{Ranged, TextRange};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -28,9 +28,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
                 if alias.name.as_str() == "BinaryClassificationRisk" && !expected_to_raise(checker)
                 {
                     // `BinaryClassificationRisk` is a subclass of `BinaryRisk` in MAPIE 1.4, so
-                    // renaming an import (even aliased) can change `isinstance(..., Old)` checks
-                    // or `__all__`. Keep import renames unsafe.
-                    risk(checker, alias.name.range(), false);
+                    // renaming imports or constructors can change `isinstance(..., Old)` checks.
+                    risk(checker, alias.name.range());
                 }
             }
         }
@@ -41,32 +40,23 @@ pub fn check<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
                 && member(checker, expr) == Some("BinaryClassificationRisk")
                 && !expected_to_raise(checker)
             {
-                let is_direct_call = matches!(
-                    checker.semantic().current_expression_parent(),
-                    Some(Expr::Call(call)) if std::ptr::eq(call.func.as_ref(), expr)
-                );
-                let (range, promotable) = match expr.as_attribute_expr() {
-                    Some(a) => (a.attr.range(), a.ctx.is_load() && is_direct_call),
-                    None => (expr.range(), false),
+                let range = match expr.as_attribute_expr() {
+                    Some(a) => a.attr.range(),
+                    None => expr.range(),
                 };
-                risk(checker, range, promotable);
+                risk(checker, range);
             }
         }
     }
 }
 
-fn risk(checker: &mut Checker<'_>, range: TextRange, promotable: bool) {
+fn risk(checker: &mut Checker<'_>, range: TextRange) {
     let edit = Edit::range_replacement("BinaryRisk".to_owned(), range);
-    let fix = if promotable {
-        checker.version_gated_edit("mapie", &[1, 4], edit)
-    } else {
-        Fix::unsafe_edit(edit)
-    };
     checker.report_with_fix(
         &RULE,
         range,
         "BinaryClassificationRisk is deprecated since MAPIE 1.4. Use BinaryRisk.",
-        fix,
+        Fix::unsafe_edit(edit),
     );
 }
 

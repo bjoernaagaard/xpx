@@ -229,6 +229,8 @@ struct ResolvedReferencePath {
     canonical: Option<PathBuf>,
 }
 
+type PyprojectDepsCache = FxHashMap<(PathBuf, Option<PythonVersion>), Arc<LibraryVersions>>;
+
 #[derive(Debug)]
 struct CompiledMatchers {
     per_file_ignores: Vec<CompiledPerFileIgnore>,
@@ -239,7 +241,7 @@ struct CompiledMatchers {
     surname_reference_paths: Vec<ResolvedReferencePath>,
     canonical_project_root: Option<PathBuf>,
     collected_references: OnceLock<CollectedReferences>,
-    pyproject_deps_cache: Mutex<FxHashMap<PathBuf, Arc<LibraryVersions>>>,
+    pyproject_deps_cache: Mutex<PyprojectDepsCache>,
 }
 
 /// Validated project configuration loaded from `xpx.toml`, `pyproject.toml`, or defaults.
@@ -263,6 +265,7 @@ pub struct Config {
     library_versions: Arc<LibraryVersions>,
     library_version_overrides: LibraryVersions,
     auto_discover_pyproject_deps: bool,
+    fallback_deps_dir: Option<PathBuf>,
     compiled: Arc<CompiledMatchers>,
 }
 
@@ -306,6 +309,7 @@ impl Config {
             library_versions: Arc::new(LibraryVersions::default()),
             library_version_overrides: LibraryVersions::default(),
             auto_discover_pyproject_deps: false,
+            fallback_deps_dir: None,
             compiled: Arc::new(CompiledMatchers {
                 per_file_ignores: Vec::new(),
                 excludes,
@@ -399,6 +403,7 @@ impl Config {
                 config.auto_discover_pyproject_deps = true;
                 if let Some((dep_dir, dep_doc)) = &nearest_project {
                     config.apply_pyproject_doc(dep_doc, dep_dir);
+                    config.fallback_deps_dir = Some(dep_dir.clone());
                 } else if !saw_boundary {
                     let sibling = dir.join("pyproject.toml");
                     if probe_config_file(&sibling)?
@@ -426,6 +431,7 @@ impl Config {
                     config.auto_discover_pyproject_deps = true;
                     if let Some((dep_dir, dep_doc)) = &nearest_project {
                         config.apply_pyproject_doc(dep_doc, dep_dir);
+                        config.fallback_deps_dir = Some(dep_dir.clone());
                     } else if saw_boundary {
                         config.library_versions = Arc::new(LibraryVersions::merge(
                             LibraryVersions::default(),
@@ -642,6 +648,7 @@ impl Config {
             library_versions,
             library_version_overrides,
             auto_discover_pyproject_deps: false,
+            fallback_deps_dir: None,
             compiled: Arc::new(CompiledMatchers {
                 per_file_ignores,
                 excludes,
@@ -722,20 +729,20 @@ impl Config {
     }
 
     /// Return a copy of this configuration with `python_version` overridden (e.g. from CLI
-    /// `--python-version`), clearing any cached per-directory floor entries and refreshing the
-    /// fallback project floors so environment markers evaluate against the effective version.
+    /// `--python-version`), refreshing fallback project floors so environment markers evaluate
+    /// against the effective version without affecting cloned configurations sharing the cache.
     #[must_use]
     pub fn with_python_version(mut self, version: PythonVersion) -> Self {
         if self.python_version == Some(version) {
             return self;
         }
         self.python_version = Some(version);
-        if let Ok(mut cache) = self.compiled.pyproject_deps_cache.lock() {
-            cache.clear();
-        }
         if self.auto_discover_pyproject_deps {
-            let refreshed = self.resolve_floors_in_dir(&self.project_root);
-            self.library_versions = refreshed;
+            let dir = self
+                .fallback_deps_dir
+                .as_deref()
+                .unwrap_or(&self.project_root);
+            self.library_versions = self.resolve_floors_in_dir(dir);
         }
         self
     }
@@ -775,8 +782,9 @@ impl Config {
     }
 
     fn resolve_floors_in_dir(&self, file_dir: &Path) -> Arc<LibraryVersions> {
+        let cache_key = (file_dir.to_path_buf(), self.python_version);
         if let Ok(cache) = self.compiled.pyproject_deps_cache.lock()
-            && let Some(cached) = cache.get(file_dir)
+            && let Some(cached) = cache.get(&cache_key)
         {
             return Arc::clone(cached);
         }
@@ -830,7 +838,7 @@ impl Config {
         });
 
         if let Ok(mut cache) = self.compiled.pyproject_deps_cache.lock() {
-            cache.insert(file_dir.to_path_buf(), Arc::clone(&effective));
+            cache.insert(cache_key, Arc::clone(&effective));
         }
         effective
     }

@@ -3,10 +3,7 @@ use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{
-    Expr, ExprCall,
-    helpers::{any_over_expr, contains_effect},
-};
+use ruff_python_ast::{Expr, ExprCall, UnaryOp};
 use ruff_python_semantic::{BindingKind, Imported};
 use ruff_text_size::Ranged;
 
@@ -57,10 +54,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         && category_member(checker, &call.func) == Some("HashingEncoder")
     {
         // `max_sample=` controlled multiprocessing batch sizes before category_encoders 2.6.4.
-        let pure = !contains_effect(&kw.value, |s| checker.semantic().has_builtin_binding(s))
-            && !any_over_expr(&kw.value, |e| {
-                matches!(e, Expr::Attribute(_) | Expr::Subscript(_))
-            });
+        let pure = is_pure_constant_literal(&kw.value);
         let fix = remove_keyword_argument(&call.arguments, kw, checker.tokens(), checker.source())
             .map(|edit| {
                 if pure {
@@ -76,6 +70,20 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             "HashingEncoder ignores max_sample since category_encoders 2.6.4. Drop this argument.",
             fix,
         );
+    }
+}
+
+fn is_pure_constant_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::NumberLiteral(_)
+        | Expr::StringLiteral(_)
+        | Expr::BytesLiteral(_)
+        | Expr::BooleanLiteral(_)
+        | Expr::NoneLiteral(_) => true,
+        Expr::UnaryOp(unary) if matches!(unary.op, UnaryOp::UAdd | UnaryOp::USub) => {
+            matches!(unary.operand.as_ref(), Expr::NumberLiteral(_))
+        }
+        _ => false,
     }
 }
 

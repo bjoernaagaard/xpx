@@ -142,7 +142,7 @@ fn is_proven_series_expr(expr: &Expr, frame: &str) -> bool {
     }
     match expr {
         Expr::UnaryOp(unary) => is_proven_series_expr(&unary.operand, frame),
-        Expr::BinOp(binary) => {
+        Expr::BinOp(binary) if !matches!(binary.op, Operator::MatMult) => {
             is_proven_series_expr(&binary.left, frame)
                 || (!mentions_name(&binary.left, frame)
                     && is_proven_series_expr(&binary.right, frame))
@@ -204,7 +204,11 @@ fn safe_pd_col_floor(expr: &Expr, frame: &str) -> Option<&'static [u64]> {
     }
     let merge = |a: &'static [u64], b: &'static [u64]| if a >= b { a } else { b };
     match expr {
-        Expr::Attribute(attr) => safe_pd_col_floor(&attr.value, frame),
+        // Dunder/private attributes (e.g. `__class__`, `_call`) resolve directly on `Expression`
+        // rather than forwarding to the Series.
+        Expr::Attribute(attr) => (!attr.attr.as_str().starts_with('_'))
+            .then(|| safe_pd_col_floor(&attr.value, frame))
+            .flatten(),
         Expr::Subscript(sub) => Some(merge(
             safe_pd_col_floor(&sub.value, frame)?,
             safe_pd_col_floor(&sub.slice, frame)?,

@@ -1,4 +1,5 @@
 use ruff_diagnostics::{Edit, Fix, IsolationLevel};
+use ruff_python_ast::helpers::any_over_body;
 use ruff_python_ast::traversal::suite;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Stmt};
 use ruff_source_file::LineRanges;
@@ -183,10 +184,14 @@ fn is_unconditional_linearmodels_import(stmt: &Stmt) -> bool {
     ordering_import(stmt).is_none() && is_any_linearmodels_import(stmt)
 }
 
-/// Returns `true` only when `stmt`'s binding of `name` has zero resolved references in scope AND
-/// `name` is not exported via `__all__` (so deleting the import cannot drop a submodule attribute
-/// read like `linearmodels.__future__.ordering` or break `from mod import *` / `__all__`).
+/// Returns `true` only when `stmt` is `from linearmodels.__future__ import ordering`, its binding
+/// has zero resolved references in scope, `__all__` is not referenced anywhere in the module, and
+/// `.__future__` is not accessed anywhere in the module (so deleting the import cannot drop a
+/// submodule-loading side effect or break `from mod import *` / `__all__`).
 fn is_strictly_unused_unexported(checker: &Checker<'_>, stmt: &Stmt, name: &str) -> bool {
+    if !matches!(stmt, Stmt::ImportFrom(_)) {
+        return false;
+    }
     let semantic = checker.semantic();
     let scope = semantic.current_scope();
     let Some(this_binding) = scope
@@ -196,49 +201,12 @@ fn is_strictly_unused_unexported(checker: &Checker<'_>, stmt: &Stmt, name: &str)
     else {
         return false;
     };
-    this_binding.is_unused() && !is_exported_in_dunder_all(checker, name)
-}
-
-fn is_exported_in_dunder_all(checker: &Checker<'_>, name: &str) -> bool {
-    for stmt in checker.module_body() {
-        let value = match stmt {
-            Stmt::Assign(assign)
-                if assign
-                    .targets
-                    .iter()
-                    .any(|t| matches!(t, Expr::Name(n) if n.id.as_str() == "__all__")) =>
-            {
-                Some(assign.value.as_ref())
-            }
-            Stmt::AnnAssign(assign) if matches!(assign.target.as_ref(), Expr::Name(n) if n.id.as_str() == "__all__") => {
-                assign.value.as_deref()
-            }
-            Stmt::AugAssign(assign) if matches!(assign.target.as_ref(), Expr::Name(n) if n.id.as_str() == "__all__") =>
-            {
-                return true;
-            }
-            _ => None,
-        };
-        let Some(expr) = value else {
-            continue;
-        };
-        let elts = match expr {
-            Expr::List(list) => Some(list.elts.as_slice()),
-            Expr::Tuple(tuple) => Some(tuple.elts.as_slice()),
-            _ => None,
-        };
-        let Some(elts) = elts else {
-            return true;
-        };
-        for elt in elts {
-            match elt {
-                Expr::StringLiteral(s) if s.value.to_str() == name => return true,
-                Expr::StringLiteral(_) => {}
-                _ => return true,
-            }
-        }
-    }
-    false
+    this_binding.is_unused()
+        && !any_over_body(checker.module_body(), |expr| match expr {
+            Expr::Name(n) => n.id.as_str() == "__all__",
+            Expr::Attribute(a) => a.attr.as_str() == "__future__",
+            _ => false,
+        })
 }
 
 fn delete_ordering_import<'a>(
