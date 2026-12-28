@@ -339,3 +339,51 @@ def run(X, y):
     assert!(output.contains("# select two"));
     assert!(output.contains("train_test_split(X, y)\n    transformer = SelectKBest(k=2)\n    train = transformer.fit_transform(train, yt)"),"{output}");
 }
+
+#[test]
+fn fitting_a_model_on_test_is_an_error_and_transforming_has_a_fix() {
+    use xpx::registry::Severity::{Error, Warning};
+    let source = "
+from sklearn.linear_model import LogisticRegression
+model = LogisticRegression().fit(X_test, y_test)
+X_test = scaler.fit_transform(X_test)
+selector.fit_transform(df_validation, y_val)
+model.partial_fit(holdout, y)
+";
+    let rule = "fit-on-test";
+    let result = xpx::check_source(source, Path::new("sample.py"), &rule_set(rule));
+    assert_eq!(
+        result
+            .diagnostics
+            .iter()
+            .map(|d| d.severity)
+            .collect::<Vec<_>>(),
+        [Error, Warning, Warning, Error]
+    );
+    let output = fixed(rule, source);
+    assert!(output.contains("LogisticRegression().fit(X_test, y_test)"));
+    assert!(output.contains("X_test = scaler.transform(X_test)"));
+    assert!(output.contains("selector.transform(df_validation)"));
+}
+
+#[test]
+fn test_like_strings_mixed_inputs_and_binarizers_are_excluded() {
+    let source = "
+from sklearn.preprocessing import LabelBinarizer as LB, LabelEncoder
+binarizer = LB()
+binarizer.fit(y_test)
+plot(LabelEncoder().fit_transform(y_test))
+model.fit(frame['test'], labels)
+model.fit(X_train_and_test, labels)
+model.fit(X_all_test, labels)
+model.fit(latest, labels)
+permutation_importance.fit(X_test, y_test)
+scaler.fit_transform(df[cont_val])
+scaler.fit_transform(X_valid)
+model.partial_fit(np.r_[train, test], y)
+";
+    assert_eq!(
+        marked("fit-on-test", source),
+        ["scaler.fit_transform(X_valid)"]
+    );
+}
