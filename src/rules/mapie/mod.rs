@@ -11,25 +11,27 @@ mod refit_per_confidence_level;
 mod removed_in_mapie;
 mod risk_control_method;
 mod shuffled_time_series_split;
+mod unseeded_resampling;
 use ruff_python_ast::{AnyNodeRef, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
-    &shuffled_time_series_split::RULE,
-    &risk_control_method::RULE,
-    &removed_in_mapie::RULE,
-    &refit_per_confidence_level::RULE,
-    &quantile_estimator_loss::RULE,
-    &prefit_estimator_not_fitted::RULE,
-    &predict_function_returns_labels::RULE,
-    &predict_and_predict_interval::RULE,
-    &deprecated_in_mapie::RULE,
-    &coverage_on_seen_rows::RULE,
-    &calibrate_on_training_rows::RULE,
-    &alpha_as_confidence_level::RULE,
     &aci_without_infinite_bounds::RULE,
+    &alpha_as_confidence_level::RULE,
+    &calibrate_on_training_rows::RULE,
+    &coverage_on_seen_rows::RULE,
+    &deprecated_in_mapie::RULE,
+    &predict_and_predict_interval::RULE,
+    &predict_function_returns_labels::RULE,
+    &prefit_estimator_not_fitted::RULE,
+    &quantile_estimator_loss::RULE,
+    &refit_per_confidence_level::RULE,
+    &removed_in_mapie::RULE,
+    &risk_control_method::RULE,
+    &shuffled_time_series_split::RULE,
+    &unseeded_resampling::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -67,73 +69,78 @@ fn check_migrations<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
 }
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    let method = call.func.as_attribute_expr().map(|a| a.attr.as_str());
+    match method {
+        Some("predict") => {
+            if checker.is_rule_enabled(&aci_without_infinite_bounds::RULE) {
+                aci_without_infinite_bounds::check(checker, call);
+            }
+            if checker.is_rule_enabled(&predict_and_predict_interval::RULE) {
+                predict_and_predict_interval::check(checker, call);
+            }
+        }
+        Some("predict_interval" | "predict_set")
+            if checker.is_rule_enabled(&coverage_on_seen_rows::RULE) =>
+        {
+            coverage_on_seen_rows::check(checker, call);
+        }
+        Some("fit" | "calibrate" | "conformalize")
+            if checker.is_rule_enabled(&calibrate_on_training_rows::RULE) =>
+        {
+            calibrate_on_training_rows::check(checker, call);
+        }
+        _ => {}
+    }
+    if checker.is_rule_enabled(&alpha_as_confidence_level::RULE) {
+        alpha_as_confidence_level::check(checker, call);
+    }
     if checker.is_rule_enabled(&shuffled_time_series_split::RULE)
         && checker.semantic().current_statement().is_assign_stmt()
     {
         shuffled_time_series_split::check(checker, call);
     }
-
-    if checker.is_rule_enabled(&risk_control_method::RULE)
-        && matches!(
-            member(checker, &call.func),
-            Some("MultiLabelClassificationController" | "SemanticSegmentationController")
-        )
+    let class = member(checker, &call.func);
+    if (method == Some("fit")
+        || matches!(
+            class,
+            Some(
+                "SplitConformalRegressor"
+                    | "SplitConformalClassifier"
+                    | "ConditionalSplitConformalRegressor"
+                    | "ConditionalSplitConformalClassifier"
+                    | "ConformalizedQuantileRegressor"
+            )
+        ))
+        && checker.is_rule_enabled(&prefit_estimator_not_fitted::RULE)
     {
-        risk_control_method::check(checker, call);
+        prefit_estimator_not_fitted::check(checker, call);
     }
-
+    let Some(name) = class else {
+        return;
+    };
     if checker.in_loop() && checker.is_rule_enabled(&refit_per_confidence_level::RULE) {
         refit_per_confidence_level::check(checker, call);
     }
-
-    if checker.is_rule_enabled(&quantile_estimator_loss::RULE)
-        && matches!(
-            member(checker, &call.func),
-            Some("ConformalizedQuantileRegressor" | "CrossConformalizedQuantileRegressor")
-        )
-    {
-        quantile_estimator_loss::check(checker, call);
+    if checker.is_rule_enabled(&unseeded_resampling::RULE) {
+        unseeded_resampling::check(checker, call, name);
     }
-
-    if checker.is_rule_enabled(&prefit_estimator_not_fitted::RULE) {
-        prefit_estimator_not_fitted::check(checker, call);
-    }
-
-    if checker.is_rule_enabled(&predict_function_returns_labels::RULE)
-        && member(checker, &call.func) == Some("BinaryClassificationController")
-    {
-        predict_function_returns_labels::check(checker, call);
-    }
-
-    if leaf(&call.func) == Some("predict")
-        && checker.is_rule_enabled(&predict_and_predict_interval::RULE)
-    {
-        predict_and_predict_interval::check(checker, call);
-    }
-
-    if matches!(leaf(&call.func), Some("predict_interval" | "predict_set"))
-        && checker.is_rule_enabled(&coverage_on_seen_rows::RULE)
-    {
-        coverage_on_seen_rows::check(checker, call);
-    }
-
-    if matches!(leaf(&call.func), Some("fit" | "calibrate" | "conformalize"))
-        && checker.is_rule_enabled(&calibrate_on_training_rows::RULE)
-    {
-        calibrate_on_training_rows::check(checker, call);
-    }
-
-    if checker.is_rule_enabled(&alpha_as_confidence_level::RULE) {
-        alpha_as_confidence_level::check(checker, call);
-    }
-
-    if call
-        .func
-        .as_attribute_expr()
-        .is_some_and(|a| a.attr.as_str() == "predict")
-        && checker.is_rule_enabled(&aci_without_infinite_bounds::RULE)
-    {
-        aci_without_infinite_bounds::check(checker, call);
+    match name {
+        "MultiLabelClassificationController" | "SemanticSegmentationController"
+            if checker.is_rule_enabled(&risk_control_method::RULE) =>
+        {
+            risk_control_method::check(checker, call);
+        }
+        "ConformalizedQuantileRegressor" | "CrossConformalizedQuantileRegressor"
+            if checker.is_rule_enabled(&quantile_estimator_loss::RULE) =>
+        {
+            quantile_estimator_loss::check(checker, call);
+        }
+        "BinaryClassificationController"
+            if checker.is_rule_enabled(&predict_function_returns_labels::RULE) =>
+        {
+            predict_function_returns_labels::check(checker, call);
+        }
+        _ => {}
     }
 }
 
@@ -205,11 +212,26 @@ fn leaf(expr: &Expr) -> Option<&str> {
 }
 
 fn expected_to_raise(checker: &Checker<'_>) -> bool {
-    checker.semantic().current_statements().any(|stmt|matches!(stmt,Stmt::With(w) if w.items.iter().any(|item|{
- let expr=&item.context_expr;
- let func=expr.as_call_expr().map_or(expr,|c|&c.func);
- matches!(leaf(func),Some("raises"|"warns"|"assertRaises"|"assertRaisesRegex"|"assertWarns"|"assertWarnsRegex"))
- })))
+    checker.semantic().current_statements().any(|stmt| {
+        let Stmt::With(with) = stmt else {
+            return false;
+        };
+        with.items.iter().any(|item| {
+            let expr = &item.context_expr;
+            let func = expr.as_call_expr().map_or(expr, |call| &call.func);
+            matches!(
+                leaf(func),
+                Some(
+                    "raises"
+                        | "warns"
+                        | "assertRaises"
+                        | "assertRaisesRegex"
+                        | "assertWarns"
+                        | "assertWarnsRegex"
+                )
+            )
+        })
+    })
 }
 
 fn siblings<'a>(checker: &Checker<'a>) -> Option<ruff_python_ast::traversal::EnclosingSuite<'a>> {

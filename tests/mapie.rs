@@ -338,3 +338,61 @@ Series().fit(e, y)
     assert!(fixed.contains("a, b = split(X, shuffle=False)"));
     assert!(fixed.contains("past, future = split(X, stratify=y)"));
 }
+#[test]
+fn resampling_seeds_and_explicit_splitters() {
+    let fixed = verify(
+        "unseeded-resampling",
+        "from mapie.regression import CrossConformalizedQuantileRegressor as Cross
+from mapie.subsample import Subsample
+from mapie.classification import SplitConformalClassifier
+a = Cross(model, cv=10)
+b = Cross(model, cv=-1)
+c = Cross(model, cv=KFold(5))
+d = Cross(model, **kwargs)
+e = Subsample()
+Subsample()
+f = SplitConformalClassifier(model, conformity_score='raps')
+",
+        &[4, 8, 10],
+    );
+    assert_eq!(fixed.matches("random_state=0").count(), 3);
+    verify(
+        "unseeded-resampling",
+        "import numpy as n
+from mapie.subsample import Subsample
+n.random.seed(42)
+samples = Subsample()
+",
+        &[],
+    );
+}
+
+#[test]
+fn seed_exemption_is_file_wide_and_respects_imports() {
+    verify(
+        "unseeded-resampling",
+        "from mapie.subsample import Subsample
+def seed():
+    import numpy as np
+    np.random.seed(42)
+samples = Subsample()
+",
+        &[],
+    );
+    let fixed = verify(
+        "unseeded-resampling",
+        "import mapie.regression as reg
+from other import Subsample
+from mapie.utils import train_conformalize_test_split as split
+folds = reg.CrossConformalClassifier(model, cv=1)
+quantiles = reg.CrossConformalizedQuantileRegressor(model, cv=5,)
+parts = split(X, y, # keep this
+    train_size=.5)
+samples = Subsample()
+",
+        &[5, 6],
+    );
+    assert!(fixed.contains("cv=5, random_state=0)"));
+    assert!(fixed.contains("# keep this"));
+    assert!(fixed.contains("train_size=.5, random_state=0)"));
+}
