@@ -2570,3 +2570,43 @@ fn audit3_pandas_regressions() {
         "tests every record in Python",
     );
 }
+
+#[test]
+fn groupby_apply_reads_key() {
+    let rule = "groupby-apply-reads-key";
+    for (before, after) in [
+        (
+            r#"labels = df.groupby("region").apply(lambda group: group["region"].iloc[0] + ": " + ", ".join(group["site"]))"#,
+            r#"labels = df.groupby("region").apply(lambda group: group.name + ": " + ", ".join(group["site"]))"#,
+        ),
+        (
+            r#"df.groupby(by="k", sort=False).apply(lambda g: (g['k'].iat[0], g["k"].values[0], len(g)))"#,
+            r#"df.groupby(by="k", sort=False).apply(lambda g: (g.name, g.name, len(g)))"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, "Read the group key from ");
+    }
+    for line in [
+        // The name of a group with two keys is a tuple, and a whole column needs another rewrite.
+        r#"df.groupby(["k", "s"]).apply(lambda g: g["s"].iloc[0])"#,
+        r#"df.groupby(df["k"]).apply(lambda g: g["k"].iloc[0])"#,
+        r#"df.groupby("k").apply(lambda g: g["k"])"#,
+        r#"df.groupby("k").apply(lambda g: g["k"].iloc[0] + str(g["k"].nunique()))"#,
+        r#"df.groupby("k").apply(lambda g: g["k"].iloc[-1])"#,
+        r#"df.groupby("k").apply(lambda g: [g["k"].iloc[0] for g in parts(g)])"#,
+        r#"df.groupby("k").apply(lambda g: map(lambda g: g["k"].iloc[0], g))"#,
+        "df.groupby(\"k\").apply(lambda g: g[\"k\"].iloc[  # first\n    0])",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"df.groupby("k").apply(lambda g: g.name + str(len(g)))"#,
+        r#"df.groupby("k").apply(lambda g: g["a"].sum())"#,
+        r#"df.groupby("k").apply(lambda g: df["k"].iloc[0])"#,
+        r#"df.groupby("k")[["k", "a"]].apply(lambda g: g["k"].iloc[0])"#,
+        r#"df.groupby("k").agg(lambda g: g["k"].iloc[0])"#,
+        "df.groupby(key).apply(lambda g: g[key].iloc[0])",
+    ] {
+        assert_clean(rule, line);
+    }
+}
