@@ -239,6 +239,63 @@ def via_if_condition(estimator, x, y):
 }
 
 #[test]
+fn mapie_aci_handles_loop_arms_branch_joins_and_elif_guards() {
+    let rule = "mapie/aci-without-infinite-bounds";
+
+    // Positive: loop-carried sibling-arm adaptation reaches `predict` in another arm across
+    // iterations on a pre-loop model, joined ACI branches merge adaptation regardless of arm
+    // order, and a later `set_params` reassignment after `predict` does not suppress it.
+    let positives = r#"from mapie.regression import TimeSeriesRegressor
+
+def loop_adapt_every_gap(est, xs, y):
+    model = TimeSeriesRegressor(est, method="aci").fit(xs, y)
+    for i, x in enumerate(xs):
+        if i % 5 == 0:
+            model.adapt_conformal_inference(x, y, gamma=0.05)
+            model.predict(x)
+        else:
+            model.predict(x)
+
+def joined_first_arm_adapts(est, flag, x, y):
+    if flag:
+        model = TimeSeriesRegressor(est, method="aci", cv=3)
+        model.adapt_conformal_inference(x, y, gamma=0.05)
+    else:
+        model = TimeSeriesRegressor(est, method="aci", cv=5)
+    model.predict(x)
+    model = model.set_params(method="enbpi")
+"#;
+    assert_lines(rule, positives, &[8, 10, 18]);
+
+    // Negatives: rebuilt constructor inside the loop does not carry adaptation to the sibling arm,
+    // and adaptation inside an earlier `if`/`case` arm does not leak into an `elif` test or guard.
+    let negatives = r#"from mapie.regression import TimeSeriesRegressor
+
+def rebuilt_in_loop(est, xs, y):
+    for i, x in enumerate(xs):
+        model = TimeSeriesRegressor(est, method="aci").fit(x, y)
+        if i % 2 == 0:
+            model.adapt_conformal_inference(x, y, gamma=0.05)
+        else:
+            model.predict(x)
+
+def elif_and_match_guard(est, a, k, x, y):
+    model = TimeSeriesRegressor(est, method="aci").fit(x, y)
+    if a:
+        model.adapt_conformal_inference(x, y, gamma=0.05)
+    elif model.predict(x) is not None:
+        pass
+    other = TimeSeriesRegressor(est, method="aci").fit(x, y)
+    match k:
+        case 1:
+            other.adapt_conformal_inference(x, y, gamma=0.05)
+        case _ if other.predict(x) is not None:
+            pass
+"#;
+    assert_lines(rule, negatives, &[]);
+}
+
+#[test]
 fn numpy_growth_in_loop_reports_branched_concatenate_without_false_positives() {
     let rule = "numpy/growth-in-loop";
 
