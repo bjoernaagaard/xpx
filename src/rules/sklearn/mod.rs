@@ -29,6 +29,7 @@ mod predict_and_predict_proba;
 mod predict_per_row;
 mod prefit_before_cross_validation;
 mod random_state_without_shuffle;
+mod refit_per_n_estimators;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -67,6 +68,7 @@ pub const RULES: &[&RuleMeta] = &[
     &predict_per_row::RULE,
     &prefit_before_cross_validation::RULE,
     &random_state_without_shuffle::RULE,
+    &refit_per_n_estimators::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -89,6 +91,13 @@ pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if checker.is_rule_enabled(&refit_per_n_estimators::RULE)
+        && checker.in_loop()
+        && let Stmt::Assign(assignment) = stmt
+    {
+        refit_per_n_estimators::check(checker, assignment);
+    }
+
     if checker.is_rule_enabled(&prefit_before_cross_validation::RULE)
         && let Stmt::Assign(assignment) = stmt
     {

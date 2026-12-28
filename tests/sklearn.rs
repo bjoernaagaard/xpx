@@ -1035,3 +1035,60 @@ KFold(n_splits=5, random_state=1)
         ["KFold(n_splits=5, random_state=1)"]
     );
 }
+
+#[test]
+fn warm_start_for_separate_and_chained_fits() {
+    let rule = "refit-per-n-estimators";
+    let source = "
+from sklearn.ensemble import RandomForestClassifier, IsolationForest as Forest
+for n in [10, 50, 100]:
+    forest = RandomForestClassifier(n_estimators=n, random_state=0)
+    forest.fit(X_train, y_train)
+    scores.append(forest.score(X_test, y_test))
+def anomalies(X):
+    for size in (1, 2):
+        model = Forest(random_state=0, n_estimators=size).fit(X)
+";
+    let output = fixed(rule, source);
+    assert_eq!(
+        output,
+        "
+from sklearn.ensemble import RandomForestClassifier, IsolationForest as Forest
+forest = RandomForestClassifier(warm_start=True, random_state=0)
+for n in [10, 50, 100]:
+    forest.set_params(n_estimators=n)
+    forest.fit(X_train, y_train)
+    scores.append(forest.score(X_test, y_test))
+def anomalies(X):
+    model = Forest(random_state=0, warm_start=True)
+    for size in (1, 2):
+        model.set_params(n_estimators=size).fit(X)
+"
+    );
+    assert_eq!(marked(rule, &output), [""; 0]);
+}
+
+#[test]
+fn warm_start_excludes_timing_cloning_and_nested_sweeps() {
+    let rule = "refit-per-n-estimators";
+    let source = "
+from sklearn.ensemble import ExtraTreesRegressor as Trees
+from sklearn.base import clone as duplicate
+for n in [2, 4]:
+    model = Trees(n_estimators=n).fit(X, y)
+    duplicate(model)
+for n in [2, 4]:
+    model = Trees(n_estimators=n).fit(X, y)
+    elapsed = timer.monotonic()
+for n in [2, 4]:
+    for d in [1, 2]:
+        model = Trees(n_estimators=n, max_depth=d).fit(X, y)
+for n in [4, 2]:
+    smaller = Trees(n_estimators=n).fit(X, y)
+";
+    assert_eq!(
+        marked(rule, source),
+        ["smaller = Trees(n_estimators=n).fit(X, y)"]
+    );
+    assert_eq!(fixed(rule, source), source);
+}
