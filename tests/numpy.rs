@@ -812,3 +812,25 @@ def g(assert_): assert_(ok)",
     assert_eq!(d.len(), 2);
     assert!(d.iter().all(|x| x.fix.is_none()));
 }
+
+#[test]
+fn log_of_det() {
+    let rule = "log-of-det";
+    rewrite(
+        rule,
+        "log_det = np.log(np.linalg.det(cov))",
+        "log_det = np.linalg.slogdet(cov).logabsdet",
+    );
+    rewrite(
+        rule,
+        "np.log(np.abs(np.linalg.det(a)))",
+        "np.linalg.slogdet(a).logabsdet",
+    );
+    assert!(
+        check(
+            rule,
+            "import numpy as np\nnp.log(np.linalg.norm(x))\nnp.log(np.linalg.det(x),out=z)"
+        )
+        .is_empty()
+    );
+}
