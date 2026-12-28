@@ -199,56 +199,6 @@ fn has_unpacking(call: &ExprCall) -> bool {
     call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
 }
 
-fn methods_on_bindings<'a>(
-    checker: &Checker<'a>,
-    binding_ids: impl Iterator<Item = ruff_python_semantic::BindingId>,
-) -> impl Iterator<Item = (&'a str, &'a ExprCall)> {
-    let semantic = checker.semantic();
-    binding_ids
-        .flat_map(|id| semantic.binding(id).references())
-        .flat_map(move |id| {
-            let mut found = Vec::new();
-            let reference = semantic.reference(id);
-            if reference.scope_id() != semantic.scope_id {
-                return found;
-            }
-            let Some(mut expr_id) = reference.expression_id() else {
-                return found;
-            };
-            while let Some(parent) = semantic.parent_expression_id(expr_id) {
-                let Some(attr) = semantic
-                    .expression(parent)
-                    .and_then(Expr::as_attribute_expr)
-                else {
-                    break;
-                };
-                let Some(grandparent) = semantic.parent_expression_id(parent) else {
-                    break;
-                };
-                let Some(call) = semantic
-                    .expression(grandparent)
-                    .and_then(Expr::as_call_expr)
-                else {
-                    break;
-                };
-                if !call
-                    .func
-                    .as_attribute_expr()
-                    .is_some_and(|func_attr| std::ptr::eq(func_attr, attr))
-                {
-                    break;
-                }
-                let name = attr.attr.as_str();
-                found.push((name, call));
-                if !is_fluent_update_method(name) && name != "set_params" {
-                    break;
-                }
-                expr_id = grandparent;
-            }
-            found
-        })
-}
-
 fn leaf(expr: &Expr) -> Option<&str> {
     match expr {
         Expr::Name(n) => Some(n.id.as_str()),

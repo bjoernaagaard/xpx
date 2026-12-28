@@ -1,14 +1,12 @@
 use std::cell::RefCell;
 
 use ruff_diagnostics::Fix;
-use ruff_python_ast::{Expr, ExprCall, ExprName};
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ExprName, Stmt};
 use ruff_python_semantic::analyze::typing::find_binding_value;
-use ruff_python_semantic::{BindingId, BindingKind, ScopeKind};
+use ruff_python_semantic::{BindingId, BindingKind, NodeId, ScopeId, ScopeKind, SemanticModel};
 use ruff_text_size::{Ranged, TextSize};
 
-use super::{
-    constructor, has_unpacking, is_fluent_update_method, keyword, member, methods_on_bindings,
-};
+use super::{constructor, has_unpacking, is_fluent_update_method, keyword, member};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::set_keyword;
@@ -52,27 +50,17 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     }
     aci_ctors.sort_unstable();
-    let Some((chain, chained_adapt_in_scope)) =
+    let Some((chain, owning_scope, chained_adapt_in_scope)) =
         resolve_receiver_chain(checker, receiver, &aci_ctors)
     else {
         return;
     };
-    if has_prior_method_store(checker, &chain, call.start()) {
+    let Some(adapted_in_scope) =
+        inspect_chain_references(checker, &chain, owning_scope, call.start())
+    else {
         return;
-    }
-    let mut adapted = chained_adapt_in_scope;
-    for (method, method_call) in methods_on_bindings(checker, chain.into_iter()) {
-        if method == "set_params"
-            && changes_method_from_aci(method_call)
-            && method_call.start() < call.start()
-        {
-            return;
-        }
-        if method == "adapt_conformal_inference" {
-            adapted = true;
-        }
-    }
-    if !adapted {
+    };
+    if !(chained_adapt_in_scope || adapted_in_scope) {
         return;
     }
     let fix = set_keyword(checker, &call.arguments, "allow_infinite_bounds", "True")
@@ -102,58 +90,117 @@ fn resolve_receiver_binding(checker: &Checker<'_>, receiver: &ExprName) -> Optio
     resolved
 }
 
-fn has_prior_method_store(
+/// Inspect all references to `chain` in the call's scope and (when nested) the receiver's owning
+/// scope in one pass. Returns `None` if a prior same-scope or any owning-scope `.set_params(...)`
+/// or non-`"aci"` `.method` store/del can invalidate ACI; otherwise returns whether
+/// `adapt_conformal_inference` was called on `chain` in the call's scope.
+fn inspect_chain_references(
     checker: &Checker<'_>,
     chain: &[BindingId],
+    owning_scope: ScopeId,
     call_start: TextSize,
-) -> bool {
+) -> Option<bool> {
     let semantic = checker.semantic();
-    chain
+    let mut adapted = false;
+    for ref_id in chain
         .iter()
         .flat_map(|&id| semantic.binding(id).references())
-        .any(|ref_id| {
-            let reference = semantic.reference(ref_id);
-            if reference.scope_id() != semantic.scope_id {
-                return false;
-            }
-            let Some(mut expr_id) = reference.expression_id() else {
-                return false;
-            };
-            while let Some(parent) = semantic.parent_expression_id(expr_id) {
-                let Some(attr) = semantic
-                    .expression(parent)
-                    .and_then(Expr::as_attribute_expr)
-                else {
-                    break;
-                };
-                if attr.attr.as_str() == "method"
-                    && !attr.ctx.is_load()
-                    && attr.start() < call_start
-                {
-                    return true;
-                }
-                let Some(grandparent) = semantic.parent_expression_id(parent) else {
-                    break;
-                };
-                let Some(call) = semantic
-                    .expression(grandparent)
-                    .and_then(Expr::as_call_expr)
-                else {
-                    break;
-                };
-                if !call
-                    .func
-                    .as_attribute_expr()
-                    .is_some_and(|func_attr| std::ptr::eq(func_attr, attr))
-                    || (!is_fluent_update_method(attr.attr.as_str())
-                        && attr.attr.as_str() != "set_params")
-                {
-                    break;
-                }
-                expr_id = grandparent;
-            }
-            false
-        })
+    {
+        let reference = semantic.reference(ref_id);
+        let ref_scope = reference.scope_id();
+        let in_call_scope = ref_scope == semantic.scope_id;
+        if !in_call_scope && ref_scope != owning_scope {
+            continue;
+        }
+        let Some(expr_id) = reference.expression_id() else {
+            continue;
+        };
+        if walk_reference_chain(semantic, expr_id, in_call_scope, call_start)? {
+            adapted = true;
+        }
+    }
+    Some(adapted)
+}
+
+fn walk_reference_chain(
+    semantic: &SemanticModel<'_>,
+    mut expr_id: NodeId,
+    in_call_scope: bool,
+    call_start: TextSize,
+) -> Option<bool> {
+    let mut adapted = false;
+    while let Some(parent) = semantic.parent_expression_id(expr_id) {
+        let Some(attr) = semantic
+            .expression(parent)
+            .and_then(Expr::as_attribute_expr)
+        else {
+            break;
+        };
+        let name = attr.attr.as_str();
+        if name == "method"
+            && !attr.ctx.is_load()
+            && !is_literal_aci_store(semantic, parent, attr)
+            && (!in_call_scope || attr.start() < call_start)
+        {
+            return None;
+        }
+        let Some(grandparent) = semantic.parent_expression_id(parent) else {
+            break;
+        };
+        let Some(method_call) = semantic
+            .expression(grandparent)
+            .and_then(Expr::as_call_expr)
+        else {
+            break;
+        };
+        if !method_call
+            .func
+            .as_attribute_expr()
+            .is_some_and(|func_attr| std::ptr::eq(func_attr, attr))
+        {
+            break;
+        }
+        if name == "set_params"
+            && changes_method_from_aci(method_call)
+            && (!in_call_scope || method_call.start() < call_start)
+        {
+            return None;
+        }
+        if in_call_scope && name == "adapt_conformal_inference" {
+            adapted = true;
+        }
+        if !is_fluent_update_method(name) && name != "set_params" {
+            break;
+        }
+        expr_id = grandparent;
+    }
+    Some(adapted)
+}
+
+fn is_literal_aci_store(
+    semantic: &SemanticModel<'_>,
+    attr_node_id: NodeId,
+    attr: &ExprAttribute,
+) -> bool {
+    if !attr.ctx.is_store() {
+        return false;
+    }
+    let Some(stmt) = semantic.statements(attr_node_id).next() else {
+        return false;
+    };
+    let is_aci_str = |expr: &Expr| {
+        expr.as_string_literal_expr()
+            .is_some_and(|s| s.value.to_str() == "aci")
+    };
+    match stmt {
+        Stmt::Assign(assign) => {
+            assign.targets.iter().any(|t| t.range() == attr.range()) && is_aci_str(&assign.value)
+        }
+        Stmt::AnnAssign(ann) => {
+            ann.target.range() == attr.range() && ann.value.as_deref().is_some_and(is_aci_str)
+        }
+        _ => false,
+    }
 }
 
 /// Partition the owning scope's verified ACI constructor and self-update assignments to
@@ -164,7 +211,7 @@ fn resolve_receiver_chain(
     checker: &Checker<'_>,
     receiver: &ExprName,
     aci_ctors: &[TextSize],
-) -> Option<(Vec<BindingId>, bool)> {
+) -> Option<(Vec<BindingId>, ScopeId, bool)> {
     let resolved = resolve_receiver_binding(checker, receiver)?;
     let semantic = checker.semantic();
     let owning_scope = semantic.binding(resolved).scope;
@@ -187,7 +234,7 @@ fn resolve_receiver_chain(
         let rhs = find_binding_value(binding, semantic)?;
         if aci_ctors.binary_search(&rhs.start()).is_ok() {
             if in_matched {
-                return Some((chain, chain_has_adapt));
+                return Some((chain, owning_scope, chain_has_adapt));
             }
             chain.clear();
             has_ctor = true;
@@ -207,7 +254,7 @@ fn resolve_receiver_chain(
         }
     }
 
-    in_matched.then_some((chain, chain_has_adapt))
+    in_matched.then_some((chain, owning_scope, chain_has_adapt))
 }
 
 fn is_aci_constructor<'a>(checker: &Checker<'a>, rhs: &'a Expr) -> bool {

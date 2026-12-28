@@ -137,6 +137,7 @@ fn mapie_aci_handles_set_params_rebuilds_and_non_aci_isolation() {
 def keep_method(estimator, x, y):
     model = TimeSeriesRegressor(estimator, method="aci").set_params(random_state=7)
     model.set_params(random_state=11)
+    model.method = "aci"
     model.adapt_conformal_inference(x, y, gamma=0.05)
     model.predict(x)
 
@@ -170,7 +171,7 @@ def loop_adapt_every_gap(est, xs, y):
         else:
             model.predict(x)
 "#;
-    assert_lines(rule, positives, &[7, 13, 23, 28, 35, 37]);
+    assert_lines(rule, positives, &[8, 14, 24, 29, 36, 38]);
 
     // Negatives: non-ACI assignments (including closures before module bindings), fresh
     // constructor rebuilds (`with`, `if`/`else`, or loop reset), and method-changing
@@ -250,6 +251,22 @@ def set_params_invalidation(estimator, x, y):
     m6.method = "enbpi"
     m6 = m6.fit(x, y)
     m6.predict(x)
+
+def closure_outer_mutations(x, y):
+    m_attr = TimeSeriesRegressor(method="aci")
+    m_attr.method = "enbpi"
+    m_attr = m_attr.fit(x, y)
+    m_param = TimeSeriesRegressor(method="aci")
+    m_param.set_params(method="enbpi")
+    m_param = m_param.fit(x, y)
+    def score(data):
+        p1 = m_attr.predict(data)
+        m_attr.method = "aci"
+        m_attr.adapt_conformal_inference(x, y, gamma=0.05)
+        p2 = m_param.predict(data)
+        m_param.adapt_conformal_inference(x, y, gamma=0.05)
+        return p1, p2
+    return score
 "#;
     assert_lines(rule, negatives, &[]);
 }
