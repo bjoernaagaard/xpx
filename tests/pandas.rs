@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use xpx::diagnostic::{Diagnostic, apply_fixes};
-use xpx::registry::RuleSet;
+use xpx::registry::{RuleSet, Severity};
 
 const IMPORTS: &str = "\
 from datetime import datetime, timedelta
@@ -6097,4 +6097,47 @@ fn sort_then_head() {
     ] {
         assert_clean(rule, line);
     }
+}
+
+#[test]
+fn stack_dropna() {
+    let rule = "stack-dropna";
+    for (before, after) in [
+        ("wide.stack(future_stack=False)", "wide.stack()"),
+        ("wide.stack(0, future_stack=False)", "wide.stack(0)"),
+        (
+            "wide.stack(future_stack=False, level=\"k\")",
+            "wide.stack(level=\"k\")",
+        ),
+    ] {
+        assert_fix(
+            rule,
+            before,
+            after,
+            "future_stack=False selects the old stack",
+        );
+    }
+    for line in [
+        "long = wide.stack(dropna=True)",
+        "long = wide.stack(dropna=False)",
+        "long = wide.stack(\n    future_stack=False  # old\n    , level=0)",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "wide.stack()",
+        "wide.stack().dropna(how=\"all\")",
+        "wide.stack(future_stack=True)",
+        "wide.unstack(dropna=True)",
+        "np.stack([a, b])",
+    ] {
+        assert_clean(rule, line);
+    }
+    // The two arguments have their own severity.
+    let source = format!("{IMPORTS}wide.stack(dropna=True, future_stack=False)\n");
+    let severities: Vec<Severity> = check(rule, &source)
+        .iter()
+        .map(|diagnostic| diagnostic.severity)
+        .collect();
+    assert_eq!(severities, [Severity::Error, Severity::Warning]);
 }

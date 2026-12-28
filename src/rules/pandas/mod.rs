@@ -106,6 +106,7 @@ pub mod row_window_on_uneven_times;
 pub mod set_index_then_resample;
 pub mod silent_dtype_coercion;
 pub mod sort_then_head;
+pub mod stack_dropna;
 
 use std::path::{Component, Path};
 
@@ -240,6 +241,7 @@ pub const RULES: &[&RuleMeta] = &[
     &set_index_then_resample::RULE,
     &silent_dtype_coercion::RULE,
     &sort_then_head::RULE,
+    &stack_dropna::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -445,6 +447,7 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str)
             sort_then_head::check_call(checker, call);
         }
         "tail" => sort_then_head::check_call(checker, call),
+        "stack" => stack_dropna::check(checker, call),
         "query" => query_string::check(checker, call),
         "where" => nested_np_where::check(checker, call),
         "select_dtypes" => object_dtype_check::check_call(checker, call),
