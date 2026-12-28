@@ -95,3 +95,24 @@ dtw(a,b,global_constraint=2,sakoe_chiba_radius=1)
     assert_eq!(result.diagnostics.len(), 1);
     assert!(result.diagnostics[0].fix.is_none());
 }
+
+#[test]
+fn imputer_constant_missing_value() {
+    let source = r#"from tslearn.preprocessing import TimeSeriesImputer
+imp = TimeSeriesImputer(method="constant")
+TimeSeriesImputer(('constant'),)
+TimeSeriesImputer("constant", 0)
+TimeSeriesImputer("constant", **options)
+TimeSeriesImputer(*args, method='constant')
+TimeSeriesImputer(method='constant', value=None)
+"#;
+    let fixed = source
+        .replace("method=\"constant\")", "method=\"constant\", value=0.0)")
+        .replace("('constant'),)", "('constant'), value=0.0,)");
+    check(
+        "tslearn/imputer-constant-missing-value",
+        source,
+        &[2, 3],
+        &fixed,
+    );
+}
