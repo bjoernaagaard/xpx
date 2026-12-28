@@ -28,6 +28,7 @@ pub mod orjson_loads_decoded;
 pub mod parameter_alias;
 pub mod pass_through_function;
 pub mod record_without_namedtuple;
+pub mod repeated_block;
 pub mod setdefault_without_defaultdict;
 pub mod slotted_base_without_slots;
 pub mod strptime_without_fromisoformat;
@@ -81,6 +82,7 @@ pub const RULES: &[&RuleMeta] = &[
     &parameter_alias::RULE,
     &pass_through_function::RULE,
     &record_without_namedtuple::RULE,
+    &repeated_block::RULE,
     &setdefault_without_defaultdict::RULE,
     &slotted_base_without_slots::RULE,
     &strptime_without_fromisoformat::RULE,
@@ -208,6 +210,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             }
             if func.decorator_list.len() == 1 && checker.is_rule_enabled(&symbol_alias::RULE) {
                 symbol_alias::check(checker, stmt);
+            }
+            if checker.is_rule_enabled(&repeated_block::RULE) {
+                repeated_block::check(checker, func);
             }
         }
         Stmt::For(loop_stmt) => {

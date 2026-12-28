@@ -1411,3 +1411,44 @@ fn symbol_alias() {
         assert_eq!(marked(rule, ok), [""; 0], "{ok}");
     }
 }
+
+#[test]
+fn repeated_block() {
+    let rule = "repeated-block";
+    // Case B: repeated assignments returning a dict.
+    let before = "def build_features(base):\n    north_net = base[\"north_import\"] - base[\"north_export\"]\n    north_total = base[\"north_import\"] + base[\"north_export\"]\n    south_net = base[\"south_import\"] - base[\"south_export\"]\n    south_total = base[\"south_import\"] + base[\"south_export\"]\n    east_net = base[\"east_import\"] - base[\"east_export\"]\n    east_total = base[\"east_import\"] + base[\"east_export\"]\n    return {\n        \"north_net\": north_net,\n        \"north_total\": north_total,\n        \"south_net\": south_net,\n        \"south_total\": south_total,\n        \"east_net\": east_net,\n        \"east_total\": east_total,\n    }\n";
+    assert_eq!(marked(rule, before).len(), 1);
+    let out = fixed(rule, before);
+    assert!(out.contains("derived = {}"), "{out}");
+    assert!(
+        out.contains("for part in (\"north\", \"south\", \"east\"):"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "derived[f\"{part}_net\"] = base[f\"{part}_import\"] - base[f\"{part}_export\"]"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("return derived"), "{out}");
+
+    // Case A: side-effecting string-only variation.
+    let side_effect = "def record(sink, values):\n    raw = values.get(\"north_in\", 0)\n    sink[\"north_out\"] = raw * 2\n    raw = values.get(\"south_in\", 0)\n    sink[\"south_out\"] = raw * 2\n    raw = values.get(\"east_in\", 0)\n    sink[\"east_out\"] = raw * 2\n    return sink\n";
+    let out = fixed(rule, side_effect);
+    assert!(
+        out.contains("for part in (\"north\", \"south\", \"east\"):"),
+        "{out}"
+    );
+    assert!(out.contains("sink[f\"{part}_out\"] = raw * 2"), "{out}");
+
+    // Negatives: single statements (s=1), only 2 groups (k=2), different functions,
+    // no shared separator-bounded prefix/suffix, or two independent varying names.
+    for ok in [
+        "def single_stmt(base):\n    d = {}\n    d |= north_features(base)\n    d |= south_features(base)\n    d |= east_features(base)\n    return d\n",
+        "def only_two(base):\n    north_a = base[\"north_x\"]\n    north_b = base[\"north_y\"]\n    south_a = base[\"south_x\"]\n    south_b = base[\"south_y\"]\n    return north_a, north_b, south_a, south_b\n",
+        "def different_calls(base):\n    a_x = f1(base[\"a_in\"])\n    a_y = g(a_x)\n    b_x = f2(base[\"b_in\"])\n    b_y = g(b_x)\n    c_x = f3(base[\"c_in\"])\n    c_y = g(c_x)\n    return a_y, b_y, c_y\n",
+        "def no_sep(base):\n    apple = base[\"apple\"]\n    apricot = apple + 1\n    apply = base[\"apply\"]\n    apron = apply + 1\n    appx = base[\"appx\"]\n    appz = appx + 1\n    return apricot, apron, appz\n",
+    ] {
+        assert_eq!(marked(rule, ok), [""; 0], "{ok}");
+    }
+}
