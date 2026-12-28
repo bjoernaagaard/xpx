@@ -744,3 +744,40 @@ fn legacy_polynomial() {
     assert_eq!(d.len(), 3);
     assert!(d.iter().all(|x| x.fix.is_none()));
 }
+
+#[test]
+fn legacy_random() {
+    let rule = "legacy-random";
+    let source = "import numpy as np
+np.random.seed(0)
+idx = np.random.choice(len(x), 100, replace=False)
+a = np.random.rand(2, 3)
+b = np.random.randn(5)
+c = np.random.randint(1, 4)
+d = np.random.sample()";
+    let d = check(rule, source);
+    assert_eq!(d.len(), 6);
+    assert_eq!(
+        apply_fixes(source, &d, true).0,
+        "import numpy as np
+rng = np.random.default_rng(0)
+idx = rng.choice(len(x), 100, replace=False)
+a = rng.random((2, 3))
+b = rng.standard_normal(5)
+c = rng.integers(1, 4)
+d = rng.random()"
+    );
+    let d = check(
+        rule,
+        "import numpy as np
+from sklearn import model_selection
+from numpy.random import rand as draw, get_state
+np.random.RandomState(3)
+np.random.set_state(state)
+np.random.exponential()
+np.random.default_rng()
+def f(np): return np.random.rand()",
+    );
+    assert_eq!(d.len(), 3);
+    assert!(d.iter().all(|x| x.fix.is_none()));
+}

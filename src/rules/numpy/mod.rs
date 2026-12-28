@@ -24,6 +24,7 @@ pub mod int_mask_as_index;
 pub mod inv_then_multiply;
 pub mod iterator_to_array;
 pub mod legacy_polynomial;
+pub mod legacy_random;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -61,6 +62,7 @@ pub const RULES: &[&RuleMeta] = &[
     &inv_then_multiply::RULE,
     &iterator_to_array::RULE,
     &legacy_polynomial::RULE,
+    &legacy_random::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -84,7 +86,13 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     {
         assert_on_arrays::check(checker, assertion);
     }
-    if checker.is_rule_enabled(&deprecated_in_numpy_2::RULE) {
+    let deprecated = checker.is_rule_enabled(&deprecated_in_numpy_2::RULE)
+        && !checker
+            .semantic()
+            .current_statements()
+            .any(deprecated_in_numpy_2::compat_statement);
+    let random = checker.is_rule_enabled(&legacy_random::RULE);
+    if deprecated {
         deprecated_in_numpy_2::check(checker, stmt);
     }
     if matches!(stmt, Stmt::For(_) | Stmt::While(_)) && checker.is_rule_enabled(&element_loop::RULE)
@@ -96,6 +104,20 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         && checker.is_rule_enabled(&growth_in_loop::RULE)
     {
         growth_in_loop::check(checker, assign);
+    }
+    if random {
+        legacy_random::check(checker, stmt);
+    }
+    if random || deprecated {
+        ruff_python_ast::visitor::walk_stmt(
+            &mut StatementExpressions {
+                checker,
+                parent: None,
+                deprecated,
+                random,
+            },
+            stmt,
+        );
     }
 }
 
@@ -415,5 +437,39 @@ fn suite<'a>(
     match parent {
         Some(p) => traversal::suite(stmt, p),
         None => EnclosingSuite::new(checker.module_body(), stmt.into()),
+    }
+}
+
+struct StatementExpressions<'c, 'a> {
+    checker: &'c mut Checker<'a>,
+    parent: Option<&'a Expr>,
+    deprecated: bool,
+    random: bool,
+}
+
+impl<'a> ruff_python_ast::visitor::Visitor<'a> for StatementExpressions<'_, 'a> {
+    // Nested statements get their own hook in the correct semantic scope.
+    fn visit_stmt(&mut self, _: &'a Stmt) {}
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        let previous = self.deprecated;
+        if self.deprecated {
+            match expr {
+                Expr::If(_) if deprecated_in_numpy_2::compat_expr(expr) => self.deprecated = false,
+                Expr::Call(c) => deprecated_in_numpy_2::call(self.checker, c),
+                Expr::Attribute(a) => {
+                    deprecated_in_numpy_2::attribute(self.checker, a, self.parent);
+                }
+                _ => {}
+            }
+        }
+        if self.random
+            && let Expr::Call(c) = expr
+        {
+            legacy_random::call(self.checker, c);
+        }
+        let old = self.parent.replace(expr);
+        ruff_python_ast::visitor::walk_expr(self, expr);
+        self.parent = old;
+        self.deprecated = previous;
     }
 }

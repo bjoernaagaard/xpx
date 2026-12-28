@@ -3,9 +3,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
-    ExceptHandler, Expr, ExprAttribute, ExprCall, ExprContext, Number, Stmt,
-    helpers::any_over_expr,
-    visitor::{self, Visitor},
+    ExceptHandler, Expr, ExprAttribute, ExprCall, ExprContext, Number, Stmt, helpers::any_over_expr,
 };
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
@@ -20,13 +18,6 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 pub fn check<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
-    if checker
-        .semantic()
-        .current_statements()
-        .any(compat_statement)
-    {
-        return;
-    }
     match stmt {
         Stmt::Import(i) => {
             for a in &i.names {
@@ -39,17 +30,9 @@ pub fn check<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         Stmt::Assign(a) => assignment(checker, a),
         _ => {}
     }
-    // Nested statements get their own hook with the correct semantic scope.
-    visitor::walk_stmt(
-        &mut Expressions {
-            checker,
-            parent: None,
-        },
-        stmt,
-    );
 }
 
-fn compat_expr(expr: &Expr) -> bool {
+pub(super) fn compat_expr(expr: &Expr) -> bool {
     any_over_expr(expr, |e| match e {
         Expr::Name(n) => version(n.id.as_str()),
         Expr::Attribute(a) => version(a.attr.as_str()),
@@ -74,7 +57,7 @@ fn version(name: &str) -> bool {
         .any(|part| name.contains(part))
 }
 
-fn compat_statement(stmt: &Stmt) -> bool {
+pub(super) fn compat_statement(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::If(branch) => compat_expr(&branch.test),
         Stmt::Try(t) => t.handlers.iter().any(|ExceptHandler::ExceptHandler(h)| {
@@ -169,26 +152,7 @@ fn deprecated_member(module: &str, name: &str) -> Option<&'static str> {
     }
 }
 
-struct Expressions<'c, 'a> {
-    checker: &'c mut Checker<'a>,
-    parent: Option<&'a Expr>,
-}
-impl<'a> Visitor<'a> for Expressions<'_, 'a> {
-    fn visit_stmt(&mut self, _: &'a Stmt) {}
-    fn visit_expr(&mut self, expr: &'a Expr) {
-        match expr {
-            Expr::If(_) if compat_expr(expr) => return,
-            Expr::Call(c) => call(self.checker, c),
-            Expr::Attribute(a) => attribute(self.checker, a, self.parent),
-            _ => {}
-        }
-        let old = self.parent.replace(expr);
-        visitor::walk_expr(self, expr);
-        self.parent = old;
-    }
-}
-
-fn attribute(checker: &mut Checker<'_>, a: &ExprAttribute, parent: Option<&Expr>) {
+pub(super) fn attribute(checker: &mut Checker<'_>, a: &ExprAttribute, parent: Option<&Expr>) {
     if a.ctx != ExprContext::Load {
         return;
     }
@@ -319,7 +283,7 @@ fn assignment<'a>(checker: &mut Checker<'a>, a: &'a ruff_python_ast::StmtAssign)
     checker.report_full(&RULE, RULE.severity, a.range(), message, fix);
 }
 
-fn call(checker: &mut Checker<'_>, c: &ExprCall) {
+pub(super) fn call(checker: &mut Checker<'_>, c: &ExprCall) {
     let args = &c.arguments;
     let attr = c.func.as_attribute_expr();
     let name = attr.map_or("", |a| a.attr.as_str());
