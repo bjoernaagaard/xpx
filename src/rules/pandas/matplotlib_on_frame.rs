@@ -155,7 +155,16 @@ fn seaborn_options(checker: &Checker<'_>, call: &ExprCall, kind: &str) -> Option
             Some("hue") => "color",
             _ => continue,
         };
-        write!(options, ", {name}={}", checker.slice(&keyword.value)).ok()?;
+        write!(
+            options,
+            ", {name}={}",
+            checker.slice(super::range_in_parent(
+                checker,
+                &keyword.value,
+                keyword.into()
+            ))
+        )
+        .ok()?;
     }
     if is_histogram {
         options.push_str(&bin_count(checker, call)?);

@@ -3244,6 +3244,15 @@ fn index_time_mask() {
             "(a + b).loc[(a + b).index.time == dt.time(12, 30)].sum()",
             "(a + b).at_time(dt.time(12, 30)).sum()",
         ),
+    ] {
+        assert_fix_safety(
+            rule,
+            &format!("{time}{before}"),
+            &format!("{time}{after}"),
+            true,
+        );
+    }
+    for (before, after) in [
         (
             "ts.loc[ts.index.time == datetime(2024, 1, 1, 12).time()]",
             "ts.at_time(datetime(2024, 1, 1, 12).time())",
@@ -3257,7 +3266,7 @@ fn index_time_mask() {
             rule,
             &format!("{time}{before}"),
             &format!("{time}{after}"),
-            true,
+            false,
         );
     }
     for (before, after) in [
@@ -4263,4 +4272,41 @@ fn merge_without_on() {
     ] {
         assert_clean(rule, line);
     }
+}
+
+#[test]
+fn audit5_pandas_regressions() {
+    // 1. Token boundary preserved on return[v.upper() for v in df["s"]].
+    assert_fix(
+        "list-over-column",
+        "def f(df):\n    return[v.upper() for v in df[\"s\"]]",
+        "def f(df):\n    return df[\"s\"].str.upper().tolist()",
+        "list comprehension over a column",
+    );
+
+    // 2. Assignment target in merge-indicator-anti-join withholds fix.
+    assert_manual(
+        "merge-indicator-anti-join",
+        "m = left.merge(right, how=\"left\", indicator=True)\nm[m[\"_merge\"] == \"left_only\"] = 0",
+    );
+
+    // 3. Required parens preserved in matplotlib-on-frame and merge-on-both-indexes.
+    assert_fix(
+        "matplotlib-on-frame",
+        "import seaborn as sns\nsns.scatterplot(data=df, x=(label := \"a\"), y=\"b\")",
+        "import seaborn as sns\nimport plotly.express as px\npx.scatter(df, x=(label := \"a\"), y=\"b\")",
+        "plotly",
+    );
+    assert_fix(
+        "merge-on-both-indexes",
+        "def f(left):\n    return left.merge((yield), left_index=True, right_index=True)",
+        "def f(left):\n    return left.join((yield), how=\"inner\")",
+        "join",
+    );
+
+    // 4. Explicit line continuation before inline-column-list withholds hoist.
+    assert_manual(
+        "inline-column-list",
+        "if ready: \\\n    x = df[[\"a\", \"b\", \"c\"]]",
+    );
 }

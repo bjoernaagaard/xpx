@@ -65,7 +65,14 @@ fn check_time<'a>(
     let can_fix = (!is_constructor || is_without_zone(time))
         && is_repeatable(selection.frame)
         && !has_comment(checker, subscript.range());
-    let fix = can_fix.then(|| Fix::safe_edit(Edit::range_replacement(text, subscript.range())));
+    let fix = can_fix.then(|| {
+        let edit = Edit::range_replacement(text, subscript.range());
+        if is_constructor {
+            Fix::safe_edit(edit)
+        } else {
+            Fix::unsafe_edit(edit)
+        }
+    });
     checker.report_full(&RULE, RULE.severity, subscript.range(), message, fix);
 }
 

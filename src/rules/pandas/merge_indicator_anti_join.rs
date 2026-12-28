@@ -65,6 +65,9 @@ fn anti_join(
     };
     let semantic = checker.semantic();
     let subscript = semantic.current_expression_parent()?.as_subscript_expr()?;
+    if !subscript.ctx.is_load() {
+        return None;
+    }
     let selection = RowSelection::from_subscript(subscript)?;
     let name = merged.as_name_expr()?.id.as_str();
     let statement = semantic.current_statement();

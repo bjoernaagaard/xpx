@@ -122,6 +122,13 @@ fn named_list(checker: &Checker<'_>, list: &ExprList) -> Option<Fix> {
         .chain((2..100).map(|number| format!("output_columns_{number}")))
         .find(|name| semantic.is_available(name))?;
     let start = semantic.current_statement().start();
+    if checker
+        .indexer()
+        .preceded_by_continuations(start, checker.source())
+        .is_some()
+    {
+        return None;
+    }
     let indentation = indentation_at_offset(start, checker.source())?;
     let binding = format!(
         "{name} = {}{}{indentation}",

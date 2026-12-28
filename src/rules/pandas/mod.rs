@@ -1107,7 +1107,26 @@ pub fn is_read_outside(checker: &Checker<'_>, name: &str, range: TextRange) -> b
 
 /// An unsafe fix that writes `text` in place of `range`, unless that would drop a comment.
 pub fn replacement(checker: &Checker<'_>, range: TextRange, text: String) -> Option<Fix> {
-    (!has_comment(checker, range)).then(|| Fix::unsafe_edit(Edit::range_replacement(text, range)))
+    if has_comment(checker, range) {
+        return None;
+    }
+    let idx = usize::from(range.start());
+    let prev_ident = idx > 0
+        && checker
+            .source()
+            .as_bytes()
+            .get(idx - 1)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    let next_ident = text
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    let text = if prev_ident && next_ident {
+        format!(" {text}")
+    } else {
+        text
+    };
+    Some(Fix::unsafe_edit(Edit::range_replacement(text, range)))
 }
 
 /// An unsafe fix that deletes `range`, unless that would drop a comment.

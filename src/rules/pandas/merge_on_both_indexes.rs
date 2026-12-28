@@ -1,6 +1,5 @@
 use ruff_python_ast::helpers::is_const_true;
 use ruff_python_ast::{Arguments, Expr, ExprCall};
-use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
@@ -82,7 +81,7 @@ fn joined(checker: &Checker<'_>, left: &str, right: &Expr, arguments: &Arguments
     }
     format!(
         "{left}.join({}, {})",
-        checker.slice(right.range()),
+        checker.slice(super::range_in_parent(checker, right, arguments.into())),
         options.join(", ")
     )
 }

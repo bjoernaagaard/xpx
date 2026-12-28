@@ -423,9 +423,11 @@ fn removed_in_scipy_import_fixes() {
         let diagnostics = removed_names(before);
         assert!(!diagnostics.is_empty(), "{before}");
         assert!(
-            diagnostics
-                .iter()
-                .all(|d| d.fix.as_ref().is_some_and(|f| f.applicability() == safety)),
+            diagnostics.iter().any(|d| d.fix.is_some())
+                && diagnostics
+                    .iter()
+                    .filter_map(|d| d.fix.as_ref())
+                    .all(|f| f.applicability() == safety),
             "{before}"
         );
         let (fixed, _) = apply_fixes(before, &diagnostics, true);
@@ -1268,4 +1270,43 @@ derivatives = ip.spalde(x, spline)
     assert!(fixed.contains("ip.make_lsq_spline(x, y, [x[0]] * 4 + [*(knots)] + [x[-1]] * 4)"));
     assert!(fixed.contains("np.asarray([spline(x, nu=order) for order in range(spline.k + 1)])"));
     assert!(scipy_rule("legacy-interpolate", &fixed).is_empty());
+}
+
+#[test]
+fn audit5_scipy_regressions() {
+    // 1. Mixed moved imports attach the shared replacement to one diagnostic only.
+    let mixed = "from scipy import pi, e, special\n";
+    let d_mixed = scipy_rule("removed-in-scipy", mixed);
+    assert_eq!(d_mixed.len(), 2);
+    assert_eq!(d_mixed.iter().filter(|d| d.fix.is_some()).count(), 1);
+    let (fixed_mixed, count) = apply_fixes(mixed, &d_mixed, true);
+    assert_eq!(count, 1);
+    assert!(fixed_mixed.contains("from scipy import special"));
+    assert!(fixed_mixed.contains("from numpy import pi, e"));
+
+    // 2. Writes/deletions on scipy.e / scipy.pi withhold fixes.
+    let write_del = "import scipy\nscipy.e += 1\ndel scipy.pi\n";
+    let d_wd = scipy_rule("removed-in-scipy", write_del);
+    assert_eq!(d_wd.len(), 2);
+    assert!(d_wd.iter().all(|d| d.fix.is_none()));
+
+    // 3. Incompatible integrate kwargs withhold safe rename.
+    let bad_int = "import scipy.integrate\nscipy.integrate.simps(y, even='avg')\nscipy.integrate.cumtrapz(y, initial=1)\n";
+    let d_int = scipy_rule("removed-in-scipy", bad_int);
+    assert_eq!(d_int.len(), 2);
+    assert!(d_int.iter().all(|d| d.fix.is_none()));
+
+    // 4. TYPE_CHECKING numpy import is not reused as unconditional np.
+    let tc = "from typing import TYPE_CHECKING\nimport scipy\nif TYPE_CHECKING:\n    import numpy as np\nx = scipy.pi\n";
+    let d_tc = scipy_rule("removed-in-scipy", tc);
+    assert_eq!(d_tc.len(), 1);
+    assert!(d_tc[0].fix.is_none());
+
+    // 5. return(spatial.tsearch)(tri, xi) keeps token boundary.
+    let tsearch =
+        "from scipy import spatial\ndef f(tri, xi):\n    return(spatial.tsearch)(tri, xi)\n";
+    let d_ts = scipy_rule("deprecated-in-scipy", tsearch);
+    assert_eq!(d_ts.len(), 1);
+    let (fixed_ts, _) = apply_fixes(tsearch, &d_ts, false);
+    assert!(fixed_ts.contains("return tri.find_simplex(xi)"));
 }

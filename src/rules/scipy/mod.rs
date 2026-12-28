@@ -199,16 +199,38 @@ fn numpy_namespace(
     {
         return None;
     }
+    let is_unconditional_in_scope =
+        |scope: ruff_python_semantic::ScopeId, stmt: &Stmt| match &semantic.scopes[scope].kind {
+            ruff_python_semantic::ScopeKind::Module => checker
+                .module_body()
+                .iter()
+                .any(|s| s.range() == stmt.range()),
+            ruff_python_semantic::ScopeKind::Function(f) => {
+                f.body.iter().any(|s| s.range() == stmt.range())
+            }
+            ruff_python_semantic::ScopeKind::Class(c) => {
+                c.body.iter().any(|s| s.range() == stmt.range())
+            }
+            _ => false,
+        };
+    let in_class_body = matches!(
+        semantic.current_scope().kind,
+        ruff_python_semantic::ScopeKind::Class(_)
+    );
     let is_numpy = |name: &str| {
         let Some(id) = semantic.lookup_symbol(name).binding_id() else {
             return false;
         };
         let scope = semantic.binding(id).scope;
-        let runs_later = |start: TextSize| scope == semantic.scope_id && start > offset;
+        let runs_later =
+            |start: TextSize| (scope == semantic.scope_id || in_class_body) && start > offset;
         semantic.scopes[scope].get_all(name).all(|id| {
             let binding = semantic.binding(id);
             semantic.rebinding_scopes(id).is_none()
                 && !runs_later(binding.start())
+                && binding
+                    .statement(semantic)
+                    .is_some_and(|stmt| is_unconditional_in_scope(scope, stmt))
                 && binding
                     .as_any_import()
                     .is_some_and(|import| import.qualified_name().segments() == ["numpy"])

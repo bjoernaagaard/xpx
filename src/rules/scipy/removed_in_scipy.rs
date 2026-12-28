@@ -41,7 +41,7 @@ pub fn check(checker: &mut Checker<'_>, attr: &ExprAttribute) {
         return;
     }
     let message = attribute_message(change, path, checker.slice(&*attr.value), name);
-    let fix = attribute_fix(checker, attr, change);
+    let fix = attribute_fix(checker, attr, path, change);
     checker.report_full(&RULE, RULE.severity, attr.range(), message, fix);
 }
 
@@ -82,10 +82,23 @@ fn attribute_message(change: Change, path: &[&str], object: &str, name: &str) ->
     }
 }
 
-fn attribute_fix(checker: &Checker<'_>, attr: &ExprAttribute, change: Change) -> Option<Fix> {
+fn attribute_fix(
+    checker: &Checker<'_>,
+    attr: &ExprAttribute,
+    path: &[&str],
+    change: Change,
+) -> Option<Fix> {
+    if !attr.ctx.is_load() {
+        return None;
+    }
     let rename = |new: &str| Edit::range_replacement(new.to_owned(), attr.attr.range());
     match change {
-        Change::Renamed { new, safety } => Some(Fix::applicable_edit(rename(new), safety)),
+        Change::Renamed { new, safety } => {
+            if path == ["integrate"] && has_incompatible_integrate_kwarg(checker, attr) {
+                return None;
+            }
+            Some(Fix::applicable_edit(rename(new), safety))
+        }
         Change::Moved { submodule, safety } => Some(Fix::applicable_edit(
             Edit::insertion(format!("{submodule}."), attr.attr.start()),
             safety,
@@ -157,14 +170,14 @@ fn check_import_from(checker: &mut Checker<'_>, stmt: &Stmt, import: &StmtImport
         .iter()
         .filter_map(|alias| Some((alias, removed_member(&path, alias.name.as_str())?)))
         .collect();
-    let move_fix = move_import(checker, stmt, import, &changes);
+    let mut move_fix = move_import(checker, stmt, import, &path, &changes);
     for (alias, change) in changes {
         let fix = match change {
             Change::Renamed { new, safety } => Some(rename_import(alias, new, safety)),
             Change::Replaced { new, .. } if !new.contains('.') => {
                 Some(rename_import(alias, new, Applicability::Unsafe))
             }
-            Change::Moved { .. } | Change::Reexported(_) => move_fix.clone(),
+            Change::Moved { .. } | Change::Reexported(_) => move_fix.take(),
             _ => None,
         };
         let message = import_message(change, module.as_str(), alias.name.as_str());
@@ -224,6 +237,7 @@ fn move_import(
     checker: &Checker<'_>,
     stmt: &Stmt,
     import: &StmtImportFrom,
+    path: &[&str],
     changes: &[(&Alias, Change)],
 ) -> Option<Fix> {
     let module = import.module.as_ref()?;
@@ -234,10 +248,10 @@ fn move_import(
         _ => None,
     })?;
     let (moved, kept): (Vec<&Alias>, Vec<&Alias>) = import.names.iter().partition(|alias| {
-        changes.iter().any(|(changed, change)| {
-            changed.range() == alias.range()
-                && matches!(change, Change::Moved { .. } | Change::Reexported(_))
-        })
+        matches!(
+            removed_member(path, alias.name.as_str()),
+            Some(Change::Moved { .. } | Change::Reexported(_))
+        )
     });
     if kept.is_empty() {
         return Some(Fix::unsafe_edit(Edit::range_replacement(
@@ -281,4 +295,21 @@ fn bound_name(alias: &Alias) -> &str {
 fn join_aliases(checker: &Checker<'_>, aliases: &[&Alias]) -> String {
     let names: Vec<&str> = aliases.iter().map(|alias| checker.slice(*alias)).collect();
     names.join(", ")
+}
+
+fn has_incompatible_integrate_kwarg(checker: &Checker<'_>, attr: &ExprAttribute) -> bool {
+    let Some(Expr::Call(call)) = checker.semantic().current_expression_parent() else {
+        return false;
+    };
+    if call.func.range() != attr.range() {
+        return false;
+    }
+    match attr.attr.as_str() {
+        "simps" => call.arguments.find_keyword("even").is_some(),
+        "cumtrapz" => call
+            .arguments
+            .find_keyword("initial")
+            .is_some_and(|kw| !kw.value.is_none_literal_expr() && checker.slice(&kw.value) != "0"),
+        _ => false,
+    }
 }

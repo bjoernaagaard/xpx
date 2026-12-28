@@ -157,12 +157,31 @@ pub fn check_tsearch(checker: &mut Checker<'_>, call: &ExprCall) {
         checker.slice(&*func.value)
     );
     match find_simplex_call(checker, call) {
-        Some(replacement) => checker.report_with_fix(
-            &RULE,
-            call.range(),
-            format!("{deprecated} Write {replacement}, which is what tsearch returns."),
-            Fix::safe_edit(Edit::range_replacement(replacement, call.range())),
-        ),
+        Some(replacement) => {
+            let idx = usize::from(call.start());
+            let prev_ident = idx > 0
+                && checker
+                    .source()
+                    .as_bytes()
+                    .get(idx - 1)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+            let edit_text = if prev_ident
+                && replacement
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
+                format!(" {replacement}")
+            } else {
+                replacement.clone()
+            };
+            checker.report_with_fix(
+                &RULE,
+                call.range(),
+                format!("{deprecated} Write {replacement}, which is what tsearch returns."),
+                Fix::safe_edit(Edit::range_replacement(edit_text, call.range())),
+            );
+        }
         None => checker.report(&RULE, call.range(), format!("{deprecated} {FIND_SIMPLEX}")),
     }
 }
