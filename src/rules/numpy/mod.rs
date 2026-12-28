@@ -25,6 +25,7 @@ pub mod inv_then_multiply;
 pub mod iterator_to_array;
 pub mod legacy_polynomial;
 pub mod legacy_random;
+pub mod legacy_testing_helper;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -63,6 +64,7 @@ pub const RULES: &[&RuleMeta] = &[
     &iterator_to_array::RULE,
     &legacy_polynomial::RULE,
     &legacy_random::RULE,
+    &legacy_testing_helper::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -223,6 +225,10 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if matches!(name, "sum" | "len") && checker.is_rule_enabled(&count_nonzero::RULE) {
         count_nonzero::check(checker, call, name);
     }
+    check_array_calls(checker, call, name);
+}
+
+fn check_array_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     if name == "dot" && checker.is_rule_enabled(&dot_on_matrices::RULE) {
         dot_on_matrices::check(checker, call);
     }
@@ -253,6 +259,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     ) && checker.is_rule_enabled(&legacy_polynomial::RULE)
     {
         legacy_polynomial::check(checker, call, name);
+    }
+    if matches!(name, "assert_" | "assert_raises" | "assert_raises_regex")
+        && checker.is_rule_enabled(&legacy_testing_helper::RULE)
+    {
+        legacy_testing_helper::check(checker, call, name);
     }
 }
 

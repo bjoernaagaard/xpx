@@ -781,3 +781,34 @@ def f(np): return np.random.rand()",
     assert_eq!(d.len(), 3);
     assert!(d.iter().all(|x| x.fix.is_none()));
 }
+
+#[test]
+fn legacy_testing_helper() {
+    let rule = "legacy-testing-helper";
+    for (before, after) in [
+        (
+            "assert_(res.success, res.message)",
+            "assert res.success, res.message",
+        ),
+        ("np.testing.assert_(a == b)", "assert a == b"),
+        ("np.testing.assert_(a\n == b)", "assert (a\n == b)"),
+        (
+            "np.testing.assert_(a, 'part'\n 'two')",
+            "assert (a), ('part'\n 'two')",
+        ),
+    ] {
+        rewrite(rule, before, after);
+    }
+    let d = check(
+        rule,
+        "import numpy as np
+from numpy.testing import assert_raises_regex
+with assert_raises_regex(ValueError,'x'): f()
+np.testing.assert_raises(TypeError,f)
+x=np.testing.assert_(ok)
+np.testing.assert_(ok,msg='fail')
+def g(assert_): assert_(ok)",
+    );
+    assert_eq!(d.len(), 2);
+    assert!(d.iter().all(|x| x.fix.is_none()));
+}
