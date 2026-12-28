@@ -758,3 +758,36 @@ fn apply_recomputes_aggregate() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn apply_text_method() {
+    let rule = "apply-text-method";
+    for (before, after, message) in [
+        (
+            r#"names = df["name"].map(lambda name: name.upper())"#,
+            r#"names = df["name"].str.upper()"#,
+            r#"Use df["name"].str.upper(...) instead of a Python function per value."#,
+        ),
+        (
+            r#"s.apply(lambda v: v.replace("_", " "))"#,
+            r#"s.str.replace("_", " ")"#,
+            "Use s.str.replace(...)",
+        ),
+        (
+            "s.map(lambda v: v.zfill(3))",
+            "s.str.zfill(3)",
+            "Use s.str.zfill(...)",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"s.map(lambda v: v.split("_"))"#,
+        r#"s.map(lambda v: v.replace(v[0], ""))"#,
+        "s.map(lambda v: v.replace(day=1))",
+        "s.map(lambda v: other.upper())",
+        "s.map(str.upper)",
+    ] {
+        assert_clean(rule, line);
+    }
+}
