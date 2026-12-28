@@ -317,3 +317,24 @@ Control(predict, method='rcps', **kwargs)
     assert!(!fixed.contains("rcps_bound"));
     assert!(fixed.contains("confidence_level=None"));
 }
+#[test]
+fn time_series_split_binds_the_first_result() {
+    let fixed = verify(
+        "shuffled-time-series-split",
+        "from sklearn.model_selection import train_test_split as split
+from mapie.regression import TimeSeriesRegressor as Series
+past, future = split(X, stratify=y)
+Series().fit(past, y)
+a, b = split(X)
+Series().fit(a, y)
+c, d = split(X)
+Series().fit(d, c)
+e, f = split(X)
+e = other
+Series().fit(e, y)
+",
+        &[3, 5],
+    );
+    assert!(fixed.contains("a, b = split(X, shuffle=False)"));
+    assert!(fixed.contains("past, future = split(X, stratify=y)"));
+}

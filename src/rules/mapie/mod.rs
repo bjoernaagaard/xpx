@@ -10,12 +10,14 @@ mod quantile_estimator_loss;
 mod refit_per_confidence_level;
 mod removed_in_mapie;
 mod risk_control_method;
+mod shuffled_time_series_split;
 use ruff_python_ast::{AnyNodeRef, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &shuffled_time_series_split::RULE,
     &risk_control_method::RULE,
     &removed_in_mapie::RULE,
     &refit_per_confidence_level::RULE,
@@ -65,6 +67,12 @@ fn check_migrations<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
 }
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&shuffled_time_series_split::RULE)
+        && checker.semantic().current_statement().is_assign_stmt()
+    {
+        shuffled_time_series_split::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&risk_control_method::RULE)
         && matches!(
             member(checker, &call.func),
