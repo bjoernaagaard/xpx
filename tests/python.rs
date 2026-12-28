@@ -600,3 +600,38 @@ fn id_without_newtype() {
         assert_eq!(marked(rule, src), [""; 0]);
     }
 }
+
+#[test]
+fn import_alias() {
+    let rule = "import-alias";
+    let before = "from billing.invoices import Invoice as Bill\n\ninvoice = Bill(total=42)";
+    let after = "from billing.invoices import Invoice\n\ninvoice = Invoice(total=42)";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    assert_eq!(fixed(rule, before), after);
+    assert_eq!(
+        fixed(rule, "import json as j\nj.dumps(1)"),
+        "import json\njson.dumps(1)"
+    );
+    assert_eq!(fixed(rule, "from a import B as B"), "from a import B");
+    assert_eq!(
+        marked(
+            rule,
+            "import pandas as pd, numpy as n\nfrom scipy import special as sc\nfrom array_api_compat import numpy as xp"
+        ),
+        [""; 0]
+    );
+    let result = xpx::check_source(
+        "from .a import B as B",
+        Path::new("pkg/__init__.py"),
+        &rules(rule),
+    );
+    assert_eq!(result.diagnostics.len(), 0);
+    for src in [
+        "import json as j\ndef f(json): return j.dumps(json)",
+        "from a import X as Y\n__all__=['Y']",
+    ] {
+        let result = xpx::check_source(src, Path::new("m.py"), &rules(rule));
+        assert!(result.diagnostics[0].fix.is_none());
+    }
+}

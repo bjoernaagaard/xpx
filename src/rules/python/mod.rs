@@ -15,6 +15,7 @@ pub mod front_insert_in_loop;
 pub mod generic_verb_name;
 pub mod hasattr_probe;
 pub mod id_without_newtype;
+pub mod import_alias;
 
 use std::fmt::Write;
 
@@ -44,6 +45,7 @@ pub const RULES: &[&RuleMeta] = &[
     &generic_verb_name::RULE,
     &hasattr_probe::RULE,
     &id_without_newtype::RULE,
+    &import_alias::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -76,6 +78,9 @@ pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     match stmt {
+        Stmt::Import(_) | Stmt::ImportFrom(_) if checker.is_rule_enabled(&import_alias::RULE) => {
+            import_alias::check(checker, stmt);
+        }
         Stmt::FunctionDef(func) => {
             if checker.is_rule_enabled(&id_without_newtype::RULE) {
                 id_without_newtype::check(checker, func);
