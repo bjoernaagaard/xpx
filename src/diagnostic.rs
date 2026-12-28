@@ -11,7 +11,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 
 use crate::registry::{RuleMeta, Severity};
-use crate::{FileIoError, SyntaxDiagnostic};
+use crate::{CheckSummary, FileIoError, FixWarning, SyntaxDiagnostic};
 
 #[derive(Debug, Clone)]
 pub struct Diagnostic {
@@ -27,6 +27,7 @@ pub struct Diagnostic {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum OutputFormat {
     Pretty,
+    #[value(alias = "compact")]
     Concise,
     Json,
 }
@@ -52,18 +53,16 @@ struct JsonItem<'a> {
     fixable: bool,
 }
 
-pub fn format_diagnostics<S: BuildHasher>(
-    diagnostics: &[Diagnostic],
-    syntax_errors: &[SyntaxDiagnostic],
-    io_errors: &[FileIoError],
-    sources: &HashMap<PathBuf, String, S>,
-    format: OutputFormat,
-    styled: bool,
-) -> String {
+pub fn format_diagnostics(summary: &CheckSummary, format: OutputFormat, styled: bool) -> String {
     match format {
-        OutputFormat::Pretty => format_pretty(diagnostics, sources, styled),
-        OutputFormat::Concise => format_concise(diagnostics),
-        OutputFormat::Json => format_json(diagnostics, syntax_errors, io_errors),
+        OutputFormat::Pretty => format_pretty(&summary.diagnostics, &summary.sources, styled),
+        OutputFormat::Concise => format_concise(&summary.diagnostics),
+        OutputFormat::Json => format_json(
+            &summary.diagnostics,
+            &summary.syntax_errors,
+            &summary.io_errors,
+            &summary.fix_warnings,
+        ),
     }
 }
 
@@ -87,9 +86,11 @@ fn format_json(
     diagnostics: &[Diagnostic],
     syntax_errors: &[SyntaxDiagnostic],
     io_errors: &[FileIoError],
+    fix_warnings: &[FixWarning],
 ) -> String {
-    let mut items: Vec<JsonItem<'_>> =
-        Vec::with_capacity(diagnostics.len() + syntax_errors.len() + io_errors.len());
+    let mut items: Vec<JsonItem<'_>> = Vec::with_capacity(
+        diagnostics.len() + syntax_errors.len() + io_errors.len() + fix_warnings.len(),
+    );
 
     for err in io_errors {
         items.push(JsonItem {
@@ -119,6 +120,24 @@ fn format_json(
             start: None,
             end: None,
             message: &err.message,
+            fixable: false,
+        });
+    }
+
+    for warning in fix_warnings {
+        items.push(JsonItem {
+            kind: "fix-warning",
+            rule: warning.rule,
+            pack: warning
+                .rule
+                .and_then(|id| id.split_once('/').map(|(p, _)| p)),
+            severity: Severity::Warning,
+            path: warning.path.display().to_string(),
+            line: warning.line,
+            column: None,
+            start: None,
+            end: None,
+            message: &warning.message,
             fixable: false,
         });
     }
@@ -237,32 +256,137 @@ fn edits_conflict(a: &Edit, b: &Edit) -> bool {
     a.start() < b.end() && b.start() < a.end()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditCheck {
+    Ok,
+    Duplicate,
+    Conflict,
+}
+
+fn is_python_identifier(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first == '_' || first.is_alphabetic()) && chars.all(|c| c == '_' || c.is_alphanumeric())
+}
+
+fn is_import_statement_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.contains(';') {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix("import ") {
+        return !rest.trim().is_empty();
+    }
+    if let Some(rest) = trimmed.strip_prefix("from ") {
+        return rest.contains(" import ");
+    }
+    false
+}
+
+/// Returns `true` if `offset` sits inside a top-level or indented `from ... import ...` statement.
+fn offset_in_from_import(source: &str, offset: usize) -> bool {
+    let Some(prefix) = source.get(..offset) else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut line_anchor = offset;
+    for (idx, ch) in prefix.char_indices().rev() {
+        match ch {
+            ')' => depth += 1,
+            '(' => depth = depth.saturating_sub(1),
+            '\n' if depth == 0 => {
+                line_anchor = idx + 1;
+                break;
+            }
+            _ => {}
+        }
+        if idx == 0 {
+            line_anchor = 0;
+        }
+    }
+    let header_slice = &source[line_anchor..offset];
+    let first_line = header_slice.lines().next().unwrap_or("");
+    let trimmed = first_line.trim_start();
+    trimmed.starts_with("from ") && trimmed.contains(" import ")
+}
+
+/// Returns `true` only for zero-width import insertions that are safe to deduplicate across
+/// distinct fixes (standalone `import`/`from ... import` lines or `Insertion::existing_import`
+/// symbol additions). Non-idempotent insertions such as closing `)` never match.
+fn is_idempotent_import_insertion(edit: &Edit, source: &str) -> bool {
+    if !edit.range().is_empty() {
+        return false;
+    }
+    let content = edit.content().unwrap_or("");
+    if content.is_empty() {
+        return false;
+    }
+
+    // Standalone import statement(s) emitted with a line boundary.
+    if content.contains('\n') {
+        let mut saw_line = false;
+        let all_imports = content.lines().all(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                true
+            } else {
+                saw_line = true;
+                is_import_statement_line(trimmed)
+            }
+        });
+        if saw_line && all_imports {
+            return true;
+        }
+    }
+
+    // Existing `from <mod> import ...` extension (e.g. `, Foo` or `,\n    Foo` or `\n    Foo,`).
+    let trimmed = content.trim();
+    let candidate_ident = trimmed
+        .strip_prefix(',')
+        .or_else(|| trimmed.strip_suffix(','))
+        .map(str::trim);
+    if let Some(ident) = candidate_ident
+        && is_python_identifier(ident)
+        && offset_in_from_import(source, edit.start().to_usize())
+    {
+        return true;
+    }
+
+    false
+}
+
 /// Checks conflict/duplicate against a sorted list of non-overlapping accepted edits in O(log K).
-fn check_against_sorted(sorted: &[Edit], candidate: &Edit) -> (bool, bool) {
+fn check_against_sorted(sorted: &[Edit], candidate: &Edit, source: &str) -> EditCheck {
     let pos =
         sorted.partition_point(|e| (e.start(), e.end()) < (candidate.start(), candidate.end()));
 
-    // Check immediate neighbors (and any equal-start entries) around `pos`.
-    if let Some(prev) = pos.checked_sub(1).and_then(|i| sorted.get(i)) {
-        if prev == candidate {
-            return (false, true);
-        }
-        if edits_conflict(candidate, prev) {
-            return (true, false);
+    if is_idempotent_import_insertion(candidate, source) {
+        for entry in &sorted[pos..] {
+            if (entry.start(), entry.end()) != (candidate.start(), candidate.end()) {
+                break;
+            }
+            if entry == candidate {
+                return EditCheck::Duplicate;
+            }
         }
     }
+
+    if let Some(prev) = pos.checked_sub(1).and_then(|i| sorted.get(i))
+        && edits_conflict(candidate, prev)
+    {
+        return EditCheck::Conflict;
+    }
     for next in &sorted[pos..] {
-        if next == candidate {
-            return (false, true);
-        }
         if edits_conflict(candidate, next) {
-            return (true, false);
+            return EditCheck::Conflict;
         }
         if next.start() > candidate.end() {
             break;
         }
     }
-    (false, false)
+    EditCheck::Ok
 }
 
 fn intra_fix_edits_overlap(a: &Edit, b: &Edit) -> bool {
@@ -283,11 +407,27 @@ fn intra_fix_edits_overlap(a: &Edit, b: &Edit) -> bool {
 pub(crate) const IMPORT_ALIAS_ISOLATION_GROUP: u32 = 0x494D_5041;
 
 /// Apply one conflict-free pass of eligible fixes in O(N) forward order, respecting
-/// [`Fix::isolation`] and deduplicating identical edits.
+/// [`Fix::isolation`] and deduplicating identical idempotent import insertions.
 #[must_use]
 pub fn apply_fixes(
     source: &str,
     diagnostics: &[Diagnostic],
+    include_unsafe: bool,
+) -> (String, usize) {
+    apply_fixes_iter(source, diagnostics.iter(), include_unsafe)
+}
+
+pub(crate) fn apply_fixes_refs(
+    source: &str,
+    diagnostics: &[&Diagnostic],
+    include_unsafe: bool,
+) -> (String, usize) {
+    apply_fixes_iter(source, diagnostics.iter().copied(), include_unsafe)
+}
+
+fn apply_fixes_iter<'a>(
+    source: &str,
+    diagnostics: impl IntoIterator<Item = &'a Diagnostic>,
     include_unsafe: bool,
 ) -> (String, usize) {
     // Maintained sorted by `(start, end)` and pairwise non-overlapping.
@@ -317,23 +457,34 @@ pub fn apply_fixes(
         let mut to_insert: Vec<&Edit> = Vec::with_capacity(fix_edits.len());
         let mut has_conflict = false;
         for candidate in fix_edits {
-            let (conflicts, duplicate) = check_against_sorted(&accepted_edits, candidate);
-            if conflicts {
+            let start = candidate.start().to_usize();
+            let end = candidate.end().to_usize();
+            if end > source.len()
+                || !source.is_char_boundary(start)
+                || !source.is_char_boundary(end)
+            {
                 has_conflict = true;
                 break;
             }
-            if !duplicate {
-                if to_insert
-                    .iter()
-                    .any(|prev| intra_fix_edits_overlap(prev, candidate))
-                {
+            match check_against_sorted(&accepted_edits, candidate, source) {
+                EditCheck::Conflict => {
                     has_conflict = true;
                     break;
                 }
-                to_insert.push(candidate);
+                EditCheck::Duplicate => {}
+                EditCheck::Ok => {
+                    if to_insert
+                        .iter()
+                        .any(|prev| intra_fix_edits_overlap(prev, candidate))
+                    {
+                        has_conflict = true;
+                        break;
+                    }
+                    to_insert.push(candidate);
+                }
             }
         }
-        if has_conflict {
+        if has_conflict || to_insert.is_empty() {
             continue;
         }
 
@@ -342,7 +493,7 @@ pub fn apply_fixes(
         }
         for edit in to_insert {
             let pos = accepted_edits
-                .partition_point(|e| (e.start(), e.end()) < (edit.start(), edit.end()));
+                .partition_point(|e| (e.start(), e.end()) <= (edit.start(), edit.end()));
             accepted_edits.insert(pos, edit.clone());
         }
         applied_fixes += 1;
@@ -409,17 +560,38 @@ mod tests {
     }
 
     #[test]
-    fn deduplicates_identical_insertions_and_respects_isolation_groups() {
-        let src = "x = 1\n";
+    fn deduplicates_identical_import_insertions_without_double_counting() {
+        let src = "x = 1\ny = 2\n";
         let ins = Edit::insertion("import os\n".to_string(), TextSize::from(0));
+        // Two fixes that consist solely of the same import insertion count as 1 applied fix.
         let diags = vec![
             make_diag(Fix::safe_edit(ins.clone())),
-            make_diag(Fix::safe_edit(ins)),
+            make_diag(Fix::safe_edit(ins.clone())),
         ];
         let (out, count) = apply_fixes(src, &diags, false);
-        assert_eq!(count, 2);
-        assert_eq!(out, "import os\nx = 1\n");
+        assert_eq!(count, 1);
+        assert_eq!(out, "import os\nx = 1\ny = 2\n");
 
+        // Two fixes sharing the same import insertion plus distinct non-overlapping edits both apply.
+        let f1 = Fix::safe_edits(
+            ins.clone(),
+            [Edit::range_replacement(
+                "a".to_string(),
+                TextRange::new(0.into(), 1.into()),
+            )],
+        );
+        let f2 = Fix::safe_edits(
+            ins,
+            [Edit::range_replacement(
+                "b".to_string(),
+                TextRange::new(6.into(), 7.into()),
+            )],
+        );
+        let (out_shared, count_shared) = apply_fixes(src, &[make_diag(f1), make_diag(f2)], false);
+        assert_eq!(count_shared, 2);
+        assert_eq!(out_shared, "import os\na = 1\nb = 2\n");
+
+        // Isolation groups still allow only one fix per group per pass.
         let g1 = Fix::safe_edit(Edit::range_replacement(
             "a".to_string(),
             TextRange::new(0.into(), 1.into()),
@@ -432,6 +604,129 @@ mod tests {
         .isolate(IsolationLevel::Group(7));
         let (out2, count2) = apply_fixes(src, &[make_diag(g1), make_diag(g2)], false);
         assert_eq!(count2, 1);
-        assert_eq!(out2, "a = 1\n");
+        assert_eq!(out2, "a = 1\ny = 2\n");
+    }
+
+    #[test]
+    fn preserves_intra_fix_same_offset_insertion_order() {
+        let src = "abcdef";
+        let fix = Fix::safe_edits(
+            Edit::insertion("A".to_string(), TextSize::from(2)),
+            [
+                Edit::insertion("B".to_string(), TextSize::from(2)),
+                Edit::insertion("C".to_string(), TextSize::from(2)),
+            ],
+        );
+        let (out, count) = apply_fixes(src, &[make_diag(fix)], false);
+        assert_eq!(count, 1);
+        assert_eq!(out, "abABCcdef");
+    }
+
+    #[test]
+    fn does_not_deduplicate_non_idempotent_same_offset_insertions_across_fixes() {
+        // Two nested wrapping fixes both inserting `)` at the exact same offset must conflict
+        // rather than collapsing two required closing parens into one.
+        let src = "f(g(x))";
+        let f1 = Fix::safe_edits(
+            Edit::insertion("wrap1(".to_string(), TextSize::from(0)),
+            [Edit::insertion(")".to_string(), TextSize::from(7))],
+        );
+        let f2 = Fix::safe_edits(
+            Edit::insertion("wrap2(".to_string(), TextSize::from(2)),
+            [Edit::insertion(")".to_string(), TextSize::from(7))],
+        );
+        let (out, count) = apply_fixes(src, &[make_diag(f1), make_diag(f2)], false);
+        assert_eq!(count, 1);
+        assert_eq!(out, "wrap1(f(g(x)))");
+    }
+
+    #[test]
+    fn deduplicates_import_insertions_with_multiple_same_offset_entries_and_existing_from() {
+        // Fix 1 inserts two imports at offset 0; fix 2 shares the second import + edits line 1.
+        let src = "x = 1\n";
+        let imp_a = Edit::insertion("import a\n".to_string(), TextSize::from(0));
+        let imp_b = Edit::insertion("import b\n".to_string(), TextSize::from(0));
+        let f1 = Fix::safe_edits(imp_a, [imp_b.clone()]);
+        let f2 = Fix::safe_edits(
+            imp_b,
+            [Edit::range_replacement(
+                "2".to_string(),
+                TextRange::new(4.into(), 5.into()),
+            )],
+        );
+        let (out, count) = apply_fixes(src, &[make_diag(f1), make_diag(f2)], false);
+        assert_eq!(count, 2);
+        assert_eq!(out, "import a\nimport b\nx = 2\n");
+
+        // Extending an existing `from ... import ...` deduplicates cleanly across fixes.
+        let from_src = "from math import sin\na = 1\nb = 2\n";
+        let ext = Edit::insertion(", cos".to_string(), TextSize::from(20));
+        let e1 = Fix::safe_edits(
+            ext.clone(),
+            [Edit::range_replacement(
+                "10".to_string(),
+                TextRange::new(25.into(), 26.into()),
+            )],
+        );
+        let e2 = Fix::safe_edits(
+            ext,
+            [Edit::range_replacement(
+                "20".to_string(),
+                TextRange::new(31.into(), 32.into()),
+            )],
+        );
+        let (out_from, count_from) = apply_fixes(from_src, &[make_diag(e1), make_diag(e2)], false);
+        assert_eq!(count_from, 2);
+        assert_eq!(out_from, "from math import sin, cos\na = 10\nb = 20\n");
+
+        // Comma-ident outside a `from ... import ...` is NOT deduplicated.
+        let call_src = "foo(a)\nx = 1\ny = 2\n";
+        let arg_ins = Edit::insertion(", b".to_string(), TextSize::from(5));
+        let c1 = Fix::safe_edits(
+            arg_ins.clone(),
+            [Edit::range_replacement(
+                "2".to_string(),
+                TextRange::new(11.into(), 12.into()),
+            )],
+        );
+        let c2 = Fix::safe_edits(
+            arg_ins,
+            [Edit::range_replacement(
+                "3".to_string(),
+                TextRange::new(17.into(), 18.into()),
+            )],
+        );
+        let (out_call, count_call) = apply_fixes(call_src, &[make_diag(c1), make_diag(c2)], false);
+        assert_eq!(count_call, 1);
+        assert_eq!(out_call, "foo(a, b)\nx = 2\ny = 2\n");
+    }
+
+    #[test]
+    fn json_format_includes_fix_warnings_and_stays_empty_array_when_clean() {
+        let clean = CheckSummary::default();
+        assert_eq!(
+            format_diagnostics(&clean, OutputFormat::Json, false).trim(),
+            "[]"
+        );
+
+        let mut summary = CheckSummary::default();
+        summary.fix_warnings.push(FixWarning {
+            path: PathBuf::from("broken.py"),
+            rule: Some(RULE.id),
+            line: Some(4),
+            message: "skipped autofix (produced invalid Python: unexpected token)".to_string(),
+        });
+        let rendered = format_diagnostics(&summary, OutputFormat::Json, false);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&rendered).expect("fix warnings must produce valid json");
+        let items = parsed.as_array().expect("json output must remain an array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["kind"], "fix-warning");
+        assert_eq!(items[0]["rule"], "arch/reindex-is-default");
+        assert_eq!(items[0]["pack"], "arch");
+        assert_eq!(items[0]["severity"], "warning");
+        assert_eq!(items[0]["path"], "broken.py");
+        assert_eq!(items[0]["line"], 4);
+        assert_eq!(items[0]["fixable"], false);
     }
 }

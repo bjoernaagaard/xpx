@@ -12,7 +12,7 @@ pub static RULE: RuleMeta = RuleMeta {
     name: "reindex-is-default",
     pack: Pack::Arch,
     severity: Severity::Warning,
-    fix_safety: FixSafety::Safe,
+    fix_safety: FixSafety::Unsafe,
     summary: "Drop redundant `reindex=False` on `arch` `forecast()` calls.",
 };
 
@@ -35,7 +35,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
     if let Some(edit) =
         remove_keyword_argument(&call.arguments, kw, checker.tokens(), checker.source())
     {
-        checker.report_with_fix(&RULE, kw.range(), MESSAGE, Fix::safe_edit(edit));
+        checker.report_with_fix(&RULE, kw.range(), MESSAGE, Fix::unsafe_edit(edit));
     } else {
         checker.report(&RULE, kw.range(), MESSAGE);
     }

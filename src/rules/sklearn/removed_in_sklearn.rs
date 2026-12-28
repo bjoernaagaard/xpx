@@ -762,12 +762,10 @@ fn wrap(
     let imports = import_member(checker, module, wrapper, range.start())?;
     Some(Fix::unsafe_edits(
         drop,
-        [
+        imports.chain([
             Edit::insertion(format!("{wrapper}("), range.start()),
             Edit::insertion(")".into(), range.end()),
-        ]
-        .into_iter()
-        .chain(imports),
+        ]),
     ))
 }
 

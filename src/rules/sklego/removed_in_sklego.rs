@@ -14,7 +14,7 @@ pub static RULE: RuleMeta = RuleMeta {
     name: "removed-in-sklego",
     pack: Pack::Sklego,
     severity: Severity::Error,
-    fix_safety: FixSafety::Mixed,
+    fix_safety: FixSafety::Unsafe,
     summary: "Replace removed scikit-lego imports, estimators and arguments.",
 };
 
@@ -203,11 +203,14 @@ fn keyword(checker: &mut Checker<'_>, call: &ExprCall) {
             let Some(kw) = args.find_keyword("give_pandas") else {
                 return;
             };
+            // `as_frame=` was added in scikit-lego 0.6.x and raises TypeError on older versions.
             let fix = kw
                 .arg
                 .as_ref()
                 .filter(|_| args.find_keyword("as_frame").is_none())
-                .map(|key| Fix::safe_edit(Edit::range_replacement("as_frame".into(), key.range())));
+                .map(|key| {
+                    Fix::unsafe_edit(Edit::range_replacement("as_frame".into(), key.range()))
+                });
             let message = format!(
                 "{name} no longer takes give_pandas= and raises TypeError since scikit-lego 0.6.6. Pass as_frame= instead."
             );

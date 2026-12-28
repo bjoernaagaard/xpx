@@ -83,12 +83,10 @@ pub fn check_compare<'a>(checker: &mut Checker<'a>, compare: &'a ExprCompare) {
             let (timestamp, import) = module_member(checker, "pandas", "pd", "Timestamp")?;
             Some(Fix::unsafe_edits(
                 normalize,
-                [
+                import.into_iter().chain([
                     Edit::insertion(format!("{timestamp}("), day_range.start()),
                     Edit::insertion(")".to_string(), day_range.end()),
-                ]
-                .into_iter()
-                .chain(import),
+                ]),
             ))
         })
         .flatten();

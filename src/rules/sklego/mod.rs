@@ -57,11 +57,18 @@ pub const RULES: &[&RuleMeta] = &[
     &zero_inflated_roles::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
-    "sklego/deprecated-in-sklego",
-    FixSafety::Unsafe,
-    "The replacement names and arguments require newer scikit-lego releases, including ClusterFoldValidation (0.8.2), TypeSelector (0.9) and date_series (0.9.9).",
-)];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
+    (
+        "sklego/deprecated-in-sklego",
+        FixSafety::Unsafe,
+        "The replacement names and arguments require newer scikit-lego releases, including ClusterFoldValidation (0.8.2), TypeSelector (0.9) and date_series (0.9.9).",
+    ),
+    (
+        "sklego/removed-in-sklego",
+        FixSafety::Unsafe,
+        "`as_frame=` on dataset loaders requires scikit-lego 0.6.x+ and raises TypeError on older versions, so all fixes in this rule are unsafe.",
+    ),
+];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}

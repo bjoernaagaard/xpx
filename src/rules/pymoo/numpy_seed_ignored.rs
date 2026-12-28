@@ -203,20 +203,107 @@ fn delete_seed(checker: &Checker<'_>, stmt: &Stmt) -> Edit {
 
 /// Draw from the generator that pymoo passes to `_do`, or from a new one on a pymoo release that
 /// passes none.
-fn draw_from_random_state(
-    checker: &Checker<'_>,
-    call: &ExprCall,
+///
+/// When `_do` contains multiple fixable draws, the first fixable draw emits one atomic fix that
+/// introduces `random_state` / `rng` once and rewrites every fixable draw in the method.
+fn draw_from_random_state<'a>(
+    checker: &Checker<'a>,
+    call: &'a ExprCall,
+    member: &str,
+    method: &'a StmtFunctionDef,
+) -> Option<Fix> {
+    let first_statement = method.body.iter().find(|stmt| !is_docstring_stmt(stmt))?;
+    if !checker.semantic().is_available("rng") {
+        return None;
+    }
+    let param_edit = if method.parameters.includes("random_state") {
+        None
+    } else {
+        if has_global_or_nonlocal(method, "random_state") {
+            return None;
+        }
+        Some(add_random_state(&method.parameters)?)
+    };
+
+    // Confirm this call is itself fixable before scanning the enclosing method.
+    draw_call_edits(checker, call, member, method, first_statement)?;
+
+    let mut collector = MethodDraws {
+        checker,
+        method,
+        first_statement,
+        draws: Vec::new(),
+    };
+    collector.visit_body(&method.body);
+
+    let (first_range, module, _) = collector.draws.first()?;
+    if *first_range != call.range() {
+        return None;
+    }
+
+    let init_rng = Edit::insertion(
+        format!(
+            "rng = {module}.default_rng() if random_state is None else random_state{}",
+            statement_separator(checker, first_statement)
+        ),
+        first_statement.start(),
+    );
+    let mut rest: Vec<Edit> = Vec::new();
+    if let Some(edit) = param_edit {
+        rest.push(edit);
+    }
+    for (_, _, call_edits) in collector.draws {
+        rest.extend(call_edits);
+    }
+    Some(Fix::unsafe_edits(init_rng, rest))
+}
+
+struct MethodDraws<'c, 'a> {
+    checker: &'c Checker<'a>,
+    method: &'a StmtFunctionDef,
+    first_statement: &'a Stmt,
+    draws: Vec<(ruff_text_size::TextRange, &'a str, Vec<Edit>)>,
+}
+
+impl<'a> Visitor<'a> for MethodDraws<'_, 'a> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+            return;
+        }
+        visitor::walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if let Expr::Call(call) = expr
+            && let Some(member) = numpy_random_member(self.checker, &call.func)
+            && is_global_draw(member)
+            && let Some((module, edits)) = draw_call_edits(
+                self.checker,
+                call,
+                member,
+                self.method,
+                self.first_statement,
+            )
+        {
+            self.draws.push((call.range(), module, edits));
+        }
+        visitor::walk_expr(self, expr);
+    }
+}
+
+fn draw_call_edits<'a>(
+    checker: &Checker<'a>,
+    call: &'a ExprCall,
     member: &str,
     method: &StmtFunctionDef,
-) -> Option<Fix> {
+    first_statement: &Stmt,
+) -> Option<(&'a str, Vec<Edit>)> {
     let Expr::Attribute(function) = &*call.func else {
         return None;
     };
     let module = checker.slice(&*function.value);
-    let first_statement = method.body.iter().find(|stmt| !is_docstring_stmt(stmt))?;
     if module.contains(['\n', '\r'])
         || call.start() < first_statement.start()
-        || !checker.semantic().is_available("rng")
         || root_bound_inside_method(checker, &function.value, method)
     {
         return None;
@@ -228,25 +315,6 @@ fn draw_from_random_state(
     {
         return None;
     }
-    let mut edits = vec![Edit::insertion(
-        format!(
-            "rng = {module}.default_rng() if random_state is None else random_state{}",
-            statement_separator(checker, first_statement)
-        ),
-        first_statement.start(),
-    )];
-    if !method.parameters.includes("random_state") {
-        if has_global_or_nonlocal(method, "random_state") {
-            return None;
-        }
-        edits.push(add_random_state(&method.parameters)?);
-    }
-    if takes_dimensions {
-        // These two take each dimension as an argument, and a generator takes one shape.
-        let dimensions = call.arguments.inner_range();
-        edits.push(Edit::insertion("(".to_owned(), dimensions.start()));
-        edits.push(Edit::insertion(")".to_owned(), dimensions.end()));
-    }
     let mut replacement = format!("rng.{}", generator_method(member)?);
     if checker
         .tokens()
@@ -256,10 +324,14 @@ fn draw_from_random_state(
     {
         replacement.insert(0, ' ');
     }
-    Some(Fix::unsafe_edits(
-        Edit::range_replacement(replacement, function.range()),
-        edits,
-    ))
+    let mut edits = vec![Edit::range_replacement(replacement, function.range())];
+    if takes_dimensions {
+        // These two take each dimension as an argument, and a generator takes one shape.
+        let dimensions = call.arguments.inner_range();
+        edits.push(Edit::insertion("(".to_owned(), dimensions.start()));
+        edits.push(Edit::insertion(")".to_owned(), dimensions.end()));
+    }
+    Some((module, edits))
 }
 
 fn root_bound_inside_method(

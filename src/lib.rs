@@ -29,7 +29,7 @@ pub use ruff_source_file as source_file;
 pub use ruff_text_size as text_size;
 
 use crate::checker::Checker;
-use crate::diagnostic::{Diagnostic, apply_fixes};
+use crate::diagnostic::{Diagnostic, apply_fixes, apply_fixes_refs};
 use crate::registry::RuleSet;
 
 const MAX_FIX_ITERATIONS: usize = 10;
@@ -47,6 +47,30 @@ pub struct FileIoError {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixWarning {
+    pub path: PathBuf,
+    pub rule: Option<&'static str>,
+    pub line: Option<usize>,
+    pub message: String,
+}
+
+impl std::fmt::Display for FixWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.line, self.rule) {
+            (Some(line), Some(rule)) => {
+                write!(
+                    f,
+                    "{}:{line}: [{rule}] {}",
+                    self.path.display(),
+                    self.message
+                )
+            }
+            _ => write!(f, "{}: {}", self.path.display(), self.message),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CheckOptions {
     pub rule_set: RuleSet,
@@ -61,7 +85,7 @@ pub struct CheckSummary {
     pub fixes_applied: usize,
     pub io_errors: Vec<FileIoError>,
     pub syntax_errors: Vec<SyntaxDiagnostic>,
-    pub fix_warnings: Vec<String>,
+    pub fix_warnings: Vec<FixWarning>,
     pub diagnostics: Vec<Diagnostic>,
     pub sources: FxHashMap<PathBuf, String>,
 }
@@ -70,7 +94,7 @@ pub struct CheckSummary {
 pub struct FileCheckResult {
     pub io_error: Option<FileIoError>,
     pub syntax_error: Option<SyntaxDiagnostic>,
-    pub fix_warnings: Vec<String>,
+    pub fix_warnings: Vec<FixWarning>,
     pub diagnostics: Vec<Diagnostic>,
     pub fixes_applied: usize,
     pub source: Option<String>,
@@ -165,7 +189,7 @@ pub fn check_source(source: &str, path: &Path, rule_set: &RuleSet) -> FileCheckR
 }
 
 pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
-    let mut current_source = match fs::read_to_string(path) {
+    let initial_source = match fs::read_to_string(path) {
         Ok(src) => src,
         Err(err) => {
             return FileCheckResult {
@@ -178,46 +202,26 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
         }
     };
 
-    let mut result = check_source(&current_source, path, &options.rule_set);
-    let mut total_applied = 0;
+    let (current_source, mut result) = if options.fix {
+        run_fix_loop(initial_source, path, options.unsafe_fixes, |src| {
+            check_source(src, path, &options.rule_set)
+        })
+    } else {
+        let res = check_source(&initial_source, path, &options.rule_set);
+        (initial_source, res)
+    };
 
-    if options.fix && result.syntax_error.is_none() {
-        for _ in 0..MAX_FIX_ITERATIONS {
-            if result.diagnostics.is_empty() {
-                break;
-            }
-            let (updated, applied) =
-                apply_fixes(&current_source, &result.diagnostics, options.unsafe_fixes);
-            if applied == 0 || updated == current_source {
-                break;
-            }
-            // Single parse+check pass: reject the iteration if it introduces any syntax error.
-            let next = check_source(&updated, path, &options.rule_set);
-            if let Some(err) = &next.syntax_error {
-                result.fix_warnings.push(format!(
-                    "skipped autofix pass for {} (produced invalid Python: {})",
-                    path.display(),
-                    err.message
-                ));
-                break;
-            }
-            current_source = updated;
-            total_applied += applied;
-            result = next;
-        }
-
-        if total_applied > 0 {
-            if let Err(err) = fs::write(path, &current_source) {
-                return FileCheckResult {
-                    io_error: Some(FileIoError {
-                        path: path.to_path_buf(),
-                        message: format!("failed to write fixed file: {err}"),
-                    }),
-                    ..FileCheckResult::default()
-                };
-            }
-            result.fixes_applied = total_applied;
-        }
+    if options.fix
+        && result.fixes_applied > 0
+        && let Err(err) = fs::write(path, &current_source)
+    {
+        return FileCheckResult {
+            io_error: Some(FileIoError {
+                path: path.to_path_buf(),
+                message: format!("failed to write fixed file: {err}"),
+            }),
+            ..FileCheckResult::default()
+        };
     }
 
     if options.capture_sources && !result.diagnostics.is_empty() {
@@ -225,6 +229,139 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
     }
 
     result
+}
+
+fn run_fix_loop<F>(
+    mut current_source: String,
+    path: &Path,
+    unsafe_fixes: bool,
+    mut check: F,
+) -> (String, FileCheckResult)
+where
+    F: FnMut(&str) -> FileCheckResult,
+{
+    let mut result = check(&current_source);
+    if result.syntax_error.is_some() {
+        return (current_source, result);
+    }
+
+    let mut total_applied = 0usize;
+    let mut fix_warnings: Vec<FixWarning> = Vec::new();
+
+    for iter in 0..MAX_FIX_ITERATIONS {
+        if result.diagnostics.is_empty() {
+            break;
+        }
+        let (updated, applied) = apply_fixes(&current_source, &result.diagnostics, unsafe_fixes);
+        if applied == 0 || updated == current_source {
+            break;
+        }
+        // Single parse+check pass: if the combined pass introduces a syntax error, isolate and
+        // skip only the offending fix(es) so valid fixes in the same pass still apply.
+        let next = check(&updated);
+        if let Some(err) = next.syntax_error {
+            let (isolated_source, isolated_applied, skipped_warnings) = isolate_valid_fixes(
+                &current_source,
+                path,
+                &result.diagnostics,
+                unsafe_fixes,
+                &err.message,
+            );
+            if isolated_applied == 0 || isolated_source == current_source {
+                fix_warnings.extend(skipped_warnings);
+                break;
+            }
+            current_source = isolated_source;
+            total_applied += isolated_applied;
+            result = check(&current_source);
+            if result.syntax_error.is_some() || iter + 1 == MAX_FIX_ITERATIONS {
+                fix_warnings.extend(skipped_warnings);
+                break;
+            }
+            continue;
+        }
+        current_source = updated;
+        total_applied += applied;
+        result = next;
+    }
+
+    result.fixes_applied = total_applied;
+    result.fix_warnings.extend(fix_warnings);
+    (current_source, result)
+}
+
+fn isolate_valid_fixes(
+    source: &str,
+    path: &Path,
+    diagnostics: &[Diagnostic],
+    unsafe_fixes: bool,
+    combined_error: &str,
+) -> (String, usize, Vec<FixWarning>) {
+    let eligible: Vec<&Diagnostic> = diagnostics
+        .iter()
+        .filter(|d| {
+            d.fix.as_ref().is_some_and(|fix| match fix.applicability() {
+                ruff_diagnostics::Applicability::Safe => true,
+                ruff_diagnostics::Applicability::Unsafe => unsafe_fixes,
+                ruff_diagnostics::Applicability::DisplayOnly => false,
+            })
+        })
+        .collect();
+
+    if eligible.len() == 1 {
+        let diag = eligible[0];
+        return (
+            source.to_string(),
+            0,
+            vec![FixWarning {
+                path: path.to_path_buf(),
+                rule: Some(diag.rule.id),
+                line: Some(diag.location.line.get()),
+                message: format!("skipped autofix (produced invalid Python: {combined_error})"),
+            }],
+        );
+    }
+
+    let mut accepted: Vec<&Diagnostic> = Vec::with_capacity(eligible.len());
+    let mut accepted_source = source.to_string();
+    let mut accepted_count = 0usize;
+    let mut warnings = Vec::new();
+
+    for &diag in &eligible {
+        accepted.push(diag);
+        let (trial_source, trial_count) = apply_fixes_refs(source, &accepted, unsafe_fixes);
+        if trial_count == accepted_count || trial_source == accepted_source {
+            // Conflicted with an already-accepted fix or was a no-op duplicate in this pass.
+            accepted.pop();
+            continue;
+        }
+        match parse_module(&trial_source) {
+            Ok(_) => {
+                accepted_source = trial_source;
+                accepted_count = trial_count;
+            }
+            Err(err) => {
+                accepted.pop();
+                warnings.push(FixWarning {
+                    path: path.to_path_buf(),
+                    rule: Some(diag.rule.id),
+                    line: Some(diag.location.line.get()),
+                    message: format!("skipped autofix (produced invalid Python: {})", err.error),
+                });
+            }
+        }
+    }
+
+    if accepted_count == 0 && warnings.is_empty() {
+        warnings.push(FixWarning {
+            path: path.to_path_buf(),
+            rule: None,
+            line: None,
+            message: format!("skipped autofix pass (produced invalid Python: {combined_error})"),
+        });
+    }
+
+    (accepted_source, accepted_count, warnings)
 }
 
 pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
@@ -259,6 +396,13 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
     summary
         .syntax_errors
         .sort_by(|a, b| a.path.cmp(&b.path).then(a.location.cmp(&b.location)));
+    summary.fix_warnings.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then(a.line.cmp(&b.line))
+            .then(a.rule.cmp(&b.rule))
+            .then(a.message.cmp(&b.message))
+    });
     summary.diagnostics.sort_by(|a, b| {
         a.path
             .cmp(&b.path)
@@ -294,5 +438,136 @@ mod tests {
             !active.contains(crate::registry::Pack::Arch),
             "relative import must not activate external packs"
         );
+    }
+
+    #[test]
+    fn fix_loop_isolates_invalid_fix_and_preserves_valid_fixes_in_same_pass() {
+        use ruff_diagnostics::{Edit, Fix};
+        use ruff_source_file::OneIndexed;
+        use ruff_text_size::{TextRange, TextSize};
+
+        let path = Path::new("partial.py");
+        let initial = "a = 1\nb = 2\nc = 3\n".to_string();
+        let rule = &crate::rules::arch::reindex_is_default::RULE;
+
+        let make_diag = |line: usize, range: TextRange, replacement: &str| Diagnostic {
+            rule,
+            severity: rule.severity,
+            path: path.to_path_buf(),
+            range,
+            location: LineColumn {
+                line: OneIndexed::new(line).expect("non-zero"),
+                column: OneIndexed::MIN,
+            },
+            message: "synthetic".to_string(),
+            fix: Some(Fix::safe_edit(Edit::range_replacement(
+                replacement.to_string(),
+                range,
+            ))),
+        };
+
+        let (final_src, res) = run_fix_loop(initial, path, false, |src| {
+            if let Err(err) = parse_module(src) {
+                let locator = LineIndex::from_source_text(src);
+                return FileCheckResult {
+                    syntax_error: Some(SyntaxDiagnostic {
+                        path: path.to_path_buf(),
+                        location: locator.line_column(err.location.start(), src),
+                        message: err.error.to_string(),
+                    }),
+                    ..FileCheckResult::default()
+                };
+            }
+            let mut diags = Vec::new();
+            if let Some(pos) = src.find("a = 1\n") {
+                let start = TextSize::try_from(pos).expect("offset");
+                diags.push(make_diag(
+                    1,
+                    TextRange::new(start, start + TextSize::from(5)),
+                    "a = 10",
+                ));
+            }
+            if let Some(pos) = src.find("b = 2\n") {
+                let start = TextSize::try_from(pos).expect("offset");
+                diags.push(make_diag(
+                    2,
+                    TextRange::new(start, start + TextSize::from(5)),
+                    "b = (invalid syntax",
+                ));
+            }
+            if let Some(pos) = src.find("c = 3\n") {
+                let start = TextSize::try_from(pos).expect("offset");
+                diags.push(make_diag(
+                    3,
+                    TextRange::new(start, start + TextSize::from(5)),
+                    "c = 30",
+                ));
+            }
+            FileCheckResult {
+                diagnostics: diags,
+                ..FileCheckResult::default()
+            }
+        });
+
+        assert!(res.syntax_error.is_none());
+        assert_eq!(final_src, "a = 10\nb = 2\nc = 30\n");
+        assert_eq!(res.fixes_applied, 2);
+        assert_eq!(res.diagnostics.len(), 1);
+        assert_eq!(res.diagnostics[0].location.line.get(), 2);
+        assert_eq!(res.fix_warnings.len(), 1);
+        assert_eq!(res.fix_warnings[0].path, path);
+        assert_eq!(res.fix_warnings[0].rule, Some(rule.id));
+        assert_eq!(res.fix_warnings[0].line, Some(2));
+        assert!(res.fix_warnings[0].message.contains("invalid Python"));
+    }
+
+    #[test]
+    fn fix_loop_records_warning_when_sole_fix_produces_invalid_syntax() {
+        use ruff_diagnostics::{Edit, Fix};
+        use ruff_source_file::OneIndexed;
+        use ruff_text_size::{TextRange, TextSize};
+
+        let path = Path::new("sole_bad.py");
+        let initial = "x = 1\n".to_string();
+        let rule = &crate::rules::arch::reindex_is_default::RULE;
+
+        let (final_src, res) = run_fix_loop(initial.clone(), path, false, |src| {
+            if let Err(err) = parse_module(src) {
+                let locator = LineIndex::from_source_text(src);
+                return FileCheckResult {
+                    syntax_error: Some(SyntaxDiagnostic {
+                        path: path.to_path_buf(),
+                        location: locator.line_column(err.location.start(), src),
+                        message: err.error.to_string(),
+                    }),
+                    ..FileCheckResult::default()
+                };
+            }
+            FileCheckResult {
+                diagnostics: vec![Diagnostic {
+                    rule,
+                    severity: rule.severity,
+                    path: path.to_path_buf(),
+                    range: TextRange::new(TextSize::from(0), TextSize::from(5)),
+                    location: LineColumn {
+                        line: OneIndexed::MIN,
+                        column: OneIndexed::MIN,
+                    },
+                    message: "synthetic".to_string(),
+                    fix: Some(Fix::safe_edit(Edit::range_replacement(
+                        "def broken(:".to_string(),
+                        TextRange::new(TextSize::from(0), TextSize::from(5)),
+                    ))),
+                }],
+                ..FileCheckResult::default()
+            }
+        });
+
+        assert_eq!(final_src, initial);
+        assert_eq!(res.fixes_applied, 0);
+        assert!(res.syntax_error.is_none());
+        assert_eq!(res.fix_warnings.len(), 1);
+        assert_eq!(res.fix_warnings[0].rule, Some(rule.id));
+        assert_eq!(res.fix_warnings[0].line, Some(1));
     }
 }

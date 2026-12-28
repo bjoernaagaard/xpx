@@ -38,11 +38,18 @@ pub const RULES: &[&RuleMeta] = &[
     &unscaled_returns::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
-    "arch/removed-in-arch",
-    FixSafety::Mixed,
-    "`seed=`, `.state` and `.generator` came in arch 5.0 and raise on 4.19, so the variants that write them are unsafe here although the spec calls them safe; `plot_type=` and `arch.utility.cov` exist in 4.19 and stay safe",
-)];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
+    (
+        "arch/reindex-is-default",
+        FixSafety::Unsafe,
+        "`reindex=False` became the default in arch 6.2; dropping it changes forecast row counts on arch <= 6.1.0.",
+    ),
+    (
+        "arch/removed-in-arch",
+        FixSafety::Mixed,
+        "`seed=`, `.state` and `.generator` came in arch 5.0 and raise on 4.19, so the variants that write them are unsafe here although the spec calls them safe; `plot_type=` and `arch.utility.cov` exist in 4.19 and stay safe",
+    ),
+];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
