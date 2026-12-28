@@ -57,3 +57,30 @@ ok6 = ExplainableBoostingClassifier(interactions=[(0, 1)])
     assert!(fixed.contains("d = ExplainableBoostingRegressor(interactions=0)"));
     assert!(check("ebm-invalid-interactions", &fixed).is_empty());
 }
+
+#[test]
+fn ebm_invalid_monotonize_args_covers_increasing_and_passthrough_variants() {
+    let source = r#"from interpret.glassbox import ExplainableBoostingRegressor
+
+def f(ebm):
+    ebm.monotonize(0, increasing="ascending", passthrough=1.5)
+    ebm.monotonize(0, increasing=-1)
+    ebm.monotonize(0, increasing=2)
+    ebm.monotonize(0, passthrough=-0.1)
+    ebm.monotonize(0, passthrough=2)
+    ebm.monotonize(0, increasing="auto", passthrough=0.0)
+    ebm.monotonize(0, increasing=True, passthrough=1.0)
+    ebm.monotonize(0, increasing=False, passthrough=0.5)
+    ebm.monotonize(0, increasing=None, passthrough=1)
+    ebm.monotonize(0, increasing=0, passthrough=0)
+"#;
+    let diags = check("ebm-invalid-monotonize-args", source);
+    assert_eq!(diags.len(), 6);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 6);
+    assert!(fixed.contains(r#"ebm.monotonize(0, increasing="auto", passthrough=0.0)"#));
+    assert!(fixed.contains(r#"ebm.monotonize(0, increasing="auto")"#));
+    assert!(fixed.contains("ebm.monotonize(0, passthrough=0.0)"));
+    assert!(check("ebm-invalid-monotonize-args", &fixed).is_empty());
+}

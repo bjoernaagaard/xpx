@@ -1,5 +1,6 @@
 pub mod blackbox_background_from_test;
 pub mod ebm_invalid_interactions;
+pub mod ebm_invalid_monotonize_args;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -9,6 +10,7 @@ use crate::registry::{FixSafety, RuleMeta};
 pub const RULES: &[&RuleMeta] = &[
     &blackbox_background_from_test::RULE,
     &ebm_invalid_interactions::RULE,
+    &ebm_invalid_monotonize_args::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -23,6 +25,13 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if let Expr::Attribute(attr) = call.func.as_ref()
+        && attr.attr.as_str() == "monotonize"
+    {
+        ebm_invalid_monotonize_args::check(checker, call);
+        return;
+    }
+
     match interpret_member(checker, &call.func) {
         Some("LimeTabular" | "ShapKernel" | "MorrisSensitivity" | "PartialDependence") => {
             blackbox_background_from_test::check(checker, call);
