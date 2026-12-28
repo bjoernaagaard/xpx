@@ -134,17 +134,17 @@ allowed-names = ["distortion"]
 
 ## Pre-commit
 
-The repository defines `xpx-check` and `xpx` hooks in `.pre-commit-hooks.yaml`:
+Use the wheel-only mirror repository ([`bjoernaagaard/xpx-pre-commit`](https://github.com/bjoernaagaard/xpx-pre-commit)) to run `xpx-check` (or its `xpx` alias) from prebuilt PyPI wheels on supported platforms without a Rust toolchain:
 
 ```yaml
 repos:
-  - repo: https://github.com/bjoernaagaard/xpx
-    rev: v0.1.0
+  - repo: https://github.com/bjoernaagaard/xpx-pre-commit
+    rev: v0.1.1
     hooks:
       - id: xpx-check
 ```
 
-Pointing pre-commit at the source repository builds `xpx` via `maturin` and requires a Rust toolchain.
+Pointing pre-commit directly at `https://github.com/bjoernaagaard/xpx` instead builds `xpx` from source via `maturin` and requires a Rust toolchain.
 
 ## Development
 

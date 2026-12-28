@@ -1,6 +1,6 @@
 # NOTE: Pointing pre-commit directly at this source repo builds `xpx` via maturin (requires Rust).
-# For wheel-only installs without Rust, publish a thin mirror repo (like `ruff-pre-commit`) that
-# declares `additional_dependencies: ["xpx==..."]` once wheels are on PyPI.
+# For wheel-only installs without Rust, use the mirror repository instead:
+# https://github.com/bjoernaagaard/xpx-pre-commit
 - id: xpx-check
   name: xpx check
   description: "Run 'xpx check' for fast native Python analysis"
