@@ -157,3 +157,29 @@ ok4 = TorchRandomSampler(data)
         );
     }
 }
+
+#[test]
+fn study_directions_require_an_unambiguous_optuna_import() {
+    let source = r#"from optuna.study import create_study as make
+import optuna as opt
+make(direction="minimize", directions=choices, sampler=s)
+make(directions=choices, direction=(  # preserve this
+    choice))
+make(direction=None, directions=choices)
+make(direction=choice, directions=None)
+other.create_study(direction=choice, directions=choices)
+def f(make):
+    make(direction=choice, directions=choices)
+opt = other
+opt.create_study(direction=choice, directions=choices)
+"#;
+    let rule = "direction-and-directions";
+    let diagnostics = check(rule, source);
+    assert_eq!(diagnostics.len(), 2);
+    assert_eq!(apply_fixes(source, &diagnostics, false).1, 0);
+    let (fixed, count) = apply_fixes(source, &diagnostics, true);
+    assert_eq!(count, 1);
+    assert!(fixed.contains("make(directions=choices, sampler=s)"));
+    assert!(fixed.contains("# preserve this"));
+    assert_eq!(check(rule, &fixed).len(), 1);
+}

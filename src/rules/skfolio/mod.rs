@@ -1,12 +1,28 @@
+pub mod skfolio_cost_periodicity;
+pub mod skfolio_cpcv_zero_purge;
+pub mod skfolio_estimator_on_optimizer;
 pub mod skfolio_fit_on_holdout;
+pub mod skfolio_invalid_convex_bounds;
+pub mod skfolio_string_enum_option;
+pub mod skfolio_unseeded_estimator;
 
+use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_semantic::{BindingId, Imported};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&skfolio_fit_on_holdout::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &skfolio_unseeded_estimator::RULE,
+    &skfolio_string_enum_option::RULE,
+    &skfolio_invalid_convex_bounds::RULE,
+    &skfolio_estimator_on_optimizer::RULE,
+    &skfolio_cpcv_zero_purge::RULE,
+    &skfolio_cost_periodicity::RULE,
+    &skfolio_fit_on_holdout::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -26,8 +42,161 @@ const SKFOLIO_OPTIMIZERS: &[&str] = &[
     "Random",
 ];
 
-#[inline]
-pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
+// Follow import references once for NumPy seed evidence and the fixes that
+// introduce names. Per-call import validation would rescan the entire file.
+pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
+    let seeds = checker.is_rule_enabled(&skfolio_unseeded_estimator::RULE);
+    let enums = checker.is_rule_enabled(&skfolio_string_enum_option::RULE);
+    let priors = checker.is_rule_enabled(&skfolio_estimator_on_optimizer::RULE);
+    if !seeds && !enums && !priors {
+        return;
+    }
+    let semantic = checker.semantic();
+    let mut seeded = false;
+    let mut calls = Vec::new();
+    for binding in semantic.bindings.iter() {
+        let Some(import) = binding.as_any_import() else {
+            continue;
+        };
+        let [root @ ("numpy" | "skfolio"), ..] = import.qualified_name().segments() else {
+            continue;
+        };
+        for id in binding.references() {
+            let reference = semantic.reference(id);
+            let Some(node) = reference.expression_id() else {
+                continue;
+            };
+            let Some(call) = semantic
+                .expressions(node)
+                .skip(1)
+                .find(|e| !e.is_attribute_expr())
+                .and_then(Expr::as_call_expr)
+            else {
+                continue;
+            };
+            let scope = reference.scope_id();
+            if !call.func.range().contains_range(reference.range())
+                || !checker.with_eval_scope(scope, || {
+                    checker.resolves_unambiguously_to_module(&call.func, root)
+                })
+            {
+                continue;
+            }
+            if *root == "numpy" {
+                seeded |= semantic.matches_qualified_name(&call.func, &["numpy", "random", "seed"]);
+                continue;
+            }
+            let Some(qualified) = semantic.resolve_qualified_name(&call.func) else {
+                continue;
+            };
+            let name = match qualified.segments() {
+                ["skfolio", .., "Random"] if seeds => "Random",
+                ["skfolio", .., "SyntheticData"] if seeds => "SyntheticData",
+                ["skfolio", .., "MeanRisk"] if enums || priors => "MeanRisk",
+                ["skfolio", .., "RiskBudgeting"] if enums || priors => "RiskBudgeting",
+                _ => continue,
+            };
+            calls.push((call, scope, node, name));
+        }
+    }
+    if calls.is_empty() {
+        return;
+    }
+    let imports = fix_imports(checker);
+    calls.sort_unstable_by_key(|(call, ..)| call.start());
+    for (call, scope, node, name) in calls {
+        let semantic = checker.semantic();
+        let visible = imports.map(|(member, id)| {
+            let id = id?;
+            (semantic.binding(id).end() < call.start()
+                && semantic
+                    .lookup_symbol_in_scope(member, scope, false)
+                    .binding_id()
+                    == Some(id)
+                && semantic
+                    .scopes
+                    .ancestor_ids(scope)
+                    .take_while(|id| !id.is_global())
+                    .all(|id| {
+                        !semantic.scopes[id].has(member) && !semantic.scopes[id].uses_star_imports()
+                    })
+                && !semantic.statements(node).any(|stmt| match stmt {
+                    Stmt::FunctionDef(f) => f.type_params.is_some(),
+                    Stmt::ClassDef(c) => c.type_params.is_some(),
+                    Stmt::TypeAlias(_) => true,
+                    _ => false,
+                }))
+            .then_some(member)
+        });
+        match name {
+            "Random" if seeded => {}
+            "Random" | "SyntheticData" => {
+                skfolio_unseeded_estimator::check(
+                    checker,
+                    call,
+                    name,
+                    visible.contains(&Some("VineCopula")),
+                );
+            }
+            _ if checker.with_eval_scope(scope, || {
+                expected_exception(checker, call, semantic.statements(node))
+            }) => {}
+            _ => {
+                if enums {
+                    skfolio_string_enum_option::check(checker, call, name, &visible);
+                }
+                if priors {
+                    skfolio_estimator_on_optimizer::check(
+                        checker,
+                        call,
+                        visible.contains(&Some("EmpiricalPrior")),
+                    );
+                }
+            }
+        }
+    }
+}
+
+// Keep only unconditional, direct module imports. At module dispatch there is
+// no active expression for the edit helper's current-scope validation.
+fn fix_imports(checker: &Checker<'_>) -> [(&'static str, Option<BindingId>); 4] {
+    let semantic = checker.semantic();
+    let global = semantic.global_scope();
+    // Destructured deletes and global declarations can escape the binding chain.
+    let uncertain = global.uses_star_imports()
+        || checker
+            .tokens()
+            .iter()
+            .any(|token| matches!(token.kind(), TokenKind::Del | TokenKind::Global));
+    [
+        ("distribution", "VineCopula"),
+        ("prior", "EmpiricalPrior"),
+        ("measures", "RiskMeasure"),
+        ("optimization", "ObjectiveFunction"),
+    ]
+    .map(|(module, name)| {
+        let id = global.get(name).filter(|&id| {
+            let binding = semantic.binding(id);
+            let Some(import) = binding.as_any_import() else {
+                return false;
+            };
+            let path = import.qualified_name().segments();
+            !uncertain
+                && !binding.is_alias()
+                && global.shadowed_binding(id).is_none()
+                && semantic.rebinding_scopes(id).is_none()
+                && (path == ["skfolio", module, name]
+                    || path == ["skfolio", "RiskMeasure"] && name == "RiskMeasure")
+                && binding.statement(semantic).is_some_and(|stmt| {
+                    checker
+                        .module_body()
+                        .binary_search_by_key(&stmt.start(), Ranged::start)
+                        .is_ok()
+                })
+        });
+        (name, id)
+    })
+}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
@@ -38,7 +207,43 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
-pub fn check_call<'a>(_checker: &mut Checker<'a>, _call: &'a ExprCall) {}
+pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if !checker.resolves_unambiguously_to_module(&call.func, "skfolio") {
+        return;
+    }
+    let Some(qualified) = checker.semantic().resolve_qualified_name(&call.func) else {
+        return;
+    };
+    let ["skfolio", .., name] = qualified.segments() else {
+        return;
+    };
+    if checker.is_rule_enabled(&skfolio_unseeded_estimator::RULE)
+        && !matches!(*name, "Random" | "SyntheticData")
+    {
+        skfolio_unseeded_estimator::check(checker, call, name, false);
+    }
+    if *name == "CombinatorialPurgedCV" && checker.is_rule_enabled(&skfolio_cpcv_zero_purge::RULE) {
+        skfolio_cpcv_zero_purge::check(checker, call);
+    }
+    if matches!(
+        *name,
+        "Portfolio"
+            | "MeanRisk"
+            | "RiskBudgeting"
+            | "MaximumDiversification"
+            | "BenchmarkTracker"
+            | "DistributionallyRobustCVaR"
+    ) && checker.is_rule_enabled(&skfolio_cost_periodicity::RULE)
+    {
+        skfolio_cost_periodicity::check(checker, call, name);
+    }
+    if matches!(*name, "MeanRisk" | "RiskBudgeting")
+        && checker.is_rule_enabled(&skfolio_invalid_convex_bounds::RULE)
+        && !expected_exception(checker, call, checker.semantic().current_statements())
+    {
+        skfolio_invalid_convex_bounds::check(checker, call, name);
+    }
+}
 
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
@@ -175,4 +380,96 @@ fn expr_assigns_name(expr: &Expr, name: &str) -> bool {
         Expr::Starred(s) => expr_assigns_name(&s.value, name),
         _ => false,
     }
+}
+
+fn number(expr: &Expr) -> Option<f64> {
+    use ruff_python_ast::{Number, UnaryOp};
+    let (sign, literal) = match expr {
+        Expr::UnaryOp(op) if op.op == UnaryOp::USub => (-1.0, op.operand.as_ref()),
+        Expr::UnaryOp(op) if op.op == UnaryOp::UAdd => (1.0, op.operand.as_ref()),
+        _ => (1.0, expr),
+    };
+    match &literal.as_number_literal_expr()?.value {
+        Number::Int(i) => Some(sign * f64::from(i.as_i32()?)),
+        Number::Float(f) => Some(sign * f),
+        Number::Complex { .. } => None,
+    }
+}
+
+fn set_option(
+    checker: &Checker<'_>,
+    call: &ExprCall,
+    existing: Option<&Expr>,
+    name: &str,
+    value: &str,
+) -> Option<ruff_diagnostics::Edit> {
+    use ruff_diagnostics::Edit;
+    use ruff_python_ast::token::parenthesized_range;
+    if let Some(expr) = existing {
+        if checker.indexer().comment_ranges().intersects(expr.range()) {
+            return None;
+        }
+        return Some(Edit::range_replacement(value.into(), expr.range()));
+    }
+    let args = &call.arguments;
+    if let Some(keyword) = args.keywords.first() {
+        return Some(Edit::insertion(
+            format!("{name}={value}, "),
+            keyword.start(),
+        ));
+    }
+    if let Some(last) = args.args.last() {
+        if last.is_generator_expr() {
+            return None;
+        }
+        let range =
+            parenthesized_range(last.into(), args.into(), checker.tokens()).unwrap_or(last.range());
+        return Some(Edit::insertion(format!(", {name}={value}"), range.end()));
+    }
+    Some(Edit::insertion(
+        format!("{name}={value}"),
+        args.l_paren_range().end(),
+    ))
+}
+
+fn expected_exception<'a>(
+    checker: &Checker<'a>,
+    call: &ExprCall,
+    statements: impl Iterator<Item = &'a Stmt>,
+) -> bool {
+    let semantic = checker.semantic();
+    // Version conditions still determine whether a nested definition exists.
+    // Outer exception handlers do not cover calls made later by its body.
+    let mut deferred = false;
+    for stmt in statements.skip(1) {
+        let guarded = match stmt {
+            Stmt::FunctionDef(f) => {
+                deferred |= f.body.first().is_some_and(|first| first.start() <= call.start());
+                continue;
+            }
+            Stmt::Try(t) if !deferred => !t.handlers.is_empty(),
+            Stmt::With(w) if !deferred => w.items.iter().any(|item| {
+                let Some(ctx) = item.context_expr.as_call_expr() else {
+                    return false;
+                };
+                matches!(&*ctx.func, Expr::Attribute(a) if matches!(a.attr.as_str(), "assertRaises" | "assertRaisesRegex"))
+                    || (checker.resolves_unambiguously_to_module(&ctx.func, "pytest")
+                        && semantic.resolve_qualified_name(&ctx.func).is_some_and(|q| {
+                            matches!(q.segments(), ["pytest", "raises" | "warns"])
+                        }))
+            }),
+            Stmt::If(branch) => ruff_python_ast::stmt_if::if_elif_branches(branch).any(|arm| {
+                arm.test.end() < call.start() && ruff_python_ast::helpers::any_over_expr(arm.test, |e| {
+                    matches!(e, Expr::Attribute(a) if a.attr.as_str() == "__version__")
+                        || matches!(e, Expr::Name(n) if n.id == "__version__")
+                        || matches!(e, Expr::Call(c) if semantic.match_builtin_expr(&c.func, "hasattr"))
+                })
+            }),
+            _ => false,
+        };
+        if guarded {
+            return true;
+        }
+    }
+    false
 }

@@ -9,6 +9,7 @@ pub mod dict_mapper_not_int;
 pub mod estimator_transformer_proba;
 pub mod group_time_series_split_folds;
 pub mod grouped_shrinkage_arguments;
+pub mod interval_encoder_ignored_span;
 pub mod log_step_extra_bare;
 pub mod monotonic_spline_without_positive;
 pub mod outlier_threshold;
@@ -32,6 +33,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &interval_encoder_ignored_span::RULE,
     &add_lags_positive::RULE,
     &column_capper_fraction::RULE,
     &dataset_frame_and_xy::RULE,
@@ -121,6 +123,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     };
     match name {
+        "IntervalEncoder" if checker.is_rule_enabled(&interval_encoder_ignored_span::RULE) => {
+            interval_encoder_ignored_span::check(checker, call);
+        }
         "add_lags" if checker.is_rule_enabled(&add_lags_positive::RULE) => {
             add_lags_positive::check(checker, call);
         }

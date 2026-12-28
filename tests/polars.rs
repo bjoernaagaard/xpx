@@ -89,3 +89,89 @@ out = df.with_columns(pl.col('y').shift(1), pl.col('y').rolling_std(5))
     assert!(res.syntax_error.is_none());
     assert_eq!(res.diagnostics.len(), 2);
 }
+
+#[test]
+fn categorical_requires_both_polars_symbols() {
+    let source = "from polars import Series as S, Categorical as C
+import polars as pl
+S(values, dtype=C)
+S(values, dtype=other.Categorical)
+other.Series(values, dtype=C)
+def f(C):
+    S(values, dtype=C)
+pl = other
+pl.Series(values, dtype=C)
+";
+    let rules = polars_rules("polars/polars-categorical-vs-enum");
+    let result = xpx::check_source(source, Path::new("sample.py"), &rules);
+    assert_eq!(result.diagnostics.len(), 1);
+    assert_eq!(result.diagnostics[0].location.line.get(), 3);
+}
+
+#[test]
+fn nested_lists_require_an_explicit_orientation() {
+    let source = r#"from polars import DataFrame as Frame
+Frame([[1]], schema=(["x"]),)
+Frame([[1]], schema=["x"], **options)
+Frame([[1], 2], schema=["x"])
+Frame([[1]], schema=["x"], orient="col")
+"#;
+    let rules = polars_rules("polars/polars-dataframe-orient");
+    let path = Path::new("sample.py");
+    let result = xpx::check_source(source, path, &rules);
+    assert_eq!(result.diagnostics.len(), 1);
+    let (fixed, count) = apply_fixes(source, &result.diagnostics, true);
+    assert_eq!(count, 1);
+    assert!(fixed.contains(r#"schema=(["x"]), orient="row",)"#));
+    let after = xpx::check_source(&fixed, path, &rules);
+    assert!(after.syntax_error.is_none() && after.diagnostics.is_empty());
+}
+
+#[test]
+fn sql_only_binds_a_single_known_frame() {
+    let source = r#"import polars as pl
+df = pl.DataFrame()
+pl.sql("select * from df")
+pl.sql("SELECT * FROM df JOIN other ON df.x = other.x")
+pl.sql("SELECT 1")
+pl.sql(dynamic)
+pl.SQLContext(df=df).execute("SELECT * FROM df")
+pl.sql(f"SELECT * FROM df WHERE a > {n}")
+pl.sql("SELECT * FROM (SELECT * FROM df)")
+def query():
+    df = pl.sql("SELECT * FROM df")
+    return df
+"#;
+    let rules = polars_rules("polars/polars-sql-frame-globals");
+    let path = Path::new("sample.py");
+    let result = xpx::check_source(source, path, &rules);
+    assert_eq!(result.diagnostics.len(), 5);
+    let (fixed, count) = apply_fixes(source, &result.diagnostics, true);
+    assert_eq!(count, 1);
+    assert!(fixed.contains(r#"pl.SQLContext(frames={"df": df}).execute("select * from df")"#));
+    assert!(
+        xpx::check_source(&fixed, path, &rules)
+            .syntax_error
+            .is_none()
+    );
+}
+
+#[test]
+fn incomplete_when_excludes_assignments_and_continued_chains() {
+    let source = "from polars import when as choose
+df.select(choose(p).then(x))
+partial = choose(p).then(x)
+choose(p).then(x).when(q).then(y).otherwise(z)
+choose(p).then(x).otherwise(z)
+other.when(p).then(x)
+";
+    let rules = polars_rules("polars/polars-when-without-otherwise");
+    let path = Path::new("sample.py");
+    let result = xpx::check_source(source, path, &rules);
+    assert_eq!(result.diagnostics.len(), 1);
+    let (fixed, count) = apply_fixes(source, &result.diagnostics, true);
+    assert_eq!(count, 1);
+    assert!(fixed.contains("df.select(choose(p).then(x).otherwise(None))"));
+    let after = xpx::check_source(&fixed, path, &rules);
+    assert!(after.syntax_error.is_none() && after.diagnostics.is_empty());
+}

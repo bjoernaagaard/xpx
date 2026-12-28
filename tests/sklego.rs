@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use xpx::diagnostic::apply_fixes;
-use xpx::registry::RuleSet;
+use xpx::registry::{RuleSet, Severity};
 
 fn rule_set(rule: &str) -> RuleSet {
     RuleSet::from_selectors(&[format!("sklego/{rule}")], &[]).expect("rule must be registered")
@@ -717,4 +717,44 @@ def run():
         ["pipe.set_output(transform='pandas')"]
     );
     assert_eq!(fixed("selector-without-feature-names", shadowed), shadowed);
+}
+
+#[test]
+fn interval_encoder_preserves_the_method_and_distinguishes_invalid_spans() {
+    let rule = "interval-encoder-ignored-span";
+    let source = r#"from sklego.preprocessing import IntervalEncoder as Encode
+import sklego as lego
+Encode((8), (.5), ("decreasing"))
+Encode(8, -0.5, method="normal")
+Encode(span=0, n_chunks=8)
+Encode(8, 0, m := "normal")
+Encode(8, 1, "normal")
+Encode(8, *args, method="increasing")
+other.IntervalEncoder(8, 0)
+def f(Encode):
+    Encode(8, 0)
+lego = other
+lego.IntervalEncoder(8, 0)
+"#;
+    let result = xpx::check_source(source, Path::new("sample.py"), &rule_set(rule));
+    assert_eq!(
+        result
+            .diagnostics
+            .iter()
+            .map(|d| d.severity)
+            .collect::<Vec<_>>(),
+        [
+            Severity::Warning,
+            Severity::Error,
+            Severity::Error,
+            Severity::Error
+        ]
+    );
+    assert_eq!(apply_fixes(source, &result.diagnostics, false).1, 0);
+    let (output, count) = apply_fixes(source, &result.diagnostics, true);
+    assert_eq!(count, 4);
+    assert!(output.contains(r#"Encode(8, method=(m := "normal"))"#));
+    assert!(output.contains(r#"Encode((8), method=("decreasing"))"#));
+    assert!(output.contains(r#"Encode(8, method="normal")"#));
+    assert_eq!(marked(rule, &output), [] as [&str; 0]);
 }
