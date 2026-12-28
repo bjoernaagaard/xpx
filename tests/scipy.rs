@@ -1582,3 +1582,33 @@ fn inverse_tails_keep_remaining_arguments_and_precedence() {
     );
     assert!(scipy_rule("ppf-of-complement", &source).is_empty());
 }
+
+#[test]
+fn query_per_point_batches_array_only_and_requires_local_tree() {
+    let imports = "import numpy as np\nfrom scipy.spatial import KDTree\ndef nearest_points(points, queries):\n    tree = KDTree(points)";
+    scipy_rewrite(
+        "query-per-point",
+        imports,
+        "    return np.array([tree.query(q)[1] for q in queries])",
+        "    return tree.query(queries)[1]",
+    );
+    let source = format!(
+        "{imports}
+    ranking = [tree.query(q)[1] for q in queries]
+    for i, q in enumerate(queries):
+        save(tree.query(q, k=1))
+    return (tree.query(queries[j]) for j in indices)"
+    );
+    let hits = scipy_rule("query-per-point", &source);
+    assert_eq!(hits.len(), 3);
+    assert!(hits.iter().all(|d| d.fix.is_none()));
+    let skipped = format!(
+        "{imports}
+    def nested():
+        return [tree.query(q) for q in queries]
+    return [tree.query(fixed) for q in queries]
+def other(tree, queries):
+    return [tree.query(q) for q in queries]"
+    );
+    assert!(scipy_rule("query-per-point", &skipped).is_empty());
+}

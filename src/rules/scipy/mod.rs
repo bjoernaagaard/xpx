@@ -23,6 +23,7 @@ mod numpy_reexports;
 mod per_value_scipy_call;
 mod ppf_of_complement;
 mod private_modules;
+mod query_per_point;
 mod removed_in_scipy;
 mod removed_keyword;
 mod removed_members;
@@ -61,6 +62,7 @@ pub const RULES: &[&RuleMeta] = &[
     &normal_consistent_mad::RULE,
     &per_value_scipy_call::RULE,
     &ppf_of_complement::RULE,
+    &query_per_point::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
 ];
@@ -116,6 +118,12 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     check_scipy_call(checker, call);
+    if checker.in_loop()
+        && matches!(&*call.func, Expr::Attribute(attr) if attr.attr.as_str() == "query")
+        && checker.is_rule_enabled(&query_per_point::RULE)
+    {
+        query_per_point::check(checker, call);
+    }
     if checker.is_rule_enabled(&ppf_of_complement::RULE)
         && matches!(call.arguments.args.first(), Some(Expr::BinOp(_)))
     {
