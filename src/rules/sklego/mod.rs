@@ -10,7 +10,9 @@ pub mod estimator_transformer_proba;
 pub mod group_time_series_split_folds;
 pub mod grouped_shrinkage_arguments;
 pub mod log_step_extra_bare;
+pub mod monotonic_spline_without_positive;
 use ruff_diagnostics::Edit;
+use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Arguments, token::TokenKind};
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
@@ -32,6 +34,7 @@ pub const RULES: &[&RuleMeta] = &[
     &group_time_series_split_folds::RULE,
     &grouped_shrinkage_arguments::RULE,
     &log_step_extra_bare::RULE,
+    &monotonic_spline_without_positive::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -112,6 +115,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         {
             grouped_shrinkage_arguments::check(checker, call, name);
         }
+        "MonotonicSplineTransformer"
+            if checker.is_rule_enabled(&monotonic_spline_without_positive::RULE) =>
+        {
+            monotonic_spline_without_positive::check(checker, call);
+        }
         _ => {}
     }
 }
@@ -185,4 +193,27 @@ fn positive_decimal(checker: &Checker<'_>, expr: &Expr) -> bool {
         .is_some_and(|n| matches!(n.value, ruff_python_ast::Number::Int(_)))
         && !checker.slice(expr).starts_with('0')
         && checker.slice(expr).bytes().all(|b| b.is_ascii_digit())
+}
+
+// Pipeline steps can occur in a list of named tuples or as factory arguments.
+fn pipeline_contains(
+    checker: &Checker<'_>,
+    mut predicate: impl FnMut(&ExprCall, &str) -> bool,
+) -> bool {
+    checker
+        .semantic()
+        .current_expressions()
+        .skip(1)
+        .any(|ancestor| {
+            let Expr::Call(outer) = ancestor else {
+                return false;
+            };
+            if !model_name(checker, outer).is_some_and(is_pipeline) {
+                return false;
+            }
+            any_over_expr(ancestor, |expr| {
+                let Expr::Call(step) = expr else { return false };
+                model_name(checker, step).is_some_and(|name| predicate(step, name))
+            })
+        })
 }

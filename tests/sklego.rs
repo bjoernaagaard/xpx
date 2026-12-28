@@ -278,3 +278,23 @@ log_step_extra()
     assert!(after.ends_with("pu.log_step\nlog_step\n"));
     assert_eq!(marked(rule, &after), ["@log_step_extra"]);
 }
+
+#[test]
+fn monotonic_spline_without_positive() {
+    let rule = "monotonic-spline-without-positive";
+    let source = "from sklearn.pipeline import make_pipeline
+from sklearn.linear_model import Ridge
+from sklego.preprocessing import MonotonicSplineTransformer as Spline
+pipe = make_pipeline(Spline(n_knots=5), Ridge(alpha=1.0))
+make_pipeline(Spline(), Ridge(positive=False))
+make_pipeline(Spline(), Ridge(**params))
+make_pipeline(Spline(), Ridge(positive=True))
+";
+    assert_eq!(marked(rule, source), ["Spline(n_knots=5)", "Spline()"]);
+    assert_eq!(
+        fixed(rule, source),
+        source
+            .replace("alpha=1.0", "alpha=1.0, positive=True")
+            .replace("positive=False", "positive=True")
+    );
+}
