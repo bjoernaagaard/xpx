@@ -11,6 +11,7 @@ mod ignored_problem_keyword;
 mod indicator_normalize_ignored;
 mod minimize_ignored_keyword;
 mod moead_arguments;
+mod mutation_prob_per_individual;
 mod removed_in_pymoo;
 mod removed_modules;
 mod removed_names;
@@ -44,6 +45,7 @@ pub const RULES: &[&RuleMeta] = &[
     &indicator_normalize_ignored::RULE,
     &minimize_ignored_keyword::RULE,
     &moead_arguments::RULE,
+    &mutation_prob_per_individual::RULE,
     &removed_in_pymoo::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
@@ -147,6 +149,15 @@ fn check_pymoo_call(checker: &mut Checker<'_>, call: &ExprCall) {
             if checker.is_rule_enabled(&moead_arguments::RULE) =>
         {
             moead_arguments::check(checker, call);
+        }
+        [
+            "pymoo",
+            "operators",
+            "mutation",
+            _,
+            "PM" | "PolynomialMutation" | "BFM" | "BitflipMutation" | "GM" | "GaussianMutation",
+        ] if checker.is_rule_enabled(&mutation_prob_per_individual::RULE) => {
+            mutation_prob_per_individual::check(checker, call);
         }
         _ => {}
     }

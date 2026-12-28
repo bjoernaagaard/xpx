@@ -996,3 +996,38 @@ fn moead_arguments_fixes() {
         assert_eq!(fix(rule, &source), after);
     }
 }
+
+#[test]
+fn mutation_prob_per_individual_forms() {
+    let rule = "mutation-prob-per-individual";
+    let imports = "\
+from pymoo.operators.mutation.bitflip import BFM
+from pymoo.operators.mutation.pm import PM
+";
+    for value in [
+        "1 / problem.n_var",
+        "1.0/n * 2",
+        "0.05",
+        ".2",
+        "0.0",
+        "1 // n",
+    ] {
+        let source = format!("{imports}PM(prob={value}, eta=20)\n");
+        assert_eq!(spans(rule, &source), ["prob"], "{value}");
+        assert_eq!(fix(rule, &source), source.replace("prob=", "prob_var="));
+    }
+    let silent: Vec<String> = [
+        "PM(prob=0.1, prob_var=0.1)",
+        "PM(prob=0.21)",
+        "PM(prob=1.0)",
+        "PM(prob=0)",
+        "BFM(prob=rate)",
+        "BFM(prob=2 / n)",
+        "BFM(prob=1 * n)",
+        "SBX(prob=0.1)",
+    ]
+    .iter()
+    .map(|call| format!("{imports}{call}\n"))
+    .collect();
+    assert_silent(rule, &silent);
+}
