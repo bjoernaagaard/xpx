@@ -108,6 +108,7 @@ pub mod silent_dtype_coercion;
 pub mod sort_then_head;
 pub mod stack_dropna;
 pub mod stack_then_reset_index;
+pub mod str_replace_regex_default;
 
 use std::path::{Component, Path};
 
@@ -244,6 +245,7 @@ pub const RULES: &[&RuleMeta] = &[
     &sort_then_head::RULE,
     &stack_dropna::RULE,
     &stack_then_reset_index::RULE,
+    &str_replace_regex_default::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -421,6 +423,7 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str)
         "replace" => {
             enumerate_map_encoding::check(checker, call);
             replace_with_mapping::check(checker, call);
+            str_replace_regex_default::check(checker, call);
         }
         "merge" => {
             aggregate_then_merge_back::check(checker, call);

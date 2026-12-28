@@ -6169,3 +6169,57 @@ fn stack_then_reset_index() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn str_replace_regex_default() {
+    let rule = "str-replace-regex-default";
+    for (before, after) in [
+        (
+            r#"digits = df["phone"].str.replace(r"\D", "")"#,
+            r#"digits = df["phone"].str.replace(r"\D", "", regex=True)"#,
+        ),
+        (
+            r#"s.str.replace("[^a-y]", "", n=1)"#,
+            r#"s.str.replace("[^a-y]", "", n=1, regex=True)"#,
+        ),
+        (
+            r#"s.str.replace("^x", "X",)"#,
+            r#"s.str.replace("^x", "X", regex=True,)"#,
+        ),
+        (
+            r#"s.str.replace("x|y", "_")"#,
+            r#"s.str.replace("x|y", "_", regex=True)"#,
+        ),
+        (
+            r#"s.str.replace(".*z", "")"#,
+            r#"s.str.replace(".*z", "", regex=True)"#,
+        ),
+        (
+            r#"s.str.replace("(ab)+", "")"#,
+            r#"s.str.replace("(ab)+", "", regex=True)"#,
+        ),
+        (
+            r#"s.str.replace(rf"{names[0]}\s", "")"#,
+            r#"s.str.replace(rf"{names[0]}\s", "", regex=True)"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, "Pass regex=True.");
+    }
+    assert_manual(rule, r#"s.str.replace(r"\d", "", **options)"#);
+    for line in [
+        r#"s.str.replace(r"\d+", "", regex=True)"#,
+        r#"s.str.replace(r"\d+", "", regex=False)"#,
+        r#"s.str.replace(r"\d+", "", -1, None, 0, True)"#,
+        r#"s.str.replace(".", "")"#,
+        r#"s.str.replace("$", "")"#,
+        r#"s.str.replace("(", "")"#,
+        r#"s.str.replace("[]", "")"#,
+        r#"s.str.replace("^", "")"#,
+        r#"s.str.replace(" | ", "")"#,
+        r#"s.str.replace(f"{names[0]}", "")"#,
+        "s.str.replace(pattern, \"\")",
+        r#""[x]".replace("[x]", "")"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
