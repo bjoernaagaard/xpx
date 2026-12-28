@@ -2,12 +2,16 @@ pub mod checker;
 pub mod config;
 pub mod diagnostic;
 pub mod edits;
+mod references;
 pub mod registry;
 pub mod rules;
 mod semantic_driver;
+pub mod suppression;
 #[cfg(feature = "typed")]
 pub mod types;
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -15,7 +19,8 @@ use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use ignore::types::TypesBuilder;
 use rayon::prelude::*;
-use ruff_python_parser::parse_module;
+use ruff_python_ast::ModModule;
+use ruff_python_parser::{Parsed, parse_module};
 use ruff_source_file::{LineColumn, LineIndex};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -235,6 +240,15 @@ fn check_source_with_resolved_rules(
     rule_set: &RuleSet,
     config: &Config,
 ) -> FileCheckResult {
+    if source.len() > u32::MAX as usize {
+        return FileCheckResult {
+            io_error: Some(FileIoError {
+                path: path.to_path_buf(),
+                message: "file exceeds maximum supported size (4 GiB)".to_string(),
+            }),
+            ..FileCheckResult::default()
+        };
+    }
     let parsed = match parse_module(source) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -251,6 +265,16 @@ fn check_source_with_resolved_rules(
         }
     };
 
+    check_parsed_with_resolved_rules(&parsed, source, path, rule_set, config)
+}
+
+fn check_parsed_with_resolved_rules(
+    parsed: &Parsed<ModModule>,
+    source: &str,
+    path: &Path,
+    rule_set: &RuleSet,
+    config: &Config,
+) -> FileCheckResult {
     let diagnostics = Checker::check_module_with_config(
         parsed.syntax(),
         parsed.tokens(),
@@ -280,7 +304,7 @@ fn filter_min_severity(mut result: FileCheckResult, min_severity: Severity) -> F
     result
 }
 
-pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
+fn check_file_once(path: &Path, options: &CheckOptions) -> FileCheckResult {
     let initial_source = match fs::read_to_string(path) {
         Ok(src) => src,
         Err(err) => {
@@ -293,55 +317,59 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
             };
         }
     };
-
-    let effective_rules = options.config.rule_set_for_path(&options.rule_set, path);
-    let (current_source, mut result) = if options.fix {
-        run_fix_loop(initial_source, path, options.unsafe_fixes, |src| {
-            filter_min_severity(
-                check_source_with_resolved_rules(
-                    src,
-                    path,
-                    effective_rules.as_ref(),
-                    &options.config,
-                ),
-                options.min_severity,
-            )
-        })
-    } else {
-        let res = filter_min_severity(
-            check_source_with_resolved_rules(
-                &initial_source,
-                path,
-                effective_rules.as_ref(),
-                &options.config,
-            ),
-            options.min_severity,
-        );
-        (initial_source, res)
-    };
-
-    if options.fix
-        && result.fixes_applied > 0
-        && let Err(err) = fs::write(path, &current_source)
-    {
-        return FileCheckResult {
-            io_error: Some(FileIoError {
-                path: path.to_path_buf(),
-                message: format!("failed to write fixed file: {err}"),
-            }),
-            ..FileCheckResult::default()
-        };
-    }
-
-    if options.capture_sources && !result.diagnostics.is_empty() {
-        result.source = Some(current_source);
-    }
-
-    result
+    check_cached_source(path, Cow::Owned(initial_source), options)
 }
 
-fn run_fix_loop<F>(
+fn options_with_fresh_references(options: &CheckOptions) -> Cow<'_, CheckOptions> {
+    if options
+        .rule_set
+        .is_enabled(&crate::rules::python::source_derived_name::RULE)
+        && options.config.has_filesystem_reference_config()
+    {
+        let mut fresh = options.clone();
+        fresh.config = options.config.with_fresh_references();
+        Cow::Owned(fresh)
+    } else {
+        Cow::Borrowed(options)
+    }
+}
+
+pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
+    // Scope filesystem-derived references to this standalone `check_file` call so repeated calls
+    // sharing one `CheckOptions` never observe stale references after fixes or directory changes.
+    let run_options = options_with_fresh_references(options);
+
+    let mut res = check_file_once(path, run_options.as_ref());
+    // If `--fix` modified this file and it contributes to project references, re-check with a
+    // fresh reference snapshot so diagnostics immediately reflect newly added `References`.
+    if options.fix
+        && res.fixes_applied > 0
+        && res.io_error.is_none()
+        && res.syntax_error.is_none()
+        && options
+            .rule_set
+            .is_enabled(&crate::rules::python::source_derived_name::RULE)
+        && options.config.has_docstring_reference_paths()
+        && options.config.matches_name_path(path)
+    {
+        let ref_files = options.config.reference_python_files_map();
+        if ref_files.contains_key(&references::canonical_or_lexical(path)) {
+            let mut refreshed = options.clone();
+            refreshed.fix = false;
+            refreshed.config = options.config.with_fresh_references();
+            let prev_applied = res.fixes_applied;
+            let prev_warnings = std::mem::take(&mut res.fix_warnings);
+            res = check_file_once(path, &refreshed);
+            res.fixes_applied = prev_applied;
+            res.fix_warnings = prev_warnings;
+        }
+    }
+    res
+}
+
+fn run_fix_loop_with_initial<F>(
     mut current_source: String,
+    mut result: FileCheckResult,
     path: &Path,
     unsafe_fixes: bool,
     mut check: F,
@@ -349,7 +377,6 @@ fn run_fix_loop<F>(
 where
     F: FnMut(&str) -> FileCheckResult,
 {
-    let mut result = check(&current_source);
     if result.syntax_error.is_some() {
         return (current_source, result);
     }
@@ -591,10 +618,69 @@ fn isolate_valid_fixes(
 
 pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
     let (files, mut io_errors) = collect_python_files_with_config(paths, &options.config)?;
-    let results: Vec<(PathBuf, FileCheckResult)> = files
+    // Scope reference collection to this run when filesystem-derived references (docstring paths
+    // or `surname-directory`) are configured so consecutive `check_paths` calls sharing one
+    // `CheckOptions` never observe stale references.
+    let run_options = options_with_fresh_references(options);
+    let (ref_files, pre_read) = precollect_overlapping_references(&files, run_options.as_ref());
+    let mut results: Vec<(PathBuf, FileCheckResult)> = files
         .par_iter()
-        .map(|path| (path.clone(), check_file(path, options)))
+        .map(|path| {
+            (
+                path.clone(),
+                check_path_with_cache(path, run_options.as_ref(), &pre_read),
+            )
+        })
         .collect();
+
+    // If `--fix` modified a file under `title-acronym-paths` or `surname-reference-paths` (for
+    // example `python/citation-outside-references` adding a `References` section), refresh the
+    // cached project references and re-check `name-paths` files so the reported diagnostics reflect
+    // the post-fix workspace.
+    if options.fix
+        && results.iter().any(|(_, res)| res.fixes_applied > 0)
+        && options
+            .rule_set
+            .is_enabled(&crate::rules::python::source_derived_name::RULE)
+        && options.config.has_docstring_reference_paths()
+    {
+        let ref_files = ref_files.unwrap_or_else(|| options.config.reference_python_files_map());
+        let ref_file_modified = results.iter().any(|(path, res)| {
+            res.fixes_applied > 0 && ref_files.contains_key(&references::canonical_or_lexical(path))
+        });
+        if ref_file_modified {
+            let mut refreshed = options.clone();
+            refreshed.fix = false;
+            refreshed.config = options.config.with_fresh_references();
+            let refreshed_paths: Vec<PathBuf> = results
+                .iter()
+                .filter(|(path, prev)| {
+                    prev.io_error.is_none()
+                        && prev.syntax_error.is_none()
+                        && refreshed.config.matches_name_path(path)
+                })
+                .map(|(path, _)| path.clone())
+                .collect();
+            let (_, refreshed_cache) =
+                precollect_overlapping_references(&refreshed_paths, &refreshed);
+            let refreshed_results: Vec<(PathBuf, FileCheckResult)> = results
+                .into_par_iter()
+                .map(|(path, prev)| {
+                    if prev.io_error.is_some()
+                        || prev.syntax_error.is_some()
+                        || !refreshed.config.matches_name_path(&path)
+                    {
+                        return (path, prev);
+                    }
+                    let mut next = check_path_with_cache(&path, &refreshed, &refreshed_cache);
+                    next.fixes_applied = prev.fixes_applied;
+                    next.fix_warnings = prev.fix_warnings;
+                    (path, next)
+                })
+                .collect();
+            results = refreshed_results;
+        }
+    }
 
     let mut summary = CheckSummary {
         files_checked: files.len(),
@@ -638,9 +724,149 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
     Ok(summary)
 }
 
+fn check_cached_source(
+    path: &Path,
+    source: Cow<'_, str>,
+    options: &CheckOptions,
+) -> FileCheckResult {
+    let effective_rules = options.config.rule_set_for_path(&options.rule_set, path);
+    let initial = filter_min_severity(
+        check_source_with_resolved_rules(&source, path, effective_rules.as_ref(), &options.config),
+        options.min_severity,
+    );
+
+    if !options.fix {
+        let mut res = initial;
+        if options.capture_sources && !res.diagnostics.is_empty() {
+            res.source = Some(source.into_owned());
+        }
+        return res;
+    }
+
+    let (final_source, mut res) = run_fix_loop_with_initial(
+        source.into_owned(),
+        initial,
+        path,
+        options.unsafe_fixes,
+        |src| {
+            filter_min_severity(
+                check_source_with_resolved_rules(
+                    src,
+                    path,
+                    effective_rules.as_ref(),
+                    &options.config,
+                ),
+                options.min_severity,
+            )
+        },
+    );
+
+    if res.fixes_applied > 0
+        && let Err(err) = fs::write(path, &final_source)
+    {
+        return FileCheckResult {
+            io_error: Some(FileIoError {
+                path: path.to_path_buf(),
+                message: format!("failed to write fixed file: {err}"),
+            }),
+            ..FileCheckResult::default()
+        };
+    }
+    if options.capture_sources && !res.diagnostics.is_empty() {
+        res.source = Some(final_source);
+    }
+    res
+}
+
+fn check_path_with_cache(
+    path: &Path,
+    options: &CheckOptions,
+    pre_read: &FxHashMap<PathBuf, String>,
+) -> FileCheckResult {
+    let cached = (!pre_read.is_empty())
+        .then(|| references::canonical_or_lexical(path))
+        .and_then(|key| pre_read.get(&key));
+
+    match cached {
+        Some(source) => check_cached_source(path, Cow::Borrowed(source), options),
+        None => check_file_once(path, options),
+    }
+}
+
+/// Read overlapping files that appear in both `files` and `[references]` docstring paths once,
+/// seeding project-wide reference extraction via Ruff's streaming lexer (without retaining full
+/// ASTs or reparsing overlapping files).
+fn precollect_overlapping_references(
+    files: &[PathBuf],
+    options: &CheckOptions,
+) -> (
+    Option<BTreeMap<PathBuf, references::ReferenceExtractFlags>>,
+    FxHashMap<PathBuf, String>,
+) {
+    if !options
+        .rule_set
+        .is_enabled(&crate::rules::python::source_derived_name::RULE)
+        || !options.config.has_docstring_reference_paths()
+        || options.config.is_references_initialized()
+        || !files.iter().any(|p| options.config.matches_name_path(p))
+    {
+        return (None, FxHashMap::default());
+    }
+
+    let ref_files = options.config.reference_python_files_map();
+    let overlapping: Vec<(PathBuf, &PathBuf)> = files
+        .iter()
+        .filter_map(|path| {
+            let key = references::canonical_or_lexical(path);
+            ref_files.contains_key(&key).then_some((key, path))
+        })
+        .collect();
+
+    let read_file = |(key, path): &(PathBuf, &PathBuf)| -> Option<(PathBuf, String)> {
+        let meta = fs::metadata(path).ok()?;
+        if meta.len() > u64::from(u32::MAX) {
+            return None;
+        }
+        let source = fs::read_to_string(path).ok()?;
+        u32::try_from(source.len())
+            .is_ok()
+            .then_some((key.clone(), source))
+    };
+
+    let entries: Vec<(PathBuf, String)> =
+        if overlapping.len() > 1 && rayon::current_thread_index().is_none() {
+            overlapping.par_iter().filter_map(read_file).collect()
+        } else {
+            overlapping.iter().filter_map(read_file).collect()
+        };
+
+    let cached: FxHashMap<PathBuf, String> = entries.into_iter().collect();
+    let borrowed: FxHashMap<PathBuf, &str> = cached
+        .iter()
+        .map(|(path, src)| (path.clone(), src.as_str()))
+        .collect();
+    options
+        .config
+        .init_references_with_sources_map(&ref_files, &borrowed);
+    (Some(ref_files), cached)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_fix_loop<F>(
+        current_source: String,
+        path: &Path,
+        unsafe_fixes: bool,
+        mut check: F,
+    ) -> (String, FileCheckResult)
+    where
+        F: FnMut(&str) -> FileCheckResult,
+    {
+        let initial = check(&current_source);
+        run_fix_loop_with_initial(current_source, initial, path, unsafe_fixes, check)
+    }
 
     #[test]
     fn reports_syntax_error_with_location() {

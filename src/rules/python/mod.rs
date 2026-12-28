@@ -31,6 +31,7 @@ pub mod record_without_namedtuple;
 pub mod repeated_block;
 pub mod setdefault_without_defaultdict;
 pub mod slotted_base_without_slots;
+pub mod source_derived_name;
 pub mod strptime_without_fromisoformat;
 pub mod symbol_alias;
 pub mod test_rerun;
@@ -85,6 +86,7 @@ pub const RULES: &[&RuleMeta] = &[
     &repeated_block::RULE,
     &setdefault_without_defaultdict::RULE,
     &slotted_base_without_slots::RULE,
+    &source_derived_name::RULE,
     &strptime_without_fromisoformat::RULE,
     &symbol_alias::RULE,
     &test_rerun::RULE,
@@ -145,8 +147,9 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
 )];
 
 #[inline]
-pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
+pub fn check_module<'a>(checker: &mut Checker<'a>, module: &'a ModModule) {
     citation_outside_references::check(checker);
+    source_derived_name::check_module(checker, module);
     if checker.is_rule_enabled(&module_private_name::RULE) {
         module_private_name::check(checker);
     }
@@ -163,6 +166,9 @@ pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if checker.source_references().is_some() {
+        source_derived_name::check_stmt(checker, stmt);
+    }
     match stmt {
         Stmt::ClassDef(c) => {
             if !c.decorator_list.is_empty()
@@ -252,6 +258,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if checker.source_references().is_some() {
+        source_derived_name::check_expr(checker, expr);
+    }
     match expr {
         Expr::FString(s) if checker.is_rule_enabled(&interpolated_key::RULE) => {
             interpolated_key::check(checker, s);

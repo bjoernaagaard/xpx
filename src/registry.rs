@@ -44,6 +44,7 @@ pub enum Pack {
     Tslearn = 34,
     VennAbers = 35,
     Xgboost = 36,
+    Xpx = 37,
 }
 
 impl Serialize for Pack {
@@ -59,7 +60,7 @@ pub struct PackMeta {
     pub import_roots: &'static [&'static str],
 }
 
-const PACK_META: [PackMeta; 37] = [
+const PACK_META: [PackMeta; 38] = [
     PackMeta {
         name: "arch",
         every_file: false,
@@ -245,6 +246,11 @@ const PACK_META: [PackMeta; 37] = [
         every_file: false,
         import_roots: &["xgboost"],
     },
+    PackMeta {
+        name: "xpx",
+        every_file: true,
+        import_roots: &[],
+    },
 ];
 
 impl Pack {
@@ -286,6 +292,7 @@ impl Pack {
         Self::Tslearn,
         Self::VennAbers,
         Self::Xgboost,
+        Self::Xpx,
     ];
 
     #[must_use]
@@ -514,6 +521,11 @@ pub const PACK_FIX_SAFETY_OVERRIDES: &[&[(&str, FixSafety, &str)]] = &[
     crate::rules::xgboost::FIX_SAFETY_OVERRIDES,
 ];
 
+pub const META_RULES: &[&RuleMeta] = &[
+    &crate::suppression::UNUSED_SUPPRESSION_RULE,
+    &crate::suppression::INVALID_SUPPRESSION_RULE,
+];
+
 pub static ALL_RULES: LazyLock<Vec<&'static RuleMeta>> = LazyLock::new(|| {
     PACK_RULES
         .iter()
@@ -532,6 +544,8 @@ pub struct RuleSet {
     all_enabled: bool,
     enabled_ids: FxHashSet<&'static str>,
     enabled_packs: PackSet,
+    meta_enabled: bool,
+    ignored_meta_ids: FxHashSet<&'static str>,
 }
 
 impl Default for RuleSet {
@@ -544,6 +558,8 @@ impl Default for RuleSet {
             all_enabled: true,
             enabled_ids: FxHashSet::default(),
             enabled_packs,
+            meta_enabled: true,
+            ignored_meta_ids: FxHashSet::default(),
         }
     }
 }
@@ -582,6 +598,8 @@ impl RuleSet {
                     all_enabled: false,
                     enabled_ids: FxHashSet::default(),
                     enabled_packs: PackSet::default(),
+                    meta_enabled: false,
+                    ignored_meta_ids: FxHashSet::default(),
                 });
             }
             _ => {}
@@ -600,10 +618,29 @@ impl RuleSet {
             }
         }
 
+        let select_has_meta = select.is_some_and(|selectors| {
+            selectors
+                .iter()
+                .any(|s| META_RULES.iter().any(|rule| matches_selector(rule, s)))
+        });
+
+        let mut ignored_meta_ids = FxHashSet::default();
+        for &rule in META_RULES {
+            let selected = !select_has_meta
+                || select
+                    .is_none_or(|selectors| selectors.iter().any(|s| matches_selector(rule, s)));
+            let ignored = ignore.iter().any(|s| matches_selector(rule, s));
+            if !selected || ignored {
+                ignored_meta_ids.insert(rule.id);
+            }
+        }
+
         Ok(Self {
             all_enabled: false,
             enabled_ids,
             enabled_packs,
+            meta_enabled: true,
+            ignored_meta_ids,
         })
     }
 
@@ -621,10 +658,18 @@ impl RuleSet {
                 enabled_packs.insert(rule.pack);
             }
         }
+        let mut ignored_meta_ids = self.ignored_meta_ids.clone();
+        for &rule in META_RULES {
+            if ignore.iter().any(|s| matches_selector(rule, s)) {
+                ignored_meta_ids.insert(rule.id);
+            }
+        }
         Self {
             all_enabled: false,
             enabled_ids,
             enabled_packs,
+            meta_enabled: self.meta_enabled,
+            ignored_meta_ids,
         }
     }
 
@@ -632,6 +677,12 @@ impl RuleSet {
     #[must_use]
     pub fn is_enabled(&self, rule: &RuleMeta) -> bool {
         self.all_enabled || self.enabled_ids.contains(rule.id)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_meta_rule_enabled(&self, rule: &RuleMeta) -> bool {
+        self.meta_enabled && !self.ignored_meta_ids.contains(rule.id)
     }
 
     #[inline]
@@ -666,6 +717,9 @@ impl RuleSet {
 pub fn is_known_selector(selector: &str) -> bool {
     Pack::ALL.iter().any(|p| p.as_str() == selector)
         || all_rules()
+            .iter()
+            .any(|rule| rule.id == selector || rule.name == selector)
+        || META_RULES
             .iter()
             .any(|rule| rule.id == selector || rule.name == selector)
 }

@@ -6,13 +6,15 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ### Added
 
-- Project configuration discovery (`xpx.toml` taking precedence over `pyproject.toml` `[tool.xpx]`) with strict unknown-key rejection, `--config <PATH>`, and `--no-config` CLI flags (Refs #6).
-- Support for `select`, `ignore`, `per-file-ignores`, `[tool.xpx.rules]` per-rule/pack severity overrides, `fail-on`, `min-severity`, `unsafe-fixes`, `format`, `exclude`, `extend-exclude`, plus parsed/validated `python-version`, `python`, and `[tool.xpx.references]` keys ready for upcoming rules and type-checking (Refs #6).
+- Project configuration discovery (`xpx.toml` taking precedence over `pyproject.toml` `[tool.xpx]`) with strict unknown-key rejection, `--config <PATH>`, and `--no-config` CLI flags (#6).
+- Support for `select`, `ignore`, `per-file-ignores`, `[tool.xpx.rules]` per-rule/pack severity overrides, `fail-on`, `min-severity`, `unsafe-fixes`, `format`, `exclude`, `extend-exclude`, `python-version`, `python`, and `[tool.xpx.references]` (#6).
+- Ruff-safe inline suppressions (`# xpx: ignore[<pack>/<rule>] -- <reason>`) parsed from lexer comment tokens, with `xpx/unused-suppression` and `xpx/invalid-suppression` diagnostics and `--fix` awareness (#6).
+- Project-wide `[tool.xpx.references]` collection (`banned-words`, `surname-directory`, `title-acronym-paths`, `surname-reference-paths`, `allowed-names`, `name-paths`) and the `python/source-derived-name` rule, completing 558/558 non-workflow pure rules (#6).
 
 ### Changed
 
-- Gated `python/citation-outside-references` behind `[tool.xpx.references].citation-paths` so the rule stays disabled by default when unconfigured (Refs #6).
-- Applied standard default directory exclusions (`build`, `dist`, `venv`, `__pycache__`, `node_modules`, `site-packages`, etc.) during directory traversal when `exclude` is not explicitly overridden (Refs #6).
+- Gated `python/citation-outside-references` behind `[tool.xpx.references].citation-paths` so the rule stays disabled by default when unconfigured (#6).
+- Applied standard default directory exclusions (`build`, `dist`, `venv`, `__pycache__`, `node_modules`, `site-packages`, etc.) during directory traversal when `exclude` is not explicitly overridden (#6).
 
 ## [0.1.1] - 2026-12-28
 

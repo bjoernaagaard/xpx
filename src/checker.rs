@@ -1,22 +1,28 @@
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::path::Path;
 
 use ruff_diagnostics::Fix;
 use ruff_python_ast::token::Tokens;
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{Comprehension, Expr, ModModule, Stmt};
+use ruff_python_ast::{Comprehension, Expr, ModModule, Pattern, Stmt, TypeParam, TypeParams};
 use ruff_python_codegen::Stylist;
 use ruff_python_index::Indexer;
-use ruff_python_semantic::{BindingId, BindingKind, Imported, ScopeId, ScopeKind, SemanticModel};
+use ruff_python_semantic::{
+    BindingId, BindingKind, Imported, ScopeId, ScopeKind, SemanticModel, SemanticModelFlags,
+};
 use ruff_source_file::LineIndex;
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::config::Config;
+use crate::config::{CollectedReferences, Config};
 use crate::diagnostic::Diagnostic;
 use crate::registry::{Pack, PackSet, RuleMeta, RuleSet, Severity};
 use crate::rules;
 use crate::semantic_driver::{build_semantic_model, collect_imported_modules};
+use crate::suppression::{
+    MetaEmitContext, SuppressionContext, apply_suppressions, check_suppressions_only,
+};
 
 pub struct Checker<'a> {
     source: &'a str,
@@ -34,6 +40,10 @@ pub struct Checker<'a> {
     active_packs: PackSet,
     rule_set: &'a RuleSet,
     config: &'a Config,
+    source_references: Option<Cow<'a, CollectedReferences>>,
+    first_declaration_cache: FxHashMap<(ScopeId, &'a str), Option<TextRange>>,
+    active_type_params: Vec<(ScopeId, &'a str)>,
+    function_signature_tp_start: Option<usize>,
     loop_depth: u32,
     diagnostics: Vec<Diagnostic>,
 }
@@ -67,10 +77,16 @@ impl<'a> Checker<'a> {
         let imported_roots = collect_imported_modules(&module.body);
         let active_packs = rule_set.active_packs(&imported_roots);
         if active_packs.is_empty() {
-            return Vec::new();
+            if !source.contains("xpx:") {
+                return Vec::new();
+            }
+            return check_suppressions_only(source, tokens, path, rule_set, config);
         }
 
-        let build = build_semantic_model(module, path);
+        let mut build = build_semantic_model(module, path);
+        if module_has_future_annotations(&module.body) {
+            build.semantic.flags |= SemanticModelFlags::FUTURE_ANNOTATIONS;
+        }
         let mut checker = Self {
             source,
             tokens,
@@ -87,18 +103,105 @@ impl<'a> Checker<'a> {
             active_packs,
             rule_set,
             config,
+            source_references: None,
+            first_declaration_cache: FxHashMap::default(),
+            active_type_params: Vec::new(),
+            function_signature_tp_start: None,
             loop_depth: 0,
             diagnostics: Vec::new(),
         };
 
         rules::check_module(&mut checker, module);
         checker.visit_body(&module.body);
+        if source.contains("xpx:") {
+            let mut diagnostics = std::mem::take(&mut checker.diagnostics);
+            let source_derived_name_active = checker.source_references.is_some();
+            let ctx = SuppressionContext {
+                meta: MetaEmitContext {
+                    source: checker.source,
+                    path: checker.path,
+                    locator: checker.locator(),
+                    rule_set: checker.rule_set,
+                    config: checker.config,
+                    source_derived_name_active,
+                },
+                tokens: checker.tokens,
+                indexer: checker.indexer(),
+            };
+            apply_suppressions(&ctx, &mut diagnostics);
+            return diagnostics;
+        }
         checker.diagnostics
     }
 
     #[must_use]
-    pub const fn config(&self) -> &Config {
+    pub const fn config(&self) -> &'a Config {
         self.config
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn source_references(&self) -> Option<&CollectedReferences> {
+        self.source_references.as_deref()
+    }
+
+    #[inline]
+    pub fn set_source_references(&mut self, refs: Cow<'a, CollectedReferences>) {
+        self.source_references = Some(refs);
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn in_function_signature(&self) -> bool {
+        self.function_signature_tp_start.is_some()
+    }
+
+    #[inline]
+    fn is_shadowed_by_current_func_type_param(&self, name: &str) -> bool {
+        self.function_signature_tp_start.is_some_and(|start| {
+            self.active_type_params[start..]
+                .iter()
+                .any(|&(_, tp_name)| tp_name == name)
+        })
+    }
+
+    /// Returns `true` if `name` is shadowed by an enclosing PEP 695 type parameter whose owner
+    /// scope is at least as close as `binding_scope` (so an inner lexical re-import inside a
+    /// generic function or class body wins over the outer type parameter, and a class-local
+    /// binding in the active class scope wins over a method/type-alias type parameter per PEP 695).
+    #[inline]
+    #[must_use]
+    pub fn is_shadowed_by_active_type_param(
+        &self,
+        name: &str,
+        binding_scope: Option<ScopeId>,
+    ) -> bool {
+        let Some(&(tp_owner_scope, _)) = self
+            .active_type_params
+            .iter()
+            .rev()
+            .find(|&&(_, tp_name)| tp_name == name)
+        else {
+            return false;
+        };
+        let Some(bound_scope) = binding_scope else {
+            return true;
+        };
+        if bound_scope == tp_owner_scope {
+            return !(self.semantic.scope_id == bound_scope
+                && matches!(self.semantic.scopes[bound_scope].kind, ScopeKind::Class(_)));
+        }
+        // Check whether `bound_scope` lies strictly inside `tp_owner_scope` along the current
+        // scope chain; if so, the inner lexical binding shadows the type parameter.
+        for ancestor in self.semantic.scopes.ancestor_ids(self.semantic.scope_id) {
+            if ancestor == bound_scope {
+                return false;
+            }
+            if ancestor == tp_owner_scope {
+                return true;
+            }
+        }
+        true
     }
 
     #[must_use]
@@ -226,52 +329,170 @@ impl<'a> Checker<'a> {
     /// imports, or loop-carried local shadowing).
     #[must_use]
     pub fn resolves_unambiguously_to_module(&self, expr: &Expr, root_module: &str) -> bool {
+        self.resolves_unambiguously_to_any_module(expr, &[root_module])
+    }
+
+    /// Returns the earliest eligible variable declaration range for `(scope_id, name)`, cached
+    /// per `(scope_id, name)` so repeated reassignments run in O(1) amortized time. Returns `None`
+    /// when the name rebinds an enclosing variable via `global`/`nonlocal`.
+    pub fn first_variable_declaration_range(
+        &mut self,
+        scope_id: ScopeId,
+        name: &'a str,
+    ) -> Option<TextRange> {
+        if let Some(&cached) = self.first_declaration_cache.get(&(scope_id, name)) {
+            return cached;
+        }
+        let scope = &self.semantic.scopes[scope_id];
+        let mut earliest: Option<TextRange> = None;
+        for bid in scope.get_all(name) {
+            let binding = self.semantic.binding(bid);
+            match binding.kind {
+                BindingKind::Global(Some(_)) | BindingKind::Nonlocal(_, _) => {
+                    earliest = None;
+                    break;
+                }
+                BindingKind::Global(None)
+                | BindingKind::Deletion
+                | BindingKind::UnboundException(_)
+                | BindingKind::Builtin => {}
+                _ => {
+                    // `Scope::get_all` iterates newest-to-oldest, so the last matching binding is earliest.
+                    earliest = Some(binding.range());
+                }
+            }
+        }
+        self.first_declaration_cache
+            .insert((scope_id, name), earliest);
+        earliest
+    }
+
+    /// Returns `true` if every binding of `expr`'s head identifier in its owning scope resolves to
+    /// an import rooted at one of `root_modules` with a consistent imported member (supporting
+    /// compatibility fallbacks such as `typing` / `typing_extensions` while rejecting competing
+    /// imports, star imports, or loop-carried local shadowing).
+    #[must_use]
+    pub fn resolves_unambiguously_to_any_module(&self, expr: &Expr, root_modules: &[&str]) -> bool {
         let Some(head) = expr_head_name(expr) else {
             return false;
         };
         let Some(bid) = self.resolve_effective_binding(head) else {
             return false;
         };
-        let owning_scope = self.semantic.binding(bid).scope;
-        if self.semantic.scopes[owning_scope].uses_star_imports()
-            || self
-                .externally_rebound
-                .contains(&(owning_scope, head.id.as_str()))
+        self.scope_bindings_tail_for_any_module(
+            self.semantic.binding(bid).scope,
+            head.id.as_str(),
+            root_modules,
+        )
+        .is_some()
+    }
+
+    /// Resolves `expr` in deferred annotation/type-alias evaluation contexts against the complete
+    /// post-pass symbol table (using `ScopeId::global()` when `use_module_globals` is true,
+    /// matching PEP 563 `typing.get_type_hints(func)`), returning:
+    /// - `Some(true)` if every binding in the resolved scope unambiguously refers to
+    ///   `<root>.<member>` with `<root>` in `root_modules` (and is not shadowed by an active PEP
+    ///   695 type parameter),
+    /// - `Some(false)` if bound to anything else (or shadowed/ambiguous),
+    /// - `None` if `expr`'s head identifier is unbound in the effective lookup scope.
+    #[must_use]
+    pub fn resolve_deferred_member_in_modules(
+        &self,
+        expr: &Expr,
+        root_modules: &[&str],
+        member: &str,
+        use_module_globals: bool,
+    ) -> Option<bool> {
+        let (head, attr_segments) = expr_head_and_attrs(expr)?;
+        let (sym_bid, from_globals) = if use_module_globals {
+            if self.is_shadowed_by_current_func_type_param(head.id.as_str()) {
+                return Some(false);
+            }
+            match self
+                .semantic
+                .lookup_symbol_in_scope(head.id.as_str(), ScopeId::global(), false)
+                .binding_id()
+            {
+                Some(bid) => (bid, true),
+                None => (
+                    self.semantic.lookup_symbol(head.id.as_str()).binding_id()?,
+                    false,
+                ),
+            }
+        } else {
+            (
+                self.semantic.lookup_symbol(head.id.as_str()).binding_id()?,
+                false,
+            )
+        };
+        let owning_scope = self.semantic.binding(sym_bid).scope;
+        if !from_globals
+            && self.is_shadowed_by_active_type_param(head.id.as_str(), Some(owning_scope))
         {
-            return false;
+            return Some(false);
         }
-        let mut expected_qname: Option<Vec<&str>> = None;
-        for candidate_id in self.semantic.scopes[owning_scope].get_all(head.id.as_str()) {
+        let Some(binding_tail) =
+            self.scope_bindings_tail_for_any_module(owning_scope, head.id.as_str(), root_modules)
+        else {
+            return Some(false);
+        };
+        let mut full_tail = binding_tail;
+        full_tail.extend(attr_segments);
+        Some(full_tail.as_slice() == [member])
+    }
+
+    /// Returns the owning scope of `expr`'s eagerly resolved head binding, if bound.
+    #[must_use]
+    pub fn eager_head_binding_scope(&self, expr: &Expr) -> Option<ScopeId> {
+        let head = expr_head_name(expr)?;
+        let bid = self.resolve_effective_binding(head)?;
+        Some(self.semantic.binding(bid).scope)
+    }
+
+    fn scope_bindings_tail_for_any_module<'b>(
+        &'b self,
+        owning_scope: ScopeId,
+        name: &str,
+        root_modules: &[&str],
+    ) -> Option<Vec<&'b str>> {
+        if self.semantic.scopes[owning_scope].uses_star_imports()
+            || self.externally_rebound.contains(&(owning_scope, name))
+        {
+            return None;
+        }
+        let mut expected_tail: Option<Vec<&'b str>> = None;
+        for candidate_id in self.semantic.scopes[owning_scope].get_all(name) {
             let b = self.semantic.binding(candidate_id);
             if matches!(b.kind, BindingKind::Annotation) {
                 continue;
             }
             if self.semantic.rebinding_scopes(candidate_id).is_some() {
-                return false;
+                return None;
             }
-            let Some(import) = b.as_any_import() else {
-                return false;
-            };
+            let import = b.as_any_import()?;
             let qname = import.qualified_name();
             let segments = qname.segments();
-            if segments.first() != Some(&root_module) {
-                return false;
+            if !segments
+                .first()
+                .is_some_and(|root| root_modules.contains(root))
+            {
+                return None;
             }
             // `import a.b` binds `a` to the top-level package `a`, matching `import a` or `import a.c`.
-            let effective = if matches!(b.kind, BindingKind::SubmoduleImport(_)) {
-                &segments[..1]
+            let tail: &[&'b str] = if matches!(b.kind, BindingKind::SubmoduleImport(_)) {
+                &[]
             } else {
-                segments
+                &segments[1..]
             };
-            if let Some(ref prev) = expected_qname {
-                if prev.as_slice() != effective {
-                    return false;
+            if let Some(ref prev) = expected_tail {
+                if prev.as_slice() != tail {
+                    return None;
                 }
             } else {
-                expected_qname = Some(effective.to_vec());
+                expected_tail = Some(tail.to_vec());
             }
         }
-        expected_qname.is_some()
+        expected_tail
     }
 
     /// Returns `true` if `expr` is a variable whose resolved binding scope binds it solely via
@@ -437,6 +658,31 @@ impl<'a> Checker<'a> {
     }
 }
 
+fn module_has_future_annotations(body: &[Stmt]) -> bool {
+    let mut stmts = body.iter();
+    if let Some(Stmt::Expr(expr_stmt)) = stmts.clone().next()
+        && expr_stmt.value.is_string_literal_expr()
+    {
+        stmts.next();
+    }
+    for stmt in stmts {
+        let Stmt::ImportFrom(import_from) = stmt else {
+            break;
+        };
+        if import_from.level != 0 || import_from.module.as_deref() != Some("__future__") {
+            break;
+        }
+        if import_from
+            .names
+            .iter()
+            .any(|alias| alias.name.as_str() == "annotations")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn expr_head_name(mut expr: &Expr) -> Option<&ruff_python_ast::ExprName> {
     while let Expr::Attribute(attr) = expr {
         expr = &attr.value;
@@ -444,6 +690,34 @@ fn expr_head_name(mut expr: &Expr) -> Option<&ruff_python_ast::ExprName> {
     match expr {
         Expr::Name(name) => Some(name),
         _ => None,
+    }
+}
+
+fn expr_head_and_attrs(mut expr: &Expr) -> Option<(&ruff_python_ast::ExprName, Vec<&str>)> {
+    let mut attrs = Vec::new();
+    while let Expr::Attribute(attr) = expr {
+        attrs.push(attr.attr.as_str());
+        expr = &attr.value;
+    }
+    let Expr::Name(name) = expr else {
+        return None;
+    };
+    attrs.reverse();
+    Some((name, attrs))
+}
+
+fn push_type_param_names<'a>(
+    owner_scope: ScopeId,
+    type_params: &'a TypeParams,
+    out: &mut Vec<(ScopeId, &'a str)>,
+) {
+    for param in &type_params.type_params {
+        let name = match param {
+            TypeParam::TypeVar(tv) => tv.name.as_str(),
+            TypeParam::TypeVarTuple(tvt) => tvt.name.as_str(),
+            TypeParam::ParamSpec(ps) => ps.name.as_str(),
+        };
+        out.push((owner_scope, name));
     }
 }
 
@@ -457,23 +731,81 @@ impl<'a> Visitor<'a> for Checker<'a> {
                 for dec in &func.decorator_list {
                     self.visit_decorator(dec);
                 }
+                let tp_len = self.active_type_params.len();
+                let prev_sig = self.function_signature_tp_start;
                 if let Some(type_params) = &func.type_params {
+                    // Visit type parameters and each parameter's annotation/default in source
+                    // order while evaluating parameter defaults outside the function's PEP 695
+                    // type-parameter scope.
+                    push_type_param_names(
+                        self.semantic.scope_id,
+                        type_params,
+                        &mut self.active_type_params,
+                    );
+                    let prev_flags = self.semantic.flags;
+                    self.semantic.flags |= SemanticModelFlags::DEFERRED_TYPE_ALIAS;
                     self.visit_type_params(type_params);
+                    self.semantic.flags = prev_flags;
+                    self.function_signature_tp_start = Some(tp_len);
+                    for param in &func.parameters {
+                        if let Some(annotation) = param.annotation() {
+                            self.visit_annotation(annotation);
+                        }
+                        if let Some(default) = param.default() {
+                            let func_tps = self.active_type_params.split_off(tp_len);
+                            self.function_signature_tp_start = prev_sig;
+                            self.visit_expr(default);
+                            self.active_type_params.extend(func_tps);
+                            self.function_signature_tp_start = Some(tp_len);
+                        }
+                    }
+                } else {
+                    self.function_signature_tp_start = Some(tp_len);
+                    self.visit_parameters(&func.parameters);
                 }
-                self.visit_parameters(&func.parameters);
                 if let Some(returns) = &func.returns {
                     self.visit_annotation(returns);
                 }
+                self.function_signature_tp_start = prev_sig;
                 self.visit_in_scope(func.range(), true, |checker| {
                     checker.visit_body(&func.body);
                 });
+                self.active_type_params.truncate(tp_len);
+            }
+            Stmt::TypeAlias(alias) => {
+                let tp_len = self.active_type_params.len();
+                let prev_flags = self.semantic.flags;
+                if let Some(type_params) = &alias.type_params {
+                    push_type_param_names(
+                        self.semantic.scope_id,
+                        type_params,
+                        &mut self.active_type_params,
+                    );
+                    self.semantic.flags |= SemanticModelFlags::DEFERRED_TYPE_ALIAS;
+                    self.visit_type_params(type_params);
+                    self.semantic.flags = prev_flags;
+                }
+                self.visit_expr(&alias.name);
+                self.semantic.flags |= SemanticModelFlags::DEFERRED_TYPE_ALIAS;
+                self.visit_expr(&alias.value);
+                self.semantic.flags = prev_flags;
+                self.active_type_params.truncate(tp_len);
             }
             Stmt::ClassDef(cls) => {
                 for dec in &cls.decorator_list {
                     self.visit_decorator(dec);
                 }
+                let tp_len = self.active_type_params.len();
                 if let Some(type_params) = &cls.type_params {
+                    push_type_param_names(
+                        self.semantic.scope_id,
+                        type_params,
+                        &mut self.active_type_params,
+                    );
+                    let prev_flags = self.semantic.flags;
+                    self.semantic.flags |= SemanticModelFlags::DEFERRED_TYPE_ALIAS;
                     self.visit_type_params(type_params);
+                    self.semantic.flags = prev_flags;
                 }
                 if let Some(args) = &cls.arguments {
                     self.visit_arguments(args);
@@ -481,6 +813,7 @@ impl<'a> Visitor<'a> for Checker<'a> {
                 self.visit_in_scope(cls.range(), true, |checker| {
                     checker.visit_body(&cls.body);
                 });
+                self.active_type_params.truncate(tp_len);
             }
             Stmt::For(for_stmt) => {
                 self.visit_expr(&for_stmt.iter);
@@ -501,6 +834,20 @@ impl<'a> Visitor<'a> for Checker<'a> {
         }
 
         self.semantic.pop_node();
+    }
+
+    fn visit_annotation(&mut self, expr: &'a Expr) {
+        let prev = self.semantic.flags;
+        self.semantic.flags |= SemanticModelFlags::ANNOTATION;
+        self.visit_expr(expr);
+        self.semantic.flags = prev;
+    }
+
+    fn visit_pattern(&mut self, pattern: &'a Pattern) {
+        if self.source_references.is_some() {
+            rules::python::source_derived_name::check_pattern(self, pattern);
+        }
+        visitor::walk_pattern(self, pattern);
     }
 
     fn visit_expr(&mut self, expr: &'a Expr) {

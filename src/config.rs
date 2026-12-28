@@ -5,16 +5,22 @@ use std::fs;
 use std::io::ErrorKind;
 use std::marker::PhantomData;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use ruff_python_ast::PythonVersion;
+use ruff_python_ast::{ModModule, PythonVersion};
+use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use serde::de::{self, MapAccess, Visitor, value::MapAccessDeserializer};
 
 use crate::diagnostic::OutputFormat;
+pub use crate::references::CollectedReferences;
+use crate::references::{
+    CollectionMode, ReferenceExtractFlags, collect_references_with_sources,
+    collect_references_with_sources_map, normalize_banned_word, reference_python_files_map,
+};
 use crate::registry::{RuleMeta, RuleSet, Severity, is_known_selector};
 
 /// Default directory and artifact patterns excluded during directory traversal when `exclude` is
@@ -208,12 +214,16 @@ struct ResolvedReferencePath {
     canonical: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct CompiledMatchers {
     per_file_ignores: Vec<CompiledPerFileIgnore>,
     excludes: Vec<CompiledExcludeEntry>,
     citation_paths: Vec<ResolvedReferencePath>,
+    name_paths: Vec<ResolvedReferencePath>,
+    title_acronym_paths: Vec<ResolvedReferencePath>,
+    surname_reference_paths: Vec<ResolvedReferencePath>,
     canonical_project_root: Option<PathBuf>,
+    collected_references: OnceLock<CollectedReferences>,
 }
 
 /// Validated project configuration loaded from `xpx.toml`, `pyproject.toml`, or defaults.
@@ -278,7 +288,11 @@ impl Config {
                 per_file_ignores: Vec::new(),
                 excludes,
                 citation_paths: Vec::new(),
+                name_paths: Vec::new(),
+                title_acronym_paths: Vec::new(),
+                surname_reference_paths: Vec::new(),
                 canonical_project_root,
+                collected_references: OnceLock::new(),
             }),
         }
     }
@@ -290,20 +304,51 @@ impl Config {
         I: IntoIterator<Item = P>,
         P: Into<PathBuf>,
     {
+        let citation_paths: Vec<PathBuf> = paths.into_iter().map(Into::into).collect();
+        Self::with_references(
+            project_root,
+            ReferencesConfig {
+                citation_paths,
+                ..ReferencesConfig::default()
+            },
+        )
+    }
+
+    /// Construct a default configuration with explicit `[references]` settings.
+    #[must_use]
+    pub fn with_references(project_root: impl Into<PathBuf>, references: ReferencesConfig) -> Self {
         let root_buf = project_root.into();
         let mut config = Self::default_with_root(&root_buf);
-        let citation_paths: Vec<PathBuf> = paths.into_iter().map(Into::into).collect();
-        let compiled_citations = compile_reference_paths(
+        let citation_paths = compile_reference_paths(
             &config.project_root,
             config.compiled.canonical_project_root.as_deref(),
-            &citation_paths,
+            &references.citation_paths,
         );
-        config.references.citation_paths = citation_paths;
+        let name_paths = compile_reference_paths(
+            &config.project_root,
+            config.compiled.canonical_project_root.as_deref(),
+            &references.name_paths,
+        );
+        let title_acronym_paths = compile_reference_paths(
+            &config.project_root,
+            config.compiled.canonical_project_root.as_deref(),
+            &references.title_acronym_paths,
+        );
+        let surname_reference_paths = compile_reference_paths(
+            &config.project_root,
+            config.compiled.canonical_project_root.as_deref(),
+            &references.surname_reference_paths,
+        );
+        config.references = references;
         config.compiled = Arc::new(CompiledMatchers {
             per_file_ignores: Vec::new(),
             excludes: config.compiled.excludes.clone(),
-            citation_paths: compiled_citations,
+            citation_paths,
+            name_paths,
+            title_acronym_paths,
+            surname_reference_paths,
             canonical_project_root: config.compiled.canonical_project_root.clone(),
+            collected_references: OnceLock::new(),
         });
         config
     }
@@ -436,6 +481,21 @@ impl Config {
             canonical_project_root.as_deref(),
             &references.citation_paths,
         );
+        let name_paths = compile_reference_paths(
+            &project_root,
+            canonical_project_root.as_deref(),
+            &references.name_paths,
+        );
+        let title_acronym_paths = compile_reference_paths(
+            &project_root,
+            canonical_project_root.as_deref(),
+            &references.title_acronym_paths,
+        );
+        let surname_reference_paths = compile_reference_paths(
+            &project_root,
+            canonical_project_root.as_deref(),
+            &references.surname_reference_paths,
+        );
 
         let rules: BTreeMap<String, Severity> =
             raw.rules.into_iter().map(|(k, v)| (k, v.0)).collect();
@@ -460,7 +520,11 @@ impl Config {
                 per_file_ignores,
                 excludes,
                 citation_paths,
+                name_paths,
+                title_acronym_paths,
+                surname_reference_paths,
                 canonical_project_root,
+                collected_references: OnceLock::new(),
             }),
         })
     }
@@ -603,9 +667,157 @@ impl Config {
         if self.compiled.citation_paths.is_empty() {
             return false;
         }
+        self.matches_reference_paths(&self.compiled.citation_paths, path)
+    }
 
+    /// Returns `true` when `path` should be checked by `python/source-derived-name`.
+    /// When `name-paths` is empty, checks files inside `project_root` (or all files when
+    /// `project_root` is empty).
+    #[must_use]
+    pub fn matches_name_path(&self, path: &Path) -> bool {
+        if self.compiled.name_paths.is_empty() {
+            if self.project_root.as_os_str().is_empty() {
+                return true;
+            }
+            return project_relative_path(
+                &self.project_root,
+                self.compiled.canonical_project_root.as_deref(),
+                path,
+            )
+            .is_some();
+        }
+        self.matches_reference_paths(&self.compiled.name_paths, path)
+    }
+
+    /// Lazily collect and cache project-wide source words configured under `[references]`.
+    #[must_use]
+    pub fn collected_references(&self) -> &CollectedReferences {
+        self.compiled.collected_references.get_or_init(|| {
+            collect_references_with_sources(
+                &self.project_root,
+                &self.references,
+                self,
+                &FxHashMap::default(),
+            )
+        })
+    }
+
+    /// Return project-wide source words for checking `path` with an already-parsed `module`.
+    /// On-disk references are cached deterministically without mutating the shared cache:
+    /// - For an unchanged on-disk corpus file, returns the cached snapshot in O(1) without
+    ///   re-traversing `module` or cloning.
+    /// - For a modified in-memory buffer of an on-disk corpus file, replaces that file's
+    ///   contribution locally (preserving words supplied by other files or explicit config).
+    /// - For an on-disk file outside the collected corpus (including excluded/gitignored files),
+    ///   returns the cached snapshot untouched.
+    /// - For a nonexistent virtual path matching unexcluded reference paths, merges any newly
+    ///   extracted words locally without mutating the shared cache.
+    pub(crate) fn collected_references_for_module<'a>(
+        &'a self,
+        path: &Path,
+        source: &str,
+        module: &ModModule,
+    ) -> Cow<'a, CollectedReferences> {
+        let base = self.collected_references();
+        if !self.has_docstring_reference_paths() {
+            return Cow::Borrowed(base);
+        }
+        let canon = crate::references::canonical_or_lexical(path);
+        if let Some(contrib) = base.file_contribution(&canon) {
+            if contrib.matches_source(source) {
+                return Cow::Borrowed(base);
+            }
+            return base
+                .with_replaced_file_module(contrib, module)
+                .map_or(Cow::Borrowed(base), Cow::Owned);
+        }
+        if path.exists() {
+            return Cow::Borrowed(base);
+        }
+        let flags = ReferenceExtractFlags {
+            acronyms: self
+                .matches_unexcluded_reference_paths(&self.compiled.title_acronym_paths, path),
+            surnames: self
+                .matches_unexcluded_reference_paths(&self.compiled.surname_reference_paths, path),
+        };
+        if !flags.acronyms && !flags.surnames {
+            return Cow::Borrowed(base);
+        }
+        base.merged_with_virtual_module(module, flags)
+            .map_or(Cow::Borrowed(base), Cow::Owned)
+    }
+
+    pub(crate) fn init_references_with_sources_map(
+        &self,
+        files_map: &BTreeMap<PathBuf, ReferenceExtractFlags>,
+        pre_read: &FxHashMap<PathBuf, &str>,
+    ) {
+        if self.is_references_initialized() {
+            return;
+        }
+        let mode = if rayon::current_thread_index().is_some() {
+            CollectionMode::Serial
+        } else {
+            CollectionMode::Parallel
+        };
+        let refs = collect_references_with_sources_map(
+            &self.project_root,
+            &self.references,
+            Some(files_map),
+            pre_read,
+            mode,
+        );
+        let _ = self.compiled.collected_references.set(refs);
+    }
+
+    #[must_use]
+    pub(crate) fn has_source_reference_config(&self) -> bool {
+        !self.references.banned_words.is_empty()
+            || self.references.surname_directory.is_some()
+            || !self.references.title_acronym_paths.is_empty()
+            || !self.references.surname_reference_paths.is_empty()
+    }
+
+    #[must_use]
+    pub(crate) fn has_docstring_reference_paths(&self) -> bool {
+        !self.references.title_acronym_paths.is_empty()
+            || !self.references.surname_reference_paths.is_empty()
+    }
+
+    #[must_use]
+    pub(crate) fn has_filesystem_reference_config(&self) -> bool {
+        self.has_docstring_reference_paths() || self.references.surname_directory.is_some()
+    }
+
+    #[must_use]
+    pub(crate) fn is_references_initialized(&self) -> bool {
+        self.compiled.collected_references.get().is_some()
+    }
+
+    #[must_use]
+    pub(crate) fn with_fresh_references(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.compiled = Arc::new(CompiledMatchers {
+            per_file_ignores: self.compiled.per_file_ignores.clone(),
+            excludes: self.compiled.excludes.clone(),
+            citation_paths: self.compiled.citation_paths.clone(),
+            name_paths: self.compiled.name_paths.clone(),
+            title_acronym_paths: self.compiled.title_acronym_paths.clone(),
+            surname_reference_paths: self.compiled.surname_reference_paths.clone(),
+            canonical_project_root: self.compiled.canonical_project_root.clone(),
+            collected_references: OnceLock::new(),
+        });
+        cloned
+    }
+
+    #[must_use]
+    pub(crate) fn reference_python_files_map(&self) -> BTreeMap<PathBuf, ReferenceExtractFlags> {
+        reference_python_files_map(&self.project_root, &self.references, self)
+    }
+
+    fn matches_reference_paths(&self, entries: &[ResolvedReferencePath], path: &Path) -> bool {
         let candidate_lexical = resolve_candidate_lexical(&self.project_root, path);
-        for entry in &self.compiled.citation_paths {
+        for entry in entries {
             if lexical_starts_with(&candidate_lexical, &entry.lexical)
                 || entry
                     .canonical
@@ -619,12 +831,43 @@ impl Config {
         let Ok(candidate_canonical) = fs::canonicalize(path) else {
             return false;
         };
-        self.compiled.citation_paths.iter().any(|entry| {
+        entries.iter().any(|entry| {
             entry
                 .canonical
                 .as_ref()
                 .is_some_and(|canon| candidate_canonical.starts_with(canon))
         })
+    }
+
+    fn matches_unexcluded_reference_paths(
+        &self,
+        entries: &[ResolvedReferencePath],
+        path: &Path,
+    ) -> bool {
+        let candidate_lexical = resolve_candidate_lexical(&self.project_root, path);
+        for entry in entries {
+            let matched_root = if lexical_starts_with(&candidate_lexical, &entry.lexical) {
+                Some(entry.lexical.as_path())
+            } else {
+                entry
+                    .canonical
+                    .as_deref()
+                    .filter(|canon| lexical_starts_with(&candidate_lexical, canon))
+            };
+            if let Some(root) = matched_root {
+                let walk_root = if root.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    root
+                };
+                if candidate_lexical == root
+                    || !self.is_excluded_entry(&candidate_lexical, walk_root, false)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Returns `true` if `path` (visited under `walk_root`) matches `exclude` or `extend-exclude`.
@@ -754,6 +997,16 @@ fn validate_nonempty_word(raw: &str, field: &str, label: &str) -> Result<String>
     Ok(raw.to_string())
 }
 
+fn validate_banned_word(raw: &str, label: &str) -> Result<String> {
+    let word = validate_nonempty_word(raw, "references.banned-words", label)?;
+    if normalize_banned_word(&word).is_empty() {
+        bail!(
+            "invalid {label}: `references.banned-words` entry `{raw}` must contain at least one alphanumeric character"
+        );
+    }
+    Ok(word)
+}
+
 fn validate_references(raw: RawReferencesConfig, label: &str) -> Result<ReferencesConfig> {
     let validate_paths = |items: Vec<String>, field: &str| -> Result<Vec<PathBuf>> {
         items
@@ -779,7 +1032,11 @@ fn validate_references(raw: RawReferencesConfig, label: &str) -> Result<Referenc
             raw.title_acronym_paths,
             "references.title-acronym-paths",
         )?,
-        banned_words: validate_words(raw.banned_words, "references.banned-words")?,
+        banned_words: raw
+            .banned_words
+            .iter()
+            .map(|item| validate_banned_word(item, label))
+            .collect::<Result<Vec<_>>>()?,
         surname_directory: raw
             .surname_directory
             .as_deref()
@@ -1049,7 +1306,7 @@ fn canonicalize_if_nonempty(path: &Path) -> Option<PathBuf> {
 /// Resolve `path` via the filesystem only through its last `..` component (preserving symlink
 /// semantics for `..` without dereferencing trailing symlinks), falling back to lexical
 /// normalization for virtual or nonexistent paths.
-fn resolve_existing_or_lexical(path: &Path) -> PathBuf {
+pub(crate) fn resolve_existing_or_lexical(path: &Path) -> PathBuf {
     let components: Vec<Component<'_>> = path.components().collect();
     let Some(last_parent_idx) = components
         .iter()
