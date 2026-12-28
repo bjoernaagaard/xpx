@@ -1411,3 +1411,58 @@ fn reused_algorithm_without_copy_forms() {
     .map(runs);
     assert_silent(rule, &silent);
 }
+
+#[test]
+fn setup_positional_termination_forms() {
+    let rule = "setup-positional-termination";
+    let imports = "\
+from pymoo.algorithms.moo.nsga2 import NSGA2
+from pymoo.termination import get_termination
+import pymoo.termination
+";
+    let set_up = |call: &str| format!("{imports}a = NSGA2(pop_size=100)\n{call}\n");
+    for (before, after) in [
+        (
+            "a.setup(problem, ('n_gen', 200), seed=1)",
+            "a.setup(problem, termination=('n_gen', 200), seed=1)",
+        ),
+        (
+            "a.setup(problem, get_termination('n_gen', 7))",
+            "a.setup(problem, termination=get_termination('n_gen', 7))",
+        ),
+        (
+            "a.setup(problem, (pymoo.termination.get_termination('n_gen', 7)),)",
+            "a.setup(problem, termination=(pymoo.termination.get_termination('n_gen', 7)),)",
+        ),
+    ] {
+        let source = set_up(before);
+        assert_eq!(spans(rule, &source), [before]);
+        let result = fix(rule, &source);
+        assert_eq!(result, set_up(after));
+        assert_silent(rule, &[result]);
+    }
+    for call in [
+        "a.setup(problem, ('n_gen', 7), True)",
+        "a.setup(problem, ('n_gen', 7), termination=t)",
+        "a.setup(problem, ('n_gen', 7), **options)",
+    ] {
+        let diagnostics = check(rule, &set_up(call));
+        assert_eq!(diagnostics.len(), 1, "{call}");
+        assert!(diagnostics[0].fix.is_none(), "{call}");
+    }
+    let mut silent = [
+        "a.setup(problem, termination=('n_gen', 7))",
+        "a.setup(problem, verbose)",
+        "a.setup(problem, (7, 'n_gen'))",
+        "a.setup(problem, ())",
+        "a.setup(*problem, ('n_gen', 7))",
+        "a.start(problem, ('n_gen', 7))",
+        "box.setup(problem, ('n_gen', 7))",
+        "a = Box()\na.setup(problem, ('n_gen', 7))",
+        "def f(a):\n    a.setup(problem, ('n_gen', 7))",
+    ]
+    .map(set_up)
+    .to_vec();
+    silent.push(set_up("a.setup(problem, ('n_gen', 7))").replace("NSGA2(pop", "Box(pop"));
+    assert_silent(rule, &silent);
+}
