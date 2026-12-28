@@ -139,3 +139,42 @@ ok6 = VennAbersCalibrator(estimator=clf, **kwargs)
     assert!(after.syntax_error.is_none());
     assert!(after.diagnostics.is_empty());
 }
+
+#[test]
+fn venn_abers_on_training_rows_covers_fit_predict_calc_and_shadowing() {
+    let source = "\
+import venn_abers
+from venn_abers import VennAbers, VennAbersCalibrator, calc_p0p1
+
+def cases(p_train, p_fit, p_cal, y_train, y_cal, p_test, other_model):
+    va = VennAbers()
+    va.fit(p_train, y_train)
+    VennAbers().fit(p_cal=p_fit, y_cal=y_train)
+    manual = VennAbersCalibrator()
+    manual.predict_proba(p_cal=p_train, y_cal=y_train, p_test=p_test)
+    manual.predict(p_cal=training_probs, y_cal=y_train, p_test=p_test)
+    calc_p0p1(p_train, y_train)
+    venn_abers.calc_p0p1(p_cal=p_trn, y_cal=y_train)
+
+    other_model.fit(p_train, y_train)
+    va.fit(p_cal, y_cal)
+    va.fit(p_train_cal, y_cal)
+    manual.predict_proba(p_cal=p_oof, y_cal=y_cal, p_test=p_test)
+    calc_p0p1(p_val, y_cal)
+
+def shadowed(p_train, y_train):
+    va = VennAbers()
+    def inner(va):
+        va.fit(p_train, y_train)
+    return inner
+";
+    let rule_set = va_rule("venn_abers/venn-abers-on-training-rows");
+    let res = xpx::check_source(source, Path::new("cal.py"), &rule_set);
+    assert!(res.syntax_error.is_none());
+    let lines: Vec<usize> = res
+        .diagnostics
+        .iter()
+        .map(|d| d.location.line.get())
+        .collect();
+    assert_eq!(lines, vec![6, 7, 9, 10, 11, 12]);
+}

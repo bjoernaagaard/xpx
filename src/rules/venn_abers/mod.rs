@@ -2,6 +2,7 @@ pub mod cross_missing_n_splits;
 pub mod inductive_missing_cal_size;
 pub mod stratify_without_shuffle;
 pub mod unseeded_calibration_split;
+pub mod venn_abers_on_training_rows;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::token::TokenKind;
@@ -16,6 +17,7 @@ pub const RULES: &[&RuleMeta] = &[
     &inductive_missing_cal_size::RULE,
     &stratify_without_shuffle::RULE,
     &unseeded_calibration_split::RULE,
+    &venn_abers_on_training_rows::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -47,6 +49,20 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 cross_missing_n_splits::check(checker, call);
                 stratify_without_shuffle::check(checker, call, name);
                 unseeded_calibration_split::check(checker, call, name);
+            }
+            "calc_p0p1" => {
+                venn_abers_on_training_rows::check_calc_p0p1(checker, call);
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if let Expr::Attribute(attr) = call.func.as_ref() {
+        match attr.attr.as_str() {
+            "fit" => venn_abers_on_training_rows::check_fit(checker, call, &attr.value),
+            "predict_proba" | "predict" => {
+                venn_abers_on_training_rows::check_predict(checker, call);
             }
             _ => {}
         }
