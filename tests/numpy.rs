@@ -1738,3 +1738,35 @@ def f(len, np):
 ";
     assert!(check(rule, clean).is_empty());
 }
+
+#[test]
+fn write_to_copy() {
+    let rule = "write-to-copy";
+    rewrite(rule, "x.astype(int)[0] = 9", "x[0] = 9");
+    rewrite(rule, "x.copy()[1] += 2", "x[1] += 2");
+    let diag_only = "import numpy as np
+x[x > 2][0] = -1
+x[[0, 1]][0] = -1
+x[[i for i in range(2)]][0] = -1
+x[~mask][0] = -1
+x[(x > 1) & (x < 4)][:] = 0
+x[np.isfinite(x)][0] += 1
+x[a.argsort()][0] = 1
+m.flatten()[0] = 1
+";
+    let diags = check(rule, diag_only);
+    assert_eq!(diags.len(), 8);
+    assert!(diags.iter().all(|d| d.fix.is_none()));
+
+    let clean = "import numpy as np
+grid[i ^ 1][1] += 1
+x[1:4][0] = 9
+m[0][m[0] > 1] = 0
+x[np.flatnonzero(x > 2)[0]] = -1
+m.ravel()[0] = 4
+df[df['a'] > 0]['b'] = 1
+y = x[x > 2][0]
+np.copy(x)[0] = 1
+";
+    assert!(check(rule, clean).is_empty());
+}

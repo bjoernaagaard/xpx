@@ -60,6 +60,7 @@ pub mod unpackbits_popcount;
 pub mod vecdot;
 pub mod weighted_quantile_method;
 pub mod where_tuple_length;
+pub mod write_to_copy;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -133,6 +134,7 @@ pub const RULES: &[&RuleMeta] = &[
     &vecdot::RULE,
     &weighted_quantile_method::RULE,
     &where_tuple_length::RULE,
+    &write_to_copy::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -312,6 +314,11 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         && checker.is_rule_enabled(&nonuniform_central_difference::RULE)
     {
         nonuniform_central_difference::check(checker, div);
+    }
+    if let Expr::Subscript(sub) = expr
+        && checker.is_rule_enabled(&write_to_copy::RULE)
+    {
+        write_to_copy::check(checker, sub);
     }
 }
 
