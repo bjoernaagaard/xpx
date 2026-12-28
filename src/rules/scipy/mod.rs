@@ -1,3 +1,4 @@
+mod deprecated_argument;
 mod deprecated_in_scipy;
 mod numpy_reexports;
 mod private_modules;
@@ -16,6 +17,7 @@ use crate::edits::ensure_import;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &deprecated_argument::RULE,
     &deprecated_in_scipy::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
@@ -41,6 +43,9 @@ pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&deprecated_argument::RULE) {
+        deprecated_argument::check(checker, call);
+    }
     if checker.is_rule_enabled(&deprecated_in_scipy::RULE) {
         deprecated_in_scipy::check_tsearch(checker, call);
     }
@@ -162,4 +167,10 @@ fn numpy_namespace(
     semantic
         .is_available("np")
         .then(|| ("np", ensure_import(checker, "numpy", Some("np"))))
+}
+
+// The spec matches only plain, single-token strings without prefixes or escapes.
+fn plain_string(expr: &Expr, expected: &str) -> bool {
+    matches!(expr, Expr::StringLiteral(s) if s.range().len().to_usize() == expected.len() + 2
+        && s.value.to_str() == expected)
 }

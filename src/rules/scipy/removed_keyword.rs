@@ -1,3 +1,4 @@
+use super::plain_string;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Arguments, Expr, ExprCall, Keyword, Number, UnaryOp};
 use ruff_text_size::Ranged;
@@ -343,12 +344,6 @@ fn drop_unused(checker: &Checker<'_>, args: &Arguments, kw: &Keyword) -> Option<
     } else {
         Some(Fix::unsafe_edit(edit))
     }
-}
-
-// The spec matches only plain, single-token strings without prefixes or escapes.
-fn plain_string(expr: &Expr, expected: &str) -> bool {
-    matches!(expr, Expr::StringLiteral(s) if s.range().len().to_usize() == expected.len() + 2
-        && s.value.to_str() == expected)
 }
 
 fn removed_initial(checker: &Checker<'_>, expr: &Expr) -> bool {

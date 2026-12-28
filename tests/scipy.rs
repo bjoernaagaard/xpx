@@ -856,3 +856,45 @@ model.tsearch(tri, p)
         marked_deprecated(source)
     );
 }
+
+fn scipy_rule(rule: &str, source: &str) -> Vec<Diagnostic> {
+    let rules =
+        RuleSet::from_selectors(&[format!("scipy/{rule}")], &[]).expect("registered SciPy rule");
+    let result = xpx::check_source(source, Path::new("sample.py"), &rules);
+    assert!(result.syntax_error.is_none(), "{source}");
+    result.diagnostics
+}
+
+#[test]
+fn deprecated_argument_forms() {
+    let source = r#"from scipy.signal import lombscargle as power
+from scipy import optimize, linalg
+power(t, y, freqs, precenter=True)
+power(t, y, freqs, precenter=False)
+power(t, y, freqs, flag)
+power(t, y - y.mean(), freqs)
+power(t, y, *args, flag)
+optimize.linprog(c, A_ub=A, b_ub=b, method="interior-point")
+optimize.linprog(c, A_ub=A, b_ub=b, method="highs")
+linalg.qr(a, lwork=n)
+"#;
+    let diagnostics = scipy_rule("deprecated-argument", source);
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|d| &source[d.range])
+            .collect::<Vec<_>>(),
+        [
+            "precenter=True",
+            "precenter=False",
+            "power(t, y, freqs, flag)",
+            "method=\"interior-point\"",
+            "lwork=n"
+        ]
+    );
+    assert_eq!(
+        apply_fixes(source, &diagnostics, false),
+        (source.replace(", precenter=False", ""), 1)
+    );
+    assert_eq!(apply_fixes(source, &diagnostics, true).1, 3);
+}
