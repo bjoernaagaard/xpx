@@ -88,6 +88,7 @@ pub mod positional_key_on_labels;
 pub mod query_string;
 pub mod range_mask;
 pub mod read_csv_converters;
+pub mod read_csv_slow_option;
 
 use std::path::{Component, Path};
 
@@ -203,6 +204,7 @@ pub const RULES: &[&RuleMeta] = &[
     &query_string::RULE,
     &range_mask::RULE,
     &read_csv_converters::RULE,
+    &read_csv_slow_option::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -431,6 +433,7 @@ fn check_pandas_function<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     object_dtype_check::check_call(checker, call);
     pickle_or_hdf_storage::check(checker, call);
     read_csv_converters::check(checker, call);
+    read_csv_slow_option::check(checker, call);
 }
 
 /// Dispatch the rules that read a single callback given to `apply` or `map`.

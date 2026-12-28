@@ -5101,3 +5101,75 @@ fn read_csv_converters() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn read_csv_slow_option() {
+    let rule = "read-csv-slow-option";
+    for (before, after) in [
+        (
+            r#"df = pd.read_csv(path, engine="python")"#,
+            "df = pd.read_csv(path)",
+        ),
+        (
+            r#"pd.read_table(engine="python", filepath_or_buffer=path)"#,
+            "pd.read_table(filepath_or_buffer=path)",
+        ),
+        (
+            "pd.read_csv(path, sep=\"\\t\", engine='python', nrows=3)",
+            "pd.read_csv(path, sep=\"\\t\", nrows=3)",
+        ),
+        (
+            r#"pd.read_csv(path, engine="python", sep=r"\s+")"#,
+            r#"pd.read_csv(path, sep=r"\s+")"#,
+        ),
+    ] {
+        assert_fix(
+            rule,
+            before,
+            after,
+            "engine=\"python\" reads the file on one thread",
+        );
+    }
+    for (line, message) in [
+        (
+            "pd.read_csv(path, low_memory=False)",
+            "low_memory=False reads the whole file",
+        ),
+        (
+            "pd.read_table(path, low_memory=False)",
+            "low_memory=False reads the whole file",
+        ),
+        (
+            "pd.read_csv(path, sep=None)",
+            "sep=None makes read_csv guess the separator",
+        ),
+        (
+            "pd.read_csv(path, delimiter=None)",
+            "sep=None makes read_csv guess the separator",
+        ),
+        (
+            "pd.read_csv(path,  # rows\n    engine=\"python\")",
+            "engine=\"python\" reads the file on one thread",
+        ),
+    ] {
+        assert_manual(rule, line);
+        assert!(
+            check(rule, &format!("{IMPORTS}{line}\n"))[0]
+                .message
+                .starts_with(message)
+        );
+    }
+    let all = "pd.read_csv(path, sep=None, engine=\"python\", low_memory=False)";
+    assert_eq!(check(rule, &format!("{IMPORTS}{all}\n")).len(), 3);
+    for line in [
+        r#"pd.read_csv(path, engine="python", skipfooter=1)"#,
+        r#"pd.read_csv(path, engine="python", sep="::")"#,
+        r#"pd.read_csv(path, engine="python", delimiter=r"\s*,\s*")"#,
+        r#"pd.read_csv(path, engine="pyarrow")"#,
+        "pd.read_csv(path, low_memory=True)",
+        "pd.read_table(path, sep=None)",
+        r#"other.read_csv(path, engine="python")"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
