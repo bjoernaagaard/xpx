@@ -13,6 +13,7 @@ mod groups_ignored;
 mod leave_one_out_score;
 mod manual_accuracy;
 mod manual_bootstrap_loop;
+mod manual_cv_loop;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -35,8 +36,12 @@ pub const RULES: &[&RuleMeta] = &[
     &leave_one_out_score::RULE,
     &manual_accuracy::RULE,
     &manual_bootstrap_loop::RULE,
+    &manual_cv_loop::RULE,
 ];
-pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
+pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
+    "sklearn/manual-cv-loop",
+    "All variants provide only a legacy structural refactoring plan. There is no declarative edit.",
+)];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
     "sklearn/deprecated-metric-api",
     FixSafety::Unsafe,
@@ -48,6 +53,12 @@ pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if checker.is_rule_enabled(&manual_cv_loop::RULE)
+        && matches!(stmt, Stmt::For(_) | Stmt::While(_))
+    {
+        manual_cv_loop::check(checker, stmt);
+    }
+
     if checker.is_rule_enabled(&manual_bootstrap_loop::RULE)
         && let Stmt::For(loop_) = stmt
     {
@@ -351,4 +362,13 @@ fn any_arg(call: &ExprCall, mut pred: impl FnMut(&Expr) -> bool) -> bool {
 
 fn indexed_by(expr: &Expr, name: &str) -> bool {
     matches!(expr,Expr::Subscript(s) if ruff_python_ast::helpers::any_over_expr(&s.slice,|e|matches!(e,Expr::Name(n) if n.id==name)))
+}
+fn has_call(body: &[Stmt], pred: impl Fn(&ExprCall) -> bool) -> bool {
+    ruff_python_ast::helpers::any_over_body(body, |e| matches!(e,Expr::Call(c) if pred(c)))
+}
+fn evaluates(c: &ExprCall) -> bool {
+    matches!(
+        method(c),
+        Some("predict" | "predict_proba" | "decision_function" | "score")
+    )
 }

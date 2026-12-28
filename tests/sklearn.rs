@@ -522,3 +522,32 @@ for _ in range(n):
 ";
     assert_eq!(marked("manual-bootstrap-loop", source).len(), 3);
 }
+
+#[test]
+fn manual_cv_distinguishes_training_windows_sweeps_and_pruning() {
+    let source = "
+from sklearn.model_selection import cross_validate
+for tr, te in splitter.split(X, y):
+    pipe.fit(X[tr], y[tr])
+    scores.append(pipe.score(X[te], y[te]))
+for tr, te in WalkForward(expand_train=True).split(X):
+    pipe.fit(X[tr], y[tr])
+for tr, te in folds:
+    pipe.fit(X[tr], y[tr])
+    trial.report(pipe.score(X[te], y[te]), step)
+while active:
+    est.fit(df.loc[:end])
+    est.predict(test)
+for p in grid:
+    est.set_params(**p)
+    cross_validate(est, X, y)
+for p in grid:
+    cross_validate(est, X, y, scoring=p)
+";
+    let hits = marked("manual-cv-loop", source);
+    assert_eq!(hits.len(), 3);
+    assert!(hits[0].starts_with("for tr, te in splitter"));
+    assert!(hits[1].starts_with("while active"));
+    assert!(hits[2].contains("set_params"));
+    assert_eq!(fixed("manual-cv-loop", source), source);
+}
