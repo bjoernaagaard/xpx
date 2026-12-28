@@ -9,12 +9,14 @@ mod prefit_estimator_not_fitted;
 mod quantile_estimator_loss;
 mod refit_per_confidence_level;
 mod removed_in_mapie;
+mod risk_control_method;
 use ruff_python_ast::{AnyNodeRef, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &risk_control_method::RULE,
     &removed_in_mapie::RULE,
     &refit_per_confidence_level::RULE,
     &quantile_estimator_loss::RULE,
@@ -63,6 +65,15 @@ fn check_migrations<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
 }
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&risk_control_method::RULE)
+        && matches!(
+            member(checker, &call.func),
+            Some("MultiLabelClassificationController" | "SemanticSegmentationController")
+        )
+    {
+        risk_control_method::check(checker, call);
+    }
+
     if checker.in_loop() && checker.is_rule_enabled(&refit_per_confidence_level::RULE) {
         refit_per_confidence_level::check(checker, call);
     }
@@ -317,4 +328,13 @@ fn time_series<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
         };
         constructor(returned).and_then(|c| member(checker, &c.func)) == Some("TimeSeriesRegressor")
     })
+}
+
+fn string_keyword<'a>(call: &'a ExprCall, name: &str) -> Option<&'a str> {
+    Some(
+        keyword(call, name)?
+            .as_string_literal_expr()?
+            .value
+            .to_str(),
+    )
 }

@@ -298,3 +298,22 @@ cross.fit_conformalize(X, y, sample_weight=w)
     assert!(fixed.contains("conformity_score='top_k'"));
     assert!(fixed.contains("cross.fit_conformalize(X, y)"));
 }
+#[test]
+fn risk_method_and_ignored_bounds() {
+    let fixed = verify(
+        "risk-control-method",
+        "from mapie.risk_control import SemanticSegmentationController as Control
+Control(predict, risk='precision', method='crc')
+Control(predict, method='ltt', confidence_level=.8)
+Control(predict, method='crc', rcps_bound='hoeffding')
+Control(predict, method='crc', confidence_level=None)
+Control(predict, risk='precision', method='rcps')
+Control(predict, method='rcps', **kwargs)
+",
+        &[2, 3, 4, 6, 6],
+    );
+    assert!(fixed.contains(r#"risk='precision', method="ltt", confidence_level=0.9"#));
+    assert!(fixed.contains(r#"method="rcps", confidence_level=.8"#));
+    assert!(!fixed.contains("rcps_bound"));
+    assert!(fixed.contains("confidence_level=None"));
+}
