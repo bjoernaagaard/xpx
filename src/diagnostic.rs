@@ -12,7 +12,7 @@ use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_ast::{Expr, Stmt};
 use ruff_python_parser::{parse_expression, parse_module};
 use ruff_source_file::{LineColumn, LineIndex, OneIndexed};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use similar::TextDiff;
@@ -224,6 +224,32 @@ pub fn format_diagnostics_with_options(
     }
 }
 
+fn format_diff_header_path(path: &Path) -> Cow<'_, str> {
+    let raw = path.to_string_lossy();
+    if !raw.chars().any(char::is_control) {
+        return raw;
+    }
+    let mut quoted = String::with_capacity(raw.len() + 2);
+    quoted.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            c if c.is_control() => {
+                for b in c.to_string().as_bytes() {
+                    let _ = write!(quoted, "\\{b:03o}");
+                }
+            }
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    Cow::Owned(quoted)
+}
+
 #[must_use]
 pub fn format_diffs(diffs: &[FileDiff]) -> String {
     let mut out = String::new();
@@ -231,9 +257,20 @@ pub fn format_diffs(diffs: &[FileDiff]) -> String {
         if file_diff.original == file_diff.fixed {
             continue;
         }
-        let path_str = file_diff.path.display().to_string();
-        let diff = TextDiff::from_lines(&file_diff.original, &file_diff.fixed);
-        let _ = write!(out, "{}", diff.unified_diff().header(&path_str, &path_str));
+        let path_str = format_diff_header_path(&file_diff.path);
+        // Split strictly on `\n` so stray `\r` bytes inside LF files do not split diff lines into
+        // malformed patch records without `\n` terminators.
+        let old: Vec<&str> = file_diff.original.split_inclusive('\n').collect();
+        let new: Vec<&str> = file_diff.fixed.split_inclusive('\n').collect();
+        let diff = TextDiff::configure()
+            .newline_terminated(true)
+            .diff_slices(&old, &new);
+        let _ = write!(
+            out,
+            "{}",
+            diff.unified_diff()
+                .header(path_str.as_ref(), path_str.as_ref())
+        );
     }
     out
 }
@@ -403,14 +440,6 @@ fn resolve_text_range<'a, S: BuildHasher>(
     ))
 }
 
-fn resolve_github_span<'a, S: BuildHasher>(
-    diag: &'a Diagnostic,
-    sources: &HashMap<PathBuf, String, S>,
-    line_indices: &mut FxHashMap<&'a PathBuf, LineIndex>,
-) -> Option<(LineColumn, LineColumn)> {
-    resolve_text_range(&diag.path, diag.range, sources, line_indices)
-}
-
 fn write_github_diagnostic<'a, S: BuildHasher>(
     out: &mut String,
     diag: &'a Diagnostic,
@@ -426,10 +455,11 @@ fn write_github_diagnostic<'a, S: BuildHasher>(
     let _ = write!(out, "::{level} file=");
     let _ = write!(GithubEscaper::property(out), "{}", prop_path.display());
 
-    let (start_loc, end_loc) = match resolve_github_span(diag, sources, line_indices) {
-        Some((start, end)) => (start, Some(end)),
-        None => (diag.location, None),
-    };
+    let (start_loc, end_loc) =
+        match resolve_text_range(&diag.path, diag.range, sources, line_indices) {
+            Some((start, end)) => (start, Some(end)),
+            None => (diag.location, None),
+        };
     let start_line = start_loc.line.get();
     let start_col = start_loc.column.get();
 
@@ -604,6 +634,59 @@ fn format_json<S: BuildHasher>(
     json
 }
 
+fn build_patch_snippet<'a>(
+    entries: &[(usize, usize, Cow<'a, str>)],
+    source: &'a str,
+    index: &LineIndex,
+) -> Option<Snippet<'a, Patch<'a>>> {
+    let first_start = entries.first()?.0;
+    let &(last_start, last_end, _) = entries.last()?;
+    let line_count = index.line_count();
+    let start_line = index
+        .line_index(TextSize::try_from(first_start).ok()?)
+        .get()
+        .max(1);
+    // When the final edit is non-empty and ends right after a line break, resolve `end_line`
+    // from `last_end - 1` so `window` ends at `last_end` instead of pulling in the next line
+    // (avoiding a `ruff_annotate_snippets` `replaced_highlights` out-of-bounds panic when a
+    // trimmed patch collapses to an insertion at `last_end`).
+    let end_byte = if last_start < last_end
+        && source
+            .get(..last_end)
+            .is_some_and(|prefix| prefix.ends_with(['\n', '\r']))
+    {
+        last_end - 1
+    } else {
+        last_end
+    };
+    let end_line = index
+        .line_index(TextSize::try_from(end_byte).ok()?)
+        .get()
+        .min(line_count);
+    let win_start = index
+        .line_start(
+            OneIndexed::new(start_line).unwrap_or(OneIndexed::MIN),
+            source,
+        )
+        .to_usize();
+    let win_end = index
+        .line_end(OneIndexed::new(end_line).unwrap_or(OneIndexed::MIN), source)
+        .to_usize();
+    if win_start > first_start || last_end > win_end || win_end > source.len() {
+        return None;
+    }
+
+    let window = &source[win_start..win_end];
+    let patches = entries.iter().map(|(start, end, content)| {
+        Patch::new((start - win_start)..(end - win_start), content.clone())
+    });
+    Some(
+        Snippet::source(window)
+            .line_start(start_line)
+            .patches(patches),
+    )
+}
+
 fn build_fix_suggestion_group<'a>(
     fix: &'a Fix,
     source: &'a str,
@@ -615,8 +698,9 @@ fn build_fix_suggestion_group<'a>(
     }
 
     let mut coalesced: Vec<(usize, usize, Cow<'a, str>)> = Vec::with_capacity(edits.len());
+    let mut has_full_line_deletion = false;
     for edit in edits {
-        let start = edit.start().to_usize();
+        let mut start = edit.start().to_usize();
         let end = edit.end().to_usize();
         if start > end
             || end > source.len()
@@ -625,55 +709,67 @@ fn build_fix_suggestion_group<'a>(
         {
             return None;
         }
-        let content = edit.content().unwrap_or("");
-        if let Some((prev_start, prev_end, prev_content)) = coalesced.last_mut() {
+        let mut content = edit.content().unwrap_or("");
+        // Normalize full-line prefix-preserving replacements (`"a\n"` -> `"a\nb\n"`) into
+        // insertions at `end`, avoiding `annotate_snippets` trim mismatches across line breaks.
+        if start < end
+            && let Some(orig) = source.get(start..end)
+            && orig.ends_with('\n')
+            && let Some(suffix) = content.strip_prefix(orig)
+        {
+            if suffix.is_empty() {
+                continue;
+            }
+            start = end;
+            content = suffix;
+        }
+        if start < end
+            && content.is_empty()
+            && source
+                .get(start..end)
+                .is_some_and(|orig| orig.ends_with('\n'))
+        {
+            has_full_line_deletion = true;
+        }
+        if let Some((_, prev_end, prev_content)) = coalesced.last_mut() {
             if start < *prev_end {
                 return None;
             }
-            if start == end && *prev_start == start && *prev_end == start {
+            // Merge adjacent/same-offset edits so `annotate_snippets` never sees touching patches.
+            if *prev_end == start {
+                *prev_end = end;
                 prev_content.to_mut().push_str(content);
                 continue;
             }
         }
         coalesced.push((start, end, Cow::Borrowed(content)));
     }
-
-    let first_start = edits.first()?.start();
-    let last_end = edits.last()?.end();
-    let line_count = index.line_count();
-    let start_line = index.line_index(first_start).get().max(1);
-    let end_line = index.line_index(last_end).get().min(line_count);
-    let win_start = index
-        .line_start(
-            OneIndexed::new(start_line).unwrap_or(OneIndexed::MIN),
-            source,
-        )
-        .to_usize();
-    let win_end = index
-        .line_end(OneIndexed::new(end_line).unwrap_or(OneIndexed::MIN), source)
-        .to_usize();
-    if win_start > first_start.to_usize() || last_end.to_usize() > win_end || win_end > source.len()
-    {
+    if coalesced.is_empty() {
         return None;
     }
 
-    let window = &source[win_start..win_end];
-    let patches = coalesced
-        .into_iter()
-        .map(|(start, end, content)| Patch::new((start - win_start)..(end - win_start), content));
     let title = match fix.applicability() {
         Applicability::Safe => "safe autofix",
         Applicability::Unsafe => "unsafe autofix",
         Applicability::DisplayOnly => "suggested fix",
     };
 
-    Some(
-        Level::HELP.secondary_title(title).element(
-            Snippet::source(window)
-                .line_start(start_line)
-                .patches(patches),
-        ),
-    )
+    // When a multi-edit fix combines a whole-line deletion with other edits, render each edit as
+    // its own native `Snippet` element so `annotate_snippets` folding never hides the deletion.
+    if has_full_line_deletion && coalesced.len() > 1 {
+        let mut snippets = Vec::with_capacity(coalesced.len());
+        for entry in &coalesced {
+            snippets.push(build_patch_snippet(
+                std::slice::from_ref(entry),
+                source,
+                index,
+            )?);
+        }
+        return Some(Level::HELP.secondary_title(title).elements(snippets));
+    }
+
+    let snippet = build_patch_snippet(&coalesced, source, index)?;
+    Some(Level::HELP.secondary_title(title).element(snippet))
 }
 
 fn format_pretty<S: BuildHasher>(
@@ -1005,16 +1101,17 @@ fn apply_fixes_iter<'a>(
     let mut applied_fixes = 0;
     let mut applied_records: Vec<AppliedFixRecord> = Vec::new();
 
+    let required_applicability = if include_unsafe {
+        Applicability::Unsafe
+    } else {
+        Applicability::Safe
+    };
+
     for diag in diagnostics {
         let Some(fix) = &diag.fix else {
             continue;
         };
-        let allowed = match fix.applicability() {
-            Applicability::Safe => true,
-            Applicability::Unsafe => include_unsafe,
-            Applicability::DisplayOnly => false,
-        };
-        if !allowed {
+        if !fix.applies(required_applicability) {
             continue;
         }
         if let IsolationLevel::Group(group_id) = fix.isolation()
@@ -1542,5 +1639,77 @@ mod tests {
         assert_eq!(parsed[0]["fix"]["edits"][0]["content"], "");
         assert!(parsed[0]["fix"]["edits"][0].get("location").is_none());
         assert!(parsed[0]["fix"]["edits"][0].get("end_location").is_none());
+    }
+
+    #[test]
+    fn pretty_show_fixes_handles_full_line_prefix_replacement_and_multi_edit_deletion() {
+        let source = "a = 1\nb = 2\n";
+        let path = PathBuf::from("edge.py");
+        let mut summary = CheckSummary::default();
+        summary.sources.insert(path.clone(), source.to_string());
+        // Full-line replacement ending in `\n` that shares `"a = 1\n"` as prefix before EOF.
+        let edit = Edit::range_replacement(
+            "a = 1\nc = 3\n".to_string(),
+            TextRange::new(TextSize::from(0), TextSize::from(6)),
+        );
+        summary.diagnostics.push(Diagnostic {
+            rule: &RULE,
+            severity: RULE.severity,
+            path: path.clone(),
+            range: TextRange::new(TextSize::from(0), TextSize::from(5)),
+            location: LineColumn {
+                line: OneIndexed::MIN,
+                column: OneIndexed::MIN,
+            },
+            message: "prefix replacement".to_string(),
+            fix: Some(Fix::safe_edit(edit)),
+        });
+        // Multi-edit fix mixing an insertion on line 1 with a whole-line deletion on line 2.
+        summary.diagnostics.push(Diagnostic {
+            rule: &RULE,
+            severity: RULE.severity,
+            path,
+            range: TextRange::new(TextSize::from(6), TextSize::from(11)),
+            location: LineColumn {
+                line: OneIndexed::from_zero_indexed(1),
+                column: OneIndexed::MIN,
+            },
+            message: "insert and delete".to_string(),
+            fix: Some(Fix::safe_edits(
+                Edit::insertion("# head\n".to_string(), TextSize::from(0)),
+                [Edit::range_deletion(TextRange::new(
+                    TextSize::from(6),
+                    TextSize::from(12),
+                ))],
+            )),
+        });
+        let rendered = format_diagnostics_with_options(
+            &summary,
+            OutputFormat::Pretty,
+            FormatOptions {
+                styled: false,
+                show_fixes: true,
+            },
+        );
+        assert!(rendered.contains("c = 3"), "{rendered}");
+        assert!(rendered.contains("- b = 2"), "{rendered}");
+    }
+
+    #[test]
+    fn format_diffs_handles_stray_cr_and_quotes_control_char_paths() {
+        let diffs = vec![FileDiff {
+            path: PathBuf::from("bad\nname.py"),
+            original: "import typing as typing\nx = \"a\rb\"\n".to_string(),
+            fixed: "import typing\nx = \"a\rb\"\n".to_string(),
+        }];
+        let rendered = format_diffs(&diffs);
+        assert!(
+            rendered.starts_with("--- \"bad\\nname.py\"\n+++ \"bad\\nname.py\"\n"),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.contains("-import typing as typing\n+import typing\n x = \"a\rb\"\n"),
+            "{rendered:?}"
+        );
     }
 }

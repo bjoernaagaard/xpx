@@ -93,7 +93,7 @@ pub struct FixArgs {
     #[arg(long, conflicts_with = "diff")]
     pub fix: bool,
 
-    /// Preview autofixes as a unified diff without modifying files on disk
+    /// Preview autofixes as a unified diff on stdout (overrides `--format`) without modifying files on disk
     #[arg(long)]
     pub diff: bool,
 

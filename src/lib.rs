@@ -393,10 +393,11 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
     let run_options = options_with_fresh_references(options);
 
     let mut res = check_file_once(path, run_options.as_ref());
-    // If `--fix` modified this file and it contributes to project references, re-check with a
-    // fresh reference snapshot so diagnostics immediately reflect newly added `References`.
-    if options.fix
-        && options.fix_output == FixOutput::InPlace
+    // If `--fix` or `--diff` modified this file and it contributes to project references, re-check
+    // with a fresh reference snapshot (overlaid from the in-memory diff in preview mode) so
+    // diagnostics immediately reflect newly added `References`.
+    let run_fixes = options.fix || options.fix_output == FixOutput::Diff;
+    if run_fixes
         && res.fixes_applied > 0
         && res.io_error.is_none()
         && res.syntax_error.is_none()
@@ -407,7 +408,8 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
         && options.config.matches_name_path(path)
     {
         let ref_files = options.config.reference_python_files_map();
-        if ref_files.contains_key(&references::canonical_or_lexical(path)) {
+        let canon_key = references::canonical_or_lexical(path);
+        if ref_files.contains_key(&canon_key) {
             let mut refreshed = options.clone();
             refreshed.fix = false;
             refreshed.fix_output = FixOutput::InPlace;
@@ -416,11 +418,22 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
             let prev_fix_counts = std::mem::take(&mut res.fix_counts);
             let prev_max_severity = res.max_fixed_severity;
             let prev_warnings = std::mem::take(&mut res.fix_warnings);
-            res = check_file_once(path, &refreshed);
+            let prev_diff = res.diff.take();
+            res = if let Some(ref diff) = prev_diff {
+                let mut overrides = FxHashMap::default();
+                overrides.insert(canon_key, diff.fixed.as_str());
+                refreshed
+                    .config
+                    .init_references_with_sources_map(&ref_files, &overrides);
+                check_source_with_options(&diff.fixed, path, &refreshed)
+            } else {
+                check_file_once(path, &refreshed)
+            };
             res.fixes_applied = prev_applied;
             res.fix_counts = prev_fix_counts;
             res.max_fixed_severity = prev_max_severity;
             res.fix_warnings = prev_warnings;
+            res.diff = prev_diff;
         }
     }
     res
@@ -586,13 +599,12 @@ fn remap_range_after_edits(range: TextRange, applied_edits: &[Edit]) -> Option<T
 }
 
 fn is_fix_eligible(diag: &Diagnostic, unsafe_fixes: bool) -> bool {
-    diag.fix
-        .as_ref()
-        .is_some_and(|fix| match fix.applicability() {
-            ruff_diagnostics::Applicability::Safe => true,
-            ruff_diagnostics::Applicability::Unsafe => unsafe_fixes,
-            ruff_diagnostics::Applicability::DisplayOnly => false,
-        })
+    let required = if unsafe_fixes {
+        ruff_diagnostics::Applicability::Unsafe
+    } else {
+        ruff_diagnostics::Applicability::Safe
+    };
+    diag.fix.as_ref().is_some_and(|fix| fix.applies(required))
 }
 
 struct IsolatedPass {
@@ -700,6 +712,92 @@ fn isolate_valid_fixes(
     }
 }
 
+fn refresh_reference_diagnostics(
+    results: Vec<(PathBuf, FileCheckResult)>,
+    options: &CheckOptions,
+    ref_files: Option<BTreeMap<PathBuf, references::ReferenceExtractFlags>>,
+    pre_read: &FxHashMap<PathBuf, String>,
+) -> Vec<(PathBuf, FileCheckResult)> {
+    let run_fixes = options.fix || options.fix_output == FixOutput::Diff;
+    if !run_fixes
+        || !results.iter().any(|(_, res)| res.fixes_applied > 0)
+        || !options
+            .rule_set
+            .is_enabled(&crate::rules::python::source_derived_name::RULE)
+        || !options.config.has_docstring_reference_paths()
+    {
+        return results;
+    }
+
+    let ref_files = ref_files.unwrap_or_else(|| options.config.reference_python_files_map());
+    let ref_file_modified = results.iter().any(|(path, res)| {
+        res.fixes_applied > 0 && ref_files.contains_key(&references::canonical_or_lexical(path))
+    });
+    if !ref_file_modified {
+        return results;
+    }
+
+    let mut refreshed = options.clone();
+    refreshed.fix = false;
+    refreshed.fix_output = FixOutput::InPlace;
+    refreshed.config = options.config.with_fresh_references();
+
+    let is_diff = options.fix_output == FixOutput::Diff;
+    let refreshed_cache = if is_diff {
+        let mut overrides: FxHashMap<PathBuf, &str> = pre_read
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str()))
+            .collect();
+        for (path, res) in &results {
+            if let Some(ref diff) = res.diff {
+                overrides.insert(references::canonical_or_lexical(path), diff.fixed.as_str());
+            }
+        }
+        refreshed
+            .config
+            .init_references_with_sources_map(&ref_files, &overrides);
+        FxHashMap::default()
+    } else {
+        let refreshed_paths: Vec<PathBuf> = results
+            .iter()
+            .filter(|(path, prev)| {
+                prev.io_error.is_none()
+                    && prev.syntax_error.is_none()
+                    && refreshed.config.matches_name_path(path)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        let (_, cache) = precollect_overlapping_references(&refreshed_paths, &refreshed);
+        cache
+    };
+
+    results
+        .into_par_iter()
+        .map(|(path, mut prev)| {
+            if prev.io_error.is_some()
+                || prev.syntax_error.is_some()
+                || !refreshed.config.matches_name_path(&path)
+            {
+                return (path, prev);
+            }
+            let prev_diff = prev.diff.take();
+            let mut next = if let Some(ref diff) = prev_diff {
+                check_source_with_options(&diff.fixed, &path, &refreshed)
+            } else if is_diff {
+                check_path_with_cache(&path, &refreshed, pre_read)
+            } else {
+                check_path_with_cache(&path, &refreshed, &refreshed_cache)
+            };
+            next.fixes_applied = prev.fixes_applied;
+            next.fix_counts = prev.fix_counts;
+            next.max_fixed_severity = prev.max_fixed_severity;
+            next.fix_warnings = prev.fix_warnings;
+            next.diff = prev_diff;
+            (path, next)
+        })
+        .collect()
+}
+
 pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
     let (files, mut io_errors) = collect_python_files_with_config(paths, &options.config)?;
     // Scope reference collection to this run when filesystem-derived references (docstring paths
@@ -707,7 +805,7 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
     // `CheckOptions` never observe stale references.
     let run_options = options_with_fresh_references(options);
     let (ref_files, pre_read) = precollect_overlapping_references(&files, run_options.as_ref());
-    let mut results: Vec<(PathBuf, FileCheckResult)> = files
+    let results: Vec<(PathBuf, FileCheckResult)> = files
         .par_iter()
         .map(|path| {
             (
@@ -717,58 +815,11 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
         })
         .collect();
 
-    // If `--fix` modified a file under `title-acronym-paths` or `surname-reference-paths` (for
-    // example `python/citation-outside-references` adding a `References` section), refresh the
-    // cached project references and re-check `name-paths` files so the reported diagnostics reflect
-    // the post-fix workspace.
-    if options.fix
-        && options.fix_output == FixOutput::InPlace
-        && results.iter().any(|(_, res)| res.fixes_applied > 0)
-        && options
-            .rule_set
-            .is_enabled(&crate::rules::python::source_derived_name::RULE)
-        && options.config.has_docstring_reference_paths()
-    {
-        let ref_files = ref_files.unwrap_or_else(|| options.config.reference_python_files_map());
-        let ref_file_modified = results.iter().any(|(path, res)| {
-            res.fixes_applied > 0 && ref_files.contains_key(&references::canonical_or_lexical(path))
-        });
-        if ref_file_modified {
-            let mut refreshed = options.clone();
-            refreshed.fix = false;
-            refreshed.fix_output = FixOutput::InPlace;
-            refreshed.config = options.config.with_fresh_references();
-            let refreshed_paths: Vec<PathBuf> = results
-                .iter()
-                .filter(|(path, prev)| {
-                    prev.io_error.is_none()
-                        && prev.syntax_error.is_none()
-                        && refreshed.config.matches_name_path(path)
-                })
-                .map(|(path, _)| path.clone())
-                .collect();
-            let (_, refreshed_cache) =
-                precollect_overlapping_references(&refreshed_paths, &refreshed);
-            let refreshed_results: Vec<(PathBuf, FileCheckResult)> = results
-                .into_par_iter()
-                .map(|(path, prev)| {
-                    if prev.io_error.is_some()
-                        || prev.syntax_error.is_some()
-                        || !refreshed.config.matches_name_path(&path)
-                    {
-                        return (path, prev);
-                    }
-                    let mut next = check_path_with_cache(&path, &refreshed, &refreshed_cache);
-                    next.fixes_applied = prev.fixes_applied;
-                    next.fix_counts = prev.fix_counts;
-                    next.max_fixed_severity = prev.max_fixed_severity;
-                    next.fix_warnings = prev.fix_warnings;
-                    (path, next)
-                })
-                .collect();
-            results = refreshed_results;
-        }
-    }
+    // If `--fix` or `--diff` modified a file under `title-acronym-paths` or
+    // `surname-reference-paths` (for example `python/citation-outside-references` adding a
+    // `References` section), refresh the cached project references and re-check `name-paths`
+    // files so the reported diagnostics reflect the post-fix workspace.
+    let results = refresh_reference_diagnostics(results, options, ref_files, &pre_read);
 
     let mut summary = CheckSummary {
         files_checked: files.len(),
