@@ -56,6 +56,7 @@ pub mod slice_fill_loop;
 pub mod sliding_window_loop;
 pub mod stick_breaking_loop;
 pub mod unpackbits_popcount;
+pub mod vecdot;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -125,6 +126,7 @@ pub const RULES: &[&RuleMeta] = &[
     &sliding_window_loop::RULE,
     &stick_breaking_loop::RULE,
     &unpackbits_popcount::RULE,
+    &vecdot::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -382,6 +384,9 @@ fn check_numeric_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         && checker.is_rule_enabled(&unpackbits_popcount::RULE)
     {
         unpackbits_popcount::check(checker, call, name);
+    }
+    if name == "sum" && checker.is_rule_enabled(&vecdot::RULE) {
+        vecdot::check(checker, call);
     }
     if name == "log" && checker.is_rule_enabled(&log_of_det::RULE) {
         log_of_det::check(checker, call);

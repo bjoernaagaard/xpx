@@ -1474,3 +1474,26 @@ fn unpackbits_popcount() {
     assert_eq!(diagnostics.len(), 3);
     assert!(diagnostics.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn vecdot() {
+    let rule = "vecdot";
+    rewrite(
+        rule,
+        "squared_length = np.sum(points ** 2, axis=-1)",
+        "squared_length = np.vecdot(points, points)",
+    );
+    for before in [
+        "np.sum(a * b, -1)",
+        "np.sum(a.conj() * b, axis=-1)",
+        "np.sum(np.conj(a) * b, -1)",
+    ] {
+        rewrite(rule, before, "np.vecdot(a, b)");
+    }
+    rewrite(
+        rule,
+        "np.sum(np.square(grid), axis=-1)",
+        "np.vecdot(grid, grid)",
+    );
+    assert!(check(rule,"import numpy as xp\nxp.sum(f() ** 2, axis=-1)\nxp.sum(xp.square(f()), axis=-1)\nxp.sum(a**2,-1)\nxp.sum(a*b,axis=0)\nxp.sum(a*2,axis=-1)\ndef f(xp): return xp.sum(a*b,-1)").is_empty());
+}
