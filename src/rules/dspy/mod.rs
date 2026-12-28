@@ -4,6 +4,7 @@ pub mod deprecated_field_args;
 pub mod deprecated_react_v2;
 pub mod deprecated_signature_optimizer;
 pub mod deprecated_two_step_adapter;
+pub mod direct_forward_call;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
@@ -18,6 +19,7 @@ pub const RULES: &[&RuleMeta] = &[
     &deprecated_react_v2::RULE,
     &deprecated_signature_optimizer::RULE,
     &deprecated_two_step_adapter::RULE,
+    &direct_forward_call::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -32,6 +34,12 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if let Expr::Attribute(attr) = call.func.as_ref()
+        && attr.attr.as_str() == "forward"
+    {
+        direct_forward_call::check(checker, call, attr);
+    }
+
     let Some(member) = dspy_member(checker, &call.func) else {
         return;
     };
