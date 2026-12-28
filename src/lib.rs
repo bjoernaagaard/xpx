@@ -742,6 +742,15 @@ fn refresh_reference_diagnostics(
     refreshed.fix_output = FixOutput::InPlace;
     refreshed.config = options.config.with_fresh_references();
 
+    let has_name_targets = results.iter().any(|(path, prev)| {
+        prev.io_error.is_none()
+            && prev.syntax_error.is_none()
+            && refreshed.config.matches_name_path(path)
+    });
+    if !has_name_targets {
+        return results;
+    }
+
     let is_diff = options.fix_output == FixOutput::Diff;
     let refreshed_cache = if is_diff {
         let mut overrides: FxHashMap<PathBuf, &str> = pre_read

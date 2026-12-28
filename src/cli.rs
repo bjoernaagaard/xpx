@@ -138,7 +138,7 @@ pub struct CheckArgs {
     #[arg(long, value_enum)]
     pub min_severity: Option<Severity>,
 
-    /// Minimum remaining diagnostic severity that causes exit code 1 (defaults to configured `fail-on` or `--min-severity`)
+    /// Minimum remaining diagnostic or previewed `--diff` fix severity that causes exit code 1 (defaults to configured `fail-on` or `--min-severity`)
     #[arg(long, value_enum)]
     pub fail_on: Option<FailOn>,
 

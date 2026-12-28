@@ -226,7 +226,7 @@ pub fn format_diagnostics_with_options(
 
 fn format_diff_header_path(path: &Path) -> Cow<'_, str> {
     let raw = path.to_string_lossy();
-    if !raw.chars().any(char::is_control) {
+    if !raw.starts_with('"') && !raw.chars().any(char::is_control) {
         return raw;
     }
     let mut quoted = String::with_capacity(raw.len() + 2);
@@ -239,7 +239,8 @@ fn format_diff_header_path(path: &Path) -> Cow<'_, str> {
             '\r' => quoted.push_str("\\r"),
             '\t' => quoted.push_str("\\t"),
             c if c.is_control() => {
-                for b in c.to_string().as_bytes() {
+                let mut utf8 = [0u8; 4];
+                for b in c.encode_utf8(&mut utf8).as_bytes() {
                     let _ = write!(quoted, "\\{b:03o}");
                 }
             }
@@ -258,19 +259,30 @@ pub fn format_diffs(diffs: &[FileDiff]) -> String {
             continue;
         }
         let path_str = format_diff_header_path(&file_diff.path);
-        // Split strictly on `\n` so stray `\r` bytes inside LF files do not split diff lines into
-        // malformed patch records without `\n` terminators.
+        // Split strictly on `\n` and emit missing-newline markers whenever a hunk line does not
+        // end with `\n` (including bare `\r` at EOF, which `similar`'s default `Display` treats as
+        // a newline terminator and leaves without `\n`).
         let old: Vec<&str> = file_diff.original.split_inclusive('\n').collect();
         let new: Vec<&str> = file_diff.fixed.split_inclusive('\n').collect();
         let diff = TextDiff::configure()
             .newline_terminated(true)
             .diff_slices(&old, &new);
-        let _ = write!(
-            out,
-            "{}",
-            diff.unified_diff()
-                .header(path_str.as_ref(), path_str.as_ref())
-        );
+        let mut header_written = false;
+        for hunk in diff.unified_diff().iter_hunks() {
+            if !header_written {
+                let _ = writeln!(out, "--- {path_str}");
+                let _ = writeln!(out, "+++ {path_str}");
+                header_written = true;
+            }
+            let _ = writeln!(out, "{}", hunk.header());
+            for change in hunk.iter_changes() {
+                let value = change.value();
+                let _ = write!(out, "{}{value}", change.tag());
+                if !value.ends_with('\n') {
+                    out.push_str("\n\\ No newline at end of file\n");
+                }
+            }
+        }
     }
     out
 }
@@ -687,6 +699,11 @@ fn build_patch_snippet<'a>(
     )
 }
 
+fn splits_crlf(source: &str, offset: usize) -> bool {
+    let bytes = source.as_bytes();
+    offset > 0 && bytes.get(offset) == Some(&b'\n') && bytes[offset - 1] == b'\r'
+}
+
 fn build_fix_suggestion_group<'a>(
     fix: &'a Fix,
     source: &'a str,
@@ -706,6 +723,8 @@ fn build_fix_suggestion_group<'a>(
             || end > source.len()
             || !source.is_char_boundary(start)
             || !source.is_char_boundary(end)
+            || splits_crlf(source, start)
+            || splits_crlf(source, end)
         {
             return None;
         }
@@ -1696,12 +1715,19 @@ mod tests {
     }
 
     #[test]
-    fn format_diffs_handles_stray_cr_and_quotes_control_char_paths() {
-        let diffs = vec![FileDiff {
-            path: PathBuf::from("bad\nname.py"),
-            original: "import typing as typing\nx = \"a\rb\"\n".to_string(),
-            fixed: "import typing\nx = \"a\rb\"\n".to_string(),
-        }];
+    fn format_diffs_handles_stray_cr_terminal_cr_and_quotes_ambiguous_paths() {
+        let diffs = vec![
+            FileDiff {
+                path: PathBuf::from("bad\nname.py"),
+                original: "import typing as typing\nx = \"a\rb\"\n".to_string(),
+                fixed: "import typing\nx = \"a\rb\"\n".to_string(),
+            },
+            FileDiff {
+                path: PathBuf::from("\"quoted\".py"),
+                original: "import typing as typing\r".to_string(),
+                fixed: "import typing\r".to_string(),
+            },
+        ];
         let rendered = format_diffs(&diffs);
         assert!(
             rendered.starts_with("--- \"bad\\nname.py\"\n+++ \"bad\\nname.py\"\n"),
@@ -1709,6 +1735,16 @@ mod tests {
         );
         assert!(
             rendered.contains("-import typing as typing\n+import typing\n x = \"a\rb\"\n"),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.contains("--- \"\\\"quoted\\\".py\"\n+++ \"\\\"quoted\\\".py\"\n"),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.contains(
+                "-import typing as typing\r\n\\ No newline at end of file\n+import typing\r\n\\ No newline at end of file\n"
+            ),
             "{rendered:?}"
         );
     }
