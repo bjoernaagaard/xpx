@@ -2229,3 +2229,36 @@ fn epoch_from_int_cast() {
         "from pandas import Timestamp\nimport pandas as pd\nx = (s - Timestamp(\"1970-01-01\")) // pd.Timedelta(\"1s\")\n"
     );
 }
+
+#[test]
+fn filter_items() {
+    let rule = "filter-items";
+    for (before, after) in [
+        (
+            "selected = df.filter(items=output_columns)",
+            "selected = df[output_columns]",
+        ),
+        (
+            "x = (df.dropna()).filter(items=[\n    \"a\",\n    \"b\",\n]).sum()",
+            "x = (df.dropna())[[\n    \"a\",\n    \"b\",\n]].sum()",
+        ),
+    ] {
+        assert_fix(rule, before, after, "which raises on a missing name.");
+    }
+    for line in [
+        r#"df.filter(items=("a", "b"))"#,
+        r#"df.filter(items={"a", "b"})"#,
+        "names = (\"a\", \"b\")\ndf.filter(items=names)",
+        "df.filter(  # names\n    items=names)",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"df.filter(like="a")"#,
+        "df.filter(items=[0, 1], axis=0)",
+        "df.filter(names)",
+        "df.filter(**options)",
+    ] {
+        assert_clean(rule, line);
+    }
+}

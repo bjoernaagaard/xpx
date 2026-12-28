@@ -39,6 +39,7 @@ pub mod divide_by_shift;
 pub mod empty_guard;
 pub mod enumerate_map_encoding;
 pub mod epoch_from_int_cast;
+pub mod filter_items;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{any_over_body, any_over_expr, map_subscript};
@@ -101,6 +102,7 @@ pub const RULES: &[&RuleMeta] = &[
     &empty_guard::RULE,
     &enumerate_map_encoding::RULE,
     &epoch_from_int_cast::RULE,
+    &filter_items::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
     "pandas/column-loop",
@@ -209,6 +211,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             convert_then_drop_zone::check(checker, call);
             date_range_then_localize::check(checker, call);
         }
+        "filter" => filter_items::check(checker, call),
         "groupby" => date_part_key::check(checker, call),
         "to_csv" => csv_round_trip::check(checker, call),
         "to_numpy" => astype_then_to_numpy::check(checker, call),
