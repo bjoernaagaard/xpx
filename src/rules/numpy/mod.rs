@@ -10,6 +10,7 @@ pub mod axis_reduce_loop;
 pub mod builtin_on_array;
 pub mod char_module;
 pub mod clock_seed;
+pub mod compare_reductions;
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
 };
@@ -32,6 +33,7 @@ pub const RULES: &[&RuleMeta] = &[
     &builtin_on_array::RULE,
     &char_module::RULE,
     &clock_seed::RULE,
+    &compare_reductions::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -68,6 +70,11 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         && checker.is_rule_enabled(&array_truth_value::RULE)
     {
         array_truth_value::check(checker, sub);
+    }
+    if let Expr::Compare(comparison) = expr
+        && checker.is_rule_enabled(&compare_reductions::RULE)
+    {
+        compare_reductions::check(checker, comparison);
     }
 }
 

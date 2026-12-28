@@ -318,3 +318,22 @@ def f(datetime): return np.random.default_rng(datetime.now())
     assert_eq!(diagnostics.len(), 1);
     assert!(diagnostics[0].fix.is_none());
 }
+
+#[test]
+fn compare_reductions() {
+    let rule = "compare-reductions";
+    rewrite(rule, "a.all() == b.all()", "np.array_equal(a, b)");
+    rewrite(rule, "np.any(a) == np.any(b)", "np.array_equal(a, b)");
+    assert!(
+        check(
+            rule,
+            "import numpy as np\na.any() == b.all()\nnp.all(a) == b.all()\na.sum() == b.sum()"
+        )
+        .is_empty()
+    );
+    let source = "import numpy as xp\nxp.all(x) == xp.all(y)";
+    assert_eq!(
+        apply_fixes(source, &check(rule, source), true).0,
+        "import numpy as xp\nxp.array_equal(x, y)"
+    );
+}
