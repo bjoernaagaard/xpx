@@ -754,3 +754,35 @@ fn module_getattr_shim() {
         assert_eq!(marked(rule, src), [""; 0]);
     }
 }
+
+#[test]
+fn module_private_name() {
+    let rule = "module-private-name";
+    let before = "_LIMIT = 100\n\n\ndef _prices(rows):\n    return [row[\"price\"] for row in rows][:_LIMIT]\n\n\ndef total(rows):\n    return sum(_prices(rows))";
+    let after = "__all__ = [\"total\"]\n\nLIMIT = 100\n\n\ndef prices(rows):\n    return [row[\"price\"] for row in rows][:LIMIT]\n\n\ndef total(rows):\n    return sum(prices(rows))";
+    assert_eq!(marked(rule, before).len(), 2);
+    assert_eq!(marked(rule, after), [""; 0]);
+    let output = fixed(rule, before);
+    assert!(output.contains("return sum(prices(rows))"));
+    assert!(output.contains("[:LIMIT]"));
+    assert_eq!(
+        marked(
+            rule,
+            "@f\nclass _A: pass\n_a: int\n_T=t.ParamSpec('T')\n__all__=[]"
+        ),
+        ["class _A: pass", "_a: int"]
+    );
+    assert_eq!(marked(rule, "from hamilton import driver\n_x=1"), [""; 0]);
+    for src in [
+        "_class=1",
+        "_1x=1",
+        "_a=1\na=2",
+        "_x=1\ndef f(x): return _x",
+    ] {
+        assert!(
+            xpx::check_source(src, Path::new("pkg.py"), &rules(rule)).diagnostics[0]
+                .fix
+                .is_none()
+        );
+    }
+}

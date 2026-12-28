@@ -20,6 +20,7 @@ pub mod import_side_effect;
 pub mod interpolated_key;
 pub mod json_without_type;
 pub mod module_getattr_shim;
+pub mod module_private_name;
 
 use std::fmt::Write;
 
@@ -54,8 +55,13 @@ pub const RULES: &[&RuleMeta] = &[
     &interpolated_key::RULE,
     &json_without_type::RULE,
     &module_getattr_shim::RULE,
+    &module_private_name::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
+    (
+        "python/module-private-name",
+        "Both golden files contain wildcard imports. Renaming a binding could capture a wildcard export. Explicit binding rewrites are tested in tests/python.rs.",
+    ),
     (
         "python/elapsed-without-perf-counter",
         "The star import in style.py prevents proving both time references unambiguous. The two-edit fix is exercised in tests/python.rs.",
@@ -78,6 +84,9 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 #[inline]
 pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
     citation_outside_references::check(checker);
+    if checker.is_rule_enabled(&module_private_name::RULE) {
+        module_private_name::check(checker);
+    }
     if checker.is_rule_enabled(&generic_verb_name::RULE) {
         generic_verb_name::check(checker);
     }
@@ -501,5 +510,62 @@ fn deprecation_category(expr: &Expr) -> bool {
     matches!(
         leaf_name(expr),
         Some("DeprecationWarning" | "PendingDeprecationWarning")
+    )
+}
+
+fn rename_references(
+    checker: &Checker<'_>,
+    old: &str,
+    old_range: TextRange,
+    name: &str,
+    imported: Option<TextRange>,
+) -> Option<Vec<Edit>> {
+    use ruff_python_ast::token::TokenKind;
+    let sem = checker.semantic();
+
+    let scope = sem.current_scope();
+    if name.contains('.')
+        || matches!(scope.kind, ScopeKind::Class(_))
+        || !sem.is_available(name)
+        || sem.has_builtin_binding(name)
+        || sem
+            .scopes
+            .iter()
+            .any(ruff_python_semantic::Scope::uses_star_imports)
+    {
+        return None;
+    }
+    let id = scope.get(old)?;
+    let binding = sem.binding(id);
+    if binding.range() != old_range
+        || scope.get_all(old).count() != 1
+        || sem.rebinding_scopes(id).is_some()
+    {
+        return None;
+    }
+    // A reference in another scope could capture an existing binding. Refuse
+    // string annotations, exports and spellings the resolver cannot account for.
+    let mut uses = 0;
+    for token in checker.tokens() {
+        match token.kind() {
+            TokenKind::Identifier
+                if checker.slice(token) == name && Some(token.range()) != imported =>
+            {
+                return None;
+            }
+            TokenKind::Identifier if checker.slice(token) == old => uses += 1,
+            TokenKind::String if checker.slice(token).contains(old) => return None,
+            TokenKind::FStringStart | TokenKind::TStringStart => return None,
+            _ => {}
+        }
+    }
+    if uses != binding.references().count() + 1 {
+        return None;
+    }
+    Some(
+        binding
+            .references()
+            .map(|r| Edit::range_replacement(name.to_owned(), sem.reference(r).range()))
+            .collect(),
     )
 }
