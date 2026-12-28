@@ -618,9 +618,19 @@ impl RuleSet {
             }
         }
 
+        let select_has_meta = select.is_some_and(|selectors| {
+            selectors
+                .iter()
+                .any(|s| META_RULES.iter().any(|rule| matches_selector(rule, s)))
+        });
+
         let mut ignored_meta_ids = FxHashSet::default();
         for &rule in META_RULES {
-            if ignore.iter().any(|s| matches_selector(rule, s)) {
+            let selected = !select_has_meta
+                || select
+                    .is_none_or(|selectors| selectors.iter().any(|s| matches_selector(rule, s)));
+            let ignored = ignore.iter().any(|s| matches_selector(rule, s));
+            if !selected || ignored {
                 ignored_meta_ids.insert(rule.id);
             }
         }

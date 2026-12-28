@@ -10,17 +10,17 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use ignore::WalkBuilder;
-use ignore::types::TypesBuilder;
-use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
-use ruff_python_ast::{Expr, PythonVersion, Stmt};
-use ruff_python_parser::parse_module;
-use rustc_hash::FxHashSet;
+use ruff_python_ast::{ModModule, PythonVersion};
+use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use serde::de::{self, MapAccess, Visitor, value::MapAccessDeserializer};
-use unicode_normalization::UnicodeNormalization;
 
 use crate::diagnostic::OutputFormat;
+pub use crate::references::CollectedReferences;
+use crate::references::{
+    ReferenceExtractFlags, canonical_or_lexical, collect_references_with_parsed,
+    normalize_banned_word, reference_python_files_map,
+};
 use crate::registry::{RuleMeta, RuleSet, Severity, is_known_selector};
 
 /// Default directory and artifact patterns excluded during directory traversal when `exclude` is
@@ -212,66 +212,6 @@ struct CompiledExcludeEntry {
 struct ResolvedReferencePath {
     lexical: PathBuf,
     canonical: Option<PathBuf>,
-}
-
-#[derive(Debug, Default)]
-pub struct CollectedReferences {
-    source_words: FxHashSet<String>,
-    long_source_words: FxHashSet<String>,
-    max_long_word_len: usize,
-    allowed_names: FxHashSet<String>,
-}
-
-impl CollectedReferences {
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.source_words.is_empty()
-    }
-
-    #[must_use]
-    pub fn source_words(&self) -> &FxHashSet<String> {
-        &self.source_words
-    }
-
-    #[must_use]
-    pub fn matches_name(&self, raw: &str) -> bool {
-        if self.source_words.is_empty() || raw.is_empty() {
-            return false;
-        }
-        let lower_exact = raw.to_lowercase();
-        if self.allowed_names.contains(&lower_exact) {
-            return false;
-        }
-
-        let words = split_identifier_words(raw);
-        if words.is_empty() {
-            return false;
-        }
-        if words.iter().any(|word| {
-            self.source_words.contains(word) || letter_segments_match(word, &self.source_words)
-        }) {
-            return true;
-        }
-        if words.len() < 2 || self.long_source_words.is_empty() {
-            return false;
-        }
-
-        let mut joined = String::new();
-        for start in 0..words.len() {
-            joined.clear();
-            joined.push_str(&words[start]);
-            for word in &words[start + 1..] {
-                joined.push_str(word);
-                if joined.len() > self.max_long_word_len {
-                    break;
-                }
-                if joined.len() >= 6 && self.long_source_words.contains(&joined) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
 }
 
 #[derive(Debug)]
@@ -703,11 +643,20 @@ impl Config {
     }
 
     /// Returns `true` when `path` should be checked by `python/source-derived-name`.
-    /// When `name-paths` is empty, checks the entire project (returns `true`).
+    /// When `name-paths` is empty, checks files inside `project_root` (or all files when
+    /// `project_root` is empty).
     #[must_use]
     pub fn matches_name_path(&self, path: &Path) -> bool {
         if self.compiled.name_paths.is_empty() {
-            return true;
+            if self.project_root.as_os_str().is_empty() {
+                return true;
+            }
+            return project_relative_path(
+                &self.project_root,
+                self.compiled.canonical_project_root.as_deref(),
+                path,
+            )
+            .is_some();
         }
         self.matches_reference_paths(&self.compiled.name_paths, path)
     }
@@ -715,9 +664,50 @@ impl Config {
     /// Lazily collect and cache project-wide source words configured under `[references]`.
     #[must_use]
     pub fn collected_references(&self) -> &CollectedReferences {
-        self.compiled
-            .collected_references
-            .get_or_init(|| collect_references(&self.project_root, &self.references, self))
+        self.compiled.collected_references.get_or_init(|| {
+            collect_references_with_parsed(
+                &self.project_root,
+                &self.references,
+                self,
+                &FxHashMap::default(),
+            )
+        })
+    }
+
+    /// Lazily collect and cache project-wide source words, reusing an already-parsed module for
+    /// `path` when it falls under `title-acronym-paths` or `surname-reference-paths`.
+    pub(crate) fn collected_references_with_module(
+        &self,
+        path: &Path,
+        module: &ModModule,
+    ) -> &CollectedReferences {
+        self.compiled.collected_references.get_or_init(|| {
+            let mut pre_parsed = FxHashMap::default();
+            pre_parsed.insert(canonical_or_lexical(path), module);
+            collect_references_with_parsed(&self.project_root, &self.references, self, &pre_parsed)
+        })
+    }
+
+    pub(crate) fn init_references_with_parsed(&self, pre_parsed: &FxHashMap<PathBuf, &ModModule>) {
+        let _ = self.compiled.collected_references.get_or_init(|| {
+            collect_references_with_parsed(&self.project_root, &self.references, self, pre_parsed)
+        });
+    }
+
+    #[must_use]
+    pub(crate) fn has_docstring_reference_paths(&self) -> bool {
+        !self.references.title_acronym_paths.is_empty()
+            || !self.references.surname_reference_paths.is_empty()
+    }
+
+    #[must_use]
+    pub(crate) fn is_references_initialized(&self) -> bool {
+        self.compiled.collected_references.get().is_some()
+    }
+
+    #[must_use]
+    pub(crate) fn reference_python_files_map(&self) -> BTreeMap<PathBuf, ReferenceExtractFlags> {
+        reference_python_files_map(&self.project_root, &self.references, self)
     }
 
     fn matches_reference_paths(&self, entries: &[ResolvedReferencePath], path: &Path) -> bool {
@@ -871,6 +861,16 @@ fn validate_nonempty_word(raw: &str, field: &str, label: &str) -> Result<String>
     Ok(raw.to_string())
 }
 
+fn validate_banned_word(raw: &str, label: &str) -> Result<String> {
+    let word = validate_nonempty_word(raw, "references.banned-words", label)?;
+    if normalize_banned_word(&word).is_empty() {
+        bail!(
+            "invalid {label}: `references.banned-words` entry `{raw}` must contain at least one alphanumeric character"
+        );
+    }
+    Ok(word)
+}
+
 fn validate_references(raw: RawReferencesConfig, label: &str) -> Result<ReferencesConfig> {
     let validate_paths = |items: Vec<String>, field: &str| -> Result<Vec<PathBuf>> {
         items
@@ -896,7 +896,11 @@ fn validate_references(raw: RawReferencesConfig, label: &str) -> Result<Referenc
             raw.title_acronym_paths,
             "references.title-acronym-paths",
         )?,
-        banned_words: validate_words(raw.banned_words, "references.banned-words")?,
+        banned_words: raw
+            .banned_words
+            .iter()
+            .map(|item| validate_banned_word(item, label))
+            .collect::<Result<Vec<_>>>()?,
         surname_directory: raw
             .surname_directory
             .as_deref()
@@ -1166,7 +1170,7 @@ fn canonicalize_if_nonempty(path: &Path) -> Option<PathBuf> {
 /// Resolve `path` via the filesystem only through its last `..` component (preserving symlink
 /// semantics for `..` without dereferencing trailing symlinks), falling back to lexical
 /// normalization for virtual or nonexistent paths.
-fn resolve_existing_or_lexical(path: &Path) -> PathBuf {
+pub(crate) fn resolve_existing_or_lexical(path: &Path) -> PathBuf {
     let components: Vec<Component<'_>> = path.components().collect();
     let Some(last_parent_idx) = components
         .iter()
@@ -1371,565 +1375,6 @@ fn matches_exclude_entries(
         comp_idx += 1;
     }
     false
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-struct ReferenceExtractFlags {
-    acronyms: bool,
-    surnames: bool,
-}
-
-fn collect_references(
-    project_root: &Path,
-    references: &ReferencesConfig,
-    config: &Config,
-) -> CollectedReferences {
-    if references.banned_words.is_empty()
-        && references.surname_directory.is_none()
-        && references.title_acronym_paths.is_empty()
-        && references.surname_reference_paths.is_empty()
-    {
-        return CollectedReferences::default();
-    }
-
-    let allowed_names: FxHashSet<String> = references
-        .allowed_names
-        .iter()
-        .map(|name| name.trim().to_lowercase())
-        .filter(|name| !name.is_empty())
-        .collect();
-    let allowed_folded: FxHashSet<String> = references
-        .allowed_names
-        .iter()
-        .map(|name| fold_ascii_alnum(name))
-        .filter(|name| !name.is_empty())
-        .collect();
-
-    let mut source_words: FxHashSet<String> = FxHashSet::default();
-    let mut insert_word = |word: String| {
-        if !word.is_empty() && !allowed_names.contains(&word) && !allowed_folded.contains(&word) {
-            source_words.insert(word);
-        }
-    };
-
-    for raw in &references.banned_words {
-        insert_word(fold_ascii_alnum(raw));
-    }
-
-    if let Some(dir) = &references.surname_directory {
-        let resolved_dir = resolve_reference_entry_path(project_root, dir);
-        collect_surnames_from_directory(&resolved_dir, &mut insert_word);
-    }
-
-    if !references.title_acronym_paths.is_empty() || !references.surname_reference_paths.is_empty()
-    {
-        let mut files: BTreeMap<PathBuf, ReferenceExtractFlags> = BTreeMap::new();
-        for path in &references.title_acronym_paths {
-            let resolved = resolve_reference_entry_path(project_root, path);
-            for file in collect_reference_python_files(&resolved, config) {
-                files.entry(file).or_default().acronyms = true;
-            }
-        }
-        for path in &references.surname_reference_paths {
-            let resolved = resolve_reference_entry_path(project_root, path);
-            for file in collect_reference_python_files(&resolved, config) {
-                files.entry(file).or_default().surnames = true;
-            }
-        }
-        for (file, flags) in files {
-            collect_from_python_references(&file, flags, &mut insert_word);
-        }
-    }
-
-    let mut long_source_words: FxHashSet<String> = FxHashSet::default();
-    let mut max_long_word_len = 0usize;
-    for word in &source_words {
-        if word.len() >= 6 {
-            max_long_word_len = max_long_word_len.max(word.len());
-            long_source_words.insert(word.clone());
-        }
-    }
-
-    CollectedReferences {
-        source_words,
-        long_source_words,
-        max_long_word_len,
-        allowed_names,
-    }
-}
-
-fn resolve_reference_entry_path(project_root: &Path, entry: &Path) -> PathBuf {
-    let joined = if entry.is_absolute() || project_root.as_os_str().is_empty() {
-        entry.to_path_buf()
-    } else {
-        project_root.join(entry)
-    };
-    resolve_existing_or_lexical(&joined)
-}
-
-fn collect_reference_python_files(root: &Path, config: &Config) -> Vec<PathBuf> {
-    if !root.exists() {
-        return Vec::new();
-    }
-    if root.is_file() {
-        return vec![fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())];
-    }
-
-    let mut types = TypesBuilder::new();
-    types.add_defaults();
-    types.select("py");
-    let Ok(matcher) = types.build() else {
-        return Vec::new();
-    };
-
-    let walk_config = config.clone();
-    let walk_root = root.to_path_buf();
-    let mut builder = WalkBuilder::new(root);
-    builder.types(matcher);
-    builder.filter_entry(move |entry| {
-        entry.depth() == 0
-            || !walk_config.is_excluded_entry(
-                entry.path(),
-                &walk_root,
-                entry.file_type().is_some_and(|ft| ft.is_dir()),
-            )
-    });
-
-    let mut out = Vec::new();
-    for entry in builder.build().flatten() {
-        if entry.file_type().is_some_and(|ft| ft.is_file()) {
-            let path = entry.into_path();
-            out.push(fs::canonicalize(&path).unwrap_or(path));
-        }
-    }
-    out.sort();
-    out.dedup();
-    out
-}
-
-fn collect_surnames_from_directory(dir: &Path, insert: &mut impl FnMut(String)) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut names = Vec::new();
-    for entry in entries.flatten() {
-        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir()) || entry.path().is_dir();
-        if is_dir && let Some(name) = entry.file_name().to_str() {
-            names.push(name.to_owned());
-        }
-    }
-    names.sort();
-    for name in names {
-        if let Some(surname) = extract_surname_from_dir_name(&name) {
-            insert(surname);
-        }
-    }
-}
-
-fn extract_surname_from_dir_name(name: &str) -> Option<String> {
-    let mut letter_end = 0usize;
-    let mut letter_count = 0usize;
-    for (idx, ch) in name.char_indices() {
-        if ch.is_alphabetic() && ch.is_lowercase() {
-            letter_count += 1;
-            letter_end = idx + ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    if letter_count < 4 {
-        return None;
-    }
-    let bytes = &name.as_bytes()[letter_end..];
-    if bytes.len() < 4 || !bytes[..4].iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    if bytes.get(4).is_some_and(u8::is_ascii_digit) {
-        return None;
-    }
-    let folded = fold_ascii_letters(&name[..letter_end]);
-    (folded.len() >= 4).then_some(folded)
-}
-
-struct DocstringCollector<'a> {
-    docstrings: Vec<&'a str>,
-}
-
-impl<'a> DocstringCollector<'a> {
-    fn record_body(&mut self, body: &'a [Stmt]) {
-        if let Some(Stmt::Expr(expr_stmt)) = body.first()
-            && let Expr::StringLiteral(doc) = expr_stmt.value.as_ref()
-        {
-            self.docstrings.push(doc.value.to_str());
-        }
-    }
-}
-
-impl<'a> StatementVisitor<'a> for DocstringCollector<'a> {
-    fn visit_stmt(&mut self, stmt: &'a Stmt) {
-        match stmt {
-            Stmt::FunctionDef(func) => self.record_body(&func.body),
-            Stmt::ClassDef(cls) => self.record_body(&cls.body),
-            _ => {}
-        }
-        walk_stmt(self, stmt);
-    }
-}
-
-fn collect_from_python_references(
-    path: &Path,
-    flags: ReferenceExtractFlags,
-    insert: &mut impl FnMut(String),
-) {
-    let Ok(source) = fs::read_to_string(path) else {
-        return;
-    };
-    if !source.contains("References") {
-        return;
-    }
-    let Ok(parsed) = parse_module(&source) else {
-        return;
-    };
-
-    let mut collector = DocstringCollector {
-        docstrings: Vec::new(),
-    };
-    collector.record_body(&parsed.syntax().body);
-    collector.visit_body(&parsed.syntax().body);
-
-    for doc in collector.docstrings {
-        for section in extract_references_sections(doc) {
-            if flags.acronyms {
-                extract_title_acronyms(&section, insert);
-            }
-            if flags.surnames {
-                extract_reference_surnames(&section, insert);
-            }
-        }
-    }
-}
-
-fn is_section_underline(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed.len() >= 3 && (trimmed.bytes().all(|b| b == b'-') || trimmed.bytes().all(|b| b == b'='))
-}
-
-fn extract_references_sections(docstring: &str) -> Vec<Vec<&str>> {
-    let lines: Vec<&str> = docstring.lines().collect();
-    let mut sections = Vec::new();
-    let mut i = 0usize;
-    while i + 1 < lines.len() {
-        if lines[i].trim() == "References" && is_section_underline(lines[i + 1]) {
-            i += 2;
-            let start = i;
-            while i < lines.len() {
-                if !lines[i].trim().is_empty()
-                    && lines
-                        .get(i + 1)
-                        .is_some_and(|next| is_section_underline(next))
-                {
-                    break;
-                }
-                i += 1;
-            }
-            sections.push(lines[start..i].to_vec());
-        } else {
-            i += 1;
-        }
-    }
-    sections
-}
-
-fn extract_title_acronyms(lines: &[&str], insert: &mut impl FnMut(String)) {
-    let joined = lines.join(" ");
-    let mut rest = joined.as_str();
-    while let Some((open_idx, close_ch)) = find_next_open_quote(rest) {
-        let after_open = &rest[open_idx..];
-        let mut chars = after_open.chars();
-        chars.next();
-        let inside_start = chars.as_str();
-        let Some(close_idx) = inside_start.find(close_ch) else {
-            break;
-        };
-        let title = &inside_start[..close_idx];
-        if let Some(acronym) = parse_leading_title_acronym(title) {
-            insert(acronym);
-        }
-        rest = &inside_start[close_idx + close_ch.len_utf8()..];
-    }
-}
-
-fn find_next_open_quote(text: &str) -> Option<(usize, char)> {
-    text.char_indices().find_map(|(idx, ch)| match ch {
-        '"' => Some((idx, '"')),
-        '\u{201C}' => Some((idx, '\u{201D}')),
-        _ => None,
-    })
-}
-
-fn parse_leading_title_acronym(title: &str) -> Option<String> {
-    let trimmed = title.trim_start();
-    let (prefix, _) = trimmed.split_once(':')?;
-    let token = prefix.trim_end();
-    if token.is_empty()
-        || !token
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphabetic())
-        || !token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    {
-        return None;
-    }
-    let has_consecutive_upper = token
-        .as_bytes()
-        .windows(2)
-        .any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase());
-    if !has_consecutive_upper {
-        return None;
-    }
-    // Reject titlecase prefixes before hyphens such as `"Part-II:"`.
-    if token.contains('-')
-        && token.split('-').any(|seg| {
-            let b = seg.as_bytes();
-            b.len() >= 2 && b[0].is_ascii_uppercase() && b[1..].iter().all(u8::is_ascii_lowercase)
-        })
-    {
-        return None;
-    }
-    let folded = fold_ascii_alnum(token);
-    (folded.len() >= 2).then_some(folded)
-}
-
-fn extract_reference_surnames(lines: &[&str], insert: &mut impl FnMut(String)) {
-    let Some(base_indent) = lines
-        .iter()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| leading_indent(line))
-        .min()
-    else {
-        return;
-    };
-
-    for &line in lines {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let indent = leading_indent(line);
-        let has_marker = starts_with_ref_marker(trimmed);
-        if indent > base_indent && !has_marker {
-            continue;
-        }
-        if let Some(surname) = parse_first_author_surname(trimmed) {
-            insert(surname);
-        }
-    }
-}
-
-fn leading_indent(line: &str) -> usize {
-    line.bytes()
-        .take_while(|b| matches!(b, b' ' | b'\t'))
-        .count()
-}
-
-fn starts_with_ref_marker(trimmed: &str) -> bool {
-    trimmed.starts_with(".. [")
-        || trimmed.starts_with('[')
-        || trimmed.starts_with("- ")
-        || trimmed.starts_with("* ")
-}
-
-fn strip_ref_prefix(mut s: &str) -> &str {
-    if let Some(rest) = s.strip_prefix("..") {
-        s = rest.trim_start();
-    }
-    if s.starts_with('[')
-        && let Some(end) = s.find(']')
-    {
-        s = s[end + 1..].trim_start();
-    } else if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
-        s = rest.trim_start();
-    } else {
-        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
-        if digits > 0
-            && let Some(rest) = s[digits..].strip_prefix('.')
-            && rest.starts_with([' ', '\t'])
-        {
-            s = rest.trim_start();
-        }
-    }
-    s
-}
-
-fn skip_leading_initials(mut s: &str) -> &str {
-    loop {
-        let mut chars = s.chars();
-        let Some(first) = chars.next() else {
-            break;
-        };
-        if !first.is_uppercase() {
-            break;
-        }
-        let Some('.') = chars.next() else {
-            break;
-        };
-        let rest = chars.as_str();
-        if rest.starts_with([' ', '\t']) {
-            s = rest.trim_start();
-        } else {
-            break;
-        }
-    }
-    s
-}
-
-fn skip_nobiliary_particles(mut s: &str) -> &str {
-    while let Some((word, rest)) = s.split_once([' ', '\t']) {
-        let lower = word.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "de" | "del" | "della" | "der" | "di" | "du" | "la" | "le" | "van" | "von"
-        ) {
-            s = rest.trim_start();
-        } else {
-            break;
-        }
-    }
-    s
-}
-
-fn has_author_entry_continuation(after: &str) -> bool {
-    if after.starts_with(',') {
-        return true;
-    }
-    if !after.starts_with([' ', '\t']) {
-        return false;
-    }
-    let rest = after.trim_start();
-    if rest.starts_with("et al.") || rest.starts_with("and ") || rest.starts_with("& ") {
-        return true;
-    }
-    let digits = rest.strip_prefix('(').unwrap_or(rest);
-    digits.len() >= 4
-        && digits.as_bytes()[..4].iter().all(u8::is_ascii_digit)
-        && !digits.as_bytes().get(4).is_some_and(u8::is_ascii_digit)
-}
-
-fn parse_first_author_surname(line: &str) -> Option<String> {
-    let stripped = strip_ref_prefix(line);
-    let after_initials = skip_leading_initials(stripped);
-    let rest = skip_nobiliary_particles(after_initials);
-    let first_ch = rest.chars().next()?;
-    if !first_ch.is_uppercase() {
-        return None;
-    }
-    let end = rest
-        .char_indices()
-        .find(|&(_, ch)| !ch.is_alphabetic() && !matches!(ch, '-' | '\'' | '\u{2019}'))
-        .map_or(rest.len(), |(idx, _)| idx);
-    let surname = &rest[..end];
-    if matches!(
-        surname,
-        "In" | "See"
-            | "From"
-            | "For"
-            | "The"
-            | "Note"
-            | "Notes"
-            | "Table"
-            | "Figure"
-            | "Section"
-            | "Chapter"
-            | "Appendix"
-            | "Equation"
-            | "Theorem"
-            | "Lemma"
-            | "Corollary"
-            | "Copyright"
-            | "Proceedings"
-            | "Journal"
-    ) {
-        return None;
-    }
-    if !has_author_entry_continuation(&rest[end..]) {
-        return None;
-    }
-    let folded = fold_ascii_letters(surname);
-    (folded.len() >= 4).then_some(folded)
-}
-
-fn fold_ascii_letters(input: &str) -> String {
-    if input.is_ascii() {
-        input
-            .bytes()
-            .filter(u8::is_ascii_alphabetic)
-            .map(|b| b.to_ascii_lowercase() as char)
-            .collect()
-    } else {
-        input
-            .nfkd()
-            .filter(char::is_ascii_alphabetic)
-            .map(|c| c.to_ascii_lowercase())
-            .collect()
-    }
-}
-
-fn fold_ascii_alnum(input: &str) -> String {
-    if input.is_ascii() {
-        input
-            .bytes()
-            .filter(u8::is_ascii_alphanumeric)
-            .map(|b| b.to_ascii_lowercase() as char)
-            .collect()
-    } else {
-        input
-            .nfkd()
-            .filter(char::is_ascii_alphanumeric)
-            .map(|c| c.to_ascii_lowercase())
-            .collect()
-    }
-}
-
-fn split_identifier_words(raw: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    for chunk in raw.split(|c: char| !c.is_alphanumeric()) {
-        if chunk.is_empty() {
-            continue;
-        }
-        let chars: Vec<(usize, char)> = chunk.char_indices().collect();
-        let mut word_start = 0usize;
-        for idx in 1..chars.len() {
-            let prev = chars[idx - 1].1;
-            let curr = chars[idx].1;
-            let next = chars.get(idx + 1).map(|&(_, c)| c);
-            let split = (curr.is_uppercase() && (prev.is_lowercase() || prev.is_numeric()))
-                || (curr.is_uppercase()
-                    && prev.is_uppercase()
-                    && next.is_some_and(char::is_lowercase));
-            if split {
-                let folded = fold_ascii_alnum(&chunk[word_start..chars[idx].0]);
-                if !folded.is_empty() {
-                    words.push(folded);
-                }
-                word_start = chars[idx].0;
-            }
-        }
-        let folded = fold_ascii_alnum(&chunk[word_start..]);
-        if !folded.is_empty() {
-            words.push(folded);
-        }
-    }
-    words
-}
-
-fn letter_segments_match(word: &str, source_words: &FxHashSet<String>) -> bool {
-    if !word.bytes().any(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    word.split(|c: char| !c.is_ascii_alphabetic())
-        .any(|seg| !seg.is_empty() && source_words.contains(seg))
 }
 
 #[cfg(test)]
@@ -2385,54 +1830,5 @@ extend-exclude = ["generated/**", "tests/*.py", "./root_only.py"]
         );
 
         let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn reference_extractors_handle_surnames_acronyms_nfkd_and_word_splitting() {
-        assert_eq!(
-            extract_surname_from_dir_name("webel2025study").as_deref(),
-            Some("webel")
-        );
-        assert_eq!(
-            extract_surname_from_dir_name("müller2024paper").as_deref(),
-            Some("muller")
-        );
-        assert_eq!(extract_surname_from_dir_name("kim2025short"), None);
-        assert_eq!(extract_surname_from_dir_name("Webel2025Upper"), None);
-        assert_eq!(extract_surname_from_dir_name("webel20251"), None);
-
-        let mut acronyms = Vec::new();
-        extract_title_acronyms(
-            &[
-                r#"Smith (2020). "MSTL: A Seasonal-Trend"#,
-                r#"  Decomposition Algorithm.""#,
-                r#"Chen (2016). "XGBoost: A Scalable System.""#,
-                r#"Hyndman (2021). "Forecasting: Principles and Practice.""#,
-                r#"Anon (2022). "Part-II: Not an acronym.""#,
-            ],
-            &mut |w| acronyms.push(w),
-        );
-        assert_eq!(acronyms, vec!["mstl", "xgboost"]);
-
-        let mut surnames = Vec::new();
-        extract_reference_surnames(
-            &[
-                r#".. [1] Müller, A., & Lee, B. (2019). "MSTL: A model.""#,
-                "   Journal of Statistics, 10(2), 1-20.",
-                "   Decomposition Algorithm.",
-                r#"Smith (2020). "Another.""#,
-                r#"R. B. Cleveland, W. S. Cleveland (1990). "STL: ...""#,
-                r#"van der Waals, J. D. (1873). "Continuity.""#,
-                r#"Lee, K. (2020). "Short surname.""#,
-            ],
-            &mut |w| surnames.push(w),
-        );
-        assert_eq!(surnames, vec!["muller", "smith", "cleveland", "waals"]);
-
-        assert_eq!(
-            split_identifier_words("getMSTLWindow_v2"),
-            vec!["get", "mstl", "window", "v2"]
-        );
-        assert_eq!(split_identifier_words("MüllerFit"), vec!["muller", "fit"]);
     }
 }

@@ -147,9 +147,9 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
 )];
 
 #[inline]
-pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
+pub fn check_module<'a>(checker: &mut Checker<'a>, module: &'a ModModule) {
     citation_outside_references::check(checker);
-    source_derived_name::check(checker);
+    source_derived_name::check_module(checker, module);
     if checker.is_rule_enabled(&module_private_name::RULE) {
         module_private_name::check(checker);
     }
@@ -166,6 +166,9 @@ pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if checker.is_rule_enabled(&source_derived_name::RULE) {
+        source_derived_name::check_stmt(checker, stmt);
+    }
     match stmt {
         Stmt::ClassDef(c) => {
             if !c.decorator_list.is_empty()
@@ -255,6 +258,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if checker.is_rule_enabled(&source_derived_name::RULE) {
+        source_derived_name::check_expr(checker, expr);
+    }
     match expr {
         Expr::FString(s) if checker.is_rule_enabled(&interpolated_key::RULE) => {
             interpolated_key::check(checker, s);

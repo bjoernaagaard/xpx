@@ -104,7 +104,7 @@ allowed-names = ["distortion"]
 - `[tool.xpx.rules]` overrides severities per rule or pack (`<pack>/<rule>` > `<rule>` > `<pack>`), feeding into `--min-severity`, `--fail-on`, and `--fix`.
 - `exclude` replaces the default directory exclusions (`build`, `dist`, `venv`, `.venv`, `__pycache__`, `node_modules`, `site-packages`, `.tox`, `.nox`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `_build`, `buck-out`, `.eggs`, `.git`, `.hg`, `.svn`, etc.) and `extend-exclude` appends to them during directory traversal. Hidden files/directories and `.gitignore` rules are still filtered by the directory walker independently, and explicitly passed file paths or target directories are still checked.
 - `python/citation-outside-references` stays disabled by default until `[tool.xpx.references].citation-paths` lists project-relative files or directories to check.
-- `python/source-derived-name` stays disabled by default until at least one source word is collected from `banned-words`, immediate `<surname><4-digit-year>...` subdirectories of `surname-directory`, quoted title acronyms in numpydoc `References` sections under `title-acronym-paths`, or NFKD ASCII-folded first-author surnames under `surname-reference-paths`. Reference sources are collected project-wide from the config root even when checking a single file. Without `name-paths`, the rule checks all files; `allowed-names` (case-insensitive) exempts both exact identifiers/`Literal[...]` values and derived source words.
+- `python/source-derived-name` stays disabled by default until at least one source word is collected from `banned-words`, immediate `<surname><4-digit-year>...` subdirectories of `surname-directory`, quoted title acronyms in numpydoc `References` sections under `title-acronym-paths`, or NFKD ASCII-folded first-author surnames under `surname-reference-paths`. Reference sources are collected project-wide from the config root even when checking a single file. Without `name-paths`, the rule checks the project; `allowed-names` (case-insensitive) exempts both exact identifiers/`Literal[...]` values and derived source words.
 
 ### Inline Suppressions
 
@@ -115,9 +115,9 @@ df["pair"].apply(pd.Series)  # xpx: ignore[pandas/apply-pd-series] -- legacy cal
 import typing as typing  # noqa: PLC0414  # xpx: ignore[python/import-alias]
 ```
 
-- Multiple rule IDs are comma-separated inside `[...]`. Full `<pack>/<rule>` IDs are recommended; unambiguous bare rule names are also accepted, while ambiguous bare names, pack names, unknown rule IDs, and malformed directives emit `xpx/invalid-suppression` (warning).
-- Unused or duplicate suppressions for enabled rules emit `xpx/unused-suppression` (warning). Suppressions for rules disabled via `--select`, `--ignore`, or `per-file-ignores` are not reported as unused.
-- Suppressions match on a diagnostic's start or end line (including backslash continuation lines and the closing line of multiline strings) and prevent both reporting and `--fix` rewrites.
+- Multiple rule IDs are comma-separated inside `[...]`. Full `<pack>/<rule>` IDs are recommended; unambiguous bare rule names are also accepted, while ambiguous bare names, pack names, meta-rules, unknown rule IDs, and malformed or unknown `# xpx:` directives emit `xpx/invalid-suppression` (warning).
+- Unused or duplicate suppressions for active, enabled rules emit `xpx/unused-suppression` (warning). Suppressions for rules disabled via `--select`, `--ignore`, `per-file-ignores`, or inactive reference configuration are not reported as unused.
+- Suppressions match on a diagnostic's start or end line (including backslash continuation lines and the closing line of multiline strings that enclose or open on that line) and prevent both reporting and `--fix` rewrites.
 - `xpx/unused-suppression` and `xpx/invalid-suppression` can be silenced with `ignore` / `per-file-ignores` (or `xpx`) and adjusted in `[tool.xpx.rules]`.
 
 ### Exit codes

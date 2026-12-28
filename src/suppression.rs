@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::LazyLock;
 
-use ruff_python_ast::token::Tokens;
+use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_index::Indexer;
 use ruff_source_file::LineIndex;
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 
 use crate::config::Config;
 use crate::diagnostic::Diagnostic;
-use crate::registry::{FixSafety, Pack, RuleMeta, RuleSet, Severity, all_rules};
+use crate::registry::{FixSafety, META_RULES, Pack, RuleMeta, RuleSet, Severity, all_rules};
 
 pub static UNUSED_SUPPRESSION_RULE: RuleMeta = RuleMeta {
     id: "xpx/unused-suppression",
@@ -51,6 +51,7 @@ enum ResolvedRule {
     Exact(&'static RuleMeta),
     Ambiguous(Vec<&'static str>),
     PackOnly(&'static str),
+    MetaRule(&'static str),
     Unknown,
 }
 
@@ -64,6 +65,12 @@ fn resolve_rule_id(raw: &str) -> ResolvedRule {
             [only] => ResolvedRule::Exact(only),
             many => ResolvedRule::Ambiguous(many.iter().map(|r| r.id).collect()),
         };
+    }
+    if let Some(&meta) = META_RULES
+        .iter()
+        .find(|rule| rule.id == raw || rule.name == raw)
+    {
+        return ResolvedRule::MetaRule(meta.id);
     }
     if let Some(pack) = Pack::ALL.iter().find(|p| p.as_str() == raw) {
         return ResolvedRule::PackOnly(pack.as_str());
@@ -90,7 +97,7 @@ struct ParsedSuppressions {
     entries: Vec<SuppressionEntry>,
     by_line: FxHashMap<usize, Vec<usize>>,
     invalid: Vec<InvalidSuppression>,
-    multiline_strings: Vec<TextRange>,
+    multiline_string_lines: Vec<(usize, usize)>,
 }
 
 impl ParsedSuppressions {
@@ -104,10 +111,13 @@ impl ParsedSuppressions {
                 }
                 let line = locator.line_index(token.start()).get();
                 parsed.parse_comment_token(text, token.start(), line);
-            } else if token.kind() == ruff_python_ast::token::TokenKind::String
-                && token.is_triple_quoted_string()
-            {
-                parsed.multiline_strings.push(token.range());
+            } else if token.kind() == TokenKind::String && token.is_triple_quoted_string() {
+                let start_line = locator.line_index(token.start()).get();
+                let end_offset = (token.end() - TextSize::from(1)).max(token.start());
+                let end_line = locator.line_index(end_offset).get();
+                if end_line > start_line {
+                    parsed.multiline_string_lines.push((start_line, end_line));
+                }
             }
         }
         parsed
@@ -128,41 +138,57 @@ impl ParsedSuppressions {
             };
             let after_xpx = text.len() - rest_after_xpx.len();
             let kw_start = skip_hspaces(text, after_xpx);
-            let Some(after_kw_str) = text[kw_start..].strip_prefix("ignore") else {
-                cursor = after_xpx;
+            let segment_end = text[kw_start..]
+                .find('#')
+                .map_or(text.len(), |i| kw_start + i);
+            let Some(after_kw_str) = text[kw_start..segment_end].strip_prefix("ignore") else {
+                let trimmed_end = text[..segment_end].trim_end().len();
+                self.invalid.push(InvalidSuppression {
+                    range: sub_range(token_start, hash_pos, trimmed_end.max(after_xpx)),
+                    message: "Unknown `# xpx:` directive; expected `# xpx: ignore[<pack>/<rule>]`."
+                        .to_string(),
+                });
+                cursor = segment_end;
                 continue;
             };
-            let after_kw = text.len() - after_kw_str.len();
+            let after_kw = segment_end - after_kw_str.len();
             if after_kw_str
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
             {
-                cursor = after_kw;
+                let trimmed_end = text[..segment_end].trim_end().len();
+                self.invalid.push(InvalidSuppression {
+                    range: sub_range(token_start, hash_pos, trimmed_end.max(after_kw)),
+                    message: "Unknown `# xpx:` directive; expected `# xpx: ignore[<pack>/<rule>]`."
+                        .to_string(),
+                });
+                cursor = segment_end;
                 continue;
             }
 
             let bracket_pos = skip_hspaces(text, after_kw);
-            if !text[bracket_pos..].starts_with('[') {
-                let end = text[bracket_pos..]
-                    .find('#')
-                    .map_or(text.len(), |i| bracket_pos + i);
-                let trimmed_end = text[..end].trim_end().len();
+            if bracket_pos >= segment_end || !text[bracket_pos..].starts_with('[') {
+                let trimmed_end = text[..segment_end].trim_end().len();
                 self.invalid.push(InvalidSuppression {
                     range: sub_range(token_start, hash_pos, trimmed_end.max(after_kw)),
-                    message: "Malformed `# xpx: ignore` directive; expected `# xpx: ignore[<pack>/<rule>]`.".to_string(),
+                    message:
+                        "Malformed `# xpx: ignore` directive; expected `# xpx: ignore[<pack>/<rule>]`."
+                            .to_string(),
                 });
-                cursor = end;
+                cursor = segment_end;
                 continue;
             }
 
             let inner_start = bracket_pos + 1;
-            let Some(rel_close) = text[inner_start..].find(']') else {
+            let Some(rel_close) = text[inner_start..segment_end].find(']') else {
+                let trimmed_end = text[..segment_end].trim_end().len();
                 self.invalid.push(InvalidSuppression {
-                    range: sub_range(token_start, hash_pos, text.trim_end().len()),
+                    range: sub_range(token_start, hash_pos, trimmed_end.max(inner_start)),
                     message: "Unclosed `[` in `# xpx: ignore[...]` directive.".to_string(),
                 });
-                break;
+                cursor = segment_end;
+                continue;
             };
             let close_pos = inner_start + rel_close;
             let after_close = close_pos + 1;
@@ -265,10 +291,20 @@ impl ParsedSuppressions {
                     ),
                 });
             }
+            ResolvedRule::MetaRule(id) => {
+                self.invalid.push(InvalidSuppression {
+                    range,
+                    message: format!(
+                        "`{id}` cannot be suppressed inline; use `ignore` or `per-file-ignores` in configuration."
+                    ),
+                });
+            }
             ResolvedRule::Unknown => {
                 self.invalid.push(InvalidSuppression {
                     range,
-                    message: format!("Unknown rule ID `{token}` in `# xpx: ignore[...]`; use `xpx rules` to list valid rule IDs."),
+                    message: format!(
+                        "Unknown rule ID `{token}` in `# xpx: ignore[...]`; use `xpx rules` to list valid rule IDs."
+                    ),
                 });
             }
         }
@@ -313,7 +349,10 @@ impl ParsedSuppressions {
                 .config
                 .effective_severity(&UNUSED_SUPPRESSION_RULE, UNUSED_SUPPRESSION_RULE.severity);
             for entry in self.entries {
-                if entry.used || !ctx.rule_set.is_enabled(entry.target_rule) {
+                if entry.used
+                    || !ctx.rule_set.is_enabled(entry.target_rule)
+                    || !is_rule_active_for_config(entry.target_rule, ctx.path, ctx.config)
+                {
                     continue;
                 }
                 let location = ctx.locator.line_column(entry.range.start(), ctx.source);
@@ -334,54 +373,58 @@ impl ParsedSuppressions {
     }
 }
 
-struct MetaEmitContext<'a> {
-    source: &'a str,
-    path: &'a Path,
-    locator: &'a LineIndex,
-    rule_set: &'a RuleSet,
-    config: &'a Config,
+fn is_rule_active_for_config(rule: &RuleMeta, path: &Path, config: &Config) -> bool {
+    match rule.id {
+        "python/citation-outside-references" => config.matches_citation_path(path),
+        "python/source-derived-name" => {
+            config.matches_name_path(path) && !config.collected_references().is_empty()
+        }
+        _ => true,
+    }
+}
+
+pub(crate) struct MetaEmitContext<'a> {
+    pub source: &'a str,
+    pub path: &'a Path,
+    pub locator: &'a LineIndex,
+    pub rule_set: &'a RuleSet,
+    pub config: &'a Config,
 }
 
 pub(crate) struct SuppressionContext<'a> {
-    pub source: &'a str,
+    pub meta: MetaEmitContext<'a>,
     pub tokens: &'a Tokens,
-    pub path: &'a Path,
-    pub locator: &'a LineIndex,
     pub indexer: &'a Indexer,
-    pub rule_set: &'a RuleSet,
-    pub config: &'a Config,
 }
 
 /// Filter suppressed diagnostics in place and append any `xpx/invalid-suppression` or
 /// `xpx/unused-suppression` diagnostics.
 pub(crate) fn apply_suppressions(ctx: &SuppressionContext<'_>, diagnostics: &mut Vec<Diagnostic>) {
-    let mut parsed = ParsedSuppressions::from_tokens(ctx.source, ctx.tokens, ctx.locator);
+    let mut parsed = ParsedSuppressions::from_tokens(ctx.meta.source, ctx.tokens, ctx.meta.locator);
     if parsed.entries.is_empty() && parsed.invalid.is_empty() {
         return;
     }
 
-    let continuation_lines = build_continuation_line_set(ctx.indexer, ctx.locator);
-    let mut candidates = Vec::with_capacity(6);
+    let multiline_spans = build_multiline_line_spans(
+        &parsed.multiline_string_lines,
+        ctx.indexer,
+        ctx.meta.locator,
+    );
+    let continuation_lines = build_continuation_line_set(ctx.indexer, ctx.meta.locator);
+    let mut candidates = Vec::with_capacity(4);
 
     diagnostics.retain(|diag| {
         collect_candidate_lines(
             diag.range,
-            ctx,
-            &parsed.multiline_strings,
+            ctx.meta.locator,
+            &multiline_spans,
             &continuation_lines,
             &mut candidates,
         );
         !parsed.suppress_diagnostic(&candidates, diag.rule.id)
     });
 
-    let meta_ctx = MetaEmitContext {
-        source: ctx.source,
-        path: ctx.path,
-        locator: ctx.locator,
-        rule_set: ctx.rule_set,
-        config: ctx.config,
-    };
-    parsed.emit_meta_diagnostics(&meta_ctx, diagnostics);
+    parsed.emit_meta_diagnostics(&ctx.meta, diagnostics);
 }
 
 /// Validate `# xpx: ignore[...]` directives in a file where no regular packs activated.
@@ -400,15 +443,38 @@ pub(crate) fn check_suppressions_only(
     let locator = LineIndex::from_source_text(source);
     let parsed = ParsedSuppressions::from_tokens(source, tokens, &locator);
     let mut diagnostics = Vec::new();
-    let meta_ctx = MetaEmitContext {
+    let meta = MetaEmitContext {
         source,
         path,
         locator: &locator,
         rule_set,
         config,
     };
-    parsed.emit_meta_diagnostics(&meta_ctx, &mut diagnostics);
+    parsed.emit_meta_diagnostics(&meta, &mut diagnostics);
     diagnostics
+}
+
+fn build_multiline_line_spans(
+    string_lines: &[(usize, usize)],
+    indexer: &Indexer,
+    locator: &LineIndex,
+) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = string_lines.to_vec();
+    for range in indexer.interpolated_string_ranges().values() {
+        let start_line = locator.line_index(range.start()).get();
+        let end_offset = if range.is_empty() {
+            range.start()
+        } else {
+            (range.end() - TextSize::from(1)).max(range.start())
+        };
+        let end_line = locator.line_index(end_offset).get();
+        if end_line > start_line {
+            spans.push((start_line, end_line));
+        }
+    }
+    spans.sort_unstable();
+    spans.dedup();
+    spans
 }
 
 fn build_continuation_line_set(indexer: &Indexer, locator: &LineIndex) -> Vec<usize> {
@@ -422,11 +488,27 @@ fn build_continuation_line_set(indexer: &Indexer, locator: &LineIndex) -> Vec<us
     lines
 }
 
-fn resolve_continuation_line(mut line: usize, continuation_lines: &[usize]) -> usize {
-    while continuation_lines.binary_search(&line).is_ok() {
-        line += 1;
+fn resolve_line(
+    mut line: usize,
+    multiline_spans: &[(usize, usize)],
+    continuation_lines: &[usize],
+) -> usize {
+    loop {
+        if let Some(end_line) = multiline_spans
+            .iter()
+            .filter(|&&(start, end)| start <= line && line < end)
+            .map(|&(_, end)| end)
+            .max()
+        {
+            line = end_line;
+            continue;
+        }
+        if continuation_lines.binary_search(&line).is_ok() {
+            line += 1;
+            continue;
+        }
+        return line;
     }
-    line
 }
 
 fn push_unique_line(out: &mut Vec<usize>, line: usize) {
@@ -435,41 +517,19 @@ fn push_unique_line(out: &mut Vec<usize>, line: usize) {
     }
 }
 
-fn enclosing_multiline_string(
-    offset: TextSize,
-    multiline_strings: &[TextRange],
-    indexer: &Indexer,
-) -> Option<TextRange> {
-    if let Some(fstr) = indexer.interpolated_string_ranges().outermost(offset) {
-        return Some(fstr);
-    }
-    multiline_strings
-        .binary_search_by(|range| {
-            if range.contains(offset) {
-                std::cmp::Ordering::Equal
-            } else if range.end() <= offset {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Greater
-            }
-        })
-        .ok()
-        .map(|idx| multiline_strings[idx])
-}
-
 fn collect_candidate_lines(
     range: TextRange,
-    ctx: &SuppressionContext<'_>,
-    multiline_strings: &[TextRange],
+    locator: &LineIndex,
+    multiline_spans: &[(usize, usize)],
     continuation_lines: &[usize],
     out: &mut Vec<usize>,
 ) {
     out.clear();
-    let start_line = ctx.locator.line_index(range.start()).get();
+    let start_line = locator.line_index(range.start()).get();
     push_unique_line(out, start_line);
     push_unique_line(
         out,
-        resolve_continuation_line(start_line, continuation_lines),
+        resolve_line(start_line, multiline_spans, continuation_lines),
     );
 
     let end_offset = if range.is_empty() {
@@ -477,25 +537,12 @@ fn collect_candidate_lines(
     } else {
         (range.end() - TextSize::from(1)).max(range.start())
     };
-    let end_line = ctx.locator.line_index(end_offset).get();
+    let end_line = locator.line_index(end_offset).get();
     push_unique_line(out, end_line);
-    push_unique_line(out, resolve_continuation_line(end_line, continuation_lines));
-
-    if let Some(str_range) =
-        enclosing_multiline_string(range.start(), multiline_strings, ctx.indexer)
-    {
-        let str_end = if str_range.is_empty() {
-            str_range.start()
-        } else {
-            (str_range.end() - TextSize::from(1)).max(str_range.start())
-        };
-        let str_end_line = ctx.locator.line_index(str_end).get();
-        push_unique_line(out, str_end_line);
-        push_unique_line(
-            out,
-            resolve_continuation_line(str_end_line, continuation_lines),
-        );
-    }
+    push_unique_line(
+        out,
+        resolve_line(end_line, multiline_spans, continuation_lines),
+    );
 }
 
 fn skip_hspaces(text: &str, mut pos: usize) -> usize {
@@ -579,7 +626,7 @@ msg = \"# xpx: ignore[python/import-alias] # xpx: ignore[bad/rule]\"
     }
 
     #[test]
-    fn reports_unused_duplicate_unknown_ambiguous_pack_and_malformed_suppressions() {
+    fn reports_unused_duplicate_unknown_ambiguous_pack_meta_and_malformed_suppressions() {
         let src = "\
 import typing as typing  # xpx: ignore[python/import-alias, python/import-alias]
 x = 1  # xpx: ignore[python/import-alias]
@@ -590,6 +637,8 @@ a = 5  # xpx: ignore[]
 b = 6  # xpx: ignore
 c = 7  # xpx: ignore[python/import-alias
 d = 8  # xpx: ignore[python/import-alias]extra
+e = 9  # xpx: ingore[python/import-alias]
+f = 10  # xpx: ignore[xpx/unused-suppression]
 ";
         let rules =
             RuleSet::from_selectors(&["python/import-alias".to_string()], &[]).expect("valid");
@@ -640,8 +689,8 @@ d = 8  # xpx: ignore[python/import-alias]extra
                 && msg.contains("pack name")),
             "{summary:?}"
         );
-        // Lines 6-9: malformed directives.
-        for line in 6..=9 {
+        // Lines 6-10: malformed or misspelled directives.
+        for line in 6..=10 {
             assert!(
                 summary
                     .iter()
@@ -649,10 +698,28 @@ d = 8  # xpx: ignore[python/import-alias]extra
                 "expected invalid-suppression on line {line}: {summary:?}"
             );
         }
+        // Line 11: meta rule cannot be suppressed inline.
+        assert!(
+            summary.iter().any(|(l, id, msg)| *l == 11
+                && *id == "xpx/invalid-suppression"
+                && msg.contains("cannot be suppressed inline")),
+            "{summary:?}"
+        );
     }
 
     #[test]
-    fn disabled_rule_suppression_is_not_reported_unused_but_inactive_pack_is() {
+    fn malformed_directive_does_not_swallow_following_valid_directive() {
+        let src =
+            "import typing as typing  # xpx: ignore[broken  # xpx: ignore[python/import-alias]\n";
+        let rules =
+            RuleSet::from_selectors(&["python/import-alias".to_string()], &[]).expect("valid");
+        let res = crate::check_source(src, Path::new("recover.py"), &rules);
+        assert_eq!(res.diagnostics.len(), 1, "{:?}", res.diagnostics);
+        assert_eq!(res.diagnostics[0].rule.id, "xpx/invalid-suppression");
+    }
+
+    #[test]
+    fn disabled_or_unconfigured_rule_suppression_is_not_reported_unused_but_inactive_pack_is() {
         // `python/import-alias` is NOT enabled when selecting only `pandas/apply-pd-series`.
         let src = "x = 1  # xpx: ignore[python/import-alias]\n";
         let rules =
@@ -665,10 +732,22 @@ d = 8  # xpx: ignore[python/import-alias]extra
         let res2 = crate::check_source(src2, Path::new("no_import.py"), &rules);
         assert_eq!(res2.diagnostics.len(), 1, "{:?}", res2.diagnostics);
         assert_eq!(res2.diagnostics[0].rule.id, "xpx/unused-suppression");
+
+        // Config-gated rules stay silent on `--no-config`, so suppressions for them are not unused.
+        let src3 = "\"\"\"Smith (2020).\"\"\"  # xpx: ignore[python/citation-outside-references]\ndef webel():  # xpx: ignore[python/source-derived-name]\n    pass\n";
+        let res3 = crate::check_source(src3, Path::new("unconfigured.py"), &RuleSet::default());
+        assert!(
+            !res3
+                .diagnostics
+                .iter()
+                .any(|d| d.rule.id == "xpx/unused-suppression"),
+            "{:?}",
+            res3.diagnostics
+        );
     }
 
     #[test]
-    fn multiline_call_backslash_continuation_and_multiline_docstring_suppressions() {
+    fn multiline_call_backslash_continuation_and_multiline_string_suppressions() {
         let src = "\
 import pandas as pd
 
@@ -678,7 +757,10 @@ def f(df):
     )  # xpx: ignore[pandas/apply-pd-series]
     b = df['y'].apply(pd.Series) \\
         .dropna()  # xpx: ignore[pandas/apply-pd-series]
-    return a, b
+    c = df['z'].apply(pd.Series).query(\"\"\"
+        y > 1
+    \"\"\")  # xpx: ignore[pandas/apply-pd-series]
+    return a, b, c
 ";
         let rules =
             RuleSet::from_selectors(&["pandas/apply-pd-series".to_string()], &[]).expect("valid");
@@ -697,14 +779,44 @@ def f(df):
     }
 
     #[test]
-    fn meta_rules_respect_ignore_and_severity_overrides() {
-        let src = "x = 1  # xpx: ignore[python/import-alias]\n";
+    fn meta_rules_respect_explicit_select_ignore_and_severity_overrides() {
+        let src = "x = 1  # xpx: ignore[python/import-alias]\ny = 2  # xpx: ignore[bad/rule]\n";
+        let only_unused =
+            RuleSet::from_selectors(&["xpx/unused-suppression".to_string()], &[]).expect("valid");
+        let res_only_unused = crate::check_source(src, Path::new("sel.py"), &only_unused);
+        assert!(
+            res_only_unused.diagnostics.is_empty(),
+            "selecting only xpx/unused-suppression must not emit xpx/invalid-suppression: {:?}",
+            res_only_unused.diagnostics
+        );
+
+        let import_and_invalid = RuleSet::from_selectors(
+            &[
+                "python/import-alias".to_string(),
+                "xpx/invalid-suppression".to_string(),
+            ],
+            &[],
+        )
+        .expect("valid");
+        let res_combo = crate::check_source(src, Path::new("combo.py"), &import_and_invalid);
+        assert_eq!(
+            res_combo.diagnostics.len(),
+            1,
+            "{:?}",
+            res_combo.diagnostics
+        );
+        assert_eq!(res_combo.diagnostics[0].rule.id, "xpx/invalid-suppression");
+
         let rules = RuleSet::from_selectors(
             &["python/import-alias".to_string()],
             &["xpx/unused-suppression".to_string()],
         )
         .expect("valid");
-        let res = crate::check_source(src, Path::new("ignored_meta.py"), &rules);
+        let res = crate::check_source(
+            "x = 1  # xpx: ignore[python/import-alias]\n",
+            Path::new("ignored_meta.py"),
+            &rules,
+        );
         assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
 
         let cfg = Config::parse_xpx_toml(
@@ -715,8 +827,12 @@ def f(df):
         .expect("valid config");
         let active_rules =
             RuleSet::from_selectors(&["python/import-alias".to_string()], &[]).expect("valid");
-        let promoted =
-            crate::check_source_with_config(src, Path::new("/proj/a.py"), &active_rules, &cfg);
+        let promoted = crate::check_source_with_config(
+            "x = 1  # xpx: ignore[python/import-alias]\n",
+            Path::new("/proj/a.py"),
+            &active_rules,
+            &cfg,
+        );
         assert_eq!(promoted.diagnostics.len(), 1);
         assert_eq!(promoted.diagnostics[0].rule.id, "xpx/unused-suppression");
         assert_eq!(promoted.diagnostics[0].severity, Severity::Error);

@@ -2,6 +2,7 @@ pub mod checker;
 pub mod config;
 pub mod diagnostic;
 pub mod edits;
+mod references;
 pub mod registry;
 pub mod rules;
 mod semantic_driver;
@@ -16,7 +17,8 @@ use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use ignore::types::TypesBuilder;
 use rayon::prelude::*;
-use ruff_python_parser::parse_module;
+use ruff_python_ast::ModModule;
+use ruff_python_parser::{Parsed, parse_module};
 use ruff_source_file::{LineColumn, LineIndex};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -236,6 +238,15 @@ fn check_source_with_resolved_rules(
     rule_set: &RuleSet,
     config: &Config,
 ) -> FileCheckResult {
+    if source.len() > u32::MAX as usize {
+        return FileCheckResult {
+            io_error: Some(FileIoError {
+                path: path.to_path_buf(),
+                message: "file exceeds maximum supported size (4 GiB)".to_string(),
+            }),
+            ..FileCheckResult::default()
+        };
+    }
     let parsed = match parse_module(source) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -252,6 +263,16 @@ fn check_source_with_resolved_rules(
         }
     };
 
+    check_parsed_with_resolved_rules(&parsed, source, path, rule_set, config)
+}
+
+fn check_parsed_with_resolved_rules(
+    parsed: &Parsed<ModModule>,
+    source: &str,
+    path: &Path,
+    rule_set: &RuleSet,
+    config: &Config,
+) -> FileCheckResult {
     let diagnostics = Checker::check_module_with_config(
         parsed.syntax(),
         parsed.tokens(),
@@ -592,9 +613,35 @@ fn isolate_valid_fixes(
 
 pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
     let (files, mut io_errors) = collect_python_files_with_config(paths, &options.config)?;
+    let pre_parsed = precollect_overlapping_references(&files, options);
     let results: Vec<(PathBuf, FileCheckResult)> = files
         .par_iter()
-        .map(|path| (path.clone(), check_file(path, options)))
+        .map(|path| {
+            let key = (!pre_parsed.is_empty()).then(|| references::canonical_or_lexical(path));
+            let res = if !options.fix
+                && let Some(key) = key
+                && let Some((source, parsed)) = pre_parsed.get(&key)
+            {
+                let effective_rules = options.config.rule_set_for_path(&options.rule_set, path);
+                let mut res = filter_min_severity(
+                    check_parsed_with_resolved_rules(
+                        parsed,
+                        source,
+                        path,
+                        effective_rules.as_ref(),
+                        &options.config,
+                    ),
+                    options.min_severity,
+                );
+                if options.capture_sources && !res.diagnostics.is_empty() {
+                    res.source = Some(source.clone());
+                }
+                res
+            } else {
+                check_file(path, options)
+            };
+            (path.clone(), res)
+        })
         .collect();
 
     let mut summary = CheckSummary {
@@ -637,6 +684,53 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
     });
 
     Ok(summary)
+}
+
+/// Parse overlapping files that appear in both `files` and `[references]` docstring paths once,
+/// seeding project-wide reference collection and avoiding duplicate parses during checking.
+fn precollect_overlapping_references(
+    files: &[PathBuf],
+    options: &CheckOptions,
+) -> FxHashMap<PathBuf, (String, Parsed<ModModule>)> {
+    if !options
+        .rule_set
+        .is_enabled(&crate::rules::python::source_derived_name::RULE)
+        || !options.config.has_docstring_reference_paths()
+        || options.config.is_references_initialized()
+    {
+        return FxHashMap::default();
+    }
+
+    let ref_files = options.config.reference_python_files_map();
+    let mut cached: FxHashMap<PathBuf, (String, Parsed<ModModule>)> = FxHashMap::default();
+    for path in files {
+        let key = references::canonical_or_lexical(path);
+        if !ref_files.contains_key(&key) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(path) else {
+            continue;
+        };
+        if meta.len() > u64::from(u32::MAX) {
+            continue;
+        }
+        let Ok(source) = fs::read_to_string(path) else {
+            continue;
+        };
+        if source.len() > u32::MAX as usize || !source.contains("References") {
+            continue;
+        }
+        if let Ok(parsed) = parse_module(&source) {
+            cached.insert(key, (source, parsed));
+        }
+    }
+
+    let borrowed: FxHashMap<PathBuf, &ModModule> = cached
+        .iter()
+        .map(|(path, (_, parsed))| (path.clone(), parsed.syntax()))
+        .collect();
+    options.config.init_references_with_parsed(&borrowed);
+    cached
 }
 
 #[cfg(test)]

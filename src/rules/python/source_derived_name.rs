@@ -1,7 +1,9 @@
-use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{Comprehension, Expr, Parameters, Pattern, Stmt, TypeParam, TypeParams};
+use ruff_python_ast::visitor::{Visitor, walk_pattern};
+use ruff_python_ast::{
+    Comprehension, Expr, ModModule, Parameters, Pattern, Stmt, TypeParam, TypeParams,
+};
+use ruff_python_semantic::{BindingKind, ScopeId, ScopeKind};
 use ruff_text_size::{Ranged, TextRange};
-use rustc_hash::FxHashSet;
 
 use crate::checker::Checker;
 use crate::config::CollectedReferences;
@@ -19,285 +21,388 @@ pub static RULE: RuleMeta = RuleMeta {
 const MESSAGE: &str =
     "Rename the declaration or Literal value to describe its purpose and update its uses.";
 
-pub fn check(checker: &mut Checker<'_>) {
+/// Lazily initialize project-wide reference collection once per config, reusing the already-parsed
+/// module when the checked file itself is under `title-acronym-paths` / `surname-reference-paths`.
+pub fn check_module(checker: &Checker<'_>, module: &ModModule) {
     if !checker.is_rule_enabled(&RULE) || !checker.config().matches_name_path(checker.path()) {
         return;
     }
-    let refs = checker.config().collected_references();
-    if refs.is_empty() {
-        return;
-    }
+    let _ = checker
+        .config()
+        .collected_references_with_module(checker.path(), module);
+}
 
-    let mut findings = Vec::new();
-    let mut visitor = SourceNameVisitor {
-        checker,
-        refs,
-        scopes: vec![FxHashSet::default()],
-        findings: &mut findings,
+#[inline]
+fn active_references<'a>(checker: &'a Checker<'_>) -> Option<&'a CollectedReferences> {
+    if !checker.config().matches_name_path(checker.path()) {
+        return None;
+    }
+    let refs = checker.config().collected_references();
+    (!refs.is_empty()).then_some(refs)
+}
+
+pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    let Some(refs) = active_references(checker) else {
+        return;
     };
-    visitor.visit_body(checker.module_body());
+    let mut findings = Vec::new();
+    let scope_id = checker.semantic().scope_id;
+
+    match stmt {
+        Stmt::FunctionDef(func) => {
+            check_declaration(refs, func.name.as_str(), func.name.range(), &mut findings);
+            if let Some(type_params) = &func.type_params {
+                check_type_params(refs, type_params, &mut findings);
+            }
+            check_parameters(refs, &func.parameters, &mut findings);
+        }
+        Stmt::ClassDef(cls) => {
+            check_declaration(refs, cls.name.as_str(), cls.name.range(), &mut findings);
+            if let Some(type_params) = &cls.type_params {
+                check_type_params(refs, type_params, &mut findings);
+            }
+        }
+        Stmt::Assign(assign) => {
+            for target in &assign.targets {
+                check_target(checker, refs, scope_id, target, &mut findings);
+            }
+        }
+        Stmt::AnnAssign(ann) => {
+            check_target(checker, refs, scope_id, &ann.target, &mut findings);
+        }
+        Stmt::For(for_stmt) => {
+            check_target(checker, refs, scope_id, &for_stmt.target, &mut findings);
+        }
+        Stmt::With(with_stmt) => {
+            for item in &with_stmt.items {
+                if let Some(vars) = &item.optional_vars {
+                    check_target(checker, refs, scope_id, vars, &mut findings);
+                }
+            }
+        }
+        Stmt::Try(try_stmt) => {
+            for handler in &try_stmt.handlers {
+                let ruff_python_ast::ExceptHandler::ExceptHandler(h) = handler;
+                if let Some(name) = &h.name {
+                    check_variable_binding(
+                        checker,
+                        refs,
+                        scope_id,
+                        name.as_str(),
+                        name.range(),
+                        &mut findings,
+                    );
+                }
+            }
+        }
+        Stmt::TypeAlias(alias) => {
+            if let Expr::Name(name) = alias.name.as_ref() {
+                check_declaration(refs, name.id.as_str(), name.range(), &mut findings);
+            }
+            if let Some(type_params) = &alias.type_params {
+                check_type_params(refs, type_params, &mut findings);
+            }
+        }
+        Stmt::Match(match_stmt) => {
+            for case in &match_stmt.cases {
+                check_pattern(checker, refs, scope_id, &case.pattern, &mut findings);
+            }
+        }
+        _ => {}
+    }
 
     for range in findings {
         checker.report(&RULE, range, MESSAGE);
     }
 }
 
-struct SourceNameVisitor<'a, 'b> {
+pub fn check_expr(checker: &mut Checker<'_>, expr: &Expr) {
+    let Some(refs) = active_references(checker) else {
+        return;
+    };
+    let mut findings = Vec::new();
+
+    match expr {
+        Expr::Subscript(sub) if is_typing_literal(checker, &sub.value) => {
+            check_literal_slice(refs, &sub.slice, &mut findings);
+        }
+        Expr::Named(named) => {
+            let target_scope = enclosing_non_comprehension_scope(checker);
+            check_target(checker, refs, target_scope, &named.target, &mut findings);
+        }
+        Expr::Lambda(lambda) => {
+            if let Some(params) = &lambda.parameters {
+                check_parameters(refs, params, &mut findings);
+            }
+        }
+        Expr::ListComp(comp) => {
+            check_comprehension_targets(
+                checker,
+                refs,
+                comp.range(),
+                &comp.generators,
+                &mut findings,
+            );
+        }
+        Expr::SetComp(comp) => {
+            check_comprehension_targets(
+                checker,
+                refs,
+                comp.range(),
+                &comp.generators,
+                &mut findings,
+            );
+        }
+        Expr::DictComp(comp) => {
+            check_comprehension_targets(
+                checker,
+                refs,
+                comp.range(),
+                &comp.generators,
+                &mut findings,
+            );
+        }
+        Expr::Generator(comp) => {
+            check_comprehension_targets(
+                checker,
+                refs,
+                comp.range(),
+                &comp.generators,
+                &mut findings,
+            );
+        }
+        _ => {}
+    }
+
+    for range in findings {
+        checker.report(&RULE, range, MESSAGE);
+    }
+}
+
+fn check_comprehension_targets(
+    checker: &Checker<'_>,
+    refs: &CollectedReferences,
+    comp_range: TextRange,
+    generators: &[Comprehension],
+    findings: &mut Vec<TextRange>,
+) {
+    let scope_id = checker
+        .scope_id_for_range(comp_range)
+        .unwrap_or(checker.semantic().scope_id);
+    for comp in generators {
+        check_target(checker, refs, scope_id, &comp.target, findings);
+    }
+}
+
+fn check_declaration(
+    refs: &CollectedReferences,
+    name: &str,
+    range: TextRange,
+    findings: &mut Vec<TextRange>,
+) {
+    if refs.matches_name(name) {
+        findings.push(range);
+    }
+}
+
+fn check_variable_binding(
+    checker: &Checker<'_>,
+    refs: &CollectedReferences,
+    scope_id: ScopeId,
+    name: &str,
+    range: TextRange,
+    findings: &mut Vec<TextRange>,
+) {
+    if !refs.matches_name(name) {
+        return;
+    }
+    if is_first_variable_declaration(checker, scope_id, name, range) {
+        findings.push(range);
+    }
+}
+
+fn is_first_variable_declaration(
+    checker: &Checker<'_>,
+    scope_id: ScopeId,
+    name: &str,
+    range: TextRange,
+) -> bool {
+    let semantic = checker.semantic();
+    let scope = &semantic.scopes[scope_id];
+    let mut earliest: Option<TextRange> = None;
+    for bid in scope.get_all(name) {
+        let binding = semantic.binding(bid);
+        match binding.kind {
+            // Rebinding an already-declared outer variable via `global`/`nonlocal`.
+            BindingKind::Global(Some(_)) | BindingKind::Nonlocal(_, _) => return false,
+            BindingKind::Global(None)
+            | BindingKind::Deletion
+            | BindingKind::UnboundException(_) => {}
+            _ => {
+                // `Scope::get_all` iterates newest-to-oldest, so the last matching binding is earliest.
+                earliest = Some(binding.range());
+            }
+        }
+    }
+    earliest == Some(range)
+}
+
+fn enclosing_non_comprehension_scope(checker: &Checker<'_>) -> ScopeId {
+    let semantic = checker.semantic();
+    for scope_id in semantic.scopes.ancestor_ids(semantic.scope_id) {
+        if !matches!(semantic.scopes[scope_id].kind, ScopeKind::Generator { .. }) {
+            return scope_id;
+        }
+    }
+    ScopeId::global()
+}
+
+fn check_target(
+    checker: &Checker<'_>,
+    refs: &CollectedReferences,
+    scope_id: ScopeId,
+    target: &Expr,
+    findings: &mut Vec<TextRange>,
+) {
+    match target {
+        Expr::Name(name) => {
+            check_variable_binding(
+                checker,
+                refs,
+                scope_id,
+                name.id.as_str(),
+                name.range(),
+                findings,
+            );
+        }
+        Expr::Tuple(tuple) => {
+            for elt in &tuple.elts {
+                check_target(checker, refs, scope_id, elt, findings);
+            }
+        }
+        Expr::List(list) => {
+            for elt in &list.elts {
+                check_target(checker, refs, scope_id, elt, findings);
+            }
+        }
+        Expr::Starred(starred) => {
+            check_target(checker, refs, scope_id, &starred.value, findings);
+        }
+        _ => {}
+    }
+}
+
+struct PatternBindingCollector<'a, 'b> {
     checker: &'b Checker<'a>,
     refs: &'b CollectedReferences,
-    scopes: Vec<FxHashSet<&'a str>>,
+    scope_id: ScopeId,
     findings: &'b mut Vec<TextRange>,
 }
 
-impl<'a> SourceNameVisitor<'a, '_> {
-    fn check_declaration(&mut self, name: &'a str, range: TextRange) {
-        if self.refs.matches_name(name) {
-            self.findings.push(range);
-        }
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name);
-        }
-    }
-
-    fn check_variable_binding(&mut self, name: &'a str, range: TextRange) {
-        if self.scopes.last().is_some_and(|scope| scope.contains(name)) {
-            return;
-        }
-        if self.refs.matches_name(name) {
-            self.findings.push(range);
-            if let Some(scope) = self.scopes.last_mut() {
-                scope.insert(name);
-            }
-        }
-    }
-
-    fn check_target(&mut self, target: &'a Expr) {
-        match target {
-            Expr::Name(name) => self.check_variable_binding(name.id.as_str(), name.range()),
-            Expr::Tuple(tuple) => {
-                for elt in &tuple.elts {
-                    self.check_target(elt);
-                }
-            }
-            Expr::List(list) => {
-                for elt in &list.elts {
-                    self.check_target(elt);
-                }
-            }
-            Expr::Starred(starred) => self.check_target(&starred.value),
-            _ => {}
-        }
-    }
-
-    fn check_parameters(&mut self, params: &'a Parameters) {
-        for param in params {
-            self.check_declaration(param.name().as_str(), param.name().range());
-        }
-    }
-
-    fn check_type_params(&mut self, type_params: &'a TypeParams) {
-        for param in &type_params.type_params {
-            let ident = match param {
-                TypeParam::TypeVar(tv) => &tv.name,
-                TypeParam::TypeVarTuple(tvt) => &tvt.name,
-                TypeParam::ParamSpec(ps) => &ps.name,
-            };
-            self.check_declaration(ident.as_str(), ident.range());
-        }
-    }
-
-    fn check_literal_slice(&mut self, expr: &'a Expr) {
-        match expr {
-            Expr::StringLiteral(lit) => {
-                if self.refs.matches_name(lit.value.to_str()) {
-                    self.findings.push(lit.range());
-                }
-            }
-            Expr::Tuple(tuple) => {
-                for elt in &tuple.elts {
-                    self.check_literal_slice(elt);
-                }
-            }
-            Expr::Subscript(sub) if is_typing_literal(self.checker, &sub.value) => {
-                self.check_literal_slice(&sub.slice);
-            }
-            _ => {}
-        }
-    }
-
-    fn visit_comprehension_scope(
-        &mut self,
-        generators: &'a [Comprehension],
-        visit_elts: impl FnOnce(&mut Self),
-    ) {
-        if let Some(first) = generators.first() {
-            self.visit_expr(&first.iter);
-        }
-        self.scopes.push(FxHashSet::default());
-        for (idx, comp) in generators.iter().enumerate() {
-            if idx > 0 {
-                self.visit_expr(&comp.iter);
-            }
-            self.check_target(&comp.target);
-            self.visit_expr(&comp.target);
-            for cond in &comp.ifs {
-                self.visit_expr(cond);
-            }
-        }
-        visit_elts(self);
-        self.scopes.pop();
-    }
-}
-
-impl<'a> Visitor<'a> for SourceNameVisitor<'a, '_> {
-    fn visit_stmt(&mut self, stmt: &'a Stmt) {
-        match stmt {
-            Stmt::FunctionDef(func) => {
-                self.check_declaration(func.name.as_str(), func.name.range());
-                for dec in &func.decorator_list {
-                    self.visit_decorator(dec);
-                }
-                self.scopes.push(FxHashSet::default());
-                if let Some(type_params) = &func.type_params {
-                    self.check_type_params(type_params);
-                    self.visit_type_params(type_params);
-                }
-                self.check_parameters(&func.parameters);
-                self.visit_parameters(&func.parameters);
-                if let Some(returns) = &func.returns {
-                    self.visit_annotation(returns);
-                }
-                self.visit_body(&func.body);
-                self.scopes.pop();
-            }
-            Stmt::ClassDef(cls) => {
-                self.check_declaration(cls.name.as_str(), cls.name.range());
-                for dec in &cls.decorator_list {
-                    self.visit_decorator(dec);
-                }
-                if let Some(args) = &cls.arguments {
-                    self.visit_arguments(args);
-                }
-                self.scopes.push(FxHashSet::default());
-                if let Some(type_params) = &cls.type_params {
-                    self.check_type_params(type_params);
-                    self.visit_type_params(type_params);
-                }
-                self.visit_body(&cls.body);
-                self.scopes.pop();
-            }
-            Stmt::Assign(assign) => {
-                for target in &assign.targets {
-                    self.check_target(target);
-                }
-                visitor::walk_stmt(self, stmt);
-            }
-            Stmt::AnnAssign(ann) => {
-                self.check_target(&ann.target);
-                visitor::walk_stmt(self, stmt);
-            }
-            Stmt::For(for_stmt) => {
-                self.check_target(&for_stmt.target);
-                visitor::walk_stmt(self, stmt);
-            }
-            Stmt::With(with_stmt) => {
-                for item in &with_stmt.items {
-                    if let Some(vars) = &item.optional_vars {
-                        self.check_target(vars);
-                    }
-                }
-                visitor::walk_stmt(self, stmt);
-            }
-            Stmt::Try(try_stmt) => {
-                for handler in &try_stmt.handlers {
-                    let ruff_python_ast::ExceptHandler::ExceptHandler(h) = handler;
-                    if let Some(name) = &h.name {
-                        self.check_variable_binding(name.as_str(), name.range());
-                    }
-                }
-                visitor::walk_stmt(self, stmt);
-            }
-            Stmt::TypeAlias(alias) => {
-                if let Expr::Name(name) = alias.name.as_ref() {
-                    self.check_declaration(name.id.as_str(), name.range());
-                }
-                if let Some(type_params) = &alias.type_params {
-                    self.scopes.push(FxHashSet::default());
-                    self.check_type_params(type_params);
-                    self.visit_type_params(type_params);
-                    self.visit_expr(&alias.value);
-                    self.scopes.pop();
-                } else {
-                    self.visit_expr(&alias.value);
-                }
-            }
-            _ => visitor::walk_stmt(self, stmt),
-        }
-    }
-
-    fn visit_expr(&mut self, expr: &'a Expr) {
-        match expr {
-            Expr::Subscript(sub) => {
-                if is_typing_literal(self.checker, &sub.value) {
-                    self.check_literal_slice(&sub.slice);
-                    return;
-                }
-                visitor::walk_expr(self, expr);
-            }
-            Expr::Named(named) => {
-                self.check_target(&named.target);
-                visitor::walk_expr(self, expr);
-            }
-            Expr::Lambda(lambda) => {
-                self.scopes.push(FxHashSet::default());
-                if let Some(params) = &lambda.parameters {
-                    self.check_parameters(params);
-                    self.visit_parameters(params);
-                }
-                self.visit_expr(&lambda.body);
-                self.scopes.pop();
-            }
-            Expr::ListComp(comp) => {
-                self.visit_comprehension_scope(&comp.generators, |v| v.visit_expr(&comp.elt));
-            }
-            Expr::SetComp(comp) => {
-                self.visit_comprehension_scope(&comp.generators, |v| v.visit_expr(&comp.elt));
-            }
-            Expr::DictComp(comp) => {
-                self.visit_comprehension_scope(&comp.generators, |v| {
-                    if let Some(key) = &comp.key {
-                        v.visit_expr(key);
-                    }
-                    v.visit_expr(&comp.value);
-                });
-            }
-            Expr::Generator(comp) => {
-                self.visit_comprehension_scope(&comp.generators, |v| v.visit_expr(&comp.elt));
-            }
-            _ => visitor::walk_expr(self, expr),
-        }
-    }
-
+impl<'a> Visitor<'a> for PatternBindingCollector<'a, '_> {
     fn visit_pattern(&mut self, pattern: &'a Pattern) {
         match pattern {
             Pattern::MatchAs(p) => {
                 if let Some(name) = &p.name {
-                    self.check_variable_binding(name.as_str(), name.range());
+                    check_variable_binding(
+                        self.checker,
+                        self.refs,
+                        self.scope_id,
+                        name.as_str(),
+                        name.range(),
+                        self.findings,
+                    );
                 }
             }
             Pattern::MatchStar(p) => {
                 if let Some(name) = &p.name {
-                    self.check_variable_binding(name.as_str(), name.range());
+                    check_variable_binding(
+                        self.checker,
+                        self.refs,
+                        self.scope_id,
+                        name.as_str(),
+                        name.range(),
+                        self.findings,
+                    );
                 }
             }
             Pattern::MatchMapping(p) => {
                 if let Some(rest) = p.rest() {
-                    self.check_variable_binding(rest.as_str(), rest.range());
+                    check_variable_binding(
+                        self.checker,
+                        self.refs,
+                        self.scope_id,
+                        rest.as_str(),
+                        rest.range(),
+                        self.findings,
+                    );
                 }
             }
             _ => {}
         }
-        visitor::walk_pattern(self, pattern);
+        walk_pattern(self, pattern);
+    }
+}
+
+fn check_pattern<'a>(
+    checker: &Checker<'a>,
+    refs: &CollectedReferences,
+    scope_id: ScopeId,
+    pattern: &'a Pattern,
+    findings: &mut Vec<TextRange>,
+) {
+    let mut collector = PatternBindingCollector {
+        checker,
+        refs,
+        scope_id,
+        findings,
+    };
+    collector.visit_pattern(pattern);
+}
+
+fn check_parameters(
+    refs: &CollectedReferences,
+    params: &Parameters,
+    findings: &mut Vec<TextRange>,
+) {
+    for param in params {
+        check_declaration(refs, param.name().as_str(), param.name().range(), findings);
+    }
+}
+
+fn check_type_params(
+    refs: &CollectedReferences,
+    type_params: &TypeParams,
+    findings: &mut Vec<TextRange>,
+) {
+    for param in &type_params.type_params {
+        let ident = match param {
+            TypeParam::TypeVar(tv) => &tv.name,
+            TypeParam::TypeVarTuple(tvt) => &tvt.name,
+            TypeParam::ParamSpec(ps) => &ps.name,
+        };
+        check_declaration(refs, ident.as_str(), ident.range(), findings);
+    }
+}
+
+fn check_literal_slice(refs: &CollectedReferences, expr: &Expr, findings: &mut Vec<TextRange>) {
+    match expr {
+        Expr::StringLiteral(lit) => {
+            if refs.matches_name(lit.value.to_str()) {
+                findings.push(lit.range());
+            }
+        }
+        Expr::Tuple(tuple) => {
+            for elt in &tuple.elts {
+                // Nested `Literal[...]` expressions are visited separately by `Checker`'s walk.
+                if let Expr::StringLiteral(lit) = elt
+                    && refs.matches_name(lit.value.to_str())
+                {
+                    findings.push(lit.range());
+                }
+            }
+        }
+        _ => {}
     }
 }
 

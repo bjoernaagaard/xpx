@@ -1753,3 +1753,77 @@ def compute_mstl_score(hynd_man_rate: float, ok: int) -> Literal["box-cox", "web
         ]
     );
 }
+
+#[test]
+fn source_derived_name_handles_rebinding_scopes_allowlist_separators_and_unicode() {
+    use xpx::config::ReferencesConfig;
+
+    let rule_set = rules("source-derived-name");
+    let reg_src = "webel_global = 1
+
+def reset():
+    global webel_global
+    webel_global = 2
+
+def outer():
+    webel_outer = 1
+    def inner():
+        nonlocal webel_outer
+        webel_outer = 2
+    xs = [(webel_outer := x) for x in [1]]
+    ys = [(webel_walrus := x) for x in [1]]
+    try:
+        webel_try = 1
+    except Exception as webel_try:
+        pass
+    box_cox = 1
+    boxcox_model = 2
+    webelβ = 3
+    hynd_man2 = 4
+    return xs, ys, box_cox, boxcox_model, webelβ, hynd_man2
+";
+    let reg_cfg = Config::with_references(
+        Path::new("/proj"),
+        ReferencesConfig {
+            banned_words: vec![
+                "webel".to_string(),
+                "boxcox".to_string(),
+                "hyndman".to_string(),
+            ],
+            allowed_names: vec!["box_cox".to_string()],
+            ..ReferencesConfig::default()
+        },
+    );
+    let out_of_proj =
+        xpx::check_source_with_config(reg_src, Path::new("/other/outside.py"), &rule_set, &reg_cfg);
+    assert!(
+        out_of_proj.diagnostics.is_empty(),
+        "without name-paths, files outside project_root must not be checked: {:?}",
+        out_of_proj.diagnostics
+    );
+
+    let reg_res =
+        xpx::check_source_with_config(reg_src, Path::new("/proj/src/reg.py"), &rule_set, &reg_cfg);
+    assert!(reg_res.syntax_error.is_none());
+    let reg_spans: Vec<(usize, &str)> = reg_res
+        .diagnostics
+        .iter()
+        .map(|d| {
+            (
+                d.location.line.get(),
+                &reg_src[usize::from(d.range.start())..usize::from(d.range.end())],
+            )
+        })
+        .collect();
+    assert_eq!(
+        reg_spans,
+        vec![
+            (1, "webel_global"),
+            (8, "webel_outer"),
+            (13, "webel_walrus"),
+            (15, "webel_try"),
+            (19, "boxcox_model"),
+            (21, "hynd_man2"),
+        ]
+    );
+}

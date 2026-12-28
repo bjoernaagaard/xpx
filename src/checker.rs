@@ -17,7 +17,9 @@ use crate::diagnostic::Diagnostic;
 use crate::registry::{Pack, PackSet, RuleMeta, RuleSet, Severity};
 use crate::rules;
 use crate::semantic_driver::{build_semantic_model, collect_imported_modules};
-use crate::suppression::{SuppressionContext, apply_suppressions, check_suppressions_only};
+use crate::suppression::{
+    MetaEmitContext, SuppressionContext, apply_suppressions, check_suppressions_only,
+};
 
 pub struct Checker<'a> {
     source: &'a str,
@@ -100,13 +102,15 @@ impl<'a> Checker<'a> {
         if source.contains("xpx:") {
             let mut diagnostics = std::mem::take(&mut checker.diagnostics);
             let ctx = SuppressionContext {
-                source: checker.source,
+                meta: MetaEmitContext {
+                    source: checker.source,
+                    path: checker.path,
+                    locator: checker.locator(),
+                    rule_set: checker.rule_set,
+                    config: checker.config,
+                },
                 tokens: checker.tokens,
-                path: checker.path,
-                locator: checker.locator(),
                 indexer: checker.indexer(),
-                rule_set: checker.rule_set,
-                config: checker.config,
             };
             apply_suppressions(&ctx, &mut diagnostics);
             return diagnostics;
