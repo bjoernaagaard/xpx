@@ -263,5 +263,32 @@ class MyMod(dspy.Module):
             diags[0].fix.is_none(),
             "backslash continuation inside tail range must withhold block-wrapping fix"
         );
+
+        // A backslash continuation strictly before `dspy.configure` must not withhold the wrap.
+        let before_src = "\
+import dspy
+
+class MyMod(dspy.Module):
+    def forward(self, x):
+        pre = (
+            x \\
+            or None
+        )
+        dspy.configure(lm=pre)
+        return pre
+";
+        let parsed_before = parse_module(before_src).expect("valid python");
+        let diags_before = Checker::check_module(
+            parsed_before.syntax(),
+            parsed_before.tokens(),
+            before_src,
+            Path::new("example.py"),
+            &rules,
+        );
+        assert_eq!(diags_before.len(), 1);
+        assert!(
+            diags_before[0].fix.is_some(),
+            "backslash continuation before configure call must not block fix"
+        );
     }
 }

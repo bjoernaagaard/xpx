@@ -337,6 +337,11 @@ fn oversized_triple_matches_parts(
     let max_prefix = trim_prefix_to_separator(b0, rp).min(affix_len);
     let rs_full = common_suffix_len(b0, b1).min(common_suffix_len(b0, b2));
 
+    let min_p = affix_len.saturating_sub(rs_full);
+    if min_p > max_prefix {
+        return false;
+    }
+
     // Check shortest parts first to fail fast on mismatched long strings.
     let mut pairs = [
         (b0.as_bytes(), k0.as_bytes()),
@@ -348,9 +353,6 @@ fn oversized_triple_matches_parts(
     let mut budget = MAX_OVERSIZED_COMPARE_BYTES;
     let mut check_prefix = |p: usize| -> Option<bool> {
         let s = affix_len - p;
-        if s > rs_full {
-            return Some(false);
-        }
         if s > 0 && !is_separator_byte(b0.as_bytes()[b0.len() - s]) {
             return Some(false);
         }
@@ -363,13 +365,16 @@ fn oversized_triple_matches_parts(
         Some(true)
     };
 
-    match check_prefix(0) {
-        Some(true) | None => return true,
-        Some(false) => {}
+    if min_p == 0 {
+        match check_prefix(0) {
+            Some(true) | None => return true,
+            Some(false) => {}
+        }
     }
-    for (idx, &byte) in b0.as_bytes()[..max_prefix].iter().enumerate() {
+    let start_idx = min_p.saturating_sub(1);
+    for (offset, &byte) in b0.as_bytes()[start_idx..max_prefix].iter().enumerate() {
         if is_separator_byte(byte) {
-            match check_prefix(idx + 1) {
+            match check_prefix(start_idx + offset + 1) {
                 Some(true) | None => return true,
                 Some(false) => {}
             }
@@ -488,29 +493,32 @@ fn oversized_group_matches_part(scan: &SlotScan<'_>, vg: &str, k_g: &[u8], g: us
     let Some(affix_len) = vg.len().checked_sub(k_g.len()) else {
         return false;
     };
-    if affix_len == 0 {
+    if affix_len == 0 || affix_len > scan.min_len {
         return false;
     }
     let max_prefix = scan.splits[g].0.min(affix_len);
+    let min_p = affix_len.saturating_sub(scan.full_raw_suffix);
+    if min_p > max_prefix {
+        return false;
+    }
     let mut budget = MAX_OVERSIZED_COMPARE_BYTES;
     let mut check_prefix = |p: usize| -> Option<bool> {
         let s = affix_len - p;
-        let max_s = scan.full_raw_suffix.min(scan.min_len - p);
-        if s > max_s {
-            return Some(false);
-        }
         if s > 0 && !is_separator_byte(scan.v0.as_bytes()[scan.v0.len() - s]) {
             return Some(false);
         }
         eq_bytes_with_budget(&vg.as_bytes()[p..p + k_g.len()], k_g, &mut budget)
     };
-    match check_prefix(0) {
-        Some(true) | None => return true,
-        Some(false) => {}
+    if min_p == 0 {
+        match check_prefix(0) {
+            Some(true) | None => return true,
+            Some(false) => {}
+        }
     }
-    for (idx, &byte) in scan.v0.as_bytes()[..max_prefix].iter().enumerate() {
+    let start_idx = min_p.saturating_sub(1);
+    for (offset, &byte) in scan.v0.as_bytes()[start_idx..max_prefix].iter().enumerate() {
         if is_separator_byte(byte) {
-            match check_prefix(idx + 1) {
+            match check_prefix(start_idx + offset + 1) {
                 Some(true) | None => return true,
                 Some(false) => {}
             }
@@ -1484,6 +1492,7 @@ mod tests {
 
     use ruff_python_parser::parse_module;
 
+    use super::{eq_bytes_with_budget, oversized_pair_compatible};
     use crate::checker::Checker;
     use crate::diagnostic::apply_fixes;
     use crate::registry::RuleSet;
@@ -1586,5 +1595,103 @@ def shrink(sink, values):
             fixed_shrink.contains("for part in (\"q_\", \"q_r\", \"q_s\", \"t_u\"):"),
             "{fixed_shrink}"
         );
+    }
+
+    #[test]
+    fn oversized_separator_slots_match_positive_mixed_and_all_oversized_cases() {
+        let u = "_".repeat(33);
+
+        // Mixed: one oversized slot (>32 separators) + one enumerable slot.
+        let mixed_src = format!(
+            "\
+def mixed(base, sink):
+    raw = base[\"{u}alpha\"]
+    sink[\"out_alpha\"] = raw
+    raw = base[\"{u}beta\"]
+    sink[\"out_beta\"] = raw
+    raw = base[\"{u}gamma\"]
+    sink[\"out_gamma\"] = raw
+    return sink
+"
+        );
+        let mixed_diags = run(&mixed_src);
+        assert_eq!(mixed_diags.len(), 1);
+        let (mixed_fixed, mixed_applied) = apply_fixes(&mixed_src, &mixed_diags, true);
+        assert_eq!(mixed_applied, 1);
+        assert!(
+            mixed_fixed.contains("for part in (\"alpha\", \"beta\", \"gamma\"):"),
+            "{mixed_fixed}"
+        );
+
+        // All varying slots oversized (>32 separators on both slots).
+        let all_src = format!(
+            "\
+def all_oversized_match(base, sink):
+    raw = base[\"{u}alpha\"]
+    sink[\"dst{u}alpha\"] = raw
+    raw = base[\"{u}beta\"]
+    sink[\"dst{u}beta\"] = raw
+    raw = base[\"{u}gamma\"]
+    sink[\"dst{u}gamma\"] = raw
+    raw = base[\"{u}delta\"]
+    sink[\"dst{u}delta\"] = raw
+    return sink
+"
+        );
+        let all_diags = run(&all_src);
+        assert_eq!(all_diags.len(), 1);
+        let (all_fixed, all_applied) = apply_fixes(&all_src, &all_diags, true);
+        assert_eq!(all_applied, 1);
+        assert!(
+            all_fixed.contains("for part in (\"alpha\", \"beta\", \"gamma\", \"delta\"):"),
+            "{all_fixed}"
+        );
+    }
+
+    #[test]
+    fn eq_bytes_with_budget_and_length_delta_bounds() {
+        // Budget 0 defers immediately; empty slice succeeds with 0 budget.
+        let mut b = 0;
+        assert_eq!(eq_bytes_with_budget(b"", b"", &mut b), Some(true));
+        assert_eq!(eq_bytes_with_budget(b"abc", b"xyz", &mut b), None);
+
+        // Budget 1 rejects first-byte mismatch and defers on multi-byte match.
+        let mut b = 1;
+        assert_eq!(eq_bytes_with_budget(b"abc", b"xbc", &mut b), Some(false));
+        assert_eq!(b, 0);
+        let mut b = 1;
+        assert_eq!(eq_bytes_with_budget(b"ab", b"ac", &mut b), None);
+
+        // Budget 2 rejects last-byte mismatch on long strings without exhausting on full length.
+        let mut b = 2;
+        assert_eq!(
+            eq_bytes_with_budget(b"a_long_mid_x", b"a_long_mid_y", &mut b),
+            Some(false)
+        );
+        assert_eq!(b, 0);
+
+        // Partial middle probe detects early mismatch and defers when probed prefix matches.
+        let mut b = 4;
+        assert_eq!(
+            eq_bytes_with_budget(b"a12345z", b"a1x345z", &mut b),
+            Some(false)
+        );
+        let mut b = 4;
+        assert_eq!(eq_bytes_with_budget(b"a12345z", b"a123x5z", &mut b), None);
+        assert_eq!(b, 0);
+
+        // Exact fit matches and consumes full length.
+        let mut b = 5;
+        assert_eq!(eq_bytes_with_budget(b"hello", b"hello", &mut b), Some(true));
+        assert_eq!(b, 0);
+
+        // Length-delta check rejects overlapping prefix/suffix strings with mismatched deltas.
+        let u = "_".repeat(33);
+        let a = (format!("{u}0"), format!("{u}1"), format!("{u}2"));
+        let b_bad = (u.clone(), format!("{u}_"), format!("{u}__"));
+        assert!(!oversized_pair_compatible(
+            (&a.0, &a.1, &a.2),
+            (&b_bad.0, &b_bad.1, &b_bad.2)
+        ));
     }
 }

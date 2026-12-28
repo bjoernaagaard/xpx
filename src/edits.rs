@@ -5,7 +5,7 @@ use ruff_python_ast::helpers::{is_compound_statement, is_docstring_stmt};
 use ruff_python_ast::token::{Token, TokenKind, Tokens};
 use ruff_python_ast::{Arguments, Expr, Keyword, Stmt};
 use ruff_python_importer::Insertion;
-use ruff_python_semantic::{Imported, ScopeId, ScopeKind, SemanticModel};
+use ruff_python_semantic::{BindingKind, Imported, ScopeId, ScopeKind, SemanticModel};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::checker::Checker;
@@ -132,7 +132,17 @@ pub fn ensure_import(checker: &Checker<'_>, module: &str, alias: Option<&str>) -
 /// `from <module> import ...` statement when present or inserting a new one otherwise.
 #[must_use]
 pub fn ensure_from_import(checker: &Checker<'_>, module: &str, member: &str) -> Option<Edit> {
-    let mut existing_stmt: Option<&Stmt> = None;
+    ensure_from_import_before(checker, module, member, None)
+}
+
+fn ensure_from_import_before(
+    checker: &Checker<'_>,
+    module: &str,
+    member: &str,
+    before: Option<TextSize>,
+) -> Option<Edit> {
+    let mut earlier_stmt: Option<&Stmt> = None;
+    let mut any_stmt: Option<&Stmt> = None;
     for stmt in checker.module_body() {
         let Stmt::ImportFrom(import_from) = stmt else {
             continue;
@@ -148,10 +158,13 @@ pub fn ensure_from_import(checker: &Checker<'_>, module: &str, member: &str) -> 
             return None;
         }
         if !import_from.names.iter().any(|a| a.name.as_str() == "*") {
-            existing_stmt = Some(stmt);
+            any_stmt = Some(stmt);
+            if before.is_some_and(|limit| stmt.end() <= limit) {
+                earlier_stmt = Some(stmt);
+            }
         }
     }
-    if let Some(stmt) = existing_stmt
+    if let Some(stmt) = earlier_stmt.or(any_stmt)
         && let Some(insertion) = Insertion::existing_import(stmt, checker.tokens())
     {
         return Some(insertion.into_edit(member));
@@ -238,7 +251,7 @@ pub fn resolve_or_import<'a>(
                 return Some((Cow::Borrowed(member), None));
             }
             let edit = insert_if_safe(checker, member, offset, exec_scope, || {
-                ensure_from_import(checker, module, member)
+                ensure_from_import_before(checker, module, member, Some(offset))
             })?;
             Some((Cow::Borrowed(member), Some(edit)))
         }
@@ -299,18 +312,120 @@ fn effective_execution_scope(semantic: &SemanticModel<'_>) -> ScopeId {
         .unwrap_or(semantic.scope_id)
 }
 
-/// Returns `true` if `name` has an unbound local/module binding (`name: T`, `del name`, or
-/// `except ... as name`) that shadows an outer binding or collides with a new module-level import.
-///
-/// In Python, those bindings still mark `name` as a local variable (`UnboundLocalError` if read
-/// before assignment), even though `SemanticModel::lookup_symbol` / `is_available` treats them as
-/// unbound.
+fn type_params_contain(type_params: Option<&ruff_python_ast::TypeParams>, name: &str) -> bool {
+    type_params.is_some_and(|params| {
+        params
+            .type_params
+            .iter()
+            .any(|tp| tp.name().as_str() == name)
+    })
+}
+
+fn delete_target_binds_name(expr: &Expr, name: &str) -> bool {
+    match expr {
+        Expr::Name(n) => n.id.as_str() == name,
+        Expr::Tuple(t) => t.elts.iter().any(|e| delete_target_binds_name(e, name)),
+        Expr::List(l) => l.elts.iter().any(|e| delete_target_binds_name(e, name)),
+        _ => false,
+    }
+}
+
+fn stmts_destructured_delete_name(stmts: &[Stmt], name: &str) -> bool {
+    stmts
+        .iter()
+        .any(|stmt| stmt_destructured_delete_name(stmt, name))
+}
+
+fn stmt_destructured_delete_name(stmt: &Stmt, name: &str) -> bool {
+    match stmt {
+        Stmt::Delete(del) => del
+            .targets
+            .iter()
+            .any(|t| !matches!(t, Expr::Name(_)) && delete_target_binds_name(t, name)),
+        Stmt::If(s) => {
+            stmts_destructured_delete_name(&s.body, name)
+                || s.elif_else_clauses
+                    .iter()
+                    .any(|c| stmts_destructured_delete_name(&c.body, name))
+        }
+        Stmt::For(s) => {
+            stmts_destructured_delete_name(&s.body, name)
+                || stmts_destructured_delete_name(&s.orelse, name)
+        }
+        Stmt::While(s) => {
+            stmts_destructured_delete_name(&s.body, name)
+                || stmts_destructured_delete_name(&s.orelse, name)
+        }
+        Stmt::With(s) => stmts_destructured_delete_name(&s.body, name),
+        Stmt::Match(s) => s
+            .cases
+            .iter()
+            .any(|c| stmts_destructured_delete_name(&c.body, name)),
+        Stmt::Try(s) => {
+            stmts_destructured_delete_name(&s.body, name)
+                || s.handlers.iter().any(|h| {
+                    let ruff_python_ast::ExceptHandler::ExceptHandler(eh) = h;
+                    stmts_destructured_delete_name(&eh.body, name)
+                })
+                || stmts_destructured_delete_name(&s.orelse, name)
+                || stmts_destructured_delete_name(&s.finalbody, name)
+        }
+        // Nested FunctionDef/ClassDef introduce their own scopes.
+        _ => false,
+    }
+}
+
+fn scope_has_destructured_delete(checker: &Checker<'_>, kind: &ScopeKind<'_>, name: &str) -> bool {
+    let (text, body) = match kind {
+        ScopeKind::Module => (checker.source(), checker.module_body()),
+        ScopeKind::Function(func) => (checker.slice(func), func.body.as_slice()),
+        ScopeKind::Class(cls) => (checker.slice(cls), cls.body.as_slice()),
+        _ => return false,
+    };
+    text.contains("del") && stmts_destructured_delete_name(body, name)
+}
+
+fn has_global_declaration(checker: &Checker<'_>, name: &str) -> bool {
+    if !checker.source().contains("global") {
+        return false;
+    }
+    let semantic = checker.semantic();
+    semantic.scopes.iter().any(|scope| {
+        scope
+            .get_all(name)
+            .any(|bid| matches!(semantic.binding(bid).kind, BindingKind::Global(_)))
+    })
+}
+
+/// Returns `true` if `name` has an unbound local/module binding (`name: T`, `del name`,
+/// `del (name, ...)`, `except ... as name`) or enclosing PEP 695 type parameter that shadows an
+/// outer binding or collides with a new module-level import.
 fn is_shadowed_by_unbound_binding(
-    semantic: &SemanticModel<'_>,
+    checker: &Checker<'_>,
     name: &str,
     exec_scope: ScopeId,
     stop_before: Option<ScopeId>,
 ) -> bool {
+    let semantic = checker.semantic();
+    let stop_range = stop_before.and_then(|sid| match semantic.scopes[sid].kind {
+        ScopeKind::Function(f) => Some(f.range()),
+        ScopeKind::Class(c) => Some(c.range()),
+        _ => None,
+    });
+    for stmt in semantic.current_statements() {
+        if stop_range == Some(stmt.range()) {
+            break;
+        }
+        let shadowed = match stmt {
+            Stmt::FunctionDef(f) => type_params_contain(f.type_params.as_deref(), name),
+            Stmt::ClassDef(c) => type_params_contain(c.type_params.as_deref(), name),
+            Stmt::TypeAlias(ta) => type_params_contain(ta.type_params.as_deref(), name),
+            _ => false,
+        };
+        if shadowed {
+            return true;
+        }
+    }
     for sid in semantic.scopes.ancestor_ids(semantic.scope_id) {
         if Some(sid) == stop_before {
             break;
@@ -323,9 +438,10 @@ fn is_shadowed_by_unbound_binding(
             _ => false,
         };
         if shadows
-            && scope
+            && (scope
                 .get_all(name)
                 .any(|bid| semantic.binding(bid).is_unbound())
+                || scope_has_destructured_delete(checker, &scope.kind, name))
         {
             return true;
         }
@@ -342,7 +458,8 @@ fn insert_if_safe(
 ) -> Option<Edit> {
     let semantic = checker.semantic();
     if !semantic.is_available(bound_name)
-        || is_shadowed_by_unbound_binding(semantic, bound_name, exec_scope, None)
+        || is_shadowed_by_unbound_binding(checker, bound_name, exec_scope, None)
+        || has_global_declaration(checker, bound_name)
     {
         return None;
     }
@@ -379,7 +496,10 @@ fn is_valid_import_binding(
         return false;
     };
     let scope = semantic.binding(id).scope;
-    if is_shadowed_by_unbound_binding(semantic, name, exec_scope, Some(scope)) {
+    if is_shadowed_by_unbound_binding(checker, name, exec_scope, Some(scope))
+        || scope_has_destructured_delete(checker, &semantic.scopes[scope].kind, name)
+        || (scope.is_global() && has_global_declaration(checker, name))
+    {
         return false;
     }
     semantic.scopes[scope].get_all(name).all(|id| {
@@ -551,7 +671,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_or_import_guards_eager_scope_insertions_after_offset() {
+    fn resolve_or_import_guards_imports_and_insertions_after_offset() {
         use crate::diagnostic::apply_fixes;
 
         // 1. Eager module scope: `import numpy as np` after `scipy.array` must be withheld.
@@ -560,9 +680,38 @@ mod tests {
         assert_eq!(diags.len(), 1);
         assert!(diags[0].fix.is_none());
 
-        // 2. Class body (eager scope): extending a later `from sklearn.metrics import ...`
-        // would place the import after class-body evaluation, causing NameError.
-        let eager_class_member = "\
+        // 2. Same-line `import scipy; x = scipy.array([1, 2])` inserts before `x =` (`edit.start() <= offset`).
+        let same_line_module = "import scipy; x = scipy.array([1, 2])\n";
+        let diags_same = check_single_rule(same_line_module, "scipy/removed-in-scipy");
+        assert_eq!(diags_same.len(), 1);
+        let (fixed_same, applied_same) = apply_fixes(same_line_module, &diags_same, false);
+        assert_eq!(applied_same, 1);
+        let import_pos = fixed_same.find("import numpy as np").expect("inserted");
+        let call_pos = fixed_same.find("np.array").expect("rewritten");
+        assert!(import_pos < call_pos, "{fixed_same}");
+
+        // 3. Matching `from` imports on both sides of a call extend the earlier one; when only
+        // a later `from` import exists, extending it would land after `offset` and is withheld.
+        let both_sides_from = "\
+import numpy as np
+import sklearn
+from sklearn.metrics import f1_score
+
+def evaluate(y_true, y_pred):
+    return np.mean(y_true == y_pred)
+
+from sklearn.metrics import recall_score
+";
+        let diags_both = check_single_rule(both_sides_from, "sklearn/manual-accuracy");
+        assert_eq!(diags_both.len(), 1);
+        let (fixed_both, applied_both) = apply_fixes(both_sides_from, &diags_both, true);
+        assert_eq!(applied_both, 1);
+        assert!(
+            fixed_both.contains("from sklearn.metrics import f1_score, accuracy_score"),
+            "{fixed_both}"
+        );
+
+        let only_later_from = "\
 import numpy as np
 import sklearn
 
@@ -571,27 +720,11 @@ class Eval:
 
 from sklearn.metrics import f1_score
 ";
-        let diags_cls = check_single_rule(eager_class_member, "sklearn/manual-accuracy");
-        assert_eq!(diags_cls.len(), 1);
-        assert!(diags_cls[0].fix.is_none());
+        let diags_only_later = check_single_rule(only_later_from, "sklearn/manual-accuracy");
+        assert_eq!(diags_only_later.len(), 1);
+        assert!(diags_only_later[0].fix.is_none());
 
-        // 3. Eager module-scope `from` import before a later `from sklearn.metrics import f1_score`
-        // must also be withheld when the edit would extend the later import statement.
-        let eager_module_member = "\
-import numpy as np
-import sklearn
-
-acc = np.mean(y_true == y_pred)
-
-from sklearn.metrics import f1_score
-";
-        let diags_mod = check_single_rule(eager_module_member, "sklearn/manual-accuracy");
-        assert_eq!(diags_mod.len(), 1);
-        assert!(diags_mod[0].fix.is_none());
-
-        // 4. Function body: inserting `import numpy as np` after `import scipy` (before `def f`)
-        // is allowed, while extending a later `from sklearn.metrics` import after `def evaluate`
-        // is withheld so calling `evaluate()` before the later import cannot raise `NameError`.
+        // 4. Function body: inserting `import numpy as np` after `import scipy` (before `def f`).
         let lazy_fn = "import scipy\ndef f():\n    return scipy.array([1, 2])\n";
         let diags_fn = check_single_rule(lazy_fn, "scipy/removed-in-scipy");
         assert_eq!(diags_fn.len(), 1);
@@ -599,19 +732,6 @@ from sklearn.metrics import f1_score
         assert_eq!(applied, 1);
         assert!(fixed.contains("import numpy as np"), "{fixed}");
         assert!(fixed.contains("return np.array([1, 2])"), "{fixed}");
-
-        let fn_later_from = "\
-import numpy as np
-import sklearn
-
-def evaluate(y_true, y_pred):
-    return np.mean(y_true == y_pred)
-
-from sklearn.metrics import f1_score
-";
-        let diags_later_from = check_single_rule(fn_later_from, "sklearn/manual-accuracy");
-        assert_eq!(diags_later_from.len(), 1);
-        assert!(diags_later_from[0].fix.is_none());
 
         // 5. Function called before a later module-level `import numpy`: reject the later `numpy`
         // binding and insert `import numpy as np` in the leading import block instead.
@@ -653,7 +773,85 @@ import numpy
     }
 
     #[test]
-    fn resolve_or_import_guards_comprehensions_and_annotation_locals() {
+    fn resolve_or_import_guards_global_destructured_delete_and_type_params() {
+        // Global declaration in another function can overwrite a newly inserted module import.
+        let global_rebind = "\
+import scipy
+
+def initialize():
+    global np
+    np = 0
+
+def f():
+    return scipy.array([1])
+
+import numpy
+initialize()
+result = f()
+";
+        let diags_global = check_single_rule(global_rebind, "scipy/removed-in-scipy");
+        assert_eq!(diags_global.len(), 1);
+        assert!(diags_global[0].fix.is_none());
+
+        // Destructured `del (np, x)` makes `np` local in Python (UnboundLocalError on both
+        // new insertion and reuse of an earlier outer `np` import).
+        let del_tuple_insert = "\
+import scipy
+
+def f(flag=False):
+    if flag:
+        del (np, x)
+    return scipy.array([1])
+
+import numpy
+result = f()
+";
+        let diags_del_ins = check_single_rule(del_tuple_insert, "scipy/removed-in-scipy");
+        assert_eq!(diags_del_ins.len(), 1);
+        assert!(diags_del_ins[0].fix.is_none());
+
+        let del_tuple_reuse = "\
+import numpy as np
+import scipy
+
+def f(flag=False):
+    if flag:
+        del (np, x)
+    return scipy.array([1])
+";
+        let diags_del_reuse = check_single_rule(del_tuple_reuse, "scipy/removed-in-scipy");
+        assert_eq!(diags_del_reuse.len(), 1);
+        assert!(diags_del_reuse[0].fix.is_none());
+
+        // PEP 695 type parameters shadow `np` on both insertion and reuse (function & class).
+        let fn_type_param = "\
+import scipy
+
+def f[np]():
+    return scipy.array([1])
+
+import numpy
+result = f()
+";
+        let diags_tp = check_single_rule(fn_type_param, "scipy/removed-in-scipy");
+        assert_eq!(diags_tp.len(), 1);
+        assert!(diags_tp[0].fix.is_none());
+
+        let class_type_param_reuse = "\
+import numpy as np
+import scipy
+
+class Box[np]:
+    def make(self):
+        return scipy.array([1])
+";
+        let diags_cls_tp = check_single_rule(class_type_param_reuse, "scipy/removed-in-scipy");
+        assert_eq!(diags_cls_tp.len(), 1);
+        assert!(diags_cls_tp[0].fix.is_none());
+    }
+
+    #[test]
+    fn resolve_or_import_guards_comprehensions_lambdas_and_generators() {
         // Eager comprehensions inside module/function scopes must not use later imports
         // or extend later `from` imports.
         let comp_later_module =
@@ -685,6 +883,48 @@ def f():
         assert_eq!(diags_fn_comp.len(), 1);
         assert!(diags_fn_comp[0].fix.is_none());
 
+        // Immediately-invoked lambdas before a later import in the enclosing scope must withhold
+        // fixes that would read the later binding before it executes.
+        let lambda_later_import = "\
+import scipy
+result = (lambda: scipy.array([1]))()
+import numpy as np
+";
+        let diags_lambda = check_single_rule(lambda_later_import, "scipy/removed-in-scipy");
+        assert_eq!(diags_lambda.len(), 1);
+        assert!(diags_lambda[0].fix.is_none());
+
+        // A lambda or generator expression inside a function before a local `np` import must
+        // also reject falling back to a later module-level `import numpy`.
+        let lambda_fn_later_module = "\
+import scipy
+def f():
+    make = lambda: scipy.array([1])
+    import numpy as np
+    return make()
+result = f()
+import numpy
+";
+        let diags_lambda_mod = check_single_rule(lambda_fn_later_module, "scipy/removed-in-scipy");
+        assert_eq!(diags_lambda_mod.len(), 1);
+        assert!(diags_lambda_mod[0].fix.is_none());
+
+        let gen_fn_later_module = "\
+import scipy
+def f():
+    make = (scipy.array([x]) for x in [1])
+    import numpy as np
+    return list(make)
+result = f()
+import numpy
+";
+        let diags_gen_mod = check_single_rule(gen_fn_later_module, "scipy/removed-in-scipy");
+        assert_eq!(diags_gen_mod.len(), 1);
+        assert!(diags_gen_mod[0].fix.is_none());
+    }
+
+    #[test]
+    fn resolve_or_import_guards_unbound_locals_and_wildcards() {
         // Annotation-only locals (`np: object`) make `np` local in Python; both inserting
         // a module-level `np` import and reusing an outer `np` import must be withheld.
         let ann_local = "\
@@ -747,45 +987,6 @@ def f():
         let diags_star = check_single_rule(dead_star, "scipy/removed-in-scipy");
         assert_eq!(diags_star.len(), 1);
         assert!(diags_star[0].fix.is_none());
-
-        // Immediately-invoked lambdas before a later import in the enclosing scope must withhold
-        // fixes that would read the later binding before it executes.
-        let lambda_later_import = "\
-import scipy
-result = (lambda: scipy.array([1]))()
-import numpy as np
-";
-        let diags_lambda = check_single_rule(lambda_later_import, "scipy/removed-in-scipy");
-        assert_eq!(diags_lambda.len(), 1);
-        assert!(diags_lambda[0].fix.is_none());
-
-        // A lambda or generator expression inside a function before a local `np` import must
-        // also reject falling back to a later module-level `import numpy`.
-        let lambda_fn_later_module = "\
-import scipy
-def f():
-    make = lambda: scipy.array([1])
-    import numpy as np
-    return make()
-result = f()
-import numpy
-";
-        let diags_lambda_mod = check_single_rule(lambda_fn_later_module, "scipy/removed-in-scipy");
-        assert_eq!(diags_lambda_mod.len(), 1);
-        assert!(diags_lambda_mod[0].fix.is_none());
-
-        let gen_fn_later_module = "\
-import scipy
-def f():
-    make = (scipy.array([x]) for x in [1])
-    import numpy as np
-    return list(make)
-result = f()
-import numpy
-";
-        let diags_gen_mod = check_single_rule(gen_fn_later_module, "scipy/removed-in-scipy");
-        assert_eq!(diags_gen_mod.len(), 1);
-        assert!(diags_gen_mod[0].fix.is_none());
 
         // `sklearn::no_penalty` stays `np`-only (via `ModuleAlias`), so a bare later `import numpy`
         // does not divert a function called before it to `C=numpy.inf`.
