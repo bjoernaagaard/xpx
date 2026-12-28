@@ -3,10 +3,11 @@ pub mod clustered_without_clusters;
 pub mod cov_option_without_cov_type;
 pub mod deprecated_in_linearmodels;
 pub mod effects_keyword_with_formula;
+pub mod effects_outside_panel_ols;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
-use crate::rules::arch::{self, has_keyword_unpacking, last_identifier};
+use crate::rules::arch::{self, has_keyword_unpacking, keyword_value, last_identifier};
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt, StringFlags};
 use ruff_text_size::{Ranged, TextRange};
@@ -17,6 +18,7 @@ pub const RULES: &[&RuleMeta] = &[
     &cov_option_without_cov_type::RULE,
     &deprecated_in_linearmodels::RULE,
     &effects_keyword_with_formula::RULE,
+    &effects_outside_panel_ols::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -49,6 +51,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             method: "from_formula",
         } => {
             effects_keyword_with_formula::check(checker, call, class);
+            effects_outside_panel_ols::check(checker, call, class);
         }
         Callee::Builder { .. } => {}
         Callee::Fit(model) => {
@@ -189,4 +192,19 @@ pub(crate) fn formula_words(text: &str) -> impl Iterator<Item = &str> {
 
 pub(crate) fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+/// The literal formulas of a `from_formula` call, which takes one or a dictionary of them.
+pub(crate) fn formulas<'a>(checker: &Checker<'a>, call: &ExprCall) -> Vec<Formula<'a>> {
+    match call.arguments.args.first() {
+        Some(Expr::Dict(equations)) => equations
+            .iter_values()
+            .filter_map(|equation| formula_literal(checker, equation))
+            .collect(),
+        Some(formula) => formula_literal(checker, formula).into_iter().collect(),
+        None => keyword_value(call, "formula")
+            .and_then(|formula| formula_literal(checker, formula))
+            .into_iter()
+            .collect(),
+    }
 }

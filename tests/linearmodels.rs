@@ -307,3 +307,47 @@ model = PanelOLS.from_formula('''lwage ~ 1 + exper + TimeEffects''', data=data)
         "from linearmodels import PanelOLS\nPanelOLS(y, x, entity_effects=True)\n",
     );
 }
+
+#[test]
+fn effects_outside_panel_ols_move_to_panel_ols() {
+    let rule = "effects-outside-panel-ols";
+    assert_fixed(
+        rule,
+        "\
+from linearmodels import RandomEffects
+model = RandomEffects.from_formula(\"lwage ~ 1 + hours + EntityEffects\", data)
+",
+        "\
+from linearmodels import RandomEffects, PanelOLS
+model = PanelOLS.from_formula(\"lwage ~ 1 + hours + EntityEffects\", data)
+",
+    );
+    assert_fixed(
+        rule,
+        "\
+import linearmodels.panel as lmp
+from linearmodels.panel import PanelOLS, PooledOLS
+model = lmp.PooledOLS.from_formula(formula=\"y ~ x + TimeEffects\", data=data)
+model = PooledOLS.from_formula(\"y ~ x + TimeEffects\", data)
+",
+        "\
+import linearmodels.panel as lmp
+from linearmodels.panel import PanelOLS, PooledOLS
+model = lmp.PanelOLS.from_formula(formula=\"y ~ x + TimeEffects\", data=data)
+model = PanelOLS.from_formula(\"y ~ x + TimeEffects\", data)
+",
+    );
+    assert_unfixed(
+        rule,
+        "\
+from linearmodels import PooledOLS
+from mine import PanelOLS
+PooledOLS.from_formula(\"y ~ x + TimeEffects\", data)
+",
+        "drops the term in \"y ~ x + TimeEffects\"",
+    );
+    assert_silent(
+        rule,
+        "from linearmodels import PooledOLS\nPooledOLS.from_formula(\"y ~ x + MyTimeEffects\", data)\n",
+    );
+}
