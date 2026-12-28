@@ -187,3 +187,21 @@ make_pipeline(ce.BinaryEncoder(cols=["city"]), StandardScaler())
         .is_empty()
     );
 }
+
+#[test]
+fn only_count_none_has_a_pipeline_fix() {
+    let source = r#"import category_encoders as ce
+model = make_pipeline(ce.OneHotEncoder(cols=["city"], handle_unknown="return_nan"), LogisticRegression())
+Pipeline([("count", ce.CountEncoder(handle_unknown=None)), ("model", LogisticRegression())])
+make_pipeline(ce.BinaryEncoder(handle_missing="return_nan"), CatBoostRegressor())
+make_pipeline(ce.CountEncoder(handle_unknown=None), XGBClassifier())
+make_pipeline(ce.CountEncoder(handle_unknown=None), SimpleImputer())
+"#;
+    let rule = "nan-into-pipeline";
+    let diagnostics = check(rule, source);
+    assert_eq!(diagnostics.len(), 2);
+    let (fixed, count) = apply_fixes(source, &diagnostics, true);
+    assert_eq!(count, 1);
+    assert!(fixed.contains(r#"ce.CountEncoder(handle_unknown="value")"#));
+    assert_eq!(check(rule, &fixed).len(), 1);
+}

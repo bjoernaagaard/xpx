@@ -5,6 +5,7 @@ mod encoder_noise_without_seed;
 mod hashing_default_components;
 mod invalid_handle_option;
 mod named_cols_after_array_step;
+mod nan_into_pipeline;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
     Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt, token::TokenKind,
@@ -15,6 +16,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &nan_into_pipeline::RULE,
     &named_cols_after_array_step::RULE,
     &invalid_handle_option::RULE,
     &hashing_default_components::RULE,
@@ -62,6 +64,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if name.ends_with("Encoder") && checker.is_rule_enabled(&named_cols_after_array_step::RULE) {
         named_cols_after_array_step::check(checker, call, name);
+    }
+    if name.ends_with("Encoder") && checker.is_rule_enabled(&nan_into_pipeline::RULE) {
+        nan_into_pipeline::check(checker, call, name);
     }
     if checker.is_rule_enabled(&cols_left_to_dtype::RULE) {
         cols_left_to_dtype::check(checker, call, name);
