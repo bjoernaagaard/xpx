@@ -162,3 +162,22 @@ def local(Controller):
     );
     assert!(fixed.contains("Controller(model.predict_proba, 'precision', target_level=0.8)"));
 }
+#[test]
+fn prefit_split_forms() {
+    let fixed = verify(
+        "prefit-estimator-not-fitted",
+        "from mapie.regression import SplitConformalRegressor as Split
+Split(model).fit(X, y)
+Split(model, prefit=True).fit(X, y)
+Split(NewEstimator()).fit(X, y)
+Split(Wrapper(Model().fit(X, y)))
+Split(model, **kwargs).fit(X, y)
+Split(model, prefit=False).fit(X, y)
+Split(model, # explain
+).fit(X, y)
+",
+        &[2, 3, 4, 8],
+    );
+    assert_eq!(fixed.matches("prefit=False").count(), 2);
+    assert!(fixed.contains("Split(model, prefit=False).fit(X, y)"));
+}
