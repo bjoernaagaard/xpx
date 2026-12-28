@@ -4,6 +4,15 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Added
+
+- Project configuration discovery (`xpx.toml` taking precedence over `pyproject.toml` `[tool.xpx]`) with strict unknown-key rejection, `--config <PATH>`, and `--no-config` CLI flags (Refs #6).
+- Support for `select`, `ignore`, `per-file-ignores`, `[tool.xpx.rules]` per-rule/pack severity overrides, `fail-on`, `min-severity`, `unsafe-fixes`, `format`, `exclude`, `extend-exclude`, `python-version`, `python`, and `[tool.xpx.references]` with CLI flags overriding config values (Refs #6).
+
+### Changed
+
+- Gated `python/citation-outside-references` behind `[tool.xpx.references].citation-paths` so the rule stays disabled by default when unconfigured (Refs #6).
+
 ## [0.1.1] - 2026-12-28
 
 ### Added

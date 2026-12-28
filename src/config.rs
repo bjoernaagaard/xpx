@@ -1,0 +1,1360 @@
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use globset::{GlobBuilder, GlobMatcher};
+use ruff_python_ast::PythonVersion;
+use serde::Deserialize;
+
+use crate::diagnostic::OutputFormat;
+use crate::registry::{RuleMeta, RuleSet, Severity, is_known_selector};
+
+/// Default directory and artifact patterns excluded during directory traversal when `exclude` is
+/// not explicitly overridden in configuration.
+pub const DEFAULT_EXCLUDES: &[&str] = &[
+    ".bzr",
+    ".direnv",
+    ".eggs",
+    ".git",
+    ".git-rewrite",
+    ".hg",
+    ".ipynb_checkpoints",
+    ".mypy_cache",
+    ".nox",
+    ".pants.d",
+    ".pytest_cache",
+    ".pytype",
+    ".ruff_cache",
+    ".svn",
+    ".tox",
+    ".venv",
+    "__pycache__",
+    "__pypackages__",
+    "_build",
+    "buck-out",
+    "build",
+    "dist",
+    "node_modules",
+    "site-packages",
+    "venv",
+];
+
+/// Minimum post-fix diagnostic severity that causes `xpx check` to exit with code `1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum FailOn {
+    Error,
+    Warning,
+    Info,
+    Hint,
+    Never,
+}
+
+impl FailOn {
+    #[inline]
+    #[must_use]
+    pub const fn threshold(self) -> Option<Severity> {
+        match self {
+            Self::Error => Some(Severity::Error),
+            Self::Warning => Some(Severity::Warning),
+            Self::Info => Some(Severity::Info),
+            Self::Hint => Some(Severity::Hint),
+            Self::Never => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::Info => "info",
+            Self::Hint => "hint",
+            Self::Never => "never",
+        }
+    }
+}
+
+/// Configuration under `[references]` (`xpx.toml`) or `[tool.xpx.references]` (`pyproject.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReferencesConfig {
+    pub citation_paths: Vec<PathBuf>,
+    pub name_paths: Vec<PathBuf>,
+    pub surname_reference_paths: Vec<PathBuf>,
+    pub title_acronym_paths: Vec<PathBuf>,
+    pub banned_words: Vec<String>,
+    pub surname_directory: Option<PathBuf>,
+    pub allowed_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ConfigOutputFormat {
+    Pretty,
+    #[serde(alias = "compact")]
+    Concise,
+    Json,
+}
+
+impl From<ConfigOutputFormat> for OutputFormat {
+    fn from(value: ConfigOutputFormat) -> Self {
+        match value {
+            ConfigOutputFormat::Pretty => Self::Pretty,
+            ConfigOutputFormat::Concise => Self::Concise,
+            ConfigOutputFormat::Json => Self::Json,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+struct RawReferencesConfig {
+    citation_paths: Vec<String>,
+    name_paths: Vec<String>,
+    surname_reference_paths: Vec<String>,
+    title_acronym_paths: Vec<String>,
+    banned_words: Vec<String>,
+    surname_directory: Option<String>,
+    allowed_names: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+struct RawConfig {
+    select: Option<Vec<String>>,
+    ignore: Option<Vec<String>>,
+    per_file_ignores: BTreeMap<String, Vec<String>>,
+    rules: BTreeMap<String, Severity>,
+    fail_on: Option<FailOn>,
+    min_severity: Option<Severity>,
+    unsafe_fixes: Option<bool>,
+    format: Option<ConfigOutputFormat>,
+    exclude: Option<Vec<String>>,
+    extend_exclude: Vec<String>,
+    python_version: Option<String>,
+    python: Option<String>,
+    references: RawReferencesConfig,
+}
+
+#[derive(Debug, Deserialize)]
+struct PyProject {
+    tool: Option<PyProjectTool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PyProjectTool {
+    xpx: Option<RawConfig>,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledPerFileIgnore {
+    matcher: GlobMatcher,
+    match_basename: bool,
+    selectors: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledExcludeEntry {
+    matcher: GlobMatcher,
+    has_separator: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedReferencePath {
+    lexical: PathBuf,
+    canonical: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledMatchers {
+    per_file_ignores: Vec<CompiledPerFileIgnore>,
+    excludes: Vec<CompiledExcludeEntry>,
+    citation_paths: Vec<ResolvedReferencePath>,
+    canonical_project_root: Option<PathBuf>,
+}
+
+/// Validated project configuration loaded from `xpx.toml`, `pyproject.toml`, or defaults.
+#[derive(Debug, Clone)]
+pub struct Config {
+    project_root: PathBuf,
+    source_file: Option<PathBuf>,
+    select: Option<Vec<String>>,
+    ignore: Option<Vec<String>>,
+    per_file_ignores: BTreeMap<String, Vec<String>>,
+    rules: BTreeMap<String, Severity>,
+    fail_on: Option<FailOn>,
+    min_severity: Option<Severity>,
+    unsafe_fixes: Option<bool>,
+    format: Option<OutputFormat>,
+    exclude: Option<Vec<String>>,
+    extend_exclude: Vec<String>,
+    python_version: Option<PythonVersion>,
+    python: Option<PathBuf>,
+    references: ReferencesConfig,
+    compiled: Arc<CompiledMatchers>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self::default_with_root(Path::new(""))
+    }
+}
+
+impl Config {
+    /// Construct a default configuration anchored at `project_root`.
+    #[must_use]
+    pub fn default_with_root(project_root: &Path) -> Self {
+        let project_root = normalize_lexical(project_root);
+        let canonical_project_root = canonicalize_if_nonempty(&project_root);
+        let excludes = compile_default_excludes();
+        Self {
+            project_root,
+            source_file: None,
+            select: None,
+            ignore: None,
+            per_file_ignores: BTreeMap::new(),
+            rules: BTreeMap::new(),
+            fail_on: None,
+            min_severity: None,
+            unsafe_fixes: None,
+            format: None,
+            exclude: None,
+            extend_exclude: Vec::new(),
+            python_version: None,
+            python: None,
+            references: ReferencesConfig::default(),
+            compiled: Arc::new(CompiledMatchers {
+                per_file_ignores: Vec::new(),
+                excludes,
+                citation_paths: Vec::new(),
+                canonical_project_root,
+            }),
+        }
+    }
+
+    /// Construct a default configuration anchored at the current working directory.
+    #[must_use]
+    pub fn default_for_cwd() -> Self {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self::default_with_root(&root)
+    }
+
+    /// Construct a default configuration with explicit `[references].citation-paths`.
+    #[must_use]
+    pub fn with_citation_paths<I, P>(project_root: impl Into<PathBuf>, paths: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        let project_root = normalize_lexical(&project_root.into());
+        let canonical_project_root = canonicalize_if_nonempty(&project_root);
+        let citation_paths: Vec<PathBuf> = paths.into_iter().map(Into::into).collect();
+        let compiled_citations = compile_reference_paths(
+            &project_root,
+            canonical_project_root.as_deref(),
+            &citation_paths,
+        );
+        let excludes = compile_default_excludes();
+        Self {
+            project_root,
+            source_file: None,
+            select: None,
+            ignore: None,
+            per_file_ignores: BTreeMap::new(),
+            rules: BTreeMap::new(),
+            fail_on: None,
+            min_severity: None,
+            unsafe_fixes: None,
+            format: None,
+            exclude: None,
+            extend_exclude: Vec::new(),
+            python_version: None,
+            python: None,
+            references: ReferencesConfig {
+                citation_paths,
+                ..ReferencesConfig::default()
+            },
+            compiled: Arc::new(CompiledMatchers {
+                per_file_ignores: Vec::new(),
+                excludes,
+                citation_paths: compiled_citations,
+                canonical_project_root,
+            }),
+        }
+    }
+
+    /// Discover configuration by walking up from `paths` (or CWD when checking default `.`/stdin).
+    ///
+    /// In each directory, `xpx.toml` takes precedence over `pyproject.toml`. A `pyproject.toml`
+    /// without `[tool.xpx]` is skipped so discovery continues to parent directories.
+    pub fn discover(paths: &[PathBuf]) -> Result<Self> {
+        let cwd =
+            std::env::current_dir().context("failed to determine current working directory")?;
+        let start_dir = discovery_start_dir(paths, &cwd);
+
+        for dir in start_dir.ancestors() {
+            let xpx_toml = dir.join("xpx.toml");
+            if probe_config_file(&xpx_toml)? {
+                return Self::load_xpx_file(&xpx_toml, dir);
+            }
+
+            let pyproject = dir.join("pyproject.toml");
+            if probe_config_file(&pyproject)? {
+                let raw = fs::read_to_string(&pyproject).with_context(|| {
+                    format!(
+                        "failed to read configuration file `{}`",
+                        pyproject.display()
+                    )
+                })?;
+                if let Some(config) = Self::parse_pyproject_toml(&raw, dir, Some(pyproject))? {
+                    return Ok(config);
+                }
+            }
+        }
+
+        Ok(Self::default_with_root(&cwd))
+    }
+
+    /// Load configuration explicitly from `path` (`xpx.toml` or `pyproject.toml`).
+    pub fn load_file(path: &Path) -> Result<Self> {
+        let meta = fs::metadata(path)
+            .with_context(|| format!("failed to read configuration file `{}`", path.display()))?;
+        if !meta.is_file() {
+            bail!("configuration path `{}` is not a file", path.display());
+        }
+
+        let cwd =
+            std::env::current_dir().context("failed to determine current working directory")?;
+        let abs_path = if path.is_absolute() {
+            normalize_lexical(path)
+        } else {
+            normalize_lexical(&cwd.join(path))
+        };
+        let project_root = abs_path
+            .parent()
+            .map_or_else(|| cwd.clone(), Path::to_path_buf);
+
+        if path
+            .file_name()
+            .is_some_and(|name| name == "pyproject.toml")
+        {
+            let content = fs::read_to_string(path).with_context(|| {
+                format!("failed to read configuration file `{}`", path.display())
+            })?;
+            Self::parse_pyproject_toml(&content, &project_root, Some(path.to_path_buf()))?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "configuration file `{}` does not contain a `[tool.xpx]` table",
+                        path.display()
+                    )
+                })
+        } else {
+            Self::load_xpx_file(path, &project_root)
+        }
+    }
+
+    fn load_xpx_file(path: &Path, project_root: &Path) -> Result<Self> {
+        let content = fs::read_to_string(path)
+            .with_context(|| format!("failed to read configuration file `{}`", path.display()))?;
+        Self::parse_xpx_toml(&content, project_root, Some(path.to_path_buf()))
+    }
+
+    /// Parse top-level `xpx.toml` contents strictly.
+    pub fn parse_xpx_toml(
+        content: &str,
+        project_root: &Path,
+        source_file: Option<PathBuf>,
+    ) -> Result<Self> {
+        let raw: RawConfig = toml::from_str(content)
+            .map_err(|err| format_parse_error(source_file.as_deref(), &err))?;
+        Self::from_raw(raw, project_root, source_file)
+    }
+
+    /// Parse `pyproject.toml` contents, returning `Ok(None)` when no `[tool.xpx]` table is present.
+    pub fn parse_pyproject_toml(
+        content: &str,
+        project_root: &Path,
+        source_file: Option<PathBuf>,
+    ) -> Result<Option<Self>> {
+        let pyproject: PyProject = toml::from_str(content)
+            .map_err(|err| format_parse_error(source_file.as_deref(), &err))?;
+        let Some(raw) = pyproject.tool.and_then(|tool| tool.xpx) else {
+            return Ok(None);
+        };
+        Self::from_raw(raw, project_root, source_file).map(Some)
+    }
+
+    fn from_raw(raw: RawConfig, project_root: &Path, source_file: Option<PathBuf>) -> Result<Self> {
+        let label = config_label(source_file.as_deref());
+        validate_raw_config(&raw, &label)?;
+
+        let python_version = raw
+            .python_version
+            .as_deref()
+            .map(|v| parse_python_version(v, &label))
+            .transpose()?;
+
+        let python = raw
+            .python
+            .map(|p| validate_nonempty_path(&p, "python", &label))
+            .transpose()?;
+
+        let references = validate_references(raw.references, &label)?;
+        let project_root = normalize_lexical(project_root);
+        let canonical_project_root = canonicalize_if_nonempty(&project_root);
+
+        let per_file_ignores = compile_per_file_ignores(&raw.per_file_ignores, &label)?;
+        let excludes = compile_excludes(raw.exclude.as_deref(), &raw.extend_exclude, &label)?;
+        let citation_paths = compile_reference_paths(
+            &project_root,
+            canonical_project_root.as_deref(),
+            &references.citation_paths,
+        );
+
+        Ok(Self {
+            project_root,
+            source_file,
+            select: raw.select,
+            ignore: raw.ignore,
+            per_file_ignores: raw.per_file_ignores,
+            rules: raw.rules,
+            fail_on: raw.fail_on,
+            min_severity: raw.min_severity,
+            unsafe_fixes: raw.unsafe_fixes,
+            format: raw.format.map(Into::into),
+            exclude: raw.exclude,
+            extend_exclude: raw.extend_exclude,
+            python_version,
+            python,
+            references,
+            compiled: Arc::new(CompiledMatchers {
+                per_file_ignores,
+                excludes,
+                citation_paths,
+                canonical_project_root,
+            }),
+        })
+    }
+
+    #[must_use]
+    pub fn project_root(&self) -> &Path {
+        &self.project_root
+    }
+
+    #[must_use]
+    pub fn source_file(&self) -> Option<&Path> {
+        self.source_file.as_deref()
+    }
+
+    #[must_use]
+    pub fn select(&self) -> Option<&[String]> {
+        self.select.as_deref()
+    }
+
+    #[must_use]
+    pub fn ignore(&self) -> Option<&[String]> {
+        self.ignore.as_deref()
+    }
+
+    #[must_use]
+    pub fn per_file_ignores(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.per_file_ignores
+    }
+
+    #[must_use]
+    pub fn rules(&self) -> &BTreeMap<String, Severity> {
+        &self.rules
+    }
+
+    #[must_use]
+    pub const fn fail_on(&self) -> Option<FailOn> {
+        self.fail_on
+    }
+
+    #[must_use]
+    pub const fn min_severity(&self) -> Option<Severity> {
+        self.min_severity
+    }
+
+    #[must_use]
+    pub const fn unsafe_fixes(&self) -> Option<bool> {
+        self.unsafe_fixes
+    }
+
+    #[must_use]
+    pub const fn format(&self) -> Option<OutputFormat> {
+        self.format
+    }
+
+    #[must_use]
+    pub fn exclude(&self) -> Option<&[String]> {
+        self.exclude.as_deref()
+    }
+
+    #[must_use]
+    pub fn extend_exclude(&self) -> &[String] {
+        &self.extend_exclude
+    }
+
+    #[must_use]
+    pub const fn python_version(&self) -> Option<PythonVersion> {
+        self.python_version
+    }
+
+    #[must_use]
+    pub fn python(&self) -> Option<&Path> {
+        self.python.as_deref()
+    }
+
+    #[must_use]
+    pub fn references(&self) -> &ReferencesConfig {
+        &self.references
+    }
+
+    /// Resolve the effective severity for `rule`, applying `[rules]` overrides with deterministic
+    /// specificity (`<pack>/<name>` > `<name>` > `<pack>`).
+    #[inline]
+    #[must_use]
+    pub fn effective_severity(&self, rule: &RuleMeta, default_severity: Severity) -> Severity {
+        if self.rules.is_empty() {
+            return default_severity;
+        }
+        self.rules
+            .get(rule.id)
+            .or_else(|| self.rules.get(rule.name))
+            .or_else(|| self.rules.get(rule.pack.as_str()))
+            .copied()
+            .unwrap_or(default_severity)
+    }
+
+    /// Return the effective [`RuleSet`] for `path`, applying any matching `per-file-ignores`.
+    /// Borrows `base` without allocation when no `per-file-ignores` pattern matches `path`.
+    #[must_use]
+    pub fn rule_set_for_path<'a>(&self, base: &'a RuleSet, path: &Path) -> Cow<'a, RuleSet> {
+        if self.compiled.per_file_ignores.is_empty() {
+            return Cow::Borrowed(base);
+        }
+
+        let rel = project_relative_path(
+            &self.project_root,
+            self.compiled.canonical_project_root.as_deref(),
+            path,
+        );
+        let rel_slash = rel.as_deref().map(path_to_slash_str);
+        let file_name = path.file_name().and_then(|n| n.to_str());
+
+        let mut ignored: Vec<&str> = Vec::new();
+        for entry in &self.compiled.per_file_ignores {
+            let matched = if entry.match_basename {
+                file_name.is_some_and(|name| entry.matcher.is_match(name))
+                    || rel_slash
+                        .as_deref()
+                        .is_some_and(|rel_str| entry.matcher.is_match(rel_str))
+            } else {
+                rel_slash
+                    .as_deref()
+                    .is_some_and(|rel_str| entry.matcher.is_match(rel_str))
+            };
+            if matched {
+                ignored.extend(entry.selectors.iter().map(String::as_str));
+            }
+        }
+
+        if ignored.is_empty() {
+            Cow::Borrowed(base)
+        } else {
+            Cow::Owned(base.without_selectors(&ignored))
+        }
+    }
+
+    /// Returns `true` when `path` falls under one of `[references].citation-paths`.
+    /// Always returns `false` when `citation-paths` is empty.
+    #[must_use]
+    pub fn matches_citation_path(&self, path: &Path) -> bool {
+        if self.compiled.citation_paths.is_empty() {
+            return false;
+        }
+
+        let candidate_lexical = resolve_candidate_lexical(&self.project_root, path);
+        for entry in &self.compiled.citation_paths {
+            if lexical_starts_with(&candidate_lexical, &entry.lexical) {
+                return true;
+            }
+        }
+
+        let Ok(candidate_canonical) = fs::canonicalize(path) else {
+            return false;
+        };
+        self.compiled.citation_paths.iter().any(|entry| {
+            entry
+                .canonical
+                .as_ref()
+                .is_some_and(|canon| candidate_canonical.starts_with(canon))
+        })
+    }
+
+    /// Returns `true` if `path` (visited under `walk_root`) matches `exclude` or `extend-exclude`.
+    #[must_use]
+    pub fn is_excluded(&self, path: &Path, walk_root: &Path) -> bool {
+        if self.compiled.excludes.is_empty() {
+            return false;
+        }
+        let Some(rel) = exclude_relative_path(
+            &self.project_root,
+            self.compiled.canonical_project_root.as_deref(),
+            path,
+            walk_root,
+        ) else {
+            return false;
+        };
+        matches_exclude_entries(&self.compiled.excludes, &rel)
+    }
+}
+
+fn config_label(source_file: Option<&Path>) -> String {
+    source_file.map_or_else(
+        || "configuration".to_string(),
+        |path| format!("configuration file `{}`", path.display()),
+    )
+}
+
+fn format_parse_error(source_file: Option<&Path>, err: &toml::de::Error) -> anyhow::Error {
+    anyhow::anyhow!("failed to parse {}: {err}", config_label(source_file))
+}
+
+fn validate_raw_config(raw: &RawConfig, label: &str) -> Result<()> {
+    if let Some(select) = &raw.select {
+        validate_selectors(select, "select", label)?;
+    }
+    if let Some(ignore) = &raw.ignore {
+        validate_selectors(ignore, "ignore", label)?;
+    }
+    for (pattern, selectors) in &raw.per_file_ignores {
+        validate_selectors(selectors, &format!("per-file-ignores.\"{pattern}\""), label)?;
+    }
+    for selector in raw.rules.keys() {
+        if !is_known_selector(selector) {
+            bail!("invalid {label}: unknown rule or pack selector `{selector}` in `rules`");
+        }
+    }
+    if let (Some(fail_on), Some(min_severity)) = (raw.fail_on, raw.min_severity)
+        && let Some(threshold) = fail_on.threshold()
+        && !threshold.meets(min_severity)
+    {
+        bail!(
+            "invalid {label}: `fail-on = \"{}\"` cannot be less severe than `min-severity = \"{}\"`",
+            fail_on.as_str(),
+            min_severity.as_str(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_selectors(selectors: &[String], field: &str, label: &str) -> Result<()> {
+    for selector in selectors {
+        if !is_known_selector(selector) {
+            bail!("invalid {label}: unknown rule or pack selector `{selector}` in `{field}`");
+        }
+    }
+    Ok(())
+}
+
+fn parse_python_version(raw: &str, label: &str) -> Result<PythonVersion> {
+    let trimmed = raw.trim();
+    let Some((major_s, minor_s)) = trimmed.split_once('.') else {
+        bail!(
+            "invalid {label}: invalid `python-version` `{raw}`: expected `major.minor` (e.g. `3.12`)"
+        );
+    };
+    if major_s.is_empty()
+        || minor_s.is_empty()
+        || !major_s.bytes().all(|b| b.is_ascii_digit())
+        || !minor_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        bail!(
+            "invalid {label}: invalid `python-version` `{raw}`: expected `major.minor` (e.g. `3.12`)"
+        );
+    }
+    let version: PythonVersion = trimmed.parse().map_err(|err| {
+        anyhow::anyhow!("invalid {label}: invalid `python-version` `{raw}`: {err}")
+    })?;
+    if version < PythonVersion::lowest() || version > PythonVersion::latest() {
+        bail!(
+            "invalid {label}: unsupported `python-version` `{version}`: expected {} through {}",
+            PythonVersion::lowest(),
+            PythonVersion::latest()
+        );
+    }
+    Ok(version)
+}
+
+fn validate_nonempty_path(raw: &str, field: &str, label: &str) -> Result<PathBuf> {
+    if raw.trim().is_empty() {
+        bail!("invalid {label}: `{field}` cannot contain empty paths");
+    }
+    Ok(PathBuf::from(raw))
+}
+
+fn validate_nonempty_word(raw: &str, field: &str, label: &str) -> Result<String> {
+    if raw.trim().is_empty() {
+        bail!("invalid {label}: `{field}` cannot contain empty entries");
+    }
+    Ok(raw.to_string())
+}
+
+fn validate_references(raw: RawReferencesConfig, label: &str) -> Result<ReferencesConfig> {
+    let validate_paths = |items: Vec<String>, field: &str| -> Result<Vec<PathBuf>> {
+        items
+            .iter()
+            .map(|item| validate_nonempty_path(item, field, label))
+            .collect()
+    };
+    let validate_words = |items: Vec<String>, field: &str| -> Result<Vec<String>> {
+        items
+            .iter()
+            .map(|item| validate_nonempty_word(item, field, label))
+            .collect()
+    };
+
+    Ok(ReferencesConfig {
+        citation_paths: validate_paths(raw.citation_paths, "references.citation-paths")?,
+        name_paths: validate_paths(raw.name_paths, "references.name-paths")?,
+        surname_reference_paths: validate_paths(
+            raw.surname_reference_paths,
+            "references.surname-reference-paths",
+        )?,
+        title_acronym_paths: validate_paths(
+            raw.title_acronym_paths,
+            "references.title-acronym-paths",
+        )?,
+        banned_words: validate_words(raw.banned_words, "references.banned-words")?,
+        surname_directory: raw
+            .surname_directory
+            .as_deref()
+            .map(|s| validate_nonempty_path(s, "references.surname-directory", label))
+            .transpose()?,
+        allowed_names: validate_words(raw.allowed_names, "references.allowed-names")?,
+    })
+}
+
+fn normalize_glob_pattern(raw: &str, expand_trailing_slash: bool) -> Option<String> {
+    let replaced = raw.replace('\\', "/");
+    let mut s = replaced.as_str();
+    while let Some(stripped) = s.strip_prefix("./") {
+        s = stripped;
+    }
+    if expand_trailing_slash {
+        if let Some(dir) = s.strip_suffix('/') {
+            let trimmed = dir.trim_end_matches('/');
+            if trimmed.is_empty() {
+                return None;
+            }
+            return Some(format!("{trimmed}/**"));
+        }
+    } else {
+        s = s.trim_end_matches('/');
+    }
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn compile_per_file_ignores(
+    entries: &BTreeMap<String, Vec<String>>,
+    label: &str,
+) -> Result<Vec<CompiledPerFileIgnore>> {
+    let mut compiled = Vec::with_capacity(entries.len());
+    for (pattern, selectors) in entries {
+        let Some(normalized) = normalize_glob_pattern(pattern, true) else {
+            bail!("invalid {label}: empty glob pattern in `per-file-ignores`");
+        };
+        let match_basename = !normalized.contains('/');
+        let matcher = GlobBuilder::new(&normalized)
+            .literal_separator(true)
+            .build()
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "invalid {label}: invalid glob pattern `{pattern}` in `per-file-ignores`: {err}"
+                )
+            })?
+            .compile_matcher();
+        compiled.push(CompiledPerFileIgnore {
+            matcher,
+            match_basename,
+            selectors: selectors.clone(),
+        });
+    }
+    Ok(compiled)
+}
+
+fn compile_exclude_pattern(
+    pattern: &str,
+    field: &str,
+    label: &str,
+) -> Result<CompiledExcludeEntry> {
+    let Some(normalized) = normalize_glob_pattern(pattern, false) else {
+        bail!("invalid {label}: empty glob pattern in `{field}`");
+    };
+    let has_separator = normalized.contains('/');
+    let matcher = GlobBuilder::new(&normalized)
+        .literal_separator(true)
+        .build()
+        .map_err(|err| {
+            anyhow::anyhow!("invalid {label}: invalid glob pattern `{pattern}` in `{field}`: {err}")
+        })?
+        .compile_matcher();
+    Ok(CompiledExcludeEntry {
+        matcher,
+        has_separator,
+    })
+}
+
+fn compile_default_excludes() -> Vec<CompiledExcludeEntry> {
+    DEFAULT_EXCLUDES
+        .iter()
+        .filter_map(|pattern| compile_exclude_pattern(pattern, "exclude", "defaults").ok())
+        .collect()
+}
+
+fn compile_excludes(
+    exclude: Option<&[String]>,
+    extend_exclude: &[String],
+    label: &str,
+) -> Result<Vec<CompiledExcludeEntry>> {
+    let mut compiled = Vec::new();
+    if let Some(custom) = exclude {
+        for pattern in custom {
+            compiled.push(compile_exclude_pattern(pattern, "exclude", label)?);
+        }
+    } else {
+        compiled.extend(compile_default_excludes());
+    }
+    for pattern in extend_exclude {
+        compiled.push(compile_exclude_pattern(pattern, "extend-exclude", label)?);
+    }
+    Ok(compiled)
+}
+
+fn compile_reference_paths(
+    project_root: &Path,
+    canonical_project_root: Option<&Path>,
+    paths: &[PathBuf],
+) -> Vec<ResolvedReferencePath> {
+    paths
+        .iter()
+        .map(|entry| {
+            let joined = if entry.is_absolute() {
+                entry.clone()
+            } else {
+                project_root.join(entry)
+            };
+            let lexical = normalize_lexical(&joined);
+            let canonical = fs::canonicalize(&lexical).ok().or_else(|| {
+                if entry.is_relative() {
+                    canonical_project_root.map(|root| normalize_lexical(&root.join(entry)))
+                } else {
+                    None
+                }
+            });
+            ResolvedReferencePath { lexical, canonical }
+        })
+        .collect()
+}
+
+fn probe_config_file(path: &Path) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if fs::symlink_metadata(path).is_ok() {
+                bail!(
+                    "configuration file `{}` is a broken symlink",
+                    path.display()
+                );
+            }
+            Ok(false)
+        }
+        Err(err) => Err(err)
+            .with_context(|| format!("failed to inspect configuration file `{}`", path.display())),
+    }
+}
+
+fn discovery_start_dir(paths: &[PathBuf], cwd: &Path) -> PathBuf {
+    let mut existing_dirs = Vec::new();
+    let mut fallback_dirs = Vec::new();
+
+    for path in paths {
+        if path.as_os_str() == "-" {
+            continue;
+        }
+        let abs = if path.is_absolute() {
+            normalize_lexical(path)
+        } else {
+            normalize_lexical(&cwd.join(path))
+        };
+        match fs::metadata(&abs) {
+            Ok(meta) if meta.is_dir() => existing_dirs.push(abs),
+            Ok(_) => {
+                if let Some(parent) = abs.parent() {
+                    existing_dirs.push(parent.to_path_buf());
+                }
+            }
+            Err(_) => {
+                if let Some(ancestor) = abs.ancestors().find(|a| a.is_dir()) {
+                    fallback_dirs.push(ancestor.to_path_buf());
+                }
+            }
+        }
+    }
+
+    let chosen = if !existing_dirs.is_empty() {
+        &existing_dirs
+    } else if !fallback_dirs.is_empty() {
+        &fallback_dirs
+    } else {
+        return normalize_lexical(cwd);
+    };
+
+    common_ancestor(chosen).unwrap_or_else(|| normalize_lexical(cwd))
+}
+
+fn common_ancestor(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let first = dirs.first()?;
+    let mut prefix: Vec<Component<'_>> = first.components().collect();
+    for dir in &dirs[1..] {
+        let mut matched = 0usize;
+        for (a, b) in prefix.iter().zip(dir.components()) {
+            if *a == b {
+                matched += 1;
+            } else {
+                break;
+            }
+        }
+        prefix.truncate(matched);
+    }
+    if prefix.is_empty() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for comp in prefix {
+        out.push(comp.as_os_str());
+    }
+    Some(out)
+}
+
+fn canonicalize_if_nonempty(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        None
+    } else {
+        fs::canonicalize(path).ok()
+    }
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut has_root = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => {
+                has_root = true;
+                out.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::Normal(part) => out.push(part),
+            Component::ParentDir => {
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !has_root {
+                    out.push(comp.as_os_str());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn path_to_slash_str(path: &Path) -> String {
+    let mut out = String::new();
+    for comp in path.components() {
+        if let Component::Normal(part) = comp {
+            if !out.is_empty() {
+                out.push('/');
+            }
+            out.push_str(&part.to_string_lossy());
+        }
+    }
+    out
+}
+
+fn resolve_candidate_lexical(project_root: &Path, path: &Path) -> PathBuf {
+    if project_root.is_absolute()
+        && path.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        return normalize_lexical(&cwd.join(path));
+    }
+    normalize_lexical(path)
+}
+
+fn lexical_starts_with(candidate: &Path, prefix: &Path) -> bool {
+    if prefix.as_os_str().is_empty() {
+        return candidate.is_relative()
+            && !matches!(candidate.components().next(), Some(Component::ParentDir));
+    }
+    candidate.starts_with(prefix)
+}
+
+fn project_relative_path(
+    project_root: &Path,
+    canonical_project_root: Option<&Path>,
+    path: &Path,
+) -> Option<PathBuf> {
+    let norm_path = normalize_lexical(path);
+    if project_root.as_os_str().is_empty() {
+        return (norm_path.is_relative()
+            && !matches!(norm_path.components().next(), Some(Component::ParentDir)))
+        .then_some(norm_path);
+    }
+
+    if let Ok(rel) = norm_path.strip_prefix(project_root) {
+        return Some(rel.to_path_buf());
+    }
+
+    if project_root.is_absolute()
+        && norm_path.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        let abs = normalize_lexical(&cwd.join(&norm_path));
+        if let Ok(rel) = abs.strip_prefix(project_root) {
+            return Some(rel.to_path_buf());
+        }
+    }
+
+    if let Some(canon_root) = canonical_project_root {
+        let canon_path = fs::canonicalize(path).ok().or_else(|| {
+            let parent = path.parent()?;
+            let name = path.file_name()?;
+            Some(fs::canonicalize(parent).ok()?.join(name))
+        });
+        if let Some(canon) = canon_path
+            && let Ok(rel) = canon.strip_prefix(canon_root)
+        {
+            return Some(rel.to_path_buf());
+        }
+    }
+
+    None
+}
+
+fn exclude_relative_path(
+    project_root: &Path,
+    canonical_project_root: Option<&Path>,
+    path: &Path,
+    walk_root: &Path,
+) -> Option<PathBuf> {
+    if let Some(rel) = project_relative_path(project_root, canonical_project_root, path) {
+        return (!rel.as_os_str().is_empty()).then_some(rel);
+    }
+    let norm_path = normalize_lexical(path);
+    let norm_walk = normalize_lexical(walk_root);
+    let rel = norm_path.strip_prefix(&norm_walk).ok()?;
+    (!rel.as_os_str().is_empty()).then(|| rel.to_path_buf())
+}
+
+fn matches_exclude_entries(entries: &[CompiledExcludeEntry], rel_path: &Path) -> bool {
+    let mut prefix = String::new();
+    for comp in rel_path.components() {
+        let Component::Normal(part) = comp else {
+            continue;
+        };
+        let part_str = part.to_string_lossy();
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(&part_str);
+
+        for entry in entries {
+            let matched = if entry.has_separator {
+                entry.matcher.is_match(&prefix)
+            } else {
+                entry.matcher.is_match(part_str.as_ref())
+            };
+            if matched {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_supported_xpx_toml_keys() {
+        let raw = r#"
+select = ["pandas", "numpy"]
+ignore = ["pandas/plot-kind-argument"]
+fail-on = "warning"
+min-severity = "info"
+unsafe-fixes = true
+format = "compact"
+exclude = ["vendor"]
+extend-exclude = ["scratch/**"]
+python-version = "3.12"
+python = ".venv/bin/python"
+
+[per-file-ignores]
+"tests/**" = ["python/hasattr-probe"]
+"__init__.py" = ["python/import-alias"]
+
+[rules]
+"python" = "info"
+"python/import-alias" = "error"
+
+[references]
+citation-paths = ["src", "scripts/paper.py"]
+name-paths = ["src", "tests"]
+surname-reference-paths = ["src"]
+title-acronym-paths = ["src"]
+banned-words = ["webel", "mstl"]
+surname-directory = "papers"
+allowed-names = ["distortion"]
+"#;
+
+        let cfg = Config::parse_xpx_toml(
+            raw,
+            Path::new("/proj"),
+            Some(PathBuf::from("/proj/xpx.toml")),
+        )
+        .expect("valid xpx.toml parses");
+
+        assert_eq!(
+            cfg.select(),
+            Some(&["pandas".to_string(), "numpy".to_string()][..])
+        );
+        assert_eq!(
+            cfg.ignore(),
+            Some(&["pandas/plot-kind-argument".to_string()][..])
+        );
+        assert_eq!(cfg.fail_on(), Some(FailOn::Warning));
+        assert_eq!(cfg.min_severity(), Some(Severity::Info));
+        assert_eq!(cfg.unsafe_fixes(), Some(true));
+        assert_eq!(cfg.format(), Some(OutputFormat::Concise));
+        assert_eq!(cfg.exclude(), Some(&["vendor".to_string()][..]));
+        assert_eq!(cfg.extend_exclude(), &["scratch/**".to_string()]);
+        assert_eq!(cfg.python_version(), Some(PythonVersion::PY312));
+        assert_eq!(cfg.python(), Some(Path::new(".venv/bin/python")));
+        assert_eq!(
+            cfg.references().citation_paths,
+            vec![PathBuf::from("src"), PathBuf::from("scripts/paper.py")]
+        );
+        assert_eq!(
+            cfg.references().name_paths,
+            vec![PathBuf::from("src"), PathBuf::from("tests")]
+        );
+        assert_eq!(
+            cfg.references().surname_directory,
+            Some(PathBuf::from("papers"))
+        );
+        assert_eq!(cfg.references().banned_words, vec!["webel", "mstl"]);
+        assert_eq!(cfg.references().allowed_names, vec!["distortion"]);
+    }
+
+    #[test]
+    fn rejects_unknown_keys_and_legacy_xpd_keys() {
+        let err = Config::parse_xpx_toml(
+            "bogus = 1\n",
+            Path::new("/proj"),
+            Some(PathBuf::from("/proj/xpx.toml")),
+        )
+        .expect_err("unknown top-level key must fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("/proj/xpx.toml"), "{msg}");
+        assert!(msg.contains("bogus"), "{msg}");
+
+        let ref_err = Config::parse_xpx_toml(
+            "[references]\nunknown-ref = []\n",
+            Path::new("/proj"),
+            Some(PathBuf::from("/proj/xpx.toml")),
+        )
+        .expect_err("unknown references key must fail");
+        assert!(format!("{ref_err:#}").contains("unknown-ref"));
+
+        // `pyproject.toml` with only `[tool.xpd]` is ignored (no legacy shim).
+        let xpd_only = "[tool.xpd]\nselect = [\"pandas\"]\n";
+        let loaded = Config::parse_pyproject_toml(
+            xpd_only,
+            Path::new("/proj"),
+            Some(PathBuf::from("/proj/pyproject.toml")),
+        )
+        .expect("pyproject without [tool.xpx] parses as None");
+        assert!(loaded.is_none());
+    }
+
+    #[test]
+    fn validates_selectors_severities_and_python_version() {
+        assert!(
+            Config::parse_xpx_toml(
+                "select = [\"not-a-rule\"]\n",
+                Path::new("/proj"),
+                Some(PathBuf::from("/proj/xpx.toml")),
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse_xpx_toml(
+                "[per-file-ignores]\n\"tests/**\" = [\"not-a-rule\"]\n",
+                Path::new("/proj"),
+                Some(PathBuf::from("/proj/xpx.toml")),
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse_xpx_toml(
+                "[rules]\n\"not-a-rule\" = \"error\"\n",
+                Path::new("/proj"),
+                Some(PathBuf::from("/proj/xpx.toml")),
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse_xpx_toml(
+                "min-severity = \"error\"\nfail-on = \"warning\"\n",
+                Path::new("/proj"),
+                Some(PathBuf::from("/proj/xpx.toml")),
+            )
+            .is_err()
+        );
+        for bad_ver in ["3", "3.12.1", "2.7", "3.6", "3.+12", "py312", ""] {
+            assert!(
+                Config::parse_xpx_toml(
+                    &format!("python-version = \"{bad_ver}\"\n"),
+                    Path::new("/proj"),
+                    None,
+                )
+                .is_err(),
+                "python-version `{bad_ver}` should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn per_file_ignores_matches_relative_paths_and_basenames() {
+        let cfg = Config::parse_xpx_toml(
+            r#"
+[per-file-ignores]
+"tests/*.py" = ["python/import-alias"]
+"tests/**/*.py" = ["python/hasattr-probe"]
+"__init__.py" = ["arch/reindex-is-default"]
+"#,
+            Path::new("/proj"),
+            None,
+        )
+        .expect("valid config");
+
+        let base = RuleSet::default();
+        let import_alias = &crate::rules::python::import_alias::RULE;
+        let hasattr_probe = &crate::rules::python::hasattr_probe::RULE;
+        let reindex = &crate::rules::arch::reindex_is_default::RULE;
+
+        let shallow_test = cfg.rule_set_for_path(&base, Path::new("/proj/tests/a.py"));
+        assert!(!shallow_test.is_enabled(import_alias));
+        assert!(!shallow_test.is_enabled(hasattr_probe));
+        assert!(shallow_test.is_enabled(reindex));
+
+        // `tests/*.py` must not match nested subdirectories (`literal_separator(true)`).
+        let nested_test = cfg.rule_set_for_path(&base, Path::new("/proj/tests/sub/b.py"));
+        assert!(nested_test.is_enabled(import_alias));
+        assert!(!nested_test.is_enabled(hasattr_probe));
+
+        // Basename pattern matches at any nesting depth.
+        let init_file = cfg.rule_set_for_path(&base, Path::new("/proj/src/pkg/__init__.py"));
+        assert!(!init_file.is_enabled(reindex));
+        assert!(init_file.is_enabled(import_alias));
+
+        // Unmatched file borrows base RuleSet without allocation.
+        let normal = cfg.rule_set_for_path(&base, Path::new("/proj/src/app.py"));
+        assert!(matches!(normal, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn citation_paths_matching_handles_prefixes_directories_and_default_off() {
+        let default_cfg = Config::default();
+        assert!(!default_cfg.matches_citation_path(Path::new("src/model.py")));
+
+        let cfg = Config::with_citation_paths("/proj", ["src", "scripts/paper.py"]);
+        assert!(cfg.matches_citation_path(Path::new("/proj/src/model.py")));
+        assert!(cfg.matches_citation_path(Path::new("/proj/src/sub/deep.py")));
+        assert!(cfg.matches_citation_path(Path::new("/proj/scripts/paper.py")));
+        assert!(!cfg.matches_citation_path(Path::new("/proj/src2/model.py")));
+        assert!(!cfg.matches_citation_path(Path::new("/proj/tests/test_model.py")));
+        assert!(!cfg.matches_citation_path(Path::new("/other/src/model.py")));
+
+        // Dot means the whole project, never files outside project_root.
+        let dot_cfg = Config::with_citation_paths("/proj", ["."]);
+        assert!(dot_cfg.matches_citation_path(Path::new("/proj/a.py")));
+        assert!(!dot_cfg.matches_citation_path(Path::new("/other/a.py")));
+    }
+
+    #[test]
+    fn rule_severity_override_precedence_is_deterministic() {
+        let cfg = Config::parse_xpx_toml(
+            r#"
+[rules]
+"python" = "hint"
+"import-alias" = "warning"
+"python/import-alias" = "error"
+"#,
+            Path::new("/proj"),
+            None,
+        )
+        .expect("valid config");
+
+        let import_alias = &crate::rules::python::import_alias::RULE;
+        let hasattr_probe = &crate::rules::python::hasattr_probe::RULE;
+        assert_eq!(
+            cfg.effective_severity(import_alias, import_alias.severity),
+            Severity::Error
+        );
+        assert_eq!(
+            cfg.effective_severity(hasattr_probe, hasattr_probe.severity),
+            Severity::Hint
+        );
+    }
+
+    #[test]
+    fn excludes_handle_glob_patterns_and_do_not_match_ancestors_outside_project_root() {
+        // Default config (`project_root == ""`) must not exclude files just because an ancestor
+        // directory outside the walked root happens to be named `build`.
+        let default_cfg = Config::default();
+        let walk_root = Path::new("/tmp/build/myproj");
+        assert!(!default_cfg.is_excluded(Path::new("/tmp/build/myproj/src/app.py"), walk_root));
+        assert!(default_cfg.is_excluded(Path::new("/tmp/build/myproj/build/out.py"), walk_root));
+
+        let cfg = Config::parse_xpx_toml(
+            r#"
+extend-exclude = ["generated/**", "tests/*.py"]
+"#,
+            Path::new("/tmp/build/myproj"),
+            None,
+        )
+        .expect("valid config");
+        assert!(!cfg.is_excluded(Path::new("/tmp/build/myproj/src/app.py"), walk_root));
+        assert!(cfg.is_excluded(
+            Path::new("/tmp/build/myproj/generated/sub/mod.py"),
+            walk_root
+        ));
+        assert!(cfg.is_excluded(Path::new("/tmp/build/myproj/tests/a.py"), walk_root));
+        assert!(!cfg.is_excluded(Path::new("/tmp/build/myproj/tests/sub/b.py"), walk_root));
+    }
+}

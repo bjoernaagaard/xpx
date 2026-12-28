@@ -1,5 +1,6 @@
 use std::cell::{Cell, OnceCell};
 use std::path::Path;
+use std::sync::LazyLock;
 
 use ruff_diagnostics::Fix;
 use ruff_python_ast::token::Tokens;
@@ -12,10 +13,13 @@ use ruff_source_file::LineIndex;
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::config::Config;
 use crate::diagnostic::Diagnostic;
 use crate::registry::{Pack, PackSet, RuleMeta, RuleSet, Severity};
 use crate::rules;
 use crate::semantic_driver::{build_semantic_model, collect_imported_modules};
+
+static DEFAULT_CONFIG: LazyLock<Config> = LazyLock::new(Config::default);
 
 pub struct Checker<'a> {
     source: &'a str,
@@ -32,6 +36,7 @@ pub struct Checker<'a> {
     eval_scope: Cell<Option<ScopeId>>,
     active_packs: PackSet,
     rule_set: &'a RuleSet,
+    config: &'a Config,
     loop_depth: u32,
     diagnostics: Vec<Diagnostic>,
 }
@@ -43,6 +48,17 @@ impl<'a> Checker<'a> {
         source: &'a str,
         path: &'a Path,
         rule_set: &'a RuleSet,
+    ) -> Vec<Diagnostic> {
+        Self::check_module_with_config(module, tokens, source, path, rule_set, &DEFAULT_CONFIG)
+    }
+
+    pub fn check_module_with_config(
+        module: &'a ModModule,
+        tokens: &'a Tokens,
+        source: &'a str,
+        path: &'a Path,
+        rule_set: &'a RuleSet,
+        config: &'a Config,
     ) -> Vec<Diagnostic> {
         let imported_roots = collect_imported_modules(&module.body);
         let active_packs = rule_set.active_packs(&imported_roots);
@@ -66,6 +82,7 @@ impl<'a> Checker<'a> {
             eval_scope: Cell::new(None),
             active_packs,
             rule_set,
+            config,
             loop_depth: 0,
             diagnostics: Vec::new(),
         };
@@ -73,6 +90,11 @@ impl<'a> Checker<'a> {
         rules::check_module(&mut checker, module);
         checker.visit_body(&module.body);
         checker.diagnostics
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> &Config {
+        self.config
     }
 
     #[must_use]
@@ -354,6 +376,7 @@ impl<'a> Checker<'a> {
         if !self.is_rule_enabled(rule) {
             return;
         }
+        let severity = self.config.effective_severity(rule, severity);
         let location = self.locator().line_column(range.start(), self.source);
         self.diagnostics.push(Diagnostic {
             rule,

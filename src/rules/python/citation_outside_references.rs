@@ -16,7 +16,7 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 pub fn check(checker: &mut Checker<'_>) {
-    if !checker.is_rule_enabled(&RULE) {
+    if !checker.is_rule_enabled(&RULE) || !checker.config().matches_citation_path(checker.path()) {
         return;
     }
     let source = checker.source();

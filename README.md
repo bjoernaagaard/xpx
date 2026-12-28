@@ -45,6 +45,10 @@ xpx check --fail-on never path/to/project
 xpx check --format json path/to/project
 xpx check --format concise path/to/project
 
+# Use an explicit configuration file or ignore project configuration
+xpx check --config path/to/xpx.toml path/to/project
+xpx check --no-config path/to/project
+
 # List all registered rules
 xpx rules
 ```
@@ -53,13 +57,58 @@ xpx rules
 
 `--format json` writes a JSON array (`[]` on clean runs) whose elements carry a `"kind"` of `"diagnostic"`, `"syntax-error"`, `"io-error"`, or `"fix-warning"`.
 
+### Configuration
+
+`xpx check` discovers project configuration automatically by walking upward from the target paths (or the current working directory for `.`). In each directory, `xpx.toml` takes precedence over `pyproject.toml`. A `pyproject.toml` without a `[tool.xpx]` table is skipped so discovery continues to parent directories. Pass `--config <PATH>` to load a specific `xpx.toml` or `pyproject.toml`, or `--no-config` to ignore configuration files.
+
+CLI flags explicitly passed on the command line override configured values. Unknown keys, invalid rule/pack selectors, invalid glob patterns, or invalid `python-version` values fail strictly with exit code `2`.
+
+Example `pyproject.toml` (in `xpx.toml`, omit the `tool.xpx.` prefix and place keys at the top level):
+
+```toml
+[tool.xpx]
+select = ["pandas", "numpy", "python"]
+ignore = ["pandas/plot-kind-argument"]
+min-severity = "hint"
+fail-on = "warning"
+unsafe-fixes = false
+format = "pretty"
+# `exclude` replaces default directory excludes; `extend-exclude` appends to them.
+extend-exclude = ["generated/**"]
+python-version = "3.12"
+python = ".venv/bin/python"
+
+[tool.xpx.per-file-ignores]
+"tests/**" = ["python/hasattr-probe"]
+"__init__.py" = ["python/import-alias"]
+
+[tool.xpx.rules]
+"python" = "info"
+"pandas/apply-pd-series" = "error"
+
+[tool.xpx.references]
+# Default empty list disables `python/citation-outside-references`.
+citation-paths = ["src"]
+name-paths = ["src", "tests"]
+surname-reference-paths = ["src"]
+title-acronym-paths = ["src"]
+banned-words = ["webel", "mstl"]
+surname-directory = "papers"
+allowed-names = ["distortion"]
+```
+
+- `per-file-ignores` matches globs against paths relative to the configuration file's directory (and against filenames when the pattern contains no `/`).
+- `[tool.xpx.rules]` overrides severities per rule or pack (`<pack>/<rule>` > `<rule>` > `<pack>`), feeding into `--min-severity`, `--fail-on`, and `--fix`.
+- `exclude` and `extend-exclude` apply during directory traversal; explicitly passed file paths are still checked.
+- `python/citation-outside-references` stays disabled by default until `[tool.xpx.references].citation-paths` lists project-relative files or directories to check.
+
 ### Exit codes
 
 | Code | Meaning |
 |---:|---|
 | `0` | No syntax errors, IO errors, or remaining diagnostics at or above `--fail-on` |
 | `1` | Python syntax errors, or remaining diagnostics meeting `--fail-on` |
-| `2` | CLI usage error or IO error (including unsupported `.ipynb` inputs) |
+| `2` | CLI usage, configuration, or IO error (including unsupported `.ipynb` inputs) |
 
 ## Rule Packs
 

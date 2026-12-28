@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use ruff_diagnostics::Applicability;
 use serde::Deserialize;
+use xpx::config::Config;
 use xpx::diagnostic::apply_fixes;
 use xpx::python_ast::Stmt;
 use xpx::python_ast::statement_visitor::{StatementVisitor, walk_stmt};
@@ -270,16 +271,28 @@ fn parse_spec_severity(spec: &SpecRule) -> Severity {
     }
 }
 
+fn config_for_sample(samples_root: &Path, path: &Path) -> Config {
+    if path
+        .strip_prefix(samples_root)
+        .is_ok_and(|rel| rel == Path::new("python/source_names.py"))
+    {
+        Config::with_citation_paths(samples_root, ["python/source_names.py"])
+    } else {
+        Config::default()
+    }
+}
+
 fn apply_fixes_to_fixpoint(
     initial: &str,
     path: &Path,
     rule_set: &RuleSet,
+    config: &Config,
     include_unsafe: bool,
 ) -> (String, usize) {
     let mut current = initial.to_string();
     let mut total = 0;
     for _ in 0..10 {
-        let res = xpx::check_source(&current, path, rule_set);
+        let res = xpx::check_source_with_config(&current, path, rule_set, config);
         assert!(
             res.syntax_error.is_none(),
             "autofix produced invalid Python in {}: {:?}",
@@ -327,7 +340,8 @@ fn golden_samples_match_registered_rules() {
         let source = fs::read_to_string(&path).expect("failed to read golden sample");
         let expected = parse_expected_markers(&source, sample_pack, &spec, &registered_by_id);
 
-        let result = xpx::check_source(&source, &path, &rule_set);
+        let sample_config = config_for_sample(&samples_root, &path);
+        let result = xpx::check_source_with_config(&source, &path, &rule_set, &sample_config);
         assert!(
             result.syntax_error.is_none(),
             "unexpected syntax error in {}: {:?}",
@@ -441,7 +455,8 @@ fn autofixes_produce_valid_python_and_safe_fixes_clear_diagnostics() {
 
     for path in collect_all_sample_files(&samples_root) {
         let source = fs::read_to_string(&path).expect("failed to read sample");
-        let initial = xpx::check_source(&source, &path, &rule_set);
+        let sample_config = config_for_sample(&samples_root, &path);
+        let initial = xpx::check_source_with_config(&source, &path, &rule_set, &sample_config);
         for diag in &initial.diagnostics {
             if diag
                 .fix
@@ -452,9 +467,11 @@ fn autofixes_produce_valid_python_and_safe_fixes_clear_diagnostics() {
             }
         }
 
-        let (safe_fixed, safe_applied) = apply_fixes_to_fixpoint(&source, &path, &rule_set, false);
+        let (safe_fixed, safe_applied) =
+            apply_fixes_to_fixpoint(&source, &path, &rule_set, &sample_config, false);
         if safe_applied > 0 {
-            let after = xpx::check_source(&safe_fixed, &path, &rule_set);
+            let after =
+                xpx::check_source_with_config(&safe_fixed, &path, &rule_set, &sample_config);
             assert!(
                 after.syntax_error.is_none(),
                 "safe autofix produced invalid Python in {}: {:?}",
@@ -474,9 +491,11 @@ fn autofixes_produce_valid_python_and_safe_fixes_clear_diagnostics() {
             );
         }
 
-        let (all_fixed, all_applied) = apply_fixes_to_fixpoint(&source, &path, &rule_set, true);
+        let (all_fixed, all_applied) =
+            apply_fixes_to_fixpoint(&source, &path, &rule_set, &sample_config, true);
         if all_applied > 0 {
-            let after_all = xpx::check_source(&all_fixed, &path, &rule_set);
+            let after_all =
+                xpx::check_source_with_config(&all_fixed, &path, &rule_set, &sample_config);
             assert!(
                 after_all.syntax_error.is_none(),
                 "unsafe autofix produced invalid Python in {}: {:?}",
@@ -569,7 +588,8 @@ fn registered_rules_match_pure_spec_metadata_and_exercise_fixes() {
     let mut rules_with_emitted_fix: BTreeSet<&str> = BTreeSet::new();
     for path in collect_all_sample_files(&samples_root) {
         let source = fs::read_to_string(&path).expect("failed to read sample");
-        let result = xpx::check_source(&source, &path, &rule_set);
+        let sample_config = config_for_sample(&samples_root, &path);
+        let result = xpx::check_source_with_config(&source, &path, &rule_set, &sample_config);
         for diag in &result.diagnostics {
             if diag.fix.is_some() {
                 rules_with_emitted_fix.insert(diag.rule.id);
@@ -598,5 +618,29 @@ fn registered_rules_match_pure_spec_metadata_and_exercise_fixes() {
         failures.is_empty(),
         "Spec parity failures:\n\n{}",
         failures.join("\n")
+    );
+}
+
+#[test]
+fn citation_outside_references_stays_silent_without_citation_paths_on_golden_sample() {
+    let root = curated_rules_root();
+    let sample = root.join("samples/python/source_names.py");
+    if !sample.is_file() {
+        assert!(
+            std::env::var_os("XPX_REQUIRE_GOLDEN").is_none(),
+            "golden sample not found at {}",
+            sample.display()
+        );
+        return;
+    }
+    let source = fs::read_to_string(&sample).expect("read source_names.py");
+    let rule_set =
+        RuleSet::from_selectors(&["python/citation-outside-references".to_string()], &[])
+            .expect("valid selector");
+    let unconfigured = xpx::check_source(&source, &sample, &rule_set);
+    assert!(
+        unconfigured.diagnostics.is_empty(),
+        "citation-outside-references must stay silent when citation-paths is unconfigured, got: {:?}",
+        unconfigured.diagnostics
     );
 }

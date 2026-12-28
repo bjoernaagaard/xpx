@@ -2,7 +2,7 @@ use std::sync::LazyLock;
 
 use anyhow::{Result, bail};
 use rustc_hash::FxHashSet;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
@@ -330,7 +330,9 @@ impl PackSet {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, clap::ValueEnum)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, clap::ValueEnum,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Error,
@@ -580,6 +582,27 @@ impl RuleSet {
         })
     }
 
+    /// Return a copy of this [`RuleSet`] with additional already-validated selectors ignored.
+    #[must_use]
+    pub fn without_selectors(&self, ignore: &[&str]) -> Self {
+        if ignore.is_empty() {
+            return self.clone();
+        }
+        let mut enabled_ids = FxHashSet::default();
+        let mut enabled_packs = PackSet::default();
+        for rule in all_rules() {
+            if self.is_enabled(rule) && !ignore.iter().any(|s| matches_selector(rule, s)) {
+                enabled_ids.insert(rule.id);
+                enabled_packs.insert(rule.pack);
+            }
+        }
+        Self {
+            all_enabled: false,
+            enabled_ids,
+            enabled_packs,
+        }
+    }
+
     #[inline]
     #[must_use]
     pub fn is_enabled(&self, rule: &RuleMeta) -> bool {
@@ -614,14 +637,16 @@ impl RuleSet {
     }
 }
 
-fn is_known_selector(selector: &str) -> bool {
+#[must_use]
+pub fn is_known_selector(selector: &str) -> bool {
     Pack::ALL.iter().any(|p| p.as_str() == selector)
         || all_rules()
             .iter()
             .any(|rule| rule.id == selector || rule.name == selector)
 }
 
-fn matches_selector(rule: &RuleMeta, selector: &str) -> bool {
+#[must_use]
+pub fn matches_selector(rule: &RuleMeta, selector: &str) -> bool {
     selector == rule.id || selector == rule.name || selector == rule.pack.as_str()
 }
 

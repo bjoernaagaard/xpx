@@ -1,4 +1,5 @@
 use std::path::Path;
+use xpx::config::Config;
 use xpx::diagnostic::apply_fixes;
 use xpx::registry::RuleSet;
 
@@ -26,12 +27,35 @@ fn fixed(rule: &str, source: &str) -> String {
 #[test]
 fn citations_are_scoped_to_each_docstring() {
     let rule = "citation-outside-references";
+    let rule_set = rules(rule);
+    let cfg = Config::with_citation_paths(".", ["example.py"]);
+    let marked_cit = |source: &'static str| -> Vec<&'static str> {
+        let result =
+            xpx::check_source_with_config(source, Path::new("example.py"), &rule_set, &cfg);
+        assert!(result.syntax_error.is_none(), "{source}");
+        result
+            .diagnostics
+            .iter()
+            .map(|d| &source[usize::from(d.range.start())..usize::from(d.range.end())])
+            .collect()
+    };
+
     let source = "\"\"\"See Smith et al. (2020).\"\"\"\n";
-    assert_eq!(marked(rule, source), ["Smith et al. (2020)"]);
-    assert!(fixed(rule, source).contains("References\n----------\nSmith et al. (2020)"));
+    // Unconfigured default stays silent.
+    assert_eq!(marked(rule, source), [""; 0]);
+    // Configured citation-paths reports and fixes the citation.
+    assert_eq!(marked_cit(source), ["Smith et al. (2020)"]);
+    let res = xpx::check_source_with_config(source, Path::new("example.py"), &rule_set, &cfg);
+    let (output, _) = apply_fixes(source, &res.diagnostics, true);
+    assert!(
+        xpx::check_source_with_config(&output, Path::new("example.py"), &rule_set, &cfg)
+            .diagnostics
+            .is_empty(),
+        "{output}"
+    );
+    assert!(output.contains("References\n----------\nSmith et al. (2020)"));
     assert_eq!(
-        marked(
-            rule,
+        marked_cit(
             "'''2024\nReferences\n---\nSmith (2020)'''\n# Jones (2021)\nx='Brown (2020)'\nclass A:\n    '''Lee et al.'''\n"
         ),
         ["Jones (2021)", "Lee et al."]
@@ -531,13 +555,22 @@ fn generic_verb_name() {
 #[test]
 fn keep_calendar_years_and_quoted_prose() {
     let rule = "citation-outside-references";
-    assert_eq!(
-        marked(rule, "# In 2024, sales grew.\n# Copyright 2023\n"),
-        [""; 0]
+    let rule_set = rules(rule);
+    let cfg = Config::with_citation_paths(".", ["example.py"]);
+    assert!(
+        xpx::check_source_with_config(
+            "# In 2024, sales grew.\n# Copyright 2023\n",
+            Path::new("example.py"),
+            &rule_set,
+            &cfg
+        )
+        .diagnostics
+        .is_empty()
     );
     let quoted = r#""""See ""Smith (2020)" today.""""#;
-    let result = xpx::check_source(quoted, Path::new("example.py"), &rules(rule));
+    let result = xpx::check_source_with_config(quoted, Path::new("example.py"), &rule_set, &cfg);
     assert!(result.syntax_error.is_none());
+    assert_eq!(result.diagnostics.len(), 1);
     assert!(result.diagnostics[0].fix.is_none());
 }
 
