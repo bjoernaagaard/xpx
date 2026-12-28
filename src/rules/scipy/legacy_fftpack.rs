@@ -44,7 +44,14 @@ pub fn check(checker: &mut Checker<'_>, stmt: &Stmt) {
         }
         _ => return,
     };
-    checker.report_full(&RULE,RULE.severity,stmt.range(),"scipy.fftpack is legacy. Use scipy.fft and check the output layout of real FFTs such as rfft.",fix);
+    checker.report_full(
+        &RULE,
+        RULE.severity,
+        stmt.range(),
+        "scipy.fftpack is legacy. Use scipy.fft and check the output layout of \
+                 real FFTs such as rfft.",
+        fix,
+    );
 }
 
 fn fftpack(name: &str) -> bool {

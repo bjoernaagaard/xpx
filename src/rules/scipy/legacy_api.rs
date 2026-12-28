@@ -14,12 +14,26 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall, module: &str, member: &str) {
-    match (module,member){
-("ndimage","sum")=> {
-let Expr::Attribute(attr)=&*call.func else{return;};
-checker.report_with_fix(&RULE,attr.range(),"SciPy keeps ndimage.sum for backwards compatibility. Use ndimage.sum_labels.",Fix::safe_edit(Edit::range_replacement("sum_labels".into(),attr.attr.range())));
-}
-("stats","ranksums")=>checker.report(&RULE,call.range(),"SciPy marks stats.ranksums as legacy. Use mannwhitneyu(x, y, use_continuity=False, method='asymptotic'), which reports the U statistic in place of a z score."),
-_=>{}
-}
+    match (module, member) {
+        ("ndimage", "sum") => {
+            let Expr::Attribute(attr) = &*call.func else {
+                return;
+            };
+            let edit = Edit::range_replacement("sum_labels".into(), attr.attr.range());
+            checker.report_with_fix(
+                &RULE,
+                attr.range(),
+                "SciPy keeps ndimage.sum for backwards compatibility. Use ndimage.sum_labels.",
+                Fix::safe_edit(edit),
+            );
+        }
+        ("stats", "ranksums") => checker.report(
+            &RULE,
+            call.range(),
+            "Use mannwhitneyu(x, y, use_continuity=False, method='asymptotic') in \
+                 place of stats.ranksums. It reports the U statistic in place of a z \
+                 score.",
+        ),
+        _ => {}
+    }
 }

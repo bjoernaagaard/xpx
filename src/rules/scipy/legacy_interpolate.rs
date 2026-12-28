@@ -19,7 +19,9 @@ pub static RULE: RuleMeta = RuleMeta {
 pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, member: &str) {
     let advice = match member {
         "interp1d" => {
-            "Use make_interp_spline(x, y, k=1, axis=-1) for linear interpolation. Outside the data it extrapolates, where interp1d raises and numpy.interp repeats the end value."
+            "Use make_interp_spline(x, y, k=1, axis=-1) for linear interpolation. \
+                 Outside the data it extrapolates, where interp1d raises and numpy.interp \
+                 repeats the end value."
         }
         "Rbf" => "Use RBFInterpolator with one (n, d) array of points on SciPy 1.7 or later.",
         "UnivariateSpline" | "splrep" => {
@@ -30,7 +32,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, member: &str) {
             "Use make_lsq_spline with the full knot vector, including boundary knots."
         }
         "splprep" => {
-            "Use make_splprep on SciPy 1.15 or later. It returns a BSpline and parameter values."
+            "Use make_splprep on SciPy 1.15 or later. It returns a BSpline and \
+                 parameter values."
         }
         "splev" => "Call a BSpline directly, replacing der=n with nu=n.",
         "splint" => "Call the integrate method of a BSpline.",
@@ -73,7 +76,7 @@ fn rewrite<'a>(checker: &Checker<'a>, call: &'a ExprCall, member: &str) -> Optio
                             _ => return None,
                         }
                     }
-                    "axis" => axis = checker.slice(&kw.value),
+                    "axis" => axis = super::keyword_value(checker, kw),
                     _ => return None,
                 }
             }
@@ -85,6 +88,18 @@ fn rewrite<'a>(checker: &Checker<'a>, call: &'a ExprCall, member: &str) -> Optio
         ("Rbf", [x, y]) if args.keywords.is_empty() && x.is_name_expr() => {
             let (func, import) = name("RBFInterpolator")?;
             (format!("{func}({}[:, None], {})", text(x), text(y)), import)
+        }
+        // LSQUnivariateSpline supplies interior knots. make_lsq_spline needs both
+        // endpoints repeated k + 1 times, four times for the default cubic.
+        ("LSQUnivariateSpline", [x, y, knots]) if args.keywords.is_empty() && x.is_name_expr() => {
+            let (func, import) = name("make_lsq_spline")?;
+            let x = text(x);
+            let y = text(y);
+            let knots = text(knots);
+            (
+                format!("{func}({x}, {y}, [{x}[0]] * 4 + [*({knots})] + [{x}[-1]] * 4)"),
+                import,
+            )
         }
         ("InterpolatedUnivariateSpline" | "UnivariateSpline" | "splrep", [x, y]) => {
             let interpolating = member == "InterpolatedUnivariateSpline";
@@ -145,12 +160,29 @@ fn spline_method<'a>(
     let args = &call.arguments;
     let text = |expr: &Expr| argument_text(checker, call, expr);
     let (spline, suffix) = match (member, &*args.args) {
+        ("spalde", [x, spline]) if args.keywords.is_empty() && x.is_name_expr() => {
+            if !checker.all_assignments_match(spline, |value| produces_spline(checker, value))
+                || !checker.semantic().has_builtin_binding("range")
+            {
+                return None;
+            }
+            let (np, import) = super::numpy_namespace(checker, call.start())?;
+            let spline = checker.slice(spline);
+            let x = checker.slice(x);
+            if [x, spline].contains(&"order") {
+                return None;
+            }
+            let out = format!(
+                "{np}.asarray([{spline}({x}, nu=order) for order in range({spline}.k + 1)])"
+            );
+            return Some((out, import));
+        }
         ("splev", [x, tck]) if args.keywords.is_empty() => (tck, format!("({})", text(x))),
         ("splev", [x, tck]) if args.keywords.len() == 1 => {
             let der = args.find_keyword("der")?;
             (
                 tck,
-                format!("({}, nu={})", text(x), checker.slice(&der.value)),
+                format!("({}, nu={})", text(x), super::keyword_value(checker, der)),
             )
         }
         ("splev", [x, tck, der]) if args.keywords.is_empty() => {
@@ -171,31 +203,46 @@ fn spline_method<'a>(
         }
         _ => return None,
     };
-    let is_spline = |value: &Expr| {
-        let Expr::Call(origin) = value else {
-            return false;
-        };
-        checker.resolves_unambiguously_to_module(&origin.func, "scipy")
-            && checker
-                .semantic()
-                .resolve_qualified_name(&origin.func)
-                .is_some_and(|name| {
-                    matches!(
-                        name.segments(),
-                        [
-                            "scipy",
-                            "interpolate",
-                            "BSpline" | "make_splrep" | "make_interp_spline" | "splrep"
-                        ]
-                    )
-                })
-    };
-    if checker.all_assignments_match(spline, is_spline) {
+    if checker.all_assignments_match(spline, |value| produces_spline(checker, value)) {
         return Some((format!("{}{suffix}", text(spline)), None));
     }
-    if !matches!(spline, Expr::Tuple(_) | Expr::Name(_)) {
+    // A named result may be a tuple, a spline or (with full_output) a larger tuple.
+    // Avoid assuming a representation for assignments we could not convert.
+    if checker.all_assignments_match(spline, |_| true)
+        || !matches!(spline, Expr::Tuple(_) | Expr::Name(_))
+    {
         return None;
     }
     let (func, import) = replacement_name(checker, call, "scipy.interpolate", "BSpline")?;
     Some((format!("{func}(*{}){suffix}", text(spline)), import))
+}
+
+fn produces_spline(checker: &Checker<'_>, value: &Expr) -> bool {
+    let Expr::Call(origin) = value else {
+        return false;
+    };
+    if !checker.resolves_unambiguously_to_module(&origin.func, "scipy") {
+        return false;
+    }
+    let Some(name) = checker.semantic().resolve_qualified_name(&origin.func) else {
+        return false;
+    };
+    match name.segments() {
+        [
+            "scipy",
+            "interpolate",
+            "BSpline" | "make_splrep" | "make_interp_spline",
+        ] => true,
+        ["scipy", "interpolate", "splrep"] => {
+            super::rewriteable_call(checker, origin)
+                && origin.arguments.args.len() == 2
+                && origin
+                    .arguments
+                    .keywords
+                    .iter()
+                    .all(|kw| matches!(kw.arg.as_deref(), Some("k" | "w" | "s")))
+                && replacement_name(checker, origin, "scipy.interpolate", "make_splrep").is_some()
+        }
+        _ => false,
+    }
 }

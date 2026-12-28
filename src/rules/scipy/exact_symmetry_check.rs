@@ -28,7 +28,18 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         call,
         "scipy.linalg",
         "issymmetric",
-        format!("issymmetric({})", checker.slice(matrix)),
+        format!(
+            "issymmetric({})",
+            super::argument_text(checker, call, matrix)
+        ),
     );
-    checker.report_full(&RULE,RULE.severity,call.range(),"Comparing a matrix with its transpose checks every entry. scipy.linalg.issymmetric checks in place and stops at the first mismatch.",fix);
+    checker.report_full(
+        &RULE,
+        RULE.severity,
+        call.range(),
+        "Comparing a matrix with its transpose checks every entry. \
+                 scipy.linalg.issymmetric checks in place and stops at the first \
+                 mismatch.",
+        fix,
+    );
 }

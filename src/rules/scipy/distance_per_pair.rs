@@ -50,7 +50,17 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     }
     let (span, fix) = array_rewrite(checker, call, metric).unwrap_or((call.range(), None));
-    checker.report_full(&RULE,RULE.severity,span,format!("This calls {metric} once per pair of points. Stack the points and call cdist(XA, XB, '{metric}') once, or pdist(X, '{metric}') for pairs within one array."),fix);
+    checker.report_full(
+        &RULE,
+        RULE.severity,
+        span,
+        format!(
+            "This calls {metric} once per pair of points. Stack the points and call \
+                 cdist(XA, XB, '{metric}') once, or pdist(X, '{metric}') for pairs within \
+                 one array."
+        ),
+        fix,
+    );
 }
 
 fn generator<'a>(generators: &'a [Comprehension], arg: &Expr) -> Option<&'a Comprehension> {

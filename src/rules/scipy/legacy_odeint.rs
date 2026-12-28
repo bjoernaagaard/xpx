@@ -26,8 +26,8 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, member: &str) {
         RULE.severity,
         call.range(),
         "Use solve_ivp(fun, (t0, t1), y0, t_eval=t) with time before state. \
-     Repeated times raise ValueError and results can differ in the last digits. \
-     Keep the default method for large systems to avoid LSODA's dense Jacobian.",
+         Repeated times raise ValueError and results can differ in the last digits. \
+         Keep the default method for large systems to avoid LSODA's dense Jacobian.",
         fix,
     );
 }

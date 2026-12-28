@@ -31,6 +31,14 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         && tile.arguments.keywords.is_empty()
         && super::module_member(checker, &tile.func, "numpy", "tile")
     {
-        checker.report(&RULE,call.range(),format!("This draws permutations of {} by hand. scipy.stats.permutation_test runs the resampling and computes the (1 + count) / (1 + n) p-value.",checker.slice(values)));
+        checker.report(
+            &RULE,
+            call.range(),
+            format!(
+                "This draws permutations of {} by hand. scipy.stats.permutation_test runs \
+                 the resampling and computes the (1 + count) / (1 + n) p-value.",
+                checker.slice(values)
+            ),
+        );
     }
 }

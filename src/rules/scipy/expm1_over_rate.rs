@@ -43,12 +43,20 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     let Some(value) = value else {
         return;
     };
-    if any_over_expr(
-        value,
-        |expr| matches!(super::binary(expr,Operator::Div).and_then(|(_,den)|super::binary(den,Operator::Mult)),Some((factor,other)) if super::two(checker,factor) && super::same(other,rate)),
-    ) {
+    if any_over_expr(value, |expr| {
+        let denominator = super::binary(expr, Operator::Div)
+            .and_then(|(_, den)| super::binary(den, Operator::Mult));
+        matches!(denominator, Some((factor, other)) if super::two(checker, factor) && super::same(other, rate))
+    }) {
         let rate = checker.slice(rate);
         let dt = checker.slice(dt);
-        checker.report(&RULE,call.range(),format!("Dividing by 2 * {rate} fails at zero. Use {dt} * scipy.special.exprel(-2 * {rate} * {dt}), which equals {dt} at zero."));
+        checker.report(
+            &RULE,
+            call.range(),
+            format!(
+                "Dividing by 2 * {rate} fails at zero. Use {dt} * scipy.special.exprel(-2 \
+                 * {rate} * {dt}), which equals {dt} at zero."
+            ),
+        );
     }
 }

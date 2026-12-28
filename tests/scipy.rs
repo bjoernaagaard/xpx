@@ -1150,7 +1150,7 @@ fn legacy_interpolate_variants() {
         );
     }
     for call in [
-        "LSQUnivariateSpline(x,y,t)",
+        "LSQUnivariateSpline(x,y,t,k=2)",
         "spalde(x,tck)",
         "interp1d(x,y,fill_value=0)",
     ] {
@@ -1241,4 +1241,31 @@ def run(solve):
     let (fixed, _) = apply_fixes(source, &diagnostics, true);
     assert!(fixed.contains("import broyden1 as solve, root"));
     assert!(fixed.contains("root(f, x0, method=\"broyden1\").x"));
+}
+
+#[test]
+fn legacy_spline_does_not_call_an_unconverted_tuple() {
+    let source = "from scipy import interpolate as ip
+tck = ip.splrep(x, y, per=True)
+smooth = ip.splev(grid, tck)
+";
+    let diagnostics = scipy_rule("legacy-interpolate", source);
+    assert_eq!(diagnostics.len(), 2);
+    assert_eq!(apply_fixes(source, &diagnostics, true).1, 0);
+}
+
+#[test]
+fn legacy_spline_boundary_knots_and_derivatives() {
+    let source = "import numpy as np
+from scipy import interpolate as ip
+lsq = ip.LSQUnivariateSpline(x, y, knots)
+spline = ip.BSpline(t, c, k)
+derivatives = ip.spalde(x, spline)
+";
+    let diagnostics = scipy_rule("legacy-interpolate", source);
+    let (fixed, count) = apply_fixes(source, &diagnostics, true);
+    assert_eq!(count, 2);
+    assert!(fixed.contains("ip.make_lsq_spline(x, y, [x[0]] * 4 + [*(knots)] + [x[-1]] * 4)"));
+    assert!(fixed.contains("np.asarray([spline(x, nu=order) for order in range(spline.k + 1)])"));
+    assert!(scipy_rule("legacy-interpolate", &fixed).is_empty());
 }

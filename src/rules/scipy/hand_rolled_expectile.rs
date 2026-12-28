@@ -45,7 +45,15 @@ pub fn check(checker: &mut Checker<'_>, division: &ExprBinOp) {
         };
         matches!(name, "cumsum" | "cumulative_sum")
     }) {
-        checker.report(&RULE,division.range(),format!("These weighted prefix and suffix sums compute an expectile. Use scipy.stats.expectile(sample, alpha={}) on SciPy 1.12 or later.",checker.slice(weight)));
+        checker.report(
+            &RULE,
+            division.range(),
+            format!(
+                "These weighted prefix and suffix sums compute an expectile. Use \
+                 scipy.stats.expectile(sample, alpha={}) on SciPy 1.12 or later.",
+                checker.slice(weight)
+            ),
+        );
     }
 }
 

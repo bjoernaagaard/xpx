@@ -64,7 +64,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     let mut uses = Uses {
         checker,
         target,
-        constructor: value,
+        constructor: call,
         until: last.end(),
         written: false,
         rebound: false,
@@ -97,7 +97,18 @@ pub fn check<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     } else {
         (call.range(), None)
     };
-    checker.report_full(&RULE,RULE.severity,span,format!("Writing to {} after creating an empty {class} copies the matrix and emits SparseEfficiencyWarning. Build in LIL or DOK format and convert once after the writes.",checker.slice(target)),fix);
+    checker.report_full(
+        &RULE,
+        RULE.severity,
+        span,
+        format!(
+            "Writing to {} after creating an empty {class} copies the matrix and \
+                 emits SparseEfficiencyWarning. Build in LIL or DOK format and convert \
+                 once after the writes.",
+            checker.slice(target)
+        ),
+        fix,
+    );
 }
 
 fn empty_shape(checker: &Checker<'_>, value: &Expr) -> bool {
@@ -124,11 +135,12 @@ fn empty_shape(checker: &Checker<'_>, value: &Expr) -> bool {
 struct Uses<'a, 'b> {
     checker: &'b Checker<'a>,
     target: &'a Expr,
-    constructor: &'a Expr,
+    constructor: &'a ruff_python_ast::ExprCall,
     until: ruff_text_size::TextSize,
     written: bool,
     rebound: bool,
 }
+
 impl Uses<'_, '_> {
     fn record(&mut self, target: &Expr, value: Option<&Expr>) {
         if let Expr::Subscript(sub) = target
@@ -141,12 +153,13 @@ impl Uses<'_, '_> {
         if let Some(value) = value
             && super::same(target, self.target)
             && !(empty_shape(self.checker, value)
-                && matches!((self.constructor,value),(Expr::Call(first),Expr::Call(other)) if super::same(&first.func,&other.func)))
+                && matches!(value, Expr::Call(other) if super::same(&self.constructor.func, &other.func)))
         {
             self.rebound = true;
         }
     }
 }
+
 impl<'a> StatementVisitor<'a> for Uses<'a, '_> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         match stmt {

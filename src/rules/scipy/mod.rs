@@ -30,6 +30,7 @@ use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
     &deprecated_argument::RULE,
+    &deprecated_in_scipy::RULE,
     &distance_per_pair::RULE,
     &empty_csr_write::RULE,
     &exact_symmetry_check::RULE,
@@ -42,7 +43,6 @@ pub const RULES: &[&RuleMeta] = &[
     &legacy_interpolate::RULE,
     &legacy_odeint::RULE,
     &legacy_optimize::RULE,
-    &deprecated_in_scipy::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
 ];
@@ -84,8 +84,8 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    check_legacy_call(checker, call);
-    if matches!(&*call.func,Expr::Attribute(attr) if attr.attr.as_str()=="permuted")
+    check_scipy_call(checker, call);
+    if matches!(&*call.func, Expr::Attribute(attr) if attr.attr.as_str() == "permuted")
         && checker.is_rule_enabled(&hand_rolled_permutation_test::RULE)
     {
         hand_rolled_permutation_test::check(checker, call);
@@ -98,9 +98,6 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if checker.is_rule_enabled(&distance_per_pair::RULE) {
         distance_per_pair::check(checker, call);
-    }
-    if checker.is_rule_enabled(&deprecated_argument::RULE) {
-        deprecated_argument::check(checker, call);
     }
     if checker.is_rule_enabled(&deprecated_in_scipy::RULE) {
         deprecated_in_scipy::check_tsearch(checker, call);
@@ -230,16 +227,19 @@ fn plain_string(expr: &Expr, expected: &str) -> bool {
     matches!(expr, Expr::StringLiteral(s) if s.range().len().to_usize() == expected.len() + 2
         && s.value.to_str() == expected)
 }
+
 fn module_member(checker: &Checker<'_>, expr: &Expr, module: &str, member: &str) -> bool {
     checker
         .semantic()
         .matches_qualified_name(expr, &[module, member])
         && checker.resolves_unambiguously_to_module(expr, module)
 }
+
 fn same(a: &Expr, b: &Expr) -> bool {
     use ruff_python_ast::comparable::ComparableExpr;
     ComparableExpr::from(a) == ComparableExpr::from(b)
 }
+
 fn member_import<'m>(
     checker: &Checker<'_>,
     module: &str,
@@ -259,16 +259,20 @@ fn member_import<'m>(
     }
     let binding = semantic.lookup_symbol(member).binding_id()?;
     let scope = semantic.binding(binding).scope;
-    let expected = format!("{module}.{member}");
     semantic.scopes[scope]
         .get_all(member)
         .all(|id| {
             let binding = semantic.binding(id);
             semantic.rebinding_scopes(id).is_none()
                 && (scope != semantic.scope_id || binding.start() < at)
-                && binding
-                    .as_any_import()
-                    .is_some_and(|import| import.qualified_name().to_string() == expected)
+                && binding.as_any_import().is_some_and(|import| {
+                    import
+                        .qualified_name()
+                        .segments()
+                        .iter()
+                        .copied()
+                        .eq(module.split('.').chain([member]))
+                })
         })
         .then_some((member, None))
 }
@@ -289,6 +293,7 @@ fn replace_with_member(
         import,
     ))
 }
+
 fn binary(expr: &Expr, op: ruff_python_ast::Operator) -> Option<(&Expr, &Expr)> {
     let Expr::BinOp(bin) = expr else {
         return None;
@@ -299,7 +304,8 @@ fn binary(expr: &Expr, op: ruff_python_ast::Operator) -> Option<(&Expr, &Expr)> 
 fn two(checker: &Checker<'_>, expr: &Expr) -> bool {
     expr.is_number_literal_expr() && matches!(checker.slice(expr), "2" | "2.0")
 }
-fn check_legacy_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+
+fn check_scipy_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let Some(name) = checker.semantic().resolve_qualified_name(&call.func) else {
         return;
     };
@@ -308,6 +314,9 @@ fn check_legacy_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     };
     if !checker.resolves_unambiguously_to_module(&call.func, "scipy") {
         return;
+    }
+    if checker.is_rule_enabled(&deprecated_argument::RULE) {
+        deprecated_argument::check(checker, call, module, member);
     }
     match *module {
         "optimize" if checker.is_rule_enabled(&legacy_optimize::RULE) => {
@@ -325,6 +334,7 @@ fn check_legacy_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         _ => {}
     }
 }
+
 fn replacement_name(
     checker: &Checker<'_>,
     call: &ExprCall,
@@ -340,7 +350,11 @@ fn replacement_name(
 
 fn rewriteable_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
     !has_comment(checker, call)
-        && !call.arguments.args.iter().any(Expr::is_starred_expr)
+        && !call
+            .arguments
+            .args
+            .iter()
+            .any(|arg| matches!(arg, Expr::Starred(_) | Expr::Generator(_)))
         && call.arguments.keywords.iter().all(|kw| kw.arg.is_some())
 }
 
@@ -353,6 +367,7 @@ fn argument_text<'a>(checker: &Checker<'a>, call: &ExprCall, arg: &Expr) -> &'a 
     .unwrap_or_else(|| arg.range());
     checker.slice(range)
 }
+
 fn keyword_value<'a>(checker: &Checker<'a>, kw: &ruff_python_ast::Keyword) -> &'a str {
     let range = ruff_python_ast::token::parenthesized_range(
         (&kw.value).into(),
