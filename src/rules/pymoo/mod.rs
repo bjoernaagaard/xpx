@@ -13,6 +13,7 @@ mod minimize_ignored_keyword;
 mod moead_arguments;
 mod mutation_prob_per_individual;
 mod n_constr_keyword;
+mod numpy_seed_ignored;
 mod removed_in_pymoo;
 mod removed_modules;
 mod removed_names;
@@ -20,6 +21,7 @@ mod removed_names;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{any_over_body, any_over_expr};
 use ruff_python_ast::name::QualifiedName;
+use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{
     Alias, Arguments, ExceptHandler, Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt,
     StmtClassDef, StmtImportFrom,
@@ -48,6 +50,7 @@ pub const RULES: &[&RuleMeta] = &[
     &moead_arguments::RULE,
     &mutation_prob_per_individual::RULE,
     &n_constr_keyword::RULE,
+    &numpy_seed_ignored::RULE,
     &removed_in_pymoo::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
@@ -119,6 +122,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if checker.is_rule_enabled(&elementwise_runner::RULE) {
         elementwise_runner::check(checker, call);
+    }
+    if checker.is_rule_enabled(&numpy_seed_ignored::RULE) {
+        numpy_seed_ignored::check(checker, call);
     }
     check_pymoo_call(checker, call);
     if !call.arguments.keywords.is_empty() && is_problem_init(checker, call) {
@@ -204,6 +210,59 @@ fn pymoo_path<'a: 'e, 'e>(checker: &Checker<'a>, expr: &'e Expr) -> Option<Quali
 fn is_minimize_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
     pymoo_path(checker, &call.func)
         .is_some_and(|path| path.segments() == ["pymoo", "optimize", "minimize"])
+}
+
+/// Returns `true` for a call of `minimize` that visibly gets no seed, also not on its algorithm.
+fn is_unseeded_run(checker: &Checker<'_>, call: &ExprCall) -> bool {
+    let arguments = &call.arguments;
+    let passes_seed = |value: &Expr| {
+        any_over_expr(
+            value,
+            |expr| matches!(expr, Expr::Call(call) if call.arguments.find_keyword("seed").is_some()),
+        )
+    };
+    is_minimize_call(checker, call)
+        && !has_unpacked_keywords(arguments)
+        && !arguments.args.iter().any(Expr::is_starred_expr)
+        && !["seed", "random_state", "random_seed"]
+            .iter()
+            .any(|name| arguments.find_keyword(name).is_some())
+        && !arguments
+            .iter_source_order()
+            .any(|argument| passes_seed(argument.value()))
+        && !matches!(
+            arguments.find_argument_value("algorithm", 1),
+            Some(Expr::Name(algorithm))
+                if assigned_values(checker, algorithm.id.as_str()).any(passes_seed)
+        )
+}
+
+/// Resolve `expr` to the name of a member of `numpy.random`.
+fn numpy_random_member<'a: 'e, 'e>(checker: &Checker<'a>, expr: &'e Expr) -> Option<&'e str> {
+    let path = checker.semantic().resolve_qualified_name(expr)?;
+    match path.segments() {
+        ["numpy", "random", member] if checker.resolves_unambiguously_to_module(expr, "numpy") => {
+            Some(member)
+        }
+        _ => None,
+    }
+}
+
+/// Add `keyword`, written as `name=value`, after the last argument of a call.
+fn append_keyword(checker: &Checker<'_>, arguments: &Arguments, keyword: &str) -> Option<Edit> {
+    // A generator without its own parentheses must be the only argument.
+    if matches!(&*arguments.args, [Expr::Generator(generator)] if !generator.parenthesized) {
+        return None;
+    }
+    let last = checker
+        .tokens()
+        .in_range(arguments.range())
+        .iter()
+        .rev()
+        .skip(1)
+        .find(|token| !token.kind().is_trivia() && token.kind() != TokenKind::Comma)?;
+    let separator = if arguments.is_empty() { "" } else { ", " };
+    Some(Edit::insertion(format!("{separator}{keyword}"), last.end()))
 }
 
 fn has_unpacked_keywords(arguments: &Arguments) -> bool {
@@ -376,13 +435,14 @@ fn split_import<'n>(
     )))
 }
 
-fn statement_separator(checker: &Checker<'_>, import: &StmtImportFrom) -> String {
+/// The text between a new statement and `next`, the statement after it.
+fn statement_separator(checker: &Checker<'_>, next: &impl Ranged) -> String {
     let source = checker.source();
-    match indentation_at_offset(import.start(), source) {
+    match indentation_at_offset(next.start(), source) {
         Some(indentation)
             if checker
                 .indexer()
-                .preceded_by_continuations(import.start(), source)
+                .preceded_by_continuations(next.start(), source)
                 .is_none() =>
         {
             format!("{}{indentation}", checker.stylist().line_ending().as_str())

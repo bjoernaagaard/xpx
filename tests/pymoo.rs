@@ -1055,3 +1055,163 @@ fn n_constr_keyword_example() {
         ],
     );
 }
+
+const SEEDED_IMPORTS: &str = "\
+import numpy as np
+from pymoo.core.sampling import Sampling
+from pymoo.optimize import minimize
+";
+
+#[test]
+fn numpy_seed_ignored_example() {
+    let rule = "numpy-seed-ignored";
+    let before = format!(
+        "{SEEDED_IMPORTS}
+class MySampling(Sampling):
+    def _do(self, problem, n_samples, **kwargs):
+        return np.random.random((n_samples, problem.n_var))
+
+np.random.seed(1)
+res = minimize(problem, NSGA2(pop_size=100, sampling=MySampling()), ('n_gen', 200))
+"
+    );
+    assert_eq!(
+        spans(rule, &before),
+        [
+            "np.random.random((n_samples, problem.n_var))",
+            "np.random.seed(1)"
+        ]
+    );
+    let after = format!(
+        "{SEEDED_IMPORTS}
+class MySampling(Sampling):
+    def _do(self, problem, n_samples, random_state=None, **kwargs):
+        rng = np.random.default_rng() if random_state is None else random_state
+        return rng.random((n_samples, problem.n_var))
+
+res = minimize(problem, NSGA2(pop_size=100, sampling=MySampling()), ('n_gen', 200), seed=1)
+"
+    );
+    assert_eq!(fix(rule, &before), after);
+    assert_silent(rule, &[after]);
+}
+
+#[test]
+fn numpy_seed_ignored_moves_the_seed() {
+    let rule = "numpy-seed-ignored";
+    for (before, after) in [
+        // Another draw still needs the seed.
+        (
+            "np.random.seed(3)\nx = np.random.rand(2)\nminimize(p, a,)\n",
+            "np.random.seed(3)\nx = np.random.rand(2)\nminimize(p, a, seed=3,)\n",
+        ),
+        (
+            "np.random.seed(seed=3)  # fixed\nminimize(p, a)\n",
+            "  # fixed\nminimize(p, a, seed=3)\n",
+        ),
+        (
+            "np.random.seed(3); r = minimize(p, a)\n",
+            "pass; r = minimize(p, a, seed=3)\n",
+        ),
+        (
+            "if x:\n    np.random.seed(3)\nminimize(p, a)\n",
+            "if x:\n    pass\nminimize(p, a, seed=3)\n",
+        ),
+        (
+            "def f():\n    np.random.seed(3)\n    return minimize(p, a)\nminimize(p, b)\n",
+            "def f():\n    return minimize(p, a, seed=3)\nminimize(p, b)\n",
+        ),
+    ] {
+        let source = format!("{SEEDED_IMPORTS}{before}");
+        assert_eq!(spans(rule, &source).len(), 1, "{before}");
+        assert_eq!(fix(rule, &source), format!("{SEEDED_IMPORTS}{after}"));
+    }
+    for body in [
+        "np.random.seed(SEED)\nminimize(p, a)\n",
+        "np.random.seed()\nminimize(p, a)\n",
+        "def f():\n    np.random.seed(3)\nminimize(p, a)\n",
+    ] {
+        let source = format!("{SEEDED_IMPORTS}{body}");
+        let diagnostics = check(rule, &source);
+        assert_eq!(diagnostics.len(), 1, "{body}");
+        assert!(diagnostics[0].fix.is_none(), "{body}");
+    }
+    let silent = [
+        "minimize(p, a, seed=1)",
+        "minimize(p, a, random_state=1)",
+        "minimize(p, a, **options)",
+        "minimize(*args)",
+        "minimize(p, NSGA2(seed=1))",
+        "a = NSGA2(seed=1)\nminimize(p, a)",
+        "scipy.optimize.minimize(p, a)",
+    ]
+    .map(|run| format!("{SEEDED_IMPORTS}np.random.seed(1)\n{run}\n"));
+    assert_silent(rule, &silent);
+}
+
+fn sampling(parameters: &str, body: &str) -> String {
+    format!(
+        "{SEEDED_IMPORTS}
+class Draws(Sampling):
+    def _do({parameters}):
+        {body}
+"
+    )
+}
+
+#[test]
+fn numpy_seed_ignored_operator_draws() {
+    let rule = "numpy-seed-ignored";
+    let rng = "rng = np.random.default_rng() if random_state is None else random_state";
+    for (parameters, body, fixed_parameters, fixed_body) in [
+        (
+            "self, problem, n, random_state=None",
+            "return np.random.rand(n, 2) + np.random.randn()",
+            "self, problem, n, random_state=None",
+            format!("{rng}\n        return rng.random((n, 2)) + rng.standard_normal()"),
+        ),
+        (
+            "self, problem, *args",
+            "\"\"\"Draw.\"\"\"\n        return np.random.randint(0, 2, size=n)",
+            "self, problem, *args, random_state=None",
+            format!("\"\"\"Draw.\"\"\"\n        {rng}\n        return rng.integers(0, 2, size=n)"),
+        ),
+    ] {
+        let source = sampling(parameters, body);
+        assert_eq!(
+            fix(rule, &source),
+            sampling(fixed_parameters, &fixed_body),
+            "{body}"
+        );
+    }
+    let one_line = format!(
+        "{SEEDED_IMPORTS}class D(Sampling):\n    def _do(self, n): return np.random.random(n)\n"
+    );
+    assert_eq!(
+        fix(rule, &one_line),
+        format!(
+            "{SEEDED_IMPORTS}class D(Sampling):\n    def _do(self, n, random_state=None): {rng}; return rng.random(n)\n"
+        )
+    );
+    for body in [
+        "return np.random.random_integers(3)",
+        "return np.random.rand(*shape)",
+        "rng = 1; return np.random.random(rng)",
+    ] {
+        let diagnostics = check(rule, &sampling("self, n", body));
+        assert_eq!(diagnostics.len(), 1, "{body}");
+        assert!(diagnostics[0].fix.is_none(), "{body}");
+    }
+    let mut silent = [
+        "return np.random.default_rng(1).random(n)",
+        "return np.random.RandomState(1).rand(n)",
+        "np.random.set_state(np.random.get_state())",
+        "return random_state.random(n)",
+        "def draw():\n            return np.random.random(n)",
+    ]
+    .map(|body| sampling("self, n", body))
+    .to_vec();
+    silent.push(sampling("self, n", "return np.random.random(n)").replace("(Sampling)", "(Other)"));
+    silent.push(sampling("self, n", "return np.random.random(n)").replace("_do", "draw"));
+    assert_silent(rule, &silent);
+}

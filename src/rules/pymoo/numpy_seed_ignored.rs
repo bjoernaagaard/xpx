@@ -1,0 +1,282 @@
+use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::helpers::is_docstring_stmt;
+use ruff_python_ast::traversal::{EnclosingSuite, suite};
+use ruff_python_ast::visitor::{self, Visitor};
+use ruff_python_ast::{Expr, ExprCall, Parameters, Stmt, StmtClassDef, StmtFunctionDef};
+use ruff_python_trivia::indentation_at_offset;
+use ruff_source_file::LineRanges;
+use ruff_text_size::Ranged;
+
+use super::{
+    append_keyword, is_unseeded_run, numpy_random_member, pymoo_path, statement_separator,
+};
+use crate::checker::Checker;
+use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+
+pub static RULE: RuleMeta = RuleMeta {
+    id: "pymoo/numpy-seed-ignored",
+    name: "numpy-seed-ignored",
+    pack: Pack::Pymoo,
+    severity: Severity::Warning,
+    fix_safety: FixSafety::Unsafe,
+    summary: "Seed a run with the seed of minimize, not with NumPy's global generator.",
+};
+
+const SEED: &str = "np.random.seed does not fix a pymoo run since 0.6.1.6, because pymoo draws \
+                    from its own generator. Two runs after np.random.seed(1) returned different \
+                    fronts. Pass seed to minimize.";
+
+const DRAW: &str = "This operator draws from NumPy's global generator, which seed does not \
+                    control since pymoo 0.6.1.6. Two runs with seed=1 returned different results. \
+                    Add random_state=None to the parameters of _do and draw from random_state, as \
+                    in random_state.random(size).";
+
+pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    let Some(member) = numpy_random_member(checker, &call.func) else {
+        return;
+    };
+    if member == "seed" {
+        check_seed(checker, call);
+    } else if is_global_draw(member)
+        && let Some(method) = enclosing_operator_method(checker)
+    {
+        let fix = draw_from_random_state(checker, call, member, method);
+        checker.report_full(&RULE, RULE.severity, call.range(), DRAW, fix);
+    }
+}
+
+/// Returns `true` for a function of `numpy.random` that draws from the global generator.
+fn is_global_draw(member: &str) -> bool {
+    // A class, such as `RandomState` or `SeedSequence`, holds its own state.
+    !member.starts_with(|first: char| first.is_ascii_uppercase())
+        && !matches!(
+            member,
+            "seed"
+                | "default_rng"
+                | "get_state"
+                | "set_state"
+                | "get_bit_generator"
+                | "set_bit_generator"
+        )
+}
+
+fn is_operator(checker: &Checker<'_>, class: &StmtClassDef) -> bool {
+    class.bases().iter().any(|base| {
+        pymoo_path(checker, base).is_some_and(|path| {
+            matches!(
+                path.segments(),
+                ["pymoo", "core", _, "Sampling" | "Crossover" | "Mutation"]
+            )
+        })
+    })
+}
+
+/// The `_do` of an operator, if the current node is in it and in no function inside it.
+fn enclosing_operator_method<'a>(checker: &Checker<'a>) -> Option<&'a StmtFunctionDef> {
+    let semantic = checker.semantic();
+    let method = semantic
+        .current_statements()
+        .find_map(Stmt::as_function_def_stmt)
+        .filter(|function| function.name.as_str() == "_do")?;
+    semantic
+        .current_statements()
+        .filter_map(Stmt::as_class_def_stmt)
+        .any(|class| is_operator(checker, class))
+        .then_some(method)
+}
+
+/// The runs without a seed in a file, and whether something else needs the seed of `NumPy`.
+struct SeedUses<'c, 'a> {
+    checker: &'c Checker<'a>,
+    unseeded_runs: Vec<&'a ExprCall>,
+    has_other_draw: bool,
+    in_operator: bool,
+    in_operator_method: bool,
+}
+
+impl<'a> Visitor<'a> for SeedUses<'_, 'a> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        let outer = (self.in_operator, self.in_operator_method);
+        match stmt {
+            Stmt::ClassDef(class) => self.in_operator |= is_operator(self.checker, class),
+            Stmt::FunctionDef(function) => {
+                self.in_operator_method = self.in_operator && function.name.as_str() == "_do";
+            }
+            _ => {}
+        }
+        visitor::walk_stmt(self, stmt);
+        (self.in_operator, self.in_operator_method) = outer;
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if let Expr::Call(call) = expr {
+            if is_unseeded_run(self.checker, call) {
+                self.unseeded_runs.push(call);
+            }
+            self.has_other_draw |= !self.in_operator_method
+                && numpy_random_member(self.checker, &call.func).is_some_and(is_global_draw);
+        }
+        visitor::walk_expr(self, expr);
+    }
+}
+
+fn check_seed<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    let mut uses = SeedUses {
+        checker,
+        unseeded_runs: Vec::new(),
+        has_other_draw: false,
+        in_operator: false,
+        in_operator_method: false,
+    };
+    uses.visit_body(checker.module_body());
+    if uses.unseeded_runs.is_empty() {
+        return;
+    }
+    let fix = seed_runs(checker, call, &uses);
+    checker.report_full(&RULE, RULE.severity, call.range(), SEED, fix);
+}
+
+/// Give the number to every run in the function or file of the seed, and drop the call that seeds
+/// `NumPy` if nothing else in the file draws from it.
+fn seed_runs(checker: &Checker<'_>, call: &ExprCall, uses: &SeedUses<'_, '_>) -> Option<Fix> {
+    let semantic = checker.semantic();
+    let stmt = semantic.current_statement();
+    if !matches!(stmt, Stmt::Expr(statement) if statement.value.range() == call.range())
+        || call.arguments.len() != 1
+    {
+        return None;
+    }
+    let seed = call
+        .arguments
+        .find_argument_value("seed", 0)
+        .filter(|seed| matches!(seed, Expr::NumberLiteral(number) if number.value.is_int()))?;
+    let keyword = format!("seed={}", checker.slice(seed));
+    let function = semantic
+        .current_statements()
+        .find_map(Stmt::as_function_def_stmt);
+    let mut edits = uses
+        .unseeded_runs
+        .iter()
+        .filter(|run| function.is_none_or(|function| function.range().contains_range(run.range())))
+        .map(|run| append_keyword(checker, &run.arguments, &keyword))
+        .collect::<Option<Vec<Edit>>>()?
+        .into_iter();
+    let first = edits.next()?;
+    let deletion = (!uses.has_other_draw).then(|| delete_seed(checker, stmt));
+    Some(Fix::unsafe_edits(first, edits.chain(deletion)))
+}
+
+/// Delete the statement, or write `pass` where a block or a line needs a statement.
+fn delete_seed(checker: &Checker<'_>, stmt: &Stmt) -> Edit {
+    let source = checker.source();
+    let block = match checker.semantic().current_statement_parent() {
+        Some(parent) => suite(stmt, parent),
+        None => EnclosingSuite::new(checker.module_body(), stmt.into()),
+    };
+    // One pass can delete every seed of a block.
+    let empties_block = block.is_none_or(|block| {
+        block.iter().all(|sibling| {
+            matches!(
+                sibling,
+                Stmt::Expr(statement) if matches!(
+                    &*statement.value,
+                    Expr::Call(call) if numpy_random_member(checker, &call.func) == Some("seed")
+                )
+            )
+        })
+    });
+    if empties_block
+        || indentation_at_offset(stmt.start(), source).is_none()
+        || checker.indexer().in_multi_statement_line(stmt, source)
+    {
+        return Edit::range_replacement("pass".to_owned(), stmt.range());
+    }
+    let line = source.full_lines_range(stmt.range());
+    // A comment after the statement stays on its line.
+    Edit::range_deletion(if checker.indexer().comment_ranges().intersects(line) {
+        stmt.range()
+    } else {
+        line
+    })
+}
+
+/// Draw from the generator that pymoo passes to `_do`, or from a new one on a pymoo release that
+/// passes none.
+fn draw_from_random_state(
+    checker: &Checker<'_>,
+    call: &ExprCall,
+    member: &str,
+    method: &StmtFunctionDef,
+) -> Option<Fix> {
+    let Expr::Attribute(function) = &*call.func else {
+        return None;
+    };
+    let module = checker.slice(&*function.value);
+    let first_statement = method.body.iter().find(|stmt| !is_docstring_stmt(stmt))?;
+    if module.contains(['\n', '\r'])
+        || call.start() < first_statement.start()
+        || !checker.semantic().is_available("rng")
+    {
+        return None;
+    }
+    let takes_dimensions = matches!(member, "rand" | "randn") && !call.arguments.is_empty();
+    if takes_dimensions
+        && (!call.arguments.keywords.is_empty()
+            || call.arguments.args.iter().any(Expr::is_starred_expr))
+    {
+        return None;
+    }
+    let mut edits = vec![Edit::insertion(
+        format!(
+            "rng = {module}.default_rng() if random_state is None else random_state{}",
+            statement_separator(checker, first_statement)
+        ),
+        first_statement.start(),
+    )];
+    if !method.parameters.includes("random_state") {
+        edits.push(add_random_state(&method.parameters)?);
+    }
+    if takes_dimensions {
+        // These two take each dimension as an argument, and a generator takes one shape.
+        let dimensions = call.arguments.inner_range();
+        edits.push(Edit::insertion("(".to_owned(), dimensions.start()));
+        edits.push(Edit::insertion(")".to_owned(), dimensions.end()));
+    }
+    Some(Fix::unsafe_edits(
+        Edit::range_replacement(
+            format!("rng.{}", generator_method(member)?),
+            function.range(),
+        ),
+        edits,
+    ))
+}
+
+/// The method of `numpy.random.Generator` that draws what the global function draws.
+fn generator_method(member: &str) -> Option<&str> {
+    match member {
+        "rand" | "random_sample" | "ranf" | "sample" => Some("random"),
+        "randn" => Some("standard_normal"),
+        "randint" => Some("integers"),
+        "random_integers" => None,
+        _ => Some(member),
+    }
+}
+
+fn add_random_state(parameters: &Parameters) -> Option<Edit> {
+    if let Some(kwarg) = &parameters.kwarg {
+        return Some(Edit::insertion(
+            "random_state=None, ".to_owned(),
+            kwarg.start(),
+        ));
+    }
+    // A parameter before `/` has no name for the caller.
+    if parameters.args.is_empty() && parameters.vararg.is_none() && parameters.kwonlyargs.is_empty()
+    {
+        return None;
+    }
+    let last = parameters.iter().last()?;
+    Some(Edit::insertion(
+        ", random_state=None".to_owned(),
+        last.end(),
+    ))
+}
