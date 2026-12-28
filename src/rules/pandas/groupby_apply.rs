@@ -5,8 +5,8 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    Rewrite, is_name, mentions_name, method_call, method_without_arguments, receiver_source,
-    report_rewrite, single_index, single_parameter,
+    Rewrite, is_grouped_by_key, is_name, mentions_name, method_call, method_without_arguments,
+    receiver_source, report_rewrite, single_index, single_parameter,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -55,22 +55,6 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             .to_string(),
         rewrite,
     );
-}
-
-/// Returns `true` for `df.groupby("k")`, `df.groupby("k")["a"]` and `df.groupby("k").resample("D")`.
-///
-/// `df.groupby("k").sum()` is a frame again, and `rolling` calls the function once per window.
-fn is_grouped_by_key(receiver: &Expr) -> bool {
-    match receiver {
-        Expr::Subscript(subscript) => is_grouped_by_key(&subscript.value),
-        Expr::Attribute(attr) => is_grouped_by_key(&attr.value),
-        Expr::Call(_) => method_call(receiver).is_some_and(|(attr, _)| match attr.attr.as_str() {
-            "groupby" => true,
-            "resample" => is_grouped_by_key(&attr.value),
-            _ => false,
-        }),
-        _ => false,
-    }
 }
 
 /// A sort within each group, or a dict, list or text per group, which has no named method.

@@ -2649,3 +2649,48 @@ fn groupby_filter_lambda() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn groupby_first_skips_missing() {
+    let rule = "groupby-first-skips-missing";
+    for (before, after) in [
+        (
+            r#"first = df.groupby("region").first()"#,
+            r#"first = df.groupby("region").first(skipna=False)"#,
+        ),
+        (
+            r#"df.groupby("k")[["a", "b"]].last().head()"#,
+            r#"df.groupby("k")[["a", "b"]].last(skipna=False).head()"#,
+        ),
+        (
+            r#"df.groupby("k")[columns].last()"#,
+            r#"df.groupby("k")[columns].last(skipna=False)"#,
+        ),
+        (
+            r#"df.groupby("k").resample("D").first()"#,
+            r#"df.groupby("k").resample("D").first(skipna=False)"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, "one result row can mix rows");
+    }
+    assert_manual(rule, "df.groupby(\"k\").first(\n    # one row\n)");
+    for line in [
+        r#"df.groupby("k")["b"].last()"#,
+        r#"df.groupby("k")[["b"]].last()"#,
+        r#"df.groupby("k").b.last()"#,
+        r#"df.groupby("k")["b"].resample("D").last()"#,
+        r#"df.groupby("k").first(skipna=False)"#,
+        "pd.Series(values).groupby(keys).first()",
+        r#"df.groupby("k").rolling(3).first()"#,
+        r#"df.resample("D").first()"#,
+        "queue.first()",
+    ] {
+        assert_clean(rule, line);
+    }
+    assert_fix(
+        rule,
+        r#"df.groupby("k")[[*columns]].first()"#,
+        r#"df.groupby("k")[[*columns]].first(skipna=False)"#,
+        "first()",
+    );
+}

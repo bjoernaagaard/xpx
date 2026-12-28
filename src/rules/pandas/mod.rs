@@ -46,6 +46,7 @@ pub mod frame_rebuilt_from_columns;
 pub mod groupby_apply;
 pub mod groupby_apply_reads_key;
 pub mod groupby_filter_lambda;
+pub mod groupby_first_skips_missing;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
@@ -117,6 +118,7 @@ pub const RULES: &[&RuleMeta] = &[
     &groupby_apply::RULE,
     &groupby_apply_reads_key::RULE,
     &groupby_filter_lambda::RULE,
+    &groupby_first_skips_missing::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -242,6 +244,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             filter_items::check(checker, call);
             groupby_filter_lambda::check(checker, call);
         }
+        "first" | "last" => groupby_first_skips_missing::check(checker, call),
         "groupby" => date_part_key::check(checker, call),
         "to_csv" => csv_round_trip::check(checker, call),
         "to_numpy" => astype_then_to_numpy::check(checker, call),
@@ -415,6 +418,22 @@ fn is_grouped(receiver: &Expr) -> bool {
                 "groupby" | "rolling" | "expanding" | "ewm" | "resample"
             )
         ),
+        _ => false,
+    }
+}
+
+/// Returns `true` for `df.groupby("k")`, `df.groupby("k")["a"]` and `df.groupby("k").resample("D")`.
+///
+/// `df.groupby("k").sum()` is a frame again, and `rolling` gives windows.
+pub fn is_grouped_by_key(receiver: &Expr) -> bool {
+    match receiver {
+        Expr::Subscript(subscript) => is_grouped_by_key(&subscript.value),
+        Expr::Attribute(attr) => is_grouped_by_key(&attr.value),
+        Expr::Call(_) => method_call(receiver).is_some_and(|(attr, _)| match attr.attr.as_str() {
+            "groupby" => true,
+            "resample" => is_grouped_by_key(&attr.value),
+            _ => false,
+        }),
         _ => false,
     }
 }
