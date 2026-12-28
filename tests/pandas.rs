@@ -4949,3 +4949,58 @@ fn positional_key_on_labels() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn query_string() {
+    let rule = "query-string";
+    let message = "A query string hides column names";
+    for (before, after) in [
+        (
+            r#"selected = df.query("load > 50 and wind < 3")"#,
+            r#"selected = df.loc[(pd.col("load") > 50) & (pd.col("wind") < 3)]"#,
+        ),
+        (
+            r#"df.query("not (a == 'x' or b != -1.5) and flag").copy()"#,
+            r#"df.loc[~((pd.col("a") == 'x') | (pd.col("b") != -1.5)) & pd.col("flag")].copy()"#,
+        ),
+        (
+            r#"df.query(" (a > 1) & (b * (c + 1) >= 2) ")"#,
+            r#"df.loc[(pd.col("a") > 1) & (pd.col("b") * (pd.col("c") + 1) >= 2)]"#,
+        ),
+        (r#"df.query("~a")"#, r#"df.loc[~pd.col("a")]"#),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"df.query("a > @limit")"#,
+        r#"df.query(f"a > {limit}")"#,
+        r#"df.query("1 < a < 5")"#,
+        // The query language gives `&` the precedence of `and`.
+        r#"df.query("a > 1 & b < 2")"#,
+        r#"df.query("a in [1, 2]")"#,
+        r#"df.query("`my column` > 1")"#,
+        r#"df.query("index > 1")"#,
+        r#"df.query("name.str.startswith('a')")"#,
+        r#"df.query("a")"#,
+        "df.query(  # rows\n    \"a > 1\")",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"conn.query("SELECT a FROM b")"#,
+        r#"conn.query("""
+            with x as (select 1)
+        """)"#,
+        r#"conn.query(r"Drop table a")"#,
+        "df.query(conditions)",
+        r#"df.query("a > 1", inplace=True)"#,
+    ] {
+        assert_clean(rule, line);
+    }
+    assert_fix(
+        rule,
+        r#"df.query("selected > 1")"#,
+        r#"df.loc[pd.col("selected") > 1]"#,
+        message,
+    );
+}

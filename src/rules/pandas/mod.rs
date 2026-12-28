@@ -85,6 +85,7 @@ pub mod pickle_or_hdf_storage;
 pub mod pivot_table_default_mean;
 pub mod plot_kind_argument;
 pub mod positional_key_on_labels;
+pub mod query_string;
 
 use std::path::{Component, Path};
 
@@ -197,6 +198,7 @@ pub const RULES: &[&RuleMeta] = &[
     &pivot_table_default_mean::RULE,
     &plot_kind_argument::RULE,
     &positional_key_on_labels::RULE,
+    &query_string::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -367,6 +369,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             pivot_table_default_mean::check(checker, call);
         }
         "from_tuples" => multiindex_from_tuples::check(checker, call),
+        "query" => query_string::check(checker, call),
         "where" => nested_np_where::check(checker, call),
         "select_dtypes" => object_dtype_check::check_call(checker, call),
         "to_pickle" | "to_hdf" => pickle_or_hdf_storage::check(checker, call),
