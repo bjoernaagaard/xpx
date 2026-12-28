@@ -388,3 +388,43 @@ fn error_message_prefix() {
         assert_eq!(marked(rule, source), [""; 0], "{source}");
     }
 }
+
+#[test]
+fn fallback_on_exception() {
+    let rule = "fallback-on-exception";
+    let before = "def compute_score(values: list[float]) -> float:
+    try:
+        return compute_score_v2(values)
+    except Exception:
+        return compute_score_v1(values)";
+    let after = "def compute_score(values: list[float]) -> float:
+    return compute_score_v2(values)";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+
+    for handler in [
+        "except:",
+        "except BaseException:",
+        "except (KeyError, Exception):",
+    ] {
+        let source = format!("try:\n    x = primary()\n{handler}\n    x = old()");
+        assert_eq!(marked(rule, &source).len(), 1);
+    }
+    for handler in [
+        "except ValueError:\n    x = old()",
+        "except Exception as e:\n    x = old()",
+        "except:\n    logger.error('failed')\n    x = old()",
+        "except:\n    if fail: raise\n    x = old()",
+        "except:\n    pass",
+    ] {
+        let source = format!("try:\n    x = primary()\n{handler}");
+        assert_eq!(marked(rule, &source), [""; 0]);
+    }
+    assert_eq!(
+        marked(
+            rule,
+            "try:\n    import speed\n    x = speed.read()\nexcept:\n    x = old()"
+        ),
+        [""; 0]
+    );
+}

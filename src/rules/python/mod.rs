@@ -9,6 +9,7 @@ pub mod dict_str_any;
 pub mod dual_key_fallback;
 pub mod elapsed_without_perf_counter;
 pub mod error_message_prefix;
+pub mod fallback_on_exception;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use std::fmt::Write;
@@ -31,6 +32,7 @@ pub const RULES: &[&RuleMeta] = &[
     &dual_key_fallback::RULE,
     &elapsed_without_perf_counter::RULE,
     &error_message_prefix::RULE,
+    &fallback_on_exception::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -65,6 +67,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         }
         Stmt::Raise(raise) if checker.is_rule_enabled(&error_message_prefix::RULE) => {
             error_message_prefix::check(checker, raise);
+        }
+        Stmt::Try(stmt) if checker.is_rule_enabled(&fallback_on_exception::RULE) => {
+            fallback_on_exception::check(checker, stmt);
         }
         _ => {}
     }
