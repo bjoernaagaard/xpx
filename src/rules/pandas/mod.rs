@@ -47,6 +47,7 @@ pub mod groupby_apply;
 pub mod groupby_apply_reads_key;
 pub mod groupby_filter_lambda;
 pub mod groupby_first_skips_missing;
+pub mod groupby_lambda;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
@@ -119,6 +120,7 @@ pub const RULES: &[&RuleMeta] = &[
     &groupby_apply_reads_key::RULE,
     &groupby_filter_lambda::RULE,
     &groupby_first_skips_missing::RULE,
+    &groupby_lambda::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -203,6 +205,8 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     }
     let Expr::Attribute(attr) = call.func.as_ref() else {
+        // `pivot_table(...)` after `from pandas import pivot_table`.
+        groupby_lambda::check(checker, call);
         return;
     };
     match attr.attr.as_str() {
@@ -211,6 +215,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             apply_axis_1::check(checker, call);
             groupby_apply::check(checker, call);
             groupby_apply_reads_key::check(checker, call);
+            groupby_lambda::check(checker, call);
             check_value_callback(checker, call);
         }
         "map" => {
@@ -220,7 +225,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
         "replace" => enumerate_map_encoding::check(checker, call),
         "merge" => aggregate_then_merge_back::check(checker, call),
-        "agg" | "aggregate" | "transform" => apply_axis_1::check(checker, call),
+        "agg" | "aggregate" | "transform" => {
+            apply_axis_1::check(checker, call);
+            groupby_lambda::check(checker, call);
+        }
+        "pivot_table" => groupby_lambda::check(checker, call),
         "copy" => {
             copy_after_indexing::check(checker, call);
             copy_in_chain::check(checker, call);
@@ -342,7 +351,7 @@ impl<'a> ValueCallback<'a> {
         };
         if !call.arguments.keywords.is_empty()
             || callback.is_starred_expr()
-            || is_grouped(&attr.value)
+            || grouping_method(&attr.value).is_some()
         {
             return None;
         }
@@ -405,20 +414,22 @@ impl<'a> ValueCallback<'a> {
     }
 }
 
-/// Returns `true` for `df.groupby("k")["a"]`, `s.rolling(3)` and similar, whose `apply` hands the
-/// callback a whole group or window and not one value.
-fn is_grouped(receiver: &Expr) -> bool {
+/// `groupby` in `df.groupby("k")["a"]`, `rolling` in `s.rolling(3)` and similar.
+///
+/// The methods of such a receiver hand a callback a whole group or window and not one value.
+pub fn grouping_method(receiver: &Expr) -> Option<&str> {
     match receiver {
-        Expr::Subscript(subscript) => is_grouped(&subscript.value),
-        Expr::Attribute(attr) => is_grouped(&attr.value),
-        Expr::Call(call) => matches!(
-            call.func.as_ref(),
-            Expr::Attribute(attr) if matches!(
-                attr.attr.as_str(),
-                "groupby" | "rolling" | "expanding" | "ewm" | "resample"
-            )
-        ),
-        _ => false,
+        Expr::Subscript(subscript) => grouping_method(&subscript.value),
+        Expr::Attribute(attr) => grouping_method(&attr.value),
+        Expr::Call(_) => method_call(receiver)
+            .map(|(attr, _)| attr.attr.as_str())
+            .filter(|method| {
+                matches!(
+                    *method,
+                    "groupby" | "rolling" | "expanding" | "ewm" | "resample"
+                )
+            }),
+        _ => None,
     }
 }
 

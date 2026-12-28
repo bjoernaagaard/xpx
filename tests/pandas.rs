@@ -2694,3 +2694,133 @@ fn groupby_first_skips_missing() {
         "first()",
     );
 }
+
+#[test]
+fn groupby_lambda_passes_a_name() {
+    let rule = "groupby-lambda";
+    for (before, after) in [
+        (
+            r#"maximum = df.groupby("region")["load"].agg(lambda group: group.max())"#,
+            r#"maximum = df.groupby("region")["load"].agg("max")"#,
+        ),
+        (
+            r#"g["b"].transform(lambda v: v.sum())"#,
+            r#"g["b"].transform("sum")"#,
+        ),
+        (
+            "g.aggregate(func=lambda v: v.nunique())",
+            r#"g.aggregate(func="nunique")"#,
+        ),
+        (
+            r#"g.agg({"b": lambda v: v.max(), "a": "sum"})"#,
+            r#"g.agg({"b": "max", "a": "sum"})"#,
+        ),
+        (
+            r#"g.agg(low=("b", lambda v: v.min()), high=("b", "max"))"#,
+            r#"g.agg(low=("b", "min"), high=("b", "max"))"#,
+        ),
+        ("g.agg(np.sum)", r#"g.agg("sum")"#),
+        (
+            r#"df.pivot_table(index="k", values="b", aggfunc=np.mean)"#,
+            r#"df.pivot_table(index="k", values="b", aggfunc="mean")"#,
+        ),
+        (
+            r#"df.pivot_table(index="k", aggfunc=lambda v: v.std())"#,
+            r#"df.pivot_table(index="k", aggfunc="std")"#,
+        ),
+        (
+            "from pandas import pivot_table\npivot_table(df, index=\"k\", aggfunc=np.prod)",
+            "from pandas import pivot_table\npivot_table(df, index=\"k\", aggfunc=\"prod\")",
+        ),
+    ] {
+        assert_fix(rule, before, after, "Pass the name \"");
+    }
+    let both = check(
+        rule,
+        &format!("{IMPORTS}g.agg({{\"a\": np.sum, \"b\": lambda v: v.max()}})\n"),
+    );
+    assert_eq!(both.len(), 2);
+    for line in [
+        // `agg` hands the further arguments to the function.
+        "g.agg(np.sum, axis=0)",
+        "g.agg(lambda v: (  # largest\n    v.max()))",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"g["b"].agg([lambda v: v.mean(), "sum"])"#,
+        r#"g["b"].agg(np.median)"#,
+        r#"g["b"].agg(np.std)"#,
+        r#"g["b"].agg(lambda v: v.max() - v.min())"#,
+        r#"g["b"].agg(lambda v: w.max())"#,
+        r#"g["b"].agg(lambda v, w=1: v.max())"#,
+        r#"g["b"].agg("max")"#,
+        r#"g.agg(low=(lambda v: v.min(), "b"))"#,
+        r#"df["b"].rolling(3).agg(lambda v: v.max())"#,
+        r#"df["b"].expanding().agg(np.max)"#,
+        r#"df["b"].apply(lambda v: v.max())"#,
+        r#"df.pivot_table(index="k", aggfunc={"b": np.mean})"#,
+        "import other as np\ng.agg(np.sum)",
+    ] {
+        assert_clean(rule, line);
+    }
+}
+
+#[test]
+fn groupby_lambda_on_a_resampler_and_with_arguments() {
+    let rule = "groupby-lambda";
+    for (before, after, message) in [
+        (
+            r#"ts[["b"]].resample("D").apply(lambda v: v.sum())"#,
+            r#"ts[["b"]].resample("D").apply("sum")"#,
+            r#"Write ts[["b"]].resample("D").apply("sum"), which runs without Python per bin."#,
+        ),
+        (
+            r#"ts.resample("D")["b"].agg(lambda v: v.first())"#,
+            r#"ts.resample("D")["b"].agg("first")"#,
+            "once per bin",
+        ),
+        (
+            r#"ts.resample("D")["b"].agg(np.max)"#,
+            r#"ts.resample("D")["b"].agg("max")"#,
+            r#"A NumPy function passed to a resampler runs once per bin. Write ts.resample("D")["b"].agg("max")."#,
+        ),
+        (
+            r#"df.groupby("k")["w"].agg(lambda v: v.quantile(0.9))"#,
+            r#"df.groupby("k")["w"].quantile(0.9)"#,
+            r#"once per group. Write df.groupby("k")["w"].quantile(0.9)."#,
+        ),
+        (
+            r#"df.groupby("k")["w"].aggregate(lambda v: v.std(ddof=0))"#,
+            r#"df.groupby("k")["w"].std(ddof=0)"#,
+            "Write ",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"ts.resample("D").agg(np.median)"#,
+        r#"ts.resample("D")["b"].apply(np.std)"#,
+        r#"df.groupby("k")["b"].agg(lambda v: (v > 0).sum())"#,
+        r#"df.groupby("k")["b"].agg(lambda v: (v <= limit).mean())"#,
+        // `axis=0` of the column would become `ddof=0`.
+        r#"df.groupby("k")["b"].agg(lambda v: v.std(0))"#,
+        r#"df.groupby("k")["b"].agg(lambda v: v.var(skipna=False))"#,
+        r#"df.groupby("k")["b"].agg(lambda v: v.quantile(1 - 1 / len(v), interpolation="lower"))"#,
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"ts.resample("D").agg(lambda v: v.prod())"#,
+        r#"ts.resample("D").agg(np.prod)"#,
+        r#"ts.resample("D").agg(lambda v: v.index.max())"#,
+        r#"ts.resample("D").transform(lambda v: v.sum())"#,
+        r#"df.groupby("k")["w"].agg(lambda v: v.quantile(q))"#,
+        r#"df.groupby("k")["w"].transform(lambda v: v.quantile(0.9))"#,
+        r#"df.groupby("k")["b"].agg(lambda v: (0 < v).sum())"#,
+        r#"df.groupby("k")["b"].agg(lambda v: (v > 0).any())"#,
+        r#"df.groupby("k").agg(share=("load", lambda v: (v <= 1).mean()))"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
