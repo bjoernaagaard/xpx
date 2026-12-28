@@ -3334,3 +3334,87 @@ fn index_year_mask() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn inline_column_list() {
+    let rule = "inline-column-list";
+    let names = r#"output_columns = ["a", "b", "c"]"#;
+    for (before, after) in [
+        (r#"x = df[["a", "b", "c"]]"#, "x = df[output_columns]"),
+        (
+            r#"df.loc[df["a"] > 50, ["a", "b", "c"]] = 0"#,
+            r#"df.loc[df["a"] > 50, output_columns] = 0"#,
+        ),
+        (
+            r#"df.groupby(["a", "b", "c"])["d"].sum()"#,
+            r#"df.groupby(output_columns)["d"].sum()"#,
+        ),
+        (
+            r#"df.merge(other, on=["a", "b", "c"])"#,
+            "df.merge(other, on=output_columns)",
+        ),
+        (
+            r#"pd.read_csv(path, usecols=["a", "b", "c"])"#,
+            "pd.read_csv(path, usecols=output_columns)",
+        ),
+        (
+            r#"parts = [part[["a", "b", "c"]] for part in parts]"#,
+            "parts = [part[output_columns] for part in parts]",
+        ),
+    ] {
+        assert_fix(
+            rule,
+            before,
+            &format!("{names}\n{after}"),
+            "Give the list a name first",
+        );
+    }
+    assert_fix(
+        rule,
+        "def f(df, output_columns):\n    if df.empty:\n        return df[[\n            \"a\",  # key\n            \"b\",\n            \"c\",\n        ]]",
+        "def f(df, output_columns):\n    if df.empty:\n        output_columns_2 = [\n            \"a\",  # key\n            \"b\",\n            \"c\",\n        ]\n        return df[output_columns_2]",
+        "written inside the expression",
+    );
+    for line in [
+        r#"df[[f"{x}_a", "b", "c"]]"#,
+        r#"if ready: x = df[["a", "b", "c"]]"#,
+        "class Report:\n    data = df[[\"a\", \"b\", \"c\"]]",
+        "class Report:\n    read = lambda self: df[[\"a\", \"b\", \"c\"]]",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"df[["a", "b"]]"#,
+        r#"df[["a", "b", name]]"#,
+        r#"df[["a", "b", "c" "d"]]"#,
+        r#"["a", "b", "c"][0]"#,
+        r#"["a", "b", "c"][["a", "b", "c"]]"#,
+        r#"df["k"].isin(["a", "b", "c"])"#,
+        r#"g.agg(["sum", "mean", "max"])"#,
+        r#"pd.DataFrame(data, columns=["a", "b", "c"])"#,
+        r#"DataFrame(data, columns=["a", "b", "c"])"#,
+        r#"df.rename(names=["a", "b", "c"])"#,
+        r#"subprocess.run(["a", "b", "c"])"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
+
+#[test]
+fn inline_column_list_gives_each_list_its_own_name() {
+    let mut source = format!(
+        "{IMPORTS}x = df[[\"a\", \"b\", \"c\"]]\nwhile x[[\"d\", \"e\", \"f\"]].any():\n    x = df[[\"g\", \"h\", \"i\"]]\n"
+    );
+    for _ in 0..3 {
+        let diagnostics = check("inline-column-list", &source);
+        let (fixed, count) = apply_fixes(&source, &diagnostics, true);
+        assert_eq!(count, 1);
+        source = fixed;
+    }
+    assert_eq!(
+        source,
+        format!(
+            "{IMPORTS}output_columns = [\"a\", \"b\", \"c\"]\nx = df[output_columns]\noutput_columns_2 = [\"d\", \"e\", \"f\"]\nwhile x[output_columns_2].any():\n    output_columns_3 = [\"g\", \"h\", \"i\"]\n    x = df[output_columns_3]\n"
+        )
+    );
+}
