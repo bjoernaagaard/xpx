@@ -8,6 +8,7 @@ pub mod first_difference_constant;
 pub mod formula_power_term;
 pub mod formula_without_constant;
 pub mod invalid_compare_precision;
+pub mod iv_arguments_swapped;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -28,6 +29,7 @@ pub const RULES: &[&RuleMeta] = &[
     &formula_power_term::RULE,
     &formula_without_constant::RULE,
     &invalid_compare_precision::RULE,
+    &iv_arguments_swapped::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -56,6 +58,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             absorb_not_categorical::check(checker, call, name);
             first_difference_constant::check_exog(checker, call, name);
             invalid_compare_precision::check(checker, call, name);
+            iv_arguments_swapped::check(checker, call, name);
         }
         Callee::Builder {
             class,
@@ -80,6 +83,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
     deprecated_in_linearmodels::check_attribute(checker, attr);
 }
+
+/// The models that take `dependent`, `exog`, `endog` and `instruments`, in that order.
+const INSTRUMENT_MODELS: &[&str] = &["IV2SLS", "IVGMM", "IVGMMCUE", "IVJIVE", "IVLIML"];
 
 /// What a call calls, where `linearmodels` is involved.
 #[derive(Clone, Copy)]

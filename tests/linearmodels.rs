@@ -509,3 +509,33 @@ table = compare(results, precision=\"pvalues\")
         assert_silent(rule, &format!("{import}\n{silent}\n"));
     }
 }
+
+#[test]
+fn swapped_roles_change_places() {
+    let rule = "iv-arguments-swapped";
+    let import = "from linearmodels import IV2SLS";
+    assert_fixed(
+        rule,
+        &format!("{import}\nmodel = IV2SLS(dependent, endog, exog, instruments)\n"),
+        &format!("{import}\nmodel = IV2SLS(dependent, exog, endog, instruments)\n"),
+    );
+    assert_fixed(
+        rule,
+        &format!("{import}\nIV2SLS(y, df[ENDOG], self.exog, z, weights=w)\n"),
+        &format!("{import}\nIV2SLS(y, self.exog, df[ENDOG], z, weights=w)\n"),
+    );
+    let source = format!("{import}\nIV2SLS(y, endog, exog, z)\n");
+    assert!(
+        reports(rule, &source)[0]
+            .0
+            .ends_with("Write IV2SLS(y, exog, endog, ...).")
+    );
+    for silent in [
+        "IV2SLS(y, exog, endog, z)",
+        "IV2SLS(y, endog_exog, exog, z)",
+        "IV2SLS(y, get(endog), exog, z)",
+        "IV2SLS(*parts, endog, exog)",
+    ] {
+        assert_silent(rule, &format!("{import}\n{silent}\n"));
+    }
+}
