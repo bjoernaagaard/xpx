@@ -1548,3 +1548,50 @@ for name in models:
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn csv_round_trip() {
+    let rule = "csv-round-trip";
+    for (before, after) in [
+        (
+            "df.to_csv(\"clean.csv\", index=False)\nagain = pd.read_csv(\"clean.csv\")",
+            "df.to_parquet(\"clean.parquet\")\nagain = pd.read_parquet(\"clean.parquet\")",
+        ),
+        (
+            "def save(df):\n    df.to_csv('a.csv')\ndef load():\n    return pd.read_csv('a.csv', index_col=0)",
+            "def save(df):\n    df.to_parquet('a.parquet')\ndef load():\n    return pd.read_parquet('a.parquet')",
+        ),
+        (
+            "path = FOLDER / \"clean.csv\"\ndf.to_csv(path, index=False)\nx = pd.read_csv(path)\ny = pd.read_csv(path)",
+            "path = FOLDER / \"clean.parquet\"\ndf.to_parquet(path)\nx = pd.read_parquet(path)\ny = pd.read_parquet(path)",
+        ),
+    ] {
+        assert_fix(rule, before, after, "which guesses every dtype again");
+    }
+    for line in [
+        // The path has another use, an option has no counterpart, or the index would change.
+        "df.to_csv(\"a.csv\", index=False)\npd.read_csv(\"a.csv\")\nupload(\"a.csv\")",
+        "path = \"a.csv\"\ndf.to_csv(path, index=False)\npd.read_csv(path)\nupload(path)",
+        "df.to_csv(\"a.csv\", index=False, sep=\";\")\npd.read_csv(\"a.csv\", sep=\";\")",
+        "df.to_csv(\"a.csv\")\npd.read_csv(\"a.csv\")",
+        "df.to_csv(\"a.txt\", index=False)\npd.read_csv(\"a.txt\")",
+        "df.to_csv(folder / \"a.csv\", index=False)\npd.read_csv(folder / \"a.csv\")",
+        "df[\"a\"].to_csv(\"a.csv\", index=False)\npd.read_csv(\"a.csv\")",
+        "def f(df, path):\n    df.to_csv(path, index=False)\n    return pd.read_csv(path)",
+        "from pandas import read_csv\ndf.to_csv(\"a.csv\", index=False)\nread_csv(\"a.csv\")",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "df.to_csv(\"a.csv\")",
+        "df.to_csv(\"a.csv\")\npd.read_csv(\"b.csv\")",
+        "df.to_csv(\"a.csv\", mode=\"a\")\npd.read_csv(\"a.csv\")",
+        "df.to_csv(index=False)\npd.read_csv(path)",
+        "df.to_csv(None)\npd.read_csv(None)",
+        "df.to_csv(path)\ndef load(path):\n    return pd.read_csv(path)",
+        "def save(df, path):\n    df.to_csv(path)\ndef load(path):\n    return pd.read_csv(path)",
+        "df.to_csv(\"a.csv\")\npl.read_csv(\"a.csv\")",
+    ] {
+        assert_clean(rule, line);
+    }
+}
