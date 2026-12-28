@@ -4,24 +4,35 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
 ### Added
 
-- OASIS SARIF 2.1.0 output (`xpx check --format sarif`, also configurable via `format = "sarif"`) with deduplicated `tool.driver.rules`, RFC 3986 normalized artifact URIs, 1-based Unicode code-point spans, deterministic `primaryLocationLineHash` fingerprints, and `toolExecutionNotifications` for syntax, IO, and autofix errors (#21).
-- In-memory stdin autofixing (`xpx check - --stdin-filename <PATH> --fix`, compatible with `--unsafe-fixes` and `--show-fixes`) writing fixed Python source cleanly to `stdout` while routing remaining diagnostics and errors to `stderr` without touching disk (#21).
-- Read-only fix previews (`xpx check --diff`, compatible with `--unsafe-fixes` and `--stdin-filename`) rendered as deterministic unified diffs via `similar`, reusing the exact converged in-memory fix pipeline without writing to disk (#20).
-- `--show-fixes` flag displaying deterministic per-rule applied/previewed fix summaries on `stderr` (preserving machine-readable `stdout`) and native suggested fix patches in `--format pretty` output (#20).
-- Additive structured `"fix"` metadata (`applicability` and `edits` with byte offsets, 1-based line/column spans, and replacement content) on fixable diagnostic items in `--format json` output (#20).
-- Declared minimum library version floor detection from `pyproject.toml` `[project].dependencies` (parsed via `pep508_rs` / `pep440_rs`, scoped per file to the nearest project boundary, honoring upper bounds, and conservatively ignoring unproven environment markers) and explicit `[tool.xpx.library-versions]` / `[library-versions]` overrides to safely promote eligible version-gated autofixes across 20 rules (`arch`, `category_encoders`, `linearmodels`, `mapie`, `numpy`, `pandas`, `pymc`, `pymoo`, `scipy`, `sklearn`, `sklego`) without ever reading lockfiles or installed environments (#7).
-- Project configuration discovery (`xpx.toml` taking precedence over `pyproject.toml` `[tool.xpx]`) with strict unknown-key rejection, `--config <PATH>`, and `--no-config` CLI flags (#6).
-- Support for `select`, `ignore`, `per-file-ignores`, `[tool.xpx.rules]` per-rule/pack severity overrides, `fail-on`, `min-severity`, `unsafe-fixes`, `format`, `exclude`, `extend-exclude`, `python-version`, `python`, and `[tool.xpx.references]` (#6).
-- Ruff-safe inline suppressions (`# xpx: ignore[<pack>/<rule>] -- <reason>`) parsed from lexer comment tokens, with `xpx/unused-suppression` and `xpx/invalid-suppression` diagnostics and `--fix` awareness (#6).
-- Project-wide `[tool.xpx.references]` collection (`banned-words`, `surname-directory`, `title-acronym-paths`, `surname-reference-paths`, `allowed-names`, `name-paths`) and the `python/source-derived-name` rule, completing 558/558 non-workflow pure rules (#6).
+- 46 new rules that run without type inference, including six new packs (`coreforecast`, `hierarchicalforecast`, `mlforecast`, `statsforecast`, `statsmodels` and `utilsforecast`). Together with `python/source-derived-name`, this brings the total from 557 to 604 analysis rules across 41 active packs (#47, #50, #52).
+- Project settings in `xpx.toml` or `pyproject.toml` under `[tool.xpx]`. Use `--config` or `--no-config` to override discovery. Configure rule selection, per-file ignores, severity overrides, exclusions, output, fix safety, Python versions and CI thresholds (#6, #39).
+- Inline `# xpx: ignore[pack/rule]` comments suppress both reports and fixes. Two additional checks, `xpx/invalid-suppression` and `xpx/unused-suppression`, flag mistakes (#6, #42).
+- `python/source-derived-name` checks identifiers against configured words, author surnames and title acronyms collected across the project under `[tool.xpx.references]` (#42).
+- `xpx rules --format json`, filters by pack, default severity and fix availability, and `xpx rule <id>` for individual rule metadata. `xpx check --statistics` counts findings and fixable findings by rule (#19, #49).
+- GitHub Actions annotations with `--format github` and SARIF 2.1.0 logs with `--format sarif`, including stable line fingerprints, Unicode positions and tool notifications (#21, #49, #54).
+- Check piped code with `xpx check - --stdin-filename <PATH>`. Add `--fix` to write the resulting Python source to stdout and diagnostics to stderr without changing files on disk (#49, #54).
+- Preview fixes as unified diffs with `--diff`. Use `--show-fixes` for suggested patches in pretty output or per-rule summaries on stderr when applying or previewing fixes. JSON diagnostics now include fix applicability, edit ranges and replacement text (#20, #53).
+- Declared minimum versions from `[project].dependencies` and explicit `[tool.xpx.library-versions]` overrides can make eligible fixes safe across 22 rules. Each file uses its nearest Python project boundary (#7, #48, #52).
+- Experimental Cargo feature `typed` for Astral's ty integration and `--type-check auto|off`. PyPI wheels ship only the pure analyzer (#41, #47).
+- Vendored golden fixtures and required CI coverage for diagnostics and autofixes (#10, #43). GitHub Releases now use this changelog. When configured, the release workflow triggers the wheel-only [pre-commit mirror](https://github.com/bjoernaagaard/xpx-pre-commit) after PyPI publication (#11, #44).
+- A [roadmap for 33 proposed behavioral rules](https://github.com/bjoernaagaard/xpx/blob/v0.2.0/docs/behavioral-roadmap.md) records which checks to implement, defer or drop (#13, #57).
 
 ### Changed
 
-- Version-gated `sklearn/removed-in-sklearn` edits for `loss="log_loss"` (`scikit-learn >= 1.1`), `criterion="squared_error"`/`"absolute_error"` and `loss="squared_error"` (`scikit-learn >= 1.0`), and `AdaBoostClassifier(algorithm="SAMME")` removal (`scikit-learn >= 1.6`) so they stay conservatively `Unsafe` until a declared `scikit-learn` floor satisfies them (#7).
-- Gated `python/citation-outside-references` behind `[tool.xpx.references].citation-paths` so the rule stays disabled by default when unconfigured (#6).
-- Applied standard default directory exclusions (`build`, `dist`, `venv`, `__pycache__`, `node_modules`, `site-packages`, etc.) during directory traversal when `exclude` is not explicitly overridden (#6).
+- Some NumPy fixes are now withheld when they would rely on a conditional import that might never run (#40).
+- `python/citation-outside-references` now requires `citation-paths` under `[tool.xpx.references]`. Directory scans skip common build, cache and environment directories by default (#39).
+- `sklearn/removed-in-sklearn` now requires a declared scikit-learn floor for safe loss and criterion renames (1.0 for squared and absolute error, 1.1 for log loss) and removal of `AdaBoostClassifier(algorithm="SAMME")` (1.6) (#48).
+- Reduced repeated work in `python/repeated-block` and cached binding and rename checks per file (#40, #55).
+- Enabled fat LTO and a single code generation unit for releases. The stripped Linux binary is about 9.8 MiB, below the 12 MiB CI limit (#49, #56).
+
+### Fixed
+
+- Isolated import fixes across rules so alias renames cannot leave other edits with unbound names. Renames now account for collisions with Unicode-equivalent names (#40, #55).
+- Fixed missed `mapie/aci-without-infinite-bounds` reports after reassignment through `fit` and `numpy/growth-in-loop` reports for branched concatenations. Both cases came from comparisons with `xpd` 12.4.0 (#31, #45).
 
 ## [0.1.1] - 2026-12-28
 
@@ -56,3 +67,8 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 - `feature-engineering` (3 rules) and `time-series` (5 rules) workflow packs remain empty stubs pending a decision on import gating.
 - `python/source-derived-name` requires project-level `[tool.xpd.references]` configuration and remains unregistered in `0.1.0`.
+
+[Unreleased]: https://github.com/bjoernaagaard/xpx/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/bjoernaagaard/xpx/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/bjoernaagaard/xpx/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/bjoernaagaard/xpx/releases/tag/v0.1.0
