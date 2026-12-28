@@ -120,10 +120,10 @@ fn find_method_calls<'ast>(stmts: &'ast [ast::Stmt], method: &str) -> Vec<&'ast 
     finder.out
 }
 
-fn find_named_calls<'ast>(stmts: &'ast [ast::Stmt], callee: &str) -> Vec<&'ast ast::ExprCall> {
+fn find_named_calls<'ast>(stmts: &'ast [ast::Stmt], callee: &str) -> Vec<&'ast ast::Expr> {
     struct Finder<'a, 'ast> {
         callee: &'a str,
-        out: Vec<&'ast ast::ExprCall>,
+        out: Vec<&'ast ast::Expr>,
     }
     impl<'ast> Visitor<'ast> for Finder<'_, 'ast> {
         fn visit_expr(&mut self, expr: &'ast ast::Expr) {
@@ -131,7 +131,7 @@ fn find_named_calls<'ast>(stmts: &'ast [ast::Stmt], callee: &str) -> Vec<&'ast a
                 && let ast::Expr::Name(name) = call.func.as_ref()
                 && name.id.as_str() == self.callee
             {
-                self.out.push(call);
+                self.out.push(expr);
             }
             walk_expr(self, expr);
         }
@@ -945,10 +945,7 @@ fn statsmodels_pandas_skfolio_and_cvxpy_proofs() {
         let vec_calls = find_named_calls(&vec_fn.body, "vec");
         assert!(
             provider
-                .matches_probe(
-                    &ast::Expr::Call(vec_calls[0].clone()),
-                    ProbeId::CvxpyExpression
-                )
+                .matches_probe(vec_calls[0], ProbeId::CvxpyExpression)
                 .matched
         );
 
@@ -958,11 +955,7 @@ fn statsmodels_pandas_skfolio_and_cvxpy_proofs() {
         assert_eq!(reshape_calls.len(), 3);
         let cp_matches: Vec<bool> = reshape_calls
             .iter()
-            .map(|c| {
-                provider
-                    .matches_probe(&ast::Expr::Call((*c).clone()), ProbeId::CvxpyExpression)
-                    .matched
-            })
+            .map(|c| provider.matches_probe(c, ProbeId::CvxpyExpression).matched)
             .collect();
         assert_eq!(cp_matches, vec![true, false, true]);
     }
@@ -1516,11 +1509,14 @@ def check(
     a32: NDArray[np.float32],
     a_any: NDArray[Any],
     a_bare: np.ndarray,
+    a_floating: NDArray[np.floating],
+    a_signed: NDArray[np.signedinteger[Any]],
+    s_floating: np.floating[Any],
 ):
     lf = pl.LazyFrame({'x': [1, 2]})
     df = lf.collect()
     expr = pl.col('x')
-    _ = (lf, df, expr, a64, a32, a_any, a_bare)
+    _ = (lf, df, expr, a64, a32, a_any, a_bare, a_floating, a_signed, s_floating)
 ",
     );
 
@@ -1577,6 +1573,11 @@ def check(
         (4, ProbeId::NumpyNdarrayFloat64, false),
         (5, ProbeId::NumpyNdarrayFloat64, false),
         (6, ProbeId::NumpyNdarrayFloat64, false),
+        (7, ProbeId::NumpyNdarrayFloat32, false),
+        (7, ProbeId::NumpyNdarrayFloat64, false),
+        (8, ProbeId::NumpyNdarrayInt64, false),
+        (9, ProbeId::NumpyFloat32, false),
+        (9, ProbeId::NumpyFloat64, false),
     ] {
         let e1 = p1.matches_probe(&elts1[idx], probe);
         let e2 = p2.matches_probe(&elts2[idx], probe);
@@ -1587,6 +1588,367 @@ def check(
         assert_eq!(
             e1.matched, expected,
             "real upstream package proof failed at idx={idx} {probe:?}: {e1:?}"
+        );
+    }
+}
+
+#[test]
+fn round1_soundness_regressions_aliases_typevars_isinstance_and_dtypes() {
+    let ws = TempWorkspace::new("r1_soundness");
+    let file = ws.write(
+        "soundness.py",
+        r"
+from typing import Any, TypeVar
+import numpy as np
+import polars as pl
+from numpy.typing import NDArray
+
+type MaybeLazy = pl.LazyFrame | Any
+TAny = TypeVar('TAny', bound=Any)
+
+def check(
+    alias_val: MaybeLazy,
+    tv_val: TAny,
+    unknown_val,
+    float_any_arr: NDArray[np.float64 | Any],
+    floating_arr: NDArray[np.floating],
+    signed_arr: NDArray[np.signedinteger],
+    floating_scalar: np.floating,
+):
+    if isinstance(unknown_val, pl.LazyFrame):
+        narrowed = unknown_val
+    else:
+        return
+    _ = (alias_val, tv_val, narrowed, float_any_arr, floating_arr, signed_arr, floating_scalar)
+",
+    );
+
+    let db = offline_db(ws.path());
+    let loaded = db.load_target_file(&file, false).expect("parse");
+    let provider = TyTypeProvider::new(&db, loaded.program_file);
+    let func = find_function(loaded.parsed().syntax(), "check").expect("check");
+    let elts = match func.body.last().expect("last") {
+        ast::Stmt::Assign(a) => match a.value.as_ref() {
+            ast::Expr::Tuple(t) => &t.elts,
+            _ => panic!("tuple"),
+        },
+        _ => panic!("assign"),
+    };
+
+    // PEP 695 `type MaybeLazy = pl.LazyFrame | Any` MUST NOT match
+    assert!(
+        !provider
+            .matches_probe(&elts[0], ProbeId::PolarsLazyFrame)
+            .matched
+    );
+    // Unbounded/Any-bound TypeVar MUST NOT match
+    assert!(
+        !provider
+            .matches_probe(&elts[1], ProbeId::PolarsLazyFrame)
+            .matched
+    );
+    // `if isinstance(unknown_val, pl.LazyFrame):` (Unknown & LazyFrame) MUST match!
+    assert!(
+        provider
+            .matches_probe(&elts[2], ProbeId::PolarsLazyFrame)
+            .matched
+    );
+    // Partial dynamic dtype probes MUST NOT match specific concrete dtypes!
+    assert!(
+        !provider
+            .matches_probe(&elts[3], ProbeId::NumpyNdarrayFloat64)
+            .matched
+    );
+    assert!(
+        !provider
+            .matches_probe(&elts[4], ProbeId::NumpyNdarrayFloat32)
+            .matched
+    );
+    assert!(
+        !provider
+            .matches_probe(&elts[4], ProbeId::NumpyNdarrayFloat64)
+            .matched
+    );
+    assert!(
+        !provider
+            .matches_probe(&elts[5], ProbeId::NumpyNdarrayInt64)
+            .matched
+    );
+    assert!(
+        !provider
+            .matches_probe(&elts[6], ProbeId::NumpyFloat32)
+            .matched
+    );
+    assert!(
+        !provider
+            .matches_probe(&elts[6], ProbeId::NumpyFloat64)
+            .matched
+    );
+}
+
+#[test]
+fn round1_probe_hijack_and_data_dir_stub_mounting_regressions() {
+    // 1. Local `polars.py` defining `class LazyFrame` MUST NOT hijack PolarsLazyFrame probe.
+    let ws_hijack = TempWorkspace::new("r1_probe_hijack");
+    ws_hijack.write("polars.py", "class LazyFrame:\n    pass\n");
+    let app = ws_hijack.write(
+        "app.py",
+        "import polars as pl\nfake = pl.LazyFrame()\n_ = fake\n",
+    );
+    let db_hijack = offline_db(ws_hijack.path());
+    let l_hijack = db_hijack.load_target_file(&app, false).expect("parse");
+    let p_hijack = TyTypeProvider::new(&db_hijack, l_hijack.program_file);
+    let fake_load = find_name_loads(&l_hijack.parsed().syntax().body, "fake")[0];
+    let ev = p_hijack.matches_probe(fake_load, ProbeId::PolarsLazyFrame);
+    assert!(
+        !ev.matched,
+        "local polars.LazyFrame must NOT match probe: {ev:?}"
+    );
+    assert_eq!(ev.uncertainty, TypeUncertainty::MissingProbe);
+
+    // 2. Data-only `polars/` directory (no __init__.py) MUST NOT disable bundled polars-stubs.
+    let ws_data = TempWorkspace::new("r1_data_dir");
+    ws_data.write("polars/notes.txt", "not a python package\n");
+    let data_app = ws_data.write(
+        "use_pl.py",
+        "import polars as pl\nlf = pl.LazyFrame()\n_ = lf\n",
+    );
+    let db_data = offline_db(ws_data.path());
+    assert!(db_data.mounted_stub_libraries().contains("polars"));
+    let l_data = db_data.load_target_file(&data_app, false).expect("parse");
+    let p_data = TyTypeProvider::new(&db_data, l_data.program_file);
+    let lf_load = find_name_loads(&l_data.parsed().syntax().body, "lf")[0];
+    assert!(
+        p_data
+            .matches_probe(lf_load, ProbeId::PolarsLazyFrame)
+            .matched
+    );
+}
+
+#[test]
+fn round1_provenance_imports_caller_identity_unpack_and_rebinding_regressions() {
+    let ws = TempWorkspace::new("r1_prov");
+    // 1. `from . import theme`, `import subpkg.mod` (subpkg/__init__.py), `import plotly.io`
+    // without alias, `from plotly.io import templates`, and module-level `if` block.
+    ws.write(
+        "pkg/theme.py",
+        "import plotly.io\nif True:\n    plotly.io.templates.default = 'simple_white'\n",
+    );
+    ws.write("pkg/__init__.py", "");
+    let rel_import = ws.write(
+        "pkg/consumer.py",
+        "from . import theme\nimport plotly.graph_objects as go\n",
+    );
+    ws.write(
+        "ini/__init__.py",
+        "from plotly.io import templates\ntemplates.default = 'simple_white'\n",
+    );
+    ws.write("ini/sub.py", "X = 1\n");
+    let subpkg_import = ws.write("use_sub.py", "import ini.sub\n");
+
+    // 2. Caller propagation: method with same name as top-level fn + explicit annotation + unpack + rebind
+    let edge_py = ws.write(
+        "edges.py",
+        r"
+import plotly.express as px
+import statsmodels.api as sm
+from mlforecast import MLForecast
+from mlforecast.utils import PredictionIntervals
+
+class Drawing:
+    def update_xaxes(self, **kw): return self
+
+def draw(fig):
+    return fig.update_xaxes(tickangle=-90)
+
+def annotated_drawing(fig: Drawing):
+    return fig.update_xaxes(tickangle=-90)
+
+class Panel:
+    def draw(self, fig):
+        return fig.update_xaxes(tickangle=-90)
+
+def caller(y, X, train):
+    draw(px.scatter())
+    annotated_drawing(px.scatter())
+    other, res = sm.OLS(y, X).fit('pinv', 'HC3')
+    _ = (other, res)
+    mf = MLForecast(models=[], freq='D')
+    mf.fit(train, prediction_intervals=PredictionIntervals(n_windows=2, h=7))
+    mf = MLForecast(models=[], freq='D')
+    mf.predict(h=7, level=[95])
+",
+    );
+
+    let db = offline_db(ws.path());
+    let l_rel = db.load_target_file(&rel_import, false).expect("parse");
+    assert!(collect_imported_side_effects(&db, l_rel.program_file).plotly_global_template);
+    let l_sub = db.load_target_file(&subpkg_import, false).expect("parse");
+    assert!(collect_imported_side_effects(&db, l_sub.program_file).plotly_global_template);
+
+    let l_edge = db.load_target_file(&edge_py, false).expect("parse");
+    let p_edge = TyTypeProvider::new(&db, l_edge.program_file);
+    let module = l_edge.parsed().syntax();
+
+    // Explicit `fig: Drawing` annotation MUST NOT be overridden by caller `px.scatter()`!
+    let ann_fn = find_function(module, "annotated_drawing").expect("ann");
+    let ann_call = find_method_calls(&ann_fn.body, "update_xaxes")[0];
+    let ast::Expr::Attribute(ann_attr) = ann_call.func.as_ref() else {
+        panic!("attr");
+    };
+    assert!(
+        !expr_matches_probe_with_caller_propagation(
+            module,
+            &p_edge,
+            Some(ann_fn),
+            &ann_attr.value,
+            ProbeId::PlotlyFigure,
+        )
+        .matched
+    );
+
+    // `Panel.draw(self, fig)` MUST NOT be proven by top-level `draw(px.scatter())`!
+    let panel_draw = module
+        .body
+        .iter()
+        .find_map(|s| match s {
+            ast::Stmt::ClassDef(cls) if cls.name.as_str() == "Panel" => {
+                cls.body.iter().find_map(|cs| match cs {
+                    ast::Stmt::FunctionDef(f) if f.name.as_str() == "draw" => Some(f),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .expect("Panel.draw");
+    let panel_call = find_method_calls(&panel_draw.body, "update_xaxes")[0];
+    let ast::Expr::Attribute(panel_attr) = panel_call.func.as_ref() else {
+        panic!("attr");
+    };
+    assert!(
+        !expr_matches_probe_with_caller_propagation(
+            module,
+            &p_edge,
+            Some(panel_draw),
+            &panel_attr.value,
+            ProbeId::PlotlyFigure,
+        )
+        .matched
+    );
+
+    // Tuple unpacking `other, res = sm.OLS(...).fit(...)` MUST return None from `unique_reaching_call`!
+    let caller_fn = find_function(module, "caller").expect("caller");
+    let other_load = find_name_loads(&caller_fn.body, "other")[0];
+    assert!(unique_reaching_call(&p_edge, l_edge.parsed(), other_load).is_none());
+
+    // Rebinding `mf = MLForecast(...)` between `fit(..., prediction_intervals=...)` and `predict` resets state!
+    let pred = find_method_calls(&caller_fn.body, "predict")[0];
+    assert!(!has_prior_method_call(
+        &caller_fn.body,
+        "mf",
+        "fit",
+        pred.range(),
+        |c| c.arguments.find_keyword("prediction_intervals").is_some(),
+    ));
+}
+
+#[test]
+fn round1_symlink_fix_safety_post_write_sync_and_venv_python_symlink() {
+    let ws = TempWorkspace::new("r1_paths");
+
+    // 1. Post-write sync: after apply_fix_loop_with_db persists an edit, subsequent external disk
+    // edits MUST be visible to Salsa (override cleared + file.sync called).
+    let synced = ws.write("synced.py", "x = 1\n");
+    let mut db = XpxDb::new(&TyConfig {
+        environment: EnvironmentMode::OfflineHermetic,
+        project_root: Some(ws.path().to_path_buf()),
+        src_roots: vec![ws.path().to_path_buf()],
+        disable_eviction: false,
+        ..TyConfig::default()
+    })
+    .expect("init db");
+    let out = apply_fix_loop_with_db(&mut db, &synced, 3, |_, loaded| {
+        (loaded.source.as_str() == "x = 1\n").then(|| "x = 2\n".to_string())
+    })
+    .expect("fix");
+    assert_eq!(
+        out,
+        FixLoopOutcome::Completed {
+            iterations_applied: 1,
+            rolled_back: false,
+            final_source: "x = 2\n".to_string(),
+        }
+    );
+    fs::write(&synced, "x = 99\n").expect("external write");
+    let file = db.open_target_file(&synced).expect("open");
+    file.sync(&mut db);
+    let reloaded = db.load_target_file(&synced, false).expect("reload");
+    assert_eq!(reloaded.source.as_str(), "x = 99\n");
+
+    // 2. Unix symlink + `..` fix safety: read & write MUST target the exact same canonical file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let proj = ws.path().join("proj");
+        let other_sub = ws.path().join("other").join("sub");
+        fs::create_dir_all(&proj).expect("proj");
+        fs::create_dir_all(&other_sub).expect("other_sub");
+        let proj_a = proj.join("a.py");
+        let other_a = ws.path().join("other").join("a.py");
+        fs::write(&proj_a, "v = 'proj'\n").expect("write proj_a");
+        fs::write(&other_a, "v = 'other'\n").expect("write other_a");
+        symlink(&other_sub, proj.join("link")).expect("symlink");
+
+        let via_link = proj.join("link").join("..").join("a.py");
+        let mut sym_db = XpxDb::new(&TyConfig {
+            environment: EnvironmentMode::OfflineHermetic,
+            project_root: Some(ws.path().to_path_buf()),
+            src_roots: vec![ws.path().to_path_buf()],
+            disable_eviction: false,
+            ..TyConfig::default()
+        })
+        .expect("init sym_db");
+        let res = apply_fix_loop_with_db(&mut sym_db, &via_link, 2, |_, loaded| {
+            (loaded.source.as_str() == "v = 'other'\n").then(|| "v = 'other_fixed'\n".to_string())
+        })
+        .expect("fix via symlink");
+        assert!(matches!(
+            res,
+            FixLoopOutcome::Completed {
+                iterations_applied: 1,
+                ..
+            }
+        ));
+        // `other/a.py` was both read and updated; `proj/a.py` is completely untouched!
+        assert_eq!(
+            fs::read_to_string(&other_a).expect("other_a"),
+            "v = 'other_fixed'\n"
+        );
+        assert_eq!(fs::read_to_string(&proj_a).expect("proj_a"), "v = 'proj'\n");
+
+        // 3. Explicit `--python .venv/bin/python` symlink preserves virtual environment!
+        let (venv_root, sp_dir) = create_fake_venv(&ws, "sym_venv");
+        let bin_dir = venv_root.join("bin");
+        fs::create_dir_all(&bin_dir).expect("bin_dir");
+        let venv_python = bin_dir.join("python");
+        symlink("/usr/bin/python3", &venv_python).expect("symlink python");
+        fs::create_dir_all(sp_dir.join("polars-stubs")).expect("polars-stubs");
+        fs::write(
+            sp_dir.join("polars-stubs").join("__init__.pyi"),
+            "class LazyFrame: ...\n",
+        )
+        .expect("write stub");
+
+        let venv_db = XpxDb::new(&TyConfig {
+            environment: EnvironmentMode::Explicit(venv_python),
+            project_root: Some(ws.path().to_path_buf()),
+            src_roots: vec![ws.path().to_path_buf()],
+            ..TyConfig::default()
+        })
+        .expect("explicit symlinked venv python should resolve venv");
+        assert!(
+            !venv_db.mounted_stub_libraries().contains("polars"),
+            "venv site-packages polars-stubs should be discovered through symlinked bin/python"
         );
     }
 }

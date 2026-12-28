@@ -203,8 +203,20 @@ fn bench_fresh_files(c: &mut Criterion) {
                 }
                 black_box(count)
             },
-            BatchSize::LargeInput,
+            BatchSize::PerIteration,
         );
+    });
+
+    fresh_group.bench_function("ruff_db_e2e_with_db_init_64_files", |b| {
+        let cfg = offline_config(&corpus.dir, true);
+        b.iter(|| {
+            let db = XpxDb::new(&cfg).expect("init XpxDb");
+            let mut count = 0usize;
+            for path in &corpus.files {
+                count += check_with_lazy_typed_dispatch(&db, black_box(path), &all_rule_set);
+            }
+            black_box(count)
+        });
     });
 
     fresh_group.finish();
@@ -256,9 +268,17 @@ fn bench_typed_latency(c: &mut Criterion) {
                     None
                 })
                 .expect("fix loop");
+                assert!(matches!(
+                    outcome,
+                    xpx::types::FixLoopOutcome::Completed {
+                        iterations_applied: 1,
+                        rolled_back: false,
+                        ..
+                    }
+                ));
                 black_box(outcome)
             },
-            BatchSize::SmallInput,
+            BatchSize::PerIteration,
         );
     });
 

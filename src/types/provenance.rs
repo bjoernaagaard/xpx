@@ -1,12 +1,13 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use ruff_db::files::File;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
+use ruff_db::source::source_text;
 use ruff_python_ast as ast;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
-use ty_module_resolver::{ModuleName, file_to_module, resolve_real_module};
+use ty_module_resolver::{Module, ModuleName, SearchPath, file_to_module, resolve_real_module};
 use ty_python_core::ProgramFile;
 use ty_python_core::definition::DefinitionKind;
 use ty_python_semantic::Db as SemanticDb;
@@ -18,6 +19,8 @@ use crate::types::provider::{
 };
 
 const MAX_CALLER_DEPTH: usize = 6;
+const MAX_CALLER_VISITS: usize = 64;
+const MAX_IMPORT_MODULES: usize = 512;
 
 /// Side effects discovered across executable transitive first-party imports and ancestor
 /// package `__init__.py` modules via `ty_module_resolver::resolve_real_module`.
@@ -33,8 +36,22 @@ pub struct ImportedSideEffects {
     pub visited_modules: Vec<String>,
 }
 
-/// Walks executable first-party imports and enclosing package `__init__.py` files using
-/// `ty_module_resolver::resolve_real_module` (NOT typing-mode `resolve_module`).
+#[derive(Default)]
+struct ModuleAliases {
+    pio: BTreeSet<String>,
+    px: BTreeSet<String>,
+    plotly: BTreeSet<String>,
+    pio_templates: BTreeSet<String>,
+    px_defaults: BTreeSet<String>,
+    pd: BTreeSet<String>,
+}
+
+/// Iteratively walks executable first-party imports and enclosing package `__init__.py` files
+/// using `ty_module_resolver::resolve_real_module` (NOT typing-mode `resolve_module`).
+///
+/// Restricts traversal strictly to first-party modules (skipping third-party `site-packages`,
+/// stubs, and vendored stdlib), clears parsed ASTs on drop (`load_then_clear_on_drop`), and
+/// caps total visited modules (`MAX_IMPORT_MODULES`).
 pub fn collect_imported_side_effects(
     db: &XpxDb,
     program_file: ProgramFile<'_>,
@@ -42,175 +59,131 @@ pub fn collect_imported_side_effects(
     let mut effects = ImportedSideEffects::default();
     let mut visited_files: FxHashSet<File> = FxHashSet::default();
     let mut visited_modules: BTreeSet<String> = BTreeSet::new();
+    let mut worklist: VecDeque<File> = VecDeque::new();
 
-    // 1. Walk enclosing package `__init__.py` modules (Python executes these before any submodule).
-    let resolver_file = program_file.resolver_file(db);
-    if let Some(current_module) = file_to_module(db, resolver_file) {
-        let mut ancestor_name = current_module.name(db).parent();
-        let mut ancestors = Vec::new();
-        while let Some(parent) = ancestor_name {
-            ancestors.push(parent.clone());
-            ancestor_name = parent.parent();
+    let entry_file = program_file.file(db);
+    enqueue_ancestor_packages(db, program_file, &mut worklist, &visited_files);
+    worklist.push_back(entry_file);
+
+    while let Some(file) = worklist.pop_front() {
+        if visited_files.len() >= MAX_IMPORT_MODULES {
+            break;
         }
-        for parent in ancestors.into_iter().rev() {
-            let importing = program_file.as_importing_file(db);
-            if let Some(pkg_mod) = resolve_real_module(db, importing, &parent)
-                && let Some(pkg_file) = pkg_mod.file(db)
-                && !pkg_file.is_stub(db)
-            {
-                walk_module_side_effects(
+        if file.is_stub(db) || file.path(db).is_vendored_path() || !visited_files.insert(file) {
+            continue;
+        }
+
+        let current_pf = db.program_file(file);
+        if let Some(module) = file_to_module(db, current_pf.resolver_file(db)) {
+            visited_modules.insert(module.name(db).as_str().to_string());
+        }
+
+        let source = source_text(db, file);
+        if source.read_error().is_some() {
+            continue;
+        }
+        let parsed = parsed_module(db, current_pf.python_file(db)).load_then_clear_on_drop(db);
+        if !parsed.errors().is_empty() {
+            continue;
+        }
+
+        let mut aliases = ModuleAliases::default();
+        let mut import_targets: Vec<(Option<String>, u32)> = Vec::new();
+        collect_stmts_imports_and_effects(
+            &parsed.syntax().body,
+            &mut aliases,
+            &mut import_targets,
+            &mut effects,
+        );
+
+        let importing_file = current_pf.as_importing_file(db);
+        for (mod_name_str, level) in import_targets {
+            let Ok(mod_name) = ModuleName::from_identifier_parts(
+                db,
+                importing_file,
+                mod_name_str.as_deref(),
+                level,
+            ) else {
+                continue;
+            };
+            let Some(resolved) = resolve_real_module(db, importing_file, &mod_name) else {
+                continue;
+            };
+            if !is_first_party_runtime_module(db, resolved) {
+                continue;
+            }
+            let Some(target_file) = resolved.file(db) else {
+                continue;
+            };
+            if !visited_files.contains(&target_file) {
+                enqueue_ancestor_packages(
                     db,
-                    db.program_file(pkg_file),
-                    &mut visited_files,
-                    &mut visited_modules,
-                    &mut effects,
+                    db.program_file(target_file),
+                    &mut worklist,
+                    &visited_files,
                 );
+                worklist.push_back(target_file);
             }
         }
     }
-
-    // 2. Walk the file itself and its transitive executable imports.
-    walk_module_side_effects(
-        db,
-        program_file,
-        &mut visited_files,
-        &mut visited_modules,
-        &mut effects,
-    );
 
     effects.visited_modules = visited_modules.into_iter().collect();
     effects
 }
 
-fn walk_module_side_effects(
+fn is_first_party_runtime_module(db: &XpxDb, module: Module<'_>) -> bool {
+    let Some(file) = module.file(db) else {
+        return false;
+    };
+    if file.is_stub(db) || file.path(db).is_vendored_path() {
+        return false;
+    }
+    module
+        .search_path(db)
+        .is_some_and(SearchPath::is_first_party)
+}
+
+fn enqueue_ancestor_packages(
     db: &XpxDb,
     program_file: ProgramFile<'_>,
-    visited_files: &mut FxHashSet<File>,
-    visited_modules: &mut BTreeSet<String>,
-    effects: &mut ImportedSideEffects,
+    worklist: &mut VecDeque<File>,
+    visited_files: &FxHashSet<File>,
 ) {
-    let file = program_file.file(db);
-    if file.is_stub(db) || file.path(db).is_vendored_path() || !visited_files.insert(file) {
+    let Some(current_module) = file_to_module(db, program_file.resolver_file(db)) else {
         return;
+    };
+    let mut ancestors = Vec::new();
+    let mut parent_opt = current_module.name(db).parent();
+    while let Some(parent) = parent_opt {
+        ancestors.push(parent.clone());
+        parent_opt = parent.parent();
     }
-
-    if let Some(module) = file_to_module(db, program_file.resolver_file(db)) {
-        visited_modules.insert(module.name(db).as_str().to_string());
-    }
-
-    let parsed = parsed_module(db, program_file.python_file(db)).load(db);
-    let body = &parsed.syntax().body;
-
-    // Collect alias bindings for plotly/pandas modules in this file.
-    let mut pio_aliases = BTreeSet::new();
-    let mut px_aliases = BTreeSet::new();
-    let mut plotly_aliases = BTreeSet::new();
-    let mut pd_aliases = BTreeSet::new();
-    let mut imports_to_follow: Vec<(Option<String>, u32)> = Vec::new();
-
-    for stmt in body {
-        match stmt {
-            ast::Stmt::Import(imp) => {
-                for alias in &imp.names {
-                    let target = alias.name.as_str();
-                    let local = alias.asname.as_ref().map_or(target, |a| a.as_str());
-                    match target {
-                        "plotly.io" => {
-                            pio_aliases.insert(local.to_string());
-                        }
-                        "plotly.express" => {
-                            px_aliases.insert(local.to_string());
-                        }
-                        "plotly" => {
-                            plotly_aliases.insert(local.to_string());
-                        }
-                        "pandas" => {
-                            pd_aliases.insert(local.to_string());
-                        }
-                        _ => {
-                            imports_to_follow.push((Some(target.to_string()), 0));
-                        }
-                    }
-                }
-            }
-            ast::Stmt::ImportFrom(imp) => {
-                let module_str = imp.module.as_ref().map(|m| m.as_str().to_string());
-                if module_str.as_deref() == Some("plotly") {
-                    for alias in &imp.names {
-                        let local = alias
-                            .asname
-                            .as_ref()
-                            .map_or(alias.name.as_str(), |a| a.as_str());
-                        if alias.name.as_str() == "io" {
-                            pio_aliases.insert(local.to_string());
-                        } else if alias.name.as_str() == "express" {
-                            px_aliases.insert(local.to_string());
-                        }
-                    }
-                } else {
-                    imports_to_follow.push((module_str, imp.level));
-                }
-            }
-            _ => {}
+    let importing = program_file.as_importing_file(db);
+    for parent in ancestors.into_iter().rev() {
+        if let Some(pkg_mod) = resolve_real_module(db, importing, &parent)
+            && is_first_party_runtime_module(db, pkg_mod)
+            && let Some(pkg_file) = pkg_mod.file(db)
+            && !visited_files.contains(&pkg_file)
+        {
+            worklist.push_back(pkg_file);
         }
-    }
-
-    scan_body_for_side_effects(
-        body,
-        &pio_aliases,
-        &px_aliases,
-        &plotly_aliases,
-        &pd_aliases,
-        effects,
-    );
-
-    let importing_file = program_file.as_importing_file(db);
-    for (mod_name_str, level) in imports_to_follow {
-        let Ok(mod_name) =
-            ModuleName::from_identifier_parts(db, importing_file, mod_name_str.as_deref(), level)
-        else {
-            continue;
-        };
-        let Some(resolved) = resolve_real_module(db, importing_file, &mod_name) else {
-            continue;
-        };
-        let Some(target_file) = resolved.file(db) else {
-            continue;
-        };
-        if target_file.is_stub(db) || target_file.path(db).is_vendored_path() {
-            continue;
-        }
-        walk_module_side_effects(
-            db,
-            db.program_file(target_file),
-            visited_files,
-            visited_modules,
-            effects,
-        );
     }
 }
 
-fn scan_body_for_side_effects(
-    body: &[ast::Stmt],
-    pio_aliases: &BTreeSet<String>,
-    px_aliases: &BTreeSet<String>,
-    plotly_aliases: &BTreeSet<String>,
-    pd_aliases: &BTreeSet<String>,
+fn collect_stmts_imports_and_effects(
+    stmts: &[ast::Stmt],
+    aliases: &mut ModuleAliases,
+    import_targets: &mut Vec<(Option<String>, u32)>,
     effects: &mut ImportedSideEffects,
 ) {
-    for stmt in body {
+    for stmt in stmts {
         match stmt {
+            ast::Stmt::Import(imp) => record_import_stmt(imp, aliases, import_targets),
+            ast::Stmt::ImportFrom(imp) => record_import_from_stmt(imp, aliases, import_targets),
             ast::Stmt::Assign(assign) => {
                 for target in &assign.targets {
                     if let Some(parts) = attr_chain(target) {
-                        classify_attr_assignment(
-                            &parts,
-                            pio_aliases,
-                            px_aliases,
-                            plotly_aliases,
-                            pd_aliases,
-                            effects,
-                        );
+                        classify_attr_assignment(&parts, aliases, effects);
                     }
                 }
             }
@@ -218,7 +191,7 @@ fn scan_body_for_side_effects(
                 if let ast::Expr::Call(call) = expr_stmt.value.as_ref()
                     && let Some(parts) = attr_chain(&call.func)
                     && parts.len() == 2
-                    && pd_aliases.contains(parts[0])
+                    && aliases.pd.contains(parts[0])
                     && parts[1] == "set_option"
                     && let Some(ast::Expr::StringLiteral(lit)) = call.arguments.find_positional(0)
                     && lit.value.to_str() == "plotting.backend"
@@ -226,33 +199,178 @@ fn scan_body_for_side_effects(
                     effects.pandas_plotting_backend = true;
                 }
             }
+            ast::Stmt::If(if_stmt) => {
+                if !is_type_checking_guard(&if_stmt.test) {
+                    collect_stmts_imports_and_effects(
+                        &if_stmt.body,
+                        aliases,
+                        import_targets,
+                        effects,
+                    );
+                }
+                for clause in &if_stmt.elif_else_clauses {
+                    if !clause.test.as_ref().is_some_and(is_type_checking_guard) {
+                        collect_stmts_imports_and_effects(
+                            &clause.body,
+                            aliases,
+                            import_targets,
+                            effects,
+                        );
+                    }
+                }
+            }
+            ast::Stmt::Try(try_stmt) => {
+                collect_stmts_imports_and_effects(&try_stmt.body, aliases, import_targets, effects);
+                for handler in &try_stmt.handlers {
+                    let ast::ExceptHandler::ExceptHandler(h) = handler;
+                    collect_stmts_imports_and_effects(&h.body, aliases, import_targets, effects);
+                }
+                collect_stmts_imports_and_effects(
+                    &try_stmt.orelse,
+                    aliases,
+                    import_targets,
+                    effects,
+                );
+                collect_stmts_imports_and_effects(
+                    &try_stmt.finalbody,
+                    aliases,
+                    import_targets,
+                    effects,
+                );
+            }
+            ast::Stmt::With(with_stmt) => {
+                collect_stmts_imports_and_effects(
+                    &with_stmt.body,
+                    aliases,
+                    import_targets,
+                    effects,
+                );
+            }
             _ => {}
+        }
+    }
+}
+
+fn is_type_checking_guard(test: &ast::Expr) -> bool {
+    match test {
+        ast::Expr::Name(name) => name.id.as_str() == "TYPE_CHECKING",
+        ast::Expr::Attribute(attr) => attr.attr.as_str() == "TYPE_CHECKING",
+        _ => false,
+    }
+}
+
+fn record_import_stmt(
+    imp: &ast::StmtImport,
+    aliases: &mut ModuleAliases,
+    import_targets: &mut Vec<(Option<String>, u32)>,
+) {
+    for alias in &imp.names {
+        let target = alias.name.as_str();
+        match (target, alias.asname.as_ref()) {
+            ("plotly.io", Some(local)) => {
+                aliases.pio.insert(local.as_str().to_string());
+            }
+            ("plotly.io" | "plotly.express" | "plotly", None) => {
+                // `import plotly.io` binds `plotly` in scope, enabling `plotly.io.templates.default`.
+                aliases.plotly.insert("plotly".to_string());
+            }
+            ("plotly.express", Some(local)) => {
+                aliases.px.insert(local.as_str().to_string());
+            }
+            ("plotly", Some(local)) => {
+                aliases.plotly.insert(local.as_str().to_string());
+            }
+            ("pandas", asname) => {
+                let local = asname.map_or("pandas", |a| a.as_str());
+                aliases.pd.insert(local.to_string());
+            }
+            _ => {
+                import_targets.push((Some(target.to_string()), 0));
+            }
+        }
+    }
+}
+
+fn record_import_from_stmt(
+    imp: &ast::StmtImportFrom,
+    aliases: &mut ModuleAliases,
+    import_targets: &mut Vec<(Option<String>, u32)>,
+) {
+    let module_str = imp.module.as_ref().map(|m| m.as_str().to_string());
+    match module_str.as_deref() {
+        Some("plotly") if imp.level == 0 => {
+            for alias in &imp.names {
+                let local = alias
+                    .asname
+                    .as_ref()
+                    .map_or(alias.name.as_str(), |a| a.as_str());
+                if alias.name.as_str() == "io" {
+                    aliases.pio.insert(local.to_string());
+                } else if alias.name.as_str() == "express" {
+                    aliases.px.insert(local.to_string());
+                }
+            }
+        }
+        Some("plotly.io") if imp.level == 0 => {
+            for alias in &imp.names {
+                if alias.name.as_str() == "templates" {
+                    let local = alias.asname.as_ref().map_or("templates", |a| a.as_str());
+                    aliases.pio_templates.insert(local.to_string());
+                }
+            }
+        }
+        Some("plotly.express") if imp.level == 0 => {
+            for alias in &imp.names {
+                if alias.name.as_str() == "defaults" {
+                    let local = alias.asname.as_ref().map_or("defaults", |a| a.as_str());
+                    aliases.px_defaults.insert(local.to_string());
+                }
+            }
+        }
+        _ => {
+            if module_str.is_some() {
+                import_targets.push((module_str.clone(), imp.level));
+            }
+            // Also queue candidate submodules for `from . import theme` and `from pkg import theme`.
+            for alias in &imp.names {
+                if alias.name.as_str() == "*" {
+                    continue;
+                }
+                let candidate = match &module_str {
+                    Some(base) => format!("{base}.{}", alias.name.as_str()),
+                    None => alias.name.as_str().to_string(),
+                };
+                import_targets.push((Some(candidate), imp.level));
+            }
         }
     }
 }
 
 fn classify_attr_assignment(
     parts: &[&str],
-    pio_aliases: &BTreeSet<String>,
-    px_aliases: &BTreeSet<String>,
-    plotly_aliases: &BTreeSet<String>,
-    pd_aliases: &BTreeSet<String>,
+    aliases: &ModuleAliases,
     effects: &mut ImportedSideEffects,
 ) {
     match parts {
-        [root, "templates", "default"] if pio_aliases.contains(*root) => {
+        [root, "default"] if aliases.pio_templates.contains(*root) => {
             effects.plotly_global_template = true;
         }
-        [root, "io", "templates", "default"] if plotly_aliases.contains(*root) => {
+        [root, "template"] if aliases.px_defaults.contains(*root) => {
+            effects.plotly_express_template = true;
+        }
+        [root, "templates", "default"] if aliases.pio.contains(*root) => {
             effects.plotly_global_template = true;
         }
-        [root, "defaults", "template"] if px_aliases.contains(*root) => {
+        [root, "io", "templates", "default"] if aliases.plotly.contains(*root) => {
+            effects.plotly_global_template = true;
+        }
+        [root, "defaults", "template"] if aliases.px.contains(*root) => {
             effects.plotly_express_template = true;
         }
-        [root, "express", "defaults", "template"] if plotly_aliases.contains(*root) => {
+        [root, "express", "defaults", "template"] if aliases.plotly.contains(*root) => {
             effects.plotly_express_template = true;
         }
-        [root, "options", "plotting", "backend"] if pd_aliases.contains(*root) => {
+        [root, "options", "plotting", "backend"] if aliases.pd.contains(*root) => {
             effects.pandas_plotting_backend = true;
         }
         _ => {}
@@ -283,11 +401,12 @@ pub struct CallerArgProvenance {
     pub reason: Option<String>,
 }
 
-/// Checks whether a parameter load `param_name` inside `func` is provably backed by expressions
-/// satisfying `predicate` across all direct intra-file callers (following `outer -> inner` chains),
-/// while rejecting mixed callers, decorated/wrapped functions, escaped/passed references
-/// (`handed_on`), `*args`/`**kwargs` (`spread`), default-fallback omissions, rebound parameters,
-/// uncalled functions, and class methods.
+/// Checks whether an unannotated parameter load `param_use` inside `func` is provably backed by
+/// expressions satisfying `predicate` across all direct intra-file callers (following
+/// `outer -> inner` chains), while rejecting mixed callers, decorated/wrapped functions,
+/// escaped/passed references (`handed_on`), `*args`/`**kwargs` (`spread`), default-fallback
+/// omissions, rebound parameters, uncalled functions, duplicate top-level defs, shadowed callees,
+/// and class methods.
 pub fn prove_parameter_via_callers<'ast, P>(
     module: &'ast ast::ModModule,
     provider: &TyTypeProvider<'_>,
@@ -303,6 +422,7 @@ where
         index: &index,
         provider,
         visited_fns: FxHashSet::default(),
+        visits: 0,
         out: Vec::new(),
     };
 
@@ -316,7 +436,6 @@ where
     }
 
     let resolved_args = traversal.out;
-
     if resolved_args.is_empty() {
         return CallerArgProvenance {
             proven: false,
@@ -357,8 +476,9 @@ where
     }
 }
 
-/// Convenience helper checking whether `expr` matches `probe` directly via `ty` OR (for an
-/// unannotated function parameter) via bounded intra-file caller-argument propagation.
+/// Convenience helper checking whether `expr` matches `probe` directly via `ty` OR (strictly for
+/// an **unannotated** function parameter whose inferred type is `Dynamic`/`Unresolved`) via bounded
+/// intra-file caller-argument propagation. Never overrides explicit type annotations.
 pub fn expr_matches_probe_with_caller_propagation<'ast>(
     module: &'ast ast::ModModule,
     provider: &TyTypeProvider<'_>,
@@ -370,12 +490,22 @@ pub fn expr_matches_probe_with_caller_propagation<'ast>(
     if direct.matched {
         return direct;
     }
+    if !matches!(
+        direct.uncertainty,
+        TypeUncertainty::Dynamic | TypeUncertainty::Unresolved
+    ) {
+        return direct;
+    }
     let Some(func) = enclosing_func else {
         return direct;
     };
     let ast::Expr::Name(name) = expr else {
         return direct;
     };
+    // Never override an explicit parameter annotation (e.g., `def f(fig: Drawing): ...`).
+    if parameter_has_annotation(&func.parameters, name.id.as_str()) {
+        return direct;
+    }
     let caller_res = prove_parameter_via_callers(module, provider, func, name, |arg| {
         provider.matches_probe(arg, probe).matched
     });
@@ -389,19 +519,24 @@ pub fn expr_matches_probe_with_caller_propagation<'ast>(
             )),
         )
     } else {
-        TypeEvidence::unmatched(
-            caller_res.uncertainty,
-            direct.matched_fqns,
-            direct.display_summary,
-            caller_res.reason,
-        )
+        direct
     }
+}
+
+fn parameter_has_annotation(params: &ast::Parameters, name: &str) -> bool {
+    params
+        .posonlyargs
+        .iter()
+        .chain(params.args.iter())
+        .chain(params.kwonlyargs.iter())
+        .any(|p| p.parameter.name.as_str() == name && p.parameter.annotation.is_some())
 }
 
 struct CallerTraversal<'a, 'db, 'ast> {
     index: &'a ModuleCallIndex<'ast>,
     provider: &'a TyTypeProvider<'db>,
     visited_fns: FxHashSet<&'ast str>,
+    visits: usize,
     out: Vec<&'ast ast::Expr>,
 }
 
@@ -415,14 +550,25 @@ impl<'ast> CallerTraversal<'_, '_, 'ast> {
         if depth >= MAX_CALLER_DEPTH {
             return Err("caller chain exceeded max depth".to_string());
         }
+        self.visits += 1;
+        if self.visits > MAX_CALLER_VISITS {
+            return Err("caller traversal exceeded visit budget".to_string());
+        }
+
         let fn_name = func.name.as_str();
         if !self.visited_fns.insert(fn_name) {
             return Err("recursive caller cycle".to_string());
         }
 
-        // Must be a top-level undecorated function (reject methods & `@wrapped`).
-        if !self.index.top_level_functions.contains_key(fn_name) {
-            return Err("function is not a top-level function".to_string());
+        // Verify `func` is THE unique top-level function definition (by AST pointer identity,
+        // rejecting class methods with the same name as a top-level function and duplicate defs).
+        let Some(&indexed_fn) = self.index.top_level_functions.get(fn_name) else {
+            return Err("function is not a unique top-level function".to_string());
+        };
+        if !std::ptr::eq(indexed_fn, func) {
+            return Err(
+                "function is not the top-level definition (e.g., class method)".to_string(),
+            );
         }
         if !func.decorator_list.is_empty() {
             return Err("function is decorated".to_string());
@@ -457,7 +603,14 @@ impl<'ast> CallerTraversal<'_, '_, 'ast> {
             return Err("function has no direct callers".to_string());
         };
 
+        let mut matched_call = false;
         for call_site in calls {
+            // Confirm this call's callee resolves to `func` (not a locally shadowed function).
+            if !callee_resolves_to_func(self.provider, call_site.callee, func) {
+                continue;
+            }
+            matched_call = true;
+
             if has_star_or_kw_spread(&call_site.call.arguments) {
                 return Err("call uses *args or **kwargs spread".to_string());
             }
@@ -466,9 +619,10 @@ impl<'ast> CallerTraversal<'_, '_, 'ast> {
                 return Err("call omits parameter (uses default)".to_string());
             };
 
-            // If the argument is a bare parameter of the caller function, recurse up the chain.
+            // If the argument is an unannotated bare parameter of the caller function, recurse.
             if let ast::Expr::Name(arg_name) = arg_expr
                 && let Some(caller_func) = call_site.enclosing_func
+                && !parameter_has_annotation(&caller_func.parameters, arg_name.id.as_str())
                 && find_param_slot(&caller_func.parameters, arg_name.id.as_str()).is_some()
             {
                 self.collect(caller_func, arg_name, depth + 1)?;
@@ -478,26 +632,46 @@ impl<'ast> CallerTraversal<'_, '_, 'ast> {
         }
 
         self.visited_fns.remove(fn_name);
+        if !matched_call {
+            return Err("no resolved direct callers found".to_string());
+        }
         Ok(())
     }
 }
 
+fn callee_resolves_to_func(
+    provider: &TyTypeProvider<'_>,
+    callee: &ast::ExprName,
+    func: &ast::StmtFunctionDef,
+) -> bool {
+    let Some(res) = provider.reaching_definitions(callee) else {
+        return false;
+    };
+    let target_file = provider.program_file().file(provider.db());
+    res.is_complete()
+        && res.definitions.len() == 1
+        && res.definitions[0].file == target_file
+        && res.definitions[0].range == func.range()
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ParamSlot<'a> {
+    PositionalOnly { index: usize },
     PositionalOrKeyword { index: usize, name: &'a str },
     KeywordOnly { name: &'a str },
 }
 
 fn find_param_slot<'a>(params: &'a ast::Parameters, name: &str) -> Option<ParamSlot<'a>> {
-    for (idx, param) in params
-        .posonlyargs
-        .iter()
-        .chain(params.args.iter())
-        .enumerate()
-    {
+    for (idx, param) in params.posonlyargs.iter().enumerate() {
+        if param.parameter.name.as_str() == name {
+            return Some(ParamSlot::PositionalOnly { index: idx });
+        }
+    }
+    let offset = params.posonlyargs.len();
+    for (idx, param) in params.args.iter().enumerate() {
         if param.parameter.name.as_str() == name {
             return Some(ParamSlot::PositionalOrKeyword {
-                index: idx,
+                index: offset + idx,
                 name: param.parameter.name.as_str(),
             });
         }
@@ -524,12 +698,14 @@ fn extract_argument_for_slot<'ast>(
     slot: ParamSlot<'_>,
 ) -> Option<&'ast ast::Expr> {
     match slot {
+        ParamSlot::PositionalOnly { index } => args.find_positional(index),
         ParamSlot::PositionalOrKeyword { index, name } => args.find_argument_value(name, index),
         ParamSlot::KeywordOnly { name } => args.find_keyword(name).map(|kw| &kw.value),
     }
 }
 
 struct CallSite<'ast> {
+    callee: &'ast ast::ExprName,
     call: &'ast ast::ExprCall,
     enclosing_func: Option<&'ast ast::StmtFunctionDef>,
 }
@@ -543,11 +719,19 @@ struct ModuleCallIndex<'ast> {
 impl<'ast> ModuleCallIndex<'ast> {
     fn build(module: &'ast ast::ModModule) -> Self {
         let mut top_level_functions = FxHashMap::default();
+        let mut duplicate_names: FxHashSet<&'ast str> = FxHashSet::default();
         for stmt in &module.body {
             if let ast::Stmt::FunctionDef(func) = stmt {
-                top_level_functions.insert(func.name.as_str(), func);
+                let name = func.name.as_str();
+                if top_level_functions.insert(name, func).is_some() {
+                    duplicate_names.insert(name);
+                }
             }
         }
+        for dup in duplicate_names {
+            top_level_functions.remove(dup);
+        }
+
         let mut visitor = CallIndexVisitor {
             top_level_functions: &top_level_functions,
             direct_calls: FxHashMap::default(),
@@ -611,10 +795,10 @@ impl<'ast> Visitor<'ast> for CallIndexVisitor<'_, 'ast> {
                         .entry(callee.id.as_str())
                         .or_default()
                         .push(CallSite {
+                            callee,
                             call,
                             enclosing_func: self.current_func,
                         });
-                    // Visit arguments only (not `callee` itself so direct calls don't mark it escaped).
                     for arg in &call.arguments.args {
                         self.visit_expr(arg);
                     }
@@ -636,7 +820,7 @@ impl<'ast> Visitor<'ast> for CallIndexVisitor<'_, 'ast> {
 }
 
 /// Resolves a variable load to its unique same-file assignment value expression when
-/// `reaching_definitions` identifies all bindings unambiguously.
+/// `reaching_definitions` identifies all bindings unambiguously (and without tuple unpacking).
 pub fn unique_reaching_call<'ast>(
     provider: &TyTypeProvider<'_>,
     parsed: &'ast ParsedModuleRef,
@@ -657,9 +841,9 @@ pub fn unique_reaching_call<'ast>(
     }
 }
 
-/// Checks whether a statement in `stmts` prior to `use_offset` invokes `var_name.<method>(...)`
-/// matching `pred` (for non-rebinding state mutation proofs like `forecaster.fit(..., prediction_intervals=...)`
-/// or `forecaster.forecast(..., fitted=True)`).
+/// Checks whether the **latest** statement in `stmts` prior to `before_range` invoking
+/// `var_name.<method>(...)` on the **same binding** (not across a rebinding of `var_name`)
+/// satisfies `pred`.
 pub fn has_prior_method_call<'ast, P>(
     stmts: &'ast [ast::Stmt],
     var_name: &str,
@@ -670,9 +854,14 @@ pub fn has_prior_method_call<'ast, P>(
 where
     P: FnMut(&'ast ast::ExprCall) -> bool,
 {
+    let mut matched = false;
     for stmt in stmts {
         if stmt.range().start() >= before_range.start() {
             break;
+        }
+        // Reset state if `var_name` is rebound before the use site.
+        if stmt_rebinds_name(stmt, var_name) {
+            matched = false;
         }
         let call_opt = match stmt {
             ast::Stmt::Expr(expr_stmt) => expr_stmt.value.as_call_expr(),
@@ -684,10 +873,36 @@ where
             && attr.attr.as_str() == method_name
             && let ast::Expr::Name(recv) = attr.value.as_ref()
             && recv.id.as_str() == var_name
-            && pred(call)
         {
-            return true;
+            // Latest call to `method_name` decides (e.g., refit without `prediction_intervals`
+            // or `forecast(..., fitted=False)` invalidates an earlier positive call).
+            matched = pred(call);
         }
     }
-    false
+    matched
+}
+
+fn stmt_rebinds_name(stmt: &ast::Stmt, var_name: &str) -> bool {
+    match stmt {
+        ast::Stmt::Assign(assign) => assign
+            .targets
+            .iter()
+            .any(|t| expr_contains_store_name(t, var_name)),
+        ast::Stmt::AnnAssign(ann) => expr_contains_store_name(&ann.target, var_name),
+        ast::Stmt::Delete(del) => del
+            .targets
+            .iter()
+            .any(|t| matches!(t, ast::Expr::Name(n) if n.id.as_str() == var_name)),
+        _ => false,
+    }
+}
+
+fn expr_contains_store_name(expr: &ast::Expr, var_name: &str) -> bool {
+    match expr {
+        ast::Expr::Name(n) => n.id.as_str() == var_name,
+        ast::Expr::Tuple(t) => t.elts.iter().any(|e| expr_contains_store_name(e, var_name)),
+        ast::Expr::List(l) => l.elts.iter().any(|e| expr_contains_store_name(e, var_name)),
+        ast::Expr::Starred(s) => expr_contains_store_name(&s.value, var_name),
+        _ => false,
+    }
 }

@@ -5,6 +5,7 @@ pub mod edits;
 pub mod registry;
 pub mod rules;
 mod semantic_driver;
+#[cfg(feature = "typed")]
 pub mod types;
 
 use std::fs;

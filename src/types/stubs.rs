@@ -228,7 +228,8 @@ fn has_first_party_module(system: &dyn System, root: &SystemPath, library: &str)
         return true;
     }
     let pkg_dir = root.join(library);
-    if system.is_directory(&pkg_dir) {
+    if system.is_file(&pkg_dir.join("__init__.py")) || system.is_file(&pkg_dir.join("__init__.pyi"))
+    {
         return true;
     }
     let stubs_dir = root.join(format!("{library}-stubs"));

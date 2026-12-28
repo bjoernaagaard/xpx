@@ -4,14 +4,16 @@ use ruff_db::files::File;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_python_ast as ast;
 use ruff_text_size::{Ranged, TextRange};
-use rustc_hash::FxHashMap;
-use ty_module_resolver::file_to_module;
+use rustc_hash::{FxHashMap, FxHashSet};
+use ty_module_resolver::{SearchPath, file_to_module};
 use ty_python_core::ProgramFile;
 use ty_python_core::definition::{Definition, DefinitionKind};
-use ty_python_semantic::types::{ProgramEnvironment, Type, TypeDetail};
+use ty_python_semantic::types::{ProgramEnvironment, Type, TypeDefinition, TypeDetail};
 use ty_python_semantic::{Db as SemanticDb, HasType, SemanticModel};
 
 use crate::types::db::XpxDb;
+
+const MAX_TYPE_UNWRAP_DEPTH: usize = 8;
 
 /// Canonical nominal class fully-qualified name (`module`, `name`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -95,11 +97,15 @@ pub enum ProbeId {
     PolarsExpr,
     NumpyNdarrayFloat64,
     NumpyNdarrayFloat32,
+    NumpyNdarrayFloat16,
     NumpyNdarrayInt64,
+    NumpyNdarrayInt32,
     NumpyNdarrayBool,
     NumpyFloat64,
     NumpyFloat32,
+    NumpyFloat16,
     NumpyInt64,
+    NumpyInt32,
     NumpyBool,
     PandasDataFrame,
     PandasSeries,
@@ -131,11 +137,15 @@ impl ProbeId {
             Self::PolarsExpr => "_probe_pl_expr",
             Self::NumpyNdarrayFloat64 => "_probe_np_ndarray_float64",
             Self::NumpyNdarrayFloat32 => "_probe_np_ndarray_float32",
+            Self::NumpyNdarrayFloat16 => "_probe_np_ndarray_float16",
             Self::NumpyNdarrayInt64 => "_probe_np_ndarray_int64",
+            Self::NumpyNdarrayInt32 => "_probe_np_ndarray_int32",
             Self::NumpyNdarrayBool => "_probe_np_ndarray_bool",
             Self::NumpyFloat64 => "_probe_np_float64",
             Self::NumpyFloat32 => "_probe_np_float32",
+            Self::NumpyFloat16 => "_probe_np_float16",
             Self::NumpyInt64 => "_probe_np_int64",
+            Self::NumpyInt32 => "_probe_np_int32",
             Self::NumpyBool => "_probe_np_bool",
             Self::PandasDataFrame => "_probe_pd_dataframe",
             Self::PandasSeries => "_probe_pd_series",
@@ -159,22 +169,49 @@ impl ProbeId {
         }
     }
 
-    /// Returns conflicting dtype probes that a genuine specialized array/scalar MUST NOT match.
-    ///
-    /// Rejects `NDArray[Any]` and bare `np.ndarray`, which are assignable to every dtype probe.
+    const fn is_ndarray_dtype_probe(self) -> bool {
+        matches!(
+            self,
+            Self::NumpyNdarrayFloat64
+                | Self::NumpyNdarrayFloat32
+                | Self::NumpyNdarrayFloat16
+                | Self::NumpyNdarrayInt64
+                | Self::NumpyNdarrayInt32
+                | Self::NumpyNdarrayBool
+        )
+    }
+
+    /// Returns conflicting dtype probes (including same-family peers!) that a genuine specialized
+    /// array or scalar MUST NOT match. Rejects `NDArray[Any]`, bare `np.ndarray`,
+    /// `NDArray[np.floating]`, `NDArray[np.signedinteger[Any]]`, and `np.floating[Any]`.
     const fn conflicting_probes(self) -> &'static [Self] {
         match self {
             Self::NumpyNdarrayFloat64 => &[
-                Self::NumpyNdarrayInt64,
                 Self::NumpyNdarrayFloat32,
+                Self::NumpyNdarrayFloat16,
+                Self::NumpyNdarrayInt64,
                 Self::NumpyNdarrayBool,
             ],
             Self::NumpyNdarrayFloat32 => &[
-                Self::NumpyNdarrayInt64,
                 Self::NumpyNdarrayFloat64,
+                Self::NumpyNdarrayFloat16,
+                Self::NumpyNdarrayInt64,
+                Self::NumpyNdarrayBool,
+            ],
+            Self::NumpyNdarrayFloat16 => &[
+                Self::NumpyNdarrayFloat64,
+                Self::NumpyNdarrayFloat32,
+                Self::NumpyNdarrayInt64,
                 Self::NumpyNdarrayBool,
             ],
             Self::NumpyNdarrayInt64 => &[
+                Self::NumpyNdarrayInt32,
+                Self::NumpyNdarrayFloat64,
+                Self::NumpyNdarrayFloat32,
+                Self::NumpyNdarrayBool,
+            ],
+            Self::NumpyNdarrayInt32 => &[
+                Self::NumpyNdarrayInt64,
                 Self::NumpyNdarrayFloat64,
                 Self::NumpyNdarrayFloat32,
                 Self::NumpyNdarrayBool,
@@ -184,6 +221,37 @@ impl ProbeId {
                 Self::NumpyNdarrayInt64,
                 Self::NumpyNdarrayFloat32,
             ],
+            Self::NumpyFloat64 => &[
+                Self::NumpyFloat32,
+                Self::NumpyFloat16,
+                Self::NumpyInt64,
+                Self::NumpyBool,
+            ],
+            Self::NumpyFloat32 => &[
+                Self::NumpyFloat64,
+                Self::NumpyFloat16,
+                Self::NumpyInt64,
+                Self::NumpyBool,
+            ],
+            Self::NumpyFloat16 => &[
+                Self::NumpyFloat64,
+                Self::NumpyFloat32,
+                Self::NumpyInt64,
+                Self::NumpyBool,
+            ],
+            Self::NumpyInt64 => &[
+                Self::NumpyInt32,
+                Self::NumpyFloat64,
+                Self::NumpyFloat32,
+                Self::NumpyBool,
+            ],
+            Self::NumpyInt32 => &[
+                Self::NumpyInt64,
+                Self::NumpyFloat64,
+                Self::NumpyFloat32,
+                Self::NumpyBool,
+            ],
+            Self::NumpyBool => &[Self::NumpyFloat64, Self::NumpyInt64],
             _ => &[],
         }
     }
@@ -233,11 +301,11 @@ impl ReachingDefResolution {
 pub trait TypeProvider {
     /// Checks whether `expr` is provably an instance assignable to `probe` (with sentinel and
     /// conflicting-dtype guards rejecting `Unknown`, `Any`, unresolved bases, `NDArray[Any]`,
-    /// bare `np.ndarray`, and class objects).
+    /// bare `np.ndarray`, partial dynamic dtypes, type-alias gradual unions, and class objects).
     fn matches_probe(&self, expr: &ast::Expr, probe: ProbeId) -> TypeEvidence;
 
-    /// Resolves the exact nominal class FQN(s) of `expr` (rejecting `ty_extensions._internal`,
-    /// dynamic types, and class literals).
+    /// Resolves the exact nominal class FQN(s) of `expr` (rejecting `ty_extensions`,
+    /// dynamic types, non-class definitions, and class literals).
     fn nominal_fqns(&self, expr: &ast::Expr) -> (Vec<NominalClassFqn>, TypeUncertainty);
 
     /// Extracts nominal class FQNs of inner generic type arguments using
@@ -260,6 +328,14 @@ pub struct TyTypeProvider<'db> {
     program_file: ProgramFile<'db>,
     model: OnceCell<SemanticModel<'db>>,
     probe_cache: RefCell<FxHashMap<ProbeId, Option<Type<'db>>>>,
+}
+
+struct ProbeContext<'a, 'db> {
+    env: &'a ProgramEnvironment<'db>,
+    probe_id: ProbeId,
+    target: Type<'db>,
+    sentinel: Type<'db>,
+    conflicts: &'a [Type<'db>],
 }
 
 impl<'db> TyTypeProvider<'db> {
@@ -305,7 +381,8 @@ impl<'db> TyTypeProvider<'db> {
     }
 
     /// Resolves a nominal instance probe [`Type`] from `_xpx_probes.pyi` using public `HasType`
-    /// on the probe function's typed parameter.
+    /// on the probe function's typed parameter. Rejects probes hijacked by first-party shadowing
+    /// (e.g., a local `polars.py` defining `class LazyFrame`).
     pub fn resolve_probe_type(&self, probe: ProbeId) -> Option<Type<'db>> {
         if let Some(cached) = self.probe_cache.borrow().get(&probe).copied() {
             return cached;
@@ -330,13 +407,21 @@ impl<'db> TyTypeProvider<'db> {
                 continue;
             }
             let param = func.parameters.args.first()?;
-            let ty = param.parameter.inferred_type(&probes_model)?;
+            let env = self.db.program_environment();
+            let ty = unwrap_alias_and_recursive(
+                self.db,
+                &env,
+                param.parameter.inferred_type(&probes_model)?,
+            )?;
             if is_dynamic_or_unresolved(ty) {
                 return None;
             }
-            // Also verify the probe itself did not resolve to `ty_extensions._internal`.
-            let env = self.db.program_environment();
             if is_internal_extension_type(self.db, &env, ty) {
+                return None;
+            }
+            // Reject non-sentinel probes whose resolved definition originates from first-party
+            // `src_roots` / `extra_paths` (prevents local `polars.py` shadowing from hijacking probes).
+            if probe != ProbeId::Sentinel && is_first_party_defined_type(self.db, &env, ty) {
                 return None;
             }
             return Some(ty);
@@ -344,63 +429,128 @@ impl<'db> TyTypeProvider<'db> {
         None
     }
 
-    /// Checks whether a single non-union `ty` matches `target` under sentinel + conflict guards.
-    fn single_member_matches_probe(
-        &self,
-        env: &ProgramEnvironment<'db>,
-        member: Type<'db>,
-        target: Type<'db>,
-        sentinel: Type<'db>,
-        conflicts: &[Type<'db>],
-    ) -> MemberMatch {
-        if is_dynamic_or_unresolved(member) {
+    /// Evaluates a type (unwrapping `TypeAlias`/`Recursive`, decomposing `Union` and
+    /// `Intersection`) against `target` under sentinel and conflicting-dtype guards.
+    fn eval_probe_match(&self, ctx: &ProbeContext<'_, 'db>, raw_ty: Type<'db>) -> MemberMatch {
+        let Some(member) = unwrap_alias_and_recursive(self.db, ctx.env, raw_ty) else {
+            return MemberMatch::Dynamic;
+        };
+        if is_dynamic_or_unresolved(member) || matches!(member, Type::TypeVar(_)) {
             return MemberMatch::Dynamic;
         }
         if is_class_object_type(member) {
             return MemberMatch::ClassObject;
         }
-        // Handle intersections: positive intersection `A & B` matches if any positive member
-        // matches cleanly and the intersection itself is not assignable to the sentinel.
+        if let Type::Union(union) = member {
+            return self.eval_union_match(ctx, union);
+        }
         if let Type::Intersection(intersection) = member {
-            if member.is_assignable_to(self.db, env, sentinel) {
-                return MemberMatch::Dynamic;
-            }
-            for pos in intersection.iter_positive(self.db) {
-                if matches!(
-                    self.single_member_matches_probe(env, pos, target, sentinel, conflicts),
-                    MemberMatch::Matched
-                ) {
-                    return MemberMatch::Matched;
-                }
-            }
-            return MemberMatch::Unmatched;
+            return self.eval_intersection_match(ctx, member, intersection);
         }
 
         // Mandatory gradual-typing sentinel guard: rejects Unknown, Any, and `class C(Unresolved)`.
-        if member.is_assignable_to(self.db, env, sentinel) {
+        if member.is_assignable_to(self.db, ctx.env, ctx.sentinel) {
             return MemberMatch::Dynamic;
         }
-        if !member.is_assignable_to(self.db, env, target) {
+        if !member.is_assignable_to(self.db, ctx.env, ctx.target) {
             return MemberMatch::Unmatched;
         }
-        // Conflicting-dtype guard: rejects `NDArray[Any]` and bare `np.ndarray`.
-        if conflicts
+        // Conflicting-dtype guard: rejects `NDArray[Any]`, bare `np.ndarray`, `NDArray[np.floating]`, etc.
+        if ctx
+            .conflicts
             .iter()
-            .any(|&conflict| member.is_assignable_to(self.db, env, conflict))
+            .any(|&conflict| member.is_assignable_to(self.db, ctx.env, conflict))
+        {
+            return MemberMatch::Dynamic;
+        }
+        // Guard against covariant gradual union inside dtype (e.g., `NDArray[np.float64 | Any]`):
+        // inspect inner `TypeDetail::Type` entries and reject any inner union or extra dynamic dtype.
+        if ctx.probe_id.is_ndarray_dtype_probe()
+            && has_gradual_union_in_dtype_details(self.db, ctx.env, member)
         {
             return MemberMatch::Dynamic;
         }
         MemberMatch::Matched
     }
 
+    fn eval_union_match(
+        &self,
+        ctx: &ProbeContext<'_, 'db>,
+        union: ty_python_semantic::types::UnionType<'db>,
+    ) -> MemberMatch {
+        let elements = union.elements(self.db);
+        if elements.is_empty() {
+            return MemberMatch::Unresolved;
+        }
+        let mut matched_any = false;
+        let mut saw_dynamic = false;
+        let mut saw_unmatched = false;
+        for &elem in elements {
+            match self.eval_probe_match(ctx, elem) {
+                MemberMatch::Matched => matched_any = true,
+                MemberMatch::Dynamic | MemberMatch::PartialUnion | MemberMatch::Unresolved => {
+                    saw_dynamic = true;
+                }
+                MemberMatch::MixedUnion | MemberMatch::ClassObject | MemberMatch::Unmatched => {
+                    saw_unmatched = true;
+                }
+            }
+        }
+        if matched_any && !saw_dynamic && !saw_unmatched {
+            MemberMatch::Matched
+        } else if matched_any && saw_dynamic {
+            MemberMatch::PartialUnion
+        } else if matched_any && saw_unmatched {
+            MemberMatch::MixedUnion
+        } else if saw_dynamic {
+            MemberMatch::Dynamic
+        } else {
+            MemberMatch::Unmatched
+        }
+    }
+
+    fn eval_intersection_match(
+        &self,
+        ctx: &ProbeContext<'_, 'db>,
+        whole: Type<'db>,
+        intersection: ty_python_semantic::types::IntersectionType<'db>,
+    ) -> MemberMatch {
+        // First confirm the whole intersection (including any negative constraints) is assignable
+        // to `target`, then require at least one concrete positive member to pass the sentinel- and
+        // conflict-guarded check. This accepts `Unknown & pl.LazyFrame` (from `isinstance`) while
+        // rejecting `Unknown & ~int` or `Any & ~pl.LazyFrame`.
+        if !whole.is_assignable_to(self.db, ctx.env, ctx.target) {
+            return MemberMatch::Unmatched;
+        }
+        let mut saw_dynamic = false;
+        for pos in intersection.iter_positive(self.db) {
+            match self.eval_probe_match(ctx, pos) {
+                MemberMatch::Matched => return MemberMatch::Matched,
+                MemberMatch::Dynamic | MemberMatch::PartialUnion => saw_dynamic = true,
+                MemberMatch::MixedUnion
+                | MemberMatch::ClassObject
+                | MemberMatch::Unmatched
+                | MemberMatch::Unresolved => {}
+            }
+        }
+        if saw_dynamic {
+            MemberMatch::Dynamic
+        } else {
+            MemberMatch::Unmatched
+        }
+    }
+
     fn collect_member_fqns(
         &self,
         env: &ProgramEnvironment<'db>,
-        ty: Type<'db>,
+        raw_ty: Type<'db>,
         fqns: &mut Vec<NominalClassFqn>,
     ) -> TypeUncertainty {
-        if is_dynamic_or_unresolved(ty) {
-            return if matches!(ty, Type::Dynamic(_)) {
+        let Some(ty) = unwrap_alias_and_recursive(self.db, env, raw_ty) else {
+            return TypeUncertainty::Dynamic;
+        };
+        if is_dynamic_or_unresolved(ty) || matches!(ty, Type::TypeVar(_)) {
+            return if matches!(ty, Type::Dynamic(_) | Type::TypeVar(_)) {
                 TypeUncertainty::Dynamic
             } else {
                 TypeUncertainty::Unresolved
@@ -430,19 +580,24 @@ impl<'db> TyTypeProvider<'db> {
         }
         if let Type::Intersection(intersection) = ty {
             let mut found = false;
+            let mut saw_dynamic = false;
             for pos in intersection.iter_positive(self.db) {
-                if self.collect_member_fqns(env, pos, fqns) == TypeUncertainty::None {
-                    found = true;
+                match self.collect_member_fqns(env, pos, fqns) {
+                    TypeUncertainty::None => found = true,
+                    TypeUncertainty::Dynamic | TypeUncertainty::PartialUnion => saw_dynamic = true,
+                    _ => {}
                 }
             }
             return if found {
                 TypeUncertainty::None
+            } else if saw_dynamic {
+                TypeUncertainty::Dynamic
             } else {
                 TypeUncertainty::Unresolved
             };
         }
 
-        if let Some(fqn) = nominal_fqn_of_type(self.db, env, ty) {
+        if let Some(fqn) = nominal_class_fqn_of_type(self.db, env, ty) {
             if !fqns.contains(&fqn) {
                 fqns.push(fqn);
             }
@@ -457,8 +612,11 @@ impl<'db> TyTypeProvider<'db> {
 enum MemberMatch {
     Matched,
     Dynamic,
+    PartialUnion,
+    MixedUnion,
     ClassObject,
     Unmatched,
+    Unresolved,
 }
 
 impl TypeProvider for TyTypeProvider<'_> {
@@ -507,37 +665,14 @@ impl TypeProvider for TyTypeProvider<'_> {
         let mut fqns = Vec::new();
         let _ = self.collect_member_fqns(&env, ty, &mut fqns);
 
-        if let Type::Union(union) = ty {
-            let elements = union.elements(self.db);
-            if elements.is_empty() {
-                return TypeEvidence::unmatched(TypeUncertainty::Unresolved, fqns, display, None);
-            }
-            let mut matched_any = false;
-            let mut saw_dynamic = false;
-            let mut saw_unmatched = false;
-            for &elem in elements {
-                match self.single_member_matches_probe(&env, elem, target, sentinel, &conflicts) {
-                    MemberMatch::Matched => matched_any = true,
-                    MemberMatch::Dynamic => saw_dynamic = true,
-                    MemberMatch::ClassObject | MemberMatch::Unmatched => saw_unmatched = true,
-                }
-            }
-            if matched_any && !saw_dynamic && !saw_unmatched {
-                return TypeEvidence::matched_with(fqns, display, None);
-            }
-            let uncertainty = if matched_any && saw_dynamic {
-                TypeUncertainty::PartialUnion
-            } else if matched_any && saw_unmatched {
-                TypeUncertainty::MixedUnion
-            } else if saw_dynamic {
-                TypeUncertainty::Dynamic
-            } else {
-                TypeUncertainty::None
-            };
-            return TypeEvidence::unmatched(uncertainty, fqns, display, None);
-        }
-
-        match self.single_member_matches_probe(&env, ty, target, sentinel, &conflicts) {
+        let ctx = ProbeContext {
+            env: &env,
+            probe_id: probe,
+            target,
+            sentinel,
+            conflicts: &conflicts,
+        };
+        match self.eval_probe_match(&ctx, ty) {
             MemberMatch::Matched => TypeEvidence::matched_with(fqns, display, None),
             MemberMatch::Dynamic => TypeEvidence::unmatched(
                 TypeUncertainty::Dynamic,
@@ -545,12 +680,21 @@ impl TypeProvider for TyTypeProvider<'_> {
                 display,
                 Some("rejected gradual/dynamic or ambiguous generic type".to_string()),
             ),
+            MemberMatch::PartialUnion => {
+                TypeEvidence::unmatched(TypeUncertainty::PartialUnion, fqns, display, None)
+            }
+            MemberMatch::MixedUnion => {
+                TypeEvidence::unmatched(TypeUncertainty::MixedUnion, fqns, display, None)
+            }
             MemberMatch::ClassObject => TypeEvidence::unmatched(
                 TypeUncertainty::ClassObjectNotInstance,
                 fqns,
                 display,
                 Some("expression is a class object, not an instance".to_string()),
             ),
+            MemberMatch::Unresolved => {
+                TypeEvidence::unmatched(TypeUncertainty::Unresolved, fqns, display, None)
+            }
             MemberMatch::Unmatched => {
                 TypeEvidence::unmatched(TypeUncertainty::None, fqns, display, None)
             }
@@ -571,11 +715,14 @@ impl TypeProvider for TyTypeProvider<'_> {
         let Some(ty) = self.inferred_type(expr) else {
             return (Vec::new(), TypeUncertainty::Unresolved);
         };
-        if is_dynamic_or_unresolved(ty) {
+        let env = self.db.program_environment();
+        let Some(unwrapped) = unwrap_alias_and_recursive(self.db, &env, ty) else {
+            return (Vec::new(), TypeUncertainty::Dynamic);
+        };
+        if is_dynamic_or_unresolved(unwrapped) {
             return (Vec::new(), TypeUncertainty::Dynamic);
         }
-        let env = self.db.program_environment();
-        let parts = ty.display(self.db, &env).to_string_parts();
+        let parts = unwrapped.display(self.db, &env).to_string_parts();
         let mut fqns = Vec::new();
         let mut saw_dynamic = false;
         for detail in parts.details {
@@ -586,7 +733,7 @@ impl TypeProvider for TyTypeProvider<'_> {
                 saw_dynamic = true;
                 continue;
             }
-            if let Some(fqn) = nominal_fqn_of_type(self.db, &env, inner_ty)
+            if let Some(fqn) = nominal_class_fqn_of_type(self.db, &env, inner_ty)
                 && !fqns.contains(&fqn)
             {
                 fqns.push(fqn);
@@ -637,7 +784,7 @@ impl TypeProvider for TyTypeProvider<'_> {
 }
 
 /// Extracts the RHS value expression of a same-file reaching `Definition`, if it is a plain or
-/// annotated assignment with a value.
+/// annotated assignment without tuple/sequence unpacking.
 pub fn same_file_definition_value<'ast>(
     db: &XpxDb,
     target_file: File,
@@ -648,10 +795,75 @@ pub fn same_file_definition_value<'ast>(
         return None;
     }
     match def.kind(db) {
-        DefinitionKind::Assignment(assign) => Some(assign.value(parsed)),
+        DefinitionKind::Assignment(assign) => {
+            if assign.unpack().is_some() {
+                return None;
+            }
+            Some(assign.value(parsed))
+        }
         DefinitionKind::AnnotatedAssignment(ann) => ann.value(parsed),
         _ => None,
     }
+}
+
+fn unwrap_alias_and_recursive<'db>(
+    db: &'db dyn SemanticDb,
+    env: &ProgramEnvironment<'db>,
+    mut ty: Type<'db>,
+) -> Option<Type<'db>> {
+    let mut seen: FxHashSet<Type<'db>> = FxHashSet::default();
+    for _ in 0..MAX_TYPE_UNWRAP_DEPTH {
+        if !seen.insert(ty) {
+            return None;
+        }
+        match ty {
+            Type::TypeAlias(alias) => {
+                ty = alias.value_type(db);
+            }
+            Type::Recursive(recursive) => {
+                let unfolded = recursive.unfold(db, env).into_type();
+                if unfolded == ty {
+                    return None;
+                }
+                ty = unfolded;
+            }
+            _ => return Some(ty),
+        }
+    }
+    None
+}
+
+/// Inspects structured `Type::display().to_string_parts().details` for an ndarray type to reject
+/// gradual unions inside the dtype parameter (such as `NDArray[np.float64 | Any]`).
+fn has_gradual_union_in_dtype_details<'db>(
+    db: &'db dyn SemanticDb,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+) -> bool {
+    let parts = ty.display(db, env).to_string_parts();
+    let mut after_dtype = false;
+    for detail in parts.details {
+        let TypeDetail::Type(inner) = detail else {
+            continue;
+        };
+        if let Some(fqn) = nominal_class_fqn_of_type(db, env, inner)
+            && fqn.name == "dtype"
+        {
+            after_dtype = true;
+            continue;
+        }
+        if after_dtype {
+            let Some(unwrapped) = unwrap_alias_and_recursive(db, env, inner) else {
+                return true;
+            };
+            if is_dynamic_or_unresolved(unwrapped)
+                || matches!(unwrapped, Type::Union(_) | Type::TypeVar(_))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_dynamic_or_unresolved(ty: Type<'_>) -> bool {
@@ -663,6 +875,10 @@ fn is_class_object_type(ty: Type<'_>) -> bool {
         ty,
         Type::ClassLiteral(_) | Type::SubclassOf(_) | Type::GenericAlias(_)
     )
+}
+
+fn is_internal_extension_module(mod_name: &str) -> bool {
+    mod_name == "ty_extensions" || mod_name.starts_with("ty_extensions.")
 }
 
 fn is_internal_extension_type<'db>(
@@ -679,11 +895,29 @@ fn is_internal_extension_type<'db>(
     let Some(module) = file_to_module(db, def.program_file(db).resolver_file(db)) else {
         return false;
     };
-    let mod_name = module.name(db).as_str();
-    mod_name == "ty_extensions._internal" || mod_name.starts_with("ty_extensions.")
+    is_internal_extension_module(module.name(db).as_str())
 }
 
-fn nominal_fqn_of_type<'db>(
+fn is_first_party_defined_type<'db>(
+    db: &'db dyn SemanticDb,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+) -> bool {
+    let Some(type_def) = ty.definition(db, env) else {
+        return false;
+    };
+    let Some(def) = type_def.definition() else {
+        return false;
+    };
+    let Some(module) = file_to_module(db, def.program_file(db).resolver_file(db)) else {
+        return false;
+    };
+    module
+        .search_path(db)
+        .is_some_and(SearchPath::is_first_party)
+}
+
+fn nominal_class_fqn_of_type<'db>(
     db: &'db dyn SemanticDb,
     env: &ProgramEnvironment<'db>,
     ty: Type<'db>,
@@ -691,16 +925,21 @@ fn nominal_fqn_of_type<'db>(
     if is_dynamic_or_unresolved(ty)
         || matches!(
             ty,
-            Type::FunctionLiteral(_) | Type::ModuleLiteral(_) | Type::BoundMethod(_)
+            Type::FunctionLiteral(_)
+                | Type::ModuleLiteral(_)
+                | Type::BoundMethod(_)
+                | Type::SpecialForm(_)
         )
     {
         return None;
     }
     let type_def = ty.definition(db, env)?;
-    let def = type_def.definition()?;
+    let (TypeDefinition::StaticClass(def) | TypeDefinition::DynamicClass(def)) = type_def else {
+        return None;
+    };
     let module = file_to_module(db, def.program_file(db).resolver_file(db))?;
     let mod_name = module.name(db).as_str();
-    if mod_name == "ty_extensions._internal" || mod_name.starts_with("ty_extensions.") {
+    if is_internal_extension_module(mod_name) {
         return None;
     }
     let name = def.name(db)?;

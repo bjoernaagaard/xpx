@@ -14,6 +14,7 @@ use ruff_db::vendored::VendoredFileSystem;
 use ruff_diagnostics::SourceMap;
 use ruff_python_ast::PythonVersion;
 use ruff_source_file::LineIndex;
+use rustc_hash::FxHashSet;
 use salsa::Setter;
 use ty_module_resolver::{Db as ModuleResolverDb, FallibleStrategy, SearchPathSettings};
 use ty_python_core::platform::PythonPlatform;
@@ -68,69 +69,102 @@ impl Default for TyConfig {
     }
 }
 
-/// Deterministic `src_roots` derivation from project markers (`pyproject.toml` / `.git`),
-/// explicit project root, and nearest non-package parent for standalone scripts.
+/// Deterministic, proximity-ordered `src_roots` derivation from project markers
+/// (`pyproject.toml` / `.git`, plus `src/` layout), explicit project root, and nearest
+/// non-package parent for standalone scripts. Skips nonexistent targets cleanly.
 pub fn derive_src_roots(project_root: Option<&Path>, targets: &[PathBuf]) -> Vec<SystemPathBuf> {
-    let mut roots: BTreeSet<SystemPathBuf> = BTreeSet::new();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd_sys = SystemPathBuf::from_path_buf(cwd).unwrap_or_default();
+    let os = OsSystem::new(&cwd_sys);
 
-    if let Some(root) = project_root {
-        let abs = to_absolute_path(root, &cwd);
-        if let Ok(sys) = SystemPathBuf::from_path_buf(abs) {
-            roots.insert(sys);
+    let mut seen: FxHashSet<SystemPathBuf> = FxHashSet::default();
+    let mut roots: Vec<SystemPathBuf> = Vec::new();
+    let mut push_unique = |sys: SystemPathBuf| {
+        if os.is_directory(&sys) && seen.insert(sys.clone()) {
+            roots.push(sys);
         }
+    };
+
+    if let Some(root) = project_root
+        && let Ok(sys) = canonical_system_path(root, &os)
+    {
+        let src_dir = sys.join("src");
+        if os.is_directory(&src_dir) {
+            push_unique(src_dir);
+        }
+        push_unique(sys);
     }
 
     for target in targets {
-        let abs = to_absolute_path(target, &cwd);
-        let dir = if abs.is_file() {
-            abs.parent().unwrap_or(&abs).to_path_buf()
+        let Ok(abs_sys) = canonical_system_path(target, &os) else {
+            continue;
+        };
+        if !os.path_exists(&abs_sys) {
+            continue;
+        }
+        let dir = if os.is_file(&abs_sys) {
+            abs_sys.parent().unwrap_or(&abs_sys).to_path_buf()
         } else {
-            abs
+            abs_sys
         };
 
-        if let Some(marker_root) = find_project_marker_ancestor(&dir)
-            && let Ok(sys) = SystemPathBuf::from_path_buf(marker_root)
-        {
-            roots.insert(sys);
-        }
+        let non_pkg_root = nearest_non_package_parent(&os, &dir);
+        push_unique(non_pkg_root);
 
-        let non_pkg_root = nearest_non_package_parent(&dir);
-        if let Ok(sys) = SystemPathBuf::from_path_buf(non_pkg_root) {
-            roots.insert(sys);
+        if let Some(marker_root) = find_project_marker_ancestor(&os, &dir) {
+            let src_dir = marker_root.join("src");
+            if os.is_directory(&src_dir) {
+                push_unique(src_dir);
+            }
+            push_unique(marker_root);
         }
     }
 
-    if roots.is_empty()
-        && let Ok(sys) = SystemPathBuf::from_path_buf(cwd)
-    {
-        roots.insert(sys);
+    if roots.is_empty() && os.is_directory(&cwd_sys) {
+        roots.push(cwd_sys);
     }
 
-    roots.into_iter().collect()
+    roots
 }
 
-fn to_absolute_path(path: &Path, cwd: &Path) -> PathBuf {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
+fn absolute_preserving_symlinks(path: &Path, cwd: &SystemPath) -> Result<SystemPathBuf> {
+    let raw = SystemPathBuf::from_path_buf(path.to_path_buf())
+        .map_err(|p| anyhow!("non-UTF-8 path: {}", p.display()))?;
+    Ok(SystemPath::absolute(&raw, cwd))
+}
+
+/// Canonicalizes a path through `OsSystem::canonicalize_path` (which strips Windows `\\?\`
+/// verbatim prefixes via `dunce` and resolves symlinks + `..` per OS semantics BEFORE any
+/// lexical `..` collapsing).
+fn canonical_system_path(path: &Path, system: &dyn System) -> Result<SystemPathBuf> {
+    let raw = SystemPathBuf::from_path_buf(path.to_path_buf())
+        .map_err(|p| anyhow!("non-UTF-8 path: {}", p.display()))?;
+    let os_path = if raw.is_absolute() {
+        raw
     } else {
-        cwd.join(path)
+        system.current_directory().join(&raw)
     };
-    fs::canonicalize(&joined).unwrap_or(joined)
+    Ok(system
+        .canonicalize_path(&os_path)
+        .unwrap_or_else(|_| SystemPath::absolute(&os_path, system.current_directory())))
 }
 
-fn find_project_marker_ancestor(start: &Path) -> Option<PathBuf> {
+fn find_project_marker_ancestor(system: &dyn System, start: &SystemPath) -> Option<SystemPathBuf> {
     for ancestor in start.ancestors() {
-        if ancestor.join("pyproject.toml").is_file() || ancestor.join(".git").exists() {
+        if system.is_file(&ancestor.join("pyproject.toml"))
+            || system.path_exists(&ancestor.join(".git"))
+        {
             return Some(ancestor.to_path_buf());
         }
     }
     None
 }
 
-fn nearest_non_package_parent(start: &Path) -> PathBuf {
+fn nearest_non_package_parent(system: &dyn System, start: &SystemPath) -> SystemPathBuf {
     let mut current = start;
-    while current.join("__init__.py").is_file() || current.join("__init__.pyi").is_file() {
+    while system.is_file(&current.join("__init__.py"))
+        || system.is_file(&current.join("__init__.pyi"))
+    {
         let Some(parent) = current.parent() else {
             break;
         };
@@ -178,13 +212,12 @@ impl XpxDb {
         let os = OsSystem::new(&cwd_sys);
 
         let project_root = match &config.project_root {
-            Some(root) => path_to_system_path_buf(root, cwd_sys.as_std_path())?,
-            None => cwd_sys.clone(),
+            Some(root) => canonical_system_path(root, &os)?,
+            None => os.canonicalize_path(&cwd_sys).unwrap_or(cwd_sys),
         };
 
-        let src_roots =
-            resolve_system_paths(&config.src_roots, cwd_sys.as_std_path(), &project_root)?;
-        let extra_paths = resolve_optional_paths(&config.extra_paths, cwd_sys.as_std_path())?;
+        let src_roots = resolve_system_paths(&config.src_roots, &os, &project_root)?;
+        let extra_paths = resolve_optional_paths(&config.extra_paths, &os)?;
 
         let (python_environment, env_site_packages, real_stdlib_path, discovered_version) =
             resolve_environment(&config.environment, &project_root, &os)?;
@@ -282,40 +315,51 @@ impl XpxDb {
         })
     }
 
-    /// Resolves a filesystem path into a Salsa [`File`], registering an explicit `Project` root
-    /// when the target resides inside a `SitePackages` root so `parsed_module` retains tokens
-    /// (single-parse guarantee).
-    pub fn open_target_file(&self, path: &Path) -> Result<File, FileIoError> {
-        let abs = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.system.current_directory().as_std_path().join(path)
-        };
-        let sys_path = match SystemPathBuf::from_path_buf(abs) {
-            Ok(p) => p,
-            Err(non_utf8) => {
-                return Err(FileIoError {
-                    path: non_utf8,
-                    message: "path is not valid UTF-8".to_string(),
-                });
+    /// Pre-registers all explicit target paths that reside inside a `SitePackages` root under
+    /// `FileRootKind::Project` BEFORE parallel checking begins, ensuring another worker cannot
+    /// import and parse a target first with `TokenRetention::Defer`.
+    pub fn register_explicit_targets(&self, paths: &[PathBuf]) {
+        for path in paths {
+            if let Ok(sys_path) = canonical_system_path(path, &self.system) {
+                self.promote_site_packages_target(&sys_path);
             }
-        };
+        }
+    }
 
-        // Ensure explicitly checked files inside `site-packages` do not inherit
-        // `FileRootKind::SitePackages`, which would defer token retention and reparse on `.tokens()`.
+    fn promote_site_packages_target(&self, sys_path: &SystemPath) {
         if self
             .files
-            .root(self, &sys_path)
+            .root(self, sys_path)
             .is_some_and(|root| root.kind_at_time_of_creation(self) == FileRootKind::SitePackages)
         {
             self.files
-                .try_add_root(self, &sys_path, FileRootKind::Project);
+                .try_add_root(self, sys_path, FileRootKind::Project);
         }
+    }
 
-        system_path_to_file(self, &sys_path).map_err(|err| FileIoError {
+    /// Resolves a filesystem path to its canonical [`SystemPathBuf`] via `OverlaySystem`
+    /// (matching `src_roots` and `SitePackages` roots across Unix, macOS symlinks, and Windows)
+    /// and returns `(File, canonical_path)`.
+    pub fn open_target_file_with_path(
+        &self,
+        path: &Path,
+    ) -> Result<(File, SystemPathBuf), FileIoError> {
+        let sys_path = canonical_system_path(path, &self.system).map_err(|err| FileIoError {
+            path: path.to_path_buf(),
+            message: err.to_string(),
+        })?;
+        self.promote_site_packages_target(&sys_path);
+
+        let file = system_path_to_file(self, &sys_path).map_err(|err| FileIoError {
             path: path.to_path_buf(),
             message: format!("failed to open file: {err:?}"),
-        })
+        })?;
+        Ok((file, sys_path))
+    }
+
+    /// Resolves a filesystem path into a Salsa [`File`].
+    pub fn open_target_file(&self, path: &Path) -> Result<File, FileIoError> {
+        self.open_target_file_with_path(path).map(|(file, _)| file)
     }
 
     /// Reads source text and parses a target file once via `ruff_db`.
@@ -452,7 +496,8 @@ impl LoadedTargetFile<'_> {
 }
 
 /// Applies validated iterative edits on a single file using `file.set_source_text_override`,
-/// rejecting `.ipynb` files and rolling back any edit that introduces syntax errors.
+/// rejecting `.ipynb` files, writing to the exact canonical path opened by Salsa, reverting
+/// overrides on syntax or write failure, and syncing the persisted file afterwards.
 pub fn apply_fix_loop_with_db<F>(
     db: &mut XpxDb,
     path: &Path,
@@ -465,18 +510,23 @@ where
     if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
-        || fs::canonicalize(path)
-            .ok()
-            .and_then(|p| p.extension().map(|e| e.eq_ignore_ascii_case("ipynb")))
-            .unwrap_or(false)
     {
         return Ok(FixLoopOutcome::RejectedNotebook);
     }
 
-    let file = db
-        .open_target_file(path)
+    let (file, canonical_path) = db
+        .open_target_file_with_path(path)
         .map_err(|err| anyhow!("{}: {}", err.path.display(), err.message))?;
 
+    if is_ipynb_path(canonical_path.as_str()) {
+        return Ok(FixLoopOutcome::RejectedNotebook);
+    }
+
+    let initial_revision = db
+        .system()
+        .path_metadata(&canonical_path)
+        .ok()
+        .map(|m| m.revision());
     let initial_source = source_text(db, file);
     if initial_source.is_notebook() {
         return Ok(FixLoopOutcome::RejectedNotebook);
@@ -513,9 +563,12 @@ where
         let staged = db.stage_source_override(file, candidate)?;
         let valid = db.load_opened_file(file, path, false).is_ok();
         if !valid {
-            // Roll back to the previous validated source.
-            file.set_source_text_override(db)
-                .to(Some(current_source_obj.clone()));
+            if iterations_applied == 0 {
+                db.clear_source_override(file);
+            } else {
+                file.set_source_text_override(db)
+                    .to(Some(current_source_obj.clone()));
+            }
             rolled_back = true;
             break;
         }
@@ -525,8 +578,25 @@ where
     }
 
     if iterations_applied > 0 {
-        fs::write(path, current_source_obj.as_str())
-            .with_context(|| format!("failed to write fixed file {}", path.display()))?;
+        let current_revision = db
+            .system()
+            .path_metadata(&canonical_path)
+            .ok()
+            .map(|m| m.revision());
+        if initial_revision.is_some() && current_revision != initial_revision {
+            db.clear_source_override(file);
+            file.sync(db);
+            anyhow::bail!("refusing to overwrite externally modified file {canonical_path}");
+        }
+        if let Err(err) = fs::write(canonical_path.as_std_path(), current_source_obj.as_str()) {
+            db.clear_source_override(file);
+            file.sync(db);
+            return Err(err)
+                .with_context(|| format!("failed to write fixed file {canonical_path}"));
+        }
+        // Clear in-memory override and sync so Salsa tracks the persisted disk revision.
+        db.clear_source_override(file);
+        file.sync(db);
     }
 
     Ok(FixLoopOutcome::Completed {
@@ -629,26 +699,21 @@ impl XpxProgramDb for XpxDb {
     }
 }
 
-fn path_to_system_path_buf(path: &Path, cwd: &Path) -> Result<SystemPathBuf> {
-    let abs = to_absolute_path(path, cwd);
-    SystemPathBuf::from_path_buf(abs).map_err(|p| anyhow!("non-UTF-8 path: {}", p.display()))
-}
-
 fn resolve_system_paths(
     paths: &[PathBuf],
-    cwd: &Path,
+    system: &dyn System,
     fallback_root: &SystemPath,
 ) -> Result<Vec<SystemPathBuf>> {
     if paths.is_empty() {
         return Ok(vec![fallback_root.to_path_buf()]);
     }
-    resolve_optional_paths(paths, cwd)
+    resolve_optional_paths(paths, system)
 }
 
-fn resolve_optional_paths(paths: &[PathBuf], cwd: &Path) -> Result<Vec<SystemPathBuf>> {
+fn resolve_optional_paths(paths: &[PathBuf], system: &dyn System) -> Result<Vec<SystemPathBuf>> {
     let mut out = Vec::with_capacity(paths.len());
     for path in paths {
-        out.push(path_to_system_path_buf(path, cwd)?);
+        out.push(canonical_system_path(path, system)?);
     }
     Ok(out)
 }
@@ -670,7 +735,10 @@ fn resolve_environment(
         EnvironmentMode::AutoDiscover => PythonEnvironment::discover(Some(project_root), system)
             .map_err(|err| anyhow!("failed to discover Python environment: {err}"))?,
         EnvironmentMode::Explicit(path) => {
-            let sys_path = path_to_system_path_buf(path, system.current_directory().as_std_path())?;
+            // Preserve symlinks on explicit `--python` paths (e.g., `.venv/bin/python` is a
+            // symlink to `/usr/bin/python3.12`; dereferencing it before `PythonEnvironment::new`
+            // would lose the virtual environment's `pyvenv.cfg` and `site-packages`!).
+            let sys_path = absolute_preserving_symlinks(path, system.current_directory())?;
             Some(
                 PythonEnvironment::new(&sys_path, SysPrefixPathOrigin::PythonCliFlag, system)
                     .map_err(|err| {
