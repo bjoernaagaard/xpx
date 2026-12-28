@@ -5,7 +5,8 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    Rewrite, is_name, method_without_arguments, module_member, receiver_source, report_rewrite,
+    Rewrite, builtin_argument, is_name, method_without_arguments, module_member, receiver_source,
+    report_rewrite,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -86,21 +87,6 @@ fn enumerated_values<'a>(
         return None;
     }
     builtin_argument(checker, &clause.iter, "enumerate")
-}
-
-/// `argument` in `name(argument)`, where `name` is a builtin.
-fn builtin_argument<'a>(checker: &Checker<'_>, expr: &'a Expr, name: &str) -> Option<&'a Expr> {
-    let call = expr.as_call_expr()?;
-    let ([argument], []) = (
-        call.arguments.args.as_ref(),
-        call.arguments.keywords.as_ref(),
-    ) else {
-        return None;
-    };
-    checker
-        .semantic()
-        .match_builtin_expr(&call.func, name)
-        .then_some(argument)
 }
 
 /// `dict(zip(column.unique(), range(n)))`, also with `strict=` for `zip`.

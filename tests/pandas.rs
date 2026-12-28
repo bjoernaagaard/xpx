@@ -5805,3 +5805,83 @@ fn rolling_apply() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn row_loop() {
+    let rule = "row-loop";
+    let rows = "runs Python once per row. Compute on whole columns instead";
+    for (before, after, message) in [
+        (
+            "total = sum(row.load * row.weight for row in df.itertuples())",
+            "total = (df[\"load\"] * df[\"weight\"]).sum()",
+            rows,
+        ),
+        (
+            "names = [r[\"k\"] for r in df.to_dict(orient=\"records\")]",
+            "names = df[\"k\"].tolist()",
+            rows,
+        ),
+        (
+            "x = [row[\"a\"] * 2 for _, row in df.iterrows()]",
+            "x = (df[\"a\"] * 2).tolist()",
+            "iterrows() builds a Series for every row.",
+        ),
+        (
+            "for _, row in df.iterrows():\n    total += row[\"a\"] * row[\"w\"]",
+            "total += (df[\"a\"] * df[\"w\"]).sum()",
+            "iterrows() builds a Series for every row.",
+        ),
+        (
+            "for i in range(len(df)):\n    total += df.iloc[i][\"a\"] - df[\"b\"].iloc[i]",
+            "total += (df[\"a\"] - df[\"b\"]).sum()",
+            "A loop over row numbers runs Python once per row.",
+        ),
+        (
+            "out = []\nfor row in df.itertuples(index=False):\n    out.append(row.a)",
+            "out = df[\"a\"].tolist()",
+            rows,
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        "for _, row in df.iterrows():\n    send(row)",
+        "x = [Order(row) for _, row in df.iterrows()]",
+        "for row in df.itertuples():\n    print(row.a)",
+        "for row in df.itertuples():\n    total += row.a\nprint(row)",
+        "for row in df.itertuples():\n    total += row.Index",
+        "for row in df.itertuples():\n    total += row.a * scale",
+        "for a, b in df.itertuples(index=False):\n    total += a * b",
+        "x = {row.k: row.a for row in df.itertuples()}",
+        "sum({row.a for row in df.itertuples()})",
+        "x = [row.a for row in df.itertuples() if row.b]",
+        "x = [row.a for row in load().itertuples()]",
+        "for i in range(len(df)):\n    df.loc[i, \"a\"] = 1",
+        "for i in range(len(df)):\n    total += df[\"a\"][i + 1]",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "for row in df.itertuples():\n    send(row.a)",
+        "for a, b in df.itertuples(index=False):\n    send(a, b)",
+        "for row in df.itertuples():\n    rows.append((row.a, row.b))",
+        "x = [Order(id=row[\"id\"]) for row in df.to_dict(\"records\")]",
+        "x = [divmod(row[\"a\"], 3) for row in df.to_dict(\"records\")]",
+        "x = [{\"a\": row.a} for row in df.itertuples()]",
+        "x = [(row.a, row.b) for row in df.itertuples()]",
+        "x = [str(row.a) for row in df.itertuples()]",
+        "x = [parse(row.a) + 1 for row in df.itertuples()]",
+        "x = {row.k: parse(row.a) for row in df.itertuples()}",
+        "for row in df.to_dict():\n    print(row)",
+        "rows = list(df.itertuples())",
+        "for i in range(len(items)):\n    total += items[i]",
+        "for i in range(len(rows)):\n    for j in range(3):\n        total += rows[i][j]",
+        "for i in range(len(df)):\n    total += other.iloc[i][\"a\"]",
+    ] {
+        assert_clean(rule, line);
+    }
+    let rules = RuleSet::from_selectors(&["pandas/row-loop".to_string()], &[]).unwrap();
+    let source = format!("{IMPORTS}for _, row in df.iterrows():\n    print(row)\n");
+    let result = xpx::check_source(&source, Path::new("tests/test_rows.py"), &rules);
+    assert!(result.diagnostics.is_empty());
+}

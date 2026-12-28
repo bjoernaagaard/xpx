@@ -101,6 +101,7 @@ pub mod repeat_rows_by_index;
 pub mod repeated_reset_index;
 pub mod replace_with_mapping;
 pub mod rolling_apply;
+pub mod row_loop;
 
 use std::path::{Component, Path};
 
@@ -230,6 +231,7 @@ pub const RULES: &[&RuleMeta] = &[
     &repeated_reset_index::RULE,
     &replace_with_mapping::RULE,
     &rolling_apply::RULE,
+    &row_loop::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -289,6 +291,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             groupby_loop_collects::check(checker, statement);
             index_loop::check(checker, Loop::For(statement));
             list_over_column::check_loop(checker, statement);
+            row_loop::check(checker, Loop::For(statement));
         }
         Stmt::FunctionDef(function) => {
             numpy_round_trip::check(checker, function);
@@ -339,22 +342,24 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             column_loop::check(checker, comprehension);
             column_loop_to_long::check(checker, comprehension);
             index_loop::check(checker, comprehension);
+            row_loop::check(checker, comprehension);
         }
         Expr::SetComp(comprehension) => {
-            index_loop::check(
-                checker,
-                Loop::Comprehension(expr, &comprehension.generators),
-            );
+            let comprehension = Loop::Comprehension(expr, &comprehension.generators);
+            index_loop::check(checker, comprehension);
+            row_loop::check(checker, comprehension);
         }
         Expr::DictComp(comprehension) => {
             let comprehension = Loop::Comprehension(expr, &comprehension.generators);
             column_loop::check(checker, comprehension);
             index_loop::check(checker, comprehension);
+            row_loop::check(checker, comprehension);
         }
         Expr::Generator(generator) => {
             let comprehension = Loop::Comprehension(expr, &generator.generators);
             column_loop::check(checker, comprehension);
             index_loop::check(checker, comprehension);
+            row_loop::check(checker, comprehension);
         }
         _ => {}
     }
@@ -941,6 +946,21 @@ impl<'a> RowSelection<'a> {
     pub fn frame_source(self, checker: &Checker<'a>) -> &'a str {
         checker.slice(range_in_parent(checker, self.frame, self.parent))
     }
+}
+
+/// `argument` in `name(argument)`, where `name` is a builtin.
+pub fn builtin_argument<'a>(checker: &Checker<'_>, expr: &'a Expr, name: &str) -> Option<&'a Expr> {
+    let call = expr.as_call_expr()?;
+    let ([argument], []) = (
+        call.arguments.args.as_ref(),
+        call.arguments.keywords.as_ref(),
+    ) else {
+        return None;
+    };
+    checker
+        .semantic()
+        .match_builtin_expr(&call.func, name)
+        .then_some(argument)
 }
 
 /// Returns `true` if `function` is the function `name` of pandas.
