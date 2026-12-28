@@ -5,6 +5,7 @@ mod legacy_bar_plot;
 mod linear_explainer_deprecated_perturbation;
 mod linear_explainer_removed_feature_dependence;
 mod plot_raw_shap_values;
+mod tree_explainer_deprecated_approximate;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::any_over_expr;
@@ -25,6 +26,7 @@ pub const RULES: &[&RuleMeta] = &[
     &linear_explainer_deprecated_perturbation::RULE,
     &linear_explainer_removed_feature_dependence::RULE,
     &plot_raw_shap_values::RULE,
+    &tree_explainer_deprecated_approximate::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -74,6 +76,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         if checker.is_rule_enabled(&linear_explainer_removed_feature_dependence::RULE) {
             linear_explainer_removed_feature_dependence::check(checker, call);
         }
+    }
+    if member == "TreeExplainer"
+        && checker.is_rule_enabled(&tree_explainer_deprecated_approximate::RULE)
+    {
+        tree_explainer_deprecated_approximate::check(checker, call);
     }
 }
 

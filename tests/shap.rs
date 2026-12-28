@@ -354,3 +354,38 @@ fn plot_raw_shap_values() {
         ],
     );
 }
+
+#[test]
+fn tree_explainer_deprecated_approximate() {
+    let rule = "tree-explainer-deprecated-approximate";
+    for (before, after) in [
+        (
+            "shap.TreeExplainer(model, approximate=True)",
+            "shap.TreeExplainer(model)",
+        ),
+        (
+            "shap.TreeExplainer(approximate=flag, model=model)",
+            "shap.TreeExplainer(model=model)",
+        ),
+        (
+            "shap.TreeExplainer(\n    model,  # fast\n    approximate=True,\n)",
+            "shap.TreeExplainer(\n    model,  # fast\n    \n)",
+        ),
+    ] {
+        assert_rewrite(rule, IMPORTS, before, after);
+    }
+    assert_manual(
+        rule,
+        IMPORTS,
+        &["shap.TreeExplainer(\n    model,  # fast\n    approximate=True  # for now\n)"],
+    );
+    assert_clean(
+        rule,
+        IMPORTS,
+        &[
+            "shap.TreeExplainer(model)(X_val, approximate=True)",
+            "explainer.shap_values(X_val, approximate=True)",
+            "shap.KernelExplainer(model, bg, approximate=True)",
+        ],
+    );
+}
