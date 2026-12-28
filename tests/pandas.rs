@@ -4473,3 +4473,65 @@ fn named_agg_lambda() {
         )
     );
 }
+
+#[test]
+fn nested_np_where() {
+    let rule = "nested-np-where";
+    let message = "Use Series.case_when, or pd.cut for numeric bins.";
+    for (before, after) in [
+        (
+            r#"band = np.where(df["load"] < 20, "low", np.where(df["load"] < 70, "mid", "high"))"#,
+            r#"band = pd.Series("high", index=df.index).case_when([(df["load"] < 20, "low"), (df["load"] < 70, "mid")])"#,
+        ),
+        (
+            "a = df[\"a\"]\nb = np.where((a < 2) & ~a.isna(), 0, (np.where(a.isin(x), (1), 2)))",
+            "a = df[\"a\"]\nb = pd.Series(2, index=a.index).case_when([((a < 2) & ~a.isna(), 0), (a.isin(x), (1))])",
+        ),
+        (
+            r#"np.where(df["s"].str.startswith("a"), 1, np.where(5 > df["n"], df["m"], 3)).sum()"#,
+            r#"pd.Series(3, index=df.index).case_when([(df["s"].str.startswith("a"), 1), (5 > df["n"], df["m"])]).sum()"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        // An array has no index, and two frames can have different ones.
+        r#"np.where(x < 20, "low", np.where(x < 70, "mid", "high"))"#,
+        "x = df[\"a\"].to_numpy()\nnp.where(x < 20, 1, np.where(x < 70, 2, 3))",
+        r#"np.where(df["a"] < 20, 1, np.where(other["a"] < 70, 2, 3))"#,
+        r#"np.where(df["a"] < 20, np.where(df["a"] < 10, 1, 2), 3)"#,
+        r#"np.where(df["a"] < 20, 1, np.where(df["a"] < 70, 1 + np.where(df["b"] > 1, 2, 3), 4))"#,
+        "np.where(df[\"a\"] < 20, 1,  # low\n    np.where(df[\"a\"] < 70, 2, 3))",
+    ] {
+        assert!(
+            check(rule, &format!("{IMPORTS}{line}\n"))
+                .iter()
+                .all(|diagnostic| diagnostic.fix.is_none()),
+            "{line}"
+        );
+        assert_eq!(
+            check(rule, &format!("{IMPORTS}{line}\n")).len(),
+            1,
+            "{line}"
+        );
+    }
+    // Both the outer and the middle call hold another one, and the outer fix replaces them all.
+    let source = format!(
+        "{IMPORTS}np.where(df[\"a\"] < 1, 1, np.where(df[\"a\"] < 2, 2, np.where(df[\"a\"] < 3, 3, 4)))\n"
+    );
+    let diagnostics = check(rule, &source);
+    assert_eq!(diagnostics.len(), 2);
+    assert!(
+        apply_fixes(&source, &diagnostics, true).0.ends_with(
+            "pd.Series(4, index=df.index).case_when([(df[\"a\"] < 1, 1), (df[\"a\"] < 2, 2), (df[\"a\"] < 3, 3)])\n"
+        )
+    );
+    for line in [
+        r#"np.where(df["a"] < 20, "low", "high")"#,
+        "np.where(np.where(a))",
+        "np.where(a, 1, np.log(np.where(b, 2, 3)))",
+        "other.where(a, 1, other.where(b, 2, 3))",
+    ] {
+        assert_clean(rule, line);
+    }
+}

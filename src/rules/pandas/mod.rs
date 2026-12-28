@@ -77,6 +77,7 @@ pub mod merge_without_on;
 pub mod mixed_offsets_without_utc;
 pub mod multiindex_from_tuples;
 pub mod named_agg_lambda;
+pub mod nested_np_where;
 
 use std::path::{Component, Path};
 
@@ -181,6 +182,7 @@ pub const RULES: &[&RuleMeta] = &[
     &mixed_offsets_without_utc::RULE,
     &multiindex_from_tuples::RULE,
     &named_agg_lambda::RULE,
+    &nested_np_where::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -347,6 +349,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             groupby_lambda::check(checker, call);
         }
         "from_tuples" => multiindex_from_tuples::check(checker, call),
+        "where" => nested_np_where::check(checker, call),
         "to_datetime" | "is_object_dtype" | "read_pickle" | "read_hdf" | "HDFStore"
         | "read_csv" | "read_table" => check_pandas_function(checker, call),
         "copy" => {
