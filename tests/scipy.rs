@@ -1647,3 +1647,40 @@ fn scipy_rewrites_preserve_multiline_expressions() {
         "    return (tree.query(y)\n        [0])",
     );
 }
+
+#[test]
+fn rng_keyword_examples_and_guards() {
+    let imports = "from scipy.stats import qmc\nfrom scipy.sparse.linalg import svds";
+    scipy_rewrite(
+        "rng-keyword",
+        imports,
+        "engine = qmc.Sobol(d=2, seed=0)",
+        "engine = qmc.Sobol(d=2, rng=0)",
+    );
+    scipy_rewrite(
+        "rng-keyword",
+        imports,
+        "U, s, Vt = svds(A, k=3, random_state=0)",
+        "U, s, Vt = svds(A, k=3, rng=0)",
+    );
+    let source = "
+import scipy as sp
+from scipy.stats import PermutationMethod as method
+method(random_state = 1)
+sp.stats.qmc.Halton(d=2, seed=0, rng=r)
+sp.stats.qmc.Halton(d=2, random_state=0)
+if sp_base_version < minimum:
+    sp.optimize.check_grad(f, g, x, seed=0)
+method(random_state=0) if NumpyVersion(v) < minimum else method(rng=0)
+def f(method):
+    method(random_state=0)
+";
+    let hits = scipy_rule("rng-keyword", source);
+    assert_eq!(hits.len(), 2);
+    assert_eq!(&source[hits[0].range], "random_state = 1");
+    assert_eq!(
+        apply_fixes(source, &hits, true).0,
+        source.replace("random_state =", "rng =")
+    );
+    assert!(hits[1].fix.is_none());
+}

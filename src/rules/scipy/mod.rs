@@ -27,6 +27,7 @@ mod query_per_point;
 mod removed_in_scipy;
 mod removed_keyword;
 mod removed_members;
+mod rng_keyword;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
@@ -65,6 +66,7 @@ pub const RULES: &[&RuleMeta] = &[
     &query_per_point::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
+    &rng_keyword::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -197,7 +199,7 @@ fn in_compat_code(checker: &Checker<'_>) -> bool {
 }
 
 // The spec matches the text of the test, so a name in a string or a wrapper call counts too.
-fn tests_scipy_version(test: &str) -> bool {
+fn mentions_version(test: &str) -> bool {
     [
         "__version__",
         "SCIPY_",
@@ -208,6 +210,10 @@ fn tests_scipy_version(test: &str) -> bool {
     ]
     .iter()
     .any(|marker| test.contains(marker))
+}
+
+fn tests_scipy_version(test: &str) -> bool {
+    mentions_version(test)
         || test.split("hasattr(").skip(1).any(|argument| {
             let end = argument
                 .find(|c: char| !c.is_alphanumeric() && c != '_')
@@ -395,12 +401,16 @@ fn check_scipy_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let Some(name) = checker.semantic().resolve_qualified_name(&call.func) else {
         return;
     };
-    let ["scipy", module, member] = name.segments() else {
+    let ["scipy", path @ ..] = name.segments() else {
         return;
     };
     if !checker.resolves_unambiguously_to_module(&call.func, "scipy") {
         return;
     }
+    if checker.is_rule_enabled(&rng_keyword::RULE) {
+        rng_keyword::check(checker, call, path);
+    }
+    let [module, member] = path else { return };
     if checker.is_rule_enabled(&deprecated_argument::RULE) {
         deprecated_argument::check(checker, call, module, member);
     }
