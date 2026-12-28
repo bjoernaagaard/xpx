@@ -1,0 +1,42 @@
+use std::path::Path;
+
+use xpx::diagnostic::{Diagnostic, apply_fixes};
+use xpx::registry::RuleSet;
+
+fn check(rule: &str, source: &str) -> Vec<Diagnostic> {
+    let rules = RuleSet::from_selectors(&[format!("effector/{rule}")], &[]).unwrap();
+    let result = xpx::check_source(source, Path::new("effects.py"), &rules);
+    assert!(result.syntax_error.is_none(), "{:?}", result.syntax_error);
+    result.diagnostics
+}
+
+#[test]
+fn ale_non_fixed_binning_detects_adaptive_strings_and_partitioners() {
+    let source = r#"import effector
+from effector import ALE, RHALE
+from effector.axis_partitioning import Agglomerative, DynamicProgramming, Fixed, Greedy, Quantile
+
+ale = effector.ALE(X_val, model.predict)
+ale.fit("all", binning_method="dp")
+ale.fit("wind", binning_method=DynamicProgramming(max_nof_bins=20))
+ale.fit("wind", binning_method=Agglomerative())
+ale.fit("wind", binning_method=Quantile())
+ale.fit("wind", binning_method=Greedy())
+ALE(X_val, model.predict).fit("all", binning_method="quantile")
+
+# Negative cases
+ale.fit("all", binning_method="fixed")
+ale.fit("wind", binning_method=Fixed(nof_bins=15))
+rhale = RHALE(X_val, model.predict)
+rhale.fit("all", binning_method="dp")
+rhale.fit("wind", binning_method=DynamicProgramming())
+"#;
+    let diags = check("ale-non-fixed-binning", source);
+    assert_eq!(diags.len(), 6);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 6);
+    assert!(fixed.contains(r#"ale.fit("all", binning_method="fixed")"#));
+    assert!(fixed.contains(r#"ALE(X_val, model.predict).fit("all", binning_method="fixed")"#));
+    assert!(check("ale-non-fixed-binning", &fixed).is_empty());
+}

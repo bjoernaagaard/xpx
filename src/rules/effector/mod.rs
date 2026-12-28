@@ -1,9 +1,11 @@
+pub mod ale_non_fixed_binning;
+
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[];
+pub const RULES: &[&RuleMeta] = &[&ale_non_fixed_binning::RULE];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -16,8 +18,40 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 #[inline]
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
-#[inline]
-pub fn check_call<'a>(_checker: &mut Checker<'a>, _call: &'a ExprCall) {}
+pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if let Expr::Attribute(attr) = call.func.as_ref()
+        && attr.attr.as_str() == "fit"
+    {
+        ale_non_fixed_binning::check(checker, call, attr);
+    }
+}
 
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
+
+pub(crate) fn effector_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
+    if !checker.resolves_unambiguously_to_module(expr, "effector") {
+        return None;
+    }
+    let qname = checker.semantic().resolve_qualified_name(expr)?;
+    let segments = qname.segments();
+    (segments.first() == Some(&"effector"))
+        .then(|| segments.last().copied())
+        .flatten()
+}
+
+pub(crate) fn is_effector_ctor<'a>(checker: &Checker<'a>, expr: &'a Expr, names: &[&str]) -> bool {
+    let Expr::Call(call) = expr else {
+        return false;
+    };
+    effector_member(checker, &call.func).is_some_and(|member| names.contains(&member))
+}
+
+pub(crate) fn is_effector_instance<'a>(
+    checker: &Checker<'a>,
+    expr: &'a Expr,
+    names: &[&str],
+) -> bool {
+    is_effector_ctor(checker, expr, names)
+        || checker.all_assignments_match(expr, |rhs| is_effector_ctor(checker, rhs, names))
+}
