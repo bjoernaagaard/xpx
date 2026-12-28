@@ -33,6 +33,7 @@ pub mod manual_covariance;
 pub mod mask_operator_precedence;
 pub mod mask_per_label;
 pub mod mergesort_kind;
+pub mod nan_to_int;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -79,6 +80,7 @@ pub const RULES: &[&RuleMeta] = &[
     &mask_operator_precedence::RULE,
     &mask_per_label::RULE,
     &mergesort_kind::RULE,
+    &nan_to_int::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -267,6 +269,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if matches!(name, "sort" | "argsort") && checker.is_rule_enabled(&mergesort_kind::RULE) {
         mergesort_kind::check(checker, call);
+    }
+    if name == "astype" && checker.is_rule_enabled(&nan_to_int::RULE) {
+        nan_to_int::check(checker, call);
     }
 }
 
@@ -556,4 +561,17 @@ fn simple_operand(checker: &Checker<'_>, expr: &Expr) -> bool {
         },
         _ => is_dotted_name(expr),
     }
+}
+
+fn numpy_nan<'a>(checker: &Checker<'_>, expr: &'a Expr) -> Option<&'a str> {
+    let Expr::Attribute(a) = expr else {
+        return None;
+    };
+    if a.attr.as_str() != "nan" {
+        return None;
+    }
+    numpy_attr(checker, expr)?
+        .value
+        .as_name_expr()
+        .map(|n| n.id.as_str())
 }

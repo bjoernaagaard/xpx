@@ -965,3 +965,28 @@ def f(np): np.sort(a, kind='mergesort')";
     assert_eq!(apply_fixes(src, &ds, false).1, 1);
     assert_eq!(apply_fixes(src, &ds, true).1, 2);
 }
+
+#[test]
+fn nan_to_int() {
+    let rule = "nan-to-int";
+    rewrite(
+        rule,
+        "counts = np.where(seen, totals, np.nan).astype(int)",
+        "counts = np.where(seen, totals, np.nan)",
+    );
+    rewrite(
+        rule,
+        "np.array([np.nan]).astype('uint32')",
+        "np.array([np.nan])",
+    );
+    let ds = check(
+        rule,
+        "import numpy as np
+np.full_like(x, np.nan).astype(np.uintp, copy=False)
+np.full(x, np.nan).astype(float)
+np.full(x, np.nan).astype('uintfoo')
+def f(np): return np.array([np.nan]).astype(int)",
+    );
+    assert_eq!(ds.len(), 1);
+    assert!(ds[0].fix.is_none());
+}

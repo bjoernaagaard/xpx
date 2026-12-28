@@ -2,7 +2,7 @@ use ruff_python_ast::{CmpOp, Expr, ExprCompare};
 use ruff_python_semantic::Modules;
 use ruff_text_size::Ranged;
 
-use super::{numpy_attr, numpy_fix, resolves_to};
+use super::{numpy_fix, numpy_nan, resolves_to};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
@@ -99,19 +99,6 @@ fn nan_operand<'a>(
         }
     }
     None
-}
-
-fn numpy_nan<'a>(checker: &Checker<'_>, expr: &'a Expr) -> Option<&'a str> {
-    let Expr::Attribute(a) = expr else {
-        return None;
-    };
-    if a.attr.as_str() != "nan" {
-        return None;
-    }
-    numpy_attr(checker, expr)?
-        .value
-        .as_name_expr()
-        .map(|n| n.id.as_str())
 }
 
 fn in_assertion(checker: &Checker<'_>) -> bool {
