@@ -361,3 +361,40 @@ with pytest.raises(TypeError):
     assert_eq!(diags.len(), 3);
     assert!(diags.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn transform_with_test_target_distinguishes_severities() {
+    use xpx::registry::Severity;
+    let rule = "transform-with-test-target";
+    let source = r#"import category_encoders as ce
+from category_encoders.wrapper import PolynomialWrapper
+
+loo = ce.LeaveOneOutEncoder(cols=["city"])
+loo.fit(X_train, y_train)
+a = loo.transform(X_test, y_test)
+b = loo.transform(X_val, y=y_val)
+woe = ce.WOEEncoder(cols=["city"]).fit(X_train, y_train)
+c = woe.transform(df_valid, y_valid)
+poly = PolynomialWrapper(ce.TargetEncoder())
+d = poly.transform(holdout_x, holdout_y)
+ok1 = loo.transform(X_train, y_train)
+ok2 = loo.transform(X_test, None)
+ok3 = loo.transform(X_test, True)
+ok4 = loo.transform(my_val, y_val)
+ord_enc = ce.OrdinalEncoder().fit(X_train)
+ok5 = ord_enc.transform(X_test, y_test)
+"#;
+    let diags = check(rule, source);
+    assert_eq!(diags.len(), 4);
+    assert_eq!(diags[0].severity, Severity::Error);
+    assert_eq!(diags[1].severity, Severity::Error);
+    assert_eq!(diags[2].severity, Severity::Warning);
+    assert_eq!(diags[3].severity, Severity::Warning);
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 4);
+    assert!(fixed.contains("a = loo.transform(X_test)"));
+    assert!(fixed.contains("b = loo.transform(X_val)"));
+    assert!(fixed.contains("c = woe.transform(df_valid)"));
+    assert!(fixed.contains("d = poly.transform(holdout_x)"));
+    assert!(check(rule, &fixed).is_empty());
+}
