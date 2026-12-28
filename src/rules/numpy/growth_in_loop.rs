@@ -116,6 +116,10 @@ fn collapse<'a>(
     if !matches!(init.targets.as_slice(), [x] if same(x, out))
         || numpy_attr(checker, &constructor.func)?.attr.as_str() != "array"
         || !one_arg(constructor)?.as_list_expr()?.elts.is_empty()
+        || matches!(
+            &*f.iter,
+            Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Generator(_)
+        )
         || any_over_expr(&f.iter, |e| same(e, out))
     {
         return None;

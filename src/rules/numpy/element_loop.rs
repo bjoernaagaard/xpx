@@ -195,6 +195,11 @@ fn vectorize<'a>(
     let mut ranges = Vec::new();
     let mut found = false;
     if any_over_expr(rhs, |e| match e {
+        Expr::If(_) | Expr::BoolOp(_) | Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Await(_) => {
+            true
+        }
+        Expr::UnaryOp(u) if u.op == ruff_python_ast::UnaryOp::Not => true,
+        Expr::Compare(c) if c.ops.len() > 1 => true,
         Expr::Subscript(s)
             if same(&s.slice, index) && matches!(&*s.value, Expr::Name(_) | Expr::Attribute(_)) =>
         {

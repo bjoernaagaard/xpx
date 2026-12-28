@@ -122,17 +122,13 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         manual_bootstrap_loop::check(checker, loop_);
     }
 
-    let models = checker.is_rule_enabled(&deprecated_in_sklearn::RULE);
-    let metrics = checker.is_rule_enabled(&deprecated_metric_api::RULE);
     if let Stmt::ImportFrom(import) = stmt {
-        if models {
+        if checker.is_rule_enabled(&deprecated_in_sklearn::RULE) {
             deprecated_in_sklearn::check_import(checker, import);
         }
-        if metrics {
+        if checker.is_rule_enabled(&deprecated_metric_api::RULE) {
             deprecated_metric_api::check_import(checker, import);
         }
-    } else if models || metrics {
-        ruff_python_ast::visitor::walk_stmt(&mut Deprecations(checker), stmt);
     }
 }
 
@@ -155,6 +151,14 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&deprecated_in_sklearn::RULE) {
+        deprecated_in_sklearn::check_call(checker, call);
+    }
+
+    if checker.is_rule_enabled(&deprecated_metric_api::RULE) {
+        deprecated_metric_api::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&random_state_without_shuffle::RULE)
         && call.arguments.find_keyword("random_state").is_some()
     {
@@ -284,7 +288,11 @@ fn check_estimator_method<'a>(
 }
 
 #[inline]
-pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
+pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
+    if checker.is_rule_enabled(&deprecated_in_sklearn::RULE) {
+        deprecated_in_sklearn::check_attribute(checker, attr);
+    }
+}
 
 fn member<'a, 'src: 'a>(checker: &Checker<'src>, expr: &'a Expr, module: &str) -> Option<&'a str> {
     let name = checker.semantic().resolve_qualified_name(expr)?;
@@ -380,24 +388,6 @@ fn import_member(
             .then_some(None.into_iter());
     }
     Some(crate::edits::ensure_from_import(checker, module, name).into_iter())
-}
-
-// Import and expression deprecations share the statement hook. Nested suites are
-// dispatched by Checker in their own scope.
-struct Deprecations<'c, 'a>(&'c mut Checker<'a>);
-impl<'a> ruff_python_ast::visitor::Visitor<'a> for Deprecations<'_, 'a> {
-    fn visit_stmt(&mut self, _: &'a Stmt) {}
-    fn visit_expr(&mut self, expr: &'a Expr) {
-        if self.0.is_rule_enabled(&deprecated_in_sklearn::RULE) {
-            deprecated_in_sklearn::check(self.0, expr);
-        }
-        if let Expr::Call(call) = expr
-            && self.0.is_rule_enabled(&deprecated_metric_api::RULE)
-        {
-            deprecated_metric_api::check(self.0, call);
-        }
-        ruff_python_ast::visitor::walk_expr(self, expr);
-    }
 }
 
 fn has_unpacking(call: &ExprCall) -> bool {

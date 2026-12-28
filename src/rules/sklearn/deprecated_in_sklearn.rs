@@ -5,8 +5,8 @@ use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::append_keyword;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
-    ExceptHandler, Expr, ExprCall, Keyword, Number, Stmt, StmtImportFrom, UnaryOp,
-    helpers::any_over_expr,
+    ExceptHandler, Expr, ExprAttribute, ExprCall, ExprContext, Keyword, Number, Stmt,
+    StmtImportFrom, UnaryOp, helpers::any_over_expr,
 };
 use ruff_python_semantic::Imported;
 use ruff_text_size::Ranged;
@@ -34,21 +34,17 @@ pub fn check_import(checker: &mut Checker<'_>, import: &StmtImportFrom) {
     }
 }
 
-pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
-    match expr {
-        Expr::Attribute(a) if matches!(a.attr.as_str(), "probA_" | "probB_") => {
-            checker.report(
-                &RULE,
-                a.range(),
-                "SVM probability attributes are deprecated since 1.9 and removed in 1.11. Read the calibrators of CalibratedClassifierCV instead.",
-            );
-        }
-        Expr::Call(call) => check_call(checker, call),
-        _ => {}
+pub fn check_attribute(checker: &mut Checker<'_>, a: &ExprAttribute) {
+    if a.ctx == ExprContext::Load && matches!(a.attr.as_str(), "probA_" | "probB_") {
+        checker.report(
+            &RULE,
+            a.range(),
+            "SVM probability attributes are deprecated since 1.9 and removed in 1.11. Read the calibrators of CalibratedClassifierCV instead.",
+        );
     }
 }
 
-fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
+pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
     let Some(name) = checker.semantic().resolve_qualified_name(&call.func) else {
         return;
     };
@@ -75,14 +71,22 @@ fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
             if let Some(kw) = args.find_keyword("criterion")
                 && string(kw) == Some("friedman_mse")
             {
-                checker.report_with_fix(
-                    &RULE,
-                    kw.value.range(),
-                    "friedman_mse is deprecated since 1.9 and removed in 1.11. Use squared_error.",
-                    Fix::safe_edit(Edit::range_replacement(
+                let fix = (!checker
+                    .indexer()
+                    .comment_ranges()
+                    .intersects(kw.value.range()))
+                .then(|| {
+                    Fix::unsafe_edit(Edit::range_replacement(
                         "\"squared_error\"".into(),
                         kw.value.range(),
-                    )),
+                    ))
+                });
+                checker.report_full(
+                    &RULE,
+                    RULE.severity,
+                    kw.value.range(),
+                    "friedman_mse is deprecated since 1.9 and removed in 1.11. Use squared_error.",
+                    fix,
                 );
             }
         }
@@ -92,7 +96,7 @@ fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
             "GradientBoostingClassifier" | "GradientBoostingRegressor",
         ] => {
             if let Some(kw) = args.find_keyword("criterion") {
-                let fix = remove(checker, call, kw).map(Fix::safe_edit);
+                let fix = remove(checker, call, kw).map(Fix::unsafe_edit);
                 checker.report_full(
                     &RULE,
                     RULE.severity,
@@ -247,7 +251,7 @@ fn logistic(checker: &mut Checker<'_>, call: &ExprCall) {
     if let Some(kw) = args.find_keyword("n_jobs")
         && !kw.value.is_none_literal_expr()
     {
-        let fix = remove(checker, call, kw).map(Fix::safe_edit);
+        let fix = remove(checker, call, kw).map(Fix::unsafe_edit);
         checker.report_full(
             &RULE,
             RULE.severity,

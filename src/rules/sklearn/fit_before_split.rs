@@ -227,6 +227,9 @@ fn move_fit(checker: &Checker<'_>, target: &Expr, fit: &ExprCall, step: &Expr) -
         || checker.indexer().comment_ranges().intersects(stmt.range())
         || checker
             .indexer()
+            .in_multi_statement_line(stmt, checker.source())
+        || checker
+            .indexer()
             .in_multi_statement_line(next, checker.source())
     {
         return None;

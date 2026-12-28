@@ -61,6 +61,7 @@ impl<'a> Visitor<'a> for Importance<'_, 'a> {
                             && self.scored(&sub.value, false) =>
                     {
                         self.checker.report(&RULE, a.range(), PERMUTE);
+                        return;
                     }
                     Expr::Name(_)
                         if same(&a.value, &self.loop_.target) && self.scored(&sub.value, true) =>

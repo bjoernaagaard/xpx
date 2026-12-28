@@ -2,7 +2,10 @@ use super::{argument_range, has_comment, numpy_attr, suite};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{ArgOrKeyword, Expr, ExprCall, Stmt, helpers::any_over_stmt};
+use ruff_python_ast::{
+    ArgOrKeyword, Expr, ExprCall, Stmt,
+    visitor::{self, Visitor},
+};
 use ruff_text_size::Ranged;
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -207,40 +210,88 @@ fn migrate<'a>(checker: &Checker<'a>, seed: &'a ExprCall) -> Option<Fix> {
         ),
         stmt.range(),
     );
-    let mut draws = Vec::new();
+    let mut collector = LegacyDrawCollector {
+        checker,
+        rng,
+        draws: Vec::new(),
+        unsupported: false,
+    };
     for sibling in suite(checker, stmt, semantic.current_statement_parent())?.next_siblings() {
         if matches!(sibling, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
             continue;
         }
-        let unsupported = any_over_stmt(sibling, |e| {
-            if matches!(e, Expr::Name(n) if n.id.as_str() == rng) {
-                return true;
-            }
-            let Expr::Call(c) = e else { return false };
-            let Some(name) = random(checker, c) else {
-                return false;
-            };
-            if matches!(name, "seed" | "get_state" | "set_state" | "random_integers") {
-                return true;
-            }
-            let Some(new) = method(name) else {
-                return false;
-            };
-            let Some(edit) = draw(checker, c, rng, name, new) else {
-                return true;
-            };
-            draws.push(edit);
-            false
-        });
-        if unsupported {
+        collector.visit_stmt(sibling);
+        if collector.unsupported {
             return None;
         }
     }
+    let mut draws = collector.draws;
     draws.sort_unstable_by_key(Ranged::start);
     if draws.is_empty() || draws.windows(2).any(|p| p[0].end() > p[1].start()) {
         return None;
     }
     Some(Fix::unsafe_edits(start, draws))
+}
+
+struct LegacyDrawCollector<'c, 'a> {
+    checker: &'c Checker<'a>,
+    rng: &'static str,
+    draws: Vec<Edit>,
+    unsupported: bool,
+}
+
+impl<'a> Visitor<'a> for LegacyDrawCollector<'_, 'a> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if self.unsupported {
+            return;
+        }
+        if matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+            if ruff_python_ast::helpers::any_over_stmt(
+                stmt,
+                |e| matches!(e, Expr::Call(c) if random(self.checker, c).is_some()),
+            ) {
+                self.unsupported = true;
+            }
+            return;
+        }
+        visitor::walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if self.unsupported {
+            return;
+        }
+        if matches!(expr, Expr::Lambda(_)) {
+            if ruff_python_ast::helpers::any_over_expr(
+                expr,
+                |e| matches!(e, Expr::Call(c) if random(self.checker, c).is_some()),
+            ) {
+                self.unsupported = true;
+            }
+            return;
+        }
+        if matches!(expr, Expr::Name(n) if n.id.as_str() == self.rng) {
+            self.unsupported = true;
+            return;
+        }
+        if let Expr::Call(c) = expr
+            && let Some(name) = random(self.checker, c)
+        {
+            if matches!(name, "seed" | "get_state" | "set_state" | "random_integers") {
+                self.unsupported = true;
+                return;
+            }
+            let Some(new) = method(name) else {
+                return;
+            };
+            let Some(edit) = draw(self.checker, c, self.rng, name, new) else {
+                self.unsupported = true;
+                return;
+            };
+            self.draws.push(edit);
+        }
+        visitor::walk_expr(self, expr);
+    }
 }
 
 fn draw(checker: &Checker<'_>, c: &ExprCall, rng: &str, name: &str, new: &str) -> Option<Edit> {

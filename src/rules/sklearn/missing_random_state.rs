@@ -4,7 +4,7 @@ use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::append_keyword;
 use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall, Stmt};
-use ruff_python_semantic::BindingKind;
+use ruff_python_semantic::{BindingKind, Imported};
 use ruff_text_size::Ranged;
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -125,10 +125,7 @@ fn stochastic_estimator(name: &str) -> bool {
 
 fn seeds(checker: &Checker<'_>, call: &ExprCall) -> bool {
     if method(call) == Some("seed") {
-        return checker
-            .semantic()
-            .matches_qualified_name(&call.func, &["numpy", "random", "seed"])
-            && checker.resolves_unambiguously_to_module(&call.func, "numpy");
+        return is_numpy_random_seed_call(checker, call);
     }
     if method(call) == Some("seed_everything") {
         return true;
@@ -156,4 +153,37 @@ fn seeds(checker: &Checker<'_>, call: &ExprCall) -> bool {
     !semantic
         .resolve_qualified_name(&call.func)
         .is_some_and(|q| matches!(q.segments(), ["tensorflow" | "torch" | "random", ..]))
+}
+
+/// Resolve `np.random.seed(...)` / `random.seed(...)` in the call's own binding scope
+/// so shadowing `np` inside another function does not mask a module-level seed.
+fn is_numpy_random_seed_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
+    let Expr::Attribute(seed_attr) = &*call.func else {
+        return false;
+    };
+    let semantic = checker.semantic();
+    let (root_name, expected_segments): (&ruff_python_ast::ExprName, &[&str]) =
+        match &*seed_attr.value {
+            Expr::Attribute(mid) if mid.attr.as_str() == "random" => {
+                let Expr::Name(n) = &*mid.value else {
+                    return false;
+                };
+                (n, &["numpy"])
+            }
+            Expr::Name(n) => (n, &["numpy", "random"]),
+            _ => return false,
+        };
+    let Some(bid) = semantic.resolve_name(root_name) else {
+        return false;
+    };
+    let binding = semantic.binding(bid);
+    let scope = &semantic.scopes[binding.scope];
+    !scope.uses_star_imports()
+        && scope.get_all(root_name.id.as_str()).all(|id| {
+            semantic.rebinding_scopes(id).is_none()
+                && semantic
+                    .binding(id)
+                    .as_any_import()
+                    .is_some_and(|imp| imp.qualified_name().segments() == expected_segments)
+        })
 }

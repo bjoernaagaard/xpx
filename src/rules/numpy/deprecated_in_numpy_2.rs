@@ -259,7 +259,10 @@ fn assignment<'a>(checker: &mut Checker<'a>, a: &'a ruff_python_ast::StmtAssign)
     {
         return;
     }
-    let fix = (!method.is_empty() && !has_comment(checker, a)).then(|| {
+    let fix = (!method.is_empty()
+        && !has_comment(checker, a)
+        && !matches!(&*a.value, Expr::Yield(_) | Expr::YieldFrom(_)))
+    .then(|| {
         let name = x.id.as_str();
         let value = checker.slice(&*a.value);
         let arg = if matches!(&*a.value, Expr::Tuple(t) if !t.parenthesized) {
@@ -361,13 +364,15 @@ fn random_fix(checker: &Checker<'_>, c: &ExprCall, a: &ExprAttribute) -> Option<
     let args = &c.arguments;
     let (high, prefix) = match (args.args.as_ref(), args.keywords.as_ref()) {
         ([h], []) => (h, "1, "),
-        ([_, h], [] | [_]) | ([_, h, _], []) => (h, ""),
+        ([_, h] | [_, h, _], []) => (h, ""),
+        ([_, h], [kw]) if kw.arg.as_deref() == Some("size") => (h, ""),
         _ => return None,
     };
     if args
         .iter_source_order()
         .any(ruff_python_ast::ArgOrKeyword::is_variadic)
         || high.is_generator_expr()
+        || high.is_none_literal_expr()
     {
         return None;
     }

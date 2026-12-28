@@ -44,7 +44,10 @@ pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
 }
 
 fn operands<'a>(checker: &Checker<'_>, expr: &'a Expr) -> Option<(&'a ExprCall, String)> {
-    let chained = matches!(checker.semantic().current_expression_parent(), Some(Expr::BinOp(p)) if p.op == Operator::MatMult);
+    let chained_left = matches!(
+        checker.semantic().current_expression_parent(),
+        Some(Expr::BinOp(p)) if p.op == Operator::MatMult && p.left.range() == expr.range()
+    );
     match expr {
         Expr::BinOp(b) if b.op == Operator::MatMult => {
             let right = parenthesized_range(b.right.as_ref().into(), b.into(), checker.tokens())
@@ -60,13 +63,13 @@ fn operands<'a>(checker: &Checker<'_>, expr: &'a Expr) -> Option<(&'a ExprCall, 
                     inv,
                     format!("{} @ {}", checker.slice(middle), checker.slice(right)),
                 ))
-            } else if !chained {
+            } else if !chained_left {
                 Some((b.left.as_call_expr()?, checker.slice(right).to_owned()))
             } else {
                 None
             }
         }
-        Expr::Call(c) if !chained && c.arguments.keywords.is_empty() => {
+        Expr::Call(c) if c.arguments.keywords.is_empty() => {
             let attr = c.func.as_attribute_expr()?;
             if attr.attr.as_str() != "dot" {
                 return None;

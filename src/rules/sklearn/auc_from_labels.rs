@@ -1,4 +1,4 @@
-use super::{following, member};
+use super::{following, has_unpacking, member};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::append_keyword;
@@ -209,9 +209,10 @@ fn assigned<'a>(checker: &mut Checker<'a>, pred: &'a ExprCall, receiver: &'a Exp
 }
 
 fn scorer<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if ["response_method", "needs_proba", "needs_threshold"]
-        .iter()
-        .any(|key| call.arguments.find_keyword(key).is_some())
+    if has_unpacking(call)
+        || ["response_method", "needs_proba", "needs_threshold"]
+            .iter()
+            .any(|key| call.arguments.find_keyword(key).is_some())
     {
         return;
     }

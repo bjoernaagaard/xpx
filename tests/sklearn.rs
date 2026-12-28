@@ -1092,3 +1092,63 @@ for n in [4, 2]:
     );
     assert_eq!(fixed(rule, source), source);
 }
+
+#[test]
+fn audit2_sklearn_regressions() {
+    // Lambda shadowing `np` must withhold `C=np.inf` fix; store target `self.probA_ = ...` must not fire.
+    let dep = "
+from sklearn.linear_model import LogisticRegression
+f = lambda np: LogisticRegression(penalty=None)
+self.probA_ = 1
+";
+    assert_eq!(marked("deprecated-in-sklearn", dep), ["penalty=None"]);
+    assert_eq!(fixed("deprecated-in-sklearn", dep), dep);
+
+    // Module-level `np.random.seed(0)` must suppress `missing-random-state` even when a function shadows `np`.
+    let seeded = "
+import numpy as np
+from sklearn.ensemble import RandomForestClassifier
+np.random.seed(0)
+def f(np):
+    return RandomForestClassifier()
+";
+    assert_eq!(marked("missing-random-state", seeded), [""; 0]);
+
+    // Assignment `X[:, j] = obj.shuffle(X[:, j])` must fire only once.
+    let imp = "
+from sklearn.base import clone
+for j in range(X.shape[1]):
+    X[:, j] = rng.shuffle(X[:, j])
+    model.score(X, y)
+";
+    assert_eq!(marked("manual-importance-loop", imp).len(), 1);
+
+    // `groups=None` must not fire `groups-ignored`; KFold with extra positional args withholds rename.
+    let grp = "
+from sklearn.model_selection import cross_val_score, KFold
+cross_val_score(clf, X, y, cv=5, groups=None)
+KFold().split(X, y, None)
+cross_val_score(clf, X, y, cv=KFold(5, True, 42), groups=g)
+";
+    assert_eq!(
+        marked("groups-ignored", grp),
+        ["cross_val_score(clf, X, y, cv=KFold(5, True, 42), groups=g)"]
+    );
+    assert_eq!(fixed("groups-ignored", grp), grp);
+
+    // `make_scorer(..., **kw)` must not fire `auc-from-labels`.
+    let scorer = "
+from sklearn.metrics import make_scorer, roc_auc_score
+s = make_scorer(roc_auc_score, **kw)
+";
+    assert_eq!(marked("auc-from-labels", scorer), [""; 0]);
+
+    // Semicolon + trailing comment on stmt must withhold `fit-before-split` deletion fix.
+    let semi = "
+from sklearn.model_selection import train_test_split
+chosen = sel.fit_transform(X, y);  # note
+X_tr, X_te, y_tr, y_te = train_test_split(chosen, y)
+";
+    assert_eq!(marked("fit-before-split", semi).len(), 1);
+    assert_eq!(fixed("fit-before-split", semi), semi);
+}

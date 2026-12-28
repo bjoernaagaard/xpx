@@ -787,8 +787,8 @@ fn legacy_testing_helper() {
     let rule = "legacy-testing-helper";
     for (before, after) in [
         (
-            "assert_(res.success, res.message)",
-            "assert res.success, res.message",
+            "from numpy.testing import assert_\nassert_(res.success, res.message)",
+            "from numpy.testing import assert_\nassert res.success, res.message",
         ),
         ("np.testing.assert_(a == b)", "assert a == b"),
         ("np.testing.assert_(a\n == b)", "assert (a\n == b)"),
@@ -1261,4 +1261,44 @@ fn mask_per_label_chained_call() {
         "np.array([np.where(labels == i, w, 0) for i in range(n)]).sum()",
         "((labels == np.arange(n)[:, None]) * w).sum()",
     );
+}
+
+#[test]
+fn audit2_numpy_regressions() {
+    // Unimported bare assert_ must not fire when numpy.testing.* is not star-imported.
+    assert!(
+        check(
+            "legacy-testing-helper",
+            "import numpy as np\nfrom other_lib import *\nassert_(x)\n"
+        )
+        .is_empty()
+    );
+
+    // Right-nested @ and .dot() inside @ must fire inv-then-multiply.
+    let inv_src = "import numpy as np\na = A @ (np.linalg.inv(B) @ C)\nb = A @ np.linalg.inv(B).dot(C)\nc = np.linalg.inv(A).dot(B) @ C\n";
+    assert_eq!(check("inv-then-multiply", inv_src).len(), 3);
+
+    // Lambda shadowing range/len must withhold fft fix; ternary orelse __version__ must not suppress np.fix.
+    let dep_src = "import numpy as np\nf = lambda range, len: np.fft.fftn(a, s=dims)\ng = np.fix(x) if cond else np.__version__\nh = rng.random_integers(5, None)\n";
+    let dep_diags = check("deprecated-in-numpy-2", dep_src);
+    assert_eq!(dep_diags.len(), 3);
+    assert!(dep_diags[0].fix.is_none());
+    assert!(dep_diags[1].fix.is_some());
+    assert!(dep_diags[2].fix.is_none());
+
+    // Yield / generator / ternary / BoolOp withhold broken fixes.
+    let gen_growth = "import numpy as np\ndef f(xs):\n    out = np.array([])\n    for part in (x for x in xs):\n        out = np.append(out, part)\n    return out\n";
+    let g_diags = check("growth-in-loop", gen_growth);
+    assert_eq!(g_diags.len(), 1);
+    assert!(g_diags[0].fix.is_none());
+
+    let elem_ternary = "import numpy as np\nout = np.zeros_like(a)\nfor i in range(len(a)):\n    out[i] = a[i] if a[i] > 0 else b[i]\n";
+    let e_diags = check("element-loop", elem_ternary);
+    assert_eq!(e_diags.len(), 1);
+    assert!(e_diags[0].fix.is_none());
+
+    // Nested def shadowing rng inside an if branch must withhold legacy-random migration.
+    let nested_rng = "import numpy as np\nnp.random.seed(0)\nif flag:\n    def helper(rng):\n        return np.random.normal()\nx = np.random.normal()\n";
+    let r_diags = check("legacy-random", nested_rng);
+    assert!(r_diags.iter().all(|d| d.fix.is_none()));
 }

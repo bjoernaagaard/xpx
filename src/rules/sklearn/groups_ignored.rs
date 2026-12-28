@@ -16,7 +16,10 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    let groups = call.arguments.find_keyword("groups");
+    let groups = call
+        .arguments
+        .find_keyword("groups")
+        .filter(|g| !g.value.is_none_literal_expr());
     let edit = if groups.is_some() && cv_function(checker, call) {
         let cv = call.arguments.find_keyword("cv");
         match cv.map(|k| &k.value) {
@@ -28,7 +31,14 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 n.range(),
             )),
             Some(Expr::Call(c)) if member(checker, &c.func, "model_selection") == Some("KFold") => {
-                Some(Edit::range_replacement("GroupKFold".into(), c.func.range()))
+                (c.arguments.args.len() <= 1
+                    && !c.arguments.args.iter().any(Expr::is_starred_expr)
+                    && !has_unpacking(c)
+                    && c.arguments
+                        .keywords
+                        .iter()
+                        .all(|k| k.arg.as_deref() == Some("n_splits")))
+                .then(|| Edit::range_replacement("GroupKFold".into(), c.func.range()))
             }
             Some(v)
                 if origin(checker, v, |e| {
@@ -43,14 +53,17 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     } else if let Expr::Attribute(m) = &*call.func {
         match m.attr.as_str() {
             "split"
-                if (groups.is_some() || call.arguments.args.len() == 3)
+                if (groups.is_some()
+                    || call
+                        .arguments
+                        .find_positional(2)
+                        .is_some_and(|g| !g.is_none_literal_expr()))
                     && origin(checker, &m.value, |e| plain(checker, e)) =>
             {
                 None
             }
             "fit"
-                if groups.is_some_and(|g| !g.value.is_none_literal_expr())
-                    && origin(checker, &m.value, |e| plain_search(checker, e)) =>
+                if groups.is_some() && origin(checker, &m.value, |e| plain_search(checker, e)) =>
             {
                 m.value
                     .as_call_expr()

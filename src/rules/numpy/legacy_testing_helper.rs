@@ -33,7 +33,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         return;
     };
     let args = &call.arguments;
-    if !(imported || bare)
+    if !(imported || bare && checker.module_body().iter().any(testing_star))
         || stmt.value.range() != call.range()
         || !args.keywords.is_empty()
         || !matches!(args.len(), 1 | 2)
