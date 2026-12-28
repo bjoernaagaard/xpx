@@ -136,7 +136,7 @@ impl<'a> Checker<'a> {
         // Historical modules already have a complete reference corpus. The
         // live buffer overlay can otherwise replace a different file through
         // a working-tree symlink, or add back a deleted, ignored module.
-        if config.has_docstring_reference_paths()
+        if config.has_source_reference_config()
             && let Some(check_names) = crate::baseline::historical_name_check()
         {
             checker.source_references = (check_names

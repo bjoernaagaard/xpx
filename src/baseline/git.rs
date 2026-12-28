@@ -278,7 +278,7 @@ impl Revision {
         checked: &[Checked<'_>],
     ) -> Result<Counts> {
         let mut prior = options.clone();
-        let cross_file = options.config.has_docstring_reference_paths()
+        let cross_file = options.config.has_source_reference_config()
             && options
                 .rule_set
                 .is_enabled(&crate::rules::python::source_derived_name::RULE);
@@ -304,9 +304,7 @@ impl Revision {
             // multiset. No subprocess or second check is needed for that file.
             if old == path
                 && !self.changed.contains(path)
-                && !(cross_file
-                    && (options.config.matches_name_path(file.path)
-                        || self.check_names(&targets.root.join(path))))
+                && !(cross_file && self.names_changed(targets, file, options)?)
             {
                 for entry in &file.entries {
                     *counts.entry(entry.clone()).or_default() += 1;
@@ -361,7 +359,7 @@ impl Revision {
             _ => &original,
         };
         let mode = scopes::Mode::Historical {
-            check_names: self.check_names(&original),
+            check_names: self.check_names(root, &original, check_path)?,
         };
         let (mut result, scopes) = scopes::with_scopes(mode, || {
             // The committed filename decides the parser. Today's path might
@@ -388,8 +386,35 @@ impl Revision {
         Ok(())
     }
 
-    fn check_names(&self, path: &Path) -> bool {
-        self.name_roots.iter().any(|dir| path.starts_with(dir))
+    fn names_changed(
+        &self,
+        targets: &Targets<'_>,
+        file: &Checked<'_>,
+        options: &CheckOptions,
+    ) -> Result<bool> {
+        let now = options.config.matches_name_path(file.path);
+        if now && options.config.has_docstring_reference_paths() {
+            return Ok(true);
+        }
+        let root = &targets.root;
+        Ok(now != self.check_names(root, &root.join(&file.relative), file.path)?)
+    }
+
+    fn check_names(&self, root: &Path, original: &Path, path: &Path) -> Result<bool> {
+        let matches = |p: &Path| self.name_roots.iter().any(|dir| p.starts_with(dir));
+        if matches(original) {
+            return Ok(true);
+        }
+        if self.name_roots.is_empty() || self.links.is_empty() {
+            return Ok(false);
+        }
+        // Explicit symlink inputs also match their lexical name, provided
+        // that spelling led to the same file at the compared revision.
+        let input = std::env::current_dir()?.join(path);
+        Ok(input != original
+            && self
+                .resolve_reference(root, &input, &mut 40)?
+                .is_some_and(|(target, spelling)| target == original && matches(&spelling)))
     }
 
     // Expand links before "..", using only the committed tree. As in the
@@ -410,19 +435,29 @@ impl Revision {
             }
             resolved.push(part);
             spelling.push(part);
-            if self.links.contains(&resolved) {
-                if *remaining == 0 {
-                    return Ok(None);
-                }
-                *remaining -= 1;
+            // An external alias can lead back into the checkout. Once
+            // inside, only committed links may redirect this path.
+            let link = if self.links.contains(&resolved) {
                 let object = format!("{}:{}", self.commit, relative(root, &resolved)?);
                 let bytes = git(root, &["show", "--no-textconv", &object, "--"])?;
-                let target = resolved.with_file_name(std::str::from_utf8(&bytes)?);
-                let Some((dest, _)) = self.resolve_reference(root, &target, remaining)? else {
-                    return Ok(None);
-                };
-                resolved = dest;
+                PathBuf::from(std::str::from_utf8(&bytes)?)
+            } else if !resolved.starts_with(root)
+                && !root.starts_with(&resolved)
+                && let Ok(target) = resolved.read_link()
+            {
+                target
+            } else {
+                continue;
+            };
+            if *remaining == 0 {
+                return Ok(None);
             }
+            *remaining -= 1;
+            let target = resolved.with_file_name(link);
+            let Some((dest, _)) = self.resolve_reference(root, &target, remaining)? else {
+                return Ok(None);
+            };
+            resolved = dest;
         }
         Ok(Some((resolved, spelling)))
     }
@@ -432,28 +467,21 @@ impl Revision {
         root: &Path,
         project: &Path,
         entries: &[PathBuf],
-        external: &mut Vec<PathBuf>,
+        live: &mut Vec<PathBuf>,
     ) -> Result<Vec<(PathBuf, PathBuf)>> {
         let mut roots = Vec::new();
         for entry in entries {
-            let mut path = project.join(entry);
-            // An absolute config path may address this checkout via an alias.
-            if !path.starts_with(root)
-                && let Some(alias) = path
-                    .ancestors()
-                    .find(|p| p.canonicalize().is_ok_and(|p| p == root))
-            {
-                path = root.join(path.strip_prefix(alias)?);
-            }
+            let path = project.join(entry);
             let Some((resolved, spelling)) = self.resolve_reference(root, &path, &mut 40)? else {
                 continue;
             };
-            if resolved.starts_with(root) {
+            // Only walk configured paths that still reach the same place.
+            // A historical link cannot authorize a new external read.
+            if absolute(&path)? == resolved {
+                live.push(entry.to_owned());
+            }
+            if resolved.starts_with(root) || root.starts_with(&resolved) {
                 roots.push((resolved, spelling));
-            } else if absolute(&path)? == absolute(&resolved)? {
-                // Only walk live, explicitly configured external roots.
-                // Never read a new external location supplied by an old link.
-                external.push(entry.to_owned());
             }
         }
         Ok(roots)
@@ -466,28 +494,47 @@ impl Revision {
         let refs = config.references();
         let root = &targets.root;
         let project = absolute(config.project_root())?;
-        let mut external = ReferencesConfig::default();
+        let mut live = ReferencesConfig::default();
+        self.name_roots = if refs.name_paths.is_empty() {
+            vec![project.clone()]
+        } else {
+            self.reference_roots(root, &project, &refs.name_paths, &mut live.name_paths)?
+                .into_iter()
+                .flat_map(|(dir, spelling)| [dir, spelling])
+                .collect()
+        };
+        if !config.has_docstring_reference_paths() {
+            return Ok(());
+        }
         let titles = self.reference_roots(
             root,
             &project,
             &refs.title_acronym_paths,
-            &mut external.title_acronym_paths,
+            &mut live.title_acronym_paths,
         )?;
         let surnames = self.reference_roots(
             root,
             &project,
             &refs.surname_reference_paths,
-            &mut external.surname_reference_paths,
+            &mut live.surname_reference_paths,
         )?;
-        self.name_roots = if refs.name_paths.is_empty() {
-            vec![project.clone()]
-        } else {
-            self.reference_roots(root, &project, &refs.name_paths, &mut external.name_paths)?
-                .into_iter()
-                .map(|(dir, _)| dir)
-                .collect()
-        };
-        let mut files = crate::references::reference_python_files_map(&project, &external, config);
+        let mut files = crate::references::reference_python_files_map(&project, &live, config);
+        // Keep configured ignored files and submodule references like other
+        // external inputs. Ordinary untracked files belong only to today.
+        let others = git(
+            root,
+            &["ls-files", "-z", "--others", "--exclude-standard", "--"],
+        )?;
+        let others: BTreeSet<_> = others.split(|&b| b == 0).collect();
+        files.retain(|p, _| {
+            !p.starts_with(root)
+                || relative(root, p).is_ok_and(|key| {
+                    self.tracked.contains(&key)
+                        || !(self.changed.contains(&key)
+                            || self.renamed.contains_key(&key)
+                            || others.contains(key.as_bytes()))
+                })
+        });
         let mut sources = FxHashMap::default();
         for old in &self.tracked {
             let path = root.join(old);
@@ -498,13 +545,15 @@ impl Revision {
                             path.extension().and_then(|s| s.to_str()),
                             Some("py" | "pyi")
                         ) && path.strip_prefix(dir).is_ok_and(|rel| {
-                            targets.discoverable(&spelling.join(rel), spelling, config)
+                            !config.is_excluded_entry(&spelling.join(rel), spelling, false)
+                                && !targets.ignored(&path, dir)
                         }))
                 })
             };
+            let present = files.get(&path).copied().unwrap_or_default();
             let flags = ReferenceExtractFlags {
-                acronyms: matches(&titles),
-                surnames: matches(&surnames),
+                acronyms: present.acronyms || matches(&titles),
+                surnames: present.surnames || matches(&surnames),
             };
             if flags.acronyms || flags.surnames {
                 if self.changed.contains(old) {
