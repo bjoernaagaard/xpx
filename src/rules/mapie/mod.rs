@@ -1,12 +1,14 @@
 mod aci_without_infinite_bounds;
 mod alpha_as_confidence_level;
 mod calibrate_on_training_rows;
+mod coverage_on_seen_rows;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &coverage_on_seen_rows::RULE,
     &calibrate_on_training_rows::RULE,
     &alpha_as_confidence_level::RULE,
     &aci_without_infinite_bounds::RULE,
@@ -24,6 +26,12 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if matches!(leaf(&call.func), Some("predict_interval" | "predict_set"))
+        && checker.is_rule_enabled(&coverage_on_seen_rows::RULE)
+    {
+        coverage_on_seen_rows::check(checker, call);
+    }
+
     if matches!(leaf(&call.func), Some("fit" | "calibrate" | "conformalize"))
         && checker.is_rule_enabled(&calibrate_on_training_rows::RULE)
     {
@@ -160,4 +168,40 @@ fn previous_calls(
         }
     }
     false
+}
+
+// Follow one unpacked result through indexing and other expressions to its consumers.
+fn assigned_calls<'a>(
+    checker: &Checker<'a>,
+    call: &ExprCall,
+    index: usize,
+) -> impl Iterator<Item = &'a ExprCall> {
+    use ruff_text_size::Ranged;
+    let semantic = checker.semantic();
+    let target = semantic
+        .current_statement()
+        .as_assign_stmt()
+        .filter(|a| a.value.range() == call.range())
+        .and_then(|a| a.targets.first())
+        .and_then(Expr::as_tuple_expr)
+        .and_then(|tuple| tuple.elts.get(index))
+        .and_then(Expr::as_name_expr);
+    target
+        .into_iter()
+        .flat_map(move |name| {
+            semantic
+                .current_scope()
+                .get_all(name.id.as_str())
+                .map(|id| semantic.binding(id))
+                .filter(move |binding| binding.range() == name.range())
+        })
+        .flat_map(ruff_python_semantic::Binding::references)
+        .filter_map(move |id| {
+            let reference = semantic.reference(id);
+            (reference.scope_id() == semantic.scope_id)
+                .then(|| reference.expression_id())
+                .flatten()
+        })
+        .flat_map(move |id| semantic.expressions(id))
+        .filter_map(Expr::as_call_expr)
 }

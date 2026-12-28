@@ -74,3 +74,19 @@ wrapped.conformalize(X_train[:10], y)
         &[3, 7],
     );
 }
+#[test]
+fn only_score_seen_predictions() {
+    verify(
+        "coverage-on-seen-rows",
+        "from mapie.metrics.regression import regression_coverage_score as score
+cross.fit_conformalize(X, y)
+_, intervals = cross.predict_interval(X)
+score(y, intervals[:, :, 0])
+X, y = held_out
+score(y, cross.predict_interval(X)[1])
+cross.conformalize(X, y)
+score(y, cross.predict_interval(X)[1])
+",
+        &[3, 8],
+    );
+}
