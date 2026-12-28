@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use xpx::diagnostic::Diagnostic;
+use xpx::diagnostic::{Diagnostic, apply_fixes};
 use xpx::registry::RuleSet;
 
 const IMPORTS: &str = "\
@@ -30,6 +30,23 @@ fn message(rule: &str, code: &str) -> String {
     let diagnostics = check(rule, &format!("{IMPORTS}{code}"));
     assert_eq!(diagnostics.len(), 1, "{code}");
     diagnostics[0].message.clone()
+}
+
+/// Apply the unsafe fixes to a whole file, after a check that none is safe.
+fn fixed_file(rule: &str, source: &str) -> String {
+    let diagnostics = check(rule, source);
+    assert!(!diagnostics.is_empty(), "no report: {source}");
+    assert_eq!(apply_fixes(source, &diagnostics, false).1, 0, "{source}");
+    apply_fixes(source, &diagnostics, true).0
+}
+
+/// Check that the rule reports each `before` and that its unsafe fix gives `after`.
+fn assert_fixes(rule: &str, cases: &[(&str, &str)]) {
+    for (before, after) in cases {
+        let fixed = fixed_file(rule, &format!("{IMPORTS}{before}"));
+        assert_eq!(fixed, format!("{IMPORTS}{after}"), "{before}");
+        assert!(check(rule, &fixed).is_empty(), "reported again: {after}");
+    }
 }
 
 fn assert_unfixed(rule: &str, cases: &[&str]) {
@@ -176,4 +193,38 @@ fn axis_title_column_name() {
             &[&format!("fig = px.line(d, x='gdpPercap')\n{later}")],
         );
     }
+}
+
+#[test]
+fn box_plot_ink() {
+    const RULE: &str = "box-plot-ink";
+    assert_fixes(
+        RULE,
+        &[
+            (
+                "fig = px.box(df, y=V)",
+                "fig = px.box(df, y=V, points=False).update_traces(fillcolor=\"rgba(0,0,0,0)\", line_width=1)",
+            ),
+            (
+                "go.Figure(go.Box(\n    x=V,  # hours\n))",
+                "go.Figure(go.Box(\n    x=V, boxpoints=False, fillcolor=\"rgba(0,0,0,0)\", line_width=1,  # hours\n))",
+            ),
+        ],
+    );
+    assert_clean(
+        RULE,
+        &[
+            "px.box(x=names, y=V)",
+            "px.box(df)",
+            "px.box(y=V, color=c)",
+            "px.box(y=V, facet_col_wrap=2)",
+            "go.Box(y=V, line_width=1)",
+            "go.Box(y=V, marker_color='red')",
+            "go.Box(y=V, quartilemethod='linear')",
+            "go.Box(y=V, **options)",
+            "px.box(*rows, y=V)",
+            "go.Violin(y=V)",
+        ],
+    );
+    assert_eq!(marked(RULE, "go.Box(y=V, color=c)").len(), 1);
 }

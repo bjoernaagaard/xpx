@@ -1,21 +1,27 @@
 mod axis_title_column_name;
+mod box_plot_ink;
 mod pandas_backend;
 
+use ruff_diagnostics::Edit;
 use ruff_python_ast::name::QualifiedName;
+use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&axis_title_column_name::RULE];
+pub const RULES: &[&RuleMeta] = &[&axis_title_column_name::RULE, &box_plot_ink::RULE];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
 /// A rule that reads one call of a plotly function or class.
 type CallCheck = for<'a> fn(&mut Checker<'a>, &'a ExprCall, PlotlyCall<'a>);
 
-const CALL_CHECKS: &[(&RuleMeta, CallCheck)] =
-    &[(&axis_title_column_name::RULE, axis_title_column_name::check)];
+const CALL_CHECKS: &[(&RuleMeta, CallCheck)] = &[
+    (&axis_title_column_name::RULE, axis_title_column_name::check),
+    (&box_plot_ink::RULE, box_plot_ink::check),
+];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
@@ -88,6 +94,26 @@ fn has_unpacked_keywords(arguments: &Arguments) -> bool {
         .keywords
         .iter()
         .any(|keyword| keyword.arg.is_none())
+}
+
+/// Add `keywords`, written as `name=value`, after the last argument of a call.
+fn append_keywords(checker: &Checker<'_>, arguments: &Arguments, keywords: &str) -> Option<Edit> {
+    // A generator without its own parentheses must be the only argument.
+    if matches!(&*arguments.args, [Expr::Generator(generator)] if !generator.parenthesized) {
+        return None;
+    }
+    let last = checker
+        .tokens()
+        .in_range(arguments.range())
+        .iter()
+        .rev()
+        .skip(1)
+        .find(|token| !token.kind().is_trivia() && token.kind() != TokenKind::Comma)?;
+    let separator = if arguments.is_empty() { "" } else { ", " };
+    Some(Edit::insertion(
+        format!("{separator}{keywords}"),
+        last.end(),
+    ))
 }
 
 fn is_string(expr: &Expr, text: &str) -> bool {
