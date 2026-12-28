@@ -48,6 +48,7 @@ pub mod read_uninitialized;
 pub mod recurrence_loop;
 pub mod reduce_last;
 pub mod result_discarded;
+pub mod result_is_none;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -109,6 +110,7 @@ pub const RULES: &[&RuleMeta] = &[
     &recurrence_loop::RULE,
     &reduce_last::RULE,
     &result_discarded::RULE,
+    &result_is_none::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -344,6 +346,22 @@ fn check_numeric_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     }
     if call.func.is_attribute_expr() && checker.is_rule_enabled(&result_discarded::RULE) {
         result_discarded::check(checker, call, name);
+    }
+    if matches!(
+        name,
+        "sort"
+            | "fill"
+            | "fill_diagonal"
+            | "copyto"
+            | "put"
+            | "place"
+            | "putmask"
+            | "put_along_axis"
+            | "shuffle"
+            | "at"
+    ) && checker.is_rule_enabled(&result_is_none::RULE)
+    {
+        result_is_none::check(checker, call, name);
     }
     if name == "log" && checker.is_rule_enabled(&log_of_det::RULE) {
         log_of_det::check(checker, call);

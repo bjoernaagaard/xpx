@@ -1368,3 +1368,23 @@ fn result_discarded() {
     );
     assert!(check(rule,"import numpy as np\nnp.clip(a,0,1,a)\na.round(2,a)\nwith pytest.raises(TypeError): np.asarray(a)\n# %%\nnp.sort(a)\n# In[2]:\nnp.sort(b)").is_empty());
 }
+
+#[test]
+fn result_is_none() {
+    let rule = "result-is-none";
+    for (before, after) in [
+        ("values = values.sort()", "values.sort()"),
+        ("a = np.add.at(a, idx, 1)", "np.add.at(a, idx, 1)"),
+        ("a = np.random.shuffle(a)", "np.random.shuffle(a)"),
+        ("x = self.RNG.shuffle(x)", "self.RNG.shuffle(x)"),
+        ("x = x.fill(2)", "x.fill(2)"),
+    ] {
+        rewrite(rule, before, after);
+    }
+    let diagnostics = check(
+        rule,
+        "import numpy as xp\nx = xp.sort(x)\nx = cursor.sort('k')\ny = a.sort(-1)\ndef f(): return xp.put(a, i, v)\nz = rng.shuffle(x)",
+    );
+    assert_eq!(diagnostics.len(), 2);
+    assert!(diagnostics.iter().all(|d| d.fix.is_none()));
+}
