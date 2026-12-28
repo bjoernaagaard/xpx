@@ -32,6 +32,7 @@ pub mod csv_round_trip;
 pub mod date_part_key;
 pub mod date_range_slice;
 pub mod date_range_then_localize;
+pub mod datetime_unit_check;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{any_over_body, any_over_expr, map_subscript};
@@ -87,6 +88,7 @@ pub const RULES: &[&RuleMeta] = &[
     &date_part_key::RULE,
     &date_range_slice::RULE,
     &date_range_then_localize::RULE,
+    &datetime_unit_check::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
     "pandas/column-loop",
@@ -116,8 +118,15 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
     match expr {
-        Expr::Attribute(_) | Expr::Call(_) => assign_drops_alignment::check(checker, expr),
-        Expr::Compare(compare) => compare_to_missing::check(checker, compare),
+        Expr::Attribute(_) => assign_drops_alignment::check(checker, expr),
+        Expr::Call(_) => {
+            assign_drops_alignment::check(checker, expr);
+            datetime_unit_check::check(checker, expr);
+        }
+        Expr::Compare(compare) => {
+            compare_to_missing::check(checker, compare);
+            datetime_unit_check::check(checker, expr);
+        }
         Expr::Subscript(subscript) => date_range_slice::check(checker, subscript),
         Expr::ListComp(comprehension) => {
             let comprehension = Loop::Comprehension(expr, &comprehension.generators);
@@ -409,6 +418,24 @@ pub fn is_name(expr: &Expr, name: &str) -> bool {
 
 pub fn mentions_name(expr: &Expr, name: &str) -> bool {
     any_over_expr(expr, |inner| is_name(inner, name))
+}
+
+/// Returns `true` if one of `words` is a word of the variable name, as `df` is in `df`, `raw_df` and
+/// `df2`.
+///
+/// For an attribute only a word after an underscore counts: `self.raw_df`, but not `config.index`.
+pub fn has_name_word(expr: &Expr, words: &[&str]) -> bool {
+    let (name, skipped) = match expr {
+        Expr::Name(name) => (name.id.as_str(), 0),
+        Expr::Attribute(attr) => (attr.attr.as_str(), 1),
+        _ => return false,
+    };
+    name.split('_').skip(skipped).any(|word| {
+        let word = word
+            .find(|character: char| character.is_ascii_digit())
+            .map_or(word, |digit| &word[..digit]);
+        words.iter().any(|wanted| wanted.eq_ignore_ascii_case(word))
+    })
 }
 
 /// Returns `true` for a subscript with a text label, such as `df["a"]`.

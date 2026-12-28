@@ -1729,3 +1729,89 @@ fn date_range_then_localize() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn datetime_unit_check() {
+    let rule = "datetime-unit-check";
+    let compared = "so this comparison with a nanosecond dtype";
+    let tested = "so this test for a nanosecond dtype no longer holds";
+    let selected = "so select_dtypes with a nanosecond dtype selects none of them";
+    for (before, after, message) in [
+        (
+            r#"is_time = df["time"].dtype == "datetime64[ns]""#,
+            r#"is_time = pd.api.types.is_datetime64_dtype(df["time"])"#,
+            compared,
+        ),
+        (
+            r#"times = df.select_dtypes("datetime64[ns]")"#,
+            r#"times = df.select_dtypes("datetime64")"#,
+            selected,
+        ),
+        (
+            r#"x = [c for c in df if df[c].dtype != np.dtype("<M8[ns]")]"#,
+            "x = [c for c in df if not pd.api.types.is_datetime64_dtype(df[c])]",
+            compared,
+        ),
+        (
+            r#"utc_col.dtype == "datetime64[ns, UTC]""#,
+            r#"(isinstance(utc_col.dtype, pd.DatetimeTZDtype) and str(utc_col.dtype.tz) == "UTC")"#,
+            compared,
+        ),
+        (
+            r#"a and series.dtype != "datetime64[ns, UTC]""#,
+            r#"a and not (isinstance(series.dtype, pd.DatetimeTZDtype) and str(series.dtype.tz) == "UTC")"#,
+            compared,
+        ),
+        (
+            r#"str(df["d"].dtype) == "M8[ns]""#,
+            r#"pd.api.types.is_datetime64_dtype(df["d"])"#,
+            tested,
+        ),
+        (
+            r#"self.raw_df2.dtype.name != "datetime64[ns]""#,
+            "not pd.api.types.is_datetime64_dtype(self.raw_df2)",
+            tested,
+        ),
+        (
+            r#"pd.api.types.is_datetime64_ns_dtype(df["d"])"#,
+            r#"pd.api.types.is_datetime64_any_dtype(df["d"])"#,
+            tested,
+        ),
+        (
+            "from pandas.api.types import is_datetime64_ns_dtype\nis_datetime64_ns_dtype(x)",
+            "from pandas.api.types import is_datetime64_ns_dtype\npd.api.types.is_datetime64_any_dtype(x)",
+            tested,
+        ),
+        (
+            r#"df.select_dtypes(exclude=["number", 'datetime64[ns, UTC]'])"#,
+            r#"df.select_dtypes(exclude=["number", "datetimetz"])"#,
+            selected,
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"df.dtypes == "datetime64[ns]""#,
+        r#"df.dtypes != "datetime64[ns, UTC]""#,
+        r#"str(df["d"].dtype) == "datetime64[ns, UTC]""#,
+        r#"df["d"].dtype.name != "datetime64[ns, UTC]""#,
+        r#"next(frames)["d"].dtype == "datetime64[ns, UTC]""#,
+        "x = (df[\"d\"].dtype  # time\n    == \"datetime64[ns]\")",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"values.dtype == "datetime64[ns]""#,
+        r#"df.index.dtype == "datetime64[ns]""#,
+        r#"df.values["d"].dtype == "datetime64[ns]""#,
+        r#"df["d"].dtype == "datetime64[us]""#,
+        r#"df["d"].dtype in ("datetime64[ns]", "object")"#,
+        r#"df.dtypes == np.dtype("datetime64[ns]")"#,
+        r#"df.select_dtypes(kinds("datetime64[ns]"))"#,
+        "def str(x): return x\nstr(df[\"d\"].dtype) == \"datetime64[ns]\"",
+        "def f(s): return s.as_unit(\"ns\")\ndf[\"d\"].dtype == \"datetime64[ns]\"",
+        "x = s.astype(\"datetime64[ns]\")\ndf.select_dtypes(\"datetime64[ns]\")",
+    ] {
+        assert_clean(rule, line);
+    }
+}
