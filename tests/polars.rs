@@ -136,11 +136,16 @@ pl.sql("SELECT * FROM df JOIN other ON df.x = other.x")
 pl.sql("SELECT 1")
 pl.sql(dynamic)
 pl.SQLContext(df=df).execute("SELECT * FROM df")
+pl.sql(f"SELECT * FROM df WHERE a > {n}")
+pl.sql("SELECT * FROM (SELECT * FROM df)")
+def query():
+    df = pl.sql("SELECT * FROM df")
+    return df
 "#;
     let rules = polars_rules("polars/polars-sql-frame-globals");
     let path = Path::new("sample.py");
     let result = xpx::check_source(source, path, &rules);
-    assert_eq!(result.diagnostics.len(), 2);
+    assert_eq!(result.diagnostics.len(), 5);
     let (fixed, count) = apply_fixes(source, &result.diagnostics, true);
     assert_eq!(count, 1);
     assert!(fixed.contains(r#"pl.SQLContext(frames={"df": df}).execute("select * from df")"#));

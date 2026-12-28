@@ -1,5 +1,5 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::ExprCall;
+use ruff_python_ast::{Expr, ExprCall};
 use ruff_python_semantic::BindingKind;
 use ruff_text_size::Ranged;
 
@@ -18,24 +18,30 @@ pub static RULE: RuleMeta = RuleMeta {
 const MESSAGE: &str = "Polars sql resolves table names from Python globals. Use SQLContext with explicit table bindings when the query should depend on named inputs.";
 
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
-    let Some(query) = call
-        .arguments
-        .find_positional(0)
-        .and_then(|arg| arg.as_string_literal_expr())
-    else {
-        return;
+    let fix = match call.arguments.find_positional(0) {
+        Some(Expr::StringLiteral(query)) if references_table(query.value.to_str()) => {
+            bind_single_frame(checker, call, query.value.to_str()).map(Fix::unsafe_edit)
+        }
+        Some(Expr::FString(query))
+            if query
+                .value
+                .elements()
+                .any(|e| e.as_literal().is_some_and(|s| references_table(&s.value)))
+                || query.value.literals().any(|s| references_table(&s.value)) =>
+        {
+            None
+        }
+        _ => return,
     };
-    let sql = query.value.to_str();
-    let mut words = sql.split_whitespace();
-    if !words.any(|word| word.eq_ignore_ascii_case("from"))
-        || !words
-            .next()
-            .is_some_and(|table| table.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
-    {
-        return;
-    }
-    let fix = bind_single_frame(checker, call, sql).map(Fix::unsafe_edit);
     checker.report_full(&RULE, RULE.severity, call.range(), MESSAGE, fix);
+}
+
+fn references_table(sql: &str) -> bool {
+    let words = sql.split_whitespace();
+    words.clone().zip(words.skip(1)).any(|(word, table)| {
+        word.eq_ignore_ascii_case("from")
+            && table.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+    })
 }
 
 // Restrict the rewrite to a simple projection of one known frame.
@@ -50,12 +56,26 @@ fn bind_single_frame(checker: &Checker<'_>, call: &ExprCall, sql: &str) -> Optio
         return None;
     }
     let table = words.next()?;
-    if words.next().is_some() || !table.is_ascii() {
+    if words.next().is_some() || !table.is_ascii() || table.starts_with('_') {
         return None;
     }
     let semantic = checker.semantic();
     let binding = semantic.binding(semantic.lookup_symbol(table).binding_id()?);
-    if binding.start() >= call.start() || !matches!(binding.kind, BindingKind::Assignment) {
+    // Only introduce a bare name for a completed, unconditional frame assignment.
+    let stmt = binding.statement(semantic)?;
+    let value = stmt.as_assign_stmt()?.value.as_call_expr()?;
+    if !semantic.scope_id.is_global()
+        || !binding.scope.is_global()
+        || !matches!(binding.kind, BindingKind::Assignment)
+        || semantic.global_scope().get_all(table).count() != 1
+        || checker.slice(binding.range()) != table
+        || stmt.end() > call.start()
+        || checker
+            .module_body()
+            .binary_search_by_key(&stmt.start(), Ranged::start)
+            .is_err()
+        || !super::is_polars(checker, &value.func, "DataFrame")
+    {
         return None;
     }
     Some(Edit::range_replacement(
