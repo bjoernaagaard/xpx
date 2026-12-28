@@ -1,0 +1,87 @@
+use super::{cv_function, has_unpacking, import_member, member, origin, search};
+use crate::checker::Checker;
+use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::arch::append_keyword;
+use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::{Expr, ExprCall, Number};
+use ruff_text_size::Ranged;
+
+pub static RULE: RuleMeta = RuleMeta {
+    id: "sklearn/groups-ignored",
+    name: "groups-ignored",
+    pack: Pack::Sklearn,
+    severity: Severity::Error,
+    fix_safety: FixSafety::Unsafe,
+    summary: "Use a group-aware splitter when passing groups.",
+};
+
+pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    let groups = call.arguments.find_keyword("groups");
+    let edit = if groups.is_some() && cv_function(checker, call) {
+        let cv = call.arguments.find_keyword("cv");
+        match cv.map(|k| &k.value) {
+            None if !has_unpacking(call) => {
+                append_keyword(checker, &call.arguments, "cv=GroupKFold()")
+            }
+            Some(n) if integer(n) && !has_unpacking(call) => Some(Edit::range_replacement(
+                format!("GroupKFold(n_splits={})", checker.slice(n)),
+                n.range(),
+            )),
+            Some(Expr::Call(c)) if member(checker, &c.func, "model_selection") == Some("KFold") => {
+                Some(Edit::range_replacement("GroupKFold".into(), c.func.range()))
+            }
+            Some(v)
+                if origin(checker, v, |e| {
+                    plain(checker, e)
+                        || matches!(e,Expr::Call(c) if member(checker,&c.func,"model_selection")==Some("PredefinedSplit"))
+                }) =>
+            {
+                None
+            }
+            _ => return,
+        }
+    } else if let Expr::Attribute(m) = &*call.func {
+        match m.attr.as_str() {
+            "split"
+                if (groups.is_some() || call.arguments.args.len() == 3)
+                    && origin(checker, &m.value, |e| plain(checker, e)) =>
+            {
+                None
+            }
+            "fit"
+                if groups.is_some_and(|g| !g.value.is_none_literal_expr())
+                    && origin(checker, &m.value, |e| plain_search(checker, e)) =>
+            {
+                m.value
+                    .as_call_expr()
+                    .filter(|c| c.arguments.find_keyword("cv").is_none())
+                    .and_then(|c| {
+                        append_keyword(checker, &c.arguments, "cv=GroupKFold(n_splits=5)")
+                    })
+            }
+            _ => return,
+        }
+    } else {
+        return;
+    };
+    let fix = edit.and_then(|e| {
+        Some(Fix::unsafe_edits(
+            e,
+            import_member(checker, "sklearn.model_selection", "GroupKFold")?,
+        ))
+    });
+    checker.report_full(&RULE,RULE.severity,call.range(),"This splitter ignores groups, so rows from one group can appear in both training and test folds. Use GroupKFold or GroupShuffleSplit.",fix);
+}
+
+fn integer(expr: &Expr) -> bool {
+    matches!(expr,Expr::NumberLiteral(n) if matches!(n.value,Number::Int(_)))
+}
+
+fn plain(checker: &Checker<'_>, expr: &Expr) -> bool {
+    matches!(expr,Expr::Call(c) if matches!(member(checker,&c.func,"model_selection"),
+Some("KFold"|"StratifiedKFold"|"ShuffleSplit"|"StratifiedShuffleSplit"|"RepeatedKFold"|"RepeatedStratifiedKFold"|"TimeSeriesSplit"|"LeaveOneOut"|"LeavePOut")))
+}
+
+fn plain_search(checker: &Checker<'_>, expr: &Expr) -> bool {
+    matches!(expr,Expr::Call(c) if search(checker,c)&&!has_unpacking(c)&&c.arguments.find_keyword("cv").is_none_or(|k|integer(&k.value)||plain(checker,&k.value)))
+}

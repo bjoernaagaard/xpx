@@ -445,3 +445,24 @@ for i in indices:
         ]
     );
 }
+
+#[test]
+fn ignored_groups_fix_only_unambiguous_splitters() {
+    let source = "
+from sklearn.model_selection import cross_val_score, GridSearchCV, PredefinedSplit, KFold
+scores = cross_val_score(model, X, y, groups=patient_id, cv=5)
+cross_val_score(model, X, y, groups=g, cv=PredefinedSplit(ids))
+cross_val_score(model, X, y, groups=g, **kw)
+GridSearchCV(m, grid, cv=KFold()).fit(X, y, groups=g)
+GridSearchCV(m, grid).fit(X, y, groups=None)
+KFold().split(X, groups=g)
+";
+    assert_eq!(marked("groups-ignored", source).len(), 4);
+    let output = fixed("groups-ignored", source);
+    assert!(output.lines().any(
+        |line| line.starts_with("from sklearn.model_selection import ")
+            && line.contains("GroupKFold")
+    ));
+    assert!(output.contains("groups=patient_id, cv=GroupKFold(n_splits=5)"));
+    assert_eq!(marked("groups-ignored", &output).len(), 3);
+}

@@ -9,6 +9,7 @@ mod fit_before_split;
 mod fit_on_test;
 mod fit_params_keyword;
 mod graphical_lasso_loop;
+mod groups_ignored;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -27,6 +28,7 @@ pub const RULES: &[&RuleMeta] = &[
     &fit_on_test::RULE,
     &fit_params_keyword::RULE,
     &graphical_lasso_loop::RULE,
+    &groups_ignored::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -66,6 +68,10 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&groups_ignored::RULE) {
+        groups_ignored::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&fit_params_keyword::RULE) {
         fit_params_keyword::check(checker, call);
     }
@@ -263,4 +269,30 @@ fn numpy_call(checker: &Checker<'_>, call: &ExprCall, name: &str) -> bool {
         .semantic()
         .matches_qualified_name(&call.func, &["numpy", name])
         && checker.resolves_unambiguously_to_module(&call.func, "numpy")
+}
+fn cv_function(checker: &Checker<'_>, call: &ExprCall) -> bool {
+    matches!(
+        member(checker, &call.func, "model_selection"),
+        Some(
+            "cross_val_score"
+                | "cross_validate"
+                | "cross_val_predict"
+                | "learning_curve"
+                | "validation_curve"
+                | "permutation_test_score"
+        )
+    )
+}
+
+fn search(checker: &Checker<'_>, call: &ExprCall) -> bool {
+    matches!(
+        member(checker, &call.func, "model_selection"),
+        Some(
+            "GridSearchCV" | "RandomizedSearchCV" | "HalvingGridSearchCV" | "HalvingRandomSearchCV"
+        )
+    )
+}
+
+fn origin<'a>(checker: &Checker<'a>, expr: &'a Expr, pred: impl Fn(&'a Expr) -> bool) -> bool {
+    pred(expr) || checker.all_assignments_match(expr, pred)
 }
