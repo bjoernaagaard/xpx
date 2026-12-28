@@ -524,7 +524,7 @@ fn write_github_diagnostic<'a, S: BuildHasher>(
 
 const SARIF_SCHEMA_URI: &str = "https://json.schemastore.org/sarif-2.1.0.json";
 const SARIF_VERSION: &str = "2.1.0";
-const XPX_INFORMATION_URI: &str = "https://github.com/bjoernaagaard/xpx";
+const XPX_INFORMATION_URI: &str = env!("CARGO_PKG_REPOSITORY");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -544,15 +544,6 @@ impl From<Severity> for SarifLevel {
     }
 }
 
-const fn sarif_fix_safety_str(safety: FixSafety) -> &'static str {
-    match safety {
-        FixSafety::Safe => "safe",
-        FixSafety::Unsafe => "unsafe",
-        FixSafety::Mixed => "mixed",
-        FixSafety::None => "none",
-    }
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SarifLog<'a> {
@@ -567,6 +558,7 @@ struct SarifLog<'a> {
 struct SarifRun<'a> {
     tool: SarifTool,
     column_kind: &'static str,
+    newline_sequences: [&'static str; 3],
     invocations: [SarifInvocation<'a>; 1],
     results: Vec<SarifResult<'a>>,
 }
@@ -594,6 +586,8 @@ struct SarifRuleDescriptor {
     id: &'static str,
     name: &'static str,
     short_description: SarifMessage<'static>,
+    full_description: SarifMessage<'static>,
+    help: SarifMessage<'static>,
     default_configuration: SarifReportingConfiguration,
     properties: SarifRuleProperties,
 }
@@ -616,7 +610,7 @@ struct SarifReportingConfiguration {
 #[serde(rename_all = "camelCase")]
 struct SarifRuleProperties {
     pack: &'static str,
-    fix_safety: &'static str,
+    fix_safety: FixSafety,
     tags: [&'static str; 1],
 }
 
@@ -700,9 +694,42 @@ struct SarifPartialFingerprints {
     primary_location_line_hash: String,
 }
 
-fn push_percent_encoded_segment(segment: &str, out: &mut String) {
+/// Escapes literal `{` and `}` in SARIF message strings per OASIS SARIF 2.1.0 §3.11.5.
+fn escape_sarif_message_text(text: &str) -> Cow<'_, str> {
+    if !text.contains(['{', '}']) {
+        return Cow::Borrowed(text);
+    }
+    let mut escaped = String::with_capacity(text.len() + 4);
+    for ch in text.chars() {
+        match ch {
+            '{' => escaped.push_str("{{"),
+            '}' => escaped.push_str("}}"),
+            _ => escaped.push(ch),
+        }
+    }
+    Cow::Owned(escaped)
+}
+
+fn sarif_message(text: &str) -> SarifMessage<'_> {
+    SarifMessage {
+        text: escape_sarif_message_text(text),
+    }
+}
+
+fn sarif_owned_message(text: String) -> SarifMessage<'static> {
+    if !text.contains(['{', '}']) {
+        return SarifMessage {
+            text: Cow::Owned(text),
+        };
+    }
+    SarifMessage {
+        text: Cow::Owned(escape_sarif_message_text(&text).into_owned()),
+    }
+}
+
+fn push_percent_encoded_bytes(bytes: &[u8], out: &mut String) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for &byte in segment.as_bytes() {
+    for &byte in bytes {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
             out.push(byte as char);
         } else {
@@ -713,35 +740,16 @@ fn push_percent_encoded_segment(segment: &str, out: &mut String) {
     }
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut parts: Vec<Component<'_>> = Vec::new();
-    let mut has_root = false;
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(_) => {
-                has_root = true;
-                parts.push(comp);
-            }
-            Component::RootDir => {
-                has_root = true;
-                parts.push(comp);
-            }
-            Component::CurDir => {}
-            Component::ParentDir => match parts.last() {
-                Some(Component::Normal(_)) => {
-                    parts.pop();
-                }
-                _ if !has_root => parts.push(comp),
-                _ => {}
-            },
-            Component::Normal(_) => parts.push(comp),
-        }
+fn push_percent_encoded_os_str(segment: &std::ffi::OsStr, out: &mut String) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        push_percent_encoded_bytes(segment.as_bytes(), out);
     }
-    let mut normalized = PathBuf::new();
-    for comp in parts {
-        normalized.push(comp.as_os_str());
+    #[cfg(not(unix))]
+    {
+        push_percent_encoded_bytes(segment.to_string_lossy().as_bytes(), out);
     }
-    normalized
 }
 
 fn canonicalize_existing_ancestor(path: &Path) -> Option<PathBuf> {
@@ -764,15 +772,21 @@ fn canonicalize_existing_ancestor(path: &Path) -> Option<PathBuf> {
 fn encode_relative_uri(path: &Path) -> String {
     let mut out = String::new();
     for comp in path.components() {
-        let segment = match comp {
-            Component::Normal(s) => s.to_string_lossy(),
-            Component::ParentDir => Cow::Borrowed(".."),
-            Component::CurDir | Component::RootDir | Component::Prefix(_) => continue,
-        };
-        if !out.is_empty() {
-            out.push('/');
+        match comp {
+            Component::Normal(s) => {
+                if !out.is_empty() {
+                    out.push('/');
+                }
+                push_percent_encoded_os_str(s, &mut out);
+            }
+            Component::ParentDir => {
+                if !out.is_empty() {
+                    out.push('/');
+                }
+                out.push_str("..");
+            }
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
         }
-        push_percent_encoded_segment(&segment, &mut out);
     }
     if out.is_empty() {
         out.push('.');
@@ -793,13 +807,13 @@ fn encode_file_uri(path: &Path) -> String {
                 }
                 Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
                     has_authority = true;
-                    push_percent_encoded_segment(&server.to_string_lossy(), &mut out);
+                    push_percent_encoded_os_str(server, &mut out);
                     out.push('/');
-                    push_percent_encoded_segment(&share.to_string_lossy(), &mut out);
+                    push_percent_encoded_os_str(share, &mut out);
                 }
                 _ => {
                     out.push('/');
-                    push_percent_encoded_segment(&prefix.as_os_str().to_string_lossy(), &mut out);
+                    push_percent_encoded_os_str(prefix.as_os_str(), &mut out);
                 }
             },
             Component::RootDir => {
@@ -811,7 +825,7 @@ fn encode_file_uri(path: &Path) -> String {
                 if out == "file://" || !out.ends_with('/') {
                     out.push('/');
                 }
-                push_percent_encoded_segment(&s.to_string_lossy(), &mut out);
+                push_percent_encoded_os_str(s, &mut out);
             }
             Component::CurDir | Component::ParentDir => {}
         }
@@ -824,35 +838,49 @@ fn sarif_artifact_uri(path: &Path, cwd: Option<&Path>, canonical_cwd: Option<&Pa
         return "-".to_string();
     }
 
-    let clean = normalize_lexical(path);
-    if path.is_relative() {
-        if !clean
+    let resolved = if path.is_relative() {
+        if !path
             .components()
             .any(|comp| matches!(comp, Component::ParentDir))
         {
-            return encode_relative_uri(&clean);
+            return encode_relative_uri(&crate::config::resolve_existing_or_lexical(path));
         }
-        if let Some(cwd_dir) = cwd {
-            let joined = normalize_lexical(&cwd_dir.join(path));
-            if let Ok(rel) = joined.strip_prefix(cwd_dir) {
-                return encode_relative_uri(rel);
-            }
+        match cwd {
+            Some(cwd_dir) => crate::config::resolve_existing_or_lexical(&cwd_dir.join(path)),
+            None => return encode_relative_uri(&crate::config::resolve_existing_or_lexical(path)),
         }
-        return encode_relative_uri(&clean);
-    }
+    } else {
+        crate::config::resolve_existing_or_lexical(path)
+    };
 
     if let Some(cwd_dir) = cwd
-        && let Ok(rel) = clean.strip_prefix(cwd_dir)
+        && let Ok(rel) = resolved.strip_prefix(cwd_dir)
     {
         return encode_relative_uri(rel);
     }
-    if let Some(canon_cwd) = canonical_cwd
-        && let Some(canon_path) = canonicalize_existing_ancestor(&clean)
-        && let Ok(rel) = canon_path.strip_prefix(canon_cwd)
-    {
-        return encode_relative_uri(rel);
+    if let Some(canon_cwd) = canonical_cwd {
+        if let Ok(rel) = resolved.strip_prefix(canon_cwd) {
+            return encode_relative_uri(rel);
+        }
+        if let Some(canon_path) = canonicalize_existing_ancestor(&resolved)
+            && let Ok(rel) = canon_path.strip_prefix(canon_cwd)
+        {
+            return encode_relative_uri(rel);
+        }
     }
-    encode_file_uri(&clean)
+    encode_file_uri(&resolved)
+}
+
+fn cached_sarif_uri<'a>(
+    path: &'a PathBuf,
+    cwd: Option<&Path>,
+    canonical_cwd: Option<&Path>,
+    uri_cache: &mut FxHashMap<&'a PathBuf, String>,
+) -> String {
+    uri_cache
+        .entry(path)
+        .or_insert_with(|| sarif_artifact_uri(path, cwd, canonical_cwd))
+        .clone()
 }
 
 fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
@@ -937,6 +965,7 @@ fn build_sarif_notifications<'a>(
     summary: &'a CheckSummary,
     cwd: Option<&Path>,
     canonical_cwd: Option<&Path>,
+    uri_cache: &mut FxHashMap<&'a PathBuf, String>,
 ) -> (Vec<SarifNotificationDescriptor>, Vec<SarifNotification<'a>>) {
     struct RawNotification<'a> {
         kind: SarifNotificationKind,
@@ -944,7 +973,7 @@ fn build_sarif_notifications<'a>(
         uri: String,
         line: Option<usize>,
         column: Option<usize>,
-        message: Cow<'a, str>,
+        message: SarifMessage<'a>,
     }
 
     let mut raw: Vec<RawNotification<'a>> = Vec::with_capacity(
@@ -954,31 +983,31 @@ fn build_sarif_notifications<'a>(
         raw.push(RawNotification {
             kind: SarifNotificationKind::IoError,
             level: SarifLevel::Error,
-            uri: sarif_artifact_uri(&err.path, cwd, canonical_cwd),
+            uri: cached_sarif_uri(&err.path, cwd, canonical_cwd, uri_cache),
             line: None,
             column: None,
-            message: Cow::Borrowed(err.message.as_str()),
+            message: sarif_message(&err.message),
         });
     }
     for err in &summary.syntax_errors {
         raw.push(RawNotification {
             kind: SarifNotificationKind::SyntaxError,
             level: SarifLevel::Error,
-            uri: sarif_artifact_uri(&err.path, cwd, canonical_cwd),
+            uri: cached_sarif_uri(&err.path, cwd, canonical_cwd, uri_cache),
             line: Some(err.location.line.get()),
             column: Some(err.location.column.get()),
-            message: Cow::Borrowed(err.message.as_str()),
+            message: sarif_message(&err.message),
         });
     }
     for warning in &summary.fix_warnings {
         let message = match warning.rule {
-            Some(rule) => Cow::Owned(format!("[{rule}] {}", warning.message)),
-            None => Cow::Borrowed(warning.message.as_str()),
+            Some(rule) => sarif_owned_message(format!("[{rule}] {}", warning.message)),
+            None => sarif_message(&warning.message),
         };
         raw.push(RawNotification {
             kind: SarifNotificationKind::FixWarning,
             level: SarifLevel::Warning,
-            uri: sarif_artifact_uri(&warning.path, cwd, canonical_cwd),
+            uri: cached_sarif_uri(&warning.path, cwd, canonical_cwd, uri_cache),
             line: warning.line.filter(|&line| line >= 1),
             column: None,
             message,
@@ -990,7 +1019,7 @@ fn build_sarif_notifications<'a>(
             .then_with(|| a.uri.cmp(&b.uri))
             .then_with(|| a.line.cmp(&b.line))
             .then_with(|| a.column.cmp(&b.column))
-            .then_with(|| a.message.cmp(&b.message))
+            .then_with(|| a.message.text.cmp(&b.message.text))
     });
 
     let mut descriptor_indices: BTreeMap<SarifNotificationKind, usize> = BTreeMap::new();
@@ -1023,7 +1052,7 @@ fn build_sarif_notifications<'a>(
                     index,
                 },
                 level: item.level,
-                message: SarifMessage { text: item.message },
+                message: item.message,
                 locations: vec![SarifLocation {
                     physical_location: SarifPhysicalLocation {
                         artifact_location: SarifArtifactLocation { uri: item.uri },
@@ -1041,6 +1070,7 @@ fn build_sarif_rules_and_results<'a>(
     summary: &'a CheckSummary,
     cwd: Option<&Path>,
     canonical_cwd: Option<&Path>,
+    uri_cache: &mut FxHashMap<&'a PathBuf, String>,
 ) -> (Vec<SarifRuleDescriptor>, Vec<SarifResult<'a>>) {
     struct PreparedDiag<'a> {
         uri: String,
@@ -1054,7 +1084,7 @@ fn build_sarif_rules_and_results<'a>(
     let mut prepared: Vec<PreparedDiag<'a>> = Vec::with_capacity(summary.diagnostics.len());
 
     for diag in &summary.diagnostics {
-        let uri = sarif_artifact_uri(&diag.path, cwd, canonical_cwd);
+        let uri = cached_sarif_uri(&diag.path, cwd, canonical_cwd, uri_cache);
         let (start, end) =
             match resolve_text_range(&diag.path, diag.range, &summary.sources, &mut line_indices) {
                 Some((s, e)) => (s, Some(e)),
@@ -1095,18 +1125,23 @@ fn build_sarif_rules_and_results<'a>(
     let mut rules = Vec::with_capacity(unique_rules.len());
     for (idx, (&rule_id, &meta)) in unique_rules.iter().enumerate() {
         rule_indices.insert(rule_id, idx);
+        let summary_text = escape_sarif_message_text(meta.summary);
         rules.push(SarifRuleDescriptor {
             id: meta.id,
             name: meta.name,
             short_description: SarifMessage {
-                text: Cow::Borrowed(meta.summary),
+                text: summary_text.clone(),
             },
+            full_description: SarifMessage {
+                text: summary_text.clone(),
+            },
+            help: SarifMessage { text: summary_text },
             default_configuration: SarifReportingConfiguration {
                 level: SarifLevel::from(meta.severity),
             },
             properties: SarifRuleProperties {
                 pack: meta.pack.as_str(),
-                fix_safety: sarif_fix_safety_str(meta.fix_safety),
+                fix_safety: meta.fix_safety,
                 tags: [meta.pack.as_str()],
             },
         });
@@ -1135,9 +1170,7 @@ fn build_sarif_rules_and_results<'a>(
                 rule_id: item.diag.rule.id,
                 rule_index,
                 level: SarifLevel::from(item.diag.severity),
-                message: SarifMessage {
-                    text: Cow::Borrowed(item.diag.message.as_str()),
-                },
+                message: sarif_message(&item.diag.message),
                 locations: [SarifLocation {
                     physical_location: SarifPhysicalLocation {
                         artifact_location: SarifArtifactLocation { uri: item.uri },
@@ -1164,10 +1197,19 @@ fn format_sarif(summary: &CheckSummary) -> String {
     let canonical_cwd = cwd
         .as_deref()
         .and_then(|dir| std::fs::canonicalize(dir).ok());
-    let (rules, results) =
-        build_sarif_rules_and_results(summary, cwd.as_deref(), canonical_cwd.as_deref());
-    let (notifications, tool_execution_notifications) =
-        build_sarif_notifications(summary, cwd.as_deref(), canonical_cwd.as_deref());
+    let mut uri_cache: FxHashMap<&PathBuf, String> = FxHashMap::default();
+    let (rules, results) = build_sarif_rules_and_results(
+        summary,
+        cwd.as_deref(),
+        canonical_cwd.as_deref(),
+        &mut uri_cache,
+    );
+    let (notifications, tool_execution_notifications) = build_sarif_notifications(
+        summary,
+        cwd.as_deref(),
+        canonical_cwd.as_deref(),
+        &mut uri_cache,
+    );
     let execution_successful = summary.io_errors.is_empty() && summary.syntax_errors.is_empty();
 
     let log = SarifLog {
@@ -1184,6 +1226,7 @@ fn format_sarif(summary: &CheckSummary) -> String {
                 },
             },
             column_kind: "unicodeCodePoints",
+            newline_sequences: ["\r\n", "\n", "\r"],
             invocations: [SarifInvocation {
                 execution_successful,
                 tool_execution_notifications,

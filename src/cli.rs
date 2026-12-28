@@ -239,11 +239,16 @@ fn discoverable_rules() -> Vec<&'static RuleMeta> {
 
 fn write_stdout(text: &str) -> io::Result<()> {
     let mut out = io::stdout().lock();
-    match out.write_all(text.as_bytes()) {
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         Err(err) => Err(err),
     }
+}
+
+fn write_stderr(text: &str) {
+    let mut err = io::stderr().lock();
+    let _ = err.write_all(text.as_bytes()).and_then(|()| err.flush());
 }
 
 fn should_style_stdout() -> bool {
@@ -361,16 +366,21 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
         );
     }
 
-    let format = args
+    let raw_format = args
         .format
         .or_else(|| config.format())
         .unwrap_or(OutputFormat::Pretty);
-    if args.statistics && matches!(format, OutputFormat::Github | OutputFormat::Sarif) {
+    if args.statistics && matches!(raw_format, OutputFormat::Github | OutputFormat::Sarif) {
         bail!(
             "`--statistics` is not supported with `{}` output format (pass `--format pretty`, `--format concise`, or `--format json`)",
-            format.as_str()
+            raw_format.as_str()
         );
     }
+    let format = if stdin_fix && raw_format.is_structured() {
+        OutputFormat::Concise
+    } else {
+        raw_format
+    };
     let min_severity = args
         .min_severity
         .or_else(|| config.min_severity())
@@ -408,12 +418,7 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
         None => config,
     };
     let capture_sources = if stdin_fix {
-        let stderr_format = if format.is_structured() {
-            OutputFormat::Concise
-        } else {
-            format
-        };
-        stderr_format.needs_sources()
+        format.needs_sources()
     } else {
         !args.fix.diff && !args.statistics && format.needs_sources()
     };
@@ -517,14 +522,16 @@ fn check_stdin_reader(
 }
 
 fn emit_stderr_errors(summary: &CheckSummary) {
+    let mut buf = String::new();
     for warning in &summary.fix_warnings {
-        eprintln!("warning: {warning}");
+        let _ = writeln!(buf, "warning: {warning}");
     }
     for err in &summary.io_errors {
-        eprintln!("{}: io error: {}", err.path.display(), err.message);
+        let _ = writeln!(buf, "{}: io error: {}", err.path.display(), err.message);
     }
     for err in &summary.syntax_errors {
-        eprintln!(
+        let _ = writeln!(
+            buf,
             "{}:{}:{}: syntax error: {}",
             err.path.display(),
             err.location.line.get(),
@@ -532,29 +539,35 @@ fn emit_stderr_errors(summary: &CheckSummary) {
             err.message
         );
     }
+    if !buf.is_empty() {
+        write_stderr(&buf);
+    }
 }
 
 fn emit_stderr_footer(summary: &CheckSummary, args: &CheckArgs) {
+    let mut buf = String::new();
     if summary.fixes_applied > 0 {
         if args.show_fixes {
-            eprint!("{}", format_fix_summary(summary, args.fix.diff));
+            buf.push_str(&format_fix_summary(summary, args.fix.diff));
         } else if args.fix.diff {
-            eprintln!("Would fix {} issue(s).", summary.fixes_applied);
+            let _ = writeln!(buf, "Would fix {} issue(s).", summary.fixes_applied);
         } else {
-            eprintln!("Fixed {} issue(s).", summary.fixes_applied);
+            let _ = writeln!(buf, "Fixed {} issue(s).", summary.fixes_applied);
         }
     }
     let findings = summary.syntax_errors.len() + summary.diagnostics.len();
     if findings == 0 && summary.io_errors.is_empty() {
-        eprintln!("Checked {} Python files.", summary.files_checked);
+        let _ = writeln!(buf, "Checked {} Python files.", summary.files_checked);
     } else {
-        eprintln!(
+        let _ = writeln!(
+            buf,
             "Checked {} Python files; found {} issue(s) and {} IO error(s).",
             summary.files_checked,
             findings,
             summary.io_errors.len()
         );
     }
+    write_stderr(&buf);
 }
 
 pub fn run(cli: &Cli) -> Result<ExitCode> {
@@ -582,29 +595,26 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
     };
 
     if stdin_fix {
+        // Write fixed/preserved source to stdout before any stderr diagnostics or status lines
+        // so stdout write failures surface immediately and stderr failures never lose user code.
+        if let Some(fixed_source) = stdin_fixed_source
+            && !fixed_source.is_empty()
+        {
+            write_stdout(&fixed_source)?;
+        }
         emit_stderr_errors(&summary);
         if !summary.diagnostics.is_empty() {
-            let diag_format = if resolved.format.is_structured() {
-                OutputFormat::Concise
-            } else {
-                resolved.format
-            };
             let rendered_diags = format_diagnostics_with_options(
                 &summary,
-                diag_format,
+                resolved.format,
                 FormatOptions {
                     styled: should_style_stderr(),
                     show_fixes: args.show_fixes,
                 },
             );
             if !rendered_diags.is_empty() {
-                eprint!("{rendered_diags}");
+                write_stderr(&rendered_diags);
             }
-        }
-        if let Some(fixed_source) = stdin_fixed_source
-            && !fixed_source.is_empty()
-        {
-            write_stdout(&fixed_source)?;
         }
         emit_stderr_footer(&summary, args);
     } else {
@@ -634,7 +644,7 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
         if args.fix.diff || !resolved.format.is_structured() {
             emit_stderr_footer(&summary, args);
         } else if args.show_fixes && summary.fixes_applied > 0 {
-            eprint!("{}", format_fix_summary(&summary, false));
+            write_stderr(&format_fix_summary(&summary, false));
         }
     }
 

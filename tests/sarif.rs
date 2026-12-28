@@ -100,6 +100,12 @@ fn assert_valid_sarif_rules(driver: &Value) -> Vec<&str> {
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
         );
+        assert!(
+            rule["fullDescription"]["text"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(rule["help"]["text"].as_str().is_some_and(|s| !s.is_empty()));
         assert!(matches!(
             rule["defaultConfiguration"]["level"].as_str(),
             Some("error" | "warning" | "note")
@@ -241,6 +247,10 @@ fn assert_valid_sarif_2_1_0(doc: &Value) {
     assert_eq!(runs.len(), 1, "expected exactly 1 run");
     let run = &runs[0];
     assert_eq!(run["columnKind"], "unicodeCodePoints");
+    assert_eq!(
+        run["newlineSequences"],
+        serde_json::json!(["\r\n", "\n", "\r"])
+    );
 
     let driver = &run["tool"]["driver"];
     assert_eq!(driver["name"], "xpx");
@@ -291,8 +301,8 @@ fn sarif_handles_unicode_multiline_spans_uri_encoding_and_severity_levels() {
     let sub = tmp.join("pkg dir");
     fs::create_dir_all(&sub).expect("create sub");
 
-    // Non-ASCII + non-BMP emoji + multi-line call span + multiple severities.
-    let file_path = sub.join("café #1?.py");
+    // Non-ASCII + non-BMP emoji + multi-line call span + multiple severities (Windows-safe filename).
+    let file_path = sub.join("café #1.py");
     let source = "\
 import pandas as pd
 import pymc as pm
@@ -324,7 +334,7 @@ select = [
     // and config `format = "sarif"` discovery.
     let rel_out = Command::new(bin)
         .current_dir(&tmp)
-        .args(["check", "./pkg dir/café #1?.py"])
+        .args(["check", "./pkg dir/café #1.py"])
         .output()
         .expect("run sarif relative");
     assert_eq!(rel_out.status.code(), Some(1));
@@ -361,7 +371,7 @@ select = [
         .expect("results array");
     assert_eq!(results.len(), 3, "{rel_doc}");
 
-    let expected_uri = "pkg%20dir/caf%C3%A9%20%231%3F.py";
+    let expected_uri = "pkg%20dir/caf%C3%A9%20%231.py";
     for res in results {
         assert_eq!(
             res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
@@ -404,7 +414,7 @@ select = [
 }
 
 #[test]
-fn sarif_encodes_outside_cwd_as_file_uri_and_escapes_colon_first_segment() {
+fn sarif_encodes_outside_cwd_relative_parent_and_special_stdin_uris() {
     let bin = env!("CARGO_BIN_EXE_xpx");
     let tmp = std::env::temp_dir().join(format!("xpx-sarif-uri-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -413,10 +423,10 @@ fn sarif_encodes_outside_cwd_as_file_uri_and_escapes_colon_first_segment() {
     fs::create_dir_all(&sub).expect("create sub");
     fs::create_dir_all(&other_dir).expect("create other");
 
-    let file_path = sub.join("café #1?.py");
+    let file_path = sub.join("café #1.py");
     fs::write(&file_path, "import typing as typing\n").expect("write file");
 
-    let outside_out = Command::new(bin)
+    let outside_abs = Command::new(bin)
         .current_dir(&other_dir)
         .args([
             "check",
@@ -428,9 +438,9 @@ fn sarif_encodes_outside_cwd_as_file_uri_and_escapes_colon_first_segment() {
         ])
         .arg(&file_path)
         .output()
-        .expect("run sarif outside cwd");
-    assert_eq!(outside_out.status.code(), Some(1));
-    let outside_doc: Value = serde_json::from_slice(&outside_out.stdout).expect("valid sarif");
+        .expect("run sarif outside cwd abs");
+    assert_eq!(outside_abs.status.code(), Some(1));
+    let outside_doc: Value = serde_json::from_slice(&outside_abs.stdout).expect("valid sarif");
     assert_valid_sarif_2_1_0(&outside_doc);
     let outside_uri = outside_doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
         ["artifactLocation"]["uri"]
@@ -438,12 +448,29 @@ fn sarif_encodes_outside_cwd_as_file_uri_and_escapes_colon_first_segment() {
         .expect("outside uri");
     assert!(
         outside_uri.starts_with("file:///")
-            && outside_uri.ends_with("pkg%20dir/caf%C3%A9%20%231%3F.py"),
+            && outside_uri.ends_with("pkg%20dir/caf%C3%A9%20%231.py"),
         "expected file:// URI: {outside_uri}"
     );
 
-    // Colon in first segment of stdin virtual path must be percent-encoded per RFC 3986.
-    let colon_out = run_stdin(
+    // Relative `../` escaping CWD must produce byte-identical SARIF to the absolute path.
+    let outside_rel = Command::new(bin)
+        .current_dir(&other_dir)
+        .args([
+            "check",
+            "--no-config",
+            "--select",
+            "python/import-alias",
+            "--format",
+            "sarif",
+            "../pkg dir/café #1.py",
+        ])
+        .output()
+        .expect("run sarif outside cwd rel");
+    assert_eq!(outside_rel.status.code(), Some(1));
+    assert_eq!(outside_abs.stdout, outside_rel.stdout);
+
+    // Colon in first segment and `?` in virtual stdin path must be percent-encoded per RFC 3986.
+    let special_out = run_stdin(
         bin,
         &[
             "check",
@@ -453,17 +480,81 @@ fn sarif_encodes_outside_cwd_as_file_uri_and_escapes_colon_first_segment() {
             "--format",
             "sarif",
             "--stdin-filename",
-            "foo:bar.py",
+            "foo:bar?1.py",
         ],
         b"import typing as typing\n",
     );
-    assert_eq!(colon_out.status.code(), Some(1));
-    let colon_doc: Value = serde_json::from_slice(&colon_out.stdout).expect("valid sarif");
-    assert_valid_sarif_2_1_0(&colon_doc);
+    assert_eq!(special_out.status.code(), Some(1));
+    let special_doc: Value = serde_json::from_slice(&special_out.stdout).expect("valid sarif");
+    assert_valid_sarif_2_1_0(&special_doc);
     assert_eq!(
-        colon_doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]
+        special_doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]
             ["uri"],
-        "foo%3Abar.py"
+        "foo%3Abar%3F1.py"
+    );
+
+    // Literal `{` / `}` in SARIF messages must be doubled per OASIS SARIF 2.1.0 §3.11.5.
+    let brace_syn = run_stdin(
+        bin,
+        &["check", "--no-config", "--format", "sarif", "-"],
+        b"x = f\"}\"\n",
+    );
+    assert_eq!(brace_syn.status.code(), Some(1));
+    let brace_doc: Value = serde_json::from_slice(&brace_syn.stdout).expect("valid sarif");
+    assert_valid_sarif_2_1_0(&brace_doc);
+    let syn_msg =
+        brace_doc["runs"][0]["invocations"][0]["toolExecutionNotifications"][0]["message"]["text"]
+            .as_str()
+            .expect("syntax error message");
+    assert!(
+        syn_msg.contains("}}"),
+        "expected doubled closing brace in SARIF message: {syn_msg}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn sarif_resolves_parent_through_symlink_without_lexical_misattribution() {
+    use std::os::unix::fs::symlink;
+
+    let bin = env!("CARGO_BIN_EXE_xpx");
+    let tmp = std::env::temp_dir().join(format!("xpx-sarif-symlink-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let work = tmp.join("work");
+    let out_sub = tmp.join("out/sub");
+    fs::create_dir_all(&work).expect("create work");
+    fs::create_dir_all(&out_sub).expect("create out/sub");
+
+    // Clean decoy file at `work/a.py` and offending file at `out/a.py`.
+    fs::write(work.join("a.py"), "x = 1\n").expect("write decoy");
+    fs::write(tmp.join("out/a.py"), "import typing as typing\n").expect("write real target");
+    symlink(&out_sub, work.join("sl")).expect("create symlink");
+
+    let out = Command::new(bin)
+        .current_dir(&work)
+        .args([
+            "check",
+            "--no-config",
+            "--select",
+            "python/import-alias",
+            "--format",
+            "sarif",
+            "sl/../a.py",
+        ])
+        .output()
+        .expect("run sarif via symlink parent");
+    assert_eq!(out.status.code(), Some(1));
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("valid sarif");
+    assert_valid_sarif_2_1_0(&doc);
+    let uri = doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]
+        ["uri"]
+        .as_str()
+        .expect("uri");
+    assert!(
+        uri.starts_with("file:///") && uri.ends_with("/out/a.py"),
+        "symlink parent must resolve to out/a.py, not work/a.py: {uri}"
     );
 
     let _ = fs::remove_dir_all(&tmp);
@@ -923,12 +1014,9 @@ fn stdin_fix_preserves_syntax_errors_rejects_ipynb_and_validates_flags() {
     assert_eq!(bad_utf8.status.code(), Some(2));
     assert_eq!(bad_utf8.stdout, b"");
 
-    // Explicit structured `--format` and `--statistics` fail with exit 2 on stdin `--fix`.
+    // Representative end-to-end rejection checks (full flag matrix is covered in CLI unit tests).
     for invalid in [
         vec!["check", "--no-config", "-", "--fix", "--format", "sarif"],
-        vec!["check", "--no-config", "-", "--fix", "--format", "json"],
-        vec!["check", "--no-config", "-", "--fix", "--format", "github"],
-        vec!["check", "--no-config", "-", "--fix", "--statistics"],
         vec!["check", "--no-config", "-", "--fix", "--diff"],
     ] {
         let out = run_stdin(bin, &invalid, b"x = 1\n");
@@ -967,4 +1055,58 @@ fn stdin_fix_preserves_syntax_errors_rejects_ipynb_and_validates_flags() {
         "stderr: {}",
         String::from_utf8_lossy(&concise_out.stderr)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn stdin_fix_flushes_stdout_and_survives_unwritable_stderr() {
+    if !std::path::Path::new("/dev/full").exists() {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_xpx");
+
+    let full_out = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full for stdout");
+    let mut child = Command::new(bin)
+        .args([
+            "check",
+            "--no-config",
+            "--select",
+            "python/import-alias",
+            "--fix",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(full_out))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn stdout /dev/full");
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        let _ = stdin.write_all(b"import typing as typing");
+    }
+    let status = child.wait().expect("wait stdout /dev/full");
+    assert_eq!(status.code(), Some(2), "ENOSPC on stdout flush must exit 2");
+
+    let broken_src = b"def broken(:\n    pass\n";
+    let full_err = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full for stderr");
+    let mut err_child = Command::new(bin)
+        .args(["check", "--no-config", "--fix", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(full_err))
+        .spawn()
+        .expect("spawn stderr /dev/full");
+    {
+        let mut stdin = err_child.stdin.take().expect("stdin");
+        let _ = stdin.write_all(broken_src);
+    }
+    let err_res = err_child.wait_with_output().expect("wait stderr /dev/full");
+    assert_eq!(err_res.status.code(), Some(1));
+    assert_eq!(err_res.stdout, broken_src);
 }
