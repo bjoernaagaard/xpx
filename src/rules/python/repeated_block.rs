@@ -493,7 +493,7 @@ fn oversized_group_matches_part(scan: &SlotScan<'_>, vg: &str, k_g: &[u8], g: us
     let Some(affix_len) = vg.len().checked_sub(k_g.len()) else {
         return false;
     };
-    if affix_len == 0 || affix_len > scan.min_len {
+    if affix_len == 0 || affix_len >= scan.min_len {
         return false;
     }
     let max_prefix = scan.splits[g].0.min(affix_len);

@@ -312,6 +312,27 @@ fn effective_execution_scope(semantic: &SemanticModel<'_>) -> ScopeId {
         .unwrap_or(semantic.scope_id)
 }
 
+fn contains_keyword(text: &str, kw: &str, follow: &[u8]) -> bool {
+    let bytes = text.as_bytes();
+    let mut rest = text;
+    let mut base = 0;
+    while let Some(rel) = rest.find(kw) {
+        let start = base + rel;
+        let end = start + kw.len();
+        let prev_ok = start == 0
+            || (bytes[start - 1] < 0x80
+                && !bytes[start - 1].is_ascii_alphanumeric()
+                && bytes[start - 1] != b'_');
+        let next_ok = bytes.get(end).is_some_and(|b| follow.contains(b));
+        if prev_ok && next_ok {
+            return true;
+        }
+        base = end;
+        rest = &text[base..];
+    }
+    false
+}
+
 fn type_params_contain(type_params: Option<&ruff_python_ast::TypeParams>, name: &str) -> bool {
     type_params.is_some_and(|params| {
         params
@@ -330,49 +351,37 @@ fn delete_target_binds_name(expr: &Expr, name: &str) -> bool {
     }
 }
 
-fn stmts_destructured_delete_name(stmts: &[Stmt], name: &str) -> bool {
-    stmts
-        .iter()
-        .any(|stmt| stmt_destructured_delete_name(stmt, name))
-}
-
-fn stmt_destructured_delete_name(stmt: &Stmt, name: &str) -> bool {
-    match stmt {
-        Stmt::Delete(del) => del
-            .targets
-            .iter()
-            .any(|t| !matches!(t, Expr::Name(_)) && delete_target_binds_name(t, name)),
-        Stmt::If(s) => {
-            stmts_destructured_delete_name(&s.body, name)
-                || s.elif_else_clauses
-                    .iter()
-                    .any(|c| stmts_destructured_delete_name(&c.body, name))
+/// Walks statements within a single scope (descending into control-flow blocks, but not into
+/// nested `def`/`class` scopes) and returns `true` if `pred` matches any statement.
+fn scope_stmts_any(stmts: &[Stmt], pred: &impl Fn(&Stmt) -> bool) -> bool {
+    stmts.iter().any(|stmt| {
+        if pred(stmt) {
+            return true;
         }
-        Stmt::For(s) => {
-            stmts_destructured_delete_name(&s.body, name)
-                || stmts_destructured_delete_name(&s.orelse, name)
+        match stmt {
+            Stmt::If(s) => {
+                scope_stmts_any(&s.body, pred)
+                    || s.elif_else_clauses
+                        .iter()
+                        .any(|c| scope_stmts_any(&c.body, pred))
+            }
+            Stmt::For(s) => scope_stmts_any(&s.body, pred) || scope_stmts_any(&s.orelse, pred),
+            Stmt::While(s) => scope_stmts_any(&s.body, pred) || scope_stmts_any(&s.orelse, pred),
+            Stmt::With(s) => scope_stmts_any(&s.body, pred),
+            Stmt::Match(s) => s.cases.iter().any(|c| scope_stmts_any(&c.body, pred)),
+            Stmt::Try(s) => {
+                scope_stmts_any(&s.body, pred)
+                    || s.handlers.iter().any(|h| {
+                        let ruff_python_ast::ExceptHandler::ExceptHandler(eh) = h;
+                        scope_stmts_any(&eh.body, pred)
+                    })
+                    || scope_stmts_any(&s.orelse, pred)
+                    || scope_stmts_any(&s.finalbody, pred)
+            }
+            // Nested FunctionDef/ClassDef introduce their own scopes.
+            _ => false,
         }
-        Stmt::While(s) => {
-            stmts_destructured_delete_name(&s.body, name)
-                || stmts_destructured_delete_name(&s.orelse, name)
-        }
-        Stmt::With(s) => stmts_destructured_delete_name(&s.body, name),
-        Stmt::Match(s) => s
-            .cases
-            .iter()
-            .any(|c| stmts_destructured_delete_name(&c.body, name)),
-        Stmt::Try(s) => {
-            stmts_destructured_delete_name(&s.body, name)
-                || s.handlers.iter().any(|h| {
-                    let ruff_python_ast::ExceptHandler::ExceptHandler(eh) = h;
-                    stmts_destructured_delete_name(&eh.body, name)
-                })
-                || stmts_destructured_delete_name(&s.orelse, name)
-                || stmts_destructured_delete_name(&s.finalbody, name)
-        }
-        // Nested FunctionDef/ClassDef introduce their own scopes.
-        _ => false,
-    }
+    })
 }
 
 fn scope_has_destructured_delete(checker: &Checker<'_>, kind: &ScopeKind<'_>, name: &str) -> bool {
@@ -382,11 +391,20 @@ fn scope_has_destructured_delete(checker: &Checker<'_>, kind: &ScopeKind<'_>, na
         ScopeKind::Class(cls) => (checker.slice(cls), cls.body.as_slice()),
         _ => return false,
     };
-    text.contains("del") && stmts_destructured_delete_name(body, name)
+    contains_keyword(text, "del", b" \t\x0c([\\")
+        && scope_stmts_any(body, &|stmt| {
+            matches!(
+                stmt,
+                Stmt::Delete(del)
+                    if del.targets.iter().any(|t| {
+                        !matches!(t, Expr::Name(_)) && delete_target_binds_name(t, name)
+                    })
+            )
+        })
 }
 
 fn has_global_declaration(checker: &Checker<'_>, name: &str) -> bool {
-    if !checker.source().contains("global") {
+    if !contains_keyword(checker.source(), "global", b" \t\x0c\\") {
         return false;
     }
     let semantic = checker.semantic();
@@ -394,6 +412,11 @@ fn has_global_declaration(checker: &Checker<'_>, name: &str) -> bool {
         scope
             .get_all(name)
             .any(|bid| matches!(semantic.binding(bid).kind, BindingKind::Global(_)))
+    }) || scope_stmts_any(checker.module_body(), &|stmt| {
+        matches!(
+            stmt,
+            Stmt::Global(g) if g.names.iter().any(|id| id.as_str() == name)
+        )
     })
 }
 
@@ -403,6 +426,7 @@ fn has_global_declaration(checker: &Checker<'_>, name: &str) -> bool {
 fn is_shadowed_by_unbound_binding(
     checker: &Checker<'_>,
     name: &str,
+    offset: TextSize,
     exec_scope: ScopeId,
     stop_before: Option<ScopeId>,
 ) -> bool {
@@ -417,8 +441,24 @@ fn is_shadowed_by_unbound_binding(
             break;
         }
         let shadowed = match stmt {
-            Stmt::FunctionDef(f) => type_params_contain(f.type_params.as_deref(), name),
-            Stmt::ClassDef(c) => type_params_contain(c.type_params.as_deref(), name),
+            Stmt::FunctionDef(f) => {
+                type_params_contain(f.type_params.as_deref(), name)
+                    && !f
+                        .decorator_list
+                        .iter()
+                        .any(|d| d.range().contains_inclusive(offset))
+                    && !f.parameters.iter().any(|p| {
+                        p.default()
+                            .is_some_and(|d| d.range().contains_inclusive(offset))
+                    })
+            }
+            Stmt::ClassDef(c) => {
+                type_params_contain(c.type_params.as_deref(), name)
+                    && !c
+                        .decorator_list
+                        .iter()
+                        .any(|d| d.range().contains_inclusive(offset))
+            }
             Stmt::TypeAlias(ta) => type_params_contain(ta.type_params.as_deref(), name),
             _ => false,
         };
@@ -458,7 +498,7 @@ fn insert_if_safe(
 ) -> Option<Edit> {
     let semantic = checker.semantic();
     if !semantic.is_available(bound_name)
-        || is_shadowed_by_unbound_binding(checker, bound_name, exec_scope, None)
+        || is_shadowed_by_unbound_binding(checker, bound_name, offset, exec_scope, None)
         || has_global_declaration(checker, bound_name)
     {
         return None;
@@ -496,23 +536,30 @@ fn is_valid_import_binding(
         return false;
     };
     let scope = semantic.binding(id).scope;
-    if is_shadowed_by_unbound_binding(checker, name, exec_scope, Some(scope))
+    if is_shadowed_by_unbound_binding(checker, name, offset, exec_scope, Some(scope))
         || scope_has_destructured_delete(checker, &semantic.scopes[scope].kind, name)
         || (scope.is_global() && has_global_declaration(checker, name))
     {
         return false;
     }
-    semantic.scopes[scope].get_all(name).all(|id| {
+    let mut has_earlier = false;
+    for id in semantic.scopes[scope].get_all(name) {
         let binding = semantic.binding(id);
-        semantic.rebinding_scopes(id).is_none()
-            && binding.start() <= offset
-            && binding
+        if semantic.rebinding_scopes(id).is_some()
+            || !binding
                 .statement(semantic)
                 .is_some_and(|stmt| is_unconditional_in_scope(checker, scope, stmt))
-            && binding
+            || !binding
                 .as_any_import()
                 .is_some_and(|import| matches_segments(import.qualified_name().segments()))
-    })
+        {
+            return false;
+        }
+        if binding.start() <= offset {
+            has_earlier = true;
+        }
+    }
+    has_earlier
 }
 
 /// Returns `true` if any backslash line continuation starts on or after the physical line of
@@ -724,7 +771,21 @@ from sklearn.metrics import f1_score
         assert_eq!(diags_only_later.len(), 1);
         assert!(diags_only_later[0].fix.is_none());
 
-        // 4. Function body: inserting `import numpy as np` after `import scipy` (before `def f`).
+        let fn_later_from = "\
+import numpy as np
+import sklearn
+
+def evaluate(y_true, y_pred):
+    return np.mean(y_true == y_pred)
+
+from sklearn.metrics import f1_score
+";
+        let diags_fn_later_from = check_single_rule(fn_later_from, "sklearn/manual-accuracy");
+        assert_eq!(diags_fn_later_from.len(), 1);
+        assert!(diags_fn_later_from[0].fix.is_none());
+
+        // 4. Function body: inserting `import numpy as np` after `import scipy` (before `def f`),
+        // and reusing an earlier `import numpy as np` even when an identical import appears later.
         let lazy_fn = "import scipy\ndef f():\n    return scipy.array([1, 2])\n";
         let diags_fn = check_single_rule(lazy_fn, "scipy/removed-in-scipy");
         assert_eq!(diags_fn.len(), 1);
@@ -732,6 +793,19 @@ from sklearn.metrics import f1_score
         assert_eq!(applied, 1);
         assert!(fixed.contains("import numpy as np"), "{fixed}");
         assert!(fixed.contains("return np.array([1, 2])"), "{fixed}");
+
+        let dup_numpy = "\
+import numpy as np
+import scipy
+def f():
+    return scipy.array([1])
+import numpy as np
+";
+        let diags_dup = check_single_rule(dup_numpy, "scipy/removed-in-scipy");
+        assert_eq!(diags_dup.len(), 1);
+        let (fixed_dup, applied_dup) = apply_fixes(dup_numpy, &diags_dup, false);
+        assert_eq!(applied_dup, 1);
+        assert!(fixed_dup.contains("return np.array([1])"), "{fixed_dup}");
 
         // 5. Function called before a later module-level `import numpy`: reject the later `numpy`
         // binding and insert `import numpy as np` in the leading import block instead.
@@ -773,7 +847,7 @@ import numpy
     }
 
     #[test]
-    fn resolve_or_import_guards_global_destructured_delete_and_type_params() {
+    fn resolve_or_import_guards_global_and_destructured_delete() {
         // Global declaration in another function can overwrite a newly inserted module import.
         let global_rebind = "\
 import scipy
@@ -792,6 +866,48 @@ result = f()
         let diags_global = check_single_rule(global_rebind, "scipy/removed-in-scipy");
         assert_eq!(diags_global.len(), 1);
         assert!(diags_global[0].fix.is_none());
+
+        // Class-level `global np` before `import numpy as np` also withholds reuse.
+        let class_global_before_import = "\
+import scipy
+
+class Setup:
+    global np
+    np = 0
+
+import numpy as np
+
+def f():
+    return scipy.array([1])
+";
+        let diags_cls_global =
+            check_single_rule(class_global_before_import, "scipy/removed-in-scipy");
+        assert_eq!(diags_cls_global.len(), 1);
+        assert!(diags_cls_global[0].fix.is_none());
+
+        // Module-level `global` declarations (including inside compound statements) must withhold
+        // both `from` import extensions and new module imports to avoid SyntaxError.
+        let module_global_from = "\
+import numpy as np
+from sklearn.metrics import f1_score
+acc = np.mean(y_true == y_pred)
+global accuracy_score
+from sklearn.metrics import recall_score
+";
+        let diags_mod_global_from =
+            check_single_rule(module_global_from, "sklearn/manual-accuracy");
+        assert_eq!(diags_mod_global_from.len(), 1);
+        assert!(diags_mod_global_from[0].fix.is_none());
+
+        let module_global_if = "\
+import scipy
+x = scipy.array([1])
+if True:
+    global np
+";
+        let diags_mod_global_if = check_single_rule(module_global_if, "scipy/removed-in-scipy");
+        assert_eq!(diags_mod_global_if.len(), 1);
+        assert!(diags_mod_global_if[0].fix.is_none());
 
         // Destructured `del (np, x)` makes `np` local in Python (UnboundLocalError on both
         // new insertion and reuse of an earlier outer `np` import).
@@ -822,8 +938,13 @@ def f(flag=False):
         let diags_del_reuse = check_single_rule(del_tuple_reuse, "scipy/removed-in-scipy");
         assert_eq!(diags_del_reuse.len(), 1);
         assert!(diags_del_reuse[0].fix.is_none());
+    }
 
-        // PEP 695 type parameters shadow `np` on both insertion and reuse (function & class).
+    #[test]
+    fn resolve_or_import_guards_pep695_type_params() {
+        use crate::diagnostic::apply_fixes;
+
+        // PEP 695 type parameters shadow `np` in function/class bodies and type alias values.
         let fn_type_param = "\
 import scipy
 
@@ -848,6 +969,44 @@ class Box[np]:
         let diags_cls_tp = check_single_rule(class_type_param_reuse, "scipy/removed-in-scipy");
         assert_eq!(diags_cls_tp.len(), 1);
         assert!(diags_cls_tp[0].fix.is_none());
+
+        let type_alias_tp = "\
+import numpy as np
+import scipy
+
+type T[np] = scipy.array([1])
+";
+        let diags_alias_tp = check_single_rule(type_alias_tp, "scipy/removed-in-scipy");
+        assert_eq!(diags_alias_tp.len(), 1);
+        assert!(diags_alias_tp[0].fix.is_none());
+
+        // Decorators and parameter defaults evaluate in the enclosing scope, outside `[np]`.
+        let fn_default_outside_tp = "\
+import numpy as np
+import scipy
+
+def f[np](arg=scipy.array([1])):
+    return arg
+";
+        let diags_default = check_single_rule(fn_default_outside_tp, "scipy/removed-in-scipy");
+        assert_eq!(diags_default.len(), 1);
+        let (fixed_def, applied_def) = apply_fixes(fn_default_outside_tp, &diags_default, false);
+        assert_eq!(applied_def, 1);
+        assert!(fixed_def.contains("arg=np.array([1])"), "{fixed_def}");
+
+        let cls_decorator_outside_tp = "\
+import numpy as np
+import scipy
+
+@dec(scipy.array([1]))
+class Box[np]:
+    pass
+";
+        let diags_dec = check_single_rule(cls_decorator_outside_tp, "scipy/removed-in-scipy");
+        assert_eq!(diags_dec.len(), 1);
+        let (fixed_dec, applied_dec) = apply_fixes(cls_decorator_outside_tp, &diags_dec, false);
+        assert_eq!(applied_dec, 1);
+        assert!(fixed_dec.contains("@dec(np.array([1]))"), "{fixed_dec}");
     }
 
     #[test]
