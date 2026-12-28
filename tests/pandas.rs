@@ -1899,3 +1899,136 @@ fn day_frequency_with_time_zone() {
         assert_clean(rule, line);
     }
 }
+
+/// Assert that the fix of `before` gives `after`, and whether it needs `--unsafe-fixes`.
+fn assert_fix_safety(rule: &str, before: &str, after: &str, is_safe: bool) {
+    let source = format!("{IMPORTS}{before}\n");
+    let diagnostics = check(rule, &source);
+    assert_eq!(diagnostics.len(), 1, "{rule}: {before}");
+    assert_eq!(
+        apply_fixes(&source, &diagnostics, false).1,
+        usize::from(is_safe),
+        "{before}"
+    );
+    let (fixed, _) = apply_fixes(&source, &diagnostics, true);
+    assert_eq!(fixed, format!("{IMPORTS}{after}\n"), "{rule}");
+    check(rule, &fixed);
+}
+
+#[test]
+fn deprecated_in_pandas_3() {
+    let rule = "deprecated-in-pandas-3";
+    for (before, after) in [
+        (
+            "now = pd.Timestamp.utcnow()",
+            r#"now = pd.Timestamp.now("UTC")"#,
+        ),
+        (
+            "pd.Timestamp.utcfromtimestamp(t)",
+            r#"pd.Timestamp.fromtimestamp(t, "UTC")"#,
+        ),
+        (
+            "from pandas import Timestamp\nTimestamp.utcnow().floor('D')",
+            "from pandas import Timestamp\nTimestamp.now(\"UTC\").floor('D')",
+        ),
+        (r#"pd.Timedelta("1H")"#, r#"pd.Timedelta("1h")"#),
+        ("pd.to_timedelta('30 S')", "pd.to_timedelta('30 s')"),
+        (
+            r#"pd.to_timedelta(df["a"], unit="H")"#,
+            r#"pd.to_timedelta(df["a"], unit="h")"#,
+        ),
+        (r#"pd.Timedelta(1, "S")"#, r#"pd.Timedelta(1, "s")"#),
+        (
+            r#"ts.resample("h", offset="30S").sum()"#,
+            r#"ts.resample("h", offset="30s").sum()"#,
+        ),
+        (
+            r#"pd.Grouper(freq="h", offset="1H")"#,
+            r#"pd.Grouper(freq="h", offset="1h")"#,
+        ),
+        (
+            r#"df.rename(columns={"a": "A"}, copy=False)"#,
+            r#"df.rename(columns={"a": "A"})"#,
+        ),
+        ("df.infer_objects(copy=False)", "df.infer_objects()"),
+        ("pd.concat([a, b], copy=False)", "pd.concat([a, b])"),
+        (
+            "from pandas import concat\nconcat(copy=False, objs=x)",
+            "from pandas import concat\nconcat(objs=x)",
+        ),
+    ] {
+        assert_fix_safety(rule, before, after, true);
+    }
+    for (before, after) in [
+        (
+            r#"df["a"].astype(int, copy=False)"#,
+            r#"df["a"].astype(int)"#,
+        ),
+        (
+            "raw_df.astype(copy=False, dtype=int)",
+            "raw_df.astype(dtype=int)",
+        ),
+        (
+            "pd.set_option(\"mode.copy_on_write\", True)\nx = 1",
+            "x = 1",
+        ),
+        (
+            "pd.options.mode.copy_on_write = True  # for speed\nx = 1",
+            "  # for speed\nx = 1",
+        ),
+        (
+            "def f():\n    pd.set_option('mode.copy_on_write', True)\n    return 1",
+            "def f():\n    return 1",
+        ),
+        (
+            "if on:\n    pd.set_option('mode.copy_on_write', True)",
+            "if on:\n    pass",
+        ),
+        (
+            "if on: pd.set_option('mode.copy_on_write', True); x = 1",
+            "if on: pass; x = 1",
+        ),
+    ] {
+        assert_fix_safety(rule, before, after, false);
+    }
+
+    // One pass changes both options, so the block keeps a statement.
+    let option = "    pd.set_option(\"mode.copy_on_write\", True)\n";
+    let source = format!("{IMPORTS}def f():\n{option}{option}");
+    let diagnostics = check(rule, &source);
+    assert_eq!(diagnostics.len(), 2);
+    assert_eq!(
+        apply_fixes(&source, &diagnostics, true).0,
+        format!("{IMPORTS}def f():\n    pass\n    pass\n")
+    );
+
+    for line in [
+        "pd.Timestamp.utcfromtimestamp(ts=0)",
+        "pd.Timestamp.utcfromtimestamp(\n    0  # start\n)",
+        "df.rename(columns=names,  # new\n    copy=False)",
+        "pd.set_option(\n    # on\n    \"mode.copy_on_write\", True)",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "datetime.utcnow()",
+        "pd.Timestamp.now()",
+        r#"pd.Timedelta("1h")"#,
+        r#"pd.Timedelta("1D")"#,
+        r#"pd.Timedelta("H")"#,
+        r#"pd.Timedelta(1, unit="min")"#,
+        r#"Timedelta("1H")"#,
+        r#"ts.resample("1H")"#,
+        r#"df["a"].to_numpy(copy=False)"#,
+        "values.astype(int, copy=False)",
+        "np.arange(3).astype(int, copy=False)",
+        r#"self.arrays["a"].astype(int, copy=False)"#,
+        "df.rename(columns=names)",
+        "xr.concat(parts, copy=False)",
+        r#"pd.set_option("display.max_rows", 100)"#,
+        r#"pd.get_option("mode.copy_on_write")"#,
+        "options.mode.copy_on_write = True",
+    ] {
+        assert_clean(rule, line);
+    }
+}

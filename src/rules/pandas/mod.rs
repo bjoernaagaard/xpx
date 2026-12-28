@@ -34,6 +34,7 @@ pub mod date_range_slice;
 pub mod date_range_then_localize;
 pub mod datetime_unit_check;
 pub mod day_frequency_with_time_zone;
+pub mod deprecated_in_pandas_3;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{any_over_body, any_over_expr, map_subscript};
@@ -91,6 +92,7 @@ pub const RULES: &[&RuleMeta] = &[
     &date_range_then_localize::RULE,
     &datetime_unit_check::RULE,
     &day_frequency_with_time_zone::RULE,
+    &deprecated_in_pandas_3::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
     "pandas/column-loop",
@@ -108,6 +110,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         Stmt::Assign(_) | Stmt::AugAssign(_) | Stmt::AnnAssign(_) | Stmt::Expr(_) => {
             chained_assignment::check(checker, stmt);
             concat_in_loop::check(checker, stmt);
+            deprecated_in_pandas_3::check_option(checker, stmt);
         }
         Stmt::For(statement) => {
             column_loop::check(checker, Loop::For(statement));
@@ -151,6 +154,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    deprecated_in_pandas_3::check(checker, call);
     if is_pandas_function(checker, &call.func, "concat") {
         chunked_csv_concat::check(checker, call);
         concat_columns_unchecked::check(checker, call);
@@ -519,7 +523,7 @@ pub fn single_index(expr: &Expr) -> Option<(&Expr, &Expr)> {
 }
 
 /// Returns `true` if `function` is the function `name` of pandas.
-pub fn is_pandas_function<'a>(checker: &Checker<'a>, function: &'a Expr, name: &str) -> bool {
+pub fn is_pandas_function(checker: &Checker<'_>, function: &Expr, name: &str) -> bool {
     checker
         .semantic()
         .matches_qualified_name(function, &["pandas", name])
