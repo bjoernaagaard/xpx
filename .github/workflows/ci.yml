@@ -122,6 +122,9 @@ jobs:
     name: Build & Smoke-Test Python Wheel + sdist
     if: ${{ inputs.check_only != true }}
     runs-on: ubicloud-standard-4
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
