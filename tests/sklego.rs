@@ -74,3 +74,15 @@ fn column_capper_fraction() {
             .replace("(0, 1.0)", "(0, 100)")
     );
 }
+
+#[test]
+fn dataset_frame_and_xy() {
+    let rule = "dataset-frame-and-xy";
+    let source = "from sklego.datasets import load_penguins as load\nX, y = load(return_X_y=True, as_frame=True)\nload(as_frame=True, return_X_y=True)\nload(as_frame=True, return_X_y=False)";
+    assert_eq!(
+        fixed(rule, source),
+        source
+            .replace("return_X_y=True, ", "")
+            .replace(", return_X_y=True", "")
+    );
+}

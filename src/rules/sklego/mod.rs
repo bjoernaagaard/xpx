@@ -1,11 +1,16 @@
 pub mod add_lags_positive;
 pub mod column_capper_fraction;
+pub mod dataset_frame_and_xy;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&add_lags_positive::RULE, &column_capper_fraction::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &add_lags_positive::RULE,
+    &column_capper_fraction::RULE,
+    &dataset_frame_and_xy::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -29,6 +34,12 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
         "ColumnCapper" if checker.is_rule_enabled(&column_capper_fraction::RULE) => {
             column_capper_fraction::check(checker, call);
+        }
+        "load_penguins" | "load_arrests" | "load_chicken" | "load_abalone" | "load_heroes"
+        | "load_hearts"
+            if checker.is_rule_enabled(&dataset_frame_and_xy::RULE) =>
+        {
+            dataset_frame_and_xy::check(checker, call, name);
         }
         _ => {}
     }
