@@ -8,6 +8,7 @@ pub mod direct_forward_call;
 pub mod gepa_track_best_outputs_without_stats;
 pub mod mipro_v2_invalid_auto;
 pub mod single_threaded_eval;
+pub mod unbounded_react_iters;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::token::TokenKind;
@@ -29,6 +30,7 @@ pub const RULES: &[&RuleMeta] = &[
     &gepa_track_best_outputs_without_stats::RULE,
     &mipro_v2_invalid_auto::RULE,
     &single_threaded_eval::RULE,
+    &unbounded_react_iters::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -62,6 +64,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "GEPA" => gepa_track_best_outputs_without_stats::check(checker, call),
         "MIPROv2" => mipro_v2_invalid_auto::check(checker, call),
         "Evaluate" => single_threaded_eval::check(checker, call),
+        "ReAct" => unbounded_react_iters::check(checker, call),
         _ => {}
     }
 }
