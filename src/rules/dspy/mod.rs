@@ -1,6 +1,7 @@
 pub mod cache_disabled_in_module;
 pub mod configure_in_forward;
 pub mod deprecated_field_args;
+pub mod deprecated_react_v2;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
@@ -12,6 +13,7 @@ pub const RULES: &[&RuleMeta] = &[
     &cache_disabled_in_module::RULE,
     &configure_in_forward::RULE,
     &deprecated_field_args::RULE,
+    &deprecated_react_v2::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -33,6 +35,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "configure_cache" | "context" => cache_disabled_in_module::check(checker, call, member),
         "configure" => configure_in_forward::check(checker, call),
         "InputField" | "OutputField" => deprecated_field_args::check(checker, call),
+        "ReActV2" => deprecated_react_v2::check(checker, call),
         _ => {}
     }
 }
