@@ -328,15 +328,10 @@ fn resolve_module_member<'a>(
             } else {
                 ImportBindingKind::Direct
             };
-            let renamed_by_import_alias = checker
-                .is_rule_enabled(&crate::rules::python::import_alias::RULE)
-                && module != "numpy"
-                && head != alias
-                && semantic
-                    .lookup_symbol(head)
-                    .binding_id()
-                    .is_some_and(|id| semantic.binding(id).is_alias());
-            if renamed_by_import_alias {
+            // `pandas/tuple-slice-on-levels` (`IndexSlice`) already isolates non-canonical
+            // aliases via `IMPORT_ALIAS_ISOLATION_GROUP`; other `ModuleMember` callers do not,
+            // so withhold on this pass when an alias-rename rule will remove `head`.
+            if member != "IndexSlice" && alias_will_be_renamed(checker, module, alias, head) {
                 return None;
             }
             if is_valid_import_binding(checker, head, offset, exec_scope, kind, |segs| {
@@ -602,37 +597,133 @@ fn is_shadowed_by_unbound_binding(
     false
 }
 
-/// Returns `true` when `python/import-alias` is enabled and an aliased import in a visible scope
-/// could be unaliased to `bound_name` in the same fix pass (shadowing a newly inserted import).
-fn shadowed_by_concurrent_import_alias(
-    checker: &Checker<'_>,
-    bound_name: &str,
-    exec_scope: ScopeId,
-) -> bool {
-    if !checker.is_rule_enabled(&crate::rules::python::import_alias::RULE) {
+/// Returns `(target_name, import_stmt_range)` if `head` is an alias binding that an enabled
+/// alias-rename rule (`numpy/numpy-import-alias` or `python/import-alias`) is eligible to rename
+/// before token-level conflict checks.
+fn alias_rename_target<'a>(
+    checker: &'a Checker<'_>,
+    id: ruff_python_semantic::BindingId,
+    module: &'a str,
+    alias: &str,
+    head: &str,
+) -> Option<(&'a str, Option<TextRange>)> {
+    let semantic = checker.semantic();
+    let binding = semantic.binding(id);
+    if !binding.is_alias() {
+        return None;
+    }
+    let scope = &semantic.scopes[binding.scope];
+    if matches!(scope.kind, ScopeKind::Class(_))
+        || scope.get_all(head).count() != 1
+        || semantic.rebinding_scopes(id).is_some()
+        || semantic
+            .scopes
+            .iter()
+            .any(ruff_python_semantic::Scope::uses_star_imports)
+    {
+        return None;
+    }
+    if module == "numpy" {
+        if !checker.is_rule_enabled(&crate::rules::numpy::numpy_import_alias::RULE)
+            || !matches!(binding.kind, BindingKind::Import(_))
+            || matches!(head, "np" | "xp")
+            || semantic.bindings.iter_enumerated().any(|(other, other_b)| {
+                other != id
+                    && other_b
+                        .as_any_import()
+                        .is_some_and(|i| i.qualified_name().segments() == ["numpy"])
+            })
+        {
+            return None;
+        }
+        return Some(("np", None));
+    }
+    if !checker.is_rule_enabled(&crate::rules::python::import_alias::RULE) || head == alias {
+        return None;
+    }
+    let target = match &binding.kind {
+        BindingKind::Import(_) if !module.contains('.') => module,
+        BindingKind::FromImport(fi) => *fi.qualified_name().segments().last()?,
+        _ => return None,
+    };
+    if target == head || semantic.has_builtin_binding(target) {
+        return None;
+    }
+    Some((target, binding.statement(semantic).map(Ranged::range)))
+}
+
+fn alias_will_be_renamed(checker: &Checker<'_>, module: &str, alias: &str, head: &str) -> bool {
+    let semantic = checker.semantic();
+    let Some(id) = semantic.lookup_symbol(head).binding_id() else {
+        return false;
+    };
+    let Some((target_name, stmt_range)) = alias_rename_target(checker, id, module, alias, head)
+    else {
+        return false;
+    };
+    let binding = semantic.binding(id);
+    if semantic.scopes[binding.scope].get(target_name).is_some() {
+        return false;
+    }
+    let mut uses = 0usize;
+    for token in checker.tokens() {
+        match token.kind() {
+            kind if kind == TokenKind::Identifier || kind.is_soft_keyword() => {
+                let slice = checker.slice(token);
+                if slice == target_name
+                    && !stmt_range.is_some_and(|r| r.contains_range(token.range()))
+                {
+                    return false;
+                }
+                if slice == head {
+                    uses += 1;
+                }
+            }
+            TokenKind::String if checker.slice(token).contains(head) => return false,
+            TokenKind::FStringStart | TokenKind::TStringStart => return false,
+            _ => {}
+        }
+    }
+    uses == binding.references().count() + 1
+}
+
+/// Returns `true` when an enabled rename rule (`python/import-alias`, `numpy/numpy-import-alias`,
+/// or `python/module-private-name`) could introduce `bound_name` in a visible scope during the
+/// same fix pass, shadowing or overwriting a newly inserted module-level import.
+fn shadowed_by_concurrent_rename(checker: &Checker<'_>, bound_name: &str) -> bool {
+    let import_alias_on = checker.is_rule_enabled(&crate::rules::python::import_alias::RULE);
+    let numpy_alias_on = bound_name == "np"
+        && checker.is_rule_enabled(&crate::rules::numpy::numpy_import_alias::RULE);
+    let private_name_on = checker.is_rule_enabled(&crate::rules::python::module_private_name::RULE);
+    if !import_alias_on && !numpy_alias_on && !private_name_on {
         return false;
     }
     let semantic = checker.semantic();
     for sid in semantic.scopes.ancestor_ids(semantic.scope_id) {
         let scope = &semantic.scopes[sid];
-        let visible = match scope.kind {
-            ScopeKind::Function(_) | ScopeKind::Module => true,
-            ScopeKind::Class(_) => sid == exec_scope,
-            _ => false,
-        };
-        if !visible {
+        if !matches!(scope.kind, ScopeKind::Function(_) | ScopeKind::Module) {
             continue;
         }
-        let introduces_name = scope.binding_ids().any(|bid| {
+        let is_module = matches!(scope.kind, ScopeKind::Module);
+        let introduces_name = scope.bindings().any(|(alias_name, bid)| {
+            if is_module && private_name_on && alias_name.strip_prefix('_') == Some(bound_name) {
+                return true;
+            }
             let binding = semantic.binding(bid);
             if !binding.is_alias() {
                 return false;
             }
             match &binding.kind {
                 BindingKind::FromImport(fi) => {
-                    fi.qualified_name().segments().last() == Some(&bound_name)
+                    import_alias_on && fi.qualified_name().segments().last() == Some(&bound_name)
                 }
-                BindingKind::Import(im) => im.qualified_name().segments() == [bound_name],
+                BindingKind::Import(im) => {
+                    let segs = im.qualified_name().segments();
+                    (import_alias_on && segs == [bound_name])
+                        || (numpy_alias_on
+                            && segs == ["numpy"]
+                            && !matches!(alias_name, "np" | "xp"))
+                }
                 _ => false,
             }
         });
@@ -655,7 +746,7 @@ fn insert_if_safe(
         || has_class_scope_name_collision(semantic, bound_name)
         || is_shadowed_by_unbound_binding(checker, bound_name, offset, exec_scope, None)
         || has_global_declaration(checker, bound_name)
-        || shadowed_by_concurrent_import_alias(checker, bound_name, exec_scope)
+        || shadowed_by_concurrent_rename(checker, bound_name)
     {
         return None;
     }
@@ -904,11 +995,12 @@ mod tests {
         );
     }
 
-    fn check_single_rule(src: &str, selector: &str) -> Vec<crate::diagnostic::Diagnostic> {
+    fn check_rules(src: &str, selectors: &[&str]) -> Vec<crate::diagnostic::Diagnostic> {
         use crate::registry::RuleSet;
         use std::path::Path;
 
-        let rules = RuleSet::from_selectors(&[selector.to_string()], &[]).expect("valid selector");
+        let list: Vec<String> = selectors.iter().map(|s| (*s).to_string()).collect();
+        let rules = RuleSet::from_selectors(&list, &[]).expect("valid selectors");
         let parsed = parse_module(src).expect("valid python");
         Checker::check_module(
             parsed.syntax(),
@@ -917,6 +1009,10 @@ mod tests {
             Path::new("example.py"),
             &rules,
         )
+    }
+
+    fn check_single_rule(src: &str, selector: &str) -> Vec<crate::diagnostic::Diagnostic> {
+        check_rules(src, &[selector])
     }
 
     #[test]
@@ -1266,7 +1362,7 @@ rows = df.loc[(\"a\", slice(None), 1), :]
     }
 
     #[test]
-    fn resolve_or_import_guards_method_mangling_and_member_alias_conflicts() {
+    fn resolve_or_import_guards_method_and_nonlocal_mangling() {
         use crate::diagnostic::apply_fixes;
 
         // Method-level mangled parameters (`__pd`), implicit `__class__` cells, and class-scoped
@@ -1341,7 +1437,7 @@ def f(df):
     }
 
     #[test]
-    fn resolve_or_import_guards_outer_class_imports_and_concurrent_import_alias() {
+    fn resolve_or_import_guards_outer_class_and_canonical_alias_order() {
         use crate::diagnostic::apply_fixes;
 
         // Outer class's `from pandas import IndexSlice as pd` is not visible inside `Inner`;
@@ -1399,53 +1495,146 @@ x = np.arange(10) == np.nan
             apply_fixes(canonical_pd_with_member_alias, &diags_canon, true);
         assert_eq!(applied_canon, 1);
         assert!(fixed_canon.contains("pd.isna("), "{fixed_canon}");
+    }
 
-        // Combined `pandas/tuple-slice-on-levels` + `python/import-alias` (Safe fixes):
-        // unaliasing `from helper import pd as other` would shadow a newly inserted `pd`.
+    #[test]
+    fn resolve_or_import_guards_concurrent_insertion_renames() {
+        use crate::diagnostic::apply_fixes;
+
+        // 1. Safe `python/import-alias` unaliasing `from helper import pd as other` in a function
+        // would shadow a newly inserted `pd`; withhold the pandas fix while import-alias applies.
         let safe_shadow_src = "\
 def f(df):
     from helper import pd as other
     return df.loc[(\"a\", slice(None), 1), :]
 import pandas
 ";
-        let safe_rules = crate::registry::RuleSet::from_selectors(
-            &[
-                "pandas/tuple-slice-on-levels".to_string(),
-                "python/import-alias".to_string(),
-            ],
-            &[],
-        )
-        .expect("valid selectors");
-        let parsed_safe = parse_module(safe_shadow_src).expect("valid python");
-        let diags_safe = Checker::check_module(
-            parsed_safe.syntax(),
-            parsed_safe.tokens(),
+        let diags_safe = check_rules(
             safe_shadow_src,
-            std::path::Path::new("example.py"),
-            &safe_rules,
+            &["pandas/tuple-slice-on-levels", "python/import-alias"],
         );
-        let (fixed_safe, _) = apply_fixes(safe_shadow_src, &diags_safe, false);
+        let (fixed_safe, applied_safe) = apply_fixes(safe_shadow_src, &diags_safe, false);
+        assert_eq!(applied_safe, 1, "{fixed_safe}");
+        assert!(
+            fixed_safe.contains("from helper import pd\n"),
+            "{fixed_safe}"
+        );
         assert!(!fixed_safe.contains("pd.IndexSlice"), "{fixed_safe}");
 
-        // Combined `pandas/compare-to-missing` + `python/import-alias` must not leave an undefined
-        // member alias (`missing`) or non-canonical module alias (`p`).
-        let combined_rules = crate::registry::RuleSet::from_selectors(
-            &[
-                "pandas/compare-to-missing".to_string(),
-                "python/import-alias".to_string(),
-            ],
-            &[],
-        )
-        .expect("valid selectors");
+        // Class-scoped aliased imports are never renamed by `python/import-alias`, so do not block.
+        let class_alias_src = "\
+class C:
+    from helper import pd as other
+    rows = df.loc[(\"a\", slice(None), 1), :]
+import pandas
+";
+        let diags_cls_alias = check_rules(
+            class_alias_src,
+            &["pandas/tuple-slice-on-levels", "python/import-alias"],
+        );
+        let (fixed_cls_alias, applied_cls_alias) =
+            apply_fixes(class_alias_src, &diags_cls_alias, false);
+        assert_eq!(applied_cls_alias, 1, "{fixed_cls_alias}");
+        assert!(
+            fixed_cls_alias.contains("pd.IndexSlice[\"a\", :, 1]"),
+            "{fixed_cls_alias}"
+        );
+
+        // 2. Safe `numpy/numpy-import-alias` renaming a later local `import numpy as num` to `np`
+        // would cause UnboundLocalError if `scipy` inserted a module-level `import numpy as np`.
+        let local_np_alias = "\
+import scipy
+
+def f():
+    x = scipy.array([1])
+    import numpy as num
+    return x, num
+";
+        let diags_np_local = check_rules(
+            local_np_alias,
+            &["scipy/removed-in-scipy", "numpy/numpy-import-alias"],
+        );
+        let (fixed_np_local, applied_np_local) =
+            apply_fixes(local_np_alias, &diags_np_local, false);
+        assert_eq!(applied_np_local, 1, "{fixed_np_local}");
+        assert!(
+            fixed_np_local.contains("import numpy as np"),
+            "{fixed_np_local}"
+        );
+        assert!(!fixed_np_local.contains("np.array"), "{fixed_np_local}");
+
+        // 3. `python/module-private-name` renaming `_np = 1` to `np = 1` would overwrite a newly
+        // inserted module-level `import numpy as np`.
+        let private_np_src = "\
+import scipy
+
+_np = 1
+def f():
+    return scipy.array([1])
+import numpy
+print(f())
+";
+        let diags_priv = check_rules(
+            private_np_src,
+            &["scipy/removed-in-scipy", "python/module-private-name"],
+        );
+        let (fixed_priv, applied_priv) = apply_fixes(private_np_src, &diags_priv, true);
+        assert_eq!(applied_priv, 1, "{fixed_priv}");
+        assert!(fixed_priv.contains("\nnp = 1\n"), "{fixed_priv}");
+        assert!(!fixed_priv.contains("np.array"), "{fixed_priv}");
+    }
+
+    #[test]
+    fn resolve_or_import_guards_concurrent_alias_reuse_renames() {
+        use crate::diagnostic::apply_fixes;
+
+        // 1. `pandas/tuple-slice-on-levels` preserves Safe-only fixes on `import pandas as p`
+        // (it already isolates via IMPORT_ALIAS_ISOLATION_GROUP when unsafe fixes run).
+        let safe_p_src = "import pandas as p\nx = df.loc[(\"a\", slice(None), 1), :]\n";
+        let diags_safe_p = check_rules(
+            safe_p_src,
+            &["pandas/tuple-slice-on-levels", "python/import-alias"],
+        );
+        let (fixed_safe_p, applied_safe_p) = apply_fixes(safe_p_src, &diags_safe_p, false);
+        assert_eq!(applied_safe_p, 1, "{fixed_safe_p}");
+        assert!(
+            fixed_safe_p.contains("p.IndexSlice[\"a\", :, 1]"),
+            "{fixed_safe_p}"
+        );
+
+        // 5. Dotted imports (`import plotly.express as pex`) and refused renames (`f"{p}"`) are
+        // not renamed by `python/import-alias`, so fixes remain available.
+        let dotted_pex = "\
+import pandas as pd
+import matplotlib.pyplot as plt
+import plotly.express as pex
+chart = plt.scatter(df[\"a\"], df[\"b\"])
+";
+        let diags_pex = check_rules(
+            dotted_pex,
+            &["pandas/matplotlib-on-frame", "python/import-alias"],
+        );
+        let (fixed_pex, applied_pex) = apply_fixes(dotted_pex, &diags_pex, true);
+        assert_eq!(applied_pex, 1, "{fixed_pex}");
+        assert!(fixed_pex.contains("pex.scatter("), "{fixed_pex}");
+
+        let fstring_p =
+            "import pandas as p\nimport numpy as np\nmsg = f\"{p}\"\nx = np.arange(10) == np.nan\n";
+        let diags_fstr = check_rules(
+            fstring_p,
+            &["pandas/compare-to-missing", "python/import-alias"],
+        );
+        let (fixed_fstr, applied_fstr) = apply_fixes(fstring_p, &diags_fstr, true);
+        assert_eq!(applied_fstr, 1, "{fixed_fstr}");
+        assert!(fixed_fstr.contains("p.isna("), "{fixed_fstr}");
+
+        // 6. Active concurrent renames (`import pandas as p` -> `pandas`, `import numpy as num` ->
+        // `np`, `from pandas import isna as missing` -> `isna`) never leave undefined aliases.
         let missing_src =
             "from pandas import isna as missing\nimport numpy as np\nx = np.arange(10) == np.nan\n";
-        let parsed_m = parse_module(missing_src).expect("valid python");
-        let diags_m = Checker::check_module(
-            parsed_m.syntax(),
-            parsed_m.tokens(),
+        let diags_m = check_rules(
             missing_src,
-            std::path::Path::new("example.py"),
-            &combined_rules,
+            &["pandas/compare-to-missing", "python/import-alias"],
         );
         let (fixed_m, applied_m) = apply_fixes(missing_src, &diags_m, true);
         assert_eq!(applied_m, 2, "{fixed_m}");
@@ -1453,28 +1642,44 @@ import pandas
         assert!(fixed_m.contains("pd.isna("), "{fixed_m}");
 
         let p_src = "import pandas as p\nimport numpy as np\nx = np.arange(10) == np.nan\n";
-        let parsed_p1 = parse_module(p_src).expect("valid python");
-        let diags_p1 = Checker::check_module(
-            parsed_p1.syntax(),
-            parsed_p1.tokens(),
+        let (after_p1, _) = apply_fixes(
             p_src,
-            std::path::Path::new("example.py"),
-            &combined_rules,
+            &check_rules(p_src, &["pandas/compare-to-missing", "python/import-alias"]),
+            true,
         );
-        let (after_p1, _) = apply_fixes(p_src, &diags_p1, true);
         assert!(!after_p1.contains("p.isna("), "{after_p1}");
-        let parsed_p2 = parse_module(&after_p1).expect("valid python");
-        let diags_p2 = Checker::check_module(
-            parsed_p2.syntax(),
-            parsed_p2.tokens(),
+        let (after_p2, _) = apply_fixes(
             &after_p1,
-            std::path::Path::new("example.py"),
-            &combined_rules,
+            &check_rules(
+                &after_p1,
+                &["pandas/compare-to-missing", "python/import-alias"],
+            ),
+            true,
         );
-        let (after_p2, _) = apply_fixes(&after_p1, &diags_p2, true);
         assert!(after_p2.contains("import pandas\n"), "{after_p2}");
         assert!(after_p2.contains("pandas.isna("), "{after_p2}");
-        assert!(!after_p2.contains("p.isna("), "{after_p2}");
+
+        let num_src =
+            "import pandas as pd\nimport numpy as num\nimport math\ns = df[\"x\"].map(math.sqrt)\n";
+        let (after_n1, _) = apply_fixes(
+            num_src,
+            &check_rules(
+                num_src,
+                &["pandas/apply-math-function", "numpy/numpy-import-alias"],
+            ),
+            true,
+        );
+        assert!(!after_n1.contains("num.sqrt("), "{after_n1}");
+        let (after_n2, _) = apply_fixes(
+            &after_n1,
+            &check_rules(
+                &after_n1,
+                &["pandas/apply-math-function", "numpy/numpy-import-alias"],
+            ),
+            true,
+        );
+        assert!(after_n2.contains("import numpy as np\n"), "{after_n2}");
+        assert!(after_n2.contains("np.sqrt("), "{after_n2}");
     }
 
     #[test]
