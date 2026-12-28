@@ -1489,3 +1489,26 @@ D.from_estimator(model, X, y, color=c, chance_level_kwargs=opts)
     assert!(out.contains(r#"cv_results=res, ax=ax, curve_kwargs={"color": c, "lw": 2}"#));
     assert!(out.contains(r#"chance_level_kwargs=opts, curve_kwargs={"color": c}"#));
 }
+
+#[test]
+fn scaled_targets_wrap_single_use_fit_and_respect_module_inverses() {
+    let source = "
+import numpy as np
+from sklearn.linear_model import Ridge
+log_target = np.log1p(y)
+regressor = model.fit(X, log_target)
+z = scaler.fit_transform(label_val.reshape(-1, 1))
+fitted = Ridge().fit(X, z)
+other = scaler.fit_transform(labels)
+";
+    let rule = "scaled-target-without-inverse";
+    let out = fixed(rule, source);
+    assert!(out.contains("regressor = TransformedTargetRegressor(regressor=model, func=np.log1p, inverse_func=np.expm1).fit(X, y)"));
+    assert!(out.contains(
+        "TransformedTargetRegressor(regressor=Ridge(), transformer=scaler).fit(X, label_val)"
+    ));
+    assert_eq!(
+        marked(rule, &format!("{source}restore.inverse_transform(z)")),
+        [""; 0]
+    );
+}

@@ -32,6 +32,7 @@ mod random_state_without_shuffle;
 mod refit_per_n_estimators;
 mod removed_in_sklearn;
 mod removed_metric_api;
+mod scaled_target_without_inverse;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::token::parenthesized_range;
@@ -80,6 +81,7 @@ pub const RULES: &[&RuleMeta] = &[
     &random_state_without_shuffle::RULE,
     &refit_per_n_estimators::RULE,
     &removed_in_sklearn::RULE,
+    &scaled_target_without_inverse::RULE,
     &removed_metric_api::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
@@ -115,6 +117,12 @@ pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if checker.is_rule_enabled(&scaled_target_without_inverse::RULE)
+        && let Stmt::Assign(assignment) = stmt
+    {
+        scaled_target_without_inverse::check(checker, assignment);
+    }
+
     if checker.is_rule_enabled(&refit_per_n_estimators::RULE)
         && checker.in_loop()
         && let Stmt::Assign(assignment) = stmt
