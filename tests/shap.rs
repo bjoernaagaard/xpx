@@ -112,3 +112,31 @@ fn explainer_background_from_test() {
         ],
     );
 }
+
+#[test]
+fn kernel_explainer_l1_reg_auto() {
+    let rule = "kernel-explainer-l1-reg-auto";
+    for (before, after) in [
+        (
+            "kernel_explainer.shap_values(X_val, l1_reg=\"auto\")",
+            "kernel_explainer.shap_values(X_val, l1_reg=\"num_features(10)\")",
+        ),
+        (
+            "shap.KernelExplainer(f, bg).shap_values(X_val, l1_reg='auto', silent=True)",
+            "shap.KernelExplainer(f, bg).shap_values(X_val, l1_reg=\"num_features(10)\", silent=True)",
+        ),
+    ] {
+        assert_rewrite(rule, IMPORTS, before, after);
+    }
+    assert_clean(
+        rule,
+        IMPORTS,
+        &[
+            "kernel.shap_values(X_val)",
+            "kernel.shap_values(X_val, l1_reg=\"aic\")",
+            "kernel.shap_values(X_val, l1_reg=0.1)",
+            "kernel(X_val, l1_reg=\"auto\")",
+            "shap_values(X_val, l1_reg=\"auto\")",
+        ],
+    );
+}

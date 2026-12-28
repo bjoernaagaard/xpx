@@ -1,5 +1,6 @@
 mod beeswarm_ax_with_plot_size;
 mod explainer_background_from_test;
+mod kernel_explainer_l1_reg_auto;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt};
@@ -11,6 +12,7 @@ use crate::registry::{FixSafety, RuleMeta};
 pub const RULES: &[&RuleMeta] = &[
     &beeswarm_ax_with_plot_size::RULE,
     &explainer_background_from_test::RULE,
+    &kernel_explainer_l1_reg_auto::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -25,6 +27,9 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if is_shap_values_call(call) && checker.is_rule_enabled(&kernel_explainer_l1_reg_auto::RULE) {
+        kernel_explainer_l1_reg_auto::check(checker, call);
+    }
     let Some(member) = shap_member(checker, &call.func) else {
         return;
     };
@@ -57,6 +62,15 @@ fn shap_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
         ["shap", .., member] => Some(member),
         _ => None,
     }
+}
+
+/// Any `<receiver>.shap_values(...)` call. The type of the receiver is unknown.
+fn is_shap_values_call(call: &ExprCall) -> bool {
+    matches!(&*call.func, Expr::Attribute(attr) if attr.attr.as_str() == "shap_values")
+}
+
+fn is_string(expr: &Expr, expected: &str) -> bool {
+    matches!(expr, Expr::StringLiteral(literal) if literal.value.to_str() == expected)
 }
 
 /// Replace the value of `keyword`, unless that drops a comment.
