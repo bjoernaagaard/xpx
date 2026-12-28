@@ -2,6 +2,7 @@ pub mod almost_equal_assert;
 pub mod append_flattens;
 pub mod arange_float_step;
 pub mod argument_in_wrong_slot;
+pub mod array_construction;
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
 };
@@ -16,6 +17,7 @@ pub const RULES: &[&RuleMeta] = &[
     &append_flattens::RULE,
     &arange_float_step::RULE,
     &argument_in_wrong_slot::RULE,
+    &array_construction::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -27,7 +29,13 @@ pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 
 #[inline]
-pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
+pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if matches!(expr, Expr::Call(_) | Expr::BinOp(_))
+        && checker.is_rule_enabled(&array_construction::RULE)
+    {
+        array_construction::check(checker, expr);
+    }
+}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let name = match call.func.as_ref() {

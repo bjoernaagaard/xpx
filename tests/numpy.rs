@@ -122,3 +122,27 @@ fn argument_in_wrong_slot() {
             .is_none()
     );
 }
+
+#[test]
+fn array_construction() {
+    let rule = "array-construction";
+    for (before, after) in [
+        ("np.ones(n) * 0.5", "np.full(n, 0.5, dtype=np.float64)"),
+        ("np.asarray(list(range(3)))", "np.arange(3)"),
+        ("np.array(n * [True])", "np.full(n, True)"),
+        (
+            "np.arange(len(x),).astype('i2')",
+            "np.arange(len(x), dtype='i2')",
+        ),
+    ] {
+        rewrite(rule, before, after);
+    }
+    let source = "import numpy as np\nnp.zeros((2,3)).astype(np.float32)\nnp.arange(1/n).astype(float)\ndef f(range): return np.array(range(n))";
+    let diagnostics = check(rule, source);
+    assert_eq!(diagnostics.len(), 1);
+    assert!(
+        apply_fixes(source, &diagnostics, false)
+            .0
+            .contains("np.zeros((2,3), dtype=np.float32)")
+    );
+}
