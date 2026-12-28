@@ -951,6 +951,50 @@ fn index_that_no_panel_model_reads_is_left_alone() {
 }
 
 #[test]
+fn third_effect_is_dropped() {
+    let rule = "too-many-effects";
+    assert_fixed(
+        rule,
+        "\
+from linearmodels import PanelOLS
+extra = data[[\"occupation\"]]
+model = PanelOLS(y, X, entity_effects=True, time_effects=True, other_effects=data.occupation)
+model = PanelOLS(y, X, other_effects=extra, entity_effects=True, time_effects=True)
+model = PanelOLS.from_formula(\"y ~ x + FixedEffects + TimeEffects\", data, other_effects=extra)
+model = PanelOLS.from_formula(formula=\"y ~ EntityEffects + TimeEffects\", data=data, other_effects=pd.cut(z, 3))
+",
+        "\
+from linearmodels import PanelOLS
+extra = data[[\"occupation\"]]
+model = PanelOLS(y, X, entity_effects=True, time_effects=True)
+model = PanelOLS(y, X, entity_effects=True, time_effects=True)
+model = PanelOLS.from_formula(\"y ~ x + FixedEffects + TimeEffects\", data)
+model = PanelOLS.from_formula(formula=\"y ~ EntityEffects + TimeEffects\", data=data)
+",
+    );
+    let two = "entity_effects=True, time_effects=True";
+    let import = "from linearmodels import PanelOLS";
+    for silent in [
+        &format!("PanelOLS(y, X, {two})"),
+        "PanelOLS(y, X, entity_effects=True, other_effects=data.z)",
+        "PanelOLS(y, X, entity_effects=True, time_effects=flag, other_effects=data.z)",
+        &format!("PanelOLS(y, X, {two}, other_effects=None)"),
+        &format!("PanelOLS(y, X, {two}, other_effects=self.effects)"),
+        &format!("PanelOLS(y, X, {two}, other_effects=config[\"effects\"])"),
+        &format!("PanelOLS(y, X, {two}, other_effects=d.get(\"effects\"))"),
+        &format!("z = None\nz = data.z\nPanelOLS(y, X, {two}, other_effects=z)"),
+        &format!("def f(z=None):\n    PanelOLS(y, X, {two}, other_effects=z)"),
+        &format!(
+            "try:\n    PanelOLS(y, X, {two}, other_effects=data.z)\nexcept ValueError:\n    pass"
+        ),
+        "PanelOLS.from_formula(\"y ~ x + EntityEffects\", data, other_effects=data.z)",
+        "PanelOLS.from_formula(\"y ~ EntityEffects + TimeEffects\", data, other_effects=None)",
+    ] {
+        assert_silent(rule, &format!("{import}\n{silent}\n"));
+    }
+}
+
+#[test]
 fn audit3_linearmodels_regressions() {
     // P0: adjacent operators in formula must not panic.
     let adjacent = "from linearmodels.panel import FirstDifferenceOLS\nFirstDifferenceOLS.from_formula(\"y ~ 1 + + 1\", data)\n";

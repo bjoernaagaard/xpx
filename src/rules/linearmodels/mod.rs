@@ -18,6 +18,7 @@ pub mod panel_ols_without_effects;
 pub mod removed_in_linearmodels;
 pub mod statsmodels_result_name;
 pub mod time_before_entity_index;
+pub mod too_many_effects;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -48,6 +49,7 @@ pub const RULES: &[&RuleMeta] = &[
     &removed_in_linearmodels::RULE,
     &statsmodels_result_name::RULE,
     &time_before_entity_index::RULE,
+    &too_many_effects::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -84,6 +86,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             iv_without_exog::check(checker, call, name);
             manual_two_stage::check(checker, call, name);
             panel_ols_without_effects::check(checker, call, name);
+            too_many_effects::check(checker, call, name);
         }
         Callee::Builder {
             class,
@@ -95,6 +98,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             formula_power_term::check(checker, call);
             formula_without_constant::check(checker, call, class);
             panel_ols_without_effects::check_formula(checker, call, class);
+            too_many_effects::check_formula(checker, call, class);
         }
         Callee::Builder { .. } => {}
         Callee::Fit(model) => {
