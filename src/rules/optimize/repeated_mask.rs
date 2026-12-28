@@ -1,6 +1,6 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
-use ruff_python_ast::helpers::any_over_body;
+use ruff_python_ast::helpers::{any_over_body, any_over_expr};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::whitespace::indentation;
 use ruff_python_ast::{
@@ -14,11 +14,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::pandas::{
-    body_has_mutating_generator, call_consumes_unproven_iterable, generators_may_mutate,
+    body_has_mutating_generator, call_consumes_unproven_iterable, comprehension_iter_may_mutate,
     has_comment, helper_object_call_suspicious, is_module_name, is_non_generator_iterable,
     is_non_pandas_numpy_module, is_safe_builtin_call, is_safe_query_arguments,
     is_unshadowed_builtin, pad_adjacent_identifiers, parenthesized_if_multiline,
-    slice_may_invoke_callable, target_root_name,
+    slice_may_invoke_callable,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -36,7 +36,6 @@ struct TrackedMask<'a> {
     comparable: ComparableExpr<'a>,
     first_expr: &'a Expr,
     first_stmt: &'a Stmt,
-    roots: FxHashSet<&'a str>,
     occurrences: Vec<TextRange>,
     can_hoist: bool,
 }
@@ -86,6 +85,8 @@ struct BlockState<'a> {
     active: Vec<Option<TrackedMask<'a>>>,
     by_expr: FxHashMap<ComparableExpr<'a>, usize>,
     by_root: FxHashMap<&'a str, Vec<usize>>,
+    alias_deps: FxHashMap<&'a str, Vec<&'a str>>,
+    alias_rev: FxHashMap<&'a str, Vec<&'a str>>,
     fresh_containers: FxHashSet<&'a str>,
     fresh_scalars: FxHashSet<&'a str>,
 }
@@ -101,8 +102,23 @@ impl<'a> BlockState<'a> {
 
     fn reset_all(&mut self, findings: &mut Vec<RepeatedMaskFinding<'a>>) {
         self.flush_active(findings);
+        self.alias_deps.clear();
+        self.alias_rev.clear();
         self.fresh_containers.clear();
         self.fresh_scalars.clear();
+    }
+
+    fn record_alias(&mut self, target: &'a str, rhs_names: Vec<&'a str>) {
+        self.alias_deps.remove(target);
+        if rhs_names.is_empty() {
+            return;
+        }
+        for &dep in &rhs_names {
+            if dep != target {
+                self.alias_rev.entry(dep).or_default().push(target);
+            }
+        }
+        self.alias_deps.insert(target, rhs_names);
     }
 }
 
@@ -235,6 +251,17 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         }
     }
 
+    fn flush_other_active(&mut self, keep: &ComparableExpr<'a>) {
+        for slot in &mut self.state.active {
+            if slot.as_ref().is_some_and(|entry| &entry.comparable != keep)
+                && let Some(entry) = slot.take()
+            {
+                self.state.by_expr.remove(&entry.comparable);
+                push_if_repeated(entry, self.findings);
+            }
+        }
+    }
+
     fn record_mask(&mut self, expr: &'a Expr, mask_use: MaskUse) {
         if !is_pure_repeatable_mask(self.checker, self.func_scope, expr) {
             return;
@@ -243,11 +270,18 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         if roots.is_empty() {
             return;
         }
+        let comparable = ComparableExpr::from(expr);
+        let consumes_iter = mask_may_consume_iterator(self.checker, self.func_scope, expr);
+        if consumes_iter {
+            // Iterating an unproven iterable (e.g. `.isin(g)`) may mutate operands of other
+            // active masks, while still allowing repeated `.isin(allowed)` to report without fix.
+            self.stmt_had_effect = true;
+            self.flush_other_active(&comparable);
+        }
         let hoistable_use = mask_use == MaskUse::Consumed
             && !self.in_debug_fstring
             && !matches!(self.current_stmt, Stmt::Assert(_))
-            && !mask_may_consume_iterator(self.checker, self.func_scope, expr);
-        let comparable = ComparableExpr::from(expr);
+            && !consumes_iter;
         if let Some(&idx) = self.state.by_expr.get(&comparable)
             && let Some(existing) = self.state.active[idx].as_mut()
         {
@@ -264,7 +298,6 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 comparable,
                 first_expr: expr,
                 first_stmt: self.current_stmt,
-                roots,
                 occurrences: vec![expr.range()],
                 can_hoist: !self.stmt_had_effect && hoistable_use,
             }));
@@ -327,6 +360,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 }
                 self.flush_all();
             }
+            Stmt::Pass(_) => {}
             _ => {
                 self.reset_all();
             }
@@ -344,9 +378,11 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 if value
                     .is_some_and(|v| is_fresh_container_literal(self.checker, self.func_scope, v))
                 {
+                    self.state.alias_deps.remove(id);
                     self.state.fresh_containers.insert(id);
                     self.state.fresh_scalars.remove(id);
                 } else if value.is_some_and(is_scalar_literal) {
+                    self.state.alias_deps.remove(id);
                     self.state.fresh_scalars.insert(id);
                     self.state.fresh_containers.remove(id);
                 } else {
@@ -354,6 +390,16 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                     self.state.fresh_scalars.remove(id);
                     if let Some(val) = value {
                         self.escape_containers_in(val);
+                        let mut alias_sources = Vec::new();
+                        collect_alias_source_names(
+                            self.checker,
+                            self.func_scope,
+                            val,
+                            &mut alias_sources,
+                        );
+                        self.state.record_alias(id, alias_sources);
+                    } else {
+                        self.state.alias_deps.remove(id);
                     }
                 }
             }
@@ -432,13 +478,15 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 let id = name.id.as_str();
                 self.stmt_had_effect = true;
                 self.invalidate_name(id);
+                self.state.alias_deps.remove(id);
                 self.state.fresh_containers.remove(id);
                 self.state.fresh_scalars.remove(id);
             }
             Expr::Subscript(sub) => {
                 self.scan_expr(&sub.value);
                 self.scan_subscript_indices(sub);
-                if let Expr::Name(name) = sub.value.as_ref()
+                if !sub.slice.is_slice_expr()
+                    && let Expr::Name(name) = sub.value.as_ref()
                     && self.state.fresh_containers.contains(name.id.as_str())
                 {
                     self.stmt_had_effect = true;
@@ -464,15 +512,30 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
     }
 
     fn expr_mutates(&self, expr: &'a Expr) -> bool {
-        expr_may_mutate_with_state(self.checker, self.func_scope, self.state, expr)
+        expr_may_mutate_with_state(self.checker, self.func_scope, Some(self.state), expr)
     }
 
-    fn expr_mutates_args(&self, arguments: &'a Arguments) -> bool {
-        arguments.args.iter().any(|a| self.expr_mutates(a))
-            || arguments
-                .keywords
-                .iter()
-                .any(|kw| self.expr_mutates(&kw.value))
+    fn expr_mutates_mask(&self, expr: &'a Expr) -> bool {
+        let state = if is_live_mask(self.state, expr) {
+            None
+        } else {
+            Some(&*self.state)
+        };
+        if let Expr::Call(call) = expr
+            && is_isin_mask_call(self.checker, call)
+            && let Expr::Attribute(attr) = call.func.as_ref()
+        {
+            return expr_may_mutate_with_state(self.checker, self.func_scope, state, &attr.value)
+                || call
+                    .arguments
+                    .args
+                    .iter()
+                    .any(|a| expr_may_mutate_with_state(self.checker, self.func_scope, state, a))
+                || call.arguments.keywords.iter().any(|kw| {
+                    expr_may_mutate_with_state(self.checker, self.func_scope, state, &kw.value)
+                });
+        }
+        expr_may_mutate_with_state(self.checker, self.func_scope, state, expr)
     }
 
     fn scan_condition(&mut self, expr: &'a Expr) {
@@ -498,8 +561,8 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             Expr::BinOp(b)
                 if matches!(b.op, Operator::BitAnd | Operator::BitOr | Operator::BitXor) =>
             {
-                if is_bitwise_mask_expr(self.checker, self.func_scope, expr) {
-                    if self.expr_mutates(expr) {
+                if is_bitwise_mask_expr(self.checker, expr) {
+                    if self.expr_mutates_mask(expr) {
                         self.scan_expr(&b.left);
                         self.scan_expr(&b.right);
                     } else {
@@ -510,10 +573,9 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 }
             }
             Expr::UnaryOp(u)
-                if u.op == UnaryOp::Invert
-                    && contains_mask_leaf(self.checker, self.func_scope, &u.operand) =>
+                if u.op == UnaryOp::Invert && contains_mask_leaf(self.checker, &u.operand) =>
             {
-                if self.expr_mutates(expr) {
+                if self.expr_mutates_mask(expr) {
                     self.scan_expr(&u.operand);
                 } else {
                     self.record_mask(expr, MaskUse::Escaping);
@@ -688,9 +750,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             && let Expr::Tuple(tuple) = sub.slice.as_ref()
             && let [row_sel, col_sel] = tuple.elts.as_slice()
         {
-            if is_boolean_mask_expr(self.checker, self.func_scope, row_sel)
-                && !self.expr_mutates(row_sel)
-            {
+            if is_boolean_mask_expr(self.checker, row_sel) && !self.expr_mutates_mask(row_sel) {
                 self.record_mask(row_sel, MaskUse::Consumed);
             } else if slice_may_invoke_callable(self.checker, self.func_scope, row_sel) {
                 self.reset_all();
@@ -705,9 +765,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             }
             return;
         }
-        if is_boolean_mask_expr(self.checker, self.func_scope, &sub.slice)
-            && !self.expr_mutates(&sub.slice)
-        {
+        if is_boolean_mask_expr(self.checker, &sub.slice) && !self.expr_mutates_mask(&sub.slice) {
             self.record_mask(&sub.slice, MaskUse::Consumed);
         } else if slice_may_invoke_callable(self.checker, self.func_scope, &sub.slice) {
             self.reset_all();
@@ -717,15 +775,31 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
     }
 
     fn scan_call(&mut self, expr: &'a Expr, call: &'a ExprCall) {
-        if is_mask_call(self.checker, self.func_scope, call)
-            && !call_takes_unrelated_active_root(self.checker, call, self.state)
-            && !self.expr_mutates_args(&call.arguments)
-        {
+        if is_mask_call(self.checker, call) {
+            let already_live = is_live_mask(self.state, expr);
+            let check_state = if already_live {
+                None
+            } else {
+                Some(&*self.state)
+            };
+            let takes_active =
+                !already_live && call_takes_active_root(self.checker, call, self.state);
+            let args_mutate = call
+                .arguments
+                .args
+                .iter()
+                .chain(call.arguments.keywords.iter().map(|kw| &kw.value))
+                .any(|a| expr_may_mutate_with_state(self.checker, self.func_scope, check_state, a));
             let receiver_mutates = match call.func.as_ref() {
-                Expr::Attribute(attr) => self.expr_mutates(&attr.value),
+                Expr::Attribute(attr) => expr_may_mutate_with_state(
+                    self.checker,
+                    self.func_scope,
+                    check_state,
+                    &attr.value,
+                ),
                 _ => false,
             };
-            if !receiver_mutates {
+            if !takes_active && !args_mutate && !receiver_mutates {
                 self.record_mask(expr, MaskUse::Escaping);
                 return;
             }
@@ -734,10 +808,10 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         // Direct method call on a boolean mask: only scalar/copying reductions consume the mask
         // without exposing its identity or returning a mutable view (`to_numpy` / `astype` escape).
         if let Expr::Attribute(attr) = call.func.as_ref()
-            && is_readonly_method_shallow(self.checker, self.func_scope, attr, &call.arguments)
-            && !call_takes_unrelated_active_root(self.checker, call, self.state)
-            && is_boolean_mask_expr(self.checker, self.func_scope, &attr.value)
-            && !self.expr_mutates(&attr.value)
+            && is_readonly_method_shallow(self.checker, self.func_scope, call, attr)
+            && !call_takes_active_root(self.checker, call, self.state)
+            && is_boolean_mask_expr(self.checker, &attr.value)
+            && !self.expr_mutates_mask(&attr.value)
         {
             let mask_use = if is_consuming_mask_reduction(attr.attr.as_str()) {
                 MaskUse::Consumed
@@ -752,8 +826,8 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         // `np.where(mask, ...)` / `np.count_nonzero(mask)` / `np.nonzero(mask)`.
         if is_mask_consuming_numpy_call(self.checker, call)
             && let Some(first_arg) = call.arguments.args.first()
-            && is_boolean_mask_expr(self.checker, self.func_scope, first_arg)
-            && !self.expr_mutates(first_arg)
+            && is_boolean_mask_expr(self.checker, first_arg)
+            && !self.expr_mutates_mask(first_arg)
         {
             self.scan_expr(&call.func);
             self.record_mask(first_arg, MaskUse::Consumed);
@@ -786,7 +860,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             return;
         }
         if !is_readonly_call_shallow(self.checker, self.func_scope, call)
-            || call_takes_unrelated_active_root(self.checker, call, self.state)
+            || call_takes_active_root(self.checker, call, self.state)
         {
             self.reset_all();
         }
@@ -826,54 +900,40 @@ fn is_comparison_mask(expr: &Expr) -> bool {
     )
 }
 
-fn is_bitwise_mask_expr<'a>(
-    checker: &Checker<'a>,
-    func_scope: Option<ScopeId>,
-    expr: &'a Expr,
-) -> bool {
+fn is_bitwise_mask_expr(checker: &Checker<'_>, expr: &Expr) -> bool {
     let Expr::BinOp(b) = expr else {
         return false;
     };
     matches!(b.op, Operator::BitAnd | Operator::BitOr | Operator::BitXor)
-        && contains_mask_leaf(checker, func_scope, &b.left)
-        && contains_mask_leaf(checker, func_scope, &b.right)
+        && contains_mask_leaf(checker, &b.left)
+        && contains_mask_leaf(checker, &b.right)
 }
 
-fn contains_mask_leaf<'a>(
-    checker: &Checker<'a>,
-    func_scope: Option<ScopeId>,
-    expr: &'a Expr,
-) -> bool {
+fn contains_mask_leaf(checker: &Checker<'_>, expr: &Expr) -> bool {
     match expr {
         Expr::Compare(_) => is_comparison_mask(expr),
-        Expr::UnaryOp(u) if u.op == UnaryOp::Invert => {
-            contains_mask_leaf(checker, func_scope, &u.operand)
-        }
+        Expr::UnaryOp(u) if u.op == UnaryOp::Invert => contains_mask_leaf(checker, &u.operand),
         Expr::BinOp(b) if matches!(b.op, Operator::BitAnd | Operator::BitOr | Operator::BitXor) => {
-            contains_mask_leaf(checker, func_scope, &b.left)
-                || contains_mask_leaf(checker, func_scope, &b.right)
+            contains_mask_leaf(checker, &b.left) || contains_mask_leaf(checker, &b.right)
         }
-        Expr::Call(call) => is_mask_call(checker, func_scope, call),
+        Expr::Call(call) => is_mask_call(checker, call),
         _ => false,
     }
 }
 
-fn is_boolean_mask_expr<'a>(
-    checker: &Checker<'a>,
-    func_scope: Option<ScopeId>,
-    expr: &'a Expr,
-) -> bool {
+fn is_boolean_mask_expr(checker: &Checker<'_>, expr: &Expr) -> bool {
     is_comparison_mask(expr)
-        || is_bitwise_mask_expr(checker, func_scope, expr)
-        || matches!(expr, Expr::UnaryOp(u) if u.op == UnaryOp::Invert && contains_mask_leaf(checker, func_scope, &u.operand))
-        || matches!(expr, Expr::Call(call) if is_mask_call(checker, func_scope, call))
+        || is_bitwise_mask_expr(checker, expr)
+        || matches!(expr, Expr::UnaryOp(u) if u.op == UnaryOp::Invert && contains_mask_leaf(checker, &u.operand))
+        || matches!(expr, Expr::Call(call) if is_mask_call(checker, call))
 }
 
-fn is_mask_call<'a>(
-    checker: &Checker<'a>,
-    func_scope: Option<ScopeId>,
-    call: &'a ExprCall,
-) -> bool {
+fn is_isin_mask_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
+    matches!(call.func.as_ref(), Expr::Attribute(attr) if attr.attr.as_str() == "isin")
+        && is_mask_call(checker, call)
+}
+
+fn is_mask_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
     if call.arguments.args.iter().any(Expr::is_starred_expr)
         || call
             .arguments
@@ -888,7 +948,6 @@ fn is_mask_call<'a>(
     };
     if is_non_pandas_numpy_module(checker, &attr.value)
         || helper_object_call_suspicious(checker, attr, &call.arguments)
-        || call_consumes_unproven_iterable(checker, func_scope, attr, &call.arguments)
     {
         return false;
     }
@@ -1023,13 +1082,7 @@ fn mask_may_consume_iterator<'a>(
                 }
             }
             if let Expr::Call(call) = expr
-                && let Expr::Attribute(attr) = call.func.as_ref()
-                && call_consumes_unproven_iterable(
-                    self.checker,
-                    self.func_scope,
-                    attr,
-                    &call.arguments,
-                )
+                && call_consumes_unproven_iterable(self.checker, self.func_scope, call)
             {
                 self.found = true;
                 return;
@@ -1085,12 +1138,13 @@ fn has_non_none_key_arg(arguments: &Arguments) -> bool {
 fn is_readonly_method_shallow<'a>(
     checker: &Checker<'a>,
     func_scope: Option<ScopeId>,
+    call: &'a ExprCall,
     attr: &'a ruff_python_ast::ExprAttribute,
-    arguments: &'a Arguments,
 ) -> bool {
+    let arguments = &call.arguments;
     if is_non_pandas_numpy_module(checker, &attr.value)
         || helper_object_call_suspicious(checker, attr, arguments)
-        || call_consumes_unproven_iterable(checker, func_scope, attr, arguments)
+        || call_consumes_unproven_iterable(checker, func_scope, call)
     {
         return false;
     }
@@ -1163,41 +1217,32 @@ fn is_readonly_call_shallow<'a>(
     call: &'a ExprCall,
 ) -> bool {
     match call.func.as_ref() {
-        Expr::Attribute(attr) => {
-            is_readonly_method_shallow(checker, func_scope, attr, &call.arguments)
+        Expr::Attribute(attr) => is_readonly_method_shallow(checker, func_scope, call, attr),
+        Expr::Name(name) => {
+            if (checker
+                .semantic()
+                .matches_qualified_name(&call.func, &["pandas", "Series"])
+                || checker
+                    .semantic()
+                    .matches_qualified_name(&call.func, &["pandas", "DataFrame"]))
+                && checker.resolves_unambiguously_to_module(&call.func, "pandas")
+            {
+                return !call.arguments.args.iter().any(Expr::is_starred_expr)
+                    && !call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
+                    && !call_consumes_unproven_iterable(checker, func_scope, call);
+            }
+            is_safe_builtin_call(checker, func_scope, name, &call.arguments)
         }
-        Expr::Name(name) => is_safe_builtin_call(checker, func_scope, name, &call.arguments),
         _ => false,
     }
 }
 
-fn chain_root_name(expr: &Expr) -> Option<&str> {
-    let mut cursor = expr;
-    loop {
-        match cursor {
-            Expr::Name(n) => return Some(n.id.as_str()),
-            Expr::Attribute(a) => cursor = &a.value,
-            Expr::Subscript(s) => cursor = &s.value,
-            Expr::Call(c) => {
-                let Expr::Attribute(a) = c.func.as_ref() else {
-                    return None;
-                };
-                cursor = &a.value;
-            }
-            _ => return None,
-        }
-    }
-}
-
-fn share_live_mask(state: &BlockState<'_>, root_a: &str, root_b: &str) -> bool {
-    let Some(indices) = state.by_root.get(root_a) else {
-        return false;
-    };
-    indices.iter().any(|&idx| {
-        state.active[idx]
-            .as_ref()
-            .is_some_and(|m| m.roots.contains(root_b))
-    })
+fn is_live_mask<'a>(state: &BlockState<'a>, expr: &'a Expr) -> bool {
+    let key = ComparableExpr::from(expr);
+    state
+        .by_expr
+        .get(&key)
+        .is_some_and(|&idx| state.active[idx].is_some())
 }
 
 fn has_live_mask(state: &BlockState<'_>, root: &str) -> bool {
@@ -1207,32 +1252,54 @@ fn has_live_mask(state: &BlockState<'_>, root: &str) -> bool {
         .is_some_and(|indices| indices.iter().any(|&idx| state.active[idx].is_some()))
 }
 
-/// Returns `true` when a non-module method call takes an argument rooted at a live mask variable
-/// unless the receiver and that argument already belong to the same live mask (allowing repeated
-/// masks like `df["x"].abs().between(lo, hi)` while blocking `h.between(x, 0, 1)` even if `h`
-/// appears in an unrelated mask).
-fn call_takes_unrelated_active_root(
-    checker: &Checker<'_>,
-    call: &ExprCall,
-    state: &BlockState<'_>,
-) -> bool {
+fn has_live_root_or_alias<'a>(state: &BlockState<'a>, start: &'a str) -> bool {
+    if has_live_mask(state, start) {
+        return true;
+    }
+    if !state.alias_deps.contains_key(start) && !state.alias_rev.contains_key(start) {
+        return false;
+    }
+    let mut visited: FxHashSet<&'a str> = FxHashSet::default();
+    let mut stack = vec![start];
+    visited.insert(start);
+    while let Some(name) = stack.pop() {
+        for next in state
+            .alias_deps
+            .get(name)
+            .into_iter()
+            .flatten()
+            .chain(state.alias_rev.get(name).into_iter().flatten())
+        {
+            if has_live_mask(state, next) {
+                return true;
+            }
+            if visited.insert(next) {
+                stack.push(next);
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when a non-module method call receives any argument containing a live mask
+/// operand or a local alias of one (blocking `h.between(x, 0, 1)`, `h.between(alias, 0, 1)`,
+/// `h.between([x], 0, 1)`, and `h["k"].quantile([x])`).
+fn call_takes_active_root(checker: &Checker<'_>, call: &ExprCall, state: &BlockState<'_>) -> bool {
     let Expr::Attribute(attr) = call.func.as_ref() else {
         return false;
     };
     if is_module_name(checker, &attr.value) {
         return false;
     }
-    let recv_root = chain_root_name(&attr.value);
     call.arguments
         .args
         .iter()
         .chain(call.arguments.keywords.iter().map(|kw| &kw.value))
         .any(|arg| {
-            let Some(arg_root) = target_root_name(arg) else {
-                return false;
-            };
-            has_live_mask(state, arg_root)
-                && !recv_root.is_some_and(|r| share_live_mask(state, r, arg_root))
+            any_over_expr(
+                arg,
+                |e| matches!(e, Expr::Name(n) if has_live_root_or_alias(state, n.id.as_str())),
+            )
         })
 }
 
@@ -1278,10 +1345,7 @@ impl<'a> Visitor<'a> for MutationCheck<'a, '_> {
             }
             Expr::ListComp(c) => {
                 if self.reject_impure_constructs
-                    || generators_may_mutate(&c.generators)
-                    || c.generators
-                        .iter()
-                        .any(|g| !is_non_generator_iterable(self.checker, self.func_scope, &g.iter))
+                    || comprehension_iter_may_mutate(self.checker, self.func_scope, &c.generators)
                 {
                     self.found = true;
                     return;
@@ -1290,10 +1354,7 @@ impl<'a> Visitor<'a> for MutationCheck<'a, '_> {
             }
             Expr::SetComp(c) => {
                 if self.reject_impure_constructs
-                    || generators_may_mutate(&c.generators)
-                    || c.generators
-                        .iter()
-                        .any(|g| !is_non_generator_iterable(self.checker, self.func_scope, &g.iter))
+                    || comprehension_iter_may_mutate(self.checker, self.func_scope, &c.generators)
                 {
                     self.found = true;
                     return;
@@ -1302,10 +1363,7 @@ impl<'a> Visitor<'a> for MutationCheck<'a, '_> {
             }
             Expr::DictComp(c) => {
                 if self.reject_impure_constructs
-                    || generators_may_mutate(&c.generators)
-                    || c.generators
-                        .iter()
-                        .any(|g| !is_non_generator_iterable(self.checker, self.func_scope, &g.iter))
+                    || comprehension_iter_may_mutate(self.checker, self.func_scope, &c.generators)
                 {
                     self.found = true;
                     return;
@@ -1314,10 +1372,7 @@ impl<'a> Visitor<'a> for MutationCheck<'a, '_> {
             }
             Expr::Generator(c) => {
                 if self.reject_impure_constructs
-                    || generators_may_mutate(&c.generators)
-                    || c.generators
-                        .iter()
-                        .any(|g| !is_non_generator_iterable(self.checker, self.func_scope, &g.iter))
+                    || comprehension_iter_may_mutate(self.checker, self.func_scope, &c.generators)
                 {
                     self.found = true;
                     return;
@@ -1348,7 +1403,7 @@ impl<'a> Visitor<'a> for MutationCheck<'a, '_> {
                 if !is_readonly_call_shallow(self.checker, self.func_scope, call)
                     || self
                         .state
-                        .is_some_and(|st| call_takes_unrelated_active_root(self.checker, call, st))
+                        .is_some_and(|st| call_takes_active_root(self.checker, call, st))
                 {
                     self.found = true;
                     return;
@@ -1363,13 +1418,13 @@ impl<'a> Visitor<'a> for MutationCheck<'a, '_> {
 fn expr_may_mutate_with_state<'a>(
     checker: &Checker<'a>,
     func_scope: Option<ScopeId>,
-    state: &BlockState<'a>,
+    state: Option<&BlockState<'a>>,
     expr: &'a Expr,
 ) -> bool {
     let mut check = MutationCheck {
         checker,
         func_scope,
-        state: Some(state),
+        state,
         reject_impure_constructs: false,
         found: false,
     };
@@ -1382,6 +1437,18 @@ fn is_pure_repeatable_mask<'a>(
     func_scope: Option<ScopeId>,
     expr: &'a Expr,
 ) -> bool {
+    if let Expr::Call(call) = expr
+        && is_isin_mask_call(checker, call)
+        && let Expr::Attribute(attr) = call.func.as_ref()
+    {
+        return is_pure_repeatable_mask(checker, func_scope, &attr.value)
+            && call
+                .arguments
+                .args
+                .iter()
+                .chain(call.arguments.keywords.iter().map(|kw| &kw.value))
+                .all(|a| is_pure_repeatable_mask(checker, func_scope, a));
+    }
     let mut check = MutationCheck {
         checker,
         func_scope,
@@ -1391,6 +1458,57 @@ fn is_pure_repeatable_mask<'a>(
     };
     check.visit_expr(expr);
     !check.found
+}
+
+fn collect_alias_source_names<'a>(
+    checker: &Checker<'a>,
+    func_scope: Option<ScopeId>,
+    expr: &'a Expr,
+    out: &mut Vec<&'a str>,
+) {
+    match expr {
+        Expr::Name(n) if !is_unshadowed_builtin(checker, n, func_scope) => {
+            out.push(n.id.as_str());
+        }
+        Expr::Attribute(a) => collect_alias_source_names(checker, func_scope, &a.value, out),
+        Expr::Subscript(s) => collect_alias_source_names(checker, func_scope, &s.value, out),
+        Expr::Call(c) => match c.func.as_ref() {
+            Expr::Attribute(a) if !is_module_name(checker, &a.value) => {
+                collect_alias_source_names(checker, func_scope, &a.value, out);
+            }
+            _ => {
+                for arg in &c.arguments.args {
+                    collect_alias_source_names(checker, func_scope, arg, out);
+                }
+            }
+        },
+        Expr::List(l) => {
+            for elt in &l.elts {
+                collect_alias_source_names(checker, func_scope, elt, out);
+            }
+        }
+        Expr::Tuple(t) => {
+            for elt in &t.elts {
+                collect_alias_source_names(checker, func_scope, elt, out);
+            }
+        }
+        Expr::Set(s) => {
+            for elt in &s.elts {
+                collect_alias_source_names(checker, func_scope, elt, out);
+            }
+        }
+        Expr::Dict(d) => {
+            for item in &d.items {
+                collect_alias_source_names(checker, func_scope, &item.value, out);
+            }
+        }
+        Expr::Starred(s) => collect_alias_source_names(checker, func_scope, &s.value, out),
+        Expr::If(t) => {
+            collect_alias_source_names(checker, func_scope, &t.body, out);
+            collect_alias_source_names(checker, func_scope, &t.orelse, out);
+        }
+        _ => {}
+    }
 }
 
 fn collect_expr_names(expr: &Expr) -> FxHashSet<&str> {

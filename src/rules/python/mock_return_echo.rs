@@ -42,10 +42,16 @@ fn is_undecorated_fixture_free_test(checker: &Checker<'_>, func: &StmtFunctionDe
     if !func.decorator_list.is_empty() || !func.name.as_str().starts_with("test_") {
         return false;
     }
-    match checker.semantic().current_scope().kind {
+    let semantic = checker.semantic();
+    match semantic.current_scope().kind {
         ScopeKind::Module => func.parameters.is_empty(),
-        ScopeKind::Class(class_def) => {
-            if !class_def.decorator_list.is_empty() {
+        ScopeKind::Class(_) => {
+            if semantic.scopes.ancestor_ids(semantic.scope_id).any(|id| {
+                matches!(
+                    semantic.scopes[id].kind,
+                    ScopeKind::Class(class_def) if !class_def.decorator_list.is_empty()
+                )
+            }) {
                 return false;
             }
             if func.parameters.is_empty() {

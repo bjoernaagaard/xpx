@@ -149,6 +149,28 @@ def f(df):
     b = df[df[\"x\"].isin(allowed)][\"b\"].sum()
     return a + b
 ",
+        "\
+def f(df, other):
+    a = df[df[\"a\"].isin(other[\"id\"])][\"x\"].sum()
+    b = df[df[\"a\"].isin(other[\"id\"])][\"y\"].sum()
+    return a + b
+",
+        "\
+def f(df, ids: list[int]):
+    a = df[df[\"a\"].isin(ids)][\"x\"].sum()
+    b = df[df[\"a\"].isin(ids)][\"y\"].sum()
+    return a + b
+",
+        "\
+import numpy as np
+
+def f(x, fmt, xs):
+    a = x[x > 0].sum()
+    _ = np.asarray(x * 2)
+    pass
+    b = x[x > 0].mean()
+    return a, b, \" \".join(map(fmt, xs))
+",
     ] {
         assert_eq!(check(src).len(), 1, "expected hit for:\n{src}");
         let _ = apply_unsafe(src);
@@ -455,6 +477,8 @@ fn repeated_mask_escaping_views_callbacks_and_nested_lambdas() {
         "def f(x):\n    a = ((x > 0) & (x < 3)).sum()\n    return(x > 0) & (x < 3)\n",
         "def f(x):\n    a = (x > 0).sum()\n    return f\"{(x > 0).sum()=}\", a\n",
         "def f(x, new_x):\n    d = {}\n    x, d[(x > 0).sum()] = (new_x, 1)\n    return d[(x > 0).sum()]\n",
+        "def f(df, allowed):\n    return len(df[df[\"x\"].isin(allowed)]), len(df[df[\"x\"].isin(allowed)])\n",
+        "def f(df, it):\n    return df[\"x\"].isin(values=it).sum(), df[\"x\"].isin(values=it).sum()\n",
         "def f(x):\n    a = (x > 0).sum()\n    return t\"{(x > 0).sum()}\", a\n",
         "def f(x, flag):\n    if flag:\n        a = 1; \\\n    b = (x > 0).sum(); c = (x > 0).mean()\n    return 0\n",
         "def f(x):\n    assert (x > 0).sum() == (x > 0).sum()\n",
@@ -502,13 +526,20 @@ fn repeated_mask_escaping_views_callbacks_and_nested_lambdas() {
         "def f(x, g):\n    a = (x > 0).sum()\n    _ = [v for v in g]\n    return a, (x > 0).sum()\n",
         "def f(x, g):\n    a = (x > 0).sum()\n    _ = [*g]\n    return a, (x > 0).sum()\n",
         "import pandas as pd\ndef f(x, g):\n    a = (x > 0).sum()\n    pd.Series(g)\n    return a, (x > 0).sum()\n",
-        "def f(df, allowed):\n    return len(df[df[\"x\"].isin(allowed)]), len(df[df[\"x\"].isin(allowed)])\n",
-        "def f(df, it):\n    return df[\"x\"].isin(values=it).sum(), df[\"x\"].isin(values=it).sum()\n",
+        "import pandas as pd\ndef f(x, df, g):\n    a = (x > 0).sum()\n    _ = df[\"x\"].isin(g)\n    return a, (x > 0).sum()\n",
+        "import pandas as pd\ndef f(g):\n    a = (pd.DataFrame({\"n\": g})[\"n\"] > 0).sum()\n    return a, (pd.DataFrame({\"n\": g})[\"n\"] > 0).sum()\n",
+        "import pandas as pd\ndef f(x, g):\n    a = (x > 0).sum()\n    _ = pd.DataFrame([g])\n    return a, (x > 0).sum()\n",
         "import pandas as pd\ndef f(it):\n    a = (pd.Series(data=it) > 0).sum()\n    return a, (pd.Series(data=it) > 0).sum()\n",
         "import pandas as pd\ndef f(idx):\n    a = pd.Series(index=idx).isna().sum()\n    return a, pd.Series(index=idx).isna().sum()\n",
         "def f(x, h, lim):\n    u = (h.lo > lim).sum()\n    a = (x > 0).sum()\n    h.between(x, 0, 1)\n    return u, a, (x > 0).sum()\n",
-        "def f(x):\n    g = (x.fill(0) for _ in [1])\n    a = (x > 0).sum()\n    assert \"foo\" in g\n    return a, (x > 0).sum()\n",
-        "def f(x):\n    g = (x.fill(0) for _ in [1])\n    a = (x > 0).sum()\n    _, (_b,) = [0, g]\n    return a, (x > 0).sum()\n",
+        "def f(x, h):\n    alias = x\n    a = (x > 0).sum()\n    h.between(alias, 0, 1)\n    return a, (x > 0).sum()\n",
+        "def f(x, h):\n    a = (x > 0).sum()\n    _ = (x > h.lo).sum()\n    h.between(x, 0, 1)\n    return a, (x > 0).sum()\n",
+        "def f(x, h):\n    a = (x > 0).sum()\n    h.between([x], 0, 1)\n    return a, (x > 0).sum()\n",
+        "def f(x, h):\n    a = (x > 0).sum()\n    h[\"k\"].quantile([x])\n    return a, (x > 0).sum()\n",
+        "def f(x, g):\n    a = (x > 0).sum()\n    assert \"foo\" in g\n    return a, (x > 0).sum()\n",
+        "def f(x, g):\n    a = (x > 0).sum()\n    _, (_b,) = [0, g]\n    return a, (x > 0).sum()\n",
+        "def f(x, g):\n    out = []\n    a = (x > 0).sum()\n    out[:] = g\n    return a, (x > 0).sum()\n",
+        "def f(x):\n    g = (b for _ in [1] for b in [x.fill(0)])\n    a = (x > 0).sum()\n    _ = [*g]\n    return a, (x > 0).sum()\n",
         "def f(x, g):\n    d = {**g[(x > 0).sum()], \"k\": (x > 0).sum()}\n    return d\n",
         "def f(x, idx):\n    m = map(x.__setitem__, idx, [-1])\n    a = x[x > 0].sum()\n    _ = [*m]\n    return a, x[x > 0].sum()\n",
         "def f(s, it):\n    a = s.isin(list(it)).sum()\n    return a, s.isin(list(it)).sum()\n",
@@ -516,7 +547,6 @@ fn repeated_mask_escaping_views_callbacks_and_nested_lambdas() {
         "def f(x, it):\n    a = (x == \",\".join(it)).sum()\n    return a, (x == \",\".join(it)).sum()\n",
         "def f(x, helper):\n    other = x\n    a = (x > 0).sum()\n    helper.array(other)\n    return a + (x > 0).sum()\n",
         "def f(x, worker):\n    a = x[x > 0].sum()\n    worker.join(timeout=5)\n    return a + x[x > 0].sum()\n",
-        "def f(x, helper):\n    a = (x > 0).sum()\n    _ = helper.between(x, 0, 1)\n    return a + (x > 0).sum()\n",
         "def f(x, helper):\n    a = (x > 0).sum()\n    b = (helper.select(x) > 0).sum()\n    return a + b + (x > 0).sum()\n",
         "def f(n):\n    return (\"neg\", \"pos\")[n > 0], (\"neg\", \"pos\")[n > 0]\n",
     ] {

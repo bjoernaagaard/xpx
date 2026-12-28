@@ -2503,6 +2503,11 @@ class TestPatchedSuite:
     def test_method(self) -> None:
         price = Mock(return_value=80)
         assert price(100) == 80
+
+    class TestNested:
+        def test_nested(self) -> None:
+            price = Mock(return_value=80)
+            assert price(100) == 80
 ",
         // Fixture parameter
         "\

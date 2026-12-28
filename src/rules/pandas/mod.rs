@@ -2476,31 +2476,189 @@ pub(crate) fn is_non_generator_iterable<'a>(
     }
 }
 
-/// Returns `true` if a consuming library method or constructor (`isin`, `join`, `Series`,
-/// `DataFrame`, `array`, `asarray`) receives an iterable argument that is not provably a
-/// non-generator collection (covering positional and keyword forms including `index`/`columns`).
+fn has_non_generator_type_annotation(checker: &Checker<'_>, name: &ExprName) -> bool {
+    let semantic = checker.semantic();
+    let Some(binding) = semantic.resolve_name(name).map(|id| semantic.binding(id)) else {
+        return false;
+    };
+    let is_safe_ann = |ann: &Expr| {
+        semantic
+            .resolve_qualified_name(map_subscript(ann))
+            .is_some_and(|qn| {
+                matches!(
+                    qn.segments(),
+                    [
+                        "",
+                        "list" | "tuple" | "set" | "frozenset" | "dict" | "str" | "bytes" | "range"
+                    ] | [
+                        "typing" | "collections",
+                        "List"
+                            | "Tuple"
+                            | "Set"
+                            | "FrozenSet"
+                            | "Dict"
+                            | "Sequence"
+                            | "MutableSequence"
+                            | "Mapping"
+                            | "MutableMapping"
+                            | "AbstractSet"
+                            | "MutableSet"
+                            | "Collection"
+                            | "OrderedDict"
+                            | "defaultdict"
+                            | "DefaultDict"
+                    ] | [
+                        "collections",
+                        "abc",
+                        "Sequence"
+                            | "MutableSequence"
+                            | "Mapping"
+                            | "MutableMapping"
+                            | "Set"
+                            | "MutableSet"
+                            | "Collection"
+                    ] | ["pandas", "Series" | "DataFrame" | "Index"]
+                        | ["numpy", "ndarray"]
+                )
+            })
+    };
+    semantic.scopes[binding.scope]
+        .get_all(name.id.as_str())
+        .map(|id| semantic.binding(id))
+        .filter(|b| !matches!(b.kind, BindingKind::Annotation))
+        .all(|b| match (&b.kind, b.statement(semantic)) {
+            (BindingKind::Argument, Some(Stmt::FunctionDef(function))) => function
+                .parameters
+                .iter_non_variadic_params()
+                .find(|param| param.identifier() == b.range)
+                .and_then(|param| param.annotation())
+                .is_some_and(is_safe_ann),
+            (BindingKind::Assignment, Some(Stmt::AnnAssign(ann))) => is_safe_ann(&ann.annotation),
+            _ => false,
+        })
+}
+
+fn is_scalar_literal_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::NumberLiteral(_)
+        | Expr::StringLiteral(_)
+        | Expr::BytesLiteral(_)
+        | Expr::BooleanLiteral(_)
+        | Expr::NoneLiteral(_) => true,
+        Expr::UnaryOp(u) => {
+            matches!(u.op, UnaryOp::UAdd | UnaryOp::USub) && u.operand.is_number_literal_expr()
+        }
+        _ => false,
+    }
+}
+
+fn is_non_generator_iterable_or_annotated<'a>(
+    checker: &Checker<'a>,
+    scope: Option<ScopeId>,
+    expr: &'a Expr,
+) -> bool {
+    is_non_generator_iterable(checker, scope, expr)
+        || matches!(expr, Expr::Name(n) if has_non_generator_type_annotation(checker, n))
+}
+
+fn is_non_generator_data_arg<'a>(
+    checker: &Checker<'a>,
+    scope: Option<ScopeId>,
+    expr: &'a Expr,
+) -> bool {
+    if is_scalar_literal_expr(expr)
+        || matches!(expr, Expr::BinOp(_) | Expr::UnaryOp(_))
+        || matches!(
+            expr,
+            Expr::Subscript(sub)
+                if sub.slice.is_string_literal_expr()
+                    || matches!(
+                        sub.value.as_ref(),
+                        Expr::Attribute(attr) if matches!(attr.attr.as_str(), "loc" | "iloc")
+                    )
+        )
+        || is_non_generator_iterable_or_annotated(checker, scope, expr)
+    {
+        return true;
+    }
+    if expr.is_name_expr() {
+        return checker.all_assignments_match(expr, |rhs| {
+            is_scalar_literal_expr(rhs)
+                || matches!(rhs, Expr::BinOp(_) | Expr::UnaryOp(_))
+                || matches!(rhs, Expr::Subscript(sub) if sub.slice.is_string_literal_expr())
+        });
+    }
+    false
+}
+
+fn is_non_generator_df_data_arg<'a>(
+    checker: &Checker<'a>,
+    scope: Option<ScopeId>,
+    expr: &'a Expr,
+) -> bool {
+    match expr {
+        Expr::Dict(d) => d.items.iter().all(|item| {
+            item.key.is_some() && is_non_generator_data_arg(checker, scope, &item.value)
+        }),
+        Expr::List(l) => l
+            .elts
+            .iter()
+            .all(|elt| !elt.is_starred_expr() && is_non_generator_data_arg(checker, scope, elt)),
+        Expr::Tuple(t) => t
+            .elts
+            .iter()
+            .all(|elt| !elt.is_starred_expr() && is_non_generator_data_arg(checker, scope, elt)),
+        Expr::Name(n) => {
+            has_non_generator_type_annotation(checker, n)
+                || checker.all_assignments_match(expr, |rhs| match rhs {
+                    Expr::Dict(d) => d.items.iter().all(|item| {
+                        item.key.is_some() && is_non_generator_data_arg(checker, scope, &item.value)
+                    }),
+                    Expr::List(l) => l.elts.iter().all(|elt| {
+                        !elt.is_starred_expr() && is_non_generator_data_arg(checker, scope, elt)
+                    }),
+                    Expr::Tuple(t) => t.elts.iter().all(|elt| {
+                        !elt.is_starred_expr() && is_non_generator_data_arg(checker, scope, elt)
+                    }),
+                    _ => is_non_generator_data_arg(checker, scope, rhs),
+                })
+        }
+        _ => is_non_generator_data_arg(checker, scope, expr),
+    }
+}
+
+/// Returns `true` if a consuming library method or constructor (`isin`, `str.join`, `Series`,
+/// `DataFrame` — both attribute and direct-import forms) receives an iterable argument that is not
+/// provably a non-generator value or collection (covering positional and keyword forms including
+/// `index`/`columns` and `DataFrame` dict/list column values).
 pub(crate) fn call_consumes_unproven_iterable<'a>(
     checker: &Checker<'a>,
     scope: Option<ScopeId>,
-    attr: &ruff_python_ast::ExprAttribute,
-    arguments: &'a Arguments,
+    call: &'a ExprCall,
 ) -> bool {
-    let check =
-        |arg: Option<&'a Expr>| arg.is_some_and(|e| !is_non_generator_iterable(checker, scope, e));
+    let bad_iter = |arg: Option<&'a Expr>| {
+        arg.is_some_and(|e| !is_non_generator_iterable_or_annotated(checker, scope, e))
+    };
+    let bad_data =
+        |arg: Option<&'a Expr>| arg.is_some_and(|e| !is_non_generator_data_arg(checker, scope, e));
+    let bad_df_data = |arg: Option<&'a Expr>| {
+        arg.is_some_and(|e| !is_non_generator_df_data_arg(checker, scope, e))
+    };
+    if is_pandas_function(checker, &call.func, "Series") {
+        return bad_data(call.arguments.find_argument_value("data", 0))
+            || bad_iter(call.arguments.find_argument_value("index", 1));
+    }
+    if is_pandas_function(checker, &call.func, "DataFrame") {
+        return bad_df_data(call.arguments.find_argument_value("data", 0))
+            || bad_iter(call.arguments.find_argument_value("index", 1))
+            || bad_iter(call.arguments.find_argument_value("columns", 2));
+    }
+    let Expr::Attribute(attr) = call.func.as_ref() else {
+        return false;
+    };
     match attr.attr.as_str() {
-        "isin" => check(arguments.find_argument_value("values", 0)),
-        "Series" => {
-            check(arguments.find_argument_value("data", 0))
-                || check(arguments.find_argument_value("index", 1))
-        }
-        "DataFrame" => {
-            check(arguments.find_argument_value("data", 0))
-                || check(arguments.find_argument_value("index", 1))
-                || check(arguments.find_argument_value("columns", 2))
-        }
-        "array" => check(arguments.find_argument_value("object", 0)),
-        "asarray" => check(arguments.find_argument_value("a", 0)),
-        "join" => attr.value.is_string_literal_expr() && check(arguments.args.first()),
+        "isin" => bad_data(call.arguments.find_argument_value("values", 0)),
+        "join" => attr.value.is_string_literal_expr() && bad_iter(call.arguments.args.first()),
         _ => false,
     }
 }
@@ -3336,6 +3494,34 @@ fn is_lazy_mutating_map_or_filter(
     }
 }
 
+fn is_eager_iterable_consumer(
+    checker: &Checker<'_>,
+    scope: Option<ScopeId>,
+    call: &ExprCall,
+) -> bool {
+    match call.func.as_ref() {
+        Expr::Name(n) => {
+            matches!(
+                n.id.as_str(),
+                "list"
+                    | "tuple"
+                    | "set"
+                    | "frozenset"
+                    | "sum"
+                    | "any"
+                    | "all"
+                    | "min"
+                    | "max"
+                    | "sorted"
+            ) && is_unshadowed_builtin(checker, n, scope)
+        }
+        Expr::Attribute(attr) => {
+            attr.attr.as_str() == "join" && attr.value.is_string_literal_expr()
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn body_has_mutating_generator<'a>(
     checker: &Checker<'a>,
     scope: Option<ScopeId>,
@@ -3345,6 +3531,32 @@ pub(crate) fn body_has_mutating_generator<'a>(
         checker: &'b Checker<'a>,
         scope: Option<ScopeId>,
         found: bool,
+    }
+    impl<'a> GenFinder<'a, '_> {
+        fn visit_eager_arg(&mut self, arg: &'a Expr) {
+            match arg {
+                Expr::Generator(gen_expr) => {
+                    self.visit_expr(&gen_expr.elt);
+                    for comp in &gen_expr.generators {
+                        self.visit_expr(&comp.iter);
+                        for cond in &comp.ifs {
+                            self.visit_expr(cond);
+                        }
+                    }
+                }
+                Expr::Call(inner)
+                    if is_lazy_mutating_map_or_filter(self.checker, self.scope, inner) =>
+                {
+                    for a in &inner.arguments.args {
+                        self.visit_expr(a);
+                    }
+                    for kw in &inner.arguments.keywords {
+                        self.visit_expr(&kw.value);
+                    }
+                }
+                _ => self.visit_expr(arg),
+            }
+        }
     }
     impl<'a> Visitor<'a> for GenFinder<'a, '_> {
         fn visit_stmt(&mut self, stmt: &'a Stmt) {
@@ -3363,6 +3575,16 @@ pub(crate) fn body_has_mutating_generator<'a>(
                         self.found = true;
                         return;
                     }
+                }
+                Expr::Call(call) if is_eager_iterable_consumer(self.checker, self.scope, call) => {
+                    self.visit_expr(&call.func);
+                    for arg in &call.arguments.args {
+                        self.visit_eager_arg(arg);
+                    }
+                    for kw in &call.arguments.keywords {
+                        self.visit_eager_arg(&kw.value);
+                    }
+                    return;
                 }
                 Expr::Call(call)
                     if is_lazy_mutating_map_or_filter(self.checker, self.scope, call) =>
@@ -3401,24 +3623,12 @@ fn generator_expr_body_is_pure<'a>(
             if self.impure {
                 return;
             }
+            if expr_has_implicit_iter_or_control_effect(self.checker, self.scope, expr) {
+                self.impure = true;
+                return;
+            }
             match expr {
-                Expr::Named(_) | Expr::Await(_) | Expr::Yield(_) | Expr::YieldFrom(_) => {
-                    self.impure = true;
-                    return;
-                }
-                Expr::ListComp(c) if generators_may_mutate(&c.generators) => {
-                    self.impure = true;
-                    return;
-                }
-                Expr::SetComp(c) if generators_may_mutate(&c.generators) => {
-                    self.impure = true;
-                    return;
-                }
-                Expr::DictComp(c) if generators_may_mutate(&c.generators) => {
-                    self.impure = true;
-                    return;
-                }
-                Expr::Generator(c) if generators_may_mutate(&c.generators) => {
+                Expr::Named(_) => {
                     self.impure = true;
                     return;
                 }
@@ -3452,7 +3662,10 @@ fn generator_expr_body_is_pure<'a>(
         impure: false,
     };
     check.visit_expr(&gen_expr.elt);
-    for comp in &gen_expr.generators {
+    for (idx, comp) in gen_expr.generators.iter().enumerate() {
+        if idx > 0 {
+            check.visit_expr(&comp.iter);
+        }
         for cond in &comp.ifs {
             check.visit_expr(cond);
         }
@@ -3498,7 +3711,7 @@ fn expr_has_pipeline_effects<'a>(
         walrus_targets: &mut walrus_targets,
     };
     scan.visit_expr(expr);
-    alias_mutated || !walrus_targets.is_empty()
+    alias_mutated || walrus_targets.iter().any(|name| tracked.contains(name))
 }
 
 struct PipelineExprEffectScan<'a, 'b> {
@@ -3536,7 +3749,7 @@ impl<'a> Visitor<'a> for PipelineExprEffectScan<'a, '_> {
     }
 }
 
-fn comprehension_iter_may_mutate<'a>(
+pub(crate) fn comprehension_iter_may_mutate<'a>(
     checker: &Checker<'a>,
     scope: Option<ScopeId>,
     generators: &'a [ruff_python_ast::Comprehension],
@@ -3651,6 +3864,7 @@ fn is_directly_non_callable_value(
         | Expr::UnaryOp(_)
         | Expr::Compare(_) => true,
         Expr::Subscript(sub) => is_direct_frame_subscript(sub, frame_name),
+        Expr::Named(n) => is_directly_non_callable_value(checker, scope, &n.value, frame_name),
         Expr::Call(call) => is_non_callable_outer_call(checker, scope, call),
         _ => false,
     }
@@ -3742,14 +3956,40 @@ fn helper_method_takes_tracked_arg(
     arguments: &Arguments,
     is_tracked: impl Fn(&str) -> bool,
 ) -> bool {
-    if is_module_name(checker, &attr.value) || matches!(attr.attr.as_str(), "pipe" | "assign") {
+    if is_module_name(checker, &attr.value)
+        || matches!(attr.attr.as_str(), "pipe" | "assign")
+        || chain_root_name(&attr.value).is_some_and(&is_tracked)
+    {
         return false;
     }
     arguments
         .args
         .iter()
         .chain(arguments.keywords.iter().map(|kw| &kw.value))
-        .any(|arg| target_root_name(arg).is_some_and(&is_tracked))
+        .any(|arg| {
+            any_over_expr(
+                arg,
+                |e| matches!(e, Expr::Name(n) if is_tracked(n.id.as_str())),
+            )
+        })
+}
+
+fn chain_root_name(expr: &Expr) -> Option<&str> {
+    let mut cursor = expr;
+    loop {
+        match cursor {
+            Expr::Name(n) => return Some(n.id.as_str()),
+            Expr::Attribute(a) => cursor = &a.value,
+            Expr::Subscript(s) => cursor = &s.value,
+            Expr::Call(c) => {
+                let Expr::Attribute(a) = c.func.as_ref() else {
+                    return None;
+                };
+                cursor = &a.value;
+            }
+            _ => return None,
+        }
+    }
 }
 
 fn is_safe_pipeline_call<'a>(
@@ -3770,11 +4010,7 @@ fn is_safe_pipeline_call<'a>(
             }
             if is_direct_pandas_constructor_or_col(ctx.checker, &call.func) {
                 return !has_inplace_or_variadic_kwargs(&call.arguments)
-                    && !direct_pandas_call_consumes_unproven_iterable(
-                        ctx.checker,
-                        ctx.func_scope,
-                        call,
-                    );
+                    && !call_consumes_unproven_iterable(ctx.checker, ctx.func_scope, call);
             }
             is_safe_builtin_call(ctx.checker, ctx.func_scope, n, &call.arguments)
         }
@@ -3782,12 +4018,7 @@ fn is_safe_pipeline_call<'a>(
             if is_non_pandas_numpy_module(ctx.checker, &attr.value)
                 || has_inplace_or_variadic_kwargs(&call.arguments)
                 || helper_object_call_suspicious(ctx.checker, attr, &call.arguments)
-                || call_consumes_unproven_iterable(
-                    ctx.checker,
-                    ctx.func_scope,
-                    attr,
-                    &call.arguments,
-                )
+                || call_consumes_unproven_iterable(ctx.checker, ctx.func_scope, call)
                 || helper_method_takes_tracked_arg(ctx.checker, attr, &call.arguments, |name| {
                     tracked.contains(name)
                 })
@@ -3834,25 +4065,6 @@ fn is_safe_pipeline_call<'a>(
         }
         _ => false,
     }
-}
-
-fn direct_pandas_call_consumes_unproven_iterable<'a>(
-    checker: &Checker<'a>,
-    scope: Option<ScopeId>,
-    call: &'a ExprCall,
-) -> bool {
-    let check =
-        |arg: Option<&'a Expr>| arg.is_some_and(|e| !is_non_generator_iterable(checker, scope, e));
-    if is_pandas_function(checker, &call.func, "Series") {
-        return check(call.arguments.find_argument_value("data", 0))
-            || check(call.arguments.find_argument_value("index", 1));
-    }
-    if is_pandas_function(checker, &call.func, "DataFrame") {
-        return check(call.arguments.find_argument_value("data", 0))
-            || check(call.arguments.find_argument_value("index", 1))
-            || check(call.arguments.find_argument_value("columns", 2));
-    }
-    false
 }
 
 fn is_direct_pandas_constructor_or_col(checker: &Checker<'_>, func: &Expr) -> bool {
@@ -4110,8 +4322,14 @@ impl<'a> StepSummaryBuilder<'a> {
                 self.scan_unconditional_reads(checker, &u.operand, in_frame_context);
             }
             Expr::Compare(c) => {
+                // Identity comparisons (`pd.col("cost") is None`) never evaluate the deferred col.
+                let cmp_ctx = in_frame_context
+                    && !c
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, CmpOp::Is | CmpOp::IsNot));
                 for operand in c.operands.iter().take(2) {
-                    self.scan_unconditional_reads(checker, operand, in_frame_context);
+                    self.scan_unconditional_reads(checker, operand, cmp_ctx);
                 }
             }
             Expr::Attribute(a) => {
@@ -4203,7 +4421,17 @@ impl<'a> StepSummaryBuilder<'a> {
         if target_is_frame && chain_modifies_temp_columns(&sub.value, "") {
             self.with_frame_chain(|this, chain_added| {
                 this.scan_frame_chain_expr(checker, &sub.value, chain_added);
-                this.scan_unconditional_reads(checker, &sub.slice, true);
+                if matches!(
+                    sub.value.as_ref(),
+                    Expr::Attribute(attr) if attr.attr.as_str() == "loc"
+                ) && let Expr::Tuple(tuple) = sub.slice.as_ref()
+                    && let [rows, cols] = tuple.elts.as_slice()
+                {
+                    this.scan_unconditional_reads(checker, rows, true);
+                    this.scan_unconditional_reads(checker, cols, true);
+                } else {
+                    this.scan_unconditional_reads(checker, &sub.slice, true);
+                }
             });
             return;
         }
@@ -4805,7 +5033,7 @@ fn is_safe_step_helper_call<'a>(
             if is_non_pandas_numpy_module(checker, &attr.value)
                 || has_inplace_or_variadic_kwargs(&call.arguments)
                 || helper_object_call_suspicious(checker, attr, &call.arguments)
-                || call_consumes_unproven_iterable(checker, scope, attr, &call.arguments)
+                || call_consumes_unproven_iterable(checker, scope, call)
                 || helper_method_takes_tracked_arg(checker, attr, &call.arguments, is_tracked)
             {
                 return false;
@@ -4831,7 +5059,7 @@ fn is_safe_step_helper_call<'a>(
         Expr::Name(n) => {
             if is_direct_pandas_constructor_or_col(checker, &call.func) {
                 return !has_inplace_or_variadic_kwargs(&call.arguments)
-                    && !direct_pandas_call_consumes_unproven_iterable(checker, scope, call);
+                    && !call_consumes_unproven_iterable(checker, scope, call);
             }
             is_safe_builtin_call(checker, scope, n, &call.arguments)
         }

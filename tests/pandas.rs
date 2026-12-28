@@ -7667,6 +7667,67 @@ def p(df: pd.DataFrame):
     return df.pipe(filter_loc_slice).pipe(join)
 ",
         ),
+    ] {
+        assert_eq!(
+            check(rule, src).len(),
+            1,
+            "expected 1 hit for {rule}:\n{src}"
+        );
+    }
+}
+
+#[test]
+fn step_order_series_and_chained_loc_positives() {
+    for (rule, src) in [
+        (
+            "step-joins-existing-column",
+            "\
+from pandas import Series
+import pandas as pd
+
+def add(df: pd.DataFrame) -> pd.DataFrame:
+    return df.assign(cost=1)
+
+def join_scalar(df: pd.DataFrame) -> pd.DataFrame:
+    return df.join(Series(1, index=df.index, name=\"cost\"))
+
+def p(df: pd.DataFrame):
+    return df.pipe(add).pipe(join_scalar)
+",
+        ),
+        (
+            "step-joins-existing-column",
+            "\
+import pandas as pd
+
+def add(df: pd.DataFrame) -> pd.DataFrame:
+    return df.assign(cost=1)
+
+def join_expr(df: pd.DataFrame) -> pd.DataFrame:
+    return df.join(pd.Series(df[\"a\"] * 2, name=\"cost\"))
+
+def p(df: pd.DataFrame):
+    df = add(df)
+    out = df.assign(x=(tag := 1))
+    return join_expr(out)
+",
+        ),
+        (
+            "step-reads-later-column",
+            "\
+import pandas as pd
+
+def read_chain_loc_tuple(df: pd.DataFrame, other: pd.DataFrame) -> pd.DataFrame:
+    df = df[df[\"a\"].isin(other[\"id\"])]
+    return df.assign(a=1).loc[pd.col(\"cost\") > 0, :]
+
+def join(df: pd.DataFrame) -> pd.DataFrame:
+    return df.join(pd.DataFrame({\"cost\": [2]}, index=df.index))
+
+def p(df: pd.DataFrame, other: pd.DataFrame):
+    return df.pipe(read_chain_loc_tuple, other).pipe(join)
+",
+        ),
         (
             "step-reads-later-column",
             "\
@@ -7930,6 +7991,32 @@ def p_gen_loc_cb(df: pd.DataFrame, cb) -> pd.DataFrame:
     df = add_cost_ip(df)
     _ = [*g]
     return join_cost(df)
+
+def p_df_dict_gen(df: pd.DataFrame, g) -> pd.DataFrame:
+    df = add_cost(df)
+    _ = pd.DataFrame({\"n\": g})
+    return join_cost(df)
+
+def p_df_list_gen(df: pd.DataFrame, g) -> pd.DataFrame:
+    df = add_cost(df)
+    _ = pd.DataFrame([g])
+    return join_cost(df)
+
+def p_helper_list_wrapped(df: pd.DataFrame, helper) -> pd.DataFrame:
+    df = add_cost(df)
+    helper.join([df])
+    return join_cost(df)
+
+def p_helper_shallow_copy(df: pd.DataFrame, helper) -> pd.DataFrame:
+    df = add_cost(df)
+    helper.merge(df.copy(deep=False))
+    return join_cost(df)
+
+def p_inner_gen_iter(df: pd.DataFrame) -> pd.DataFrame:
+    g = (b for _ in [1] for b in [df.pop(\"cost\")])
+    df = add_cost_ip(df)
+    _ = pd.DataFrame([g])
+    return join_cost(df)
 ";
     assert!(
         check("step-joins-existing-column", clean).is_empty(),
@@ -7976,7 +8063,7 @@ def step_loc_after_assign(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 def step_fstr_and_list_col(df: pd.DataFrame) -> pd.DataFrame:
-    return df.assign(text=f\"{pd.col('cost')}\", note=[pd.col(\"cost\")])
+    return df.assign(text=f\"{pd.col('cost')}\", note=[pd.col(\"cost\")], is_none=pd.col(\"cost\") is None)
 
 def step_join_then_read(df: pd.DataFrame, r: pd.DataFrame) -> pd.DataFrame:
     df = df.join(r)
