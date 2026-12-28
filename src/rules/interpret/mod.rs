@@ -2,6 +2,7 @@ pub mod blackbox_background_from_test;
 pub mod ebm_invalid_interactions;
 pub mod ebm_invalid_monotonize_args;
 pub mod ebm_monotonize_with_interactions;
+pub mod ebm_unseeded_random_state;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -13,6 +14,7 @@ pub const RULES: &[&RuleMeta] = &[
     &ebm_invalid_interactions::RULE,
     &ebm_invalid_monotonize_args::RULE,
     &ebm_monotonize_with_interactions::RULE,
+    &ebm_unseeded_random_state::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -41,6 +43,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
         Some("ExplainableBoostingClassifier" | "ExplainableBoostingRegressor") => {
             ebm_invalid_interactions::check(checker, call);
+            ebm_unseeded_random_state::check(checker, call);
         }
         _ => {}
     }

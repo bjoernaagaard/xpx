@@ -128,3 +128,24 @@ def cases(X_train, y_train, **kwargs):
     assert!(fixed.contains("e3 = ExplainableBoostingRegressor(interactions=0)"));
     assert!(check("ebm-monotonize-with-interactions", &fixed).is_empty());
 }
+
+#[test]
+fn ebm_unseeded_random_state_removes_none_and_ignores_dp_ebms() {
+    let source = r"from interpret.glassbox import ExplainableBoostingClassifier, ExplainableBoostingRegressor
+from interpret.privacy import DPExplainableBoostingClassifier
+
+a = ExplainableBoostingClassifier(random_state=None)
+b = ExplainableBoostingRegressor(interactions=0, random_state=None)
+ok1 = ExplainableBoostingRegressor(random_state=0)
+ok2 = ExplainableBoostingClassifier()
+ok3 = DPExplainableBoostingClassifier(random_state=None)
+";
+    let diags = check("ebm-unseeded-random-state", source);
+    assert_eq!(diags.len(), 2);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 2);
+    assert!(fixed.contains("a = ExplainableBoostingClassifier()"));
+    assert!(fixed.contains("b = ExplainableBoostingRegressor(interactions=0)"));
+    assert!(check("ebm-unseeded-random-state", &fixed).is_empty());
+}
