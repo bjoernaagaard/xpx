@@ -1,6 +1,7 @@
 pub mod ale_non_fixed_binning;
 pub mod deprecated_get_feature_types;
 pub mod deprecated_greedy_binning;
+pub mod feature_effect_uncentered_plot;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -11,6 +12,7 @@ pub const RULES: &[&RuleMeta] = &[
     &ale_non_fixed_binning::RULE,
     &deprecated_get_feature_types::RULE,
     &deprecated_greedy_binning::RULE,
+    &feature_effect_uncentered_plot::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -27,10 +29,12 @@ pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     deprecated_greedy_binning::check(checker, call);
 
-    if let Expr::Attribute(attr) = call.func.as_ref()
-        && attr.attr.as_str() == "fit"
-    {
-        ale_non_fixed_binning::check(checker, call, attr);
+    if let Expr::Attribute(attr) = call.func.as_ref() {
+        match attr.attr.as_str() {
+            "fit" => ale_non_fixed_binning::check(checker, call, attr),
+            "plot" => feature_effect_uncentered_plot::check(checker, call, attr),
+            _ => {}
+        }
     }
 
     if effector_member(checker, &call.func) == Some("get_feature_types") {

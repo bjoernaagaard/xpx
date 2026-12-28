@@ -107,3 +107,31 @@ rhale.fit("wind", binning_method=Agglomerative())
     assert!(fixed.contains(r#"rhale.fit("all", binning_method="agglomerative")"#));
     assert_eq!(check("deprecated-greedy-binning", &fixed).len(), 2);
 }
+
+#[test]
+fn feature_effect_uncentered_plot_detects_and_fixes_centering_false() {
+    let source = r#"import effector
+from effector import ALE, FeatureEffect
+
+fe = FeatureEffect(X_val, model.predict)
+fe.plot("wind", centering=False, show_plot=False)
+effector.FeatureEffect(X_val, model.predict).plot("wind", centering=False)
+
+# Negative cases
+fe.plot("wind", centering="zero_integral", show_plot=False)
+fe.plot("wind", centering="zero_start")
+fe.plot("wind", centering=True)
+ale = ALE(X_val, model.predict)
+ale.plot("wind", centering=False)
+"#;
+    let diags = check("feature-effect-uncentered-plot", source);
+    assert_eq!(diags.len(), 2);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 2);
+    assert!(fixed.contains(r#"fe.plot("wind", centering="zero_integral", show_plot=False)"#));
+    assert!(fixed.contains(
+        r#"effector.FeatureEffect(X_val, model.predict).plot("wind", centering="zero_integral")"#
+    ));
+    assert!(check("feature-effect-uncentered-plot", &fixed).is_empty());
+}
