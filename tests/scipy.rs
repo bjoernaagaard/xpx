@@ -563,3 +563,296 @@ scipy.e += 1
         ["integrate.trapz", "integrate.simps", "scipy.e"]
     );
 }
+
+fn deprecated_names(source: &str) -> Vec<Diagnostic> {
+    let rules = RuleSet::from_selectors(&["scipy/deprecated-in-scipy".into()], &[])
+        .expect("deprecated-in-scipy must be registered");
+    let result = xpx::check_source(source, Path::new("sample.py"), &rules);
+    assert!(result.syntax_error.is_none(), "{source}");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.severity == Severity::Warning)
+    );
+    result.diagnostics
+}
+
+fn marked_deprecated(source: &str) -> Vec<&str> {
+    deprecated_names(source)
+        .iter()
+        .map(|d| &source[d.range])
+        .collect()
+}
+
+#[test]
+fn deprecated_in_scipy_example() {
+    let before = "
+import scipy
+from scipy.ndimage.filters import gaussian_filter
+from scipy.stats.stats import pearsonr
+smooth = scipy.sparse.linalg.isolve.cg(A, b)
+cell = scipy.spatial.tsearch(tri, points)
+D = scipy.spatial.distance_matrix(X, Y)
+";
+    let after = "
+import scipy
+from scipy.ndimage import gaussian_filter
+from scipy.stats import pearsonr
+smooth = scipy.sparse.linalg.cg(A, b)
+cell = tri.find_simplex(points)
+D = scipy.spatial.distance_matrix(X, Y)
+";
+    let diagnostics = deprecated_names(before);
+    assert_eq!(
+        marked_deprecated(before),
+        [
+            "scipy.ndimage.filters",
+            "scipy.stats.stats",
+            "scipy.sparse.linalg.isolve.cg",
+            "scipy.spatial.tsearch(tri, points)",
+            "scipy.spatial.distance_matrix",
+        ]
+    );
+    assert_eq!(
+        diagnostics[2].message,
+        "scipy.sparse.linalg.isolve is a private module that SciPy deprecated, and \
+         scipy.sparse.linalg.isolve.cg warns with DeprecationWarning on SciPy 1.18.1. Write \
+         scipy.sparse.linalg.cg, which is the same object."
+    );
+    // cdist takes other arguments, so the last line has no fix.
+    let (fixed, count) = apply_fixes(before, &diagnostics, false);
+    assert_eq!((fixed.as_str(), count), (after, 4));
+    assert_eq!(marked_deprecated(after), ["scipy.spatial.distance_matrix"]);
+}
+
+#[test]
+fn deprecated_in_scipy_rewrites_and_applicability() {
+    let imports = "
+import scipy as sp
+from scipy import cluster, spatial, stats as st
+";
+    for (before, after, safety) in [
+        ("sp.constants.codata.unit", "sp.constants.unit", Safe),
+        ("st.stats.pearsonr(x, y)", "st.pearsonr(x, y)", Safe),
+        ("(st.stats).pearsonr(x, y)", "(st).pearsonr(x, y)", Safe),
+        (
+            "sp.stats.mstats_basic.argstoarray",
+            "sp.stats.mstats.argstoarray",
+            Safe,
+        ),
+        // The public module of SciPy 1.7 lacks this name.
+        ("spatial.qhull.QhullError", "spatial.QhullError", Unsafe),
+        (
+            "from scipy.spatial.qhull import Delaunay as D, QhullError",
+            "from scipy.spatial import Delaunay as D, QhullError",
+            Unsafe,
+        ),
+        // The public module of SciPy 1.8 held another function of this name.
+        ("sp.special.specfun.lqmn", "sp.special.lqmn", Unsafe),
+        ("sp.special.basic.lqmn", "sp.special.lqmn", Safe),
+        (
+            "from scipy.stats.stats import (\n    pearsonr as r,  # keep\n    spearmanr,\n)",
+            "from scipy.stats import (\n    pearsonr as r,  # keep\n    spearmanr,\n)",
+            Safe,
+        ),
+        (
+            "from scipy.stats.mstats_extras import hdquantiles",
+            "from scipy.stats.mstats import hdquantiles",
+            Safe,
+        ),
+        (
+            "import scipy.io.arff.arffread",
+            "import scipy.io.arff",
+            Unsafe,
+        ),
+        (
+            "import os, scipy.stats.mstats_basic as ms",
+            "import os, scipy.stats.mstats as ms",
+            Unsafe,
+        ),
+        ("cluster.vq.py_vq(x, y)", "cluster.vq.vq(x, y)", Unsafe),
+        (
+            "from scipy.cluster.vq import kmeans, py_vq",
+            "from scipy.cluster.vq import kmeans, vq as py_vq",
+            Unsafe,
+        ),
+        (
+            "from scipy.cluster.vq import py_vq as q",
+            "from scipy.cluster.vq import vq as q",
+            Unsafe,
+        ),
+        (
+            "spatial.tsearch(Delaunay(p), (a, b))",
+            "Delaunay(p).find_simplex((a, b))",
+            Safe,
+        ),
+        (
+            "def f():\n    spatial.tsearch(h['t'], (yield))",
+            "def f():\n    h['t'].find_simplex((yield))",
+            Safe,
+        ),
+        (
+            "spatial.tsearch(\n    holder\n    .tri,\n    xi,\n)",
+            "(holder\n    .tri).find_simplex(xi)",
+            Safe,
+        ),
+    ] {
+        let source = format!("{imports}{before}");
+        let diagnostics = deprecated_names(&source);
+        assert_eq!(diagnostics.len(), 1, "{before}");
+        assert_eq!(
+            diagnostics[0]
+                .fix
+                .as_ref()
+                .map(xpx::diagnostics::Fix::applicability),
+            Some(safety),
+            "{before}"
+        );
+        let (output, count) = apply_fixes(&source, &diagnostics, true);
+        assert_eq!(count, 1, "{before}");
+        assert_eq!(output, format!("{imports}{after}"));
+        assert!(deprecated_names(&output).is_empty(), "{output}");
+    }
+}
+
+#[test]
+fn deprecated_in_scipy_manual_cases() {
+    let imports = "
+import scipy
+from scipy import interpolate, spatial
+";
+    for (line, marked, message) in [
+        ("import scipy.odr as o", "scipy.odr", "odrpack"),
+        ("import scipy.odr.models", "scipy.odr.models", "odrpack"),
+        ("from scipy.odr import *", "scipy.odr", "odrpack"),
+        ("from scipy import odr", "odr", "odrpack"),
+        ("scipy.odr.Model(f)", "scipy.odr", "odrpack"),
+        (
+            "from scipy.linalg import basic as b",
+            "basic",
+            "The public names are in scipy.linalg.",
+        ),
+        (
+            "from scipy.stats import mstats_extras",
+            "mstats_extras",
+            "scipy.stats.mstats_extras is a private module",
+        ),
+        (
+            "from scipy.linalg.basic import *",
+            "scipy.linalg.basic",
+            "raises ImportError on SciPy 1.18.1. Import from scipy.linalg.",
+        ),
+        (
+            "from scipy.linalg.basic import solve, py",
+            "scipy.linalg.basic",
+            "raises ImportError",
+        ),
+        (
+            "from scipy.sparse.linalg.isolve.iterative import cg",
+            "scipy.sparse.linalg.isolve.iterative",
+            "Import from scipy.sparse.linalg.",
+        ),
+        (
+            "scipy.stats.mvn.mvnun(a)",
+            "scipy.stats.mvn.mvnun",
+            "raises AttributeError on SciPy 1.18.1. Import the public names from scipy.stats.",
+        ),
+        (
+            "(scipy.stats  # why\n .stats.pearsonr)",
+            "scipy.stats  # why\n .stats.pearsonr",
+            "which is the same object",
+        ),
+        (
+            "spatial.tsearch(tri, xi=p)",
+            "spatial.tsearch(tri, xi=p)",
+            "Write tri.find_simplex(xi)",
+        ),
+        (
+            "spatial.tsearch(tri, *p)",
+            "spatial.tsearch(tri, *p)",
+            "Write tri.find_simplex(xi)",
+        ),
+        (
+            "spatial.tsearch(a or b, p)",
+            "spatial.tsearch(a or b, p)",
+            "Write tri.find_simplex(xi)",
+        ),
+        (
+            "from scipy.spatial import tsearch",
+            "tsearch",
+            "warns with DeprecationWarning when called. Write tri.find_simplex(xi)",
+        ),
+        (
+            "f = spatial.minkowski_distance",
+            "spatial.minkowski_distance",
+            "metric=\"minkowski\"",
+        ),
+        (
+            "from scipy.spatial import minkowski_distance_p as m",
+            "minkowski_distance_p",
+            "raised to the power p",
+        ),
+        (
+            "interpolate.lagrange(x, y)",
+            "interpolate.lagrange",
+            "BarycentricInterpolator",
+        ),
+        (
+            "from scipy.interpolate import pade",
+            "pade",
+            "scipy.interpolate.pade is deprecated since SciPy 1.18.0",
+        ),
+        (
+            "interpolate.approximate_taylor_polynomial(f, 0, 3, 1)",
+            "interpolate.approximate_taylor_polynomial",
+            "FFT of f",
+        ),
+    ] {
+        let source = format!("{imports}{line}");
+        let diagnostics = deprecated_names(&source);
+        assert_eq!(marked_deprecated(&source), [marked]);
+        assert!(diagnostics[0].fix.is_none(), "{line}");
+        assert!(
+            diagnostics[0].message.contains(message),
+            "{line}: {}",
+            diagnostics[0].message
+        );
+    }
+}
+
+#[test]
+fn deprecated_in_scipy_skips_compat_code_and_lookalikes() {
+    let source = "
+import scipy
+import other as sp
+from scipy import spatial, stats
+from .scipy.stats.stats import pearsonr
+from .scipy import odr
+from scipy.stats import mstats, pearsonr
+try:
+    from scipy.ndimage import gaussian_filter
+except ImportError:
+    from scipy.ndimage.filters import gaussian_filter
+if scipy.__version__ < '1.8':
+    import scipy.stats.stats
+    r = scipy.stats.stats.pearsonr
+def shadowed(stats, spatial):
+    return stats.stats.pearsonr(x, y), spatial.tsearch(tri, p)
+sp.stats.stats.pearsonr
+scipy.stats.stats.pearsonr = fake
+del scipy.stats.stats.pearsonr
+scipy.odr = fake
+f = spatial.tsearch
+m = scipy.stats.stats
+stats.mstats.argstoarray(x)
+spatial.distance.cdist(x, y)
+scipy.cluster.vq.vq(x, y)
+model.tsearch(tri, p)
+";
+    assert!(
+        deprecated_names(source).is_empty(),
+        "{:?}",
+        marked_deprecated(source)
+    );
+}

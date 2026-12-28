@@ -1,4 +1,6 @@
+mod deprecated_in_scipy;
 mod numpy_reexports;
+mod private_modules;
 mod removed_in_scipy;
 mod removed_keyword;
 mod removed_members;
@@ -13,7 +15,11 @@ use crate::checker::Checker;
 use crate::edits::ensure_import;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&removed_in_scipy::RULE, &removed_keyword::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &deprecated_in_scipy::RULE,
+    &removed_in_scipy::RULE,
+    &removed_keyword::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -22,6 +28,9 @@ pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if checker.is_rule_enabled(&deprecated_in_scipy::RULE) {
+        deprecated_in_scipy::check_import(checker, stmt);
+    }
     if checker.is_rule_enabled(&removed_in_scipy::RULE) {
         removed_in_scipy::check_import(checker, stmt);
     }
@@ -32,6 +41,9 @@ pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&deprecated_in_scipy::RULE) {
+        deprecated_in_scipy::check_tsearch(checker, call);
+    }
     if checker.is_rule_enabled(&removed_keyword::RULE) {
         removed_keyword::check(checker, call);
     }
@@ -39,6 +51,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 
 #[inline]
 pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
+    if checker.is_rule_enabled(&deprecated_in_scipy::RULE) {
+        deprecated_in_scipy::check(checker, attr);
+    }
     if checker.is_rule_enabled(&removed_in_scipy::RULE) {
         removed_in_scipy::check(checker, attr);
     }
