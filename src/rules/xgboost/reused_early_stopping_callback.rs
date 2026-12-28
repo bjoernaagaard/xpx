@@ -1,8 +1,9 @@
-use ruff_diagnostics::{Edit, Fix};
+use ruff_diagnostics::{Edit, Fix, IsolationLevel};
 use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::IMPORT_ALIAS_ISOLATION_GROUP;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -48,6 +49,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                     checker.slice(ctor).into(),
                     item.range(),
                 ))
+                // A concurrent import rename cannot update the newly copied constructor.
+                .isolate(IsolationLevel::Group(IMPORT_ALIAS_ISOLATION_GROUP))
             });
         checker.report_full(&RULE, RULE.severity, item.range(), MESSAGE, fix);
     }

@@ -1,5 +1,6 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{ArgOrKeyword, Expr, ExprCall};
+use ruff_python_semantic::BindingKind;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -54,14 +55,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         {
             continue;
         }
-        let edit = train.as_name_expr().and_then(|_| {
-            let name = checker.slice(train);
-            if let Some(kw) = reference {
-                Some(Edit::range_replacement(name.to_owned(), kw.value.range()))
-            } else {
-                super::append_option(checker, ctor, &format!("ref={name}"))
-            }
-        });
+        let edit = reference_edit(checker, train, ctor);
         checker.report_full(
             &RULE,
             RULE.severity,
@@ -112,4 +106,31 @@ fn distinct_matrices<'a>(checker: &Checker<'a>, train: &'a Expr, reference: &'a 
     matches!((train, reference), (Expr::Name(a), Expr::Name(b)) if a.id != b.id)
         && checker.all_assignments_match(train, |value| matrix(checker, value))
         && checker.all_assignments_match(reference, |value| matrix(checker, value))
+}
+
+// A named evaluation matrix can be constructed before entering the scope of
+// the train call. Only copy a stable local whose definition is already complete.
+fn reference_edit(checker: &Checker<'_>, train: &Expr, ctor: &ExprCall) -> Option<Edit> {
+    let name = train.as_name_expr()?;
+    let semantic = checker.semantic();
+    let id = semantic.only_binding(name)?;
+    let binding = semantic.binding(id);
+    if binding.scope != semantic.scope_id
+        || semantic.scopes[binding.scope].get(&name.id) != Some(id)
+        || semantic.rebinding_scopes(id).is_some()
+        || (binding.scope.is_global() && name.id.starts_with('_'))
+    {
+        return None;
+    }
+    match binding.kind {
+        BindingKind::Argument if binding.end() < ctor.start() => {}
+        BindingKind::Assignment if binding.statement(semantic)?.end() < ctor.start() => {}
+        _ => return None,
+    }
+    let text = checker.slice(train);
+    if let Some(kw) = ctor.arguments.find_keyword("ref") {
+        Some(Edit::range_replacement(text.to_owned(), kw.value.range()))
+    } else {
+        super::append_option(checker, ctor, &format!("ref={text}"))
+    }
 }

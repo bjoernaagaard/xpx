@@ -143,6 +143,9 @@ else:
     x.train({"tree_method":"gpu_hist"}, data)
 def f(x):
     x.train({"tree_method":"gpu_hist"}, data)
+if x.__version__ < "3.1":
+    def build():
+        return x.XGBClassifier(tree_method="gpu_hist")
 "#;
     let rules = xgboost_rules("xgboost/removed-gpu-hist");
     let path = Path::new("gpu.py");
@@ -164,4 +167,43 @@ def f(x):
             .syntax_error
             .is_none()
     );
+}
+
+#[test]
+fn quantile_fixes_never_copy_an_import_or_a_later_binding() {
+    let source = "from xgboost import QuantileDMatrix as Q, train
+from models import training as data
+train({}, data, evals=[(Q(X), 'v')])
+valid = Q(X)
+scores = [train({}, batch, evals=[(valid, 'v')]) for batch in batches]
+other = Q(X)
+run = lambda batch: train({}, batch, evals=[(other, 'v')])
+";
+    let rules = xgboost_rules("xgboost/quantile-eval-without-train-ref");
+    let result = xpx::check_source(source, Path::new("matrix.py"), &rules);
+    assert_eq!(result.diagnostics.len(), 3);
+    assert_eq!(apply_fixes(source, &result.diagnostics, true).1, 0);
+}
+
+#[test]
+fn callback_copy_is_isolated_from_import_renames() {
+    let source = "from xgboost.callback import EarlyStopping as Stop
+import xgboost as xgb
+cb = Stop(2)
+for p in grid:
+    xgb.train(p, data, callbacks=[cb])
+";
+    let rules = RuleSet::from_selectors(
+        &[
+            "xgboost/reused-early-stopping-callback".into(),
+            "python/import-alias".into(),
+        ],
+        &[],
+    )
+    .expect("valid selectors");
+    let result = xpx::check_source(source, Path::new("loop.py"), &rules);
+    assert_eq!(result.diagnostics.len(), 2);
+    let (fixed, count) = apply_fixes(source, &result.diagnostics, true);
+    assert_eq!(count, 1);
+    assert!(fixed.contains("cb = EarlyStopping(2)") && fixed.contains("callbacks=[cb]"));
 }

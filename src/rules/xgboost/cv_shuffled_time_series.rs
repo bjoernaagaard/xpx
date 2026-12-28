@@ -29,7 +29,7 @@ pub fn check(checker: &mut Checker<'_>) {
         };
         let path = import.qualified_name().segments();
         match path {
-            ["sklearn" | "sklego" | "skfolio", ..] if !time_series => {
+            ["sklearn" | "sklego" | "skfolio" | "mlxtend", ..] if !time_series => {
                 time_series = path.last().is_some_and(|s| splitter(s))
                     || binding.references().any(|id| {
                         let reference = semantic.reference(id);
@@ -91,7 +91,7 @@ fn splitter(name: &str) -> bool {
 fn check_cv(checker: &mut Checker<'_>, call: &ExprCall) {
     let args = &call.arguments;
     if args.iter_source_order().any(ArgOrKeyword::is_variadic)
-        || args.find_argument_value("folds", 4).is_some()
+        || args.find_argument_value("folds", 5).is_some()
     {
         return;
     }

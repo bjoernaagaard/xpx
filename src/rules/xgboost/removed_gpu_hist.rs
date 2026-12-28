@@ -91,26 +91,22 @@ fn version_operand(expr: &Expr) -> &Expr {
 }
 
 fn legacy_branch(checker: &Checker<'_>, call: &ExprCall) -> bool {
-    checker
-        .semantic()
-        .current_statements()
-        .take_while(|stmt| !stmt.is_function_def_stmt())
-        .any(|stmt| {
-            let Stmt::If(branch) = stmt else {
-                return false;
-            };
-            let Some(test) = branch.test.as_compare_expr() else {
-                return false;
-            };
-            let [lhs, rhs] = test.operands.as_ref() else {
-                return false;
-            };
-            test.ops.as_ref() == [CmpOp::Lt]
-                && super::is_xgboost_symbol(checker, version_operand(lhs), "__version__")
-                && (literal(version_operand(rhs), "3.1") || literal(version_operand(rhs), "3.1.0"))
-                && branch
-                    .body
-                    .iter()
-                    .any(|s| s.range().contains_range(call.range()))
-        })
+    checker.semantic().current_statements().any(|stmt| {
+        let Stmt::If(branch) = stmt else {
+            return false;
+        };
+        let Some(test) = branch.test.as_compare_expr() else {
+            return false;
+        };
+        let [lhs, rhs] = test.operands.as_ref() else {
+            return false;
+        };
+        test.ops.as_ref() == [CmpOp::Lt]
+            && super::is_xgboost_symbol(checker, version_operand(lhs), "__version__")
+            && (literal(version_operand(rhs), "3.1") || literal(version_operand(rhs), "3.1.0"))
+            && branch
+                .body
+                .iter()
+                .any(|s| s.range().contains_range(call.range()))
+    })
 }
