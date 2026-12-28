@@ -4,6 +4,7 @@ pub mod dtw_mismatched_constraint;
 pub mod imputer_constant_missing_value;
 pub mod kmeans_metric_params_mismatch;
 pub mod kmeans_unseeded_random_state;
+pub mod scaler_inverse_per_timeseries;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -17,6 +18,7 @@ pub const RULES: &[&RuleMeta] = &[
     &imputer_constant_missing_value::RULE,
     &kmeans_metric_params_mismatch::RULE,
     &kmeans_unseeded_random_state::RULE,
+    &scaler_inverse_per_timeseries::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -31,6 +33,12 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if let Expr::Attribute(attr) = call.func.as_ref()
+        && attr.attr.as_str() == "inverse_transform"
+    {
+        scaler_inverse_per_timeseries::check(checker, call, &attr.value);
+        return;
+    }
     let Some(name) = imported_name(checker, &call.func) else {
         return;
     };

@@ -178,3 +178,29 @@ Shape(random_state=None)
         );
     }
 }
+
+#[test]
+fn scaler_inverse_per_timeseries() {
+    let source = r"from tslearn.preprocessing import TimeSeriesScalerMeanVariance, TimeSeriesScalerMinMax as MM
+scaler = TimeSeriesScalerMeanVariance().fit(X_train)
+restored = scaler.inverse_transform(scaled)
+MM(per_timeseries=True).fit(X).inverse_transform(y)
+mm = MM()
+mm.inverse_transform(y)
+MM(**kwargs).fit(X).inverse_transform(y)
+MM(per_timeseries=flag).inverse_transform(y)
+other = MM()
+other = unknown()
+other.inverse_transform(y)
+";
+    let fixed = source
+        .replace("MeanVariance()", "MeanVariance(per_timeseries=False)")
+        .replace("per_timeseries=True", "per_timeseries=False")
+        .replace("mm = MM()", "mm = MM(per_timeseries=False)");
+    check(
+        "tslearn/scaler-inverse-per-timeseries",
+        source,
+        &[3, 4, 6],
+        &fixed,
+    );
+}
