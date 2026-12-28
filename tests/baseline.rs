@@ -365,6 +365,29 @@ fn edited_import_and_sibling_reference_activate_unchanged_lines() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn citation_link_selects_the_rule_and_its_suppressions_at_each_revision() {
+    let p = Project::new("citation-link");
+    p.write(
+        "xpx.toml",
+        "[references]\ncitation-paths = ['selected.py']\n",
+    );
+    for name in ["a.py", "b.py"] {
+        p.write(
+            name,
+            "# Smith (2020)\npass  # xpx: ignore[python/citation-outside-references]\n",
+        );
+    }
+    let link = p.0.join("selected.py");
+    std::os::unix::fs::symlink("a.py", &link).expect("old link");
+    p.commit();
+    fs::remove_file(&link).expect("remove link");
+    std::os::unix::fs::symlink("b.py", link).expect("new link");
+    let out = p.run(&["--since", "HEAD", "a.py", "b.py"], 1);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("2 new, 0 unchanged, 2 resolved"));
+}
+
 #[test]
 fn notebooks_compare_cell_source_and_keep_cell_locations() {
     let p = Project::new("cells");

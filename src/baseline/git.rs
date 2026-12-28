@@ -1,5 +1,6 @@
 //! Read a commit without checking it out. Git supplies rename pairs and the
 //! tracked inventory, while normal xpx discovery supplies working-tree targets.
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -9,7 +10,7 @@ use rustc_hash::FxHashMap;
 
 use super::{Checked, Counts, Targets, absolute, fingerprints, relative, scopes};
 use crate::CheckOptions;
-use crate::config::ReferencesConfig;
+use crate::config::{Config, ReferencesConfig};
 use crate::references::ReferenceExtractFlags;
 
 fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
@@ -80,11 +81,20 @@ fn converted_paths(root: &Path, revision: Option<&str>) -> Result<BTreeSet<Strin
         .collect())
 }
 
+// Retain the config index for citation checks as well as both path forms.
+struct Selection {
+    index: usize,
+    resolved: PathBuf,
+    spelling: PathBuf,
+}
+
 pub(super) struct Revision {
     commit: String,
     tracked: BTreeSet<String>,
-    links: BTreeSet<PathBuf>,
-    name_roots: Vec<PathBuf>,
+    links: BTreeMap<PathBuf, OnceCell<PathBuf>>,
+    name_roots: Vec<Selection>,
+    citations: Vec<Selection>,
+    added: BTreeSet<PathBuf>,
     changed: BTreeSet<String>,
     converted: BTreeSet<String>,
     renamed: BTreeMap<String, String>,
@@ -113,7 +123,7 @@ impl Revision {
         // Decode paths individually. Unrelated non-UTF-8 names must not
         // invalidate the inventory or desynchronize rename fields.
         let mut tracked = BTreeSet::new();
-        let mut links = BTreeSet::new();
+        let mut links = BTreeMap::new();
         for entry in tree.split(|&b| b == 0) {
             let Some((mode, path)) = std::str::from_utf8(entry)
                 .ok()
@@ -124,7 +134,7 @@ impl Revision {
             if mode.starts_with("100") {
                 tracked.insert(path.to_owned());
             } else if mode.starts_with("120000") {
-                links.insert(root.join(path));
+                links.insert(root.join(path), OnceCell::new());
             }
         }
         let diff = git(
@@ -145,10 +155,9 @@ impl Revision {
         let mut changed = BTreeSet::new();
         let mut renamed = BTreeMap::new();
         let mut moved = BTreeSet::new();
-        let mut added = false;
+        let mut added = BTreeSet::new();
         let mut deleted = false;
         while let Some(status) = fields.next() {
-            added |= status[0] == b'A';
             deleted |= status[0] == b'D';
             let from = std::str::from_utf8(fields.next().context("missing path in git diff")?);
             if matches!(status[0], b'R' | b'C') {
@@ -166,6 +175,8 @@ impl Revision {
             {
                 if status[0] == b'R' {
                     moved.insert(from.to_owned());
+                } else if status[0] == b'A' {
+                    added.insert(PathBuf::from(from));
                 }
                 changed.insert(from.to_owned());
             }
@@ -195,12 +206,14 @@ impl Revision {
             tracked,
             links,
             name_roots: Vec::new(),
+            citations: Vec::new(),
+            added,
             changed,
             converted,
             renamed,
             moved,
         };
-        if added && deleted {
+        if !revision.added.is_empty() && deleted {
             revision.recover_staged_moves(root)?;
         }
         Ok(revision)
@@ -286,6 +299,9 @@ impl Revision {
             prior.config = options.config.with_fresh_references();
             self.seed_references(targets, &prior)?;
         }
+        let config = &options.config;
+        self.citations =
+            self.selections(&targets.root, config, &config.references().citation_paths)?;
         let mut counts = Counts::new();
         let mut consumed = BTreeSet::new();
         for file in checked {
@@ -304,7 +320,7 @@ impl Revision {
             // multiset. No subprocess or second check is needed for that file.
             if old == path
                 && !self.changed.contains(path)
-                && !(cross_file && self.names_changed(targets, file, options)?)
+                && !self.context_changed(targets, file, config, cross_file)?
             {
                 for entry in &file.entries {
                     *counts.entry(entry.clone()).or_default() += 1;
@@ -358,16 +374,15 @@ impl Revision {
             }
             _ => &original,
         };
-        let mode = scopes::Mode::Historical {
-            check_names: self.check_names(root, &original, check_path)?,
-        };
+        let mode = scopes::Mode::Historical(scopes::Historical {
+            check_names: self
+                .selected(root, &original, check_path, &self.name_roots)?
+                .is_some(),
+            citation: self.selected(root, &original, check_path, &self.citations)?,
+        });
+        let notebook = self.was_notebook(root, &original, check_path)?;
         let (mut result, scopes) = scopes::with_scopes(mode, || {
-            // The committed filename decides the parser. Today's path might
-            // now be a symlink to a different file type.
-            if original
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
-            {
+            if notebook {
                 return crate::notebook::check_notebook_with_options(&source, check_path, options);
             }
             let rules = options
@@ -386,35 +401,105 @@ impl Revision {
         Ok(())
     }
 
-    fn names_changed(
+    fn context_changed(
         &self,
         targets: &Targets<'_>,
         file: &Checked<'_>,
-        options: &CheckOptions,
+        config: &Config,
+        names: bool,
     ) -> Result<bool> {
-        let now = options.config.matches_name_path(file.path);
-        if now && options.config.has_docstring_reference_paths() {
-            return Ok(true);
-        }
-        let root = &targets.root;
-        Ok(now != self.check_names(root, &root.join(&file.relative), file.path)?)
-    }
-
-    fn check_names(&self, root: &Path, original: &Path, path: &Path) -> Result<bool> {
-        let matches = |p: &Path| self.name_roots.iter().any(|dir| p.starts_with(dir));
-        if matches(original) {
-            return Ok(true);
-        }
-        if self.name_roots.is_empty() || self.links.is_empty() {
+        if !names && config.references().citation_paths.is_empty() && file.result.notebook.is_none()
+        {
             return Ok(false);
         }
-        // Explicit symlink inputs also match their lexical name, provided
-        // that spelling led to the same file at the compared revision.
+        let root = &targets.root;
+        let original = root.join(&file.relative);
+        if !config.references().citation_paths.is_empty()
+            && config.matches_citation_path(file.path)
+                != self
+                    .selected(root, &original, file.path, &self.citations)?
+                    .is_some()
+        {
+            return Ok(true);
+        }
+        if file.result.notebook.is_some() && !self.was_notebook(root, &original, file.path)? {
+            return Ok(true);
+        }
+        if !names {
+            return Ok(false);
+        }
+        let now = config.matches_name_path(file.path);
+        Ok((now && config.has_docstring_reference_paths())
+            || now
+                != self
+                    .selected(root, &original, file.path, &self.name_roots)?
+                    .is_some())
+    }
+
+    fn was_notebook(&self, root: &Path, original: &Path, path: &Path) -> Result<bool> {
+        let notebook = |p: &Path| {
+            p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
+        };
+        Ok(notebook(original) || (notebook(path) && self.alias(root, original, path)?.is_some()))
+    }
+
+    fn selections(
+        &self,
+        root: &Path,
+        config: &Config,
+        entries: &[PathBuf],
+    ) -> Result<Vec<Selection>> {
+        let mut roots = Vec::new();
+        if !entries.is_empty() {
+            let project = std::env::current_dir()?.join(config.project_root());
+            for (index, entry) in entries.iter().enumerate() {
+                if let Some((resolved, spelling)) =
+                    self.resolve_reference(root, &project.join(entry), &mut 40)?
+                {
+                    roots.push(Selection {
+                        index,
+                        resolved,
+                        spelling,
+                    });
+                }
+            }
+        }
+        Ok(roots)
+    }
+
+    fn selected(
+        &self,
+        root: &Path,
+        original: &Path,
+        path: &Path,
+        roots: &[Selection],
+    ) -> Result<Option<usize>> {
+        let matches = |p: &Path| {
+            roots
+                .iter()
+                .find(|r| p.starts_with(&r.resolved) || p.starts_with(&r.spelling))
+                .map(|r| r.index)
+        };
+        let direct = matches(original);
+        if direct.is_some() || roots.is_empty() {
+            return Ok(direct);
+        }
+        Ok(self
+            .alias(root, original, path)?
+            .as_deref()
+            .and_then(matches))
+    }
+
+    // Only use an explicit alias if it led to the same file at the revision.
+    fn alias(&self, root: &Path, original: &Path, path: &Path) -> Result<Option<PathBuf>> {
         let input = std::env::current_dir()?.join(path);
-        Ok(input != original
-            && self
-                .resolve_reference(root, &input, &mut 40)?
-                .is_some_and(|(target, spelling)| target == original && matches(&spelling)))
+        if input == original {
+            return Ok(None);
+        }
+        Ok(self
+            .resolve_reference(root, &input, &mut 40)?
+            .and_then(|(target, spelling)| (target == original).then_some(spelling)))
     }
 
     // Expand links before "..", using only the committed tree. As in the
@@ -437,15 +522,22 @@ impl Revision {
             spelling.push(part);
             // An external alias can lead back into the checkout. Once
             // inside, only committed links may redirect this path.
-            let link = if self.links.contains(&resolved) {
-                let object = format!("{}:{}", self.commit, relative(root, &resolved)?);
-                let bytes = git(root, &["show", "--no-textconv", &object, "--"])?;
-                PathBuf::from(std::str::from_utf8(&bytes)?)
+            let external;
+            let link = if let Some(slot) = self.links.get(&resolved) {
+                if let Some(target) = slot.get() {
+                    target
+                } else {
+                    let object = format!("{}:{}", self.commit, relative(root, &resolved)?);
+                    let bytes = git(root, &["show", "--no-textconv", &object, "--"])?;
+                    let target = std::str::from_utf8(&bytes)?;
+                    slot.get_or_init(|| PathBuf::from(target))
+                }
             } else if !resolved.starts_with(root)
                 && !root.starts_with(&resolved)
                 && let Ok(target) = resolved.read_link()
             {
-                target
+                external = target;
+                &external
             } else {
                 continue;
             };
@@ -496,12 +588,9 @@ impl Revision {
         let project = absolute(config.project_root())?;
         let mut live = ReferencesConfig::default();
         self.name_roots = if refs.name_paths.is_empty() {
-            vec![project.clone()]
+            self.selections(root, config, &[PathBuf::from(".")])?
         } else {
-            self.reference_roots(root, &project, &refs.name_paths, &mut live.name_paths)?
-                .into_iter()
-                .flat_map(|(dir, spelling)| [dir, spelling])
-                .collect()
+            self.selections(root, config, &refs.name_paths)?
         };
         if !config.has_docstring_reference_paths() {
             return Ok(());
@@ -525,14 +614,21 @@ impl Revision {
             root,
             &["ls-files", "-z", "--others", "--exclude-standard", "--"],
         )?;
-        let others: BTreeSet<_> = others.split(|&b| b == 0).collect();
+        let others: BTreeSet<_> = others
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| std::str::from_utf8(s).ok())
+            .map(Path::new)
+            .collect();
         files.retain(|p, _| {
             !p.starts_with(root)
                 || relative(root, p).is_ok_and(|key| {
                     self.tracked.contains(&key)
                         || !(self.changed.contains(&key)
                             || self.renamed.contains_key(&key)
-                            || others.contains(key.as_bytes()))
+                            || Path::new(&key)
+                                .ancestors()
+                                .any(|dir| self.added.contains(dir) || others.contains(dir)))
                 })
         });
         let mut sources = FxHashMap::default();
@@ -545,7 +641,12 @@ impl Revision {
                             path.extension().and_then(|s| s.to_str()),
                             Some("py" | "pyi")
                         ) && path.strip_prefix(dir).is_ok_and(|rel| {
-                            !config.is_excluded_entry(&spelling.join(rel), spelling, false)
+                            let base = if spelling.starts_with(root) {
+                                spelling
+                            } else {
+                                dir
+                            };
+                            !config.is_excluded_entry(&base.join(rel), base, false)
                                 && !targets.ignored(&path, dir)
                         }))
                 })

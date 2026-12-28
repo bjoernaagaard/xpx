@@ -14,9 +14,13 @@ pub(super) enum Mode {
     #[default]
     Compare,
     Record,
-    Historical {
-        check_names: bool,
-    },
+    Historical(Historical),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Historical {
+    pub check_names: bool,
+    pub citation: Option<usize>,
 }
 
 #[derive(Default)]
@@ -39,9 +43,9 @@ pub(crate) fn recording_snapshot() -> bool {
     })
 }
 
-pub(crate) fn historical_name_check() -> Option<bool> {
+pub(crate) fn historical() -> Option<Historical> {
     CAPTURE.with_borrow(|slot| match slot.as_ref()?.mode {
-        Mode::Historical { check_names } => Some(check_names),
+        Mode::Historical(check) => Some(check),
         _ => None,
     })
 }

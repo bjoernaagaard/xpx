@@ -84,6 +84,33 @@ impl<'a> Checker<'a> {
         rule_set: &'a RuleSet,
         config: &'a Config,
     ) -> Vec<Diagnostic> {
+        // The live citation matcher may follow a retargeted symlink. Disable
+        // it for newly selected files, or use the old configured spelling
+        // just for the citation rule and its suppression eligibility.
+        let history = crate::baseline::historical();
+        let mut citation_path = None;
+        let filtered;
+        let mut rule_set = rule_set;
+        if let Some(old) = history
+            && !config.references().citation_paths.is_empty()
+            && rule_set.is_enabled(&rules::python::citation_outside_references::RULE)
+        {
+            match (old.citation, config.matches_citation_path(path)) {
+                (None, true) => {
+                    filtered = rule_set
+                        .without_selectors(&[rules::python::citation_outside_references::RULE.id]);
+                    rule_set = &filtered;
+                }
+                (Some(index), false) => {
+                    citation_path = Some(
+                        config
+                            .project_root()
+                            .join(&config.references().citation_paths[index]),
+                    );
+                }
+                _ => {}
+            }
+        }
         let imported_roots = collect_imported_modules(&module.body);
         let active_packs = rule_set.active_packs(&imported_roots);
         if active_packs.is_empty() {
@@ -102,7 +129,7 @@ impl<'a> Checker<'a> {
             build.semantic.flags |= SemanticModelFlags::FUTURE_ANNOTATIONS;
         }
         let library_versions = config.library_versions_for_path(path);
-        let mut checker = Self {
+        let mut checker = Checker {
             source,
             tokens,
             path,
@@ -133,13 +160,18 @@ impl<'a> Checker<'a> {
         };
 
         rules::check_module(&mut checker, module);
+        if let Some(alias) = citation_path.as_deref() {
+            checker.path = alias;
+            rules::python::citation_outside_references::check(&mut checker);
+            checker.path = path;
+        }
         // Historical modules already have a complete reference corpus. The
         // live buffer overlay can otherwise replace a different file through
         // a working-tree symlink, or add back a deleted, ignored module.
         if config.has_source_reference_config()
-            && let Some(check_names) = crate::baseline::historical_name_check()
+            && let Some(old) = history
         {
-            checker.source_references = (check_names
+            checker.source_references = (old.check_names
                 && rule_set.is_enabled(&rules::python::source_derived_name::RULE))
             .then(|| config.collected_references())
             .filter(|refs| !refs.is_empty())
@@ -153,7 +185,7 @@ impl<'a> Checker<'a> {
             let ctx = SuppressionContext {
                 meta: MetaEmitContext {
                     source: checker.source,
-                    path: checker.path,
+                    path: citation_path.as_deref().unwrap_or(checker.path),
                     locator: checker.locator(),
                     rule_set: checker.rule_set,
                     config: checker.config,
