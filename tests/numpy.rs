@@ -547,3 +547,24 @@ while i < n:
     );
     assert_eq!(d.len(), 3);
 }
+
+#[test]
+fn expm1_log1p() {
+    let rule = "expm1-log1p";
+    for (before, after) in [
+        ("np.log(1 - p)", "np.log1p(-p)"),
+        ("np.log(1 - (p * q))", "np.log1p(-(p * q))"),
+        ("np.exp(x) - 1.0", "np.expm1(x)"),
+        ("1 - np.exp(-x)", "-np.expm1(-x)"),
+        ("np.log(x + 1)", "np.log1p(x)"),
+    ] {
+        rewrite(rule, before, after);
+    }
+    assert!(
+        check(
+            rule,
+            "import numpy as np\nnp.log(1+np.exp(x))\nnp.log(1-p*2)\nnp.exp(-1) - 1"
+        )
+        .is_empty()
+    );
+}

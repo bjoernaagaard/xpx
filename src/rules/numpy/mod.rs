@@ -17,6 +17,7 @@ pub mod deprecated_in_numpy_2;
 pub mod dot_on_matrices;
 pub mod eig_on_symmetric;
 pub mod element_loop;
+pub mod expm1_log1p;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -47,6 +48,7 @@ pub const RULES: &[&RuleMeta] = &[
     &dot_on_matrices::RULE,
     &eig_on_symmetric::RULE,
     &element_loop::RULE,
+    &expm1_log1p::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -100,6 +102,10 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         && checker.is_rule_enabled(&compare_to_nan::RULE)
     {
         compare_to_nan::check(checker, comparison);
+    }
+    if matches!(expr, Expr::Call(_) | Expr::BinOp(_)) && checker.is_rule_enabled(&expm1_log1p::RULE)
+    {
+        expm1_log1p::check(checker, expr);
     }
 }
 
