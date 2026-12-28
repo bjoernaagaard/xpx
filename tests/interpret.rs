@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use xpx::diagnostic::Diagnostic;
+use xpx::diagnostic::{Diagnostic, apply_fixes};
 use xpx::registry::RuleSet;
 
 fn check(rule: &str, source: &str) -> Vec<Diagnostic> {
@@ -28,4 +28,32 @@ ok5 = LimeTabular(*args, X_test)
     let diags = check("blackbox-background-from-test", source);
     assert_eq!(diags.len(), 4);
     assert!(diags.iter().all(|d| d.fix.is_none()));
+}
+
+#[test]
+fn ebm_invalid_interactions_checks_negative_large_float_and_strings() {
+    let source = r#"import interpret.glassbox
+from interpret.glassbox import ExplainableBoostingClassifier, ExplainableBoostingRegressor
+
+a = ExplainableBoostingClassifier(interactions=2.0)
+b = ExplainableBoostingRegressor(interactions="auto")
+c = interpret.glassbox.ExplainableBoostingClassifier(interactions=-1)
+d = ExplainableBoostingRegressor(interactions="5")
+ok1 = ExplainableBoostingClassifier(interactions=0)
+ok2 = ExplainableBoostingClassifier(interactions=10)
+ok3 = ExplainableBoostingClassifier(interactions=0.5)
+ok4 = ExplainableBoostingRegressor(interactions="3x")
+ok5 = ExplainableBoostingRegressor(interactions=" 2.5X ")
+ok6 = ExplainableBoostingClassifier(interactions=[(0, 1)])
+"#;
+    let diags = check("ebm-invalid-interactions", source);
+    assert_eq!(diags.len(), 4);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 4);
+    assert!(fixed.contains("a = ExplainableBoostingClassifier(interactions=0)"));
+    assert!(fixed.contains("b = ExplainableBoostingRegressor(interactions=0)"));
+    assert!(fixed.contains("c = interpret.glassbox.ExplainableBoostingClassifier(interactions=0)"));
+    assert!(fixed.contains("d = ExplainableBoostingRegressor(interactions=0)"));
+    assert!(check("ebm-invalid-interactions", &fixed).is_empty());
 }
