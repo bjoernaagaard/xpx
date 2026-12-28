@@ -56,9 +56,12 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     };
     let mut adapted = chained_adapt_in_scope;
     for (method, method_call) in methods_on_bindings(checker, chain.into_iter()) {
+        if is_in_sibling_arm_of_call(checker, method_call.start()) {
+            continue;
+        }
         if method == "set_params"
             && changes_method_from_aci(method_call)
-            && is_prior_reaching_call(checker, method_call.start(), call.start())
+            && method_call.start() < call.start()
         {
             return;
         }
@@ -97,9 +100,10 @@ fn resolve_receiver_binding(checker: &Checker<'_>, receiver: &ExprName) -> Optio
 
 /// Partition the owning scope's simple assignments to `receiver` in source order into
 /// per-constructor chains (an ACI constructor followed by zero or more self-chained updates).
-/// When the owning scope also contains any non-ACI assignment (e.g., `LinearRegression()` or
-/// `.set_params(method="enbpi")`), the matched chain's constructor must live in an ancestor
-/// suite dominating `call_start` so mutually exclusive `if`/`else` branches cannot leak.
+/// Assignments inside a mutually exclusive `if`/`match` arm relative to `call_start` do not alter
+/// chain state (though their `BindingId` is retained on an active chain so source-order references
+/// in `call`'s own arm are still inspected). When any reachable non-ACI assignment exists in the
+/// owning scope, the matched chain's constructor must dominate `call_start` in an ancestor suite.
 fn resolve_receiver_chain(
     checker: &Checker<'_>,
     receiver: &ExprName,
@@ -121,16 +125,25 @@ fn resolve_receiver_chain(
     let mut matched: Option<(Vec<BindingId>, BindingId, bool)> = None;
     let mut in_matched = false;
     let mut saw_non_aci = false;
-    let mut ctor_count = 0usize;
 
     for bid in bindings {
         let binding = semantic.binding(bid);
         if !matches!(binding.kind, BindingKind::Assignment) {
             continue;
         }
+        let stmt = binding.statement(semantic)?;
+        if is_in_sibling_arm_of_call(checker, stmt.start()) {
+            if chain_ctor.is_some() {
+                chain.push(bid);
+            }
+            if bid == resolved {
+                chain_ctor?;
+                in_matched = true;
+            }
+            continue;
+        }
         let rhs = find_binding_value(binding, semantic)?;
         if aci_ctors.contains(&rhs.start()) {
-            ctor_count += 1;
             if in_matched && let Some(ctor) = chain_ctor {
                 matched = Some((std::mem::take(&mut chain), ctor, chain_has_adapt));
                 in_matched = false;
@@ -166,7 +179,7 @@ fn resolve_receiver_chain(
         matched = Some((chain, ctor, chain_has_adapt));
     }
     let (chain, ctor_bid, chain_has_adapt) = matched?;
-    if saw_non_aci || ctor_count > 1 {
+    if saw_non_aci {
         let ctor_stmt = semantic.binding(ctor_bid).statement(semantic)?;
         if !same_scope || !stmt_dominates_call(checker, ctor_stmt, call_start) {
             return None;
@@ -175,23 +188,33 @@ fn resolve_receiver_chain(
     Some((chain, chain_has_adapt))
 }
 
-fn is_prior_reaching_call(checker: &Checker<'_>, offset: TextSize, call_start: TextSize) -> bool {
-    if offset >= call_start {
-        return false;
-    }
+fn is_in_sibling_arm_of_call(checker: &Checker<'_>, offset: TextSize) -> bool {
     let semantic = checker.semantic();
     let mut prev = semantic.current_statement();
     for ancestor in semantic.current_statements().skip(1) {
-        if matches!(ancestor, Stmt::If(_) | Stmt::Match(_))
-            && ancestor.range().contains(offset)
-            && suite(prev, ancestor)
-                .is_some_and(|block| !block.iter().any(|s| s.range().contains(offset)))
+        if ancestor.range().contains(offset)
+            && let Some(current_block) = suite(prev, ancestor)
+            && is_in_other_arm_body(ancestor, &current_block, offset)
         {
-            return false;
+            return true;
         }
         prev = ancestor;
     }
-    true
+    false
+}
+
+fn is_in_other_arm_body(ancestor: &Stmt, current_block: &[Stmt], offset: TextSize) -> bool {
+    let current_start = current_block.first().map(Ranged::start);
+    let contains = |body: &[Stmt]| body.iter().any(|s| s.range().contains(offset));
+    match ancestor {
+        Stmt::If(if_stmt) => std::iter::once(if_stmt.body.as_slice())
+            .chain(if_stmt.elif_else_clauses.iter().map(|c| c.body.as_slice()))
+            .any(|arm| arm.first().map(Ranged::start) != current_start && contains(arm)),
+        Stmt::Match(match_stmt) => match_stmt.cases.iter().any(|case| {
+            case.body.first().map(Ranged::start) != current_start && contains(&case.body)
+        }),
+        _ => false,
+    }
 }
 
 fn stmt_dominates_call(checker: &Checker<'_>, ctor_stmt: &Stmt, call_start: TextSize) -> bool {
