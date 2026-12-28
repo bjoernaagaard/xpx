@@ -1036,3 +1036,31 @@ def other(np):
     assert_eq!(ds.len(), 1);
     assert!(ds[0].fix.is_none());
 }
+
+#[test]
+fn numpy_import_alias() {
+    let rule = "numpy-import-alias";
+    let src = "import numpy as N\ndef f(x): return N.sqrt(x)";
+    let ds = check(rule, src);
+    assert_eq!(ds.len(), 1);
+    assert_eq!(
+        apply_fixes(src, &ds, false).0,
+        "import numpy as np\ndef f(x): return np.sqrt(x)"
+    );
+    for s in [
+        "import numpy as N\ndef f(np): return N.sqrt(np)",
+        "from numpy import *",
+        "import numpy as N\n__all__ = ['N']",
+    ] {
+        let ds = check(rule, s);
+        assert_eq!(ds.len(), 1);
+        assert!(ds[0].fix.is_none());
+    }
+    assert!(
+        check(
+            rule,
+            "import numpy as xp\nimport numpy as np\nimport numpy\nfrom .numpy import *"
+        )
+        .is_empty()
+    );
+}

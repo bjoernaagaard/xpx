@@ -36,6 +36,7 @@ pub mod mergesort_kind;
 pub mod nan_to_int;
 pub mod needless_copy;
 pub mod nonuniform_central_difference;
+pub mod numpy_import_alias;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -85,8 +86,12 @@ pub const RULES: &[&RuleMeta] = &[
     &nan_to_int::RULE,
     &needless_copy::RULE,
     &nonuniform_central_difference::RULE,
+    &numpy_import_alias::RULE,
 ];
-pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
+pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
+    "numpy/numpy-import-alias",
+    "The sample already binds np, and wildcard imports require identifying which names came from NumPy.",
+)];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
     "numpy/char-module",
     FixSafety::Unsafe,
@@ -140,6 +145,11 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             },
             stmt,
         );
+    }
+    if matches!(stmt, Stmt::Import(_) | Stmt::ImportFrom(_))
+        && checker.is_rule_enabled(&numpy_import_alias::RULE)
+    {
+        numpy_import_alias::check(checker, stmt);
     }
 }
 
