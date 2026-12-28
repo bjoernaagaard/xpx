@@ -18,6 +18,7 @@ pub mod dot_on_matrices;
 pub mod eig_on_symmetric;
 pub mod element_loop;
 pub mod expm1_log1p;
+pub mod file_roundtrip;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -49,6 +50,7 @@ pub const RULES: &[&RuleMeta] = &[
     &eig_on_symmetric::RULE,
     &element_loop::RULE,
     &expm1_log1p::RULE,
+    &file_roundtrip::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -178,6 +180,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if matches!(name, "eig" | "eigvals") && checker.is_rule_enabled(&eig_on_symmetric::RULE) {
         eig_on_symmetric::check(checker, call, name);
+    }
+    if matches!(name, "loadtxt" | "genfromtxt" | "fromfile")
+        && checker.is_rule_enabled(&file_roundtrip::RULE)
+    {
+        file_roundtrip::check(checker, call, name);
     }
 }
 

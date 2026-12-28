@@ -568,3 +568,30 @@ fn expm1_log1p() {
         .is_empty()
     );
 }
+
+#[test]
+fn file_roundtrip() {
+    let rule = "file-roundtrip";
+    rewrite(
+        rule,
+        r#"np.savetxt("cache.txt", data)
+data = np.loadtxt("cache.txt")"#,
+        r#"np.save("cache.npy", data)
+data = np.load("cache.npy")"#,
+    );
+    rewrite(
+        rule,
+        "a.tofile(p)\nx=np.fromfile(p,dtype=float)",
+        r#"np.save(f"{p}.npy", a)
+x=np.load(f"{p}.npy")"#,
+    );
+    let source = "import numpy as np
+np.savetxt(f, a)
+np.genfromtxt(f, delimiter=',')
+np.loadtxt(other)
+a.tofile(self.p)
+np.fromfile(self.p)";
+    let d = check(rule, source);
+    assert_eq!(d.len(), 1);
+    assert!(d[0].fix.is_none());
+}
