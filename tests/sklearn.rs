@@ -484,3 +484,21 @@ cross_val_score(Ridge(), X, y, cv=LOO(), scoring='accuracy')
     assert!(output.contains(r#"cv=LOO(), scoring="neg_mean_squared_error")"#));
     assert_eq!(marked("leave-one-out-score", &output).len(), 2);
 }
+
+#[test]
+fn accuracy_unwraps_numpy_arrays_and_rejects_unrelated_comparisons() {
+    let source = "
+import sklearn
+import numpy as np
+score = float(np.mean(np.asarray(y_true) == np.asarray(y_pred)))
+np.mean(preds == truth)
+np.mean(grid == other)
+np.mean(labels == truth, axis=1)
+def f(np):
+    return np.mean(y == yhat)
+";
+    assert_eq!(marked("manual-accuracy", source).len(), 2);
+    let output = fixed("manual-accuracy", source);
+    assert!(output.contains("from sklearn.metrics import accuracy_score"));
+    assert!(output.contains("score = float(accuracy_score(y_true, y_pred))"));
+}
