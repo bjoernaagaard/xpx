@@ -4136,3 +4136,51 @@ fn merge_asof_unsorted() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn merge_indicator_anti_join() {
+    let rule = "merge-indicator-anti-join";
+    let message = "pandas 3 has anti joins.";
+    for (before, after) in [
+        (
+            "merged = left.merge(right, on=\"key\", how=\"left\", indicator=True)\nunmatched = merged[merged[\"_merge\"] == \"left_only\"]",
+            r#"unmatched = left.merge(right, on="key", how="left_anti")"#,
+        ),
+        (
+            "m = pd.merge(left, right, how=\"right\", indicator=True, on=\"key\")\nprint(m.loc[m[\"_merge\"] == \"right_only\"].shape)",
+            r#"print(pd.merge(left, right, how="right_anti", on="key").shape)"#,
+        ),
+        (
+            "def f(df, other):\n    m = df.merge(\n        other,\n        on=\"k\",\n        how=\"left\",\n        indicator=True,\n    )\n    return m[m[\"_merge\"] == \"left_only\"]",
+            "def f(df, other):\n    return df.merge(other, on=\"k\", how=\"left_anti\")",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    let merge = r#"m = a.merge(b, on="k", how="left", indicator=True)"#;
+    for source in [
+        r#"m[m["_merge"] == "left_only"]"#.to_string(),
+        r#"m["_merge"] != "both""#.to_string(),
+        format!("{merge}\nx = m[m[\"_merge\"] != \"both\"]"),
+        format!("{merge}\nx = m[m[\"_merge\"] == \"both\"]"),
+        format!("{merge}\nx = m[m[\"_merge\"] == \"right_only\"]"),
+        format!("{merge}\nx = m.loc[m[\"_merge\"] == \"left_only\", \"k\"]"),
+        format!("{merge}\nx = m[m[\"_merge\"] == \"left_only\"]\nprint(m)"),
+        format!("{merge}\na = b\nx = m[m[\"_merge\"] == \"left_only\"]"),
+        format!("{merge}  # keep\nx = m[m[\"_merge\"] == \"left_only\"]"),
+        format!("{merge}\nwhile m[m[\"_merge\"] == \"left_only\"].any():\n    pass"),
+        "m = a.merge(b, on=\"k\", how=\"outer\", indicator=True)\nx = m[m[\"_merge\"] == \"left_only\"]".to_string(),
+        "m = a.merge(b, on=\"k\", indicator=True)\nx = m[m[\"_merge\"] == \"left_only\"]".to_string(),
+    ] {
+        assert_manual(rule, &source);
+    }
+    for line in [
+        r#"m["_merge"].value_counts()"#,
+        r#"m["_merge"] == side"#,
+        r#"m["_merge"] == "other""#,
+        r#"m["side"] == "left_only""#,
+        r#"m["_merge"].isin(["left_only"])"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}

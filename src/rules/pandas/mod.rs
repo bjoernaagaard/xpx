@@ -71,6 +71,7 @@ pub mod mask_precedence;
 pub mod matplotlib_on_frame;
 pub mod melt_default_names;
 pub mod merge_asof_unsorted;
+pub mod merge_indicator_anti_join;
 
 use std::path::{Component, Path};
 
@@ -169,6 +170,7 @@ pub const RULES: &[&RuleMeta] = &[
     &matplotlib_on_frame::RULE,
     &melt_default_names::RULE,
     &merge_asof_unsorted::RULE,
+    &merge_indicator_anti_join::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -243,6 +245,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             datetime_unit_check::check(checker, expr);
             in_column::check(checker, compare);
             mask_precedence::check(checker, compare);
+            merge_indicator_anti_join::check(checker, compare);
         }
         Expr::Subscript(subscript) => {
             date_range_slice::check(checker, subscript);
