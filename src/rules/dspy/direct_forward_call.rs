@@ -132,9 +132,9 @@ impl ClassAssignmentFinder<'_, '_> {
 
 fn targets_equal(a: &Expr, b: &Expr) -> bool {
     match (a, b) {
-        (Expr::Name(lhs), Expr::Name(rhs)) => lhs.id == rhs.id,
+        (Expr::Name(lhs), Expr::Name(rhs)) => lhs.id.as_str() == rhs.id.as_str(),
         (Expr::Attribute(lhs), Expr::Attribute(rhs)) => {
-            lhs.attr == rhs.attr && targets_equal(&lhs.value, &rhs.value)
+            lhs.attr.as_str() == rhs.attr.as_str() && targets_equal(&lhs.value, &rhs.value)
         }
         _ => false,
     }
