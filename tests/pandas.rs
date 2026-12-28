@@ -5460,3 +5460,51 @@ c""",
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn reduction_level_argument() {
+    let rule = "reduction-level-argument";
+    for (before, after) in [
+        (
+            r#"totals = df["load"].sum(level="region")"#,
+            r#"totals = df["load"].groupby(level="region").sum()"#,
+        ),
+        (
+            "(a - b).kurt(level=[0, 1])",
+            "(a - b).groupby(level=[0, 1]).kurt()",
+        ),
+    ] {
+        assert_fix(
+            rule,
+            before,
+            after,
+            &format!(
+                "raises TypeError on pandas 3. Write {}.",
+                after.trim_start_matches("totals = ")
+            ),
+        );
+    }
+    for line in [
+        r#"df.max(axis=0, level="k")"#,
+        "df.sum(level=None)",
+        "df.sum(level=0, **options)",
+        "df.sum(\n    # region\n    level=0\n)",
+    ] {
+        assert_manual(rule, line);
+    }
+    let source = format!("{IMPORTS}df.max(axis=0, level=\"k\")\n");
+    assert!(
+        check(rule, &source)[0]
+            .message
+            .ends_with("Group by the level first, as in df.groupby(level=0).max().")
+    );
+    for line in [
+        "df.sum()",
+        "df.sum(axis=0)",
+        "df.groupby(level=0).sum()",
+        r#"df.sort_index(level="k")"#,
+        "total(level=0)",
+    ] {
+        assert_clean(rule, line);
+    }
+}

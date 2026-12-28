@@ -94,6 +94,7 @@ pub mod read_parquet_all_columns;
 pub mod read_parquet_then_filter;
 pub mod read_then_head;
 pub mod reassign_ladder;
+pub mod reduction_level_argument;
 
 use std::path::{Component, Path};
 
@@ -215,6 +216,7 @@ pub const RULES: &[&RuleMeta] = &[
     &read_parquet_then_filter::RULE,
     &read_then_head::RULE,
     &reassign_ladder::RULE,
+    &reduction_level_argument::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -431,6 +433,8 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "groupby" => date_part_key::check(checker, call),
         "to_csv" => csv_round_trip::check(checker, call),
         "to_numpy" => astype_then_to_numpy::check(checker, call),
+        "sum" | "mean" | "min" | "max" | "median" | "std" | "var" | "prod" | "count" | "any"
+        | "all" | "sem" | "skew" | "kurt" => reduction_level_argument::check(checker, call),
         "merge_asof" => merge_asof_unsorted::check(checker, call),
         "melt" => melt_default_names::check(checker, call),
         "plot" | "scatter" | "bar" | "hist" | "scatterplot" | "histplot" | "boxplot" => {
