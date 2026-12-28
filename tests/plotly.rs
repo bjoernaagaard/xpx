@@ -589,3 +589,78 @@ fn sunburst_as_pie() {
         ],
     );
 }
+
+#[test]
+fn table_for_small_data() {
+    const RULE: &str = "table-for-small-data";
+    assert_fixes(
+        RULE,
+        &[
+            (
+                "fig = px.bar(x=[\"north\", \"south\"], y=[41.3, 37.8])",
+                "fig = go.Figure(go.Table(header=dict(values=[\"x\", \"y\"]), cells=dict(values=[[\"north\", \"south\"], [41.3, 37.8]])))",
+            ),
+            (
+                "go.Figure(data=[go.Bar(x=(3, -5), y=names, orientation='h')])",
+                "go.Figure(data=[go.Table(header=dict(values=[\"y\", \"x\"]), cells=dict(values=[names, (3, -5)]))])",
+            ),
+            (
+                "go.FigureWidget(go.Pie(values=[3, 1]))",
+                "go.FigureWidget(go.Table(header=dict(values=[\"values\"]), cells=dict(values=[[3, 1]])))",
+            ),
+        ],
+    );
+    assert!(message(RULE, "px.bar(y=[1, 2])").starts_with("This bar chart shows [1, 2], a few"));
+    assert!(message(RULE, "px.pie(values=(1, 2))").starts_with("This pie shows (1, 2), a few"));
+    assert_unfixed(
+        RULE,
+        &[
+            "px.bar(df, x='shop', y=[1, 2])",
+            "px.bar(x='shop', y=[1, 2])",
+            "px.bar(x=names, y=[1, 2], title='Sales')",
+            "px.bar(\n    x=names,  # shops\n    y=[1, 2],\n)",
+        ],
+    );
+    assert_clean(
+        RULE,
+        &[
+            "px.bar(x=[1, 2], y=names)",
+            "px.bar(x=names, y=[1, 2], orientation='h')",
+            "px.bar(y=[1, None])",
+            "px.bar(y=[])",
+            "px.bar(y=[1j])",
+            "px.bar(y=[1] * 3)",
+            "px.bar(y=[1, 2], text=[1, 2])",
+            "px.bar(y=[1, 2], **options)",
+            "px.bar(y=[1, 2]).update_traces(textposition='outside')",
+            "go.Bar(y=[1, 2])",
+            "fig.add_trace(go.Bar(y=[1, 2]))",
+            "go.Figure([go.Bar(y=[1, 2]), go.Bar(y=[3, 4])])",
+            "go.Figure(layout=go.Bar(y=[1, 2]))",
+        ],
+    );
+    let numbers = |count: usize| format!("px.bar(y=[{}])", vec!["7"; count].join(", "));
+    assert_eq!(marked(RULE, &numbers(20)).len(), 1);
+    assert_clean(RULE, &[&numbers(21)]);
+}
+
+#[test]
+fn table_for_small_data_imports_graph_objects() {
+    const RULE: &str = "table-for-small-data";
+    let table = "go.Figure(go.Table(header=dict(values=[\"y\"]), cells=dict(values=[[1, 2]])))";
+    assert_eq!(
+        fixed_file(RULE, "import plotly.express as px\n\npx.bar(y=[1, 2])\n"),
+        format!("import plotly.express as px\nimport plotly.graph_objects as go\n\n{table}\n")
+    );
+    let imported = "import plotly.express as px\nfrom plotly import graph_objects as go\n";
+    assert_eq!(
+        fixed_file(RULE, &format!("{imported}px.bar(y=[1, 2])\n")),
+        format!("{imported}{table}\n")
+    );
+    let taken = check(
+        RULE,
+        "import plotly.express as px\ngo = True\npx.bar(y=[1, 2])\n",
+    );
+    assert_eq!(taken.len(), 1);
+    assert!(taken[0].fix.is_none());
+}

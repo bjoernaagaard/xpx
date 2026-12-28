@@ -8,6 +8,7 @@ mod pattern_fill;
 mod polar_bar_area;
 mod redundant_color;
 mod sunburst_as_pie;
+mod table_for_small_data;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::comparable::ComparableExpr;
@@ -29,6 +30,7 @@ pub const RULES: &[&RuleMeta] = &[
     &polar_bar_area::RULE,
     &redundant_color::RULE,
     &sunburst_as_pie::RULE,
+    &table_for_small_data::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -46,6 +48,7 @@ const CALL_CHECKS: &[(&RuleMeta, CallCheck)] = &[
     (&polar_bar_area::RULE, polar_bar_area::check),
     (&redundant_color::RULE, redundant_color::check),
     (&sunburst_as_pie::RULE, sunburst_as_pie::check),
+    (&table_for_small_data::RULE, table_for_small_data::check),
 ];
 
 #[inline]
@@ -190,4 +193,8 @@ fn last_name(callee: &Expr) -> Option<&str> {
 
 fn same(left: &Expr, right: &Expr) -> bool {
     ComparableExpr::from(left) == ComparableExpr::from(right)
+}
+
+fn is_number(expr: &Expr) -> bool {
+    matches!(expr, Expr::NumberLiteral(number) if !number.value.is_complex())
 }
