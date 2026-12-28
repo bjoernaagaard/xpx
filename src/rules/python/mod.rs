@@ -28,6 +28,7 @@ pub mod orjson_loads_decoded;
 pub mod parameter_alias;
 pub mod pass_through_function;
 pub mod record_without_namedtuple;
+pub mod vague_module_name;
 
 use std::fmt::Write;
 
@@ -70,6 +71,7 @@ pub const RULES: &[&RuleMeta] = &[
     &parameter_alias::RULE,
     &pass_through_function::RULE,
     &record_without_namedtuple::RULE,
+    &vague_module_name::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -111,6 +113,9 @@ pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
     }
     if checker.is_rule_enabled(&generic_verb_name::RULE) {
         generic_verb_name::check(checker);
+    }
+    if checker.is_rule_enabled(&vague_module_name::RULE) {
+        vague_module_name::check(checker);
     }
 }
 

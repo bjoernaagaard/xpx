@@ -1034,3 +1034,28 @@ fn ambiguous_imports_and_module_comprehensions() {
         ["os.getenv"]
     );
 }
+
+#[test]
+fn vague_module_name() {
+    let rule_set = rules("vague-module-name");
+    for path in [
+        "orders/utils.py",
+        "pkg/config.py",
+        "pkg/helpers/__init__.py",
+        "common.py",
+        "types/__init__.py",
+    ] {
+        let res = xpx::check_source("x = 1\n", Path::new(path), &rule_set);
+        assert_eq!(res.diagnostics.len(), 1, "{path}");
+        assert_eq!(res.diagnostics[0].location.line.get(), 1, "{path}");
+    }
+    for path in [
+        "orders/dates.py",
+        "pkg/utils/dates.py",
+        "orders/utils.txt",
+        "__init__.py",
+    ] {
+        let res = xpx::check_source("x = 1\n", Path::new(path), &rule_set);
+        assert!(res.diagnostics.is_empty(), "{path}");
+    }
+}
