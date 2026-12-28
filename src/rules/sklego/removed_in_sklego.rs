@@ -203,7 +203,7 @@ fn keyword(checker: &mut Checker<'_>, call: &ExprCall) {
             let Some(kw) = args.find_keyword("give_pandas") else {
                 return;
             };
-            // `as_frame=` was added in scikit-lego 0.6.x and raises TypeError on older versions.
+            // `as_frame=` was added in scikit-lego 0.5.1 and raises TypeError on older versions.
             let fix = kw
                 .arg
                 .as_ref()

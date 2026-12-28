@@ -3,8 +3,9 @@ use ruff_python_ast::helpers::is_docstring_stmt;
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_ast::traversal::{EnclosingSuite, suite};
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{Expr, ExprCall, Parameters, Stmt, StmtClassDef, StmtFunctionDef};
-use ruff_python_semantic::ScopeKind;
+use ruff_python_ast::{
+    Comprehension, Expr, ExprCall, Parameters, Stmt, StmtClassDef, StmtFunctionDef,
+};
 use ruff_python_trivia::indentation_at_offset;
 use ruff_source_file::LineRanges;
 use ruff_text_size::Ranged;
@@ -87,27 +88,39 @@ fn enclosing_operator_method<'a>(checker: &Checker<'a>) -> Option<&'a StmtFuncti
         .then_some(method)
 }
 
-/// The runs without a seed in a file, and whether something else needs the seed of `NumPy`.
+/// The runs without a seed in a file, functions with their own `np.random.seed`, and whether
+/// something else needs the seed of `NumPy`.
 struct SeedUses<'c, 'a> {
     checker: &'c Checker<'a>,
     unseeded_runs: Vec<&'a ExprCall>,
+    seeded_functions: Vec<ruff_text_size::TextRange>,
     has_other_draw: bool,
     in_operator: bool,
     in_operator_method: bool,
+    enclosing_function: Option<ruff_text_size::TextRange>,
 }
 
 impl<'a> Visitor<'a> for SeedUses<'_, 'a> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
-        let outer = (self.in_operator, self.in_operator_method);
+        let outer = (
+            self.in_operator,
+            self.in_operator_method,
+            self.enclosing_function,
+        );
         match stmt {
             Stmt::ClassDef(class) => self.in_operator |= is_operator(self.checker, class),
             Stmt::FunctionDef(function) => {
                 self.in_operator_method = self.in_operator && function.name.as_str() == "_do";
+                self.enclosing_function = Some(function.range());
             }
             _ => {}
         }
         visitor::walk_stmt(self, stmt);
-        (self.in_operator, self.in_operator_method) = outer;
+        (
+            self.in_operator,
+            self.in_operator_method,
+            self.enclosing_function,
+        ) = outer;
     }
 
     fn visit_expr(&mut self, expr: &'a Expr) {
@@ -115,8 +128,14 @@ impl<'a> Visitor<'a> for SeedUses<'_, 'a> {
             if is_unseeded_run(self.checker, call) {
                 self.unseeded_runs.push(call);
             }
-            self.has_other_draw |= !self.in_operator_method
-                && numpy_random_member(self.checker, &call.func).is_some_and(is_global_draw);
+            let member = numpy_random_member(self.checker, &call.func);
+            if member == Some("seed")
+                && let Some(func_range) = self.enclosing_function
+                && !self.seeded_functions.contains(&func_range)
+            {
+                self.seeded_functions.push(func_range);
+            }
+            self.has_other_draw |= !self.in_operator_method && member.is_some_and(is_global_draw);
         }
         visitor::walk_expr(self, expr);
     }
@@ -126,9 +145,11 @@ fn check_seed<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let mut uses = SeedUses {
         checker,
         unseeded_runs: Vec::new(),
+        seeded_functions: Vec::new(),
         has_other_draw: false,
         in_operator: false,
         in_operator_method: false,
+        enclosing_function: None,
     };
     uses.visit_body(checker.module_body());
     if uses.unseeded_runs.is_empty() {
@@ -177,10 +198,18 @@ fn seed_runs<'a>(
         return None;
     }
 
+    let own_function_range = function.map(Ranged::range);
     let mut edits = uses
         .unseeded_runs
         .iter()
-        .filter(|run| function.is_none_or(|function| function.range().contains_range(run.range())))
+        .filter(|run| {
+            own_function_range.is_none_or(|r| r.contains_range(run.range()))
+                && !uses.seeded_functions.iter().any(|&seeded_fn| {
+                    Some(seeded_fn) != own_function_range
+                        && own_function_range.is_none_or(|outer| outer.contains_range(seeded_fn))
+                        && seeded_fn.contains_range(run.range())
+                })
+        })
         .map(|run| append_keyword(checker, &run.arguments, &keyword))
         .collect::<Option<Vec<Edit>>>()?
         .into_iter();
@@ -299,27 +328,7 @@ fn draw_from_random_state<'a>(
     };
 
     // Confirm this call is itself fixable before scanning the enclosing method.
-    let (self_module, self_edits) =
-        draw_call_edits(checker, call, member, method, first_statement)?;
-
-    // Calls inside nested expression scopes (`lambda`, comprehensions) evaluate `is_available`
-    // and name resolution in that inner scope, so emit an isolated single-call fix for them.
-    if !matches!(
-        checker.semantic().current_scope().kind,
-        ScopeKind::Function(_)
-    ) {
-        let init_rng = Edit::insertion(
-            format!(
-                "rng = {self_module}.default_rng() if random_state is None else random_state{}",
-                statement_separator(checker, first_statement)
-            ),
-            first_statement.start(),
-        );
-        return Some(Fix::unsafe_edits(
-            init_rng,
-            param_edit.into_iter().chain(self_edits),
-        ));
-    }
+    draw_call_edits(checker, call, member, method, first_statement)?;
 
     let mut collector = MethodDraws {
         checker,
@@ -327,6 +336,7 @@ fn draw_from_random_state<'a>(
         first_statement,
         target_range: call.range(),
         found_earlier: false,
+        shadowed: Vec::new(),
         draws: Vec::new(),
     };
     collector.visit_body(&method.body);
@@ -362,7 +372,40 @@ struct MethodDraws<'c, 'a> {
     first_statement: &'a Stmt,
     target_range: ruff_text_size::TextRange,
     found_earlier: bool,
+    shadowed: Vec<&'a str>,
     draws: Vec<(ruff_text_size::TextRange, &'a str, Vec<Edit>)>,
+}
+
+impl<'a> MethodDraws<'_, 'a> {
+    fn visit_comprehension(
+        &mut self,
+        generators: &'a [Comprehension],
+        body: impl FnOnce(&mut Self),
+    ) {
+        let Some((first, rest)) = generators.split_first() else {
+            return;
+        };
+        // Python evaluates the outermost comprehension iterable in the enclosing scope.
+        self.visit_expr(&first.iter);
+        if self.found_earlier {
+            return;
+        }
+        let saved_len = self.shadowed.len();
+        for generator in generators {
+            collect_target_names(&generator.target, &mut self.shadowed);
+        }
+        for cond in &first.ifs {
+            self.visit_expr(cond);
+        }
+        for generator in rest {
+            self.visit_expr(&generator.iter);
+            for cond in &generator.ifs {
+                self.visit_expr(cond);
+            }
+        }
+        body(self);
+        self.shadowed.truncate(saved_len);
+    }
 }
 
 impl<'a> Visitor<'a> for MethodDraws<'_, 'a> {
@@ -374,37 +417,103 @@ impl<'a> Visitor<'a> for MethodDraws<'_, 'a> {
     }
 
     fn visit_expr(&mut self, expr: &'a Expr) {
-        if self.found_earlier
-            || matches!(
-                expr,
-                Expr::Lambda(_)
-                    | Expr::ListComp(_)
-                    | Expr::SetComp(_)
-                    | Expr::DictComp(_)
-                    | Expr::Generator(_)
-            )
-        {
+        if self.found_earlier {
             return;
         }
-        if let Expr::Call(call) = expr
-            && let Some(member) = numpy_random_member(self.checker, &call.func)
-            && is_global_draw(member)
-            && let Some((module, edits)) = draw_call_edits(
-                self.checker,
-                call,
-                member,
-                self.method,
-                self.first_statement,
-            )
-        {
-            if self.draws.is_empty() && call.range() != self.target_range {
-                self.found_earlier = true;
+        match expr {
+            Expr::Lambda(lambda) => {
+                if let Some(params) = &lambda.parameters {
+                    // Lambda parameter defaults evaluate in the enclosing scope.
+                    for param in params {
+                        if let Some(default) = param.default() {
+                            self.visit_expr(default);
+                        }
+                    }
+                    if self.found_earlier {
+                        return;
+                    }
+                    let saved_len = self.shadowed.len();
+                    for param in params {
+                        self.shadowed.push(param.name().as_str());
+                    }
+                    self.visit_expr(&lambda.body);
+                    self.shadowed.truncate(saved_len);
+                } else {
+                    self.visit_expr(&lambda.body);
+                }
                 return;
             }
-            self.draws.push((call.range(), module, edits));
+            Expr::ListComp(comp) => {
+                self.visit_comprehension(&comp.generators, |this| this.visit_expr(&comp.elt));
+                return;
+            }
+            Expr::SetComp(comp) => {
+                self.visit_comprehension(&comp.generators, |this| this.visit_expr(&comp.elt));
+                return;
+            }
+            Expr::Generator(gen_expr) => {
+                self.visit_comprehension(&gen_expr.generators, |this| {
+                    this.visit_expr(&gen_expr.elt);
+                });
+                return;
+            }
+            Expr::DictComp(comp) => {
+                self.visit_comprehension(&comp.generators, |this| {
+                    if let Some(key) = &comp.key {
+                        this.visit_expr(key);
+                    }
+                    this.visit_expr(&comp.value);
+                });
+                return;
+            }
+            Expr::Call(call)
+                if !self.shadowed.contains(&"rng")
+                    && !head_name_shadowed(&call.func, &self.shadowed)
+                    && let Some(member) = numpy_random_member(self.checker, &call.func)
+                    && is_global_draw(member)
+                    && let Some((module, edits)) = draw_call_edits(
+                        self.checker,
+                        call,
+                        member,
+                        self.method,
+                        self.first_statement,
+                    ) =>
+            {
+                if self.draws.is_empty() && call.range() != self.target_range {
+                    self.found_earlier = true;
+                    return;
+                }
+                self.draws.push((call.range(), module, edits));
+            }
+            _ => {}
         }
         visitor::walk_expr(self, expr);
     }
+}
+
+fn collect_target_names<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+    match expr {
+        Expr::Name(name) => out.push(name.id.as_str()),
+        Expr::Tuple(tuple) => {
+            for elt in &tuple.elts {
+                collect_target_names(elt, out);
+            }
+        }
+        Expr::List(list) => {
+            for elt in &list.elts {
+                collect_target_names(elt, out);
+            }
+        }
+        Expr::Starred(starred) => collect_target_names(&starred.value, out),
+        _ => {}
+    }
+}
+
+fn head_name_shadowed(mut expr: &Expr, shadowed: &[&str]) -> bool {
+    while let Expr::Attribute(attr) = expr {
+        expr = &attr.value;
+    }
+    matches!(expr, Expr::Name(name) if shadowed.contains(&name.id.as_str()))
 }
 
 fn draw_call_edits<'a>(

@@ -244,6 +244,50 @@ fn cli_supports_concise_and_compact_alias() {
     assert_eq!(compact.status.code(), Some(1));
     assert_eq!(String::from_utf8_lossy(&compact.stdout), concise_out);
 
+    // `--ignore` suppresses the selected rule; `xpx rules` lists registered rules.
+    let ignored = Command::new(bin)
+        .args([
+            "check",
+            "--select",
+            "arch",
+            "--ignore",
+            "arch/reindex-is-default",
+        ])
+        .arg(&sample)
+        .output()
+        .expect("run ignore");
+    assert_eq!(ignored.status.code(), Some(0));
+
+    let rules_out = Command::new(bin).arg("rules").output().expect("run rules");
+    assert_eq!(rules_out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&rules_out.stdout).contains("arch/reindex-is-default"));
+
+    // `--fix` leaves unsafe fixes untouched; `--fix --unsafe-fixes` applies and clears them.
+    let safe_fix = Command::new(bin)
+        .args(["check", "--select", "arch/reindex-is-default", "--fix"])
+        .arg(&sample)
+        .output()
+        .expect("run safe fix");
+    assert_eq!(safe_fix.status.code(), Some(1));
+
+    let unsafe_fix = Command::new(bin)
+        .args([
+            "check",
+            "--select",
+            "arch/reindex-is-default",
+            "--fix",
+            "--unsafe-fixes",
+        ])
+        .arg(&sample)
+        .output()
+        .expect("run unsafe fix");
+    assert_eq!(unsafe_fix.status.code(), Some(0));
+    assert!(
+        !fs::read_to_string(&sample)
+            .expect("read fixed")
+            .contains("reindex=False")
+    );
+
     let _ = fs::remove_dir_all(&tmp);
 }
 

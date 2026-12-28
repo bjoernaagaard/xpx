@@ -1125,6 +1125,10 @@ fn numpy_seed_ignored_moves_the_seed() {
             "np.random.seed(1)\nr1 = minimize(p, a)\nnp.random.seed(1)\nr2 = minimize(p, b)\n",
             "r1 = minimize(p, a, seed=1)\nr2 = minimize(p, b, seed=1)\n",
         ),
+        (
+            "np.random.seed(1)\nr1 = minimize(p, a)\ndef f():\n    np.random.seed(2)\n    return minimize(p, b)\n",
+            "r1 = minimize(p, a, seed=1)\ndef f():\n    return minimize(p, b, seed=2)\n",
+        ),
     ] {
         let source = format!("{SEEDED_IMPORTS}{before}");
         let expected_diags = before.matches("np.random.seed(").count();
@@ -1193,6 +1197,32 @@ fn numpy_seed_ignored_operator_draws() {
             "self, problem, n, random_state=None",
             format!(
                 "{rng}\n        b = [np.random.random() for rng in range(n)]\n        return rng.random(n)"
+            ),
+        ),
+        (
+            "self, problem, n, random_state=None",
+            "return [i for i in np.random.permutation(n)]",
+            "self, problem, n, random_state=None",
+            format!("{rng}\n        return [i for i in rng.permutation(n)]"),
+        ),
+        (
+            "self, problem, n, random_state=None",
+            "return (lambda a=np.random.random(): a)()",
+            "self, problem, n, random_state=None",
+            format!("{rng}\n        return (lambda a=rng.random(): a)()"),
+        ),
+        (
+            "self, problem, n, random_state=None",
+            "return np.random.random(), [np.random.random() for _ in range(n)]",
+            "self, problem, n, random_state=None",
+            format!("{rng}\n        return rng.random(), [rng.random() for _ in range(n)]"),
+        ),
+        (
+            "self, problem, n, random_state=None",
+            "return [np.random.random() + np.random.randn() for _ in range(n)]",
+            "self, problem, n, random_state=None",
+            format!(
+                "{rng}\n        return [rng.random() + rng.standard_normal() for _ in range(n)]"
             ),
         ),
     ] {

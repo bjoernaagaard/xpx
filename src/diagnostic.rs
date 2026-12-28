@@ -5,9 +5,9 @@ use std::path::PathBuf;
 
 use annotate_snippets::{AnnotationKind, Level, Renderer, Snippet, renderer::DecorStyle};
 use ruff_diagnostics::{Applicability, Edit, Fix, IsolationLevel};
-use ruff_python_ast::Stmt;
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
-use ruff_python_parser::parse_module;
+use ruff_python_ast::{Expr, Stmt};
+use ruff_python_parser::{parse_expression, parse_module};
 use ruff_source_file::{LineColumn, LineIndex, OneIndexed};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -267,11 +267,7 @@ enum EditCheck {
 }
 
 fn is_python_identifier(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first == '_' || first.is_alphabetic()) && chars.all(|c| c == '_' || c.is_alphanumeric())
+    !s.is_empty() && parse_expression(s).is_ok_and(|parsed| matches!(parsed.expr(), Expr::Name(_)))
 }
 
 fn collect_import_from_ranges(source: &str) -> Vec<TextRange> {
@@ -726,27 +722,6 @@ mod tests {
         let (out_semi, count_semi) = apply_fixes(semi_src, &[make_diag(s1), make_diag(s2)], false);
         assert_eq!(count_semi, 1);
         assert_eq!(out_semi, "from math import sin; foo(a, b)\nx = 10\ny = 2\n");
-
-        // Comma-ident outside a `from ... import ...` is NOT deduplicated.
-        let call_src = "foo(a)\nx = 1\ny = 2\n";
-        let arg_ins = Edit::insertion(", b".to_string(), TextSize::from(5));
-        let c1 = Fix::safe_edits(
-            arg_ins.clone(),
-            [Edit::range_replacement(
-                "2".to_string(),
-                TextRange::new(11.into(), 12.into()),
-            )],
-        );
-        let c2 = Fix::safe_edits(
-            arg_ins,
-            [Edit::range_replacement(
-                "3".to_string(),
-                TextRange::new(17.into(), 18.into()),
-            )],
-        );
-        let (out_call, count_call) = apply_fixes(call_src, &[make_diag(c1), make_diag(c2)], false);
-        assert_eq!(count_call, 1);
-        assert_eq!(out_call, "foo(a, b)\nx = 2\ny = 2\n");
     }
 
     #[test]

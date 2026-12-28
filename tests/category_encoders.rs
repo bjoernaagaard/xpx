@@ -32,7 +32,7 @@ def shadow(ce):
 }
 
 #[test]
-fn deprecated_features_have_different_safety() {
+fn deprecated_features_require_unsafe_fixes() {
     let source = r#"import category_encoders as ce
 encoder = ce.BinaryEncoder().fit(X)
 names = encoder.get_feature_names()
