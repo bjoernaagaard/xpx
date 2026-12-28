@@ -131,3 +131,29 @@ ok4 = OptimalBinning(monotonic_trend=trend_var)
     assert!(fixed.contains(r#"b6 = OptimalBinning(monotonic_trend="auto")"#));
     assert!(check(rule, &fixed).is_empty());
 }
+
+#[test]
+fn scorecard_scaling_config_variants_and_fixes() {
+    let rule = "scorecard-scaling-config";
+    let source = r#"from optbinning import Scorecard
+
+s1 = Scorecard(binning_process=bp, estimator=clf, scaling_method="pd_odds", scaling_method_params={"pdo": 20, "odds": 50, "scorecard_points": 600})
+s2 = Scorecard(binning_process=bp, estimator=clf, scaling_method="pdo_odds")
+s3 = Scorecard(binning_process=bp, estimator=clf, scaling_method="min_max", scaling_method_params=None)
+s4 = Scorecard(binning_process=bp, estimator=clf, rounding=True)
+s5 = Scorecard(binning_process=bp, estimator=clf, rounding=True, scaling_method=None)
+ok1 = Scorecard(binning_process=bp, estimator=clf, scaling_method="pdo_odds", scaling_method_params=params, rounding=True)
+ok2 = Scorecard(binning_process=bp, estimator=clf, **opts)
+ok3 = Scorecard(binning_process=bp, estimator=clf, rounding=False)
+"#;
+    let diags = check(rule, source);
+    assert_eq!(diags.len(), 5);
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 5);
+    assert!(fixed.contains(r#"s1 = Scorecard(binning_process=bp, estimator=clf, scaling_method="pdo_odds", scaling_method_params={"pdo": 20, "odds": 50, "scorecard_points": 600})"#));
+    assert!(fixed.contains(r#"s2 = Scorecard(binning_process=bp, estimator=clf, scaling_method="pdo_odds", scaling_method_params={"pdo": 20, "odds": 50, "scorecard_points": 600})"#));
+    assert!(fixed.contains(r#"s3 = Scorecard(binning_process=bp, estimator=clf, scaling_method="min_max", scaling_method_params={"min": 300, "max": 850})"#));
+    assert!(fixed.contains(r#"s4 = Scorecard(binning_process=bp, estimator=clf, rounding=True, scaling_method="pdo_odds", scaling_method_params={"pdo": 20, "odds": 50, "scorecard_points": 600})"#));
+    assert!(fixed.contains(r#"s5 = Scorecard(binning_process=bp, estimator=clf, rounding=True, scaling_method="pdo_odds", scaling_method_params={"pdo": 20, "odds": 50, "scorecard_points": 600})"#));
+    assert!(check(rule, &fixed).is_empty());
+}
