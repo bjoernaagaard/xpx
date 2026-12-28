@@ -361,3 +361,57 @@ fn loops_with_a_result_per_origin_are_left_alone() {
         assert_silent(rule, &format!("import arch\n{source}"));
     }
 }
+
+#[test]
+fn models_without_an_analytic_forecast_simulate() {
+    let source = "\
+from arch import arch_model
+res = arch_model(returns, vol=\"EGARCH\", p=1, o=1, q=1).fit(disp=\"off\")
+forecasts = res.forecast(horizon=5)
+again = res.forecast(horizon=5, method=\"analytic\")
+fig = res.hedgehog_plot()
+";
+    assert_eq!(
+        fixed("analytic-forecast-horizon", source),
+        "\
+from arch import arch_model
+res = arch_model(returns, vol=\"EGARCH\", p=1, o=1, q=1).fit(disp=\"off\")
+forecasts = res.forecast(horizon=5, method=\"simulation\")
+again = res.forecast(horizon=5, method=\"simulation\")
+fig = res.hedgehog_plot(method=\"simulation\")
+"
+    );
+}
+
+#[test]
+fn analytic_forecast_reads_vol_and_power() {
+    let rule = "analytic-forecast-horizon";
+    let count = |model: &str, call: &str| {
+        let source = format!(
+            "from arch import arch_model\nimport pytest\nam = arch_model(y{model})\nres = am.fix(p)\n{call}\n"
+        );
+        marked(rule, &source).len()
+    };
+    let forecast = "res.forecast(horizon=2)";
+    assert_eq!(count(", vol='fiaparch'", forecast), 1);
+    assert_eq!(count(", vol='FIGARCH', power=1", forecast), 1);
+    assert_eq!(count(", power=1.5", forecast), 1);
+    assert_eq!(count(", power=2.0", forecast), 0);
+    assert_eq!(count(", vol='harch', power=1.0", forecast), 0);
+    assert_eq!(count(", vol=vol, power=1.0", forecast), 0);
+    assert_eq!(count(", vol='egarch', **options", forecast), 0);
+
+    let egarch = ", vol='egarch'";
+    assert_eq!(count(egarch, "res.forecast(horizon=1)"), 0);
+    assert_eq!(count(egarch, "res.forecast(horizon=5, **options)"), 0);
+    assert_eq!(count(egarch, "res.forecast()"), 0);
+    assert_eq!(count(egarch, "res.hedgehog_plot(horizon=10)"), 1);
+    assert_eq!(count(egarch, "res.hedgehog_plot(params)"), 0);
+    assert_eq!(count(egarch, "res.hedgehog_plot(horizon=h)"), 0);
+    assert_eq!(
+        count(egarch, "am.volatility = GARCH()\nres.hedgehog_plot()"),
+        0
+    );
+    let expected = "with pytest.raises(ValueError):\n    res.forecast(horizon=5)";
+    assert_eq!(count(egarch, expected), 0);
+}

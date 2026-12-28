@@ -1,3 +1,4 @@
+pub mod analytic_forecast_horizon;
 pub mod fit_output_in_loop;
 pub mod forecast_per_origin;
 pub mod opt_bandwidth_as_bandwidth;
@@ -7,16 +8,17 @@ pub mod results_before_compute;
 pub mod unscaled_returns;
 
 use ruff_diagnostics::Edit;
-use ruff_python_ast::helpers::any_over_expr;
+use ruff_python_ast::helpers::{any_over_body, any_over_expr};
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::whitespace::indentation;
-use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Number, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &analytic_forecast_horizon::RULE,
     &fit_output_in_loop::RULE,
     &forecast_per_origin::RULE,
     &opt_bandwidth_as_bandwidth::RULE,
@@ -55,8 +57,12 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         Callee::Method { name, receiver } => match name {
             "fit" => fit_output_in_loop::check(checker, call, receiver),
             "forecast" => {
+                analytic_forecast_horizon::check_forecast(checker, call, receiver);
                 forecast_per_origin::check(checker, call, receiver);
                 reindex_is_default::check(checker, call, receiver);
+            }
+            "hedgehog_plot" => {
+                analytic_forecast_horizon::check_hedgehog_plot(checker, call, receiver);
             }
             _ => {}
         },
@@ -160,6 +166,34 @@ pub(crate) fn fit_receiver(call: &ExprCall) -> Option<&Expr> {
     }
 }
 
+/// Returns `true` for the result of an `arch_model` call that satisfies `pred`, when the file does
+/// not give that model another `volatility`.
+pub(crate) fn is_arch_model_result<'a>(
+    checker: &Checker<'a>,
+    expr: &'a Expr,
+    pred: fn(&ExprCall) -> bool,
+) -> bool {
+    traces_to_call(checker, expr, &|fit| {
+        fit_receiver(fit).is_some_and(|model| {
+            traces_to_call(checker, model, &|call| {
+                arch_callable(checker, &call.func) == Some("arch_model") && pred(call)
+            }) && !has_replaced_volatility(checker, model)
+        })
+    })
+}
+
+fn has_replaced_volatility(checker: &Checker<'_>, model: &Expr) -> bool {
+    let Expr::Name(model) = model else {
+        return false;
+    };
+    any_over_body(checker.module_body(), |expr| {
+        matches!(expr, Expr::Attribute(attr)
+            if attr.ctx.is_store()
+                && attr.attr.as_str() == "volatility"
+                && matches!(attr.value.as_ref(), Expr::Name(name) if name.id == model.id))
+    })
+}
+
 /// Returns `true` inside a `with` block that expects an error or a warning.
 pub(crate) fn expected_to_raise(checker: &Checker<'_>) -> bool {
     let is_expectation = |expr: &Expr| {
@@ -195,6 +229,40 @@ pub(crate) fn has_keyword_unpacking(arguments: &Arguments) -> bool {
     arguments.keywords.iter().any(|kw| kw.arg.is_none())
 }
 
+pub(crate) fn keyword_value<'a>(call: &'a ExprCall, name: &str) -> Option<&'a Expr> {
+    call.arguments.find_keyword(name).map(|kw| &kw.value)
+}
+
+/// Returns `true` for a string literal that is one of `options` in any case, which is how arch
+/// reads its options.
+pub(crate) fn is_option(expr: &Expr, options: &[&str]) -> bool {
+    matches!(expr, Expr::StringLiteral(string)
+        if options.iter().any(|option| string.value.to_str().eq_ignore_ascii_case(option)))
+}
+
+/// The value of an integer literal, capped at `i64::MAX`.
+pub(crate) fn int_value(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::NumberLiteral(number) => match &number.value {
+            Number::Int(value) => Some(value.as_i64().unwrap_or(i64::MAX)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Returns `true` for a number literal other than 2, the power of a model of squared returns.
+pub(crate) fn is_other_power(expr: &Expr) -> bool {
+    match expr {
+        Expr::NumberLiteral(number) => match &number.value {
+            Number::Int(value) => value.as_i64() != Some(2),
+            Number::Float(value) => (value - 2.0).abs() > f64::EPSILON,
+            Number::Complex { .. } => false,
+        },
+        _ => false,
+    }
+}
+
 /// Add `keyword` (written as `name=value`) after the last argument of a call.
 pub(crate) fn append_keyword(
     checker: &Checker<'_>,
@@ -219,6 +287,22 @@ pub(crate) fn append_keyword(
         _ => ", ",
     };
     Some(Edit::insertion(format!("{separator}{keyword}"), last.end()))
+}
+
+/// Set the keyword `name` of a call to the source text `value`.
+pub(crate) fn set_keyword(
+    checker: &Checker<'_>,
+    arguments: &Arguments,
+    name: &str,
+    value: &str,
+) -> Option<Edit> {
+    match arguments.find_keyword(name) {
+        Some(keyword) => Some(Edit::range_replacement(
+            value.to_string(),
+            keyword.value.range(),
+        )),
+        None => append_keyword(checker, arguments, &format!("{name}={value}")),
+    }
 }
 
 /// The indentation of a statement that starts its own logical line, where a statement fits before it.
