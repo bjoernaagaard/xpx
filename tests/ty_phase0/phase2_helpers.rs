@@ -185,6 +185,8 @@ fn pandas_key_proofs_accept_sound_producers_and_preservers() {
             "for x in items:\n    assert b['k'].is_unique\n    x.merge(b, on='k', how='left')\n    b = f(x)",
             "r = b.drop_duplicates('k').assign(v=lambda d: d.v.astype(int) + 1)\na.merge(r, on='k', how='left')",
             "import numpy as np\nr = b.drop_duplicates('k')\ntop = np.max(r['v'].values)\nfirst = r['v'].values[0]\ntotal = r['v'].to_numpy().sum()\nhigh = r['v'].values[r['v'] > 3]\na.merge(r, on='k', how='left')",
+            "t = b.groupby('k').sum()\nr = t[['v']].reset_index()\na.merge(r, on='k', how='left')",
+            "r = b.groupby('k')[['v', 'w']].sum()[['v']].reset_index()\na.merge(r, on='k', how='left')",
             // Both branches prove the key.
             "if flag:\n    r = b.drop_duplicates('k')\nelse:\n    r = c.drop_duplicates('k')\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k') if flag else c.drop_duplicates('k')\na.merge(r, on='k', how='left')",
@@ -233,6 +235,10 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "r = b.drop_duplicates('k').drop(columns='k').reset_index()\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k').dropna(axis=1).reset_index()\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k').iloc[[0, 0]]\na.merge(r, on='k', how='left')",
+            // A list selects rows of a grouped Series, and can repeat them.
+            "s = b.groupby('k')['v'].sum()\nr = s[['x', 'y', 'x']].reset_index()\na.merge(r, on='k', how='left')",
+            "r = b.groupby('k').size()[['x', 'x']].reset_index()\na.merge(r, on='k', how='left')",
+            "r = b.groupby('k').sum()['v'][['x', 'x']].reset_index()\na.merge(r, on='k', how='left')",
             // Whole rows, part of a key, or a projection that drops a key.
             "r = b.drop_duplicates()\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates(['k', 'd'])\na.merge(r, on='k', how='left')",

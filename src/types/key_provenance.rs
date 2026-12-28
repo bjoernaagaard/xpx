@@ -97,6 +97,9 @@ struct Join<'ast> {
 enum KeyPlace {
     Columns,
     Index,
+    /// The index of a `DataFrame`. A list selects its columns, but on a `Series` it selects rows and
+    /// can repeat them: `s[["a", "a"]]`.
+    FrameIndex,
 }
 
 /// "Are rows distinct on `keys`, held in `place`, when `at` is evaluated?"
@@ -388,7 +391,10 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                         && self.pandas_group_is_unique(receiver, query)
                 }
                 _ => {
+                    // `size()` returns a `Series`.
+                    let is_shape_known = method != "size" || query.place != KeyPlace::FrameIndex;
                     PANDAS_AGGREGATIONS.contains(&method)
+                        && is_shape_known
                         && self.pandas_group_is_unique(receiver, query)
                 }
             },
@@ -515,6 +521,9 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 let Some(selected) = self.key_list(&subscript.slice) else {
                     return false;
                 };
+                if query.place == KeyPlace::FrameIndex && !subscript.slice.is_list_expr() {
+                    return false;
+                }
                 (subscript.value.as_ref(), selected)
             }
             _ => (group, Vec::new()),
@@ -537,8 +546,12 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
             Some(value) if is_literal_bool(value, false) => Some(KeyPlace::Columns),
             Some(_) => None,
         };
+        let expected = match query.place {
+            KeyPlace::FrameIndex => KeyPlace::Index,
+            place => place,
+        };
         is_understood
-            && place == Some(query.place)
+            && place == Some(expected)
             && !self.facts.is_foreign_frame(frame, self.library)
             && !has_star_or_kw_spread(arguments)
             && arguments
@@ -609,9 +622,16 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         }
         let keeps_keys = match slice {
             ast::Expr::Slice(_) => true,
-            ast::Expr::List(_) => self.key_list(slice).is_some_and(|columns| {
-                query.place == KeyPlace::Index || query.keys.iter().all(|key| columns.contains(key))
-            }),
+            ast::Expr::List(_) if query.place != KeyPlace::Columns => {
+                let query = Query {
+                    place: KeyPlace::FrameIndex,
+                    ..query
+                };
+                return self.key_list(slice).is_some() && self.is_unique(&subscript.value, query);
+            }
+            ast::Expr::List(_) => self
+                .key_list(slice)
+                .is_some_and(|columns| query.keys.iter().all(|key| columns.contains(key))),
             // One column of an aggregated frame keeps its group keys in the index.
             ast::Expr::StringLiteral(_) => query.place == KeyPlace::Index,
             _ => {
