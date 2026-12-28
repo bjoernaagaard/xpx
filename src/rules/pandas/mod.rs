@@ -90,6 +90,7 @@ pub mod range_mask;
 pub mod read_csv_converters;
 pub mod read_csv_slow_option;
 pub mod read_json_lines_engine;
+pub mod read_parquet_all_columns;
 
 use std::path::{Component, Path};
 
@@ -207,6 +208,7 @@ pub const RULES: &[&RuleMeta] = &[
     &read_csv_converters::RULE,
     &read_csv_slow_option::RULE,
     &read_json_lines_engine::RULE,
+    &read_parquet_all_columns::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -293,6 +295,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             inline_column_list::check_subscript(checker, subscript);
             lambda_in_assign::check_subscript(checker, subscript);
             positional_key_on_labels::check(checker, subscript);
+            read_parquet_all_columns::check(checker, subscript);
         }
         Expr::If(conditional) => empty_guard::check(checker, conditional),
         Expr::ListComp(comprehension) => {

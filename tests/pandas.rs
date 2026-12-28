@@ -5213,3 +5213,59 @@ fn read_json_lines_engine() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn read_parquet_all_columns() {
+    let rule = "read-parquet-all-columns";
+    for (before, after, message) in [
+        (
+            r#"prices = pd.read_parquet(path)[["id", "price"]]"#,
+            r#"prices = pd.read_parquet(path, columns=["id", "price"])"#,
+            r#"keeps ["id", "price"]. Pass columns=["id", "price"] to read_parquet"#,
+        ),
+        (
+            r#"price = pd.read_parquet(path, engine="pyarrow",)["price"]"#,
+            r#"price = pd.read_parquet(path, engine="pyarrow", columns=["price"],)["price"]"#,
+            r#"keeps "price". Pass columns=["price"] to read_parquet"#,
+        ),
+        (
+            r#"(pd.read_parquet(path))[["id"]].sum()"#,
+            r#"(pd.read_parquet(path, columns=["id"])).sum()"#,
+            "returned an equal frame",
+        ),
+        (
+            r#"pd.read_parquet(path)[f"{name}_x"]"#,
+            r#"pd.read_parquet(path, columns=[f"{name}_x"])[f"{name}_x"]"#,
+            "returned an equal column",
+        ),
+    ] {
+        let source = format!("{IMPORTS}{before}\n");
+        let diagnostics = check(rule, &source);
+        assert_eq!(diagnostics.len(), 1, "{before}");
+        assert!(diagnostics[0].message.contains(message), "{before}");
+        // The fix is safe.
+        let (fixed, applied) = apply_fixes(&source, &diagnostics, false);
+        assert_eq!((fixed, applied), (format!("{IMPORTS}{after}\n"), 1));
+        assert_clean(rule, after);
+    }
+    for line in [
+        r#"pd.read_parquet(path, **options)[["id"]]"#,
+        r#"pd.read_parquet(path)[["id", "id"]]"#,
+        r#"pd.read_parquet(path)[f"{next(names)}"]"#,
+        "pd.read_parquet(path)[[\n    \"id\",  # key\n]]",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "pd.read_parquet(path)[names]",
+        "pd.read_parquet(path)[[]]",
+        r#"pd.read_parquet(path)[["id", name]]"#,
+        r#"pd.read_parquet(path)[["id", *names]]"#,
+        r#"pd.read_parquet(path)[lambda d: d["id"] < 10]"#,
+        r#"pd.read_parquet(path, columns=["id", "price"])[["id"]]"#,
+        r#"pd.read_parquet(path, "pyarrow", ["id", "price"])[["id"]]"#,
+        r#"other.read_parquet(path)[["id"]]"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
