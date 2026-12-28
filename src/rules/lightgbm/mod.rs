@@ -1,13 +1,29 @@
+pub mod bagging_without_frequency;
+pub mod boost_round_overridden;
+pub mod cv_regression_stratified;
 pub mod early_stop_on_test;
+pub mod lightgbm_manual_cv_loop;
 
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_diagnostics::Edit;
+use ruff_python_ast::{
+    ArgOrKeyword, Arguments, Expr, ExprAttribute, ExprCall, ExprDict, ModModule, Stmt,
+};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&early_stop_on_test::RULE];
-pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
+pub const RULES: &[&RuleMeta] = &[
+    &lightgbm_manual_cv_loop::RULE,
+    &bagging_without_frequency::RULE,
+    &boost_round_overridden::RULE,
+    &cv_regression_stratified::RULE,
+    &early_stop_on_test::RULE,
+];
+pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
+    "lightgbm/lightgbm-manual-cv-loop",
+    "The legacy structural plan requires choosing how to combine per-fold datasets, metrics and returned models.",
+)];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
 const LGBM_ESTIMATORS: &[&str] = &["LGBMClassifier", "LGBMRegressor", "LGBMRanker", "LGBMModel"];
@@ -18,13 +34,44 @@ pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     early_stop_on_test::check_stmt(checker, stmt);
+    if let Stmt::For(loop_stmt) = stmt
+        && checker.is_rule_enabled(&lightgbm_manual_cv_loop::RULE)
+    {
+        lightgbm_manual_cv_loop::check(checker, loop_stmt);
+    }
 }
 
 #[inline]
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
-pub fn check_call<'a>(_checker: &mut Checker<'a>, _call: &'a ExprCall) {}
+pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if call
+        .arguments
+        .iter_source_order()
+        .any(ArgOrKeyword::is_variadic)
+        || !checker.resolves_unambiguously_to_module(&call.func, "lightgbm")
+    {
+        return;
+    }
+    let Some(name) = checker.semantic().resolve_qualified_name(&call.func) else {
+        return;
+    };
+    let member = match name.segments() {
+        ["lightgbm", member] | ["lightgbm", "engine", member @ ("train" | "cv")] => member,
+        ["lightgbm", "sklearn", member] if LGBM_ESTIMATORS.contains(member) => member,
+        _ => return,
+    };
+    if matches!(*member, "train" | "cv") && checker.is_rule_enabled(&boost_round_overridden::RULE) {
+        boost_round_overridden::check(checker, call);
+    }
+    if checker.is_rule_enabled(&bagging_without_frequency::RULE) {
+        bagging_without_frequency::check(checker, call, member);
+    }
+    if *member == "cv" && checker.is_rule_enabled(&cv_regression_stratified::RULE) {
+        cv_regression_stratified::check(checker, call);
+    }
+}
 
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
@@ -161,4 +208,23 @@ fn expr_assigns_name(expr: &Expr, name: &str) -> bool {
         Expr::Starred(s) => expr_assigns_name(&s.value, name),
         _ => false,
     }
+}
+
+fn params(call: &ExprCall) -> Option<&ExprDict> {
+    call.arguments
+        .find_argument_value("params", 0)?
+        .as_dict_expr()
+}
+
+fn append_option(checker: &Checker<'_>, args: &Arguments, option: &str) -> Edit {
+    if let Some(kw) = args.keywords.last() {
+        return Edit::insertion(format!(", {option}"), kw.end());
+    }
+    if let Some(last) = args.args.last() {
+        let range =
+            ruff_python_ast::token::parenthesized_range(last.into(), args.into(), checker.tokens())
+                .unwrap_or(last.range());
+        return Edit::insertion(format!(", {option}"), range.end());
+    }
+    Edit::insertion(option.into(), args.l_paren_range().end())
 }
