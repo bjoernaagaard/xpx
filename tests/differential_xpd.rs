@@ -96,12 +96,14 @@ def run(estimator, x, y):
 "#;
     assert_lines(rule, two_ctors, &[7]);
 
-    // Positive: `.set_params(random_state=7)` preserves `method="aci"`, and an earlier
-    // `.set_params(method="enbpi")` chain does not suppress a later independent ACI chain.
+    // Positive: `.set_params(random_state=7)` (chained, self-update, or standalone) preserves
+    // `method="aci"`, and an earlier `.set_params(method="enbpi")` chain does not suppress a
+    // later independent ACI chain.
     let safe_set_params = r#"from mapie.regression import TimeSeriesRegressor
 
 def keep_method(estimator, x, y):
     model = TimeSeriesRegressor(estimator, method="aci").set_params(random_state=7)
+    model.set_params(random_state=11)
     model.adapt_conformal_inference(x, y, gamma=0.05)
     model.predict(x)
 
@@ -112,7 +114,22 @@ def independent_after_enbpi(estimator, x, y):
     model = model.adapt_conformal_inference(x, y, gamma=0.05)
     model.predict(x)
 "#;
-    assert_lines(rule, safe_set_params, &[6, 13]);
+    assert_lines(rule, safe_set_params, &[7, 14]);
+
+    // Negative: mutually exclusive `if`/`else` branches must not associate an `else` prediction
+    // on a non-ACI model with an ACI constructor in the `if` branch.
+    let branched_non_aci = r#"from mapie.regression import TimeSeriesRegressor
+from sklearn.linear_model import LinearRegression
+
+def choose_model(flag, x, y):
+    model = LinearRegression().fit(x, y)
+    if flag:
+        model = TimeSeriesRegressor(method="aci").fit(x, y)
+        model.adapt_conformal_inference(x, y, gamma=0.05)
+    else:
+        return model.predict(x)
+"#;
+    assert_lines(rule, branched_non_aci, &[]);
 
     // Negative (intentional divergence vs xpd 12.4.0): chained outer adaptation must not leak
     // into a nested function scope.
@@ -126,8 +143,8 @@ def inner(x):
 "#;
     assert_lines(rule, nested_scope, &[]);
 
-    // Negative (intentional divergence vs xpd 12.4.0): `set_params(method=...)` (either in
-    // constructor chain or self-update) invalidates `method="aci"` for that chain.
+    // Negative (intentional divergence vs xpd 12.4.0): `set_params(method=...)` (in constructor
+    // chain, self-update, or standalone in-place call) invalidates `method="aci"` for that chain.
     let set_params_src = r#"from mapie.regression import TimeSeriesRegressor
 
 def via_update(estimator, x, y):
@@ -141,6 +158,13 @@ def via_ctor_chain(estimator, x, y):
     model = model.fit(x, y)
     model.predict(x)
     model.adapt_conformal_inference(x, y, gamma=0.05)
+
+def via_standalone(estimator, x, y):
+    model = TimeSeriesRegressor(estimator, method="aci")
+    model = model.fit(x, y)
+    model.adapt_conformal_inference(x, y, gamma=0.05)
+    model.set_params(method="enbpi")
+    model.predict(x)
 "#;
     assert_lines(rule, set_params_src, &[]);
 

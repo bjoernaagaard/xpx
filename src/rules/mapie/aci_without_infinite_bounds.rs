@@ -1,12 +1,15 @@
 use std::cell::RefCell;
 
 use ruff_diagnostics::Fix;
-use ruff_python_ast::{Expr, ExprCall, ExprName};
+use ruff_python_ast::traversal::suite;
+use ruff_python_ast::{Expr, ExprCall, ExprName, Stmt};
 use ruff_python_semantic::analyze::typing::find_binding_value;
 use ruff_python_semantic::{BindingId, BindingKind, ScopeKind};
 use ruff_text_size::{Ranged, TextSize};
 
-use super::{constructor, has_unpacking, keyword, member, methods_on_bindings};
+use super::{
+    constructor, has_unpacking, is_fluent_update_method, keyword, member, methods_on_bindings,
+};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::set_keyword;
@@ -47,13 +50,22 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     }
     let Some((chain, chained_adapt_in_scope)) =
-        resolve_receiver_chain(checker, receiver, &aci_ctors)
+        resolve_receiver_chain(checker, receiver, call.start(), &aci_ctors)
     else {
         return;
     };
-    let adapted = chained_adapt_in_scope
-        || methods_on_bindings(checker, chain.into_iter())
-            .any(|(method, _)| method == "adapt_conformal_inference");
+    let mut adapted = chained_adapt_in_scope;
+    for (method, method_call) in methods_on_bindings(checker, chain.into_iter()) {
+        if method == "set_params"
+            && changes_method_from_aci(method_call)
+            && (method_call.start() < call.start() || checker.in_loop())
+        {
+            return;
+        }
+        if method == "adapt_conformal_inference" {
+            adapted = true;
+        }
+    }
     if !adapted {
         return;
     }
@@ -85,11 +97,13 @@ fn resolve_receiver_binding(checker: &Checker<'_>, receiver: &ExprName) -> Optio
 
 /// Partition the owning scope's simple assignments to `receiver` in source order into
 /// per-constructor chains (an ACI constructor followed by zero or more self-chained updates).
-/// Any non-ACI assignment (including a `.set_params(method=...)` mutation) invalidates only its
-/// own chain rather than suppressing unrelated ACI chains later in the same scope.
+/// When the owning scope also contains any non-ACI assignment (e.g., `LinearRegression()` or
+/// `.set_params(method="enbpi")`), the matched chain's constructor must live in an ancestor
+/// suite dominating `call_start` so mutually exclusive `if`/`else` branches cannot leak.
 fn resolve_receiver_chain(
     checker: &Checker<'_>,
     receiver: &ExprName,
+    call_start: TextSize,
     aci_ctors: &[TextSize],
 ) -> Option<(Vec<BindingId>, bool)> {
     let resolved = resolve_receiver_binding(checker, receiver)?;
@@ -102,9 +116,11 @@ fn resolve_receiver_chain(
     bindings.sort_unstable_by_key(|&id| semantic.binding(id).start());
 
     let mut chain: Vec<BindingId> = Vec::new();
-    let mut chain_valid = false;
+    let mut chain_ctor: Option<BindingId> = None;
     let mut chain_has_adapt = false;
+    let mut matched: Option<(Vec<BindingId>, BindingId, bool)> = None;
     let mut in_matched = false;
+    let mut saw_non_aci = false;
 
     for bid in bindings {
         let binding = semantic.binding(bid);
@@ -113,35 +129,68 @@ fn resolve_receiver_chain(
         }
         let rhs = find_binding_value(binding, semantic)?;
         if aci_ctors.contains(&rhs.start()) {
-            if in_matched {
-                return Some((chain, chain_has_adapt));
+            if in_matched && let Some(ctor) = chain_ctor {
+                matched = Some((std::mem::take(&mut chain), ctor, chain_has_adapt));
+                in_matched = false;
+            } else {
+                chain.clear();
             }
-            chain.clear();
-            chain_valid = true;
+            chain_ctor = Some(bid);
             chain_has_adapt = same_scope && chains_method(rhs, "adapt_conformal_inference");
             chain.push(bid);
-        } else if chain_valid && is_self_chained_update(rhs, name) {
+        } else if chain_ctor.is_some() && is_self_chained_update(rhs, name) {
             if same_scope && chains_method(rhs, "adapt_conformal_inference") {
                 chain_has_adapt = true;
             }
             chain.push(bid);
         } else {
-            if in_matched {
-                return Some((chain, chain_has_adapt));
+            saw_non_aci = true;
+            if in_matched && let Some(ctor) = chain_ctor {
+                matched = Some((std::mem::take(&mut chain), ctor, chain_has_adapt));
+                in_matched = false;
+            } else {
+                chain.clear();
             }
-            chain.clear();
-            chain_valid = false;
+            chain_ctor = None;
             chain_has_adapt = false;
         }
         if bid == resolved {
-            if !chain_valid {
-                return None;
-            }
+            chain_ctor?;
             in_matched = true;
         }
     }
 
-    in_matched.then_some((chain, chain_has_adapt))
+    if in_matched && let Some(ctor) = chain_ctor {
+        matched = Some((chain, ctor, chain_has_adapt));
+    }
+    let (chain, ctor_bid, chain_has_adapt) = matched?;
+    if saw_non_aci {
+        let ctor_stmt = semantic.binding(ctor_bid).statement(semantic)?;
+        if !same_scope || !stmt_dominates_call(checker, ctor_stmt, call_start) {
+            return None;
+        }
+    }
+    Some((chain, chain_has_adapt))
+}
+
+fn stmt_dominates_call(checker: &Checker<'_>, ctor_stmt: &Stmt, call_start: TextSize) -> bool {
+    if ctor_stmt.start() >= call_start {
+        return false;
+    }
+    let semantic = checker.semantic();
+    let mut prev = semantic.current_statement();
+    for ancestor in semantic.current_statements().skip(1) {
+        if let Some(block) = suite(prev, ancestor)
+            && block.iter().any(|s| s.range() == ctor_stmt.range())
+        {
+            return true;
+        }
+        prev = ancestor;
+    }
+    checker
+        .module_body()
+        .iter()
+        .any(|s| s.range() == ctor_stmt.range())
 }
 
 fn is_aci_constructor<'a>(checker: &Checker<'a>, rhs: &'a Expr) -> bool {
@@ -199,15 +248,8 @@ fn is_self_chained_update(mut expr: &Expr, name: &str) -> bool {
             return false;
         };
         let method = attr.attr.as_str();
-        let allowed = matches!(
-            method,
-            "fit"
-                | "conformalize"
-                | "fit_conformalize"
-                | "partial_fit"
-                | "update"
-                | "adapt_conformal_inference"
-        ) || (method == "set_params" && !changes_method_from_aci(call));
+        let allowed = is_fluent_update_method(method)
+            || (method == "set_params" && !changes_method_from_aci(call));
         if !allowed {
             return false;
         }

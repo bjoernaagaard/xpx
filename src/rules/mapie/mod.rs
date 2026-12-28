@@ -165,21 +165,24 @@ fn member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
     }
 }
 
+fn is_fluent_update_method(name: &str) -> bool {
+    matches!(
+        name,
+        "fit"
+            | "conformalize"
+            | "fit_conformalize"
+            | "partial_fit"
+            | "update"
+            | "adapt_conformal_inference"
+    )
+}
+
 fn constructor(mut expr: &Expr) -> Option<&ExprCall> {
     loop {
         let call = expr.as_call_expr()?;
         if let Expr::Attribute(attr) = &*call.func
             && attr.value.is_call_expr()
-            && matches!(
-                attr.attr.as_str(),
-                "fit"
-                    | "conformalize"
-                    | "fit_conformalize"
-                    | "partial_fit"
-                    | "update"
-                    | "adapt_conformal_inference"
-                    | "set_params"
-            )
+            && (is_fluent_update_method(attr.attr.as_str()) || attr.attr.as_str() == "set_params")
         {
             expr = &attr.value;
         } else {
