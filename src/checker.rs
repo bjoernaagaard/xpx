@@ -92,7 +92,7 @@ impl<'a> Checker<'a> {
             }
             let diagnostics = check_suppressions_only(source, tokens, path, rule_set, config);
             if !diagnostics.is_empty() {
-                crate::baseline::capture_scopes(module, None);
+                crate::baseline::capture_scopes(module, tokens, None);
             }
             return diagnostics;
         }
@@ -154,7 +154,7 @@ impl<'a> Checker<'a> {
             checker.diagnostics = diagnostics;
         }
         if !checker.diagnostics.is_empty() {
-            crate::baseline::capture_scopes(module, Some(&checker.semantic));
+            crate::baseline::capture_scopes(module, tokens, Some(&checker.semantic));
         }
         checker.diagnostics
     }

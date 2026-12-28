@@ -847,7 +847,7 @@ fn push_percent_encoded_os_str(segment: &std::ffi::OsStr, out: &mut String) {
     }
 }
 
-fn canonicalize_existing_ancestor(path: &Path) -> Option<PathBuf> {
+pub(crate) fn canonicalize_existing_ancestor(path: &Path) -> Option<PathBuf> {
     let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
     let mut cursor = path;
     loop {

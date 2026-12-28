@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, resolve_existing_or_lexical};
-use crate::diagnostic::fnv1a_64_update;
+use crate::diagnostic::canonicalize_existing_ancestor;
 use crate::registry::{META_RULES, Severity, all_rules};
 use crate::{CheckOptions, CheckSummary, FileCheckResult, collect_python_files_with_config};
 pub(crate) use scopes::capture_scopes;
@@ -98,8 +98,7 @@ fn fingerprints(path: &str, result: &mut FileCheckResult, scopes: &scopes::Scope
         .diagnostics
         .iter()
         .map(|d| {
-            let snippet = source[d.range].trim().replace("\r\n", "\n");
-            let hash = fnv1a_64_update(0xcbf2_9ce4_8422_2325, snippet.as_bytes());
+            let hash = scopes.snippet_hash(d, source);
             Entry {
                 fingerprint: Fingerprint {
                     path: path.to_owned(),
@@ -184,9 +183,8 @@ fn write_snapshot(path: &Path, mut entries: Vec<Entry>) -> Result<()> {
 }
 
 fn absolute(path: &Path) -> Result<PathBuf> {
-    Ok(resolve_existing_or_lexical(
-        &std::env::current_dir()?.join(path),
-    ))
+    let path = resolve_existing_or_lexical(&std::env::current_dir()?.join(path));
+    Ok(canonicalize_existing_ancestor(&path).unwrap_or(path))
 }
 
 fn relative(root: &Path, path: &Path) -> Result<String> {
@@ -222,10 +220,12 @@ impl Targets {
             git::root(common)?
         } else if let Some(root) = common.ancestors().find(|dir| dir.join(".git").exists()) {
             root.to_owned()
-        } else if !config.project_root().as_os_str().is_empty()
-            && common.starts_with(absolute(config.project_root())?)
+        } else if let project = absolute(config.project_root())?
+            && common.starts_with(&project)
         {
-            absolute(config.project_root())?
+            // With no config the project root is empty, so this anchors
+            // narrowed checks to the same working directory as a full scan.
+            project
         } else {
             common.to_owned()
         };
@@ -250,18 +250,56 @@ impl Targets {
             if full == *target {
                 return true;
             }
-            let Ok(rel) = full.strip_prefix(target) else {
-                return false;
-            };
+            self.discoverable(&full, target, config)
+        })
+    }
+
+    fn discoverable(&self, full: &Path, root: &Path, config: &Config) -> bool {
+        full.strip_prefix(root).is_ok_and(|rel| {
             self.types.matched(rel, false).is_whitelist()
                 && !rel
                     .iter()
                     .any(|part| part.as_encoded_bytes().starts_with(b"."))
-                && !config.is_excluded_entry(&full, target, false)
+                && !config.is_excluded_entry(full, root, false)
+                && !self.ignored(full)
         })
     }
 
-    fn counts(&self, snapshot: Snapshot, options: &CheckOptions) -> Counts {
+    // The working-tree walker can't visit removed or renamed paths. Apply
+    // ignore files from the nearest directory first, including negations.
+    fn ignored(&self, path: &Path) -> bool {
+        for name in [".ignore", ".gitignore"] {
+            if name == ".gitignore" && !self.root.join(".git").exists() {
+                continue;
+            }
+            for dir in path
+                .ancestors()
+                .skip(1)
+                .take_while(|d| d.starts_with(&self.root))
+            {
+                let file = dir.join(name);
+                if file.is_file() {
+                    let (rules, _) = ignore::gitignore::Gitignore::new(file);
+                    let matched = rules.matched_path_or_any_parents(path, false);
+                    if !matched.is_none() {
+                        return matched.is_ignore();
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn counts(
+        &self,
+        snapshot: Snapshot,
+        options: &CheckOptions,
+        checked: &[Checked<'_>],
+    ) -> Counts {
+        let visible: BTreeSet<_> = checked
+            .iter()
+            .flat_map(|f| f.entries.iter().map(|e| &e.fingerprint))
+            .collect();
         let mut counts = Counts::new();
         let rules: BTreeMap<_, _> = all_rules()
             .iter()
@@ -273,7 +311,11 @@ impl Targets {
             if !self.includes(&key.path, &options.config) {
                 continue;
             }
-            if let Some(rule) = rules.get(key.rule.as_str()) {
+            // The current severity controls matching. Stored severities only
+            // affect which unmatched entries are eligible for pruning.
+            if !visible.contains(&key)
+                && let Some(rule) = rules.get(key.rule.as_str())
+            {
                 let enabled = options
                     .config
                     .rule_set_for_path(&options.rule_set, &self.root.join(&key.path));
@@ -302,6 +344,12 @@ struct Checked<'a> {
     path: &'a Path,
     result: FileCheckResult,
     entries: Vec<Entry>,
+}
+
+impl Checked<'_> {
+    fn valid(&self) -> bool {
+        self.result.io_error.is_none() && self.result.syntax_error.is_none()
+    }
 }
 
 fn compare(checked: &mut [Checked<'_>], counts: &mut Counts) -> Comparison {
@@ -374,17 +422,16 @@ impl BaselineArgs {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        targets
-            .files
-            .extend(checked.iter().map(|file| file.relative.clone()));
+        targets.files.extend(
+            checked
+                .iter()
+                .filter(|file| file.valid())
+                .map(|file| file.relative.clone()),
+        );
 
         let mut comparison = None;
         if let Some(path) = self.write_baseline.as_deref() {
-            if errors.is_empty()
-                && checked
-                    .iter()
-                    .all(|f| f.result.io_error.is_none() && f.result.syntax_error.is_none())
-            {
+            if errors.is_empty() && checked.iter().all(Checked::valid) {
                 if let Ok(output) = fs::canonicalize(path) {
                     ensure!(
                         !files
@@ -403,7 +450,7 @@ impl BaselineArgs {
         } else {
             let mut counts = match (git, snapshot) {
                 (Some(rev), _) => rev.counts(&targets, &options, &checked)?,
-                (_, Some(snapshot)) => targets.counts(snapshot, &options),
+                (_, Some(snapshot)) => targets.counts(snapshot, &options, &checked),
                 _ => bail!("expected a baseline or Git revision"),
             };
             let mut report = compare(&mut checked, &mut counts);

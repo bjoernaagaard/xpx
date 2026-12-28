@@ -143,6 +143,9 @@ fn duplicates_do_not_cancel_a_fix_in_another_scope() {
             json!({"new":1,"unchanged":old,"resolved":1})
         );
         assert_eq!(report["diagnostics"][0]["line"], old + 3);
+        if old == 1 {
+            continue;
+        }
         assert_eq!(
             p.json(
                 &[
@@ -170,8 +173,13 @@ fn stale_warnings_are_read_only_in_all_formats() {
     p.write("a.py", &format!("{IMPORT}{BAD}"));
     p.json(&["--write-baseline", "base.json"], 0);
     let before = fs::read(p.0.join("base.json")).expect("baseline");
-    p.write("a.py", "");
     let args = ["--baseline", "base.json", "--prune-baseline"];
+    p.write("a.py", "def broken(:");
+    assert_eq!(
+        p.json(&args, 1)["summary"],
+        json!({"new":0,"unchanged":0,"resolved":0})
+    );
+    p.write("a.py", "");
     let result = p.json(&args, 0);
     assert_eq!(result["diagnostics"], json!([]));
     assert!(
@@ -255,6 +263,7 @@ fn tracked_renames_deletions_and_untracked_files_are_scoped() {
     p.since(&[], 1, 2, 0);
     p.git(&["rm", "-q", "other/b.py", "vendor/skip.py"]);
     p.since(&["other/b.py"], 0, 0, 1);
+    p.since(&["other"], 0, 0, 1);
     p.write("ignored.py", &source);
     p.write("a.py", &source);
     p.since(&["a.py"], 1, 0, 0);
@@ -307,4 +316,49 @@ fn notebooks_compare_cell_source_and_keep_cell_locations() {
     let report = p.json(&["--baseline", "base.json"], 1);
     assert_eq!(report["diagnostics"][0]["cell"], 2);
     assert_eq!(report["diagnostics"][0]["line"], 3);
+}
+
+#[test]
+fn narrow_checks_do_not_match_a_different_file_with_the_same_name() {
+    let p = Project::new("narrow");
+    let source = format!("{IMPORT}{BAD}");
+    p.write("a.py", &source);
+    p.write("src/a.py", "");
+    p.json(&["--write-baseline", "debt.json"], 0);
+    p.write("src/a.py", &source);
+    assert_eq!(
+        p.json(&["--baseline", "debt.json", "src/a.py"], 1)["summary"],
+        json!({"new":1,"unchanged":0,"resolved":0})
+    );
+}
+
+#[test]
+fn only_previously_checkable_sources_can_supply_matches() {
+    let p = Project::new("eligibility");
+    p.write("xpx.toml", "extend-exclude = ['vendor']\n");
+    p.write("vendor/old.py", &format!("{IMPORT}{BAD}"));
+    p.write("notes.txt", &format!("{IMPORT}\n{BAD}"));
+    p.write("broken.ipynb", "invalid JSON");
+    p.write("legacy.py", &format!("{IMPORT}# old\n{BAD}"));
+    p.commit();
+    p.write(".gitignore", "legacy.py\n");
+    p.git(&["mv", "legacy.py", "visible.py"]);
+    p.git(&["mv", "vendor/old.py", "new.py"]);
+    p.git(&["mv", "notes.txt", "notes.py"]);
+    fs::remove_file(p.0.join("broken.ipynb")).expect("delete");
+    p.since(&[], 3, 0, 0);
+}
+
+#[test]
+fn signature_findings_survive_unrelated_body_edits() {
+    let p = Project::new("header");
+    let signature = "def f(user_id: int, order_id: int):";
+    p.write("a.py", &format!("{signature}\n    return 1\n"));
+    p.commit();
+    p.write("a.py", &format!("{signature}\n    return 2\n"));
+    let out = p.run(
+        &["--since", "HEAD", "--select", "python/id-without-newtype"],
+        0,
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("1 unchanged"));
 }

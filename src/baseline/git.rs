@@ -11,8 +11,12 @@ use super::{Checked, Counts, Targets, absolute, fingerprints, relative, scopes};
 use crate::references::ReferenceExtractFlags;
 use crate::{CheckOptions, check_source_with_options};
 
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
+fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new("git")
+        // Hook environments may point at a different worktree or index.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .current_dir(dir)
         .args(args)
         .output()
@@ -23,13 +27,14 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
         args[0],
         String::from_utf8_lossy(&output.stderr).trim_end()
     );
-    String::from_utf8(output.stdout).context("expected UTF-8 output from git")
+    Ok(output.stdout)
 }
 
 pub(super) fn root(dir: &Path) -> Result<PathBuf> {
     let path =
         git(dir, &["rev-parse", "--show-toplevel"]).context("--since requires a Git repository")?;
-    Ok(PathBuf::from(path.strip_suffix('\n').unwrap_or(&path)))
+    let path = std::str::from_utf8(&path)?;
+    absolute(Path::new(path.strip_suffix('\n').unwrap_or(path)))
 }
 
 pub(super) struct Revision {
@@ -53,13 +58,19 @@ impl Revision {
             ],
         )
         .with_context(|| format!("invalid Git ref {reference:?} for --since"))?;
-        let commit = commit.trim().to_owned();
+        let commit = std::str::from_utf8(&commit)?.trim().to_owned();
         ensure!(
             matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid Git ref {reference:?} for --since"
         );
         let tree = git(root, &["ls-tree", "-rz", "--name-only", &commit, "--"])?;
-        let tracked = tree.split_terminator('\0').map(str::to_owned).collect();
+        // Decode paths individually. Unrelated non-UTF-8 names must not
+        // invalidate the inventory or desynchronize rename fields.
+        let tracked = tree
+            .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
+            .filter_map(|p| std::str::from_utf8(p).ok().map(str::to_owned))
+            .collect();
         let diff = git(
             root,
             &[
@@ -73,22 +84,28 @@ impl Revision {
                 "--",
             ],
         )?;
-        let mut fields = diff.split_terminator('\0');
+        let mut fields = diff.split(|&b| b == 0).filter(|p| !p.is_empty());
         let mut changed = BTreeSet::new();
         let mut renamed = BTreeMap::new();
         let mut moved = BTreeSet::new();
         while let Some(status) = fields.next() {
-            let from = fields.next().context("missing path in git diff")?;
-            if status.starts_with(['R', 'C']) {
-                let to = fields
-                    .next()
-                    .context("missing rename destination in git diff")?;
-                renamed.insert(to.to_owned(), from.to_owned());
-                if status.starts_with('R') {
-                    moved.insert(from.to_owned());
+            let from = std::str::from_utf8(fields.next().context("missing path in git diff")?);
+            if matches!(status[0], b'R' | b'C') {
+                let to = std::str::from_utf8(
+                    fields
+                        .next()
+                        .context("missing rename destination in git diff")?,
+                );
+                if let (Ok(from), Ok(to)) = (from, to) {
+                    renamed.insert(to.to_owned(), from.to_owned());
                 }
             }
-            if !status.starts_with('C') {
+            if let Ok(from) = from
+                && status[0] != b'C'
+            {
+                if status[0] == b'R' {
+                    moved.insert(from.to_owned());
+                }
                 changed.insert(from.to_owned());
             }
         }
@@ -102,7 +119,7 @@ impl Revision {
     }
 
     fn show(&self, root: &Path, path: &str) -> Result<String> {
-        git(
+        let bytes = git(
             root,
             &[
                 "show",
@@ -111,14 +128,21 @@ impl Revision {
                 "--",
             ],
         )
-        .with_context(|| format!("cannot read {path:?} at {}", self.commit))
+        .with_context(|| format!("cannot read {path:?} at {}", self.commit))?;
+        // Invalid historical input has no comparable diagnostics. A Git
+        // failure above is still fatal, as are errors in the current file.
+        Ok(String::from_utf8(bytes).unwrap_or_default())
     }
 
     pub(super) fn was_deleted(&self, root: &Path, path: &Path) -> bool {
         absolute(path)
             .and_then(|p| relative(root, &p))
             .is_ok_and(|rel| {
-                self.changed.contains(&rel) && self.tracked.contains(&rel) && !path.exists()
+                !path.exists()
+                    && self
+                        .changed
+                        .intersection(&self.tracked)
+                        .any(|old| Path::new(old).starts_with(&rel))
             })
     }
 
@@ -148,6 +172,12 @@ impl Revision {
                 continue;
             }
             consumed.insert(old);
+            if !file.valid()
+                || (old != path
+                    && !targets.discoverable(&targets.root.join(old), &targets.root, &prior.config))
+            {
+                continue;
+            }
             // A clean tracked file under identical settings has exactly the same
             // multiset. No subprocess or second check is needed for that file.
             if old == path
@@ -190,9 +220,8 @@ impl Revision {
         };
         let (mut result, scopes) =
             scopes::with_scopes(|| check_source_with_options(&source, &root.join(old), options));
-        if let Some(err) = result.io_error {
-            anyhow::bail!("cannot check {old:?} at {}: {}", self.commit, err.message);
-        }
+        // As with historical Python syntax errors, malformed notebooks
+        // contribute no findings and can be fixed or deleted.
         for entry in fingerprints(path, &mut result, &scopes) {
             *counts.entry(entry.fingerprint).or_default() += 1;
         }

@@ -1,14 +1,19 @@
 //! Capture named scopes during the normal Python or notebook check. Both parsers
-//! own their ASTs, so only retain names and byte ranges, never a second parse.
+//! own their ASTs, so retain scope ranges and tokens only until this file is matched.
 use std::cell::Cell;
 
+use crate::diagnostic::{Diagnostic, fnv1a_64_update};
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
+use ruff_python_ast::token::{Token, TokenIterWithContext, TokenKind, Tokens};
 use ruff_python_ast::{ModModule, Stmt};
 use ruff_python_semantic::{ScopeKind, SemanticModel};
 use ruff_text_size::{Ranged, TextRange};
 
 #[derive(Default)]
-pub(super) struct Scopes(Vec<(TextRange, String)>);
+pub(super) struct Scopes {
+    named: Vec<(TextRange, String)>,
+    tokens: Vec<Token>,
+}
 
 thread_local! {
     // File checks are synchronous within a Rayon worker. A normal check leaves
@@ -33,19 +38,26 @@ pub(super) fn with_scopes<T>(check: impl FnOnce() -> T) -> (T, Scopes) {
     )
 }
 
-pub(crate) fn capture_scopes(module: &ModModule, semantic: Option<&SemanticModel<'_>>) {
+pub(crate) fn capture_scopes(
+    module: &ModModule,
+    tokens: &Tokens,
+    semantic: Option<&SemanticModel<'_>>,
+) {
     let Some(mut scopes) = CAPTURE.take() else {
         return;
     };
+    scopes.tokens.extend_from_slice(tokens);
     if let Some(model) = semantic {
         scopes
-            .0
+            .named
             .extend(model.scopes.iter().filter_map(|scope| match scope.kind {
                 ScopeKind::Function(f) => Some((f.range(), f.name.to_string())),
                 ScopeKind::Class(c) => Some((c.range(), c.name.to_string())),
                 _ => None,
             }));
-        scopes.0.sort_unstable_by_key(|(range, _)| range.start());
+        scopes
+            .named
+            .sort_unstable_by_key(|(range, _)| range.start());
     } else {
         // Suppression-only checks don't build a semantic model.
         scopes.visit_body(&module.body);
@@ -56,8 +68,8 @@ pub(crate) fn capture_scopes(module: &ModModule, semantic: Option<&SemanticModel
 impl<'a> StatementVisitor<'a> for Scopes {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         match stmt {
-            Stmt::FunctionDef(f) => self.0.push((f.range(), f.name.to_string())),
-            Stmt::ClassDef(c) => self.0.push((c.range(), c.name.to_string())),
+            Stmt::FunctionDef(f) => self.named.push((f.range(), f.name.to_string())),
+            Stmt::ClassDef(c) => self.named.push((c.range(), c.name.to_string())),
             _ => {}
         }
         walk_stmt(self, stmt);
@@ -65,9 +77,54 @@ impl<'a> StatementVisitor<'a> for Scopes {
 }
 
 impl Scopes {
+    /// Hash token contents and boundaries, ignoring indentation changes but
+    /// preserving whitespace inside literals. A diagnostic can start inside
+    /// a token (e.g. a suppression), so clip to the diagnostic range.
+    pub(super) fn snippet_hash(&self, d: &Diagnostic, source: &str) -> u64 {
+        let start = self.tokens.partition_point(|t| t.end() <= d.range.start());
+        let mut tokens = TokenIterWithContext::new(&self.tokens[start..]);
+        // Some rules underline an entire definition for a name or signature.
+        // Body-sensitive rules such as repeated-block keep the full snippet.
+        let header = matches!(
+            d.rule.id,
+            "python/id-without-newtype" | "python/generic-verb-name" | "python/module-private-name"
+        ) || tokens
+            .peek()
+            .is_some_and(|t| matches!(t.kind(), TokenKind::For | TokenKind::While));
+        let mut hash = 0xcbf2_9ce4_8422_2325;
+        while let Some(token) = tokens.next() {
+            if token.start() >= d.range.end() {
+                break;
+            }
+            if matches!(
+                token.kind(),
+                TokenKind::Indent | TokenKind::Dedent | TokenKind::NonLogicalNewline
+            ) {
+                continue;
+            }
+            let part = TextRange::new(
+                token.start().max(d.range.start()),
+                token.end().min(d.range.end()),
+            );
+            if !part.is_empty() {
+                let text = &source[part];
+                hash = if text.contains('\r') {
+                    fnv1a_64_update(hash, text.replace("\r\n", "\n").as_bytes())
+                } else {
+                    fnv1a_64_update(hash, text.as_bytes())
+                };
+                hash = fnv1a_64_update(hash, &[0]);
+            }
+            if header && token.kind() == TokenKind::Colon && tokens.nesting() == 0 {
+                break;
+            }
+        }
+        hash
+    }
+
     /// Sweep the ordered scope boundaries once, alongside diagnostics in source order.
     pub(super) fn names(&self) -> impl FnMut(TextRange) -> String + '_ {
-        let mut pending = self.0.iter().peekable();
+        let mut pending = self.named.iter().peekable();
         let mut stack: Vec<(TextRange, &str)> = Vec::new();
         move |range| {
             while let Some((scope, name)) = pending.next_if(|(s, _)| s.start() <= range.start()) {
