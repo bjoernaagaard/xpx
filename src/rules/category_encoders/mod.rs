@@ -7,6 +7,7 @@ mod invalid_handle_option;
 mod named_cols_after_array_step;
 mod nan_into_pipeline;
 mod ordinal_mapping_pairs;
+mod ordinal_mapping_unknown;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
     Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt, token::TokenKind,
@@ -17,6 +18,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &ordinal_mapping_unknown::RULE,
     &ordinal_mapping_pairs::RULE,
     &nan_into_pipeline::RULE,
     &named_cols_after_array_step::RULE,
@@ -75,6 +77,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if name.ends_with("Encoder") && checker.is_rule_enabled(&nan_into_pipeline::RULE) {
         nan_into_pipeline::check(checker, call, name);
+    }
+    if name == "OrdinalEncoder" && checker.is_rule_enabled(&ordinal_mapping_unknown::RULE) {
+        ordinal_mapping_unknown::check(checker, call);
     }
     if checker.is_rule_enabled(&cols_left_to_dtype::RULE) {
         cols_left_to_dtype::check(checker, call, name);

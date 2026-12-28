@@ -223,3 +223,24 @@ malformed = {"col":"a", "mapping":[("k",1), (2,)]}
     assert!(fixed.contains(r#""mapping": {"small": 1, "medium": 2, "large": 3}"#));
     assert_eq!(check(rule, &fixed).len(), 1);
 }
+
+#[test]
+fn ordinal_unknown_policy_preserves_manual_arguments() {
+    let source = r#"import category_encoders as ce
+encoder = ce.OrdinalEncoder(cols=["size"], mapping=[{"col": "size", "mapping": {"small": 1, "medium": 2}}])
+ce.OrdinalEncoder(mapping=None)
+ce.OrdinalEncoder(mapping=codes, **options)
+ce.OrdinalEncoder(*args, mapping=codes)
+ce.OrdinalEncoder(mapping=codes, # custom
+)
+ce.OrdinalEncoder(mapping=codes, \
+    verbose=1)
+"#;
+    let rule = "ordinal-mapping-unknown";
+    let diagnostics = check(rule, source);
+    assert_eq!(diagnostics.len(), 4);
+    let (fixed, count) = apply_fixes(source, &diagnostics, true);
+    assert_eq!(count, 1);
+    assert!(fixed.contains(r#"}], handle_unknown="error")"#));
+    assert_eq!(check(rule, &fixed).len(), 3);
+}
