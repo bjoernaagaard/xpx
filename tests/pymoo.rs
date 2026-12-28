@@ -688,3 +688,36 @@ fn evaluate_indexing_rows_of_the_population() {
     let off = problem("Problem", "super().__init__(elementwise=False)", read);
     assert_eq!(spans(rule, &off), ["x[0]"]);
 }
+
+#[test]
+fn evaluate_returns_value_writes_to_out() {
+    let rule = "evaluate-returns-value";
+    for (before, after) in [
+        (
+            "return (x**2).sum(axis=1)",
+            "out[\"F\"] = (x**2).sum(axis=1)",
+        ),
+        ("return(x)", "out[\"F\"] = (x)"),
+        ("return x, 1", "out[\"F\"] = x, 1"),
+    ] {
+        let source = problem("Problem", "pass", before);
+        assert_eq!(spans(rule, &source), [before]);
+        assert_eq!(fix(rule, &source), problem("Problem", "pass", after));
+    }
+    let mut sources: Vec<String> = [
+        "return",
+        "return None",
+        "return NotImplemented",
+        "return fill(x, out)",
+        "out['F'] = 1; return x",
+        "f = lambda: x",
+    ]
+    .iter()
+    .map(|body| problem("Problem", "pass", body))
+    .collect();
+    let read = "return x";
+    sources.push(problem("Other", "pass", read));
+    sources.push(problem("Problem", "pass", read).replace("_evaluate", "other"));
+    sources.push(problem("Problem", "pass", read).replace("x, out", "x"));
+    assert_silent(rule, &sources);
+}

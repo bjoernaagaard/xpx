@@ -4,6 +4,7 @@ mod decision_weights;
 mod deprecated_in_pymoo;
 mod elementwise_runner;
 mod evaluate_indexing;
+mod evaluate_returns_value;
 mod removed_in_pymoo;
 mod removed_modules;
 mod removed_names;
@@ -30,6 +31,7 @@ pub const RULES: &[&RuleMeta] = &[
     &deprecated_in_pymoo::RULE,
     &elementwise_runner::RULE,
     &evaluate_indexing::RULE,
+    &evaluate_returns_value::RULE,
     &removed_in_pymoo::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
@@ -64,6 +66,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
                 && checker.is_rule_enabled(&evaluate_indexing::RULE) =>
         {
             evaluate_indexing::check(checker, function);
+        }
+        Stmt::Return(statement) if checker.is_rule_enabled(&evaluate_returns_value::RULE) => {
+            evaluate_returns_value::check(checker, statement);
         }
         _ => {}
     }
