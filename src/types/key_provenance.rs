@@ -13,6 +13,7 @@ use ty_python_core::definition::Definition;
 
 use crate::types::facts::{FileFacts, ObjectLibrary};
 use crate::types::provenance::has_star_or_kw_spread;
+use crate::types::provider::{ProbeId, TypeProvider};
 
 /// Upper bound on expressions visited for one join.
 const MAX_PROOF_STEPS: usize = 128;
@@ -391,10 +392,8 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                         && self.pandas_group_is_unique(receiver, query)
                 }
                 _ => {
-                    // `size()` returns a `Series`.
-                    let is_shape_known = method != "size" || query.place != KeyPlace::FrameIndex;
                     PANDAS_AGGREGATIONS.contains(&method)
-                        && is_shape_known
+                        && (method != "size" || query.place != KeyPlace::FrameIndex)
                         && self.pandas_group_is_unique(receiver, query)
                 }
             },
@@ -497,6 +496,10 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                     .is_some_and(|key| !query.contains(key.value.to_str()))
                     && self.reduces_groups(&item.value)
             }),
+            // Like `size()`, `agg("size")` returns a `Series`.
+            [ast::Expr::StringLiteral(name)] if name.value.to_str() == "size" => {
+                query.place != KeyPlace::FrameIndex
+            }
             [function] => self.reduces_groups(function),
             _ => false,
         }
@@ -516,14 +519,15 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
 
     /// Matches `frame.groupby(keys, ...)`, optionally followed by a selection of other columns.
     fn pandas_group_is_unique(&self, group: &'ast ast::Expr, query: Query<'_, 'ast>) -> bool {
+        // Only the groups of a `DataFrame` have columns to select with a list.
+        let selects_columns = group
+            .as_subscript_expr()
+            .map(|subscript| subscript.slice.is_list_expr());
         let (group, selected) = match group {
             ast::Expr::Subscript(subscript) => {
                 let Some(selected) = self.key_list(&subscript.slice) else {
                     return false;
                 };
-                if query.place == KeyPlace::FrameIndex && !subscript.slice.is_list_expr() {
-                    return false;
-                }
                 (subscript.value.as_ref(), selected)
             }
             _ => (group, Vec::new()),
@@ -546,12 +550,19 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
             Some(value) if is_literal_bool(value, false) => Some(KeyPlace::Columns),
             Some(_) => None,
         };
-        let expected = match query.place {
-            KeyPlace::FrameIndex => KeyPlace::Index,
-            place => place,
+        let is_expected_place = match query.place {
+            KeyPlace::FrameIndex => {
+                let is_frame = selects_columns.unwrap_or_else(|| {
+                    let provider = self.facts.provider();
+                    let evidence = provider.matches_probe(frame, ProbeId::PandasDataFrame);
+                    evidence.matched
+                });
+                is_frame && place == Some(KeyPlace::Index)
+            }
+            expected => place == Some(expected),
         };
         is_understood
-            && place == Some(expected)
+            && is_expected_place
             && !self.facts.is_foreign_frame(frame, self.library)
             && !has_star_or_kw_spread(arguments)
             && arguments
@@ -684,7 +695,15 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
             ast::Expr::Compare(compare) => {
                 // A comparison with a frame or a two-dimensional array is not a row filter.
                 let has_one_dimension = |operand: &ast::Expr| {
-                    let base = method_call(operand).map_or(operand, |(receiver, _, _)| receiver);
+                    let base = match method_call(operand) {
+                        Some((column, method, _))
+                            if PANDAS_AGGREGATIONS.contains(&method)
+                                || matches!(method, "quantile" | "shift") =>
+                        {
+                            column
+                        }
+                        _ => operand,
+                    };
                     is_column(base, frame_name) || self.facts.is_scalar(operand)
                 };
                 compare.operands.iter().any(|e| is_column(e, frame_name))
