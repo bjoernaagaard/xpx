@@ -125,3 +125,35 @@ r5 = skore.evaluate(est, X, y, splitter=0.2)
     assert!(after.syntax_error.is_none());
     assert!(after.diagnostics.is_empty());
 }
+
+#[test]
+fn metrics_frame_verbose_flat_index_detects_and_fixes() {
+    let source = "\
+import skore
+
+bad = report.metrics.summarize().frame(verbose_name=True, flat_index=True)
+good_a = report.metrics.summarize().frame(verbose_name=False, flat_index=True)
+good_b = report.metrics.summarize().frame(verbose_name=True, flat_index=False)
+good_c = report.metrics.summarize().frame(flat_index=True)
+";
+    let rule_set = skore_rule("skore/metrics-frame-verbose-flat-index");
+    let res = xpx::check_source(source, Path::new("reports.py"), &rule_set);
+    assert!(res.syntax_error.is_none());
+    let lines: Vec<usize> = res
+        .diagnostics
+        .iter()
+        .map(|d| d.location.line.get())
+        .collect();
+    assert_eq!(lines, vec![3]);
+
+    let (fixed, applied) = apply_fixes(source, &res.diagnostics, true);
+    assert_eq!(applied, 1);
+    assert!(
+        fixed.contains(
+            "bad = report.metrics.summarize().frame(verbose_name=False, flat_index=True)"
+        )
+    );
+    let after = xpx::check_source(&fixed, Path::new("reports.py"), &rule_set);
+    assert!(after.syntax_error.is_none());
+    assert!(after.diagnostics.is_empty());
+}
