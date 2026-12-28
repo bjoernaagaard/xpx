@@ -7310,19 +7310,181 @@ def p_unknown(frame: pd.DataFrame, external_step) -> pd.DataFrame:
     assert!(check("step-joins-existing-column", with_drop_or_unknown).is_empty());
     assert!(check("step-reads-later-column", with_drop_or_unknown).is_empty());
 
-    // Computed column names and later `assign` (not `join`) are left alone.
+    // Computed column names (with a later join) and later `assign` (not `join`) are left alone.
     let assign_and_computed = "\
 import pandas as pd
 
 def add_margin(frame: pd.DataFrame, col: str) -> pd.DataFrame:
-    return frame.assign(margin=frame[\"price\"] - frame[\"cost\"] - frame[col])
+    return frame.assign(margin=frame[\"price\"] - frame[col])
+
+def add_cost_join(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return frame.join(cost)
 
 def add_cost_assign(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.assign(cost=frame[\"unit_cost\"])
 
-def pipeline(frame: pd.DataFrame) -> pd.DataFrame:
+def p1(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.pipe(add_margin).pipe(add_cost_join)
+
+def p2(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.pipe(add_margin).pipe(add_cost_assign)
 ";
     assert!(check("step-reads-later-column", assign_and_computed).is_empty());
     assert!(check("step-joins-existing-column", assign_and_computed).is_empty());
+}
+
+#[test]
+fn step_order_council_precision_regressions() {
+    // Keyword `join(other=...)` and completed prefix before `del` are detected.
+    let kw_other_and_del = "\
+import pandas as pd
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return frame.join(other=cost)
+
+def add_cost_again(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"] + 1)
+    return frame.join(other=cost)
+
+def run(df: pd.DataFrame) -> None:
+    df = add_cost(df)
+    df = add_cost_again(df)
+    del df
+";
+    assert_eq!(
+        check("step-joins-existing-column", kw_other_and_del).len(),
+        1
+    );
+
+    // False-positive cases that succeed at runtime must all stay clean:
+    for clean in [
+        // Assigned `.pop("cost")` drops the column
+        "\
+import pandas as pd
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(cost=frame[\"unit_cost\"])
+
+def pop_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    _old = frame.pop(\"cost\")
+    return frame
+
+def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return frame.join(cost)
+
+def p(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.pipe(add_cost).pipe(pop_cost).pipe(join_cost)
+",
+        // `frame[KEEP]` computed projection may drop columns
+        "\
+import pandas as pd
+
+KEEP = [\"unit_cost\"]
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(cost=frame[\"unit_cost\"])
+
+def keep_cols(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame[KEEP]
+
+def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return frame.join(cost)
+
+def p(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.pipe(add_cost).pipe(keep_cols).pipe(join_cost)
+",
+        // `dropna(axis=1)` may drop columns
+        "\
+import pandas as pd
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(cost=frame[\"unit_cost\"])
+
+def clean_cols(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.dropna(axis=1)
+
+def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return frame.join(cost)
+
+def p(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.pipe(add_cost).pipe(clean_cols).pipe(join_cost)
+",
+        // `pd.DataFrame(..., columns=[\"other\"])` excludes `cost`
+        "\
+import pandas as pd
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(cost=frame[\"unit_cost\"])
+
+def join_other(frame: pd.DataFrame) -> pd.DataFrame:
+    part = pd.DataFrame({\"cost\": [1], \"other\": [2]}, columns=[\"other\"], index=frame.index)
+    return frame.join(part)
+
+def p(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.pipe(add_cost).pipe(join_other)
+",
+        // `pd.col("cost")` on another DataFrame is not a read of `frame`
+        "\
+import pandas as pd
+
+def unrelated_col(frame: pd.DataFrame) -> pd.DataFrame:
+    _ = pd.DataFrame({\"cost\": [1]}).assign(x=pd.col(\"cost\") * 2)
+    return frame
+
+def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return frame.join(cost)
+
+def p(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.pipe(unrelated_col).pipe(join_cost)
+",
+        // Conditional module rebinding of step function
+        "\
+import pandas as pd
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return frame.join(cost)
+
+if True:
+    def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+        return frame
+
+def add_margin(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(margin=frame[\"price\"] - frame[\"cost\"])
+
+def p(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.pipe(add_margin).pipe(add_cost)
+",
+        // Bare helper call invalidates pipeline lineage
+        "\
+import pandas as pd
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(cost=frame[\"unit_cost\"])
+
+def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return frame.join(cost)
+
+def p(frame: pd.DataFrame, strip) -> pd.DataFrame:
+    frame = add_cost(frame)
+    strip(frame)
+    return join_cost(frame)
+",
+    ] {
+        assert!(
+            check("step-reads-later-column", clean).is_empty(),
+            "unexpected read hit for:\n{clean}"
+        );
+        assert!(
+            check("step-joins-existing-column", clean).is_empty(),
+            "unexpected join hit for:\n{clean}"
+        );
+    }
 }

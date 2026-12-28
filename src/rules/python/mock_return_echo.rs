@@ -2,12 +2,11 @@ use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::helpers::{any_over_body, is_docstring_stmt};
 use ruff_python_ast::{CmpOp, Expr, ExprCall, Stmt, StmtFunctionDef, UnaryOp};
 use ruff_python_semantic::ScopeKind;
-use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{definition_range, test_path};
+use super::test_path;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "python/mock-return-echo",
@@ -27,47 +26,70 @@ pub fn check<'a>(checker: &mut Checker<'a>, func: &'a StmtFunctionDef) {
     if !is_undecorated_fixture_free_test(checker, func) {
         return;
     }
-    let body = strip_leading_docstring(&func.body);
-    if !matches_mock_return_echo(checker, body) {
+    let body = strip_docstring_and_mock_imports(&func.body);
+    let matches = if let Some(scope_id) = checker.scope_id_for_range(func.range) {
+        checker.with_eval_scope(scope_id, || matches_mock_return_echo(checker, body))
+    } else {
+        matches_mock_return_echo(checker, body)
+    };
+    if !matches {
         return;
     }
-    let span = definition_range(
-        checker,
-        func.range(),
-        &func.decorator_list,
-        func.name.start(),
-    );
-    checker.report(&RULE, span, MESSAGE);
+    checker.report(&RULE, func.range, MESSAGE);
 }
 
 fn is_undecorated_fixture_free_test(checker: &Checker<'_>, func: &StmtFunctionDef) -> bool {
     if !func.decorator_list.is_empty() || !func.name.as_str().starts_with("test_") {
         return false;
     }
-    if func.parameters.is_empty() {
-        return true;
+    match checker.semantic().current_scope().kind {
+        ScopeKind::Module => func.parameters.is_empty(),
+        ScopeKind::Class(_) => {
+            if func.parameters.is_empty() {
+                return true;
+            }
+            if func.parameters.len() == 1
+                && let [first] = func.parameters.args.as_slice()
+                && first.default.is_none()
+                && first.parameter.name.as_str() == "self"
+            {
+                return !any_over_body(
+                    &func.body,
+                    |expr| matches!(expr, Expr::Name(n) if n.id.as_str() == "self"),
+                );
+            }
+            false
+        }
+        _ => false,
     }
-    // Allow an undecorated test method inside a class with only `self` (unused in body).
-    if matches!(checker.semantic().current_scope().kind, ScopeKind::Class(_))
-        && func.parameters.len() == 1
-        && let [first] = func.parameters.args.as_slice()
-        && first.default.is_none()
-        && first.parameter.name.as_str() == "self"
-    {
-        return !any_over_body(
-            &func.body,
-            |expr| matches!(expr, Expr::Name(n) if n.id.as_str() == "self"),
-        );
-    }
-    false
 }
 
-fn strip_leading_docstring(body: &[Stmt]) -> &[Stmt] {
+fn strip_docstring_and_mock_imports(mut body: &[Stmt]) -> &[Stmt] {
     if body.first().is_some_and(is_docstring_stmt) {
-        &body[1..]
-    } else {
-        body
+        body = &body[1..];
     }
+    while let Some(first) = body.first() {
+        let is_unittest_import = match first {
+            Stmt::Import(import_stmt) => import_stmt.names.iter().all(|alias| {
+                let name = alias.name.as_str();
+                name == "unittest" || name.starts_with("unittest.")
+            }),
+            Stmt::ImportFrom(import_from) => {
+                import_from.level == 0
+                    && import_from
+                        .module
+                        .as_deref()
+                        .is_some_and(|m| m == "unittest" || m.starts_with("unittest."))
+            }
+            _ => false,
+        };
+        if is_unittest_import {
+            body = &body[1..];
+        } else {
+            break;
+        }
+    }
+    body
 }
 
 fn matches_mock_return_echo<'a>(checker: &Checker<'a>, body: &'a [Stmt]) -> bool {

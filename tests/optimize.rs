@@ -186,13 +186,160 @@ def f(frame):
 ";
     assert!(check(inplace_call).is_empty());
 
-    let scalar_if = "\
+    let scalar_straight_line = "\
 def f(x):
-    if x > 0:
-        return 1
-    if x > 0:
-        return 2
-    return 0
+    a = x > 0
+    b = x > 0
+    return a, b
 ";
-    assert!(check(scalar_if).is_empty());
+    assert!(check(scalar_straight_line).is_empty());
+
+    // Plain Python string/regex/math calls must not trigger mask diagnostics.
+    let plain_python = "\
+import math
+
+def f(path, pat, x):
+    a = path.startswith(\"/\")
+    b = path.startswith(\"/\")
+    c = pat.match(path)
+    d = pat.match(path)
+    e = math.isnan(x)
+    g = math.isnan(x)
+    return a, b, c, d, e, g
+";
+    assert!(check(plain_python).is_empty());
+}
+
+#[test]
+fn repeated_mask_council_autofix_and_mutation_regressions() {
+    // Multiline mask is parenthesized when hoisted so autofix stays valid Python.
+    let multiline = "\
+def f(frame):
+    low = frame[
+        (frame[\"a\"] > 1)
+        & (frame[\"b\"] < 5)
+    ][\"x\"].sum()
+    high = frame[
+        (frame[\"a\"] > 1)
+        & (frame[\"b\"] < 5)
+    ][\"y\"].sum()
+    return low + high
+";
+    let fixed_ml = apply_unsafe(multiline);
+    assert!(fixed_ml.contains("mask = (\n") || fixed_ml.contains("mask = ((frame[\"a\"] > 1)"));
+
+    // Comment inside second occurrence withholds the fix rather than deleting the comment.
+    let comment_in_second = "\
+def f(frame):
+    low = frame[frame[\"a\"] > 1][\"b\"].sum()
+    high = frame[
+        frame[\"a\"]  # keep threshold note
+        > 1
+    ][\"c\"].sum()
+    return low + high
+";
+    let comment_diags = check(comment_in_second);
+    assert_eq!(comment_diags.len(), 1);
+    assert!(comment_diags[0].fix.is_none());
+
+    // Same-statement walrus or mutating call before mask withholds hoisting.
+    let walrus_before = "\
+def f(x):
+    return (z := x), z[z > 0].sum(), z[z > 0].mean()
+";
+    let walrus_diags = check(walrus_before);
+    assert_eq!(walrus_diags.len(), 1);
+    assert!(walrus_diags[0].fix.is_none());
+
+    // Whole assigned mutable mask withholds fix to avoid aliasing two arrays.
+    let whole_assign = "\
+def f(x):
+    a = x.isna()
+    b = x.isna()
+    return a, b
+";
+    let assign_diags = check(whole_assign);
+    assert_eq!(assign_diags.len(), 1);
+    assert!(assign_diags[0].fix.is_none());
+
+    // `global mask` reserves `mask` and chooses `mask_2`.
+    let global_mask = "\
+def f(frame):
+    global mask
+    low = frame[frame[\"a\"] > 1][\"b\"].sum()
+    high = frame[frame[\"a\"] > 1][\"c\"].sum()
+    return low + high
+";
+    let fixed_global = apply_unsafe(global_mask);
+    assert!(
+        fixed_global.contains("mask_2 = frame[\"a\"] > 1"),
+        "{fixed_global}"
+    );
+
+    // Mutations that must invalidate tracked masks:
+    for clean in [
+        // Tracked container mutated via append
+        "\
+def f(df):
+    seen = []
+    a = df[df[\"x\"].isin(seen)][\"a\"].sum()
+    seen.append(1)
+    b = df[df[\"x\"].isin(seen)][\"b\"].sum()
+    return a + b
+",
+        // In-place AugAssign on aliased view
+        "\
+def f(arr):
+    view = arr[:]
+    a = arr[arr > 0].sum()
+    view += 1
+    b = arr[arr > 0].mean()
+    return a + b
+",
+        // Positional `out` ufunc and inplace `where`
+        "\
+import numpy as np
+
+def f(x, y):
+    a = x[x > 0].sum()
+    np.sqrt(y, x)
+    b = x[x > 0].mean()
+    return a + b
+",
+        "\
+def f(x):
+    a = x[x > 0].sum()
+    x.where(x > 0, 5, inplace=True)
+    b = x[x > 0].mean()
+    return a + b
+",
+        // F-string interpolation and lambda default mutations
+        "\
+def f(x, mutate):
+    a = x[x > 0].sum()
+    _ = f\"{mutate(x)}\"
+    b = x[x > 0].mean()
+    return a + b
+",
+        "\
+def f(x):
+    a = x[x > 0].sum()
+    fn = lambda v=x.fill(4): v
+    b = x[x > 0].mean()
+    return a + b, fn
+",
+        // Locally shadowed `sum`
+        "\
+def f(x):
+    def sum(v):
+        v.fill(0)
+        return 0
+    a = x[x > 0].sum()
+    sum(x)
+    b = x[x > 0].mean()
+    return a + b
+",
+    ] {
+        assert!(check(clean).is_empty(), "expected clean for:\n{clean}");
+    }
 }

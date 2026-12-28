@@ -2447,6 +2447,12 @@ class TestPricing:
         fn = mock.Mock(return_value=[1, 2])
         assert fn() == [1, 2]
 ",
+        "\
+def test_local_import() -> None:
+    from unittest.mock import Mock
+    price = Mock(return_value=80)
+    assert price(100) == 80
+",
     ] {
         assert_eq!(
             check_path("test_suite.py", src).len(),
@@ -2455,8 +2461,17 @@ class TestPricing:
         );
     }
 
-    // Negative: non-test path.
+    // Negative: non-test path or nested function inside another function.
     assert!(check_path("src/pricing.py", canonical).is_empty());
+    let nested = "\
+from unittest.mock import Mock
+
+def outer() -> None:
+    def test_inner() -> None:
+        price = Mock(return_value=80)
+        assert price(100) == 80
+";
+    assert!(check_path("tests/test_pricing.py", nested).is_empty());
 }
 
 #[test]

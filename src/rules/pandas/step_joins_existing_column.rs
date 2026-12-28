@@ -1,4 +1,3 @@
-use ruff_python_ast::ModModule;
 use rustc_hash::FxHashSet;
 
 use crate::checker::Checker;
@@ -17,11 +16,7 @@ pub static RULE: RuleMeta = RuleMeta {
 
 const MESSAGE: &str = "A pipeline step joins a column that an earlier step added, so the join raises \"columns overlap\". Add each column in one step.";
 
-pub fn check<'a>(
-    checker: &mut Checker<'a>,
-    _module: &'a ModModule,
-    analysis: &PipelineAnalysis<'a>,
-) {
+pub fn check<'a>(checker: &mut Checker<'a>, analysis: &PipelineAnalysis<'a>) {
     if !checker.is_rule_enabled(&RULE) {
         return;
     }
