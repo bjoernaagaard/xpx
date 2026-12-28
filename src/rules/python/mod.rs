@@ -6,6 +6,7 @@ pub mod comprehension_two_fors;
 pub mod counting_loop_without_counter;
 pub mod deprecated_without_decorator;
 pub mod dict_str_any;
+pub mod dual_key_fallback;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use std::fmt::Write;
@@ -25,6 +26,7 @@ pub const RULES: &[&RuleMeta] = &[
     &counting_loop_without_counter::RULE,
     &deprecated_without_decorator::RULE,
     &dict_str_any::RULE,
+    &dual_key_fallback::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -65,6 +67,16 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         }
         Expr::Subscript(sub) if checker.is_rule_enabled(&dict_str_any::RULE) => {
             dict_str_any::check(checker, sub);
+        }
+        Expr::Call(call)
+            if matches!(call.arguments.len(), 2 | 3)
+                && matches!(call.arguments.args.last(), Some(Expr::Call(_)))
+                && checker.is_rule_enabled(&dual_key_fallback::RULE) =>
+        {
+            dual_key_fallback::check(checker, expr);
+        }
+        Expr::If(_) | Expr::BoolOp(_) if checker.is_rule_enabled(&dual_key_fallback::RULE) => {
+            dual_key_fallback::check(checker, expr);
         }
         _ => {}
     }

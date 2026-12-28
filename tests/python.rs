@@ -272,3 +272,39 @@ def total(order: Order) -> float:
         [""; 0]
     );
 }
+
+#[test]
+fn dual_key_fallback() {
+    let rule = "dual-key-fallback";
+    let before = "def customer_id(payload: dict[str, str]) -> str | None:
+    return payload.get(\"customer_id\") or payload.get(\"cust_id\")";
+    let after = "def customer_id(payload: dict[str, str]) -> str | None:
+    return payload.get(\"customer_id\")";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+
+    for source in [
+        "d.get('a', None) or d.get('b', 0)",
+        "d.get('a') or d.get('b', None) or d.get('c')",
+        "getattr(x,'a',getattr(x,'b'))",
+        "getattr(x,'a',getattr(x,'b',None))",
+        "getattr(x,'a',None) or getattr(x,'b')",
+        "getattr(x,'a',None) or getattr(x,'b',0)",
+        "d.get('a',d.get('b'))",
+        "d.get('a',d.get('b',0))",
+        "d['a'] if 'a' in d else d['b']",
+        "d['a'] if 'a' in d else d.get('b')",
+        "d['a'] if 'a' in d else d.get('b', 0)",
+    ] {
+        assert_eq!(marked(rule, source), [source]);
+    }
+    for source in [
+        "if d.get('a') or d.get('b'): pass",
+        "d.get('a') or e.get('b')",
+        "d.get('a',d.get('a'))",
+        "d['a'] if 'b' in d else d['b']",
+        "getattr(x,'a') or getattr(x,'b')",
+    ] {
+        assert_eq!(marked(rule, source), [""; 0], "{source}");
+    }
+}
