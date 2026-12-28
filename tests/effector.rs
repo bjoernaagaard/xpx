@@ -40,3 +40,40 @@ rhale.fit("wind", binning_method=DynamicProgramming())
     assert!(fixed.contains(r#"ALE(X_val, model.predict).fit("all", binning_method="fixed")"#));
     assert!(check("ale-non-fixed-binning", &fixed).is_empty());
 }
+
+#[test]
+fn deprecated_get_feature_types_covers_qualified_safe_fix_and_from_imports() {
+    let source = r"import effector
+import effector as eff
+from effector import utils
+from effector.utils import get_feature_types
+
+a = effector.utils.get_feature_types(X)
+b = eff.utils.get_feature_types(X)
+c = utils.get_feature_types(X)
+d = get_feature_types(X)
+ok = effector.ingestion.infer_feature_types(X)
+";
+    let diags = check("deprecated-get-feature-types", source);
+    assert_eq!(diags.len(), 4);
+    assert!(
+        diags[0]
+            .fix
+            .as_ref()
+            .is_some_and(|f| f.applicability().is_safe())
+    );
+    assert!(
+        diags[1]
+            .fix
+            .as_ref()
+            .is_some_and(|f| f.applicability().is_safe())
+    );
+    assert!(diags[2].fix.is_none());
+    assert!(diags[3].fix.is_none());
+
+    let (fixed, count) = apply_fixes(source, &diags, false);
+    assert_eq!(count, 2);
+    assert!(fixed.contains("a = effector.ingestion.infer_feature_types(X)"));
+    assert!(fixed.contains("b = eff.ingestion.infer_feature_types(X)"));
+    assert_eq!(check("deprecated-get-feature-types", &fixed).len(), 2);
+}

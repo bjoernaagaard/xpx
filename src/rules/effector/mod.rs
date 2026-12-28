@@ -1,11 +1,15 @@
 pub mod ale_non_fixed_binning;
+pub mod deprecated_get_feature_types;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&ale_non_fixed_binning::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &ale_non_fixed_binning::RULE,
+    &deprecated_get_feature_types::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -23,6 +27,10 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         && attr.attr.as_str() == "fit"
     {
         ale_non_fixed_binning::check(checker, call, attr);
+    }
+
+    if effector_member(checker, &call.func) == Some("get_feature_types") {
+        deprecated_get_feature_types::check(checker, call);
     }
 }
 
