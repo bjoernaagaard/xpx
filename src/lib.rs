@@ -1,3 +1,4 @@
+pub mod baseline;
 pub mod checker;
 pub mod config;
 pub mod diagnostic;
@@ -138,6 +139,7 @@ impl Default for CheckOptions {
 
 #[derive(Debug, Default)]
 pub struct CheckSummary {
+    pub comparison: Option<baseline::Comparison>,
     pub files_checked: usize,
     pub fixes_applied: usize,
     pub fix_counts: BTreeMap<&'static str, usize>,
@@ -180,10 +182,7 @@ pub fn collect_python_files_with_errors(
     collect_python_files_with_config(paths, Config::shared_default())
 }
 
-pub fn collect_python_files_with_config(
-    paths: &[PathBuf],
-    config: &Config,
-) -> Result<(Vec<PathBuf>, Vec<FileIoError>)> {
+fn python_file_types() -> Result<ignore::types::Types> {
     let mut types = TypesBuilder::new();
     types.add_defaults();
     types
@@ -191,10 +190,14 @@ pub fn collect_python_files_with_config(
         .context("failed to register the notebook file type")?;
     types.select("py");
     types.select("ipynb");
-    let matcher = types
-        .build()
-        .context("failed to build Python file matcher")?;
+    types.build().context("failed to build Python file matcher")
+}
 
+pub fn collect_python_files_with_config(
+    paths: &[PathBuf],
+    config: &Config,
+) -> Result<(Vec<PathBuf>, Vec<FileIoError>)> {
+    let matcher = python_file_types()?;
     let mut files: Vec<PathBuf> = Vec::new();
     let mut io_errors = Vec::new();
     let mut seen_canonical: FxHashMap<PathBuf, usize> = FxHashMap::default();
@@ -837,7 +840,7 @@ fn refresh_reference_diagnostics(
 }
 
 pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
-    let (files, mut io_errors) = collect_python_files_with_config(paths, &options.config)?;
+    let (files, io_errors) = collect_python_files_with_config(paths, &options.config)?;
     // Scope reference collection to this run when filesystem-derived references (docstring paths
     // or `surname-directory`) are configured so consecutive `check_paths` calls sharing one
     // `CheckOptions` never observe stale references.
@@ -859,8 +862,15 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
     // files so the reported diagnostics reflect the post-fix workspace.
     let results = refresh_reference_diagnostics(results, options, ref_files, &pre_read);
 
+    Ok(summarize(results, io_errors))
+}
+
+fn summarize(
+    results: Vec<(PathBuf, FileCheckResult)>,
+    mut io_errors: Vec<FileIoError>,
+) -> CheckSummary {
     let mut summary = CheckSummary {
-        files_checked: files.len(),
+        files_checked: results.len(),
         ..CheckSummary::default()
     };
 
@@ -911,7 +921,7 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
             .then(a.rule.id.cmp(b.rule.id))
     });
 
-    Ok(summary)
+    summary
 }
 
 fn check_cached_source(

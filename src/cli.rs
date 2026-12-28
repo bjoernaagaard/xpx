@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use crate::rule_docs::{self, RuleExample};
 
+use xpx::baseline::BaselineArgs;
 pub use xpx::config::FailOn;
 use xpx::config::{Config, TypeCheckMode, parse_python_version};
 use xpx::diagnostic::{
@@ -37,7 +38,7 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Parse and check Python files
-    Check(CheckArgs),
+    Check(Box<CheckArgs>),
     /// List registered rules
     Rules(RulesArgs),
     /// Show detailed metadata for a single rule
@@ -125,6 +126,9 @@ pub struct CheckArgs {
 
     #[command(flatten)]
     pub fix: FixArgs,
+
+    #[command(flatten)]
+    pub regression: BaselineArgs,
 
     /// Select specific packs or rules (repeatable or comma-separated)
     #[arg(long, value_delimiter = ',')]
@@ -563,6 +567,12 @@ fn emit_stderr_footer(summary: &CheckSummary, args: &CheckArgs) {
             summary.io_errors.len()
         );
     }
+    if let Some(report) = &summary.comparison {
+        let _ = writeln!(buf, "{report}");
+        if let Some(warning) = &report.warning {
+            let _ = writeln!(buf, "warning: {warning}");
+        }
+    }
     write_stderr(&buf);
 }
 
@@ -586,16 +596,23 @@ fn configure_rayon_jobs(jobs: Option<NonZeroUsize>) -> Result<()> {
 
 pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
     let input = resolve_input_mode(args)?;
+    if matches!(input, InputMode::Stdin(_)) && args.regression.active() {
+        bail!("--baseline, --write-baseline and --since require files on disk, not stdin");
+    }
     let config = load_config(args, input)?;
     let resolved = resolve_check(args, input, config)?;
     configure_rayon_jobs(args.jobs)?;
     let stdin_fix = matches!(input, InputMode::Stdin(_)) && args.fix.fix;
+    let check = |paths: &[PathBuf]| {
+        if args.regression.active() {
+            args.regression.check(paths, &resolved.options)
+        } else {
+            xpx::check_paths(paths, &resolved.options)
+        }
+    };
     let (summary, stdin_fixed_source) = match input {
-        InputMode::DefaultCwd => (
-            xpx::check_paths(&[PathBuf::from(".")], &resolved.options)?,
-            None,
-        ),
-        InputMode::Paths(paths) => (xpx::check_paths(paths, &resolved.options)?, None),
+        InputMode::DefaultCwd => (check(&[PathBuf::from(".")])?, None),
+        InputMode::Paths(paths) => (check(paths)?, None),
         InputMode::Stdin(virtual_path) => {
             check_stdin_reader(io::stdin().lock(), virtual_path, &resolved.options)
         }
@@ -655,12 +672,13 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
         }
     }
 
-    let has_failing_diagnostic = resolved.fail_on.is_some_and(|threshold| {
-        summary
-            .diagnostics
-            .iter()
-            .any(|diag| diag.severity.meets(threshold))
-    });
+    let has_failing_diagnostic = args.regression.write_baseline.is_none()
+        && resolved.fail_on.is_some_and(|threshold| {
+            summary
+                .diagnostics
+                .iter()
+                .any(|diag| diag.severity.meets(threshold))
+        });
     let has_failing_preview = args.fix.diff
         && !summary.diffs.is_empty()
         && resolved.fail_on.is_some_and(|threshold| {
@@ -785,7 +803,7 @@ mod tests {
         argv.extend_from_slice(args);
         let cli = Cli::try_parse_from(argv)?;
         match cli.command {
-            Command::Check(check) => Ok(check),
+            Command::Check(check) => Ok(*check),
             Command::Rules(_) | Command::Rule(_) => unreachable!("parsed check subcommand"),
         }
     }

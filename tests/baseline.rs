@@ -1,0 +1,310 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+use serde_json::{Value, json};
+
+const RULE: &str = "pandas/apply-pd-series";
+const BAD: &str = "df['pair'].apply(pd.Series)\n";
+const IMPORT: &str = "import pandas as pd\n";
+
+struct Project(PathBuf);
+
+impl Project {
+    fn new(label: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("xpx-baseline-{}-{label}", std::process::id()));
+        fs::create_dir(&path).expect("create project");
+        Self(path)
+    }
+
+    fn write(&self, name: &str, content: &str) {
+        let path = self.0.join(name);
+        fs::create_dir_all(path.parent().expect("project")).expect("subdirectory");
+        fs::write(path, content).expect("write fixture");
+    }
+
+    fn git(&self, args: &[&str]) {
+        let result = Command::new("git")
+            .current_dir(&self.0)
+            .args([
+                "-c",
+                "user.name=xpx",
+                "-c",
+                "user.email=xpx@example.org",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(result.status.success(), "{result:?}");
+    }
+
+    fn commit(&self) {
+        self.git(&["init", "-q"]);
+        self.git(&["add", "."]);
+        self.git(&["commit", "-qm", "base"]);
+    }
+
+    fn run(&self, args: &[&str], code: i32) -> Output {
+        let output = Command::new(env!("CARGO_BIN_EXE_xpx"))
+            .current_dir(&self.0)
+            .args(["check", "-j", "2"])
+            .args(args)
+            .output()
+            .expect("run xpx");
+        assert_eq!(output.status.code(), Some(code), "{args:?} {output:?}");
+        output
+    }
+
+    fn json(&self, args: &[&str], code: i32) -> Value {
+        let output = self.run(
+            &[&["--format", "json", "--select", RULE][..], args].concat(),
+            code,
+        );
+        assert!(output.stderr.is_empty(), "{output:?}");
+        serde_json::from_slice(&output.stdout).expect("JSON")
+    }
+
+    fn since(&self, paths: &[&str], new: usize, unchanged: usize, resolved: usize) {
+        let report = self.json(
+            &[&["--since", "HEAD"][..], paths].concat(),
+            i32::from(new > 0),
+        );
+        assert_eq!(
+            report["summary"],
+            json!({"new":new,"unchanged":unchanged,"resolved":resolved})
+        );
+        assert_eq!(
+            report["diagnostics"].as_array().expect("diagnostics").len(),
+            new
+        );
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn portable_snapshots_survive_line_shifts_and_function_reordering() {
+    let a = Project::new("original");
+    let b = Project::new("copy");
+    let method =
+        format!("class C:\n    async def run(self):\n        def inner():\n            {BAD}");
+    let other = "def other():\n    pass\n";
+    a.write("src/mod.py", &format!("{IMPORT}{method}{other}"));
+    let plain = a.json(&[], 1);
+    assert_eq!(plain[0]["rule"], RULE);
+    assert_eq!(a.json(&["--write-baseline", "debt.json"], 0), plain);
+    let bytes = fs::read(a.0.join("debt.json")).expect("read baseline");
+    let stored: Value = serde_json::from_slice(&bytes).expect("snapshot");
+    assert_eq!(stored["entries"][0]["fingerprint"]["path"], "src/mod.py");
+    assert_eq!(
+        stored["entries"][0]["fingerprint"]["qualname"],
+        "C.run.inner"
+    );
+    b.write(
+        "src/mod.py",
+        &format!("{IMPORT}{other}{}{method}", "\n".repeat(20)),
+    );
+    b.json(&["--write-baseline", "debt.json"], 0);
+    assert_eq!(bytes, fs::read(b.0.join("debt.json")).expect("moved"));
+    assert_eq!(
+        b.json(&["--baseline", "debt.json"], 0)["summary"]["unchanged"],
+        1
+    );
+    b.write(
+        "src/mod.py",
+        &format!("{IMPORT}{}", method.replace("class C", "class D")),
+    );
+    assert_eq!(
+        b.json(&["--baseline", "debt.json"], 1)["summary"],
+        json!({"new":1,"unchanged":0,"resolved":1})
+    );
+}
+
+#[test]
+fn duplicates_do_not_cancel_a_fix_in_another_scope() {
+    for old in [1, 2] {
+        let p = Project::new(&format!("dup-{old}"));
+        let function = |n| format!("{IMPORT}def f():\n{}", format!("    {BAD}").repeat(n));
+        p.write("a.py", &format!("{}def g():\n    {BAD}", function(old)));
+        p.commit();
+        p.json(&["--write-baseline", "base.json"], 0);
+        p.write("a.py", &function(old + 1));
+        p.since(&[], 1, old, 1);
+        let report = p.json(&["--baseline", "base.json"], 1);
+        assert_eq!(
+            report["summary"],
+            json!({"new":1,"unchanged":old,"resolved":1})
+        );
+        assert_eq!(report["diagnostics"][0]["line"], old + 3);
+        assert_eq!(
+            p.json(
+                &[
+                    "--baseline",
+                    "base.json",
+                    "--statistics",
+                    "--fail-on",
+                    "error"
+                ],
+                0
+            )["statistics"][0]["count"],
+            1
+        );
+        p.json(&["--since", "HEAD", "--exit-zero"], 0);
+        assert_eq!(
+            p.json(&["--baseline", "base.json", "--min-severity", "error"], 0)["summary"]["resolved"],
+            0
+        );
+    }
+}
+
+#[test]
+fn stale_warnings_are_read_only_in_all_formats() {
+    let p = Project::new("prune");
+    p.write("a.py", &format!("{IMPORT}{BAD}"));
+    p.json(&["--write-baseline", "base.json"], 0);
+    let before = fs::read(p.0.join("base.json")).expect("baseline");
+    p.write("a.py", "");
+    let args = ["--baseline", "base.json", "--prune-baseline"];
+    let result = p.json(&args, 0);
+    assert_eq!(result["diagnostics"], json!([]));
+    assert!(
+        result["summary"]["warning"]
+            .as_str()
+            .expect("warning")
+            .contains("stale")
+    );
+    for format in ["pretty", "concise", "github", "sarif"] {
+        let output = p.run(&[&args[..], &["--format", format]].concat(), 0);
+        if format == "sarif" {
+            let sarif: Value = serde_json::from_slice(&output.stdout).expect("sarif");
+            assert_eq!(sarif["runs"][0]["properties"]["resolved"], 1);
+            assert_eq!(sarif["runs"][0]["results"], json!([]));
+        }
+        let text = String::from_utf8([output.stdout, output.stderr].concat()).expect("utf8");
+        assert!(text.contains("stale"), "{format}");
+    }
+    assert_eq!(
+        before,
+        fs::read(p.0.join("base.json")).expect("unchanged baseline")
+    );
+}
+
+#[test]
+fn errors_never_replace_a_snapshot_or_disable_the_gate() {
+    let p = Project::new("errors");
+    for args in [
+        &["--prune-baseline"][..],
+        &["--write-baseline", "out", "--fix"],
+        &["--baseline", "out", "--since", "HEAD"],
+        &["--since", "HEAD", "--diff"],
+        &["--write-baseline", "out", "--baseline", "out"],
+        &["--write-baseline", "out", "-"],
+        &["--baseline", "out", "--stdin-filename", "stdin.py"],
+        &["--since", "HEAD", "--exit-zero"],
+    ] {
+        p.run(args, 2);
+    }
+    for bad in [
+        "invalid",
+        "[1, []]",
+        r#"{"version":2,"entries":[]}"#,
+        r#"{"version":1,"entries":[{}]}"#,
+    ] {
+        p.write("out", bad);
+        p.run(&["--baseline", "out", "--exit-zero"], 2);
+    }
+    p.write("data.py", "x = 1\n");
+    p.run(&["--write-baseline", "data.py"], 2);
+    assert_eq!(
+        fs::read_to_string(p.0.join("data.py")).expect("source"),
+        "x = 1\n"
+    );
+    p.commit();
+    for reference in ["--since=--help", "--since=missing-ref"] {
+        let out = p.run(&[reference], 2);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Git ref"));
+    }
+    p.write("data.py", "x = (");
+    p.run(&["--write-baseline", "debt.json"], 1);
+    assert!(!p.0.join("debt.json").exists());
+}
+
+#[test]
+fn tracked_renames_deletions_and_untracked_files_are_scoped() {
+    let p = Project::new("git");
+    let source = format!("{IMPORT}def f():\n    {BAD}");
+    p.write("a.py", &source);
+    p.write("other/b.py", &source);
+    p.write(
+        "xpx.toml",
+        "extend-exclude = ['vendor']\n[per-file-ignores]\n'ignored.py' = ['pandas']\n",
+    );
+    p.write("vendor/skip.py", &source);
+    p.commit();
+    let dest = "-renamed \tfile.py";
+    p.git(&["mv", "--", "a.py", dest]);
+    p.since(&[], 0, 2, 0);
+    p.write(dest, &format!("{source}    {BAD}"));
+    p.since(&[], 1, 2, 0);
+    p.git(&["rm", "-q", "other/b.py", "vendor/skip.py"]);
+    p.since(&["other/b.py"], 0, 0, 1);
+    p.write("ignored.py", &source);
+    p.write("a.py", &source);
+    p.since(&["a.py"], 1, 0, 0);
+    p.since(&[], 2, 1, 1);
+}
+
+#[test]
+fn edited_import_and_sibling_reference_activate_unchanged_lines() {
+    let p = Project::new("imports");
+    p.write("a.py", &format!("import other as pd\n{BAD}"));
+    p.write(
+        "xpx.toml",
+        "[references]\nsurname-reference-paths = ['refs.py']\nname-paths = ['names.py']\n",
+    );
+    p.write("refs.py", "\"\"\"No citations.\"\"\"\n");
+    p.write("names.py", "smith_rate = 1\n");
+    p.commit();
+    p.write("a.py", &format!("{IMPORT}{BAD}"));
+    p.git(&["add", "a.py"]);
+    p.since(&["a.py"], 1, 0, 0);
+    p.write(
+        "refs.py",
+        "\"\"\"Doc.\n\nReferences\n----------\nSmith, J. (2020).\n\"\"\"\n",
+    );
+    let out = p.run(
+        &[
+            "--since",
+            "HEAD",
+            "--select",
+            "python/source-derived-name",
+            "names.py",
+        ],
+        1,
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("1 new, 0 unchanged, 0 resolved"));
+}
+
+#[test]
+fn notebooks_compare_cell_source_and_keep_cell_locations() {
+    let p = Project::new("cells");
+    let notebook = |source: &str| {
+        let cells = [IMPORT,source].map(|s| json!({"cell_type":"code","execution_count":null,"metadata":{},"outputs":[],"source":s}));
+        json!({"nbformat":4,"nbformat_minor":4,"metadata":{},"cells":cells}).to_string()
+    };
+    p.write("analysis.ipynb", &notebook(BAD));
+    p.commit();
+    p.json(&["--write-baseline", "base.json"], 0);
+    p.write("analysis.ipynb", &notebook(&format!("\n{BAD}{BAD}")));
+    p.since(&[], 1, 1, 0);
+    let report = p.json(&["--baseline", "base.json"], 1);
+    assert_eq!(report["diagnostics"][0]["cell"], 2);
+    assert_eq!(report["diagnostics"][0]["line"], 3);
+}

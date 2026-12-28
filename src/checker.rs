@@ -90,7 +90,11 @@ impl<'a> Checker<'a> {
             if !source.contains("xpx:") {
                 return Vec::new();
             }
-            return check_suppressions_only(source, tokens, path, rule_set, config);
+            let diagnostics = check_suppressions_only(source, tokens, path, rule_set, config);
+            if !diagnostics.is_empty() {
+                crate::baseline::capture_scopes(module, None);
+            }
+            return diagnostics;
         }
 
         let mut build = build_semantic_model(module, path);
@@ -147,7 +151,10 @@ impl<'a> Checker<'a> {
                 indexer: checker.indexer(),
             };
             apply_suppressions(&ctx, &mut diagnostics);
-            return diagnostics;
+            checker.diagnostics = diagnostics;
+        }
+        if !checker.diagnostics.is_empty() {
+            crate::baseline::capture_scopes(module, Some(&checker.semantic));
         }
         checker.diagnostics
     }
