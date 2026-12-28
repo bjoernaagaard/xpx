@@ -1,4 +1,5 @@
 pub mod fit_output_in_loop;
+pub mod forecast_per_origin;
 pub mod opt_bandwidth_as_bandwidth;
 pub mod reindex_is_default;
 pub mod rescaled_units;
@@ -17,6 +18,7 @@ use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
     &fit_output_in_loop::RULE,
+    &forecast_per_origin::RULE,
     &opt_bandwidth_as_bandwidth::RULE,
     &reindex_is_default::RULE,
     &rescaled_units::RULE,
@@ -53,6 +55,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         Callee::Method { name, receiver } => match name {
             "fit" => fit_output_in_loop::check(checker, call, receiver),
             "forecast" => {
+                forecast_per_origin::check(checker, call, receiver);
                 reindex_is_default::check(checker, call, receiver);
             }
             _ => {}

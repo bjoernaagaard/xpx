@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use xpx::diagnostic::apply_fixes;
+use xpx::diagnostics::Applicability;
 use xpx::registry::RuleSet;
 
 fn rule_set(rule: &str) -> RuleSet {
@@ -27,6 +28,15 @@ fn assert_silent(rule: &str, source: &str) {
 fn messages(rule: &str, source: &str) -> Vec<String> {
     let result = xpx::check_source(source, Path::new("sample.py"), &rule_set(rule));
     result.diagnostics.into_iter().map(|d| d.message).collect()
+}
+
+fn applicabilities(rule: &str, source: &str) -> Vec<Option<Applicability>> {
+    let result = xpx::check_source(source, Path::new("sample.py"), &rule_set(rule));
+    result
+        .diagnostics
+        .iter()
+        .map(|d| d.fix.as_ref().map(xpx::diagnostics::Fix::applicability))
+        .collect()
 }
 
 /// Apply one pass of every fix and check that the result parses.
@@ -275,4 +285,79 @@ spa.pvalues
         "import arch\nimport other as arch\n",
     );
     assert_silent(rule, &unrelated);
+}
+
+#[test]
+fn a_forecast_per_origin_moves_before_the_loop() {
+    let source = "\
+from arch import arch_model
+rows = []
+for origin in range(first, len(returns)):
+    rows.append(res.forecast(horizon=10, start=origin).variance.iloc[0])
+";
+    assert_eq!(
+        fixed("forecast-per-origin", source),
+        "\
+from arch import arch_model
+rows = []
+origin_forecasts = res.forecast(horizon=10, start=first)
+for origin in range(first, len(returns)):
+    rows.append(origin_forecasts.variance.iloc[origin - first])
+"
+    );
+}
+
+#[test]
+fn a_comprehension_over_origins_keeps_its_rows() {
+    let source = "\
+import arch
+def rows(res, n):
+    return {i: res.forecast(start=i).mean.iloc[0, 1] for i in range(n)}
+def late(res, n):
+    return [res.forecast(start=i).mean.iloc[0] for i in range(n - 5, n)]
+";
+    assert_eq!(
+        fixed("forecast-per-origin", source),
+        "\
+import arch
+def rows(res, n):
+    origin_forecasts = res.forecast(start=0)
+    return {i: origin_forecasts.mean.iloc[i, 1] for i in range(n)}
+def late(res, n):
+    origin_forecasts = res.forecast(start=n - 5)
+    return [origin_forecasts.mean.iloc[i - (n - 5)] for i in range(n - 5, n)]
+"
+    );
+}
+
+#[test]
+fn a_forecast_that_depends_on_the_loop_has_no_fix() {
+    let rule = "forecast-per-origin";
+    for body in [
+        // The row is not the first one, or is not read in place.
+        "    rows.append(res.forecast(start=i).variance.iloc[-1])\n",
+        "    rows.append(res.forecast(start=i))\n",
+        // An argument changes in the loop.
+        "    h = steps(i)\n    rows.append(res.forecast(horizon=h, start=i).variance.iloc[0])\n",
+        // Two forecasts would compete for one variable.
+        "    a = res.forecast(start=i).mean.iloc[0], other.forecast(horizon=2).mean\n",
+    ] {
+        let source = format!("import arch\nfor i in range(5, 9):\n{body}");
+        assert_eq!(applicabilities(rule, &source), [None], "{body}");
+    }
+}
+
+#[test]
+fn loops_with_a_result_per_origin_are_left_alone() {
+    let rule = "forecast-per-origin";
+    for source in [
+        "for i in range(9):\n    res = am.fit(last_obs=i)\n    res.forecast(start=i)\n",
+        "for i in range(9):\n    fits[i].forecast(start=i)\n",
+        "for i in range(9):\n    res.forecast(horizon=i, start=i)\n",
+        "for i in (1, 5):\n    res.forecast(start=i)\n",
+        "for i in range(9):\n    res.forecast(start=j)\n",
+        "[am.fix(p).forecast(start=i) for i in range(9)]\n",
+    ] {
+        assert_silent(rule, &format!("import arch\n{source}"));
+    }
 }
