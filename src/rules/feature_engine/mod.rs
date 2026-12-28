@@ -1,5 +1,6 @@
 pub mod arbitrary_outlier_capper_empty;
 pub mod decision_tree_encoder_unseen_no_fill;
+pub mod forecasting_nonpositive_periods;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::token::TokenKind;
@@ -12,6 +13,7 @@ use crate::registry::{FixSafety, RuleMeta};
 pub const RULES: &[&RuleMeta] = &[
     &arbitrary_outlier_capper_empty::RULE,
     &decision_tree_encoder_unseen_no_fill::RULE,
+    &forecasting_nonpositive_periods::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -29,6 +31,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     match feature_engine_member(checker, &call.func) {
         Some("ArbitraryOutlierCapper") => arbitrary_outlier_capper_empty::check(checker, call),
         Some("DecisionTreeEncoder") => decision_tree_encoder_unseen_no_fill::check(checker, call),
+        Some(callee @ ("LagFeatures" | "WindowFeatures")) => {
+            forecasting_nonpositive_periods::check(checker, call, callee);
+        }
         _ => {}
     }
 }

@@ -49,3 +49,43 @@ ok3 = DecisionTreeEncoder(unseen="encode", **kwargs)
     assert!(fixed.contains(r#"b = DecisionTreeEncoder(unseen="encode", fill_value=0)"#));
     assert!(check("decision-tree-encoder-unseen-no-fill", &fixed).is_empty());
 }
+
+#[test]
+fn forecasting_nonpositive_periods_covers_scalar_fixable_and_unfixable_lists() {
+    let source = r#"from feature_engine.timeseries.forecasting import LagFeatures, WindowFeatures
+
+a = LagFeatures(variables=["sales"], periods=0)
+b = WindowFeatures(variables=["sales"], window=7, periods=-1)
+c = LagFeatures(variables=["sales"], periods=[0, 1, 7])
+d = LagFeatures(variables=["sales"], periods=[-2, +3, 0x0, 7])
+e = LagFeatures(variables=["sales"], periods=[0, -1])
+f = LagFeatures(variables=["sales"], periods=[0, *extra])
+g = WindowFeatures(variables=["sales"], window=7, periods=[0, 1])
+h = LagFeatures(
+    variables=["sales"],
+    periods=[
+        0,  # drop
+        7,
+    ],
+)
+ok1 = LagFeatures(variables=["sales"], periods=[1, 7])
+ok2 = WindowFeatures(variables=["sales"], window=7, periods=-offset)
+"#;
+    let diags = check("forecasting-nonpositive-periods", source);
+    assert_eq!(diags.len(), 8);
+    assert!(diags[0].fix.is_some());
+    assert!(diags[1].fix.is_some());
+    assert!(diags[2].fix.is_some());
+    assert!(diags[3].fix.is_some());
+    assert!(diags[4].fix.is_none());
+    assert!(diags[5].fix.is_none());
+    assert!(diags[6].fix.is_none());
+    assert!(diags[7].fix.is_none());
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 4);
+    assert!(fixed.contains(r#"a = LagFeatures(variables=["sales"], periods=1)"#));
+    assert!(fixed.contains(r#"b = WindowFeatures(variables=["sales"], window=7, periods=1)"#));
+    assert!(fixed.contains(r#"c = LagFeatures(variables=["sales"], periods=[1, 7])"#));
+    assert!(fixed.contains(r#"d = LagFeatures(variables=["sales"], periods=[+3, 7])"#));
+}
