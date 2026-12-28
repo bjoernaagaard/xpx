@@ -1311,3 +1311,42 @@ fn unpacked_comprehension() {
     // Plain dict unpacking is fine.
     assert_eq!(marked(rule, "x = {\"id\": 1, **extra}\n"), [""; 0]);
 }
+
+#[test]
+fn setdefault_without_defaultdict() {
+    let rule = "setdefault-without-defaultdict";
+    let before = "def by_market(offers: list[Offer]) -> dict[str, list[Offer]]:\n    found: dict[str, list[Offer]] = {}\n    for offer in offers:\n        found.setdefault(offer.market, []).append(offer)\n    return found\n";
+    let out = fixed(rule, before);
+    assert!(
+        out.starts_with("from collections import defaultdict\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("found: defaultdict[str, list[Offer]] = defaultdict(list)"),
+        "{out}"
+    );
+    assert!(out.contains("found[offer.market].append(offer)"), "{out}");
+
+    // Module-level dict with set() and dict() factories.
+    assert!(
+        fixed(
+            rule,
+            "groups = dict()\ngroups.setdefault(k, set()).add(v)\n"
+        )
+        .contains("groups = defaultdict(set)\ngroups[k].add(v)")
+    );
+    assert!(
+        fixed(rule, "nested = {}\nnested.setdefault(k, {})['x'] = 1\n")
+            .contains("nested = defaultdict(dict)\nnested[k]['x'] = 1")
+    );
+
+    // Parameters, non-empty dicts, attributes, and non-container defaults are ignored.
+    for ok in [
+        "def f(found, k, v):\n    found.setdefault(k, []).append(v)\n",
+        "def f(k, v):\n    found = {'a': []}\n    found.setdefault(k, []).append(v)\n",
+        "def f(obj, k, v):\n    obj.found.setdefault(k, []).append(v)\n",
+        "def f(k):\n    found = {}\n    found.setdefault(k, 0)\n",
+    ] {
+        assert_eq!(marked(rule, ok), [""; 0], "{ok}");
+    }
+}

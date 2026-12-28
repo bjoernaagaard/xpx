@@ -28,6 +28,7 @@ pub mod orjson_loads_decoded;
 pub mod parameter_alias;
 pub mod pass_through_function;
 pub mod record_without_namedtuple;
+pub mod setdefault_without_defaultdict;
 pub mod strptime_without_fromisoformat;
 pub mod test_rerun;
 pub mod test_skip;
@@ -78,6 +79,7 @@ pub const RULES: &[&RuleMeta] = &[
     &parameter_alias::RULE,
     &pass_through_function::RULE,
     &record_without_namedtuple::RULE,
+    &setdefault_without_defaultdict::RULE,
     &strptime_without_fromisoformat::RULE,
     &test_rerun::RULE,
     &test_skip::RULE,
@@ -331,6 +333,12 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 && checker.is_rule_enabled(&strptime_without_fromisoformat::RULE) =>
         {
             strptime_without_fromisoformat::check(checker, call, a);
+        }
+        Expr::Attribute(a)
+            if a.attr.as_str() == "setdefault"
+                && checker.is_rule_enabled(&setdefault_without_defaultdict::RULE) =>
+        {
+            setdefault_without_defaultdict::check(checker, call, a);
         }
         _ => {}
     }
