@@ -620,3 +620,25 @@ for x in xs:
     );
     assert_eq!(d.len(), 1);
 }
+
+#[test]
+fn int_mask_as_index() {
+    let rule = "int-mask-as-index";
+    rewrite(rule, "large = y[(y > 15).astype(int)]", "large = y[y > 15]");
+    rewrite(
+        rule,
+        "x[np.isfinite(x).astype(np.uint32)]",
+        "x[np.isfinite(x)]",
+    );
+    rewrite(
+        rule,
+        "x[((x>0) & (x<3)).astype('int8')]",
+        "x[(x>0) & (x<3)]",
+    );
+    let d = check(
+        rule,
+        "import numpy as np\n~(x>0).astype(int)\ny[(x>0).astype(int)]\nx[(x>0).astype(float)]",
+    );
+    assert_eq!(d.len(), 1);
+    assert!(d[0].fix.is_none());
+}
