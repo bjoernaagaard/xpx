@@ -189,8 +189,7 @@ fn unalias(
     if name == old.as_str() {
         return Some(Fix::safe_edit(remove));
     }
-    // Keep calling `super::rename_references` in the single-alias case so `src/rules/python/mod.rs`
-    // stays untouched and warning-free under `-D dead-code`.
+    // Single-alias statements skip index allocation and scan tokens directly.
     let refs = match index {
         Some(index) => super::rename_references_with_index(
             checker,

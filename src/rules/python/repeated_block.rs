@@ -279,6 +279,43 @@ fn possible_splits_for_triple(v0: &str, v1: &str, v2: &str) -> Option<Vec<(usize
     Some(out)
 }
 
+fn eq_bytes_with_budget(a: &[u8], b: &[u8], budget: &mut usize) -> Option<bool> {
+    debug_assert_eq!(a.len(), b.len());
+    if a.is_empty() {
+        return Some(true);
+    }
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    if a[0] != b[0] {
+        return Some(false);
+    }
+    if a.len() == 1 {
+        return Some(true);
+    }
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    if a[a.len() - 1] != b[b.len() - 1] {
+        return Some(false);
+    }
+    let mid_a = &a[1..a.len() - 1];
+    let mid_b = &b[1..b.len() - 1];
+    if *budget < mid_a.len() {
+        let probe = *budget;
+        *budget = 0;
+        return if mid_a[..probe] == mid_b[..probe] {
+            None
+        } else {
+            Some(false)
+        };
+    }
+    *budget -= mid_a.len();
+    Some(mid_a == mid_b)
+}
+
 fn oversized_triple_matches_parts(
     b0: &str,
     b1: &str,
@@ -318,13 +355,9 @@ fn oversized_triple_matches_parts(
             return Some(false);
         }
         for &(b, k) in &pairs {
-            let cost = k.len().max(1);
-            if budget < cost {
-                return None;
-            }
-            budget -= cost;
-            if &b[p..p + k.len()] != k {
-                return Some(false);
+            match eq_bytes_with_budget(&b[p..p + k.len()], k, &mut budget) {
+                Some(true) => {}
+                other => return other,
             }
         }
         Some(true)
@@ -377,6 +410,12 @@ fn oversized_slack_compatible(
 }
 
 fn oversized_pair_compatible(a: (&str, &str, &str), b: (&str, &str, &str)) -> bool {
+    // Matching parts imply identical per-group length deltas regardless of prefix/suffix overlap.
+    if a.1.len().checked_add(b.0.len()) != b.1.len().checked_add(a.0.len())
+        || a.2.len().checked_add(b.0.len()) != b.2.len().checked_add(a.0.len())
+    {
+        return false;
+    }
     let rp_a = common_prefix_len(a.0, a.1).min(common_prefix_len(a.0, a.2));
     let rs_a = common_suffix_len(a.0, a.1).min(common_suffix_len(a.0, a.2));
     let min_a = a.0.len().min(a.1.len()).min(a.2.len());
@@ -423,17 +462,20 @@ fn oversized_scans_compatible(
     group_len: usize,
     g: usize,
 ) -> bool {
-    let (rp_a, rs_a, min_a) = (a.raw_prefix, a.full_raw_suffix, a.min_len);
-    let (rp_b, rs_b, min_b) = (b.raw_prefix, b.full_raw_suffix, b.min_len);
-    if rp_a + rs_a > min_a || rp_b + rs_b > min_b {
-        return true;
-    }
     let (Some(vg_a), Some(vg_b)) = (
         atom_text(window, group_len, g, a.stmt_offset, a.atom_index),
         atom_text(window, group_len, g, b.stmt_offset, b.atom_index),
     ) else {
         return false;
     };
+    if vg_a.len().checked_add(b.v0.len()) != vg_b.len().checked_add(a.v0.len()) {
+        return false;
+    }
+    let (rp_a, rs_a, min_a) = (a.raw_prefix, a.full_raw_suffix, a.min_len);
+    let (rp_b, rs_b, min_b) = (b.raw_prefix, b.full_raw_suffix, b.min_len);
+    if rp_a + rs_a > min_a || rp_b + rs_b > min_b {
+        return true;
+    }
     if vg_a.as_bytes()[rp_a..vg_a.len() - rs_a] != vg_b.as_bytes()[rp_b..vg_b.len() - rs_b]
         || a.v0.as_bytes()[rp_a..a.v0.len() - rs_a] != b.v0.as_bytes()[rp_b..b.v0.len() - rs_b]
     {
@@ -460,12 +502,7 @@ fn oversized_group_matches_part(scan: &SlotScan<'_>, vg: &str, k_g: &[u8], g: us
         if s > 0 && !is_separator_byte(scan.v0.as_bytes()[scan.v0.len() - s]) {
             return Some(false);
         }
-        let cost = k_g.len().max(1);
-        if budget < cost {
-            return None;
-        }
-        budget -= cost;
-        Some(&vg.as_bytes()[p..p + k_g.len()] == k_g)
+        eq_bytes_with_budget(&vg.as_bytes()[p..p + k_g.len()], k_g, &mut budget)
     };
     match check_prefix(0) {
         Some(true) | None => return true,
@@ -505,6 +542,11 @@ impl CandidateFilter {
                 oversized,
             } => {
                 let ref_scan = &scans[*ref_idx];
+                if !oversized.iter().all(|&slot_idx| {
+                    oversized_scans_compatible(ref_scan, &scans[slot_idx], window, group_len, g)
+                }) {
+                    return false;
+                }
                 let Some(ref_vg) = atom_text(
                     window,
                     group_len,
@@ -579,6 +621,12 @@ fn build_candidate_filter(
     };
     if rest_enumerable.is_empty() && oversized.is_empty() {
         return Some(CandidateFilter::SingleSlot);
+    }
+    if !oversized
+        .iter()
+        .all(|&(_, b0, b1, b2)| oversized_pair_compatible((a0, a1, a2), (b0, b1, b2)))
+    {
+        return None;
     }
 
     let mut candidates = Vec::new();

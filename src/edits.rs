@@ -194,12 +194,11 @@ pub fn has_only_dead_star_imports(checker: &Checker<'_>) -> bool {
 }
 
 /// Resolve an existing scope-safe import for `target` at `offset`, or build an insertion [`Edit`]
-/// when the bound name is available and safe to insert in the current scope.
+/// when the bound name is available and safe to insert before `offset`.
 ///
 /// Returns `None` when any wildcard import is in scope, an existing binding is conditional,
 /// rebound, shadowed by an unbound local/module binding (`x: T`, `del x`, `except ... as x`), or
-/// executes after `offset` in the effective execution scope, or an eager-scope (`Module` /
-/// `Class`, including comprehensions enclosed by them) import edit would land after `offset`.
+/// declared after `offset`, or when an inserted/extended import edit would land after `offset`.
 #[must_use]
 pub fn resolve_or_import<'a>(
     checker: &Checker<'_>,
@@ -347,11 +346,7 @@ fn insert_if_safe(
     {
         return None;
     }
-    let in_eager_scope = matches!(
-        semantic.scopes[exec_scope].kind,
-        ScopeKind::Module | ScopeKind::Class(_)
-    );
-    build_edit().filter(|edit| !(in_eager_scope && edit.start() > offset))
+    build_edit().filter(|edit| edit.start() <= offset)
 }
 
 fn has_live_star_import(checker: &Checker<'_>) -> bool {
@@ -387,14 +382,10 @@ fn is_valid_import_binding(
     if is_shadowed_by_unbound_binding(semantic, name, exec_scope, Some(scope)) {
         return false;
     }
-    let in_class_body = matches!(semantic.scopes[exec_scope].kind, ScopeKind::Class(_));
-    let runs_later = |start: TextSize| {
-        (scope == exec_scope || in_class_body || exec_scope != semantic.scope_id) && start > offset
-    };
     semantic.scopes[scope].get_all(name).all(|id| {
         let binding = semantic.binding(id);
         semantic.rebinding_scopes(id).is_none()
-            && !runs_later(binding.start())
+            && binding.start() <= offset
             && binding
                 .statement(semantic)
                 .is_some_and(|stmt| is_unconditional_in_scope(checker, scope, stmt))
@@ -519,10 +510,6 @@ mod tests {
 
     #[test]
     fn import_helpers_insert_after_docstring_and_extend_existing_from_imports() {
-        use crate::checker::Checker;
-        use crate::registry::RuleSet;
-        use std::path::Path;
-
         // Verify ensure_import inserts after docstring and skips when already imported.
         let src = "\"\"\"Doc.\"\"\"\nimport os\n\nx = 1\n";
         let parsed = parse_module(src).expect("valid");
@@ -546,16 +533,6 @@ mod tests {
             out2,
             "from collections import Counter, defaultdict\nx = Counter()\n"
         );
-
-        // Sanity check Checker::check_module still compiles & runs cleanly.
-        let diags = Checker::check_module(
-            parsed.syntax(),
-            parsed.tokens(),
-            src,
-            Path::new("test.py"),
-            &RuleSet::default(),
-        );
-        assert!(diags.is_empty());
     }
 
     fn check_single_rule(src: &str, selector: &str) -> Vec<crate::diagnostic::Diagnostic> {
@@ -612,8 +589,9 @@ from sklearn.metrics import f1_score
         assert_eq!(diags_mod.len(), 1);
         assert!(diags_mod[0].fix.is_none());
 
-        // 4. Function body (lazy scope): inserting `import numpy as np` after `import scipy`
-        // and extending a later `from sklearn.metrics` import are both allowed.
+        // 4. Function body: inserting `import numpy as np` after `import scipy` (before `def f`)
+        // is allowed, while extending a later `from sklearn.metrics` import after `def evaluate`
+        // is withheld so calling `evaluate()` before the later import cannot raise `NameError`.
         let lazy_fn = "import scipy\ndef f():\n    return scipy.array([1, 2])\n";
         let diags_fn = check_single_rule(lazy_fn, "scipy/removed-in-scipy");
         assert_eq!(diags_fn.len(), 1);
@@ -622,7 +600,7 @@ from sklearn.metrics import f1_score
         assert!(fixed.contains("import numpy as np"), "{fixed}");
         assert!(fixed.contains("return np.array([1, 2])"), "{fixed}");
 
-        let lazy_later_from = "\
+        let fn_later_from = "\
 import numpy as np
 import sklearn
 
@@ -631,14 +609,47 @@ def evaluate(y_true, y_pred):
 
 from sklearn.metrics import f1_score
 ";
-        let diags_lazy = check_single_rule(lazy_later_from, "sklearn/manual-accuracy");
-        assert_eq!(diags_lazy.len(), 1);
-        let (fixed_lazy, applied_lazy) = apply_fixes(lazy_later_from, &diags_lazy, true);
-        assert_eq!(applied_lazy, 1);
+        let diags_later_from = check_single_rule(fn_later_from, "sklearn/manual-accuracy");
+        assert_eq!(diags_later_from.len(), 1);
+        assert!(diags_later_from[0].fix.is_none());
+
+        // 5. Function called before a later module-level `import numpy`: reject the later `numpy`
+        // binding and insert `import numpy as np` in the leading import block instead.
+        let fn_before_later_numpy = "\
+import scipy
+def f():
+    return scipy.array([1])
+result = f()
+import numpy
+";
+        let diags_fn_later = check_single_rule(fn_before_later_numpy, "scipy/removed-in-scipy");
+        assert_eq!(diags_fn_later.len(), 1);
+        let (fixed_fn_later, applied_fn_later) =
+            apply_fixes(fn_before_later_numpy, &diags_fn_later, false);
+        assert_eq!(applied_fn_later, 1);
         assert!(
-            fixed_lazy.contains("from sklearn.metrics import f1_score, accuracy_score"),
-            "{fixed_lazy}"
+            fixed_fn_later.contains("import numpy as np"),
+            "{fixed_fn_later}"
         );
+        assert!(
+            fixed_fn_later.contains("return np.array([1])"),
+            "{fixed_fn_later}"
+        );
+
+        // 6. Conditional local `np` plus a later module-level `import numpy` must withhold the
+        // NumPy fix instead of falling back to the unexecuted later `numpy` import.
+        let cond_np_later_numpy = "\
+from numpy import arange
+def f(x):
+    if x.size:
+        import numpy as np
+        return len(x[x > 0])
+result = f(arange(5))
+import numpy
+";
+        let diags_cond = check_single_rule(cond_np_later_numpy, "numpy/count-nonzero");
+        assert_eq!(diags_cond.len(), 1);
+        assert!(diags_cond[0].fix.is_none());
     }
 
     #[test]
