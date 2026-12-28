@@ -17,6 +17,7 @@ mod log_of_dist_method;
 mod log_of_scipy_det;
 mod log_of_special;
 mod minimize_unknown_option;
+mod minimize_unused_argument;
 mod numpy_reexports;
 mod private_modules;
 mod removed_in_scipy;
@@ -53,6 +54,7 @@ pub const RULES: &[&RuleMeta] = &[
     &log_of_scipy_det::RULE,
     &log_of_special::RULE,
     &minimize_unknown_option::RULE,
+    &minimize_unused_argument::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
 ];
@@ -379,13 +381,14 @@ fn check_scipy_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             if let Some(method) = call.arguments.find_keyword("method")
                 && let Expr::StringLiteral(s) = &method.value
                 && plain_string(&method.value, s.value.to_str())
-                && checker.is_rule_enabled(&minimize_unknown_option::RULE)
             {
-                minimize_unknown_option::check(
-                    checker,
-                    call,
-                    &s.value.to_str().to_ascii_lowercase(),
-                );
+                let method = s.value.to_str().to_ascii_lowercase();
+                if checker.is_rule_enabled(&minimize_unknown_option::RULE) {
+                    minimize_unknown_option::check(checker, call, &method);
+                }
+                if checker.is_rule_enabled(&minimize_unused_argument::RULE) {
+                    minimize_unused_argument::check(checker, call, &method);
+                }
             }
         }
         "optimize" if checker.is_rule_enabled(&legacy_optimize::RULE) => {

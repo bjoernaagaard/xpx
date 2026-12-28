@@ -1461,3 +1461,37 @@ fn minimize_option_forms_and_solver_groups() {
         "minimize(f,x,method='BFGS',options={'gtol': (g),})",
     );
 }
+
+#[test]
+fn minimize_unused_argument_deletes_only_ignored_keywords() {
+    let imports = "from scipy.optimize import minimize";
+    for (method, argument) in [
+        ("Nelder-Mead", "jac=g"),
+        ("bfgs", "hess=h"),
+        ("dogleg", "hessp=m"),
+        ("L-BFGS-B", "constraints=c"),
+        ("CG", "bounds=b"),
+    ] {
+        let prefix = format!("minimize(f, x, method='{method}'");
+        scipy_rewrite(
+            "minimize-unused-argument",
+            imports,
+            &format!("{prefix}, {argument})"),
+            &format!("{prefix})"),
+        );
+    }
+    let source =
+        format!("{imports}\nres = minimize(f, x0, method='BFGS', jac=grad, bounds=[(0, 1)] * n)");
+    assert_eq!(scipy_rule("minimize-unused-argument", &source).len(), 1);
+    assert!(
+        scipy_rule(
+            "minimize-unused-argument",
+            &source.replace("BFGS", "L-BFGS-B")
+        )
+        .is_empty()
+    );
+    let skipped = format!(
+        "{imports}\nminimize(f,x,method='powell',jac=False,hess=None,hessp=(),constraints=[])\nminimize(f,x,method='cg',bounds={{}})\nminimize(f,x,method=m,hess=h)"
+    );
+    assert!(scipy_rule("minimize-unused-argument", &skipped).is_empty());
+}
