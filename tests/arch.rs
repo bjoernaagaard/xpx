@@ -20,6 +20,10 @@ fn marked<'s>(rule: &str, source: &'s str) -> Vec<&'s str> {
         .collect()
 }
 
+fn assert_silent(rule: &str, source: &str) {
+    assert_eq!(marked(rule, source), [""; 0], "{source}");
+}
+
 fn messages(rule: &str, source: &str) -> Vec<String> {
     let result = xpx::check_source(source, Path::new("sample.py"), &rule_set(rule));
     result.diagnostics.into_iter().map(|d| d.message).collect()
@@ -59,4 +63,49 @@ other = first.opt_bandwidth
     let output = fixed(rule, source);
     assert!(output.contains("again = Bartlett(returns, bandwidth=first.bandwidth)\n"));
     assert!(output.contains("equal = Andrews(returns, bandwidth=first.opt_bandwidth)\n"));
+}
+
+#[test]
+fn fit_in_a_loop_gets_disp_off() {
+    let rule = "fit-output-in-loop";
+    let source = "\
+from arch import arch_model
+for end in range(1000, len(returns)):
+    res = arch_model(returns.iloc[:end]).fit()
+while more():
+    res = arch_model(returns).fit(
+        update_freq=0,  # every step
+    )
+";
+    assert_eq!(
+        fixed(rule, source),
+        "\
+from arch import arch_model
+for end in range(1000, len(returns)):
+    res = arch_model(returns.iloc[:end]).fit(disp=\"off\")
+while more():
+    res = arch_model(returns).fit(
+        update_freq=0, disp=\"off\"  # every step
+    )
+"
+    );
+}
+
+#[test]
+fn fit_with_unseen_or_given_disp_is_left_alone() {
+    let source = "\
+from arch import arch_model
+am = arch_model(returns)
+am.fit()
+for i in range(3):
+    am.fit(1, \"off\")
+    am.fit(disp=False)
+    am.fit(*args)
+    am.fit(**kwargs)
+    other.fit()
+
+    def later():
+        return am.fit()
+";
+    assert_silent("fit-output-in-loop", source);
 }

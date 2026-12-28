@@ -1,12 +1,20 @@
+pub mod fit_output_in_loop;
 pub mod opt_bandwidth_as_bandwidth;
 pub mod reindex_is_default;
 
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_diagnostics::Edit;
+use ruff_python_ast::token::TokenKind;
+use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&opt_bandwidth_as_bandwidth::RULE, &reindex_is_default::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &fit_output_in_loop::RULE,
+    &opt_bandwidth_as_bandwidth::RULE,
+    &reindex_is_default::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -30,11 +38,13 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         Callee::Arch(name) => {
             opt_bandwidth_as_bandwidth::check(checker, call, name);
         }
-        Callee::Method {
-            name: "forecast",
-            receiver,
-        } => reindex_is_default::check(checker, call, receiver),
-        Callee::Method { .. } => {}
+        Callee::Method { name, receiver } => match name {
+            "fit" => fit_output_in_loop::check(checker, call, receiver),
+            "forecast" => {
+                reindex_is_default::check(checker, call, receiver);
+            }
+            _ => {}
+        },
     }
 }
 
@@ -125,4 +135,35 @@ pub(crate) fn fit_receiver(call: &ExprCall) -> Option<&Expr> {
         Expr::Attribute(func) if matches!(func.attr.as_str(), "fit" | "fix") => Some(&func.value),
         _ => None,
     }
+}
+
+/// Returns `true` if a call passes `**mapping`, which can hold any argument.
+pub(crate) fn has_keyword_unpacking(arguments: &Arguments) -> bool {
+    arguments.keywords.iter().any(|kw| kw.arg.is_none())
+}
+
+/// Add `keyword` (written as `name=value`) after the last argument of a call.
+pub(crate) fn append_keyword(
+    checker: &Checker<'_>,
+    arguments: &Arguments,
+    keyword: &str,
+) -> Option<Edit> {
+    // `f(x for x in y)` takes a second argument only after the generator gets parentheses.
+    if matches!(&*arguments.args, [Expr::Generator(generator)] if !generator.parenthesized) {
+        return None;
+    }
+    let range = arguments.range();
+    let last = checker
+        .tokens()
+        .in_range(TextRange::new(range.start(), range.end()))
+        .iter()
+        .rev()
+        .filter(|token| !token.kind().is_trivia())
+        .nth(1)?;
+    let separator = match last.kind() {
+        _ if arguments.is_empty() => "",
+        TokenKind::Comma => " ",
+        _ => ", ",
+    };
+    Some(Edit::insertion(format!("{separator}{keyword}"), last.end()))
 }
