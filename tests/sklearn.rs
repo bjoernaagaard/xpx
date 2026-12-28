@@ -618,3 +618,34 @@ def separate(x):
         ]
     );
 }
+
+#[test]
+fn routing_observes_file_configuration_and_local_requests() {
+    let source = r#"
+import sklearn
+from sklearn.model_selection import cross_validate, GroupKFold
+sklearn.set_config(enable_metadata_routing=enabled)
+def run():
+    cross_validate(m, X, y, groups=g, cv=GroupKFold())
+    cross_validate(m, X, y, groups=g, **kw)
+    cross_validate(m, X, y, params={"groups": g}, cv=GroupKFold())
+    cross_validate(m, X, y, params={})
+    cross_validate(m, X, y, params=weights)
+    pipe.fit(X, y, model__weight=w)
+def requested():
+    model = LogisticRegression().set_fit_request(sample_weight=True)
+    cross_validate(model, X, y, params={"sample_weight": w})
+"#;
+    let rule = "metadata-routing";
+    assert_eq!(marked(rule, source).len(), 4);
+    let output = fixed(rule, source);
+    assert!(output.contains(r#"params={"groups": g}, cv=GroupKFold()"#));
+    assert_eq!(marked(rule, &output).len(), 3);
+    assert_eq!(
+        marked(
+            rule,
+            "import sklearn\nsklearn.set_config(enable_metadata_routing=False)\nm.set_partial_fit_request(sample_weight=True)"
+        ),
+        ["m.set_partial_fit_request(sample_weight=True)"]
+    );
+}
