@@ -6542,3 +6542,40 @@ fn to_csv_append_header() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn to_csv_index() {
+    let rule = "to-csv-index";
+    for (before, after) in [
+        ("df.to_csv(path)", "df.to_csv(path, index=False)"),
+        (
+            "df.to_csv(path, sep=\";\",)",
+            "df.to_csv(path, sep=\";\", index=False,)",
+        ),
+        (
+            "df.to_csv(*arguments)",
+            "df.to_csv(*arguments, index=False)",
+        ),
+        (
+            "df.to_csv(\n    path,  # export\n)",
+            "df.to_csv(\n    path, index=False,  # export\n)",
+        ),
+    ] {
+        assert_fix(
+            rule,
+            before,
+            after,
+            "Pass index=False, or index=True if the index holds data.",
+        );
+    }
+    for line in [
+        "df.to_csv()",
+        "df.to_csv(path, index=False)",
+        "df.to_csv(path, index=True)",
+        "df.to_csv(path, \",\", \"\", None, None, True, False)",
+        "df.to_csv(path, **options)",
+        "df.to_parquet(path)",
+    ] {
+        assert_clean(rule, line);
+    }
+}

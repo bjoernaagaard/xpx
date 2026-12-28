@@ -115,6 +115,7 @@ pub mod subtract_shift;
 pub mod text_time_key;
 pub mod timedelta_per_value;
 pub mod to_csv_append_header;
+pub mod to_csv_index;
 
 use std::path::{Component, Path};
 
@@ -259,6 +260,7 @@ pub const RULES: &[&RuleMeta] = &[
     &text_time_key::RULE,
     &timedelta_per_value::RULE,
     &to_csv_append_header::RULE,
+    &to_csv_index::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -510,6 +512,7 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str)
         "to_csv" => {
             csv_round_trip::check(checker, call);
             to_csv_append_header::check(checker, call);
+            to_csv_index::check(checker, call);
         }
         "to_numpy" => astype_then_to_numpy::check(checker, call),
         "sum" | "mean" | "min" | "max" | "median" | "std" | "var" | "prod" | "count" | "any"
