@@ -1,4 +1,10 @@
+pub mod skfolio_cost_periodicity;
+pub mod skfolio_cpcv_zero_purge;
+pub mod skfolio_estimator_on_optimizer;
 pub mod skfolio_fit_on_holdout;
+pub mod skfolio_invalid_convex_bounds;
+pub mod skfolio_string_enum_option;
+pub mod skfolio_unseeded_estimator;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_text_size::{Ranged, TextRange};
@@ -6,7 +12,15 @@ use ruff_text_size::{Ranged, TextRange};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&skfolio_fit_on_holdout::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &skfolio_unseeded_estimator::RULE,
+    &skfolio_string_enum_option::RULE,
+    &skfolio_invalid_convex_bounds::RULE,
+    &skfolio_estimator_on_optimizer::RULE,
+    &skfolio_cpcv_zero_purge::RULE,
+    &skfolio_cost_periodicity::RULE,
+    &skfolio_fit_on_holdout::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -27,7 +41,11 @@ const SKFOLIO_OPTIMIZERS: &[&str] = &[
 ];
 
 #[inline]
-pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
+pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
+    if checker.is_rule_enabled(&skfolio_unseeded_estimator::RULE) {
+        skfolio_unseeded_estimator::check_global_seed(checker);
+    }
+}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
@@ -38,7 +56,46 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
-pub fn check_call<'a>(_checker: &mut Checker<'a>, _call: &'a ExprCall) {}
+pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if !checker.resolves_unambiguously_to_module(&call.func, "skfolio") {
+        return;
+    }
+    let Some(qualified) = checker.semantic().resolve_qualified_name(&call.func) else {
+        return;
+    };
+    let ["skfolio", .., name] = qualified.segments() else {
+        return;
+    };
+    if checker.is_rule_enabled(&skfolio_unseeded_estimator::RULE) {
+        skfolio_unseeded_estimator::check(checker, call, name);
+    }
+    if *name == "CombinatorialPurgedCV" && checker.is_rule_enabled(&skfolio_cpcv_zero_purge::RULE) {
+        skfolio_cpcv_zero_purge::check(checker, call);
+    }
+    if matches!(
+        *name,
+        "Portfolio"
+            | "MeanRisk"
+            | "RiskBudgeting"
+            | "MaximumDiversification"
+            | "BenchmarkTracker"
+            | "DistributionallyRobustCVaR"
+    ) && checker.is_rule_enabled(&skfolio_cost_periodicity::RULE)
+    {
+        skfolio_cost_periodicity::check(checker, call, name);
+    }
+    if matches!(*name, "MeanRisk" | "RiskBudgeting") && !expected_exception(checker) {
+        if checker.is_rule_enabled(&skfolio_string_enum_option::RULE) {
+            skfolio_string_enum_option::check(checker, call, name);
+        }
+        if checker.is_rule_enabled(&skfolio_invalid_convex_bounds::RULE) {
+            skfolio_invalid_convex_bounds::check(checker, call, name);
+        }
+        if checker.is_rule_enabled(&skfolio_estimator_on_optimizer::RULE) {
+            skfolio_estimator_on_optimizer::check(checker, call);
+        }
+    }
+}
 
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
@@ -175,4 +232,83 @@ fn expr_assigns_name(expr: &Expr, name: &str) -> bool {
         Expr::Starred(s) => expr_assigns_name(&s.value, name),
         _ => false,
     }
+}
+
+fn number(expr: &Expr) -> Option<f64> {
+    use ruff_python_ast::{Number, UnaryOp};
+    let (sign, literal) = match expr {
+        Expr::UnaryOp(op) if op.op == UnaryOp::USub => (-1.0, op.operand.as_ref()),
+        Expr::UnaryOp(op) if op.op == UnaryOp::UAdd => (1.0, op.operand.as_ref()),
+        _ => (1.0, expr),
+    };
+    match &literal.as_number_literal_expr()?.value {
+        Number::Int(i) => Some(sign * f64::from(i.as_i32()?)),
+        Number::Float(f) => Some(sign * f),
+        Number::Complex { .. } => None,
+    }
+}
+
+fn set_option(
+    checker: &Checker<'_>,
+    call: &ExprCall,
+    existing: Option<&Expr>,
+    name: &str,
+    value: &str,
+) -> Option<ruff_diagnostics::Edit> {
+    use ruff_diagnostics::Edit;
+    use ruff_python_ast::token::parenthesized_range;
+    if let Some(expr) = existing {
+        if checker.indexer().comment_ranges().intersects(expr.range()) {
+            return None;
+        }
+        return Some(Edit::range_replacement(value.into(), expr.range()));
+    }
+    let args = &call.arguments;
+    if let Some(keyword) = args.keywords.first() {
+        return Some(Edit::insertion(
+            format!("{name}={value}, "),
+            keyword.start(),
+        ));
+    }
+    if let Some(last) = args.args.last() {
+        if last.is_generator_expr() {
+            return None;
+        }
+        let range =
+            parenthesized_range(last.into(), args.into(), checker.tokens()).unwrap_or(last.range());
+        return Some(Edit::insertion(format!(", {name}={value}"), range.end()));
+    }
+    Some(Edit::insertion(
+        format!("{name}={value}"),
+        args.l_paren_range().end(),
+    ))
+}
+
+fn expected_exception(checker: &Checker<'_>) -> bool {
+    let semantic = checker.semantic();
+    for stmt in semantic.current_statements().skip(1) {
+        let guarded = match stmt {
+            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => break,
+            Stmt::Try(t) => !t.handlers.is_empty(),
+            Stmt::With(w) => w.items.iter().any(|item| {
+                let Some(ctx) = item.context_expr.as_call_expr() else {
+                    return false;
+                };
+                matches!(&*ctx.func, Expr::Attribute(a) if a.attr.as_str() == "assertRaises")
+                    || (checker.resolves_unambiguously_to_module(&ctx.func, "pytest")
+                        && semantic.resolve_qualified_name(&ctx.func).is_some_and(|q| {
+                            matches!(q.segments(), ["pytest", "raises" | "warns"])
+                        }))
+            }),
+            Stmt::If(branch) => ruff_python_ast::helpers::any_over_expr(&branch.test, |e| {
+                matches!(e, Expr::Attribute(a) if a.attr.as_str() == "__version__")
+                    || matches!(e, Expr::Call(c) if semantic.match_builtin_expr(&c.func, "hasattr"))
+            }),
+            _ => false,
+        };
+        if guarded {
+            return true;
+        }
+    }
+    false
 }
