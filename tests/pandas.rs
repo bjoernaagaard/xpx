@@ -7232,11 +7232,17 @@ def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
     return frame.join(cost)
 
+def add_cost_first(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(cost=1)
+
 def add_margin(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.assign(margin=frame[\"price\"] - frame[\"cost\"])
 
 def pipeline(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.pipe(add_margin).pipe(add_cost)
+
+def pipeline_existing(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.pipe(add_cost_first).pipe(add_cost)
 ";
     assert!(check("step-reads-later-column", guarded_join).is_empty());
     assert!(check("step-joins-existing-column", guarded_join).is_empty());
@@ -7329,7 +7335,7 @@ def add_cost_assign(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.assign(cost=frame[\"unit_cost\"])
 
 def p1(frame: pd.DataFrame) -> pd.DataFrame:
-    return frame.pipe(read_computed).pipe(add_cost_join)
+    return frame.pipe(read_computed, \"cost\").pipe(add_cost_join)
 
 def p2(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.pipe(read_literal).pipe(add_cost_assign)
@@ -7547,7 +7553,7 @@ def p_alias_pop(frame: pd.DataFrame) -> pd.DataFrame:
 }
 
 #[test]
-fn step_order_council_reset_by_default_regressions() {
+fn step_order_tail_reset_and_early_guard_positives() {
     // Pipeline ending with `.reset_index(drop=True)`, starting after an early-return guard,
     // or using `.assign(cost=cost)` with a local arithmetic variable still reports.
     let positives = "\
@@ -7568,7 +7574,10 @@ def p_tail_reset(frame: pd.DataFrame) -> pd.DataFrame:
     return add_cost(frame).reset_index(drop=True)
 ";
     assert_eq!(check("step-reads-later-column", positives).len(), 1);
+}
 
+#[test]
+fn step_order_council_reset_by_default_regressions() {
     let clean = "\
 import cleaning
 import pandas as pd
@@ -7629,9 +7638,43 @@ def p_module_drop(df: pd.DataFrame) -> pd.DataFrame:
     cleaning.drop(df, \"cost\")
     return join_cost(df)
 
-def p_def_default_and_with(df: pd.DataFrame, cm, callbacks) -> pd.DataFrame:
+def p_def_default(df: pd.DataFrame) -> pd.DataFrame:
     df = add_cost(df)
     def inner(_=df.pop(\"cost\")):
+        pass
+    return join_cost(df)
+
+def p_decorator_pop(df: pd.DataFrame, remove) -> pd.DataFrame:
+    df = add_cost(df)
+    @remove
+    def inner():
+        pass
+    return join_cost(df)
+
+def p_from_import_drop(df: pd.DataFrame) -> pd.DataFrame:
+    from mypkg import cleaning as mod_clean
+    df = add_cost(df)
+    mod_clean.drop(df, \"cost\")
+    return join_cost(df)
+
+def p_helper_obj_drop(df: pd.DataFrame, cleaner) -> pd.DataFrame:
+    df = add_cost(df)
+    cleaner.drop(df, \"cost\")
+    return join_cost(df)
+
+def p_callable_indexer(df: pd.DataFrame, cb) -> pd.DataFrame:
+    df = add_cost(df)
+    _ = df.loc[:, cb]
+    return join_cost(df)
+
+def p_comp_and_for_attr(df: pd.DataFrame) -> pd.DataFrame:
+    df = add_cost(df)
+    _ = [None for df.columns in [[\"unit_cost\", \"old\"]]]
+    return join_cost(df)
+
+def p_for_attr(df: pd.DataFrame) -> pd.DataFrame:
+    df = add_cost(df)
+    for df.columns in [[\"unit_cost\", \"old\"]]:
         pass
     return join_cost(df)
 
@@ -7673,4 +7716,29 @@ def p_series(df: pd.DataFrame) -> pd.DataFrame:
         check("step-joins-existing-column", clean).is_empty(),
         "unexpected join hit for:\n{clean}"
     );
+}
+
+#[test]
+fn step_order_self_assign_and_fanout_are_linear() {
+    // Self-referential `.assign(cost=cost)` and fan-out chains must never stack-overflow or blow up.
+    let self_assign = "\
+import pandas as pd
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = frame[\"unit_cost\"] * 2
+    cost = pd.DataFrame(index=frame.index).assign(cost=cost)
+    return frame.join(cost)
+
+def p(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.pipe(add_cost)
+";
+    assert!(check("step-joins-existing-column", self_assign).is_empty());
+
+    let mut fanout = String::from("import pandas as pd\ndef s(v0):\n");
+    for i in 1..=26 {
+        use std::fmt::Write;
+        let _ = writeln!(fanout, "    v{i} = v0.assign(a=v{}, b=v{})", i - 1, i - 1);
+    }
+    fanout.push_str("    return v26.join(pd.DataFrame({\"x\": [1]}))\n");
+    assert!(check("step-joins-existing-column", &fanout).is_empty());
 }

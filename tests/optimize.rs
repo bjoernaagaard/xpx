@@ -406,6 +406,9 @@ fn repeated_mask_escaping_views_callbacks_and_nested_lambdas() {
         "def f(x):\n    a = (x > 0).sum()\n    return f\"{(x > 0).sum()=}\", a\n",
         "def f(x, vals):\n    d = {}\n    x, d[(x > 0).sum()] = vals\n    return d[(x > 0).sum()]\n",
         "def f(df, allowed):\n    return len(df[df[\"x\"].isin(allowed)]), len(df[df[\"x\"].isin(allowed)])\n",
+        "def f(s, it):\n    a = s.isin(list(it)).sum()\n    return a, s.isin(list(it)).sum()\n",
+        "def f(s, it):\n    a = s.isin([*it]).sum()\n    return a, s.isin([*it]).sum()\n",
+        "def f(x, it):\n    a = (x > max(it)).sum()\n    return a, (x > max(it)).sum()\n",
     ] {
         let diags = check(no_hoist);
         assert_eq!(diags.len(), 1, "{no_hoist}");
@@ -433,6 +436,16 @@ fn repeated_mask_escaping_views_callbacks_and_nested_lambdas() {
         "def f(df, q):\n    return len(df[df.id == q.get()]), len(df[df.id == q.get()])\n",
         "def f(x):\n    a = x[x > 0].sum()\n    x.fill(0).abc: int\n    return a + x[x > 0].sum()\n",
         "def f(x):\n    a = x[x > 0].sum()\n    _ = [None for x[0] in [-1]]\n    return a + x[x > 0].sum()\n",
+        "from mypkg import cleaning\ndef f(x):\n    a = x[x > 0].sum()\n    cleaning.fillna(x)\n    return a + x[x > 0].sum()\n",
+        "import cleaning\ndef f(x):\n    a = x[x > 0].sum()\n    cleaning.isin(x)\n    return a + x[x > 0].sum()\n",
+        "from mypkg import *\ndef f(x):\n    a = x[x > 0].sum()\n    len(x)\n    return a + x[x > 0].sum()\n",
+        "def f(x, df, cb):\n    a = x[x > 0].sum()\n    _ = df.loc[:, cb]\n    return a + x[x > 0].sum()\n",
+        "def f(x, df, cb):\n    a = x[x > 0].sum()\n    _ = df[cb]\n    return a + x[x > 0].sum()\n",
+        "def f(x, df, cb, flag):\n    a = x[x > 0].sum()\n    _ = flag and df.loc[cb]\n    return a + x[x > 0].sum()\n",
+        "def f(s, q):\n    return (s == q.get(False)).sum() + (s == q.get(False)).sum()\n",
+        "def f(x, df):\n    a = x[x > 0].sum()\n    _ = df.query(\"@x.fill(0)\")\n    return a + x[x > 0].sum()\n",
+        "def f(x, imputer):\n    a = x[x > 0].sum()\n    imputer.fillna(x)\n    return a + x[x > 0].sum()\n",
+        "def f(n):\n    return (\"neg\", \"pos\")[n > 0], (\"neg\", \"pos\")[n > 0]\n",
     ] {
         assert!(check(clean).is_empty(), "expected clean for:\n{clean}");
     }

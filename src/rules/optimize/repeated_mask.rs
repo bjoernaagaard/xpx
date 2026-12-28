@@ -7,15 +7,16 @@ use ruff_python_ast::{
     Arguments, CmpOp, ExceptHandler, Expr, ExprCall, ExprFString, ExprSubscript, Operator, Stmt,
     StmtFunctionDef, UnaryOp,
 };
-use ruff_python_semantic::{BindingKind, ScopeId};
+use ruff_python_semantic::ScopeId;
 use ruff_text_size::{Ranged, TextRange};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::pandas::{
-    has_comment, is_module_name, is_non_pandas_numpy_module, is_unshadowed_builtin,
-    pad_adjacent_identifiers, parenthesized_if_multiline,
+    generators_may_mutate, has_comment, is_module_name, is_non_pandas_numpy_module,
+    is_safe_query_arguments, is_unshadowed_builtin, pad_adjacent_identifiers,
+    parenthesized_if_multiline, slice_may_invoke_callable,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -33,7 +34,6 @@ struct TrackedMask<'a> {
     comparable: ComparableExpr<'a>,
     first_expr: &'a Expr,
     first_stmt: &'a Stmt,
-    roots: FxHashSet<&'a str>,
     occurrences: Vec<TextRange>,
     can_hoist: bool,
 }
@@ -75,14 +75,24 @@ pub fn check<'a>(checker: &mut Checker<'a>, func: &'a StmtFunctionDef) {
 
 #[derive(Default)]
 struct BlockState<'a> {
-    active: Vec<TrackedMask<'a>>,
+    active: Vec<Option<TrackedMask<'a>>>,
+    by_expr: FxHashMap<ComparableExpr<'a>, usize>,
+    by_root: FxHashMap<&'a str, Vec<usize>>,
     fresh_containers: FxHashSet<&'a str>,
     fresh_scalars: FxHashSet<&'a str>,
 }
 
 impl<'a> BlockState<'a> {
+    fn flush_active(&mut self, findings: &mut Vec<RepeatedMaskFinding<'a>>) {
+        for entry in self.active.drain(..).flatten() {
+            push_if_repeated(entry, findings);
+        }
+        self.by_expr.clear();
+        self.by_root.clear();
+    }
+
     fn reset_all(&mut self, findings: &mut Vec<RepeatedMaskFinding<'a>>) {
-        flush_all(&mut self.active, findings);
+        self.flush_active(findings);
         self.fresh_containers.clear();
         self.fresh_scalars.clear();
     }
@@ -154,7 +164,7 @@ fn scan_suite<'a>(
         }
     }
 
-    flush_all(&mut state.active, findings);
+    state.flush_active(findings);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -197,7 +207,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
 
     fn flush_all(&mut self) {
         self.stmt_had_effect = true;
-        flush_all(&mut self.state.active, self.findings);
+        self.state.flush_active(self.findings);
     }
 
     fn reset_all(&mut self) {
@@ -206,13 +216,13 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
     }
 
     fn invalidate_name(&mut self, name: &str) {
-        let mut idx = 0;
-        while idx < self.state.active.len() {
-            if self.state.active[idx].roots.contains(name) {
-                let entry = self.state.active.remove(idx);
+        let Some(indices) = self.state.by_root.remove(name) else {
+            return;
+        };
+        for idx in indices {
+            if let Some(entry) = self.state.active[idx].take() {
+                self.state.by_expr.remove(&entry.comparable);
                 push_if_repeated(entry, self.findings);
-            } else {
-                idx += 1;
             }
         }
     }
@@ -227,27 +237,28 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         }
         let hoistable_use = mask_use == MaskUse::Consumed
             && !self.in_debug_fstring
-            && !has_potentially_oneshot_isin(self.checker, self.func_scope, expr);
+            && !mask_may_consume_iterator(self.checker, self.func_scope, expr);
         let comparable = ComparableExpr::from(expr);
-        if let Some(existing) = self
-            .state
-            .active
-            .iter_mut()
-            .find(|m| m.comparable == comparable)
+        if let Some(&idx) = self.state.by_expr.get(&comparable)
+            && let Some(existing) = self.state.active[idx].as_mut()
         {
             existing.occurrences.push(expr.range());
             if !hoistable_use {
                 existing.can_hoist = false;
             }
         } else {
-            self.state.active.push(TrackedMask {
+            let idx = self.state.active.len();
+            self.state.active.push(Some(TrackedMask {
                 comparable,
                 first_expr: expr,
                 first_stmt: self.current_stmt,
-                roots,
                 occurrences: vec![expr.range()],
                 can_hoist: !self.stmt_had_effect && hoistable_use,
-            });
+            }));
+            self.state.by_expr.insert(comparable, idx);
+            for root in roots {
+                self.state.by_root.entry(root).or_default().push(idx);
+            }
         }
     }
 
@@ -632,14 +643,13 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
     }
 
     fn scan_subscript_indices(&mut self, sub: &'a ExprSubscript) {
-        if slice_has_callable_lambda(&sub.slice) {
-            self.reset_all();
+        if matches!(
+            sub.value.as_ref(),
+            Expr::Tuple(_) | Expr::List(_) | Expr::Dict(_)
+        ) {
+            self.scan_expr(&sub.slice);
             return;
         }
-        let is_indexer = matches!(
-            sub.value.as_ref(),
-            Expr::Attribute(attr) if matches!(attr.attr.as_str(), "loc" | "iloc")
-        );
         let is_loc = matches!(
             sub.value.as_ref(),
             Expr::Attribute(attr) if attr.attr.as_str() == "loc"
@@ -652,13 +662,13 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 && !expr_may_mutate(self.checker, self.func_scope, row_sel)
             {
                 self.record_mask(row_sel, MaskUse::Consumed);
-            } else if is_potentially_callable_indexer(self.checker, row_sel) {
+            } else if slice_may_invoke_callable(self.checker, row_sel) {
                 self.reset_all();
                 return;
             } else {
                 self.scan_expr(row_sel);
             }
-            if resolves_to_function_binding(self.checker, col_sel) {
+            if slice_may_invoke_callable(self.checker, col_sel) {
                 self.reset_all();
             } else {
                 self.scan_expr(col_sel);
@@ -669,7 +679,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             && !expr_may_mutate(self.checker, self.func_scope, &sub.slice)
         {
             self.record_mask(&sub.slice, MaskUse::Consumed);
-        } else if is_indexer && is_potentially_callable_indexer(self.checker, &sub.slice) {
+        } else if slice_may_invoke_callable(self.checker, &sub.slice) {
             self.reset_all();
         } else {
             self.scan_expr(&sub.slice);
@@ -745,9 +755,30 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             }
             return;
         }
-        if !is_readonly_call_shallow(self.checker, self.func_scope, call) {
+        if !is_readonly_call_shallow(self.checker, self.func_scope, call)
+            || self.helper_call_takes_active_root(call)
+        {
             self.reset_all();
         }
+    }
+
+    fn helper_call_takes_active_root(&self, call: &ExprCall) -> bool {
+        let Expr::Attribute(attr) = call.func.as_ref() else {
+            return false;
+        };
+        if is_module_name(self.checker, &attr.value)
+            || matches!(attr.attr.as_str(), "join" | "merge" | "isin")
+        {
+            return false;
+        }
+        call.arguments
+            .args
+            .iter()
+            .chain(call.arguments.keywords.iter().map(|kw| &kw.value))
+            .any(|arg| {
+                arg.as_name_expr()
+                    .is_some_and(|n| self.state.by_root.contains_key(n.id.as_str()))
+            })
     }
 
     fn scan_call_args(&mut self, arguments: &'a Arguments) {
@@ -757,12 +788,6 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         for kw in &arguments.keywords {
             self.scan_expr(&kw.value);
         }
-    }
-}
-
-fn flush_all<'a>(active: &mut Vec<TrackedMask<'a>>, findings: &mut Vec<RepeatedMaskFinding<'a>>) {
-    for entry in active.drain(..) {
-        push_if_repeated(entry, findings);
     }
 }
 
@@ -831,6 +856,9 @@ fn is_mask_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
     let Expr::Attribute(attr) = call.func.as_ref() else {
         return false;
     };
+    if is_non_pandas_numpy_module(checker, &attr.value) {
+        return false;
+    }
     match attr.attr.as_str() {
         "isin" | "between" | "duplicated" => true,
         "isna" | "isnull" | "notna" | "notnull" => {
@@ -869,6 +897,9 @@ fn is_mask_consuming_numpy_call(checker: &Checker<'_>, call: &ExprCall) -> bool 
     let Expr::Attribute(attr) = call.func.as_ref() else {
         return false;
     };
+    if is_non_pandas_numpy_module(checker, &attr.value) {
+        return false;
+    }
     matches!(
         attr.attr.as_str(),
         "where" | "count_nonzero" | "nonzero" | "argwhere" | "flatnonzero"
@@ -924,38 +955,39 @@ fn is_fresh_container_literal(
     }
 }
 
-fn slice_has_callable_lambda(expr: &Expr) -> bool {
+fn is_inline_repeatable_collection<'a>(
+    checker: &Checker<'a>,
+    func_scope: Option<ScopeId>,
+    expr: &'a Expr,
+) -> bool {
     match expr {
-        Expr::Lambda(_) => true,
-        Expr::Tuple(t) => t.elts.iter().any(slice_has_callable_lambda),
+        Expr::List(l) => !l.elts.iter().any(Expr::is_starred_expr),
+        Expr::Tuple(t) => !t.elts.iter().any(Expr::is_starred_expr),
+        Expr::Set(s) => !s.elts.iter().any(Expr::is_starred_expr),
+        Expr::Dict(d) => d.items.iter().all(|item| item.key.is_some()),
+        Expr::Call(call) => match call.func.as_ref() {
+            Expr::Name(n) if is_unshadowed_builtin(checker, n, func_scope) => match n.id.as_str() {
+                "range" => true,
+                "list" | "tuple" | "set" | "frozenset" => {
+                    call.arguments.keywords.is_empty()
+                        && match call.arguments.args.as_slice() {
+                            [] => true,
+                            [arg] => is_inline_repeatable_collection(checker, func_scope, arg),
+                            _ => false,
+                        }
+                }
+                _ => false,
+            },
+            _ => false,
+        },
+        Expr::Name(_) => checker.all_assignments_match(expr, |rhs| {
+            is_materialized_collection_rhs(checker, func_scope, rhs)
+        }),
         _ => false,
     }
 }
 
-fn resolves_to_function_binding(checker: &Checker<'_>, expr: &Expr) -> bool {
-    expr.as_name_expr()
-        .and_then(|n| checker.semantic().resolve_name(n))
-        .is_some_and(|bid| {
-            matches!(
-                checker.semantic().binding(bid).kind,
-                BindingKind::FunctionDefinition(_) | BindingKind::ClassDefinition(_)
-            )
-        })
-}
-
-fn is_potentially_callable_indexer(checker: &Checker<'_>, expr: &Expr) -> bool {
-    match expr {
-        Expr::Lambda(_) | Expr::Attribute(_) => true,
-        Expr::Name(_) => resolves_to_function_binding(checker, expr) || !is_scalar_literal(expr),
-        Expr::Tuple(t) => t
-            .elts
-            .iter()
-            .any(|e| is_potentially_callable_indexer(checker, e)),
-        _ => false,
-    }
-}
-
-fn is_repeatable_collection_expr(
+fn is_materialized_collection_rhs(
     checker: &Checker<'_>,
     func_scope: Option<ScopeId>,
     expr: &Expr,
@@ -972,43 +1004,80 @@ fn is_repeatable_collection_expr(
     }
 }
 
-/// Returns `true` if `expr` contains a `.isin(arg)` call whose argument could be a one-shot
-/// iterator (so hoisting the mask would change evaluation from two iterations to one).
-fn has_potentially_oneshot_isin<'a>(
+/// Returns `true` if `expr` contains an inline iterator-consuming operation (`.isin(it)`,
+/// `.isin(list(it))`, `[*it]`, `sum(it)`, `max(it)`, etc.) where hoisting would change
+/// evaluation from consuming twice to consuming once.
+fn mask_may_consume_iterator<'a>(
     checker: &Checker<'a>,
     func_scope: Option<ScopeId>,
     expr: &'a Expr,
 ) -> bool {
-    struct IsinCheck<'a, 'b> {
+    struct IterCheck<'a, 'b> {
         checker: &'b Checker<'a>,
         func_scope: Option<ScopeId>,
         found: bool,
     }
-    impl<'a> Visitor<'a> for IsinCheck<'a, '_> {
+    impl<'a> Visitor<'a> for IterCheck<'a, '_> {
         fn visit_expr(&mut self, expr: &'a Expr) {
             if self.found {
                 return;
             }
-            if let Expr::Call(call) = expr
-                && let Expr::Attribute(attr) = call.func.as_ref()
-                && attr.attr.as_str() == "isin"
-            {
-                let repeatable = call.arguments.args.first().is_some_and(|arg| {
-                    is_repeatable_collection_expr(self.checker, self.func_scope, arg)
-                        || (arg.is_name_expr()
-                            && self.checker.all_assignments_match(arg, |rhs| {
-                                is_repeatable_collection_expr(self.checker, self.func_scope, rhs)
-                            }))
-                });
-                if !repeatable {
-                    self.found = true;
-                    return;
+            if expr.is_starred_expr() {
+                self.found = true;
+                return;
+            }
+            if let Expr::Call(call) = expr {
+                match call.func.as_ref() {
+                    Expr::Attribute(attr) if attr.attr.as_str() == "isin" => {
+                        let repeatable = call.arguments.args.first().is_some_and(|arg| {
+                            is_inline_repeatable_collection(self.checker, self.func_scope, arg)
+                        });
+                        if !repeatable {
+                            self.found = true;
+                            return;
+                        }
+                    }
+                    Expr::Name(n)
+                        if matches!(
+                            n.id.as_str(),
+                            "sum"
+                                | "min"
+                                | "max"
+                                | "any"
+                                | "all"
+                                | "list"
+                                | "tuple"
+                                | "set"
+                                | "frozenset"
+                                | "sorted"
+                                | "reversed"
+                                | "enumerate"
+                                | "zip"
+                        ) =>
+                    {
+                        let multi_arg_extrema = matches!(n.id.as_str(), "min" | "max")
+                            && call.arguments.args.len() >= 2;
+                        let repeatable = multi_arg_extrema
+                            || call.arguments.args.first().is_some_and(|arg| {
+                                arg.is_subscript_expr()
+                                    || is_inline_repeatable_collection(
+                                        self.checker,
+                                        self.func_scope,
+                                        arg,
+                                    )
+                            });
+                        if !repeatable {
+                            self.found = true;
+                            return;
+                        }
+                    }
+                    _ => {}
                 }
             }
             visitor::walk_expr(self, expr);
         }
     }
-    let mut check = IsinCheck {
+    let mut check = IterCheck {
         checker,
         func_scope,
         found: false,
@@ -1101,17 +1170,15 @@ fn is_readonly_method_shallow(
         "sort_values" | "sort_index" => !has_non_none_key_arg(arguments),
         // `np.where(mask, x, y)` takes arrays, whereas `df.where(cond, fn)` can invoke a callback.
         "where" => on_module && checker.resolves_unambiguously_to_module(&attr.value, "numpy"),
-        // Require a positional key argument (and no kwargs) so `Queue.get()` / `q.get(block=False)`
-        // are never treated as pure dict lookups.
-        "get" => nargs >= 1 && arguments.keywords.is_empty(),
+        "query" => is_safe_query_arguments(arguments),
         "count" | "nunique" | "unique" | "describe" | "value_counts" | "head" | "tail" | "copy"
         | "astype" | "to_numpy" | "to_list" | "tolist" | "item" | "idxmin" | "idxmax" | "isna"
         | "isnull" | "notna" | "notnull" | "isin" | "between" | "duplicated" | "diff" | "shift"
         | "pct_change" | "fillna" | "dropna" | "reset_index" | "rolling" | "expanding" | "ewm"
-        | "resample" | "select" | "query" | "drop" | "merge" | "join" | "contains"
-        | "startswith" | "endswith" | "match" | "fullmatch" | "lower" | "upper" | "strip"
-        | "slice" | "len" | "keys" | "items" | "values" | "count_nonzero" | "nonzero"
-        | "argwhere" | "flatnonzero" | "array" | "asarray" | "Series" | "DataFrame" => true,
+        | "resample" | "select" | "drop" | "merge" | "join" | "contains" | "startswith"
+        | "endswith" | "match" | "fullmatch" | "lower" | "upper" | "strip" | "slice" | "len"
+        | "keys" | "items" | "values" | "count_nonzero" | "nonzero" | "argwhere"
+        | "flatnonzero" | "array" | "asarray" | "Series" | "DataFrame" => true,
         _ => false,
     }
 }
@@ -1227,6 +1294,13 @@ impl<'a> Visitor<'a> for MutationCheck<'a, '_> {
                     }
                 }
             }
+            Expr::Subscript(sub) => {
+                if slice_may_invoke_callable(self.checker, &sub.slice) {
+                    self.found = true;
+                    return;
+                }
+                visitor::walk_expr(self, expr);
+            }
             Expr::Call(call) => {
                 if !is_readonly_call_shallow(self.checker, self.func_scope, call) {
                     self.found = true;
@@ -1236,22 +1310,6 @@ impl<'a> Visitor<'a> for MutationCheck<'a, '_> {
             }
             _ => visitor::walk_expr(self, expr),
         }
-    }
-}
-
-fn generators_may_mutate(generators: &[ruff_python_ast::Comprehension]) -> bool {
-    generators
-        .iter()
-        .any(|g| g.is_async || !is_name_only_comp_target(&g.target))
-}
-
-fn is_name_only_comp_target(expr: &Expr) -> bool {
-    match expr {
-        Expr::Name(_) => true,
-        Expr::Tuple(t) => t.elts.iter().all(is_name_only_comp_target),
-        Expr::List(l) => l.elts.iter().all(is_name_only_comp_target),
-        Expr::Starred(s) => is_name_only_comp_target(&s.value),
-        _ => false,
     }
 }
 
