@@ -1,4 +1,3 @@
-use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
@@ -35,7 +34,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
     if let Some(edit) =
         remove_keyword_argument(&call.arguments, kw, checker.tokens(), checker.source())
     {
-        checker.report_with_fix(&RULE, kw.range(), MESSAGE, Fix::unsafe_edit(edit));
+        let fix = checker.version_gated_edit("arch", &[6, 2], edit);
+        checker.report_with_fix(&RULE, kw.range(), MESSAGE, fix);
     } else {
         checker.report(&RULE, kw.range(), MESSAGE);
     }

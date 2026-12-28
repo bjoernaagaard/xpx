@@ -2,7 +2,7 @@ use super::{category_member, function_name};
 use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use ruff_diagnostics::{Edit, Fix};
+use ruff_diagnostics::Edit;
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_python_semantic::{BindingKind, Imported};
 use ruff_text_size::Ranged;
@@ -35,16 +35,24 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }) {
             return;
         }
-        checker.report_with_fix(&RULE,call.range(),
+        let fix = checker.version_gated_edit(
+            "category-encoders",
+            &[2, 6],
+            Edit::range_replacement("get_feature_names_out".into(), attr.attr.range()),
+        );
+        checker.report_with_fix(
+            &RULE,
+            call.range(),
             "get_feature_names() is deprecated. Use get_feature_names_out() on category_encoders 2.6 or later.",
-            Fix::unsafe_edit(Edit::range_replacement("get_feature_names_out".into(),attr.attr.range())));
+            fix,
+        );
     } else if let Some(kw) = call.arguments.find_keyword("max_sample")
         && !call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
         && category_member(checker, &call.func) == Some("HashingEncoder")
     {
         // `max_sample=` controlled multiprocessing batch sizes before category_encoders 2.6.4.
         let fix = remove_keyword_argument(&call.arguments, kw, checker.tokens(), checker.source())
-            .map(Fix::unsafe_edit);
+            .map(|edit| checker.version_gated_edit("category-encoders", &[2, 6, 4], edit));
         checker.report_full(
             &RULE,
             RULE.severity,

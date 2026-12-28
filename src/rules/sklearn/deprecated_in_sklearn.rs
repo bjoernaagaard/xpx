@@ -5,6 +5,7 @@ use crate::rules::arch::append_keyword;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ExprContext, Keyword, Number, StmtImportFrom, UnaryOp,
+    helpers::contains_effect,
 };
 use ruff_text_size::Ranged;
 
@@ -73,10 +74,11 @@ pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
                     .comment_ranges()
                     .intersects(kw.value.range()))
                 .then(|| {
-                    Fix::unsafe_edit(Edit::range_replacement(
-                        "\"squared_error\"".into(),
-                        kw.value.range(),
-                    ))
+                    checker.version_gated_edit(
+                        "scikit-learn",
+                        &[1, 9],
+                        Edit::range_replacement("\"squared_error\"".into(), kw.value.range()),
+                    )
                 });
                 checker.report_full(
                     &RULE,
@@ -93,7 +95,15 @@ pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
             "GradientBoostingClassifier" | "GradientBoostingRegressor",
         ] => {
             if let Some(kw) = args.find_keyword("criterion") {
-                let fix = remove(checker, call, kw).map(Fix::unsafe_edit);
+                let pure = !has_unpacking(call)
+                    && !contains_effect(&kw.value, |s| checker.semantic().has_builtin_binding(s));
+                let fix = remove(checker, call, kw).map(|edit| {
+                    if pure {
+                        checker.version_gated_edit("scikit-learn", &[1, 9], edit)
+                    } else {
+                        Fix::unsafe_edit(edit)
+                    }
+                });
                 checker.report_full(
                     &RULE,
                     RULE.severity,
@@ -222,7 +232,15 @@ fn logistic(checker: &mut Checker<'_>, call: &ExprCall) {
     if let Some(kw) = args.find_keyword("n_jobs")
         && !kw.value.is_none_literal_expr()
     {
-        let fix = remove(checker, call, kw).map(Fix::unsafe_edit);
+        let pure = !has_unpacking(call)
+            && !contains_effect(&kw.value, |s| checker.semantic().has_builtin_binding(s));
+        let fix = remove(checker, call, kw).map(|edit| {
+            if pure {
+                checker.version_gated_edit("scikit-learn", &[1, 8], edit)
+            } else {
+                Fix::unsafe_edit(edit)
+            }
+        });
         checker.report_full(
             &RULE,
             RULE.severity,
@@ -255,7 +273,8 @@ fn penalty(checker: &mut Checker<'_>, call: &ExprCall, kw: &Keyword, ratio: Opti
         ))),
         Some("elasticnet") if !has_unpacking(call) && fraction => {
             range = call.range();
-            remove(checker, call, kw).map(Fix::unsafe_edit)
+            remove(checker, call, kw)
+                .map(|edit| checker.version_gated_edit("scikit-learn", &[1, 8], edit))
         }
         None if kw.value.is_none_literal_expr()
             && direct
@@ -348,11 +367,17 @@ fn mds(checker: &mut Checker<'_>, call: &ExprCall) {
         && args.find_keyword("metric").is_none()
         && let Some(name) = &kw.arg
     {
+        let edit = Edit::range_replacement("metric".into(), name.range());
+        let fix = if has_unpacking(call) {
+            Fix::unsafe_edit(edit)
+        } else {
+            checker.version_gated_edit("scikit-learn", &[1, 8], edit)
+        };
         checker.report_with_fix(
             &RULE,
             name.range(),
             "MDS renamed dissimilarity to metric in 1.8 and removes the old name in 1.10.",
-            Fix::unsafe_edit(Edit::range_replacement("metric".into(), name.range())),
+            fix,
         );
     }
     if let Some(kw) = args.find_keyword("metric")
@@ -360,15 +385,22 @@ fn mds(checker: &mut Checker<'_>, call: &ExprCall) {
         && args.find_keyword("metric_mds").is_none()
         && let Some(name) = &kw.arg
     {
+        let edit = Edit::range_replacement("metric_mds".into(), name.range());
+        let fix = if has_unpacking(call) {
+            Fix::unsafe_edit(edit)
+        } else {
+            checker.version_gated_edit("scikit-learn", &[1, 8], edit)
+        };
         checker.report_with_fix(
             &RULE,
             name.range(),
             "MDS renamed the boolean metric to metric_mds in 1.8 and removes the old form in 1.10.",
-            Fix::unsafe_edit(Edit::range_replacement("metric_mds".into(), name.range())),
+            fix,
         );
     }
     if !has_unpacking(call) && args.find_keyword("init").is_none() {
-        let fix = append_keyword(checker, args, "init=\"random\"").map(Fix::unsafe_edit);
+        let fix = append_keyword(checker, args, "init=\"random\"")
+            .map(|edit| checker.version_gated_edit("scikit-learn", &[1, 8], edit));
         checker.report_full(&RULE,RULE.severity,call.range(),"MDS changes its default initialization in 1.10. On 1.8 and later specify init=\"random\" to retain current behavior.",fix);
     }
 }
@@ -381,11 +413,16 @@ fn alphas(checker: &mut Checker<'_>, call: &ExprCall) {
             && kw.value.is_none_literal_expr()
             && !has_unpacking(call)
         {
+            let fix = checker.version_gated_edit(
+                "scikit-learn",
+                &[1, 7],
+                Edit::range_replacement("100".into(), kw.value.range()),
+            );
             checker.report_with_fix(
                 &RULE,
                 kw.range(),
                 "alphas=None is deprecated since 1.9 and removed in 1.11. Use alphas=100.",
-                Fix::unsafe_edit(Edit::range_replacement("100".into(), kw.value.range())),
+                fix,
             );
         }
         return;
@@ -394,17 +431,26 @@ fn alphas(checker: &mut Checker<'_>, call: &ExprCall) {
     let rename = Edit::range_replacement("alphas".into(), name.range());
     let mut range = name.range();
     let (advice, fix) = match alphas {
-        None => (
-            "Use alphas for the count on scikit-learn 1.7 and later.",
-            Some(Fix::unsafe_edit(rename)),
-        ),
+        None => {
+            let fix = if has_unpacking(call) {
+                Fix::unsafe_edit(rename)
+            } else {
+                checker.version_gated_edit("scikit-learn", &[1, 7], rename)
+            };
+            (
+                "Use alphas for the count on scikit-learn 1.7 and later.",
+                Some(fix),
+            )
+        }
         Some(kw) if kw.value.is_none_literal_expr() && !has_unpacking(call) => {
             let fix = if has_trivia(checker, call) {
                 range = count.range();
                 None
             } else {
                 range = call.range();
-                remove(checker, call, kw).map(|drop| Fix::unsafe_edits(rename, [drop]))
+                remove(checker, call, kw).map(|drop| {
+                    checker.version_gated_edits("scikit-learn", &[1, 7], rename, [drop])
+                })
             };
             ("Drop alphas=None and rename n_alphas to alphas.", fix)
         }

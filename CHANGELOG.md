@@ -6,6 +6,7 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ### Added
 
+- Declared minimum library version floor detection from `pyproject.toml` `[project].dependencies` (parsed via `pep508_rs` / `pep440_rs`, scoped per file to the nearest project boundary, honoring upper bounds, and conservatively ignoring unproven environment markers) and explicit `[tool.xpx.library-versions]` / `[library-versions]` overrides to safely promote eligible version-gated autofixes across 21 rules (`arch`, `category_encoders`, `linearmodels`, `mapie`, `numpy`, `pandas`, `pymc`, `pymoo`, `scipy`, `sklearn`, `sklego`) without ever reading lockfiles or installed environments (#7).
 - Project configuration discovery (`xpx.toml` taking precedence over `pyproject.toml` `[tool.xpx]`) with strict unknown-key rejection, `--config <PATH>`, and `--no-config` CLI flags (#6).
 - Support for `select`, `ignore`, `per-file-ignores`, `[tool.xpx.rules]` per-rule/pack severity overrides, `fail-on`, `min-severity`, `unsafe-fixes`, `format`, `exclude`, `extend-exclude`, `python-version`, `python`, and `[tool.xpx.references]` (#6).
 - Ruff-safe inline suppressions (`# xpx: ignore[<pack>/<rule>] -- <reason>`) parsed from lexer comment tokens, with `xpx/unused-suppression` and `xpx/invalid-suppression` diagnostics and `--fix` awareness (#6).
@@ -13,6 +14,7 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ### Changed
 
+- Version-gated `sklearn/removed-in-sklearn` edits for `loss="log_loss"` (`scikit-learn >= 1.1`), `criterion="squared_error"`/`"absolute_error"` and `loss="squared_error"` (`scikit-learn >= 1.0`), and `AdaBoostClassifier(algorithm="SAMME")` removal (`scikit-learn >= 1.6`) so they stay conservatively `Unsafe` until a declared `scikit-learn` floor satisfies them (#7).
 - Gated `python/citation-outside-references` behind `[tool.xpx.references].citation-paths` so the rule stays disabled by default when unconfigured (#6).
 - Applied standard default directory exclusions (`build`, `dist`, `venv`, `__pycache__`, `node_modules`, `site-packages`, etc.) during directory traversal when `exclude` is not explicitly overridden (#6).
 

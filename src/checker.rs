@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::path::Path;
 
-use ruff_diagnostics::Fix;
+use ruff_diagnostics::{Applicability, Edit, Fix};
 use ruff_python_ast::helpers::any_over_body;
 use ruff_python_ast::token::Tokens;
 use ruff_python_ast::visitor::{self, Visitor};
@@ -205,6 +205,68 @@ impl<'a> Checker<'a> {
             }
         }
         true
+    }
+
+    /// Returns `Some(true)` if the project's declared minimum version floor for `dist_or_pack`
+    /// provably satisfies `>= min_version`, `Some(false)` if a declared floor is below
+    /// `min_version`, or `None` when unknown (so unknown floors stay conservatively `Unsafe`).
+    #[inline]
+    #[must_use]
+    pub fn library_floor_satisfies(
+        &self,
+        dist_or_pack: &str,
+        min_version: &pep440_rs::Version,
+    ) -> Option<bool> {
+        self.config
+            .library_versions()
+            .floor_satisfies(dist_or_pack, min_version)
+    }
+
+    /// Return [`Applicability::Safe`] only when the declared floor for `dist_or_pack` provably
+    /// satisfies `>= min_release`; otherwise [`Applicability::Unsafe`].
+    #[inline]
+    #[must_use]
+    pub fn version_gated_applicability(
+        &self,
+        dist_or_pack: &str,
+        min_release: &[u64],
+    ) -> Applicability {
+        if self.config.library_versions().is_empty() {
+            return Applicability::Unsafe;
+        }
+        let min = pep440_rs::Version::new(min_release);
+        if self.library_floor_satisfies(dist_or_pack, &min) == Some(true) {
+            Applicability::Safe
+        } else {
+            Applicability::Unsafe
+        }
+    }
+
+    /// Construct a single-edit [`Fix`] promoted to `Safe` only when `dist_or_pack >= min_release`.
+    #[inline]
+    #[must_use]
+    pub fn version_gated_edit(&self, dist_or_pack: &str, min_release: &[u64], edit: Edit) -> Fix {
+        Fix::applicable_edit(
+            edit,
+            self.version_gated_applicability(dist_or_pack, min_release),
+        )
+    }
+
+    /// Construct a multi-edit [`Fix`] promoted to `Safe` only when `dist_or_pack >= min_release`.
+    #[inline]
+    #[must_use]
+    pub fn version_gated_edits<I: IntoIterator<Item = Edit>>(
+        &self,
+        dist_or_pack: &str,
+        min_release: &[u64],
+        first: Edit,
+        rest: I,
+    ) -> Fix {
+        Fix::applicable_edits(
+            first,
+            rest,
+            self.version_gated_applicability(dist_or_pack, min_release),
+        )
     }
 
     #[must_use]

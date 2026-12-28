@@ -36,10 +36,17 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         );
     } else {
         let value = checker.slice(&kw.value);
-        let fix = kw
-            .arg
-            .as_ref()
-            .map(|arg| Fix::unsafe_edit(Edit::range_replacement("nuts".to_string(), arg.range())));
+        // Rule `since` is PyMC 6.0, but passing external NUTS sampler backend options via `nuts=`
+        // requires PyMC >= 6.4.
+        let has_unpacking = call.arguments.keywords.iter().any(|k| k.arg.is_none());
+        let fix = kw.arg.as_ref().map(|arg| {
+            let edit = Edit::range_replacement("nuts".to_string(), arg.range());
+            if has_unpacking {
+                Fix::unsafe_edit(edit)
+            } else {
+                checker.version_gated_edit("pymc", &[6, 4], edit)
+            }
+        });
         checker.report_full(
             &RULE,
             Severity::Warning,

@@ -1,4 +1,4 @@
-use ruff_diagnostics::{Edit, Fix};
+use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Expr, ExprCall, ExprLambda, ExprSubscript, Operator, UnaryOp};
 use ruff_text_size::{Ranged, TextRange};
@@ -67,7 +67,12 @@ fn check_value<'a>(checker: &mut Checker<'a>, value: &'a Expr) {
     let fix = col
         .filter(|_| !has_comment(checker, lambda.range()))
         .map(|(_, import)| {
-            Fix::unsafe_edits(Edit::range_replacement(text, lambda.range()), import)
+            checker.version_gated_edits(
+                "pandas",
+                &[3, 0],
+                Edit::range_replacement(text, lambda.range()),
+                import,
+            )
         });
     checker.report_full(&RULE, RULE.severity, lambda.range(), message, fix);
 }

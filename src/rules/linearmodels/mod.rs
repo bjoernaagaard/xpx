@@ -61,7 +61,7 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
     "linearmodels/deprecated-in-linearmodels",
     FixSafety::Unsafe,
-    "xpx does not know the installed release: `absorb_options=` came in linearmodels 4.18 and raises TypeError on 4.17, and before 5.0 the `ordering` import still changes the order of the formula variables, so the variants that the spec calls safe are unsafe here",
+    "Without a declared minimum linearmodels floor, `absorb_options=` (4.18+) raises TypeError on 4.17 and removing the `ordering` import (5.0+) changes formula variable order, so those variants default to unsafe until a floor is declared.",
 )];
 
 #[inline]

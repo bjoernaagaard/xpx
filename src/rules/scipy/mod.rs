@@ -107,7 +107,7 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
     (
         "scipy/legacy-signal",
         FixSafety::Unsafe,
-        "freqz_sos requires SciPy 1.15 and xpx does not check the installed version.",
+        "freqz_sos requires SciPy 1.15+, so the fix defaults to unsafe unless a declared SciPy floor satisfies >= 1.15.",
     ),
 ];
 

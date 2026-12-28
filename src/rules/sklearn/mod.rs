@@ -126,7 +126,7 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
     (
         "sklearn/removed-in-sklearn",
         FixSafety::Mixed,
-        "Renamed keywords, integer alphas and C=np.inf require newer scikit-learn versions. Those edits are unsafe alongside version-independent safe edits.",
+        "Renamed keywords, integer alphas, C=np.inf, squared_error/absolute_error (1.0), log_loss (1.1), and AdaBoostClassifier(algorithm='SAMME') removal (1.6) require newer scikit-learn versions and default to unsafe alongside version-independent safe edits until a declared floor satisfies them.",
     ),
     (
         "sklearn/deprecated-metric-api",
@@ -694,20 +694,30 @@ fn no_penalty(checker: &Checker<'_>, kw: &Keyword) -> Option<Fix> {
         },
         kw.start(),
     )?;
-    Some(Fix::unsafe_edits(
+    Some(checker.version_gated_edits(
+        "scikit-learn",
+        &[1, 8],
         Edit::range_replacement("C=np.inf".into(), kw.range()),
         import,
     ))
 }
 
-fn rename(call: &ExprCall, kw: &Keyword, name: &str) -> Option<Fix> {
+fn rename(
+    checker: &Checker<'_>,
+    call: &ExprCall,
+    kw: &Keyword,
+    name: &str,
+    min_sklearn: &[u64],
+) -> Option<Fix> {
     if call.arguments.find_keyword(name).is_some() {
         return None;
     }
-    Some(Fix::unsafe_edit(Edit::range_replacement(
-        name.into(),
-        kw.arg.as_ref()?.range(),
-    )))
+    let edit = Edit::range_replacement(name.into(), kw.arg.as_ref()?.range());
+    Some(if has_unpacking(call) {
+        Fix::unsafe_edit(edit)
+    } else {
+        checker.version_gated_edit("scikit-learn", min_sklearn, edit)
+    })
 }
 
 fn plot_arg(kw: &Keyword) -> bool {
@@ -738,6 +748,7 @@ fn curve_kwargs(
     checker: &Checker<'_>,
     call: &ExprCall,
     plot_arg: fn(&Keyword) -> bool,
+    min_sklearn: &[u64],
 ) -> Option<Fix> {
     let args = &call.arguments;
     if has_unpacking(call)
@@ -766,8 +777,9 @@ fn curve_kwargs(
         }
     }
     write!(kept, "curve_kwargs={{{moved}}}").ok()?;
-    Some(Fix::unsafe_edit(Edit::range_replacement(
-        kept,
-        TextRange::new(first.start(), last.end()),
-    )))
+    Some(checker.version_gated_edit(
+        "scikit-learn",
+        min_sklearn,
+        Edit::range_replacement(kept, TextRange::new(first.start(), last.end())),
+    ))
 }

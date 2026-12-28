@@ -60,13 +60,23 @@ xpx rules
 
 ### Configuration
 
-`xpx check` discovers one configuration file per run by walking upward from the common ancestor of all target paths (or the current working directory for `.`). In each directory, `xpx.toml` takes precedence over `pyproject.toml`. A `pyproject.toml` without a `[tool.xpx]` table is skipped so discovery continues to parent directories. Pass `--config <PATH>` to load a specific `xpx.toml` or `pyproject.toml` (recommended for monorepos and pre-commit hooks that pass files from multiple packages), or `--no-config` to ignore configuration files.
+`xpx check` discovers one configuration file per run by walking upward from the common ancestor of all target paths (or the current working directory for `.`). In each directory, `xpx.toml` takes precedence over `pyproject.toml`. A `pyproject.toml` without a `[tool.xpx]` table is skipped for tool settings so discovery continues to parent directories, while the nearest `pyproject.toml` declaring `[project].dependencies` still provides conservative minimum library version floors unless overridden. Pass `--config <PATH>` to load a specific `xpx.toml` or `pyproject.toml` (recommended for monorepos and pre-commit hooks that pass files from multiple packages), or `--no-config` to ignore configuration files and project dependency metadata.
 
-Explicit CLI flags override configured values (`--select` and `--ignore` override their respective config keys independently; pass `--no-config --select ...` to run without project ignores). When CLI `--min-severity` is stricter than a configured `fail-on` (and `--fail-on` is not passed), the inherited `fail-on` threshold is clamped up to `--min-severity`. Unknown keys, invalid rule/pack selectors, unsupported/invalid glob patterns (including leading `/` or `!`), or invalid `python-version` values fail strictly with exit code `2`.
+Explicit CLI flags override configured values (`--select` and `--ignore` override their respective config keys independently; pass `--no-config --select ...` to run without project ignores). When CLI `--min-severity` is stricter than a configured `fail-on` (and `--fail-on` is not passed), the inherited `fail-on` threshold is clamped up to `--min-severity`. Unknown keys, invalid rule/pack selectors, unsupported/invalid glob patterns (including leading `/` or `!`), invalid `python-version` values, or invalid `[tool.xpx.library-versions]` specifiers fail strictly with exit code `2`.
 
 Example `pyproject.toml` (in `xpx.toml`, omit the `tool.xpx.` prefix and place keys at the top level):
 
 ```toml
+[project]
+requires-python = ">=3.11"
+# Unconditional PEP 508 lower bounds here (`>=`, `==`, `~=`, `>`) automatically unlock
+# version-gated Safe autofixes when they provably satisfy a replacement's minimum version.
+dependencies = [
+    "numpy>=2.0",
+    "pandas>=3.0",
+    "scikit-learn>=1.8",
+]
+
 [tool.xpx]
 select = ["pandas", "numpy", "python"]
 ignore = ["pandas/plot-kind-argument"]
@@ -76,9 +86,14 @@ unsafe-fixes = false
 format = "pretty"
 # `exclude` replaces default directory excludes; `extend-exclude` appends to them.
 extend-exclude = ["generated/**"]
-# Parsed and validated now; reserved for upcoming type-checked rules (#12).
+# Target minimum Python version (also used to evaluate `python_version` dependency markers).
 python-version = "3.12"
 python = ".venv/bin/python"
+
+[tool.xpx.library-versions]
+# Optional per-package overrides taking precedence over `[project].dependencies`.
+# Accepts PEP 440 specifier lists (`">=6.4"`, `">=2.0, <3.0"`, `"<3.0"`) or bare floors (`"6.4"`).
+pymc = ">=6.4"
 
 [tool.xpx.per-file-ignores]
 "tests/**" = ["python/hasattr-probe"]
@@ -100,6 +115,7 @@ surname-directory = "papers"
 allowed-names = ["distortion"]
 ```
 
+- **Declared library version floors (`[project].dependencies` and `[tool.xpx.library-versions]`):** Version-gated autofixes remain conservatively `Unsafe` by default so `--fix` never rewrites code to an API unavailable on older supported releases. When `pyproject.toml` `[project].dependencies` or `[tool.xpx.library-versions]` (`[library-versions]` in `xpx.toml`) declares a satisfiable lower bound (`>=`, `==`, `~=`, `>`) that provably satisfies a replacement's minimum version—and all non-version safety invariants hold—`xpx` promotes that edit to `Safe`. Package names are normalized per PEP 503 with import-root aliases (`sklearn` -> `scikit-learn`, `sklego` -> `scikit-lego`, `hamilton` -> `sf-hamilton`). Lockfiles (`uv.lock`, `poetry.lock`, `requirements.lock`) and installed environments are never read as minimum support floors, and requirements gated by environment markers (such as `sys_platform`, `extra`, or unproven `python_version` bounds) are ignored conservatively.
 - `per-file-ignores` matches project-relative globs (use `./name.py` to anchor a single-segment filename at the project root; bare filenames without `/` match at any depth).
 - `[tool.xpx.rules]` overrides severities per rule or pack (`<pack>/<rule>` > `<rule>` > `<pack>`), feeding into `--min-severity`, `--fail-on`, and `--fix`.
 - `exclude` replaces the default directory exclusions (`build`, `dist`, `venv`, `.venv`, `__pycache__`, `node_modules`, `site-packages`, `.tox`, `.nox`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `_build`, `buck-out`, `.eggs`, `.git`, `.hg`, `.svn`, etc.) and `extend-exclude` appends to them during directory traversal. Hidden files/directories and `.gitignore` rules are still filtered by the directory walker independently, and explicitly passed file paths or target directories are still checked.

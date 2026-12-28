@@ -1,7 +1,7 @@
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{expected_to_raise, instance, leaf, member, time_series};
+use super::{expected_to_raise, has_unpacking, instance, leaf, member, time_series};
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{AnyNodeRef, ExprCall};
 use ruff_text_size::{Ranged, TextRange};
@@ -48,11 +48,16 @@ pub fn check<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
 }
 
 fn risk(checker: &mut Checker<'_>, range: TextRange) {
+    let fix = checker.version_gated_edit(
+        "mapie",
+        &[1, 4],
+        Edit::range_replacement("BinaryRisk".to_owned(), range),
+    );
     checker.report_with_fix(
         &RULE,
         range,
         "BinaryClassificationRisk is deprecated since MAPIE 1.4. Use BinaryRisk.",
-        Fix::unsafe_edit(Edit::range_replacement("BinaryRisk".to_owned(), range)),
+        fix,
     );
 }
 
@@ -88,10 +93,15 @@ fn keywords<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 .find_keyword("aggregate_point_predictions")
                 .is_none()
                 .then(|| {
-                    Fix::unsafe_edit(Edit::range_replacement(
+                    let edit = Edit::range_replacement(
                         "aggregate_point_predictions".to_owned(),
                         name.range(),
-                    ))
+                    );
+                    if has_unpacking(call) {
+                        Fix::unsafe_edit(edit)
+                    } else {
+                        checker.version_gated_edit("mapie", &[1, 4, 1], edit)
+                    }
                 });
             checker.report_full(
                 &RULE,

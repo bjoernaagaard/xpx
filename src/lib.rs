@@ -9,6 +9,7 @@ mod semantic_driver;
 pub mod suppression;
 #[cfg(feature = "typed")]
 pub mod types;
+pub mod versions;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;

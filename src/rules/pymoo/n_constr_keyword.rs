@@ -2,6 +2,7 @@ use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
+use super::has_unpacked_keywords;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
@@ -29,9 +30,11 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     if call.arguments.find_keyword("n_ieq_constr").is_some() {
         return;
     }
-    let fix = Fix::unsafe_edit(Edit::range_replacement(
-        "n_ieq_constr".to_owned(),
-        name.range(),
-    ));
+    let edit = Edit::range_replacement("n_ieq_constr".to_owned(), name.range());
+    let fix = if has_unpacked_keywords(&call.arguments) {
+        Fix::unsafe_edit(edit)
+    } else {
+        checker.version_gated_edit("pymoo", &[0, 6, 0], edit)
+    };
     checker.report_with_fix(&RULE, name.range(), MESSAGE, fix);
 }

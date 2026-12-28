@@ -82,7 +82,7 @@ pub fn check_fit<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, model: &'a E
     } else {
         append_keyword(checker, &call.arguments, "method=\"lsmr\"").map(|method| {
             let rename = Edit::range_replacement("absorb_options".to_string(), name.range());
-            Fix::unsafe_edits(rename, [method])
+            checker.version_gated_edits("linearmodels", &[4, 18], rename, [method])
         })
     };
     checker.report_full(
@@ -170,7 +170,7 @@ fn delete_ordering_import<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Option<F
         }
         (Edit::range_deletion(line), true)
     };
-    let fix = Fix::unsafe_edit(edit);
+    let fix = checker.version_gated_edit("linearmodels", &[5, 0], edit);
     Some(match (is_deletion, parent) {
         (true, Some(parent)) => fix.isolate(IsolationLevel::Group(u32::from(parent.start()))),
         _ => fix,

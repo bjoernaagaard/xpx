@@ -175,10 +175,11 @@ fn scorer(checker: &mut Checker<'_>, call: &ExprCall) {
                     remove(checker, call, kw).map(Fix::safe_edit)
                 }
                 Expr::BooleanLiteral(_) if args.find_keyword(other).is_none() => {
-                    Some(Fix::unsafe_edit(Edit::range_replacement(
-                        format!("response_method={method}"),
-                        kw.range(),
-                    )))
+                    Some(checker.version_gated_edit(
+                        "scikit-learn",
+                        &[1, 4],
+                        Edit::range_replacement(format!("response_method={method}"), kw.range()),
+                    ))
                 }
                 _ => None,
             }
@@ -189,12 +190,13 @@ fn scorer(checker: &mut Checker<'_>, call: &ExprCall) {
 
 fn renamed(checker: &mut Checker<'_>, call: &ExprCall, old: &str, new: &str) {
     if let Some(kw) = call.arguments.find_keyword(old) {
+        let fix = rename(checker, call, kw, new, &[1, 7]);
         checker.report_full(
             &RULE,
             RULE.severity,
             call.range(),
             format!("RocCurveDisplay no longer takes {old}=. Pass {new}= instead."),
-            rename(call, kw, new),
+            fix,
         );
     }
 }
@@ -226,7 +228,7 @@ fn roc(checker: &mut Checker<'_>, call: &ExprCall) {
         let fix = if call.arguments.find_keyword("label").is_some() {
             None
         } else {
-            curve_kwargs(checker, call, roc_plot_arg)
+            curve_kwargs(checker, call, roc_plot_arg, &[1, 7])
         };
         checker.report_full(&RULE,RULE.severity,call.range(),"RocCurveDisplay no longer forwards matplotlib arguments. Use name= for the legend label and curve_kwargs= for style.",fix);
     }

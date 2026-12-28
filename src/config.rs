@@ -22,6 +22,7 @@ use crate::references::{
     collect_references_with_sources_map, normalize_banned_word, reference_python_files_map,
 };
 use crate::registry::{RuleMeta, RuleSet, Severity, is_known_selector};
+use crate::versions::LibraryVersions;
 
 /// Default directory and artifact patterns excluded during directory traversal when `exclude` is
 /// not explicitly overridden in configuration.
@@ -190,10 +191,14 @@ struct RawConfig {
     python: Option<String>,
     #[serde(deserialize_with = "deserialize_table_only")]
     references: RawReferencesConfig,
+    #[serde(deserialize_with = "deserialize_table_only")]
+    library_versions: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct PyProject {
+    #[serde(default)]
+    project: Option<toml::Value>,
     #[serde(default, deserialize_with = "deserialize_opt_table_only")]
     tool: Option<PyProjectTool>,
 }
@@ -254,6 +259,8 @@ pub struct Config {
     python_version: Option<PythonVersion>,
     python: Option<PathBuf>,
     references: ReferencesConfig,
+    library_versions: LibraryVersions,
+    library_version_overrides: LibraryVersions,
     compiled: Arc<CompiledMatchers>,
 }
 
@@ -294,6 +301,8 @@ impl Config {
             python_version: None,
             python: None,
             references: ReferencesConfig::default(),
+            library_versions: LibraryVersions::default(),
+            library_version_overrides: LibraryVersions::default(),
             compiled: Arc::new(CompiledMatchers {
                 per_file_ignores: Vec::new(),
                 excludes,
@@ -363,19 +372,45 @@ impl Config {
         config
     }
 
+    /// Construct a default configuration with explicit declared [`LibraryVersions`].
+    #[must_use]
+    pub fn with_library_versions(
+        project_root: impl Into<PathBuf>,
+        library_versions: LibraryVersions,
+    ) -> Self {
+        let root_buf = project_root.into();
+        let mut config = Self::default_with_root(&root_buf);
+        config.library_versions = library_versions;
+        config
+    }
+
     /// Discover configuration by walking up from `paths` (or CWD when checking default `.`/stdin).
     ///
     /// In each directory, `xpx.toml` takes precedence over `pyproject.toml`. A `pyproject.toml`
-    /// without `[tool.xpx]` is skipped so discovery continues to parent directories.
+    /// without `[tool.xpx]` is skipped for tool settings so discovery continues to parent
+    /// directories, while its `[project].dependencies` still seeds declared library version floors
+    /// unless overridden by `[tool.xpx.library-versions]` / `[library-versions]`.
     pub fn discover(paths: &[PathBuf]) -> Result<Self> {
         let cwd =
             std::env::current_dir().context("failed to determine current working directory")?;
         let start_dir = discovery_start_dir(paths, &cwd);
+        let mut nearest_deps_pyproject: Option<(PathBuf, String)> = None;
 
         for dir in start_dir.ancestors() {
             let xpx_toml = dir.join("xpx.toml");
             if probe_config_file(&xpx_toml)? {
-                return Self::load_xpx_file(&xpx_toml, dir);
+                let mut config = Self::load_xpx_file(&xpx_toml, dir)?;
+                if let Some((dep_dir, dep_raw)) = &nearest_deps_pyproject {
+                    config.apply_pyproject_dependencies(dep_raw, dep_dir);
+                } else {
+                    let sibling = dir.join("pyproject.toml");
+                    if probe_config_file(&sibling)?
+                        && let Ok(raw) = fs::read_to_string(&sibling)
+                    {
+                        config.apply_pyproject_dependencies(&raw, dir);
+                    }
+                }
+                return Ok(config);
             }
 
             let pyproject = dir.join("pyproject.toml");
@@ -386,10 +421,22 @@ impl Config {
                         pyproject.display()
                     )
                 })?;
-                if let Some(config) = Self::parse_pyproject_toml(&raw, dir, Some(pyproject))? {
+                if let Some(mut config) = Self::parse_pyproject_toml(&raw, dir, Some(pyproject))? {
+                    if let Some((dep_dir, dep_raw)) = &nearest_deps_pyproject {
+                        config.apply_pyproject_dependencies(dep_raw, dep_dir);
+                    }
                     return Ok(config);
                 }
+                if nearest_deps_pyproject.is_none() && has_pyproject_dependencies(&raw) {
+                    nearest_deps_pyproject = Some((dir.to_path_buf(), raw));
+                }
             }
+        }
+
+        if let Some((dep_dir, dep_raw)) = nearest_deps_pyproject {
+            let mut config = Self::default_with_root(&dep_dir);
+            config.apply_pyproject_dependencies(&dep_raw, &dep_dir);
+            return Ok(config);
         }
 
         Ok(Self::default())
@@ -430,7 +477,14 @@ impl Config {
                     )
                 })
         } else {
-            Self::load_xpx_file(path, &project_root)
+            let mut config = Self::load_xpx_file(path, &project_root)?;
+            let sibling = project_root.join("pyproject.toml");
+            if sibling.is_file()
+                && let Ok(raw) = fs::read_to_string(&sibling)
+            {
+                config.apply_pyproject_dependencies(&raw, &project_root);
+            }
+            Ok(config)
         }
     }
 
@@ -448,7 +502,7 @@ impl Config {
     ) -> Result<Self> {
         let raw: RawConfig = toml::from_str(content)
             .map_err(|err| format_parse_error(source_file.as_deref(), &err))?;
-        Self::from_raw(raw, project_root, source_file)
+        Self::from_raw(raw, None, project_root, source_file)
     }
 
     /// Parse `pyproject.toml` contents, returning `Ok(None)` when no `[tool.xpx]` table is present.
@@ -462,10 +516,24 @@ impl Config {
         let Some(raw) = pyproject.tool.and_then(|tool| tool.xpx) else {
             return Ok(None);
         };
-        Self::from_raw(raw, project_root, source_file).map(Some)
+        let project_table = pyproject.project.as_ref().and_then(toml::Value::as_table);
+        Self::from_raw(raw, project_table, project_root, source_file).map(Some)
     }
 
-    fn from_raw(raw: RawConfig, project_root: &Path, source_file: Option<PathBuf>) -> Result<Self> {
+    fn apply_pyproject_dependencies(&mut self, content: &str, dep_root: &Path) {
+        if let Some(base) =
+            LibraryVersions::from_pyproject_str(content, dep_root, self.python_version)
+        {
+            self.library_versions = LibraryVersions::merge(base, &self.library_version_overrides);
+        }
+    }
+
+    fn from_raw(
+        raw: RawConfig,
+        project_table: Option<&toml::Table>,
+        project_root: &Path,
+        source_file: Option<PathBuf>,
+    ) -> Result<Self> {
         let label = config_label(source_file.as_deref());
         validate_raw_config(&raw, &label)?;
 
@@ -481,8 +549,16 @@ impl Config {
             .transpose()?;
 
         let references = validate_references(raw.references, &label)?;
+        let library_version_overrides =
+            LibraryVersions::from_overrides(&raw.library_versions, &label)?;
         let project_root = resolve_existing_or_lexical(project_root);
         let canonical_project_root = canonicalize_if_nonempty(&project_root);
+        let base_versions = project_table
+            .and_then(|table| {
+                LibraryVersions::from_pyproject_project(table, &project_root, python_version)
+            })
+            .unwrap_or_default();
+        let library_versions = LibraryVersions::merge(base_versions, &library_version_overrides);
 
         let per_file_ignores = compile_per_file_ignores(&raw.per_file_ignores, &label)?;
         let excludes = compile_excludes(raw.exclude.as_deref(), &raw.extend_exclude, &label)?;
@@ -526,6 +602,8 @@ impl Config {
             python_version,
             python,
             references,
+            library_versions,
+            library_version_overrides,
             compiled: Arc::new(CompiledMatchers {
                 per_file_ignores,
                 excludes,
@@ -612,6 +690,11 @@ impl Config {
     #[must_use]
     pub fn references(&self) -> &ReferencesConfig {
         &self.references
+    }
+
+    #[must_use]
+    pub fn library_versions(&self) -> &LibraryVersions {
+        &self.library_versions
     }
 
     /// Resolve the effective severity for `rule`, applying `[rules]` overrides with deterministic
@@ -908,6 +991,17 @@ impl Config {
             is_dir,
         )
     }
+}
+
+fn has_pyproject_dependencies(content: &str) -> bool {
+    let Ok(value) = toml::from_str::<toml::Value>(content) else {
+        return false;
+    };
+    value
+        .get("project")
+        .and_then(toml::Value::as_table)
+        .and_then(|project| project.get("dependencies"))
+        .is_some_and(toml::Value::is_array)
 }
 
 fn config_label(source_file: Option<&Path>) -> String {
@@ -1867,6 +1961,10 @@ extend-exclude = ["generated/**", "tests/*.py", "./root_only.py"]
         // Strict TOML types: reject positional arrays for tables and table-encoded unit enums.
         for bad_toml in [
             "references = [[\"src\"]]\n",
+            "library-versions = [\"pandas>=3.0\"]\n",
+            "[library-versions]\npandas = 3.0\n",
+            "[library-versions]\npandas = \"not-a-spec\"\n",
+            "[library-versions]\nsklearn = \">=1.8\"\nscikit-learn = \">=1.7\"\n",
             "fail-on = { never = {} }\n",
             "min-severity = { error = {} }\n",
             "format = { json = {} }\n",

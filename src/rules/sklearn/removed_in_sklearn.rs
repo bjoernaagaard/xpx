@@ -468,7 +468,7 @@ fn check_keyword(
     kw: &Keyword,
 ) {
     let args = &call.arguments;
-    if let Some(new) = renamed(name, key) {
+    if let Some((new, min_sklearn)) = renamed(name, key) {
         if new == "alphas"
             && let Some(alphas) = args.find_keyword("alphas")
         {
@@ -477,24 +477,34 @@ fn check_keyword(
             && (new != "n_splits" || (args.args.is_empty() && !data_keyword(call)))
         {
             // The renamed keywords require newer sklearn versions. The old splitters also took data.
+            let safety = match min_sklearn {
+                Some(floor) if !has_unpacking(call) => {
+                    checker.version_gated_applicability("scikit-learn", floor)
+                }
+                _ => Applicability::Unsafe,
+            };
             checker.report_with_fix(
                 &RULE,
                 key.range(),
                 format!("{name} no longer takes {key}=. Write {new}=."),
-                replace(key.range(), new, Applicability::Unsafe),
+                replace(key.range(), new, safety),
             );
         }
         return;
     }
     let value = string(kw);
     if let Some(old) = value
-        && let Some(new) = replacement(name, key, old)
+        && let Some((new, min_sklearn)) = replacement(name, key, old)
     {
+        let safety = match min_sklearn {
+            None => Applicability::Safe,
+            Some(floor) => checker.version_gated_applicability("scikit-learn", floor),
+        };
         let fix = (!checker
             .indexer()
             .comment_ranges()
             .intersects(kw.value.range()))
-        .then(|| replace(kw.value.range(), new, Applicability::Safe));
+        .then(|| replace(kw.value.range(), new, safety));
         checker.report_full(
             &RULE,
             RULE.severity,
@@ -588,7 +598,12 @@ fn dropped(checker: &mut Checker<'_>, call: &ExprCall, name: &str, key: &str, kw
             (matches!(string(kw), Some("new" | "deprecated")), "Drop it.")
         }
         ("AdaBoostClassifier", "algorithm") => (
-            string(kw) == Some("SAMME"),
+            // Before scikit-learn 1.6 the default was "SAMME.R", so dropping `algorithm="SAMME"`
+            // changes behavior on older releases.
+            string(kw) == Some("SAMME")
+                && !has_unpacking(call)
+                && checker.version_gated_applicability("scikit-learn", &[1, 6])
+                    == Applicability::Safe,
             "Drop it. Only discrete SAMME is supported.",
         ),
         ("GridSearchCV" | "RandomizedSearchCV", "iid") => (is_false, "Drop it."),
@@ -668,7 +683,9 @@ fn paired_alphas(
     {
         // Passing a count as alphas requires sklearn 1.7, just like the unpaired rename.
         let fix = remove(checker, call, alphas).map(|drop| {
-            Fix::unsafe_edits(
+            checker.version_gated_edits(
+                "scikit-learn",
+                &[1, 7],
                 Edit::range_replacement("alphas".into(), key.range()),
                 [drop],
             )
@@ -769,42 +786,54 @@ fn wrap(
     ))
 }
 
-fn renamed(name: &str, key: &str) -> Option<&'static str> {
+fn renamed(name: &str, key: &str) -> Option<(&'static str, Option<&'static [u64]>)> {
     match (name, key) {
-        ("OneHotEncoder", "sparse") => Some("sparse_output"),
+        ("OneHotEncoder", "sparse") => Some(("sparse_output", Some(&[1, 2]))),
         (
             "BaggingClassifier" | "BaggingRegressor" | "AdaBoostClassifier" | "AdaBoostRegressor",
             "base_estimator",
-        ) => Some("estimator"),
-        ("CalibratedClassifierCV", "base_estimator") => Some("estimator"),
-        ("TSNE", "n_iter") => Some("max_iter"),
-        ("RidgeCV" | "RidgeClassifierCV", "store_cv_values") => Some("store_cv_results"),
-        ("check_array" | "check_X_y", "force_all_finite") => Some("ensure_all_finite"),
-        ("AgglomerativeClustering" | "FeatureAgglomeration", "affinity") => Some("metric"),
-        ("LassoCV" | "ElasticNetCV" | "MultiTaskLassoCV" | "MultiTaskElasticNetCV", "n_alphas") => {
-            Some("alphas")
+        ) => Some(("estimator", Some(&[1, 2]))),
+        ("CalibratedClassifierCV", "base_estimator") => Some(("estimator", Some(&[1, 2]))),
+        ("TSNE", "n_iter") => Some(("max_iter", Some(&[1, 5]))),
+        ("RidgeCV" | "RidgeClassifierCV", "store_cv_values") => {
+            Some(("store_cv_results", Some(&[1, 5])))
         }
-        ("KFold" | "StratifiedKFold" | "GroupKFold", "n_folds") => Some("n_splits"),
+        ("check_array" | "check_X_y", "force_all_finite") => {
+            Some(("ensure_all_finite", Some(&[1, 6])))
+        }
+        ("AgglomerativeClustering" | "FeatureAgglomeration", "affinity") => {
+            Some(("metric", Some(&[1, 2])))
+        }
+        ("LassoCV" | "ElasticNetCV" | "MultiTaskLassoCV" | "MultiTaskElasticNetCV", "n_alphas") => {
+            Some(("alphas", Some(&[1, 7])))
+        }
+        ("KFold" | "StratifiedKFold" | "GroupKFold", "n_folds") => Some(("n_splits", None)),
         ("ShuffleSplit" | "StratifiedShuffleSplit" | "GroupShuffleSplit", "n_iter") => {
-            Some("n_splits")
+            Some(("n_splits", None))
         }
         _ => None,
     }
 }
 
-fn replacement(name: &str, key: &str, value: &str) -> Option<&'static str> {
+fn replacement(
+    name: &str,
+    key: &str,
+    value: &str,
+) -> Option<(&'static str, Option<&'static [u64]>)> {
     match (name, key, value) {
         (
             "RandomForestClassifier" | "ExtraTreesClassifier" | "ExtraTreeClassifier",
             "max_features",
             "auto",
-        ) => Some("\"sqrt\""),
+        ) => Some(("\"sqrt\"", None)),
         (
             "RandomForestRegressor" | "ExtraTreesRegressor" | "ExtraTreeRegressor",
             "max_features",
             "auto",
-        ) => Some("1.0"),
-        ("SGDClassifier", "loss", "log") => Some("\"log_loss\""),
+        ) => Some(("1.0", None)),
+        // `loss="log_loss"` was added in scikit-learn 1.1.
+        ("SGDClassifier", "loss", "log") => Some(("\"log_loss\"", Some(&[1, 1]))),
+        // `"squared_error"` and `"absolute_error"` were added in scikit-learn 1.0.
         (
             "DecisionTreeRegressor"
             | "ExtraTreeRegressor"
@@ -812,7 +841,7 @@ fn replacement(name: &str, key: &str, value: &str) -> Option<&'static str> {
             | "ExtraTreesRegressor",
             "criterion",
             "mse",
-        ) => Some("\"squared_error\""),
+        ) => Some(("\"squared_error\"", Some(&[1, 0]))),
         (
             "DecisionTreeRegressor"
             | "ExtraTreeRegressor"
@@ -820,9 +849,9 @@ fn replacement(name: &str, key: &str, value: &str) -> Option<&'static str> {
             | "ExtraTreesRegressor",
             "criterion",
             "mae",
-        ) => Some("\"absolute_error\""),
-        ("GradientBoostingRegressor", "loss", "ls") => Some("\"squared_error\""),
-        ("GradientBoostingClassifier", "loss", "deviance") => Some("\"log_loss\""),
+        ) => Some(("\"absolute_error\"", Some(&[1, 0]))),
+        ("GradientBoostingRegressor", "loss", "ls") => Some(("\"squared_error\"", Some(&[1, 0]))),
+        ("GradientBoostingClassifier", "loss", "deviance") => Some(("\"log_loss\"", Some(&[1, 1]))),
         _ => None,
     }
 }
