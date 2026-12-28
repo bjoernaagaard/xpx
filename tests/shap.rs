@@ -261,3 +261,54 @@ fn linear_explainer_fix_names_the_shap_module() {
     assert_eq!(diagnostics.len(), 1);
     assert!(diagnostics[0].fix.is_none());
 }
+
+#[test]
+fn linear_explainer_removed_feature_dependence() {
+    let rule = "linear-explainer-removed-feature-dependence";
+    for (before, after) in [
+        (
+            "shap.LinearExplainer(model, X_train, feature_dependence=\"correlation_dependent\")",
+            "shap.LinearExplainer(model, shap.maskers.Impute(X_train))",
+        ),
+        (
+            "shap.LinearExplainer(model, masker=X_train, feature_dependence=\"independent\")",
+            "shap.LinearExplainer(model, masker=shap.maskers.Independent(X_train))",
+        ),
+        (
+            "shap.LinearExplainer(model, shap.maskers.Independent(X), feature_dependence=mode)",
+            "shap.LinearExplainer(model, shap.maskers.Independent(X))",
+        ),
+    ] {
+        assert_rewrite(rule, IMPORTS, before, after);
+    }
+    assert_manual(
+        rule,
+        IMPORTS,
+        &[
+            "shap.LinearExplainer(model, X, feature_dependence=mode)",
+            "shap.LinearExplainer(model, X, feature_dependence=None)",
+            "shap.LinearExplainer(*args, feature_dependence=\"independent\")",
+        ],
+    );
+    assert_clean(
+        rule,
+        IMPORTS,
+        &[
+            "shap.LinearExplainer(model, X)",
+            "shap.TreeExplainer(model, X, feature_dependence=\"independent\")",
+        ],
+    );
+}
+
+#[test]
+fn linear_explainer_rules_converge_on_one_masker() {
+    let mut source = "import shap\nshap.LinearExplainer(model, X, feature_dependence=\"correlation_dependent\", feature_perturbation=\"interventional\")\n".to_owned();
+    for _ in 0..2 {
+        let result = xpx::check_source(&source, Path::new("explain.py"), &RuleSet::default());
+        source = apply_fixes(&source, &result.diagnostics, true).0;
+    }
+    assert!(
+        source == "import shap\nshap.LinearExplainer(model, shap.maskers.Independent(X))\n",
+        "{source}"
+    );
+}

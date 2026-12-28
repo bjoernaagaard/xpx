@@ -3,6 +3,7 @@ mod explainer_background_from_test;
 mod kernel_explainer_l1_reg_auto;
 mod legacy_bar_plot;
 mod linear_explainer_deprecated_perturbation;
+mod linear_explainer_removed_feature_dependence;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::any_over_expr;
@@ -21,6 +22,7 @@ pub const RULES: &[&RuleMeta] = &[
     &kernel_explainer_l1_reg_auto::RULE,
     &legacy_bar_plot::RULE,
     &linear_explainer_deprecated_perturbation::RULE,
+    &linear_explainer_removed_feature_dependence::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -58,10 +60,13 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     {
         explainer_background_from_test::check(checker, call);
     }
-    if member == "LinearExplainer"
-        && checker.is_rule_enabled(&linear_explainer_deprecated_perturbation::RULE)
-    {
-        linear_explainer_deprecated_perturbation::check(checker, call);
+    if member == "LinearExplainer" {
+        if checker.is_rule_enabled(&linear_explainer_deprecated_perturbation::RULE) {
+            linear_explainer_deprecated_perturbation::check(checker, call);
+        }
+        if checker.is_rule_enabled(&linear_explainer_removed_feature_dependence::RULE) {
+            linear_explainer_removed_feature_dependence::check(checker, call);
+        }
     }
 }
 
