@@ -2208,3 +2208,48 @@ fn audit7b_scipy_regressions() {
         "{fixed_glued}"
     );
 }
+
+#[test]
+fn bracket_doubling_loops_need_a_sign_test_of_the_doubled_value() {
+    let imports = "import numpy as np\nfrom scipy.optimize import brentq";
+    let example = format!(
+        "{imports}\nhi = 1.0\nwhile f(hi) < 0.0:\n    hi *= 2.0\nroot = brentq(f, lo, hi)\n"
+    );
+    let hits = scipy_rule("bracket-doubling-loop", &example);
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].fix.is_none());
+    assert_eq!(&example[hits[0].range], "while f(hi) < 0.0:\n    hi *= 2.0");
+    assert!(hits[0].message.starts_with("This loop doubles hi until"));
+
+    for (body, expected) in [
+        (
+            "while g(f(x=self.hi)) < 0:\n    if ok:\n        self.hi *= 2",
+            1,
+        ),
+        ("while f(hi) < 0:\n    step *= 2\n    hi *= 2", 1),
+        (
+            "while np.any(s := f(hi) < 0):\n    hi = np.where(s, 2.0 * hi - lo, hi)",
+            1,
+        ),
+        (
+            "while f(a) < 0:\n    a *= 2\n    b = np.where(s, 2.0 * b - lo, b)",
+            2,
+        ),
+        ("while hi < 10:\n    hi *= 2", 0),
+        ("while f(hi):\n    hi *= 2", 0),
+        ("while f(lo) < 0:\n    hi *= 2", 0),
+        ("while f(hi) < 0:\n    hi *= 3", 0),
+        ("while f(hi) < 0:\n    hi += 2", 0),
+        (
+            "while f(hi) < 0:\n    def g(hi):\n        hi *= 2\n    hi = g(hi)",
+            0,
+        ),
+        ("while True:\n    hi = np.where(s, 2.0 * hi - lo, lo)", 0),
+        ("while True:\n    hi = np.where(s, 3.0 * hi - lo, hi)", 0),
+        ("while True:\n    hi = xp.where(s, 2.0 * hi - lo, hi)", 0),
+    ] {
+        let source = format!("{imports}\n{body}\n");
+        let hits = scipy_rule("bracket-doubling-loop", &source);
+        assert_eq!(hits.len(), expected, "{body}");
+    }
+}

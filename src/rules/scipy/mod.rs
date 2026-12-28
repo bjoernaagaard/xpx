@@ -1,3 +1,4 @@
+mod bracket_doubling_loop;
 mod default_that_warns;
 mod dense_constraint_rows;
 mod deprecated_argument;
@@ -49,6 +50,7 @@ use crate::edits::ensure_import;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &bracket_doubling_loop::RULE,
     &default_that_warns::RULE,
     &dense_constraint_rows::RULE,
     &deprecated_argument::RULE,
@@ -104,6 +106,11 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         && checker.is_rule_enabled(&dense_constraint_rows::RULE)
     {
         dense_constraint_rows::check(checker, stmt, call);
+    }
+    if let Stmt::While(stmt) = stmt
+        && checker.is_rule_enabled(&bracket_doubling_loop::RULE)
+    {
+        bracket_doubling_loop::check(checker, stmt);
     }
     if let Stmt::AugAssign(assign) = stmt
         && checker.is_rule_enabled(&row_wise_spearman::RULE)
