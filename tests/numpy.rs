@@ -707,3 +707,40 @@ fn iterator_to_array() {
     assert_eq!(d.len(), 1);
     assert!(d[0].fix.is_none());
 }
+
+#[test]
+fn legacy_polynomial() {
+    let rule = "legacy-polynomial";
+    for (before, after) in [
+        (
+            "slope, intercept = np.polyfit(x, y, 1)",
+            "intercept, slope = np.polynomial.Polynomial.fit(x, y, 1).convert().coef",
+        ),
+        (
+            "np.polyfit(x,y,deg=3)",
+            "np.polynomial.Polynomial.fit(x,y,deg=3).convert().coef[::-1]",
+        ),
+        (
+            "np.polyval(a+b, x)",
+            "np.polynomial.polynomial.polyval(x, (a+b)[::-1])",
+        ),
+        (
+            "np.polyder(c)",
+            "np.polynomial.polynomial.polyder(c[::-1])[::-1]",
+        ),
+        ("np.poly1d([1,2])", "np.polynomial.Polynomial([1,2][::-1])"),
+        ("np.roots(c)", "np.polynomial.polynomial.polyroots(c[::-1])"),
+        (
+            "np.poly(x)",
+            "np.polynomial.polynomial.polyfromroots(x)[::-1]",
+        ),
+    ] {
+        rewrite(rule, before, after);
+    }
+    let d = check(
+        rule,
+        "import numpy as np\nnp.polyadd(c,d)\nnp.polyfit(x,y,2,w=w)\nnp.polyint(x,2)",
+    );
+    assert_eq!(d.len(), 3);
+    assert!(d.iter().all(|x| x.fix.is_none()));
+}
