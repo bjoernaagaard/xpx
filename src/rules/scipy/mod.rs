@@ -12,6 +12,7 @@ mod legacy_fftpack;
 mod legacy_interpolate;
 mod legacy_odeint;
 mod legacy_optimize;
+mod legacy_signal;
 mod numpy_reexports;
 mod private_modules;
 mod removed_in_scipy;
@@ -43,11 +44,16 @@ pub const RULES: &[&RuleMeta] = &[
     &legacy_interpolate::RULE,
     &legacy_odeint::RULE,
     &legacy_optimize::RULE,
+    &legacy_signal::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
+    "scipy/legacy-signal",
+    FixSafety::Unsafe,
+    "freqz_sos requires SciPy 1.15 and xpx does not check the installed version.",
+)];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
@@ -341,6 +347,9 @@ fn check_scipy_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         deprecated_argument::check(checker, call, module, member);
     }
     match *module {
+        "signal" if checker.is_rule_enabled(&legacy_signal::RULE) => {
+            legacy_signal::check(checker, call, member);
+        }
         "optimize" if checker.is_rule_enabled(&legacy_optimize::RULE) => {
             legacy_optimize::check(checker, call, member);
         }

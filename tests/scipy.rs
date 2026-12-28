@@ -1310,3 +1310,36 @@ fn audit5_scipy_regressions() {
     let (fixed_ts, _) = apply_fixes(tsearch, &d_ts, false);
     assert!(fixed_ts.contains("return tri.find_simplex(xi)"));
 }
+
+fn scipy_rewrite(rule: &str, imports: &str, before: &str, after: &str) {
+    let source = format!("{imports}\n{before}");
+    let diagnostics = scipy_rule(rule, &source);
+    assert_eq!(diagnostics.len(), 1, "{source}");
+    let (fixed, count) = apply_fixes(&source, &diagnostics, true);
+    assert_eq!(count, 1, "{source}");
+    assert_eq!(fixed, format!("{imports}\n{after}"));
+    assert!(scipy_rule(rule, &fixed).is_empty(), "{fixed}");
+}
+
+#[test]
+fn legacy_signal_methods_and_alias() {
+    scipy_rewrite(
+        "legacy-signal",
+        "from scipy import signal",
+        "w, h = signal.sosfreqz(sos, worN=512)",
+        "w, h = signal.freqz_sos(sos, worN=512)",
+    );
+    let source = "
+import scipy.signal as s
+from scipy.signal import istft as inverse, sosfreqz
+inverse(x)
+s.check_COLA(w, n, k)
+s.spectrogram(x)
+sosfreqz(x)
+def local(s):
+    s.stft(x)
+";
+    let hits = scipy_rule("legacy-signal", source);
+    assert_eq!(hits.len(), 3);
+    assert!(hits.iter().all(|d| d.fix.is_none()));
+}
