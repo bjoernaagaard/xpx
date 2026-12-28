@@ -1,6 +1,7 @@
 pub mod decompose_custom_missing_functional;
 pub mod diagnostics_on_training_rows;
 pub mod invalid_functional_or_level;
+pub mod unseeded_stochastic_diagnostics;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::token::TokenKind;
@@ -14,6 +15,7 @@ pub const RULES: &[&RuleMeta] = &[
     &decompose_custom_missing_functional::RULE,
     &diagnostics_on_training_rows::RULE,
     &invalid_functional_or_level::RULE,
+    &unseeded_stochastic_diagnostics::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -53,6 +55,10 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         | "compute_permutation_importance"
         | "plot_permutation_importance" => {
             diagnostics_on_training_rows::check(checker, call, name);
+            unseeded_stochastic_diagnostics::check(checker, call, name);
+        }
+        "compute_partial_dependence" => {
+            unseeded_stochastic_diagnostics::check(checker, call, name);
         }
         _ => {}
     }

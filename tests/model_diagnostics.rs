@@ -122,3 +122,47 @@ PinballLoss(level=10e-1)
     assert!(after.syntax_error.is_none());
     assert!(after.diagnostics.is_empty());
 }
+
+#[test]
+fn unseeded_stochastic_diagnostics_fixes_and_ignores_tests() {
+    let source = "\
+from model_diagnostics.calibration import compute_marginal
+from model_diagnostics.xai import compute_partial_dependence, compute_permutation_importance
+
+compute_permutation_importance(model.predict, X_val, y_val)
+compute_marginal(y_val, y_pred, X_val, feature_name=\"x0\", n_max=500, rng=None)
+compute_partial_dependence(model.predict, X_val, features=\"x0\", rng=(None))
+compute_permutation_importance(model.predict, X_val, y_val, rng=0)
+compute_permutation_importance(model.predict, X_val, y_val, random_state=0)
+compute_permutation_importance(model.predict, *args)
+compute_permutation_importance(model.predict, X_val, y_val, **kwargs)
+";
+    let rule_set = md_rule("model_diagnostics/unseeded-stochastic-diagnostics");
+    let res = xpx::check_source(source, Path::new("eval.py"), &rule_set);
+    assert!(res.syntax_error.is_none());
+    let lines: Vec<usize> = res
+        .diagnostics
+        .iter()
+        .map(|d| d.location.line.get())
+        .collect();
+    assert_eq!(lines, vec![4, 5, 6]);
+
+    let (fixed, applied) = apply_fixes(source, &res.diagnostics, true);
+    assert_eq!(applied, 3);
+    let after = xpx::check_source(&fixed, Path::new("eval.py"), &rule_set);
+    assert!(after.syntax_error.is_none());
+    assert!(after.diagnostics.is_empty());
+
+    for ignored in [
+        "tests/eval.py",
+        "pkg/test_eval.py",
+        "pkg/eval_test.py",
+        "conftest.py",
+    ] {
+        let ignored_res = xpx::check_source(source, Path::new(ignored), &rule_set);
+        assert!(
+            ignored_res.diagnostics.is_empty(),
+            "expected no diagnostics for ignored test path {ignored}"
+        );
+    }
+}
