@@ -53,7 +53,8 @@ use std::fmt::Write;
 
 use crate::checker::Checker;
 use crate::edits::{
-    ImportTarget, has_continuation_on_range_lines, remove_keyword_argument, resolve_or_import,
+    ImportTarget, has_continuation_on_range_lines, is_scalar_literal, remove_keyword_argument,
+    resolve_or_import,
 };
 use crate::registry::{FixSafety, RuleMeta};
 
@@ -116,22 +117,22 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
     (
         "sklearn/deprecated-in-sklearn",
         FixSafety::Mixed,
-        "Replacements introduced in scikit-learn 1.8/1.9 (such as `C=np.inf`, `MDS(metric=/metric_mds=/init=)`, and integer `alphas=`) require newer releases and are unsafe; dropping default `SVC`/`NuSVC(probability=False)` remains safe.",
+        "Replacements introduced in scikit-learn 1.8/1.9 (such as `C=np.inf`, `MDS(metric=/metric_mds=/init=)`, and integer `alphas=`) require newer releases and stay unsafe until a declared floor satisfies them; dropping default `SVC`/`NuSVC(probability=False)` remains safe.",
     ),
     (
         "sklearn/removed-metric-api",
         FixSafety::Mixed,
-        "response_method and the ROC display keywords require scikit-learn 1.4 or 1.7. Only version-independent default removals are safe.",
+        "response_method and the ROC display keywords require scikit-learn 1.4 or 1.7 and stay unsafe until a declared floor satisfies them; only version-independent default removals are always safe.",
     ),
     (
         "sklearn/removed-in-sklearn",
         FixSafety::Mixed,
-        "Renamed keywords, integer alphas and C=np.inf require newer scikit-learn versions. Those edits are unsafe alongside version-independent safe edits.",
+        "Renamed keywords, integer alphas, C=np.inf, squared_error/absolute_error (1.0), log_loss (1.1), and AdaBoostClassifier(algorithm='SAMME') removal (1.6) require newer scikit-learn versions and default to unsafe alongside version-independent safe edits until a declared floor satisfies them.",
     ),
     (
         "sklearn/deprecated-metric-api",
         FixSafety::Unsafe,
-        "The replacement metric and display keywords require scikit-learn 1.8 or 1.9. Older versions can reject them.",
+        "The replacement metric and display keywords require scikit-learn 1.8 or 1.9 and stay unsafe until a declared floor satisfies them.",
     ),
 ];
 
@@ -686,6 +687,9 @@ fn compatibility(checker: &Checker<'_>, exceptions: &[&str], bare: bool) -> bool
 }
 
 fn no_penalty(checker: &Checker<'_>, kw: &Keyword) -> Option<Fix> {
+    if checker.indexer().comment_ranges().intersects(kw.range()) {
+        return None;
+    }
     let (_, import) = resolve_or_import(
         checker,
         ImportTarget::ModuleAlias {
@@ -694,20 +698,50 @@ fn no_penalty(checker: &Checker<'_>, kw: &Keyword) -> Option<Fix> {
         },
         kw.start(),
     )?;
-    Some(Fix::unsafe_edits(
+    Some(checker.version_gated_edits(
+        "scikit-learn",
+        &[1, 8],
         Edit::range_replacement("C=np.inf".into(), kw.range()),
         import,
     ))
 }
 
-fn rename(call: &ExprCall, kw: &Keyword, name: &str) -> Option<Fix> {
+/// Returns `true` when `expr` is a pure constant literal safe to reorder (scalar literal,
+/// tuple/list of pure values, or dict with provably hashable scalar-literal keys).
+fn is_pure_reorder_value(expr: &Expr) -> bool {
+    if is_scalar_literal(expr) {
+        return true;
+    }
+    match expr {
+        Expr::Tuple(tuple) => tuple.elts.iter().all(is_pure_reorder_value),
+        Expr::List(list) => list.elts.iter().all(is_pure_reorder_value),
+        Expr::Dict(dict) => dict.items.iter().all(|item| {
+            item.key.as_ref().is_some_and(is_scalar_literal) && is_pure_reorder_value(&item.value)
+        }),
+        _ => false,
+    }
+}
+
+fn rename(
+    checker: &Checker<'_>,
+    call: &ExprCall,
+    kw: &Keyword,
+    name: &str,
+    min_sklearn: &[u64],
+    max_positional: Option<usize>,
+) -> Option<Fix> {
     if call.arguments.find_keyword(name).is_some() {
         return None;
     }
-    Some(Fix::unsafe_edit(Edit::range_replacement(
-        name.into(),
-        kw.arg.as_ref()?.range(),
-    )))
+    let positional_collision = max_positional.is_some_and(|max| {
+        call.arguments.args.len() > max || call.arguments.args.iter().any(Expr::is_starred_expr)
+    });
+    let edit = Edit::range_replacement(name.into(), kw.arg.as_ref()?.range());
+    Some(if has_unpacking(call) || positional_collision {
+        Fix::unsafe_edit(edit)
+    } else {
+        checker.version_gated_edit("scikit-learn", min_sklearn, edit)
+    })
 }
 
 fn plot_arg(kw: &Keyword) -> bool {
@@ -738,6 +772,7 @@ fn curve_kwargs(
     checker: &Checker<'_>,
     call: &ExprCall,
     plot_arg: fn(&Keyword) -> bool,
+    min_sklearn: Option<&[u64]>,
 ) -> Option<Fix> {
     let args = &call.arguments;
     if has_unpacking(call)
@@ -753,7 +788,12 @@ fn curve_kwargs(
     }
     let mut kept = String::new();
     let mut moved = String::new();
+    let mut reordered = false;
+    let mut tail_has_effect = false;
     for kw in args.keywords.iter().filter(|k| k.start() >= first.start()) {
+        if !is_pure_reorder_value(&kw.value) {
+            tail_has_effect = true;
+        }
         if plot_arg(kw) {
             if !moved.is_empty() {
                 moved.push_str(", ");
@@ -762,12 +802,16 @@ fn curve_kwargs(
                 .unwrap_or_else(|| kw.value.range());
             write!(moved, "\"{}\": {}", kw.arg.as_ref()?, checker.slice(range)).ok()?;
         } else {
+            reordered = true;
             write!(kept, "{}, ", checker.slice(kw)).ok()?;
         }
     }
     write!(kept, "curve_kwargs={{{moved}}}").ok()?;
-    Some(Fix::unsafe_edit(Edit::range_replacement(
-        kept,
-        TextRange::new(first.start(), last.end()),
-    )))
+    let edit = Edit::range_replacement(kept, TextRange::new(first.start(), last.end()));
+    Some(match min_sklearn {
+        Some(floor) if !(reordered && tail_has_effect) => {
+            checker.version_gated_edit("scikit-learn", floor, edit)
+        }
+        _ => Fix::unsafe_edit(edit),
+    })
 }

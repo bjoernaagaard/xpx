@@ -1,7 +1,7 @@
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{expected_to_raise, instance, leaf, member, time_series};
+use super::{expected_to_raise, has_unpacking, instance, leaf, member, time_series};
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{AnyNodeRef, ExprCall};
 use ruff_text_size::{Ranged, TextRange};
@@ -27,6 +27,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
             for alias in &import.names {
                 if alias.name.as_str() == "BinaryClassificationRisk" && !expected_to_raise(checker)
                 {
+                    // `BinaryClassificationRisk` is a subclass of `BinaryRisk` in MAPIE 1.4, so
+                    // renaming imports or constructors can change `isinstance(..., Old)` checks.
                     risk(checker, alias.name.range());
                 }
             }
@@ -38,9 +40,10 @@ pub fn check<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
                 && member(checker, expr) == Some("BinaryClassificationRisk")
                 && !expected_to_raise(checker)
             {
-                let range = expr
-                    .as_attribute_expr()
-                    .map_or_else(|| expr.range(), |a| a.attr.range());
+                let range = match expr.as_attribute_expr() {
+                    Some(a) => a.attr.range(),
+                    None => expr.range(),
+                };
                 risk(checker, range);
             }
         }
@@ -48,11 +51,12 @@ pub fn check<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
 }
 
 fn risk(checker: &mut Checker<'_>, range: TextRange) {
+    let edit = Edit::range_replacement("BinaryRisk".to_owned(), range);
     checker.report_with_fix(
         &RULE,
         range,
         "BinaryClassificationRisk is deprecated since MAPIE 1.4. Use BinaryRisk.",
-        Fix::unsafe_edit(Edit::range_replacement("BinaryRisk".to_owned(), range)),
+        Fix::unsafe_edit(edit),
     );
 }
 
@@ -83,16 +87,36 @@ fn keywords<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             || (name.as_str() == "ensemble"
                 && instance(checker, &attr.value, &["JackknifeAfterBootstrapRegressor"]))
         {
-            let fix = call
+            let both_legacy = call.arguments.find_keyword("ensemble").is_some()
+                && call
+                    .arguments
+                    .find_keyword("aggregate_predictions")
+                    .is_some();
+            let proven_receiver = if name.as_str() == "ensemble" {
+                true
+            } else {
+                instance(checker, &attr.value, &["CrossConformalRegressor"])
+            };
+            let positional_safe = !call
                 .arguments
-                .find_keyword("aggregate_point_predictions")
-                .is_none()
-                .then(|| {
-                    Fix::unsafe_edit(Edit::range_replacement(
-                        "aggregate_point_predictions".to_owned(),
-                        name.range(),
-                    ))
-                });
+                .args
+                .iter()
+                .any(ruff_python_ast::Expr::is_starred_expr)
+                && call.arguments.args.len() <= 1;
+            let fix = (!both_legacy
+                && call
+                    .arguments
+                    .find_keyword("aggregate_point_predictions")
+                    .is_none())
+            .then(|| {
+                let edit =
+                    Edit::range_replacement("aggregate_point_predictions".to_owned(), name.range());
+                if !has_unpacking(call) && proven_receiver && positional_safe {
+                    checker.version_gated_edit("mapie", &[1, 4, 1], edit)
+                } else {
+                    Fix::unsafe_edit(edit)
+                }
+            });
             checker.report_full(
                 &RULE,
                 RULE.severity,

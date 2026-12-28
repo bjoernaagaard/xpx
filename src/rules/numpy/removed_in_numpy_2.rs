@@ -530,10 +530,11 @@ fn check_two_level_attribute(
     match (sub, name) {
         ("lib", "RankWarning") => {
             let fix = (!has_comment(checker, attr)).then(|| {
-                Fix::unsafe_edit(Edit::range_replacement(
-                    format!("{np}.exceptions.RankWarning"),
-                    attr.range(),
-                ))
+                checker.version_gated_edit(
+                    "numpy",
+                    &[2, 0],
+                    Edit::range_replacement(format!("{np}.exceptions.RankWarning"), attr.range()),
+                )
             });
             checker.report_full(
                 &RULE,
@@ -685,11 +686,16 @@ fn check_top_level_attribute(
         return;
     }
     if let Some((new, kind_msg)) = versioned_attr_rename(name) {
+        let fix = checker.version_gated_edit(
+            "numpy",
+            &[2, 0],
+            Edit::range_replacement(new.to_owned(), attr.attr.range()),
+        );
         checker.report_with_fix(
             &RULE,
             attr.range(),
             format!("{np}.{name} was removed in NumPy 2. Write {np}.{new}{kind_msg}"),
-            Fix::unsafe_edit(Edit::range_replacement(new.to_owned(), attr.attr.range())),
+            fix,
         );
         return;
     }
@@ -706,7 +712,7 @@ fn check_top_level_attribute(
             );
         }
         "NINF" | "NZERO" => check_negative_constant(checker, attr, parent, np, name),
-        // `numpy.exceptions` was added in NumPy 1.25; rewriting raises AttributeError on older NumPy.
+        // `numpy.exceptions` was added in NumPy 1.25; `numpy.exceptions.RankWarning` in NumPy 2.0.
         "AxisError"
         | "ComplexWarning"
         | "VisibleDeprecationWarning"
@@ -714,16 +720,23 @@ fn check_top_level_attribute(
         | "ModuleDeprecationWarning"
         | "DTypePromotionError"
         | "RankWarning" => {
+            let min_numpy: &[u64] = if name == "RankWarning" {
+                &[2, 0]
+            } else {
+                &[1, 25]
+            };
+            let fix = checker.version_gated_edit(
+                "numpy",
+                min_numpy,
+                Edit::range_replacement(format!("exceptions.{name}"), attr.attr.range()),
+            );
             checker.report_with_fix(
                 &RULE,
                 attr.range(),
                 format!(
                     "{np}.{name} was removed in NumPy 2. Write {np}.exceptions.{name}, which is the same class."
                 ),
-                Fix::unsafe_edit(Edit::range_replacement(
-                    format!("exceptions.{name}"),
-                    attr.attr.range(),
-                )),
+                fix,
             );
         }
         "distutils" => checker.report(
@@ -1455,7 +1468,19 @@ fn check_interpolation_kw(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     }
     let Some(arg_id) = &kw.arg else { return };
-    // `method=` was added in NumPy 1.22 and raises TypeError on older releases.
+    // `method=` was added in NumPy 1.22 (positional index 5 on quantile/percentile) and rejects
+    // `None` (unlike `interpolation=None`), so only promote string literals with no unpacking or
+    // positional collision.
+    let edit = Edit::range_replacement("method".into(), arg_id.range());
+    let safe_call = matches!(kw.value, Expr::StringLiteral(_))
+        && !args.keywords.iter().any(|k| k.arg.is_none())
+        && !args.args.iter().any(Expr::is_starred_expr)
+        && args.args.len() <= 5;
+    let fix = if safe_call {
+        checker.version_gated_edit("numpy", &[1, 22], edit)
+    } else {
+        Fix::unsafe_edit(edit)
+    };
     checker.report_with_fix(
         &RULE,
         kw.range(),
@@ -1464,7 +1489,7 @@ fn check_interpolation_kw(checker: &mut Checker<'_>, call: &ExprCall) {
             checker.slice(&*call.func),
             checker.slice(&kw.value)
         ),
-        Fix::unsafe_edit(Edit::range_replacement("method".into(), arg_id.range())),
+        fix,
     );
 }
 

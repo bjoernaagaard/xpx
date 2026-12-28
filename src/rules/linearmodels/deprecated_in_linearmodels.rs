@@ -1,6 +1,8 @@
 use ruff_diagnostics::{Edit, Fix, IsolationLevel};
+use ruff_python_ast::helpers::any_over_body;
 use ruff_python_ast::traversal::suite;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Stmt};
+use ruff_python_semantic::ScopeKind;
 use ruff_source_file::LineRanges;
 use ruff_text_size::Ranged;
 
@@ -36,7 +38,10 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             NESTED_ORDERING_MESSAGE
         };
         let fix = is_binding_needless(checker, stmt, bound_name)
-            .then(|| delete_ordering_import(checker, stmt))
+            .then(|| {
+                let promotable = is_strictly_unused_unexported(checker, stmt, bound_name);
+                delete_ordering_import(checker, stmt, promotable)
+            })
             .flatten();
         checker.report_full(&RULE, RULE.severity, stmt.range(), message, fix);
     } else if let Stmt::ImportFrom(import) = stmt
@@ -77,6 +82,8 @@ pub fn check_fit<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, model: &'a E
         return;
     }
     let has_new_form = first_keyword(call, &["method", "absorb_options"]).is_some();
+    // Adding `method="lsmr"` changes solver selection compared to `method="auto"` (which can choose
+    // HDFE) and also changes behavior when `lsmr_options=None`, so keep this combined edit unsafe.
     let fix = if has_new_form || has_unpacking(&call.arguments) {
         None
     } else {
@@ -127,23 +134,89 @@ fn is_binding_needless(checker: &Checker<'_>, stmt: &Stmt, name: &str) -> bool {
     if this_binding.is_unused() {
         return true;
     }
-    // Safe to remove if an earlier non-ordering binding of `name` in the same scope already
-    // dominates every reference to this binding (e.g. `import linearmodels` at top level).
-    scope
-        .get_all(name)
-        .map(|id| semantic.binding(id))
-        .any(|other| {
-            other.start() < stmt.start()
-                && other
+    // Only `import linearmodels.__future__.ordering` (binding `"linearmodels"`) can be dominated
+    // by an earlier unconditional sibling `import linearmodels[...]` in the exact same statement
+    // suite with no intervening rebinding or deletion of `linearmodels`.
+    if name != "linearmodels" {
+        return false;
+    }
+    let enclosing = semantic
+        .current_statement_parent()
+        .map(|parent| suite(stmt, parent));
+    let block: &[Stmt] = match &enclosing {
+        Some(Some(block)) => block,
+        Some(None) => return false,
+        None => checker.module_body(),
+    };
+    let Some(prior_import) = block
+        .iter()
+        .rev()
+        .find(|s| s.start() < stmt.start() && is_unconditional_linearmodels_import(s))
+    else {
+        return false;
+    };
+    let has_conflicting_intervening_binding =
+        scope.get_all(name).map(|id| semantic.binding(id)).any(|b| {
+            b.start() > prior_import.start()
+                && b.start() < stmt.start()
+                && !b
                     .statement(semantic)
-                    .is_some_and(|s| ordering_import(s).is_none())
-                && this_binding
-                    .references()
-                    .all(|ref_id| semantic.reference(ref_id).start() > other.start())
+                    .is_some_and(is_any_linearmodels_import)
+        });
+    !has_conflicting_intervening_binding
+        && this_binding
+            .references()
+            .all(|ref_id| semantic.reference(ref_id).start() > prior_import.start())
+}
+
+fn is_any_linearmodels_import(stmt: &Stmt) -> bool {
+    matches!(
+        stmt,
+        Stmt::Import(import)
+            if import.names.iter().any(|alias| {
+                alias.asname.is_none()
+                    && (alias.name.as_str() == "linearmodels"
+                        || alias.name.as_str().starts_with("linearmodels."))
+            })
+    )
+}
+
+fn is_unconditional_linearmodels_import(stmt: &Stmt) -> bool {
+    ordering_import(stmt).is_none() && is_any_linearmodels_import(stmt)
+}
+
+/// Returns `true` only when `stmt` is `from linearmodels.__future__ import ordering`, it is the
+/// unique binding of `name` in the owning scope with zero resolved references (preventing
+/// conditional-rebinding `NameError`), `__all__` is not referenced anywhere in the module, and
+/// `.__future__` is not accessed anywhere in the module.
+fn is_strictly_unused_unexported(checker: &Checker<'_>, stmt: &Stmt, name: &str) -> bool {
+    if !matches!(stmt, Stmt::ImportFrom(_)) {
+        return false;
+    }
+    let semantic = checker.semantic();
+    let scope = semantic.current_scope();
+    if matches!(scope.kind, ScopeKind::Class(_)) {
+        return false;
+    }
+    let mut bindings = scope.get_all(name);
+    let (Some(only_id), None) = (bindings.next(), bindings.next()) else {
+        return false;
+    };
+    let this_binding = semantic.binding(only_id);
+    stmt.range().contains_range(this_binding.range())
+        && this_binding.is_unused()
+        && !any_over_body(checker.module_body(), |expr| match expr {
+            Expr::Name(n) => n.id.as_str() == "__all__",
+            Expr::Attribute(a) => a.attr.as_str() == "__future__",
+            _ => false,
         })
 }
 
-fn delete_ordering_import<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Option<Fix> {
+fn delete_ordering_import<'a>(
+    checker: &Checker<'a>,
+    stmt: &'a Stmt,
+    promotable: bool,
+) -> Option<Fix> {
     if has_comment(checker, stmt.range()) {
         return None;
     }
@@ -170,7 +243,11 @@ fn delete_ordering_import<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Option<F
         }
         (Edit::range_deletion(line), true)
     };
-    let fix = Fix::unsafe_edit(edit);
+    let fix = if promotable {
+        checker.version_gated_edit("linearmodels", &[5, 0], edit)
+    } else {
+        Fix::unsafe_edit(edit)
+    };
     Some(match (is_deletion, parent) {
         (true, Some(parent)) => fix.isolate(IsolationLevel::Group(u32::from(parent.start()))),
         _ => fix,

@@ -139,7 +139,7 @@ pub struct CheckArgs {
     #[arg(long, value_name = "PATH")]
     pub python: Option<PathBuf>,
 
-    /// Target Python version as `major.minor` (e.g. `3.12`; reserved for type-aware rules, defaults to configured `python-version`)
+    /// Target Python version as `major.minor` (e.g. `3.12`; used for PEP 508 dependency marker evaluation and type-aware rules; defaults to configured `python-version`)
     #[arg(long, value_name = "VER", value_parser = parse_python_version)]
     pub python_version: Option<PythonVersion>,
 
@@ -375,6 +375,10 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
         .clone()
         .or_else(|| config.python().map(Path::to_path_buf));
     let python_version = args.python_version.or_else(|| config.python_version());
+    let config = match args.python_version {
+        Some(version) => config.with_python_version(version),
+        None => config,
+    };
 
     Ok(ResolvedCheck {
         options: CheckOptions {

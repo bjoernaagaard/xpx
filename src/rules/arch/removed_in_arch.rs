@@ -14,7 +14,8 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::{
     BLOCK_BOOTSTRAPS, BOOTSTRAPS, COMPARISONS, Callee, DISTRIBUTIONS, callee, expected_to_raise,
-    is_instance_of, keyword_value, last_identifier, own_line_indentation,
+    has_keyword_unpacking, is_arch_result, is_instance_of, keyword_value, last_identifier,
+    own_line_indentation,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -227,17 +228,27 @@ fn is_bound_instance<'a>(checker: &Checker<'a>, expr: &'a Expr, classes: &[&str]
 
 fn check_constructor(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     if BOOTSTRAPS.contains(&name) {
-        check_random_state_keyword(checker, call, "which now reads it as data and raises");
+        check_random_state_keyword(
+            checker,
+            call,
+            "which now reads it as data and raises",
+            false,
+        );
     } else if DISTRIBUTIONS.contains(&name) {
-        check_random_state_keyword(checker, call, "and this call raises");
+        check_random_state_keyword(checker, call, "and this call raises", true);
         check_distribution_positional(checker, call);
     } else if matches!(name, "SPA" | "StepM" | "RealityCheck") {
         check_nested_pair(checker, call);
     }
 }
 
-/// `seed` came in arch 5.0, so the fix breaks 4.19 and is unsafe.
-fn check_random_state_keyword(checker: &mut Checker<'_>, call: &ExprCall, effect: &str) {
+/// `seed` came in arch 5.0, so the fix breaks 4.19 unless `arch >= 5.0` is declared.
+fn check_random_state_keyword(
+    checker: &mut Checker<'_>,
+    call: &ExprCall,
+    effect: &str,
+    reject_positional: bool,
+) {
     let Some(keyword) = call.arguments.find_keyword("random_state") else {
         return;
     };
@@ -248,7 +259,15 @@ fn check_random_state_keyword(checker: &mut Checker<'_>, call: &ExprCall, effect
         "arch 8.0 removed the random_state keyword of {}, {effect} TypeError. Write seed, which takes the same RandomState, a Generator or an integer.",
         checker.slice(&*call.func),
     );
-    let fix = rename_keyword(call, keyword, "seed").map(Fix::unsafe_edit);
+    let collision_risk = has_keyword_unpacking(&call.arguments)
+        || (reject_positional && !call.arguments.args.is_empty());
+    let fix = rename_keyword(call, keyword, "seed").map(|edit| {
+        if collision_risk {
+            Fix::unsafe_edit(edit)
+        } else {
+            checker.version_gated_edit("arch", &[5, 0], edit)
+        }
+    });
     report_keyword_name(checker, keyword, message, fix);
 }
 
@@ -292,8 +311,13 @@ fn check_distribution_positional(checker: &mut Checker<'_>, call: &ExprCall) {
     );
     // An argument in parentheses keeps them: `Normal((rs))` becomes `Normal(seed=(rs))`.
     let after_paren = call.arguments.start() + TextSize::from(1);
-    let fix = (!first.is_generator_expr() && !first.is_named_expr())
-        .then(|| Fix::unsafe_edit(Edit::insertion("seed=".to_string(), after_paren)));
+    let fix = (!first.is_generator_expr() && !first.is_named_expr()).then(|| {
+        checker.version_gated_edit(
+            "arch",
+            &[5, 0],
+            Edit::insertion("seed=".to_string(), after_paren),
+        )
+    });
     checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
 }
 
@@ -324,15 +348,22 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str, r
             if is_compat_code(checker) {
                 return;
             }
-            // `plot_type` is rejected by older arch releases (e.g. 4.3), so renaming `type=` is
-            // unsafe even on proven arch results.
-            let can_rename = !call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
+            // `plot_type` was added in arch 4.12; promote only on proven arch results when
+            // `arch >= 4.12` is declared.
+            let can_rename = !has_keyword_unpacking(&call.arguments)
                 && !call.arguments.args.iter().any(Expr::is_starred_expr)
                 && call.arguments.args.len() < 7;
+            let proven_receiver = is_arch_result(checker, receiver);
             let fix = can_rename
                 .then(|| rename_keyword(call, keyword, "plot_type"))
                 .flatten()
-                .map(Fix::unsafe_edit);
+                .map(|edit| {
+                    if proven_receiver {
+                        checker.version_gated_edit("arch", &[4, 12], edit)
+                    } else {
+                        Fix::unsafe_edit(edit)
+                    }
+                });
             report_keyword_name(checker, keyword, PLOT_TYPE_MESSAGE, fix);
         }
         "seed" | "get_state" | "set_state" => {
@@ -352,7 +383,14 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str, r
                     );
                     (message, None)
                 },
-                |(message, edit)| (message, Some(Fix::unsafe_edit(edit))),
+                |(message, edit)| {
+                    let fix = if checker.indexer().comment_ranges().intersects(edit.range()) {
+                        Fix::unsafe_edit(edit)
+                    } else {
+                        checker.version_gated_edit("arch", &[5, 0], edit)
+                    };
+                    (message, Some(fix))
+                },
             );
             checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
         }
@@ -376,7 +414,7 @@ const RESAMPLERS: &[&str] = &[
 
 /// The message and edit for `bs.get_state()` and the statement `bs.set_state(state)`.
 ///
-/// The `state` property came in arch 5.0, so the fix breaks 4.19 and is unsafe.
+/// The `state` property came in arch 5.0, so the fix breaks 4.19 unless `arch >= 5.0` is declared.
 fn state_property(
     checker: &Checker<'_>,
     call: &ExprCall,
@@ -425,7 +463,8 @@ fn state_property(
     Some((message, edit))
 }
 
-/// The `generator` property came in arch 5.0, so the fix breaks 4.19 and is unsafe.
+/// The `generator` property came in arch 5.0, so the fix breaks 4.19 unless `arch >= 5.0` is
+/// declared.
 fn check_random_state_property<'a>(checker: &mut Checker<'a>, attribute: &'a ExprAttribute) {
     let is_called = matches!(checker.semantic().current_expression_parent(), Some(Expr::Call(call))
         if matches!(call.func.as_ref(), Expr::Attribute(func) if std::ptr::eq(func, attribute)));
@@ -440,7 +479,12 @@ fn check_random_state_property<'a>(checker: &mut Checker<'a>, attribute: &'a Exp
         checker.slice(&*attribute.value),
     );
     let edit = Edit::range_replacement("generator".to_string(), attribute.attr.range());
-    checker.report_with_fix(&RULE, attribute.range(), message, Fix::unsafe_edit(edit));
+    let fix = if attribute.ctx.is_load() {
+        checker.version_gated_edit("arch", &[5, 0], edit)
+    } else {
+        Fix::unsafe_edit(edit)
+    };
+    checker.report_with_fix(&RULE, attribute.range(), message, fix);
 }
 
 /// Returns `true` inside a `try` that catches the error of a removed form, behind a version check,

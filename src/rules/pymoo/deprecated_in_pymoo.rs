@@ -3,8 +3,7 @@ use ruff_python_ast::{Alias, Expr, ExprAttribute, ExprCall, StmtImportFrom};
 use ruff_text_size::Ranged;
 
 use super::{
-    assigned_values, in_deprecated_compat_code, in_error_check, is_minimize_call,
-    replace_import_module, split_import,
+    assigned_values, in_deprecated_compat_code, in_error_check, is_minimize_call, split_import,
 };
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
@@ -33,17 +32,24 @@ pub fn check_import(checker: &mut Checker<'_>, import: &StmtImportFrom) {
     if !import.names.iter().any(is_runner) || in_deprecated_compat_code(checker) {
         return;
     }
+    let has_comment = checker
+        .indexer()
+        .comment_ranges()
+        .intersects(import.range());
     let mut fix = if import.names.iter().all(is_runner) {
-        replace_import_module(import, RUNNER_HOME)
+        import.module.as_ref().map(|module| {
+            let edit = Edit::range_replacement(RUNNER_HOME.to_owned(), module.range());
+            if !has_comment && matches!(&*import.names, [alias] if alias.asname.is_none()) {
+                checker.version_gated_edit("pymoo", &[0, 6, 1, 6], edit)
+            } else {
+                Fix::unsafe_edit(edit)
+            }
+        })
     } else {
         split_import(checker, import, |alias| {
             is_runner(alias).then_some(RUNNER_HOME)
         })
     };
-    let has_comment = checker
-        .indexer()
-        .comment_ranges()
-        .intersects(import.range());
     if let [alias] = &*import.names
         && alias.asname.is_none()
         && !has_comment
@@ -92,7 +98,11 @@ pub fn check_key<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
          returns the same array."
     };
     for key in arguments.args.iter().filter(|key| is_feasible_key(key)) {
-        let fix = if on_a_result { rename_key(key) } else { None };
+        let fix = if on_a_result {
+            rename_key(checker, key)
+        } else {
+            None
+        };
         checker.report_full(&RULE, RULE.severity, key.range(), message, fix);
     }
 }
@@ -102,12 +112,13 @@ fn is_feasible_key(key: &Expr) -> bool {
 }
 
 /// Replace the text and keep the quotes, which can matter inside an f-string.
-fn rename_key(key: &Expr) -> Option<Fix> {
+fn rename_key(checker: &Checker<'_>, key: &Expr) -> Option<Fix> {
     let literal = key.as_string_literal_expr()?.as_single_part_string()?;
-    Some(Fix::unsafe_edit(Edit::range_replacement(
-        "FEAS".to_owned(),
-        literal.content_range(),
-    )))
+    Some(checker.version_gated_edit(
+        "pymoo",
+        &[0, 6, 0],
+        Edit::range_replacement("FEAS".to_owned(), literal.content_range()),
+    ))
 }
 
 /// Returns `true` for `res.pop`, `res.opt` and `res.off` if `res` only holds results of `minimize`.

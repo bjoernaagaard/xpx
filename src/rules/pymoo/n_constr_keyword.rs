@@ -29,9 +29,9 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     if call.arguments.find_keyword("n_ieq_constr").is_some() {
         return;
     }
-    let fix = Fix::unsafe_edit(Edit::range_replacement(
-        "n_ieq_constr".to_owned(),
-        name.range(),
-    ));
-    checker.report_with_fix(&RULE, name.range(), MESSAGE, fix);
+    let edit = Edit::range_replacement("n_ieq_constr".to_owned(), name.range());
+    // In pymoo 0.6.x `Problem(n_constr=...)` stores `"n_constr"` in `self.data`, whereas
+    // `Problem(n_ieq_constr=...)` leaves `self.data` empty, so keep this rename conservatively
+    // `Unsafe` even when `pymoo >= 0.6.0` is declared.
+    checker.report_with_fix(&RULE, name.range(), MESSAGE, Fix::unsafe_edit(edit));
 }

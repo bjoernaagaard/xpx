@@ -141,15 +141,23 @@ fn imports(checker: &mut Checker<'_>, import: &StmtImportFrom) {
     {
         checker.report(&RULE,module.range(),format!("{path} was removed in MAPIE 1.0. Use mapie.regression, mapie.risk_control or mapie.conformity_scores."));
     } else if path == "mapie._typing" && names().all(|n| matches!(n, "ArrayLike" | "NDArray")) {
-        // `numpy.typing.NDArray` requires NumPy 1.21+; `mapie._typing` was a shim for older NumPy.
+        // `numpy.typing.ArrayLike` requires NumPy 1.20+ and `NDArray` requires NumPy 1.21+;
+        // `mapie._typing` was a compatibility shim for older NumPy.
+        let min_numpy: &[u64] = if names().any(|n| n == "NDArray") {
+            &[1, 21]
+        } else {
+            &[1, 20]
+        };
+        let fix = checker.version_gated_edit(
+            "numpy",
+            min_numpy,
+            Edit::range_replacement("numpy.typing".into(), module.range()),
+        );
         checker.report_with_fix(
             &RULE,
             module.range(),
             "Import ArrayLike and NDArray from numpy.typing.",
-            Fix::unsafe_edit(Edit::range_replacement(
-                "numpy.typing".into(),
-                module.range(),
-            )),
+            fix,
         );
     } else if path == "mapie.metrics" {
         if names().all(|n| {

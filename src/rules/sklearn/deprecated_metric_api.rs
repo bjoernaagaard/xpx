@@ -27,7 +27,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     match member(checker, &call.func, "metrics") {
         Some("log_loss" | "d2_log_loss_score") => {
             if let Some(kw) = call.arguments.find_keyword("y_pred") {
-                let fix = rename(call, kw, "y_proba");
+                let fix = rename(checker, call, kw, "y_proba", &[1, 9], Some(1));
                 checker.report_full(&RULE,RULE.severity,kw.range(),
                     "Scikit-learn 1.9 renamed y_pred to y_proba for log loss. The old name goes away in 1.11.",fix);
             }
@@ -37,8 +37,9 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
             if let Some(kw) = call.arguments.find_keyword("estimator_name")
                 && call.arguments.find_keyword("name").is_none()
             {
+                let fix = rename(checker, call, kw, "name", &[1, 8], None);
                 checker.report_full(&RULE,RULE.severity,kw.range(),
-                    "PrecisionRecallDisplay renamed estimator_name to name in 1.8. The old name goes away in 1.10.",rename(call,kw,"name"));
+                    "PrecisionRecallDisplay renamed estimator_name to name in 1.8. The old name goes away in 1.10.",fix);
             }
             return;
         }
@@ -56,7 +57,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         && matches!(display, Some("PrecisionRecallDisplay" | "DetCurveDisplay"))
         && let Some(kw) = call.arguments.find_keyword("y_pred")
     {
-        let fix = rename(call, kw, "y_score");
+        let fix = rename(checker, call, kw, "y_score", &[1, 8], Some(1));
         checker.report_full(
             &RULE,
             RULE.severity,
@@ -66,7 +67,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         );
     }
     if display == Some("PrecisionRecallDisplay") && call.arguments.keywords.iter().any(plot_arg) {
-        let fix = curve_kwargs(checker, call, plot_arg);
+        let fix = curve_kwargs(checker, call, plot_arg, Some(&[1, 9]));
         checker.report_full(&RULE,RULE.severity,call.range(),
             "Since 1.9, pass matplotlib arguments in curve_kwargs. Scikit-learn 1.11 stops accepting them directly.",fix);
     }

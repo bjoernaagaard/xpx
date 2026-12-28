@@ -1,5 +1,5 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::ExprCall;
+use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -36,10 +36,19 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         );
     } else {
         let value = checker.slice(&kw.value);
-        let fix = kw
-            .arg
-            .as_ref()
-            .map(|arg| Fix::unsafe_edit(Edit::range_replacement("nuts".to_string(), arg.range())));
+        // Rule `since` is PyMC 6.0, while passing external NUTS sampler backend options via `nuts=`
+        // is gated at PyMC >= 6.4. Also require a dict literal (not `None`, which `nuts=None`
+        // rejects via `.items()`/`.copy()`) and no `**kwargs` unpacking.
+        let safe_value = matches!(kw.value, Expr::Dict(_))
+            && !call.arguments.keywords.iter().any(|k| k.arg.is_none());
+        let fix = kw.arg.as_ref().map(|arg| {
+            let edit = Edit::range_replacement("nuts".to_string(), arg.range());
+            if safe_value {
+                checker.version_gated_edit("pymc", &[6, 4], edit)
+            } else {
+                Fix::unsafe_edit(edit)
+            }
+        });
         checker.report_full(
             &RULE,
             Severity::Warning,

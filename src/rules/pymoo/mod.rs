@@ -74,14 +74,13 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
     (
         "pymoo/deprecated-in-pymoo",
         FixSafety::Unsafe,
-        "xpx does not know the installed release: pymoo.parallelization came in pymoo 0.6.1.6 and \
-         the key FEAS in 0.6.0, so the variants that the spec calls safe break older releases.",
+        "Without a declared minimum pymoo floor, pymoo.parallelization (0.6.1.6+) and FEAS \
+         (0.6.0+) break older releases, so those variants default to unsafe until a floor is declared.",
     ),
     (
         "pymoo/n-constr-keyword",
         FixSafety::Unsafe,
-        "n_ieq_constr came in pymoo 0.6.0. Before that, Problem stores it unread and has \
-         no constraints, so the fix that the spec calls safe breaks older releases.",
+        "In pymoo 0.6.x, `Problem(n_constr=...)` populates `self.data[\"n_constr\"]` while `n_ieq_constr=` leaves `self.data` empty, so this rename remains unconditionally unsafe.",
     ),
 ];
 

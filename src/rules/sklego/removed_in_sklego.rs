@@ -204,12 +204,20 @@ fn keyword(checker: &mut Checker<'_>, call: &ExprCall) {
                 return;
             };
             // `as_frame=` was added in scikit-lego 0.5.1 and raises TypeError on older versions.
+            // Guard against positional arguments and `**kwargs` colliding with `as_frame`.
+            let collision_risk =
+                !args.args.is_empty() || args.keywords.iter().any(|k| k.arg.is_none());
             let fix = kw
                 .arg
                 .as_ref()
                 .filter(|_| args.find_keyword("as_frame").is_none())
                 .map(|key| {
-                    Fix::unsafe_edit(Edit::range_replacement("as_frame".into(), key.range()))
+                    let edit = Edit::range_replacement("as_frame".into(), key.range());
+                    if collision_risk {
+                        Fix::unsafe_edit(edit)
+                    } else {
+                        checker.version_gated_edit("scikit-lego", &[0, 5, 1], edit)
+                    }
                 });
             let message = format!(
                 "{name} no longer takes give_pandas= and raises TypeError since scikit-lego 0.6.6. Pass as_frame= instead."

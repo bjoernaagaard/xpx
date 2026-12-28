@@ -93,13 +93,13 @@ fn check_reader(checker: &mut Checker<'_>, args: &Arguments, reader: &str) {
         1.20 will return a sparse array. Write spmatrix=True to keep the sparse matrix, or \
         spmatrix=False for a sparse array."
     };
-    // These readers only accept spmatrix since SciPy 1.18. We don't check the installed version.
-    checker.report_with_fix(
-        &RULE,
-        range,
-        message,
-        Fix::unsafe_edit(Edit::insertion(", spmatrix=True".into(), range.end())),
+    // Both `hb_read` and `mmread` accept `spmatrix=` since SciPy 1.15.0.
+    let fix = checker.version_gated_edit(
+        "scipy",
+        &[1, 15],
+        Edit::insertion(", spmatrix=True".into(), range.end()),
     );
+    checker.report_with_fix(&RULE, range, message, fix);
 }
 
 fn check_zoom(checker: &mut Checker<'_>, args: &Arguments) {

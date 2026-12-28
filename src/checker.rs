@@ -1,8 +1,9 @@
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::path::Path;
+use std::sync::Arc;
 
-use ruff_diagnostics::Fix;
+use ruff_diagnostics::{Applicability, Edit, Fix};
 use ruff_python_ast::helpers::any_over_body;
 use ruff_python_ast::token::Tokens;
 use ruff_python_ast::visitor::{self, Visitor};
@@ -24,6 +25,7 @@ use crate::semantic_driver::{build_semantic_model, collect_imported_modules};
 use crate::suppression::{
     MetaEmitContext, SuppressionContext, apply_suppressions, check_suppressions_only,
 };
+use crate::versions::LibraryVersions;
 
 pub struct Checker<'a> {
     source: &'a str,
@@ -46,6 +48,7 @@ pub struct Checker<'a> {
     first_declaration_cache: FxHashMap<(ScopeId, &'a str), Option<TextRange>>,
     active_type_params: Vec<(ScopeId, &'a str)>,
     function_signature_tp_start: Option<usize>,
+    library_versions: Arc<LibraryVersions>,
     loop_depth: u32,
     diagnostics: Vec<Diagnostic>,
 }
@@ -89,6 +92,7 @@ impl<'a> Checker<'a> {
         if module_has_future_annotations(&module.body) {
             build.semantic.flags |= SemanticModelFlags::FUTURE_ANNOTATIONS;
         }
+        let library_versions = config.library_versions_for_path(path);
         let mut checker = Self {
             source,
             tokens,
@@ -110,6 +114,7 @@ impl<'a> Checker<'a> {
             first_declaration_cache: FxHashMap::default(),
             active_type_params: Vec::new(),
             function_signature_tp_start: None,
+            library_versions,
             loop_depth: 0,
             diagnostics: Vec::new(),
         };
@@ -205,6 +210,67 @@ impl<'a> Checker<'a> {
             }
         }
         true
+    }
+
+    /// Returns `Some(true)` if the project's declared minimum version floor for `dist_or_pack`
+    /// provably satisfies `>= min_version`, `Some(false)` if a declared floor is below
+    /// `min_version`, or `None` when unknown (so unknown floors stay conservatively `Unsafe`).
+    #[inline]
+    #[must_use]
+    pub fn library_floor_satisfies(
+        &self,
+        dist_or_pack: &str,
+        min_version: &pep440_rs::Version,
+    ) -> Option<bool> {
+        self.library_versions
+            .floor_satisfies(dist_or_pack, min_version)
+    }
+
+    /// Return [`Applicability::Safe`] only when the declared floor for `dist_or_pack` provably
+    /// satisfies `>= min_release`; otherwise [`Applicability::Unsafe`].
+    #[inline]
+    #[must_use]
+    pub fn version_gated_applicability(
+        &self,
+        dist_or_pack: &str,
+        min_release: &[u64],
+    ) -> Applicability {
+        if self.library_versions.is_empty() {
+            return Applicability::Unsafe;
+        }
+        let min = pep440_rs::Version::new(min_release);
+        if self.library_floor_satisfies(dist_or_pack, &min) == Some(true) {
+            Applicability::Safe
+        } else {
+            Applicability::Unsafe
+        }
+    }
+
+    /// Construct a single-edit [`Fix`] promoted to `Safe` only when `dist_or_pack >= min_release`.
+    #[inline]
+    #[must_use]
+    pub fn version_gated_edit(&self, dist_or_pack: &str, min_release: &[u64], edit: Edit) -> Fix {
+        Fix::applicable_edit(
+            edit,
+            self.version_gated_applicability(dist_or_pack, min_release),
+        )
+    }
+
+    /// Construct a multi-edit [`Fix`] promoted to `Safe` only when `dist_or_pack >= min_release`.
+    #[inline]
+    #[must_use]
+    pub fn version_gated_edits<I: IntoIterator<Item = Edit>>(
+        &self,
+        dist_or_pack: &str,
+        min_release: &[u64],
+        first: Edit,
+        rest: I,
+    ) -> Fix {
+        Fix::applicable_edits(
+            first,
+            rest,
+            self.version_gated_applicability(dist_or_pack, min_release),
+        )
     }
 
     #[must_use]

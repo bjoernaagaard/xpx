@@ -21,7 +21,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
     }
 
     let name = attr.attr.as_str();
-    let Some((submodule, safe)) = relocated_submodule(name) else {
+    let Some((submodule, min_pymc)) = relocated_submodule(name) else {
         return;
     };
 
@@ -34,15 +34,14 @@ pub fn check<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
         "{obj}.{name} moved out of the pymc root namespace in PyMC 6 and will be removed in 2027. Use {obj}.{submodule}.{name} instead."
     );
     let edit = Edit::range_replacement(format!("{submodule}.{name}"), attr.attr.range());
-    let fix = if safe {
-        Fix::safe_edit(edit)
-    } else {
-        Fix::unsafe_edit(edit)
+    let fix = match min_pymc {
+        None => Fix::safe_edit(edit),
+        Some(floor) => checker.version_gated_edit("pymc", floor, edit),
     };
     checker.report_with_fix(&RULE, attr.range(), message, fix);
 }
 
-fn relocated_submodule(name: &str) -> Option<(&'static str, bool)> {
+fn relocated_submodule(name: &str) -> Option<(&'static str, Option<&'static [u64]>)> {
     match name {
         "invlogit"
         | "logit"
@@ -50,8 +49,8 @@ fn relocated_submodule(name: &str) -> Option<(&'static str, bool)> {
         | "invprobit"
         | "logsumexp"
         | "logaddexp"
-        | "expand_packed_triangular" => Some(("math", true)),
-        "compute_log_prior" => Some(("stats", false)),
+        | "expand_packed_triangular" => Some(("math", None)),
+        "compute_log_prior" => Some(("stats", Some(&[6, 0]))),
         "SamplingError"
         | "ShapeError"
         | "ShapeWarning"
@@ -62,7 +61,8 @@ fn relocated_submodule(name: &str) -> Option<(&'static str, bool)> {
         | "IncorrectArgumentsError"
         | "NotConstantValueError"
         | "TraceDirectoryError"
-        | "UndefinedMomentException" => Some(("exceptions", true)),
+        | "UndefinedMomentException" => Some(("exceptions", None)),
+        "convert_data" => Some(("pytensorf", Some(&[5, 15, 1]))),
         "gradient"
         | "hessian"
         | "hessian_diag"
@@ -71,8 +71,7 @@ fn relocated_submodule(name: &str) -> Option<(&'static str, bool)> {
         | "intX"
         | "cont_inputs"
         | "inputvars"
-        | "convert_data"
-        | "convert_observed_data" => Some(("pytensorf", false)),
+        | "convert_observed_data" => Some(("pytensorf", Some(&[5, 0]))),
         _ => None,
     }
 }
