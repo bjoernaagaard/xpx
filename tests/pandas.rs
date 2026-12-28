@@ -4069,3 +4069,26 @@ fn matplotlib_on_frame_adds_the_plotly_import() {
         "import matplotlib.pyplot as plt\npx = 3\nplt.hist(df[\"a\"])",
     );
 }
+
+#[test]
+fn melt_default_names() {
+    let rule = "melt-default-names";
+    for line in [
+        r#"long = df.melt(id_vars="id")"#,
+        "df.melt()",
+        r#"df.melt("id", ["a", "b"])"#,
+        r#"pd.melt(df, id_vars="id", value_name="sales")"#,
+        r#"pd.melt(df, "id", ["a", "b"])"#,
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"df.melt(id_vars="id", var_name="year")"#,
+        r#"df.melt("id", None, "year")"#,
+        r#"pd.melt(df, "id", None, "year")"#,
+        r#"df.melt(id_vars="id", **names)"#,
+        "melt(df)",
+    ] {
+        assert_clean(rule, line);
+    }
+}
