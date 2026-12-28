@@ -6420,3 +6420,85 @@ fn text_time_key() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn timedelta_per_value() {
+    let rule = "timedelta-per-value";
+    for (keyword, unit) in [
+        ("weeks", "W"),
+        ("days", "D"),
+        ("hours", "h"),
+        ("minutes", "min"),
+        ("seconds", "s"),
+        ("milliseconds", "ms"),
+        ("microseconds", "us"),
+    ] {
+        for (class, method) in [
+            ("pd.Timedelta", "apply"),
+            ("pd.DateOffset", "map"),
+            ("timedelta", "apply"),
+        ] {
+            let after = format!("pd.to_timedelta(df[\"n\"], unit=\"{unit}\")");
+            assert_fix(
+                rule,
+                &format!("df[\"n\"].{method}(lambda v: {class}({keyword}=v))"),
+                &after,
+                &format!("This builds one {class} per value. Write {after} on the whole column."),
+            );
+        }
+    }
+    for (before, after, message) in [
+        (
+            r#"s.map(lambda v: pd.Timedelta(v, unit="D"))"#,
+            r#"pd.to_timedelta(s, unit="D")"#,
+            "This builds one Timedelta per value.",
+        ),
+        (
+            "s.apply(lambda v: pd.Timedelta(v, 'h'))",
+            "pd.to_timedelta(s, unit='h')",
+            "Write pd.to_timedelta(s, unit='h') on the whole column.",
+        ),
+        (
+            r#"pd.to_timedelta(df["n"].astype(str) + " days")"#,
+            r#"pd.to_timedelta(df["n"], unit="D")"#,
+            r#"parses it again. Write pd.to_timedelta(df["n"], unit="D")."#,
+        ),
+        (
+            r#"pd.to_timedelta((a + b).astype("str") + "h")"#,
+            r#"pd.to_timedelta((a + b), unit="h")"#,
+            "This writes each number as text",
+        ),
+        (
+            r#"pd.to_timedelta(s.astype(str) + " minute")"#,
+            r#"pd.to_timedelta(s, unit="min")"#,
+            "This writes each number as text",
+        ),
+        (
+            r#"pd.to_timedelta(s.astype(str) + "seconds")"#,
+            r#"pd.to_timedelta(s, unit="s")"#,
+            "This writes each number as text",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"pd.to_timedelta(s.astype(str) + ":00:00")"#,
+        r#"pd.to_timedelta(s.astype(str) + f" {unit}")"#,
+        "s.apply(\n    # days\n    lambda v: pd.Timedelta(days=v))",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "s.apply(lambda v: pd.DateOffset(months=v))",
+        "s.apply(lambda v: timedelta(hours=int(v)))",
+        "s.apply(lambda v: pd.Timedelta(days=v, hours=1))",
+        "s.apply(lambda v: pd.Timedelta(v))",
+        "s.apply(lambda v: pd.Timedelta(v, unit=unit))",
+        "s.apply(lambda v: timedelta(v, \"D\"))",
+        "pd.to_timedelta(s.astype(str))",
+        "pd.to_timedelta(s.astype(str) + units)",
+        "pd.to_timedelta(s.astype(int) + \" days\")",
+    ] {
+        assert_clean(rule, line);
+    }
+}

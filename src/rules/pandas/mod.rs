@@ -113,6 +113,7 @@ pub mod strftime_date_part;
 pub mod strftime_round_trip;
 pub mod subtract_shift;
 pub mod text_time_key;
+pub mod timedelta_per_value;
 
 use std::path::{Component, Path};
 
@@ -254,6 +255,7 @@ pub const RULES: &[&RuleMeta] = &[
     &strftime_round_trip::RULE,
     &subtract_shift::RULE,
     &text_time_key::RULE,
+    &timedelta_per_value::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -467,8 +469,8 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str)
         "where" => nested_np_where::check(checker, call),
         "select_dtypes" => object_dtype_check::check_call(checker, call),
         "to_pickle" | "to_hdf" => pickle_or_hdf_storage::check(checker, call),
-        "to_datetime" | "to_numeric" | "is_object_dtype" | "read_pickle" | "read_hdf"
-        | "HDFStore" | "read_csv" | "read_table" | "read_json" | "DataFrame" => {
+        "to_datetime" | "to_numeric" | "to_timedelta" | "is_object_dtype" | "read_pickle"
+        | "read_hdf" | "HDFStore" | "read_csv" | "read_table" | "read_json" | "DataFrame" => {
             check_pandas_function(checker, call);
         }
         "copy" => {
@@ -552,6 +554,7 @@ fn check_pandas_function<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     read_json_lines_engine::check(checker, call);
     silent_dtype_coercion::check(checker, call);
     strftime_round_trip::check(checker, call);
+    timedelta_per_value::check_text(checker, call);
 }
 
 /// Dispatch the rules that read a single callback given to `apply` or `map`.
@@ -573,6 +576,7 @@ fn check_value_callback<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     apply_recomputes_aggregate::check(checker, &site);
     apply_text_method::check(checker, &site);
     lookup_per_row::check(checker, &site);
+    timedelta_per_value::check(checker, &site);
 }
 
 #[inline]
