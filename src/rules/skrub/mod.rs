@@ -1,11 +1,15 @@
 pub mod choose_log_nonpositive_low;
+pub mod joiner_conflicting_keys;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&choose_log_nonpositive_low::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &choose_log_nonpositive_low::RULE,
+    &joiner_conflicting_keys::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -19,8 +23,15 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if let Some(name @ ("choose_int" | "choose_float")) = imported_name(checker, &call.func) {
-        choose_log_nonpositive_low::check(checker, call, name);
+    let Some(name) = imported_name(checker, &call.func) else {
+        return;
+    };
+    match name {
+        "choose_int" | "choose_float" => choose_log_nonpositive_low::check(checker, call, name),
+        "Joiner" | "AggJoiner" | "InterpolationJoiner" | "MultiAggJoiner" | "fuzzy_join" => {
+            joiner_conflicting_keys::check(checker, call, name);
+        }
+        _ => {}
     }
 }
 
@@ -42,4 +53,10 @@ fn imported_name<'a, 'ast: 'a>(checker: &Checker<'ast>, expr: &'a Expr) -> Optio
         ["skrub", .., name] => Some(name),
         _ => None,
     }
+}
+
+fn non_none<'a>(call: &'a ExprCall, name: &str) -> Option<&'a ruff_python_ast::Keyword> {
+    call.arguments
+        .find_keyword(name)
+        .filter(|kw| !kw.value.is_none_literal_expr())
 }

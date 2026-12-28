@@ -46,3 +46,21 @@ def shadow(integer):
         &fixed,
     );
 }
+
+#[test]
+fn joiner_conflicting_keys() {
+    let source = r#"import skrub
+from skrub import InterpolationJoiner as IJ
+joined = skrub.fuzzy_join(left, right, on="city", left_on="city_name")
+IJ(key=k, aux_key=r)
+skrub.MultiAggJoiner(tables, keys=cols, aux_keys=right)
+skrub.Joiner(other, key=None, main_key=k)
+skrub.AggJoiner(other, key=k, main_key=None)
+skrub.fuzzy_join(left, right, left_on="city_name", right_on="city")
+"#;
+    let fixed = source
+        .replace(", on=\"city\"", "")
+        .replace("IJ(key=k, ", "IJ(")
+        .replace(", keys=cols", "");
+    check("skrub/joiner-conflicting-keys", source, &[3, 4, 5], &fixed);
+}
