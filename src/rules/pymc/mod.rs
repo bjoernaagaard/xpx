@@ -1,5 +1,6 @@
 pub mod deprecated_nuts_sampler_kwargs;
 pub mod deprecated_return_inferencedata_false;
+pub mod deprecated_root_namespace;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -9,13 +10,21 @@ use crate::registry::{FixSafety, RuleMeta};
 pub const RULES: &[&RuleMeta] = &[
     &deprecated_nuts_sampler_kwargs::RULE,
     &deprecated_return_inferencedata_false::RULE,
+    &deprecated_root_namespace::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
-    "pymc/deprecated-nuts-sampler-kwargs",
-    FixSafety::Unsafe,
-    "Passing external NUTS sampler backend options via `nuts=` requires PyMC 6.4+ and breaks PyMC 5.x, so the rename from `nuts_sampler_kwargs=` is marked unsafe.",
-)];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
+    (
+        "pymc/deprecated-nuts-sampler-kwargs",
+        FixSafety::Unsafe,
+        "Passing external NUTS sampler backend options via `nuts=` requires PyMC 6.4+ and breaks PyMC 5.x, so the rename from `nuts_sampler_kwargs=` is marked unsafe.",
+    ),
+    (
+        "pymc/deprecated-root-namespace",
+        FixSafety::Mixed,
+        "`pm.stats.compute_log_prior` requires PyMC 6.0 and `pm.pytensorf` requires PyMC 5.0+, so those rewrites are unsafe; `pm.math.*` and `pm.exceptions.*` exist across older PyMC versions and stay safe.",
+    ),
+];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
@@ -44,8 +53,17 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
 }
 
-#[inline]
-pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
+pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
+    deprecated_root_namespace::check(checker, attr);
+}
+
+pub(crate) fn is_pymc_root_module(checker: &Checker<'_>, expr: &Expr) -> bool {
+    checker.resolves_unambiguously_to_module(expr, "pymc")
+        && checker
+            .semantic()
+            .resolve_qualified_name(expr)
+            .is_some_and(|qname| qname.segments() == ["pymc"])
+}
 
 pub(crate) fn pymc_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
     if !checker.resolves_unambiguously_to_module(expr, "pymc") {

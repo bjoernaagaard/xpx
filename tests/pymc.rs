@@ -57,3 +57,33 @@ ok = pm.sample(draws=1000, random_seed=0, return_inferencedata=True)
     assert!(fixed.contains("e = find_MAP(return_inferencedata=True)"));
     assert!(check("deprecated-return-inferencedata-false", &fixed).is_empty());
 }
+
+#[test]
+fn deprecated_root_namespace_rewrites_all_four_submodules() {
+    let source = r"import pymc as pm
+
+a = pm.invlogit(x)
+b = pm.compute_log_prior(idata)
+c = pm.SamplingError
+d = pm.floatX(arr)
+ok1 = pm.math.invlogit(x)
+ok2 = pm.stats.compute_log_prior(idata)
+ok3 = pm.exceptions.SamplingError
+ok4 = pm.pytensorf.floatX(arr)
+";
+    let diags = check("deprecated-root-namespace", source);
+    assert_eq!(diags.len(), 4);
+
+    let (safe_fixed, safe_count) = apply_fixes(source, &diags, false);
+    assert_eq!(safe_count, 2);
+    assert!(safe_fixed.contains("a = pm.math.invlogit(x)"));
+    assert!(safe_fixed.contains("c = pm.exceptions.SamplingError"));
+    assert!(safe_fixed.contains("b = pm.compute_log_prior(idata)"));
+    assert!(safe_fixed.contains("d = pm.floatX(arr)"));
+
+    let (all_fixed, all_count) = apply_fixes(source, &diags, true);
+    assert_eq!(all_count, 4);
+    assert!(all_fixed.contains("b = pm.stats.compute_log_prior(idata)"));
+    assert!(all_fixed.contains("d = pm.pytensorf.floatX(arr)"));
+    assert!(check("deprecated-root-namespace", &all_fixed).is_empty());
+}
