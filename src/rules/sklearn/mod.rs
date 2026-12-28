@@ -2,6 +2,7 @@ mod array_split_rolling_origin;
 mod auc_from_labels;
 mod column_transformer_removed;
 mod cross_val_on_fitted_data;
+mod cross_val_score_per_metric;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -13,6 +14,7 @@ pub const RULES: &[&RuleMeta] = &[
     &auc_from_labels::RULE,
     &column_transformer_removed::RULE,
     &cross_val_on_fitted_data::RULE,
+    &cross_val_score_per_metric::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -28,6 +30,12 @@ pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&cross_val_score_per_metric::RULE)
+        && member(checker, &call.func, "model_selection") == Some("cross_val_score")
+    {
+        cross_val_score_per_metric::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&cross_val_on_fitted_data::RULE)
         && let Expr::Attribute(method) = &*call.func
         && matches!(method.attr.as_str(), "fit_transform" | "fit_resample")

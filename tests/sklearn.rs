@@ -139,3 +139,36 @@ search.fit(more, labels)
         ]
     );
 }
+
+#[test]
+fn merge_distinct_scores_for_matching_folds() {
+    let source = r#"
+from sklearn.model_selection import cross_val_score
+accuracy = cross_val_score(model, X, y, cv=5, scoring="accuracy")
+precision = cross_val_score(model, X, y, cv=5, scoring="precision")
+"#;
+    let output = fixed("cross-val-score-per-metric", source);
+    assert!(
+        output.contains(
+            r#"scores = cross_validate(model, X, y, cv=5, scoring=["accuracy", "precision"])
+accuracy, precision = scores["test_accuracy"], scores["test_precision"]"#
+        ),
+        "{output}"
+    );
+}
+
+#[test]
+fn explicit_and_default_scoring_in_either_order() {
+    let source = "
+from sklearn.model_selection import cross_val_score as score
+a = score(m, X, y, scoring='recall')
+b = score(m, X, y)
+c = score(m, X, y, cv=k)
+d = score(m, X, y, cv=k, scoring='precision')
+e = score(m, X, y, cv=j)
+";
+    assert_eq!(
+        marked("cross-val-score-per-metric", source),
+        ["score(m, X, y, scoring='recall')", "score(m, X, y, cv=k)"]
+    );
+}
