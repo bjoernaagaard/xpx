@@ -1437,3 +1437,12 @@ fn slice_fill_loop() {
     assert_eq!(diagnostics.len(), 1);
     assert!(diagnostics[0].fix.is_none());
 }
+
+#[test]
+fn sliding_window_loop() {
+    let rule = "sliding-window-loop";
+    let source = "import numpy as np\nfor t in range(lookback, x.size):\n    trailing[t] = np.mean(x[t - lookback : t])\nfor t in range(n):\n    if ok: out[t-1] = x[t-w+1:t+1].mean()\nfor t in range(n): out[j] = np.mean(x[t-w:t])\nfor t in range(n): out[t] = x[t-w:t]";
+    let diagnostics = check(rule, source);
+    assert_eq!(diagnostics.len(), 2);
+    assert!(diagnostics.iter().all(|d| d.fix.is_none()));
+}

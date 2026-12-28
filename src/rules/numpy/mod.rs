@@ -53,6 +53,7 @@ pub mod rng_in_loop;
 pub mod running_sum_loop;
 pub mod same_kind_real_check;
 pub mod slice_fill_loop;
+pub mod sliding_window_loop;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -119,6 +120,7 @@ pub const RULES: &[&RuleMeta] = &[
     &running_sum_loop::RULE,
     &same_kind_real_check::RULE,
     &slice_fill_loop::RULE,
+    &sliding_window_loop::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -168,6 +170,11 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         && checker.is_rule_enabled(&slice_fill_loop::RULE)
     {
         slice_fill_loop::check(checker, f);
+    }
+    if let Stmt::For(f) = stmt
+        && checker.is_rule_enabled(&sliding_window_loop::RULE)
+    {
+        sliding_window_loop::check(checker, f);
     }
     if let Stmt::FunctionDef(func) = stmt
         && checker.is_rule_enabled(&array_default_argument::RULE)
