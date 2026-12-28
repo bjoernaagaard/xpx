@@ -11,6 +11,7 @@ mod legacy_api;
 mod legacy_fftpack;
 mod legacy_interpolate;
 mod legacy_odeint;
+mod legacy_optimize;
 mod numpy_reexports;
 mod private_modules;
 mod removed_in_scipy;
@@ -40,6 +41,7 @@ pub const RULES: &[&RuleMeta] = &[
     &legacy_fftpack::RULE,
     &legacy_interpolate::RULE,
     &legacy_odeint::RULE,
+    &legacy_optimize::RULE,
     &deprecated_in_scipy::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
@@ -308,6 +310,9 @@ fn check_legacy_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     }
     match *module {
+        "optimize" if checker.is_rule_enabled(&legacy_optimize::RULE) => {
+            legacy_optimize::check(checker, call, member);
+        }
         "integrate" if checker.is_rule_enabled(&legacy_odeint::RULE) => {
             legacy_odeint::check(checker, call, member);
         }
@@ -346,5 +351,14 @@ fn argument_text<'a>(checker: &Checker<'a>, call: &ExprCall, arg: &Expr) -> &'a 
         checker.tokens(),
     )
     .unwrap_or_else(|| arg.range());
+    checker.slice(range)
+}
+fn keyword_value<'a>(checker: &Checker<'a>, kw: &ruff_python_ast::Keyword) -> &'a str {
+    let range = ruff_python_ast::token::parenthesized_range(
+        (&kw.value).into(),
+        kw.into(),
+        checker.tokens(),
+    )
+    .unwrap_or_else(|| kw.value.range());
     checker.slice(range)
 }

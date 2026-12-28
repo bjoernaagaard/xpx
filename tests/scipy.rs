@@ -1183,3 +1183,62 @@ i.odeint(f,y0,get_times())
     assert!(fixed.contains("i.solve_ivp(f, (t[0], t[-1]), y0, t_eval=t).y.T"));
     assert!(fixed.contains("lambda t, y, *args: f(y, t, *args)"));
 }
+
+#[test]
+fn legacy_optimize_example_and_result_shapes() {
+    let imports = "from scipy import optimize\n";
+    for (before, after) in [
+        (
+            "fmin_bfgs(f, x0, fprime=grad, disp=False)",
+            r#"minimize(f, x0, jac=grad, method="BFGS").x"#,
+        ),
+        ("fmin(f, x0)", r#"minimize(f, x0, method="Nelder-Mead").x"#),
+        (
+            "fminbound(f, a, b)",
+            r#"minimize_scalar(f, bounds=(a, b), method="bounded").x"#,
+        ),
+        (
+            "golden(f, brack=pair)",
+            r#"minimize_scalar(f, bracket=pair, method="golden").x"#,
+        ),
+        ("leastsq(f, x0)[0]", "least_squares(f, x0).x"),
+        ("fsolve(f, x0)", "root(f, x0).x"),
+        ("newton_krylov(f, x0)", r#"root(f, x0, method="krylov").x"#),
+        (
+            "fmin_l_bfgs_b(f, x0, approx_grad=True)[0]",
+            r#"minimize(f, x0, method="L-BFGS-B").x"#,
+        ),
+    ] {
+        let source = format!("{imports}xopt = optimize.{before}");
+        let diagnostics = scipy_rule("legacy-optimize", &source);
+        assert_eq!(
+            apply_fixes(&source, &diagnostics, true),
+            (format!("{imports}xopt = optimize.{after}"), 1)
+        );
+    }
+    for before in [
+        "leastsq(f,x0)",
+        "fmin_tnc(f,x0)",
+        "fmin(f,x0,full_output=True)",
+        "fmin_cobyla(f,x0,cons)",
+        "fmin_slsqp(f,x0,**opts)",
+    ] {
+        let source = format!("{imports}optimize.{before}");
+        assert!(scipy_rule("legacy-optimize", &source)[0].fix.is_none());
+    }
+}
+
+#[test]
+fn legacy_optimize_import_alias_and_lookalikes() {
+    let source = "from scipy.optimize import broyden1 as solve
+solve(f, x0)
+other.fmin(f, x0)
+def run(solve):
+    return solve(f, x0)
+";
+    let diagnostics = scipy_rule("legacy-optimize", source);
+    assert_eq!(diagnostics.len(), 1);
+    let (fixed, _) = apply_fixes(source, &diagnostics, true);
+    assert!(fixed.contains("import broyden1 as solve, root"));
+    assert!(fixed.contains("root(f, x0, method=\"broyden1\").x"));
+}
