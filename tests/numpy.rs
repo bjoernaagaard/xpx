@@ -1652,3 +1652,35 @@ def tests_copy(x):
 ";
     assert!(check(rule, clean).is_empty());
 }
+
+#[test]
+fn weighted_quantile_method() {
+    let rule = "weighted-quantile-method";
+    rewrite(
+        rule,
+        "cut = np.quantile(losses, 0.95, weights=probabilities)",
+        "cut = np.quantile(losses, 0.95, weights=probabilities, method=\"inverted_cdf\")",
+    );
+    rewrite(
+        rule,
+        "np.percentile(x, 90, method=\"averaged_inverted_cdf\", weights=w)",
+        "np.percentile(x, 90, method=\"inverted_cdf\", weights=w)",
+    );
+    rewrite(
+        rule,
+        "np.nanpercentile(x, 50, axis=0, weights=w)",
+        "np.nanpercentile(x, 50, axis=0, weights=w, method=\"inverted_cdf\")",
+    );
+    let clean = "import numpy as np
+np.quantile(x, 0.5, weights=w, method=\"inverted_cdf\")
+np.percentile(x, 90, method='inverted_cdf', weights=w)
+np.quantile(x, 0.5, weights=w, method=method_var)
+np.quantile(x, 0.5, weights=w, interpolation='linear')
+np.quantile(x, 0.5, None, None, False, 'inverted_cdf', weights=w)
+np.quantile(x, 0.5, weights=w, **opts)
+np.quantile(*args, weights=w)
+def f(np):
+    return np.quantile(x, 0.5, weights=w)
+";
+    assert!(check(rule, clean).is_empty());
+}

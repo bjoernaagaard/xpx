@@ -58,6 +58,7 @@ pub mod sliding_window_loop;
 pub mod stick_breaking_loop;
 pub mod unpackbits_popcount;
 pub mod vecdot;
+pub mod weighted_quantile_method;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -129,6 +130,7 @@ pub const RULES: &[&RuleMeta] = &[
     &stick_breaking_loop::RULE,
     &unpackbits_popcount::RULE,
     &vecdot::RULE,
+    &weighted_quantile_method::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -441,6 +443,13 @@ fn check_numeric_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         && checker.is_rule_enabled(&randint_single_value::RULE)
     {
         randint_single_value::check(checker, call, name);
+    }
+    if matches!(
+        name,
+        "quantile" | "percentile" | "nanquantile" | "nanpercentile"
+    ) && checker.is_rule_enabled(&weighted_quantile_method::RULE)
+    {
+        weighted_quantile_method::check(checker, call, name);
     }
 }
 
