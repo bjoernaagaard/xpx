@@ -139,7 +139,7 @@ pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
                 );
             }
             _ if checker.with_eval_scope(scope, || {
-                expected_exception(checker, semantic.statements(node))
+                expected_exception(checker, call, semantic.statements(node))
             }) => {}
             _ => {
                 if enums {
@@ -239,7 +239,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if matches!(*name, "MeanRisk" | "RiskBudgeting")
         && checker.is_rule_enabled(&skfolio_invalid_convex_bounds::RULE)
-        && !expected_exception(checker, checker.semantic().current_statements())
+        && !expected_exception(checker, call, checker.semantic().current_statements())
     {
         skfolio_invalid_convex_bounds::check(checker, call, name);
     }
@@ -434,6 +434,7 @@ fn set_option(
 
 fn expected_exception<'a>(
     checker: &Checker<'a>,
+    call: &ExprCall,
     statements: impl Iterator<Item = &'a Stmt>,
 ) -> bool {
     let semantic = checker.semantic();
@@ -442,8 +443,8 @@ fn expected_exception<'a>(
     let mut deferred = false;
     for stmt in statements.skip(1) {
         let guarded = match stmt {
-            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {
-                deferred = true;
+            Stmt::FunctionDef(f) => {
+                deferred |= f.body.first().is_some_and(|first| first.start() <= call.start());
                 continue;
             }
             Stmt::Try(t) if !deferred => !t.handlers.is_empty(),
@@ -457,10 +458,12 @@ fn expected_exception<'a>(
                             matches!(q.segments(), ["pytest", "raises" | "warns"])
                         }))
             }),
-            Stmt::If(branch) => ruff_python_ast::helpers::any_over_expr(&branch.test, |e| {
-                matches!(e, Expr::Attribute(a) if a.attr.as_str() == "__version__")
-                    || matches!(e, Expr::Name(n) if n.id == "__version__")
-                    || matches!(e, Expr::Call(c) if semantic.match_builtin_expr(&c.func, "hasattr"))
+            Stmt::If(branch) => ruff_python_ast::stmt_if::if_elif_branches(branch).any(|arm| {
+                arm.test.end() < call.start() && ruff_python_ast::helpers::any_over_expr(arm.test, |e| {
+                    matches!(e, Expr::Attribute(a) if a.attr.as_str() == "__version__")
+                        || matches!(e, Expr::Name(n) if n.id == "__version__")
+                        || matches!(e, Expr::Call(c) if semantic.match_builtin_expr(&c.func, "hasattr"))
+                })
             }),
             _ => false,
         };

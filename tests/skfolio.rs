@@ -106,6 +106,12 @@ def f(EmpiricalPrior):
     M(covariance_estimator=cov)
 with pytest.raises(TypeError):
     M(mu_estimator=mu)
+    class Demo:
+        model = M(mu_estimator=mu)
+if cond:
+    pass
+elif skfolio.__version__ < min_version:
+    M(mu_estimator=mu)
 ";
     let rules = skfolio_rules("skfolio/skfolio-estimator-on-optimizer");
     let path = Path::new("est.py");
