@@ -11,7 +11,6 @@ repository = "https://github.com/bjoernaagaard/xpx"
 default = []
 typed = [
     "dep:ruff_db",
-    "dep:ruff_notebook",
     "dep:salsa",
     "dep:ty_module_resolver",
     "dep:ty_python_core",
@@ -31,7 +30,7 @@ rayon = "1.12"
 ruff_annotate_snippets = "=0.0.25"
 ruff_db = { version = "=0.0.25", features = ["os"], optional = true }
 ruff_diagnostics = "=0.0.25"
-ruff_notebook = { version = "=0.0.25", optional = true }
+ruff_notebook = "=0.0.25"
 ruff_python_ast = "=0.0.25"
 ruff_python_codegen = "=0.0.25"
 ruff_python_edits = "=0.0.25"
