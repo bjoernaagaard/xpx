@@ -1,0 +1,3 @@
+from typing import Any
+
+def prices_to_returns(*args: Any, **kwargs: Any) -> Any: ...

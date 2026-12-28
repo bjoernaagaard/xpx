@@ -1,0 +1,3 @@
+from typing import Any
+
+def evaluate(df: Any, metrics: Any, *args: Any, **kwargs: Any) -> Any: ...

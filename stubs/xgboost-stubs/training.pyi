@@ -1,0 +1,6 @@
+from typing import Any
+
+from xgboost.core import Booster, DMatrix
+
+def train(params: dict[str, Any], dtrain: DMatrix, *args: Any, **kwargs: Any) -> Booster: ...
+def cv(params: dict[str, Any], dtrain: DMatrix, *args: Any, **kwargs: Any) -> Any: ...
