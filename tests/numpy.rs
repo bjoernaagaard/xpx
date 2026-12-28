@@ -226,3 +226,36 @@ fn assert_on_arrays() {
     assert_eq!(diagnostics.len(), 2);
     assert!(diagnostics.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn axis_reduce_loop() {
+    let rule = "axis-reduce-loop";
+    rewrite(
+        rule,
+        "importance = []\nfor j, name in enumerate(features):\n    importance.append(np.mean(np.abs(shap_values[:, j])))",
+        "importance = np.abs(shap_values).mean(axis=0)",
+    );
+    rewrite(
+        rule,
+        "[np.nanmean(X[:, j]) for j in range(n)]",
+        "np.nanmean(X, axis=0)",
+    );
+    rewrite(
+        rule,
+        "[np.corrcoef(X[:, j], y)[0, 1] for j in range(n)]",
+        "np.corrcoef(X, y, rowvar=False)[-1, :-1]",
+    );
+    rewrite(
+        rule,
+        "for i in range(len(X)):\n    out[i] = np.linalg.norm(X[i] - c)",
+        "out[:] = np.linalg.norm(X - c, axis=1)",
+    );
+    let source = "import numpy as np
+[np.sum(X[:, j], axis=1) for j in groups]
+[np.mean(X[:, j]) for k in ids]
+[j for j in ids if np.sum(X[:, j]) > 0]
+";
+    let diagnostics = check(rule, source);
+    assert_eq!(diagnostics.len(), 1);
+    assert!(diagnostics[0].fix.is_none());
+}

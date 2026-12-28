@@ -6,6 +6,7 @@ pub mod array_construction;
 pub mod array_default_argument;
 pub mod array_truth_value;
 pub mod assert_on_arrays;
+pub mod axis_reduce_loop;
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
 };
@@ -24,6 +25,7 @@ pub const RULES: &[&RuleMeta] = &[
     &array_default_argument::RULE,
     &array_truth_value::RULE,
     &assert_on_arrays::RULE,
+    &axis_reduce_loop::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -101,6 +103,12 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     ) && checker.is_rule_enabled(&argument_in_wrong_slot::RULE)
     {
         argument_in_wrong_slot::check(checker, call, name);
+    }
+    if checker.in_loop()
+        && (axis_reduce_loop::reduction(name) || matches!(name, "norm" | "corrcoef"))
+        && checker.is_rule_enabled(&axis_reduce_loop::RULE)
+    {
+        axis_reduce_loop::check(checker, call, name);
     }
 }
 
