@@ -5,9 +5,13 @@ pub mod deprecated_react_v2;
 pub mod deprecated_signature_optimizer;
 pub mod deprecated_two_step_adapter;
 pub mod direct_forward_call;
+pub mod gepa_track_best_outputs_without_stats;
 
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_diagnostics::Edit;
+use ruff_python_ast::token::TokenKind;
+use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
+use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -20,6 +24,7 @@ pub const RULES: &[&RuleMeta] = &[
     &deprecated_signature_optimizer::RULE,
     &deprecated_two_step_adapter::RULE,
     &direct_forward_call::RULE,
+    &gepa_track_best_outputs_without_stats::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -50,6 +55,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "ReActV2" => deprecated_react_v2::check(checker, call),
         "SignatureOptimizer" => deprecated_signature_optimizer::check(checker, call),
         "TwoStepAdapter" => deprecated_two_step_adapter::check(checker, call),
+        "GEPA" => gepa_track_best_outputs_without_stats::check(checker, call),
         _ => {}
     }
 }
@@ -87,4 +93,32 @@ pub(crate) fn can_use_dspy_module(checker: &Checker<'_>) -> bool {
     binding
         .as_any_import()
         .is_some_and(|imp| imp.qualified_name().segments() == ["dspy"])
+}
+
+pub(crate) fn append_keyword_edit(
+    checker: &Checker<'_>,
+    args: &Arguments,
+    keyword: &str,
+) -> Option<Edit> {
+    if args.args.iter().any(Expr::is_generator_expr)
+        || checker.indexer().comment_ranges().intersects(args.range())
+    {
+        return None;
+    }
+    let tokens = checker.tokens().in_range(args.range());
+    let rpar = tokens.last()?;
+    if rpar.kind() != TokenKind::Rpar {
+        return None;
+    }
+    if args.is_empty() {
+        return Some(Edit::insertion(keyword.to_string(), rpar.start()));
+    }
+    let last_non_trivia = tokens[..tokens.len().saturating_sub(1)]
+        .iter()
+        .rev()
+        .find(|t| !t.kind().is_trivia() && t.kind() != TokenKind::Comma)?;
+    Some(Edit::insertion(
+        format!(", {keyword}"),
+        last_non_trivia.end(),
+    ))
 }
