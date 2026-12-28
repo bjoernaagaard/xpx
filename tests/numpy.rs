@@ -170,3 +170,22 @@ def h(y=np.ones(1)):
 ";
     assert_eq!(check(rule, source).len(), 1);
 }
+
+#[test]
+fn array_truth_value() {
+    let rule = "array-truth-value";
+    for (before, after) in [
+        ("x[(x > 2) and (x < 8)]", "x[(x > 2) & (x < 8)]"),
+        ("x[x > 2 or x < 8]", "x[(x > 2) | (x < 8)]"),
+        ("x[not x > 2]", "x[~(x > 2)]"),
+        ("a.x[lo <= a.x < hi]", "a.x[(lo <= a.x) & (a.x < hi)]"),
+    ] {
+        rewrite(rule, before, after);
+    }
+    let diagnostics = check(
+        rule,
+        "import numpy as np\nx[(x > 0) and flag]\nx[x > 2 & x < 8]\nx[1 < y < 3]",
+    );
+    assert_eq!(diagnostics.len(), 1);
+    assert!(diagnostics[0].fix.is_none());
+}

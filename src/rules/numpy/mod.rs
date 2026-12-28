@@ -4,6 +4,7 @@ pub mod arange_float_step;
 pub mod argument_in_wrong_slot;
 pub mod array_construction;
 pub mod array_default_argument;
+pub mod array_truth_value;
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
 };
@@ -20,6 +21,7 @@ pub const RULES: &[&RuleMeta] = &[
     &argument_in_wrong_slot::RULE,
     &array_construction::RULE,
     &array_default_argument::RULE,
+    &array_truth_value::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -42,6 +44,11 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         && checker.is_rule_enabled(&array_construction::RULE)
     {
         array_construction::check(checker, expr);
+    }
+    if let Expr::Subscript(sub) = expr
+        && checker.is_rule_enabled(&array_truth_value::RULE)
+    {
+        array_truth_value::check(checker, sub);
     }
 }
 
@@ -172,4 +179,11 @@ fn argument_range(
 ) -> ruff_text_size::TextRange {
     ruff_python_ast::token::parenthesized_range(expr.into(), args.into(), checker.tokens())
         .unwrap_or_else(|| expr.range())
+}
+
+fn elementwise_comparison(c: &ruff_python_ast::ExprCompare) -> bool {
+    use ruff_python_ast::CmpOp;
+    !c.ops
+        .iter()
+        .any(|op| matches!(op, CmpOp::In | CmpOp::NotIn | CmpOp::Is | CmpOp::IsNot))
 }
