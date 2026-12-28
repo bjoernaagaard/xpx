@@ -951,3 +951,26 @@ def build(self):
         (source.replace("csr_matrix", "lil_matrix"), 1)
     );
 }
+
+#[test]
+fn exact_symmetry_import_and_conflicts() {
+    let source = "import scipy
+import numpy as np
+if not np.array_equal(matrix, matrix.T):
+    raise ValueError('matrix must be symmetric')
+np.array_equal(a,b.T)
+np.array_equal(a,a.T,equal_nan=True)
+";
+    let diagnostics = scipy_rule("exact-symmetry-check", source);
+    assert_eq!(diagnostics.len(), 1);
+    let (fixed, count) = apply_fixes(source, &diagnostics, true);
+    assert_eq!(count, 1);
+    assert!(fixed.contains("from scipy.linalg import issymmetric"));
+    assert!(fixed.contains("if not issymmetric(matrix):"));
+    let shadowed = format!("issymmetric = other\n{source}");
+    assert!(
+        scipy_rule("exact-symmetry-check", &shadowed)[0]
+            .fix
+            .is_none()
+    );
+}

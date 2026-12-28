@@ -2,6 +2,7 @@ mod deprecated_argument;
 mod deprecated_in_scipy;
 mod distance_per_pair;
 mod empty_csr_write;
+mod exact_symmetry_check;
 mod numpy_reexports;
 mod private_modules;
 mod removed_in_scipy;
@@ -22,6 +23,7 @@ pub const RULES: &[&RuleMeta] = &[
     &deprecated_argument::RULE,
     &distance_per_pair::RULE,
     &empty_csr_write::RULE,
+    &exact_symmetry_check::RULE,
     &deprecated_in_scipy::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
@@ -50,6 +52,9 @@ pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&exact_symmetry_check::RULE) {
+        exact_symmetry_check::check(checker, call);
+    }
     if checker.is_rule_enabled(&distance_per_pair::RULE) {
         distance_per_pair::check(checker, call);
     }
@@ -193,4 +198,53 @@ fn module_member(checker: &Checker<'_>, expr: &Expr, module: &str, member: &str)
 fn same(a: &Expr, b: &Expr) -> bool {
     use ruff_python_ast::comparable::ComparableExpr;
     ComparableExpr::from(a) == ComparableExpr::from(b)
+}
+fn member_import<'m>(
+    checker: &Checker<'_>,
+    module: &str,
+    member: &'m str,
+    at: TextSize,
+) -> Option<(&'m str, Option<Edit>)> {
+    let semantic = checker.semantic();
+    if semantic
+        .current_scopes()
+        .any(ruff_python_semantic::Scope::uses_star_imports)
+    {
+        return None;
+    }
+    if semantic.is_available(member) {
+        return crate::edits::ensure_from_import(checker, module, member)
+            .map(|edit| (member, Some(edit)));
+    }
+    let binding = semantic.lookup_symbol(member).binding_id()?;
+    let scope = semantic.binding(binding).scope;
+    let expected = format!("{module}.{member}");
+    semantic.scopes[scope]
+        .get_all(member)
+        .all(|id| {
+            let binding = semantic.binding(id);
+            semantic.rebinding_scopes(id).is_none()
+                && (scope != semantic.scope_id || binding.start() < at)
+                && binding
+                    .as_any_import()
+                    .is_some_and(|import| import.qualified_name().to_string() == expected)
+        })
+        .then_some((member, None))
+}
+
+fn replace_with_member(
+    checker: &Checker<'_>,
+    node: impl Ranged,
+    module: &str,
+    member: &str,
+    replacement: String,
+) -> Option<ruff_diagnostics::Fix> {
+    if has_comment(checker, &node) {
+        return None;
+    }
+    let (_, import) = member_import(checker, module, member, node.start())?;
+    Some(ruff_diagnostics::Fix::unsafe_edits(
+        Edit::range_replacement(replacement, node.range()),
+        import,
+    ))
 }
