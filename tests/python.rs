@@ -1084,3 +1084,35 @@ fn wildcard_import() {
     assert_eq!(res.diagnostics.len(), 2);
     assert!(res.diagnostics.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn test_suppressed_health_check() {
+    let rule_set = rules("test-suppressed-health-check");
+    let test_file = Path::new("tests/test_sample.py");
+    for src in [
+        "@settings(suppress_health_check=[HealthCheck.function_scoped_fixture])\ndef test_a(): pass\n",
+        "@settings(deadline=None, suppress_health_check=[hypothesis.HealthCheck.differing_executors])\ndef test_b(): pass\n",
+        "@settings(suppress_health_check=list(HealthCheck))\ndef test_c(): pass\n",
+        "@settings(suppress_health_check=HealthCheck.all())\ndef test_d(): pass\n",
+    ] {
+        let res = xpx::check_source(src, test_file, &rule_set);
+        assert_eq!(res.diagnostics.len(), 1, "{src}");
+        let (out, applied) = apply_fixes(src, &res.diagnostics, true);
+        assert_eq!(applied, 1, "{src}");
+        assert!(!out.contains("suppress_health_check"), "{out}");
+    }
+    // Non-correctness health checks and non-test paths are ignored.
+    let ok = "@settings(suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much])\ndef test_ok(): pass\n";
+    assert!(
+        xpx::check_source(ok, test_file, &rule_set)
+            .diagnostics
+            .is_empty()
+    );
+    let non_test =
+        "@settings(suppress_health_check=[HealthCheck.function_scoped_fixture])\ndef f(): pass\n";
+    assert!(
+        xpx::check_source(non_test, Path::new("app.py"), &rule_set)
+            .diagnostics
+            .is_empty()
+    );
+}

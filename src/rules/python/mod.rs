@@ -28,6 +28,7 @@ pub mod orjson_loads_decoded;
 pub mod parameter_alias;
 pub mod pass_through_function;
 pub mod record_without_namedtuple;
+pub mod test_suppressed_health_check;
 pub mod vague_module_name;
 pub mod wildcard_import;
 
@@ -72,6 +73,7 @@ pub const RULES: &[&RuleMeta] = &[
     &parameter_alias::RULE,
     &pass_through_function::RULE,
     &record_without_namedtuple::RULE,
+    &test_suppressed_health_check::RULE,
     &vague_module_name::RULE,
     &wildcard_import::RULE,
 ];
@@ -237,6 +239,11 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if checker.is_rule_enabled(&multi_line_call_argument::RULE) {
         multi_line_call_argument::check(checker, call);
+    }
+    if !call.arguments.keywords.is_empty()
+        && checker.is_rule_enabled(&test_suppressed_health_check::RULE)
+    {
+        test_suppressed_health_check::check(checker, call);
     }
     match call.func.as_ref() {
         Expr::Attribute(a) if matches!(a.attr.as_str(), "load" | "loads") => {
