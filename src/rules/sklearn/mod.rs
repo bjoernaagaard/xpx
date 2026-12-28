@@ -37,6 +37,7 @@ mod scaler_fit_before_split;
 mod score_after_predict;
 mod score_on_training_rows;
 mod stateful_function_transformer;
+mod transformed_target_pair;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::token::parenthesized_range;
@@ -85,6 +86,7 @@ pub const RULES: &[&RuleMeta] = &[
     &random_state_without_shuffle::RULE,
     &refit_per_n_estimators::RULE,
     &removed_in_sklearn::RULE,
+    &transformed_target_pair::RULE,
     &stateful_function_transformer::RULE,
     &score_on_training_rows::RULE,
     &score_after_predict::RULE,
@@ -216,6 +218,10 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 
     if checker.is_rule_enabled(&stateful_function_transformer::RULE) {
         stateful_function_transformer::check(checker, call);
+    }
+
+    if checker.is_rule_enabled(&transformed_target_pair::RULE) {
+        transformed_target_pair::check(checker, call);
     }
 
     if checker.is_rule_enabled(&deprecated_in_sklearn::RULE) {

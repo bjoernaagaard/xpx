@@ -1631,3 +1631,26 @@ e = FT(lambda X: (X - X.mean()) / X.std(), validate=True)
         ]
     );
 }
+
+#[test]
+fn transformed_target_requires_either_a_pair_or_transformer() {
+    let source = "
+import numpy as np
+from sklearn.compose import TransformedTargetRegressor as T
+model = T(regressor=Ridge(), func=np.log1p)
+T(func=np.log, inverse_func=np.exp, transformer=scaler)
+T(transformer=scaler, func=np.log, inverse_func=np.exp)
+T(func=op)
+T(inverse_func=inv)
+T(func=None)
+T(func=op, **opts)
+T(transformer=None, func=np.log, inverse_func=np.exp)
+def shadowed(T):
+    T(func=np.log1p)
+";
+    let rule = "transformed-target-pair";
+    let out = fixed(rule, source);
+    assert!(out.contains("model = T(regressor=Ridge(), func=np.log1p, inverse_func=np.expm1)"));
+    assert_eq!(out.matches("T(transformer=scaler)").count(), 2);
+    assert_eq!(marked(rule, &out), ["T(func=op)", "T(inverse_func=inv)"]);
+}
