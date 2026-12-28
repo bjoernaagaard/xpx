@@ -1,6 +1,6 @@
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use ruff_diagnostics::{Edit, Fix};
+use ruff_diagnostics::Fix;
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Expr, ExprCall, ExprName, Stmt};
 use ruff_python_semantic::{BindingKind, ScopeKind};
@@ -32,8 +32,13 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     }
     let (span, fix) = array_query(checker, call, arg).unwrap_or((call.range(), None));
-    checker.report_full(&RULE,RULE.severity,span,
-        "Pass all points to query in one array of shape (n, k) instead of querying the tree once per point.",fix);
+    checker.report_full(
+        &RULE,
+        RULE.severity,
+        span,
+        "Pass all points to query in one array of shape (n, k) instead of querying the tree once per point.",
+        fix,
+    );
 }
 
 fn local_tree<'a>(checker: &Checker<'a>, tree: &'a Expr) -> bool {
@@ -73,16 +78,28 @@ fn loop_variable(checker: &Checker<'_>, index: &ExprName) -> bool {
     if !matches!(binding.kind, BindingKind::LoopVar) {
         return false;
     }
-    semantic.current_expressions().any(|expr| {
+    if semantic.current_expressions().any(|expr| {
         let generators = match expr {
             Expr::ListComp(comp) => &comp.generators,
             Expr::Generator(comp) => &comp.generators,
             _ => return false,
         };
-        generators.iter().any(|g|g.target.range().contains_range(binding.range()))
-    }) || semantic.current_statements().take_while(|stmt|!stmt.is_function_def_stmt()).any(|stmt|{
-        matches!(stmt, Stmt::For(f) if f.target.range().contains_range(binding.range()) && f.body.iter().any(|s|s.range().contains_range(index.range())))
-    })
+        generators
+            .iter()
+            .any(|g| g.target.range().contains_range(binding.range()))
+    }) {
+        return true;
+    }
+    semantic
+        .current_statements()
+        .take_while(|stmt| !stmt.is_function_def_stmt())
+        .any(|stmt| {
+            let Stmt::For(f) = stmt else { return false };
+            f.target.range().contains_range(binding.range())
+                && f.body
+                    .iter()
+                    .any(|s| s.range().contains_range(index.range()))
+        })
 }
 
 fn array_query(
@@ -119,9 +136,6 @@ fn array_query(
     );
     Some((
         array.range(),
-        Some(Fix::unsafe_edit(Edit::range_replacement(
-            replacement,
-            array.range(),
-        ))),
+        Some(super::replace_expression(array.range(), replacement)),
     ))
 }

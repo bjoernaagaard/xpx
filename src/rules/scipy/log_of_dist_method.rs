@@ -1,6 +1,5 @@
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
@@ -31,7 +30,7 @@ pub fn check(checker: &mut Checker<'_>, log: &ExprCall, inner: &ExprCall) {
         format!(
             "Taking the log of {method} can lose precision in the tails. Use log{method} directly."
         ),
-        Fix::unsafe_edit(Edit::range_replacement(replacement, log.range())),
+        super::replace_expression(log.range(), replacement),
     );
 }
 

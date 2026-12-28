@@ -1612,3 +1612,38 @@ def other(tree, queries):
     );
     assert!(scipy_rule("query-per-point", &skipped).is_empty());
 }
+
+#[test]
+fn scipy_rewrites_preserve_multiline_expressions() {
+    let imports = "import numpy as np\nimport scipy as sp\nfrom scipy import stats, special";
+    for (rule, before, after) in [
+        (
+            "log-of-dist-method",
+            "np.log(stats.norm\n    .pdf(x))",
+            "(stats.norm\n    .logpdf(x))",
+        ),
+        (
+            "log-of-special",
+            "np.log(sp\n    .special.gamma(x))",
+            "(sp\n    .special.gammaln(x))",
+        ),
+        (
+            "normal-consistent-mad",
+            "1.4826 * (stats\n    .median_abs_deviation(x))",
+            "(stats\n    .median_abs_deviation(x, scale=\"normal\"))",
+        ),
+        (
+            "per-value-scipy-call",
+            "np.array([special\n    .erf(v) for v in x])",
+            "(special\n    .erf(np.asarray(x)))",
+        ),
+    ] {
+        scipy_rewrite(rule, imports, before, after);
+    }
+    scipy_rewrite(
+        "query-per-point",
+        "import numpy as np\nfrom scipy.spatial import KDTree\ndef f(x, y):\n    tree = KDTree(x)",
+        "    return np.array([tree.query(q)\n        [0] for q in y])",
+        "    return (tree.query(y)\n        [0])",
+    );
+}

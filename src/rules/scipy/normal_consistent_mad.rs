@@ -1,6 +1,6 @@
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use ruff_diagnostics::{Edit, Fix};
+use ruff_diagnostics::Fix;
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{Expr, ExprBinOp, ExprCall, Operator};
@@ -36,9 +36,13 @@ pub fn check<'a>(checker: &mut Checker<'a>, bin: &'a ExprBinOp) {
     {
         return;
     }
-    checker.report_full(&RULE,RULE.severity,bin.range(),
+    checker.report_full(
+        &RULE,
+        RULE.severity,
+        bin.range(),
         "Use median_abs_deviation with scale=\"normal\" to divide by norm.ppf(0.75) at full precision.",
-        rewrite(checker, bin, call));
+        rewrite(checker, bin, call),
+    );
 }
 
 fn is_mad(checker: &Checker<'_>, call: &ExprCall) -> bool {
@@ -99,8 +103,5 @@ fn rewrite(checker: &Checker<'_>, bin: &ExprBinOp, call: &ExprCall) -> Option<Fi
         ", scale=\"normal\""
     };
     replacement.insert_str((last.end() - call.start()).to_usize(), insertion);
-    Some(Fix::unsafe_edit(Edit::range_replacement(
-        replacement,
-        bin.range(),
-    )))
+    Some(super::replace_expression(bin.range(), replacement))
 }

@@ -1,6 +1,5 @@
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
@@ -66,7 +65,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
                 checker.slice(numpy),
                 checker.slice(iter)
             );
-            fix = Some(Fix::unsafe_edit(Edit::range_replacement(replacement, span)));
+            fix = Some(super::replace_expression(span, replacement));
         }
     }
     checker.report_full(&RULE, RULE.severity, span, message, fix);

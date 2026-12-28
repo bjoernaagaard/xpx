@@ -1,6 +1,6 @@
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use ruff_diagnostics::{Edit, Fix};
+use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall, OperatorPrecedence};
 use ruff_text_size::Ranged;
 
@@ -55,7 +55,9 @@ pub fn check(checker: &mut Checker<'_>, log: &ExprCall, inner: &ExprCall) {
         target
     };
     checker.report_full(&RULE, RULE.severity, log.range(),
-        format!("Taking the log of scipy.special.{member} can lose precision. Use scipy.special.{suggestion} directly."), fix);
+        format!("Taking the log of scipy.special.{member} can lose precision. Use scipy.special.{suggestion} directly."),
+        fix,
+    );
 }
 
 fn rewrite(
@@ -83,8 +85,5 @@ fn rewrite(
     } else {
         format!("{func}{}", checker.slice(&inner.arguments))
     };
-    Some(Fix::unsafe_edit(Edit::range_replacement(
-        replacement,
-        log.range(),
-    )))
+    Some(super::replace_expression(log.range(), replacement))
 }

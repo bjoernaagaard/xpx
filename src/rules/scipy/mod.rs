@@ -526,3 +526,16 @@ fn array_comprehension<'a>(
         && module_member(checker, &array.func, "numpy", "array"))
     .then_some((array, &attr.value, &generator.iter))
 }
+
+// Removing a surrounding call or comprehension can remove the parentheses
+// that allowed implicit line continuation in the original expression.
+fn replace_expression(
+    range: ruff_text_size::TextRange,
+    mut replacement: String,
+) -> ruff_diagnostics::Fix {
+    if replacement.contains(['\n', '\r']) {
+        replacement.insert(0, '(');
+        replacement.push(')');
+    }
+    ruff_diagnostics::Fix::unsafe_edit(Edit::range_replacement(replacement, range))
+}
