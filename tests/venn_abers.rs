@@ -38,3 +38,37 @@ ok3 = VennAbersCalibrator(estimator=clf, inductive=True, cal_size=0.2, random_st
     assert!(after.syntax_error.is_none());
     assert!(after.diagnostics.is_empty());
 }
+
+#[test]
+fn inductive_missing_cal_size_covers_positional_and_exemptions() {
+    let source = "\
+import venn_abers
+from venn_abers import VennAbersCalibrator, VennAbersMultiClass, VennAbersRegressor
+
+b1 = VennAbersCalibrator(estimator=clf, inductive=True, random_state=0)
+b2 = VennAbersMultiClass(clf, cal_size=None, random_state=0)
+b3 = venn_abers.VennAbersRegressor(estimator=reg, random_state=0)
+ok1 = VennAbersCalibrator()
+ok2 = VennAbersCalibrator(estimator=None)
+ok3 = VennAbersCalibrator(estimator=clf, inductive=False, n_splits=5, random_state=0)
+ok4 = VennAbersCalibrator(estimator=clf, cv=5, random_state=0)
+ok5 = VennAbersCalibrator(estimator=clf, train_proper_size=0.8, random_state=0)
+ok6 = VennAbersCalibrator(estimator=clf, **kwargs)
+";
+    let rule_set = va_rule("venn_abers/inductive-missing-cal-size");
+    let res = xpx::check_source(source, Path::new("cal.py"), &rule_set);
+    assert!(res.syntax_error.is_none());
+    let lines: Vec<usize> = res
+        .diagnostics
+        .iter()
+        .map(|d| d.location.line.get())
+        .collect();
+    assert_eq!(lines, vec![4, 5, 6]);
+
+    let (fixed, applied) = apply_fixes(source, &res.diagnostics, true);
+    assert_eq!(applied, 3);
+    assert!(fixed.contains("cal_size=0.2"));
+    let after = xpx::check_source(&fixed, Path::new("cal.py"), &rule_set);
+    assert!(after.syntax_error.is_none());
+    assert!(after.diagnostics.is_empty());
+}

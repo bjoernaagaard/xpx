@@ -1,4 +1,5 @@
 pub mod cross_missing_n_splits;
+pub mod inductive_missing_cal_size;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::token::TokenKind;
@@ -8,7 +9,10 @@ use ruff_text_size::{Ranged, TextRange};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&cross_missing_n_splits::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &cross_missing_n_splits::RULE,
+    &inductive_missing_cal_size::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -22,13 +26,17 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if let Some(name) = imported_name(checker, &call.func)
-        && matches!(
-            name,
-            "VennAbersCalibrator" | "VennAbersMultiClass" | "VennAbersCV" | "VennAbersRegressor"
-        )
-    {
-        cross_missing_n_splits::check(checker, call);
+    if let Some(name) = imported_name(checker, &call.func) {
+        match name {
+            "VennAbersCalibrator" | "VennAbersMultiClass" | "VennAbersRegressor" => {
+                cross_missing_n_splits::check(checker, call);
+                inductive_missing_cal_size::check(checker, call);
+            }
+            "VennAbersCV" => {
+                cross_missing_n_splits::check(checker, call);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -47,6 +55,20 @@ pub(crate) fn imported_name<'a, 'ast: 'a>(
         ["venn_abers", .., name] => Some(name),
         _ => None,
     }
+}
+
+pub(crate) fn positional_arg(args: &Arguments, index: usize) -> Option<&Expr> {
+    if args.args.iter().take(index + 1).any(Expr::is_starred_expr) {
+        return None;
+    }
+    args.args.get(index)
+}
+
+pub(crate) fn has_non_none_estimator(args: &Arguments) -> bool {
+    args.find_keyword("estimator")
+        .map(|kw| &kw.value)
+        .or_else(|| positional_arg(args, 0))
+        .is_some_and(|expr| !expr.is_none_literal_expr())
 }
 
 pub(crate) fn has_keyword_unpacking(args: &Arguments) -> bool {
