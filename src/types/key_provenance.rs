@@ -8,7 +8,6 @@
 use std::cell::Cell;
 
 use ruff_python_ast as ast;
-use ruff_python_ast::helpers::any_over_expr;
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_core::definition::Definition;
 
@@ -47,6 +46,9 @@ impl JoinKeyEvidence {
 ///
 /// The proof takes pandas uniqueness checks at their word. An `object` key column that mixes
 /// `None`, `NaN` and `pd.NA` passes them although `merge` matches these values with each other.
+///
+/// A column saved in a variable is not followed. `s = df["k"]; s[0] = 1` leaves `df` alone in pandas
+/// 3, but `s.array[0] = 1` writes into it.
 pub fn prove_join_keys<'ast>(
     facts: &FileFacts<'_, '_, 'ast>,
     call: &'ast ast::ExprCall,
@@ -618,32 +620,33 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         keeps_keys && self.is_unique(&subscript.value, query)
     }
 
-    /// Whether an `assign` value is a plain Python value, or a lambda that computes one from its
-    /// frame alone.
+    /// Whether an `assign` value is a plain Python value, or a lambda that computes one value per
+    /// row from the columns of its frame.
     fn adds_no_rows(&self, value: &ast::Expr) -> bool {
-        if self.facts.is_scalar(value) {
-            return true;
-        }
-        let Some((lambda, parameters)) = value
-            .as_lambda_expr()
-            .and_then(|lambda| Some((lambda, lambda.parameters.as_deref()?)))
-        else {
-            return false;
-        };
-        let mut reads_frame = false;
-        let reads_other = any_over_expr(&lambda.body, |part| {
-            let ast::Expr::Name(name) = part else {
-                return false;
-            };
-            if parameters.includes(&name.id) {
-                reads_frame = true;
-                return false;
+        self.facts.is_scalar(value)
+            || value.as_lambda_expr().is_some_and(|lambda| {
+                lambda
+                    .parameters
+                    .iter()
+                    .flat_map(|parameters| parameters.iter())
+                    .next()
+                    .is_some_and(|frame| self.is_row_aligned(&lambda.body, frame.name()))
+            })
+    }
+
+    fn is_row_aligned(&self, expr: &ast::Expr, frame: &str) -> bool {
+        match expr {
+            ast::Expr::BinOp(binary) => {
+                self.is_row_aligned(&binary.left, frame)
+                    && self.is_row_aligned(&binary.right, frame)
             }
-            // `int` in `d.v.astype(int)` is harmless.
-            let is_builtin = self.facts.is_builtin(name) && self.facts.is_known_callable(part);
-            !is_builtin && !self.facts.is_scalar(part)
-        });
-        parameters.len() == 1 && reads_frame && !reads_other
+            ast::Expr::UnaryOp(unary) => self.is_row_aligned(&unary.operand, frame),
+            ast::Expr::Compare(compare) => compare
+                .operands
+                .iter()
+                .all(|operand| self.is_row_aligned(operand, frame)),
+            _ => is_column(expr, frame) || self.facts.is_scalar(expr),
+        }
     }
 
     /// Whether `expr` is a boolean column computed from `frame`. A boolean frame is not a row

@@ -184,7 +184,7 @@ fn pandas_key_proofs_accept_sound_producers_and_preservers() {
             "low = 3\nr = b.drop_duplicates('k')\nr = r[(r['v'] > r['v'].mean()) | (r.w == low)]\na.merge(r, on='k', how='left')",
             "for x in items:\n    assert b['k'].is_unique\n    x.merge(b, on='k', how='left')\n    b = f(x)",
             "r = b.drop_duplicates('k').assign(v=lambda d: d.v.astype(int) + 1)\na.merge(r, on='k', how='left')",
-            "import numpy as np\nr = b.drop_duplicates('k')\ntop = np.max(r['v'].values)\nfirst = r['v'].values[0]\na.merge(r, on='k', how='left')",
+            "import numpy as np\nr = b.drop_duplicates('k')\ntop = np.max(r['v'].values)\nfirst = r['v'].values[0]\ntotal = r['v'].to_numpy().sum()\nhigh = r['v'].values[r['v'] > 3]\na.merge(r, on='k', how='left')",
             // Both branches prove the key.
             "if flag:\n    r = b.drop_duplicates('k')\nelse:\n    r = c.drop_duplicates('k')\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k') if flag else c.drop_duplicates('k')\na.merge(r, on='k', how='left')",
@@ -241,6 +241,7 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "r = b.drop_duplicates('k', **f)\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k').assign(v=c.v)\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k').assign(v=lambda d: c.v)\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k').assign(v=lambda d: d.v.reindex(range(3)))\na.merge(r, on='k', how='left')",
             // Writes through every path that ty does not report as a rebinding.
             "r = b.drop_duplicates('k')\nr.loc[0, 'k'] = 1\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nr.k = 1\na.merge(r, on='k', how='left')",
@@ -298,7 +299,10 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "r = b.drop_duplicates('k')\na.merge(r, left_index=True, right_index=True, how='left')",
             "r = b.drop_duplicates('k')\nkeys = r['k'].array\nkeys[keys < 0] = 0\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nkeys = r.k.to_numpy()\nkeys[0] = 'x'\na.merge(r, on='k', how='left')",
-            "r = b.drop_duplicates('k')\nkeys = r['k'].values[1:]\nkeys[0] = 'x'\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nr['k'].to_numpy()[r['k'] < 0] = 0\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nr['k'].to_numpy().fill('x')\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nkeys = r['k'].array.ravel()\nkeys[0] = 0\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nkeys = r['k'].values[:, None]\nkeys[0, 0] = 'x'\na.merge(r, on='k', how='left')",
             "x = a.merge(b, on='k', validate='one_to_many')\nc.merge(x, on='k', how='left')",
             // Unique `d` on both sides does not make the matches on `k` unique.
             "r = b.drop_duplicates('d').merge(c.drop_duplicates('d'), on='k', suffixes=('', '_c'))\na.merge(r, on=['k', 'd'], how='left')",

@@ -720,12 +720,23 @@ impl<'ast> DisturbanceFinder<'_, '_, '_, 'ast> {
         }
     }
 
-    /// Whether `expr` is the array behind one column of a tracked pandas frame. It is often
-    /// writable: `.array` always is, and `.values` and `.to_numpy()` are for string columns.
+    /// Whether `expr` is the array behind one column of a tracked pandas frame, or a view of it.
+    /// It is often writable: `.array` always is, and `.values` and `.to_numpy()` are for string
+    /// columns.
     fn is_column_array(&self, expr: &ast::Expr) -> bool {
         let column = match expr {
             ast::Expr::Attribute(attr) if matches!(attr.attr.as_str(), "array" | "values") => {
                 &attr.value
+            }
+            ast::Expr::Attribute(attr) if NUMPY_VIEWS.contains(&attr.attr.as_str()) => {
+                return self.is_column_array(&attr.value);
+            }
+            ast::Expr::Subscript(subscript) => {
+                // One element or a filtered copy is not a view.
+                let slice = subscript.slice.as_ref();
+                return !slice.is_compare_expr()
+                    && self.is_column_array(&subscript.value)
+                    && !self.facts.is_scalar(slice);
             }
             ast::Expr::Call(call) => match call.func.as_ref() {
                 ast::Expr::Attribute(attr) if attr.attr.as_str() == "to_numpy" => &attr.value,
@@ -781,7 +792,9 @@ impl<'ast> DisturbanceFinder<'_, '_, '_, 'ast> {
                     };
                     self.record(kind, at);
                 } else {
-                    self.visit_in(base, None);
+                    // `df["k"].to_numpy()[0] = 1` writes into `df`.
+                    let is_shared = self.is_column_array(base);
+                    self.visit_in(base, is_shared.then_some(DisturbanceKind::Mutated));
                 }
             }
         }
@@ -811,6 +824,11 @@ impl<'ast> DisturbanceFinder<'_, '_, '_, 'ast> {
                         || call.arguments.find_keyword("inplace").is_some()) =>
             {
                 self.visit_target(&attr.value, call.start());
+            }
+            ast::Expr::Attribute(attr) if self.is_column_array(&attr.value) => {
+                let method = attr.attr.as_str();
+                let effect = ObjectLibrary::Numpy.method_effect(method, &call.arguments);
+                self.visit_in(&attr.value, effect);
             }
             ast::Expr::Attribute(attr) => self.visit_in(&attr.value, None),
             callee => self.visit_expr(callee),
@@ -962,9 +980,9 @@ impl<'ast> Visitor<'ast> for DisturbanceFinder<'_, '_, '_, 'ast> {
                 );
             }
             ast::Expr::Subscript(subscript) => {
-                // `(df, other)[0]` is `df` itself, and a slice of a column array is a view.
-                let is_read = self.is_tracked(&subscript.value)
-                    || (self.is_column_array(&subscript.value) && !subscript.slice.is_slice_expr());
+                // `(df, other)[0]` is `df` itself.
+                let is_read =
+                    self.is_tracked(&subscript.value) || self.is_column_array(&subscript.value);
                 let context = (!is_read).then_some(DisturbanceKind::Aliased);
                 self.visit_in(&subscript.value, context);
                 self.visit_in(&subscript.slice, None);
