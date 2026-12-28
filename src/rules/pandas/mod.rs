@@ -54,6 +54,7 @@ pub mod groupby_loop_collects;
 pub mod groupby_then_reset_index;
 pub mod in_column;
 pub mod index_loop;
+pub mod index_plus_offset;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
@@ -133,6 +134,7 @@ pub const RULES: &[&RuleMeta] = &[
     &groupby_then_reset_index::RULE,
     &in_column::RULE,
     &index_loop::RULE,
+    &index_plus_offset::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -165,6 +167,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             concat_in_loop::check(checker, stmt);
             deprecated_in_pandas_3::check_option(checker, stmt);
             frame_growth_in_loop::check(checker, stmt);
+            index_plus_offset::check(checker, stmt);
         }
         Stmt::For(statement) => {
             column_loop::check(checker, Loop::For(statement));

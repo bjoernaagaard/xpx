@@ -3170,3 +3170,63 @@ fn index_loop_leaves_test_files_alone() {
         assert_eq!(result.diagnostics.len(), count, "{path}");
     }
 }
+
+#[test]
+fn index_plus_offset() {
+    let rule = "index-plus-offset";
+    let bound = "ts = load()\n";
+    for (before, after) in [
+        (
+            "ts.index = ts.index + pd.Timedelta(hours=6)",
+            "ts = ts.shift(freq=pd.Timedelta(hours=6))",
+        ),
+        (
+            "ts.index += timedelta(days=1)",
+            "ts = ts.shift(freq=timedelta(days=1))",
+        ),
+        (
+            "ts.index += pd.offsets.MonthEnd() * 2",
+            "ts = ts.shift(freq=pd.offsets.MonthEnd() * 2)",
+        ),
+        (
+            "ts.index = ts.index + (\n    pd.DateOffset(months=1)\n)",
+            "ts = ts.shift(freq=(\n    pd.DateOffset(months=1)\n))",
+        ),
+        (
+            "import datetime as dt\nts.index += dt.timedelta(days=1)",
+            "import datetime as dt\nts = ts.shift(freq=dt.timedelta(days=1))",
+        ),
+    ] {
+        assert_fix(
+            rule,
+            &format!("{bound}{before}"),
+            &format!("{bound}{after}"),
+            "Write ts = ts.shift(freq=",
+        );
+    }
+    assert_fix(
+        rule,
+        "def f(ts):\n    ts.index += timedelta(days=1)",
+        "def f(ts):\n    ts = ts.shift(freq=timedelta(days=1))",
+        "shift(freq=)",
+    );
+    for line in [
+        // The assignment would make `ts` a local variable.
+        "ts = load()\ndef f():\n    ts.index += timedelta(days=1)",
+        "ts = load()\nts.index += timedelta(  # one day\n    days=1)",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "other.index = ts.index + timedelta(days=1)",
+        "ts.index = ts.index - timedelta(days=1)",
+        "ts.index -= timedelta(days=1)",
+        "ts.index += 1",
+        "ts.index = ts.index + offset",
+        "ts.columns += timedelta(days=1)",
+        "self.ts.index += timedelta(days=1)",
+        "a = ts.index = ts.index + timedelta(days=1)",
+    ] {
+        assert_clean(rule, line);
+    }
+}
