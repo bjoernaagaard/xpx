@@ -7,12 +7,14 @@ mod predict_and_predict_interval;
 mod predict_function_returns_labels;
 mod prefit_estimator_not_fitted;
 mod quantile_estimator_loss;
+mod refit_per_confidence_level;
 use ruff_python_ast::{AnyNodeRef, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &refit_per_confidence_level::RULE,
     &quantile_estimator_loss::RULE,
     &prefit_estimator_not_fitted::RULE,
     &predict_function_returns_labels::RULE,
@@ -56,6 +58,10 @@ fn check_migrations<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
 }
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.in_loop() && checker.is_rule_enabled(&refit_per_confidence_level::RULE) {
+        refit_per_confidence_level::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&quantile_estimator_loss::RULE)
         && matches!(
             member(checker, &call.func),

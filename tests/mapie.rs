@@ -200,3 +200,22 @@ CQR(LGBMRegressor(objective='quantile'))
     );
     assert_eq!(fixed.matches(r#"loss="quantile""#).count(), 2);
 }
+#[test]
+fn batch_literal_confidence_loop() {
+    let fixed = verify(
+        "refit-per-confidence-level",
+        "from mapie.regression import CrossConformalRegressor as Cross
+intervals = {}
+for level in (0.8, 0.9, 0.95):
+    cross = Cross(model, confidence_level=level, cv=5, random_state=0)
+    cross.fit_conformalize(X_train, y_train)
+    intervals[level] = cross.predict_interval(X_test)[1][:, :, 0]
+built = {v: Cross(model, confidence_level=v) for v in levels}
+other = (Cross(model, confidence_level=q) for q in values)
+",
+        &[4, 7, 8],
+    );
+    assert!(fixed.contains("levels = [0.8, 0.9, 0.95]"));
+    assert!(fixed.contains("confidence_level=levels"));
+    assert!(fixed.contains("intervals[level] = y_pis[:, :, level_index]"));
+}
