@@ -65,3 +65,32 @@ cm_good_train = report.metrics.confusion_matrix(data_source=\"train\")
     assert!(after.syntax_error.is_none());
     assert!(after.diagnostics.is_empty());
 }
+
+#[test]
+fn deprecated_data_analyze_replaces_with_safe_fix() {
+    let source = "\
+import skore
+
+summary = report.data.analyze()
+summary_args = report.data.analyze(data_source=\"test\")
+good = report.data.summarize()
+other = report.analyze()
+";
+    let rule_set = skore_rule("skore/deprecated-data-analyze");
+    let res = xpx::check_source(source, Path::new("reports.py"), &rule_set);
+    assert!(res.syntax_error.is_none());
+    let lines: Vec<usize> = res
+        .diagnostics
+        .iter()
+        .map(|d| d.location.line.get())
+        .collect();
+    assert_eq!(lines, vec![3, 4]);
+
+    let (fixed, applied) = apply_fixes(source, &res.diagnostics, false);
+    assert_eq!(applied, 2);
+    assert!(fixed.contains("summary = report.data.summarize()"));
+    assert!(fixed.contains("summary_args = report.data.summarize(data_source=\"test\")"));
+    let after = xpx::check_source(&fixed, Path::new("reports.py"), &rule_set);
+    assert!(after.syntax_error.is_none());
+    assert!(after.diagnostics.is_empty());
+}

@@ -1,5 +1,6 @@
 pub mod comparison_report_too_few;
 pub mod confusion_matrix_data_source_both;
+pub mod deprecated_data_analyze;
 
 use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -9,6 +10,7 @@ use crate::registry::{FixSafety, RuleMeta};
 pub const RULES: &[&RuleMeta] = &[
     &comparison_report_too_few::RULE,
     &confusion_matrix_data_source_both::RULE,
+    &deprecated_data_analyze::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -30,10 +32,12 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     }
 
-    if let Expr::Attribute(attr) = call.func.as_ref()
-        && attr.attr.as_str() == "confusion_matrix"
-    {
-        confusion_matrix_data_source_both::check(checker, call);
+    if let Expr::Attribute(attr) = call.func.as_ref() {
+        match attr.attr.as_str() {
+            "confusion_matrix" => confusion_matrix_data_source_both::check(checker, call),
+            "analyze" => deprecated_data_analyze::check(checker, call, attr),
+            _ => {}
+        }
     }
 }
 
