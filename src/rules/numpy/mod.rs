@@ -49,6 +49,7 @@ pub mod recurrence_loop;
 pub mod reduce_last;
 pub mod result_discarded;
 pub mod result_is_none;
+pub mod rng_in_loop;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -111,6 +112,7 @@ pub const RULES: &[&RuleMeta] = &[
     &reduce_last::RULE,
     &result_discarded::RULE,
     &result_is_none::RULE,
+    &rng_in_loop::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -362,6 +364,9 @@ fn check_numeric_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     ) && checker.is_rule_enabled(&result_is_none::RULE)
     {
         result_is_none::check(checker, call, name);
+    }
+    if name == "default_rng" && checker.in_loop() && checker.is_rule_enabled(&rng_in_loop::RULE) {
+        rng_in_loop::check(checker, call);
     }
     if name == "log" && checker.is_rule_enabled(&log_of_det::RULE) {
         log_of_det::check(checker, call);

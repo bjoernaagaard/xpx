@@ -1388,3 +1388,18 @@ fn result_is_none() {
     assert_eq!(diagnostics.len(), 2);
     assert!(diagnostics.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn rng_in_loop() {
+    let rule = "rng-in-loop";
+    rewrite(
+        rule,
+        "noise = [np.random.default_rng().normal() for _ in range(n)]",
+        "rng = np.random.default_rng()\nnoise = rng.normal(size=n)",
+    );
+    let diagnostics = check(
+        rule,
+        "import numpy as xp\nfor v in xp.random.default_rng().random(3):\n    while xp.random.default_rng().random(): break\n    def nested(): return xp.random.default_rng()\n[xp.random.default_rng(i) for i in range(3)]",
+    );
+    assert_eq!(diagnostics.len(), 1);
+}
