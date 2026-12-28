@@ -310,7 +310,7 @@ fn derive_spec_fix_safety(spec: &SpecRule) -> FixSafety {
             Some("safe") => has_safe = true,
             Some("unsafe") => has_unsafe = true,
             Some(other) => panic!(
-                "unexpected fix_safety `{other}` in rules-pure.json for `{}`",
+                "unexpected fix_safety `{other}` in catalog for `{}`",
                 spec.full_id
             ),
             None => {}
@@ -331,7 +331,7 @@ fn parse_spec_severity(spec: &SpecRule) -> Severity {
         "info" => Severity::Info,
         "hint" => Severity::Hint,
         other => panic!(
-            "unexpected severity `{other}` in rules-pure.json for `{}`",
+            "unexpected severity `{other}` in catalog for `{}`",
             spec.full_id
         ),
     }

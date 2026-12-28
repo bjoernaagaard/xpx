@@ -2,7 +2,7 @@ pub mod boxcox_guerrero_without_season_length;
 pub mod indptr_missing_zero;
 pub mod local_robust_invalid_scale;
 
-use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Number, Stmt, UnaryOp};
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Number, Stmt, UnaryOp};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -50,15 +50,13 @@ pub(crate) fn coreforecast_callable<'a>(checker: &Checker<'a>, func: &'a Expr) -
     }
 }
 
-pub(crate) fn has_unpacking(arguments: &Arguments) -> bool {
-    arguments.args.iter().any(Expr::is_starred_expr)
-        || arguments.keywords.iter().any(|kw| kw.arg.is_none())
-}
-
 pub(crate) fn is_nonpositive_int_literal(expr: &Expr) -> bool {
     match expr {
         Expr::NumberLiteral(num) => matches!(&num.value, Number::Int(v) if v.as_i64() == Some(0)),
-        Expr::UnaryOp(unary) if matches!(unary.op, UnaryOp::USub) => true,
+        Expr::UnaryOp(unary) if matches!(unary.op, UnaryOp::USub) => matches!(
+            unary.operand.as_ref(),
+            Expr::NumberLiteral(num) if matches!(&num.value, Number::Int(_))
+        ),
         _ => false,
     }
 }

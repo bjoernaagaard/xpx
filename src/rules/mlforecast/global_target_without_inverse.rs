@@ -6,7 +6,7 @@ use crate::checker::Checker;
 use crate::edits::{ImportTarget, resolve_or_import};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::{append_keyword, set_keyword};
-use crate::rules::coreforecast::has_unpacking;
+use crate::rules::linearmodels::has_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "mlforecast/global-target-without-inverse",
@@ -98,23 +98,20 @@ fn build_known_inverse_fix(
     func_expr: &Expr,
 ) -> Option<Fix> {
     let (module, inv_name) = known_inverse(checker, func_expr)?;
-    let (inv_expr, import_edit) = match func_expr {
-        Expr::Attribute(attr) => (format!("{}.{inv_name}", checker.slice(&*attr.value)), None),
-        Expr::Name(_) => {
-            let alias = if module == "numpy" { "np" } else { "math" };
-            let (resolved, edit) = resolve_or_import(
-                checker,
-                ImportTarget::ModuleMember {
-                    module,
-                    alias,
-                    member: inv_name,
-                },
-                ft_call.start(),
-            )?;
-            (resolved.into_owned(), edit)
-        }
+    let target = match func_expr {
+        Expr::Attribute(_) => ImportTarget::ModuleMember {
+            module,
+            alias: if module == "numpy" { "np" } else { "math" },
+            member: inv_name,
+        },
+        Expr::Name(_) => ImportTarget::Member {
+            module,
+            member: inv_name,
+        },
         _ => return None,
     };
+    let (resolved, import_edit) = resolve_or_import(checker, target, ft_call.start())?;
+    let inv_expr = resolved.into_owned();
 
     let arg_edit = if ft_call.arguments.find_keyword("inverse_func").is_some() {
         set_keyword(checker, &ft_call.arguments, "inverse_func", &inv_expr)?

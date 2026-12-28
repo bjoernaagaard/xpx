@@ -9,7 +9,7 @@ fn check(source: &str) -> xpx::FileCheckResult {
 }
 
 #[test]
-fn mintrace_without_insample_checks_chained_assigned_and_negatives() {
+fn mintrace_without_insample_checks_chained_adjacent_and_negatives() {
     let source = "\
 from hierarchicalforecast.core import HierarchicalReconciliation
 from hierarchicalforecast.methods import BottomUp, MinTrace
@@ -17,14 +17,18 @@ from hierarchicalforecast.methods import BottomUp, MinTrace
 def run(base, summing, tags, fitted, opts):
     hrec = HierarchicalReconciliation(reconcilers=[MinTrace(method=\"mint_shrink\")])
     bad1 = hrec.reconcile(base, tags, summing)
-    bad2 = hrec.reconcile(Y_hat_df=base, S_df=summing, tags=tags, Y_df=None)
+    hrec2 = HierarchicalReconciliation(reconcilers=[MinTrace(method=\"mint_shrink\")])
+    bad2 = hrec2.reconcile(Y_hat_df=base, S_df=summing, tags=tags, Y_df=None)
     bad3 = HierarchicalReconciliation([MinTrace(\"mint_shrink\")]).reconcile(base, tags, summing)
+    hrec_mut = HierarchicalReconciliation(reconcilers=[MinTrace(method=\"mint_shrink\")])
+    hrec_mut.reconcilers = [BottomUp()]
+    ok_mutated = hrec_mut.reconcile(base, tags, summing)
     ok_ydf = hrec.reconcile(Y_hat_df=base, S_df=summing, tags=tags, Y_df=fitted)
     ok_pos = hrec.reconcile(base, tags, summing, fitted)
     ok_unpack = hrec.reconcile(base, tags, summing, **opts)
     ok_temporal = hrec.reconcile(base, tags, summing, temporal=True)
     ok_bottom = HierarchicalReconciliation(reconcilers=[BottomUp()]).reconcile(base, tags, summing)
-    return bad1, bad2, bad3, ok_ydf, ok_pos, ok_unpack, ok_temporal, ok_bottom
+    return bad1, bad2, bad3, ok_mutated, ok_ydf, ok_pos, ok_unpack, ok_temporal, ok_bottom
 
 def shadowed(HierarchicalReconciliation, MinTrace, base, tags, summing):
     hrec = HierarchicalReconciliation(reconcilers=[MinTrace(method=\"mint_shrink\")])
@@ -37,7 +41,7 @@ def shadowed(HierarchicalReconciliation, MinTrace, base, tags, summing):
         .iter()
         .map(|d| d.location.line.get())
         .collect();
-    assert_eq!(lines, vec![6, 7, 8]);
+    assert_eq!(lines, vec![6, 8, 9]);
     assert!(
         res.diagnostics
             .iter()

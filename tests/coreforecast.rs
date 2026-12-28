@@ -21,6 +21,8 @@ ok1 = LocalBoxCoxScaler(method=\"guerrero\", season_length=24)
 ok2 = LocalBoxCoxScaler(\"guerrero\", 12)
 ok3 = LocalBoxCoxScaler(method=\"loglik\")
 ok4 = LocalBoxCoxScaler(\"guerrero\", **opts)
+ok_dyn = LocalBoxCoxScaler(\"guerrero\", season_length=-n)
+ok_double_neg = LocalBoxCoxScaler(\"guerrero\", season_length=-(-7))
 
 def shadowed(LocalBoxCoxScaler):
     return LocalBoxCoxScaler(method=\"guerrero\")
@@ -41,15 +43,17 @@ def shadowed(LocalBoxCoxScaler):
 }
 
 #[test]
-fn indptr_missing_zero_handles_lists_tuples_shadowing_and_unsafe_fix() {
+fn indptr_missing_zero_handles_lists_tuples_parens_hex_shadowing_and_fix() {
     let source = "\
 import numpy as np
 from coreforecast.grouped_array import GroupedArray
 
 a = GroupedArray(vals, np.array([3, 10]))
 b = GroupedArray(vals, indptr=np.array((5, 12)))
+c = GroupedArray(vals, np.array([(3), 10]))
 ok1 = GroupedArray(vals, np.array([0, 3, 10]))
 ok2 = GroupedArray(vals, np.array([-1, 3]))
+ok_hex = GroupedArray(vals, np.array([0x10, 20]))
 
 def shadowed(np, GroupedArray):
     return GroupedArray(vals, np.array([3, 10]))
@@ -61,16 +65,17 @@ def shadowed(np, GroupedArray):
         .iter()
         .map(|d| d.location.line.get())
         .collect();
-    assert_eq!(lines, vec![4, 5]);
+    assert_eq!(lines, vec![4, 5, 6]);
 
     let (safe_out, safe_count) = apply_fixes(source, &res.diagnostics, false);
     assert_eq!(safe_count, 0);
     assert_eq!(safe_out, source);
 
     let (fixed, count) = apply_fixes(source, &res.diagnostics, true);
-    assert_eq!(count, 2);
-    assert!(fixed.contains("np.array([0, 3, 10])"));
-    assert!(fixed.contains("np.array((0, 5, 12))"));
+    assert_eq!(count, 3);
+    assert!(fixed.contains("a = GroupedArray(vals, np.array([0, 3, 10]))"));
+    assert!(fixed.contains("b = GroupedArray(vals, indptr=np.array((0, 5, 12)))"));
+    assert!(fixed.contains("c = GroupedArray(vals, np.array([0, (3), 10]))"));
     assert!(check(&fixed).diagnostics.is_empty());
 }
 
@@ -97,7 +102,7 @@ other = MlScaler(scale=\"std\")
 
     let (fixed, count) = apply_fixes(source, &res.diagnostics, true);
     assert_eq!(count, 2);
-    assert!(fixed.contains("CfScaler(scale=\"iqr\")"));
-    assert!(fixed.contains("CfScaler(\"iqr\")"));
+    assert!(fixed.contains("a = CfScaler(scale=\"iqr\")"));
+    assert!(fixed.contains("b = CfScaler(\"iqr\")"));
     assert!(check(&fixed).diagnostics.is_empty());
 }

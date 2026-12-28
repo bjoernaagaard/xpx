@@ -1300,3 +1300,55 @@ def webel_step(mstl_window: int, muller_alpha: float) -> Literal["webbing", "dis
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_exits_2_when_explicitly_selecting_deferred_typed_rule_or_pack() {
+    let bin = env!("CARGO_BIN_EXE_xpx");
+    let tmp = std::env::temp_dir().join(format!("xpx_typed_select_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create temp dir");
+    let py_file = tmp.join("a.py");
+    fs::write(&py_file, "x = 1\n").expect("write py");
+
+    for selector in [
+        "statsforecast",
+        "statsforecast/fitted-values-without-fitted",
+        "compare-f-test-robust-covariance",
+    ] {
+        let out = Command::new(bin)
+            .args(["check", "--no-config", "--select", selector])
+            .arg(&py_file)
+            .output()
+            .expect("run xpx check");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for `--select {selector}`, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if cfg!(feature = "typed") {
+            assert!(
+                stderr.contains("queued for Phase 2"),
+                "unexpected typed stderr for `{selector}`: {stderr}"
+            );
+        } else {
+            assert!(
+                stderr.contains(
+                    "requires the typed build (build with --features typed or install xpx[typed])"
+                ),
+                "unexpected pure stderr for `{selector}`: {stderr}"
+            );
+        }
+    }
+
+    // Default check still succeeds cleanly on pure code.
+    let ok = Command::new(bin)
+        .args(["check", "--no-config"])
+        .arg(&py_file)
+        .output()
+        .expect("run default xpx check");
+    assert_eq!(ok.status.code(), Some(0));
+
+    let _ = fs::remove_dir_all(&tmp);
+}

@@ -19,6 +19,8 @@ c = future_exog_to_historic(df, \"D\", [\"temp\"], -3)
 ok1 = future_exog_to_historic(df, freq=\"D\", features=[\"temp\"], h=7)
 ok2 = future_exog_to_historic(df, \"D\", [\"temp\"], 7)
 ok3 = future_exog_to_historic(df, **opts)
+ok_dyn = future_exog_to_historic(df, freq=\"D\", features=[\"temp\"], h=-n)
+ok_double = future_exog_to_historic(df, freq=\"D\", features=[\"temp\"], h=-(-7))
 
 def shadowed(future_exog_to_historic):
     return future_exog_to_historic(df, freq=\"D\", features=[\"temp\"])
@@ -34,8 +36,13 @@ def shadowed(future_exog_to_historic):
 
     let (fixed, count) = apply_fixes(source, &res.diagnostics, true);
     assert_eq!(count, 3);
-    assert!(fixed.contains("future_exog_to_historic(df, freq=\"D\", features=[\"temp\"], h=1)"));
-    assert!(fixed.contains("future_exog_to_historic(df, \"D\", [\"temp\"], 1)"));
+    assert!(
+        fixed.contains("a = future_exog_to_historic(df, freq=\"D\", features=[\"temp\"], h=1)")
+    );
+    assert!(
+        fixed.contains("b = future_exog_to_historic(df, freq=\"D\", features=[\"temp\"], h=1)")
+    );
+    assert!(fixed.contains("c = future_exog_to_historic(df, \"D\", [\"temp\"], 1)"));
     assert!(check(&fixed).diagnostics.is_empty());
 }
 

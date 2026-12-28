@@ -1,9 +1,11 @@
 use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::token::parenthesized_range;
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::linearmodels::has_unpacking;
 use crate::rules::statsmodels::StatsmodelsCallee;
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -46,27 +48,37 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, callee: StatsmodelsCall
 
     if is_simple_log {
         let inner = &log_call.arguments.args[0];
-        let unparenthesized_gen =
-            matches!(inner, Expr::Generator(gen_expr) if !gen_expr.parenthesized);
-        if unparenthesized_gen
-            || checker
-                .indexer()
-                .comment_ranges()
-                .intersects(log_call.range())
+        if checker
+            .indexer()
+            .comment_ranges()
+            .intersects(log_call.range())
         {
             checker.report(&RULE, log_call.range(), message);
         } else {
-            let fix = Fix::unsafe_edit(Edit::range_replacement(
-                checker.slice(inner).to_string(),
-                log_call.range(),
-            ));
+            let replacement = if let Some(paren_range) =
+                parenthesized_range(inner.into(), (&log_call.arguments).into(), checker.tokens())
+            {
+                checker.slice(paren_range).to_string()
+            } else if matches!(
+                inner,
+                Expr::Generator(_) | Expr::Named(_) | Expr::Yield(_) | Expr::YieldFrom(_)
+            ) {
+                format!("({})", checker.slice(inner))
+            } else {
+                checker.slice(inner).to_string()
+            };
+            let fix = Fix::unsafe_edit(Edit::range_replacement(replacement, log_call.range()));
             checker.report_with_fix(&RULE, log_call.range(), message, fix);
         }
         return;
     }
 
+    let positional_offset =
+        callee == StatsmodelsCallee::Function("GLM") && call.arguments.args.len() >= 4;
     if let Some(kw) = exposure_kw
         && let Some(arg_id) = &kw.arg
+        && !positional_offset
+        && !has_unpacking(&call.arguments)
         && call.arguments.find_keyword("offset").is_none()
     {
         let fix = Fix::unsafe_edit(Edit::range_replacement(

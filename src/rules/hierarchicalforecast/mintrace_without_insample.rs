@@ -1,10 +1,11 @@
-use ruff_python_ast::{Expr, ExprCall};
+use ruff_python_ast::traversal::{EnclosingSuite, suite};
+use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::coreforecast::has_unpacking;
 use crate::rules::hierarchicalforecast::hf_callable;
+use crate::rules::linearmodels::has_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "hierarchicalforecast/mintrace-without-insample",
@@ -36,7 +37,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
     }
 
     let is_shrinkage = is_shrinkage_reconciler(checker, receiver)
-        || checker.all_assignments_match(receiver, |rhs| is_shrinkage_reconciler(checker, rhs));
+        || is_adjacent_shrinkage_reconciler(checker, receiver);
     if !is_shrinkage {
         return;
     }
@@ -46,6 +47,38 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
         call.range(),
         "This MinTrace method needs in-sample residuals to estimate forecast error covariance. Pass Y_df with the observed targets and the fitted values of the base models.",
     );
+}
+
+fn is_adjacent_shrinkage_reconciler<'a>(checker: &Checker<'a>, receiver: &'a Expr) -> bool {
+    let Expr::Name(name) = receiver else {
+        return false;
+    };
+    let semantic = checker.semantic();
+    if semantic.current_expressions().any(Expr::is_lambda_expr) {
+        return false;
+    }
+    let stmt = semantic.current_statement();
+    let enclosing = match semantic.current_statement_parent() {
+        Some(parent) => suite(stmt, parent),
+        None => EnclosingSuite::new(checker.module_body(), stmt.into()),
+    };
+    let Some(prev) = enclosing.and_then(|s| s.previous_sibling()) else {
+        return false;
+    };
+    match prev {
+        Stmt::Assign(assign)
+            if assign.targets.len() == 1
+                && matches!(&assign.targets[0], Expr::Name(target) if target.id == name.id) =>
+        {
+            is_shrinkage_reconciler(checker, &assign.value)
+        }
+        Stmt::AnnAssign(ann) if matches!(ann.target.as_ref(), Expr::Name(target) if target.id == name.id) => {
+            ann.value
+                .as_deref()
+                .is_some_and(|val| is_shrinkage_reconciler(checker, val))
+        }
+        _ => false,
+    }
 }
 
 fn is_shrinkage_reconciler<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {

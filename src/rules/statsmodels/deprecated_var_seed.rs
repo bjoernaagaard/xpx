@@ -4,7 +4,7 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::coreforecast::has_unpacking;
+use crate::rules::linearmodels::has_unpacking;
 use crate::rules::statsmodels::{StatsmodelsCallee, statsmodels_callee};
 
 pub static RULE: RuleMeta = RuleMeta {

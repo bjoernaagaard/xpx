@@ -81,15 +81,15 @@ pub struct CheckArgs {
     #[arg(long, conflicts_with = "fail_on")]
     pub exit_zero: bool,
 
-    /// Path to a Python interpreter or environment (defaults to configured `python` or auto-discovery)
+    /// Path to a Python interpreter or environment (reserved for type-aware rules; defaults to configured `python`)
     #[arg(long, value_name = "PATH")]
     pub python: Option<PathBuf>,
 
-    /// Target Python version as `major.minor` (e.g. `3.12`; defaults to configured `python-version`)
+    /// Target Python version as `major.minor` (e.g. `3.12`; reserved for type-aware rules, defaults to configured `python-version`)
     #[arg(long, value_name = "VER", value_parser = parse_python_version)]
     pub python_version: Option<PythonVersion>,
 
-    /// Control type-aware analysis (`auto` or `off`)
+    /// Control type-aware rule execution (`auto` or `off`)
     #[arg(long, value_enum, default_value_t = TypeCheckMode::Auto)]
     pub type_check: TypeCheckMode,
 

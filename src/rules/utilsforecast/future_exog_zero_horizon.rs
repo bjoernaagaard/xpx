@@ -5,7 +5,8 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::{append_keyword, set_keyword};
-use crate::rules::coreforecast::{has_unpacking, is_nonpositive_int_literal};
+use crate::rules::coreforecast::is_nonpositive_int_literal;
+use crate::rules::linearmodels::has_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "utilsforecast/future-exog-zero-horizon",

@@ -199,7 +199,8 @@ fn matching_close_paren(s: &str, open_idx: usize) -> Option<usize> {
 }
 
 fn parse_nonneg_int(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
         return None;
     }
     Some(s.parse::<u64>().unwrap_or(u64::MAX))
