@@ -1672,3 +1672,28 @@ def other(Embed):
     );
     assert!(fixed(rule, source).contains("embedding = Embed(random_state=0).fit_transform(X)"));
 }
+
+#[test]
+fn scoring_names_preserve_quotes_and_leave_templates_and_custom_names_alone() {
+    let source = r#"
+from sklearn.model_selection import cross_val_score, cross_validate
+from sklearn.metrics import get_scorer
+from skopt import BayesSearchCV
+scores = cross_val_score(model, X, y, scoring="mean_squared_error")
+cross_validate(model, X, scoring=('f1_score', 'brier_score_loss', 'auc', 'neg_log_loss'))
+cross_validate(model, X, scoring=[r'bad', f'{name}', 'x%s', '{name}', 'roc_auc_ovr_weighted'])
+get_scorer('accuracy_score')
+BayesSearchCV(model, params, scoring='root_mean_squared_log_error')
+def other(cross_validate):
+    cross_validate(model, X, scoring='unknown')
+"#;
+    let rule = "unknown-scoring-name";
+    let out = fixed(rule, source);
+    assert!(
+        out.contains(r#"scores = cross_val_score(model, X, y, scoring="neg_mean_squared_error")"#)
+    );
+    assert!(out.contains("('f1', 'neg_brier_score', 'auc', 'neg_log_loss')"));
+    assert!(out.contains("get_scorer('accuracy')"));
+    assert!(out.contains("scoring='neg_root_mean_squared_log_error'"));
+    assert_eq!(marked(rule, &out), ["'auc'"]);
+}

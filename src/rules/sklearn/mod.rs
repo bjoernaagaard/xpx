@@ -39,6 +39,7 @@ mod score_on_training_rows;
 mod stateful_function_transformer;
 mod transformed_target_pair;
 mod tsne_exact;
+mod unknown_scoring_name;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::token::parenthesized_range;
@@ -95,6 +96,7 @@ pub const RULES: &[&RuleMeta] = &[
     &stateful_function_transformer::RULE,
     &transformed_target_pair::RULE,
     &tsne_exact::RULE,
+    &unknown_scoring_name::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -312,6 +314,10 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 }
 
 fn check_metrics<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&unknown_scoring_name::RULE) {
+        unknown_scoring_name::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&score_on_training_rows::RULE) {
         score_on_training_rows::check(checker, call);
     }
