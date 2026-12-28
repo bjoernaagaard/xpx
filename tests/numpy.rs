@@ -1111,3 +1111,30 @@ map(np.sqrt,[x,y])",
     assert_eq!(ds.len(), 4);
     assert!(ds.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn percentile_of_fraction() {
+    let rule = "percentile-of-fraction";
+    rewrite(
+        rule,
+        "upper = np.percentile(x, 0.95)",
+        "upper = np.quantile(x, 0.95)",
+    );
+    rewrite(
+        rule,
+        "np.nanpercentile(x, (.10,.90))",
+        "np.nanquantile(x, (.10,.90))",
+    );
+    assert!(
+        check(
+            rule,
+            "import numpy as np
+np.percentile(x,[0.25,99])
+np.percentile(x,[0.25,v])
+np.percentile(x,0.0)
+np.percentile(x,0.5,axis=1)
+np.percentile(x,1e-1)"
+        )
+        .is_empty()
+    );
+}
