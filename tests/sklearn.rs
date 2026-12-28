@@ -595,3 +595,26 @@ q4 = np.sum((yt == k) | (yp == k)) / n
         ]
     );
 }
+
+#[test]
+fn standardization_requires_a_std_call_and_a_matching_scale() {
+    let source = "
+import sklearn
+import numpy as np
+def scale_x(x):
+    mean = np.mean(x, axis=0)
+    scale = np.std(x, axis=0)
+    scale = np.where(scale > 1e-12, scale, 1.0)
+    other = np.where(scale > 0, scale, 1)
+    return (x - mean) / np.where(scale > tol, scale, 1)
+def separate(x):
+    return (x - mean) / np.where(scale > tol, scale, 1)
+";
+    assert_eq!(
+        marked("manual-standardization", source),
+        [
+            "scale = np.where(scale > 1e-12, scale, 1.0)",
+            "(x - mean) / np.where(scale > tol, scale, 1)"
+        ]
+    );
+}

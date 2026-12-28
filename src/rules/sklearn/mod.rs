@@ -16,6 +16,7 @@ mod manual_bootstrap_loop;
 mod manual_cv_loop;
 mod manual_importance_loop;
 mod manual_precision;
+mod manual_standardization;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -41,6 +42,7 @@ pub const RULES: &[&RuleMeta] = &[
     &manual_cv_loop::RULE,
     &manual_importance_loop::RULE,
     &manual_precision::RULE,
+    &manual_standardization::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -114,6 +116,10 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&manual_standardization::RULE) {
+        manual_standardization::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&manual_accuracy::RULE) {
         manual_accuracy::check(checker, call);
     }
