@@ -1,9 +1,9 @@
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::path::Path;
 use std::sync::Arc;
 
-use ruff_diagnostics::{Applicability, Edit, Fix};
+use ruff_diagnostics::{Applicability, Edit, Fix, IsolationLevel};
 use ruff_python_ast::helpers::any_over_body;
 use ruff_python_ast::token::Tokens;
 use ruff_python_ast::visitor::{self, Visitor};
@@ -18,7 +18,7 @@ use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::config::{CollectedReferences, Config};
-use crate::diagnostic::Diagnostic;
+use crate::diagnostic::{Diagnostic, IMPORT_ALIAS_ISOLATION_GROUP};
 use crate::edits::{AliasRenames, TokenRenameIndex};
 use crate::registry::{Pack, PackSet, RuleMeta, RuleSet, Severity};
 use crate::rules;
@@ -43,7 +43,8 @@ pub struct Checker<'a> {
     externally_rebound: FxHashMap<ScopeId, FxHashSet<Cow<'a, str>>>,
     rename_index: OnceCell<TokenRenameIndex<'a>>,
     alias_renames: OnceCell<AliasRenames<'a>>,
-    pub(crate) module_private_renames: FxHashSet<&'a str>,
+    pub(crate) module_private_renames: FxHashMap<&'a str, TextRange>,
+    pub(crate) isolated_edits: RefCell<FxHashSet<Edit>>,
     eval_scope: Cell<Option<ScopeId>>,
     active_packs: PackSet,
     rule_set: &'a RuleSet,
@@ -112,7 +113,8 @@ impl<'a> Checker<'a> {
             externally_rebound: build.externally_rebound,
             rename_index: OnceCell::new(),
             alias_renames: OnceCell::new(),
-            module_private_renames: FxHashSet::default(),
+            module_private_renames: FxHashMap::default(),
+            isolated_edits: RefCell::default(),
             eval_scope: Cell::new(None),
             active_packs,
             rule_set,
@@ -128,6 +130,7 @@ impl<'a> Checker<'a> {
 
         rules::check_module(&mut checker, module);
         checker.visit_body(&module.body);
+        checker.isolate_import_fixes();
         if source.contains("xpx:") {
             let mut diagnostics = std::mem::take(&mut checker.diagnostics);
             let source_derived_name_active = checker.source_references.is_some();
@@ -147,6 +150,26 @@ impl<'a> Checker<'a> {
             return diagnostics;
         }
         checker.diagnostics
+    }
+
+    // A module-private rename can be reported before a conflicting import is requested.
+    // Match the exact Ruff edit once all fixes are known, including for rules whose
+    // import helper returns only an Edit.
+    fn isolate_import_fixes(&mut self) {
+        let isolated = self.isolated_edits.get_mut();
+        if isolated.is_empty() {
+            return;
+        }
+        for diagnostic in &mut self.diagnostics {
+            if let Some(fix) = &diagnostic.fix
+                && fix.edits().iter().any(|edit| isolated.contains(edit))
+            {
+                diagnostic.fix = diagnostic
+                    .fix
+                    .take()
+                    .map(|fix| fix.isolate(IsolationLevel::Group(IMPORT_ALIAS_ISOLATION_GROUP)));
+            }
+        }
     }
 
     #[must_use]

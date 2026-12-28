@@ -243,6 +243,7 @@ pub(crate) struct ImportEdit {
 }
 
 impl ImportEdit {
+    /// Both names require the same import or at most one needs an insertion.
     pub(crate) fn combine(self, other: Self) -> Self {
         Self {
             edit: self.edit.or(other.edit),
@@ -254,6 +255,21 @@ impl ImportEdit {
         }
     }
 
+    // Rules returning just an Edit can still isolate an insertion by its identity.
+    // Reuse has no edit to identify, so conservatively defer it in those callers.
+    pub(crate) fn into_edits<N>(self, checker: &Checker<'_>, name: N) -> Option<(N, Option<Edit>)> {
+        if self.isolation != IsolationLevel::NonOverlapping {
+            let edit = self.edit.as_ref()?;
+            let mut isolated = checker.isolated_edits.borrow_mut();
+            if !isolated.contains(edit) {
+                isolated.insert(edit.clone());
+            }
+        }
+        Some((name, self.edit))
+    }
+
+    // The CLI filters severity after Checker returns. If the rename is filtered,
+    // grouped uses still apply one per pass, up to MAX_FIX_ITERATIONS per run.
     pub(crate) fn reuse(checker: &Checker<'_>, head: &str) -> Self {
         let mut import = Self::default();
         if checker.alias_renames().reuses_alias(checker, head) {
@@ -279,9 +295,8 @@ pub fn resolve_or_import<'a>(
     target: ImportTarget<'a>,
     offset: TextSize,
 ) -> Option<(Cow<'a, str>, Option<Edit>)> {
-    // Callers unable to carry isolation must wait for the next fix pass.
     let (name, import) = resolve_import(checker, target, offset)?;
-    (import.isolation == IsolationLevel::NonOverlapping).then_some((name, import.edit))
+    import.into_edits(checker, name)
 }
 
 pub(crate) fn resolve_import<'a>(
@@ -731,7 +746,6 @@ fn insert_if_safe(
         || has_class_scope_name_collision(semantic, bound_name)
         || is_shadowed_by_unbound_binding(checker, bound_name, offset, exec_scope, None)
         || checker.externally_rebound(ScopeId::global(), bound_name)
-        || checker.module_private_renames.contains(bound_name)
     {
         return None;
     }
@@ -751,6 +765,15 @@ fn insert_if_safe(
         }
     }
     let edit = build_edit().filter(|edit| edit.start() <= offset)?;
+    // Isolate only a rename actually offered by the module rule. Safe-only runs
+    // and suppressed private names can still use the import.
+    if let Some(&range) = checker.module_private_renames.get(bound_name) {
+        checker
+            .isolated_edits
+            .borrow_mut()
+            .insert(Edit::range_replacement(bound_name.to_owned(), range));
+        isolation = IsolationLevel::Group(IMPORT_ALIAS_ISOLATION_GROUP);
+    }
     Some(ImportEdit {
         edit: Some(edit),
         isolation,
@@ -1794,6 +1817,53 @@ chart = plt.scatter(df[\"a\"], df[\"b\"])
     }
 
     #[test]
+    fn safe_numpy_insertion_survives_an_unsafe_alias_rename() {
+        use crate::config::Config;
+        use crate::{CheckOptions, FixOutput, check_source_with_options};
+        use std::path::Path;
+
+        let src = "import numpy as onp\nfrom sklearn.linear_model import LogisticRegression\nm = LogisticRegression(penalty=None)\n";
+        let mut options = CheckOptions {
+            config: Config::parse_xpx_toml(
+                "[library-versions]\nscikit-learn = '>=1.8'",
+                Path::new("."),
+                None,
+            )
+            .expect("valid version floor"),
+            rule_set: crate::registry::RuleSet::from_selectors(
+                &["sklearn".to_owned(), "numpy/numpy-import-alias".to_owned()],
+                &[],
+            )
+            .expect("valid selectors"),
+            fix_output: FixOutput::Diff,
+            ..CheckOptions::default()
+        };
+        for unsafe_fixes in [false, true] {
+            options.unsafe_fixes = unsafe_fixes;
+            let result = check_source_with_options(src, Path::new("example.py"), &options);
+            let fixed = result.diff.expect("expected a fix").fixed;
+            assert_eq!(fixed.matches("import numpy as np").count(), 1, "{fixed}");
+            assert!(fixed.contains("LogisticRegression(C=np.inf)"), "{fixed}");
+            assert_eq!(fixed.contains("import numpy as onp"), !unsafe_fixes);
+        }
+    }
+
+    #[test]
+    fn apply_condition_requires_a_live_numpy_import() {
+        for src in [
+            "import pandas as p\ndef f(df):\n    y = df['x'].map(lambda v: 1 if v > 0 else 0)\n    import numpy as np\n    return y\n",
+            "import pandas as p\nif flag: from numpy import where as w\ny = df['x'].map(lambda v: 1 if v > 0 else 0)\n",
+        ] {
+            let diags = check_rules(src, &["pandas/apply-condition", "python/import-alias"]);
+            let finding = diags
+                .iter()
+                .find(|d| d.rule.id == "pandas/apply-condition")
+                .expect("expected a finding");
+            assert!(finding.fix.is_none(), "{src}");
+        }
+    }
+
+    #[test]
     fn annotation_only_local_does_not_leave_a_stale_numpy_alias() {
         let src = "import pandas as pd\nimport math\ndef f(df):\n    ｎp: int\n    import numpy as num\n    return df['x'].map(math.sqrt)\n";
         let diags = check_rules(
@@ -1805,7 +1875,7 @@ chart = plt.scatter(df[\"a\"], df[\"b\"])
     }
 
     #[test]
-    fn only_fixable_private_names_block_imports() {
+    fn safe_imports_survive_ineligible_or_unsafe_private_renames() {
         for statement in [
             "if cond: _np = 1",
             "_np, b = 1, 2",

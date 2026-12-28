@@ -1959,8 +1959,7 @@ pub fn module_member(
     member: &str,
 ) -> Option<(String, Option<Edit>)> {
     let (name, import) = isolated_module_member(checker, module, alias, member)?;
-    (import.isolation == ruff_diagnostics::IsolationLevel::NonOverlapping)
-        .then_some((name, import.edit))
+    import.into_edits(checker, name)
 }
 
 /// How to write `module.member` at the current position, with the import edit that it needs.

@@ -52,9 +52,7 @@ pub fn check(checker: &mut Checker<'_>) {
         else {
             continue;
         };
-        let fix = if !matches!(stmt, Stmt::Assign(a) if a.targets.len() != 1)
-            && lex(public, Mode::Expression).next_token() == TokenKind::Identifier
-        {
+        let fix = if lex(public, Mode::Expression).next_token() == TokenKind::Identifier {
             super::rename_references(checker, name, range, public).map(|refs| {
                 Fix::unsafe_edits(Edit::range_replacement(public.to_owned(), range), refs)
             })
@@ -62,7 +60,7 @@ pub fn check(checker: &mut Checker<'_>) {
             None
         };
         if fix.is_some() {
-            checker.module_private_renames.insert(public);
+            checker.module_private_renames.insert(public, range);
         }
         let span = super::definition_range(checker, stmt.range(), decorators, range.start());
         checker.report_full(
