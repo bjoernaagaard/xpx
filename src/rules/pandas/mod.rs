@@ -86,6 +86,7 @@ pub mod pivot_table_default_mean;
 pub mod plot_kind_argument;
 pub mod positional_key_on_labels;
 pub mod query_string;
+pub mod range_mask;
 
 use std::path::{Component, Path};
 
@@ -199,6 +200,7 @@ pub const RULES: &[&RuleMeta] = &[
     &plot_kind_argument::RULE,
     &positional_key_on_labels::RULE,
     &query_string::RULE,
+    &range_mask::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -268,6 +270,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             day_frequency_with_time_zone::check(checker, expr);
             divide_by_shift::check(checker, binary);
             epoch_from_int_cast::check(checker, binary);
+            range_mask::check(checker, binary);
         }
         Expr::Compare(compare) => {
             compare_to_missing::check(checker, compare);

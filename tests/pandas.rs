@@ -5004,3 +5004,56 @@ fn query_string() {
         message,
     );
 }
+
+#[test]
+fn range_mask() {
+    let rule = "range-mask";
+    for (before, after) in [
+        (
+            r#"inside = (df["load"] >= 10) & (df["load"] <= 20)"#,
+            r#"inside = df["load"].between(10, 20)"#,
+        ),
+        (
+            "x = (df.a >= low) & (df.a < (yield))",
+            "x = df.a.between(low, (yield), inclusive=\"left\")",
+        ),
+        (
+            r#"df[(df["a"] > 1) & (df["a"] <= 2)]"#,
+            r#"df[df["a"].between(1, 2, inclusive="right")]"#,
+        ),
+        (
+            r#"(df["a"] > 1) & (df["a"] < 2) & other"#,
+            r#"df["a"].between(1, 2, inclusive="neither") & other"#,
+        ),
+    ] {
+        let (before, after) = if before.contains("yield") {
+            (
+                format!("def f(df, low):\n    {before}"),
+                format!("def f(df, low):\n    {after}"),
+            )
+        } else {
+            (before.to_string(), after.to_string())
+        };
+        assert_fix(
+            rule,
+            &before,
+            &after,
+            "between() states the range once. Write ",
+        );
+    }
+    assert_manual(rule, r#"(next(f)["a"] >= 1) & (next(f)["a"] <= 2)"#);
+    assert_manual(rule, "(df[\"a\"] >= 1) & (  # high\n    df[\"a\"] <= 2)");
+    for line in [
+        "(x >= 1) & (x <= 2)",
+        r#"(df["a"] >= 1) & (df["b"] <= 2)"#,
+        r#"(df["a"] <= 2) & (df["a"] >= 1)"#,
+        r#"(df["a"] >= 1) | (df["a"] <= 2)"#,
+        r#"(df["a"] >= 1) & (df["a"] == 2)"#,
+        "(df.index >= 1) & (df.index <= 2)",
+        "(df.index.hour >= 1) & (df.index.hour <= 2)",
+        r#"(df["a"].values >= 1) & (df["a"].values <= 2)"#,
+        "(columns[0] >= 1) & (columns[0] <= 2)",
+    ] {
+        assert_clean(rule, line);
+    }
+}
