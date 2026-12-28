@@ -214,3 +214,53 @@ fn apply_cast() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn apply_comparison() {
+    let rule = "apply-comparison";
+    let comparison = "A comparison per value runs in Python. Write ";
+    let membership = "A membership test per value runs in Python. Write ";
+    for (before, after, message) in [
+        (
+            r#"high = df["load"].apply(lambda value: value > 50)"#,
+            r#"high = df["load"] > 50"#,
+            comparison,
+        ),
+        (
+            r#"df["b"].map(lambda v: v != 0).sum()"#,
+            r#"(df["b"] != 0).sum()"#,
+            comparison,
+        ),
+        (
+            r#"df[df["b"].map(lambda v: v == limit)]"#,
+            r#"df[(df["b"] == limit)]"#,
+            comparison,
+        ),
+        (
+            r#"rows = [*df["b"].map(lambda v: v < 0)]"#,
+            r#"rows = [*(df["b"] < 0)]"#,
+            comparison,
+        ),
+        (
+            r#"df["a"].apply(lambda v: v in wanted)"#,
+            r#"df["a"].isin(wanted)"#,
+            membership,
+        ),
+        (
+            r#"df["a"].map(lambda v: v not in (1, 2)).sum()"#,
+            r#"(~df["a"].isin((1, 2))).sum()"#,
+            membership,
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"df["a"].apply(lambda v: 10 < v < 50)"#,
+        r#"df["a"].apply(lambda v: v > len(str(v)))"#,
+        r#"df["s"].apply(lambda v: "ta" in v)"#,
+        r#"df["k"].apply(lambda v: v in "g1g2")"#,
+        r#"df["k"].apply(lambda v: v is None)"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}

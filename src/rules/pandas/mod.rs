@@ -2,6 +2,7 @@ pub mod aggregate_then_merge_back;
 pub mod apply_arithmetic;
 pub mod apply_axis_1;
 pub mod apply_cast;
+pub mod apply_comparison;
 pub mod apply_pd_series;
 
 use ruff_diagnostics::{Edit, Fix};
@@ -21,6 +22,7 @@ pub const RULES: &[&RuleMeta] = &[
     &apply_arithmetic::RULE,
     &apply_axis_1::RULE,
     &apply_cast::RULE,
+    &apply_comparison::RULE,
     &apply_pd_series::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
@@ -63,6 +65,7 @@ fn check_value_callback<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     };
     apply_arithmetic::check(checker, &site);
     apply_cast::check(checker, &site);
+    apply_comparison::check(checker, &site);
 }
 
 #[inline]
