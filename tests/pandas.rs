@@ -1425,3 +1425,57 @@ fn assign_echo_keywords() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn column_loop_to_long() {
+    let rule = "column-loop-to-long";
+    for (before, after) in [
+        (
+            r#"parts = [df[["id", year]].rename(columns={year: "sales"}).assign(year=year) for year in years]
+long = pd.concat(parts, ignore_index=True)"#,
+            r#"long = df.melt(id_vars="id", value_vars=years, var_name="year", value_name="sales")"#,
+        ),
+        (
+            r#"long = pd.concat([df[["id", "city", y]].rename(columns={y: "n"}).assign(year=y) for y in ["a", "b"]])"#,
+            r#"long = df.melt(id_vars=["id", "city"], value_vars=["a", "b"], var_name="year", value_name="n", ignore_index=False)"#,
+        ),
+        (
+            r#"def f(df):
+    parts = []
+    for y in "a", "b":
+        parts.append(df[[y]].rename(columns={y: "n"}).assign(year=y))
+    return pd.concat(parts, ignore_index=True)"#,
+            r#"def f(df):
+    return df.melt(value_vars=("a", "b"), var_name="year", value_name="n")"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, "This builds one frame per column");
+    }
+    let part = r#"df[["id", y]].rename(columns={y: "n"}).assign(year=y)"#;
+    for source in [
+        format!("pd.concat([{part} for y in ys], keys=ys)"),
+        format!("pd.concat([{part} for y in ys if y])"),
+        format!("parts = [{part} for y in ys]\nlong = pd.concat(parts)\nprint(parts)"),
+        format!("parts: list = [{part} for y in ys]\nlong = pd.concat(parts, copy=False)"),
+        format!("parts = [{part} for y in ys]\ndf = g(df)\nlong = pd.concat(parts)"),
+        format!("parts = [{part} for y in ys]  # wide\nlong = pd.concat(parts)"),
+        format!("parts = []\nfor y in ys:\n    p = {part}\n    parts.append(p)\npd.concat(parts)"),
+        format!("parts = [df]\nfor y in ys:\n    parts.append({part})\npd.concat(parts)"),
+        format!("for y in ys:\n    parts.append({part})"),
+        r#"pd.concat([df[["id", y]].rename(columns={y: "n"}) for y in ys])"#.to_string(),
+        r#"pd.concat([df[y].rename({y: "n"}) for y in ys])"#.to_string(),
+    ] {
+        assert_manual(rule, &source);
+    }
+    for source in [
+        format!("parts = [{part} for y in ys]"),
+        format!("parts = [{part} for y in ys]\nsave(parts)"),
+        format!("save([{part} for y in ys])"),
+        format!("for y in ys:\n    save({part})"),
+        "pd.concat([frame[[\"id\"]] for frame in frames])".to_string(),
+        r#"pd.concat([df[["id", y]] for y in ys])"#.to_string(),
+        r#"pd.concat([load(y).rename(columns={y: "n"}) for y in ys])"#.to_string(),
+    ] {
+        assert_clean(rule, &source);
+    }
+}

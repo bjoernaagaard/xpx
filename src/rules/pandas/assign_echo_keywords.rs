@@ -1,13 +1,14 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, Keyword, Stmt, StmtAssign};
-use ruff_python_semantic::BindingKind;
 use ruff_python_trivia::indentation_at_offset;
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{binds_or_suspends, enclosing_suite, has_comment, is_name, range_in_parent};
+use super::{
+    binds_or_suspends, enclosing_suite, has_comment, is_name, range_in_parent, reads_of_local,
+};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/assign-echo-keywords",
@@ -112,19 +113,10 @@ fn is_read_once(checker: &Checker<'_>, variable: &Expr) -> bool {
     let Expr::Name(name) = variable else {
         return false;
     };
-    let mut bindings = semantic
-        .current_scope()
-        .get_all(name.id.as_str())
-        .map(|id| semantic.binding(id));
-    let (Some(binding), None) = (bindings.next(), bindings.next()) else {
-        return false;
-    };
-    let mut reads = binding.references();
-    matches!(binding.kind, BindingKind::Assignment)
-        && reads
-            .next()
-            .is_some_and(|id| semantic.reference(id).range() == name.range())
-        && reads.next().is_none()
+    reads_of_local(checker, name.id.as_str())
+        .is_some_and(|reads| {
+            matches!(reads.as_slice(), [read] if semantic.reference(*read).range() == name.range())
+        })
 }
 
 fn value_source(checker: &Checker<'_>, assign: &StmtAssign) -> String {

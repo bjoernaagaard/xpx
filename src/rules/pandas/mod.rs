@@ -19,6 +19,7 @@ pub mod assign_echo_keywords;
 pub mod astype_then_to_numpy;
 pub mod chained_assignment;
 pub mod chunked_csv_concat;
+pub mod column_loop_to_long;
 pub mod compare_to_missing;
 pub mod concat_columns_unchecked;
 pub mod concat_in_loop;
@@ -28,18 +29,18 @@ pub mod copy_after_indexing;
 pub mod copy_in_chain;
 
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::helpers::{any_over_expr, map_subscript};
+use ruff_python_ast::helpers::{any_over_body, any_over_expr, map_subscript};
 use ruff_python_ast::identifier::Identifier;
 use ruff_python_ast::name::QualifiedName;
 use ruff_python_ast::token::{TokenKind, parenthesized_range};
 use ruff_python_ast::traversal::{self, EnclosingSuite};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
-    AnyNodeRef, Arguments, CmpOp, Expr, ExprAttribute, ExprCall, ExprLambda, Int, ModModule,
-    Number, Operator, Stmt, StmtFor, UnaryOp,
+    AnyNodeRef, Arguments, CmpOp, Comprehension, Expr, ExprAttribute, ExprCall, ExprLambda, Int,
+    ModModule, Number, Operator, Stmt, StmtFor, UnaryOp,
 };
 use ruff_python_semantic::analyze::typing;
-use ruff_python_semantic::{Binding, BindingKind, NodeId};
+use ruff_python_semantic::{Binding, BindingKind, NodeId, ResolvedReferenceId};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
@@ -68,6 +69,7 @@ pub const RULES: &[&RuleMeta] = &[
     &astype_then_to_numpy::RULE,
     &chained_assignment::RULE,
     &chunked_csv_concat::RULE,
+    &column_loop_to_long::RULE,
     &compare_to_missing::RULE,
     &concat_columns_unchecked::RULE,
     &concat_in_loop::RULE,
@@ -89,6 +91,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             chained_assignment::check(checker, stmt);
             concat_in_loop::check(checker, stmt);
         }
+        Stmt::For(statement) => column_loop_to_long::check(checker, Loop::For(statement)),
         _ => {}
     }
 }
@@ -98,6 +101,10 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
     match expr {
         Expr::Attribute(_) | Expr::Call(_) => assign_drops_alignment::check(checker, expr),
         Expr::Compare(compare) => compare_to_missing::check(checker, compare),
+        Expr::ListComp(comprehension) => {
+            let comprehension = Loop::Comprehension(expr, &comprehension.generators);
+            column_loop_to_long::check(checker, comprehension);
+        }
         _ => {}
     }
 }
@@ -167,6 +174,46 @@ fn check_value_callback<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
+
+/// A `for` statement, or a comprehension with its `for` clauses.
+#[derive(Clone, Copy)]
+pub enum Loop<'a> {
+    For(&'a StmtFor),
+    Comprehension(&'a Expr, &'a [Comprehension]),
+}
+
+impl<'a> Loop<'a> {
+    pub fn range(self) -> TextRange {
+        match self {
+            Self::For(statement) => statement.range(),
+            Self::Comprehension(expr, _) => expr.range(),
+        }
+    }
+
+    /// Each target that is one plain name, with its iterable.
+    pub fn names(self) -> impl Iterator<Item = (&'a str, &'a Expr)> {
+        let (statement, generators) = match self {
+            Self::For(statement) => (Some((&*statement.target, &*statement.iter)), &[][..]),
+            Self::Comprehension(_, generators) => (None, generators),
+        };
+        statement
+            .into_iter()
+            .chain(
+                generators
+                    .iter()
+                    .map(|clause| (&clause.target, &clause.iter)),
+            )
+            .filter_map(|(target, iter)| Some((target.as_name_expr()?.id.as_str(), iter)))
+    }
+
+    /// Returns `true` if `is_wanted` accepts an expression in the body or the comprehension.
+    pub fn any(self, is_wanted: impl FnMut(&Expr) -> bool) -> bool {
+        match self {
+            Self::For(statement) => any_over_body(&statement.body, is_wanted),
+            Self::Comprehension(expr, _) => any_over_expr(expr, is_wanted),
+        }
+    }
+}
 
 /// `receiver.apply(callback)` or `receiver.map(callback)` with exactly one positional argument.
 #[derive(Clone, Copy)]
@@ -533,22 +580,44 @@ pub fn comprehension_clause(checker: &Checker<'_>, statement: &StmtFor) -> Optio
     {
         return None;
     }
-    let range = range_in_parent(checker, &statement.iter, statement.into());
-    let is_bare = range == statement.iter.range();
-    let iterable = checker.slice(range);
-    let iterable = match statement.iter.as_ref() {
-        Expr::Tuple(tuple) if is_bare && !tuple.parenthesized => format!("({iterable})"),
-        Expr::If(_) | Expr::Lambda(_) if is_bare => format!("({iterable})"),
-        _ => iterable.to_string(),
-    };
     Some(format!(
-        "for {} in {iterable}",
+        "for {} in {}",
         checker.slice(range_in_parent(
             checker,
             &statement.target,
             statement.into()
-        ))
+        )),
+        iterable_source(checker, &statement.iter, statement.into())
     ))
+}
+
+/// Source of the iterable of a loop, with parentheses where only a `for` statement can omit them.
+pub fn iterable_source(checker: &Checker<'_>, iterable: &Expr, parent: AnyNodeRef<'_>) -> String {
+    let range = range_in_parent(checker, iterable, parent);
+    let source = checker.slice(range);
+    let needs_parentheses = range == iterable.range()
+        && match iterable {
+            Expr::Tuple(tuple) => !tuple.parenthesized,
+            Expr::If(_) | Expr::Lambda(_) => true,
+            _ => false,
+        };
+    if needs_parentheses {
+        format!("({source})")
+    } else {
+        source.to_string()
+    }
+}
+
+/// Every read of a variable that the current scope assigns exactly once.
+pub fn reads_of_local(checker: &Checker<'_>, name: &str) -> Option<Vec<ResolvedReferenceId>> {
+    let semantic = checker.semantic();
+    let mut bindings = semantic
+        .current_scope()
+        .get_all(name)
+        .map(|id| semantic.binding(id));
+    let binding = bindings.next()?;
+    (bindings.next().is_none() && matches!(binding.kind, BindingKind::Assignment))
+        .then(|| binding.references().collect())
 }
 
 /// The statements next to `statement`, which is the statement with the id `statement_id`.
