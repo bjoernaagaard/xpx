@@ -10,6 +10,10 @@ on:
         description: "Run only the core format, clippy, and test gate"
         type: boolean
         default: false
+      check_binary_size:
+        description: "Enforce the pure release binary size gate even when check_only is true"
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -67,14 +71,19 @@ jobs:
 
   perf:
     name: Build Timings, Binary Size & Benchmarks
-    if: ${{ inputs.check_only != true }}
+    if: ${{ inputs.check_only != true || inputs.check_binary_size == true }}
     runs-on: ubicloud-standard-4
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
 
       - name: Release build with compile timings
+        if: ${{ inputs.check_only != true }}
         run: cargo build --release --timings
+
+      - name: Release build (binary size gate)
+        if: ${{ inputs.check_only == true }}
+        run: cargo build --release
 
       - name: Report and gate pure release binary size
         run: |
@@ -91,6 +100,7 @@ jobs:
           fi
 
       - name: Run Criterion microbenchmarks
+        if: ${{ inputs.check_only != true }}
         run: |
           {
             echo ""
@@ -101,6 +111,7 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload cargo build timings
+        if: ${{ inputs.check_only != true }}
         uses: actions/upload-artifact@v7
         with:
           name: cargo-timings

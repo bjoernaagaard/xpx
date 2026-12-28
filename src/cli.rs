@@ -1,17 +1,20 @@
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
+use serde::Serialize;
 
-use xpx::CheckOptions;
 pub use xpx::config::FailOn;
 use xpx::config::{Config, TypeCheckMode, parse_python_version};
-use xpx::diagnostic::{OutputFormat, format_diagnostics};
+use xpx::diagnostic::{OutputFormat, format_diagnostics, format_statistics};
 use xpx::python_ast::PythonVersion;
-use xpx::registry::{RuleSet, Severity, all_rules};
+use xpx::registry::{
+    FixSafety, META_RULES, Pack, RuleMeta, RuleSet, RuleTier, Severity, all_rules,
+};
+use xpx::{CheckOptions, CheckSummary, FileIoError};
 
 pub const EXIT_OK: u8 = 0;
 pub const EXIT_FINDINGS: u8 = 1;
@@ -29,7 +32,45 @@ pub enum Command {
     /// Parse and check Python files
     Check(CheckArgs),
     /// List registered rules
-    Rules,
+    Rules(RulesArgs),
+    /// Show detailed metadata for a single rule
+    Rule(RuleArgs),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum RulesFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+#[derive(Debug, Args)]
+pub struct RulesArgs {
+    /// Output format (`text` or `json`)
+    #[arg(long, value_enum, default_value_t = RulesFormat::Text)]
+    pub format: RulesFormat,
+
+    /// Filter rules to a specific pack (e.g. `arch`, `pandas`, `python`)
+    #[arg(long, value_name = "PACK")]
+    pub pack: Option<String>,
+
+    /// Filter rules by default severity (`error`, `warning`, `info`, `hint`)
+    #[arg(long, value_enum)]
+    pub severity: Option<Severity>,
+
+    /// Show only rules that provide an autofix (`safe`, `unsafe`, or `mixed`)
+    #[arg(long)]
+    pub fixable: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RuleArgs {
+    /// Full rule ID (e.g. `arch/reindex-is-default`)
+    pub id: String,
+
+    /// Output format (`text` or `json`)
+    #[arg(long, value_enum, default_value_t = RulesFormat::Text)]
+    pub format: RulesFormat,
 }
 
 #[derive(Debug, Args)]
@@ -44,11 +85,7 @@ pub struct ConfigArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct CheckArgs {
-    /// Files or directories to check
-    #[arg(default_value = ".")]
-    pub paths: Vec<PathBuf>,
-
+pub struct FixArgs {
     /// Apply autofixes in place (safe only unless `--unsafe-fixes` or config `unsafe-fixes = true` is set)
     #[arg(long)]
     pub fix: bool,
@@ -56,6 +93,23 @@ pub struct CheckArgs {
     /// Include unsafe autofixes when `--fix` is set
     #[arg(long)]
     pub unsafe_fixes: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CheckArgs {
+    /// Files or directories to check (defaults to `.`; pass `-` to read from stdin)
+    pub paths: Vec<PathBuf>,
+
+    /// Virtual filename to associate with source read from stdin (`-`)
+    #[arg(long, value_name = "PATH")]
+    pub stdin_filename: Option<PathBuf>,
+
+    /// Show deterministic per-rule diagnostic counts instead of individual diagnostics
+    #[arg(long)]
+    pub statistics: bool,
+
+    #[command(flatten)]
+    pub fix: FixArgs,
 
     /// Select specific packs or rules (repeatable or comma-separated)
     #[arg(long, value_delimiter = ',')]
@@ -97,11 +151,78 @@ pub struct CheckArgs {
     pub config: ConfigArgs,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InputMode {
+    Paths(Vec<PathBuf>),
+    Stdin(PathBuf),
+}
+
 #[derive(Debug)]
 struct ResolvedCheck {
     options: CheckOptions,
     format: OutputFormat,
     fail_on: Option<Severity>,
+}
+
+#[derive(Debug, Serialize)]
+struct RuleInfo {
+    id: &'static str,
+    pack: Pack,
+    name: &'static str,
+    severity: Severity,
+    fix_safety: FixSafety,
+    fixable: bool,
+    tier: RuleTier,
+    requires_types: bool,
+    summary: &'static str,
+}
+
+impl RuleInfo {
+    fn from_meta(rule: &'static RuleMeta) -> Self {
+        let requires_types = rule.requires_types();
+        let tier = if requires_types {
+            RuleTier::Typed
+        } else {
+            RuleTier::Pure
+        };
+        Self {
+            id: rule.id,
+            pack: rule.pack,
+            name: rule.name,
+            severity: rule.severity,
+            fix_safety: rule.fix_safety,
+            fixable: !matches!(rule.fix_safety, FixSafety::None),
+            tier,
+            requires_types,
+            summary: rule.summary,
+        }
+    }
+}
+
+const fn fix_safety_str(safety: FixSafety) -> &'static str {
+    match safety {
+        FixSafety::Safe => "safe",
+        FixSafety::Unsafe => "unsafe",
+        FixSafety::Mixed => "mixed",
+        FixSafety::None => "none",
+    }
+}
+
+const fn rule_tier_str(tier: RuleTier) -> &'static str {
+    match tier {
+        RuleTier::Pure => "pure",
+        RuleTier::Typed => "typed",
+    }
+}
+
+fn discoverable_rules() -> Vec<&'static RuleMeta> {
+    let mut rules: Vec<&'static RuleMeta> = all_rules()
+        .iter()
+        .chain(META_RULES.iter())
+        .copied()
+        .collect();
+    rules.sort_by_key(|rule| rule.id);
+    rules
 }
 
 fn write_stdout(text: &str) -> io::Result<()> {
@@ -157,25 +278,70 @@ pub fn resolve_fail_on(
     }
 }
 
-fn load_config(args: &CheckArgs) -> Result<Config> {
+fn resolve_input_mode(args: &CheckArgs) -> Result<InputMode> {
+    if let Some(ref filename) = args.stdin_filename
+        && (filename.as_os_str().is_empty()
+            || filename.to_str().is_some_and(|raw| raw.trim().is_empty()))
+    {
+        bail!("`--stdin-filename` cannot be empty");
+    }
+
+    let has_stdin_marker = args.paths.iter().any(|path| path.as_os_str() == "-");
+    if has_stdin_marker {
+        if args.paths.len() > 1 {
+            bail!("cannot combine stdin (`-`) with other input paths");
+        }
+        let virtual_path = args
+            .stdin_filename
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("-"));
+        return Ok(InputMode::Stdin(virtual_path));
+    }
+
+    if args.paths.is_empty() {
+        if let Some(ref filename) = args.stdin_filename {
+            return Ok(InputMode::Stdin(filename.clone()));
+        }
+        return Ok(InputMode::Paths(vec![PathBuf::from(".")]));
+    }
+
+    if args.stdin_filename.is_some() {
+        bail!(
+            "`--stdin-filename` can only be used when reading from stdin (`-` or no input paths)"
+        );
+    }
+
+    Ok(InputMode::Paths(args.paths.clone()))
+}
+
+fn load_config(args: &CheckArgs, input: &InputMode) -> Result<Config> {
     if args.config.no_config {
         Ok(Config::default())
     } else if let Some(path) = &args.config.config {
         Config::load_file(path)
     } else {
-        Config::discover(&args.paths)
+        match input {
+            InputMode::Paths(paths) => Config::discover(paths),
+            InputMode::Stdin(virtual_path) => Config::discover(std::slice::from_ref(virtual_path)),
+        }
     }
 }
 
-fn resolve_check(args: &CheckArgs, config: Config) -> Result<ResolvedCheck> {
-    if args.unsafe_fixes && !args.fix {
+fn resolve_check(args: &CheckArgs, input: &InputMode, config: Config) -> Result<ResolvedCheck> {
+    if args.fix.unsafe_fixes && !args.fix.fix {
         bail!("`--unsafe-fixes` requires `--fix`");
+    }
+    if matches!(input, InputMode::Stdin(_)) && args.fix.fix {
+        bail!("`--fix` is not supported when reading from stdin");
     }
 
     let format = args
         .format
         .or_else(|| config.format())
         .unwrap_or(OutputFormat::Pretty);
+    if args.statistics && format == OutputFormat::Github {
+        bail!("`--statistics` is not supported with `--format github`");
+    }
     let min_severity = args
         .min_severity
         .or_else(|| config.min_severity())
@@ -201,20 +367,21 @@ fn resolve_check(args: &CheckArgs, config: Config) -> Result<ResolvedCheck> {
         &args.ignore[..]
     };
     let rule_set = RuleSet::from_optional_selectors_with_mode(select, ignore, args.type_check)?;
-    let unsafe_fixes = args.fix && (args.unsafe_fixes || config.unsafe_fixes().unwrap_or(false));
+    let unsafe_fixes =
+        args.fix.fix && (args.fix.unsafe_fixes || config.unsafe_fixes().unwrap_or(false));
     let python = args
         .python
         .clone()
-        .or_else(|| config.python().map(std::path::Path::to_path_buf));
+        .or_else(|| config.python().map(Path::to_path_buf));
     let python_version = args.python_version.or_else(|| config.python_version());
 
     Ok(ResolvedCheck {
         options: CheckOptions {
             rule_set,
             min_severity,
-            fix: args.fix,
+            fix: args.fix.fix,
             unsafe_fixes,
-            capture_sources: format == OutputFormat::Pretty,
+            capture_sources: !args.statistics && format.needs_sources(),
             python,
             python_version,
             type_check: args.type_check,
@@ -225,19 +392,73 @@ fn resolve_check(args: &CheckArgs, config: Config) -> Result<ResolvedCheck> {
     })
 }
 
+fn check_stdin_reader(
+    mut reader: impl io::Read,
+    virtual_path: &Path,
+    options: &CheckOptions,
+) -> CheckSummary {
+    let mut summary = CheckSummary {
+        files_checked: 1,
+        ..CheckSummary::default()
+    };
+    let mut source = String::new();
+    if let Err(err) = reader.read_to_string(&mut source) {
+        summary.io_errors.push(FileIoError {
+            path: virtual_path.to_path_buf(),
+            message: err.to_string(),
+        });
+        return summary;
+    }
+
+    let mut result =
+        xpx::check_source_with_config(&source, virtual_path, &options.rule_set, &options.config);
+    if options.min_severity != Severity::Hint {
+        result
+            .diagnostics
+            .retain(|diag| diag.severity.meets(options.min_severity));
+    }
+    if let Some(err) = result.io_error {
+        summary.io_errors.push(err);
+    }
+    if let Some(err) = result.syntax_error {
+        summary.syntax_errors.push(err);
+    }
+    summary.fix_warnings.extend(result.fix_warnings);
+    summary.diagnostics = result.diagnostics;
+    summary.diagnostics.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then(a.location.cmp(&b.location))
+            .then(a.rule.id.cmp(b.rule.id))
+    });
+    if options.capture_sources && !summary.diagnostics.is_empty() {
+        summary.sources.insert(virtual_path.to_path_buf(), source);
+    }
+    summary
+}
+
 pub fn run(cli: &Cli) -> Result<ExitCode> {
     match &cli.command {
         Command::Check(args) => run_check(args),
-        Command::Rules => run_rules(),
+        Command::Rules(args) => run_rules(args),
+        Command::Rule(args) => run_rule(args),
     }
 }
 
 pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
-    let config = load_config(args)?;
-    let resolved = resolve_check(args, config)?;
-    let summary = xpx::check_paths(&args.paths, &resolved.options)?;
+    let input = resolve_input_mode(args)?;
+    let config = load_config(args, &input)?;
+    let resolved = resolve_check(args, &input, config)?;
+    let summary = match &input {
+        InputMode::Paths(paths) => xpx::check_paths(paths, &resolved.options)?,
+        InputMode::Stdin(virtual_path) => {
+            check_stdin_reader(io::stdin().lock(), virtual_path, &resolved.options)
+        }
+    };
 
-    if resolved.format != OutputFormat::Json {
+    let emit_stderr_errors = !resolved.format.is_structured()
+        || (args.statistics && resolved.format == OutputFormat::Json);
+    if emit_stderr_errors {
         for warning in &summary.fix_warnings {
             eprintln!("warning: {warning}");
         }
@@ -255,12 +476,16 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
         }
     }
 
-    let rendered = format_diagnostics(&summary, resolved.format, should_style_stdout());
+    let rendered = if args.statistics {
+        format_statistics(&summary, resolved.format)
+    } else {
+        format_diagnostics(&summary, resolved.format, should_style_stdout())
+    };
     if !rendered.is_empty() {
         write_stdout(&rendered)?;
     }
 
-    if resolved.format != OutputFormat::Json {
+    if !resolved.format.is_structured() {
         if summary.fixes_applied > 0 {
             eprintln!("Fixed {} issue(s).", summary.fixes_applied);
         }
@@ -293,18 +518,92 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
     }
 }
 
-fn run_rules() -> Result<ExitCode> {
-    let mut out = String::new();
-    for rule in all_rules() {
-        let _ = writeln!(
-            out,
-            "{:<40} {:<7} {:<6} {}",
-            rule.id,
-            rule.severity.as_str(),
-            format!("{:?}", rule.fix_safety).to_lowercase(),
-            rule.summary
-        );
+fn run_rules(args: &RulesArgs) -> Result<ExitCode> {
+    let pack_filter = match args.pack.as_deref() {
+        Some(pack_name) => {
+            let Some(&pack) = Pack::ALL.iter().find(|p| p.as_str() == pack_name) else {
+                bail!("unknown pack `{pack_name}`");
+            };
+            Some(pack)
+        }
+        None => None,
+    };
+
+    let filtered: Vec<&'static RuleMeta> = discoverable_rules()
+        .into_iter()
+        .filter(|rule| pack_filter.is_none_or(|pack| rule.pack == pack))
+        .filter(|rule| args.severity.is_none_or(|sev| rule.severity == sev))
+        .filter(|rule| !args.fixable || !matches!(rule.fix_safety, FixSafety::None))
+        .collect();
+
+    let out = match args.format {
+        RulesFormat::Text => {
+            let mut buf = String::new();
+            for rule in filtered {
+                let _ = writeln!(
+                    buf,
+                    "{:<40} {:<7} {:<6} {}",
+                    rule.id,
+                    rule.severity.as_str(),
+                    fix_safety_str(rule.fix_safety),
+                    rule.summary
+                );
+            }
+            buf
+        }
+        RulesFormat::Json => {
+            let items: Vec<RuleInfo> = filtered.into_iter().map(RuleInfo::from_meta).collect();
+            let mut json = serde_json::to_string_pretty(&items)?;
+            json.push('\n');
+            json
+        }
+    };
+
+    if !out.is_empty() {
+        write_stdout(&out)?;
     }
+    Ok(ExitCode::from(EXIT_OK))
+}
+
+fn run_rule(args: &RuleArgs) -> Result<ExitCode> {
+    let rules = discoverable_rules();
+    let Some(&rule) = rules.iter().find(|rule| rule.id == args.id) else {
+        let suggestions: Vec<&'static str> = rules
+            .iter()
+            .filter(|rule| rule.name == args.id)
+            .map(|rule| rule.id)
+            .collect();
+        if suggestions.is_empty() {
+            bail!("unknown rule `{}`", args.id);
+        }
+        bail!(
+            "unknown rule `{}` (did you mean {}?)",
+            args.id,
+            suggestions.join(", ")
+        );
+    };
+
+    let info = RuleInfo::from_meta(rule);
+    let out = match args.format {
+        RulesFormat::Text => {
+            let mut buf = String::new();
+            let _ = writeln!(buf, "id:             {}", info.id);
+            let _ = writeln!(buf, "pack:           {}", info.pack.as_str());
+            let _ = writeln!(buf, "name:           {}", info.name);
+            let _ = writeln!(buf, "severity:       {}", info.severity.as_str());
+            let _ = writeln!(buf, "fix-safety:     {}", fix_safety_str(info.fix_safety));
+            let _ = writeln!(buf, "tier:           {}", rule_tier_str(info.tier));
+            let _ = writeln!(buf, "requires-types: {}", info.requires_types);
+            let _ = writeln!(buf, "summary:        {}", info.summary);
+            buf
+        }
+        RulesFormat::Json => {
+            let mut json = serde_json::to_string_pretty(&info)?;
+            json.push('\n');
+            json
+        }
+    };
+
     write_stdout(&out)?;
     Ok(ExitCode::from(EXIT_OK))
 }
@@ -319,33 +618,38 @@ mod tests {
         let cli = Cli::try_parse_from(argv)?;
         match cli.command {
             Command::Check(check) => Ok(check),
-            Command::Rules => unreachable!("parsed check subcommand"),
+            Command::Rules(_) | Command::Rule(_) => unreachable!("parsed check subcommand"),
         }
+    }
+
+    fn resolve_for_test(args: &CheckArgs, config: Config) -> Result<ResolvedCheck> {
+        let input = resolve_input_mode(args)?;
+        resolve_check(args, &input, config)
     }
 
     #[test]
     fn resolve_fail_on_defaults_and_overrides() {
         let default_args = parse_check(&[]).expect("default check parses");
-        let default_resolved = resolve_check(&default_args, Config::default()).expect("ok");
+        let default_resolved = resolve_for_test(&default_args, Config::default()).expect("ok");
         assert_eq!(default_resolved.options.min_severity, Severity::Hint);
         assert_eq!(default_resolved.fail_on, Some(Severity::Hint));
 
         let min_warn = parse_check(&["--min-severity", "warning"]).expect("parses");
-        let warn_resolved = resolve_check(&min_warn, Config::default()).expect("ok");
+        let warn_resolved = resolve_for_test(&min_warn, Config::default()).expect("ok");
         assert_eq!(warn_resolved.fail_on, Some(Severity::Warning));
 
         let advisory =
             parse_check(&["--min-severity", "info", "--fail-on", "warning"]).expect("parses");
-        let adv_resolved = resolve_check(&advisory, Config::default()).expect("ok");
+        let adv_resolved = resolve_for_test(&advisory, Config::default()).expect("ok");
         assert_eq!(adv_resolved.fail_on, Some(Severity::Warning));
 
         let exit_zero = parse_check(&["--min-severity", "error", "--exit-zero"]).expect("parses");
-        let ez_resolved = resolve_check(&exit_zero, Config::default()).expect("ok");
+        let ez_resolved = resolve_for_test(&exit_zero, Config::default()).expect("ok");
         assert_eq!(ez_resolved.fail_on, None);
 
         let fail_never =
             parse_check(&["--min-severity", "error", "--fail-on", "never"]).expect("parses");
-        let never_resolved = resolve_check(&fail_never, Config::default()).expect("ok");
+        let never_resolved = resolve_for_test(&fail_never, Config::default()).expect("ok");
         assert_eq!(never_resolved.fail_on, None);
     }
 
@@ -360,15 +664,15 @@ min-severity = "info"
 fail-on = "warning"
 unsafe-fixes = true
 "#,
-            std::path::Path::new("/proj"),
+            Path::new("/proj"),
             None,
         )
         .expect("valid config");
 
         // Without CLI overrides, config values apply; `unsafe-fixes = true` does not fail without `--fix`.
         let bare = parse_check(&[]).expect("parses");
-        let res =
-            resolve_check(&bare, cfg.clone()).expect("config unsafe-fixes allowed without --fix");
+        let res = resolve_for_test(&bare, cfg.clone())
+            .expect("config unsafe-fixes allowed without --fix");
         assert_eq!(res.format, OutputFormat::Json);
         assert_eq!(res.options.min_severity, Severity::Info);
         assert_eq!(res.fail_on, Some(Severity::Warning));
@@ -377,7 +681,7 @@ unsafe-fixes = true
 
         // With `--fix`, config `unsafe-fixes = true` activates unsafe fixes.
         let with_fix = parse_check(&["--fix"]).expect("parses");
-        let res_fix = resolve_check(&with_fix, cfg.clone()).expect("ok");
+        let res_fix = resolve_for_test(&with_fix, cfg.clone()).expect("ok");
         assert!(res_fix.options.fix);
         assert!(res_fix.options.unsafe_fixes);
 
@@ -393,7 +697,7 @@ unsafe-fixes = true
             "arch",
         ])
         .expect("parses");
-        let res_override = resolve_check(&cli_override, cfg.clone()).expect("ok");
+        let res_override = resolve_for_test(&cli_override, cfg.clone()).expect("ok");
         assert_eq!(res_override.format, OutputFormat::Concise);
         assert_eq!(res_override.options.min_severity, Severity::Warning);
         assert_eq!(res_override.fail_on, Some(Severity::Error));
@@ -412,30 +716,26 @@ unsafe-fixes = true
 
         // `--exit-zero` overrides configured `fail-on`.
         let ez = parse_check(&["--exit-zero"]).expect("parses");
-        let res_ez = resolve_check(&ez, cfg.clone()).expect("ok");
+        let res_ez = resolve_for_test(&ez, cfg.clone()).expect("ok");
         assert_eq!(res_ez.fail_on, None);
 
         // CLI `--min-severity error` clamps a less severe inherited config `fail-on = "warning"`.
         let stricter_min = parse_check(&["--min-severity", "error"]).expect("parses");
-        let res_clamped = resolve_check(&stricter_min, cfg).expect("clamps config fail-on");
+        let res_clamped = resolve_for_test(&stricter_min, cfg).expect("clamps config fail-on");
         assert_eq!(res_clamped.options.min_severity, Severity::Error);
         assert_eq!(res_clamped.fail_on, Some(Severity::Error));
 
         // Explicit CLI `--fail-on` below configured `min-severity` still errors.
-        let cfg_err_min = Config::parse_xpx_toml(
-            "min-severity = \"error\"\n",
-            std::path::Path::new("/proj"),
-            None,
-        )
-        .expect("valid config");
+        let cfg_err_min =
+            Config::parse_xpx_toml("min-severity = \"error\"\n", Path::new("/proj"), None)
+                .expect("valid config");
         let bad_cli_fail = parse_check(&["--fail-on", "warning"]).expect("parses");
-        assert!(resolve_check(&bad_cli_fail, cfg_err_min).is_err());
+        assert!(resolve_for_test(&bad_cli_fail, cfg_err_min).is_err());
 
         // `select = []` in config selects zero rules (not all rules).
-        let empty_select_cfg =
-            Config::parse_xpx_toml("select = []\n", std::path::Path::new("/proj"), None)
-                .expect("valid config");
-        let res_empty = resolve_check(&bare, empty_select_cfg).expect("ok");
+        let empty_select_cfg = Config::parse_xpx_toml("select = []\n", Path::new("/proj"), None)
+            .expect("valid config");
+        let res_empty = resolve_for_test(&bare, empty_select_cfg).expect("ok");
         assert!(res_empty.options.rule_set.enabled_packs().is_empty());
         assert!(
             !res_empty
@@ -455,16 +755,16 @@ unsafe-fixes = true
 python = "/env/bin/python"
 python-version = "3.11"
 "#,
-            std::path::Path::new("/proj"),
+            Path::new("/proj"),
             None,
         )
         .expect("valid config");
 
         let bare = parse_check(&[]).expect("parses");
-        let inherited = resolve_check(&bare, cfg.clone()).expect("ok");
+        let inherited = resolve_for_test(&bare, cfg.clone()).expect("ok");
         assert_eq!(
             inherited.options.python.as_deref(),
-            Some(std::path::Path::new("/env/bin/python"))
+            Some(Path::new("/env/bin/python"))
         );
         assert_eq!(inherited.options.python_version, Some(PythonVersion::PY311));
         assert_eq!(inherited.options.type_check, TypeCheckMode::Auto);
@@ -478,10 +778,10 @@ python-version = "3.11"
             "off",
         ])
         .expect("parses");
-        let overridden = resolve_check(&cli_args, cfg).expect("ok");
+        let overridden = resolve_for_test(&cli_args, cfg).expect("ok");
         assert_eq!(
             overridden.options.python.as_deref(),
-            Some(std::path::Path::new("/override/bin/python"))
+            Some(Path::new("/override/bin/python"))
         );
         assert_eq!(
             overridden.options.python_version,
@@ -494,6 +794,59 @@ python-version = "3.11"
         assert!(parse_check(&["--python-version", "not-a-version"]).is_err());
         assert!(parse_check(&["--python", ""]).is_err());
         let blank_python = parse_check(&["--python", "   "]).expect("clap parses whitespace path");
-        assert!(resolve_check(&blank_python, Config::default()).is_err());
+        assert!(resolve_for_test(&blank_python, Config::default()).is_err());
+    }
+
+    #[test]
+    fn stdin_and_format_validation_rules() {
+        // Default with no paths resolves to `.`.
+        let bare = parse_check(&[]).expect("parses");
+        assert_eq!(
+            resolve_input_mode(&bare).expect("ok"),
+            InputMode::Paths(vec![PathBuf::from(".")])
+        );
+
+        // `-` and `--stdin-filename` resolve to Stdin mode.
+        let dash_only = parse_check(&["-"]).expect("parses");
+        assert_eq!(
+            resolve_input_mode(&dash_only).expect("ok"),
+            InputMode::Stdin(PathBuf::from("-"))
+        );
+        let with_name = parse_check(&["--stdin-filename", "src/app.py"]).expect("parses");
+        assert_eq!(
+            resolve_input_mode(&with_name).expect("ok"),
+            InputMode::Stdin(PathBuf::from("src/app.py"))
+        );
+        let dash_and_name = parse_check(&["-", "--stdin-filename", "src/app.py"]).expect("parses");
+        assert_eq!(
+            resolve_input_mode(&dash_and_name).expect("ok"),
+            InputMode::Stdin(PathBuf::from("src/app.py"))
+        );
+
+        // Reject combining `-` with other paths, `--stdin-filename` with disk paths, blank filename, or `--fix`.
+        for invalid in [
+            vec!["-", "other.py"],
+            vec!["--stdin-filename", "src/app.py", "other.py"],
+            vec!["--stdin-filename", "   "],
+            vec!["-", "--fix"],
+            vec!["--stdin-filename", "src/app.py", "--fix"],
+            vec!["-", "--fix", "--unsafe-fixes"],
+            vec!["--statistics", "--format", "github"],
+        ] {
+            let parsed = parse_check(&invalid).expect("clap parses");
+            assert!(
+                resolve_for_test(&parsed, Config::default()).is_err(),
+                "expected error for {invalid:?}"
+            );
+        }
+
+        // `--format github` enables `capture_sources`; `--statistics` disables it.
+        let gh = parse_check(&["--format", "github"]).expect("parses");
+        let gh_res = resolve_for_test(&gh, Config::default()).expect("ok");
+        assert!(gh_res.options.capture_sources);
+
+        let stats = parse_check(&["--statistics"]).expect("parses");
+        let stats_res = resolve_for_test(&stats, Config::default()).expect("ok");
+        assert!(!stats_res.options.capture_sources);
     }
 }

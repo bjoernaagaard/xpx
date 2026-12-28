@@ -65,11 +65,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   validate:
-    name: Validate (fmt, clippy, tests)
+    name: Validate (fmt, clippy, tests, binary size)
     needs: [validate-tag]
     uses: ./.github/workflows/ci.yml
     with:
       check_only: true
+      check_binary_size: true
 
   build-wheels:
     name: Build wheel (${{ matrix.target }})

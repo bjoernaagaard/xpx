@@ -1353,3 +1353,556 @@ fn cli_exits_2_when_explicitly_selecting_deferred_typed_rule_or_pack() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_rules_discovery_filters_determinism_and_single_rule_lookup() {
+    let bin = env!("CARGO_BIN_EXE_xpx");
+
+    // `xpx rules --format json` is deterministic (sorted by rule ID) and includes full metadata.
+    let all_json_out = Command::new(bin)
+        .args(["rules", "--format", "json"])
+        .output()
+        .expect("run xpx rules --format json");
+    assert_eq!(all_json_out.status.code(), Some(0));
+    let all_items: serde_json::Value =
+        serde_json::from_slice(&all_json_out.stdout).expect("valid rules json");
+    let arr = all_items.as_array().expect("rules json array");
+    assert_ne!(arr.len(), 0);
+    let ids: Vec<&str> = arr.iter().filter_map(|v| v["id"].as_str()).collect();
+    assert_eq!(ids.len(), arr.len());
+    assert!(
+        ids.windows(2).all(|w| w[0] < w[1]),
+        "rules JSON must be strictly sorted by rule ID"
+    );
+    let first = &arr[0];
+    for key in [
+        "id",
+        "pack",
+        "name",
+        "severity",
+        "fix_safety",
+        "fixable",
+        "tier",
+        "requires_types",
+        "summary",
+    ] {
+        assert!(first.get(key).is_some(), "missing key `{key}` in {first}");
+    }
+
+    // Filters: `--pack`, `--severity`, and `--fixable` compose cleanly.
+    let filtered_out = Command::new(bin)
+        .args([
+            "rules",
+            "--format",
+            "json",
+            "--pack",
+            "arch",
+            "--severity",
+            "warning",
+            "--fixable",
+        ])
+        .output()
+        .expect("run filtered xpx rules");
+    assert_eq!(filtered_out.status.code(), Some(0));
+    let filtered: serde_json::Value =
+        serde_json::from_slice(&filtered_out.stdout).expect("valid filtered json");
+    let filtered_arr = filtered.as_array().expect("filtered array");
+    assert_ne!(filtered_arr.len(), 0);
+    for item in filtered_arr {
+        assert_eq!(item["pack"], "arch");
+        assert_eq!(item["severity"], "warning");
+        assert_eq!(item["fixable"], true);
+        assert_ne!(item["fix_safety"], "none");
+        assert_eq!(item["requires_types"], false);
+    }
+
+    // Unknown `--pack` exits 2.
+    let bad_pack = Command::new(bin)
+        .args(["rules", "--pack", "no-such-pack"])
+        .output()
+        .expect("run unknown pack");
+    assert_eq!(bad_pack.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_pack.stderr).contains("no-such-pack"));
+
+    // `xpx rule <full-id>` renders structured text and JSON details.
+    let rule_text = Command::new(bin)
+        .args(["rule", "arch/reindex-is-default"])
+        .output()
+        .expect("run xpx rule text");
+    assert_eq!(rule_text.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&rule_text.stdout);
+    assert!(
+        text.contains("id:             arch/reindex-is-default"),
+        "{text}"
+    );
+    assert!(text.contains("pack:           arch"), "{text}");
+    assert!(text.contains("severity:       warning"), "{text}");
+    assert!(text.contains("fix-safety:     unsafe"), "{text}");
+    assert!(text.contains("tier:           pure"), "{text}");
+    assert!(text.contains("requires-types: false"), "{text}");
+
+    let rule_json = Command::new(bin)
+        .args(["rule", "arch/reindex-is-default", "--format", "json"])
+        .output()
+        .expect("run xpx rule json");
+    assert_eq!(rule_json.status.code(), Some(0));
+    let detail: serde_json::Value =
+        serde_json::from_slice(&rule_json.stdout).expect("valid rule json");
+    assert_eq!(detail["id"], "arch/reindex-is-default");
+    assert_eq!(detail["pack"], "arch");
+    assert_eq!(detail["name"], "reindex-is-default");
+    assert_eq!(detail["severity"], "warning");
+    assert_eq!(detail["fix_safety"], "unsafe");
+    assert_eq!(detail["fixable"], true);
+    assert_eq!(detail["tier"], "pure");
+    assert_eq!(detail["requires_types"], false);
+
+    // Meta-rules are also discoverable by full ID.
+    let meta_json = Command::new(bin)
+        .args(["rule", "xpx/unused-suppression", "--format", "json"])
+        .output()
+        .expect("run xpx rule meta");
+    assert_eq!(meta_json.status.code(), Some(0));
+    let meta: serde_json::Value =
+        serde_json::from_slice(&meta_json.stdout).expect("valid meta json");
+    assert_eq!(meta["pack"], "xpx");
+
+    // Unknown rule ID and short-name-only lookups exit 2 with actionable error messages.
+    let missing = Command::new(bin)
+        .args(["rule", "does/not-exist"])
+        .output()
+        .expect("run unknown rule");
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("does/not-exist"));
+
+    let short_name = Command::new(bin)
+        .args(["rule", "reindex-is-default"])
+        .output()
+        .expect("run short rule name");
+    assert_eq!(short_name.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&short_name.stderr).contains("arch/reindex-is-default"),
+        "expected full-ID hint in stderr"
+    );
+}
+
+#[test]
+fn cli_check_statistics_ordering_empty_and_json_safety() {
+    let bin = env!("CARGO_BIN_EXE_xpx");
+    let tmp = std::env::temp_dir().join(format!("xpx-stats-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create temp dir");
+
+    let sample = tmp.join("sample.py");
+    fs::write(
+        &sample,
+        "\
+import typing as typing
+from arch import arch_model
+import pandas as pd
+
+def run(y, df):
+    a = df[\"a\"].apply(pd.Series)
+    b = df[\"b\"].apply(pd.Series)
+    c = arch_model(y).fit().forecast(horizon=3, reindex=False)
+    return a, b, c
+",
+    )
+    .expect("write sample.py");
+
+    let selector = "python/import-alias,arch/reindex-is-default,pandas/apply-pd-series";
+
+    // Text statistics sort by count descending (`pandas/apply-pd-series` = 2), then rule ID ascending.
+    let text_out = Command::new(bin)
+        .args([
+            "check",
+            "--no-config",
+            "--select",
+            selector,
+            "--statistics",
+            "--format",
+            "concise",
+        ])
+        .arg(&sample)
+        .output()
+        .expect("run text statistics");
+    assert_eq!(text_out.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&text_out.stdout);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(
+        lines[0].trim_start().starts_with("2  ") && lines[0].contains("pandas/apply-pd-series"),
+        "{text}"
+    );
+    assert!(
+        lines[1].trim_start().starts_with("1  ") && lines[1].contains("arch/reindex-is-default"),
+        "{text}"
+    );
+    assert!(
+        lines[2].trim_start().starts_with("1  ") && lines[2].contains("python/import-alias"),
+        "{text}"
+    );
+
+    // JSON statistics keep stdout strictly valid JSON with zero stderr noise on normal runs.
+    let json_out = Command::new(bin)
+        .args([
+            "check",
+            "--no-config",
+            "--select",
+            selector,
+            "--statistics",
+            "--format",
+            "json",
+        ])
+        .arg(&sample)
+        .output()
+        .expect("run json statistics");
+    assert_eq!(json_out.status.code(), Some(1));
+    assert!(
+        json_out.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("valid stats json");
+    let arr = parsed.as_array().expect("stats array");
+    assert_eq!(arr.len(), 3);
+    assert_eq!(arr[0]["rule"], "pandas/apply-pd-series");
+    assert_eq!(arr[0]["count"], 2);
+    assert_eq!(arr[0]["fixable"], 2);
+    assert_eq!(arr[1]["rule"], "arch/reindex-is-default");
+    assert_eq!(arr[1]["count"], 1);
+    assert_eq!(arr[2]["rule"], "python/import-alias");
+    assert_eq!(arr[2]["count"], 1);
+
+    // Clean file emits empty JSON array `[]` and empty text stdout with exit 0.
+    let clean = tmp.join("clean.py");
+    fs::write(&clean, "x = 1\n").expect("write clean.py");
+    let clean_json = Command::new(bin)
+        .args(["check", "--no-config", "--statistics", "--format", "json"])
+        .arg(&clean)
+        .output()
+        .expect("run clean json stats");
+    assert_eq!(clean_json.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&clean_json.stdout).trim(), "[]");
+
+    let clean_text = Command::new(bin)
+        .args([
+            "check",
+            "--no-config",
+            "--statistics",
+            "--format",
+            "concise",
+        ])
+        .arg(&clean)
+        .output()
+        .expect("run clean text stats");
+    assert_eq!(clean_text.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&clean_text.stdout), "");
+
+    // Missing path with `--statistics --format json` keeps stdout valid JSON `[]` and exits 2.
+    let missing_json = Command::new(bin)
+        .args(["check", "--no-config", "--statistics", "--format", "json"])
+        .arg(tmp.join("missing.py"))
+        .output()
+        .expect("run missing json stats");
+    assert_eq!(missing_json.status.code(), Some(2));
+    assert_eq!(String::from_utf8_lossy(&missing_json.stdout).trim(), "[]");
+    assert_ne!(String::from_utf8_lossy(&missing_json.stderr), "");
+
+    // `--statistics --format github` is rejected with exit 2.
+    let gh_stats = Command::new(bin)
+        .args(["check", "--no-config", "--statistics", "--format", "github"])
+        .arg(&clean)
+        .output()
+        .expect("run github stats");
+    assert_eq!(gh_stats.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_github_format_escaping_multiline_unicode_and_severity_mapping() {
+    let bin = env!("CARGO_BIN_EXE_xpx");
+    let tmp = std::env::temp_dir().join(format!("xpx-github-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create temp dir");
+
+    // Filename with `,` and `%` verifies property escaping cross-platform.
+    let target = tmp.join("mod,100%.py");
+    fs::write(
+        &target,
+        "\
+import typing as typing
+import pymc as pm
+from arch import arch_model
+
+def run(y):
+    label = \"café\"; _ = pm.Normal(\"x\", mu=0, sd=1)
+    return arch_model(y).fit().forecast(
+        horizon=3,
+        reindex=False,
+    )
+",
+    )
+    .expect("write target");
+
+    let out = Command::new(bin)
+        .args([
+            "check",
+            "--no-config",
+            "--select",
+            "python/import-alias,pymc/removed-sd-parameter,arch/reindex-is-default",
+            "--format",
+            "github",
+        ])
+        .arg(&target)
+        .output()
+        .expect("run github format");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        out.stderr.is_empty(),
+        "github format must not emit stderr chatter: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{stdout}");
+
+    // Line 1: Info -> `::notice`, escaped filename in properties, unescaped comma in message.
+    assert!(lines[0].starts_with("::notice file="), "{}", lines[0]);
+    assert!(lines[0].contains("mod%2C100%25.py"), "{}", lines[0]);
+    assert!(lines[0].contains(",line=1,col="), "{}", lines[0]);
+    assert!(lines[0].contains(",endLine=1,endColumn="), "{}", lines[0]);
+    assert!(
+        lines[0].contains(",title=xpx (python/import-alias)::"),
+        "{}",
+        lines[0]
+    );
+
+    // Line 6: Error -> `::error`, Unicode `café` before `sd=1` gives 1-based Unicode character columns (46..50).
+    assert!(lines[1].starts_with("::error file="), "{}", lines[1]);
+    assert!(
+        lines[1].contains(
+            ",line=6,col=46,endLine=6,endColumn=50,title=xpx (pymc/removed-sd-parameter)::"
+        ),
+        "{}",
+        lines[1]
+    );
+
+    // Line 9: Warning -> `::warning`.
+    assert!(lines[2].starts_with("::warning file="), "{}", lines[2]);
+    assert!(
+        lines[2].contains(",title=xpx (arch/reindex-is-default)::"),
+        "{}",
+        lines[2]
+    );
+
+    // Multi-line span (`df["a"].apply(\n    pd.Series\n)`) omits `col`/`endColumn` per GitHub Actions spec.
+    let multiline = tmp.join("multi.py");
+    fs::write(
+        &multiline,
+        "import pandas as pd\ndef f(df):\n    return df[\"a\"].apply(\n        pd.Series\n    )\n",
+    )
+    .expect("write multi.py");
+    let ml_out = Command::new(bin)
+        .args([
+            "check",
+            "--no-config",
+            "--select",
+            "pandas/apply-pd-series",
+            "--format",
+            "github",
+        ])
+        .arg(&multiline)
+        .output()
+        .expect("run github multiline");
+    assert_eq!(ml_out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&ml_out.stderr), "");
+    let ml_stdout = String::from_utf8_lossy(&ml_out.stdout);
+    assert!(
+        ml_stdout.contains(",line=3,endLine=5,title=xpx (pandas/apply-pd-series)::"),
+        "{ml_stdout}"
+    );
+    assert!(!ml_stdout.contains(",col="), "{ml_stdout}");
+    assert!(!ml_stdout.contains(",endColumn="), "{ml_stdout}");
+
+    // Syntax error and IO error emit distinct `::error` annotations and keep stderr silent.
+    let broken = tmp.join("broken.py");
+    fs::write(&broken, "def broken(:\n    pass\n").expect("write broken.py");
+    let syn_out = Command::new(bin)
+        .args(["check", "--no-config", "--format", "github"])
+        .arg(&broken)
+        .output()
+        .expect("run github syntax error");
+    assert_eq!(syn_out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&syn_out.stderr), "");
+    assert!(
+        String::from_utf8_lossy(&syn_out.stdout).contains(",title=xpx (syntax-error)::"),
+        "{}",
+        String::from_utf8_lossy(&syn_out.stdout)
+    );
+
+    let io_out = Command::new(bin)
+        .args(["check", "--no-config", "--format", "github"])
+        .arg(tmp.join("missing.py"))
+        .output()
+        .expect("run github io error");
+    assert_eq!(io_out.status.code(), Some(2));
+    assert_eq!(String::from_utf8_lossy(&io_out.stderr), "");
+    assert!(
+        String::from_utf8_lossy(&io_out.stdout).contains(",title=xpx (io-error)::"),
+        "{}",
+        String::from_utf8_lossy(&io_out.stdout)
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_stdin_filename_applies_config_per_file_ignores_and_rejects_fix() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_xpx");
+    let tmp = std::env::temp_dir().join(format!("xpx-stdin-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("src")).expect("create src");
+    fs::create_dir_all(tmp.join("tests")).expect("create tests");
+
+    fs::write(
+        tmp.join("xpx.toml"),
+        r#"
+select = ["python/import-alias", "arch/reindex-is-default"]
+
+[per-file-ignores]
+"tests/**" = ["python/import-alias"]
+
+[rules]
+"arch/reindex-is-default" = "error"
+"#,
+    )
+    .expect("write xpx.toml");
+
+    let run_stdin = |args: &[&str], input: &[u8]| -> std::process::Output {
+        let mut child = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn xpx");
+        child
+            .stdin
+            .as_mut()
+            .expect("piped stdin")
+            .write_all(input)
+            .expect("write stdin");
+        child.wait_with_output().expect("wait xpx")
+    };
+
+    let sample = b"import typing as typing\nfrom arch import arch_model\narch_model(y).fit().forecast(horizon=3, reindex=False)\n";
+    let virtual_test = tmp.join("tests/virtual_only.py");
+    let virtual_test_str = virtual_test.to_str().expect("utf8 path");
+
+    // `-` + `--stdin-filename`: discovers `xpx.toml`, applies `per-file-ignores` + `[rules]` override,
+    // reports the virtual path, and does not create any file on disk.
+    let out = run_stdin(
+        &[
+            "check",
+            "-",
+            "--stdin-filename",
+            virtual_test_str,
+            "--format",
+            "json",
+        ],
+        sample,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!virtual_test.exists(), "stdin check must not write to disk");
+    let items: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
+    let arr = items.as_array().expect("json array");
+    assert_eq!(
+        arr.len(),
+        1,
+        "per-file-ignores should silence python/import-alias: {items}"
+    );
+    assert_eq!(arr[0]["rule"], "arch/reindex-is-default");
+    assert_eq!(arr[0]["severity"], "error");
+    assert_eq!(arr[0]["path"], virtual_test_str);
+
+    // `--stdin-filename` without `-` also reads stdin and respects `--format github` + `--min-severity`.
+    let virtual_src = tmp.join("src/virtual_app.py");
+    let virtual_src_str = virtual_src.to_str().expect("utf8 path");
+    let gh_out = run_stdin(
+        &[
+            "check",
+            "--stdin-filename",
+            virtual_src_str,
+            "--format",
+            "github",
+            "--min-severity",
+            "error",
+        ],
+        sample,
+    );
+    assert_eq!(gh_out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&gh_out.stderr), "");
+    let gh_stdout = String::from_utf8_lossy(&gh_out.stdout);
+    assert_eq!(gh_stdout.lines().count(), 1, "{gh_stdout}");
+    assert!(gh_stdout.contains(virtual_src_str), "{gh_stdout}");
+    assert!(
+        gh_stdout.contains("title=xpx (arch/reindex-is-default)::"),
+        "{gh_stdout}"
+    );
+
+    // Bare `-` without `--stdin-filename` reports path `-`.
+    let bare_dash = run_stdin(
+        &[
+            "check",
+            "--no-config",
+            "--select",
+            "python/import-alias",
+            "--format",
+            "json",
+            "-",
+        ],
+        b"import typing as typing\n",
+    );
+    assert_eq!(bare_dash.status.code(), Some(1));
+    let bare_items: serde_json::Value =
+        serde_json::from_slice(&bare_dash.stdout).expect("valid json");
+    assert_eq!(bare_items[0]["path"], "-");
+
+    // Invalid UTF-8 on stdin returns JSON `io-error` and exits 2.
+    let bad_utf8 = run_stdin(
+        &["check", "--no-config", "--format", "json", "-"],
+        &[0xff, 0xfe, b'\n'],
+    );
+    assert_eq!(bad_utf8.status.code(), Some(2));
+    let bad_items: serde_json::Value =
+        serde_json::from_slice(&bad_utf8.stdout).expect("valid io-error json");
+    assert_eq!(bad_items[0]["kind"], "io-error");
+
+    // `--fix` (and `--fix --unsafe-fixes`) with stdin or `--stdin-filename` exit 2.
+    for invalid_fix in [
+        vec!["check", "-", "--stdin-filename", virtual_src_str, "--fix"],
+        vec!["check", "--stdin-filename", virtual_src_str, "--fix"],
+        vec!["check", "-", "--fix", "--unsafe-fixes"],
+    ] {
+        let res = run_stdin(&invalid_fix, sample);
+        assert_eq!(
+            res.status.code(),
+            Some(2),
+            "expected exit 2 for {invalid_fix:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&res.stderr).contains("--fix"),
+            "stderr: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
