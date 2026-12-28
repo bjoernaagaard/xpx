@@ -21,6 +21,7 @@ pub mod interpolated_key;
 pub mod json_without_type;
 pub mod module_getattr_shim;
 pub mod module_private_name;
+pub mod monotone_product_filter;
 
 use std::fmt::Write;
 
@@ -56,6 +57,7 @@ pub const RULES: &[&RuleMeta] = &[
     &json_without_type::RULE,
     &module_getattr_shim::RULE,
     &module_private_name::RULE,
+    &monotone_product_filter::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -108,8 +110,13 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
                 id_without_newtype::check(checker, func);
             }
         }
-        Stmt::For(loop_stmt) if checker.is_rule_enabled(&counting_loop_without_counter::RULE) => {
-            counting_loop_without_counter::check(checker, loop_stmt);
+        Stmt::For(loop_stmt) => {
+            if checker.is_rule_enabled(&counting_loop_without_counter::RULE) {
+                counting_loop_without_counter::check(checker, loop_stmt);
+            }
+            if checker.is_rule_enabled(&monotone_product_filter::RULE) {
+                monotone_product_filter::check(checker, loop_stmt);
+            }
         }
         Stmt::Raise(raise) if checker.is_rule_enabled(&error_message_prefix::RULE) => {
             error_message_prefix::check(checker, raise);

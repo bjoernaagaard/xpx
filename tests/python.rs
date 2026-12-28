@@ -786,3 +786,25 @@ fn module_private_name() {
         );
     }
 }
+
+#[test]
+fn monotone_product_filter() {
+    let rule = "monotone-product-filter";
+    let before = "for idx in product(*[range(n)] * k):\n    if all(idx[i] >= idx[i + 1] for i in range(k - 1)):\n        out.append(idx)";
+    let after = "out = list(combinations_with_replacement(range(n - 1, -1, -1), k))";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    for op in ["<", "<=", ">", ">="] {
+        let src = format!(
+            "import itertools\nfor xs in itertools.product(items):\n    if all(xs[j] {op} xs[j+1] for j in indices): emit(xs)"
+        );
+        assert_eq!(marked(rule, &src).len(), 1);
+    }
+    for change in ["idx[i+2]", "other[i+1]", "idx[j+1]"] {
+        assert_eq!(marked(rule, &before.replace("idx[i + 1]", change)), [""; 0]);
+    }
+    assert_eq!(
+        marked(rule, &format!("def product(x): return x\n{before}")),
+        [""; 0]
+    );
+}
