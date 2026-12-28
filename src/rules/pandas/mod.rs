@@ -19,6 +19,7 @@ pub mod assign_echo_keywords;
 pub mod astype_then_to_numpy;
 pub mod chained_assignment;
 pub mod chunked_csv_concat;
+pub mod column_loop;
 pub mod column_loop_to_long;
 pub mod compare_to_missing;
 pub mod concat_columns_unchecked;
@@ -69,6 +70,7 @@ pub const RULES: &[&RuleMeta] = &[
     &astype_then_to_numpy::RULE,
     &chained_assignment::RULE,
     &chunked_csv_concat::RULE,
+    &column_loop::RULE,
     &column_loop_to_long::RULE,
     &compare_to_missing::RULE,
     &concat_columns_unchecked::RULE,
@@ -78,7 +80,11 @@ pub const RULES: &[&RuleMeta] = &[
     &copy_after_indexing::RULE,
     &copy_in_chain::RULE,
 ];
-pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
+pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
+    "pandas/column-loop",
+    "the fix replaces the whole loop and is withheld when that drops a comment, and each fixable \
+     sample loop has its `# xpd:` marker after the colon; tests/pandas.rs covers the fix",
+)];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
 #[inline]
@@ -91,7 +97,10 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             chained_assignment::check(checker, stmt);
             concat_in_loop::check(checker, stmt);
         }
-        Stmt::For(statement) => column_loop_to_long::check(checker, Loop::For(statement)),
+        Stmt::For(statement) => {
+            column_loop::check(checker, Loop::For(statement));
+            column_loop_to_long::check(checker, Loop::For(statement));
+        }
         _ => {}
     }
 }
@@ -103,7 +112,16 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         Expr::Compare(compare) => compare_to_missing::check(checker, compare),
         Expr::ListComp(comprehension) => {
             let comprehension = Loop::Comprehension(expr, &comprehension.generators);
+            column_loop::check(checker, comprehension);
             column_loop_to_long::check(checker, comprehension);
+        }
+        Expr::DictComp(comprehension) => {
+            let comprehension = Loop::Comprehension(expr, &comprehension.generators);
+            column_loop::check(checker, comprehension);
+        }
+        Expr::Generator(generator) => {
+            let comprehension = Loop::Comprehension(expr, &generator.generators);
+            column_loop::check(checker, comprehension);
         }
         _ => {}
     }

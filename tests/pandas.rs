@@ -1479,3 +1479,72 @@ long = pd.concat(parts, ignore_index=True)"#,
         assert_clean(rule, &source);
     }
 }
+
+#[test]
+fn column_loop() {
+    let rule = "column-loop";
+    let reduces = "This reduces one column of df per pass.";
+    let applies = "This applies .shift to one column of df per pass.";
+    for (before, after, message) in [
+        (
+            "for col in cols:\n    df[f\"{col}_lag1\"] = df[col].shift(1)",
+            "df[[f\"{col}_lag1\" for col in cols]] = df[list(cols)].shift(1)",
+            applies,
+        ),
+        (
+            "def f(df, cols: list[str]):\n    for col in cols:\n        df[col] = df[col].shift(-1)",
+            "def f(df, cols: list[str]):\n    df[cols] = df[cols].shift(-1)",
+            applies,
+        ),
+        (
+            "for zone in [\"a\", \"b\"]:\n    df[f\"{zone}_mw\"] = raw[f\"{zone} Volume\"].fillna(0.0)",
+            "df[[f\"{zone}_mw\" for zone in [\"a\", \"b\"]]] = raw[[f\"{zone} Volume\" for zone in [\"a\", \"b\"]]].fillna(0.0)",
+            "This handles one column of raw per pass, with a name built from zone.",
+        ),
+        (
+            "names = [\"a\"]\nmeans = {c: df[c].mean() for c in names}",
+            "names = [\"a\"]\nmeans = df[names].mean().to_dict()",
+            reduces,
+        ),
+        (
+            "peaks = [df[c].max() for c in df.columns]",
+            "peaks = df[list(df.columns)].max().tolist()",
+            reduces,
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"rows = []
+for name in models:
+    error = (df[name] - df["published"]).dropna()
+    rows.append((name, len(error), error.abs().mean(), error.mean()))"#,
+        "for c in cols:\n    print(df[c].dropna().sum())",
+        "total = sum(df[c].sum() for c in cols)",
+        "x = [df[c].fillna(0) for c in cols]",
+        "x = {c: df[c].mean(skipna=False) for c in cols}",
+        "x = {c: df[c].mean() for c in cols if c}",
+        "x = [df[\"a\"] / df[c] for c in cols]",
+        "for a, b in pairs:\n    out[a] = df[f\"{b}_x\"].rolling(3)",
+        "for c in cols:\n    df[c + \"_x\"] = df[c].clip(low)",
+        "for c in cols:\n    # lag\n    df[f\"{c}_x\"] = df[c].diff()",
+        "for c in load():\n    df[f\"{c}_x\"] = df[c].diff()",
+        "for c in cols:\n    if c:\n        df[f\"{c}_x\"] = df[c].rank()",
+        "for c in cols:\n    df[f\"{c}_x\"] = df[c].fillna(value)",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "for i in range(3):\n    total += x[i].sum()",
+        "tables = {}\nfor name in names:\n    tables[name].fillna(0)",
+        "groups = {}\nfor name in names:\n    groups[f\"{name}_x\"].append(1)",
+        "for zone in zones:\n    types[f\"{zone}_mw\"] = \"float64\"",
+        "for c in cols:\n    out[f\"{c}_x\"] = df[c].shift(1)",
+        "for c in cols:\n    df[c] = df[c].str.strip()",
+        "x = [df[c] - other[\"b\"] for c in cols]",
+        "x = {df[c].mean() for c in cols}",
+        "for row in rows:\n    print(row[\"a\"].sum())",
+    ] {
+        assert_clean(rule, line);
+    }
+}
