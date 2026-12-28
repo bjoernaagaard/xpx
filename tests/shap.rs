@@ -312,3 +312,45 @@ fn linear_explainer_rules_converge_on_one_masker() {
         "{source}"
     );
 }
+
+#[test]
+fn plot_raw_shap_values() {
+    let rule = "plot-raw-shap-values";
+    for (before, after) in [
+        (
+            "shap.plots.waterfall(explainer.shap_values(X_val)[0])",
+            "shap.plots.waterfall(explainer(X_val)[0])",
+        ),
+        (
+            "shap.plots.beeswarm(max_display=5, shap_values=explainer.shap_values(X_val))",
+            "shap.plots.beeswarm(max_display=5, shap_values=explainer(X_val))",
+        ),
+        (
+            "shap.waterfall_plot((shap.TreeExplainer(model)).shap_values(X, y)[0])",
+            "shap.waterfall_plot((shap.TreeExplainer(model))(X, y)[0])",
+        ),
+        (
+            "shap.plots.beeswarm(\n    (\n        explainer\n        .shap_values(X)\n    )\n)",
+            "shap.plots.beeswarm(\n    (\n        explainer(X)\n    )\n)",
+        ),
+    ] {
+        assert_rewrite(rule, IMPORTS, before, after);
+    }
+    assert_manual(
+        rule,
+        IMPORTS,
+        &["shap.plots.beeswarm((explainer  # tree\n    .shap_values(X)))"],
+    );
+    assert_clean(
+        rule,
+        IMPORTS,
+        &[
+            "shap.plots.waterfall(explainer(X_val)[0])",
+            "shap.plots.waterfall(shap_values[0])",
+            "shap.plots.waterfall(explanation, explainer.shap_values(X))",
+            "shap.plots.beeswarm(shap.Explanation(explainer.shap_values(X)))",
+            "shap.summary_plot(explainer.shap_values(X))",
+            "charts.waterfall(explainer.shap_values(X)[0])",
+        ],
+    );
+}

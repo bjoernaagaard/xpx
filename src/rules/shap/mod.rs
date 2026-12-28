@@ -4,6 +4,7 @@ mod kernel_explainer_l1_reg_auto;
 mod legacy_bar_plot;
 mod linear_explainer_deprecated_perturbation;
 mod linear_explainer_removed_feature_dependence;
+mod plot_raw_shap_values;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::any_over_expr;
@@ -23,6 +24,7 @@ pub const RULES: &[&RuleMeta] = &[
     &legacy_bar_plot::RULE,
     &linear_explainer_deprecated_perturbation::RULE,
     &linear_explainer_removed_feature_dependence::RULE,
+    &plot_raw_shap_values::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -45,6 +47,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     };
     if member == "beeswarm" && checker.is_rule_enabled(&beeswarm_ax_with_plot_size::RULE) {
         beeswarm_ax_with_plot_size::check(checker, call);
+    }
+    if matches!(member, "beeswarm" | "waterfall" | "waterfall_plot")
+        && checker.is_rule_enabled(&plot_raw_shap_values::RULE)
+    {
+        plot_raw_shap_values::check(checker, call);
     }
     if member == "bar_plot" && checker.is_rule_enabled(&legacy_bar_plot::RULE) {
         legacy_bar_plot::check(checker, call);
