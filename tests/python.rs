@@ -65,3 +65,26 @@ fn comprehension_among_arguments() {
         .contains("items = [x for x in xs]")
     );
 }
+
+#[test]
+fn comprehension_merges_dicts() {
+    let rule = "comprehension-merges-dicts";
+    let before = r#"def table(models, catalog):
+    return [{"id": m.id, **owner(m), **limits(catalog, m)} for m in models]"#;
+    let after = r#"def table(models, catalog):
+    rows = []
+    for m in models:
+        row = {"id": m.id}
+        row.update(owner(m))
+        row.update(limits(catalog, m))
+        rows.append(row)
+    return rows"#;
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    assert_eq!(fixed(rule, before), after);
+    assert_eq!(
+        marked(rule, "[{'k': x, **{k:v for k,v in x}} for x in xs]"),
+        [""; 0]
+    );
+    assert_eq!(marked(rule, "(f(**x) for x in xs)").len(), 1);
+}

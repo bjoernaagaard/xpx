@@ -1,6 +1,9 @@
 pub mod citation_outside_references;
 pub mod comprehension_among_arguments;
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+pub mod comprehension_merges_dicts;
+use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::{Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use std::fmt::Write;
 
 use ruff_python_semantic::ScopeKind;
 use ruff_text_size::{Ranged, TextRange};
@@ -11,8 +14,12 @@ use crate::registry::{FixSafety, RuleMeta};
 pub const RULES: &[&RuleMeta] = &[
     &citation_outside_references::RULE,
     &comprehension_among_arguments::RULE,
+    &comprehension_merges_dicts::RULE,
 ];
-pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
+pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
+    "python/comprehension-merges-dicts",
+    "The golden comprehension contains an inline marker comment that expanding the loop would discard. A comment-free rewrite is covered in tests/python.rs.",
+)];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
 #[inline]
@@ -96,4 +103,83 @@ fn check_comprehension(checker: &mut Checker<'_>, expr: &Expr) {
     if checker.is_rule_enabled(&comprehension_among_arguments::RULE) {
         comprehension_among_arguments::check(checker, expr);
     }
+    if checker.is_rule_enabled(&comprehension_merges_dicts::RULE) {
+        comprehension_merges_dicts::check(checker, expr);
+    }
+}
+
+fn render(checker: &Checker<'_>, expr: &Expr) -> String {
+    ruff_python_codegen::Generator::from(checker.stylist()).expr(expr)
+}
+
+fn expand_loop(
+    checker: &Checker<'_>,
+    expr: &Expr,
+    name: &str,
+    write_item: fn(&Checker<'_>, &mut String, &str, &Expr) -> Option<String>,
+) -> Option<Fix> {
+    let (generators, empty, key, value) = match expr {
+        Expr::ListComp(c) if !c.elt.is_starred_expr() => {
+            (c.generators.as_slice(), "[]", None, c.elt.as_ref())
+        }
+        Expr::DictComp(c) => (
+            c.generators.as_ref(),
+            "{}",
+            Some(c.key.as_deref()?),
+            c.value.as_ref(),
+        ),
+        _ => return None,
+    };
+    let stmt = direct_statement(checker, expr.range())?;
+    if !free_local(checker, name) || checker.indexer().comment_ranges().intersects(expr.range()) {
+        return None;
+    }
+    let indent = ruff_python_ast::whitespace::indentation(checker.source(), stmt)?;
+    let nl = checker.stylist().line_ending().as_str();
+    let mut prefix = format!("{nl}{indent}");
+    let mut out = format!("{name} = {empty}");
+    for generator in generators {
+        write_generator(checker, &mut out, &mut prefix, generator)?;
+    }
+    out.push_str(&prefix);
+    let item = write_item(checker, &mut out, &prefix, value)?;
+    if let Some(key) = key {
+        write!(out, "{name}[{}] = ", render(checker, key)).ok()?;
+    } else {
+        write!(out, "{name}.append(").ok()?;
+    }
+    out.push_str(&item);
+    if key.is_none() {
+        out.push(')');
+    }
+    write!(out, "{nl}{indent}").ok()?;
+    Some(Fix::unsafe_edits(
+        Edit::insertion(out, stmt.start()),
+        [Edit::range_replacement(name.to_owned(), expr.range())],
+    ))
+}
+
+fn write_generator(
+    checker: &Checker<'_>,
+    out: &mut String,
+    prefix: &mut String,
+    generator: &Comprehension,
+) -> Option<()> {
+    if ruff_python_ast::helpers::any_over_expr(
+        &generator.target,
+        |e| matches!(e,Expr::Name(n) if !checker.semantic().is_available(&n.id)),
+    ) {
+        return None;
+    }
+    let indent = checker.stylist().indentation().as_str();
+    let target = checker.slice(&generator.target);
+    let iter = render(checker, &generator.iter);
+    let qualifier = if generator.is_async { "async " } else { "" };
+    write!(out, "{prefix}{qualifier}for {target} in {iter}:").ok()?;
+    prefix.push_str(indent);
+    for condition in &generator.ifs {
+        write!(out, "{prefix}if {}:", render(checker, condition)).ok()?;
+        prefix.push_str(indent);
+    }
+    Some(())
 }
