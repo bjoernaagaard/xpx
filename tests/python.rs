@@ -1,0 +1,39 @@
+use std::path::Path;
+use xpx::diagnostic::apply_fixes;
+use xpx::registry::RuleSet;
+
+fn rules(rule: &str) -> RuleSet {
+    RuleSet::from_selectors(&[format!("python/{rule}")], &[]).unwrap()
+}
+
+fn marked<'a>(rule: &str, source: &'a str) -> Vec<&'a str> {
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.syntax_error.is_none(), "{source}");
+    result
+        .diagnostics
+        .iter()
+        .map(|d| &source[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect()
+}
+
+fn fixed(rule: &str, source: &str) -> String {
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    let (output, _) = apply_fixes(source, &result.diagnostics, true);
+    assert!(marked(rule, &output).is_empty(), "{output}");
+    output
+}
+
+#[test]
+fn citations_are_scoped_to_each_docstring() {
+    let rule = "citation-outside-references";
+    let source = "\"\"\"See Smith et al. (2020).\"\"\"\n";
+    assert_eq!(marked(rule, source), ["Smith et al. (2020)"]);
+    assert!(fixed(rule, source).contains("References\n----------\nSmith et al. (2020)"));
+    assert_eq!(
+        marked(
+            rule,
+            "'''2024\nReferences\n---\nSmith (2020)'''\n# Jones (2021)\nx='Brown (2020)'\nclass A:\n    '''Lee et al.'''\n"
+        ),
+        ["Jones (2021)", "Lee et al."]
+    );
+}
