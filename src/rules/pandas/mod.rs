@@ -39,6 +39,7 @@ pub mod divide_by_shift;
 pub mod empty_guard;
 pub mod enumerate_map_encoding;
 pub mod epoch_from_int_cast;
+pub mod filter_before_frame;
 pub mod filter_items;
 
 use ruff_diagnostics::{Edit, Fix};
@@ -102,13 +103,22 @@ pub const RULES: &[&RuleMeta] = &[
     &empty_guard::RULE,
     &enumerate_map_encoding::RULE,
     &epoch_from_int_cast::RULE,
+    &filter_before_frame::RULE,
     &filter_items::RULE,
 ];
-pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
-    "pandas/column-loop",
-    "the fix replaces the whole loop and is withheld when that drops a comment, and each fixable \
-     sample loop has its `# xpd:` marker after the colon; tests/pandas.rs covers the fix",
-)];
+pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
+    (
+        "pandas/column-loop",
+        "the fix replaces the whole loop and is withheld when that drops a comment, and each \
+         fixable sample loop has its `# xpd:` marker after the colon; tests/pandas.rs covers the \
+         fix",
+    ),
+    (
+        "pandas/filter-before-frame",
+        "the fix writes two statements for an assignment, and the only sample is a `return` of \
+         records without `columns=`; tests/pandas.rs covers the fix",
+    ),
+];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
 #[inline]
@@ -170,6 +180,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     deprecated_in_pandas_3::check(checker, call);
+    filter_before_frame::check(checker, call);
     if is_pandas_function(checker, &call.func, "concat") {
         chunked_csv_concat::check(checker, call);
         concat_columns_unchecked::check(checker, call);

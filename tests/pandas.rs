@@ -2262,3 +2262,50 @@ fn filter_items() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn filter_before_frame() {
+    let rule = "filter-before-frame";
+    for (before, after) in [
+        (
+            r#"frame = pd.DataFrame([row[1:] for row in rows if row[0] == "D"], columns=names)"#,
+            "frame = pd.DataFrame(rows)\nframe = frame[frame[0] == \"D\"].drop(columns=0).set_axis(names, axis=1)",
+        ),
+        (
+            "def f(rows):\n    out = pd.DataFrame([r for r in rows if r[2] > low], columns=[\"a\", \"b\", \"c\"])",
+            "def f(rows):\n    out = pd.DataFrame(rows)\n    out = out[out[2] > low].set_axis([\"a\", \"b\", \"c\"], axis=1)",
+        ),
+        (
+            r#"buys = pd.DataFrame([r for r in load(path) if r["side"] != "sell"])"#,
+            "buys = pd.DataFrame(load(path))\nbuys = buys[buys[\"side\"] != \"sell\"]",
+        ),
+    ] {
+        assert_fix(rule, before, after, "This tests every record in Python");
+    }
+    for line in [
+        r#"x = pd.DataFrame([r[1:] for r in rows if r[0] == "D"])"#,
+        "print(pd.DataFrame([r for r in rows if r[0] == 1]))",
+        "x = pd.DataFrame([r for r in rows if r[0]])",
+        "x = pd.DataFrame([r for r in rows if r[0] in kinds])",
+        "x = pd.DataFrame([r for r in rows if r[0] == r[1]])",
+        "x = pd.DataFrame([r for r in rows if r[0] == 1 if r[1] == 2])",
+        "x = pd.DataFrame([r for part in parts for r in part if r[0] == 1])",
+        "x = pd.DataFrame([clean(r) for r in rows if r[0] == 1])",
+        r#"x = pd.DataFrame([r for r in rows if r["a"] == 1], columns=["b"])"#,
+        "x = pd.DataFrame([r for r in rows if r[0] == 1], dtype=float)",
+        "x = pd.DataFrame([r for r in rows if r[0] == len(x)])",
+        "if on: x = pd.DataFrame([r for r in rows if r[0] == 1])",
+        "x = pd.DataFrame([\n    # buys\n    r for r in rows if r[0] == 1])",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "pd.DataFrame([r for r in rows])",
+        "pd.DataFrame(rows)",
+        "pd.DataFrame(load([r for r in rows if r]))",
+        "pd.Series([r for r in rows if r])",
+        "pd.DataFrame(rows, columns=[c for c in names if c])",
+    ] {
+        assert_clean(rule, line);
+    }
+}
