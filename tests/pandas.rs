@@ -3811,3 +3811,41 @@ fn list_over_column() {
     assert_skips_tests(rule, r#"[v.upper() for v in df["s"]]"#);
     assert_skips_tests(rule, "for v in df[\"a\"]:\n    out.append(v)");
 }
+
+#[test]
+fn literal_contains() {
+    let rule = "literal-contains";
+    for (before, after) in [
+        (
+            r#"matches = df["name"].str.contains("load_")"#,
+            r#"matches = df["name"].str.contains("load_", regex=False)"#,
+        ),
+        (
+            "names.str.contains('a b', case=False, na=False)",
+            "names.str.contains('a b', case=False, na=False, regex=False)",
+        ),
+        (
+            "names.str.contains(\n    (\"ta_\"),  # prefix\n)",
+            "names.str.contains(\n    (\"ta_\"), regex=False,  # prefix\n)",
+        ),
+    ] {
+        assert_fix(rule, before, after, "This pattern is plain text");
+    }
+    for line in [
+        r#"names.str.contains("^Al")"#,
+        r#"names.str.contains("a.p", case=False)"#,
+        r#"names.str.contains("ta_", regex=False)"#,
+        r#"names.str.contains("ta_", regex=True)"#,
+        r#"names.str.contains("ta_", flags=2)"#,
+        r#"names.str.contains("ta_", False)"#,
+        r#"names.str.contains("ta_", **options)"#,
+        r#"names.str.contains(pat="ta_")"#,
+        r#"names.str.contains("a\tb")"#,
+        r#"names.str.contains(r"ta_")"#,
+        "names.str.contains(pattern)",
+        r#"names.contains("ta_")"#,
+        r#"names.str.startswith("ta_")"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}

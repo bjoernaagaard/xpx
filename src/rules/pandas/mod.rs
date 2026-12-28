@@ -65,6 +65,7 @@ pub mod lambda_in_assign;
 pub mod len_of_filter;
 pub mod level_values_unique;
 pub mod list_over_column;
+pub mod literal_contains;
 
 use std::path::{Component, Path};
 
@@ -157,6 +158,7 @@ pub const RULES: &[&RuleMeta] = &[
     &len_of_filter::RULE,
     &level_values_unique::RULE,
     &list_over_column::RULE,
+    &literal_contains::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -340,6 +342,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "groupby" => date_part_key::check(checker, call),
         "to_csv" => csv_round_trip::check(checker, call),
         "to_numpy" => astype_then_to_numpy::check(checker, call),
+        "contains" => literal_contains::check(checker, call),
         "unique" | "nunique" => level_values_unique::check(checker, call),
         "shift" | "rolling" | "diff" | "pct_change" | "ewm" => {
             integer_lag_on_datetime_index::check(checker, call);
@@ -1139,18 +1142,25 @@ pub fn add_argument(
     argument: &str,
     rest: TextRange,
 ) -> Option<Fix> {
-    let last = match call.arguments.iter_source_order().last()? {
-        // A generator without its own parentheses must be the only argument.
-        ArgOrKeyword::Arg(Expr::Generator(generator)) if !generator.parenthesized => return None,
-        ArgOrKeyword::Arg(argument) => range_in_parent(checker, argument, (&call.arguments).into()),
-        ArgOrKeyword::Keyword(keyword) => keyword.range(),
-    };
+    let end = last_argument_end(checker, &call.arguments)?;
     (!has_comment(checker, rest)).then(|| {
         Fix::unsafe_edits(
-            Edit::insertion(format!(", {argument}"), last.end()),
+            Edit::insertion(format!(", {argument}"), end),
             [Edit::range_deletion(rest)],
         )
     })
+}
+
+/// Where another argument can follow the last one.
+pub fn last_argument_end(checker: &Checker<'_>, arguments: &Arguments) -> Option<TextSize> {
+    match arguments.iter_source_order().last()? {
+        // A generator without its own parentheses must be the only argument.
+        ArgOrKeyword::Arg(Expr::Generator(generator)) if !generator.parenthesized => None,
+        ArgOrKeyword::Arg(argument) => {
+            Some(range_in_parent(checker, argument, arguments.into()).end())
+        }
+        ArgOrKeyword::Keyword(keyword) => Some(keyword.end()),
+    }
 }
 
 /// Source of `call`'s receiver, including its parentheses.
