@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use ruff_python_ast::{ModModule, PythonVersion};
+use ruff_python_ast::PythonVersion;
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use serde::de::{self, MapAccess, Visitor, value::MapAccessDeserializer};
@@ -18,8 +18,9 @@ use serde::de::{self, MapAccess, Visitor, value::MapAccessDeserializer};
 use crate::diagnostic::OutputFormat;
 pub use crate::references::CollectedReferences;
 use crate::references::{
-    CollectionMode, ReferenceExtractFlags, canonical_or_lexical, collect_references_with_parsed,
-    collect_references_with_parsed_map, normalize_banned_word, reference_python_files_map,
+    CollectionMode, ReferenceExtractFlags, collect_references_with_sources,
+    collect_references_with_sources_map, normalize_banned_word, reference_flags_for_virtual_path,
+    reference_python_files_map,
 };
 use crate::registry::{RuleMeta, RuleSet, Severity, is_known_selector};
 
@@ -665,7 +666,7 @@ impl Config {
     #[must_use]
     pub fn collected_references(&self) -> &CollectedReferences {
         self.compiled.collected_references.get_or_init(|| {
-            collect_references_with_parsed(
+            collect_references_with_sources(
                 &self.project_root,
                 &self.references,
                 self,
@@ -674,34 +675,48 @@ impl Config {
         })
     }
 
-    /// Lazily collect and cache project-wide source words, reusing an already-parsed module for
-    /// `path` when it falls under `title-acronym-paths` or `surname-reference-paths`.
-    pub(crate) fn collected_references_with_module(
-        &self,
+    /// Return project-wide source words for checking `path` with `source`. On-disk references are
+    /// cached deterministically without mutating the shared cache with virtual/in-memory buffers;
+    /// when `path` is a virtual (non-existent) path matching configured reference paths, its own
+    /// docstring words are merged locally for this check only.
+    pub(crate) fn collected_references_for_source<'a>(
+        &'a self,
         path: &Path,
-        module: &ModModule,
-    ) -> &CollectedReferences {
-        self.compiled.collected_references.get_or_init(|| {
-            let mut pre_parsed = FxHashMap::default();
-            pre_parsed.insert(canonical_or_lexical(path), Some(module));
-            collect_references_with_parsed(&self.project_root, &self.references, self, &pre_parsed)
-        })
+        source: &str,
+    ) -> Cow<'a, CollectedReferences> {
+        let base = self.collected_references();
+        if !self.has_docstring_reference_paths() || path.exists() {
+            return Cow::Borrowed(base);
+        }
+        let flags = reference_flags_for_virtual_path(&self.project_root, &self.references, path);
+        if !flags.acronyms && !flags.surnames {
+            return Cow::Borrowed(base);
+        }
+        base.merged_with_source(source, flags, &self.references)
+            .map_or(Cow::Borrowed(base), Cow::Owned)
     }
 
-    pub(crate) fn init_references_with_parsed_map(
+    pub(crate) fn init_references_with_sources_map(
         &self,
         files_map: &BTreeMap<PathBuf, ReferenceExtractFlags>,
-        pre_parsed: &FxHashMap<PathBuf, Option<&ModModule>>,
+        pre_read: &FxHashMap<PathBuf, &str>,
     ) {
-        let _ = self.compiled.collected_references.get_or_init(|| {
-            collect_references_with_parsed_map(
-                &self.project_root,
-                &self.references,
-                Some(files_map),
-                pre_parsed,
-                CollectionMode::Parallel,
-            )
-        });
+        if self.is_references_initialized() {
+            return;
+        }
+        let mode = if rayon::current_thread_index().is_some() {
+            CollectionMode::Serial
+        } else {
+            CollectionMode::Parallel
+        };
+        let refs = collect_references_with_sources_map(
+            &self.project_root,
+            &self.references,
+            Some(files_map),
+            pre_read,
+            mode,
+        );
+        let _ = self.compiled.collected_references.set(refs);
     }
 
     #[must_use]

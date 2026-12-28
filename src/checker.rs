@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::path::Path;
 
 use ruff_diagnostics::Fix;
 use ruff_python_ast::token::Tokens;
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{Comprehension, Expr, ModModule, Pattern, Stmt};
+use ruff_python_ast::{Comprehension, Expr, ModModule, Pattern, Stmt, TypeParam, TypeParams};
 use ruff_python_codegen::Stylist;
 use ruff_python_index::Indexer;
 use ruff_python_semantic::{
@@ -39,8 +40,9 @@ pub struct Checker<'a> {
     active_packs: PackSet,
     rule_set: &'a RuleSet,
     config: &'a Config,
-    source_references: Option<&'a CollectedReferences>,
+    source_references: Option<Cow<'a, CollectedReferences>>,
     first_declaration_cache: FxHashMap<(ScopeId, &'a str), Option<TextRange>>,
+    active_type_params: Vec<&'a str>,
     in_function_signature: bool,
     loop_depth: u32,
     diagnostics: Vec<Diagnostic>,
@@ -103,6 +105,7 @@ impl<'a> Checker<'a> {
             config,
             source_references: None,
             first_declaration_cache: FxHashMap::default(),
+            active_type_params: Vec::new(),
             in_function_signature: false,
             loop_depth: 0,
             diagnostics: Vec::new(),
@@ -136,13 +139,25 @@ impl<'a> Checker<'a> {
 
     #[inline]
     #[must_use]
-    pub const fn source_references(&self) -> Option<&'a CollectedReferences> {
-        self.source_references
+    pub fn source_references(&self) -> Option<&CollectedReferences> {
+        self.source_references.as_deref()
     }
 
     #[inline]
-    pub fn set_source_references(&mut self, refs: &'a CollectedReferences) {
+    pub fn set_source_references(&mut self, refs: Cow<'a, CollectedReferences>) {
         self.source_references = Some(refs);
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn in_function_signature(&self) -> bool {
+        self.in_function_signature
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_active_type_param(&self, name: &str) -> bool {
+        self.active_type_params.contains(&name)
     }
 
     #[must_use]
@@ -328,64 +343,49 @@ impl<'a> Checker<'a> {
         .is_some()
     }
 
-    /// Checks complete post-pass symbol resolution for `expr`'s head identifier (used for
-    /// postponed annotations where later bindings in the current scope shadow outer imports),
-    /// verifying that the final binding resolves to the same imported member as the eager binding.
+    /// Resolves `expr` in deferred annotation/type-alias evaluation contexts against the complete
+    /// post-pass symbol table (skipping enclosing `ScopeKind::Class` when `skip_class_scope` is
+    /// true, matching PEP 563 `typing.get_type_hints(method)`), returning:
+    /// - `Some(true)` if every binding in the resolved scope unambiguously refers to
+    ///   `<root>.<member>` with `<root>` in `root_modules`,
+    /// - `Some(false)` if bound to anything else (or shadowed/ambiguous),
+    /// - `None` if `expr`'s head identifier is unbound in the effective lookup scope.
     #[must_use]
-    pub fn symbol_resolves_unambiguously_to_any_module(
+    pub fn resolve_deferred_member_in_modules(
         &self,
         expr: &Expr,
         root_modules: &[&str],
-    ) -> bool {
-        let Some(head) = expr_head_name(expr) else {
-            return false;
-        };
-        let Some(eager_bid) = self.resolve_effective_binding(head) else {
-            return false;
-        };
-        // Python's `typing.get_type_hints(method)` resolves postponed method annotations in the
-        // enclosing module/function globals (skipping the class scope), whereas class-body field
-        // annotations and PEP 695 `type` aliases resolve in the class namespace.
-        let sym_bid = if self.in_function_signature
-            && self.semantic.in_annotation()
-            && !self.semantic.in_deferred_type_alias_value()
-            && self.semantic.current_scope().kind.is_class()
-        {
+        member: &str,
+        skip_class_scope: bool,
+    ) -> Option<bool> {
+        let (head, attr_segments) = expr_head_and_attrs(expr)?;
+        let sym_bid = if skip_class_scope {
             self.lookup_symbol_skipping_class(head.id.as_str())
         } else {
             self.semantic.lookup_symbol(head.id.as_str()).binding_id()
         };
-        let Some(sym_bid) = sym_bid else {
-            return false;
-        };
-        let Some(eager_tail) = self.scope_bindings_tail_for_any_module(
-            self.semantic.binding(eager_bid).scope,
-            head.id.as_str(),
-            root_modules,
-        ) else {
-            return false;
-        };
-        let Some(sym_tail) = self.scope_bindings_tail_for_any_module(
+        let sym_bid = sym_bid?;
+        let Some(binding_tail) = self.scope_bindings_tail_for_any_module(
             self.semantic.binding(sym_bid).scope,
             head.id.as_str(),
             root_modules,
         ) else {
-            return false;
+            return Some(false);
         };
-        eager_tail == sym_tail
+        let mut full_tail = binding_tail;
+        full_tail.extend(attr_segments);
+        Some(full_tail.as_slice() == [member])
     }
 
     fn lookup_symbol_skipping_class(&self, name: &str) -> Option<BindingId> {
-        for scope_id in self.semantic.scopes.ancestor_ids(self.semantic.scope_id) {
-            let scope = &self.semantic.scopes[scope_id];
-            if scope.kind.is_class() {
-                continue;
-            }
-            if let Some(bid) = scope.get(name) {
-                return Some(bid);
-            }
-        }
-        None
+        let parent_scope = self
+            .semantic
+            .scopes
+            .ancestor_ids(self.semantic.scope_id)
+            .find(|&sid| !self.semantic.scopes[sid].kind.is_class())?;
+        self.semantic
+            .lookup_symbol_in_scope(name, parent_scope, false)
+            .binding_id()
     }
 
     fn scope_bindings_tail_for_any_module<'b>(
@@ -632,6 +632,30 @@ fn expr_head_name(mut expr: &Expr) -> Option<&ruff_python_ast::ExprName> {
     }
 }
 
+fn expr_head_and_attrs(mut expr: &Expr) -> Option<(&ruff_python_ast::ExprName, Vec<&str>)> {
+    let mut attrs = Vec::new();
+    while let Expr::Attribute(attr) = expr {
+        attrs.push(attr.attr.as_str());
+        expr = &attr.value;
+    }
+    let Expr::Name(name) = expr else {
+        return None;
+    };
+    attrs.reverse();
+    Some((name, attrs))
+}
+
+fn push_type_param_names<'a>(type_params: &'a TypeParams, out: &mut Vec<&'a str>) {
+    for param in &type_params.type_params {
+        let name = match param {
+            TypeParam::TypeVar(tv) => tv.name.as_str(),
+            TypeParam::TypeVarTuple(tvt) => tvt.name.as_str(),
+            TypeParam::ParamSpec(ps) => ps.name.as_str(),
+        };
+        out.push(name);
+    }
+}
+
 impl<'a> Visitor<'a> for Checker<'a> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         self.semantic.push_node(stmt);
@@ -642,7 +666,9 @@ impl<'a> Visitor<'a> for Checker<'a> {
                 for dec in &func.decorator_list {
                     self.visit_decorator(dec);
                 }
+                let tp_len = self.active_type_params.len();
                 if let Some(type_params) = &func.type_params {
+                    push_type_param_names(type_params, &mut self.active_type_params);
                     self.visit_type_params(type_params);
                 }
                 let prev_sig = self.in_function_signature;
@@ -655,9 +681,12 @@ impl<'a> Visitor<'a> for Checker<'a> {
                 self.visit_in_scope(func.range(), true, |checker| {
                     checker.visit_body(&func.body);
                 });
+                self.active_type_params.truncate(tp_len);
             }
             Stmt::TypeAlias(alias) => {
+                let tp_len = self.active_type_params.len();
                 if let Some(type_params) = &alias.type_params {
+                    push_type_param_names(type_params, &mut self.active_type_params);
                     self.visit_type_params(type_params);
                 }
                 self.visit_expr(&alias.name);
@@ -665,12 +694,15 @@ impl<'a> Visitor<'a> for Checker<'a> {
                 self.semantic.flags |= SemanticModelFlags::DEFERRED_TYPE_ALIAS;
                 self.visit_expr(&alias.value);
                 self.semantic.flags = prev;
+                self.active_type_params.truncate(tp_len);
             }
             Stmt::ClassDef(cls) => {
                 for dec in &cls.decorator_list {
                     self.visit_decorator(dec);
                 }
+                let tp_len = self.active_type_params.len();
                 if let Some(type_params) = &cls.type_params {
+                    push_type_param_names(type_params, &mut self.active_type_params);
                     self.visit_type_params(type_params);
                 }
                 if let Some(args) = &cls.arguments {
@@ -679,6 +711,7 @@ impl<'a> Visitor<'a> for Checker<'a> {
                 self.visit_in_scope(cls.range(), true, |checker| {
                     checker.visit_body(&cls.body);
                 });
+                self.active_type_params.truncate(tp_len);
             }
             Stmt::For(for_stmt) => {
                 self.visit_expr(&for_stmt.iter);

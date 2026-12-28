@@ -1,7 +1,7 @@
 use ruff_python_ast::{
     Comprehension, Expr, ModModule, Parameters, Pattern, PythonVersion, Stmt, TypeParam, TypeParams,
 };
-use ruff_python_semantic::{ScopeId, ScopeKind};
+use ruff_python_semantic::{ScopeId, ScopeKind, SemanticModelFlags};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
@@ -20,9 +20,9 @@ pub static RULE: RuleMeta = RuleMeta {
 const MESSAGE: &str =
     "Rename the declaration or Literal value to describe its purpose and update its uses.";
 
-/// Lazily initialize project-wide reference collection once per file, reusing the already-parsed
-/// module when the checked file itself is under `title-acronym-paths` / `surname-reference-paths`.
-pub fn check_module(checker: &mut Checker<'_>, module: &ModModule) {
+/// Lazily initialize project-wide reference collection once per file without mutating the shared
+/// on-disk cache with virtual/in-memory buffers.
+pub fn check_module(checker: &mut Checker<'_>, _module: &ModModule) {
     if !checker.is_rule_enabled(&RULE)
         || !checker.config().has_source_reference_config()
         || !checker.config().matches_name_path(checker.path())
@@ -31,48 +31,52 @@ pub fn check_module(checker: &mut Checker<'_>, module: &ModModule) {
     }
     let refs = checker
         .config()
-        .collected_references_with_module(checker.path(), module);
+        .collected_references_for_source(checker.path(), checker.source());
     if !refs.is_empty() {
         checker.set_source_references(refs);
     }
 }
 
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
-    let Some(refs) = checker.source_references() else {
+    if checker.source_references().is_none() {
         return;
-    };
+    }
     let mut findings = Vec::new();
     let scope_id = checker.semantic().scope_id;
 
     match stmt {
         Stmt::FunctionDef(func) => {
-            check_declaration(refs, func.name.as_str(), func.name.range(), &mut findings);
-            if let Some(type_params) = &func.type_params {
-                check_type_params(refs, type_params, &mut findings);
+            if let Some(refs) = checker.source_references() {
+                check_declaration(refs, func.name.as_str(), func.name.range(), &mut findings);
+                if let Some(type_params) = &func.type_params {
+                    check_type_params(refs, type_params, &mut findings);
+                }
+                check_parameters(refs, &func.parameters, &mut findings);
             }
-            check_parameters(refs, &func.parameters, &mut findings);
         }
         Stmt::ClassDef(cls) => {
-            check_declaration(refs, cls.name.as_str(), cls.name.range(), &mut findings);
-            if let Some(type_params) = &cls.type_params {
-                check_type_params(refs, type_params, &mut findings);
+            if let Some(refs) = checker.source_references() {
+                check_declaration(refs, cls.name.as_str(), cls.name.range(), &mut findings);
+                if let Some(type_params) = &cls.type_params {
+                    check_type_params(refs, type_params, &mut findings);
+                }
             }
         }
         Stmt::Assign(assign) => {
             for target in &assign.targets {
-                check_target(checker, refs, scope_id, target, &mut findings);
+                check_target(checker, scope_id, target, &mut findings);
             }
         }
         Stmt::AnnAssign(ann) => {
-            check_target(checker, refs, scope_id, &ann.target, &mut findings);
+            check_target(checker, scope_id, &ann.target, &mut findings);
         }
         Stmt::For(for_stmt) => {
-            check_target(checker, refs, scope_id, &for_stmt.target, &mut findings);
+            check_target(checker, scope_id, &for_stmt.target, &mut findings);
         }
         Stmt::With(with_stmt) => {
             for item in &with_stmt.items {
                 if let Some(vars) = &item.optional_vars {
-                    check_target(checker, refs, scope_id, vars, &mut findings);
+                    check_target(checker, scope_id, vars, &mut findings);
                 }
             }
         }
@@ -82,7 +86,6 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
                 if let Some(name) = &h.name {
                     check_variable_binding(
                         checker,
-                        refs,
                         scope_id,
                         name.as_str(),
                         name.range(),
@@ -92,11 +95,13 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             }
         }
         Stmt::TypeAlias(alias) => {
-            if let Expr::Name(name) = alias.name.as_ref() {
-                check_declaration(refs, name.id.as_str(), name.range(), &mut findings);
-            }
-            if let Some(type_params) = &alias.type_params {
-                check_type_params(refs, type_params, &mut findings);
+            if let Some(refs) = checker.source_references() {
+                if let Expr::Name(name) = alias.name.as_ref() {
+                    check_declaration(refs, name.id.as_str(), name.range(), &mut findings);
+                }
+                if let Some(type_params) = &alias.type_params {
+                    check_type_params(refs, type_params, &mut findings);
+                }
             }
         }
         _ => {}
@@ -108,9 +113,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 }
 
 pub fn check_pattern<'a>(checker: &mut Checker<'a>, pattern: &'a Pattern) {
-    let Some(refs) = checker.source_references() else {
+    if checker.source_references().is_none() {
         return;
-    };
+    }
     let scope_id = checker.semantic().scope_id;
     let mut findings = Vec::new();
     match pattern {
@@ -118,7 +123,6 @@ pub fn check_pattern<'a>(checker: &mut Checker<'a>, pattern: &'a Pattern) {
             if let Some(name) = &p.name {
                 check_variable_binding(
                     checker,
-                    refs,
                     scope_id,
                     name.as_str(),
                     name.range(),
@@ -130,7 +134,6 @@ pub fn check_pattern<'a>(checker: &mut Checker<'a>, pattern: &'a Pattern) {
             if let Some(name) = &p.name {
                 check_variable_binding(
                     checker,
-                    refs,
                     scope_id,
                     name.as_str(),
                     name.range(),
@@ -142,7 +145,6 @@ pub fn check_pattern<'a>(checker: &mut Checker<'a>, pattern: &'a Pattern) {
             if let Some(rest) = p.rest() {
                 check_variable_binding(
                     checker,
-                    refs,
                     scope_id,
                     rest.as_str(),
                     rest.range(),
@@ -158,59 +160,39 @@ pub fn check_pattern<'a>(checker: &mut Checker<'a>, pattern: &'a Pattern) {
 }
 
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
-    let Some(refs) = checker.source_references() else {
+    if checker.source_references().is_none() {
         return;
-    };
+    }
     let mut findings = Vec::new();
 
     match expr {
         Expr::Subscript(sub) if is_typing_literal(checker, &sub.value) => {
-            check_literal_slice(refs, &sub.slice, &mut findings);
+            if let Some(refs) = checker.source_references() {
+                check_literal_slice(refs, &sub.slice, &mut findings);
+            }
         }
         Expr::Named(named) => {
             let target_scope = enclosing_non_comprehension_scope(checker);
-            check_target(checker, refs, target_scope, &named.target, &mut findings);
+            check_target(checker, target_scope, &named.target, &mut findings);
         }
         Expr::Lambda(lambda) => {
-            if let Some(params) = &lambda.parameters {
+            if let Some(params) = &lambda.parameters
+                && let Some(refs) = checker.source_references()
+            {
                 check_parameters(refs, params, &mut findings);
             }
         }
         Expr::ListComp(comp) => {
-            check_comprehension_targets(
-                checker,
-                refs,
-                comp.range(),
-                &comp.generators,
-                &mut findings,
-            );
+            check_comprehension_targets(checker, comp.range(), &comp.generators, &mut findings);
         }
         Expr::SetComp(comp) => {
-            check_comprehension_targets(
-                checker,
-                refs,
-                comp.range(),
-                &comp.generators,
-                &mut findings,
-            );
+            check_comprehension_targets(checker, comp.range(), &comp.generators, &mut findings);
         }
         Expr::DictComp(comp) => {
-            check_comprehension_targets(
-                checker,
-                refs,
-                comp.range(),
-                &comp.generators,
-                &mut findings,
-            );
+            check_comprehension_targets(checker, comp.range(), &comp.generators, &mut findings);
         }
         Expr::Generator(comp) => {
-            check_comprehension_targets(
-                checker,
-                refs,
-                comp.range(),
-                &comp.generators,
-                &mut findings,
-            );
+            check_comprehension_targets(checker, comp.range(), &comp.generators, &mut findings);
         }
         _ => {}
     }
@@ -222,7 +204,6 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 fn check_comprehension_targets<'a>(
     checker: &mut Checker<'a>,
-    refs: &CollectedReferences,
     comp_range: TextRange,
     generators: &'a [Comprehension],
     findings: &mut Vec<TextRange>,
@@ -231,7 +212,7 @@ fn check_comprehension_targets<'a>(
         .scope_id_for_range(comp_range)
         .unwrap_or(checker.semantic().scope_id);
     for comp in generators {
-        check_target(checker, refs, scope_id, &comp.target, findings);
+        check_target(checker, scope_id, &comp.target, findings);
     }
 }
 
@@ -248,13 +229,15 @@ fn check_declaration(
 
 fn check_variable_binding<'a>(
     checker: &mut Checker<'a>,
-    refs: &CollectedReferences,
     scope_id: ScopeId,
     name: &'a str,
     range: TextRange,
     findings: &mut Vec<TextRange>,
 ) {
-    if !refs.matches_name(name) {
+    if !checker
+        .source_references()
+        .is_some_and(|refs| refs.matches_name(name))
+    {
         return;
     }
     if checker.first_variable_declaration_range(scope_id, name) == Some(range) {
@@ -274,34 +257,26 @@ fn enclosing_non_comprehension_scope(checker: &Checker<'_>) -> ScopeId {
 
 fn check_target<'a>(
     checker: &mut Checker<'a>,
-    refs: &CollectedReferences,
     scope_id: ScopeId,
     target: &'a Expr,
     findings: &mut Vec<TextRange>,
 ) {
     match target {
         Expr::Name(name) => {
-            check_variable_binding(
-                checker,
-                refs,
-                scope_id,
-                name.id.as_str(),
-                name.range(),
-                findings,
-            );
+            check_variable_binding(checker, scope_id, name.id.as_str(), name.range(), findings);
         }
         Expr::Tuple(tuple) => {
             for elt in &tuple.elts {
-                check_target(checker, refs, scope_id, elt, findings);
+                check_target(checker, scope_id, elt, findings);
             }
         }
         Expr::List(list) => {
             for elt in &list.elts {
-                check_target(checker, refs, scope_id, elt, findings);
+                check_target(checker, scope_id, elt, findings);
             }
         }
         Expr::Starred(starred) => {
-            check_target(checker, refs, scope_id, &starred.value, findings);
+            check_target(checker, scope_id, &starred.value, findings);
         }
         _ => {}
     }
@@ -353,22 +328,51 @@ fn check_literal_slice(refs: &CollectedReferences, expr: &Expr, findings: &mut V
     }
 }
 
+fn is_shadowed_by_type_param(checker: &Checker<'_>, mut expr: &Expr) -> bool {
+    while let Expr::Attribute(attr) = expr {
+        expr = &attr.value;
+    }
+    matches!(expr, Expr::Name(name) if checker.is_active_type_param(name.id.as_str()))
+}
+
 fn is_typing_literal(checker: &Checker<'_>, expr: &Expr) -> bool {
     const TYPING_ROOTS: &[&str] = &["typing", "typing_extensions", "_typeshed"];
-    if checker.semantic().match_typing_expr(expr, "Literal") {
-        let deferred_annotations = checker.semantic().future_annotations_or_stub()
-            || checker
-                .config()
-                .python_version()
-                .is_some_and(|v| v >= PythonVersion::PY314);
-        let is_deferred_typing_expr = checker.semantic().in_deferred_type_alias_value()
-            || (checker.semantic().in_annotation() && deferred_annotations);
-        return checker.resolves_unambiguously_to_any_module(expr, TYPING_ROOTS)
-            && (!is_deferred_typing_expr
-                || checker.symbol_resolves_unambiguously_to_any_module(expr, TYPING_ROOTS));
+    if is_shadowed_by_type_param(checker, expr) {
+        return false;
     }
-    if checker
-        .semantic()
+
+    let semantic = checker.semantic();
+    let in_annotation = semantic.in_annotation();
+    let in_deferred_alias = semantic.in_deferred_type_alias_value();
+    let is_future_method_annotation = checker.in_function_signature()
+        && in_annotation
+        && !in_deferred_alias
+        && semantic.current_scope().kind.is_class()
+        && semantic
+            .flags
+            .contains(SemanticModelFlags::FUTURE_ANNOTATIONS);
+
+    let deferred_annotations = semantic.future_annotations_or_stub()
+        || checker
+            .config()
+            .python_version()
+            .is_some_and(|v| v >= PythonVersion::PY314);
+    let is_deferred_typing_expr = in_deferred_alias || (in_annotation && deferred_annotations);
+
+    if is_deferred_typing_expr {
+        if let Some(resolved) = checker.resolve_deferred_member_in_modules(
+            expr,
+            TYPING_ROOTS,
+            "Literal",
+            is_future_method_annotation,
+        ) {
+            return resolved;
+        }
+    } else if semantic.match_typing_expr(expr, "Literal") {
+        return checker.resolves_unambiguously_to_any_module(expr, TYPING_ROOTS);
+    }
+
+    if semantic
         .current_scopes()
         .any(ruff_python_semantic::Scope::uses_star_imports)
     {
@@ -376,9 +380,8 @@ fn is_typing_literal(checker: &Checker<'_>, expr: &Expr) -> bool {
     }
     match expr {
         Expr::Name(name) if name.id == "Literal" => {
-            checker.semantic().resolve_name(name).is_none()
-                && checker
-                    .semantic()
+            semantic.resolve_name(name).is_none()
+                && semantic
                     .lookup_symbol(name.id.as_str())
                     .binding_id()
                     .is_none()
@@ -388,12 +391,8 @@ fn is_typing_literal(checker: &Checker<'_>, expr: &Expr) -> bool {
                 attr.value.as_ref(),
                 Expr::Name(n)
                     if matches!(n.id.as_str(), "typing" | "typing_extensions")
-                        && checker.semantic().resolve_name(n).is_none()
-                        && checker
-                            .semantic()
-                            .lookup_symbol(n.id.as_str())
-                            .binding_id()
-                            .is_none()
+                        && semantic.resolve_name(n).is_none()
+                        && semantic.lookup_symbol(n.id.as_str()).binding_id().is_none()
             )
         }
         _ => false,

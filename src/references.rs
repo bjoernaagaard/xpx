@@ -2,21 +2,22 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use aho_corasick::AhoCorasick;
 use ignore::WalkBuilder;
 use ignore::types::TypesBuilder;
 use rayon::prelude::*;
-use ruff_python_ast::{Expr, ModModule, Stmt};
-use ruff_python_parser::parse_module;
+use ruff_python_ast::Expr;
+use ruff_python_ast::token::TokenKind;
+use ruff_python_parser::lexer::lex;
+use ruff_python_parser::{Mode, parse_expression};
 use rustc_hash::{FxHashMap, FxHashSet};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::config::{Config, ReferencesConfig, resolve_existing_or_lexical};
 
 /// Project-wide reference words and allowlists collected from `[tool.xpx.references]`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct CollectedReferences {
     source_words: FxHashSet<String>,
     long_word_matcher: Option<AhoCorasick>,
@@ -46,6 +47,34 @@ impl CollectedReferences {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.source_words.is_empty()
+    }
+
+    /// Return a new [`CollectedReferences`] merging additional extracted words from an in-memory
+    /// source file without mutating the shared on-disk cache.
+    pub(crate) fn merged_with_source(
+        &self,
+        source: &str,
+        flags: ReferenceExtractFlags,
+        references: &ReferencesConfig,
+    ) -> Option<Self> {
+        let mut extra = Vec::new();
+        collect_from_python_source(source, flags, &mut |w| extra.push(w));
+        if extra.is_empty() {
+            return None;
+        }
+        let allowed_single_words = build_allowed_single_words(references);
+        let mut source_words = self.source_words.clone();
+        let mut added = false;
+        for word in extra {
+            if !word.is_empty()
+                && !self.allowed_names.contains(&word)
+                && !allowed_single_words.contains(&word)
+                && source_words.insert(word)
+            {
+                added = true;
+            }
+        }
+        added.then(|| Self::from_sets(source_words, self.allowed_names.clone()))
     }
 
     #[must_use]
@@ -102,20 +131,6 @@ fn matches_joined_words(matcher: &AhoCorasick, words: &[String]) -> bool {
 pub(crate) enum CollectionMode {
     Serial,
     Parallel,
-}
-
-/// Dedicated Rayon thread pool with a generous 16 MiB stack for parallel reference extraction,
-/// isolated from the global Rayon pool to prevent work-stealing deadlocks and deep-AST stack
-/// overflows on worker threads.
-fn reference_thread_pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .stack_size(16 * 1024 * 1024)
-            .build()
-            .ok()
-    })
-    .as_ref()
 }
 
 #[inline]
@@ -175,32 +190,60 @@ pub(crate) fn reference_python_files_map(
     files
 }
 
-/// Collect project-wide reference words. Entries in `pre_parsed` map canonical/lexical paths to
-/// `Some(module)` when already parsed or `None` when already scanned and known to contain no
-/// usable `References` section (avoiding redundant disk reads and parses).
-pub(crate) fn collect_references_with_parsed(
+fn build_allowed_single_words(references: &ReferencesConfig) -> FxHashSet<String> {
+    // Only single-token allowed names (without separators like `_` or `-`) exempt derived source
+    // words; e.g. `allowed-names = ["box_cox"]` exempts the exact identifier `box_cox` without
+    // globally disabling `banned-words = ["boxcox"]`.
+    references
+        .allowed_names
+        .iter()
+        .map(|name| to_nfc(name.trim()))
+        .filter(|name| !name.is_empty() && name.chars().all(char::is_alphanumeric))
+        .map(|name| normalize_identifier_word(&name))
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+pub(crate) fn reference_flags_for_virtual_path(
+    project_root: &Path,
+    references: &ReferencesConfig,
+    path: &Path,
+) -> ReferenceExtractFlags {
+    ReferenceExtractFlags {
+        acronyms: path_in_configured_entries(project_root, &references.title_acronym_paths, path),
+        surnames: path_in_configured_entries(
+            project_root,
+            &references.surname_reference_paths,
+            path,
+        ),
+    }
+}
+
+/// Collect project-wide reference words from disk, reusing any already-read file sources in
+/// `pre_read` (keyed by canonical/lexical path) to avoid redundant disk reads.
+pub(crate) fn collect_references_with_sources(
     project_root: &Path,
     references: &ReferencesConfig,
     config: &Config,
-    pre_parsed: &FxHashMap<PathBuf, Option<&ModModule>>,
+    pre_read: &FxHashMap<PathBuf, &str>,
 ) -> CollectedReferences {
     let files_map = (!references.title_acronym_paths.is_empty()
         || !references.surname_reference_paths.is_empty())
     .then(|| reference_python_files_map(project_root, references, config));
-    collect_references_with_parsed_map(
+    collect_references_with_sources_map(
         project_root,
         references,
         files_map.as_ref(),
-        pre_parsed,
+        pre_read,
         CollectionMode::Serial,
     )
 }
 
-pub(crate) fn collect_references_with_parsed_map(
+pub(crate) fn collect_references_with_sources_map(
     project_root: &Path,
     references: &ReferencesConfig,
     files_map: Option<&BTreeMap<PathBuf, ReferenceExtractFlags>>,
-    pre_parsed: &FxHashMap<PathBuf, Option<&ModModule>>,
+    pre_read: &FxHashMap<PathBuf, &str>,
     mode: CollectionMode,
 ) -> CollectedReferences {
     if references.banned_words.is_empty()
@@ -217,17 +260,7 @@ pub(crate) fn collect_references_with_parsed_map(
         .map(|name| to_nfc(name.trim()).to_lowercase())
         .filter(|name| !name.is_empty())
         .collect();
-    // Only single-token allowed names (without separators like `_` or `-`) exempt derived source
-    // words; e.g. `allowed-names = ["box_cox"]` exempts the exact identifier `box_cox` without
-    // globally disabling `banned-words = ["boxcox"]`.
-    let allowed_single_words: FxHashSet<String> = references
-        .allowed_names
-        .iter()
-        .map(|name| to_nfc(name.trim()))
-        .filter(|name| !name.is_empty() && name.chars().all(char::is_alphanumeric))
-        .map(|name| normalize_identifier_word(&name))
-        .filter(|name| !name.is_empty())
-        .collect();
+    let allowed_single_words = build_allowed_single_words(references);
 
     let mut source_words: FxHashSet<String> = FxHashSet::default();
     let mut insert_word = |word: String| {
@@ -249,64 +282,36 @@ pub(crate) fn collect_references_with_parsed_map(
     }
 
     if let Some(base_files) = files_map {
-        let mut uncached: Vec<(&PathBuf, ReferenceExtractFlags)> = Vec::new();
-        for (file, &flags) in base_files {
-            match pre_parsed.get(file) {
-                Some(Some(module)) => collect_from_parsed_module(module, flags, &mut insert_word),
-                Some(None) => {}
-                None => uncached.push((file, flags)),
-            }
-        }
-        if !uncached.is_empty() {
-            match (mode, uncached.len() > 1) {
-                (CollectionMode::Parallel, true) => {
-                    if let Some(pool) = reference_thread_pool() {
-                        let collected_batches: Vec<Vec<String>> = pool.install(|| {
-                            uncached
-                                .par_iter()
-                                .map(|&(file, flags)| {
-                                    let mut words = Vec::new();
-                                    collect_from_python_file(file, flags, &mut |w| words.push(w));
-                                    words
-                                })
-                                .collect()
-                        });
-                        for batch in collected_batches {
-                            for word in batch {
-                                insert_word(word);
-                            }
-                        }
+        let entries: Vec<(&PathBuf, ReferenceExtractFlags)> =
+            base_files.iter().map(|(f, &fl)| (f, fl)).collect();
+        let run_parallel = matches!(mode, CollectionMode::Parallel)
+            && entries.len() > 1
+            && rayon::current_thread_index().is_none();
+        if run_parallel {
+            let batches: Vec<Vec<String>> = entries
+                .par_iter()
+                .map(|&(file, flags)| {
+                    let mut words = Vec::new();
+                    if let Some(&src) = pre_read.get(file) {
+                        collect_from_python_source(src, flags, &mut |w| words.push(w));
                     } else {
-                        for (file, flags) in uncached {
-                            collect_from_python_file(file, flags, &mut insert_word);
-                        }
+                        collect_from_python_file(file, flags, &mut |w| words.push(w));
                     }
+                    words
+                })
+                .collect();
+            for batch in batches {
+                for word in batch {
+                    insert_word(word);
                 }
-                _ => {
-                    for (file, flags) in uncached {
-                        collect_from_python_file(file, flags, &mut insert_word);
-                    }
+            }
+        } else {
+            for (file, flags) in entries {
+                if let Some(&src) = pre_read.get(file) {
+                    collect_from_python_source(src, flags, &mut insert_word);
+                } else {
+                    collect_from_python_file(file, flags, &mut insert_word);
                 }
-            }
-        }
-        // Support in-memory/virtual paths passed in `pre_parsed` that do not exist on disk
-        // without overriding exclusions or flags already determined by the filesystem walk.
-        for (path, maybe_mod) in pre_parsed {
-            let Some(module) = maybe_mod else {
-                continue;
-            };
-            if base_files.contains_key(path) || path.exists() {
-                continue;
-            }
-            let mut flags = ReferenceExtractFlags::default();
-            if path_in_configured_entries(project_root, &references.title_acronym_paths, path) {
-                flags.acronyms = true;
-            }
-            if path_in_configured_entries(project_root, &references.surname_reference_paths, path) {
-                flags.surnames = true;
-            }
-            if flags.acronyms || flags.surnames {
-                collect_from_parsed_module(module, flags, &mut insert_word);
             }
         }
     }
@@ -420,353 +425,182 @@ fn extract_surname_from_dir_name(raw_name: &str) -> Option<String> {
     (folded.len() >= 4).then_some(folded)
 }
 
-fn record_body_docstring<'a>(body: &'a [Stmt], out: &mut Vec<&'a str>) {
-    if let Some(Stmt::Expr(expr_stmt)) = body.first()
-        && let Expr::StringLiteral(doc) = expr_stmt.value.as_ref()
-    {
-        out.push(doc.value.to_str());
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DocstringScanState {
+    ExpectDocstring,
+    AwaitSuiteColon,
+    AfterSuiteColon,
+    AwaitIndent,
+    Normal,
 }
 
-/// Collect module, class, and function docstrings iteratively so deeply nested statement blocks
-/// cannot overflow the thread stack.
-fn collect_docstrings_iteratively(module: &ModModule) -> Vec<&str> {
-    let mut docstrings = Vec::new();
-    record_body_docstring(&module.body, &mut docstrings);
-    let mut stack: Vec<&[Stmt]> = vec![&module.body];
-    while let Some(suite) = stack.pop() {
-        let mut child_suites: Vec<&[Stmt]> = Vec::new();
-        for stmt in suite {
-            match stmt {
-                Stmt::FunctionDef(func) => {
-                    record_body_docstring(&func.body, &mut docstrings);
-                    child_suites.push(&func.body);
-                }
-                Stmt::ClassDef(cls) => {
-                    record_body_docstring(&cls.body, &mut docstrings);
-                    child_suites.push(&cls.body);
-                }
-                Stmt::If(if_stmt) => {
-                    child_suites.push(&if_stmt.body);
-                    for clause in &if_stmt.elif_else_clauses {
-                        child_suites.push(&clause.body);
-                    }
-                }
-                Stmt::For(for_stmt) => {
-                    child_suites.push(&for_stmt.body);
-                    child_suites.push(&for_stmt.orelse);
-                }
-                Stmt::While(while_stmt) => {
-                    child_suites.push(&while_stmt.body);
-                    child_suites.push(&while_stmt.orelse);
-                }
-                Stmt::With(with_stmt) => child_suites.push(&with_stmt.body),
-                Stmt::Try(try_stmt) => {
-                    child_suites.push(&try_stmt.body);
-                    for handler in &try_stmt.handlers {
-                        let ruff_python_ast::ExceptHandler::ExceptHandler(h) = handler;
-                        child_suites.push(&h.body);
-                    }
-                    child_suites.push(&try_stmt.orelse);
-                    child_suites.push(&try_stmt.finalbody);
-                }
-                Stmt::Match(match_stmt) => {
-                    for case in &match_stmt.cases {
-                        child_suites.push(&case.body);
-                    }
-                }
-                _ => {}
-            }
+fn update_paren_depth(kind: TokenKind, paren_depth: &mut u32) {
+    match kind {
+        TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => {
+            *paren_depth = paren_depth.saturating_add(1);
         }
-        for sub in child_suites.into_iter().rev() {
-            if !sub.is_empty() {
-                stack.push(sub);
-            }
-        }
-    }
-    docstrings
-}
-
-/// Tear down an owned [`ModModule`] iteratively on the heap so dropping deeply chained AST nodes
-/// (e.g. tens of thousands of chained `1 + 1 + ...` `ExprBinOp` nodes) cannot overflow a thread stack.
-fn drop_module_iteratively(module: ModModule) {
-    let mut stmts: Vec<Stmt> = module.body.into_iter().collect();
-    let mut exprs: Vec<Expr> = Vec::new();
-    while let Some(stmt) = stmts.pop() {
-        push_stmt_children(stmt, &mut stmts, &mut exprs);
-        while let Some(expr) = exprs.pop() {
-            push_expr_children(expr, &mut exprs);
-        }
-    }
-}
-
-fn push_stmt_children(stmt: Stmt, stmts: &mut Vec<Stmt>, exprs: &mut Vec<Expr>) {
-    match stmt {
-        Stmt::FunctionDef(f) => {
-            stmts.extend(f.body);
-            exprs.extend(f.decorator_list.into_iter().map(|d| d.expression));
-            if let Some(ret) = f.returns {
-                exprs.push(*ret);
-            }
-        }
-        Stmt::ClassDef(c) => {
-            stmts.extend(c.body);
-            exprs.extend(c.decorator_list.into_iter().map(|d| d.expression));
-        }
-        Stmt::If(i) => {
-            exprs.push(*i.test);
-            stmts.extend(i.body);
-            for clause in i.elif_else_clauses {
-                if let Some(test) = clause.test {
-                    exprs.push(test);
-                }
-                stmts.extend(clause.body);
-            }
-        }
-        Stmt::For(f) => {
-            exprs.push(*f.target);
-            exprs.push(*f.iter);
-            stmts.extend(f.body);
-            stmts.extend(f.orelse);
-        }
-        Stmt::While(w) => {
-            exprs.push(*w.test);
-            stmts.extend(w.body);
-            stmts.extend(w.orelse);
-        }
-        Stmt::With(w) => {
-            for item in w.items {
-                exprs.push(item.context_expr);
-                if let Some(vars) = item.optional_vars {
-                    exprs.push(*vars);
-                }
-            }
-            stmts.extend(w.body);
-        }
-        Stmt::Try(t) => {
-            stmts.extend(t.body);
-            for handler in t.handlers {
-                let ruff_python_ast::ExceptHandler::ExceptHandler(h) = handler;
-                if let Some(ty) = h.type_ {
-                    exprs.push(*ty);
-                }
-                stmts.extend(h.body);
-            }
-            stmts.extend(t.orelse);
-            stmts.extend(t.finalbody);
-        }
-        Stmt::Match(m) => {
-            exprs.push(*m.subject);
-            for case in m.cases {
-                if let Some(guard) = case.guard {
-                    exprs.push(*guard);
-                }
-                stmts.extend(case.body);
-            }
-        }
-        Stmt::Assign(a) => {
-            exprs.extend(a.targets);
-            exprs.push(*a.value);
-        }
-        Stmt::AnnAssign(a) => {
-            exprs.push(*a.target);
-            exprs.push(*a.annotation);
-            if let Some(v) = a.value {
-                exprs.push(*v);
-            }
-        }
-        Stmt::AugAssign(a) => {
-            exprs.push(*a.target);
-            exprs.push(*a.value);
-        }
-        Stmt::Expr(e) => exprs.push(*e.value),
-        Stmt::Return(r) => {
-            if let Some(v) = r.value {
-                exprs.push(*v);
-            }
-        }
-        Stmt::Assert(a) => {
-            exprs.push(*a.test);
-            if let Some(m) = a.msg {
-                exprs.push(*m);
-            }
-        }
-        Stmt::Raise(r) => {
-            if let Some(exc) = r.exc {
-                exprs.push(*exc);
-            }
-            if let Some(cause) = r.cause {
-                exprs.push(*cause);
-            }
-        }
-        Stmt::Delete(d) => exprs.extend(d.targets),
-        Stmt::TypeAlias(t) => {
-            exprs.push(*t.name);
-            exprs.push(*t.value);
+        TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace => {
+            *paren_depth = paren_depth.saturating_sub(1);
         }
         _ => {}
     }
 }
 
-fn push_expr_children(expr: Expr, exprs: &mut Vec<Expr>) {
-    match expr {
-        Expr::BinOp(e) => {
-            exprs.push(*e.left);
-            exprs.push(*e.right);
-        }
-        Expr::UnaryOp(e) => exprs.push(*e.operand),
-        Expr::BoolOp(e) => exprs.extend(e.values),
-        Expr::Compare(e) => exprs.extend(e.operands),
-        Expr::If(e) => {
-            exprs.push(*e.test);
-            exprs.push(*e.body);
-            exprs.push(*e.orelse);
-        }
-        Expr::Named(e) => {
-            exprs.push(*e.target);
-            exprs.push(*e.value);
-        }
-        Expr::Attribute(e) => exprs.push(*e.value),
-        Expr::Subscript(e) => {
-            exprs.push(*e.value);
-            exprs.push(*e.slice);
-        }
-        Expr::Slice(e) => {
-            if let Some(l) = e.lower {
-                exprs.push(*l);
-            }
-            if let Some(u) = e.upper {
-                exprs.push(*u);
-            }
-            if let Some(s) = e.step {
-                exprs.push(*s);
-            }
-        }
-        Expr::Call(e) => {
-            exprs.push(*e.func);
-            exprs.extend(e.arguments.args);
-            exprs.extend(e.arguments.keywords.into_iter().map(|kw| kw.value));
-        }
-        Expr::Starred(e) => exprs.push(*e.value),
-        Expr::Await(e) => exprs.push(*e.value),
-        Expr::Yield(e) => {
-            if let Some(v) = e.value {
-                exprs.push(*v);
-            }
-        }
-        Expr::YieldFrom(e) => exprs.push(*e.value),
-        Expr::Tuple(e) => exprs.extend(e.elts),
-        Expr::List(e) => exprs.extend(e.elts),
-        Expr::Set(e) => exprs.extend(e.elts),
-        Expr::Dict(e) => {
-            for item in e.items {
-                if let Some(k) = item.key {
-                    exprs.push(k);
-                }
-                exprs.push(item.value);
-            }
-        }
-        Expr::Lambda(e) => exprs.push(*e.body),
-        _ => {}
-    }
-}
-
-/// Skip string-concatenation glue between adjacent Python string literals (closing quotes,
-/// whitespace/comments/parens/line continuations, optional string prefix, and opening quotes).
-fn skip_concat_glue(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut pos = start;
-    let mut saw_close_quote = false;
-    while matches!(bytes.get(pos), Some(b'"' | b'\'')) {
-        saw_close_quote = true;
-        pos += 1;
-    }
-    if !saw_close_quote {
-        return None;
-    }
+fn next_significant_token(
+    lexer: &mut ruff_python_parser::lexer::Lexer<'_>,
+) -> (TokenKind, ruff_text_size::TextRange) {
     loop {
-        match bytes.get(pos) {
-            Some(b' ' | b'\t' | b'\r' | b'\n' | b'(' | b')') => pos += 1,
-            Some(b'\\') if matches!(bytes.get(pos + 1), Some(b'\n' | b'\r')) => pos += 2,
-            Some(b'#') => {
-                while let Some(&b) = bytes.get(pos) {
-                    pos += 1;
-                    if b == b'\n' {
-                        break;
+        let kind = lexer.next_token();
+        if !matches!(kind, TokenKind::Comment | TokenKind::NonLogicalNewline) {
+            return (kind, lexer.current_range());
+        }
+    }
+}
+
+/// Consume a candidate docstring starting at `first_kind` (`TokenKind::String` or `TokenKind::Lpar`)
+/// and return the lookahead token following the candidate so the caller's state machine never skips
+/// a subsequent `def` / `class` token.
+fn consume_docstring_candidate(
+    source: &str,
+    lexer: &mut ruff_python_parser::lexer::Lexer<'_>,
+    first_kind: TokenKind,
+    first_range: ruff_text_size::TextRange,
+    paren_depth: &mut u32,
+    docstrings: &mut Vec<String>,
+) -> (TokenKind, ruff_text_size::TextRange) {
+    let span_start = first_range.start();
+    let mut open_parens = 0u32;
+    let (mut kind, mut range) = (first_kind, first_range);
+
+    while kind == TokenKind::Lpar {
+        open_parens = open_parens.saturating_add(1);
+        *paren_depth = paren_depth.saturating_add(1);
+        (kind, range) = next_significant_token(lexer);
+    }
+    if kind != TokenKind::String {
+        return (kind, range);
+    }
+
+    let mut span_end = range.end();
+    loop {
+        (kind, range) = next_significant_token(lexer);
+        if kind == TokenKind::String {
+            span_end = range.end();
+        } else {
+            break;
+        }
+    }
+
+    while open_parens > 0 && kind == TokenKind::Rpar {
+        open_parens -= 1;
+        *paren_depth = paren_depth.saturating_sub(1);
+        span_end = range.end();
+        (kind, range) = next_significant_token(lexer);
+    }
+
+    if open_parens == 0
+        && matches!(
+            kind,
+            TokenKind::Newline | TokenKind::Semi | TokenKind::Dedent | TokenKind::EndOfFile
+        )
+        && let Ok(parsed) =
+            parse_expression(&source[usize::from(span_start)..usize::from(span_end)])
+        && let Expr::StringLiteral(lit) = *parsed.into_syntax().body
+    {
+        docstrings.push(lit.value.to_str().to_owned());
+    }
+    (kind, range)
+}
+
+/// Extract module, class, and function docstrings using Ruff's streaming lexer (O(1) stack space,
+/// zero full-file AST allocation, exact Python string concatenation and escape decoding).
+fn collect_docstrings_from_source(source: &str) -> Vec<String> {
+    if source.len() > u32::MAX as usize || !source.contains(['"', '\'']) {
+        return Vec::new();
+    }
+    let mut docstrings = Vec::new();
+    let mut lexer = lex(source, Mode::Module);
+    let mut state = DocstringScanState::ExpectDocstring;
+    let mut paren_depth = 0u32;
+    let mut pending: Option<(TokenKind, ruff_text_size::TextRange)> = None;
+
+    loop {
+        let (kind, range) = pending
+            .take()
+            .unwrap_or_else(|| next_significant_token(&mut lexer));
+        if kind == TokenKind::EndOfFile {
+            break;
+        }
+
+        match state {
+            DocstringScanState::ExpectDocstring => {
+                if matches!(kind, TokenKind::String | TokenKind::Lpar) {
+                    let next = consume_docstring_candidate(
+                        source,
+                        &mut lexer,
+                        kind,
+                        range,
+                        &mut paren_depth,
+                        &mut docstrings,
+                    );
+                    state = DocstringScanState::Normal;
+                    pending = Some(next);
+                } else {
+                    state = DocstringScanState::Normal;
+                    pending = Some((kind, range));
+                }
+            }
+            DocstringScanState::AfterSuiteColon => {
+                if kind == TokenKind::Newline {
+                    state = DocstringScanState::AwaitIndent;
+                } else if matches!(kind, TokenKind::String | TokenKind::Lpar) {
+                    let next = consume_docstring_candidate(
+                        source,
+                        &mut lexer,
+                        kind,
+                        range,
+                        &mut paren_depth,
+                        &mut docstrings,
+                    );
+                    state = DocstringScanState::Normal;
+                    pending = Some(next);
+                } else {
+                    state = DocstringScanState::Normal;
+                    pending = Some((kind, range));
+                }
+            }
+            DocstringScanState::AwaitIndent => {
+                if kind == TokenKind::Indent {
+                    state = DocstringScanState::ExpectDocstring;
+                } else {
+                    state = DocstringScanState::Normal;
+                    pending = Some((kind, range));
+                }
+            }
+            DocstringScanState::AwaitSuiteColon => {
+                update_paren_depth(kind, &mut paren_depth);
+                if paren_depth == 0 {
+                    if kind == TokenKind::Colon {
+                        state = DocstringScanState::AfterSuiteColon;
+                    } else if matches!(
+                        kind,
+                        TokenKind::Newline | TokenKind::Semi | TokenKind::Dedent
+                    ) {
+                        state = DocstringScanState::Normal;
                     }
                 }
             }
-            _ => break,
-        }
-    }
-    while matches!(bytes.get(pos), Some(b'r' | b'R' | b'u' | b'U')) {
-        pos += 1;
-    }
-    let open_start = pos;
-    while matches!(bytes.get(pos), Some(b'"' | b'\'')) {
-        pos += 1;
-    }
-    (pos > open_start).then_some(pos)
-}
-
-fn matches_split_references_at(bytes: &[u8], mut pos: usize) -> bool {
-    const TARGET: &[u8] = b"References";
-    for &want in TARGET {
-        loop {
-            if bytes.get(pos) == Some(&want) {
-                pos += 1;
-                break;
-            }
-            if bytes.get(pos) == Some(&b'\\') && matches!(bytes.get(pos + 1), Some(b'\n' | b'\r')) {
-                pos += 2;
-                if bytes.get(pos - 1) == Some(&b'\r') && bytes.get(pos) == Some(&b'\n') {
-                    pos += 1;
+            DocstringScanState::Normal => {
+                if paren_depth == 0 && matches!(kind, TokenKind::Def | TokenKind::Class) {
+                    state = DocstringScanState::AwaitSuiteColon;
+                } else {
+                    update_paren_depth(kind, &mut paren_depth);
                 }
-                continue;
             }
-            if matches!(bytes.get(pos), Some(b'"' | b'\'')) {
-                let Some(next_pos) = skip_concat_glue(bytes, pos) else {
-                    return false;
-                };
-                pos = next_pos;
-                continue;
-            }
-            return false;
         }
     }
-    true
-}
 
-fn contains_split_references(source: &str) -> bool {
-    let bytes = source.as_bytes();
-    let mut cursor = 0usize;
-    while let Some(rel) = source[cursor..].find('R') {
-        let idx = cursor + rel;
-        if matches_split_references_at(bytes, idx) {
-            return true;
-        }
-        cursor = idx + 1;
-    }
-    false
-}
-
-/// Fast conservative prefilter for Python files that could decode a `References` docstring
-/// heading (including implicit string concatenation across arbitrary split points such as
-/// `"Re" "ferences"` or `"Referen" "ces"`, backslash line continuations, and hex/unicode/octal
-/// escape sequences such as `"Ref\x65rences"`).
-pub(crate) fn source_may_contain_references(source: &str) -> bool {
-    if source.contains("References") {
-        return true;
-    }
-    if !source.contains(['"', '\'']) {
-        return false;
-    }
-    contains_split_references(source)
-        || source.contains("\\x")
-        || source.contains("\\u")
-        || source.contains("\\U")
-        || source.contains("\\N")
-        || source.contains("\\0")
-        || source.contains("\\1")
+    docstrings
 }
 
 fn collect_from_python_file(
@@ -783,23 +617,16 @@ fn collect_from_python_file(
     let Ok(source) = fs::read_to_string(path) else {
         return;
     };
-    if source.len() > u32::MAX as usize || !source_may_contain_references(&source) {
-        return;
-    }
-    let Ok(parsed) = parse_module(&source) else {
-        return;
-    };
-    collect_from_parsed_module(parsed.syntax(), flags, insert);
-    drop_module_iteratively(parsed.into_syntax());
+    collect_from_python_source(&source, flags, insert);
 }
 
-fn collect_from_parsed_module(
-    module: &ModModule,
+pub(crate) fn collect_from_python_source(
+    source: &str,
     flags: ReferenceExtractFlags,
     insert: &mut impl FnMut(String),
 ) {
-    for doc in collect_docstrings_iteratively(module) {
-        for section in extract_references_sections(doc) {
+    for doc in collect_docstrings_from_source(source) {
+        for section in extract_references_sections(&doc) {
             let entries = split_reference_entries(&section);
             if flags.acronyms {
                 for entry in &entries {
@@ -895,10 +722,10 @@ fn looks_like_reference_entry(trimmed: &str, marked: bool) -> bool {
 ///    multi-line, quoted, or dated introductory prose.
 /// 3. Second non-empty line starts with a marker after a plain intro line (no quote, year, or
 ///    unmarked reference content).
-/// 4. A `base_indent` line starts with a marker when either no earlier `base_indent` block looks
-///    like an unmarked reference, or the marker line's own body looks like a reference entry (so
-///    `Hyndman (2021) reviews...` followed by `1. Cleveland...` enters marked mode while trailing
-///    notes or wrapped `37. Springer.` lines do not discard prior unmarked entries).
+/// 4. Consistent indented numbered/bracketed lists (`>= 2` items at one indent `> base_indent`
+///    containing at least one reference entry) after dated or multi-line introductory prose.
+/// 5. Base-indent markers judged by comparing unmarked vs. marked reference block counts in
+///    `detect_base_indent_marker`.
 fn detect_marked_indent(
     lines: &[&str],
     first: &str,
@@ -925,7 +752,45 @@ fn detect_marked_indent(
     {
         return Some(leading_indent(second_line));
     }
+    if let Some(indented_list) = detect_indented_citation_list(lines, base_indent) {
+        return Some(indented_list);
+    }
     detect_base_indent_marker(lines, base_indent)
+}
+
+fn detect_indented_citation_list(lines: &[&str], base_indent: usize) -> Option<usize> {
+    let mut counts: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+    for (idx, &line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        let indent = leading_indent(line);
+        if indent <= base_indent {
+            continue;
+        }
+        let body = strip_numbered_prefix(trimmed).or_else(|| strip_bracket_marker(trimmed));
+        let Some(body) = body else {
+            continue;
+        };
+        let mut block = body.to_owned();
+        for &next in &lines[idx + 1..] {
+            let next_trimmed = next.trim();
+            if next_trimmed.is_empty() || leading_indent(next) <= indent {
+                break;
+            }
+            if !block.is_empty() {
+                block.push(' ');
+            }
+            block.push_str(next_trimmed);
+        }
+        let entry = counts.entry(indent).or_default();
+        entry.0 += 1;
+        if looks_like_reference_entry(&block, true) {
+            entry.1 += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .find(|&(_, (total, refs))| total >= 2 && refs >= 1)
+        .map(|(indent, _)| indent)
 }
 
 fn detect_base_indent_marker(lines: &[&str], base_indent: usize) -> Option<usize> {
@@ -965,6 +830,11 @@ fn detect_base_indent_marker(lines: &[&str], base_indent: usize) -> Option<usize
             continue;
         }
         if leading_indent(line) == base_indent {
+            if awaiting_marker_body && !starts_with_ref_marker(trimmed) {
+                current.push_str(trimmed);
+                awaiting_marker_body = false;
+                continue;
+            }
             flush(
                 &mut current,
                 in_marked,
@@ -1589,6 +1459,50 @@ fn parse_word_followed_by_initials(
     None
 }
 
+fn is_org_or_title_tail(word: &str) -> bool {
+    matches!(
+        word,
+        "Analysis"
+            | "Agency"
+            | "Association"
+            | "Bank"
+            | "Bureau"
+            | "Center"
+            | "Centre"
+            | "Classification"
+            | "Commission"
+            | "Committee"
+            | "Computing"
+            | "Council"
+            | "Data"
+            | "Department"
+            | "Economics"
+            | "Estimation"
+            | "Finance"
+            | "Forecasting"
+            | "Inference"
+            | "Institute"
+            | "Laboratory"
+            | "Learning"
+            | "Methods"
+            | "Model"
+            | "Models"
+            | "Networks"
+            | "Optimization"
+            | "Organization"
+            | "Press"
+            | "Processing"
+            | "Regression"
+            | "Report"
+            | "Series"
+            | "Society"
+            | "Statistics"
+            | "Systems"
+            | "Theory"
+            | "University"
+    )
+}
+
 fn parse_first_author_surname(entry: &ReferenceEntry) -> Option<String> {
     let text = to_nfc(&entry.text);
     let after_initials = skip_leading_initials(&text);
@@ -1619,8 +1533,10 @@ fn parse_first_author_surname(entry: &ReferenceEntry) -> Option<String> {
             return Some(surname);
         }
 
-        // Accept `Given Surname, <coauthor with initial>` (`Kasun Bandara, Rob J. Hyndman (2021)`)
-        // or `Given Surname and/& <coauthor with initial>` (`John Smith and Jane P. Parker (2020)`)
+        // Accept:
+        // - `Given Surname, <coauthor with initial>` (`Kasun Bandara, Rob J. Hyndman (2021)`),
+        // - `Given Surname and/& <coauthor with initial>` (`John Smith and Jane P. Parker (2020)`),
+        // - explicitly marked `Given Surname (YYYY)` (`.. [1] John Smith (2020). "MSTL: ..."`),
         // while rejecting plain titles/organizations (`Deep Learning, Goodfellow et al.`,
         // `Neural Networks and Deep Learning. M. Nielsen (2015).`,
         // `World Health Organization (2020)`, `European Central Bank (2020)`).
@@ -1636,7 +1552,11 @@ fn parse_first_author_surname(entry: &ReferenceEntry) -> Option<String> {
                     .trim_start()
                     .strip_prefix("and ")
                     .or_else(|| after_second.trim_start().strip_prefix("& "))
-                    .is_some_and(coauthor_name_has_initial))
+                    .is_some_and(coauthor_name_has_initial)
+                || (entry.marked
+                    && !is_org_or_title_tail(second_word)
+                    && after_second.starts_with([' ', '\t'])
+                    && starts_with_parenthesized_year(after_second.trim_start())))
         {
             let folded = fold_ascii_letters(second_word);
             return (folded.len() >= 4).then_some(folded);
@@ -2272,47 +2192,132 @@ mod tests {
     }
 
     #[test]
-    fn split_references_prefilter_and_deep_ast_parallel_collection_are_safe() {
-        assert!(source_may_contain_references(
-            "\"Re\" \"ferences\\n----------\\nSmith, J. (2020).\\n\""
-        ));
-        assert!(source_may_contain_references(
-            "\"Referen\" \"ces\\n----------\\nSmith, J. (2020).\\n\""
-        ));
-        assert!(source_may_contain_references(
-            "\"Ref\\\nerences\\n----------\\nSmith, J. (2020).\\n\""
-        ));
-        assert!(!source_may_contain_references(
-            "class Reader:\n    def fetch(self):\n        return None\n"
-        ));
+    fn indented_dated_lists_flush_brackets_and_marked_given_surnames() {
+        // Indented numbered list after dated intro, flush-left `[1]` body, and marked
+        // `Given Surname (YYYY)` citation.
+        let dated_indented = split_reference_entries(&[
+            "Hyndman (2021) reviews these methods.",
+            "  1. Cleveland, R. B. (1990). Title.",
+            "  2. Bandara, K. (2021). Title.",
+        ]);
+        assert_eq!(
+            dated_indented
+                .iter()
+                .filter_map(parse_first_author_surname)
+                .collect::<Vec<_>>(),
+            vec!["cleveland", "bandara"]
+        );
 
-        let tmp = std::env::temp_dir().join(format!("xpx-ref-deep-ast-{}", std::process::id()));
+        let flush_bracket_body = split_reference_entries(&[
+            "Hyndman (2021) reviews these methods.",
+            "[1]",
+            "Cleveland, R. B. (1990).",
+        ]);
+        assert_eq!(
+            flush_bracket_body
+                .iter()
+                .filter_map(parse_first_author_surname)
+                .collect::<Vec<_>>(),
+            vec!["cleveland"]
+        );
+
+        let marked_given_surname = ReferenceEntry {
+            marked: true,
+            text: "John Smith (2020). \"MSTL: A seasonal model.\"".to_string(),
+        };
+        assert_eq!(
+            parse_first_author_surname(&marked_given_surname).as_deref(),
+            Some("smith")
+        );
+    }
+
+    #[test]
+    fn lexer_docstring_extraction_handles_concatenation_deep_expressions_and_rayon_reentry() {
+        let mut words = Vec::new();
+        let flags = ReferenceExtractFlags {
+            acronyms: true,
+            surnames: true,
+        };
+        for src in [
+            "\"Re\"\"ferences\\n----------\\nSmith, J. (2020). \\\"MSTL: A Model.\\\"\\n\"\n",
+            "\"Ref\" \"\" \"erences\\n----------\\nParker, K. (2021).\\n\"\n",
+            "\"Re\"\x0c\"ferences\\n----------\\nBandara, K. (2021).\\n\"\n",
+            "def f():\n    (\"Ref\"\n     \"erences\\n----------\\nCleveland, R. B. (1990).\\n\")\n",
+        ] {
+            collect_from_python_source(src, flags, &mut |w| words.push(w));
+        }
+        assert!(words.contains(&"smith".to_string()));
+        assert!(words.contains(&"mstl".to_string()));
+        assert!(words.contains(&"parker".to_string()));
+        assert!(words.contains(&"bandara".to_string()));
+        assert!(words.contains(&"cleveland".to_string()));
+
+        // Deeply chained expressions in defaults, comprehensions, f-strings, and syntax errors
+        // must never overflow the stack during reference collection.
+        let chain = "1+".repeat(60_000);
+        for snippet in [
+            format!(
+                "\"Re\"\"ferences\\n----------\\nSmith, J. (2020).\\n\"\ndef f(x={chain}1): pass\n"
+            ),
+            format!(
+                "\"Re\"\"ferences\\n----------\\nSmith, J. (2020).\\n\"\ny = [{chain}1 for _ in z]\n"
+            ),
+            format!(
+                "\"Re\"\"ferences\\n----------\\nSmith, J. (2020).\\n\"\ns = f\"{{{chain}1}}\"\n"
+            ),
+            format!(
+                "\"Re\"\"ferences\\n----------\\nSmith, J. (2020).\\n\"\nx = {chain}1\ndef (\n"
+            ),
+        ] {
+            let mut extracted = Vec::new();
+            collect_from_python_source(&snippet, flags, &mut |w| extracted.push(w));
+            assert_eq!(extracted, vec!["smith"]);
+        }
+
+        // Concurrent `check_paths` sharing one `CheckOptions` inside a 1-worker Rayon pool must
+        // never deadlock.
+        let tmp = std::env::temp_dir().join(format!("xpx-ref-rayon-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).expect("create tmp");
-        let mut deep_src =
-            String::from("\"Re\" \"ferences\\n----------\\nSmith, J. (2020).\\n\"\nx = ");
-        for _ in 0..32_000 {
-            deep_src.push_str("1+");
-        }
-        deep_src.push_str("1\n");
-        fs::write(tmp.join("deep.py"), &deep_src).expect("write deep.py");
         fs::write(
-            tmp.join("other.py"),
-            "\"Referen\" \"ces\\n----------\\nParker, K. (2021).\\n\"\n",
+            tmp.join("a.py"),
+            "\"Re\"\"ferences\\n----------\\nSmith, J. (2020).\\n\"\nsmith_rate = 1\n",
         )
-        .expect("write other.py");
-
+        .expect("write a.py");
+        fs::write(
+            tmp.join("b.py"),
+            "\"Referen\" \"ces\\n----------\\nParker, K. (2021).\\n\"\nparker_rate = 1\n",
+        )
+        .expect("write b.py");
         let cfg = Config::parse_xpx_toml(
             "[references]\nsurname-reference-paths = [\".\"]\n",
             &tmp,
             None,
         )
         .expect("valid config");
-        let files_map = cfg.reference_python_files_map();
-        cfg.init_references_with_parsed_map(&files_map, &FxHashMap::default());
-        let refs = cfg.collected_references();
-        assert!(refs.matches_name("smith_rate"));
-        assert!(refs.matches_name("parker_rate"));
+        let opts = crate::CheckOptions {
+            rule_set: crate::registry::RuleSet::from_selectors(
+                &["python/source-derived-name".to_string()],
+                &[],
+            )
+            .expect("valid rule"),
+            config: cfg,
+            ..crate::CheckOptions::default()
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("build 1-thread pool");
+        let path_a = tmp.join("a.py");
+        let path_b = tmp.join("b.py");
+        let (res_a, res_b) = pool.install(|| {
+            rayon::join(
+                || crate::check_paths(std::slice::from_ref(&path_a), &opts),
+                || crate::check_paths(std::slice::from_ref(&path_b), &opts),
+            )
+        });
+        assert_eq!(res_a.expect("a ok").diagnostics.len(), 1);
+        assert_eq!(res_b.expect("b ok").diagnostics.len(), 1);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -830,7 +830,7 @@ def f(df):
     }
 
     #[test]
-    fn chained_multiline_strings_resolve_in_linear_time() {
+    fn chained_multiline_strings_suppress_trailing_directive() {
         let mut src = String::new();
         for _ in 0..800 {
             src.push_str("hasattr(a, \"x\"); s = \"\"\"\n\"\"\"; ");

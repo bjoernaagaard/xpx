@@ -317,7 +317,32 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
             };
         }
     };
-    check_cached_source(path, Cow::Owned(initial_source), None, options)
+    let mut res = check_cached_source(path, Cow::Owned(initial_source), None, options);
+    // If `--fix` modified this file and it contributes to project references, re-check with a
+    // fresh reference snapshot so diagnostics immediately reflect newly added `References`.
+    if options.fix
+        && res.fixes_applied > 0
+        && res.io_error.is_none()
+        && res.syntax_error.is_none()
+        && options
+            .rule_set
+            .is_enabled(&crate::rules::python::source_derived_name::RULE)
+        && options.config.has_docstring_reference_paths()
+        && options.config.matches_name_path(path)
+    {
+        let ref_files = options.config.reference_python_files_map();
+        if ref_files.contains_key(&references::canonical_or_lexical(path)) {
+            let mut refreshed = options.clone();
+            refreshed.fix = false;
+            refreshed.config = options.config.with_fresh_references();
+            let prev_applied = res.fixes_applied;
+            let prev_warnings = std::mem::take(&mut res.fix_warnings);
+            res = check_file(path, &refreshed);
+            res.fixes_applied = prev_applied;
+            res.fix_warnings = prev_warnings;
+        }
+    }
+    res
 }
 
 fn run_fix_loop_with_initial<F>(
@@ -571,13 +596,26 @@ fn isolate_valid_fixes(
 
 pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
     let (files, mut io_errors) = collect_python_files_with_config(paths, &options.config)?;
-    let (ref_files, pre_parsed) = precollect_overlapping_references(&files, options);
+    // Scope reference collection to this run when docstring reference paths are configured so
+    // consecutive `check_paths` calls sharing one `CheckOptions` never observe stale references.
+    let run_options: Cow<'_, CheckOptions> = if options
+        .rule_set
+        .is_enabled(&crate::rules::python::source_derived_name::RULE)
+        && options.config.has_docstring_reference_paths()
+    {
+        let mut fresh = options.clone();
+        fresh.config = options.config.with_fresh_references();
+        Cow::Owned(fresh)
+    } else {
+        Cow::Borrowed(options)
+    };
+    let (ref_files, pre_read) = precollect_overlapping_references(&files, run_options.as_ref());
     let mut results: Vec<(PathBuf, FileCheckResult)> = files
         .par_iter()
         .map(|path| {
             (
                 path.clone(),
-                check_path_with_cache(path, options, &pre_parsed),
+                check_path_with_cache(path, run_options.as_ref(), &pre_read),
             )
         })
         .collect();
@@ -673,15 +711,6 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
     Ok(summary)
 }
 
-enum CachedRefFile {
-    Parsed {
-        source: String,
-        parsed: Parsed<ModModule>,
-    },
-    SourceOnly(String),
-    SyntaxError(SyntaxDiagnostic),
-}
-
 fn check_cached_source(
     path: &Path,
     source: Cow<'_, str>,
@@ -747,46 +776,27 @@ fn check_cached_source(
 fn check_path_with_cache(
     path: &Path,
     options: &CheckOptions,
-    pre_parsed: &FxHashMap<PathBuf, CachedRefFile>,
+    pre_read: &FxHashMap<PathBuf, String>,
 ) -> FileCheckResult {
-    let cached = (!pre_parsed.is_empty())
+    let cached = (!pre_read.is_empty())
         .then(|| references::canonical_or_lexical(path))
-        .and_then(|key| pre_parsed.get(&key));
+        .and_then(|key| pre_read.get(&key));
 
     match cached {
-        Some(CachedRefFile::SyntaxError(err)) => FileCheckResult {
-            syntax_error: Some(err.clone()),
-            ..FileCheckResult::default()
-        },
-        Some(CachedRefFile::Parsed { source, parsed }) => {
-            let effective_rules = options.config.rule_set_for_path(&options.rule_set, path);
-            let initial = filter_min_severity(
-                check_parsed_with_resolved_rules(
-                    parsed,
-                    source,
-                    path,
-                    effective_rules.as_ref(),
-                    &options.config,
-                ),
-                options.min_severity,
-            );
-            check_cached_source(path, Cow::Borrowed(source), Some(initial), options)
-        }
-        Some(CachedRefFile::SourceOnly(source)) => {
-            check_cached_source(path, Cow::Borrowed(source), None, options)
-        }
+        Some(source) => check_cached_source(path, Cow::Borrowed(source), None, options),
         None => check_file(path, options),
     }
 }
 
-/// Parse overlapping files that appear in both `files` and `[references]` docstring paths once in
-/// parallel, seeding project-wide reference collection and avoiding duplicate disk reads/parses.
+/// Read overlapping files that appear in both `files` and `[references]` docstring paths once,
+/// seeding project-wide reference extraction via Ruff's streaming lexer (without retaining full
+/// ASTs or reparsing overlapping files).
 fn precollect_overlapping_references(
     files: &[PathBuf],
     options: &CheckOptions,
 ) -> (
     Option<BTreeMap<PathBuf, references::ReferenceExtractFlags>>,
-    FxHashMap<PathBuf, CachedRefFile>,
+    FxHashMap<PathBuf, String>,
 ) {
     if !options
         .rule_set
@@ -807,52 +817,32 @@ fn precollect_overlapping_references(
         })
         .collect();
 
-    let entries: Vec<(PathBuf, CachedRefFile)> = overlapping
-        .par_iter()
-        .filter_map(|(key, path)| {
-            let meta = fs::metadata(path).ok()?;
-            if meta.len() > u64::from(u32::MAX) {
-                return None;
-            }
-            let source = fs::read_to_string(path).ok()?;
-            if source.len() > u32::MAX as usize {
-                return None;
-            }
-            if !references::source_may_contain_references(&source) {
-                return Some((key.clone(), CachedRefFile::SourceOnly(source)));
-            }
-            match parse_module(&source) {
-                Ok(parsed) => Some((key.clone(), CachedRefFile::Parsed { source, parsed })),
-                Err(err) => {
-                    let locator = LineIndex::from_source_text(&source);
-                    let location = locator.line_column(err.location.start(), &source);
-                    Some((
-                        key.clone(),
-                        CachedRefFile::SyntaxError(SyntaxDiagnostic {
-                            path: (*path).clone(),
-                            location,
-                            message: err.error.to_string(),
-                        }),
-                    ))
-                }
-            }
-        })
-        .collect();
+    let read_file = |(key, path): &(PathBuf, &PathBuf)| -> Option<(PathBuf, String)> {
+        let meta = fs::metadata(path).ok()?;
+        if meta.len() > u64::from(u32::MAX) {
+            return None;
+        }
+        let source = fs::read_to_string(path).ok()?;
+        u32::try_from(source.len())
+            .is_ok()
+            .then_some((key.clone(), source))
+    };
 
-    let cached: FxHashMap<PathBuf, CachedRefFile> = entries.into_iter().collect();
-    let borrowed: FxHashMap<PathBuf, Option<&ModModule>> = cached
+    let entries: Vec<(PathBuf, String)> =
+        if overlapping.len() > 1 && rayon::current_thread_index().is_none() {
+            overlapping.par_iter().filter_map(read_file).collect()
+        } else {
+            overlapping.iter().filter_map(read_file).collect()
+        };
+
+    let cached: FxHashMap<PathBuf, String> = entries.into_iter().collect();
+    let borrowed: FxHashMap<PathBuf, &str> = cached
         .iter()
-        .map(|(path, entry)| {
-            let module = match entry {
-                CachedRefFile::Parsed { parsed, .. } => Some(parsed.syntax()),
-                CachedRefFile::SourceOnly(_) | CachedRefFile::SyntaxError(_) => None,
-            };
-            (path.clone(), module)
-        })
+        .map(|(path, src)| (path.clone(), src.as_str()))
         .collect();
     options
         .config
-        .init_references_with_parsed_map(&ref_files, &borrowed);
+        .init_references_with_sources_map(&ref_files, &borrowed);
     (Some(ref_files), cached)
 }
 

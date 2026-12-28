@@ -1992,8 +1992,73 @@ fn source_derived_name_deferred_typing_and_builtin_shadowing() {
         py314_res.diagnostics
     );
 
-    // Module-level declarations shadowing a Python builtin (`max`) must report only the first
-    // declaration span alongside repeated reassignments.
+    // Python 3.14 method annotations resolve in the class namespace (unlike PEP 563 future
+    // annotations, where even an earlier class-local `Literal` does not hide module `Literal`).
+    let py314_method_local = "class A:\n    from typing import Literal\n    def m(self, x: Literal['webel']) -> None:\n        pass\n";
+    let py314_local_res = xpx::check_source_with_config(
+        py314_method_local,
+        Path::new("/proj/src/py314_local.py"),
+        &rule_set,
+        &py314_cfg,
+    );
+    assert_eq!(
+        py314_local_res.diagnostics.len(),
+        1,
+        "{:?}",
+        py314_local_res.diagnostics
+    );
+
+    let py314_method_shadow = "from typing import Literal\nclass A:\n    def m(self, x: Literal['webel']) -> None:\n        pass\n    class Literal:\n        pass\n";
+    let py314_shadow_res = xpx::check_source_with_config(
+        py314_method_shadow,
+        Path::new("/proj/src/py314_shadow.py"),
+        &rule_set,
+        &py314_cfg,
+    );
+    assert!(
+        py314_shadow_res.diagnostics.is_empty(),
+        "{:?}",
+        py314_shadow_res.diagnostics
+    );
+
+    let future_earlier_shadow = "from __future__ import annotations\nfrom typing import Literal\nclass A:\n    class Literal:\n        pass\n    def m(self, x: Literal['webel']) -> None:\n        pass\n";
+    let future_earlier_res = xpx::check_source_with_config(
+        future_earlier_shadow,
+        Path::new("/proj/src/future_earlier.py"),
+        &rule_set,
+        &reg_cfg,
+    );
+    assert_eq!(
+        future_earlier_res.diagnostics.len(),
+        1,
+        "{:?}",
+        future_earlier_res.diagnostics
+    );
+
+    // PEP 695 type parameters named `Literal` shadow the imported typing `Literal`.
+    for tp_src in [
+        "from typing import Literal\ntype Opt[Literal] = Literal['webel']\n",
+        "from typing import Literal\ndef run[Literal](x: Literal['webel']) -> None:\n    pass\n",
+        "from typing import Literal\nclass Z[Literal]:\n    x: Literal['webel']\n",
+    ] {
+        let tp_res = xpx::check_source_with_config(
+            tp_src,
+            Path::new("/proj/src/tp.py"),
+            &rule_set,
+            &reg_cfg,
+        );
+        assert!(
+            tp_res.diagnostics.is_empty(),
+            "PEP 695 type parameter must shadow Literal: {tp_src}\n{:?}",
+            tp_res.diagnostics
+        );
+    }
+}
+
+#[test]
+fn source_derived_name_detects_module_builtin_shadowing_once() {
+    let rule_set = RuleSet::from_selectors(&["python/source-derived-name".to_string()], &[])
+        .expect("valid rule");
     let builtin_cfg = Config::parse_xpx_toml(
         "[references]\nbanned-words = [\"max\", \"webel\"]\n",
         Path::new("/proj"),
@@ -2013,4 +2078,94 @@ fn source_derived_name_deferred_typing_and_builtin_shadowing() {
         .map(|d| (d.location.line.get(), &repeated[d.range]))
         .collect();
     assert_eq!(hits, vec![(1, "max"), (3, "webel")]);
+}
+
+#[test]
+fn source_derived_name_virtual_order_independence_and_check_file_fix_refresh() {
+    let rule_set = RuleSet::from_selectors(
+        &[
+            "python/source-derived-name".to_string(),
+            "python/citation-outside-references".to_string(),
+        ],
+        &[],
+    )
+    .expect("valid rules");
+
+    // Reusing one Config across virtual source checks must not depend on invocation order.
+    let vcfg_ab = Config::parse_xpx_toml(
+        "[references]\nsurname-reference-paths = [\"a.py\"]\n",
+        Path::new("/nonexistent-xpx-order"),
+        None,
+    )
+    .expect("valid cfg");
+    let vcfg_ba = Config::parse_xpx_toml(
+        "[references]\nsurname-reference-paths = [\"a.py\"]\n",
+        Path::new("/nonexistent-xpx-order"),
+        None,
+    )
+    .expect("valid cfg");
+    let src_a = "\"\"\"Doc.\n\nReferences\n----------\nSmith, J. (2020).\n\"\"\"\n";
+    let src_b = "smith_rate = 1\n";
+    let _ = xpx::check_source_with_config(
+        src_a,
+        Path::new("/nonexistent-xpx-order/a.py"),
+        &rule_set,
+        &vcfg_ab,
+    );
+    let res_b_after_a = xpx::check_source_with_config(
+        src_b,
+        Path::new("/nonexistent-xpx-order/b.py"),
+        &rule_set,
+        &vcfg_ab,
+    );
+    let res_b_first = xpx::check_source_with_config(
+        src_b,
+        Path::new("/nonexistent-xpx-order/b.py"),
+        &rule_set,
+        &vcfg_ba,
+    );
+    assert_eq!(
+        res_b_after_a.diagnostics.len(),
+        res_b_first.diagnostics.len()
+    );
+
+    // `check_file` with `--fix --unsafe-fixes` adding a `References` section must immediately
+    // report newly derived names, and consecutive `check_paths` calls with the same options must
+    // agree.
+    let tmp = std::env::temp_dir().join(format!("xpx-ref-fix-refresh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("create tmp");
+    let target = tmp.join("mod.py");
+    std::fs::write(&target, "\"\"\"Uses Smith (2020).\"\"\"\nsmith_rate = 1\n").expect("write");
+    let cfg = Config::parse_xpx_toml(
+        "[references]\ncitation-paths = [\".\"]\nsurname-reference-paths = [\".\"]\n",
+        &tmp,
+        None,
+    )
+    .expect("valid cfg");
+    let opts = xpx::CheckOptions {
+        rule_set,
+        config: cfg,
+        fix: true,
+        unsafe_fixes: true,
+        ..xpx::CheckOptions::default()
+    };
+    let file_res = xpx::check_file(&target, &opts);
+    assert_eq!(file_res.fixes_applied, 1);
+    assert_eq!(
+        file_res.diagnostics.len(),
+        1,
+        "check_file must refresh references after fix: {:?}",
+        file_res.diagnostics
+    );
+    assert_eq!(
+        file_res.diagnostics[0].rule.id,
+        "python/source-derived-name"
+    );
+
+    let first_paths = xpx::check_paths(std::slice::from_ref(&target), &opts).expect("first");
+    let second_paths = xpx::check_paths(std::slice::from_ref(&target), &opts).expect("second");
+    assert_eq!(first_paths.diagnostics.len(), 1);
+    assert_eq!(second_paths.diagnostics.len(), 1);
+    let _ = std::fs::remove_dir_all(&tmp);
 }
