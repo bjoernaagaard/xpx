@@ -16,6 +16,7 @@ pub mod apply_recomputes_aggregate;
 pub mod apply_text_method;
 pub mod assign_drops_alignment;
 pub mod astype_then_to_numpy;
+pub mod chunked_csv_concat;
 pub mod concat_columns_unchecked;
 pub mod concat_then_category;
 pub mod convert_then_drop_zone;
@@ -59,6 +60,7 @@ pub const RULES: &[&RuleMeta] = &[
     &apply_text_method::RULE,
     &assign_drops_alignment::RULE,
     &astype_then_to_numpy::RULE,
+    &chunked_csv_concat::RULE,
     &concat_columns_unchecked::RULE,
     &concat_then_category::RULE,
     &convert_then_drop_zone::RULE,
@@ -84,6 +86,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if is_pandas_function(checker, &call.func, "concat") {
+        chunked_csv_concat::check(checker, call);
         concat_columns_unchecked::check(checker, call);
         return;
     }

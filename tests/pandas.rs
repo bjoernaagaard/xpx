@@ -1084,3 +1084,44 @@ fn concat_then_category() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn chunked_csv_concat() {
+    let rule = "chunked-csv-concat";
+    for (before, after) in [
+        (
+            "df = pd.concat(pd.read_csv(path, chunksize=100_000))",
+            "df = pd.read_csv(path)",
+        ),
+        (
+            "df = pd.concat(list(pd.read_csv(path, chunksize=n, iterator=True, sep=\";\")))",
+            "df = pd.read_csv(path, sep=\";\")",
+        ),
+        (
+            "df = pd.concat([c for c in pd.read_csv(path, sep=\";\", chunksize=n)], ignore_index=True)",
+            "df = pd.read_csv(path, sep=\";\")",
+        ),
+        (
+            "df = pd.concat(\n    pd.read_csv(\n        path,\n        chunksize=n,\n        **options,\n    ),\n)",
+            "df = pd.read_csv(path, **options)",
+        ),
+    ] {
+        assert_fix(rule, before, after, "Drop chunksize");
+    }
+    for line in [
+        r#"pd.concat(pd.read_csv(path, chunksize=n), keys=["a"])"#,
+        "pd.concat(pd.read_csv(path, chunksize=n), ignore_index=False)",
+        "pd.concat(pd.read_csv(path, chunksize=n), ignore_index=True, sort=True)",
+        "pd.concat(pd.read_csv(path, chunksize=n,  # rows\n))",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "pd.concat([c[c.a > 1] for c in pd.read_csv(path, chunksize=n)])",
+        "pd.concat([c for c in pd.read_csv(path, chunksize=n) if len(c)])",
+        "pd.concat([pd.read_csv(path)])",
+        "pd.concat(pd.read_json(path, chunksize=n))",
+    ] {
+        assert_clean(rule, line);
+    }
+}
