@@ -1946,8 +1946,8 @@ pub fn is_proven_pandas_receiver<'a>(checker: &Checker<'a>, expr: &'a Expr) -> b
 
 /// How to write `module.member` at the current position, with the import edit that it needs.
 ///
-/// Returns `None` when `module` is not imported here and `alias` already names something else,
-/// or when an existing binding is conditional, rebound, or executes later in an eager scope.
+/// Delegates to [`resolve_or_import`] and returns `None` when blocked by star imports, post-offset
+/// bindings or edits, shadowing, `global`, or class-scope mangling collisions.
 pub fn module_member(
     checker: &Checker<'_>,
     module: &str,
