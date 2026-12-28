@@ -670,15 +670,27 @@ fn numpy_fix(
     }
     let (np, import) = if let Some(np) = namespace {
         (Cow::Borrowed(np), None)
+    } else if let Some(resolved) = resolve_or_import(
+        checker,
+        ImportTarget::Module {
+            module: "numpy",
+            alias: "np",
+        },
+        range.start(),
+    ) {
+        resolved
+    } else if has_only_dead_star_imports(checker) {
+        // Under a dead `if False: from ... import *`, allow reusing an existing NumPy import
+        // (matching `samples/numpy/newer-api.py`) without inserting new imports.
+        if has_valid_import_binding(checker, "np", &["numpy"], range.start()) {
+            (Cow::Borrowed("np"), None)
+        } else if has_valid_import_binding(checker, "numpy", &["numpy"], range.start()) {
+            (Cow::Borrowed("numpy"), None)
+        } else {
+            return None;
+        }
     } else {
-        resolve_or_import(
-            checker,
-            ImportTarget::Module {
-                module: "numpy",
-                alias: "np",
-            },
-            range.start(),
-        )?
+        return None;
     };
     Some(Fix::unsafe_edits(
         Edit::range_replacement(format!("{prefix}{np}.{suffix}"), range),

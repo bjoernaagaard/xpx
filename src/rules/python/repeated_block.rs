@@ -417,6 +417,20 @@ fn triple_has_compatible_splits(
     })
 }
 
+struct SlotScan<'a> {
+    stmt_offset: usize,
+    atom_index: usize,
+    is_ident: bool,
+    first_range: TextRange,
+    v0: &'a str,
+    distinct: FxHashSet<&'a str>,
+    raw_prefix: usize,
+    full_raw_suffix: usize,
+    min_len: usize,
+    splits: Vec<(usize, usize)>,
+    breakpoints: Vec<usize>,
+}
+
 fn collect_varying_slots(
     window: &[StmtSig<'_>],
     group_len: usize,
@@ -446,59 +460,77 @@ fn collect_varying_slots(
         return None;
     }
 
-    for (stmt_offset, atom_index, v0) in raw_constant {
-        for g in 3..cap {
-            if atom_text(window, group_len, g, stmt_offset, atom_index)? != v0 {
-                cap = g;
-                break;
-            }
-        }
-    }
-
-    let mut varying_slots = Vec::with_capacity(raw_varying.len());
+    let initial_cap = cap.min(16);
+    let mut scans = Vec::with_capacity(raw_varying.len());
     for (stmt_offset, atom_index, is_ident, first_range) in raw_varying {
         let v0 = atom_text(window, group_len, 0, stmt_offset, atom_index)?;
         let mut distinct = FxHashSet::default();
         distinct.insert(v0);
-        let mut raw_prefix = v0.len();
-        let mut full_raw_suffix = v0.len();
-        let mut min_len = v0.len();
-        let mut splits = Vec::with_capacity(cap);
+        let mut splits = Vec::with_capacity(initial_cap);
         splits.push((0, 0));
-        let mut breakpoints = Vec::new();
-        for g in 1..cap {
-            let vg = atom_text(window, group_len, g, stmt_offset, atom_index)?;
-            if !distinct.insert(vg) {
-                cap = g;
-                break;
-            }
-            raw_prefix = common_prefix_len(v0, vg).min(raw_prefix);
-            full_raw_suffix = common_suffix_len(v0, vg).min(full_raw_suffix);
-            min_len = min_len.min(vg.len());
-            let prefix_len = trim_prefix_to_separator(v0, raw_prefix);
-            let raw_suffix = full_raw_suffix.min(min_len - prefix_len);
-            let suffix_len = trim_suffix_to_separator(&v0[prefix_len..], raw_suffix);
-            if prefix_len == 0 && suffix_len == 0 {
-                cap = g;
-                break;
-            }
-            if g >= 2 && splits[g - 1] != (prefix_len, suffix_len) {
-                breakpoints.push(g);
-            }
-            splits.push((prefix_len, suffix_len));
-        }
-        if cap < 3 {
-            return None;
-        }
-        varying_slots.push(VaryingSlot {
+        scans.push(SlotScan {
             stmt_offset,
             atom_index,
             is_ident,
             first_range,
+            v0,
+            distinct,
+            raw_prefix: v0.len(),
+            full_raw_suffix: v0.len(),
+            min_len: v0.len(),
             splits,
-            breakpoints,
+            breakpoints: Vec::new(),
         });
     }
+
+    // Advance group-by-group across all constant and varying slots in lockstep so an early
+    // duplicate or mismatched constant stops scanning before touching the remaining suffix.
+    'groups: for g in 1..cap {
+        if g >= 3 {
+            for &(stmt_offset, atom_index, v0) in &raw_constant {
+                if atom_text(window, group_len, g, stmt_offset, atom_index)? != v0 {
+                    cap = g;
+                    break 'groups;
+                }
+            }
+        }
+        for scan in &mut scans {
+            let vg = atom_text(window, group_len, g, scan.stmt_offset, scan.atom_index)?;
+            if !scan.distinct.insert(vg) {
+                cap = g;
+                break 'groups;
+            }
+            scan.raw_prefix = common_prefix_len(scan.v0, vg).min(scan.raw_prefix);
+            scan.full_raw_suffix = common_suffix_len(scan.v0, vg).min(scan.full_raw_suffix);
+            scan.min_len = scan.min_len.min(vg.len());
+            let prefix_len = trim_prefix_to_separator(scan.v0, scan.raw_prefix);
+            let raw_suffix = scan.full_raw_suffix.min(scan.min_len - prefix_len);
+            let suffix_len = trim_suffix_to_separator(&scan.v0[prefix_len..], raw_suffix);
+            if prefix_len == 0 && suffix_len == 0 {
+                cap = g;
+                break 'groups;
+            }
+            if g >= 2 && scan.splits[g - 1] != (prefix_len, suffix_len) {
+                scan.breakpoints.push(g);
+            }
+            scan.splits.push((prefix_len, suffix_len));
+        }
+    }
+    if cap < 3 {
+        return None;
+    }
+
+    let varying_slots = scans
+        .into_iter()
+        .map(|s| VaryingSlot {
+            stmt_offset: s.stmt_offset,
+            atom_index: s.atom_index,
+            is_ident: s.is_ident,
+            first_range: s.first_range,
+            splits: s.splits,
+            breakpoints: s.breakpoints,
+        })
+        .collect();
     Some((cap, varying_slots))
 }
 
@@ -520,10 +552,6 @@ fn find_best_group_count<'a>(
                     break 'check_g;
                 }
                 let part = &vg[prefix_len..vg.len() - suffix_len];
-                if part.is_empty() {
-                    failed_at = Some(g);
-                    break 'check_g;
-                }
                 if let Some(prev) = expected {
                     if prev != part {
                         failed_at = Some(g);
@@ -1260,6 +1288,26 @@ mod tests {
         }
         all_oversized.push_str("    return sink\n");
         assert!(run(&all_oversized).is_empty());
+
+        // Overlapping prefix/suffix on cycling second slot terminates via lockstep duplicate check.
+        let mut overlapping = String::from("def overlapping(base, sink):\n");
+        for i in 0..300 {
+            let extra = "_".repeat(i % 3);
+            let _ = writeln!(overlapping, "    raw = base[\"{underscores}{i}\"]");
+            let _ = writeln!(overlapping, "    sink[\"{underscores}{extra}\"] = raw");
+        }
+        overlapping.push_str("    return sink\n");
+        assert!(run(&overlapping).is_empty());
+
+        // Repeating 3-group prefix with constant slot terminates via lockstep duplicate check.
+        let mut cycling = String::from("def cycling(base, sink):\n");
+        for _ in 0..300 {
+            cycling.push_str("    raw = base[\"p_q_\"]\n    sink.append(raw)\n");
+            cycling.push_str("    raw = base[\"p_q_r\"]\n    sink.append(raw)\n");
+            cycling.push_str("    raw = base[\"p_q_s\"]\n    sink.append(raw)\n");
+        }
+        cycling.push_str("    return sink\n");
+        assert!(run(&cycling).is_empty());
     }
 
     #[test]

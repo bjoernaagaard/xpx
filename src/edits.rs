@@ -5,7 +5,7 @@ use ruff_python_ast::helpers::{is_compound_statement, is_docstring_stmt};
 use ruff_python_ast::token::{Token, TokenKind, Tokens};
 use ruff_python_ast::{Arguments, Expr, Keyword, Stmt};
 use ruff_python_importer::Insertion;
-use ruff_python_semantic::{BindingKind, Imported, ScopeId, ScopeKind, SemanticModel};
+use ruff_python_semantic::{Imported, ScopeId, ScopeKind, SemanticModel};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::checker::Checker;
@@ -194,20 +194,23 @@ pub fn has_only_dead_star_imports(checker: &Checker<'_>) -> bool {
 /// Resolve an existing scope-safe import for `target` at `offset`, or build an insertion [`Edit`]
 /// when the bound name is available and safe to insert in the current scope.
 ///
-/// Returns `None` when a reachable wildcard import is in scope, an existing binding is
-/// conditional, rebound, shadowed by an annotation-only local, or executes after `offset` in the
-/// effective execution scope, or an eager-scope (`Module` / `Class`, including comprehensions
-/// enclosed by them) import edit would land after `offset`.
+/// Returns `None` when any wildcard import is in scope, an existing binding is conditional,
+/// rebound, shadowed by an unbound local/module binding (`x: T`, `del x`, `except ... as x`), or
+/// executes after `offset` in the effective execution scope, or an eager-scope (`Module` /
+/// `Class`, including comprehensions enclosed by them) import edit would land after `offset`.
 #[must_use]
 pub fn resolve_or_import<'a>(
     checker: &Checker<'_>,
     target: ImportTarget<'a>,
     offset: TextSize,
 ) -> Option<(Cow<'a, str>, Option<Edit>)> {
-    if has_live_star_import(checker) {
+    let semantic = checker.semantic();
+    if semantic
+        .current_scopes()
+        .any(ruff_python_semantic::Scope::uses_star_imports)
+    {
         return None;
     }
-    let semantic = checker.semantic();
     let exec_scope = effective_execution_scope(semantic);
     match target {
         ImportTarget::Module { module, alias } => {
@@ -264,7 +267,8 @@ pub fn resolve_or_import<'a>(
 }
 
 /// Returns `true` when `name` is unambiguously, unconditionally imported as `expected` in the
-/// current scope before `offset` (respecting star-import and annotation-shadowing guards).
+/// current scope before `offset` (allowing dead `if False: from ... import *` branches at module
+/// scope, and respecting unbound-binding shadowing guards).
 #[must_use]
 pub fn has_valid_import_binding(
     checker: &Checker<'_>,
@@ -311,14 +315,9 @@ fn is_shadowed_by_unbound_binding(
             _ => false,
         };
         if shadows
-            && scope.get_all(name).any(|bid| {
-                matches!(
-                    semantic.binding(bid).kind,
-                    BindingKind::Annotation
-                        | BindingKind::Deletion
-                        | BindingKind::UnboundException(_)
-                )
-            })
+            && scope
+                .get_all(name)
+                .any(|bid| semantic.binding(bid).is_unbound())
         {
             return true;
         }
@@ -668,9 +667,6 @@ def f():
         // Annotation-only locals (`np: object`) make `np` local in Python; both inserting
         // a module-level `np` import and reusing an outer `np` import must be withheld.
         let ann_local = "\
-if False:
-    from unrelated import *
-
 def f():
     import scipy
     np: object
@@ -695,9 +691,6 @@ def f():
         // Deleted locals (`del np`) and exception targets (`except Exception as np:`) also make
         // `np` local in Python even though Ruff marks them unbound.
         let del_local = "\
-if False:
-    from unrelated import *
-
 def f(np):
     import scipy
     del np
@@ -706,6 +699,19 @@ def f(np):
         let diags_del = check_single_rule(del_local, "scipy/removed-in-scipy");
         assert_eq!(diags_del.len(), 1);
         assert!(diags_del[0].fix.is_none());
+
+        // Wildcard imports (even inside `if False:`) still withhold `resolve_or_import` edits.
+        let dead_star = "\
+if False:
+    from unrelated import *
+
+def f():
+    import scipy
+    return scipy.array([1])
+";
+        let diags_star = check_single_rule(dead_star, "scipy/removed-in-scipy");
+        assert_eq!(diags_star.len(), 1);
+        assert!(diags_star[0].fix.is_none());
 
         let except_local = "\
 import scipy
