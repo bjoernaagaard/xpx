@@ -5,6 +5,7 @@ pub mod edits;
 pub mod registry;
 pub mod rules;
 mod semantic_driver;
+pub mod suppression;
 #[cfg(feature = "typed")]
 pub mod types;
 

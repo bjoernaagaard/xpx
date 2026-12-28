@@ -1083,3 +1083,107 @@ fn cli_citation_outside_references_gated_by_citation_paths() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_inline_suppressions_respect_fix_min_severity_and_fail_on() {
+    let bin = env!("CARGO_BIN_EXE_xpx");
+    let tmp = std::env::temp_dir().join(format!("xpx-suppression-cli-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create temp dir");
+
+    // Suppressed line must stay untouched under `--fix --unsafe-fixes`; unsuppressed line is fixed.
+    let fix_file = tmp.join("fix_case.py");
+    fs::write(
+        &fix_file,
+        "from arch import arch_model\n\ndef run(y):\n    res = arch_model(y).fit()\n    a = res.forecast(horizon=3, reindex=False)  # xpx: ignore[arch/reindex-is-default] -- pinned\n    b = res.forecast(horizon=3, reindex=False)\n    return a, b\n",
+    )
+    .expect("write fix_case.py");
+
+    let fix_out = Command::new(bin)
+        .args([
+            "check",
+            "--no-config",
+            "--select",
+            "arch/reindex-is-default",
+            "--fix",
+            "--unsafe-fixes",
+            "--format",
+            "json",
+        ])
+        .arg(&fix_file)
+        .output()
+        .expect("run --fix with suppression");
+    assert_eq!(fix_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&fix_out.stdout).trim(), "[]");
+    let after = fs::read_to_string(&fix_file).expect("read after fix");
+    assert!(
+        after.contains("a = res.forecast(horizon=3, reindex=False)  # xpx: ignore[arch/reindex-is-default] -- pinned"),
+        "suppressed line must not be modified: {after}"
+    );
+    assert!(
+        after.contains("b = res.forecast(horizon=3)\n"),
+        "unsuppressed line should be fixed: {after}"
+    );
+
+    // Unused and unknown suppressions interact with `--min-severity` and `--fail-on`.
+    let meta_file = tmp.join("meta_case.py");
+    fs::write(
+        &meta_file,
+        "import typing as typing  # xpx: ignore[python/import-alias]\nx = 1  # xpx: ignore[python/import-alias]\ny = 2  # xpx: ignore[unknown/rule]\n",
+    )
+    .expect("write meta_case.py");
+
+    // Even under `--min-severity warning`, line 1's suppression for Info-level `python/import-alias`
+    // is consumed before severity filtering (not falsely reported unused), while line 2 (unused)
+    // and line 3 (unknown) are both Warning diagnostics.
+    let warn_run = Command::new(bin)
+        .args([
+            "check",
+            "--no-config",
+            "--select",
+            "python/import-alias",
+            "--min-severity",
+            "warning",
+            "--fail-on",
+            "warning",
+            "--format",
+            "json",
+        ])
+        .arg(&meta_file)
+        .output()
+        .expect("run min-severity warning");
+    assert_eq!(warn_run.status.code(), Some(1));
+    let items: serde_json::Value = serde_json::from_slice(&warn_run.stdout).expect("valid json");
+    let arr = items.as_array().expect("json array");
+    assert_eq!(arr.len(), 2, "expected unused + invalid: {items}");
+    assert_eq!(arr[0]["rule"], "xpx/unused-suppression");
+    assert_eq!(arr[0]["pack"], "xpx");
+    assert_eq!(arr[0]["line"], 2);
+    assert_eq!(arr[1]["rule"], "xpx/invalid-suppression");
+    assert_eq!(arr[1]["pack"], "xpx");
+    assert_eq!(arr[1]["line"], 3);
+
+    // Under `--fail-on error`, Warning meta-diagnostics are reported but exit code is 0.
+    let fail_err = Command::new(bin)
+        .args([
+            "check",
+            "--no-config",
+            "--select",
+            "python/import-alias",
+            "--min-severity",
+            "warning",
+            "--fail-on",
+            "error",
+            "--format",
+            "json",
+        ])
+        .arg(&meta_file)
+        .output()
+        .expect("run fail-on error");
+    assert_eq!(fail_err.status.code(), Some(0));
+    let items_err: serde_json::Value =
+        serde_json::from_slice(&fail_err.stdout).expect("valid json");
+    assert_eq!(items_err.as_array().map(Vec::len), Some(2));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
