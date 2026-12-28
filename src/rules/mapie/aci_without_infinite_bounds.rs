@@ -47,15 +47,19 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }) {
         return;
     }
-    let aci_ctors = aci_ctors.into_inner();
+    let mut aci_ctors = aci_ctors.into_inner();
     if aci_ctors.is_empty() {
         return;
     }
+    aci_ctors.sort_unstable();
     let Some((chain, chained_adapt_in_scope)) =
         resolve_receiver_chain(checker, receiver, &aci_ctors)
     else {
         return;
     };
+    if has_prior_method_store(checker, &chain, call.start()) {
+        return;
+    }
     let mut adapted = chained_adapt_in_scope;
     for (method, method_call) in methods_on_bindings(checker, chain.into_iter()) {
         if method == "set_params"
@@ -84,7 +88,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 
 fn resolve_receiver_binding(checker: &Checker<'_>, receiver: &ExprName) -> Option<BindingId> {
     let semantic = checker.semantic();
-    if let Some(id) = semantic.resolve_name(receiver)
+    let resolved = semantic.resolve_name(receiver);
+    if let Some(id) = resolved
         && semantic.binding(id).scope == semantic.scope_id
     {
         return Some(id);
@@ -94,7 +99,61 @@ fn resolve_receiver_binding(checker: &Checker<'_>, receiver: &ExprName) -> Optio
     {
         return Some(local_id);
     }
-    semantic.resolve_name(receiver)
+    resolved
+}
+
+fn has_prior_method_store(
+    checker: &Checker<'_>,
+    chain: &[BindingId],
+    call_start: TextSize,
+) -> bool {
+    let semantic = checker.semantic();
+    chain
+        .iter()
+        .flat_map(|&id| semantic.binding(id).references())
+        .any(|ref_id| {
+            let reference = semantic.reference(ref_id);
+            if reference.scope_id() != semantic.scope_id {
+                return false;
+            }
+            let Some(mut expr_id) = reference.expression_id() else {
+                return false;
+            };
+            while let Some(parent) = semantic.parent_expression_id(expr_id) {
+                let Some(attr) = semantic
+                    .expression(parent)
+                    .and_then(Expr::as_attribute_expr)
+                else {
+                    break;
+                };
+                if attr.attr.as_str() == "method"
+                    && !attr.ctx.is_load()
+                    && attr.start() < call_start
+                {
+                    return true;
+                }
+                let Some(grandparent) = semantic.parent_expression_id(parent) else {
+                    break;
+                };
+                let Some(call) = semantic
+                    .expression(grandparent)
+                    .and_then(Expr::as_call_expr)
+                else {
+                    break;
+                };
+                if !call
+                    .func
+                    .as_attribute_expr()
+                    .is_some_and(|func_attr| std::ptr::eq(func_attr, attr))
+                    || (!is_fluent_update_method(attr.attr.as_str())
+                        && attr.attr.as_str() != "set_params")
+                {
+                    break;
+                }
+                expr_id = grandparent;
+            }
+            false
+        })
 }
 
 /// Partition the owning scope's verified ACI constructor and self-update assignments to
@@ -126,7 +185,7 @@ fn resolve_receiver_chain(
             continue;
         }
         let rhs = find_binding_value(binding, semantic)?;
-        if aci_ctors.contains(&rhs.start()) {
+        if aci_ctors.binary_search(&rhs.start()).is_ok() {
             if in_matched {
                 return Some((chain, chain_has_adapt));
             }

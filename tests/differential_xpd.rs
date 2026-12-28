@@ -244,6 +244,12 @@ def set_params_invalidation(estimator, x, y):
     m5.adapt_conformal_inference(x, y, gamma=0.05)
     if m5.set_params(method="enbpi") is not None:
         m5.predict(x)
+
+    m6 = TimeSeriesRegressor(estimator, method="aci").fit(x, y)
+    m6.adapt_conformal_inference(x, y, gamma=0.05)
+    m6.method = "enbpi"
+    m6 = m6.fit(x, y)
+    m6.predict(x)
 "#;
     assert_lines(rule, negatives, &[]);
 }
