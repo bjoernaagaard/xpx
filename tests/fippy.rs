@@ -60,3 +60,23 @@ def build(model, X_train):
     // Only the non-fixable r2_score diagnostic should remain.
     assert_eq!(check("scalar-loss-function", &fixed).len(), 1);
 }
+
+#[test]
+fn importance_on_training_rows_matches_train_names_and_excludes_holdouts() {
+    let source = r"import fippy
+
+def run(explainer, X_train, training_df, X_tr, X_val, X_train_val, X_test, y):
+    a = explainer.loco(X_train, y)
+    b = explainer.pfi(X=training_df, y=y)
+    c = explainer.cfi(X_tr, y)
+    d = explainer.loco(X_val, y)
+    e = explainer.pfi(X_train_val, y)
+    f = explainer.sage(X_test, y)
+    return a, b, c, d, e, f
+";
+    let diags = check("importance-on-training-rows", source);
+    assert_eq!(diags.len(), 3);
+    assert!(diags[0].message.contains("(X_train)"));
+    assert!(diags[1].message.contains("(training_df)"));
+    assert!(diags[2].message.contains("(X_tr)"));
+}

@@ -1,3 +1,4 @@
+pub mod importance_on_training_rows;
 pub mod scalar_loss_function;
 pub mod shapley_parallel_n_jobs;
 
@@ -6,7 +7,11 @@ use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt}
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&scalar_loss_function::RULE, &shapley_parallel_n_jobs::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &importance_on_training_rows::RULE,
+    &scalar_loss_function::RULE,
+    &shapley_parallel_n_jobs::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -25,10 +30,17 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     }
 
-    if let Expr::Attribute(attr) = call.func.as_ref()
-        && attr.attr.as_str() == "shapley"
-    {
-        shapley_parallel_n_jobs::check(checker, call);
+    if let Expr::Attribute(attr) = call.func.as_ref() {
+        match attr.attr.as_str() {
+            "shapley" => {
+                importance_on_training_rows::check(checker, call);
+                shapley_parallel_n_jobs::check(checker, call);
+            }
+            "loco" | "pfi" | "cfi" | "rfi" | "sage" | "loo" => {
+                importance_on_training_rows::check(checker, call);
+            }
+            _ => {}
+        }
     }
 }
 
