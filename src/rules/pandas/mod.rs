@@ -103,6 +103,7 @@ pub mod replace_with_mapping;
 pub mod rolling_apply;
 pub mod row_loop;
 pub mod row_window_on_uneven_times;
+pub mod set_index_then_resample;
 
 use std::path::{Component, Path};
 
@@ -234,6 +235,7 @@ pub const RULES: &[&RuleMeta] = &[
     &rolling_apply::RULE,
     &row_loop::RULE,
     &row_window_on_uneven_times::RULE,
+    &set_index_then_resample::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -487,6 +489,7 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str)
         }
         "contains" => literal_contains::check(checker, call),
         "unique" | "nunique" => level_values_unique::check(checker, call),
+        "resample" => set_index_then_resample::check(checker, call),
         "rolling" => {
             integer_lag_on_datetime_index::check(checker, call);
             row_window_on_uneven_times::check(checker, call);

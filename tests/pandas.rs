@@ -5910,3 +5910,41 @@ fn row_window_on_uneven_times() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn set_index_then_resample() {
+    let rule = "set-index-then-resample";
+    for (before, after, message) in [
+        (
+            r#"daily = df.set_index("time").resample("D")["load"].sum()"#,
+            r#"daily = df.resample("D", on="time")["load"].sum()"#,
+            r#"Write df.resample("D", on="time")."#,
+        ),
+        (
+            "x = (\n    df[[\"a\", \"d\"]]\n    .set_index(\"d\")\n    .resample(\"W\", closed=\"left\")\n    .mean()\n)",
+            "x = (\n    df[[\"a\", \"d\"]]\n    .resample(\"W\", closed=\"left\", on=\"d\")\n    .mean()\n)",
+            r#".resample("W", closed="left", on="d")."#,
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"df.set_index("d").resample("D", **options).sum()"#,
+        "x = (\n    df.set_index(\n        \"d\"  # day\n    ).resample(\"D\").sum()\n)",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"df.set_index("d").resample("D").asfreq()"#,
+        r#"df.set_index("d").resample("D").agg(f)"#,
+        r#"df.set_index("d").resample("D")["b"].ffill()"#,
+        r#"df.set_index("d").resample("D")"#,
+        r#"df.set_index("d").resample("D", level="d").sum()"#,
+        r#"df.set_index(["d", "k"]).resample("D").sum()"#,
+        r#"df.set_index("d", drop=False).resample("D").sum()"#,
+        r#"df.set_index("d").sort_index().resample("D").sum()"#,
+        r#"df.resample("D", on="d").sum()"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
