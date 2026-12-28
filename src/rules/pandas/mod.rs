@@ -41,8 +41,10 @@ pub mod enumerate_map_encoding;
 pub mod epoch_from_int_cast;
 pub mod filter_before_frame;
 pub mod filter_items;
+pub mod frame_growth_in_loop;
 
 use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::helpers::{any_over_body, any_over_expr, map_subscript};
 use ruff_python_ast::identifier::Identifier;
 use ruff_python_ast::name::QualifiedName;
@@ -105,6 +107,7 @@ pub const RULES: &[&RuleMeta] = &[
     &epoch_from_int_cast::RULE,
     &filter_before_frame::RULE,
     &filter_items::RULE,
+    &frame_growth_in_loop::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -131,6 +134,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             chained_assignment::check(checker, stmt);
             concat_in_loop::check(checker, stmt);
             deprecated_in_pandas_3::check_option(checker, stmt);
+            frame_growth_in_loop::check(checker, stmt);
         }
         Stmt::For(statement) => {
             column_loop::check(checker, Loop::For(statement));
@@ -736,6 +740,33 @@ pub fn reads_of_local(checker: &Checker<'_>, name: &str) -> Option<Vec<ResolvedR
     let binding = bindings.next()?;
     (bindings.next().is_none() && matches!(binding.kind, BindingKind::Assignment))
         .then(|| binding.references().collect())
+}
+
+/// The statement `frame = pd.DataFrame(...)` right before `statement`, the loop around the current
+/// statement.
+pub fn frame_before_loop<'a>(
+    checker: &Checker<'a>,
+    statement: &'a Stmt,
+    frame: &Expr,
+) -> Option<(&'a Stmt, &'a ExprCall)> {
+    let loop_id = checker.semantic().current_statement_parent_id()?;
+    let previous = enclosing_suite(checker, statement, loop_id)?.previous_sibling()?;
+    let Stmt::Assign(assign) = previous else {
+        return None;
+    };
+    let ([target], Expr::Call(call)) = (assign.targets.as_slice(), assign.value.as_ref()) else {
+        return None;
+    };
+    (ComparableExpr::from(target) == ComparableExpr::from(frame)
+        && is_pandas_function(checker, &call.func, "DataFrame"))
+    .then_some((previous, call))
+}
+
+/// Returns `true` if `expr` holds an expression that is written like `wanted`.
+pub fn mentions(expr: &Expr, wanted: &Expr) -> bool {
+    any_over_expr(expr, |inner| {
+        ComparableExpr::from(inner) == ComparableExpr::from(wanted)
+    })
 }
 
 /// The statements next to `statement`, which is the statement with the id `statement_id`.

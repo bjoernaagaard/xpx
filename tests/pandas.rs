@@ -2309,3 +2309,58 @@ fn filter_before_frame() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn frame_growth_in_loop() {
+    let rule = "frame-growth-in-loop";
+    let empty = "out = pd.DataFrame(columns=output_columns)\n";
+    for (before, after) in [
+        (
+            "for row in rows:\n    out.loc[len(out)] = row",
+            "out = pd.DataFrame(rows, columns=output_columns)",
+        ),
+        (
+            "for a, b in zip(x, y):\n    out.loc[len(out)] = [a, b]",
+            "out = pd.DataFrame([[a, b] for a, b in zip(x, y)], columns=output_columns)",
+        ),
+        (
+            "for a in x:\n    out.loc[len(out)] = a, 1",
+            "out = pd.DataFrame([(a, 1) for a in x], columns=output_columns)",
+        ),
+    ] {
+        assert_fix(
+            rule,
+            &format!("{empty}{before}"),
+            after,
+            "Adding one row at a time copies the frame each time.",
+        );
+    }
+    for line in [
+        "for row in rows:\n    out.loc[len(out)] = row",
+        "out = pd.DataFrame(columns=names, dtype=float)\nfor row in rows:\n    out.loc[len(out)] = row",
+        "out = load()\nfor row in rows:\n    out.loc[len(out)] = row",
+        "while rows:\n    out.loc[len(out)] = rows.pop()",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "for row in rows:\n    out.loc[len(out)] = clean(row)",
+        "for row in rows:\n    out.loc[len(out)] = [row, len(out)]",
+        "for row in rows:\n    if row:\n        out.loc[len(out)] = row",
+        "for row in rows:\n    out.loc[len(out)] = row\n    count += 1",
+        "for row in rows:\n    out.loc[len(out)] = row\nprint(row)",
+        "for row in rows:\n    # add\n    out.loc[len(out)] = row",
+        "for row in rows:\n    out.loc[len(out)] = row\nelse:\n    done()",
+    ] {
+        assert_manual(rule, &format!("{empty}{line}"));
+    }
+    for line in [
+        "out.loc[len(out)] = row",
+        "for row in rows:\n    out.loc[len(rows)] = row",
+        "for row in rows:\n    out.iloc[len(out)] = row",
+        "for row in rows:\n    out.loc[len(out), \"a\"] = row",
+        "for row in rows:\n    def f():\n        out.loc[len(out)] = row",
+    ] {
+        assert_clean(rule, line);
+    }
+}
