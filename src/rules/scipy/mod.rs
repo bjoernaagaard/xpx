@@ -5,6 +5,7 @@ mod empty_csr_write;
 mod exact_symmetry_check;
 mod expm1_over_rate;
 mod hand_rolled_expectile;
+mod hand_rolled_permutation_test;
 mod numpy_reexports;
 mod private_modules;
 mod removed_in_scipy;
@@ -28,6 +29,7 @@ pub const RULES: &[&RuleMeta] = &[
     &exact_symmetry_check::RULE,
     &expm1_over_rate::RULE,
     &hand_rolled_expectile::RULE,
+    &hand_rolled_permutation_test::RULE,
     &deprecated_in_scipy::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
@@ -63,6 +65,11 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if matches!(&*call.func,Expr::Attribute(attr) if attr.attr.as_str()=="permuted")
+        && checker.is_rule_enabled(&hand_rolled_permutation_test::RULE)
+    {
+        hand_rolled_permutation_test::check(checker, call);
+    }
     if checker.is_rule_enabled(&expm1_over_rate::RULE) {
         expm1_over_rate::check(checker, call);
     }

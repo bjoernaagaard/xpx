@@ -1013,3 +1013,21 @@ def f(sample,tau):
         assert!(scipy_rule("hand-rolled-expectile", &other).is_empty());
     }
 }
+
+#[test]
+fn permutation_test_requires_rows_of_copies() {
+    let source = "import scipy
+import numpy as np
+shuffled = rng.permuted(np.tile(values, (n, 1)), axis=1)
+reference = np.array([statistic(row) for row in shuffled])
+pvalue = (1 + np.count_nonzero(reference >= observed)) / (1 + n)
+";
+    assert_eq!(scipy_rule("hand-rolled-permutation-test", source).len(), 1);
+    for other in [
+        source.replace("axis=1", "axis=0"),
+        source.replace("(n, 1)", "(n, 2)"),
+        source.replace("np.tile", "obj.tile"),
+    ] {
+        assert!(scipy_rule("hand-rolled-permutation-test", &other).is_empty());
+    }
+}
