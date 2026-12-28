@@ -53,6 +53,7 @@ pub mod groupby_lambda_window;
 pub mod groupby_loop_collects;
 pub mod groupby_then_reset_index;
 pub mod in_column;
+pub mod index_loop;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
@@ -131,6 +132,7 @@ pub const RULES: &[&RuleMeta] = &[
     &groupby_loop_collects::RULE,
     &groupby_then_reset_index::RULE,
     &in_column::RULE,
+    &index_loop::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -168,6 +170,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             column_loop::check(checker, Loop::For(statement));
             column_loop_to_long::check(checker, Loop::For(statement));
             groupby_loop_collects::check(checker, statement);
+            index_loop::check(checker, Loop::For(statement));
         }
         _ => {}
     }
@@ -198,14 +201,23 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             let comprehension = Loop::Comprehension(expr, &comprehension.generators);
             column_loop::check(checker, comprehension);
             column_loop_to_long::check(checker, comprehension);
+            index_loop::check(checker, comprehension);
+        }
+        Expr::SetComp(comprehension) => {
+            index_loop::check(
+                checker,
+                Loop::Comprehension(expr, &comprehension.generators),
+            );
         }
         Expr::DictComp(comprehension) => {
             let comprehension = Loop::Comprehension(expr, &comprehension.generators);
             column_loop::check(checker, comprehension);
+            index_loop::check(checker, comprehension);
         }
         Expr::Generator(generator) => {
             let comprehension = Loop::Comprehension(expr, &generator.generators);
             column_loop::check(checker, comprehension);
+            index_loop::check(checker, comprehension);
         }
         _ => {}
     }

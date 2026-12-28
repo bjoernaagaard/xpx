@@ -3104,3 +3104,69 @@ fn in_column() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn index_loop() {
+    let rule = "index-loop";
+    let message = "A loop over index labels runs Python once per row.";
+    for (before, after) in [
+        (
+            "out = []\nfor label in df.index:\n    out.append(df.loc[label, \"load\"] * df.loc[label, \"weight\"])",
+            r#"out = (df["load"] * df["weight"]).tolist()"#,
+        ),
+        (
+            "out: list[float] = []\nfor i in self.df.index:\n    out.append(self.df[\"a\"][i])",
+            r#"out: list[float] = self.df["a"].tolist()"#,
+        ),
+        (
+            r#"x = [2 * -df.at[i, "a"] + 1 for i in df.index]"#,
+            r#"x = (2 * -df["a"] + 1).tolist()"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"{df.loc[i, "a"] for i in df.index}"#,
+        r#"{i: df.at[i, "a"] for i in df.index}"#,
+        r#"sum(df.loc[i, "a"] for i in df.index)"#,
+        "[df.loc[i] for i in df.index]",
+        r#"[df.loc[i, "a"] for i in df.index if i]"#,
+        r#"[df.loc[i, "a"] * i for i in df.index]"#,
+        r#"[f(df.loc[i, "a"]) for i in df.index]"#,
+        "[df.loc[i, c] for i in df.index for c in names]",
+        r#"[load().loc[i, "a"] for i in load().index]"#,
+        "for i in df.index:\n    out.append(df.loc[i, \"a\"])",
+        "for i in df.index:\n    df.loc[i, \"b\"] = df.loc[i, \"a\"] * 2",
+        "out = []\nfor i in df.index:\n    out.append(df.loc[i, \"a\"])\nprint(i)",
+        "out = [0]\nfor i in df.index:\n    out.append(df.loc[i, \"a\"])",
+        "out = []\nfor i in df.index:\n    # value\n    out.append(df.loc[i, \"a\"])",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "[str(i) for i in df.index]",
+        r#"[df.loc[i, "a"] for i in other.index]"#,
+        r#"[df.loc[j, "a"] for i in df.index]"#,
+        "[df.iloc[i, 0] for i in df.index]",
+        r#"[df.loc[i, "a"] for i in labels]"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
+
+#[test]
+fn index_loop_leaves_test_files_alone() {
+    let source = format!("{IMPORTS}x = [df.loc[i, \"a\"] for i in df.index]\n");
+    let rules = RuleSet::from_selectors(&["pandas/index-loop".to_string()], &[]).unwrap();
+    for (path, count) in [
+        ("src/report.py", 1),
+        ("src/testing.py", 1),
+        ("tests/report.py", 0),
+        ("src/test_report.py", 0),
+        ("src/report_test.py", 0),
+        ("src/conftest.py", 0),
+    ] {
+        let result = xpx::check_source(&source, Path::new(path), &rules);
+        assert_eq!(result.diagnostics.len(), count, "{path}");
+    }
+}
