@@ -334,3 +334,28 @@ PCA(*params)
             .replace("GMM(.4,", "GMM(1 - .4,")
     );
 }
+
+#[test]
+fn pca_outlier_after_scaler() {
+    let rule = "pca-outlier-after-scaler";
+    let source = r#"from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler, RobustScaler, PowerTransformer
+from sklego.decomposition import PCAOutlierDetection as PCA
+from sklego.pipeline import make_debug_pipeline
+detector = make_pipeline(StandardScaler(), PCA(n_components=1, threshold=0.05))
+make_debug_pipeline(RobustScaler(), PCA(1, .2))
+make_pipeline(PowerTransformer(), PCA(2, .3))
+make_pipeline(RobustScaler(with_centering=False), PCA(1, .4))
+make_pipeline(PowerTransformer(standardize=False), PCA(1, .5))
+make_pipeline(StandardScaler(), PCA(n_components=1, threshold=2.0, variant="absolute"))
+"#;
+    assert_eq!(
+        marked(rule, source),
+        [
+            "PCA(n_components=1, threshold=0.05)",
+            "PCA(1, .2)",
+            "PCA(2, .3)"
+        ]
+    );
+    assert_eq!(fixed(rule, source), source);
+}
