@@ -36,3 +36,57 @@ def shadowed(arrays, rows):
         ["arrays.array_split(rows, k + 1)"]
     );
 }
+
+fn fixed(rule: &str, source: &str) -> String {
+    let rules = rule_set(rule);
+    let path = Path::new("sample.py");
+    let result = xpx::check_source(source, path, &rules);
+    assert!(result.syntax_error.is_none());
+    let (output, _) = xpx::diagnostic::apply_fixes(source, &result.diagnostics, true);
+    assert!(
+        xpx::check_source(&output, path, &rules)
+            .syntax_error
+            .is_none(),
+        "{output}"
+    );
+    output
+}
+
+#[test]
+fn ranking_and_losses_use_different_probability_shapes() {
+    let source = "
+import sklearn.metrics as m
+m.log_loss(y_test, model.predict(X_test))
+m.roc_auc_score(y_test, model.predict_proba(X_test))
+m.brier_score_loss(y, clf.predict(X))
+m.det_curve(y, clf.predict_proba(X))
+m.roc_curve(y, clf.predict_proba(X)[:, 0], pos_label=0)
+m.make_scorer(m.average_precision_score,)
+";
+    let rule = "auc-from-labels";
+    let output = fixed(rule, source);
+    assert!(output.contains("m.log_loss(y_test, model.predict_proba(X_test))"));
+    assert!(output.contains("m.brier_score_loss(y, clf.predict_proba(X)[:, 1])"));
+    assert!(output.contains("m.det_curve(y, clf.predict_proba(X)[:, 1])"));
+    assert!(output.contains(r#"response_method=("decision_function", "predict_proba")"#));
+    assert_eq!(
+        marked(rule, &output),
+        [
+            "m.roc_auc_score(y_test, model.predict_proba(X_test))",
+            "m.roc_curve(y, clf.predict_proba(X)[:, 0], pos_label=0)"
+        ]
+    );
+}
+
+#[test]
+fn native_boosters_and_neural_networks_can_predict_scores() {
+    for setup in [
+        "import xgboost as xgb\nmodel = xgb.train(params, d)",
+        "import tensorflow.keras",
+    ] {
+        let source = format!(
+            "from sklearn.metrics import roc_auc_score\n{setup}\np = model.predict(X)\nroc_auc_score(y, p)\nroc_auc_score(y, model.predict(X))"
+        );
+        assert_eq!(marked("auc-from-labels", &source), [""; 0]);
+    }
+}
