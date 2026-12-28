@@ -1,15 +1,24 @@
 pub mod aggregate_then_merge_back;
+pub mod apply_arithmetic;
 pub mod apply_pd_series;
 
 use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::token::{TokenKind, parenthesized_range};
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::visitor::{self, Visitor};
+use ruff_python_ast::{
+    Expr, ExprAttribute, ExprCall, ExprLambda, ModModule, Operator, Stmt, UnaryOp,
+};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&aggregate_then_merge_back::RULE, &apply_pd_series::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &aggregate_then_merge_back::RULE,
+    &apply_arithmetic::RULE,
+    &apply_pd_series::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -30,17 +39,123 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     match attr.attr.as_str() {
         "apply" => {
             apply_pd_series::check(checker, call);
+            check_value_callback(checker, call);
         }
         "map" => {
             aggregate_then_merge_back::check(checker, call);
+            check_value_callback(checker, call);
         }
         "merge" => aggregate_then_merge_back::check(checker, call),
         _ => {}
     }
 }
 
+/// Dispatch the rules that read a single callback given to `apply` or `map`.
+fn check_value_callback<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    let Some(site) = ValueCallback::from_call(call) else {
+        return;
+    };
+    apply_arithmetic::check(checker, &site);
+}
+
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
+
+/// `receiver.apply(callback)` or `receiver.map(callback)` with exactly one positional argument.
+#[derive(Clone, Copy)]
+pub struct ValueCallback<'a> {
+    pub call: &'a ExprCall,
+    pub receiver: &'a Expr,
+    pub lambda: Option<ValueLambda<'a>>,
+}
+
+/// A lambda with one plain parameter.
+#[derive(Clone, Copy)]
+pub struct ValueLambda<'a> {
+    pub parameter: &'a str,
+    pub body: &'a Expr,
+}
+
+impl<'a> ValueCallback<'a> {
+    fn from_call(call: &'a ExprCall) -> Option<Self> {
+        let Expr::Attribute(attr) = call.func.as_ref() else {
+            return None;
+        };
+        let [callback] = call.arguments.args.as_ref() else {
+            return None;
+        };
+        if !call.arguments.keywords.is_empty()
+            || callback.is_starred_expr()
+            || is_grouped(&attr.value)
+        {
+            return None;
+        }
+        let lambda = match callback {
+            Expr::Lambda(lambda) => Some(ValueLambda {
+                parameter: single_parameter(lambda)?,
+                body: &lambda.body,
+            }),
+            _ => None,
+        };
+        Some(Self {
+            call,
+            receiver: &attr.value,
+            lambda,
+        })
+    }
+}
+
+/// Returns `true` for `df.groupby("k")["a"]`, `s.rolling(3)` and similar, whose `apply` hands the
+/// callback a whole group or window and not one value.
+fn is_grouped(receiver: &Expr) -> bool {
+    match receiver {
+        Expr::Subscript(subscript) => is_grouped(&subscript.value),
+        Expr::Attribute(attr) => is_grouped(&attr.value),
+        Expr::Call(call) => matches!(
+            call.func.as_ref(),
+            Expr::Attribute(attr) if matches!(
+                attr.attr.as_str(),
+                "groupby" | "rolling" | "expanding" | "ewm" | "resample"
+            )
+        ),
+        _ => false,
+    }
+}
+
+impl<'a> ValueLambda<'a> {
+    pub fn is_parameter(&self, expr: &Expr) -> bool {
+        is_name(expr, self.parameter)
+    }
+
+    pub fn mentions_parameter(&self, expr: &Expr) -> bool {
+        mentions_name(expr, self.parameter)
+    }
+
+    /// Source of the lambda body with `column` in place of the parameter, and the number of places.
+    pub fn body_on_column(&self, checker: &Checker<'a>, column: &str) -> (String, usize) {
+        substitute(checker, self.body, |expr| {
+            self.is_parameter(expr).then(|| column.to_string())
+        })
+    }
+}
+
+/// The parameter name of a lambda that takes one plain parameter without a default.
+pub fn single_parameter(lambda: &ExprLambda) -> Option<&str> {
+    let parameters = lambda.parameters.as_deref()?;
+    let [parameter] = parameters.args.as_slice() else {
+        return None;
+    };
+    (parameters.len() == 1 && parameter.default.is_none())
+        .then(|| parameter.parameter.name.as_str())
+}
+
+pub fn is_name(expr: &Expr, name: &str) -> bool {
+    matches!(expr, Expr::Name(found) if found.id.as_str() == name)
+}
+
+pub fn mentions_name(expr: &Expr, name: &str) -> bool {
+    any_over_expr(expr, |inner| is_name(inner, name))
+}
 
 /// Returns `true` for a subscript with a text label, such as `df["a"]`.
 pub fn is_string_subscript(expr: &Expr) -> bool {
@@ -66,6 +181,12 @@ pub fn is_repeatable_receiver(expr: &Expr) -> bool {
         Expr::Tuple(tuple) => tuple.elts.iter().all(is_repeatable_receiver),
         _ => false,
     }
+}
+
+/// Returns `true` if a fix may write `receiver` in `uses` places. With no place the callback
+/// ignores its value, so there is no column expression to write.
+pub fn can_write_receiver(receiver: &Expr, uses: usize) -> bool {
+    uses == 1 || (uses > 1 && is_repeatable_receiver(receiver))
 }
 
 /// Source of `call`'s receiver, including its parentheses.
@@ -118,5 +239,127 @@ pub struct Rewrite {
 impl From<String> for Rewrite {
     fn from(text: String) -> Self {
         Self { text, import: None }
+    }
+}
+
+/// Parenthesize `text`, which replaces `call` and was built from `body`, when its place needs it:
+/// as an operand, or when a line break in `body` relied on the brackets of the call.
+pub fn column_expression(
+    checker: &Checker<'_>,
+    call: &ExprCall,
+    body: &Expr,
+    text: String,
+) -> String {
+    if is_operand(checker, call, body.is_compare_expr()) || has_bare_line_break(checker, body) {
+        format!("({text})")
+    } else {
+        text
+    }
+}
+
+/// Returns `true` if the current expression, `call`, is an operand that binds tighter than an
+/// arithmetic expression or, with `for_comparison`, a comparison.
+fn is_operand(checker: &Checker<'_>, call: &ExprCall, for_comparison: bool) -> bool {
+    let Some(parent) = checker.semantic().current_expression_parent() else {
+        return false;
+    };
+    let binds_tighter = match parent {
+        Expr::BinOp(_)
+        | Expr::Compare(_)
+        | Expr::Attribute(_)
+        | Expr::Subscript(_)
+        | Expr::Await(_) => true,
+        Expr::UnaryOp(unary) => for_comparison || unary.op != UnaryOp::Not,
+        Expr::BoolOp(_) | Expr::Starred(_) => for_comparison,
+        Expr::Call(outer) => outer.func.range() == call.range(),
+        _ => false,
+    };
+    binds_tighter && parenthesized_range(call.into(), parent.into(), checker.tokens()).is_none()
+}
+
+fn has_bare_line_break(checker: &Checker<'_>, expr: &Expr) -> bool {
+    let mut depth = 0_u32;
+    for token in checker.tokens().in_range(expr.range()) {
+        match token.kind() {
+            TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => depth += 1,
+            TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace => {
+                depth = depth.saturating_sub(1);
+            }
+            TokenKind::NonLogicalNewline if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Source of `expr` with every outermost node that `replacement` maps to a text replaced, and the
+/// number of replaced nodes.
+pub fn substitute<'a, F>(checker: &Checker<'a>, expr: &'a Expr, replacement: F) -> (String, usize)
+where
+    F: Fn(&'a Expr) -> Option<String>,
+{
+    let mut collector = Substitutions {
+        replacement,
+        found: Vec::new(),
+    };
+    collector.visit_expr(expr);
+    let mut found = collector.found;
+    // The visitor follows evaluation order, which differs from source order in `a if b else c`.
+    found.sort_by_key(|(range, _)| range.start());
+
+    let mut text = String::new();
+    let mut position = expr.start();
+    for (range, replacement) in &found {
+        text.push_str(checker.slice(TextRange::new(position, range.start())));
+        text.push_str(replacement);
+        position = range.end();
+    }
+    text.push_str(checker.slice(TextRange::new(position, expr.end())));
+    (text, found.len())
+}
+
+struct Substitutions<F> {
+    replacement: F,
+    found: Vec<(TextRange, String)>,
+}
+
+impl<'a, F> Visitor<'a> for Substitutions<F>
+where
+    F: Fn(&'a Expr) -> Option<String>,
+{
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if let Some(text) = (self.replacement)(expr) {
+            self.found.push((expr.range(), text));
+        } else {
+            visitor::walk_expr(self, expr);
+        }
+    }
+}
+
+/// Returns `true` if `expr` holds only numbers, arithmetic and nodes that `is_leaf` accepts.
+pub fn is_arithmetic(expr: &Expr, is_leaf: &dyn Fn(&Expr) -> bool) -> bool {
+    if is_leaf(expr) {
+        return true;
+    }
+    match expr {
+        Expr::NumberLiteral(_) => true,
+        Expr::UnaryOp(unary) => {
+            matches!(unary.op, UnaryOp::UAdd | UnaryOp::USub)
+                && is_arithmetic(&unary.operand, is_leaf)
+        }
+        Expr::BinOp(binary) => {
+            matches!(
+                binary.op,
+                Operator::Add
+                    | Operator::Sub
+                    | Operator::Mult
+                    | Operator::Div
+                    | Operator::FloorDiv
+                    | Operator::Mod
+                    | Operator::Pow
+            ) && is_arithmetic(&binary.left, is_leaf)
+                && is_arithmetic(&binary.right, is_leaf)
+        }
+        _ => false,
     }
 }

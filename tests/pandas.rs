@@ -93,3 +93,56 @@ fn aggregate_then_merge_back() {
     );
     assert_clean(rule, r#"df["k"].map(other.groupby("k")["b"].sum())"#);
 }
+
+#[test]
+fn apply_arithmetic() {
+    let rule = "apply-arithmetic";
+    for (before, after) in [
+        (
+            r#"scaled = df["load"].apply(lambda value: value * 2 + 1)"#,
+            r#"scaled = df["load"] * 2 + 1"#,
+        ),
+        (r#"df["a"].map(lambda v: -v // 3)"#, r#"-df["a"] // 3"#),
+        (
+            r#"df["a"].map(lambda v: v * 2).sum()"#,
+            r#"(df["a"] * 2).sum()"#,
+        ),
+        (
+            r#"1 - df["a"].map(lambda v: v - 2)"#,
+            r#"1 - (df["a"] - 2)"#,
+        ),
+        (
+            r#"(df["a"].map(lambda v: v - 2)) * 3"#,
+            r#"(df["a"] - 2) * 3"#,
+        ),
+        (
+            r#"(df["a"] + 1).map(lambda v: v * 2)"#,
+            r#"(df["a"] + 1) * 2"#,
+        ),
+        (
+            r#"df["a"].map(lambda v: v * (v + 1))"#,
+            r#"df["a"] * (df["a"] + 1)"#,
+        ),
+        (
+            "x = df[\"a\"].map(lambda v: v\n    + 1)",
+            "x = (df[\"a\"]\n    + 1)",
+        ),
+    ] {
+        assert_fix(rule, before, after, "Arithmetic per value runs in Python.");
+    }
+    // The receiver has effects and would run twice, or the lambda ignores its value.
+    assert_manual(rule, r#"next(frames)["a"].map(lambda v: v * v)"#);
+    assert_manual(rule, r#"df["a"].map(lambda v: 1 + 2)"#);
+    assert_manual(rule, "df[\"a\"].map(\n    # double\n    lambda v: v * 2)");
+    for line in [
+        r#"df["b"].apply(lambda v: v * scale)"#,
+        r#"df["b"].apply(lambda v: v & 1)"#,
+        r#"df["b"].apply(lambda v: v * 2, by_row=False)"#,
+        r#"df["b"].apply(lambda v, w=1: v * 2)"#,
+        "[1, 2].map(lambda v: v * 2)",
+        r#"df.groupby("k").apply(lambda v: v * 2)"#,
+        r#"df["a"].rolling(3).apply(lambda v: v * 2)"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
