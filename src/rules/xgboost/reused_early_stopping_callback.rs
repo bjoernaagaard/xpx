@@ -74,11 +74,7 @@ fn before_loop<'a>(
     let Stmt::For(loop_stmt) = stmt else {
         return None;
     };
-    if !loop_stmt
-        .body
-        .iter()
-        .any(|s| s.range().contains_range(call.range()))
-    {
+    if !super::in_body(&loop_stmt.body, call) {
         return None;
     }
     super::previous(checker, stmt, ancestors.next())?.as_assign_stmt()

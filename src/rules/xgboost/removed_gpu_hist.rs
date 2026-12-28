@@ -95,18 +95,21 @@ fn legacy_branch(checker: &Checker<'_>, call: &ExprCall) -> bool {
         let Stmt::If(branch) = stmt else {
             return false;
         };
-        let Some(test) = branch.test.as_compare_expr() else {
-            return false;
-        };
-        let [lhs, rhs] = test.operands.as_ref() else {
-            return false;
-        };
-        test.ops.as_ref() == [CmpOp::Lt]
-            && super::is_xgboost_symbol(checker, version_operand(lhs), "__version__")
-            && (literal(version_operand(rhs), "3.1") || literal(version_operand(rhs), "3.1.0"))
-            && branch
-                .body
-                .iter()
-                .any(|s| s.range().contains_range(call.range()))
+        ruff_python_ast::stmt_if::if_elif_branches(branch).any(|arm| {
+            if !super::in_body(arm.body, call) {
+                return false;
+            }
+            let Some(test) = arm.test.as_compare_expr() else {
+                return false;
+            };
+            let [lhs, rhs] = test.operands.as_ref() else {
+                return false;
+            };
+            test.ops.as_ref() == [CmpOp::Lt]
+                && (literal(version_operand(rhs), "3.1") || literal(version_operand(rhs), "3.1.0"))
+                && checker.with_eval_scope(super::guard_scope(checker, stmt), || {
+                    super::is_xgboost_symbol(checker, version_operand(lhs), "__version__")
+                })
+        })
     })
 }

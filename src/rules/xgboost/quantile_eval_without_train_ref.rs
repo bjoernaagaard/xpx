@@ -1,5 +1,5 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{ArgOrKeyword, Expr, ExprCall};
+use ruff_python_ast::{ArgOrKeyword, Expr, ExprCall, Stmt};
 use ruff_python_semantic::BindingKind;
 use ruff_text_size::Ranged;
 
@@ -124,7 +124,20 @@ fn reference_edit(checker: &Checker<'_>, train: &Expr, ctor: &ExprCall) -> Optio
     }
     match binding.kind {
         BindingKind::Argument if binding.end() < ctor.start() => {}
-        BindingKind::Assignment if binding.statement(semantic)?.end() < ctor.start() => {}
+        BindingKind::Assignment => {
+            // Moving a read before a conditional train call requires an
+            // unconditional initializer in the enclosing module or function.
+            let stmt = binding.statement(semantic)?;
+            if stmt.end() >= ctor.start()
+                || !matches!(stmt, Stmt::Assign(_) | Stmt::AnnAssign(_))
+                || !matches!(
+                    semantic.parent_statement(binding.source?),
+                    None | Some(Stmt::FunctionDef(_))
+                )
+            {
+                return None;
+            }
+        }
         _ => return None,
     }
     let text = checker.slice(train);

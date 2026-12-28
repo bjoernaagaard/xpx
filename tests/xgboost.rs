@@ -143,9 +143,17 @@ else:
     x.train({"tree_method":"gpu_hist"}, data)
 def f(x):
     x.train({"tree_method":"gpu_hist"}, data)
-if x.__version__ < "3.1":
-    def build():
-        return x.XGBClassifier(tree_method="gpu_hist")
+if cond:
+    pass
+elif x.__version__ < "3.1":
+    def build(x):
+        return Model(tree_method="gpu_hist")
+import pytest
+with pytest.raises(x.core.XGBoostError):
+    class Demo:
+        model = Model(tree_method="gpu_hist")
+    def make(model=Model(tree_method="gpu_hist")):
+        return model
 "#;
     let rules = xgboost_rules("xgboost/removed-gpu-hist");
     let path = Path::new("gpu.py");
@@ -170,7 +178,7 @@ if x.__version__ < "3.1":
 }
 
 #[test]
-fn quantile_fixes_never_copy_an_import_or_a_later_binding() {
+fn quantile_fixes_require_an_unconditionally_available_local() {
     let source = "from xgboost import QuantileDMatrix as Q, train
 from models import training as data
 train({}, data, evals=[(Q(X), 'v')])
@@ -178,10 +186,15 @@ valid = Q(X)
 scores = [train({}, batch, evals=[(valid, 'v')]) for batch in batches]
 other = Q(X)
 run = lambda batch: train({}, batch, evals=[(other, 'v')])
+def run_if_enabled(X, enabled):
+    if enabled:
+        training = Q(X)
+    valid = Q(X)
+    return train({}, training, evals=[(valid, 'v')]) if enabled else valid
 ";
     let rules = xgboost_rules("xgboost/quantile-eval-without-train-ref");
     let result = xpx::check_source(source, Path::new("matrix.py"), &rules);
-    assert_eq!(result.diagnostics.len(), 3);
+    assert_eq!(result.diagnostics.len(), 4);
     assert_eq!(apply_fixes(source, &result.diagnostics, true).1, 0);
 }
 

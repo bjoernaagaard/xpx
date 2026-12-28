@@ -5,6 +5,7 @@ pub mod removed_gpu_hist;
 pub mod reused_early_stopping_callback;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_semantic::{ScopeId, ScopeKind};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
@@ -241,6 +242,26 @@ fn previous<'a>(
     block.previous_sibling()
 }
 
+fn in_body(body: &[Stmt], call: &ExprCall) -> bool {
+    body.first()
+        .zip(body.last())
+        .is_some_and(|(first, last)| first.start() <= call.start() && call.end() <= last.end())
+}
+
+// A guard runs in the scope that owns its statement, even when the guarded
+// expression appears in a nested definition with shadowing parameters.
+fn guard_scope(checker: &Checker<'_>, stmt: &Stmt) -> ScopeId {
+    let semantic = checker.semantic();
+    semantic
+        .current_scope_ids()
+        .find(|&id| match semantic.scopes[id].kind {
+            ScopeKind::Function(f) => f.range().contains_range(stmt.range()),
+            ScopeKind::Class(c) => c.range().contains_range(stmt.range()),
+            _ => false,
+        })
+        .unwrap_or_else(ScopeId::global)
+}
+
 fn expected_failure(checker: &Checker<'_>, call: &ExprCall, exception: &str) -> bool {
     let matches_error = |e: &Expr| match exception {
         "ValueError" => checker.semantic().match_builtin_expr(e, "ValueError"),
@@ -249,17 +270,14 @@ fn expected_failure(checker: &Checker<'_>, call: &ExprCall, exception: &str) -> 
     let catches = |e: &Expr| matches_error(e) || sequence(e).iter().any(matches_error);
     for stmt in checker.semantic().current_statements() {
         let expected = match stmt {
-            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => break,
-            Stmt::Try(t) => {
-                t.body
-                    .iter()
-                    .any(|s| s.range().contains_range(call.range()))
-                    && t.handlers.iter().any(|handler| {
-                        let ruff_python_ast::ExceptHandler::ExceptHandler(h) = handler;
-                        h.type_.as_deref().is_some_and(catches)
-                    })
-            }
-            Stmt::With(w) => w.items.iter().any(|item| {
+            Stmt::FunctionDef(f) if in_body(&f.body, call) => break,
+            Stmt::Try(t) if in_body(&t.body, call) => checker.with_eval_scope(guard_scope(checker, stmt), || {
+                t.handlers.iter().any(|handler| {
+                    let ruff_python_ast::ExceptHandler::ExceptHandler(h) = handler;
+                    h.type_.as_deref().is_some_and(catches)
+                })
+            }),
+            Stmt::With(w) => checker.with_eval_scope(guard_scope(checker, stmt), || w.items.iter().any(|item| {
                 let Some(ctx) = item.context_expr.as_call_expr() else {
                     return false;
                 };
@@ -269,8 +287,8 @@ fn expected_failure(checker: &Checker<'_>, call: &ExprCall, exception: &str) -> 
                     && checker.resolves_unambiguously_to_module(&ctx.func, "pytest");
                 let assert_raises =
                     matches!(&*ctx.func, Expr::Attribute(a) if a.attr.as_str() == "assertRaises");
-                (raises || assert_raises) && ctx.arguments.find_positional(0).is_some_and(catches)
-            }),
+                ctx.end() < call.start() && (raises || assert_raises) && ctx.arguments.find_positional(0).is_some_and(catches)
+            })),
             _ => false,
         };
         if expected {
