@@ -124,3 +124,25 @@ def step(X, y):
         &[8, 8],
     );
 }
+#[test]
+fn collapse_predictions_in_either_order() {
+    let fixed = verify(
+        "predict-and-predict-interval",
+        "import mapie
+y_pred = model.predict(X)
+_, intervals = model.predict_interval(X)
+_, labels = clf.predict_set(X)
+pred = clf.predict(X)
+clf.predict(Y)
+",
+        &[2, 5],
+    );
+    assert_eq!(
+        fixed,
+        "import mapie
+y_pred, intervals = model.predict_interval(X)
+pred, labels = clf.predict_set(X)
+clf.predict(Y)
+"
+    );
+}

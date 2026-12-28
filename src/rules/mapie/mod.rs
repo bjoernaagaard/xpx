@@ -3,12 +3,14 @@ mod alpha_as_confidence_level;
 mod calibrate_on_training_rows;
 mod coverage_on_seen_rows;
 mod deprecated_in_mapie;
+mod predict_and_predict_interval;
 use ruff_python_ast::{AnyNodeRef, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &predict_and_predict_interval::RULE,
     &deprecated_in_mapie::RULE,
     &coverage_on_seen_rows::RULE,
     &calibrate_on_training_rows::RULE,
@@ -48,6 +50,12 @@ fn check_migrations<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
 }
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if leaf(&call.func) == Some("predict")
+        && checker.is_rule_enabled(&predict_and_predict_interval::RULE)
+    {
+        predict_and_predict_interval::check(checker, call);
+    }
+
     if matches!(leaf(&call.func), Some("predict_interval" | "predict_set"))
         && checker.is_rule_enabled(&coverage_on_seen_rows::RULE)
     {
