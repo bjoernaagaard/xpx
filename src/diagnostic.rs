@@ -267,7 +267,11 @@ enum EditCheck {
 }
 
 fn is_python_identifier(s: &str) -> bool {
-    !s.is_empty() && parse_expression(s).is_ok_and(|parsed| matches!(parsed.expr(), Expr::Name(_)))
+    !s.is_empty()
+        && parse_expression(s).is_ok_and(|parsed| {
+            matches!(parsed.expr(), Expr::Name(_))
+                && parsed.expr().range().len().to_usize() == s.len()
+        })
 }
 
 fn collect_import_from_ranges(source: &str) -> Vec<TextRange> {
@@ -403,14 +407,23 @@ pub fn apply_fixes(
     diagnostics: &[Diagnostic],
     include_unsafe: bool,
 ) -> (String, usize) {
+    let (updated, applied, _) = apply_fixes_iter(source, diagnostics.iter(), include_unsafe);
+    (updated, applied)
+}
+
+pub(crate) fn apply_fixes_with_edits(
+    source: &str,
+    diagnostics: &[Diagnostic],
+    include_unsafe: bool,
+) -> (String, usize, Vec<Edit>) {
     apply_fixes_iter(source, diagnostics.iter(), include_unsafe)
 }
 
-pub(crate) fn apply_fixes_refs(
+pub(crate) fn apply_fixes_refs_with_edits(
     source: &str,
     diagnostics: &[&Diagnostic],
     include_unsafe: bool,
-) -> (String, usize) {
+) -> (String, usize, Vec<Edit>) {
     apply_fixes_iter(source, diagnostics.iter().copied(), include_unsafe)
 }
 
@@ -418,7 +431,7 @@ fn apply_fixes_iter<'a>(
     source: &str,
     diagnostics: impl IntoIterator<Item = &'a Diagnostic>,
     include_unsafe: bool,
-) -> (String, usize) {
+) -> (String, usize, Vec<Edit>) {
     // Maintained sorted by `(start, end)` and pairwise non-overlapping.
     let mut accepted_edits: Vec<Edit> = Vec::new();
     let mut seen_groups: FxHashSet<u32> = FxHashSet::default();
@@ -491,11 +504,12 @@ fn apply_fixes_iter<'a>(
     }
 
     if accepted_edits.is_empty() {
-        return (source.to_string(), 0);
+        return (source.to_string(), 0, Vec::new());
     }
 
     let mut updated = String::with_capacity(source.len());
     let mut cursor = 0usize;
+    let mut applied_edits = Vec::with_capacity(accepted_edits.len());
     for edit in accepted_edits {
         let start = edit.start().to_usize();
         let end = edit.end().to_usize();
@@ -505,10 +519,11 @@ fn apply_fixes_iter<'a>(
         updated.push_str(&source[cursor..start]);
         updated.push_str(edit.content().unwrap_or(""));
         cursor = end;
+        applied_edits.push(edit);
     }
     updated.push_str(&source[cursor..]);
 
-    (updated, applied_fixes)
+    (updated, applied_fixes, applied_edits)
 }
 
 #[cfg(test)]

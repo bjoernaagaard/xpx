@@ -202,7 +202,7 @@ fn cli_json_output_exit_codes_and_error_resilience() {
 }
 
 #[test]
-fn cli_supports_concise_and_compact_alias() {
+fn cli_readme_commands_and_flags_work_end_to_end() {
     let bin = env!("CARGO_BIN_EXE_xpx");
     let tmp = std::env::temp_dir().join(format!("xpx-format-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -244,12 +244,12 @@ fn cli_supports_concise_and_compact_alias() {
     assert_eq!(compact.status.code(), Some(1));
     assert_eq!(String::from_utf8_lossy(&compact.stdout), concise_out);
 
-    // `--ignore` suppresses the selected rule; `xpx rules` lists registered rules.
+    // Comma-delimited `--select` and `--ignore` work together; `xpx rules` lists registered rules.
     let ignored = Command::new(bin)
         .args([
             "check",
             "--select",
-            "arch",
+            "arch,pandas",
             "--ignore",
             "arch/reindex-is-default",
         ])
@@ -269,6 +269,11 @@ fn cli_supports_concise_and_compact_alias() {
         .output()
         .expect("run safe fix");
     assert_eq!(safe_fix.status.code(), Some(1));
+    assert!(
+        fs::read_to_string(&sample)
+            .expect("read after safe fix")
+            .contains("reindex=False")
+    );
 
     let unsafe_fix = Command::new(bin)
         .args([

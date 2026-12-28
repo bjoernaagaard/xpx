@@ -6,9 +6,10 @@ use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
     Comprehension, Expr, ExprCall, Parameters, Stmt, StmtClassDef, StmtFunctionDef,
 };
+use ruff_python_semantic::ScopeId;
 use ruff_python_trivia::indentation_at_offset;
 use ruff_source_file::LineRanges;
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextRange};
 
 use super::{
     append_keyword, is_unseeded_run, numpy_random_member, pymoo_path, statement_separator,
@@ -100,6 +101,10 @@ struct SeedUses<'c, 'a> {
     enclosing_function: Option<ruff_text_size::TextRange>,
 }
 
+fn body_span(body: &[Stmt]) -> Option<TextRange> {
+    Some(TextRange::new(body.first()?.start(), body.last()?.end()))
+}
+
 impl<'a> Visitor<'a> for SeedUses<'_, 'a> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         let outer = (
@@ -108,14 +113,28 @@ impl<'a> Visitor<'a> for SeedUses<'_, 'a> {
             self.enclosing_function,
         );
         match stmt {
-            Stmt::ClassDef(class) => self.in_operator |= is_operator(self.checker, class),
-            Stmt::FunctionDef(function) => {
-                self.in_operator_method = self.in_operator && function.name.as_str() == "_do";
-                self.enclosing_function = Some(function.range());
+            Stmt::ClassDef(class) => {
+                self.in_operator |= is_operator(self.checker, class);
+                visitor::walk_stmt(self, stmt);
             }
-            _ => {}
+            Stmt::FunctionDef(function) => {
+                // Decorators, parameter defaults, and annotations execute in the enclosing scope.
+                for dec in &function.decorator_list {
+                    self.visit_decorator(dec);
+                }
+                if let Some(type_params) = &function.type_params {
+                    self.visit_type_params(type_params);
+                }
+                self.visit_parameters(&function.parameters);
+                if let Some(returns) = &function.returns {
+                    self.visit_annotation(returns);
+                }
+                self.in_operator_method = self.in_operator && function.name.as_str() == "_do";
+                self.enclosing_function = body_span(&function.body);
+                self.visit_body(&function.body);
+            }
+            _ => visitor::walk_stmt(self, stmt),
         }
-        visitor::walk_stmt(self, stmt);
         (
             self.in_operator,
             self.in_operator_method,
@@ -198,7 +217,7 @@ fn seed_runs<'a>(
         return None;
     }
 
-    let own_function_range = function.map(Ranged::range);
+    let own_function_range = function.and_then(|f| body_span(&f.body));
     let mut edits = uses
         .unseeded_runs
         .iter()
@@ -330,13 +349,14 @@ fn draw_from_random_state<'a>(
     // Confirm this call is itself fixable before scanning the enclosing method.
     draw_call_edits(checker, call, member, method, first_statement)?;
 
+    let method_scope = checker.scope_id_for_range(method.range())?;
     let mut collector = MethodDraws {
         checker,
         method,
         first_statement,
         target_range: call.range(),
         found_earlier: false,
-        shadowed: Vec::new(),
+        scope_id: method_scope,
         draws: Vec::new(),
     };
     collector.visit_body(&method.body);
@@ -370,15 +390,26 @@ struct MethodDraws<'c, 'a> {
     checker: &'c Checker<'a>,
     method: &'a StmtFunctionDef,
     first_statement: &'a Stmt,
-    target_range: ruff_text_size::TextRange,
+    target_range: TextRange,
     found_earlier: bool,
-    shadowed: Vec<&'a str>,
-    draws: Vec<(ruff_text_size::TextRange, &'a str, Vec<Edit>)>,
+    scope_id: ScopeId,
+    draws: Vec<(TextRange, &'a str, Vec<Edit>)>,
 }
 
 impl<'a> MethodDraws<'_, 'a> {
+    fn visit_in_child_scope(&mut self, range: TextRange, f: impl FnOnce(&mut Self)) {
+        let Some(child_scope) = self.checker.scope_id_for_range(range) else {
+            return;
+        };
+        let prev_scope = self.scope_id;
+        self.scope_id = child_scope;
+        f(self);
+        self.scope_id = prev_scope;
+    }
+
     fn visit_comprehension(
         &mut self,
+        range: TextRange,
         generators: &'a [Comprehension],
         body: impl FnOnce(&mut Self),
     ) {
@@ -390,30 +421,39 @@ impl<'a> MethodDraws<'_, 'a> {
         if self.found_earlier {
             return;
         }
-        let saved_len = self.shadowed.len();
-        for generator in generators {
-            collect_target_names(&generator.target, &mut self.shadowed);
-        }
-        for cond in &first.ifs {
-            self.visit_expr(cond);
-        }
-        for generator in rest {
-            self.visit_expr(&generator.iter);
-            for cond in &generator.ifs {
-                self.visit_expr(cond);
+        self.visit_in_child_scope(range, |this| {
+            for cond in &first.ifs {
+                this.visit_expr(cond);
             }
-        }
-        body(self);
-        self.shadowed.truncate(saved_len);
+            for generator in rest {
+                this.visit_expr(&generator.iter);
+                for cond in &generator.ifs {
+                    this.visit_expr(cond);
+                }
+            }
+            body(this);
+        });
     }
 }
 
 impl<'a> Visitor<'a> for MethodDraws<'_, 'a> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
-        if self.found_earlier || matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+        if self.found_earlier {
             return;
         }
-        visitor::walk_stmt(self, stmt);
+        match stmt {
+            Stmt::FunctionDef(_) => {}
+            Stmt::ClassDef(cls) => {
+                for dec in &cls.decorator_list {
+                    self.visit_decorator(dec);
+                }
+                if let Some(args) = &cls.arguments {
+                    self.visit_arguments(args);
+                }
+                self.visit_in_child_scope(cls.range(), |this| this.visit_body(&cls.body));
+            }
+            _ => visitor::walk_stmt(self, stmt),
+        }
     }
 
     fn visit_expr(&mut self, expr: &'a Expr) {
@@ -432,33 +472,30 @@ impl<'a> Visitor<'a> for MethodDraws<'_, 'a> {
                     if self.found_earlier {
                         return;
                     }
-                    let saved_len = self.shadowed.len();
-                    for param in params {
-                        self.shadowed.push(param.name().as_str());
-                    }
-                    self.visit_expr(&lambda.body);
-                    self.shadowed.truncate(saved_len);
-                } else {
-                    self.visit_expr(&lambda.body);
                 }
+                self.visit_in_child_scope(lambda.range(), |this| this.visit_expr(&lambda.body));
                 return;
             }
             Expr::ListComp(comp) => {
-                self.visit_comprehension(&comp.generators, |this| this.visit_expr(&comp.elt));
+                self.visit_comprehension(comp.range(), &comp.generators, |this| {
+                    this.visit_expr(&comp.elt);
+                });
                 return;
             }
             Expr::SetComp(comp) => {
-                self.visit_comprehension(&comp.generators, |this| this.visit_expr(&comp.elt));
+                self.visit_comprehension(comp.range(), &comp.generators, |this| {
+                    this.visit_expr(&comp.elt);
+                });
                 return;
             }
             Expr::Generator(gen_expr) => {
-                self.visit_comprehension(&gen_expr.generators, |this| {
+                self.visit_comprehension(gen_expr.range(), &gen_expr.generators, |this| {
                     this.visit_expr(&gen_expr.elt);
                 });
                 return;
             }
             Expr::DictComp(comp) => {
-                self.visit_comprehension(&comp.generators, |this| {
+                self.visit_comprehension(comp.range(), &comp.generators, |this| {
                     if let Some(key) = &comp.key {
                         this.visit_expr(key);
                     }
@@ -467,17 +504,21 @@ impl<'a> Visitor<'a> for MethodDraws<'_, 'a> {
                 return;
             }
             Expr::Call(call)
-                if !self.shadowed.contains(&"rng")
-                    && !head_name_shadowed(&call.func, &self.shadowed)
-                    && let Some(member) = numpy_random_member(self.checker, &call.func)
+                if self.checker.is_available_in_scope("rng", self.scope_id)
+                    && let Some(member) = self.checker.with_eval_scope(self.scope_id, || {
+                        numpy_random_member(self.checker, &call.func)
+                    })
                     && is_global_draw(member)
-                    && let Some((module, edits)) = draw_call_edits(
-                        self.checker,
-                        call,
-                        member,
-                        self.method,
-                        self.first_statement,
-                    ) =>
+                    && let Some((module, edits)) =
+                        self.checker.with_eval_scope(self.scope_id, || {
+                            draw_call_edits(
+                                self.checker,
+                                call,
+                                member,
+                                self.method,
+                                self.first_statement,
+                            )
+                        }) =>
             {
                 if self.draws.is_empty() && call.range() != self.target_range {
                     self.found_earlier = true;
@@ -489,31 +530,6 @@ impl<'a> Visitor<'a> for MethodDraws<'_, 'a> {
         }
         visitor::walk_expr(self, expr);
     }
-}
-
-fn collect_target_names<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
-    match expr {
-        Expr::Name(name) => out.push(name.id.as_str()),
-        Expr::Tuple(tuple) => {
-            for elt in &tuple.elts {
-                collect_target_names(elt, out);
-            }
-        }
-        Expr::List(list) => {
-            for elt in &list.elts {
-                collect_target_names(elt, out);
-            }
-        }
-        Expr::Starred(starred) => collect_target_names(&starred.value, out),
-        _ => {}
-    }
-}
-
-fn head_name_shadowed(mut expr: &Expr, shadowed: &[&str]) -> bool {
-    while let Expr::Attribute(attr) = expr {
-        expr = &attr.value;
-    }
-    matches!(expr, Expr::Name(name) if shadowed.contains(&name.id.as_str()))
 }
 
 fn draw_call_edits<'a>(

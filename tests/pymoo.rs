@@ -1129,6 +1129,10 @@ fn numpy_seed_ignored_moves_the_seed() {
             "np.random.seed(1)\nr1 = minimize(p, a)\ndef f():\n    np.random.seed(2)\n    return minimize(p, b)\n",
             "r1 = minimize(p, a, seed=1)\ndef f():\n    return minimize(p, b, seed=2)\n",
         ),
+        (
+            "np.random.seed(1)\ndef f(x=minimize(p, a)):\n    np.random.seed(2)\n    return minimize(p, b)\n",
+            "def f(x=minimize(p, a, seed=1)):\n    return minimize(p, b, seed=2)\n",
+        ),
     ] {
         let source = format!("{SEEDED_IMPORTS}{before}");
         let expected_diags = before.matches("np.random.seed(").count();
@@ -1223,6 +1227,22 @@ fn numpy_seed_ignored_operator_draws() {
             "self, problem, n, random_state=None",
             format!(
                 "{rng}\n        return [rng.random() + rng.standard_normal() for _ in range(n)]"
+            ),
+        ),
+        (
+            "self, problem, n, random_state=None",
+            "return np.random.random(), (lambda: ((rng := 0), np.random.random()))()",
+            "self, problem, n, random_state=None",
+            format!(
+                "{rng}\n        return rng.random(), (lambda: ((rng := 0), np.random.random()))()"
+            ),
+        ),
+        (
+            "self, problem, n, random_state=None",
+            "return (lambda: ((rng := 0), np.random.random()))(), np.random.random()",
+            "self, problem, n, random_state=None",
+            format!(
+                "{rng}\n        return (lambda: ((rng := 0), np.random.random()))(), rng.random()"
             ),
         ),
     ] {

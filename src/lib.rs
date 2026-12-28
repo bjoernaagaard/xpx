@@ -29,8 +29,10 @@ pub use ruff_source_file as source_file;
 pub use ruff_text_size as text_size;
 
 use crate::checker::Checker;
-use crate::diagnostic::{Diagnostic, apply_fixes, apply_fixes_refs};
+use crate::diagnostic::{Diagnostic, apply_fixes_refs_with_edits, apply_fixes_with_edits};
 use crate::registry::RuleSet;
+use ruff_diagnostics::Edit;
+use ruff_text_size::{Ranged, TextRange, TextSize};
 
 const MAX_FIX_ITERATIONS: usize = 10;
 
@@ -244,44 +246,53 @@ where
     }
 
     let mut total_applied = 0usize;
-    let mut fix_warnings: Vec<FixWarning> = Vec::new();
+    // Each warning is tracked alongside its diagnostic range (mapped across accepted edits) so
+    // retrying a diagnostic refreshes or clears only that diagnostic's warning without dropping
+    // unrelated failures from the same rule.
+    let mut tracked_warnings: Vec<(Option<TextRange>, FixWarning)> = Vec::new();
 
     for _ in 0..MAX_FIX_ITERATIONS {
         if result.diagnostics.is_empty() {
             break;
         }
-        let retryable_rules: FxHashSet<&'static str> = result
+        let eligible_keys: FxHashSet<(&'static str, TextRange)> = result
             .diagnostics
             .iter()
             .filter(|d| is_fix_eligible(d, unsafe_fixes))
-            .map(|d| d.rule.id)
+            .map(|d| (d.rule.id, d.range))
             .collect();
-        if retryable_rules.is_empty() {
+        if eligible_keys.is_empty() {
             break;
         }
-        let (updated, applied) = apply_fixes(&current_source, &result.diagnostics, unsafe_fixes);
+        let (updated, applied, applied_edits) =
+            apply_fixes_with_edits(&current_source, &result.diagnostics, unsafe_fixes);
         if applied == 0 || updated == current_source {
             break;
         }
-        // Clear prior warnings for rules being retried in this pass: if a previously skipped
-        // fix now succeeds its stale warning disappears, and if it fails again it is re-recorded
-        // with its updated line number. Warnings for rules that vanished remain preserved.
-        fix_warnings.retain(|w| !w.rule.is_some_and(|rule| retryable_rules.contains(rule)));
+        tracked_warnings.retain(|(range, warning)| {
+            !range.is_some_and(|r| {
+                warning
+                    .rule
+                    .is_some_and(|rule| eligible_keys.contains(&(rule, r)))
+            })
+        });
         // Single parse+check pass: if the combined pass introduces a syntax error, isolate and
         // skip only the offending fix(es) so valid fixes in the same pass still apply.
         let next = check(&updated);
         if let Some(err) = next.syntax_error {
-            let (isolated_source, isolated_applied, skipped_warnings) = isolate_valid_fixes(
-                &current_source,
-                path,
-                &result.diagnostics,
-                unsafe_fixes,
-                &err.message,
-            );
-            fix_warnings.extend(skipped_warnings);
+            let (isolated_source, isolated_applied, isolated_edits, skipped_warnings) =
+                isolate_valid_fixes(
+                    &current_source,
+                    path,
+                    &result.diagnostics,
+                    unsafe_fixes,
+                    &err.message,
+                );
+            tracked_warnings.extend(skipped_warnings);
             if isolated_applied == 0 || isolated_source == current_source {
                 break;
             }
+            remap_tracked_warnings(&mut tracked_warnings, &isolated_edits);
             current_source = isolated_source;
             total_applied += isolated_applied;
             result = check(&current_source);
@@ -290,14 +301,50 @@ where
             }
             continue;
         }
+        remap_tracked_warnings(&mut tracked_warnings, &applied_edits);
         current_source = updated;
         total_applied += applied;
         result = next;
     }
 
     result.fixes_applied = total_applied;
-    result.fix_warnings.extend(fix_warnings);
+    result
+        .fix_warnings
+        .extend(tracked_warnings.into_iter().map(|(_, w)| w));
     (current_source, result)
+}
+
+fn remap_tracked_warnings(
+    warnings: &mut [(Option<TextRange>, FixWarning)],
+    applied_edits: &[Edit],
+) {
+    if applied_edits.is_empty() {
+        return;
+    }
+    for (range, _) in warnings.iter_mut() {
+        if let Some(current) = *range {
+            *range = remap_range_after_edits(current, applied_edits);
+        }
+    }
+}
+
+fn remap_range_after_edits(range: TextRange, applied_edits: &[Edit]) -> Option<TextRange> {
+    let mut start = isize::try_from(range.start().to_usize()).ok()?;
+    let mut end = isize::try_from(range.end().to_usize()).ok()?;
+    for edit in applied_edits {
+        if edit.end() <= range.start() {
+            let old_len = isize::try_from(edit.range().len().to_usize()).ok()?;
+            let new_len = isize::try_from(edit.content().map_or(0, str::len)).ok()?;
+            let delta = new_len - old_len;
+            start += delta;
+            end += delta;
+        } else if edit.start() < range.end() {
+            return None;
+        }
+    }
+    let new_start = TextSize::try_from(usize::try_from(start).ok()?).ok()?;
+    let new_end = TextSize::try_from(usize::try_from(end).ok()?).ok()?;
+    Some(TextRange::new(new_start, new_end))
 }
 
 fn is_fix_eligible(diag: &Diagnostic, unsafe_fixes: bool) -> bool {
@@ -310,13 +357,20 @@ fn is_fix_eligible(diag: &Diagnostic, unsafe_fixes: bool) -> bool {
         })
 }
 
+type IsolatedPass = (
+    String,
+    usize,
+    Vec<Edit>,
+    Vec<(Option<TextRange>, FixWarning)>,
+);
+
 fn isolate_valid_fixes(
     source: &str,
     path: &Path,
     diagnostics: &[Diagnostic],
     unsafe_fixes: bool,
     combined_error: &str,
-) -> (String, usize, Vec<FixWarning>) {
+) -> IsolatedPass {
     let eligible: Vec<&Diagnostic> = diagnostics
         .iter()
         .filter(|d| is_fix_eligible(d, unsafe_fixes))
@@ -327,23 +381,29 @@ fn isolate_valid_fixes(
         return (
             source.to_string(),
             0,
-            vec![FixWarning {
-                path: path.to_path_buf(),
-                rule: Some(diag.rule.id),
-                line: Some(diag.location.line.get()),
-                message: format!("skipped autofix (produced invalid Python: {combined_error})"),
-            }],
+            Vec::new(),
+            vec![(
+                Some(diag.range),
+                FixWarning {
+                    path: path.to_path_buf(),
+                    rule: Some(diag.rule.id),
+                    line: Some(diag.location.line.get()),
+                    message: format!("skipped autofix (produced invalid Python: {combined_error})"),
+                },
+            )],
         );
     }
 
     let mut accepted: Vec<&Diagnostic> = Vec::with_capacity(eligible.len());
     let mut accepted_source = source.to_string();
     let mut accepted_count = 0usize;
+    let mut accepted_edits = Vec::new();
     let mut warnings = Vec::new();
 
     for &diag in &eligible {
         accepted.push(diag);
-        let (trial_source, trial_count) = apply_fixes_refs(source, &accepted, unsafe_fixes);
+        let (trial_source, trial_count, trial_edits) =
+            apply_fixes_refs_with_edits(source, &accepted, unsafe_fixes);
         if trial_count == accepted_count || trial_source == accepted_source {
             // Conflicted with an already-accepted fix or was a no-op duplicate in this pass.
             accepted.pop();
@@ -353,29 +413,41 @@ fn isolate_valid_fixes(
             Ok(_) => {
                 accepted_source = trial_source;
                 accepted_count = trial_count;
+                accepted_edits = trial_edits;
             }
             Err(err) => {
                 accepted.pop();
-                warnings.push(FixWarning {
-                    path: path.to_path_buf(),
-                    rule: Some(diag.rule.id),
-                    line: Some(diag.location.line.get()),
-                    message: format!("skipped autofix (produced invalid Python: {})", err.error),
-                });
+                warnings.push((
+                    Some(diag.range),
+                    FixWarning {
+                        path: path.to_path_buf(),
+                        rule: Some(diag.rule.id),
+                        line: Some(diag.location.line.get()),
+                        message: format!(
+                            "skipped autofix (produced invalid Python: {})",
+                            err.error
+                        ),
+                    },
+                ));
             }
         }
     }
 
     if accepted_count == 0 && warnings.is_empty() {
-        warnings.push(FixWarning {
-            path: path.to_path_buf(),
-            rule: None,
-            line: None,
-            message: format!("skipped autofix pass (produced invalid Python: {combined_error})"),
-        });
+        warnings.push((
+            None,
+            FixWarning {
+                path: path.to_path_buf(),
+                rule: None,
+                line: None,
+                message: format!(
+                    "skipped autofix pass (produced invalid Python: {combined_error})"
+                ),
+            },
+        ));
     }
 
-    (accepted_source, accepted_count, warnings)
+    (accepted_source, accepted_count, accepted_edits, warnings)
 }
 
 pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
@@ -622,13 +694,17 @@ mod tests {
     fn fix_loop_preserves_multiple_same_rule_warnings_and_clears_resolved_ones() {
         use ruff_text_size::{TextRange, TextSize};
 
-        // Two broken fixes from the same rule with identical parse errors must both warn.
+        // Two broken fixes from the same rule with identical parse errors: `a = 1` disappears
+        // after `b = 2` is fixed while `c = 3` is retried and fails again. Both warnings must
+        // survive with accurate lines.
         let path = Path::new("multi_bad.py");
         let initial = "a = 1\nb = 2\nc = 3\n".to_string();
         let (final_src, res) = run_fix_loop(initial, path, false, |src| {
             synthetic_check(src, path, |src| {
                 let mut diags = Vec::new();
-                if let Some(pos) = src.find("a = 1\n") {
+                if src.contains("b = 2\n")
+                    && let Some(pos) = src.find("a = 1\n")
+                {
                     let s = TextSize::try_from(pos).expect("offset");
                     diags.push(synthetic_diag(
                         path,
