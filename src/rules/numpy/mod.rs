@@ -51,6 +51,7 @@ pub mod result_discarded;
 pub mod result_is_none;
 pub mod rng_in_loop;
 pub mod running_sum_loop;
+pub mod same_kind_real_check;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -115,6 +116,7 @@ pub const RULES: &[&RuleMeta] = &[
     &result_is_none::RULE,
     &rng_in_loop::RULE,
     &running_sum_loop::RULE,
+    &same_kind_real_check::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -374,6 +376,9 @@ fn check_numeric_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     }
     if name == "default_rng" && checker.in_loop() && checker.is_rule_enabled(&rng_in_loop::RULE) {
         rng_in_loop::check(checker, call);
+    }
+    if name == "astype" && checker.is_rule_enabled(&same_kind_real_check::RULE) {
+        same_kind_real_check::check(checker, call);
     }
     if name == "log" && checker.is_rule_enabled(&log_of_det::RULE) {
         log_of_det::check(checker, call);

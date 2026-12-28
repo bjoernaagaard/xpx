@@ -1412,3 +1412,12 @@ fn running_sum_loop() {
     assert_eq!(diagnostics.len(), 2);
     assert!(diagnostics.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn same_kind_real_check() {
+    let rule = "same-kind-real-check";
+    let source = "import numpy as xp\ntry:\n    result = xp.asarray(values).astype(float, casting='same_kind')\nexcept TypeError as exc:\n    raise ValueError('values must be real') from exc\na.astype(dtype=xp.longdouble,casting='same_kind')\na.astype('f4',casting='same_kind')\ndef f(xp, float):\n    a.astype(xp.double, casting='same_kind')\n    a.astype(float, casting='same_kind')";
+    let diagnostics = check(rule, source);
+    assert_eq!(diagnostics.len(), 3);
+    assert!(diagnostics.iter().all(|d| d.fix.is_none()));
+}
