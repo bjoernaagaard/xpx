@@ -257,18 +257,24 @@ fn fix_and_diff_refuse_notebooks_and_never_write_them() {
         assert_eq!(out.stdout, b"");
     }
 
-    // Links reach the same protection, even next to an extensionless name for the same file.
+    // Links reach the same protection. A file that is also passed under a non-notebook name stays
+    // untouched too, even if its content is Python source that `--fix` would change.
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&nb, dir.join("alias.py")).expect("create link");
-        fs::write(dir.join("storage"), &bytes).expect("write extensionless notebook");
-        std::os::unix::fs::symlink(dir.join("storage"), dir.join("view.ipynb"))
-            .expect("create link");
-        for paths in [&["alias.py"][..], &["storage", "view.ipynb"]] {
+        let storage = dir.join("storage");
+        let fixable = "import typing as typing\n".to_string();
+        fs::write(&storage, &fixable).expect("write storage");
+        std::os::unix::fs::symlink(&storage, dir.join("view.ipynb")).expect("create link");
+        for (paths, target, content) in [
+            (&["alias.py"][..], &nb, &bytes),
+            (&["storage", "view.ipynb"], &storage, &fixable),
+            (&["view.ipynb", "storage"], &storage, &fixable),
+        ] {
             let flags = ["--no-config", "--fix", "--unsafe-fixes"];
             let out = xpx(&dir, &[&flags, paths].concat());
             assert_eq!(out.status.code(), Some(2), "{paths:?}: {out:?}");
-            assert_eq!(fs::read_to_string(&nb).expect("read notebook"), bytes);
+            assert_eq!(&fs::read_to_string(target).expect("read target"), content);
         }
     }
 

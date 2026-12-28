@@ -14,6 +14,7 @@ pub mod versions;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -194,16 +195,24 @@ pub fn collect_python_files_with_config(
         .build()
         .context("failed to build Python file matcher")?;
 
-    let mut files = Vec::new();
+    let mut files: Vec<PathBuf> = Vec::new();
     let mut io_errors = Vec::new();
-    // A notebook and an extensionless alias of the same file are separate inputs, so the alias
-    // cannot hide the notebook from its `--fix` protection.
-    let mut seen_canonical: FxHashSet<(PathBuf, bool)> = FxHashSet::default();
+    let mut seen_canonical: FxHashMap<PathBuf, usize> = FxHashMap::default();
 
     let mut push_unique = |path: PathBuf| {
         let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if seen_canonical.insert((key, notebook::is_notebook_path(&path))) {
-            files.push(path);
+        match seen_canonical.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(files.len());
+                files.push(path);
+            }
+            // Keep the notebook name of a file, so another name cannot bypass its protection.
+            Entry::Occupied(entry) => {
+                let kept = &mut files[*entry.get()];
+                if notebook::is_notebook_path(&path) && !notebook::is_notebook_path(kept) {
+                    *kept = path;
+                }
+            }
         }
     };
 
