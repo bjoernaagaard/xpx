@@ -2328,15 +2328,143 @@ fn is_non_callable_index_rhs(expr: &Expr) -> bool {
     }
 }
 
-/// Returns `true` if a subscript slice could invoke a callable indexer (`df.loc[cb]`,
-/// `df.loc[:, cb]`, `df[cb]`, `df.loc[lambda ...]`).
-pub(crate) fn slice_may_invoke_callable<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
-    match expr {
-        Expr::Lambda(_) | Expr::Attribute(_) | Expr::Subscript(_) => true,
-        Expr::Name(_) => !checker.all_assignments_match(expr, is_non_callable_index_rhs),
-        Expr::Tuple(t) => t.elts.iter().any(|e| slice_may_invoke_callable(checker, e)),
+fn is_non_callable_slice_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
+    match call.func.as_ref() {
+        Expr::Attribute(attr) => {
+            !is_non_pandas_numpy_module(checker, &attr.value)
+                && matches!(
+                    attr.attr.as_str(),
+                    "sum"
+                        | "mean"
+                        | "any"
+                        | "all"
+                        | "min"
+                        | "max"
+                        | "count"
+                        | "isna"
+                        | "isnull"
+                        | "notna"
+                        | "notnull"
+                        | "isin"
+                        | "between"
+                        | "duplicated"
+                        | "contains"
+                        | "startswith"
+                        | "endswith"
+                        | "match"
+                        | "fullmatch"
+                        | "isnan"
+                        | "isfinite"
+                        | "isinf"
+                )
+        }
+        Expr::Name(n) => {
+            matches!(n.id.as_str(), "len" | "int" | "str" | "bool" | "slice")
+                && is_unshadowed_builtin(checker, n, None)
+        }
         _ => false,
     }
+}
+
+fn is_provably_non_callable_slice<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
+    match expr {
+        Expr::NumberLiteral(_)
+        | Expr::StringLiteral(_)
+        | Expr::BytesLiteral(_)
+        | Expr::BooleanLiteral(_)
+        | Expr::NoneLiteral(_)
+        | Expr::Slice(_)
+        | Expr::BinOp(_)
+        | Expr::UnaryOp(_)
+        | Expr::Compare(_) => true,
+        Expr::List(l) => l
+            .elts
+            .iter()
+            .all(|e| is_provably_non_callable_slice(checker, e)),
+        Expr::Tuple(t) => t
+            .elts
+            .iter()
+            .all(|e| is_provably_non_callable_slice(checker, e)),
+        Expr::Name(_) => checker.all_assignments_match(expr, is_non_callable_index_rhs),
+        Expr::If(if_e) => {
+            is_provably_non_callable_slice(checker, &if_e.body)
+                && is_provably_non_callable_slice(checker, &if_e.orelse)
+        }
+        Expr::BoolOp(b) => b
+            .values
+            .iter()
+            .all(|v| is_provably_non_callable_slice(checker, v)),
+        Expr::Call(call) => is_non_callable_slice_call(checker, call),
+        _ => false,
+    }
+}
+
+/// Returns `true` if a subscript slice could invoke a callable indexer (`df.loc[cb]`,
+/// `df.loc[:, cb]`, `df[cb]`, `df.loc[flag and cb]`, `df.loc[cb if flag else 0]`, etc.).
+pub(crate) fn slice_may_invoke_callable<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
+    !is_provably_non_callable_slice(checker, expr)
+}
+
+fn is_literal_or_dtype_arg(expr: &Expr) -> bool {
+    match expr {
+        Expr::NumberLiteral(_)
+        | Expr::StringLiteral(_)
+        | Expr::BytesLiteral(_)
+        | Expr::BooleanLiteral(_)
+        | Expr::NoneLiteral(_) => true,
+        Expr::UnaryOp(u) => {
+            matches!(u.op, UnaryOp::UAdd | UnaryOp::USub) && u.operand.is_number_literal_expr()
+        }
+        Expr::Name(n) => matches!(n.id.as_str(), "int" | "float" | "bool" | "str" | "object"),
+        Expr::List(l) => l.elts.iter().all(is_literal_or_dtype_arg),
+        Expr::Tuple(t) => t.elts.iter().all(is_literal_or_dtype_arg),
+        Expr::Dict(d) => d.items.iter().all(|item| {
+            item.key.as_ref().is_some_and(is_literal_or_dtype_arg)
+                && is_literal_or_dtype_arg(&item.value)
+        }),
+        _ => false,
+    }
+}
+
+pub(crate) fn is_self_or_cls_receiver(expr: &Expr) -> bool {
+    matches!(expr, Expr::Name(n) if matches!(n.id.as_str(), "self" | "cls"))
+}
+
+/// Rejects methods on `self`/`cls` and helper-object calls (e.g. `imputer.fillna(x)`,
+/// `self.imputer.fillna(self.df)`, `cleaner.drop(df, "cost")`, `cleaner.dropna(other)`) where
+/// a `DataFrame`-like method receives a non-literal argument that could be mutated in place.
+pub(crate) fn helper_object_call_suspicious(
+    checker: &Checker<'_>,
+    attr: &ruff_python_ast::ExprAttribute,
+    arguments: &Arguments,
+) -> bool {
+    if is_self_or_cls_receiver(&attr.value) {
+        return true;
+    }
+    if is_module_name(checker, &attr.value) {
+        return false;
+    }
+    if matches!(
+        attr.attr.as_str(),
+        "drop"
+            | "dropna"
+            | "fillna"
+            | "reset_index"
+            | "set_index"
+            | "sort_values"
+            | "sort_index"
+            | "copy"
+            | "astype"
+            | "head"
+            | "tail"
+    ) {
+        return arguments
+            .args
+            .iter()
+            .chain(arguments.keywords.iter().map(|kw| &kw.value))
+            .any(|arg| !is_literal_or_dtype_arg(arg));
+    }
+    false
 }
 
 pub struct ReadsLaterHit<'a> {
@@ -2664,6 +2792,11 @@ impl<'a> PipelineAnalysis<'a> {
                     states.get(id).cloned().unwrap_or_default()
                 }
             }
+            Expr::Subscript(sub) => {
+                // Evaluate any completed pipeline prefix before discarding downstream column state.
+                let _ = self.eval_expr_pipeline(ctx, &sub.value, states, move_hint);
+                PipelineState::default()
+            }
             Expr::Call(call) => {
                 if let Expr::Attribute(attr) = call.func.as_ref() {
                     let mut state = self.eval_expr_pipeline(ctx, &attr.value, states, move_hint);
@@ -2671,11 +2804,7 @@ impl<'a> PipelineAnalysis<'a> {
                         "pipe" => {
                             if let Some(Expr::Name(fn_name)) = call.arguments.args.first()
                                 && lists_every_argument(&call.arguments)
-                                && !is_step_shadowed(
-                                    ctx.checker,
-                                    ctx.func_scope,
-                                    fn_name.id.as_str(),
-                                )
+                                && !is_step_shadowed(ctx.checker, ctx.func_scope, fn_name)
                                 && ctx.steps.contains_key(fn_name.id.as_str())
                             {
                                 self.apply_known_step(&mut state, fn_name.id.as_str(), ctx.steps);
@@ -2684,7 +2813,13 @@ impl<'a> PipelineAnalysis<'a> {
                             }
                             return state;
                         }
-                        "copy" | "sort_values" | "sort_index" => return state,
+                        "copy" => return state,
+                        "sort_index" if is_column_preserving_sort(&call.arguments, 0) => {
+                            return state;
+                        }
+                        "sort_values" if is_column_preserving_sort(&call.arguments, 1) => {
+                            return state;
+                        }
                         "assign" if lists_every_argument(&call.arguments) => {
                             for kw in &call.arguments.keywords {
                                 if let Some(col) = kw.arg.as_deref() {
@@ -2700,7 +2835,7 @@ impl<'a> PipelineAnalysis<'a> {
                     }
                 }
                 if let Expr::Name(fn_name) = call.func.as_ref()
-                    && !is_step_shadowed(ctx.checker, ctx.func_scope, fn_name.id.as_str())
+                    && !is_step_shadowed(ctx.checker, ctx.func_scope, fn_name)
                     && ctx.steps.contains_key(fn_name.id.as_str())
                     && let Some(first_arg) = call.arguments.args.first()
                     && !first_arg.is_starred_expr()
@@ -2827,7 +2962,7 @@ fn invalidate_func_def_in_pipeline<'a>(
     for name in collect_nonlocal_names(inner) {
         states.remove(name);
     }
-    for param in inner.parameters.iter_non_variadic_params() {
+    for param in &inner.parameters {
         if let Some(default) = param.default() {
             invalidate_pipeline_expr_effects(ctx, default, states);
         }
@@ -2862,6 +2997,10 @@ fn invalidate_target_subexprs_in_pipeline<'a>(
 ) -> bool {
     match target {
         Expr::Subscript(sub) => {
+            if slice_may_invoke_callable(ctx.checker, &sub.slice) {
+                states.clear();
+                return true;
+            }
             let a = invalidate_pipeline_expr_effects(ctx, &sub.value, states);
             let b = invalidate_pipeline_expr_effects(ctx, &sub.slice, states);
             a || b
@@ -2964,8 +3103,14 @@ fn invalidate_pipeline_expr_effects<'a>(
     touched_tracked
 }
 
-fn is_step_shadowed(checker: &Checker<'_>, func_scope: Option<ScopeId>, name: &str) -> bool {
-    func_scope.is_some_and(|sid| checker.semantic().scopes[sid].get(name).is_some())
+fn is_step_shadowed(checker: &Checker<'_>, func_scope: Option<ScopeId>, name: &ExprName) -> bool {
+    let semantic = checker.semantic();
+    if let Some(bid) = semantic.resolve_name(name)
+        && semantic.binding(bid).scope != ScopeId::global()
+    {
+        return true;
+    }
+    func_scope.is_some_and(|sid| semantic.scopes[sid].get(name.id.as_str()).is_some())
 }
 
 fn is_direct_frame_subscript(sub: &ExprSubscript, frame_name: Option<&str>) -> bool {
@@ -3107,10 +3252,7 @@ fn helper_method_takes_tracked_arg(
         .args
         .iter()
         .chain(arguments.keywords.iter().map(|kw| &kw.value))
-        .any(|arg| {
-            arg.as_name_expr()
-                .is_some_and(|n| is_tracked(n.id.as_str()))
-        })
+        .any(|arg| target_root_name(arg).is_some_and(&is_tracked))
 }
 
 fn is_safe_pipeline_call<'a>(
@@ -3120,7 +3262,7 @@ fn is_safe_pipeline_call<'a>(
 ) -> bool {
     match call.func.as_ref() {
         Expr::Name(n) => {
-            if !is_step_shadowed(ctx.checker, ctx.func_scope, n.id.as_str())
+            if !is_step_shadowed(ctx.checker, ctx.func_scope, n)
                 && ctx
                     .steps
                     .get(n.id.as_str())
@@ -3145,6 +3287,7 @@ fn is_safe_pipeline_call<'a>(
         Expr::Attribute(attr) => {
             if is_non_pandas_numpy_module(ctx.checker, &attr.value)
                 || has_inplace_or_variadic_kwargs(&call.arguments)
+                || helper_object_call_suspicious(ctx.checker, attr, &call.arguments)
                 || helper_method_takes_tracked_arg(ctx.checker, attr, &call.arguments, |name| {
                     tracked.contains(name)
                 })
@@ -3157,7 +3300,7 @@ fn is_safe_pipeline_call<'a>(
                         && matches!(
                             call.arguments.args.first(),
                             Some(Expr::Name(fn_name))
-                                if !is_step_shadowed(ctx.checker, ctx.func_scope, fn_name.id.as_str())
+                                if !is_step_shadowed(ctx.checker, ctx.func_scope, fn_name)
                                     && ctx
                                         .steps
                                         .get(fn_name.id.as_str())
@@ -3175,9 +3318,10 @@ fn is_safe_pipeline_call<'a>(
                     .find_keyword("key")
                     .is_none_or(|kw| kw.value.is_none_literal_expr()),
                 "copy" | "join" | "merge" | "drop" | "reset_index" | "set_index" | "head"
-                | "tail" | "fillna" | "dropna" | "astype" | "DataFrame" | "Series" | "col"
-                | "sum" | "mean" | "std" | "var" | "min" | "max" | "median" | "abs" | "round"
-                | "isna" | "notna" | "isin" => true,
+                | "tail" | "fillna" | "dropna" | "astype" | "to_numpy" | "to_dict" | "to_list"
+                | "tolist" | "to_records" | "to_frame" | "DataFrame" | "Series" | "col" | "sum"
+                | "mean" | "std" | "var" | "min" | "max" | "median" | "abs" | "round" | "isna"
+                | "notna" | "isin" => true,
                 _ => false,
             }
         }
@@ -3358,6 +3502,11 @@ impl<'a> StepSummaryBuilder<'a> {
     fn check_target_subexpr_mutations(&mut self, checker: &Checker<'a>, target: &'a Expr) {
         match target {
             Expr::Subscript(sub) => {
+                if slice_may_invoke_callable(checker, &sub.slice) {
+                    self.unknown_columns = true;
+                    self.local_frames.clear();
+                    return;
+                }
                 self.check_expr_mutations(checker, &sub.value);
                 self.check_expr_mutations(checker, &sub.slice);
             }
@@ -3678,8 +3827,17 @@ impl<'a> StepSummaryBuilder<'a> {
                     self.unknown_columns = true;
                 }
             }
-            "copy" | "sort_values" | "sort_index" | "head" | "tail" | "fillna" | "astype"
-            | "query" => {
+            "sort_index" => {
+                if !is_column_preserving_sort(arguments, 0) {
+                    self.unknown_columns = true;
+                }
+            }
+            "sort_values" => {
+                if !is_column_preserving_sort(arguments, 1) {
+                    self.unknown_columns = true;
+                }
+            }
+            "copy" | "head" | "tail" | "fillna" | "astype" | "query" => {
                 if has_inplace_or_variadic_kwargs(arguments) {
                     self.unknown_columns = true;
                 }
@@ -3722,10 +3880,18 @@ impl<'a> StepSummaryBuilder<'a> {
                     if local.is_series {
                         // Index assignment on a `Series` mutates rows, not its column name.
                     } else if let Expr::StringLiteral(s) = sub.slice.as_ref() {
-                        local.cols.push((s.value.to_str(), sub.range()));
+                        let col = s.value.to_str();
+                        if let Some(existing) = local.cols.iter_mut().find(|(c, _)| *c == col) {
+                            existing.1 = sub.range();
+                        } else {
+                            local.cols.push((col, sub.range()));
+                        }
                     } else {
                         self.local_frames.remove(target.id.as_str());
                     }
+                } else {
+                    self.unknown_columns = true;
+                    self.local_frames.clear();
                 }
             }
             [Expr::Attribute(_)] => {
@@ -3766,7 +3932,7 @@ impl<'a> StepSummaryBuilder<'a> {
             }
             self.local_frames.remove(name);
         }
-        for param in inner.parameters.iter_non_variadic_params() {
+        for param in &inner.parameters {
             if let Some(default) = param.default() {
                 self.check_expr_mutations(checker, default);
             }
@@ -3946,6 +4112,7 @@ fn is_safe_step_helper_call<'a>(
         Expr::Attribute(attr) => {
             if is_non_pandas_numpy_module(checker, &attr.value)
                 || has_inplace_or_variadic_kwargs(&call.arguments)
+                || helper_object_call_suspicious(checker, attr, &call.arguments)
                 || helper_method_takes_tracked_arg(checker, attr, &call.arguments, |name| {
                     frame_name == Some(name)
                 })
@@ -3990,6 +4157,30 @@ fn has_inplace_or_variadic_kwargs(arguments: &Arguments) -> bool {
             || (kw.arg.as_deref() == Some("inplace")
                 && !matches!(kw.value, Expr::BooleanLiteral(ref b) if !b.value))
     })
+}
+
+fn is_column_preserving_sort(arguments: &Arguments, axis_pos: usize) -> bool {
+    if !lists_every_argument(arguments) || has_inplace_or_variadic_kwargs(arguments) {
+        return false;
+    }
+    if arguments
+        .find_keyword("key")
+        .is_some_and(|kw| !kw.value.is_none_literal_expr())
+    {
+        return false;
+    }
+    let ignores_index = arguments
+        .find_keyword("ignore_index")
+        .is_some_and(|kw| !matches!(kw.value, Expr::BooleanLiteral(ref b) if !b.value));
+    if !ignores_index {
+        return true;
+    }
+    match arguments.find_argument_value("axis", axis_pos) {
+        None => true,
+        Some(Expr::NumberLiteral(num)) => matches!(&num.value, Number::Int(i) if *i == Int::ZERO),
+        Some(Expr::StringLiteral(s)) => matches!(s.value.to_str(), "index" | "rows"),
+        _ => false,
+    }
 }
 
 fn is_row_only_dropna(arguments: &Arguments) -> bool {
@@ -4326,10 +4517,11 @@ impl<'a> Visitor<'a> for EffectVisitor<'a, '_> {
                     self.mutated_names.insert(name);
                 }
                 if !inner.decorator_list.is_empty()
+                    || inner.returns.is_some()
                     || inner
                         .parameters
-                        .iter_non_variadic_params()
-                        .any(|p| p.default().is_some())
+                        .iter()
+                        .any(|p| p.default().is_some() || p.annotation().is_some())
                 {
                     self.has_alias_mutation = true;
                 }

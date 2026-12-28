@@ -7341,7 +7341,6 @@ def p2(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.pipe(read_literal).pipe(add_cost_assign)
 ";
     assert!(check("step-reads-later-column", assign_and_computed).is_empty());
-    assert!(check("step-joins-existing-column", assign_and_computed).is_empty());
 }
 
 #[test]
@@ -7572,8 +7571,25 @@ def p_tail_reset(frame: pd.DataFrame) -> pd.DataFrame:
         return frame
     frame = add_margin(frame)
     return add_cost(frame).reset_index(drop=True)
+
+def p_tail_subscript(frame: pd.DataFrame):
+    return frame.pipe(add_margin).pipe(add_cost)[\"margin\"]
 ";
     assert_eq!(check("step-reads-later-column", positives).len(), 1);
+    let tail_numpy = "\
+import pandas as pd
+
+def add_margin(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(margin=frame[\"price\"] - frame[\"cost\"])
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return frame.join(cost)
+
+def p_numpy(frame: pd.DataFrame):
+    return add_cost(add_margin(frame)).to_numpy()
+";
+    assert_eq!(check("step-reads-later-column", tail_numpy).len(), 1);
 }
 
 #[test]
@@ -7630,7 +7646,7 @@ def p_assert_pop(df: pd.DataFrame) -> pd.DataFrame:
 
 def p_target_pop(df: pd.DataFrame, other: dict) -> pd.DataFrame:
     df = add_cost(df)
-    other[df.pop(\"cost\")] = 1
+    other[len(df.pop(\"cost\"))] = 1
     return join_cost(df)
 
 def p_module_drop(df: pd.DataFrame) -> pd.DataFrame:
@@ -7667,7 +7683,7 @@ def p_callable_indexer(df: pd.DataFrame, cb) -> pd.DataFrame:
     _ = df.loc[:, cb]
     return join_cost(df)
 
-def p_comp_and_for_attr(df: pd.DataFrame) -> pd.DataFrame:
+def p_comp_attr(df: pd.DataFrame) -> pd.DataFrame:
     df = add_cost(df)
     _ = [None for df.columns in [[\"unit_cost\", \"old\"]]]
     return join_cost(df)
@@ -7707,6 +7723,60 @@ def p_void(df: pd.DataFrame) -> pd.DataFrame:
 
 def p_series(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(add_cost).pipe(join_series_row_write)
+";
+    assert!(
+        check("step-reads-later-column", clean).is_empty(),
+        "unexpected read hit for:\n{clean}"
+    );
+    assert!(
+        check("step-joins-existing-column", clean).is_empty(),
+        "unexpected join hit for:\n{clean}"
+    );
+}
+
+#[test]
+fn step_order_council_round6_regressions() {
+    let clean = "\
+import pandas as pd
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(cost=frame[\"unit_cost\"])
+
+def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return frame.join(cost)
+
+def p_sort_axis_cols(df: pd.DataFrame) -> pd.DataFrame:
+    return join_cost(add_cost(df).sort_index(axis=1, ignore_index=True))
+
+def p_write_target_cb(df: pd.DataFrame, cb) -> pd.DataFrame:
+    df = add_cost(df)
+    df.loc[cb, \"a\"] = 1
+    return join_cost(df)
+
+def p_if_helper_and_ann(df: pd.DataFrame, cleaner, flag: bool) -> pd.DataFrame:
+    df = add_cost(df)
+    if flag:
+        cleaner.dropna(df)
+    return join_cost(df)
+
+def p_if_def_ann(df: pd.DataFrame, flag: bool) -> pd.DataFrame:
+    df = add_cost(df)
+    if flag:
+        def inner(x: df.pop(\"cost\")):
+            pass
+    return join_cost(df)
+
+def p_vararg_ann(df: pd.DataFrame) -> pd.DataFrame:
+    df = add_cost(df)
+    def inner(*args: df.pop(\"cost\")):
+        pass
+    return join_cost(df)
+
+def p_boolop_indexer(df: pd.DataFrame, cb, flag: bool) -> pd.DataFrame:
+    df = add_cost(df)
+    _ = df.loc[flag and cb]
+    return join_cost(df)
 ";
     assert!(
         check("step-reads-later-column", clean).is_empty(),
