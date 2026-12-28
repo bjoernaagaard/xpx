@@ -206,3 +206,23 @@ ok3 = pm.sample(*args)
         assert_eq!(test_diags[0].severity, Severity::Error);
     }
 }
+
+#[test]
+fn audit3_pymc_regressions() {
+    // Store/Del contexts must not fire deprecated-root-namespace or removed-data-container.
+    let store_del = r"import pymc as pm
+pm.invlogit = shim
+del pm.SamplingError
+pm.MutableData = custom_data
+";
+    assert!(check("deprecated-root-namespace", store_del).is_empty());
+    assert!(check("removed-data-container", store_del).is_empty());
+
+    // **kwargs collision withholds safe rename on removed-sd-parameter.
+    let splat = r#"import pymc as pm
+x = pm.Normal("x", mu=0, sd=1, **{"sigma": 2})
+"#;
+    let diags = check("removed-sd-parameter", splat);
+    assert_eq!(diags.len(), 1);
+    assert!(diags[0].fix.is_none());
+}

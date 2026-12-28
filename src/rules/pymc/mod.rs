@@ -7,6 +7,7 @@ pub mod single_chain_or_unchecked_convergence;
 pub mod unseeded_sampling;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_semantic::Imported;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -98,6 +99,7 @@ pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
 
 pub(crate) fn is_pymc_root_module(checker: &Checker<'_>, expr: &Expr) -> bool {
     checker.resolves_unambiguously_to_module(expr, "pymc")
+        && has_consistent_import_target(checker, expr)
         && checker
             .semantic()
             .resolve_qualified_name(expr)
@@ -105,7 +107,9 @@ pub(crate) fn is_pymc_root_module(checker: &Checker<'_>, expr: &Expr) -> bool {
 }
 
 pub(crate) fn pymc_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
-    if !checker.resolves_unambiguously_to_module(expr, "pymc") {
+    if !checker.resolves_unambiguously_to_module(expr, "pymc")
+        || !has_consistent_import_target(checker, expr)
+    {
         return None;
     }
     let qname = checker.semantic().resolve_qualified_name(expr)?;
@@ -113,4 +117,30 @@ pub(crate) fn pymc_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&
     (segments.first() == Some(&"pymc"))
         .then(|| segments.last().copied())
         .flatten()
+}
+
+fn has_consistent_import_target(checker: &Checker<'_>, mut expr: &Expr) -> bool {
+    while let Expr::Attribute(attr) = expr {
+        expr = &attr.value;
+    }
+    let Expr::Name(root) = expr else {
+        return false;
+    };
+    let semantic = checker.semantic();
+    let Some(bid) = semantic.resolve_name(root) else {
+        return false;
+    };
+    let binding = semantic.binding(bid);
+    let Some(expected_imp) = binding.as_any_import() else {
+        return false;
+    };
+    let expected = expected_imp.qualified_name();
+    semantic.scopes[binding.scope]
+        .get_all(root.id.as_str())
+        .all(|id| {
+            semantic
+                .binding(id)
+                .as_any_import()
+                .is_some_and(|imp| imp.qualified_name() == expected)
+        })
 }

@@ -1,7 +1,7 @@
-use ruff_diagnostics::{Edit, Fix};
+use ruff_diagnostics::{Edit, Fix, IsolationLevel};
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ExprName, Number, Stmt};
-use ruff_python_semantic::{BindingKind, ScopeKind};
+use ruff_python_semantic::BindingKind;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -32,8 +32,9 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, attr: &'a ExprAt
         return;
     }
 
-    let fix =
-        set_keyword_edit(checker, &ctor_call.arguments, "interactions", "0").map(Fix::unsafe_edit);
+    let fix = set_keyword_edit(checker, &ctor_call.arguments, "interactions", "0").map(|edit| {
+        Fix::unsafe_edit(edit).isolate(IsolationLevel::Group(u32::from(ctor_call.start())))
+    });
     checker.report_full(
         &RULE,
         RULE.severity,
@@ -61,12 +62,20 @@ fn extract_ebm_ctor<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a Exp
         return Some(call);
     }
     if let Expr::Attribute(attr) = call.func.as_ref()
+        && is_identity_preserving_ebm_method(attr.attr.as_str())
         && let Expr::Call(inner) = attr.value.as_ref()
         && is_ebm_ctor(checker, inner)
     {
         return Some(inner);
     }
     None
+}
+
+fn is_identity_preserving_ebm_method(method: &str) -> bool {
+    matches!(
+        method,
+        "fit" | "monotonize" | "set_params" | "sweep" | "remove_terms" | "remove_features"
+    )
 }
 
 fn is_self_method_call(expr: &Expr, name: &str) -> bool {
@@ -76,28 +85,15 @@ fn is_self_method_call(expr: &Expr, name: &str) -> bool {
             if matches!(
                 call.func.as_ref(),
                 Expr::Attribute(attr)
-                    if matches!(attr.value.as_ref(), Expr::Name(n) if n.id.as_str() == name)
+                    if is_identity_preserving_ebm_method(attr.attr.as_str())
+                        && matches!(attr.value.as_ref(), Expr::Name(n) if n.id.as_str() == name)
             )
     )
 }
 
 fn resolve_ebm_ctor<'a>(checker: &Checker<'a>, receiver: &'a ExprName) -> Option<&'a ExprCall> {
     let name = receiver.id.as_str();
-    let active_scope = checker.semantic().scope_id;
-    let binding_id = checker
-        .semantic()
-        .scopes
-        .ancestor_ids(active_scope)
-        .find_map(|sid| {
-            let scope = &checker.semantic().scopes[sid];
-            match scope.kind {
-                ScopeKind::Generator { .. } | ScopeKind::Function(_) | ScopeKind::Lambda(_) => {
-                    scope.get(name)
-                }
-                _ => None,
-            }
-        })
-        .or_else(|| checker.semantic().resolve_name(receiver))?;
+    let binding_id = checker.semantic().resolve_name(receiver)?;
 
     let owning_scope = checker.semantic().binding(binding_id).scope;
     let mut ctor_found: Option<&'a ExprCall> = None;

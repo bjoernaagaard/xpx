@@ -16,7 +16,7 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
-    if !checker.is_rule_enabled(&RULE) {
+    if !checker.is_rule_enabled(&RULE) || !attr.ctx.is_load() {
         return;
     }
 

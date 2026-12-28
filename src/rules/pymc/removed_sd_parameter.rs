@@ -30,7 +30,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let message = format!(
         "PyMC distributions removed the sd= keyword argument and raise TypeError. Use sigma={value} instead."
     );
-    if let Some(arg) = kw.arg.as_ref() {
+    let has_kw_unpacking = call.arguments.keywords.iter().any(|k| k.arg.is_none());
+    if !has_kw_unpacking && let Some(arg) = kw.arg.as_ref() {
         let fix = Fix::safe_edit(Edit::range_replacement("sigma".to_string(), arg.range()));
         checker.report_with_fix(&RULE, kw.range(), message, fix);
     } else {

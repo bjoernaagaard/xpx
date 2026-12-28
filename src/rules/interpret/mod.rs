@@ -32,7 +32,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if let Expr::Attribute(attr) = call.func.as_ref()
         && attr.attr.as_str() == "monotonize"
     {
-        ebm_invalid_monotonize_args::check(checker, call);
+        ebm_invalid_monotonize_args::check(checker, call, attr);
         ebm_monotonize_with_interactions::check(checker, call, attr);
         return;
     }

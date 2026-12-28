@@ -1,9 +1,11 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{Expr, ExprCall, Number, UnaryOp};
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Number, UnaryOp};
+use ruff_python_semantic::{BindingKind, Imported};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::interpret::interpret_member;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "interpret/ebm-invalid-monotonize-args",
@@ -14,8 +16,8 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Reject invalid `increasing=` or out-of-range `passthrough=` arguments in EBM `monotonize()`.",
 };
 
-pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if !checker.is_rule_enabled(&RULE) {
+pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, attr: &'a ExprAttribute) {
+    if !checker.is_rule_enabled(&RULE) || is_obviously_non_ebm_receiver(checker, &attr.value) {
         return;
     }
 
@@ -75,6 +77,85 @@ fn is_invalid_passthrough(expr: &Expr) -> bool {
             Number::Float(val) => *val > 1.0,
             Number::Complex { .. } => false,
         },
+        _ => false,
+    }
+}
+
+fn is_obviously_non_ebm_receiver<'a>(checker: &Checker<'a>, receiver: &'a Expr) -> bool {
+    if is_non_ebm_expr(checker, receiver) {
+        return true;
+    }
+    if let Expr::Name(name) = receiver {
+        if let Some(bid) = checker.semantic().resolve_name(name) {
+            let binding = checker.semantic().binding(bid);
+            if binding
+                .as_any_import()
+                .is_some_and(|imp| imp.qualified_name().segments().first() != Some(&"interpret"))
+            {
+                return true;
+            }
+            if matches!(
+                binding.kind,
+                BindingKind::ClassDefinition(_) | BindingKind::FunctionDefinition(_)
+            ) {
+                return true;
+            }
+        }
+        if checker.all_assignments_match(receiver, |rhs| is_non_ebm_expr(checker, rhs)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_non_ebm_expr<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
+    match expr {
+        Expr::NumberLiteral(_)
+        | Expr::StringLiteral(_)
+        | Expr::BytesLiteral(_)
+        | Expr::BooleanLiteral(_)
+        | Expr::NoneLiteral(_)
+        | Expr::EllipsisLiteral(_)
+        | Expr::FString(_)
+        | Expr::TString(_)
+        | Expr::List(_)
+        | Expr::Tuple(_)
+        | Expr::Set(_)
+        | Expr::Dict(_)
+        | Expr::ListComp(_)
+        | Expr::SetComp(_)
+        | Expr::DictComp(_)
+        | Expr::Generator(_)
+        | Expr::Lambda(_) => true,
+        Expr::Call(call) => {
+            if matches!(
+                interpret_member(checker, &call.func),
+                Some("ExplainableBoostingClassifier" | "ExplainableBoostingRegressor")
+            ) {
+                return false;
+            }
+            // Method call (e.g. `ebm.fit(X, y)`) or arbitrary helper may return an EBM unless
+            // it's a direct constructor/class call clearly unrelated to EBM.
+            match call.func.as_ref() {
+                Expr::Name(n) => {
+                    n.id.as_str().starts_with(|c: char| c.is_ascii_uppercase())
+                        && !matches!(
+                            n.id.as_str(),
+                            "ExplainableBoostingClassifier" | "ExplainableBoostingRegressor"
+                        )
+                }
+                Expr::Attribute(a) => {
+                    a.attr
+                        .as_str()
+                        .starts_with(|c: char| c.is_ascii_uppercase())
+                        && !matches!(
+                            a.attr.as_str(),
+                            "ExplainableBoostingClassifier" | "ExplainableBoostingRegressor"
+                        )
+                }
+                _ => false,
+            }
+        }
         _ => false,
     }
 }

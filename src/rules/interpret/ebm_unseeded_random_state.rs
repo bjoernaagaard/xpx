@@ -1,4 +1,4 @@
-use ruff_diagnostics::Fix;
+use ruff_diagnostics::{Fix, IsolationLevel};
 use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
@@ -28,7 +28,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
 
     let fix = remove_keyword_argument(&call.arguments, rs_kw, checker.tokens(), checker.source())
-        .map(Fix::unsafe_edit);
+        .map(|edit| Fix::unsafe_edit(edit).isolate(IsolationLevel::Group(u32::from(call.start()))));
     checker.report_full(
         &RULE,
         RULE.severity,

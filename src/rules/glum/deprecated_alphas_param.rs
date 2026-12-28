@@ -30,14 +30,16 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     };
 
+    let has_kw_unpacking = call.arguments.keywords.iter().any(|k| k.arg.is_none());
+    let message = "alphas= is deprecated on GeneralizedLinearRegressor and emits a DeprecationWarning. Pass alpha= instead.";
+    if has_kw_unpacking {
+        checker.report(&RULE, alphas_kw.range(), message);
+        return;
+    }
+
     let fix = Fix::safe_edit(Edit::range_replacement(
         "alpha".to_string(),
         arg_ident.range(),
     ));
-    checker.report_with_fix(
-        &RULE,
-        alphas_kw.range(),
-        "alphas= is deprecated on GeneralizedLinearRegressor and emits a DeprecationWarning. Pass alpha= instead.",
-        fix,
-    );
+    checker.report_with_fix(&RULE, alphas_kw.range(), message, fix);
 }

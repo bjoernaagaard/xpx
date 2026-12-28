@@ -149,3 +149,54 @@ ok3 = DPExplainableBoostingClassifier(random_state=None)
     assert!(fixed.contains("b = ExplainableBoostingRegressor(interactions=0)"));
     assert!(check("ebm-unseeded-random-state", &fixed).is_empty());
 }
+
+#[test]
+fn audit3_interpret_regressions() {
+    // Combined rules editing the same constructor must isolate cleanly across passes.
+    let combined = r"from interpret.glassbox import ExplainableBoostingRegressor
+
+m = ExplainableBoostingRegressor(random_state=None)
+m.monotonize(0)
+";
+    let rules = RuleSet::from_selectors(
+        &[
+            "interpret/ebm-unseeded-random-state".to_string(),
+            "interpret/ebm-monotonize-with-interactions".to_string(),
+        ],
+        &[],
+    )
+    .unwrap();
+    let mut cur = combined.to_string();
+    for _ in 0..4 {
+        let res = xpx::check_source(&cur, Path::new("ebm.py"), &rules);
+        assert!(res.syntax_error.is_none(), "invalid python:\n{cur}");
+        let (next, count) = apply_fixes(&cur, &res.diagnostics, true);
+        if count == 0 {
+            break;
+        }
+        cur = next;
+    }
+    let final_res = xpx::check_source(&cur, Path::new("ebm.py"), &rules);
+    assert!(final_res.syntax_error.is_none(), "invalid python:\n{cur}");
+    assert!(final_res.diagnostics.is_empty(), "remaining: {cur}");
+    assert!(cur.contains("ExplainableBoostingRegressor(interactions=0)"));
+
+    // Unrelated receiver must not fire ebm-invalid-monotonize-args.
+    let unrelated = r#"from interpret.glassbox import ExplainableBoostingRegressor
+
+other = OtherModel()
+other.monotonize(0, increasing="ascending")
+"#;
+    assert!(check("ebm-invalid-monotonize-args", unrelated).is_empty());
+
+    // Class-local shadowing must not resolve to enclosing function's EBM constructor.
+    let class_shadow = r"from interpret.glassbox import ExplainableBoostingRegressor
+
+def run():
+    m = ExplainableBoostingRegressor()
+    class C:
+        m = OtherModel()
+        m.monotonize(0)
+";
+    assert!(check("ebm-monotonize-with-interactions", class_shadow).is_empty());
+}

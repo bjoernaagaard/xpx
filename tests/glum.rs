@@ -150,3 +150,22 @@ ok5 = TweedieLink(power=2)
     assert!(fixed.contains("c = TweedieDistribution(power=1.5)"));
     assert!(check("tweedie-invalid-power", &fixed).is_empty());
 }
+
+#[test]
+fn audit3_glum_regressions() {
+    // Competing same-package imports (CV vs plain) must not authorize rename.
+    let competing = r"from glum import GeneralizedLinearRegressorCV as G
+if use_plain:
+    from glum import GeneralizedLinearRegressor as G
+model = G(alphas=[0.1])
+";
+    assert!(check("deprecated-alphas-param", competing).is_empty());
+
+    // **kwargs splat must withhold safe rename to avoid duplicate keyword failure.
+    let splat = r#"from glum import GeneralizedLinearRegressor
+model = GeneralizedLinearRegressor(alphas=[0.1], **{"alpha": None})
+"#;
+    let diags = check("deprecated-alphas-param", splat);
+    assert_eq!(diags.len(), 1);
+    assert!(diags[0].fix.is_none());
+}
