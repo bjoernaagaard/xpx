@@ -313,6 +313,24 @@ fn resolves_to(checker: &Checker<'_>, expr: &Expr, module: &str) -> bool {
     let Expr::Name(name) = head else {
         return false;
     };
+    for sid in semantic.scopes.ancestor_ids(semantic.scope_id) {
+        let ancestor = &semantic.scopes[sid];
+        match ancestor.kind {
+            ruff_python_semantic::ScopeKind::Generator { .. } => {
+                if ancestor.get(name.id.as_str()).is_some() {
+                    return false;
+                }
+            }
+            ruff_python_semantic::ScopeKind::Function(_)
+            | ruff_python_semantic::ScopeKind::Lambda(_) => {
+                if ancestor.get(name.id.as_str()).is_some() {
+                    return false;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
     let Some(id) = semantic.resolve_name(name) else {
         return false;
     };
@@ -332,8 +350,9 @@ fn imported_as(checker: &Checker<'_>, name: &str, path: &[&str]) -> bool {
     let Some(id) = semantic.lookup_symbol(name).binding_id() else {
         return false;
     };
-    let scope = &semantic.scopes[semantic.binding(id).scope];
-    (!scope.uses_star_imports() || dead_stars_only(checker))
+    let scope_id = semantic.binding(id).scope;
+    let scope = &semantic.scopes[scope_id];
+    (!scope.uses_star_imports() || (scope_id.is_global() && dead_stars_only(checker)))
         && scope.get_all(name).all(|bid| {
             semantic.rebinding_scopes(bid).is_none()
                 && semantic
