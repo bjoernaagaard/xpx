@@ -23,6 +23,7 @@ mod missing_groups;
 mod missing_random_state;
 mod pandas_output_sparse;
 mod pinball_linprog;
+mod pipeline_fit_params;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -55,6 +56,7 @@ pub const RULES: &[&RuleMeta] = &[
     &missing_random_state::RULE,
     &pandas_output_sparse::RULE,
     &pinball_linprog::RULE,
+    &pipeline_fit_params::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -128,6 +130,13 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&pipeline_fit_params::RULE)
+        && method(call) == Some("fit")
+        && !call.arguments.keywords.is_empty()
+    {
+        pipeline_fit_params::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&pinball_linprog::RULE)
         && call.arguments.find_keyword("bounds").is_some()
     {
@@ -229,13 +238,18 @@ fn member<'a, 'src: 'a>(checker: &Checker<'src>, expr: &'a Expr, module: &str) -
 }
 
 fn following<'a>(checker: &Checker<'a>) -> &'a [Stmt] {
+    enclosing_suite(checker).map_or(&[], |s| s.next_siblings())
+}
+
+fn enclosing_suite<'a>(
+    checker: &Checker<'a>,
+) -> Option<ruff_python_ast::traversal::EnclosingSuite<'a>> {
     use ruff_python_ast::traversal::{self, EnclosingSuite};
     let stmt = checker.semantic().current_statement();
-    let suite = match checker.semantic().current_statement_parent() {
+    match checker.semantic().current_statement_parent() {
         Some(parent) => traversal::suite(stmt, parent),
         None => EnclosingSuite::new(checker.module_body(), stmt.into()),
-    };
-    suite.map_or(&[], |s| s.next_siblings())
+    }
 }
 
 fn supervised_step(checker: &Checker<'_>, step: &Expr) -> bool {
@@ -464,4 +478,12 @@ fn group_splitter(checker: &Checker<'_>, expr: &Expr) -> bool {
                 | "LeavePGroupsOut"
         )
     )
+}
+
+fn routed_file(checker: &Checker<'_>) -> bool {
+    has_call(checker.module_body(), |c| {
+        c.arguments
+            .find_keyword("enable_metadata_routing")
+            .is_some_and(|k| !matches!(&k.value,Expr::BooleanLiteral(b) if !b.value))
+    })
 }

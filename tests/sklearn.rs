@@ -789,3 +789,36 @@ def shadowed(solve):
     );
     assert_eq!(fixed("pinball-linprog", source), source);
 }
+
+#[test]
+fn pipeline_fit_uses_the_last_step_in_the_same_block() {
+    let source = "
+from sklearn.pipeline import make_pipeline, Pipeline as P
+from sklearn.linear_model import LogisticRegression as LR
+pipe = make_pipeline(StandardScaler(), LR())
+pipe.fit(X, y, sample_weight=w)
+P(steps=[('model', LR())]).fit(X=X, y=y, weight=w)
+pipe.fit(X, y, logisticregression__sample_weight=w)
+if enabled:
+    pipe.fit(X, y, sample_weight=w)
+";
+    let rule = "pipeline-fit-params";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "pipe.fit(X, y, sample_weight=w)",
+            "P(steps=[('model', LR())]).fit(X=X, y=y, weight=w)"
+        ]
+    );
+    let output = fixed(rule, source);
+    assert!(output.contains("pipe.fit(X, y, logisticregression__sample_weight=w)\nP("));
+    assert!(output.contains("y=y, model__weight=w)"));
+    assert_eq!(marked(rule, &output), [""; 0]);
+    assert_eq!(
+        marked(
+            rule,
+            &format!("{source}\nset_config(enable_metadata_routing=flag)")
+        ),
+        [""; 0]
+    );
+}

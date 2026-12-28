@@ -1,4 +1,4 @@
-use super::{cv_function, group_splitter, has_call, has_unpacking, member, method};
+use super::{cv_function, group_splitter, has_unpacking, member, method};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use ruff_diagnostics::{Edit, Fix};
@@ -55,12 +55,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     if !(request || transform || prefixed || cv) {
         return;
     }
-    let routed = has_call(checker.module_body(), |c| {
-        c.arguments
-            .find_keyword("enable_metadata_routing")
-            .is_some_and(|k| !matches!(&k.value,Expr::BooleanLiteral(b) if !b.value))
-    });
-    if !routed {
+    if !super::routed_file(checker) {
         if request || transform {
             checker.report(
                 &RULE,
