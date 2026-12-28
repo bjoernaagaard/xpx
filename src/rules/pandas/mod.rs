@@ -73,6 +73,7 @@ pub mod melt_default_names;
 pub mod merge_asof_unsorted;
 pub mod merge_indicator_anti_join;
 pub mod merge_on_both_indexes;
+pub mod merge_without_on;
 
 use std::path::{Component, Path};
 
@@ -173,6 +174,7 @@ pub const RULES: &[&RuleMeta] = &[
     &merge_asof_unsorted::RULE,
     &merge_indicator_anti_join::RULE,
     &merge_on_both_indexes::RULE,
+    &merge_without_on::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -319,6 +321,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "merge" => {
             aggregate_then_merge_back::check(checker, call);
             merge_on_both_indexes::check(checker, call);
+            merge_without_on::check(checker, call);
         }
         "agg" | "aggregate" => {
             apply_axis_1::check(checker, call);

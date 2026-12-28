@@ -4235,3 +4235,32 @@ fn merge_on_both_indexes() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn merge_without_on() {
+    let rule = "merge-without-on";
+    for line in [
+        r#"joined = left.merge(right, validate="many_to_one")"#,
+        r#"left.merge(right, "left")"#,
+        "left.merge(right=right)",
+        "pd.merge(left, right)",
+        r#"pd.merge(left, right, how="outer")"#,
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"left.merge(right, on="k")"#,
+        r#"left.merge(right, "left", "k")"#,
+        r#"left.merge(right, left_on="a", right_on="b")"#,
+        "left.merge(right, left_index=True, right_index=True)",
+        r#"left.merge(right, how="cross")"#,
+        r#"left.merge(right, "cross")"#,
+        r#"pd.merge(left, right, "left", "k")"#,
+        r#"pd.merge(left, right, how="cross")"#,
+        "left.merge(right, **options)",
+        "branch.merge()",
+        "import heapq\nheapq.merge(first, second)",
+    ] {
+        assert_clean(rule, line);
+    }
+}
