@@ -2199,4 +2199,141 @@ fn round3_shared_alias_dag_depth_22_terminates_without_exponential_blowup() {
         fqns.iter()
             .any(|f| f.matches("polars.lazyframe.frame", "LazyFrame"))
     );
+
+    // Repeated dynamic/non-concrete alias DAG MUST preserve `TypeUncertainty::Dynamic`
+    // (memoized uncertainty must not flip repeated non-concrete members to concrete).
+    let dyn_file = ws.write(
+        "dyn_dag.py",
+        r"
+from typing import Any
+type D = Any | type[int]
+type A = D | D
+type B = D | D
+type T = A | B
+def g(y: T):
+    _ = y
+",
+    );
+    let db2 = offline_db(ws.path());
+    let l2 = db2.load_target_file(&dyn_file, false).expect("parse");
+    let p2 = TyTypeProvider::new(&db2, l2.program_file);
+    let g = find_function(l2.parsed().syntax(), "g").expect("g");
+    let y_load = find_name_loads(&g.body, "y")[0];
+    let (dyn_fqns, dyn_unc) = p2.nominal_fqns(y_load);
+    assert_eq!(dyn_fqns, Vec::new());
+    assert_eq!(dyn_unc, TypeUncertainty::Dynamic);
+}
+
+#[test]
+fn round4_atomic_fix_write_and_rebinding_regressions() {
+    // 1. Atomic write preserves permissions and leaves original file untouched on failure.
+    let ws = TempWorkspace::new("r4_atomic");
+    let target = ws.write("fixme.py", "x = 1\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).expect("chmod");
+    }
+    let mut db = offline_db(ws.path());
+    let out = apply_fix_loop_with_db(&mut db, &target, 2, |_, loaded| {
+        if loaded.source.as_str().contains("x = 1") {
+            Some("x = 2\n".to_string())
+        } else {
+            None
+        }
+    })
+    .expect("atomic fix");
+    assert!(matches!(
+        out,
+        FixLoopOutcome::Completed {
+            iterations_applied: 1,
+            ..
+        }
+    ));
+    assert_eq!(fs::read_to_string(&target).expect("read"), "x = 2\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&target).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "atomic write must preserve file permissions");
+
+        // Make parent directory read-only so creating the same-directory temp file fails;
+        // the original file MUST stay intact and no temp file may remain.
+        fs::set_permissions(ws.path(), fs::Permissions::from_mode(0o555)).expect("chmod ro");
+        let err = apply_fix_loop_with_db(&mut db, &target, 2, |_, _| Some("x = 3\n".to_string()));
+        fs::set_permissions(ws.path(), fs::Permissions::from_mode(0o755)).expect("chmod rw");
+        assert!(err.is_err(), "write in read-only directory must fail");
+        assert_eq!(
+            fs::read_to_string(&target).expect("intact"),
+            "x = 2\n",
+            "failed atomic write must not truncate or alter original file"
+        );
+    }
+
+    // 2. Extended rebinding, pattern-capture, exception-handler, and nested-refit invalidations.
+    let rebind_file = ws.write(
+        "rebind.py",
+        r"
+from mlforecast import MLForecast
+from mlforecast.utils import PredictionIntervals
+
+def cases(train, other):
+    m1 = MLForecast(models=[], freq='D')
+    m1.fit(train, prediction_intervals=PredictionIntervals(n_windows=2, h=7))
+    def m1(): pass
+    m1.predict(h=7, level=[95])
+
+    m2 = MLForecast(models=[], freq='D')
+    m2.fit(train, prediction_intervals=PredictionIntervals(n_windows=2, h=7))
+    m2 += other
+    m2.predict(h=7, level=[95])
+
+    m3 = MLForecast(models=[], freq='D')
+    m3.fit(train, prediction_intervals=PredictionIntervals(n_windows=2, h=7))
+    print(m3 := other)
+    m3.predict(h=7, level=[95])
+
+    m4 = MLForecast(models=[], freq='D')
+    m4.fit(train, prediction_intervals=PredictionIntervals(n_windows=2, h=7))
+    match other:
+        case m4:
+            pass
+    m4.predict(h=7, level=[95])
+
+    m5 = MLForecast(models=[], freq='D')
+    m5.fit(train, prediction_intervals=PredictionIntervals(n_windows=2, h=7))
+    try:
+        pass
+    except Exception as m5:
+        pass
+    m5.predict(h=7, level=[95])
+
+    m6 = MLForecast(models=[], freq='D')
+    m6.fit(train, prediction_intervals=PredictionIntervals(n_windows=2, h=7))
+    print(m6.fit(train))
+    m6.predict(h=7, level=[95])
+
+    m7 = MLForecast(models=[], freq='D')
+    m7.fit(train, prediction_intervals=PredictionIntervals(n_windows=2, h=7))
+    r: object = m7.fit(train)
+    m7.predict(h=7, level=[95])
+",
+    );
+    let db_rb = offline_db(ws.path());
+    let l_rb = db_rb.load_target_file(&rebind_file, false).expect("parse");
+    let cases_fn = find_function(l_rb.parsed().syntax(), "cases").expect("cases");
+    let preds = find_method_calls(&cases_fn.body, "predict");
+    assert_eq!(preds.len(), 7);
+    for (idx, var_name) in ["m1", "m2", "m3", "m4", "m5", "m6", "m7"]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(
+            !has_prior_method_call(&cases_fn.body, var_name, "fit", preds[idx].range(), |c| c
+                .arguments
+                .find_keyword("prediction_intervals")
+                .is_some()),
+            "{var_name} rebinding/capture/refit must invalidate prior fit"
+        );
+    }
 }

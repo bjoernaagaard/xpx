@@ -4,7 +4,7 @@ use ruff_db::files::File;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_db::source::source_text;
 use ruff_python_ast as ast;
-use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_pattern, walk_stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{Module, ModuleName, SearchPath, file_to_module, resolve_real_module};
@@ -27,7 +27,8 @@ const MAX_IMPORT_MODULES: usize = 512;
 pub enum ImportWalkStatus {
     #[default]
     Complete,
-    /// Traversal stopped early due to module cap, unreadable file, or syntax error.
+    /// Traversal stopped early or could not inspect a reachable import due to module cap,
+    /// unreadable file, syntax error, unresolved relative import, or class-body import.
     Incomplete,
 }
 
@@ -77,13 +78,14 @@ pub fn collect_imported_side_effects(
     worklist.push_back(entry_file);
 
     while let Some(file) = worklist.pop_front() {
+        if file.is_stub(db) || file.path(db).is_vendored_path() || visited_files.contains(&file) {
+            continue;
+        }
         if visited_files.len() >= MAX_IMPORT_MODULES {
             effects.status = ImportWalkStatus::Incomplete;
             break;
         }
-        if file.is_stub(db) || file.path(db).is_vendored_path() || !visited_files.insert(file) {
-            continue;
-        }
+        visited_files.insert(file);
 
         let current_pf = db.program_file(file);
         if let Some(module) = file_to_module(db, current_pf.resolver_file(db)) {
@@ -126,9 +128,15 @@ pub fn collect_imported_side_effects(
                 mod_name_str.as_deref(),
                 level,
             ) else {
+                if level > 0 {
+                    effects.status = ImportWalkStatus::Incomplete;
+                }
                 continue;
             };
             let Some(resolved) = resolve_real_module(db, importing_file, &mod_name) else {
+                if level > 0 {
+                    effects.status = ImportWalkStatus::Incomplete;
+                }
                 continue;
             };
             if !is_first_party_runtime_module(db, resolved) {
@@ -268,9 +276,66 @@ fn collect_stmts_imports_and_effects(
                     effects,
                 );
             }
+            ast::Stmt::For(for_stmt) => {
+                collect_stmts_imports_and_effects(&for_stmt.body, aliases, import_targets, effects);
+                collect_stmts_imports_and_effects(
+                    &for_stmt.orelse,
+                    aliases,
+                    import_targets,
+                    effects,
+                );
+            }
+            ast::Stmt::While(while_stmt) => {
+                collect_stmts_imports_and_effects(
+                    &while_stmt.body,
+                    aliases,
+                    import_targets,
+                    effects,
+                );
+                collect_stmts_imports_and_effects(
+                    &while_stmt.orelse,
+                    aliases,
+                    import_targets,
+                    effects,
+                );
+            }
+            ast::Stmt::Match(match_stmt) => {
+                for case in &match_stmt.cases {
+                    collect_stmts_imports_and_effects(&case.body, aliases, import_targets, effects);
+                }
+            }
+            ast::Stmt::ClassDef(class_stmt) if stmts_contain_import(&class_stmt.body) => {
+                effects.status = ImportWalkStatus::Incomplete;
+            }
             _ => {}
         }
     }
+}
+
+fn stmts_contain_import(stmts: &[ast::Stmt]) -> bool {
+    struct ImportFinder(bool);
+    impl<'ast> Visitor<'ast> for ImportFinder {
+        fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
+            if self.0 {
+                return;
+            }
+            match stmt {
+                ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_) => {
+                    self.0 = true;
+                }
+                ast::Stmt::FunctionDef(_) => {}
+                _ => walk_stmt(self, stmt),
+            }
+        }
+    }
+    let mut finder = ImportFinder(false);
+    for stmt in stmts {
+        finder.visit_stmt(stmt);
+        if finder.0 {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_type_checking_guard(test: &ast::Expr) -> bool {
@@ -895,9 +960,12 @@ pub fn unique_reaching_call<'ast>(
     }
 }
 
-/// Checks whether the **latest** statement in `stmts` prior to `before_range` invoking
-/// `var_name.<method>(...)` on the **same binding** (conservatively resetting on any rebinding,
-/// import, delete, or compound-statement touch of `var_name` / `var_name.<method>`) satisfies `pred`.
+/// Checks whether the **latest** direct statement in `stmts` prior to `before_range` invoking
+/// `var_name.<method>(...)` (without intervening rebinding, deletion, import, pattern capture,
+/// walrus assignment, or nested/conditional `var_name.<method>` refit) satisfies `pred`.
+///
+/// Note: Phase 0 syntactic statement-level state tracker; Phase 2 rules should additionally verify
+/// reaching-definition receiver identity before adopting stateful diagnostics.
 pub fn has_prior_method_call<'ast, P>(
     stmts: &'ast [ast::Stmt],
     var_name: &str,
@@ -913,140 +981,229 @@ where
         if stmt.range().start() >= before_range.start() {
             break;
         }
-        // Reset conservatively on any top-level rebinding/import/delete OR any compound block
-        // (`if`, `for`, `while`, `with`, `try`, `match`) that rebinds `var_name` or invokes
-        // `var_name.<method_name>(...)` conditionally.
-        if stmt_invalidates_prior_state(stmt, var_name, method_name) {
-            matched = false;
+        if let Some(call) = direct_non_rebinding_method_call(stmt, var_name, method_name) {
+            if call_args_touch_var(call, var_name, method_name) {
+                matched = false;
+            } else {
+                matched = pred(call);
+            }
             continue;
         }
-        let call_opt = match stmt {
-            ast::Stmt::Expr(expr_stmt) => expr_stmt.value.as_call_expr(),
-            ast::Stmt::Assign(assign) => assign.value.as_call_expr(),
-            _ => None,
-        };
-        if let Some(call) = call_opt
-            && let ast::Expr::Attribute(attr) = call.func.as_ref()
-            && attr.attr.as_str() == method_name
-            && let ast::Expr::Name(recv) = attr.value.as_ref()
-            && recv.id.as_str() == var_name
-        {
-            matched = pred(call);
+        if stmt_touches_var_or_method(stmt, var_name, method_name) {
+            matched = false;
         }
     }
     matched
 }
 
-fn stmt_invalidates_prior_state(stmt: &ast::Stmt, var_name: &str, method_name: &str) -> bool {
-    match stmt {
-        ast::Stmt::Assign(assign) => assign
-            .targets
-            .iter()
-            .any(|t| expr_contains_store_name(t, var_name)),
-        ast::Stmt::AnnAssign(ann) => expr_contains_store_name(&ann.target, var_name),
-        ast::Stmt::Delete(del) => del
-            .targets
-            .iter()
-            .any(|t| matches!(t, ast::Expr::Name(n) if n.id.as_str() == var_name)),
-        ast::Stmt::Import(imp) => imp.names.iter().any(|a| {
-            a.asname
-                .as_ref()
-                .map_or(a.name.as_str().split('.').next().unwrap_or(""), |n| {
-                    n.as_str()
-                })
-                == var_name
-        }),
-        ast::Stmt::ImportFrom(imp) => imp
-            .names
-            .iter()
-            .any(|a| a.asname.as_ref().map_or(a.name.as_str(), |n| n.as_str()) == var_name),
-        ast::Stmt::If(_)
-        | ast::Stmt::For(_)
-        | ast::Stmt::While(_)
-        | ast::Stmt::With(_)
-        | ast::Stmt::Try(_)
-        | ast::Stmt::Match(_) => compound_stmt_touches_var(stmt, var_name, method_name),
-        _ => false,
+fn direct_non_rebinding_method_call<'ast>(
+    stmt: &'ast ast::Stmt,
+    var_name: &str,
+    method_name: &str,
+) -> Option<&'ast ast::ExprCall> {
+    let call = match stmt {
+        ast::Stmt::Expr(expr_stmt) => expr_stmt.value.as_call_expr()?,
+        ast::Stmt::Assign(assign)
+            if !assign
+                .targets
+                .iter()
+                .any(|t| expr_contains_store_name(t, var_name)) =>
+        {
+            assign.value.as_call_expr()?
+        }
+        ast::Stmt::AnnAssign(ann) if !expr_contains_store_name(&ann.target, var_name) => {
+            ann.value.as_deref()?.as_call_expr()?
+        }
+        _ => return None,
+    };
+    let ast::Expr::Attribute(attr) = call.func.as_ref() else {
+        return None;
+    };
+    if attr.attr.as_str() == method_name
+        && matches!(attr.value.as_ref(), ast::Expr::Name(recv) if recv.id.as_str() == var_name)
+    {
+        Some(call)
+    } else {
+        None
     }
 }
 
-fn compound_stmt_touches_var(stmt: &ast::Stmt, var_name: &str, method_name: &str) -> bool {
-    struct TouchVisitor<'a> {
-        var_name: &'a str,
-        method_name: &'a str,
-        touched: bool,
-    }
-    impl<'ast> Visitor<'ast> for TouchVisitor<'_> {
-        fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
-            if self.touched {
-                return;
-            }
-            match stmt {
-                ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_) => return,
-                ast::Stmt::Assign(a)
-                    if a.targets
-                        .iter()
-                        .any(|t| expr_contains_store_name(t, self.var_name)) =>
-                {
-                    self.touched = true;
-                    return;
-                }
-                ast::Stmt::AnnAssign(a) if expr_contains_store_name(&a.target, self.var_name) => {
-                    self.touched = true;
-                    return;
-                }
-                ast::Stmt::For(f) if expr_contains_store_name(&f.target, self.var_name) => {
-                    self.touched = true;
-                    return;
-                }
-                ast::Stmt::With(w)
-                    if w.items.iter().any(|item| {
-                        item.optional_vars
-                            .as_deref()
-                            .is_some_and(|v| expr_contains_store_name(v, self.var_name))
-                    }) =>
-                {
-                    self.touched = true;
-                    return;
-                }
-                ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_) | ast::Stmt::Delete(_)
-                    if stmt_invalidates_prior_state(stmt, self.var_name, self.method_name) =>
-                {
-                    self.touched = true;
-                    return;
-                }
-                _ => {}
-            }
-            walk_stmt(self, stmt);
+fn call_args_touch_var(call: &ast::ExprCall, var_name: &str, method_name: &str) -> bool {
+    let mut visitor = TouchVisitor {
+        var_name,
+        method_name,
+        touched: false,
+    };
+    for arg in &call.arguments.args {
+        visitor.visit_expr(arg);
+        if visitor.touched {
+            return true;
         }
+    }
+    for kw in &call.arguments.keywords {
+        visitor.visit_expr(&kw.value);
+        if visitor.touched {
+            return true;
+        }
+    }
+    false
+}
 
-        fn visit_expr(&mut self, expr: &'ast ast::Expr) {
-            if self.touched {
+struct TouchVisitor<'a> {
+    var_name: &'a str,
+    method_name: &'a str,
+    touched: bool,
+}
+
+impl<'ast> Visitor<'ast> for TouchVisitor<'_> {
+    fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
+        if self.touched {
+            return;
+        }
+        match stmt {
+            ast::Stmt::FunctionDef(f) => {
+                if f.name.as_str() == self.var_name {
+                    self.touched = true;
+                }
                 return;
             }
-            match expr {
-                ast::Expr::Named(named)
-                    if expr_contains_store_name(&named.target, self.var_name) =>
-                {
+            ast::Stmt::ClassDef(c) => {
+                if c.name.as_str() == self.var_name {
                     self.touched = true;
-                    return;
                 }
-                ast::Expr::Call(call)
-                    if matches!(
-                        call.func.as_ref(),
-                        ast::Expr::Attribute(attr)
-                            if attr.attr.as_str() == self.method_name
-                                && matches!(attr.value.as_ref(), ast::Expr::Name(n) if n.id.as_str() == self.var_name)
-                    ) =>
-                {
-                    self.touched = true;
-                    return;
-                }
-                _ => {}
+                return;
             }
-            walk_expr(self, expr);
+            ast::Stmt::Assign(a)
+                if a.targets
+                    .iter()
+                    .any(|t| expr_contains_store_name(t, self.var_name)) =>
+            {
+                self.touched = true;
+                return;
+            }
+            ast::Stmt::AnnAssign(a) if expr_contains_store_name(&a.target, self.var_name) => {
+                self.touched = true;
+                return;
+            }
+            ast::Stmt::AugAssign(a) if expr_contains_store_name(&a.target, self.var_name) => {
+                self.touched = true;
+                return;
+            }
+            ast::Stmt::Delete(d)
+                if d.targets
+                    .iter()
+                    .any(|t| matches!(t, ast::Expr::Name(n) if n.id.as_str() == self.var_name)) =>
+            {
+                self.touched = true;
+                return;
+            }
+            ast::Stmt::For(f) if expr_contains_store_name(&f.target, self.var_name) => {
+                self.touched = true;
+                return;
+            }
+            ast::Stmt::With(w)
+                if w.items.iter().any(|item| {
+                    item.optional_vars
+                        .as_deref()
+                        .is_some_and(|v| expr_contains_store_name(v, self.var_name))
+                }) =>
+            {
+                self.touched = true;
+                return;
+            }
+            ast::Stmt::Try(t)
+                if t.handlers.iter().any(|h| {
+                    let ast::ExceptHandler::ExceptHandler(handler) = h;
+                    handler
+                        .name
+                        .as_ref()
+                        .is_some_and(|n| n.as_str() == self.var_name)
+                }) =>
+            {
+                self.touched = true;
+                return;
+            }
+            ast::Stmt::Import(imp)
+                if imp.names.iter().any(|a| {
+                    a.asname
+                        .as_ref()
+                        .map_or(a.name.as_str().split('.').next().unwrap_or(""), |n| {
+                            n.as_str()
+                        })
+                        == self.var_name
+                }) =>
+            {
+                self.touched = true;
+                return;
+            }
+            ast::Stmt::ImportFrom(imp)
+                if imp.names.iter().any(|a| {
+                    a.asname.as_ref().map_or(a.name.as_str(), |n| n.as_str()) == self.var_name
+                }) =>
+            {
+                self.touched = true;
+                return;
+            }
+            _ => {}
         }
+        walk_stmt(self, stmt);
     }
+
+    fn visit_pattern(&mut self, pattern: &'ast ast::Pattern) {
+        if self.touched {
+            return;
+        }
+        match pattern {
+            ast::Pattern::MatchAs(p)
+                if p.name.as_ref().is_some_and(|n| n.as_str() == self.var_name) =>
+            {
+                self.touched = true;
+                return;
+            }
+            ast::Pattern::MatchStar(p)
+                if p.name.as_ref().is_some_and(|n| n.as_str() == self.var_name) =>
+            {
+                self.touched = true;
+                return;
+            }
+            ast::Pattern::MatchMapping(p)
+                if p.rest().is_some_and(|n| n.as_str() == self.var_name) =>
+            {
+                self.touched = true;
+                return;
+            }
+            _ => {}
+        }
+        walk_pattern(self, pattern);
+    }
+
+    fn visit_expr(&mut self, expr: &'ast ast::Expr) {
+        if self.touched {
+            return;
+        }
+        match expr {
+            ast::Expr::Named(named) if expr_contains_store_name(&named.target, self.var_name) => {
+                self.touched = true;
+                return;
+            }
+            ast::Expr::Call(call)
+                if matches!(
+                    call.func.as_ref(),
+                    ast::Expr::Attribute(attr)
+                        if attr.attr.as_str() == self.method_name
+                            && matches!(attr.value.as_ref(), ast::Expr::Name(n) if n.id.as_str() == self.var_name)
+                ) =>
+            {
+                self.touched = true;
+                return;
+            }
+            _ => {}
+        }
+        walk_expr(self, expr);
+    }
+}
+
+fn stmt_touches_var_or_method(stmt: &ast::Stmt, var_name: &str, method_name: &str) -> bool {
     let mut visitor = TouchVisitor {
         var_name,
         method_name,

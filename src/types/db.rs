@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, anyhow};
@@ -622,7 +624,9 @@ where
             file.sync(db);
             anyhow::bail!("refusing to overwrite externally modified file {canonical_path}");
         }
-        if let Err(err) = fs::write(canonical_path.as_std_path(), current_source_obj.as_str()) {
+        if let Err(err) =
+            write_file_atomically(canonical_path.as_std_path(), current_source_obj.as_str())
+        {
             db.clear_source_override(file);
             file.sync(db);
             return Err(err)
@@ -638,6 +642,75 @@ where
         rolled_back,
         final_source: current_source_obj.as_str().to_string(),
     })
+}
+
+/// Persists `contents` via a same-directory temporary file and atomic `rename`, preserving
+/// existing permissions so a partial or failed write (e.g., `EFBIG` / `ENOSPC`) never truncates
+/// or corrupts the original target file on disk.
+fn write_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target path has no parent directory",
+        )
+    })?;
+    let existing_perms = fs::metadata(path).ok().map(|meta| meta.permissions());
+    let pid = std::process::id();
+
+    let (tmp_path, mut tmp_file) = create_unique_temp_file(parent, pid, &TMP_COUNTER)?;
+
+    let write_result = (|| -> std::io::Result<()> {
+        tmp_file.write_all(contents.as_bytes())?;
+        tmp_file.flush()?;
+        if let Some(perms) = existing_perms {
+            tmp_file.set_permissions(perms)?;
+        }
+        Ok(())
+    })();
+    drop(tmp_file);
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+fn create_unique_temp_file(
+    parent: &Path,
+    pid: u32,
+    counter: &AtomicU64,
+) -> std::io::Result<(PathBuf, fs::File)> {
+    let mut last_err = None;
+    for _ in 0..64 {
+        let seq = counter.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".xpx-fix-tmp-{pid}-{seq}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary file for atomic write",
+        )
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

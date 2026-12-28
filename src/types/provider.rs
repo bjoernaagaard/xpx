@@ -15,6 +15,7 @@ use crate::types::db::XpxDb;
 
 const MAX_TYPE_UNWRAP_DEPTH: usize = 8;
 const MAX_PROBE_TYPE_VISITS: usize = 128;
+const MAX_PROBE_RECURSION_DEPTH: usize = 32;
 
 /// Canonical nominal class fully-qualified name (`module`, `name`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -376,7 +377,8 @@ struct ProbeContext<'a, 'db> {
 
 struct FqnVisitState<'db> {
     remaining_budget: usize,
-    seen: FxHashSet<Type<'db>>,
+    memo: FxHashMap<Type<'db>, TypeUncertainty>,
+    fqns: Vec<NominalClassFqn>,
 }
 
 impl<'db> TyTypeProvider<'db> {
@@ -481,18 +483,24 @@ impl<'db> TyTypeProvider<'db> {
 
     /// Evaluates a type (unwrapping `TypeAlias`/`Recursive`, decomposing `Union` and
     /// `Intersection`) against `target` under sentinel and conflicting-dtype guards, with a
-    /// query-wide visit budget and memoization against shared alias DAG blowups.
-    fn eval_probe_match(&self, ctx: &mut ProbeContext<'_, 'db>, raw_ty: Type<'db>) -> MemberMatch {
+    /// query-wide visit budget, recursion depth bound, and memoization against shared alias DAGs.
+    fn eval_probe_match(
+        &self,
+        ctx: &mut ProbeContext<'_, 'db>,
+        raw_ty: Type<'db>,
+        depth: usize,
+    ) -> MemberMatch {
         if let Some(&cached) = ctx.memo.get(&raw_ty) {
             return cached;
         }
-        if ctx.remaining_budget == 0 {
+        if ctx.remaining_budget == 0 || depth >= MAX_PROBE_RECURSION_DEPTH {
             return MemberMatch::Dynamic;
         }
         ctx.remaining_budget -= 1;
+        // Seed conservatively before recursing so cycles fail closed.
+        ctx.memo.insert(raw_ty, MemberMatch::Dynamic);
 
         let Some(member) = unwrap_alias_and_recursive(self.db, ctx.env, raw_ty) else {
-            ctx.memo.insert(raw_ty, MemberMatch::Dynamic);
             return MemberMatch::Dynamic;
         };
         let result = if is_dynamic_or_unresolved(member) || matches!(member, Type::TypeVar(_)) {
@@ -500,9 +508,9 @@ impl<'db> TyTypeProvider<'db> {
         } else if is_class_object_type(member) {
             MemberMatch::ClassObject
         } else if let Type::Union(union) = member {
-            self.eval_union_match(ctx, union)
+            self.eval_union_match(ctx, union, depth + 1)
         } else if let Type::Intersection(intersection) = member {
-            self.eval_intersection_match(ctx, member, intersection)
+            self.eval_intersection_match(ctx, member, intersection, depth + 1)
         } else if member.is_assignable_to(self.db, ctx.env, ctx.sentinel) {
             // Mandatory gradual-typing sentinel guard: rejects Unknown, Any, `class C(Unresolved)`.
             MemberMatch::Dynamic
@@ -532,6 +540,7 @@ impl<'db> TyTypeProvider<'db> {
         &self,
         ctx: &mut ProbeContext<'_, 'db>,
         union: ty_python_semantic::types::UnionType<'db>,
+        depth: usize,
     ) -> MemberMatch {
         let elements = union.elements(self.db);
         if elements.is_empty() {
@@ -541,7 +550,7 @@ impl<'db> TyTypeProvider<'db> {
         let mut saw_dynamic = false;
         let mut saw_unmatched = false;
         for &elem in elements {
-            match self.eval_probe_match(ctx, elem) {
+            match self.eval_probe_match(ctx, elem, depth) {
                 MemberMatch::Matched => matched_any = true,
                 MemberMatch::Dynamic | MemberMatch::PartialUnion | MemberMatch::Unresolved => {
                     saw_dynamic = true;
@@ -569,6 +578,7 @@ impl<'db> TyTypeProvider<'db> {
         ctx: &mut ProbeContext<'_, 'db>,
         whole: Type<'db>,
         intersection: ty_python_semantic::types::IntersectionType<'db>,
+        depth: usize,
     ) -> MemberMatch {
         // First confirm the whole intersection (including any negative constraints) is assignable
         // to `target`, then require at least one concrete positive member to pass the sentinel- and
@@ -579,7 +589,7 @@ impl<'db> TyTypeProvider<'db> {
         }
         let mut saw_dynamic = false;
         for pos in intersection.iter_positive(self.db) {
-            match self.eval_probe_match(ctx, pos) {
+            match self.eval_probe_match(ctx, pos, depth) {
                 MemberMatch::Matched => return MemberMatch::Matched,
                 MemberMatch::Dynamic | MemberMatch::PartialUnion => saw_dynamic = true,
                 MemberMatch::MixedUnion
@@ -599,76 +609,83 @@ impl<'db> TyTypeProvider<'db> {
         &self,
         env: &ProgramEnvironment<'db>,
         raw_ty: Type<'db>,
-        fqns: &mut Vec<NominalClassFqn>,
         state: &mut FqnVisitState<'db>,
+        depth: usize,
     ) -> TypeUncertainty {
-        if !state.seen.insert(raw_ty) {
-            return TypeUncertainty::None;
+        if let Some(&cached) = state.memo.get(&raw_ty) {
+            return cached;
         }
-        if state.remaining_budget == 0 {
+        if state.remaining_budget == 0 || depth >= MAX_PROBE_RECURSION_DEPTH {
             return TypeUncertainty::Dynamic;
         }
         state.remaining_budget -= 1;
+        // Seed conservatively before recursing so cycles fail closed and repeated dynamic/unresolved
+        // members in a shared alias DAG preserve their actual uncertainty instead of flipping concrete.
+        state.memo.insert(raw_ty, TypeUncertainty::Dynamic);
 
-        let Some(ty) = unwrap_alias_and_recursive(self.db, env, raw_ty) else {
-            return TypeUncertainty::Dynamic;
-        };
-        if is_dynamic_or_unresolved(ty) || matches!(ty, Type::TypeVar(_)) {
-            return if matches!(ty, Type::Dynamic(_) | Type::TypeVar(_)) {
-                TypeUncertainty::Dynamic
-            } else {
-                TypeUncertainty::Unresolved
-            };
-        }
-        if is_class_object_type(ty) {
-            return TypeUncertainty::ClassObjectNotInstance;
-        }
-        if let Type::Union(union) = ty {
-            let mut saw_dynamic = false;
-            let mut saw_concrete = false;
-            for &elem in union.elements(self.db) {
-                let u = self.collect_member_fqns(env, elem, fqns, state);
-                if u == TypeUncertainty::None {
-                    saw_concrete = true;
+        let result = match unwrap_alias_and_recursive(self.db, env, raw_ty) {
+            None => TypeUncertainty::Dynamic,
+            Some(ty) if is_dynamic_or_unresolved(ty) || matches!(ty, Type::TypeVar(_)) => {
+                if matches!(ty, Type::Dynamic(_) | Type::TypeVar(_)) {
+                    TypeUncertainty::Dynamic
                 } else {
-                    saw_dynamic = true;
+                    TypeUncertainty::Unresolved
                 }
             }
-            return if saw_dynamic && saw_concrete {
-                TypeUncertainty::PartialUnion
-            } else if saw_dynamic {
-                TypeUncertainty::Dynamic
-            } else {
-                TypeUncertainty::None
-            };
-        }
-        if let Type::Intersection(intersection) = ty {
-            let mut found = false;
-            let mut saw_dynamic = false;
-            for pos in intersection.iter_positive(self.db) {
-                match self.collect_member_fqns(env, pos, fqns, state) {
-                    TypeUncertainty::None => found = true,
-                    TypeUncertainty::Dynamic | TypeUncertainty::PartialUnion => saw_dynamic = true,
-                    _ => {}
+            Some(ty) if is_class_object_type(ty) => TypeUncertainty::ClassObjectNotInstance,
+            Some(Type::Union(union)) => {
+                let mut saw_dynamic = false;
+                let mut saw_concrete = false;
+                for &elem in union.elements(self.db) {
+                    let u = self.collect_member_fqns(env, elem, state, depth + 1);
+                    if u == TypeUncertainty::None {
+                        saw_concrete = true;
+                    } else {
+                        saw_dynamic = true;
+                    }
+                }
+                if saw_dynamic && saw_concrete {
+                    TypeUncertainty::PartialUnion
+                } else if saw_dynamic {
+                    TypeUncertainty::Dynamic
+                } else {
+                    TypeUncertainty::None
                 }
             }
-            return if found {
-                TypeUncertainty::None
-            } else if saw_dynamic {
-                TypeUncertainty::Dynamic
-            } else {
-                TypeUncertainty::Unresolved
-            };
-        }
+            Some(Type::Intersection(intersection)) => {
+                let mut found = false;
+                let mut saw_dynamic = false;
+                for pos in intersection.iter_positive(self.db) {
+                    match self.collect_member_fqns(env, pos, state, depth + 1) {
+                        TypeUncertainty::None => found = true,
+                        TypeUncertainty::Dynamic | TypeUncertainty::PartialUnion => {
+                            saw_dynamic = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if found {
+                    TypeUncertainty::None
+                } else if saw_dynamic {
+                    TypeUncertainty::Dynamic
+                } else {
+                    TypeUncertainty::Unresolved
+                }
+            }
+            Some(ty) => {
+                if let Some(fqn) = nominal_class_fqn_of_type(self.db, env, ty) {
+                    if !state.fqns.contains(&fqn) {
+                        state.fqns.push(fqn);
+                    }
+                    TypeUncertainty::None
+                } else {
+                    TypeUncertainty::Unresolved
+                }
+            }
+        };
 
-        if let Some(fqn) = nominal_class_fqn_of_type(self.db, env, ty) {
-            if !fqns.contains(&fqn) {
-                fqns.push(fqn);
-            }
-            TypeUncertainty::None
-        } else {
-            TypeUncertainty::Unresolved
-        }
+        state.memo.insert(raw_ty, result);
+        result
     }
 }
 
@@ -726,12 +743,13 @@ impl TypeProvider for TyTypeProvider<'_> {
             conflicts.push(conflict_ty);
         }
 
-        let mut fqns = Vec::new();
         let mut fqn_state = FqnVisitState {
             remaining_budget: MAX_PROBE_TYPE_VISITS,
-            seen: FxHashSet::default(),
+            memo: FxHashMap::default(),
+            fqns: Vec::new(),
         };
-        let _ = self.collect_member_fqns(&env, ty, &mut fqns, &mut fqn_state);
+        let _ = self.collect_member_fqns(&env, ty, &mut fqn_state, 0);
+        let fqns = fqn_state.fqns;
 
         let mut ctx = ProbeContext {
             env: &env,
@@ -742,7 +760,7 @@ impl TypeProvider for TyTypeProvider<'_> {
             remaining_budget: MAX_PROBE_TYPE_VISITS,
             memo: FxHashMap::default(),
         };
-        match self.eval_probe_match(&mut ctx, ty) {
+        match self.eval_probe_match(&mut ctx, ty, 0) {
             MemberMatch::Matched => TypeEvidence::matched_with(fqns, display, None),
             MemberMatch::Dynamic => TypeEvidence::unmatched(
                 TypeUncertainty::Dynamic,
@@ -776,13 +794,13 @@ impl TypeProvider for TyTypeProvider<'_> {
             return (Vec::new(), TypeUncertainty::Unresolved);
         };
         let env = self.db.program_environment();
-        let mut fqns = Vec::new();
         let mut fqn_state = FqnVisitState {
             remaining_budget: MAX_PROBE_TYPE_VISITS,
-            seen: FxHashSet::default(),
+            memo: FxHashMap::default(),
+            fqns: Vec::new(),
         };
-        let uncertainty = self.collect_member_fqns(&env, ty, &mut fqns, &mut fqn_state);
-        (fqns, uncertainty)
+        let uncertainty = self.collect_member_fqns(&env, ty, &mut fqn_state, 0);
+        (fqn_state.fqns, uncertainty)
     }
 
     fn display_detail_fqns(&self, expr: &ast::Expr) -> (Vec<NominalClassFqn>, TypeUncertainty) {
