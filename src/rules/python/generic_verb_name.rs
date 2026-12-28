@@ -1,5 +1,5 @@
-use ruff_python_ast::{Expr, Stmt, helpers::map_callable, token::TokenKind};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_python_ast::{Expr, Stmt, helpers::map_callable};
+use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
@@ -17,7 +17,7 @@ const MESSAGE: &str = "$NAME is only a verb, so a search for $NAME also finds ev
 
 pub fn check(checker: &mut Checker<'_>) {
     let body = checker.module_body();
-    if body.iter().any(imports_hamilton) {
+    if body.iter().any(super::imports_hamilton) {
         return;
     }
     for stmt in body {
@@ -66,16 +66,12 @@ pub fn check(checker: &mut Checker<'_>) {
         {
             continue;
         }
-        let mut range = func.range();
-        if let Some(last) = func.decorator_list.last()
-            && let Some(token) = checker
-                .tokens()
-                .in_range(TextRange::new(last.end(), func.name.start()))
-                .iter()
-                .find(|t| matches!(t.kind(), TokenKind::Def | TokenKind::Async))
-        {
-            range = TextRange::new(token.start(), func.end());
-        }
+        let range = super::definition_range(
+            checker,
+            func.range(),
+            &func.decorator_list,
+            func.name.start(),
+        );
         let message = MESSAGE.replace("$NAME", name);
         checker.report(&RULE, range, message);
     }
@@ -89,13 +85,4 @@ fn exempt(expr: &Expr) -> bool {
         _ => return false,
     };
     matches!(name, "overload" | "fixture" | "singledispatch")
-}
-
-fn imports_hamilton(stmt: &Stmt) -> bool {
-    let hamilton = |s: &str| s == "hamilton" || s.starts_with("hamilton.");
-    match stmt {
-        Stmt::Import(i) => i.names.iter().any(|alias| hamilton(alias.name.as_str())),
-        Stmt::ImportFrom(i) => i.level == 0 && i.module.as_deref().is_some_and(hamilton),
-        _ => false,
-    }
 }

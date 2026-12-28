@@ -580,3 +580,23 @@ fn hasattr_probe() {
         assert!(result.diagnostics[0].fix.is_some());
     }
 }
+
+#[test]
+fn id_without_newtype() {
+    let rule = "id-without-newtype";
+    let before = "def transfer_owner(user_id: str, org_id: str) -> None: ...";
+    let after = "from typing import NewType\n\nUserId = NewType(\"UserId\", str)\nOrgId = NewType(\"OrgId\", str)\n\n\ndef transfer_owner(user_id: UserId, org_id: OrgId) -> None: ...";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    assert_eq!(
+        marked(rule, "@cache\ndef f(id: int, /, *, a_id: str=''): pass"),
+        ["def f(id: int, /, *, a_id: str=''): pass"]
+    );
+    for src in [
+        "import hamilton\ndef f(id:str, x_id:int): ...",
+        "def f(_id:int, x_id:int, valid:str): ...",
+        "def f(id: str, user_id: int|None): ...",
+    ] {
+        assert_eq!(marked(rule, src), [""; 0]);
+    }
+}

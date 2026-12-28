@@ -14,6 +14,7 @@ pub mod fraction_to_float;
 pub mod front_insert_in_loop;
 pub mod generic_verb_name;
 pub mod hasattr_probe;
+pub mod id_without_newtype;
 
 use std::fmt::Write;
 
@@ -42,6 +43,7 @@ pub const RULES: &[&RuleMeta] = &[
     &front_insert_in_loop::RULE,
     &generic_verb_name::RULE,
     &hasattr_probe::RULE,
+    &id_without_newtype::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -74,6 +76,11 @@ pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     match stmt {
+        Stmt::FunctionDef(func) => {
+            if checker.is_rule_enabled(&id_without_newtype::RULE) {
+                id_without_newtype::check(checker, func);
+            }
+        }
         Stmt::For(loop_stmt) if checker.is_rule_enabled(&counting_loop_without_counter::RULE) => {
             counting_loop_without_counter::check(checker, loop_stmt);
         }
@@ -395,4 +402,38 @@ fn test_path(path: &std::path::Path) -> bool {
                     || s.ends_with("_test.py")
                     || s.starts_with("test_") && path.extension().is_some_and(|ext| ext == "py")
             })
+}
+
+fn definition_range(
+    checker: &Checker<'_>,
+    range: TextRange,
+    decorators: &[ruff_python_ast::Decorator],
+    name_start: ruff_text_size::TextSize,
+) -> TextRange {
+    use ruff_python_ast::token::TokenKind;
+    if let Some(last) = decorators.last()
+        && let Some(token) = checker
+            .tokens()
+            .in_range(TextRange::new(last.end(), name_start))
+            .iter()
+            .find(|t| {
+                matches!(
+                    t.kind(),
+                    TokenKind::Def | TokenKind::Async | TokenKind::Class
+                )
+            })
+    {
+        TextRange::new(token.start(), range.end())
+    } else {
+        range
+    }
+}
+
+fn imports_hamilton(stmt: &Stmt) -> bool {
+    let hamilton = |s: &str| s == "hamilton" || s.starts_with("hamilton.");
+    match stmt {
+        Stmt::Import(i) => i.names.iter().any(|alias| hamilton(alias.name.as_str())),
+        Stmt::ImportFrom(i) => i.level == 0 && i.module.as_deref().is_some_and(hamilton),
+        _ => false,
+    }
 }
