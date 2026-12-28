@@ -3418,3 +3418,54 @@ fn inline_column_list_gives_each_list_its_own_name() {
         )
     );
 }
+
+#[test]
+fn inplace_on_column() {
+    let rule = "inplace-on-column";
+    for (before, after) in [
+        (
+            r#"df["load"].fillna(0, inplace=True)"#,
+            r#"df["load"] = df["load"].fillna(0)"#,
+        ),
+        (
+            r#"df.loc[:, "a"].clip(0, 10, inplace=True)"#,
+            r#"df.loc[:, "a"] = df.loc[:, "a"].clip(0, 10)"#,
+        ),
+        (
+            "df[column].replace(inplace=True, to_replace={1: 2})",
+            "df[column] = df[column].replace(to_replace={1: 2})",
+        ),
+        (
+            r#"df[["a", "b"]].ffill(inplace=True)"#,
+            r#"df[["a", "b"]] = df[["a", "b"]].ffill()"#,
+        ),
+        (
+            r#"df.loc[df["a"] > 0, "b"].fillna(0, inplace=True)"#,
+            r#"df.loc[df["a"] > 0, "b"] = df.loc[df["a"] > 0, "b"].fillna(0)"#,
+        ),
+        (
+            "(\n    df[\"a\"]\n    .fillna(\n        0,\n        inplace=True,\n    )  # nothing sold\n)",
+            "df[\"a\"] = (\n    df[\"a\"]\n    .fillna(\n        0,\n    )  # nothing sold\n)",
+        ),
+    ] {
+        assert_fix(rule, before, after, "changes a copy under copy-on-write");
+    }
+    for line in [
+        r#"load()["a"].fillna(0, inplace=True)"#,
+        r#"df[next(names), "a"].fillna(0, inplace=True)"#,
+        "df[\"a\"].fillna(\n    0,  # nothing sold\n    inplace=True)",
+        "(df\n    [\"a\"].fillna(0, inplace=True))",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"df.fillna({"a": 0}, inplace=True)"#,
+        r#"df["a"].fillna(0, inplace=False)"#,
+        r#"df["a"].fillna(0)"#,
+        r#"x = df["a"].fillna(0, inplace=True)"#,
+        "frames[0].dropna(inplace=True)",
+        "frames = {}\nframes[\"a\"].dropna(inplace=True)",
+    ] {
+        assert_clean(rule, line);
+    }
+}
