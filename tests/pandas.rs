@@ -1689,3 +1689,43 @@ fn date_range_slice() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn date_range_then_localize() {
+    let rule = "date-range-then-localize";
+    for (before, after) in [
+        (
+            r#"hours = pd.date_range("2024-10-26", "2024-10-28", freq="h").tz_localize("Europe/Copenhagen")"#,
+            r#"hours = pd.date_range("2024-10-26", "2024-10-28", freq="h", tz="Europe/Copenhagen")"#,
+        ),
+        (
+            "(pd.date_range(start, periods=4)).tz_localize(zones[0])",
+            "(pd.date_range(start, periods=4, tz=zones[0]))",
+        ),
+        (
+            "x = (\n    pd.date_range(start, end)\n    .tz_localize(zone)\n)",
+            "x = (\n    pd.date_range(start, end, tz=zone)\n)",
+        ),
+    ] {
+        assert_fix(
+            rule,
+            before,
+            after,
+            "tz_localize raises. Write pd.date_range(",
+        );
+    }
+    assert_manual(rule, "pd.date_range(start, **options).tz_localize(zone)");
+    assert_manual(rule, "pd.date_range(start, end).tz_localize(zone := 'UTC')");
+    for line in [
+        "pd.date_range(start, end).tz_localize(None)",
+        "pd.date_range(start, end).tz_localize(tz='UTC')",
+        "pd.date_range(start, end).tz_localize('UTC', ambiguous='NaT')",
+        "pd.date_range(start, end, tz='UTC').tz_localize(zone)",
+        "pd.date_range(start, end, None, 'h', 'UTC').tz_localize(zone)",
+        "pd.date_range(start, end,).tz_localize(zone)",
+        "pd.date_range(start, end).tz_localize(\n    zone  # local\n)",
+        "index.tz_localize(zone)",
+    ] {
+        assert_clean(rule, line);
+    }
+}

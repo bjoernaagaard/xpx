@@ -31,6 +31,7 @@ pub mod copy_in_chain;
 pub mod csv_round_trip;
 pub mod date_part_key;
 pub mod date_range_slice;
+pub mod date_range_then_localize;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{any_over_body, any_over_expr, map_subscript};
@@ -85,6 +86,7 @@ pub const RULES: &[&RuleMeta] = &[
     &csv_round_trip::RULE,
     &date_part_key::RULE,
     &date_range_slice::RULE,
+    &date_range_then_localize::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
     "pandas/column-loop",
@@ -171,7 +173,10 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "rename" | "reset_index" | "set_index" | "fillna" | "drop" => {
             copy_in_chain::check(checker, call);
         }
-        "tz_localize" => convert_then_drop_zone::check(checker, call),
+        "tz_localize" => {
+            convert_then_drop_zone::check(checker, call);
+            date_range_then_localize::check(checker, call);
+        }
         "groupby" => date_part_key::check(checker, call),
         "to_csv" => csv_round_trip::check(checker, call),
         "to_numpy" => astype_then_to_numpy::check(checker, call),
