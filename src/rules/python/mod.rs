@@ -11,6 +11,7 @@ pub mod elapsed_without_perf_counter;
 pub mod error_message_prefix;
 pub mod fallback_on_exception;
 pub mod fraction_to_float;
+pub mod front_insert_in_loop;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use std::fmt::Write;
@@ -35,6 +36,7 @@ pub const RULES: &[&RuleMeta] = &[
     &error_message_prefix::RULE,
     &fallback_on_exception::RULE,
     &fraction_to_float::RULE,
+    &front_insert_in_loop::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -125,6 +127,12 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 && checker.is_rule_enabled(&deprecated_without_decorator::RULE) =>
         {
             deprecated_without_decorator::check(checker, call);
+        }
+        Expr::Attribute(a)
+            if a.attr.as_str() == "insert"
+                && checker.is_rule_enabled(&front_insert_in_loop::RULE) =>
+        {
+            front_insert_in_loop::check(checker, call, a);
         }
         _ => {}
     }

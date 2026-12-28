@@ -455,3 +455,43 @@ fn fraction_to_float() {
     );
     assert!(result.diagnostics[0].fix.is_none());
 }
+
+#[test]
+fn front_insert_in_loop() {
+    let rule = "front-insert-in-loop";
+    let before = "def newest_first(events: list[Event]) -> list[Event]:
+    found: list[Event] = []
+    for event in events:
+        found.insert(0, event)
+    return found";
+    let after = "def newest_first(events: list[Event]) -> list[Event]:
+    found: list[Event] = []
+    for event in events:
+        found.append(event)
+    found.reverse()
+    return found";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    assert_eq!(fixed(rule, before), after);
+    assert_eq!(
+        fixed(
+            rule,
+            "items=list()\nwhile more():\n    items.insert(0, next_item())  # keep"
+        ),
+        "items=list()\nwhile more():\n    items.append(next_item())  # keep\nitems.reverse()"
+    );
+    assert_eq!(
+        marked(
+            rule,
+            "xs=[]\nwhile xs.insert(0,x): pass\nxs.insert(0,x)\nfor i in items:\n    xs.insert(1,i)"
+        ),
+        [""; 0]
+    );
+    let result = xpx::check_source(
+        "xs=[]\nfor i in items:\n    xs.insert(0,i)\n    print(xs)",
+        Path::new("example.py"),
+        &rules(rule),
+    );
+    assert_eq!(result.diagnostics.len(), 1);
+    assert!(result.diagnostics[0].fix.is_none());
+}
