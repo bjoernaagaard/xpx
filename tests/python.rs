@@ -555,3 +555,28 @@ fn preserve_loop_comments_and_names_used_outside_comprehensions() {
     assert_eq!(result.diagnostics.len(), 1);
     assert!(result.diagnostics[0].fix.is_none());
 }
+
+#[test]
+fn hasattr_probe() {
+    let rule = "hasattr-probe";
+    let before = r#"def read_stat(result: object) -> float:
+    return result.tstats if hasattr(result, "tstats") else result.tvalues"#;
+    let after = "def read_stat(result: StatResult) -> float:
+    return result.tstats";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    assert!(fixed(rule, before).ends_with("return result.tstats"));
+    assert_eq!(
+        marked(rule, "hasattr(x, name)\nx.a if hasattr(x,'b') else x.b"),
+        ["hasattr(x,'b')"]
+    );
+    for path in ["tests/mod.py", "test_demo.py", "a/b_test.py", "conftest.py"] {
+        let result = xpx::check_source(
+            "hasattr(x,'a')\nx.a if hasattr(x,'a') else x.b",
+            Path::new(path),
+            &rules(rule),
+        );
+        assert_eq!(result.diagnostics.len(), 1);
+        assert!(result.diagnostics[0].fix.is_some());
+    }
+}

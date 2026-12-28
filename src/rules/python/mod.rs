@@ -13,6 +13,7 @@ pub mod fallback_on_exception;
 pub mod fraction_to_float;
 pub mod front_insert_in_loop;
 pub mod generic_verb_name;
+pub mod hasattr_probe;
 
 use std::fmt::Write;
 
@@ -40,6 +41,7 @@ pub const RULES: &[&RuleMeta] = &[
     &fraction_to_float::RULE,
     &front_insert_in_loop::RULE,
     &generic_verb_name::RULE,
+    &hasattr_probe::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -123,6 +125,9 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     match call.func.as_ref() {
+        Expr::Name(n) if n.id == "hasattr" && checker.is_rule_enabled(&hasattr_probe::RULE) => {
+            hasattr_probe::check(checker, call);
+        }
         Expr::Name(n)
             if n.id == "warn" && checker.is_rule_enabled(&deprecated_without_decorator::RULE) =>
         {
@@ -378,4 +383,16 @@ fn assignment(stmt: &Stmt) -> Option<(&str, &Expr)> {
 
 fn integer(expr: &Expr, expected: u8) -> bool {
     matches!(expr,Expr::NumberLiteral(n) if matches!(&n.value,ruff_python_ast::Number::Int(i) if i.as_u8()==Some(expected)))
+}
+
+fn test_path(path: &std::path::Path) -> bool {
+    path.components().any(|c| c.as_os_str() == "tests")
+        || path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|s| {
+                s == "conftest.py"
+                    || s.ends_with("_test.py")
+                    || s.starts_with("test_") && path.extension().is_some_and(|ext| ext == "py")
+            })
 }
