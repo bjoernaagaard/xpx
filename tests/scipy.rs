@@ -1815,3 +1815,36 @@ def intentional(sparray):
         assert!(hit.message.contains(name));
     }
 }
+
+#[test]
+fn special_complements_preserve_signs_and_grouping() {
+    let imports = "from scipy import special\nfrom scipy.special import erf, erfc, expit";
+    for (before, after) in [
+        (
+            "cdf = 0.5 * (1 + special.erf(x / np.sqrt(2)))",
+            "cdf = 0.5 * special.erfc(-x / np.sqrt(2))",
+        ),
+        ("special.erf((x + y)) + 1.0", "special.erfc(-(x + y))"),
+        ("1 - special.gammaincc(a, x)", "special.gammainc(a, x)"),
+        ("1. - special.betainc(a, b, x)", "special.betaincc(a, b, x)"),
+        ("1 - expit(x * 10)", "expit(-x * 10)"),
+        ("1.0 - erfc(x)", "erf(x)"),
+        ("1 - special.ndtr((x - 1))", "special.ndtr(-(x - 1))"),
+    ] {
+        scipy_rewrite("special-complement", imports, before, after);
+    }
+    let source = "
+from scipy import special
+from scipy.special import erf
+1 - erf(x)
+1 + erf(x)
+1 + special.erf(x - 1)
+1 - special.ndtr(x - 1)
+1 - special.expit(x, out=y)
+1 - special.erf(x # retain
+)
+";
+    let hits = scipy_rule("special-complement", source);
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].fix.is_none());
+}

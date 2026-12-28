@@ -32,6 +32,7 @@ mod row_wise_spearman;
 mod solve_in_loop;
 mod sparse_inv_then_multiply;
 mod sparse_matrix_api;
+mod special_complement;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
@@ -75,6 +76,7 @@ pub const RULES: &[&RuleMeta] = &[
     &solve_in_loop::RULE,
     &sparse_inv_then_multiply::RULE,
     &sparse_matrix_api::RULE,
+    &special_complement::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -113,6 +115,15 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         && checker.is_rule_enabled(&sparse_inv_then_multiply::RULE)
     {
         sparse_inv_then_multiply::check(checker, expr);
+    }
+    if let Expr::BinOp(bin) = expr
+        && matches!(
+            bin.op,
+            ruff_python_ast::Operator::Add | ruff_python_ast::Operator::Sub
+        )
+        && checker.is_rule_enabled(&special_complement::RULE)
+    {
+        special_complement::check(checker, bin);
     }
     if let Expr::BinOp(bin) = expr
         && matches!(
