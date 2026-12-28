@@ -81,21 +81,41 @@ def run(estimator, x_tr, y_tr, x_te, y_te):
 "#;
     assert_lines(rule, cross_binding, &[5]);
 
-    // Two independent ACI constructors in one function: the first chain's self-update +
-    // adaptation reports on its own `predict`, while the unadapted second chain stays silent.
+    // Two independent ACI constructors in one function (intentional divergence vs xpd 12.4.0):
+    // adaptation before `model = model.fit(...)` still reports on chain 1's post-fit `predict`,
+    // while the unadapted second constructor chain stays silent.
     let two_ctors = r#"from mapie.regression import TimeSeriesRegressor
 
 def run(estimator, x, y):
     model = TimeSeriesRegressor(estimator, method="aci")
-    model = model.fit(x, y)
     model.adapt_conformal_inference(x, y, gamma=0.05)
+    model = model.fit(x, y)
     model.predict(x)
     model = TimeSeriesRegressor(estimator, method="aci")
     model.predict(x)
 "#;
     assert_lines(rule, two_ctors, &[7]);
 
-    // Negative: chained outer adaptation must not leak into a nested function scope.
+    // Positive: `.set_params(random_state=7)` preserves `method="aci"`, and an earlier
+    // `.set_params(method="enbpi")` chain does not suppress a later independent ACI chain.
+    let safe_set_params = r#"from mapie.regression import TimeSeriesRegressor
+
+def keep_method(estimator, x, y):
+    model = TimeSeriesRegressor(estimator, method="aci").set_params(random_state=7)
+    model.adapt_conformal_inference(x, y, gamma=0.05)
+    model.predict(x)
+
+def independent_after_enbpi(estimator, x, y):
+    model = TimeSeriesRegressor(estimator, method="aci").set_params(method="enbpi")
+    model.predict(x)
+    model = TimeSeriesRegressor(estimator, method="aci")
+    model = model.adapt_conformal_inference(x, y, gamma=0.05)
+    model.predict(x)
+"#;
+    assert_lines(rule, safe_set_params, &[6, 13]);
+
+    // Negative (intentional divergence vs xpd 12.4.0): chained outer adaptation must not leak
+    // into a nested function scope.
     let nested_scope = r#"from mapie.regression import TimeSeriesRegressor
 
 reg = TimeSeriesRegressor(estimator, method="aci")
@@ -106,7 +126,8 @@ def inner(x):
 "#;
     assert_lines(rule, nested_scope, &[]);
 
-    // Negative: `set_params` (either in constructor chain or self-update) could change `method`.
+    // Negative (intentional divergence vs xpd 12.4.0): `set_params(method=...)` (either in
+    // constructor chain or self-update) invalidates `method="aci"` for that chain.
     let set_params_src = r#"from mapie.regression import TimeSeriesRegressor
 
 def via_update(estimator, x, y):
