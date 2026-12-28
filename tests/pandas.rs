@@ -6141,3 +6141,31 @@ fn stack_dropna() {
         .collect();
     assert_eq!(severities, [Severity::Error, Severity::Warning]);
 }
+
+#[test]
+fn stack_then_reset_index() {
+    let rule = "stack-then-reset-index";
+    for (line, melt) in [
+        (
+            r#"long = df.set_index("id").stack().reset_index()"#,
+            r#"as in df.melt(id_vars="id", var_name="year", value_name="sales"),"#,
+        ),
+        (
+            r#"df[cols].set_index(keys=["a", "b"]).stack(future_stack=True).reset_index(name="v")"#,
+            r#"as in df[cols].melt(id_vars=["a", "b"], var_name="year", value_name="sales"),"#,
+        ),
+    ] {
+        assert_manual(rule, line);
+        let message = &check(rule, &format!("{IMPORTS}{line}\n"))[0].message;
+        assert!(message.contains(melt), "{message}");
+    }
+    for line in [
+        r#"df.set_index("id").stack()"#,
+        r#"df.set_index("id")[years].stack().reset_index()"#,
+        r#"df.set_index("id", drop=False).stack().reset_index()"#,
+        r#"df.set_index("id").unstack().reset_index()"#,
+        "df.stack().reset_index()",
+    ] {
+        assert_clean(rule, line);
+    }
+}

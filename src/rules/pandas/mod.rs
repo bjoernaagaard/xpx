@@ -107,6 +107,7 @@ pub mod set_index_then_resample;
 pub mod silent_dtype_coercion;
 pub mod sort_then_head;
 pub mod stack_dropna;
+pub mod stack_then_reset_index;
 
 use std::path::{Component, Path};
 
@@ -242,6 +243,7 @@ pub const RULES: &[&RuleMeta] = &[
     &silent_dtype_coercion::RULE,
     &sort_then_head::RULE,
     &stack_dropna::RULE,
+    &stack_then_reset_index::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -473,6 +475,7 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str)
         "reset_index" => {
             copy_in_chain::check(checker, call);
             groupby_then_reset_index::check(checker, call);
+            stack_then_reset_index::check(checker, call);
         }
         "rename" => {
             copy_in_chain::check(checker, call);
