@@ -1,5 +1,6 @@
 mod deprecated_argument;
 mod deprecated_in_scipy;
+mod distance_per_pair;
 mod numpy_reexports;
 mod private_modules;
 mod removed_in_scipy;
@@ -18,6 +19,7 @@ use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
     &deprecated_argument::RULE,
+    &distance_per_pair::RULE,
     &deprecated_in_scipy::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
@@ -43,6 +45,9 @@ pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&distance_per_pair::RULE) {
+        distance_per_pair::check(checker, call);
+    }
     if checker.is_rule_enabled(&deprecated_argument::RULE) {
         deprecated_argument::check(checker, call);
     }
@@ -173,4 +178,10 @@ fn numpy_namespace(
 fn plain_string(expr: &Expr, expected: &str) -> bool {
     matches!(expr, Expr::StringLiteral(s) if s.range().len().to_usize() == expected.len() + 2
         && s.value.to_str() == expected)
+}
+fn module_member(checker: &Checker<'_>, expr: &Expr, module: &str, member: &str) -> bool {
+    checker
+        .semantic()
+        .matches_qualified_name(expr, &[module, member])
+        && checker.resolves_unambiguously_to_module(expr, module)
 }

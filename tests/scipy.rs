@@ -898,3 +898,26 @@ linalg.qr(a, lwork=n)
     );
     assert_eq!(apply_fixes(source, &diagnostics, true).1, 3);
 }
+
+#[test]
+fn distance_per_pair_rewrites_only_rectangular_comprehensions() {
+    let source = "import numpy as np
+from scipy.spatial import distance
+D = np.array([[distance.euclidean(a, b) for b in Y] for a in X])
+filtered = np.array([[distance.euclidean(a, b) for b in Y if b] for a in X])
+dependent = np.array([[distance.euclidean(a, b) for b in a] for a in X])
+distance.euclidean(a, b)
+";
+    let diagnostics = scipy_rule("distance-per-pair", source);
+    assert_eq!(diagnostics.len(), 3);
+    assert_eq!(
+        apply_fixes(source, &diagnostics, true),
+        (
+            source.replace(
+                "np.array([[distance.euclidean(a, b) for b in Y] for a in X])",
+                "distance.cdist(X, Y, \"euclidean\")"
+            ),
+            1
+        )
+    );
+}
