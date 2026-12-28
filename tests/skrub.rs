@@ -98,3 +98,22 @@ MinHashEncoder(n_components=3, minmax_hash=flag)
         &fixed,
     );
 }
+
+#[test]
+fn string_encoder_hashing_vocabulary() {
+    let source = r#"from skrub import StringEncoder
+enc = StringEncoder(vectorizer="hashing", vocabulary=["abc", "def"])
+StringEncoder(vocabulary=words, vectorizer='hashing')
+StringEncoder(vectorizer="hashing", vocabulary=None)
+StringEncoder(vectorizer=method, vocabulary=words)
+"#;
+    let fixed = source
+        .replace("\"hashing\", vocabulary=[", "\"tfidf\", vocabulary=[")
+        .replace("'hashing'", "\"tfidf\"");
+    check(
+        "skrub/string-encoder-hashing-vocabulary",
+        source,
+        &[2, 3],
+        &fixed,
+    );
+}

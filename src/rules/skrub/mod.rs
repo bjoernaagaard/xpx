@@ -2,6 +2,7 @@ pub mod choose_log_nonpositive_low;
 pub mod joiner_conflicting_keys;
 pub mod minhash_murmur_with_minmax;
 pub mod minhash_odd_components_minmax;
+pub mod string_encoder_hashing_vocabulary;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -13,6 +14,7 @@ pub const RULES: &[&RuleMeta] = &[
     &joiner_conflicting_keys::RULE,
     &minhash_murmur_with_minmax::RULE,
     &minhash_odd_components_minmax::RULE,
+    &string_encoder_hashing_vocabulary::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -31,6 +33,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     };
     match name {
+        "StringEncoder" => string_encoder_hashing_vocabulary::check(checker, call),
         "MinHashEncoder" if is_true(call, "minmax_hash") => {
             minhash_murmur_with_minmax::check(checker, call);
             minhash_odd_components_minmax::check(checker, call);
