@@ -1017,3 +1017,22 @@ x.copy().astype(int,copy=False)"
         .is_empty()
     );
 }
+
+#[test]
+fn nonuniform_central_difference() {
+    let rule = "nonuniform-central-difference";
+    let ds = check(
+        rule,
+        "import numpy as np
+def slopes(v,grid):
+    step = np.diff(v, axis=1) / np.diff(grid)
+    central = (h_left * right + h_right * left) / (h_left + h_right)
+    return (a*x + b*y)/(b+a)
+def blend(): return (a*x + b*y)/(a+b)
+def other(np):
+    np.diff(x)
+    return (a*x + b*y)/(a+b)",
+    );
+    assert_eq!(ds.len(), 1);
+    assert!(ds[0].fix.is_none());
+}

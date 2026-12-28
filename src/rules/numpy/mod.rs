@@ -35,6 +35,7 @@ pub mod mask_per_label;
 pub mod mergesort_kind;
 pub mod nan_to_int;
 pub mod needless_copy;
+pub mod nonuniform_central_difference;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -83,6 +84,7 @@ pub const RULES: &[&RuleMeta] = &[
     &mergesort_kind::RULE,
     &nan_to_int::RULE,
     &needless_copy::RULE,
+    &nonuniform_central_difference::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -195,6 +197,12 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         && checker.is_rule_enabled(&mask_per_label::RULE)
     {
         mask_per_label::check(checker, expr);
+    }
+    if let Expr::BinOp(div) = expr
+        && div.op == ruff_python_ast::Operator::Div
+        && checker.is_rule_enabled(&nonuniform_central_difference::RULE)
+    {
+        nonuniform_central_difference::check(checker, div);
     }
 }
 
