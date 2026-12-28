@@ -135,3 +135,39 @@ ale.plot("wind", centering=False)
     ));
     assert!(check("feature-effect-uncentered-plot", &fixed).is_empty());
 }
+
+#[test]
+fn find_regions_feature_conflict_covers_both_and_neither_variants() {
+    let source = r#"from effector import ALE
+
+ale = ALE(X_val, model.predict)
+a = ale.find_regions("wind", features="heterogeneous")
+b = ale.find_regions(feature="wind", features="heterogeneous")
+c = ale.find_regions()
+d = ale.find_regions(feature=None)
+e = ale.find_regions(feature=None, features=None)
+f = ale.find_regions(None)
+
+# Negative cases
+ok1 = ale.find_regions("wind")
+ok2 = ale.find_regions(0)
+ok3 = ale.find_regions(feature="wind")
+ok4 = ale.find_regions(feature="wind", features=None)
+ok5 = ale.find_regions(features="heterogeneous")
+ok6 = ale.find_regions(feature=None, features=["wind", "solar"])
+ok7 = ale.find_regions(None, features="heterogeneous")
+ok8 = ale.find_regions(*region_args)
+ok9 = ale.find_regions(**region_kwargs)
+"#;
+    let diags = check("find-regions-feature-conflict", source);
+    assert_eq!(diags.len(), 6);
+    assert!(diags[0].fix.is_some());
+    assert!(diags[1].fix.is_some());
+    assert!(diags[2..].iter().all(|d| d.fix.is_none()));
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 2);
+    assert!(fixed.contains(r#"a = ale.find_regions(None, features="heterogeneous")"#));
+    assert!(fixed.contains(r#"b = ale.find_regions(features="heterogeneous")"#));
+    assert_eq!(check("find-regions-feature-conflict", &fixed).len(), 4);
+}

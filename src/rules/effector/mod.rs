@@ -2,6 +2,7 @@ pub mod ale_non_fixed_binning;
 pub mod deprecated_get_feature_types;
 pub mod deprecated_greedy_binning;
 pub mod feature_effect_uncentered_plot;
+pub mod find_regions_feature_conflict;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -13,6 +14,7 @@ pub const RULES: &[&RuleMeta] = &[
     &deprecated_get_feature_types::RULE,
     &deprecated_greedy_binning::RULE,
     &feature_effect_uncentered_plot::RULE,
+    &find_regions_feature_conflict::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -33,6 +35,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         match attr.attr.as_str() {
             "fit" => ale_non_fixed_binning::check(checker, call, attr),
             "plot" => feature_effect_uncentered_plot::check(checker, call, attr),
+            "find_regions" => find_regions_feature_conflict::check(checker, call),
             _ => {}
         }
     }
