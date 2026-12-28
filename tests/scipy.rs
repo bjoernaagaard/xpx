@@ -2140,3 +2140,71 @@ def build():
         );
     }
 }
+
+#[test]
+fn audit7b_scipy_regressions() {
+    // P0 #1: Variable dict keys are not matched as literal minimize option names.
+    let var_key = "from scipy.optimize import minimize\ntol = 'maxiter'\nminimize(f, x0, method='BFGS', options={tol: 200})\nminimize(f, x0, method='trust-constr', options={scale: val})\n";
+    assert!(scipy_rule("minimize-unknown-option", var_key).is_empty());
+
+    // P0 #2: Empty CSR write inside a class nested inside a function is still detected.
+    let nested_class = "from scipy import sparse\ndef make():\n    class Builder:\n        m = sparse.csr_matrix((10, 10))\n        m[0, 1] = 2.0\n    return Builder\n";
+    assert_eq!(scipy_rule("empty-csr-write", nested_class).len(), 1);
+
+    // P1 #1: member_import does not reuse TYPE_CHECKING or late-bound imports in class scope.
+    let type_checking = "from typing import TYPE_CHECKING\nimport numpy as np\nimport scipy\nif TYPE_CHECKING:\n    from scipy.linalg import issymmetric\ndef f(A):\n    return np.array_equal(A, A.T)\n";
+    let hits = scipy_rule("exact-symmetry-check", type_checking);
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].fix.is_none());
+
+    let late_in_class = "import numpy as np\nimport scipy\nclass C:\n    ok = np.array_equal(A, A.T)\nfrom scipy.linalg import issymmetric\n";
+    let hits = scipy_rule("exact-symmetry-check", late_in_class);
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].fix.is_none());
+
+    // P1 #2: Multiline parenthesized receiver preserves parentheses on rewrite.
+    let ml_interp = "import scipy.interpolate\nf = (scipy\n .interpolate).interp1d(x, y)\n";
+    let hits = scipy_rule("legacy-interpolate", ml_interp);
+    assert_eq!(hits.len(), 1);
+    let fixed_ml = apply_fixes(ml_interp, &hits, true).0;
+    assert!(
+        fixed_ml.contains("(scipy\n .interpolate).make_interp_spline(x, y, k=1, axis=-1)"),
+        "{fixed_ml}"
+    );
+    assert!(
+        xpx::check_source(
+            &fixed_ml,
+            Path::new("t.py"),
+            &RuleSet::from_selectors(&["scipy/legacy-interpolate".into()], &[]).unwrap()
+        )
+        .syntax_error
+        .is_none()
+    );
+
+    // P1 #3: Yield expression in comprehension iterable or PDF argument stays parenthesized.
+    let yield_pdf = "import numpy as np\nimport scipy\ndef g():\n    return np.exp(-0.5 * (yield z) ** 2) / np.sqrt(2 * np.pi)\n";
+    let hits = scipy_rule("hand-written-normal-pdf", yield_pdf);
+    assert_eq!(hits.len(), 1);
+    let fixed_pdf = apply_fixes(yield_pdf, &hits, true).0;
+    assert!(fixed_pdf.contains("norm.pdf((yield z))"), "{fixed_pdf}");
+
+    let yield_comp = "import numpy as np\nfrom scipy import stats\ndef g():\n    return np.array([stats.norm.cdf(v) for v in (yield x)])\n";
+    let hits = scipy_rule("per-value-scipy-call", yield_comp);
+    assert_eq!(hits.len(), 1);
+    let fixed_comp = apply_fixes(yield_comp, &hits, true).0;
+    assert!(
+        fixed_comp.contains("stats.norm.cdf(np.asarray((yield x)))"),
+        "{fixed_comp}"
+    );
+
+    // P1 #4: Parenthesized expression directly after keyword preserves token boundary.
+    let glued =
+        "from scipy import optimize\ndef g(f, x0):\n    return(optimize.leastsq(f, x0))[0]\n";
+    let hits = scipy_rule("legacy-optimize", glued);
+    assert_eq!(hits.len(), 1);
+    let fixed_glued = apply_fixes(glued, &hits, true).0;
+    assert!(
+        fixed_glued.contains("return optimize.least_squares(f, x0).x"),
+        "{fixed_glued}"
+    );
+}

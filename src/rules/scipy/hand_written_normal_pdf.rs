@@ -46,7 +46,7 @@ pub fn check(checker: &mut Checker<'_>, division: &ExprBinOp) {
             division,
             "scipy.stats",
             "norm",
-            format!("norm.pdf({})", checker.slice(value)),
+            format!("norm.pdf({})", super::call_arg_slice(checker, value)),
         )
     } else {
         None

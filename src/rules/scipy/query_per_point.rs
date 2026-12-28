@@ -132,10 +132,14 @@ fn array_query(
     let mut replacement = checker.slice(sub).to_owned();
     replacement.replace_range(
         (arg.start() - sub.start()).to_usize()..(arg.end() - sub.start()).to_usize(),
-        checker.slice(iter),
+        &super::call_arg_slice(checker, iter),
     );
     Some((
         array.range(),
-        Some(super::replace_expression(array.range(), replacement)),
+        Some(super::replace_expression(
+            checker,
+            array.range(),
+            replacement,
+        )),
     ))
 }

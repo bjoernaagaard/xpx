@@ -1,4 +1,4 @@
-use ruff_diagnostics::{Edit, Fix};
+use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::{Ranged, TextRange};
 use std::fmt::Write;
@@ -135,7 +135,7 @@ fn rewrite(
     }
     out.push_str(").x");
     Some(Fix::unsafe_edits(
-        Edit::range_replacement(out, span),
+        super::call_edit(checker, span, out),
         import,
     ))
 }

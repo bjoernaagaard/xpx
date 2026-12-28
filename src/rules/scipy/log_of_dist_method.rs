@@ -30,7 +30,7 @@ pub fn check(checker: &mut Checker<'_>, log: &ExprCall, inner: &ExprCall) {
         format!(
             "Taking the log of {method} can lose precision in the tails. Use log{method} directly."
         ),
-        super::replace_expression(log.range(), replacement),
+        super::replace_expression(checker, log.range(), replacement),
     );
 }
 

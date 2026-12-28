@@ -147,7 +147,7 @@ fn rewrite<'a>(checker: &Checker<'a>, call: &'a ExprCall, member: &str) -> Optio
         _ => spline_method(checker, call, member)?,
     };
     Some(Fix::unsafe_edits(
-        Edit::range_replacement(replacement, call.range()),
+        super::call_edit(checker, call.range(), replacement),
         import,
     ))
 }

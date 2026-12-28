@@ -309,6 +309,26 @@ fn numpy_namespace(
     module_namespace(checker, offset, "numpy", "np")
 }
 
+fn is_unconditional_in_scope(
+    checker: &Checker<'_>,
+    scope: ruff_python_semantic::ScopeId,
+    stmt: &Stmt,
+) -> bool {
+    match &checker.semantic().scopes[scope].kind {
+        ruff_python_semantic::ScopeKind::Module => checker
+            .module_body()
+            .iter()
+            .any(|s| s.range() == stmt.range()),
+        ruff_python_semantic::ScopeKind::Function(f) => {
+            f.body.iter().any(|s| s.range() == stmt.range())
+        }
+        ruff_python_semantic::ScopeKind::Class(c) => {
+            c.body.iter().any(|s| s.range() == stmt.range())
+        }
+        _ => false,
+    }
+}
+
 fn module_namespace(
     checker: &Checker<'_>,
     offset: TextSize,
@@ -322,20 +342,6 @@ fn module_namespace(
     {
         return None;
     }
-    let is_unconditional_in_scope =
-        |scope: ruff_python_semantic::ScopeId, stmt: &Stmt| match &semantic.scopes[scope].kind {
-            ruff_python_semantic::ScopeKind::Module => checker
-                .module_body()
-                .iter()
-                .any(|s| s.range() == stmt.range()),
-            ruff_python_semantic::ScopeKind::Function(f) => {
-                f.body.iter().any(|s| s.range() == stmt.range())
-            }
-            ruff_python_semantic::ScopeKind::Class(c) => {
-                c.body.iter().any(|s| s.range() == stmt.range())
-            }
-            _ => false,
-        };
     let in_class_body = matches!(
         semantic.current_scope().kind,
         ruff_python_semantic::ScopeKind::Class(_)
@@ -353,7 +359,7 @@ fn module_namespace(
                 && !runs_later(binding.start())
                 && binding
                     .statement(semantic)
-                    .is_some_and(|stmt| is_unconditional_in_scope(scope, stmt))
+                    .is_some_and(|stmt| is_unconditional_in_scope(checker, scope, stmt))
                 && binding
                     .as_any_import()
                     .is_some_and(|import| import.qualified_name().segments() == [module])
@@ -398,18 +404,33 @@ fn member_import<'m>(
     {
         return None;
     }
+    let in_eager_scope = matches!(
+        semantic.current_scope().kind,
+        ruff_python_semantic::ScopeKind::Module | ruff_python_semantic::ScopeKind::Class(_)
+    );
     if semantic.is_available(member) {
-        return crate::edits::ensure_from_import(checker, module, member)
-            .map(|edit| (member, Some(edit)));
+        let edit = crate::edits::ensure_from_import(checker, module, member)?;
+        if in_eager_scope && edit.start() > at {
+            return None;
+        }
+        return Some((member, Some(edit)));
     }
     let binding = semantic.lookup_symbol(member).binding_id()?;
     let scope = semantic.binding(binding).scope;
+    let in_class_body = matches!(
+        semantic.current_scope().kind,
+        ruff_python_semantic::ScopeKind::Class(_)
+    );
+    let runs_later = |start: TextSize| (scope == semantic.scope_id || in_class_body) && start > at;
     semantic.scopes[scope]
         .get_all(member)
         .all(|id| {
             let binding = semantic.binding(id);
             semantic.rebinding_scopes(id).is_none()
-                && (scope != semantic.scope_id || binding.start() < at)
+                && !runs_later(binding.start())
+                && binding
+                    .statement(semantic)
+                    .is_some_and(|stmt| is_unconditional_in_scope(checker, scope, stmt))
                 && binding.as_any_import().is_some_and(|import| {
                     import
                         .qualified_name()
@@ -434,7 +455,7 @@ fn replace_with_member(
     }
     let (_, import) = member_import(checker, module, member, node.start())?;
     Some(ruff_diagnostics::Fix::unsafe_edits(
-        Edit::range_replacement(replacement, node.range()),
+        call_edit(checker, node.range(), replacement),
         import,
     ))
 }
@@ -526,10 +547,27 @@ fn replacement_name(
     member: &str,
 ) -> Option<(String, Option<Edit>)> {
     if let Expr::Attribute(attr) = &*call.func {
-        return Some((format!("{}.{member}", checker.slice(&*attr.value)), None));
+        let range = ruff_python_ast::token::parenthesized_range(
+            (&*attr.value).into(),
+            attr.into(),
+            checker.tokens(),
+        )
+        .unwrap_or_else(|| attr.value.range());
+        return Some((format!("{}.{member}", checker.slice(range)), None));
     }
     let (name, import) = member_import(checker, module, member, call.start())?;
     Some((name.into(), import))
+}
+
+fn call_arg_slice(checker: &Checker<'_>, expr: &Expr) -> String {
+    let src = checker.slice(expr);
+    let needs_parens = matches!(expr, Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Named(_))
+        || (matches!(expr, Expr::Tuple(t) if !t.is_empty()) && !src.starts_with('('));
+    if needs_parens {
+        format!("({src})")
+    } else {
+        src.to_owned()
+    }
 }
 
 // Some rewrites only apply when the replacement is already in scope.
@@ -622,37 +660,33 @@ fn array_comprehension<'a>(
     .then_some((array, &attr.value, &generator.iter))
 }
 
-// A keyword can touch an opening delimiter, as in return[...]. A new
-// function name in its place needs a token boundary.
+// A keyword can touch an opening delimiter, as in return[...] or return(x).
+// A new identifier-prefixed expression in its place needs a token boundary.
 fn call_edit(
     checker: &Checker<'_>,
     range: ruff_text_size::TextRange,
     mut replacement: String,
 ) -> Edit {
-    if checker
-        .tokens()
-        .before(range.start())
-        .last()
-        .is_some_and(|t| t.end() == range.start() && t.kind().is_keyword())
-    {
-        replacement.insert(0, ' ');
-    }
-    expression_edit(range, replacement)
-}
-
-fn replace_expression(
-    range: ruff_text_size::TextRange,
-    replacement: String,
-) -> ruff_diagnostics::Fix {
-    ruff_diagnostics::Fix::unsafe_edit(expression_edit(range, replacement))
-}
-
-// Removing a surrounding call or comprehension can remove the parentheses
-// that allowed implicit line continuation in the original expression.
-fn expression_edit(range: ruff_text_size::TextRange, mut replacement: String) -> Edit {
     if replacement.contains(['\n', '\r']) {
         replacement.insert(0, '(');
         replacement.push(')');
     }
+    if !replacement.starts_with('(')
+        && checker
+            .tokens()
+            .before(range.start())
+            .last()
+            .is_some_and(|t| t.end() == range.start() && t.kind().is_keyword())
+    {
+        replacement.insert(0, ' ');
+    }
     Edit::range_replacement(replacement, range)
+}
+
+fn replace_expression(
+    checker: &Checker<'_>,
+    range: ruff_text_size::TextRange,
+    replacement: String,
+) -> ruff_diagnostics::Fix {
+    ruff_diagnostics::Fix::unsafe_edit(call_edit(checker, range, replacement))
 }

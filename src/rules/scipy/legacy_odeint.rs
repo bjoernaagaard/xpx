@@ -1,4 +1,4 @@
-use ruff_diagnostics::{Edit, Fix};
+use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall, helpers::is_dotted_name};
 use ruff_text_size::{Ranged, TextRange};
 use std::fmt::Write;
@@ -63,7 +63,7 @@ fn rewrite(checker: &Checker<'_>, call: &ExprCall) -> Option<Fix> {
     }
     out.push_str(").y.T");
     Some(Fix::unsafe_edits(
-        Edit::range_replacement(out, call.range()),
+        super::call_edit(checker, call.range(), out),
         import,
     ))
 }

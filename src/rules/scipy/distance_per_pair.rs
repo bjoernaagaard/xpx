@@ -1,7 +1,8 @@
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use ruff_diagnostics::{Edit, Fix};
+use ruff_diagnostics::Fix;
 use ruff_python_ast::helpers::any_over_expr;
+use ruff_python_ast::token::parenthesized_range;
 use ruff_python_ast::{Comprehension, Expr, ExprCall};
 use ruff_text_size::Ranged;
 
@@ -116,17 +117,20 @@ fn array_rewrite(
     {
         return Some((array.range(), None));
     }
+    let receiver_range = parenthesized_range((&*func.value).into(), func.into(), checker.tokens())
+        .unwrap_or_else(|| func.value.range());
     let replacement = format!(
         "{}.cdist({}, {}, \"{metric}\")",
-        checker.slice(&*func.value),
-        checker.slice(&x.iter),
-        checker.slice(&y.iter)
+        checker.slice(receiver_range),
+        super::call_arg_slice(checker, &x.iter),
+        super::call_arg_slice(checker, &y.iter),
     );
     Some((
         array.range(),
-        Some(Fix::unsafe_edit(Edit::range_replacement(
-            replacement,
+        Some(Fix::unsafe_edit(super::call_edit(
+            checker,
             array.range(),
+            replacement,
         ))),
     ))
 }

@@ -30,13 +30,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, method: &str) {
         Expr::Dict(dict) => {
             for (index, item) in dict.items.iter().enumerate() {
                 let Some(key) = &item.key else { continue };
-                let name = match key {
-                    Expr::StringLiteral(s) if super::plain_string(key, s.value.to_str()) => {
-                        s.value.to_str()
-                    }
-                    Expr::Name(name) => name.id.as_str(),
-                    _ => continue,
+                let Expr::StringLiteral(s) = key else {
+                    continue;
                 };
+                if !super::plain_string(key, s.value.to_str()) {
+                    continue;
+                }
+                let name = s.value.to_str();
                 if unsupported(solver, name) {
                     let edit = remove_item(checker, dict, index);
                     report(checker, method, name, item.range(), edit);

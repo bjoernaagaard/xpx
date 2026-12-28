@@ -103,5 +103,5 @@ fn rewrite(checker: &Checker<'_>, bin: &ExprBinOp, call: &ExprCall) -> Option<Fi
         ", scale=\"normal\""
     };
     replacement.insert_str((last.end() - call.start()).to_usize(), insertion);
-    Some(super::replace_expression(bin.range(), replacement))
+    Some(super::replace_expression(checker, bin.range(), replacement))
 }

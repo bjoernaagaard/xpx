@@ -72,6 +72,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     if let Some(function) = checker
         .semantic()
         .current_statements()
+        .take_while(|stmt| !stmt.is_class_def_stmt())
         .find_map(Stmt::as_function_def_stmt)
     {
         uses.visit_body(&function.body);

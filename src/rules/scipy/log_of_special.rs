@@ -85,5 +85,5 @@ fn rewrite(
     } else {
         format!("{func}{}", checker.slice(&inner.arguments))
     };
-    Some(super::replace_expression(log.range(), replacement))
+    Some(super::replace_expression(checker, log.range(), replacement))
 }

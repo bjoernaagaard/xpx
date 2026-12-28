@@ -63,9 +63,9 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
                 "{}({}.asarray({}))",
                 checker.slice(&*call.func),
                 checker.slice(numpy),
-                checker.slice(iter)
+                super::call_arg_slice(checker, iter),
             );
-            fix = Some(super::replace_expression(span, replacement));
+            fix = Some(super::replace_expression(checker, span, replacement));
         }
     }
     checker.report_full(&RULE, RULE.severity, span, message, fix);
