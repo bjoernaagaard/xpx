@@ -56,6 +56,7 @@ pub mod in_column;
 pub mod index_loop;
 pub mod index_plus_offset;
 pub mod index_time_mask;
+pub mod index_year_mask;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
@@ -137,6 +138,7 @@ pub const RULES: &[&RuleMeta] = &[
     &index_loop::RULE,
     &index_plus_offset::RULE,
     &index_time_mask::RULE,
+    &index_year_mask::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -203,6 +205,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         Expr::Subscript(subscript) => {
             date_range_slice::check(checker, subscript);
             index_time_mask::check(checker, subscript);
+            index_year_mask::check(checker, subscript);
         }
         Expr::If(conditional) => empty_guard::check(checker, conditional),
         Expr::ListComp(comprehension) => {

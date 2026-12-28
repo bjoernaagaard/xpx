@@ -3299,3 +3299,38 @@ fn index_time_mask() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn index_year_mask() {
+    let rule = "index-year-mask";
+    for (before, after) in [
+        (
+            "year = df[df.index.year == 2023]",
+            r#"year = df.loc["2023"]"#,
+        ),
+        (
+            "self.df.loc[self.df.index.year == 2023].sum()",
+            r#"self.df.loc["2023"].sum()"#,
+        ),
+        ("df[df.index.year == 2023] = 0", r#"df.loc["2023"] = 0"#),
+    ] {
+        assert_fix(rule, before, after, "selects the year without a mask");
+    }
+    for line in [
+        "df[df.index.year == 23]",
+        "load()[load().index.year == 2023]",
+        "df[df.index.year  # calendar year\n    == 2023]",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "df[df.index.month == 3]",
+        "df[df.index.year == year]",
+        "df[df.index.year >= 2023]",
+        "df[other.index.year == 2023]",
+        r#"df.loc[df.index.year == 2023, "a"]"#,
+        r#"df[df["d"].dt.year == 2023]"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
