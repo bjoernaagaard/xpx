@@ -157,3 +157,23 @@ ok3 = Scorecard(binning_process=bp, estimator=clf, rounding=False)
     assert!(fixed.contains(r#"s5 = Scorecard(binning_process=bp, estimator=clf, rounding=True, scaling_method="pdo_odds", scaling_method_params={"pdo": 20, "odds": 50, "scorecard_points": 600})"#));
     assert!(check(rule, &fixed).is_empty());
 }
+
+#[test]
+fn user_splits_fixed_requires_user_splits() {
+    let rule = "user-splits-fixed-without-user-splits";
+    let source = "from optbinning import ContinuousOptimalBinning, OptimalBinning
+
+b1 = OptimalBinning(user_splits_fixed=[True, False])
+b2 = ContinuousOptimalBinning(user_splits=None, user_splits_fixed=[True])
+ok1 = OptimalBinning(user_splits=[10.0, 25.0], user_splits_fixed=[True, False])
+ok2 = OptimalBinning(user_splits_fixed=None)
+ok3 = OptimalBinning(user_splits_fixed=[True], **opts)
+";
+    let diags = check(rule, source);
+    assert_eq!(diags.len(), 2);
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 2);
+    assert!(fixed.contains("b1 = OptimalBinning()"));
+    assert!(fixed.contains("b2 = ContinuousOptimalBinning(user_splits=None)"));
+    assert!(check(rule, &fixed).is_empty());
+}

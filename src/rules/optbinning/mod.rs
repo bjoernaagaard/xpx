@@ -3,6 +3,7 @@ mod continuous_binning_woe_metric;
 mod invalid_bin_size;
 mod invalid_monotonic_trend;
 mod scorecard_scaling_config;
+mod user_splits_fixed_without_user_splits;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::{
@@ -19,6 +20,7 @@ pub const RULES: &[&RuleMeta] = &[
     &invalid_bin_size::RULE,
     &invalid_monotonic_trend::RULE,
     &scorecard_scaling_config::RULE,
+    &user_splits_fixed_without_user_splits::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -57,6 +59,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if name == "Scorecard" && checker.is_rule_enabled(&scorecard_scaling_config::RULE) {
         scorecard_scaling_config::check(checker, call);
+    }
+    if user_splits_fixed_without_user_splits::accepts(name)
+        && checker.is_rule_enabled(&user_splits_fixed_without_user_splits::RULE)
+    {
+        user_splits_fixed_without_user_splits::check(checker, call);
     }
 }
 
