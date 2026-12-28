@@ -1,5 +1,6 @@
 mod algorithm_read_after_minimize;
 mod constraint_not_declared;
+mod decision_weights;
 mod removed_in_pymoo;
 mod removed_modules;
 mod removed_names;
@@ -16,6 +17,7 @@ use crate::registry::{FixSafety, RuleMeta};
 pub const RULES: &[&RuleMeta] = &[
     &algorithm_read_after_minimize::RULE,
     &constraint_not_declared::RULE,
+    &decision_weights::RULE,
     &removed_in_pymoo::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
@@ -47,6 +49,25 @@ pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if checker.is_rule_enabled(&removed_in_pymoo::RULE) {
         removed_in_pymoo::check(checker, call);
+    }
+    if checker.is_rule_enabled(&decision_weights::RULE) {
+        decision_weights::check_asf(checker, call);
+    }
+    check_pymoo_call(checker, call);
+}
+
+/// Check a call of a class or function that pymoo defines.
+fn check_pymoo_call(checker: &mut Checker<'_>, call: &ExprCall) {
+    let Some(path) = pymoo_path(checker, &call.func) else {
+        return;
+    };
+    match path.segments() {
+        ["pymoo", "mcdm", "pseudo_weights", "PseudoWeights"]
+            if checker.is_rule_enabled(&decision_weights::RULE) =>
+        {
+            decision_weights::check_pseudo_weights(checker, call);
+        }
+        _ => {}
     }
 }
 

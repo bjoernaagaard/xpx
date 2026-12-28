@@ -443,3 +443,41 @@ fn constraint_not_declared_needs_a_visible_init() {
     sources.push(problem("Problem", init, "y = out['G']; out['F'] = y"));
     assert_silent("constraint-not-declared", &sources);
 }
+
+#[test]
+fn decision_weights_example() {
+    let imports = "\
+import numpy as np
+from pymoo.decomposition.asf import ASF
+from pymoo.mcdm.pseudo_weights import PseudoWeights
+";
+    let rule = "decision-weights";
+    let source = format!(
+        "{imports}i = ASF().do(F, np.array([0.2, 0.8])).argmin()\nj = PseudoWeights(np.array([2, 8])).do(F)\n"
+    );
+    assert_eq!(
+        spans(rule, &source),
+        ["ASF().do(F, np.array([0.2, 0.8]))", "2", "8"]
+    );
+    assert_eq!(
+        fix(rule, &source),
+        source.replace("F, np.array", "F, 1 / np.array")
+    );
+    for (call, expected) in [
+        ("PseudoWeights([1.5, 1, 1.0, 0.5, -2, w])", vec!["1.5"]),
+        (
+            "PseudoWeights(np.asarray([20.0, 80.0]))",
+            vec!["20.0", "80.0"],
+        ),
+        ("PseudoWeights((2, 8))", vec![]),
+        ("PseudoWeights(np.zeros([2, 8]))", vec![]),
+        ("ASF(eps=1).do(F, np.array([0.5, 0.5, 0.5]))", vec![]),
+        ("ASF().do(F, np.array([1, 2]))", vec![]),
+        ("ASF().do(F, 1 / np.array([0.2, 0.8]))", vec![]),
+        ("ASF().do(F, np.array([0.2, 0.8]), eps=1)", vec![]),
+        ("Other().do(F, np.array([0.2, 0.8]))", vec![]),
+    ] {
+        let source = format!("{imports}{call}\n");
+        assert_eq!(spans(rule, &source), expected, "{call}");
+    }
+}
