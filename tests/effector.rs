@@ -222,3 +222,30 @@ ok4 = ale.other("wind", mask=tight_mask, rule="x > 0")
     assert!(fixed.contains("e = ale.importances(mask=tight_mask)"));
     assert!(check("mask-and-rule-conflict", &fixed).is_empty());
 }
+
+#[test]
+fn unseeded_random_state_covers_all_entrypoints_and_removes_none() {
+    let source = r"import effector
+from effector import ALE, DerPDP, FeatureEffect, PDP, RHALE, ShapDP, explain
+
+a = effector.ALE(X_val, model.predict, random_state=None)
+b = RHALE(X_val, model.predict, random_state=None)
+c = PDP(X_val, model.predict, random_state=None)
+d = DerPDP(X_val, model.predict, random_state=None)
+e = ShapDP(X_val, model.predict, random_state=None)
+f = FeatureEffect(X_val, model.predict, random_state=None)
+g = explain(X_val, model.predict, random_state=None)
+
+# Negative cases
+ok1 = ALE(X_val, model.predict, random_state=0)
+ok2 = ALE(X_val, model.predict)
+";
+    let diags = check("unseeded-random-state", source);
+    assert_eq!(diags.len(), 7);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 7);
+    assert!(fixed.contains("a = effector.ALE(X_val, model.predict)"));
+    assert!(fixed.contains("g = explain(X_val, model.predict)"));
+    assert!(check("unseeded-random-state", &fixed).is_empty());
+}

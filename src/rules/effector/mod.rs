@@ -5,6 +5,7 @@ pub mod feature_effect_uncentered_plot;
 pub mod find_regions_feature_conflict;
 pub mod invalid_shap_backend;
 pub mod mask_and_rule_conflict;
+pub mod unseeded_random_state;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -19,6 +20,7 @@ pub const RULES: &[&RuleMeta] = &[
     &find_regions_feature_conflict::RULE,
     &invalid_shap_backend::RULE,
     &mask_and_rule_conflict::RULE,
+    &unseeded_random_state::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -52,7 +54,13 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 
     match effector_member(checker, &call.func) {
         Some("get_feature_types") => deprecated_get_feature_types::check(checker, call),
-        Some("ShapDP") => invalid_shap_backend::check(checker, call),
+        Some("ShapDP") => {
+            invalid_shap_backend::check(checker, call);
+            unseeded_random_state::check(checker, call);
+        }
+        Some("ALE" | "RHALE" | "PDP" | "DerPDP" | "FeatureEffect" | "explain") => {
+            unseeded_random_state::check(checker, call);
+        }
         _ => {}
     }
 }
