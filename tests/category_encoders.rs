@@ -398,3 +398,34 @@ ok5 = ord_enc.transform(X_test, y_test)
     assert!(fixed.contains("d = poly.transform(holdout_x)"));
     assert!(check(rule, &fixed).is_empty());
 }
+
+#[test]
+fn wrapper_fit_returns_none_variants() {
+    let rule = "wrapper-fit-returns-none";
+    let source = r#"import category_encoders as ce
+from category_encoders.wrapper import NestedCVWrapper, PolynomialWrapper
+
+a = PolynomialWrapper(ce.TargetEncoder(cols=["city"])).fit(X, y).transform(X)
+b = PolynomialWrapper(ce.TargetEncoder()).fit(X, y).transform(X_test)
+c = NestedCVWrapper(ce.TargetEncoder(), cv=2, random_state=0).fit(X, y)
+wrapper = PolynomialWrapper(ce.TargetEncoder())
+d = wrapper.fit(X, y)
+e = wrapper.fit(X, y).transform(X)
+wrapper.fit(X, y)
+ok = wrapper.fit_transform(X, y)
+with pytest.raises(AttributeError):
+    PolynomialWrapper(ce.TargetEncoder()).fit(X, y).transform(X)
+"#;
+    let diags = check(rule, source);
+    assert_eq!(diags.len(), 5);
+    assert!(diags[0].fix.is_some());
+    assert!(diags[1..].iter().all(|d| d.fix.is_none()));
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 1);
+    assert!(
+        fixed.contains(
+            r#"a = PolynomialWrapper(ce.TargetEncoder(cols=["city"])).fit_transform(X, y)"#
+        )
+    );
+    assert_eq!(check(rule, &fixed).len(), 4);
+}

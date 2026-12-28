@@ -12,6 +12,7 @@ mod removed_in_category_encoders;
 mod sklearn_ships_encoder;
 mod supervised_encoder_without_target;
 mod transform_with_test_target;
+mod wrapper_fit_returns_none;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
     Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt, token::TokenKind,
@@ -36,6 +37,7 @@ pub const RULES: &[&RuleMeta] = &[
     &sklearn_ships_encoder::RULE,
     &supervised_encoder_without_target::RULE,
     &transform_with_test_target::RULE,
+    &wrapper_fit_returns_none::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -74,6 +76,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if fname == Some("transform") && checker.is_rule_enabled(&transform_with_test_target::RULE) {
         transform_with_test_target::check(checker, call);
+    }
+    if fname == Some("fit") && checker.is_rule_enabled(&wrapper_fit_returns_none::RULE) {
+        wrapper_fit_returns_none::check(checker, call);
     }
     if checker.is_rule_enabled(&deprecated_in_category_encoders::RULE) {
         deprecated_in_category_encoders::check(checker, call);
