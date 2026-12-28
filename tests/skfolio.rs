@@ -131,6 +131,12 @@ M(risk_measure=R.CVAR, evar_beta=1.1)
 M(risk_measure=other.CVAR, cvar_beta=-1)
 M(risk_measure=R.EVAR, evar_beta=0)
 M(min_weights=low, max_weights=high)
+from skfolio import __version__
+if __version__ < min_version:
+    def model():
+        return M(l1_coef=-2)
+with self.assertRaisesRegex(ValueError, pattern):
+    M(l2_coef=-1)
 ";
     let rules = skfolio_rules("skfolio/skfolio-invalid-convex-bounds");
     let path = Path::new("opt.py");
@@ -152,7 +158,7 @@ fn enum_edits_require_known_members_and_unshadowed_imports() {
     let source = r#"from skfolio.optimization import MeanRisk, ObjectiveFunction
 from skfolio.measures import RiskMeasure
 MeanRisk(risk_measure="cVaR", objective_function="maximize_ratio")
-MeanRisk(risk_measure="custom")
+MeanRisk(risk_measure="value_at_risk")
 def f(RiskMeasure):
     MeanRisk(risk_measure="variance")
 "#;

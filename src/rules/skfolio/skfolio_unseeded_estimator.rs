@@ -1,10 +1,8 @@
 use ruff_diagnostics::Fix;
 use ruff_python_ast::{ArgOrKeyword, Expr, ExprCall};
-use ruff_python_semantic::Imported;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
-use crate::edits::{ImportTarget, resolve_or_import};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -23,7 +21,11 @@ const DISTRIBUTION: &str =
     "For reproducible skfolio SyntheticData, pass a distribution_estimator configured with a seed.";
 const GLOBAL: &str = "skfolio Random uses NumPy's global random state. For reproducibility, seed that state before fit or supply deterministic portfolio weights.";
 
-pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
+pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str, vine_available: bool) {
+    if name == "Random" {
+        checker.report(&RULE, call.range(), GLOBAL);
+        return;
+    }
     let (key, position, message) = match name {
         "VineCopula" => ("random_state", Some(11), RANDOM_STATE),
         "MultipleRandomizedCV" => ("random_state", Some(4), RANDOM_STATE),
@@ -45,12 +47,22 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     if existing.is_some_and(|value| !value.is_none_literal_expr()) {
         return;
     }
-    let fix = if name == "SyntheticData" {
-        seeded_distribution(checker, call, existing)
+    let edit = if name == "SyntheticData" {
+        if vine_available {
+            super::set_option(checker, call, existing, key, "VineCopula(random_state=0)")
+        } else {
+            None
+        }
     } else {
-        super::set_option(checker, call, existing, key, "0").map(Fix::unsafe_edit)
+        super::set_option(checker, call, existing, key, "0")
     };
-    checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
+    checker.report_full(
+        &RULE,
+        RULE.severity,
+        call.range(),
+        message,
+        edit.map(Fix::unsafe_edit),
+    );
 }
 
 fn is_default(checker: &Checker<'_>, call: &ExprCall) -> bool {
@@ -66,75 +78,4 @@ fn is_default(checker: &Checker<'_>, call: &ExprCall) -> bool {
             .semantic()
             .resolve_qualified_name(&parent.func)
             .is_some_and(|q| q.segments().last() == Some(&"check_estimator"))
-}
-
-fn seeded_distribution(
-    checker: &Checker<'_>,
-    call: &ExprCall,
-    existing: Option<&Expr>,
-) -> Option<Fix> {
-    let (ctor, import) = resolve_or_import(
-        checker,
-        ImportTarget::Member {
-            module: "skfolio.distribution",
-            member: "VineCopula",
-        },
-        call.start(),
-    )?;
-    let edit = super::set_option(
-        checker,
-        call,
-        existing,
-        "distribution_estimator",
-        &format!("{ctor}(random_state=0)"),
-    )?;
-    Some(Fix::unsafe_edits(edit, import))
-}
-
-// Random uses NumPy's global state. Inspect import references once for the whole module.
-pub fn check_global_seed(checker: &mut Checker<'_>) {
-    let semantic = checker.semantic();
-    let mut random = Vec::new();
-    for binding in semantic.bindings.iter() {
-        let Some(import) = binding.as_any_import() else {
-            continue;
-        };
-        let [root @ ("numpy" | "skfolio"), ..] = import.qualified_name().segments() else {
-            continue;
-        };
-        for id in binding.references() {
-            let reference = semantic.reference(id);
-            let Some(node) = reference.expression_id() else {
-                continue;
-            };
-            let Some(call) = semantic
-                .expressions(node)
-                .skip(1)
-                .find(|e| !e.is_attribute_expr())
-                .and_then(Expr::as_call_expr)
-            else {
-                continue;
-            };
-            if !call.func.range().contains_range(reference.range())
-                || !checker.with_eval_scope(reference.scope_id(), || {
-                    checker.resolves_unambiguously_to_module(&call.func, root)
-                })
-            {
-                continue;
-            }
-            if semantic.matches_qualified_name(&call.func, &["numpy", "random", "seed"]) {
-                return;
-            }
-            if semantic
-                .resolve_qualified_name(&call.func)
-                .is_some_and(|q| matches!(q.segments(), ["skfolio", .., "Random"]))
-            {
-                random.push(call.range());
-            }
-        }
-    }
-    random.sort_unstable_by_key(Ranged::start);
-    for range in random {
-        checker.report(&RULE, range, GLOBAL);
-    }
 }

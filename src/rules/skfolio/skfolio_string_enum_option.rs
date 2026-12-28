@@ -3,7 +3,6 @@ use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
-use crate::edits::has_valid_import_binding;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -29,16 +28,11 @@ const MEASURES: &[&str] = &[
     "EVAR",
     "WORST_REALIZATION",
     "CDAR",
-    "MAXIMUM_DRAWDOWN",
+    "MAX_DRAWDOWN",
     "AVERAGE_DRAWDOWN",
     "EDAR",
     "ULCER_INDEX",
     "GINI_MEAN_DIFFERENCE",
-    "VALUE_AT_RISK",
-    "DRAWDOWN_AT_RISK",
-    "ENTROPIC_RISK_MEASURE",
-    "FOURTH_CENTRAL_MOMENT",
-    "FOURTH_LOWER_PARTIAL_MOMENT",
     "ANNUALIZED_VARIANCE",
     "ANNUALIZED_SEMI_VARIANCE",
     "ANNUALIZED_STANDARD_DEVIATION",
@@ -51,12 +45,12 @@ const OBJECTIVES: &[&str] = &[
     "MAXIMIZE_RATIO",
 ];
 
-pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
+pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str, visible: &[Option<&str>]) {
     for kw in &call.arguments.keywords {
-        let (module, enum_name, members, message) = match kw.arg.as_deref() {
-            Some("risk_measure") => ("measures", "RiskMeasure", MEASURES, RISK),
+        let (enum_name, members, message) = match kw.arg.as_deref() {
+            Some("risk_measure") => ("RiskMeasure", MEASURES, RISK),
             Some("objective_function") if name == "MeanRisk" => {
-                ("optimization", "ObjectiveFunction", OBJECTIVES, OBJECTIVE)
+                ("ObjectiveFunction", OBJECTIVES, OBJECTIVE)
             }
             _ => continue,
         };
@@ -71,12 +65,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
             continue;
         };
         let fix = (!checker.indexer().comment_ranges().intersects(value.range())
-            && has_valid_import_binding(
-                checker,
-                enum_name,
-                &["skfolio", module, enum_name],
-                call.start(),
-            ))
+            && visible.contains(&Some(enum_name)))
         .then(|| {
             Fix::unsafe_edit(Edit::range_replacement(
                 format!("{enum_name}.{member}"),

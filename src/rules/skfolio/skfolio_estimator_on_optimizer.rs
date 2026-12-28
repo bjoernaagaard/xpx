@@ -3,7 +3,6 @@ use ruff_python_ast::{ArgOrKeyword, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
-use crate::edits::has_valid_import_binding;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -17,7 +16,7 @@ pub static RULE: RuleMeta = RuleMeta {
 
 const MESSAGE: &str = "MeanRisk and RiskBudgeting raise TypeError for direct mu_estimator or covariance_estimator keywords. Configure these estimators in a skfolio EmpiricalPrior.";
 
-pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
+pub fn check(checker: &mut Checker<'_>, call: &ExprCall, prior_available: bool) {
     let args = &call.arguments;
     let mu = args.find_keyword("mu_estimator");
     let cov = args.find_keyword("covariance_estimator");
@@ -28,18 +27,12 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         checker.report(&RULE, call.range(), MESSAGE);
         return;
     }
-    let fix = (!args.iter_source_order().any(ArgOrKeyword::is_variadic)
-        && has_valid_import_binding(
-            checker,
-            "EmpiricalPrior",
-            &["skfolio", "prior", "EmpiricalPrior"],
-            call.start(),
-        ))
-    .then(|| {
-        Fix::unsafe_edit(Edit::range_replacement(
-            format!("prior_estimator=EmpiricalPrior({})", checker.slice(kw)),
-            kw.range(),
-        ))
-    });
+    let fix =
+        (!args.iter_source_order().any(ArgOrKeyword::is_variadic) && prior_available).then(|| {
+            Fix::unsafe_edit(Edit::range_replacement(
+                format!("prior_estimator=EmpiricalPrior({})", checker.slice(kw)),
+                kw.range(),
+            ))
+        });
     checker.report_full(&RULE, RULE.severity, kw.range(), MESSAGE, fix);
 }
