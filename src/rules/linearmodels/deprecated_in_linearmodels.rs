@@ -184,24 +184,23 @@ fn is_unconditional_linearmodels_import(stmt: &Stmt) -> bool {
     ordering_import(stmt).is_none() && is_any_linearmodels_import(stmt)
 }
 
-/// Returns `true` only when `stmt` is `from linearmodels.__future__ import ordering`, its binding
-/// has zero resolved references in scope, `__all__` is not referenced anywhere in the module, and
-/// `.__future__` is not accessed anywhere in the module (so deleting the import cannot drop a
-/// submodule-loading side effect or break `from mod import *` / `__all__`).
+/// Returns `true` only when `stmt` is `from linearmodels.__future__ import ordering`, it is the
+/// unique binding of `name` in the owning scope with zero resolved references (preventing
+/// conditional-rebinding `NameError`), `__all__` is not referenced anywhere in the module, and
+/// `.__future__` is not accessed anywhere in the module.
 fn is_strictly_unused_unexported(checker: &Checker<'_>, stmt: &Stmt, name: &str) -> bool {
     if !matches!(stmt, Stmt::ImportFrom(_)) {
         return false;
     }
     let semantic = checker.semantic();
     let scope = semantic.current_scope();
-    let Some(this_binding) = scope
-        .get_all(name)
-        .map(|id| semantic.binding(id))
-        .find(|binding| stmt.range().contains_range(binding.range()))
-    else {
+    let mut bindings = scope.get_all(name);
+    let (Some(only_id), None) = (bindings.next(), bindings.next()) else {
         return false;
     };
-    this_binding.is_unused()
+    let this_binding = semantic.binding(only_id);
+    stmt.range().contains_range(this_binding.range())
+        && this_binding.is_unused()
         && !any_over_body(checker.module_body(), |expr| match expr {
             Expr::Name(n) => n.id.as_str() == "__all__",
             Expr::Attribute(a) => a.attr.as_str() == "__future__",

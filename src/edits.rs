@@ -3,12 +3,32 @@ use std::borrow::Cow;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::{is_compound_statement, is_docstring_stmt};
 use ruff_python_ast::token::{Token, TokenKind, Tokens};
-use ruff_python_ast::{Arguments, Expr, Keyword, Stmt};
+use ruff_python_ast::{Arguments, Expr, Keyword, Stmt, UnaryOp};
 use ruff_python_importer::Insertion;
 use ruff_python_semantic::{BindingKind, Imported, ScopeId, ScopeKind, SemanticModel};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::checker::Checker;
+
+/// Returns `true` when `expr` is a pure scalar literal constant (`int`, `float`, `complex`, `str`,
+/// `bytes`, `bool`, `None`, or unary `+`/`-` applied to a numeric literal).
+///
+/// Such expressions are provably side-effect-free, exception-free, and hashable when dropped,
+/// reordered, or eagerly evaluated.
+#[must_use]
+pub fn is_scalar_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::NumberLiteral(_)
+        | Expr::StringLiteral(_)
+        | Expr::BytesLiteral(_)
+        | Expr::BooleanLiteral(_)
+        | Expr::NoneLiteral(_) => true,
+        Expr::UnaryOp(unary) if matches!(unary.op, UnaryOp::UAdd | UnaryOp::USub) => {
+            matches!(unary.operand.as_ref(), Expr::NumberLiteral(_))
+        }
+        _ => false,
+    }
+}
 
 /// Build a token-accurate [`Edit`] removing `keyword` and its delimiter comma from `arguments`.
 ///

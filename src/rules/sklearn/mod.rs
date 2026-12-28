@@ -45,8 +45,7 @@ mod vectorizer_fit_then_transform;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::token::parenthesized_range;
 use ruff_python_ast::{
-    ExceptHandler, Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt, UnaryOp,
-    helpers::any_over_expr,
+    ExceptHandler, Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt, helpers::any_over_expr,
 };
 use ruff_python_semantic::Imported;
 use ruff_text_size::{Ranged, TextRange};
@@ -54,7 +53,8 @@ use std::fmt::Write;
 
 use crate::checker::Checker;
 use crate::edits::{
-    ImportTarget, has_continuation_on_range_lines, remove_keyword_argument, resolve_or_import,
+    ImportTarget, has_continuation_on_range_lines, is_scalar_literal, remove_keyword_argument,
+    resolve_or_import,
 };
 use crate::registry::{FixSafety, RuleMeta};
 
@@ -706,22 +706,17 @@ fn no_penalty(checker: &Checker<'_>, kw: &Keyword) -> Option<Fix> {
     ))
 }
 
-/// Returns `true` when `expr` is a pure constant literal (never triggering `__bool__`, division,
-/// `@property` getters, `__getitem__`, or `NameError` when dropped or reordered).
-fn is_pure_drop_value(expr: &Expr) -> bool {
+/// Returns `true` when `expr` is a pure constant literal safe to reorder (scalar literal,
+/// tuple/list of pure values, or dict with provably hashable scalar-literal keys).
+fn is_pure_reorder_value(expr: &Expr) -> bool {
+    if is_scalar_literal(expr) {
+        return true;
+    }
     match expr {
-        Expr::NumberLiteral(_)
-        | Expr::StringLiteral(_)
-        | Expr::BytesLiteral(_)
-        | Expr::BooleanLiteral(_)
-        | Expr::NoneLiteral(_) => true,
-        Expr::UnaryOp(unary) if matches!(unary.op, UnaryOp::UAdd | UnaryOp::USub) => {
-            matches!(unary.operand.as_ref(), Expr::NumberLiteral(_))
-        }
-        Expr::Tuple(tuple) => tuple.elts.iter().all(is_pure_drop_value),
-        Expr::List(list) => list.elts.iter().all(is_pure_drop_value),
+        Expr::Tuple(tuple) => tuple.elts.iter().all(is_pure_reorder_value),
+        Expr::List(list) => list.elts.iter().all(is_pure_reorder_value),
         Expr::Dict(dict) => dict.items.iter().all(|item| {
-            item.key.as_ref().is_some_and(is_pure_drop_value) && is_pure_drop_value(&item.value)
+            item.key.as_ref().is_some_and(is_scalar_literal) && is_pure_reorder_value(&item.value)
         }),
         _ => false,
     }
@@ -796,7 +791,7 @@ fn curve_kwargs(
     let mut reordered = false;
     let mut tail_has_effect = false;
     for kw in args.keywords.iter().filter(|k| k.start() >= first.start()) {
-        if !is_pure_drop_value(&kw.value) {
+        if !is_pure_reorder_value(&kw.value) {
             tail_has_effect = true;
         }
         if plot_arg(kw) {

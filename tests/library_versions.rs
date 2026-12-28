@@ -46,15 +46,17 @@ df.assign(h=lambda d: d['a'].max() - d['a'])
 df.assign(i=lambda d: 0.5 - d['a'].size)
 df.assign(j=lambda d: (d['a'] @ d['b']) - d['a'])
 df.assign(k=lambda d: d['a'].__class__.__name__)
+df.assign(l=lambda d: d['a'].clip(**d['b']))
 pd.read_json('x.json', typ='series')[lambda d: d['a'] > 0]
 unknown_frame.assign(m=lambda d: d['a'] * 2)
 ";
     let rule = "pandas/lambda-in-assign";
 
-    // Table of (optional config, expected Safe indices among the 12 expressions above):
+    // Table of (optional config, expected Safe indices among the 13 expressions above):
     // 0: `d['a'] * 2` (3.0), 1: `-d['a']` (3.0.1), 2: `d['a'] ** 2` (3.0.2);
-    // 3..12 stay Unsafe (captured vars, `'%s' % ...`, scalar-left `Expression._with_op`
-    // reductions and `@`, dunder attributes, `read_json(typ='series')`, and unverified receivers).
+    // 3..13 stay Unsafe (captured vars, `'%s' % ...`, scalar-left `Expression._with_op`
+    // reductions and `@`, dunder attributes, `**` unpacking, `read_json(typ='series')`, and
+    // unverified receivers).
     for (spec, expected_safe) in [
         (None, &[][..]),
         (Some(">=3.0"), &[0][..]),
@@ -65,7 +67,7 @@ unknown_frame.assign(m=lambda d: d['a'] * 2)
             config_from_toml(&format!("[library-versions]\npandas = \"{s}\"\n"))
         });
         let got = fix_applicabilities(rule, src, &cfg);
-        assert_eq!(got.len(), 12);
+        assert_eq!(got.len(), 13);
         let safe_indices: Vec<usize> = got
             .iter()
             .enumerate()
@@ -409,13 +411,15 @@ LogisticRegression(penalty='none')
         vec![Applicability::Safe; 6]
     );
 
-    // `lasso_path` integer `alphas=` requires 1.9 (unlike `LassoCV` which gained it in 1.7).
+    // `lasso_path` integer `alphas=` requires 1.9 (unlike `LassoCV` which gained it in 1.7);
+    // `MDS()` default `init="random"` insertion stays Unsafe (changes default in 1.10).
     let dep_src = "\
 from sklearn.linear_model import lasso_path
 from sklearn.manifold import MDS
 from sklearn.tree import DecisionTreeRegressor
 lasso_path(X, y, n_alphas=50)
 MDS(dissimilarity='precomputed', init='random')
+MDS()
 DecisionTreeRegressor(criterion='friedman_mse')
 ";
     assert_eq!(
@@ -428,6 +432,7 @@ DecisionTreeRegressor(criterion='friedman_mse')
             Applicability::Unsafe,
             Applicability::Safe,
             Applicability::Unsafe,
+            Applicability::Unsafe,
         ]
     );
     assert_eq!(
@@ -436,7 +441,12 @@ DecisionTreeRegressor(criterion='friedman_mse')
             dep_src,
             &config_from_toml("[library-versions]\nscikit-learn = \">=1.9\"\n")
         ),
-        vec![Applicability::Safe; 3]
+        vec![
+            Applicability::Safe,
+            Applicability::Safe,
+            Applicability::Unsafe,
+            Applicability::Safe,
+        ]
     );
 }
 
@@ -589,6 +599,20 @@ print(linearmodels.__version__)
         ),
         vec![]
     );
+    let lm_rebind = "\
+from linearmodels.__future__ import ordering
+if flag:
+    ordering = 'custom'
+print(ordering)
+";
+    assert_eq!(
+        fix_applicabilities(
+            "linearmodels/deprecated-in-linearmodels",
+            lm_rebind,
+            &config_from_toml("[library-versions]\nlinearmodels = \">=5.0\"\n")
+        ),
+        vec![Applicability::Unsafe]
+    );
 }
 
 #[test]
@@ -613,16 +637,19 @@ fn mapie_rules_respect_floors_and_guards() {
     );
 
     // `mapie/deprecated-in-mapie`: `BinaryClassificationRisk` (subclass of `BinaryRisk`) stays
-    // Unsafe everywhere; proven `CrossConformalRegressor.predict(aggregate_predictions=)` promotes.
+    // Unsafe everywhere; proven `CrossConformalRegressor.predict(aggregate_predictions=)` promotes;
+    // passing both `ensemble=` and `aggregate_predictions=` withholds fixes to avoid duplicate kwargs.
     let mapie_dep = "\
 from mapie.risk_control import BinaryClassificationRisk as BCR
 import mapie.risk_control as rc
 rc.BinaryClassificationRisk()
 isinstance(x, rc.BinaryClassificationRisk)
 rc.BinaryClassificationRisk = Fake
-from mapie.regression import CrossConformalRegressor
+from mapie.regression import CrossConformalRegressor, JackknifeAfterBootstrapRegressor
 est = CrossConformalRegressor()
 est.predict(X, aggregate_predictions='mean')
+jab = JackknifeAfterBootstrapRegressor()
+jab.predict(X, ensemble=True, aggregate_predictions=False)
 unknown_m.predict(X, aggregate_predictions='mean')
 ";
     assert_eq!(

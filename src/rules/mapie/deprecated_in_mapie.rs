@@ -87,36 +87,36 @@ fn keywords<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             || (name.as_str() == "ensemble"
                 && instance(checker, &attr.value, &["JackknifeAfterBootstrapRegressor"]))
         {
-            let proven_receiver = name.as_str() == "ensemble"
-                || instance(
-                    checker,
-                    &attr.value,
-                    &[
-                        "CrossConformalRegressor",
-                        "JackknifeAfterBootstrapRegressor",
-                    ],
-                );
+            let both_legacy = call.arguments.find_keyword("ensemble").is_some()
+                && call
+                    .arguments
+                    .find_keyword("aggregate_predictions")
+                    .is_some();
+            let proven_receiver = if name.as_str() == "ensemble" {
+                true
+            } else {
+                instance(checker, &attr.value, &["CrossConformalRegressor"])
+            };
             let positional_safe = !call
                 .arguments
                 .args
                 .iter()
                 .any(ruff_python_ast::Expr::is_starred_expr)
                 && call.arguments.args.len() <= 1;
-            let fix = call
-                .arguments
-                .find_keyword("aggregate_point_predictions")
-                .is_none()
-                .then(|| {
-                    let edit = Edit::range_replacement(
-                        "aggregate_point_predictions".to_owned(),
-                        name.range(),
-                    );
-                    if !has_unpacking(call) && proven_receiver && positional_safe {
-                        checker.version_gated_edit("mapie", &[1, 4, 1], edit)
-                    } else {
-                        Fix::unsafe_edit(edit)
-                    }
-                });
+            let fix = (!both_legacy
+                && call
+                    .arguments
+                    .find_keyword("aggregate_point_predictions")
+                    .is_none())
+            .then(|| {
+                let edit =
+                    Edit::range_replacement("aggregate_point_predictions".to_owned(), name.range());
+                if !has_unpacking(call) && proven_receiver && positional_safe {
+                    checker.version_gated_edit("mapie", &[1, 4, 1], edit)
+                } else {
+                    Fix::unsafe_edit(edit)
+                }
+            });
             checker.report_full(
                 &RULE,
                 RULE.severity,

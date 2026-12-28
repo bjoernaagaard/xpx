@@ -249,20 +249,24 @@ impl LibraryVersions {
 }
 
 /// Guard against upstream `pep508_rs 0.9.2` marker parser/algebra issues before parsing:
-/// - Deeply nested parentheses (`"(" * 4000`) overflow the stack in the recursive marker parser.
+/// - Oversized markers or deeply nested parentheses (`"(" * 4000`) can overflow the stack or blow
+///   up memory in the recursive marker parser / decision diagram.
 /// - `u64::MAX` segments inside a marker overflow/wrap `minor + 1` in `python_version_to_full_version`.
-/// - `~=` inside a marker strips trailing zeros (e.g. `~= '3.11.0'` becomes `~= '3.11'`).
+/// - `~=` strips trailing zeros (`~= '3.11.0'` -> `~= '3.11'`), and `===` normalizes to `==.*`.
 /// - `in` / `not in` on `python_version` uses version equality instead of PEP 508 substring semantics.
+/// - `extra` has no valid meaning in `[project].dependencies` and causes exponential BDD blow-up.
 /// - Wildcard, `v`-prefixed, whitespace-padded, or non-final version literals in markers (e.g.
 ///   `'3.11.0.*'`, `'v3.11.post1'`, `' 3.11.post1'`) are mis-normalized by `algebra.rs`.
 fn has_unsafe_marker_clause(raw: &str) -> bool {
     let Some((_, marker)) = raw.split_once(';') else {
         return false;
     };
-    exceeds_paren_depth(marker, 64)
+    marker.len() > 2048
+        || exceeds_paren_depth(marker, 64)
         || marker.contains("~=")
+        || marker.contains("===")
         || contains_u64_max_component(marker)
-        || marker_has_in_operator(marker)
+        || marker_has_disallowed_keyword(marker)
         || marker_has_non_plain_version_literal(marker)
 }
 
@@ -293,8 +297,9 @@ fn exceeds_paren_depth(marker: &str, limit: usize) -> bool {
     false
 }
 
-/// Returns `true` if `marker` contains the PEP 508 `in` / `not in` keyword outside quoted strings.
-fn marker_has_in_operator(marker: &str) -> bool {
+/// Returns `true` if `marker` contains the unquoted `in` (substring semantics) or `extra`
+/// (irrelevant in `[project].dependencies` and prone to BDD blow-up in `pep508_rs`) keyword.
+fn marker_has_disallowed_keyword(marker: &str) -> bool {
     let bytes = marker.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -312,7 +317,7 @@ fn marker_has_in_operator(marker: &str) -> bool {
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            if &bytes[start..i] == b"in" {
+            if matches!(&bytes[start..i], b"in" | b"extra") {
                 return true;
             }
             continue;
@@ -423,18 +428,29 @@ fn python_bounds(
 ) -> Option<(Bound<Version>, Bound<Version>)> {
     let cfg_range = python_version
         .map(|py| Ranges::higher_than(Version::new([u64::from(py.major), u64::from(py.minor)])));
-    let req_range = requires_python.and_then(|raw| {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return None;
+    let req_range = match requires_python.map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(trimmed) => {
+            let specs = VersionSpecifiers::from_str(trimmed).ok()?;
+            // `release_specifiers_to_ranges` strips prerelease/post/local segments (e.g.
+            // `!=3.11rc1` would become `!=3.11`, excluding final 3.11.0). Decline simplifying
+            // markers whenever `requires-python` uses non-release specifiers or unsafe bounds.
+            if specs.is_empty()
+                || !specifiers_safe_for_ranges(&specs)
+                || specs.iter().any(|s| {
+                    let v = s.version();
+                    v.any_prerelease() || v.is_post() || v.is_local()
+                })
+            {
+                return None;
+            }
+            let range = release_specifiers_to_ranges(specs);
+            if range.is_empty() {
+                return None;
+            }
+            Some(range)
         }
-        let specs = VersionSpecifiers::from_str(trimmed).ok()?;
-        if specs.is_empty() || !specifiers_safe_for_ranges(&specs) {
-            return None;
-        }
-        let range = release_specifiers_to_ranges(specs);
-        (!range.is_empty()).then_some(range)
-    });
+    };
 
     let combined = match (cfg_range, req_range) {
         (Some(a), Some(b)) => a.union(&b),
@@ -638,6 +654,13 @@ dependencies = [
             "(".repeat(4000),
             ")".repeat(4000)
         );
+        let many_extras = format!(
+            "pymc>=6.4 ; {}",
+            (0..2500)
+                .map(|i| format!("extra == 'e{i}'"))
+                .collect::<Vec<_>>()
+                .join(" and ")
+        );
         let marker_edge = format!(
             r#"
 [project]
@@ -649,12 +672,14 @@ dependencies = [
     "numpy>=2 ; python_version != '3.11.0.*'",
     "numpy>=2 ; python_version != 'v3.11.0.*'",
     "numpy>=2 ; python_version not in '3.110'",
+    "numpy>=2 ; python_version === '3.11.0'",
     "scipy>=1.15 ; python_version >= '3.11.post1'",
     "scipy>=1.15 ; python_version >= 'v3.11.post1'",
     "scipy>=1.15 ; python_version >= ' 3.11.post1'",
     "pandas>=2",
     "pandas>=3 ; python_version ~= '3.11.0'",
     "{deep_parens}",
+    "{many_extras}",
 ]
 "#
         );
@@ -664,8 +689,25 @@ dependencies = [
         assert_eq!(guarded.floor_satisfies("numpy", &ver("2.0")), Some(false));
         assert_eq!(guarded.floor_satisfies("scipy", &ver("1.15")), None);
         assert_eq!(guarded.floor_satisfies("arch", &ver("6.2")), None);
+        assert_eq!(guarded.floor_satisfies("pymc", &ver("6.4")), None);
         assert_eq!(guarded.floor_satisfies("pandas", &ver("2.0")), Some(true));
         assert_eq!(guarded.floor_satisfies("pandas", &ver("3.0")), Some(false));
+
+        // `requires-python` containing a prerelease exclusion (`!=3.11rc1`) must not strip the
+        // prerelease suffix and exclude final 3.11.0.
+        let prerelease_req = r#"
+[project]
+name = "demo"
+requires-python = ">=3.11,!=3.11rc1"
+dependencies = [
+    "numpy>=1.23",
+    "numpy>=2 ; python_full_version > '3.11'",
+]
+"#;
+        let pre = LibraryVersions::from_pyproject_str(prerelease_req, Path::new(""), None)
+            .expect("dependencies present");
+        assert_eq!(pre.floor_satisfies("numpy", &ver("1.23")), Some(true));
+        assert_eq!(pre.floor_satisfies("numpy", &ver("2.0")), Some(false));
     }
 
     #[test]

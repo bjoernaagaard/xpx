@@ -1,8 +1,6 @@
-use super::{
-    compatibility, has_trivia, has_unpacking, import_member, is_pure_drop_value, no_penalty,
-    remove, string,
-};
+use super::{compatibility, has_trivia, has_unpacking, import_member, no_penalty, remove, string};
 use crate::checker::Checker;
+use crate::edits::is_scalar_literal;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::append_keyword;
 use ruff_diagnostics::{Edit, Fix};
@@ -97,7 +95,7 @@ pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
             "GradientBoostingClassifier" | "GradientBoostingRegressor",
         ] => {
             if let Some(kw) = args.find_keyword("criterion") {
-                let pure = !has_unpacking(call) && is_pure_drop_value(&kw.value);
+                let pure = !has_unpacking(call) && is_scalar_literal(&kw.value);
                 let fix = remove(checker, call, kw).map(|edit| {
                     if pure {
                         checker.version_gated_edit("scikit-learn", &[1, 9], edit)
@@ -233,7 +231,7 @@ fn logistic(checker: &mut Checker<'_>, call: &ExprCall) {
     if let Some(kw) = args.find_keyword("n_jobs")
         && !kw.value.is_none_literal_expr()
     {
-        let pure = !has_unpacking(call) && is_pure_drop_value(&kw.value);
+        let pure = !has_unpacking(call) && is_scalar_literal(&kw.value);
         let fix = remove(checker, call, kw).map(|edit| {
             if pure {
                 checker.version_gated_edit("scikit-learn", &[1, 8], edit)
@@ -399,8 +397,10 @@ fn mds(checker: &mut Checker<'_>, call: &ExprCall) {
         );
     }
     if !has_unpacking(call) && args.find_keyword("init").is_none() {
-        let fix = append_keyword(checker, args, "init=\"random\"")
-            .map(|edit| checker.version_gated_edit("scikit-learn", &[1, 8], edit));
+        // `MDS()` changes its default `init` from `"random"` to `"classical_mds"` in scikit-learn
+        // 1.10, so inserting `init="random"` changes behavior on 1.10+ unless `<1.10` is also
+        // guaranteed; keep this insertion conservatively `Unsafe`.
+        let fix = append_keyword(checker, args, "init=\"random\"").map(Fix::unsafe_edit);
         checker.report_full(&RULE,RULE.severity,call.range(),"MDS changes its default initialization in 1.10. On 1.8 and later specify init=\"random\" to retain current behavior.",fix);
     }
 }

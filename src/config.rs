@@ -394,7 +394,7 @@ impl Config {
             std::env::current_dir().context("failed to determine current working directory")?;
         let start_dir = discovery_start_dir(paths, &cwd);
         let mut nearest_project: Option<(PathBuf, toml::Value)> = None;
-        let mut saw_boundary = false;
+        let mut boundary_dir: Option<PathBuf> = None;
 
         for dir in start_dir.ancestors() {
             let xpx_toml = dir.join("xpx.toml");
@@ -404,7 +404,9 @@ impl Config {
                 if let Some((dep_dir, dep_doc)) = &nearest_project {
                     config.apply_pyproject_doc(dep_doc, dep_dir);
                     config.fallback_deps_dir = Some(dep_dir.clone());
-                } else if !saw_boundary {
+                } else if let Some(boundary) = &boundary_dir {
+                    config.fallback_deps_dir = Some(boundary.clone());
+                } else {
                     let sibling = dir.join("pyproject.toml");
                     if probe_config_file(&sibling)?
                         && let Ok(raw) = fs::read_to_string(&sibling)
@@ -432,7 +434,8 @@ impl Config {
                     if let Some((dep_dir, dep_doc)) = &nearest_project {
                         config.apply_pyproject_doc(dep_doc, dep_dir);
                         config.fallback_deps_dir = Some(dep_dir.clone());
-                    } else if saw_boundary {
+                    } else if let Some(boundary) = &boundary_dir {
+                        config.fallback_deps_dir = Some(boundary.clone());
                         config.library_versions = Arc::new(LibraryVersions::merge(
                             LibraryVersions::default(),
                             &config.library_version_overrides,
@@ -440,16 +443,16 @@ impl Config {
                     }
                     return Ok(config);
                 }
-                if !saw_boundary && has_project_boundary(&doc) {
+                if boundary_dir.is_none() && has_project_boundary(&doc) {
                     nearest_project = Some((dir.to_path_buf(), doc));
-                    saw_boundary = true;
+                    boundary_dir = Some(dir.to_path_buf());
                 }
             }
-            if !saw_boundary
+            if boundary_dir.is_none()
                 && (fs::symlink_metadata(dir.join("setup.cfg")).is_ok()
                     || fs::symlink_metadata(dir.join("setup.py")).is_ok())
             {
-                saw_boundary = true;
+                boundary_dir = Some(dir.to_path_buf());
             }
         }
 
@@ -457,9 +460,13 @@ impl Config {
             Some((dep_dir, dep_doc)) => {
                 let mut cfg = Self::default_with_root(&dep_dir);
                 cfg.apply_pyproject_doc(&dep_doc, &dep_dir);
+                cfg.fallback_deps_dir = Some(dep_dir);
                 cfg
             }
-            None => Self::default(),
+            None => Self {
+                fallback_deps_dir: boundary_dir,
+                ..Self::default()
+            },
         };
         config.auto_discover_pyproject_deps = true;
         Ok(config)

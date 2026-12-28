@@ -4,6 +4,7 @@ use ruff_python_ast::{Expr, ExprCall, ExprLambda, ExprSubscript, Operator, Unary
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
+use crate::edits::is_scalar_literal;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
@@ -214,6 +215,13 @@ fn safe_pd_col_floor(expr: &Expr, frame: &str) -> Option<&'static [u64]> {
             safe_pd_col_floor(&sub.slice, frame)?,
         )),
         Expr::Call(call) => {
+            // Unpacking a deferred `pd.col` `Expression` (`*d["a"]` / `**d["limits"]`) triggers
+            // eager iteration/mapping protocol before pandas evaluates the expression.
+            if call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
+                || call.arguments.args.iter().any(Expr::is_starred_expr)
+            {
+                return None;
+            }
             let mut floor = safe_pd_col_floor(&call.func, frame)?;
             for arg in call.arguments.iter_source_order() {
                 floor = merge(floor, safe_pd_col_floor(arg.value(), frame)?);
@@ -272,20 +280,6 @@ fn safe_pd_col_floor(expr: &Expr, frame: &str) -> Option<&'static [u64]> {
             ))
         }
         _ => None,
-    }
-}
-
-fn is_scalar_literal(expr: &Expr) -> bool {
-    match expr {
-        Expr::NumberLiteral(_)
-        | Expr::StringLiteral(_)
-        | Expr::BytesLiteral(_)
-        | Expr::BooleanLiteral(_)
-        | Expr::NoneLiteral(_) => true,
-        Expr::UnaryOp(u) if matches!(u.op, UnaryOp::UAdd | UnaryOp::USub) => {
-            matches!(u.operand.as_ref(), Expr::NumberLiteral(_))
-        }
-        _ => false,
     }
 }
 
