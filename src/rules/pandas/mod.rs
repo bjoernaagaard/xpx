@@ -17,6 +17,7 @@ pub mod apply_text_method;
 pub mod assign_drops_alignment;
 pub mod astype_then_to_numpy;
 pub mod concat_columns_unchecked;
+pub mod concat_then_category;
 pub mod convert_then_drop_zone;
 pub mod copy_after_indexing;
 pub mod copy_in_chain;
@@ -59,6 +60,7 @@ pub const RULES: &[&RuleMeta] = &[
     &assign_drops_alignment::RULE,
     &astype_then_to_numpy::RULE,
     &concat_columns_unchecked::RULE,
+    &concat_then_category::RULE,
     &convert_then_drop_zone::RULE,
     &copy_after_indexing::RULE,
     &copy_in_chain::RULE,
@@ -104,7 +106,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             copy_after_indexing::check(checker, call);
             copy_in_chain::check(checker, call);
         }
-        "rename" | "assign" | "reset_index" | "set_index" | "astype" | "fillna" | "drop" => {
+        "astype" => {
+            concat_then_category::check(checker, call);
+            copy_in_chain::check(checker, call);
+        }
+        "rename" | "assign" | "reset_index" | "set_index" | "fillna" | "drop" => {
             copy_in_chain::check(checker, call);
         }
         "tz_localize" => convert_then_drop_zone::check(checker, call),

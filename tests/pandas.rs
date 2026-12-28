@@ -1054,3 +1054,33 @@ fn concat_columns_unchecked() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn concat_then_category() {
+    let rule = "concat-then-category";
+    for (before, after) in [
+        (
+            r#"combined = pd.concat(parts).astype("category")"#,
+            "combined = pd.concat(parts, union_categories=True)",
+        ),
+        (
+            "(pd.concat((parts), ignore_index=(True),)).astype('category')",
+            "(pd.concat((parts), ignore_index=(True), union_categories=True,))",
+        ),
+        (
+            r#"pd.concat((parts)).astype("category")"#,
+            "pd.concat((parts), union_categories=True)",
+        ),
+    ] {
+        assert_fix(rule, before, after, "needs pandas 3.1 or later");
+    }
+    assert_manual(rule, r#"pd.concat(p for p in parts).astype("category")"#);
+    for line in [
+        r#"pd.concat(parts, union_categories=True).astype("category")"#,
+        r#"pd.concat(parts).astype("str")"#,
+        r#"pd.concat(parts).astype({"a": "category"})"#,
+        r#"merge(parts).astype("category")"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
