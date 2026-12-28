@@ -925,3 +925,24 @@ x > 2 & y < 3 | z == 1",
     assert!(ds.iter().all(|d| d.fix.is_none()));
     assert!(check(rule, "import numpy, pandas\nx > 2 & y < 8").is_empty());
 }
+
+#[test]
+fn mask_per_label() {
+    let rule = "mask-per-label";
+    rewrite(
+        rule,
+        "cleared = np.array([np.where(lot_of == lot, weights, 0.0) for lot in range(lots)])",
+        "cleared = (lot_of == np.arange(lots)[:, None]) * weights",
+    );
+    let ds = check(
+        rule,
+        "import numpy as np
+for k in keys:
+    a = values[labels == k]
+    b = other[labels == k]
+np.stack([labels == i for i in keys])
+np.array([labels == j for i in keys])",
+    );
+    assert_eq!(ds.len(), 2);
+    assert!(ds.iter().all(|d| d.fix.is_none()));
+}

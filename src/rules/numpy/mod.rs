@@ -31,6 +31,7 @@ pub mod log_of_product;
 pub mod logaddexp;
 pub mod manual_covariance;
 pub mod mask_operator_precedence;
+pub mod mask_per_label;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -75,6 +76,7 @@ pub const RULES: &[&RuleMeta] = &[
     &logaddexp::RULE,
     &manual_covariance::RULE,
     &mask_operator_precedence::RULE,
+    &mask_per_label::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -182,6 +184,11 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         && checker.is_rule_enabled(&mask_operator_precedence::RULE)
     {
         mask_operator_precedence::check(checker, c);
+    }
+    if matches!(expr, Expr::ListComp(_) | Expr::Name(_))
+        && checker.is_rule_enabled(&mask_per_label::RULE)
+    {
+        mask_per_label::check(checker, expr);
     }
 }
 
