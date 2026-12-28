@@ -4,6 +4,7 @@ mod encode_before_split;
 mod encoder_noise_without_seed;
 mod hashing_default_components;
 mod invalid_handle_option;
+mod named_cols_after_array_step;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
     Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt, token::TokenKind,
@@ -14,6 +15,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &named_cols_after_array_step::RULE,
     &invalid_handle_option::RULE,
     &hashing_default_components::RULE,
     &encoder_noise_without_seed::RULE,
@@ -57,6 +59,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if checker.is_rule_enabled(&invalid_handle_option::RULE) {
         invalid_handle_option::check(checker, call, name);
+    }
+    if name.ends_with("Encoder") && checker.is_rule_enabled(&named_cols_after_array_step::RULE) {
+        named_cols_after_array_step::check(checker, call, name);
     }
     if checker.is_rule_enabled(&cols_left_to_dtype::RULE) {
         cols_left_to_dtype::check(checker, call, name);
@@ -136,4 +141,17 @@ fn handles_errors(checker: &Checker<'_>) -> bool {
         }),
         _ => false,
     })
+}
+
+fn sklearn_name<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> Option<&'a str> {
+    if checker.resolves_unambiguously_to_module(&call.func, "sklearn") {
+        checker
+            .semantic()
+            .resolve_qualified_name(&call.func)?
+            .segments()
+            .last()
+            .copied()
+    } else {
+        function_name(&call.func)
+    }
 }

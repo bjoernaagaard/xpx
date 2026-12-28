@@ -161,3 +161,29 @@ except ValueError:
     assert!(fixed.contains("ce.HashingEncoder()"));
     assert!(check(rule, &fixed).is_empty());
 }
+
+#[test]
+fn preserve_names_in_both_pipeline_forms() {
+    let rule = "named-cols-after-array-step";
+    let source = r#"import category_encoders as ce
+from sklearn.pipeline import Pipeline as P
+model = make_pipeline(SimpleImputer(strategy="most_frequent"), ce.OneHotEncoder(cols=["city"]))
+P([("scale", StandardScaler()), ("encode", ce.BinaryEncoder(cols=["city"]))])
+make_pipeline(SimpleImputer(), ce.BinaryEncoder(cols=[0]))
+make_pipeline(ce.BinaryEncoder(cols=["city"]), StandardScaler())
+"#;
+    let (fixed, count) = apply_fixes(source, &check(rule, source), true);
+    assert_eq!(count, 2);
+    assert!(
+        fixed.contains(r#"SimpleImputer(strategy="most_frequent").set_output(transform="pandas")"#)
+    );
+    assert!(fixed.contains(r#"StandardScaler().set_output(transform="pandas")"#));
+    assert!(check(rule, &fixed).is_empty());
+    assert!(
+        check(
+            rule,
+            &format!("{source}set_config(transform_output='pandas')")
+        )
+        .is_empty()
+    );
+}
