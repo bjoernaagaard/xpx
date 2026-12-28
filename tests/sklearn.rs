@@ -822,3 +822,42 @@ if enabled:
         [""; 0]
     );
 }
+
+#[test]
+fn pipeline_steps_preserve_call_and_step_spans() {
+    let rule = "pipeline-step-form";
+    let source = "
+from sklearn.pipeline import Pipeline, make_pipeline as build, make_union
+from sklearn.compose import ColumnTransformer
+pipe = Pipeline([('smote', SMOTE()), ('model', LogisticRegression())])
+build([A(), B(),],)
+make_union([C()])
+Pipeline(steps=[('bad__name', A())])
+ColumnTransformer(transformers=[('a__b', A(), cols)])
+Pipeline([A(), B()])
+build(A(), SMOTE())
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "SMOTE()",
+            "build([A(), B(),],)",
+            "make_union([C()])",
+            "'bad__name'",
+            "'a__b'",
+            "Pipeline([A(), B()])"
+        ]
+    );
+    assert_eq!(
+        fixed(rule, source),
+        source
+            .replace("build([A(), B(),],)", "build(A(), B(),)")
+            .replace("make_union([C()])", "make_union(C())")
+    );
+    let other = "
+import sklearn
+from imblearn.pipeline import Pipeline
+pipe = Pipeline([('smote', SMOTE()), ('model', LogisticRegression())])
+";
+    assert_eq!(marked(rule, other), [""; 0]);
+}

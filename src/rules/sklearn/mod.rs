@@ -24,6 +24,7 @@ mod missing_random_state;
 mod pandas_output_sparse;
 mod pinball_linprog;
 mod pipeline_fit_params;
+mod pipeline_step_form;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -57,6 +58,7 @@ pub const RULES: &[&RuleMeta] = &[
     &pandas_output_sparse::RULE,
     &pinball_linprog::RULE,
     &pipeline_fit_params::RULE,
+    &pipeline_step_form::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -130,6 +132,10 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&pipeline_step_form::RULE) {
+        pipeline_step_form::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&pipeline_fit_params::RULE)
         && method(call) == Some("fit")
         && !call.arguments.keywords.is_empty()
@@ -485,5 +491,16 @@ fn routed_file(checker: &Checker<'_>) -> bool {
         c.arguments
             .find_keyword("enable_metadata_routing")
             .is_some_and(|k| !matches!(&k.value,Expr::BooleanLiteral(b) if !b.value))
+    })
+}
+
+fn imports_module(checker: &Checker<'_>, root: &str, module: &str) -> bool {
+    checker.semantic().bindings.iter().any(|binding| {
+        binding.as_any_import().is_some_and(|import| {
+            import
+                .qualified_name()
+                .segments()
+                .starts_with(&[root, module])
+        })
     })
 }
