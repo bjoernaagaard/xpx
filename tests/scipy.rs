@@ -974,3 +974,18 @@ np.array_equal(a,a.T,equal_nan=True)
             .is_none()
     );
 }
+
+#[test]
+fn expm1_over_rate_matches_the_same_rate() {
+    let source = "import scipy, math
+var = sigma**2 * -math.expm1(-2.0 * kappa * dt) / (2.0 * kappa)
+var = sigma**2 * dt * scipy.special.exprel(-2.0 * kappa * dt)
+other = -math.expm1(-2 * kappa * dt) / (2 * another)
+";
+    let diagnostics = scipy_rule("expm1-over-rate", source);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(
+        &source[diagnostics[0].range],
+        "math.expm1(-2.0 * kappa * dt)"
+    );
+}

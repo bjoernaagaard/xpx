@@ -3,6 +3,7 @@ mod deprecated_in_scipy;
 mod distance_per_pair;
 mod empty_csr_write;
 mod exact_symmetry_check;
+mod expm1_over_rate;
 mod numpy_reexports;
 mod private_modules;
 mod removed_in_scipy;
@@ -24,6 +25,7 @@ pub const RULES: &[&RuleMeta] = &[
     &distance_per_pair::RULE,
     &empty_csr_write::RULE,
     &exact_symmetry_check::RULE,
+    &expm1_over_rate::RULE,
     &deprecated_in_scipy::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
@@ -52,6 +54,9 @@ pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&expm1_over_rate::RULE) {
+        expm1_over_rate::check(checker, call);
+    }
     if checker.is_rule_enabled(&exact_symmetry_check::RULE) {
         exact_symmetry_check::check(checker, call);
     }
@@ -247,4 +252,14 @@ fn replace_with_member(
         Edit::range_replacement(replacement, node.range()),
         import,
     ))
+}
+fn binary(expr: &Expr, op: ruff_python_ast::Operator) -> Option<(&Expr, &Expr)> {
+    let Expr::BinOp(bin) = expr else {
+        return None;
+    };
+    (bin.op == op).then_some((&bin.left, &bin.right))
+}
+
+fn two(checker: &Checker<'_>, expr: &Expr) -> bool {
+    expr.is_number_literal_expr() && matches!(checker.slice(expr), "2" | "2.0")
 }
