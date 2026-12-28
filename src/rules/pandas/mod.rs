@@ -51,6 +51,7 @@ pub mod groupby_lambda;
 pub mod groupby_lambda_arithmetic;
 pub mod groupby_lambda_window;
 pub mod groupby_loop_collects;
+pub mod groupby_then_reset_index;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
@@ -127,6 +128,7 @@ pub const RULES: &[&RuleMeta] = &[
     &groupby_lambda_arithmetic::RULE,
     &groupby_lambda_window::RULE,
     &groupby_loop_collects::RULE,
+    &groupby_then_reset_index::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -260,9 +262,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             assign_echo_keywords::check(checker, call);
             copy_in_chain::check(checker, call);
         }
-        "rename" | "reset_index" | "set_index" | "fillna" | "drop" => {
+        "reset_index" => {
             copy_in_chain::check(checker, call);
+            groupby_then_reset_index::check(checker, call);
         }
+        "rename" | "set_index" | "fillna" | "drop" => copy_in_chain::check(checker, call),
         "tz_localize" => {
             convert_then_drop_zone::check(checker, call);
             date_range_then_localize::check(checker, call);

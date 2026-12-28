@@ -3035,3 +3035,40 @@ summary = pd.DataFrame(rows, columns=["region", "offers", "median_price"])"#,
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn groupby_then_reset_index() {
+    let rule = "groupby-then-reset-index";
+    for (before, after) in [
+        (
+            r#"totals = df.groupby("region")["load"].sum().reset_index()"#,
+            r#"totals = df.groupby("region", as_index=False)["load"].sum()"#,
+        ),
+        (
+            r#"df.groupby(["k", "s"], sort=False).mean(numeric_only=True).reset_index().head()"#,
+            r#"df.groupby(["k", "s"], sort=False, as_index=False).mean(numeric_only=True).head()"#,
+        ),
+        (
+            "x = (\n    df.groupby(\n        \"k\",\n    )\n    .max()\n    .reset_index()\n)",
+            "x = (\n    df.groupby(\n        \"k\", as_index=False,\n    )\n    .max()\n)",
+        ),
+    ] {
+        assert_fix(rule, before, after, "Pass as_index=False to groupby");
+    }
+    for line in [
+        r#"df.groupby(**options)["a"].sum().reset_index()"#,
+        r#"(df.groupby("k")["a"].sum().reset_index)()"#,
+        "x = (\n    df.groupby(\"k\")\n    .max()  # peak\n    .reset_index()\n)",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"df.groupby("k").size().reset_index()"#,
+        r#"df.groupby("k")["a"].sum().reset_index(name="total")"#,
+        r#"df.groupby("k", as_index=True)["a"].sum().reset_index()"#,
+        r#"df.groupby("k")["a"].rolling(3).sum().reset_index()"#,
+        "df.sum().reset_index()",
+    ] {
+        assert_clean(rule, line);
+    }
+}
