@@ -134,7 +134,7 @@ allowed-names = ["distortion"]
 
 ## Pre-commit
 
-Use the wheel-only mirror repository ([`bjoernaagaard/xpx-pre-commit`](https://github.com/bjoernaagaard/xpx-pre-commit)) to run `xpx-check` (or its `xpx` alias) from prebuilt PyPI wheels without a Rust toolchain:
+Use the wheel-only mirror repository ([`bjoernaagaard/xpx-pre-commit`](https://github.com/bjoernaagaard/xpx-pre-commit)) to run `xpx-check` (or its `xpx` alias) from prebuilt PyPI wheels on supported platforms without a Rust toolchain:
 
 ```yaml
 repos:

@@ -30,7 +30,7 @@ jobs:
       - name: Verify tag matches Cargo.toml version
         id: version
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
             tag_version="${GITHUB_REF_NAME#v}"
             cargo_version="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
             if [[ "$tag_version" != "$cargo_version" ]]; then
@@ -223,7 +223,7 @@ jobs:
 
   publish-github-release:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.validate-tag.outputs.version != ''
     needs: [validate-tag, validate, build-wheels, build-sdist]
     runs-on: ubicloud-standard-4
     permissions:
@@ -270,8 +270,8 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [validate, publish-github-release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.validate-tag.outputs.version != ''
+    needs: [validate-tag, validate, publish-github-release]
     runs-on: ubicloud-standard-4
     environment:
       name: pypi
@@ -295,8 +295,8 @@ jobs:
 
   trigger-pre-commit-mirror:
     name: Trigger xpx-pre-commit mirror sync
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [publish-pypi]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.validate-tag.outputs.version != ''
+    needs: [validate-tag, publish-pypi]
     runs-on: ubicloud-standard-4
     permissions: {}
     steps:
@@ -305,7 +305,7 @@ jobs:
           GH_TOKEN: ${{ secrets.PRE_COMMIT_MIRROR_TOKEN }}
         run: |
           if [[ -z "${GH_TOKEN}" ]]; then
-            echo "::notice::PRE_COMMIT_MIRROR_TOKEN secret is not configured; skipping immediate dispatch (bjoernaagaard/xpx-pre-commit will still sync from PyPI on its scheduled workflow)."
+            echo "::notice::PRE_COMMIT_MIRROR_TOKEN secret is not configured; skipping immediate dispatch (bjoernaagaard/xpx-pre-commit also runs a scheduled PyPI sync, though GitHub pauses schedules after 60 days of inactivity)."
             exit 0
           fi
           gh workflow run mirror.yml --repo bjoernaagaard/xpx-pre-commit --ref main
