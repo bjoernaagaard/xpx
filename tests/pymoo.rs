@@ -287,3 +287,107 @@ HV(p).calc(F)
 ";
     assert!(removed(shadowed).is_empty());
 }
+
+fn check(rule: &str, source: &str) -> Vec<Diagnostic> {
+    let rules = RuleSet::from_selectors(&[format!("pymoo/{rule}")], &[])
+        .expect("the rule must be registered");
+    let result = xpx::check_source(source, Path::new("sample.py"), &rules);
+    assert!(result.syntax_error.is_none(), "{source}");
+    result.diagnostics
+}
+
+fn spans<'a>(rule: &str, source: &'a str) -> Vec<&'a str> {
+    check(rule, source)
+        .iter()
+        .map(|d| &source[d.range])
+        .collect()
+}
+
+/// Apply the fixes once, and check that they are unsafe and leave valid Python.
+fn fix(rule: &str, source: &str) -> String {
+    let diagnostics = check(rule, source);
+    assert_eq!(apply_fixes(source, &diagnostics, false).1, 0, "{source}");
+    let result = apply_fixes(source, &diagnostics, true).0;
+    check(rule, &result);
+    result
+}
+
+#[track_caller]
+fn assert_silent(rule: &str, sources: &[String]) {
+    for source in sources {
+        assert_eq!(spans(rule, source), Vec::<&str>::new(), "{source}");
+    }
+}
+
+const RUN: &str = "\
+from pymoo.optimize import minimize
+algorithm = NSGA2(pop_size=100, callback=Best())
+res = minimize(problem, algorithm, ('n_gen', 200), seed=1)
+";
+
+#[test]
+fn algorithm_read_after_minimize_reads_the_result() {
+    let rule = "algorithm-read-after-minimize";
+    for (read, span, after) in [
+        (
+            "best = algorithm.callback.data['best']",
+            "algorithm.callback",
+            "best = res.algorithm.callback.data['best']",
+        ),
+        (
+            "if done:\n    print(algorithm.result())",
+            "algorithm.result",
+            "if done:\n    print(res.algorithm.result())",
+        ),
+        (
+            "algorithm.n_gen += 1",
+            "algorithm.n_gen",
+            "res.algorithm.n_gen += 1",
+        ),
+        (
+            "[algorithm.pop for _ in x]",
+            "algorithm.pop",
+            "[res.algorithm.pop for _ in x]",
+        ),
+    ] {
+        let source = format!("{RUN}{read}\n");
+        assert_eq!(spans(rule, &source), [span], "{read}");
+        assert_eq!(fix(rule, &source), format!("{RUN}{after}\n"));
+    }
+    let annotated = RUN.replace("res =", "res: Result =");
+    assert_eq!(spans(rule, &format!("{annotated}algorithm.opt\n")).len(), 1);
+    let second = format!("{RUN}last = minimize(other, algorithm)\nalgorithm.opt\n");
+    assert!(fix(rule, &second).ends_with("\nlast.algorithm.opt\n"));
+}
+
+#[test]
+fn algorithm_read_after_minimize_skips_other_objects() {
+    let rule = "algorithm-read-after-minimize";
+    let mut sources: Vec<String> = [
+        "algorithm.pop_size",
+        "algorithm.pop = None",
+        "def f():\n    return algorithm.pop",
+        "f = lambda: algorithm.pop",
+        "algorithm = NSGA2()\nalgorithm.pop",
+        "[algorithm.pop for algorithm in runs]",
+        "for algorithm in runs:\n    algorithm.pop",
+        "for run in runs:\n    algorithm.pop\n    algorithm = run",
+        "(algorithm := res.algorithm).pop\nalgorithm.pop",
+        "algorithm.pop\nalgorithm.next()",
+    ]
+    .iter()
+    .map(|read| format!("{RUN}{read}\n"))
+    .collect();
+    for (old, new) in [
+        ("seed=1", "copy_algorithm=False"),
+        ("seed=1", "**options"),
+        ("pymoo.optimize", "scipy.optimize"),
+        // The name then holds the result, which has the same attributes.
+        ("res =", "algorithm ="),
+    ] {
+        let run = RUN.replace(old, new);
+        sources.push(format!("import pymoo\n{run}algorithm.pop\n"));
+    }
+    sources.push(format!("algorithm.pop\n{RUN}"));
+    assert_silent(rule, &sources);
+}

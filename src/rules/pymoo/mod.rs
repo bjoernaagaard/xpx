@@ -1,14 +1,19 @@
+mod algorithm_read_after_minimize;
 mod removed_in_pymoo;
 mod removed_modules;
 mod removed_names;
 
 use ruff_python_ast::helpers::any_over_expr;
-use ruff_python_ast::{ExceptHandler, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::name::QualifiedName;
+use ruff_python_ast::{Arguments, ExceptHandler, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&removed_in_pymoo::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &algorithm_read_after_minimize::RULE,
+    &removed_in_pymoo::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -33,34 +38,70 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 }
 
 #[inline]
-pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
+pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
+    if checker.is_rule_enabled(&algorithm_read_after_minimize::RULE) {
+        algorithm_read_after_minimize::check(checker, attr);
+    }
+}
+
+/// Resolve `expr` to its dotted path if its first name can only come from a `pymoo` import.
+fn pymoo_path<'a: 'e, 'e>(checker: &Checker<'a>, expr: &'e Expr) -> Option<QualifiedName<'e>> {
+    checker
+        .semantic()
+        .resolve_qualified_name(expr)
+        .filter(|path| {
+            path.segments().first() == Some(&"pymoo")
+                && checker.resolves_unambiguously_to_module(expr, "pymoo")
+        })
+}
+
+fn is_minimize_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
+    pymoo_path(checker, &call.func)
+        .is_some_and(|path| path.segments() == ["pymoo", "optimize", "minimize"])
+}
+
+fn has_unpacked_keywords(arguments: &Arguments) -> bool {
+    arguments.keywords.iter().any(|kw| kw.arg.is_none())
+}
 
 /// Returns `true` if the current node is in code that supports several `pymoo` versions, or that
 /// expects an error.
 fn in_compat_code(checker: &Checker<'_>) -> bool {
-    checker
-        .semantic()
-        .current_statements()
-        .any(|stmt| match stmt {
-            Stmt::If(branch) => {
-                let test = checker.slice(&*branch.test);
-                ["__version__", "parse_version", "pymoo_version", "PYMOO"]
-                    .iter()
-                    .any(|marker| test.contains(marker))
-            }
-            Stmt::Try(block) if !block.is_star => block.handlers.iter().any(|handler| {
-                let ExceptHandler::ExceptHandler(handler) = handler;
-                handler
-                    .type_
-                    .as_deref()
-                    .is_none_or(|caught| mentions(caught, is_compat_exception))
-            }),
-            Stmt::With(block) => block
-                .items
-                .iter()
-                .any(|item| mentions(&item.context_expr, is_error_check)),
-            _ => false,
-        })
+    in_code_for_several_versions(checker, is_compat_exception)
+}
+
+fn in_code_for_several_versions(checker: &Checker<'_>, is_caught: fn(&str) -> bool) -> bool {
+    in_error_check(checker)
+        || checker
+            .semantic()
+            .current_statements()
+            .any(|stmt| match stmt {
+                Stmt::If(branch) => {
+                    let test = checker.slice(&*branch.test);
+                    ["__version__", "parse_version", "pymoo_version", "PYMOO"]
+                        .iter()
+                        .any(|marker| test.contains(marker))
+                }
+                Stmt::Try(block) if !block.is_star => block.handlers.iter().any(|handler| {
+                    let ExceptHandler::ExceptHandler(handler) = handler;
+                    handler
+                        .type_
+                        .as_deref()
+                        .is_none_or(|caught| mentions(caught, is_caught))
+                }),
+                _ => false,
+            })
+}
+
+/// Returns `true` if the current node is in a `with` block that expects an error or a warning.
+fn in_error_check(checker: &Checker<'_>) -> bool {
+    checker.semantic().current_statements().any(|stmt| {
+        matches!(
+            stmt,
+            Stmt::With(block)
+                if block.items.iter().any(|item| mentions(&item.context_expr, is_error_check))
+        )
+    })
 }
 
 fn mentions(expr: &Expr, pred: fn(&str) -> bool) -> bool {
