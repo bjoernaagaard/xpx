@@ -2,28 +2,50 @@ mod aci_without_infinite_bounds;
 mod alpha_as_confidence_level;
 mod calibrate_on_training_rows;
 mod coverage_on_seen_rows;
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+mod deprecated_in_mapie;
+use ruff_python_ast::{AnyNodeRef, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &deprecated_in_mapie::RULE,
     &coverage_on_seen_rows::RULE,
     &calibrate_on_training_rows::RULE,
     &alpha_as_confidence_level::RULE,
     &aci_without_infinite_bounds::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
+    "mapie/deprecated-in-mapie",
+    FixSafety::Unsafe,
+    "BinaryRisk and aggregate_point_predictions require MAPIE 1.4 and 1.4.1 respectively.",
+)];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
-pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
+pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if matches!(stmt, Stmt::ImportFrom(_) | Stmt::Import(_)) {
+        check_migrations(checker, stmt.into());
+    }
+}
 
 #[inline]
-pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
+pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if matches!(expr, Expr::Call(_) | Expr::Attribute(_) | Expr::Name(_)) {
+        check_migrations(checker, expr.into());
+    }
+}
+
+// Imports have no expression node. Route them and expression variants through
+// one hook, without revisiting calls or attributes in the specialized hooks.
+fn check_migrations<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
+    if checker.is_rule_enabled(&deprecated_in_mapie::RULE) {
+        deprecated_in_mapie::check(checker, node);
+    }
+}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if matches!(leaf(&call.func), Some("predict_interval" | "predict_set"))
@@ -204,4 +226,51 @@ fn assigned_calls<'a>(
         })
         .flat_map(move |id| semantic.expressions(id))
         .filter_map(Expr::as_call_expr)
+}
+
+fn instance<'a>(checker: &Checker<'a>, expr: &'a Expr, names: &[&str]) -> bool {
+    let matches = |e: &'a Expr| {
+        constructor(e)
+            .and_then(|c| member(checker, &c.func))
+            .is_some_and(|name| names.contains(&name))
+    };
+    matches(expr) || checker.all_assignments_match(expr, matches)
+}
+
+// Follow a simple factory whose final return is the fitted time-series model.
+fn time_series<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
+    if instance(checker, expr, &["TimeSeriesRegressor"]) {
+        return true;
+    }
+    let semantic = checker.semantic();
+    checker.all_assignments_match(expr, |rhs| {
+        let Some(id) = rhs
+            .as_call_expr()
+            .and_then(|c| c.func.as_name_expr())
+            .and_then(|n| semantic.only_binding(n))
+        else {
+            return false;
+        };
+        let Some(Stmt::FunctionDef(function)) = semantic.binding(id).statement(semantic) else {
+            return false;
+        };
+        let Some(Stmt::Return(ret)) = function.body.last() else {
+            return false;
+        };
+        let Some(value) = ret.value.as_deref() else {
+            return false;
+        };
+        let returned = if let Expr::Name(name) = value {
+            let Some(binding) = semantic.only_binding(name) else {
+                return false;
+            };
+            let Some(Stmt::Assign(assign)) = semantic.binding(binding).statement(semantic) else {
+                return false;
+            };
+            &*assign.value
+        } else {
+            value
+        };
+        constructor(returned).and_then(|c| member(checker, &c.func)) == Some("TimeSeriesRegressor")
+    })
 }

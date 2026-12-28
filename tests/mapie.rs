@@ -90,3 +90,37 @@ score(y, cross.predict_interval(X)[1])
         &[3, 8],
     );
 }
+#[test]
+fn deprecated_names_skip_expected_warnings() {
+    let fixed = verify(
+        "deprecated-in-mapie",
+        "import mapie.risk_control as rc
+from mapie.regression import JackknifeAfterBootstrapRegressor as Jack
+risk = rc.BinaryClassificationRisk()
+jack = Jack()
+jack.predict(X, ensemble=True)
+with pytest.warns(FutureWarning):
+    jack.predict(X, ensemble=False)
+other.predict(X, ensemble=False)
+",
+        &[3, 5],
+    );
+    assert!(fixed.contains("rc.BinaryRisk()"));
+    assert!(fixed.contains("aggregate_point_predictions=True"));
+}
+#[test]
+fn time_series_factory_preserves_the_model_origin() {
+    verify(
+        "deprecated-in-mapie",
+        "from mapie.regression import TimeSeriesRegressor
+def fitted(X, y):
+    series = TimeSeriesRegressor(model)
+    series.fit(X, y)
+    return series
+def step(X, y):
+    series = fitted(X, y)
+    series.update(X, y, gamma=0.1, optimize_beta=True)
+",
+        &[8, 8],
+    );
+}
