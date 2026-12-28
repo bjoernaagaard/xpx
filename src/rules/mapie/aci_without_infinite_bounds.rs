@@ -1,8 +1,7 @@
 use std::cell::RefCell;
 
 use ruff_diagnostics::Fix;
-use ruff_python_ast::traversal::suite;
-use ruff_python_ast::{Expr, ExprCall, ExprName, Stmt};
+use ruff_python_ast::{Expr, ExprCall, ExprName};
 use ruff_python_semantic::analyze::typing::find_binding_value;
 use ruff_python_semantic::{BindingId, BindingKind, ScopeKind};
 use ruff_text_size::{Ranged, TextSize};
@@ -36,12 +35,15 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let Some(receiver) = attr.value.as_name_expr() else {
         return;
     };
+    let name = receiver.id.as_str();
     let aci_ctors: RefCell<Vec<TextSize>> = RefCell::new(Vec::new());
     if !checker.all_assignments_match(&attr.value, |rhs| {
         if is_aci_constructor(checker, rhs) {
             aci_ctors.borrow_mut().push(rhs.start());
+            true
+        } else {
+            is_self_chained_update(rhs, name)
         }
-        true
     }) {
         return;
     }
@@ -49,21 +51,13 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if aci_ctors.is_empty() {
         return;
     }
-    let Some((chain, ctor_start, chained_adapt_in_scope)) =
-        resolve_receiver_chain(checker, receiver, call.start(), &aci_ctors)
+    let Some((chain, chained_adapt_in_scope)) =
+        resolve_receiver_chain(checker, receiver, &aci_ctors)
     else {
         return;
     };
     let mut adapted = chained_adapt_in_scope;
     for (method, method_call) in methods_on_bindings(checker, chain.into_iter()) {
-        if is_in_sibling_arm_of_call(checker, method_call.start(), call.start()) {
-            if method == "adapt_conformal_inference"
-                && is_loop_carried_sibling_arm(checker, method_call.start(), ctor_start)
-            {
-                adapted = true;
-            }
-            continue;
-        }
         if method == "set_params"
             && changes_method_from_aci(method_call)
             && method_call.start() < call.start()
@@ -103,19 +97,15 @@ fn resolve_receiver_binding(checker: &Checker<'_>, receiver: &ExprName) -> Optio
     semantic.resolve_name(receiver)
 }
 
-/// Partition the owning scope's simple assignments to `receiver` in source order into reaching
-/// constructor/self-update chains. Assignments inside a mutually exclusive `if`/`match` arm
-/// relative to `call_start` do not alter chain state (though their `BindingId` is retained on an
-/// active chain so source-order references in `call`'s own arm are still inspected). A dominating
-/// ACI constructor starts a fresh chain, whereas conditional ACI constructors merge with earlier
-/// reaching ACI chains so joined `if`/`else` branches are order-independent. When any prior or
-/// loop-shared non-ACI assignment exists, the matched constructor must dominate `call_start`.
+/// Partition the owning scope's verified ACI constructor and self-update assignments to
+/// `receiver` in source order into linear chains. Every ACI constructor starts a fresh chain,
+/// and subsequent fluent self-updates (`model = model.fit(...)`) attach to it so adaptation
+/// evidence stays isolated to the matching constructor chain.
 fn resolve_receiver_chain(
     checker: &Checker<'_>,
     receiver: &ExprName,
-    call_start: TextSize,
     aci_ctors: &[TextSize],
-) -> Option<(Vec<BindingId>, TextSize, bool)> {
+) -> Option<(Vec<BindingId>, bool)> {
     let resolved = resolve_receiver_binding(checker, receiver)?;
     let semantic = checker.semantic();
     let owning_scope = semantic.binding(resolved).scope;
@@ -126,186 +116,39 @@ fn resolve_receiver_chain(
     bindings.sort_unstable_by_key(|&id| semantic.binding(id).start());
 
     let mut chain: Vec<BindingId> = Vec::new();
-    let mut chain_ctor: Option<BindingId> = None;
+    let mut has_ctor = false;
     let mut chain_has_adapt = false;
-    let mut matched: Option<(Vec<BindingId>, BindingId, bool)> = None;
     let mut in_matched = false;
-    let mut saw_non_aci = false;
 
     for bid in bindings {
         let binding = semantic.binding(bid);
         if !matches!(binding.kind, BindingKind::Assignment) {
             continue;
         }
-        let stmt = binding.statement(semantic)?;
-        if is_in_sibling_arm_of_call(checker, stmt.start(), call_start) {
-            if chain_ctor.is_some() {
-                chain.push(bid);
-            }
-            if bid == resolved {
-                chain_ctor?;
-                in_matched = true;
-            }
-            continue;
-        }
         let rhs = find_binding_value(binding, semantic)?;
         if aci_ctors.contains(&rhs.start()) {
-            let has_adapt = same_scope && chains_method(rhs, "adapt_conformal_inference");
-            if in_matched && let Some(ctor) = chain_ctor {
-                matched = Some((std::mem::take(&mut chain), ctor, chain_has_adapt));
-                in_matched = false;
-                chain_ctor = Some(bid);
-                chain_has_adapt = has_adapt;
-            } else if chain_ctor.is_none() || stmt_dominates_call(checker, stmt, call_start) {
-                chain.clear();
-                chain_ctor = Some(bid);
-                chain_has_adapt = has_adapt;
-            } else {
-                chain_has_adapt |= has_adapt;
+            if in_matched {
+                return Some((chain, chain_has_adapt));
             }
+            chain.clear();
+            has_ctor = true;
+            chain_has_adapt = same_scope && chains_method(rhs, "adapt_conformal_inference");
             chain.push(bid);
-        } else if chain_ctor.is_some() && is_self_chained_update(rhs, name) {
+        } else if has_ctor {
             if same_scope && chains_method(rhs, "adapt_conformal_inference") {
                 chain_has_adapt = true;
             }
             chain.push(bid);
-        } else {
-            if stmt.start() < call_start || shares_enclosing_loop(checker, stmt.start()) {
-                saw_non_aci = true;
-            }
-            if in_matched && let Some(ctor) = chain_ctor {
-                matched = Some((std::mem::take(&mut chain), ctor, chain_has_adapt));
-                in_matched = false;
-            } else {
-                chain.clear();
-            }
-            chain_ctor = None;
-            chain_has_adapt = false;
         }
         if bid == resolved {
-            chain_ctor?;
+            if !has_ctor {
+                return None;
+            }
             in_matched = true;
         }
     }
 
-    if in_matched && let Some(ctor) = chain_ctor {
-        matched = Some((chain, ctor, chain_has_adapt));
-    }
-    let (chain, ctor_bid, chain_has_adapt) = matched?;
-    let ctor_stmt = semantic.binding(ctor_bid).statement(semantic)?;
-    if saw_non_aci && (!same_scope || !stmt_dominates_call(checker, ctor_stmt, call_start)) {
-        return None;
-    }
-    Some((chain, ctor_stmt.start(), chain_has_adapt))
-}
-
-fn shares_enclosing_loop(checker: &Checker<'_>, offset: TextSize) -> bool {
-    checker
-        .semantic()
-        .current_statements()
-        .any(|s| matches!(s, Stmt::For(_) | Stmt::While(_)) && s.range().contains(offset))
-}
-
-fn is_loop_carried_sibling_arm(
-    checker: &Checker<'_>,
-    offset: TextSize,
-    ctor_start: TextSize,
-) -> bool {
-    checker.semantic().current_statements().any(|s| {
-        matches!(s, Stmt::For(_) | Stmt::While(_))
-            && s.range().contains(offset)
-            && !s.range().contains(ctor_start)
-    })
-}
-
-fn is_in_sibling_arm_of_call(
-    checker: &Checker<'_>,
-    offset: TextSize,
-    call_start: TextSize,
-) -> bool {
-    let semantic = checker.semantic();
-    let current = semantic.current_statement();
-    if current.range().contains(offset)
-        && is_in_earlier_arm_before_test(current, offset, call_start)
-    {
-        return true;
-    }
-    let mut prev = current;
-    for ancestor in semantic.current_statements().skip(1) {
-        if ancestor.range().contains(offset)
-            && let Some(current_block) = suite(prev, ancestor)
-            && is_in_other_arm_body(ancestor, &current_block, offset)
-        {
-            return true;
-        }
-        prev = ancestor;
-    }
-    false
-}
-
-/// When `call_start` sits in an `elif` test or `match` case guard, any earlier arm body of that
-/// same statement cannot have executed.
-fn is_in_earlier_arm_before_test(stmt: &Stmt, offset: TextSize, call_start: TextSize) -> bool {
-    let contains = |body: &[Stmt], pos: TextSize| body.iter().any(|s| s.range().contains(pos));
-    let precedes = |body: &[Stmt]| body.last().is_some_and(|s| s.end() <= call_start);
-    match stmt {
-        Stmt::If(if_stmt) => {
-            let mut arms = std::iter::once(if_stmt.body.as_slice())
-                .chain(if_stmt.elif_else_clauses.iter().map(|c| c.body.as_slice()));
-            if arms.clone().any(|arm| contains(arm, call_start)) {
-                return false;
-            }
-            arms.any(|arm| precedes(arm) && contains(arm, offset))
-        }
-        Stmt::Match(match_stmt) => {
-            if match_stmt
-                .cases
-                .iter()
-                .any(|c| contains(&c.body, call_start))
-            {
-                return false;
-            }
-            match_stmt
-                .cases
-                .iter()
-                .any(|c| precedes(&c.body) && contains(&c.body, offset))
-        }
-        _ => false,
-    }
-}
-
-fn is_in_other_arm_body(ancestor: &Stmt, current_block: &[Stmt], offset: TextSize) -> bool {
-    let current_start = current_block.first().map(Ranged::start);
-    let contains = |body: &[Stmt]| body.iter().any(|s| s.range().contains(offset));
-    match ancestor {
-        Stmt::If(if_stmt) => std::iter::once(if_stmt.body.as_slice())
-            .chain(if_stmt.elif_else_clauses.iter().map(|c| c.body.as_slice()))
-            .any(|arm| arm.first().map(Ranged::start) != current_start && contains(arm)),
-        Stmt::Match(match_stmt) => match_stmt.cases.iter().any(|case| {
-            case.body.first().map(Ranged::start) != current_start && contains(&case.body)
-        }),
-        _ => false,
-    }
-}
-
-fn stmt_dominates_call(checker: &Checker<'_>, ctor_stmt: &Stmt, call_start: TextSize) -> bool {
-    if ctor_stmt.start() >= call_start {
-        return false;
-    }
-    let semantic = checker.semantic();
-    let mut prev = semantic.current_statement();
-    for ancestor in semantic.current_statements().skip(1) {
-        if let Some(block) = suite(prev, ancestor)
-            && block.iter().any(|s| s.range() == ctor_stmt.range())
-        {
-            return true;
-        }
-        prev = ancestor;
-    }
-    checker
-        .module_body()
-        .iter()
-        .any(|s| s.range() == ctor_stmt.range())
+    in_matched.then_some((chain, chain_has_adapt))
 }
 
 fn is_aci_constructor<'a>(checker: &Checker<'a>, rhs: &'a Expr) -> bool {

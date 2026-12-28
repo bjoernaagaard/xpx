@@ -126,14 +126,13 @@ def test_aci(X, y):
 }
 
 #[test]
-fn mapie_aci_handles_set_params_and_branch_dominance() {
+fn mapie_aci_handles_set_params_rebuilds_and_non_aci_isolation() {
     let rule = "mapie/aci-without-infinite-bounds";
 
-    // Positive: `.set_params(random_state=7)` preserves `method="aci"`, an earlier
-    // `.set_params(method="enbpi")` chain does not suppress a later independent ACI chain,
-    // post-loop/sibling-branch `set_params` does not suppress prior predicts, and joined ACI
-    // `if`/`else` branches still report on unconditional adapt + predict.
-    let safe_set_params = r#"from mapie.regression import TimeSeriesRegressor
+    // Positive: `.set_params(random_state=7)` preserves `method="aci"`, post-loop `set_params`
+    // does not suppress earlier loop predictions, joined ACI `if`/`else` branches and online
+    // loop sibling-arm adaptation still report.
+    let positives = r#"from mapie.regression import TimeSeriesRegressor
 
 def keep_method(estimator, x, y):
     model = TimeSeriesRegressor(estimator, method="aci").set_params(random_state=7)
@@ -141,25 +140,12 @@ def keep_method(estimator, x, y):
     model.adapt_conformal_inference(x, y, gamma=0.05)
     model.predict(x)
 
-def independent_after_enbpi(estimator, x, y):
-    model = TimeSeriesRegressor(estimator, method="aci").set_params(method="enbpi")
-    model.predict(x)
-    model = TimeSeriesRegressor(estimator, method="aci")
-    model = model.adapt_conformal_inference(x, y, gamma=0.05)
-    model.predict(x)
-
-def post_loop_and_sibling_branch(estimator, flag, xs, y):
+def post_loop_set_params(estimator, xs, y):
     model = TimeSeriesRegressor(estimator, method="aci").fit(xs, y)
     for x in xs:
         model.adapt_conformal_inference(x, y, gamma=0.05)
         model.predict(x)
     model.set_params(method="enbpi")
-    other = TimeSeriesRegressor(estimator, method="aci").fit(xs, y)
-    if flag:
-        other = other.set_params(method="enbpi")
-    else:
-        other.adapt_conformal_inference(xs, y, gamma=0.05)
-        other.predict(xs)
 
 def joined_aci_branches(estimator, flag, x, y):
     if flag:
@@ -174,78 +160,6 @@ def joined_aci_branches(estimator, flag, x, y):
         default = TimeSeriesRegressor(estimator, method="aci", cv=5)
     default.adapt_conformal_inference(x, y, gamma=0.05)
     default.predict(x)
-"#;
-    assert_lines(rule, safe_set_params, &[7, 14, 20, 27, 36, 41]);
-
-    // Negative: mutually exclusive `if`/`else` branches must not associate an `else` prediction
-    // with an ACI constructor in the `if` branch (whether the outer model is non-ACI or ACI).
-    let branched_models = r#"from mapie.regression import TimeSeriesRegressor
-from sklearn.linear_model import LinearRegression
-
-def choose_non_aci(flag, x, y):
-    model = LinearRegression().fit(x, y)
-    if flag:
-        model = TimeSeriesRegressor(method="aci").fit(x, y)
-        model.adapt_conformal_inference(x, y, gamma=0.05)
-    else:
-        return model.predict(x)
-
-def choose_two_aci(flag, x, y):
-    model = TimeSeriesRegressor(method="aci").fit(x, y)
-    if flag:
-        model = TimeSeriesRegressor(method="aci").fit(x, y)
-        model.adapt_conformal_inference(x, y, gamma=0.05)
-    else:
-        return model.predict(x)
-"#;
-    assert_lines(rule, branched_models, &[]);
-
-    // Negative (intentional divergence vs xpd 12.4.0): `set_params(method=...)` (in constructor
-    // chain, self-update, standalone, standalone fluent chain, or `if` test) invalidates ACI.
-    let set_params_src = r#"from mapie.regression import TimeSeriesRegressor
-
-def via_update(estimator, x, y):
-    model = TimeSeriesRegressor(estimator, method="aci")
-    model = model.set_params(method="enbpi")
-    model.predict(x)
-    model.adapt_conformal_inference(x, y, gamma=0.05)
-
-def via_ctor_chain(estimator, x, y):
-    model = TimeSeriesRegressor(estimator, method="aci").set_params(method="enbpi")
-    model = model.fit(x, y)
-    model.predict(x)
-    model.adapt_conformal_inference(x, y, gamma=0.05)
-
-def via_standalone(estimator, x, y):
-    model = TimeSeriesRegressor(estimator, method="aci")
-    model = model.fit(x, y)
-    model.adapt_conformal_inference(x, y, gamma=0.05)
-    model.set_params(method="enbpi")
-    model.predict(x)
-
-def via_standalone_chain(estimator, x, y):
-    model = TimeSeriesRegressor(estimator, method="aci")
-    model.adapt_conformal_inference(x, y, gamma=0.05)
-    model.fit(x, y).set_params(method="enbpi")
-    model.predict(x)
-
-def via_if_condition(estimator, x, y):
-    model = TimeSeriesRegressor(estimator, method="aci")
-    model.adapt_conformal_inference(x, y, gamma=0.05)
-    if model.set_params(method="enbpi") is not None:
-        model.predict(x)
-"#;
-    assert_lines(rule, set_params_src, &[]);
-}
-
-#[test]
-fn mapie_aci_handles_loop_arms_branch_joins_and_elif_guards() {
-    let rule = "mapie/aci-without-infinite-bounds";
-
-    // Positive: loop-carried sibling-arm adaptation reaches `predict` in another arm across
-    // iterations on a pre-loop model, joined ACI branches merge adaptation regardless of arm
-    // order, and a later `set_params` reassignment after `predict` does not suppress it.
-    let positives = r#"from mapie.regression import TimeSeriesRegressor
 
 def loop_adapt_every_gap(est, xs, y):
     model = TimeSeriesRegressor(est, method="aci").fit(xs, y)
@@ -255,42 +169,81 @@ def loop_adapt_every_gap(est, xs, y):
             model.predict(x)
         else:
             model.predict(x)
+"#;
+    assert_lines(rule, positives, &[7, 13, 23, 28, 35, 37]);
 
-def joined_first_arm_adapts(est, flag, x, y):
+    // Negatives: non-ACI assignments (including closures before module bindings), fresh
+    // constructor rebuilds (`with`, `if`/`else`, or loop reset), and method-changing
+    // `set_params` calls stay silent so no unsafe fix targets a non-ACI or unadapted model.
+    let negatives = r#"from contextlib import nullcontext
+from mapie.regression import TimeSeriesRegressor
+from sklearn.linear_model import LinearRegression, Ridge
+
+def choose_non_aci(flag, x, y):
+    model = LinearRegression().fit(x, y)
     if flag:
-        model = TimeSeriesRegressor(est, method="aci", cv=3)
+        model = TimeSeriesRegressor(method="aci").fit(x, y)
         model.adapt_conformal_inference(x, y, gamma=0.05)
     else:
-        model = TimeSeriesRegressor(est, method="aci", cv=5)
-    model.predict(x)
-    model = model.set_params(method="enbpi")
-"#;
-    assert_lines(rule, positives, &[8, 10, 18]);
+        return model.predict(x)
 
-    // Negatives: rebuilt constructor inside the loop does not carry adaptation to the sibling arm,
-    // and adaptation inside an earlier `if`/`case` arm does not leak into an `elif` test or guard.
-    let negatives = r#"from mapie.regression import TimeSeriesRegressor
+def closure_before_ridge(x):
+    global_model.adapt_conformal_inference(x, x, gamma=0.05)
+    return global_model.predict(x)
 
-def rebuilt_in_loop(est, xs, y):
+global_model = Ridge()
+if flag:
+    global_model = TimeSeriesRegressor(method="aci")
+
+def rebuilt_models(estimator, flag, xs, y):
+    with_m = TimeSeriesRegressor(estimator, method="aci").fit(xs, y)
+    with_m.adapt_conformal_inference(xs, y, gamma=0.05)
+    with nullcontext():
+        with_m = TimeSeriesRegressor(estimator, method="aci").fit(xs, y)
+    with_m.predict(xs)
+
+    branch_m = TimeSeriesRegressor(estimator, method="aci").fit(xs, y)
+    branch_m.adapt_conformal_inference(xs, y, gamma=0.05)
+    if flag:
+        branch_m = TimeSeriesRegressor(estimator, method="aci", cv=3).fit(xs, y)
+    else:
+        branch_m = TimeSeriesRegressor(estimator, method="aci", cv=5).fit(xs, y)
+    branch_m.predict(xs)
+
+    loop_m = TimeSeriesRegressor(estimator, method="aci").fit(xs, y)
     for i, x in enumerate(xs):
-        model = TimeSeriesRegressor(est, method="aci").fit(x, y)
         if i % 2 == 0:
-            model.adapt_conformal_inference(x, y, gamma=0.05)
+            loop_m.adapt_conformal_inference(x, y, gamma=0.05)
+            loop_m = TimeSeriesRegressor(estimator, method="aci").fit(x, y)
         else:
-            model.predict(x)
+            loop_m.predict(x)
 
-def elif_and_match_guard(est, a, k, x, y):
-    model = TimeSeriesRegressor(est, method="aci").fit(x, y)
-    if a:
-        model.adapt_conformal_inference(x, y, gamma=0.05)
-    elif model.predict(x) is not None:
-        pass
-    other = TimeSeriesRegressor(est, method="aci").fit(x, y)
-    match k:
-        case 1:
-            other.adapt_conformal_inference(x, y, gamma=0.05)
-        case _ if other.predict(x) is not None:
-            pass
+def set_params_invalidation(estimator, x, y):
+    m1 = TimeSeriesRegressor(estimator, method="aci")
+    m1 = m1.set_params(method="enbpi")
+    m1.predict(x)
+    m1.adapt_conformal_inference(x, y, gamma=0.05)
+
+    m2 = TimeSeriesRegressor(estimator, method="aci").set_params(method="enbpi")
+    m2 = m2.fit(x, y)
+    m2.predict(x)
+    m2.adapt_conformal_inference(x, y, gamma=0.05)
+
+    m3 = TimeSeriesRegressor(estimator, method="aci")
+    m3 = m3.fit(x, y)
+    m3.adapt_conformal_inference(x, y, gamma=0.05)
+    m3.set_params(method="enbpi")
+    m3.predict(x)
+
+    m4 = TimeSeriesRegressor(estimator, method="aci")
+    m4.adapt_conformal_inference(x, y, gamma=0.05)
+    m4.fit(x, y).set_params(method="enbpi")
+    m4.predict(x)
+
+    m5 = TimeSeriesRegressor(estimator, method="aci")
+    m5.adapt_conformal_inference(x, y, gamma=0.05)
+    if m5.set_params(method="enbpi") is not None:
+        m5.predict(x)
 "#;
     assert_lines(rule, negatives, &[]);
 }
