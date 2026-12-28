@@ -46,6 +46,8 @@ impl JoinKeyEvidence {
 ///
 /// The proof takes pandas uniqueness checks at their word. An `object` key column that mixes
 /// `None`, `NaN` and `pd.NA` passes them although `merge` matches these values with each other.
+/// Integer keys above 2**53 pass them too, and can still collide when `merge` compares them with a
+/// float column. `validate=` does not detect that either.
 ///
 /// A column saved in a variable is not followed. `s = df["k"]; s[0] = 1` leaves `df` alone in pandas
 /// 3, but `s.array[0] = 1` writes into it.

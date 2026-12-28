@@ -534,6 +534,10 @@ def case(any_: Any, unknown, bare: np.ndarray, anydtype: NDArray[Any], ints: NDA
         ("", "np.array([unknown, 1.0])"),
         ("", "np.array([1.0], ndmin=2)"),
         (
+            "a = np.array([3], dtype=np.uint32)\nb = np.array([1], dtype=np.int64)",
+            "b - np.sum(a)",
+        ),
+        (
             "a = np.array([3], dtype=np.uint64)\nb = np.array([1], dtype=np.int64)",
             "a - b",
         ),
@@ -552,6 +556,8 @@ def case(any_: Any, unknown, bare: np.ndarray, anydtype: NDArray[Any], ints: NDA
         let facts = facts_of(setup, expr);
         assert_eq!(facts.ndim, None, "{setup}; {expr}: {facts:?}");
     }
+    let oversized = facts_of("", "np.array([10_000_000_000_000_000_000])");
+    assert_eq!(oversized.dtype, ArrayDtype::Unknown);
     for (setup, expr) in [
         ("", "print(1)"),
         ("a = np.ones(3)", "a[print(1)]"),

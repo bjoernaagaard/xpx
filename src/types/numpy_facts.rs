@@ -805,11 +805,11 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
         match name {
             "float" | "float16" | "float32" | "float64" | "half" | "single" | "double"
             | "longdouble" => ArrayDtype::RealFloat,
-            "int" | "int8" | "int16" | "int32" | "int64" | "intp" | "uint8" | "uint16"
-            | "uint32" => ArrayDtype::Int,
+            "int" | "int8" | "int16" | "int32" | "int64" | "intp" => ArrayDtype::Int,
             "bool" | "bool_" => ArrayDtype::Bool,
             "complex" | "complex64" | "complex128" => ArrayDtype::Complex,
-            // This includes `uint64`, which becomes `float64` when combined with a signed array.
+            // This includes unsigned integers. Their sum is `uint64`, which becomes `float64` when
+            // combined with a signed array.
             _ => ArrayDtype::Unknown,
         }
     }
@@ -874,7 +874,12 @@ fn number_facts(number: &ast::Number) -> ArrayFacts {
     let (dtype, value) = match number {
         ast::Number::Float(value) => (ArrayDtype::RealFloat, Some(*value)),
         ast::Number::Int(value) => (
-            ArrayDtype::Int,
+            // NumPy stores a larger integer as `uint64` or `object`.
+            if value.as_i64().is_some() {
+                ArrayDtype::Int
+            } else {
+                ArrayDtype::Unknown
+            },
             value
                 .as_u64()
                 .and_then(|value| u32::try_from(value).ok())
