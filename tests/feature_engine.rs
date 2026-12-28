@@ -136,3 +136,18 @@ ok4 = SmartCorrelatedSelection(selection_method=method, missing_values="raise")
     ));
     assert!(check("smart-corr-missing-values-raise", &fixed).is_empty());
 }
+
+#[test]
+fn smart_corr_model_performance_no_estimator_handles_missing_and_none() {
+    let source = r#"from feature_engine.selection import SmartCorrelatedSelection
+
+a = SmartCorrelatedSelection(selection_method="model_performance")
+b = SmartCorrelatedSelection(selection_method="model_performance", estimator=None)
+ok1 = SmartCorrelatedSelection(selection_method="model_performance", estimator=rf)
+ok2 = SmartCorrelatedSelection(selection_method="variance")
+ok3 = SmartCorrelatedSelection(selection_method="model_performance", **kwargs)
+"#;
+    let diags = check("smart-corr-model-performance-no-estimator", source);
+    assert_eq!(diags.len(), 2);
+    assert!(diags.iter().all(|d| d.fix.is_none()));
+}

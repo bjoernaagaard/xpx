@@ -3,6 +3,7 @@ pub mod decision_tree_encoder_unseen_no_fill;
 pub mod forecasting_nonpositive_periods;
 pub mod quantiles_capping_invalid_fold;
 pub mod smart_corr_missing_values_raise;
+pub mod smart_corr_model_performance_no_estimator;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::token::TokenKind;
@@ -18,6 +19,7 @@ pub const RULES: &[&RuleMeta] = &[
     &forecasting_nonpositive_periods::RULE,
     &quantiles_capping_invalid_fold::RULE,
     &smart_corr_missing_values_raise::RULE,
+    &smart_corr_model_performance_no_estimator::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -43,6 +45,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
         Some("SmartCorrelatedSelection") => {
             smart_corr_missing_values_raise::check(checker, call);
+            smart_corr_model_performance_no_estimator::check(checker, call);
         }
         _ => {}
     }
