@@ -19,6 +19,7 @@ pub mod eig_on_symmetric;
 pub mod element_loop;
 pub mod expm1_log1p;
 pub mod file_roundtrip;
+pub mod growth_in_loop;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -51,6 +52,7 @@ pub const RULES: &[&RuleMeta] = &[
     &element_loop::RULE,
     &expm1_log1p::RULE,
     &file_roundtrip::RULE,
+    &growth_in_loop::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -80,6 +82,12 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     if matches!(stmt, Stmt::For(_) | Stmt::While(_)) && checker.is_rule_enabled(&element_loop::RULE)
     {
         element_loop::check(checker, stmt);
+    }
+    if checker.in_loop()
+        && let Stmt::Assign(assign) = stmt
+        && checker.is_rule_enabled(&growth_in_loop::RULE)
+    {
+        growth_in_loop::check(checker, assign);
     }
 }
 

@@ -595,3 +595,28 @@ np.fromfile(self.p)";
     assert_eq!(d.len(), 1);
     assert!(d[0].fix.is_none());
 }
+
+#[test]
+fn growth_in_loop() {
+    let rule = "growth-in-loop";
+    rewrite(
+        rule,
+        "out = np.array([])\nfor part in parts:\n    out = np.append(out, part)",
+        "out = np.concatenate(parts)",
+    );
+    let d = check(
+        rule,
+        "import numpy as np
+while ok: out = np.column_stack([out, a])
+for x in xs:
+    y = np.append(y, y[0])
+    z = np.append(z, x)
+    use(z)
+for row in rows:
+    row = np.hstack((row, x))
+for x in xs:
+    a = np.zeros(2)
+    a = np.append(a, x)",
+    );
+    assert_eq!(d.len(), 1);
+}
