@@ -130,6 +130,18 @@ pub(crate) fn collect_references_with_parsed(
     config: &Config,
     pre_parsed: &FxHashMap<PathBuf, Option<&ModModule>>,
 ) -> CollectedReferences {
+    let files_map = (!references.title_acronym_paths.is_empty()
+        || !references.surname_reference_paths.is_empty())
+    .then(|| reference_python_files_map(project_root, references, config));
+    collect_references_with_parsed_map(project_root, references, files_map.as_ref(), pre_parsed)
+}
+
+pub(crate) fn collect_references_with_parsed_map(
+    project_root: &Path,
+    references: &ReferencesConfig,
+    files_map: Option<&BTreeMap<PathBuf, ReferenceExtractFlags>>,
+    pre_parsed: &FxHashMap<PathBuf, Option<&ModModule>>,
+) -> CollectedReferences {
     if references.banned_words.is_empty()
         && references.surname_directory.is_none()
         && references.title_acronym_paths.is_empty()
@@ -175,9 +187,8 @@ pub(crate) fn collect_references_with_parsed(
         collect_surnames_from_directory(&resolved_dir, &mut insert_word);
     }
 
-    if !references.title_acronym_paths.is_empty() || !references.surname_reference_paths.is_empty()
-    {
-        let mut files = reference_python_files_map(project_root, references, config);
+    if let Some(base_files) = files_map {
+        let mut files = base_files.clone();
         // Also support in-memory/virtual paths passed in `pre_parsed` that match a configured
         // reference path even when not present on disk.
         for (path, maybe_mod) in pre_parsed {
@@ -451,18 +462,29 @@ fn split_reference_entries(lines: &[&str]) -> Vec<ReferenceEntry> {
         return Vec::new();
     };
 
-    let has_any_marker = lines
-        .iter()
-        .any(|line| starts_with_ref_marker(line.trim_start()));
+    let first_non_empty = lines.iter().copied().find(|line| !line.trim().is_empty());
+    let intro_line = first_non_empty.is_some_and(|line| {
+        let trimmed = line.trim();
+        !starts_with_ref_marker(trimmed) && trimmed.ends_with(':')
+    });
 
-    if has_any_marker {
-        split_marked_entries(lines)
+    // Only treat a section as marked when a marker appears at `base_indent` (or after an
+    // introductory prose line ending with `:`). An indented continuation line such as
+    // `    37. Springer.` inside an unmarked entry must never discard earlier entries.
+    let marker_indent = lines
+        .iter()
+        .filter(|line| starts_with_ref_marker(line.trim_start()))
+        .map(|line| leading_indent(line))
+        .find(|&indent| indent == base_indent || intro_line);
+
+    if let Some(max_marker_indent) = marker_indent {
+        split_marked_entries(lines, max_marker_indent.max(base_indent))
     } else {
         split_unmarked_entries(lines, base_indent)
     }
 }
 
-fn split_marked_entries(lines: &[&str]) -> Vec<ReferenceEntry> {
+fn split_marked_entries(lines: &[&str], max_marker_indent: usize) -> Vec<ReferenceEntry> {
     let mut entries: Vec<ReferenceEntry> = Vec::new();
     let mut current: Option<String> = None;
     let mut awaiting_body = false;
@@ -478,7 +500,8 @@ fn split_marked_entries(lines: &[&str]) -> Vec<ReferenceEntry> {
             }
             continue;
         }
-        if starts_with_ref_marker(trimmed) {
+        let indent = leading_indent(line);
+        if indent <= max_marker_indent && starts_with_ref_marker(trimmed) {
             if let Some(text) = current.take()
                 && !text.is_empty()
             {
@@ -593,22 +616,27 @@ fn parse_leading_title_acronym(title: &str) -> Option<String> {
         .as_bytes()
         .windows(2)
         .any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase());
-    if !has_consecutive_upper {
+    let upper_count = token.bytes().filter(u8::is_ascii_uppercase).count();
+    let has_digit = token.bytes().any(|b| b.is_ascii_digit());
+    let is_alnum_acronym = upper_count >= 2 && has_digit;
+    if !has_consecutive_upper && !is_alnum_acronym {
         return None;
     }
     // Reject titlecase + Roman numeral tokens such as `"Part-II:"` while allowing `"Auto-ARIMA:"`.
     if token.contains('-') {
-        let mut has_non_roman_upper_seg = false;
+        let mut has_non_roman_acronym_seg = false;
         for seg in token.split('-') {
-            let has_upper_pair = seg
+            let seg_upper_pair = seg
                 .as_bytes()
                 .windows(2)
                 .any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase());
-            if has_upper_pair && !is_roman_numeral(seg) {
-                has_non_roman_upper_seg = true;
+            let seg_alnum_acronym = seg.bytes().filter(u8::is_ascii_uppercase).count() >= 2
+                && seg.bytes().any(|b| b.is_ascii_digit());
+            if (seg_upper_pair || seg_alnum_acronym) && !is_roman_numeral(seg) {
+                has_non_roman_acronym_seg = true;
             }
         }
-        if !has_non_roman_upper_seg {
+        if !has_non_roman_acronym_seg {
             return None;
         }
     }
@@ -1004,7 +1032,8 @@ fn parse_first_author_surname(entry: &ReferenceEntry) -> Option<String> {
             return Some(surname);
         }
 
-        // Accept `Given Surname, <coauthor with initial>` such as `Kasun Bandara, Rob J. Hyndman (2021)`,
+        // Accept `Given Surname, <coauthor with initial>` (`Kasun Bandara, Rob J. Hyndman (2021)`)
+        // or `Given1 Surname1 and/& Given2 Surname2 (YYYY)` (`John Smith and Jane Parker (2020)`),
         // while rejecting plain titles/organizations (`Deep Learning, Goodfellow et al.`,
         // `World Health Organization (2020)`, `European Central Bank (2020)`).
         let second_rest = skip_nobiliary_particles(after_first.trim_start());
@@ -1012,15 +1041,45 @@ fn parse_first_author_surname(entry: &ReferenceEntry) -> Option<String> {
         if !second_word.is_empty()
             && is_capitalized_name_word(second_word)
             && !is_non_surname_lead(second_word)
-            && let Some(after_comma) = after_second.strip_prefix(',')
-            && has_initial_before_title_or_year(after_comma)
         {
-            let folded = fold_ascii_letters(second_word);
-            return (folded.len() >= 4).then_some(folded);
+            let matched_comma_coauthor = after_second
+                .strip_prefix(',')
+                .is_some_and(has_initial_before_title_or_year);
+            let matched_and_coauthor = after_second
+                .trim_start()
+                .strip_prefix("and ")
+                .or_else(|| after_second.trim_start().strip_prefix("& "))
+                .is_some_and(|coauthor| {
+                    has_two_word_person_coauthor(coauthor, &text, entry.marked)
+                });
+            if matched_comma_coauthor || matched_and_coauthor {
+                let folded = fold_ascii_letters(second_word);
+                return (folded.len() >= 4).then_some(folded);
+            }
         }
     }
 
     None
+}
+
+fn has_two_word_person_coauthor(coauthor: &str, full_entry: &str, marked: bool) -> bool {
+    let rest = skip_nobiliary_particles(skip_leading_initials(coauthor.trim_start()));
+    let (given, after_given) = take_name_word(rest);
+    if given.is_empty()
+        || !is_capitalized_name_word(given)
+        || is_non_surname_lead(given)
+        || !after_given.starts_with([' ', '\t'])
+    {
+        return false;
+    }
+    let after_mid = skip_nobiliary_particles(skip_leading_initials(after_given.trim_start()));
+    let (surname, tail) = take_name_word(after_mid);
+    !surname.is_empty()
+        && is_capitalized_name_word(surname)
+        && !is_non_surname_lead(surname)
+        && (has_valid_author_tail(tail, full_entry, marked)
+            || marked
+            || contains_bibliography_year(full_entry))
 }
 
 fn fold_ascii_letters(input: &str) -> String {
@@ -1179,14 +1238,15 @@ mod tests {
             r#"   Decomposition Algorithm.""#,
             r#".. [3] Chen (2016). "XGBoost: A Scalable System.""#,
             r#".. [4] Hyndman (2008). "Auto-ARIMA: Automatic Forecasting.""#,
-            r#".. [5] Hyndman (2021). "Forecasting: Principles and Practice.""#,
-            r#".. [6] Anon (2022). "Part-II: Not an acronym.""#,
+            r#".. [5] LeDell (2020). "H2O: Scalable Machine Learning.""#,
+            r#".. [6] Hyndman (2021). "Forecasting: Principles and Practice.""#,
+            r#".. [7] Anon (2022). "Part-II: Not an acronym.""#,
         ]);
         let mut acronyms = Vec::new();
         for entry in &entries {
             extract_title_acronyms(entry, &mut |w| acronyms.push(w));
         }
-        assert_eq!(acronyms, vec!["mstl", "xgboost", "autoarima"]);
+        assert_eq!(acronyms, vec!["mstl", "xgboost", "autoarima", "h2o"]);
 
         // Marked section with multiline `.. [1]`, NFD accents, and common author formats.
         let marked_entries = split_reference_entries(&[
@@ -1194,18 +1254,20 @@ mod tests {
             ".. [1]",
             "   Mu\u{0308}ller, A., & Lee, B. (2019). \"MSTL: A model.\"",
             "   Journal of Statistics, 10(2), 1-20.",
+            "   37. Springer.",
             ".. [2] R.B. Cleveland, W.S. Cleveland (1990). \"STL: ...\"",
             ".. [3] Hyndman R.J., Koehler A. (2006). \"Another look.\"",
             ".. [4] J.-P. Bouchaud (2003). \"Theory.\"",
             ".. [5] Kasun Bandara, Rob J. Hyndman (2021). \"MSTL: ...\"",
             ".. [6] van der Waals, J. D. (1873). \"Continuity.\"",
             ".. [7] Lee, K. (2020). \"Short surname.\"",
-            "  8. Smith, et al. (2020). \"Indented numbered.\"",
+            ".. [8] Smith, et al. (2020). \"Comma et al.\"",
             ".. [9] John P. Smith (2020). \"Middle initial.\"",
             ".. [10] Rob J. Hyndman (2021). \"Short given + initial.\"",
-            ".. [11] Deep Learning, Goodfellow et al. (2016).",
-            ".. [12] Time Series Analysis, Box and Jenkins (1976).",
-            ".. [13] European Central Bank (2020). \"Report.\"",
+            ".. [11] Robert Hyndman and George Athanasopoulos (2021). \"Forecasting.\"",
+            ".. [12] Deep Learning, Goodfellow et al. (2016).",
+            ".. [13] Time Series Analysis, Box and Jenkins (1976).",
+            ".. [14] European Central Bank (2020). \"Report.\"",
         ]);
         let marked_surnames: Vec<String> = marked_entries
             .iter()
@@ -1223,14 +1285,28 @@ mod tests {
                 "smith",
                 "smith",
                 "hyndman",
+                "hyndman",
             ]
         );
 
-        // Unmarked section keeps entries before Markdown/arXiv links and wrapped 4-digit years,
-        // accepts `Smith 2020.`, and rejects wrapped journal/publisher/org/prose lines.
+        // Indented numbered entries following an introductory line ending with `:`.
+        let indented_entries = split_reference_entries(&[
+            "See the following references:",
+            "  1. Smith, J. (2020). \"Indented numbered.\"",
+        ]);
+        let indented_surnames: Vec<String> = indented_entries
+            .iter()
+            .filter_map(parse_first_author_surname)
+            .collect();
+        assert_eq!(indented_surnames, vec!["smith"]);
+
+        // Unmarked section keeps entries before indented marker-like continuations (`37. Springer.`),
+        // Markdown/arXiv links, and wrapped 4-digit years, accepts `Smith 2020.`, and rejects
+        // wrapped journal/publisher/org/prose lines.
         let unmarked_entries = split_reference_entries(&[
             r#"Bandara, K., Hyndman, R. J., & Bergmeir, C. (2021). "MSTL: A Seasonal-Trend"#,
-            r#"   Decomposition Algorithm.""#,
+            r#"   Decomposition Algorithm." Journal, vol."#,
+            "   37. Springer.",
             "[arXiv:2107.13462](https://arxiv.org/abs/2107.13462)",
             "2020. \"Wrapped year line.\"",
             "Smith 2020.",
@@ -1252,8 +1328,10 @@ mod tests {
             extract_title_acronyms(entry, &mut |w| unmarked_acronyms.push(w));
         }
         assert_eq!(unmarked_acronyms, vec!["mstl"]);
+    }
 
-        // Identifier matching: digit-containing uppercase names, NFD strings, and UTF-8 char count.
+    #[test]
+    fn identifier_matching_handles_digits_nfd_and_unicode_char_thresholds() {
         let mut source_words = FxHashSet::default();
         source_words.insert("h2o".to_string());
         source_words.insert("n4sid".to_string());

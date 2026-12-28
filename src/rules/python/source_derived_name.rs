@@ -405,9 +405,17 @@ fn check_literal_slice(refs: &CollectedReferences, expr: &Expr, findings: &mut V
 
 fn is_typing_literal(checker: &Checker<'_>, expr: &Expr) -> bool {
     if checker.semantic().match_typing_expr(expr, "Literal") {
-        return checker.resolves_unambiguously_to_module(expr, "typing")
-            || checker.resolves_unambiguously_to_module(expr, "typing_extensions")
-            || checker.resolves_unambiguously_to_module(expr, "_typeshed");
+        return checker.resolves_unambiguously_to_any_module(
+            expr,
+            &["typing", "typing_extensions", "_typeshed"],
+        );
+    }
+    if checker
+        .semantic()
+        .current_scopes()
+        .any(ruff_python_semantic::Scope::uses_star_imports)
+    {
+        return false;
     }
     match expr {
         Expr::Name(name) if name.id == "Literal" => checker.semantic().resolve_name(name).is_none(),

@@ -626,7 +626,7 @@ fn isolate_valid_fixes(
 
 pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
     let (files, mut io_errors) = collect_python_files_with_config(paths, &options.config)?;
-    let pre_parsed = precollect_overlapping_references(&files, options);
+    let (ref_files, pre_parsed) = precollect_overlapping_references(&files, options);
     let mut results: Vec<(PathBuf, FileCheckResult)> = files
         .par_iter()
         .map(|path| {
@@ -642,12 +642,13 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
     // cached project references and re-check `name-paths` files so the reported diagnostics reflect
     // the post-fix workspace.
     if options.fix
+        && results.iter().any(|(_, res)| res.fixes_applied > 0)
         && options
             .rule_set
             .is_enabled(&crate::rules::python::source_derived_name::RULE)
         && options.config.has_docstring_reference_paths()
     {
-        let ref_files = options.config.reference_python_files_map();
+        let ref_files = ref_files.unwrap_or_else(|| options.config.reference_python_files_map());
         let ref_file_modified = results.iter().any(|(path, res)| {
             res.fixes_applied > 0 && ref_files.contains_key(&references::canonical_or_lexical(path))
         });
@@ -655,6 +656,17 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
             let mut refreshed = options.clone();
             refreshed.fix = false;
             refreshed.config = options.config.with_fresh_references();
+            let refreshed_paths: Vec<PathBuf> = results
+                .iter()
+                .filter(|(path, prev)| {
+                    prev.io_error.is_none()
+                        && prev.syntax_error.is_none()
+                        && refreshed.config.matches_name_path(path)
+                })
+                .map(|(path, _)| path.clone())
+                .collect();
+            let (_, refreshed_cache) =
+                precollect_overlapping_references(&refreshed_paths, &refreshed);
             let refreshed_results: Vec<(PathBuf, FileCheckResult)> = results
                 .into_par_iter()
                 .map(|(path, prev)| {
@@ -664,7 +676,7 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
                     {
                         return (path, prev);
                     }
-                    let mut next = check_file(&path, &refreshed);
+                    let mut next = check_path_with_cache(&path, &refreshed, &refreshed_cache);
                     next.fixes_applied = prev.fixes_applied;
                     next.fix_warnings = prev.fix_warnings;
                     (path, next)
@@ -722,7 +734,69 @@ enum CachedRefFile {
         parsed: Parsed<ModModule>,
     },
     SyntaxError(SyntaxDiagnostic),
-    NoReferences,
+    NoReferences(String),
+}
+
+fn check_cached_source(
+    path: &Path,
+    source: &str,
+    initial: Option<FileCheckResult>,
+    options: &CheckOptions,
+) -> FileCheckResult {
+    let effective_rules = options.config.rule_set_for_path(&options.rule_set, path);
+    let initial = initial.unwrap_or_else(|| {
+        filter_min_severity(
+            check_source_with_resolved_rules(
+                source,
+                path,
+                effective_rules.as_ref(),
+                &options.config,
+            ),
+            options.min_severity,
+        )
+    });
+
+    if !options.fix {
+        let mut res = initial;
+        if options.capture_sources && !res.diagnostics.is_empty() {
+            res.source = Some(source.to_owned());
+        }
+        return res;
+    }
+
+    let (final_source, mut res) = run_fix_loop_with_initial(
+        source.to_owned(),
+        initial,
+        path,
+        options.unsafe_fixes,
+        |src| {
+            filter_min_severity(
+                check_source_with_resolved_rules(
+                    src,
+                    path,
+                    effective_rules.as_ref(),
+                    &options.config,
+                ),
+                options.min_severity,
+            )
+        },
+    );
+
+    if res.fixes_applied > 0
+        && let Err(err) = fs::write(path, &final_source)
+    {
+        return FileCheckResult {
+            io_error: Some(FileIoError {
+                path: path.to_path_buf(),
+                message: format!("failed to write fixed file: {err}"),
+            }),
+            ..FileCheckResult::default()
+        };
+    }
+    if options.capture_sources && !res.diagnostics.is_empty() {
+        res.source = Some(final_source);
+    }
+    res
 }
 
 fn check_path_with_cache(
@@ -751,46 +825,12 @@ fn check_path_with_cache(
                 ),
                 options.min_severity,
             );
-            let (final_source, mut res) = if options.fix {
-                run_fix_loop_with_initial(
-                    source.clone(),
-                    initial,
-                    path,
-                    options.unsafe_fixes,
-                    |src| {
-                        filter_min_severity(
-                            check_source_with_resolved_rules(
-                                src,
-                                path,
-                                effective_rules.as_ref(),
-                                &options.config,
-                            ),
-                            options.min_severity,
-                        )
-                    },
-                )
-            } else {
-                (source.clone(), initial)
-            };
-
-            if options.fix
-                && res.fixes_applied > 0
-                && let Err(err) = fs::write(path, &final_source)
-            {
-                return FileCheckResult {
-                    io_error: Some(FileIoError {
-                        path: path.to_path_buf(),
-                        message: format!("failed to write fixed file: {err}"),
-                    }),
-                    ..FileCheckResult::default()
-                };
-            }
-            if options.capture_sources && !res.diagnostics.is_empty() {
-                res.source = Some(final_source);
-            }
-            res
+            check_cached_source(path, source, Some(initial), options)
         }
-        Some(CachedRefFile::NoReferences) | None => check_file(path, options),
+        Some(CachedRefFile::NoReferences(source)) => {
+            check_cached_source(path, source, None, options)
+        }
+        None => check_file(path, options),
     }
 }
 
@@ -799,7 +839,10 @@ fn check_path_with_cache(
 fn precollect_overlapping_references(
     files: &[PathBuf],
     options: &CheckOptions,
-) -> FxHashMap<PathBuf, CachedRefFile> {
+) -> (
+    Option<std::collections::BTreeMap<PathBuf, references::ReferenceExtractFlags>>,
+    FxHashMap<PathBuf, CachedRefFile>,
+) {
     if !options
         .rule_set
         .is_enabled(&crate::rules::python::source_derived_name::RULE)
@@ -807,7 +850,7 @@ fn precollect_overlapping_references(
         || options.config.is_references_initialized()
         || !files.iter().any(|p| options.config.matches_name_path(p))
     {
-        return FxHashMap::default();
+        return (None, FxHashMap::default());
     }
 
     let ref_files = options.config.reference_python_files_map();
@@ -831,7 +874,7 @@ fn precollect_overlapping_references(
                 return None;
             }
             if !source.contains("References") {
-                return Some((key.clone(), CachedRefFile::NoReferences));
+                return Some((key.clone(), CachedRefFile::NoReferences(source)));
             }
             match parse_module(&source) {
                 Ok(parsed) => Some((key.clone(), CachedRefFile::Parsed { source, parsed })),
@@ -857,13 +900,15 @@ fn precollect_overlapping_references(
         .map(|(path, entry)| {
             let module = match entry {
                 CachedRefFile::Parsed { parsed, .. } => Some(parsed.syntax()),
-                CachedRefFile::SyntaxError(_) | CachedRefFile::NoReferences => None,
+                CachedRefFile::SyntaxError(_) | CachedRefFile::NoReferences(_) => None,
             };
             (path.clone(), module)
         })
         .collect();
-    options.config.init_references_with_parsed(&borrowed);
-    cached
+    options
+        .config
+        .init_references_with_parsed_map(&ref_files, &borrowed);
+    (Some(ref_files), cached)
 }
 
 #[cfg(test)]

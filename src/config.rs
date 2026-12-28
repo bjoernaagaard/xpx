@@ -19,7 +19,7 @@ use crate::diagnostic::OutputFormat;
 pub use crate::references::CollectedReferences;
 use crate::references::{
     ReferenceExtractFlags, canonical_or_lexical, collect_references_with_parsed,
-    normalize_banned_word, reference_python_files_map,
+    collect_references_with_parsed_map, normalize_banned_word, reference_python_files_map,
 };
 use crate::registry::{RuleMeta, RuleSet, Severity, is_known_selector};
 
@@ -688,12 +688,18 @@ impl Config {
         })
     }
 
-    pub(crate) fn init_references_with_parsed(
+    pub(crate) fn init_references_with_parsed_map(
         &self,
+        files_map: &BTreeMap<PathBuf, ReferenceExtractFlags>,
         pre_parsed: &FxHashMap<PathBuf, Option<&ModModule>>,
     ) {
         let _ = self.compiled.collected_references.get_or_init(|| {
-            collect_references_with_parsed(&self.project_root, &self.references, self, pre_parsed)
+            collect_references_with_parsed_map(
+                &self.project_root,
+                &self.references,
+                Some(files_map),
+                pre_parsed,
+            )
         });
     }
 

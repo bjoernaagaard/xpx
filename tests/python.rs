@@ -1823,7 +1823,8 @@ def outer():
         ]
     );
 
-    // Competing conditional import of `Literal` must not match `typing.Literal`.
+    // Competing conditional import or wildcard-import shadowing of `Literal` must not match,
+    // while `typing` / `typing_extensions` compatibility fallbacks MUST still match.
     let ambiguous_lit = "from other import Literal\nif False:\n    from typing import Literal\ndef f(x: Literal['webel']) -> None:\n    pass\n";
     let amb_res = xpx::check_source_with_config(
         ambiguous_lit,
@@ -1832,4 +1833,31 @@ def outer():
         &reg_cfg,
     );
     assert!(amb_res.diagnostics.is_empty(), "{:?}", amb_res.diagnostics);
+
+    let star_lit = "from other import *\ndef f(x: Literal['webel'], y: typing.Literal['webel']) -> None:\n    pass\n";
+    let star_res = xpx::check_source_with_config(
+        star_lit,
+        Path::new("/proj/src/star.py"),
+        &rule_set,
+        &reg_cfg,
+    );
+    assert!(
+        star_res.diagnostics.is_empty(),
+        "{:?}",
+        star_res.diagnostics
+    );
+
+    let compat_lit = "try:\n    from typing import Literal\nexcept ImportError:\n    from typing_extensions import Literal\ndef f(x: Literal['webel']) -> None:\n    pass\n";
+    let compat_res = xpx::check_source_with_config(
+        compat_lit,
+        Path::new("/proj/src/compat.py"),
+        &rule_set,
+        &reg_cfg,
+    );
+    assert_eq!(
+        compat_res.diagnostics.len(),
+        1,
+        "{:?}",
+        compat_res.diagnostics
+    );
 }

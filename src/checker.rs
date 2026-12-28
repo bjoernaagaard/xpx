@@ -261,6 +261,15 @@ impl<'a> Checker<'a> {
     /// imports, or loop-carried local shadowing).
     #[must_use]
     pub fn resolves_unambiguously_to_module(&self, expr: &Expr, root_module: &str) -> bool {
+        self.resolves_unambiguously_to_any_module(expr, &[root_module])
+    }
+
+    /// Returns `true` if every binding of `expr`'s head identifier in its owning scope resolves to
+    /// an import rooted at one of `root_modules` with a consistent imported member (supporting
+    /// compatibility fallbacks such as `typing` / `typing_extensions` while rejecting competing
+    /// imports, star imports, or loop-carried local shadowing).
+    #[must_use]
+    pub fn resolves_unambiguously_to_any_module(&self, expr: &Expr, root_modules: &[&str]) -> bool {
         let Some(head) = expr_head_name(expr) else {
             return false;
         };
@@ -275,7 +284,7 @@ impl<'a> Checker<'a> {
         {
             return false;
         }
-        let mut expected_qname: Option<Vec<&str>> = None;
+        let mut expected_tail: Option<Vec<&str>> = None;
         for candidate_id in self.semantic.scopes[owning_scope].get_all(head.id.as_str()) {
             let b = self.semantic.binding(candidate_id);
             if matches!(b.kind, BindingKind::Annotation) {
@@ -289,24 +298,27 @@ impl<'a> Checker<'a> {
             };
             let qname = import.qualified_name();
             let segments = qname.segments();
-            if segments.first() != Some(&root_module) {
+            if !segments
+                .first()
+                .is_some_and(|root| root_modules.contains(root))
+            {
                 return false;
             }
             // `import a.b` binds `a` to the top-level package `a`, matching `import a` or `import a.c`.
-            let effective = if matches!(b.kind, BindingKind::SubmoduleImport(_)) {
-                &segments[..1]
+            let tail: &[&str] = if matches!(b.kind, BindingKind::SubmoduleImport(_)) {
+                &[]
             } else {
-                segments
+                &segments[1..]
             };
-            if let Some(ref prev) = expected_qname {
-                if prev.as_slice() != effective {
+            if let Some(ref prev) = expected_tail {
+                if prev.as_slice() != tail {
                     return false;
                 }
             } else {
-                expected_qname = Some(effective.to_vec());
+                expected_tail = Some(tail.to_vec());
             }
         }
-        expected_qname.is_some()
+        expected_tail.is_some()
     }
 
     /// Returns `true` if `expr` is a variable whose resolved binding scope binds it solely via
