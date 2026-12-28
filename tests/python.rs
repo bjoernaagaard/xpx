@@ -888,3 +888,39 @@ fn orjson_loads_decoded() {
         [""; 0]
     );
 }
+
+#[test]
+fn parameter_alias() {
+    let rule = "parameter-alias";
+    let before = "def load_orders(path: str | None = None, *, file_path: str | None = None) -> str:\n    path = path if path is not None else file_path\n    return str(path)";
+    let after = "def load_orders(path: str) -> str:\n    return path";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    for body in [
+        "a = b if a is None else a",
+        "x = a = a or b",
+        "if a is None:\n        a = b\n        log()",
+        "if a is None:\n        a = kw.pop('old', None)",
+        "if a is None:\n        log()\n        a = kw.pop('old', 0)",
+        "x = a = a or kw.pop('old', None)",
+        "a = kw.pop('old', 1) if a is None else a",
+    ] {
+        let src = format!("def f(a,b,**kw):\n    {body}");
+        assert_eq!(marked(rule, &src).len(), 1, "{src}");
+    }
+    assert_eq!(
+        fixed(rule, "kw.pop('a', None) or kw.pop('b')"),
+        "kw.pop('a', None)"
+    );
+    assert_eq!(
+        fixed(rule, "kw.pop('a', None) or kw.pop('b', 42)"),
+        "kw.pop('a', 42)"
+    );
+    assert_eq!(
+        marked(
+            rule,
+            "def f(a,**kw):\n    a=a or b\n    a=a or a\n    a=a or data.pop('b',0)\n    kw.pop('a',None) or kw.pop('a',1)"
+        ),
+        [""; 0]
+    );
+}

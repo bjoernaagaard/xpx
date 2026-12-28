@@ -25,6 +25,7 @@ pub mod monotone_product_filter;
 pub mod multi_line_call_argument;
 pub mod optional_numpy_scalar;
 pub mod orjson_loads_decoded;
+pub mod parameter_alias;
 
 use std::fmt::Write;
 
@@ -64,6 +65,7 @@ pub const RULES: &[&RuleMeta] = &[
     &multi_line_call_argument::RULE,
     &optional_numpy_scalar::RULE,
     &orjson_loads_decoded::RULE,
+    &parameter_alias::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -165,7 +167,16 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         {
             dual_key_fallback::check(checker, expr);
         }
+        Expr::Compare(c)
+            if matches!(c.ops.as_ref(), [ruff_python_ast::CmpOp::Is])
+                && checker.is_rule_enabled(&parameter_alias::RULE) =>
+        {
+            parameter_alias::check(checker, expr);
+        }
         Expr::If(_) | Expr::BoolOp(_) => {
+            if checker.is_rule_enabled(&parameter_alias::RULE) {
+                parameter_alias::check(checker, expr);
+            }
             if let Expr::If(branch) = expr
                 && checker.is_rule_enabled(&optional_numpy_scalar::RULE)
             {
