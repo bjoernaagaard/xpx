@@ -320,10 +320,8 @@ fn check_file_once(path: &Path, options: &CheckOptions) -> FileCheckResult {
     check_cached_source(path, Cow::Owned(initial_source), options)
 }
 
-pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
-    // Scope filesystem-derived references to this standalone `check_file` call so repeated calls
-    // sharing one `CheckOptions` never observe stale references after fixes or directory changes.
-    let run_options: Cow<'_, CheckOptions> = if options
+fn options_with_fresh_references(options: &CheckOptions) -> Cow<'_, CheckOptions> {
+    if options
         .rule_set
         .is_enabled(&crate::rules::python::source_derived_name::RULE)
         && options.config.has_filesystem_reference_config()
@@ -333,7 +331,13 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
         Cow::Owned(fresh)
     } else {
         Cow::Borrowed(options)
-    };
+    }
+}
+
+pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
+    // Scope filesystem-derived references to this standalone `check_file` call so repeated calls
+    // sharing one `CheckOptions` never observe stale references after fixes or directory changes.
+    let run_options = options_with_fresh_references(options);
 
     let mut res = check_file_once(path, run_options.as_ref());
     // If `--fix` modified this file and it contributes to project references, re-check with a
@@ -617,17 +621,7 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
     // Scope reference collection to this run when filesystem-derived references (docstring paths
     // or `surname-directory`) are configured so consecutive `check_paths` calls sharing one
     // `CheckOptions` never observe stale references.
-    let run_options: Cow<'_, CheckOptions> = if options
-        .rule_set
-        .is_enabled(&crate::rules::python::source_derived_name::RULE)
-        && options.config.has_filesystem_reference_config()
-    {
-        let mut fresh = options.clone();
-        fresh.config = options.config.with_fresh_references();
-        Cow::Owned(fresh)
-    } else {
-        Cow::Borrowed(options)
-    };
+    let run_options = options_with_fresh_references(options);
     let (ref_files, pre_read) = precollect_overlapping_references(&files, run_options.as_ref());
     let mut results: Vec<(PathBuf, FileCheckResult)> = files
         .par_iter()

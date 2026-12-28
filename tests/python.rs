@@ -2107,6 +2107,69 @@ fn source_derived_name_pep695_type_param_scoping() {
         "{:?}",
         bound_res.diagnostics
     );
+
+    // PEP 563 `get_type_hints` sees module globals (not outer class/function type params), local
+    // imports when unbound globally, and Python 3.14 class-local imports take precedence over a
+    // method's type parameter; diagnostics on generic functions emit in source order.
+    let py314_cfg = Config::parse_xpx_toml(
+        "python-version = \"3.14\"\n[references]\nbanned-words = [\"webel\"]\n",
+        Path::new("/proj"),
+        None,
+    )
+    .expect("valid py314 config");
+    for (cfg, src) in [
+        (
+            &reg_cfg,
+            "from __future__ import annotations\nfrom typing import Literal\nclass A[Literal]:\n    def m(self, x: Literal['webel']) -> None:\n        pass\n",
+        ),
+        (
+            &reg_cfg,
+            "from __future__ import annotations\nfrom typing import Literal\ndef outer[Literal]():\n    def inner(x: Literal['webel']) -> None:\n        pass\n",
+        ),
+        (
+            &reg_cfg,
+            "from __future__ import annotations\ndef factory():\n    from typing import Literal\n    def inner(x: Literal['webel']) -> None:\n        pass\n",
+        ),
+        (
+            &py314_cfg,
+            "class A:\n    from typing import Literal\n    def m[Literal](self, x: Literal['webel']) -> None:\n        pass\n",
+        ),
+    ] {
+        let res = xpx::check_source_with_config(src, Path::new("/proj/src/s.py"), &rule_set, cfg);
+        assert_eq!(res.diagnostics.len(), 1, "{src}\n{:?}", res.diagnostics);
+    }
+
+    // Own PEP 563 function type parameter still shadows module-global `Literal`.
+    let own_tp_future = "from __future__ import annotations\nfrom typing import Literal\ndef m[Literal](x: Literal['webel']) -> None:\n    pass\n";
+    let own_tp_res = xpx::check_source_with_config(
+        own_tp_future,
+        Path::new("/proj/src/own_tp.py"),
+        &rule_set,
+        &reg_cfg,
+    );
+    assert!(
+        own_tp_res.diagnostics.is_empty(),
+        "{:?}",
+        own_tp_res.diagnostics
+    );
+
+    let ordered_src = "from typing import Literal\ndef f[T: Literal['webel']](\n    x: Literal['webel'] = Literal['webel'],\n) -> None:\n    pass\n";
+    let ordered_res = xpx::check_source_with_config(
+        ordered_src,
+        Path::new("/proj/src/ordered.py"),
+        &rule_set,
+        &reg_cfg,
+    );
+    let starts: Vec<u32> = ordered_res
+        .diagnostics
+        .iter()
+        .map(|d| u32::from(d.range.start()))
+        .collect();
+    assert_eq!(starts.len(), 3, "{:?}", ordered_res.diagnostics);
+    assert!(
+        starts.windows(2).all(|w| w[0] < w[1]),
+        "generic function diagnostics must stay in source order: {starts:?}"
+    );
 }
 
 #[test]
@@ -2240,16 +2303,31 @@ fn source_derived_name_check_file_and_directory_refresh() {
         second_file.diagnostics
     );
 
-    // Unsaved in-memory buffer for an existing file must override on-disk contents locally.
+    // Unsaved in-memory buffer for an existing corpus file must replace its on-disk contribution
+    // locally (removing words contributed only by that file while keeping words from other files).
     let existing = tmp.join("existing.py");
-    std::fs::write(&existing, "pass\n").expect("write existing");
-    let unsaved = xpx::check_source_with_config(
-        "\"\"\"Doc.\n\nReferences\n----------\nParker, K. (2021).\n\"\"\"\nparker_rate = 1\n",
+    std::fs::write(
         &existing,
-        &rule_set,
-        &opts.config,
+        "\"\"\"Doc.\n\nReferences\n----------\nBandara, K. (2021).\n\"\"\"\npass\n",
+    )
+    .expect("write existing");
+    let replaced_src = "\"\"\"Doc.\n\nReferences\n----------\nParker, K. (2021).\n\"\"\"\n\
+        bandara_rate = 1\nparker_rate = 1\nsmith_rate = 1\n";
+    let unsaved = xpx::check_source_with_config(replaced_src, &existing, &rule_set, &opts.config);
+    let flagged: Vec<&str> = unsaved
+        .diagnostics
+        .iter()
+        .map(|d| &replaced_src[d.range])
+        .collect();
+    assert_eq!(
+        flagged,
+        vec!["parker_rate", "smith_rate"],
+        "replaced buffer must drop deleted local citation while keeping other files' citations: {:?}",
+        unsaved.diagnostics
     );
-    assert_eq!(unsaved.diagnostics.len(), 1, "{:?}", unsaved.diagnostics);
+    let cleared =
+        xpx::check_source_with_config("bandara_rate = 1\n", &existing, &rule_set, &opts.config);
+    assert!(cleared.diagnostics.is_empty(), "{:?}", cleared.diagnostics);
 
     // Directory-only `surname-directory` config refreshes across consecutive `check_paths` calls.
     let dir_tmp = tmp.join("dir_proj");
@@ -2273,5 +2351,48 @@ fn source_derived_name_check_file_and_directory_refresh() {
     std::fs::create_dir_all(dir_tmp.join("papers/parker2020")).expect("create subdir");
     let after_dir = xpx::check_paths(std::slice::from_ref(&dir_target), &dir_opts).expect("after");
     assert_eq!(after_dir.diagnostics.len(), 1);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn source_derived_name_excluded_files_do_not_contribute_references() {
+    let rule_set = RuleSet::from_selectors(&["python/source-derived-name".to_string()], &[])
+        .expect("valid rule");
+    let tmp = std::env::temp_dir().join(format!("xpx-ref-excl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let vendor_dir = tmp.join("vendor");
+    std::fs::create_dir_all(&vendor_dir).expect("create vendor");
+    let vendor_file = vendor_dir.join("v.py");
+    let vendor_src = "\"\"\"Doc.\n\nReferences\n----------\nCleveland, R. B. (1990).\n\"\"\"\ncleveland_rate = 1\n";
+    std::fs::write(&vendor_file, vendor_src).expect("write vendor");
+
+    let excl_cfg = Config::parse_xpx_toml(
+        "exclude = [\"vendor\"]\n[references]\nsurname-reference-paths = [\".\"]\n",
+        &tmp,
+        None,
+    )
+    .expect("valid excl cfg");
+    let excl_opts = xpx::CheckOptions {
+        rule_set: rule_set.clone(),
+        config: excl_cfg.clone(),
+        ..xpx::CheckOptions::default()
+    };
+    let excl_file_res = xpx::check_file(&vendor_file, &excl_opts);
+    assert!(
+        excl_file_res.diagnostics.is_empty(),
+        "excluded on-disk file must not leak its own source words: {:?}",
+        excl_file_res.diagnostics
+    );
+    let excl_virtual_res = xpx::check_source_with_config(
+        vendor_src,
+        &vendor_dir.join("virtual.py"),
+        &rule_set,
+        &excl_cfg,
+    );
+    assert!(
+        excl_virtual_res.diagnostics.is_empty(),
+        "excluded virtual file must not leak its own source words: {:?}",
+        excl_virtual_res.diagnostics
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }

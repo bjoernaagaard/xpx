@@ -308,6 +308,7 @@ fn apply_fixes_to_fixpoint(
 
 fn golden_sample_config(samples_root: &Path) -> Config {
     let source_names = samples_root.join("python/source_names.py");
+    let source_names = std::fs::canonicalize(&source_names).unwrap_or(source_names);
     Config::with_references(
         Path::new("samples"),
         ReferencesConfig {

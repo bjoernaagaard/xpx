@@ -703,26 +703,47 @@ impl Config {
     }
 
     /// Return project-wide source words for checking `path` with an already-parsed `module`.
-    /// On-disk references are cached deterministically without mutating the shared cache; when
-    /// `path` matches configured reference paths (normalized identically to `matches_name_path`),
-    /// any additional words in the supplied in-memory `module` are merged locally for this check.
+    /// On-disk references are cached deterministically without mutating the shared cache:
+    /// - For an unchanged on-disk corpus file, returns the cached snapshot in O(1) without
+    ///   re-traversing `module` or cloning.
+    /// - For a modified in-memory buffer of an on-disk corpus file, replaces that file's
+    ///   contribution locally (preserving words supplied by other files or explicit config).
+    /// - For an on-disk file outside the collected corpus (including excluded/gitignored files),
+    ///   returns the cached snapshot untouched.
+    /// - For a nonexistent virtual path matching unexcluded reference paths, merges any newly
+    ///   extracted words locally without mutating the shared cache.
     pub(crate) fn collected_references_for_module<'a>(
         &'a self,
         path: &Path,
+        source: &str,
         module: &ModModule,
     ) -> Cow<'a, CollectedReferences> {
         let base = self.collected_references();
         if !self.has_docstring_reference_paths() {
             return Cow::Borrowed(base);
         }
+        let canon = crate::references::canonical_or_lexical(path);
+        if let Some(contrib) = base.file_contribution(&canon) {
+            if contrib.matches_source(source) {
+                return Cow::Borrowed(base);
+            }
+            return base
+                .with_replaced_file_module(contrib, module)
+                .map_or(Cow::Borrowed(base), Cow::Owned);
+        }
+        if path.exists() {
+            return Cow::Borrowed(base);
+        }
         let flags = ReferenceExtractFlags {
-            acronyms: self.matches_reference_paths(&self.compiled.title_acronym_paths, path),
-            surnames: self.matches_reference_paths(&self.compiled.surname_reference_paths, path),
+            acronyms: self
+                .matches_unexcluded_reference_paths(&self.compiled.title_acronym_paths, path),
+            surnames: self
+                .matches_unexcluded_reference_paths(&self.compiled.surname_reference_paths, path),
         };
         if !flags.acronyms && !flags.surnames {
             return Cow::Borrowed(base);
         }
-        base.merged_with_module(module, flags, &self.references)
+        base.merged_with_virtual_module(module, flags)
             .map_or(Cow::Borrowed(base), Cow::Owned)
     }
 
@@ -816,6 +837,37 @@ impl Config {
                 .as_ref()
                 .is_some_and(|canon| candidate_canonical.starts_with(canon))
         })
+    }
+
+    fn matches_unexcluded_reference_paths(
+        &self,
+        entries: &[ResolvedReferencePath],
+        path: &Path,
+    ) -> bool {
+        let candidate_lexical = resolve_candidate_lexical(&self.project_root, path);
+        for entry in entries {
+            let matched_root = if lexical_starts_with(&candidate_lexical, &entry.lexical) {
+                Some(entry.lexical.as_path())
+            } else {
+                entry
+                    .canonical
+                    .as_deref()
+                    .filter(|canon| lexical_starts_with(&candidate_lexical, canon))
+            };
+            if let Some(root) = matched_root {
+                let walk_root = if root.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    root
+                };
+                if candidate_lexical == root
+                    || !self.is_excluded_entry(&candidate_lexical, walk_root, false)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Returns `true` if `path` (visited under `walk_root`) matches `exclude` or `extend-exclude`.

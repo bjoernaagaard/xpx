@@ -43,7 +43,7 @@ pub struct Checker<'a> {
     source_references: Option<Cow<'a, CollectedReferences>>,
     first_declaration_cache: FxHashMap<(ScopeId, &'a str), Option<TextRange>>,
     active_type_params: Vec<(ScopeId, &'a str)>,
-    in_function_signature: bool,
+    function_signature_tp_start: Option<usize>,
     loop_depth: u32,
     diagnostics: Vec<Diagnostic>,
 }
@@ -106,7 +106,7 @@ impl<'a> Checker<'a> {
             source_references: None,
             first_declaration_cache: FxHashMap::default(),
             active_type_params: Vec::new(),
-            in_function_signature: false,
+            function_signature_tp_start: None,
             loop_depth: 0,
             diagnostics: Vec::new(),
         };
@@ -115,7 +115,7 @@ impl<'a> Checker<'a> {
         checker.visit_body(&module.body);
         if source.contains("xpx:") {
             let mut diagnostics = std::mem::take(&mut checker.diagnostics);
-            let source_derived_name_active = Some(checker.source_references.is_some());
+            let source_derived_name_active = checker.source_references.is_some();
             let ctx = SuppressionContext {
                 meta: MetaEmitContext {
                     source: checker.source,
@@ -153,12 +153,22 @@ impl<'a> Checker<'a> {
     #[inline]
     #[must_use]
     pub const fn in_function_signature(&self) -> bool {
-        self.in_function_signature
+        self.function_signature_tp_start.is_some()
+    }
+
+    #[inline]
+    fn is_shadowed_by_current_func_type_param(&self, name: &str) -> bool {
+        self.function_signature_tp_start.is_some_and(|start| {
+            self.active_type_params[start..]
+                .iter()
+                .any(|&(_, tp_name)| tp_name == name)
+        })
     }
 
     /// Returns `true` if `name` is shadowed by an enclosing PEP 695 type parameter whose owner
     /// scope is at least as close as `binding_scope` (so an inner lexical re-import inside a
-    /// generic function or class body wins over the outer type parameter).
+    /// generic function or class body wins over the outer type parameter, and a class-local
+    /// binding in the active class scope wins over a method/type-alias type parameter per PEP 695).
     #[inline]
     #[must_use]
     pub fn is_shadowed_by_active_type_param(
@@ -178,7 +188,8 @@ impl<'a> Checker<'a> {
             return true;
         };
         if bound_scope == tp_owner_scope {
-            return true;
+            return !(self.semantic.scope_id == bound_scope
+                && matches!(self.semantic.scopes[bound_scope].kind, ScopeKind::Class(_)));
         }
         // Check whether `bound_scope` lies strictly inside `tp_owner_scope` along the current
         // scope chain; if so, the inner lexical binding shadows the type parameter.
@@ -393,16 +404,31 @@ impl<'a> Checker<'a> {
         use_module_globals: bool,
     ) -> Option<bool> {
         let (head, attr_segments) = expr_head_and_attrs(expr)?;
-        let sym_bid = if use_module_globals {
-            self.semantic
+        let (sym_bid, from_globals) = if use_module_globals {
+            if self.is_shadowed_by_current_func_type_param(head.id.as_str()) {
+                return Some(false);
+            }
+            match self
+                .semantic
                 .lookup_symbol_in_scope(head.id.as_str(), ScopeId::global(), false)
                 .binding_id()
+            {
+                Some(bid) => (bid, true),
+                None => (
+                    self.semantic.lookup_symbol(head.id.as_str()).binding_id()?,
+                    false,
+                ),
+            }
         } else {
-            self.semantic.lookup_symbol(head.id.as_str()).binding_id()
+            (
+                self.semantic.lookup_symbol(head.id.as_str()).binding_id()?,
+                false,
+            )
         };
-        let sym_bid = sym_bid?;
         let owning_scope = self.semantic.binding(sym_bid).scope;
-        if self.is_shadowed_by_active_type_param(head.id.as_str(), Some(owning_scope)) {
+        if !from_globals
+            && self.is_shadowed_by_active_type_param(head.id.as_str(), Some(owning_scope))
+        {
             return Some(false);
         }
         let Some(binding_tail) =
@@ -706,16 +732,11 @@ impl<'a> Visitor<'a> for Checker<'a> {
                     self.visit_decorator(dec);
                 }
                 let tp_len = self.active_type_params.len();
-                let prev_sig = self.in_function_signature;
+                let prev_sig = self.function_signature_tp_start;
                 if let Some(type_params) = &func.type_params {
-                    // PEP 695 evaluates parameter defaults in the enclosing scope (outside the
-                    // function's type-parameter scope), while type-parameter bounds/defaults are
-                    // lazily evaluated in the type-parameter scope.
-                    for param in &func.parameters {
-                        if let Some(default) = param.default() {
-                            self.visit_expr(default);
-                        }
-                    }
+                    // Visit type parameters and each parameter's annotation/default in source
+                    // order while evaluating parameter defaults outside the function's PEP 695
+                    // type-parameter scope.
                     push_type_param_names(
                         self.semantic.scope_id,
                         type_params,
@@ -725,20 +746,27 @@ impl<'a> Visitor<'a> for Checker<'a> {
                     self.semantic.flags |= SemanticModelFlags::DEFERRED_TYPE_ALIAS;
                     self.visit_type_params(type_params);
                     self.semantic.flags = prev_flags;
-                    self.in_function_signature = true;
+                    self.function_signature_tp_start = Some(tp_len);
                     for param in &func.parameters {
                         if let Some(annotation) = param.annotation() {
                             self.visit_annotation(annotation);
                         }
+                        if let Some(default) = param.default() {
+                            let func_tps = self.active_type_params.split_off(tp_len);
+                            self.function_signature_tp_start = prev_sig;
+                            self.visit_expr(default);
+                            self.active_type_params.extend(func_tps);
+                            self.function_signature_tp_start = Some(tp_len);
+                        }
                     }
                 } else {
-                    self.in_function_signature = true;
+                    self.function_signature_tp_start = Some(tp_len);
                     self.visit_parameters(&func.parameters);
                 }
                 if let Some(returns) = &func.returns {
                     self.visit_annotation(returns);
                 }
-                self.in_function_signature = prev_sig;
+                self.function_signature_tp_start = prev_sig;
                 self.visit_in_scope(func.range(), true, |checker| {
                     checker.visit_body(&func.body);
                 });

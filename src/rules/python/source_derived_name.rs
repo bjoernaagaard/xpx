@@ -29,9 +29,10 @@ pub fn check_module(checker: &mut Checker<'_>, module: &ModModule) {
     {
         return;
     }
-    let refs = checker
-        .config()
-        .collected_references_for_module(checker.path(), module);
+    let refs =
+        checker
+            .config()
+            .collected_references_for_module(checker.path(), checker.source(), module);
     if !refs.is_empty() {
         checker.set_source_references(refs);
     }

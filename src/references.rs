@@ -1,6 +1,9 @@
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use aho_corasick::AhoCorasick;
@@ -17,18 +20,51 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::config::{Config, ReferencesConfig, resolve_existing_or_lexical};
 
+type SourceFingerprint = (usize, u64, u64);
+
+fn source_fingerprint(source: &str) -> SourceFingerprint {
+    let mut h1 = DefaultHasher::new();
+    0u8.hash(&mut h1);
+    source.hash(&mut h1);
+    let mut h2 = DefaultHasher::new();
+    1u8.hash(&mut h2);
+    source.hash(&mut h2);
+    (source.len(), h1.finish(), h2.finish())
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FileReferenceContribution {
+    pub(crate) flags: ReferenceExtractFlags,
+    source_fingerprint: Option<SourceFingerprint>,
+    words: Vec<String>,
+}
+
+impl FileReferenceContribution {
+    #[must_use]
+    pub(crate) fn matches_source(&self, source: &str) -> bool {
+        self.source_fingerprint == Some(source_fingerprint(source))
+    }
+}
+
 /// Project-wide reference words and allowlists collected from `[tool.xpx.references]`.
 #[derive(Debug, Default, Clone)]
 pub struct CollectedReferences {
-    source_words: FxHashSet<String>,
+    word_ref_counts: FxHashMap<String, usize>,
     long_word_matcher: Option<AhoCorasick>,
     allowed_names: FxHashSet<String>,
+    allowed_single_words: FxHashSet<String>,
+    file_contributions: FxHashMap<PathBuf, FileReferenceContribution>,
 }
 
 impl CollectedReferences {
-    fn from_sets(source_words: FxHashSet<String>, allowed_names: FxHashSet<String>) -> Self {
-        let mut long_words: Vec<&str> = source_words
-            .iter()
+    fn from_components(
+        word_ref_counts: FxHashMap<String, usize>,
+        allowed_names: FxHashSet<String>,
+        allowed_single_words: FxHashSet<String>,
+        file_contributions: FxHashMap<PathBuf, FileReferenceContribution>,
+    ) -> Self {
+        let mut long_words: Vec<&str> = word_ref_counts
+            .keys()
             .map(String::as_str)
             .filter(|w| char_len(w) >= 6)
             .collect();
@@ -39,48 +75,111 @@ impl CollectedReferences {
             AhoCorasick::new(&long_words).ok()
         };
         Self {
-            source_words,
+            word_ref_counts,
             long_word_matcher,
             allowed_names,
+            allowed_single_words,
+            file_contributions,
         }
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.source_words.is_empty()
+        self.word_ref_counts.is_empty()
+    }
+
+    #[must_use]
+    pub(crate) fn file_contribution(
+        &self,
+        canon_path: &Path,
+    ) -> Option<&FileReferenceContribution> {
+        self.file_contributions.get(canon_path)
+    }
+
+    fn is_permitted_word(&self, word: &str) -> bool {
+        !word.is_empty()
+            && !self.allowed_names.contains(word)
+            && !self.allowed_single_words.contains(word)
+    }
+
+    /// Return a new [`CollectedReferences`] replacing an existing corpus file's contribution with
+    /// words extracted from its modified in-memory `module` (removing words contributed solely by
+    /// the on-disk version and adding new words). Returns `None` when the effective word set is
+    /// unchanged, avoiding cloning.
+    pub(crate) fn with_replaced_file_module(
+        &self,
+        contrib: &FileReferenceContribution,
+        module: &ModModule,
+    ) -> Option<Self> {
+        let mut new_words: FxHashSet<String> = FxHashSet::default();
+        collect_from_parsed_module(module, contrib.flags, &mut |word| {
+            if self.is_permitted_word(&word) {
+                new_words.insert(word);
+            }
+        });
+
+        let removed: Vec<&str> = contrib
+            .words
+            .iter()
+            .map(String::as_str)
+            .filter(|w| !new_words.contains(*w) && self.word_ref_counts.get(*w) == Some(&1))
+            .collect();
+        let added: Vec<String> = new_words
+            .into_iter()
+            .filter(|w| !self.word_ref_counts.contains_key(w))
+            .collect();
+
+        if removed.is_empty() && added.is_empty() {
+            return None;
+        }
+
+        let mut updated = self.word_ref_counts.clone();
+        for word in removed {
+            updated.remove(word);
+        }
+        for word in added {
+            updated.insert(word, 1);
+        }
+        Some(Self::from_components(
+            updated,
+            self.allowed_names.clone(),
+            FxHashSet::default(),
+            FxHashMap::default(),
+        ))
     }
 
     /// Return a new [`CollectedReferences`] merging additional extracted words from an already-parsed
-    /// in-memory module without mutating the shared on-disk cache or reparsing the module.
-    pub(crate) fn merged_with_module(
+    /// virtual in-memory module without mutating the shared on-disk cache. Returns `None` when all
+    /// extracted words are already present, avoiding cloning.
+    pub(crate) fn merged_with_virtual_module(
         &self,
         module: &ModModule,
         flags: ReferenceExtractFlags,
-        references: &ReferencesConfig,
     ) -> Option<Self> {
-        let mut extra = Vec::new();
-        collect_from_parsed_module(module, flags, &mut |w| extra.push(w));
-        if extra.is_empty() {
+        let mut added: Vec<String> = Vec::new();
+        collect_from_parsed_module(module, flags, &mut |word| {
+            if self.is_permitted_word(&word) && !self.word_ref_counts.contains_key(&word) {
+                added.push(word);
+            }
+        });
+        if added.is_empty() {
             return None;
         }
-        let allowed_single_words = build_allowed_single_words(references);
-        let mut source_words = self.source_words.clone();
-        let mut added = false;
-        for word in extra {
-            if !word.is_empty()
-                && !self.allowed_names.contains(&word)
-                && !allowed_single_words.contains(&word)
-                && source_words.insert(word)
-            {
-                added = true;
-            }
+        let mut updated = self.word_ref_counts.clone();
+        for word in added {
+            updated.insert(word, 1);
         }
-        added.then(|| Self::from_sets(source_words, self.allowed_names.clone()))
+        Some(Self::from_components(
+            updated,
+            self.allowed_names.clone(),
+            FxHashSet::default(),
+            FxHashMap::default(),
+        ))
     }
 
     #[must_use]
     pub fn matches_name(&self, raw: &str) -> bool {
-        if self.source_words.is_empty() || raw.is_empty() {
+        if self.word_ref_counts.is_empty() || raw.is_empty() {
             return false;
         }
         let nfc = to_nfc(raw);
@@ -93,10 +192,12 @@ impl CollectedReferences {
         if words.is_empty() {
             return false;
         }
-        if words.iter().any(|word| self.source_words.contains(word))
+        if words
+            .iter()
+            .any(|word| self.word_ref_counts.contains_key(word))
             || raw_chunks
                 .iter()
-                .any(|chunk| self.source_words.contains(chunk))
+                .any(|chunk| self.word_ref_counts.contains_key(chunk))
         {
             return true;
         }
@@ -248,24 +349,29 @@ pub(crate) fn collect_references_with_sources_map(
         .collect();
     let allowed_single_words = build_allowed_single_words(references);
 
-    let mut source_words: FxHashSet<String> = FxHashSet::default();
-    let mut insert_word = |word: String| {
+    let mut base_words: FxHashSet<String> = FxHashSet::default();
+    let mut insert_base = |word: String| {
         if !word.is_empty()
             && !allowed_names.contains(&word)
             && !allowed_single_words.contains(&word)
         {
-            source_words.insert(word);
+            base_words.insert(word);
         }
     };
 
     for raw in &references.banned_words {
-        insert_word(normalize_banned_word(raw));
+        insert_base(normalize_banned_word(raw));
     }
 
     if let Some(dir) = &references.surname_directory {
         let resolved_dir = resolve_reference_entry_path(project_root, dir);
-        collect_surnames_from_directory(&resolved_dir, &mut insert_word);
+        collect_surnames_from_directory(&resolved_dir, &mut insert_base);
     }
+
+    let mut word_ref_counts: FxHashMap<String, usize> =
+        base_words.into_iter().map(|word| (word, 1)).collect();
+    let mut file_contributions: FxHashMap<PathBuf, FileReferenceContribution> =
+        FxHashMap::default();
 
     if let Some(base_files) = files_map {
         let entries: Vec<(&PathBuf, ReferenceExtractFlags)> =
@@ -273,36 +379,65 @@ pub(crate) fn collect_references_with_sources_map(
         let run_parallel = matches!(mode, CollectionMode::Parallel)
             && entries.len() > 1
             && rayon::current_thread_index().is_none();
-        if run_parallel {
-            let batches: Vec<Vec<String>> = entries
+        let collected: Vec<(
+            &PathBuf,
+            ReferenceExtractFlags,
+            Option<SourceFingerprint>,
+            Vec<String>,
+        )> = if run_parallel {
+            entries
                 .par_iter()
                 .map(|&(file, flags)| {
-                    let mut words = Vec::new();
-                    if let Some(&src) = pre_read.get(file) {
-                        collect_from_python_source(src, flags, &mut |w| words.push(w));
-                    } else {
-                        collect_from_python_file(file, flags, &mut |w| words.push(w));
-                    }
-                    words
+                    let (fp, words) = collect_file_words(file, flags, pre_read);
+                    (file, flags, fp, words)
                 })
-                .collect();
-            for batch in batches {
-                for word in batch {
-                    insert_word(word);
-                }
-            }
+                .collect()
         } else {
-            for (file, flags) in entries {
-                if let Some(&src) = pre_read.get(file) {
-                    collect_from_python_source(src, flags, &mut insert_word);
-                } else {
-                    collect_from_python_file(file, flags, &mut insert_word);
+            entries
+                .iter()
+                .map(|&(file, flags)| {
+                    let (fp, words) = collect_file_words(file, flags, pre_read);
+                    (file, flags, fp, words)
+                })
+                .collect()
+        };
+
+        for (file, flags, fp, raw_words) in collected {
+            let mut file_words: FxHashSet<String> = FxHashSet::default();
+            for word in raw_words {
+                if !word.is_empty()
+                    && !allowed_names.contains(&word)
+                    && !allowed_single_words.contains(&word)
+                {
+                    file_words.insert(word);
                 }
             }
+            let mut words: Vec<String> = file_words.into_iter().collect();
+            words.sort_unstable();
+            for word in &words {
+                if let Some(count) = word_ref_counts.get_mut(word.as_str()) {
+                    *count += 1;
+                } else {
+                    word_ref_counts.insert(word.clone(), 1);
+                }
+            }
+            file_contributions.insert(
+                file.clone(),
+                FileReferenceContribution {
+                    flags,
+                    source_fingerprint: fp,
+                    words,
+                },
+            );
         }
     }
 
-    CollectedReferences::from_sets(source_words, allowed_names)
+    CollectedReferences::from_components(
+        word_ref_counts,
+        allowed_names,
+        allowed_single_words,
+        file_contributions,
+    )
 }
 
 pub(crate) fn normalize_banned_word(raw: &str) -> String {
@@ -315,7 +450,12 @@ fn resolve_reference_entry_path(project_root: &Path, entry: &Path) -> PathBuf {
     } else {
         project_root.join(entry)
     };
-    resolve_existing_or_lexical(&joined)
+    let resolved = resolve_existing_or_lexical(&joined);
+    if resolved.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        resolved
+    }
 }
 
 fn collect_reference_python_files(root: &Path, config: &Config) -> Vec<PathBuf> {
@@ -690,21 +830,27 @@ fn collect_from_docstring(
     }
 }
 
-fn collect_from_python_file(
+fn collect_file_words(
     path: &Path,
     flags: ReferenceExtractFlags,
-    insert: &mut impl FnMut(String),
-) {
+    pre_read: &FxHashMap<PathBuf, &str>,
+) -> (Option<SourceFingerprint>, Vec<String>) {
+    let mut words = Vec::new();
+    if let Some(&src) = pre_read.get(path) {
+        collect_from_python_source(src, flags, &mut |w| words.push(w));
+        return (Some(source_fingerprint(src)), words);
+    }
     let Ok(meta) = fs::metadata(path) else {
-        return;
+        return (None, words);
     };
     if meta.len() > u64::from(u32::MAX) {
-        return;
+        return (None, words);
     }
     let Ok(source) = fs::read_to_string(path) else {
-        return;
+        return (None, words);
     };
-    collect_from_python_source(&source, flags, insert);
+    collect_from_python_source(&source, flags, &mut |w| words.push(w));
+    (Some(source_fingerprint(&source)), words)
 }
 
 pub(crate) fn collect_from_python_source(
@@ -831,28 +977,44 @@ fn detect_marked_indent(
     detect_base_indent_marker(lines, base_indent)
 }
 
-fn detect_indented_citation_list(lines: &[&str], base_indent: usize) -> Option<usize> {
-    // Pass 1 (O(N)): count candidate numbered/bracketed marker lines per indent > base_indent.
-    let mut indent_counts: BTreeMap<usize, usize> = BTreeMap::new();
-    for &line in lines {
-        let trimmed = line.trim();
-        let indent = leading_indent(line);
-        if indent > base_indent
-            && (strip_numbered_prefix(trimmed).is_some() || strip_bracket_marker(trimmed).is_some())
-        {
-            *indent_counts.entry(indent).or_default() += 1;
-        }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ListAlign {
+    Left(usize),
+    Right(usize),
+}
+
+#[derive(Debug, Default)]
+struct IndentedListGroup {
+    marker_count: usize,
+    ref_count: usize,
+    min_indent: usize,
+    max_indent: usize,
+}
+
+#[derive(Debug)]
+struct ActiveIndentedItem {
+    group: ListAlign,
+    item_indent: usize,
+    buf: String,
+}
+
+fn flush_active_indented_item(
+    slot: &mut Option<ActiveIndentedItem>,
+    groups: &mut BTreeMap<ListAlign, IndentedListGroup>,
+) {
+    if let Some(item) = slot.take()
+        && !item.buf.is_empty()
+        && looks_like_reference_entry(&item.buf, true)
+        && let Some(group) = groups.get_mut(&item.group)
+    {
+        group.ref_count += 1;
     }
+}
 
-    // Check only the shallowest qualifying indent in a single linear pass (no overlapping suffix
-    // copies), comparing marked reference blocks against preceding unmarked base-indent blocks.
-    let (&target_indent, _) = indent_counts.iter().find(|&(_, &count)| count >= 2)?;
-    let mut unmarked_ref_count = 0usize;
-    let mut marked_ref_count = 0usize;
-    let mut saw_target = false;
+fn count_unmarked_ref_blocks(lines: &[&str], base_indent: usize) -> usize {
+    let mut count = 0usize;
     let mut current = String::new();
-
-    let flush_unmarked = |buf: &mut String, count: &mut usize| {
+    let flush = |buf: &mut String, count: &mut usize| {
         if !buf.is_empty() {
             if looks_like_reference_entry(buf, false) {
                 *count += 1;
@@ -860,60 +1022,120 @@ fn detect_indented_citation_list(lines: &[&str], base_indent: usize) -> Option<u
             buf.clear();
         }
     };
-    let flush_marked = |buf: &mut String, count: &mut usize| {
-        if !buf.is_empty() {
-            if looks_like_reference_entry(buf, true) {
-                *count += 1;
-            }
-            buf.clear();
+    for &line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush(&mut current, &mut count);
+            continue;
         }
-    };
+        if leading_indent(line) == base_indent {
+            flush(&mut current, &mut count);
+            current.push_str(trimmed);
+        } else if !current.is_empty() {
+            current.push(' ');
+            current.push_str(trimmed);
+        }
+    }
+    flush(&mut current, &mut count);
+    count
+}
+
+fn detect_indented_citation_list(lines: &[&str], base_indent: usize) -> Option<usize> {
+    // Pass 1 (O(N)): count candidate indented numbered/bracketed marker lines grouped both by
+    // left indent and (for right-aligned numbers/brackets like ` 9.`/`10.`) by marker end column.
+    let mut groups: BTreeMap<ListAlign, IndentedListGroup> = BTreeMap::new();
+    for &line in lines {
+        let trimmed = line.trim();
+        let indent = leading_indent(line);
+        if indent > base_indent
+            && let Some((marker_len, _)) = strip_indented_list_marker(trimmed)
+        {
+            for key in [
+                ListAlign::Left(indent),
+                ListAlign::Right(indent + marker_len),
+            ] {
+                let entry = groups.entry(key).or_insert(IndentedListGroup {
+                    marker_count: 0,
+                    ref_count: 0,
+                    min_indent: indent,
+                    max_indent: indent,
+                });
+                entry.marker_count += 1;
+                entry.min_indent = entry.min_indent.min(indent);
+                entry.max_indent = entry.max_indent.max(indent);
+            }
+        }
+    }
+
+    groups.retain(|key, g| match key {
+        ListAlign::Left(_) => g.marker_count >= 2,
+        ListAlign::Right(_) => g.marker_count >= 2 && g.max_indent > g.min_indent,
+    });
+    if groups.is_empty() {
+        return None;
+    }
+
+    let unmarked_ref_count = count_unmarked_ref_blocks(lines, base_indent);
+
+    // Pass 2 (O(N)): accumulate each qualifying group's marked reference entries. Because any
+    // inner marker or `indent <= item_indent` line closes the active item, at most one `Left` and
+    // one `Right` item are open at any line.
+    let mut active_left: Option<ActiveIndentedItem> = None;
+    let mut active_right: Option<ActiveIndentedItem> = None;
 
     for &line in lines {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            if saw_target {
-                flush_marked(&mut current, &mut marked_ref_count);
-            } else {
-                flush_unmarked(&mut current, &mut unmarked_ref_count);
-            }
+            flush_active_indented_item(&mut active_left, &mut groups);
+            flush_active_indented_item(&mut active_right, &mut groups);
             continue;
         }
         let indent = leading_indent(line);
-        if indent == target_indent
-            && let Some(body) =
-                strip_numbered_prefix(trimmed).or_else(|| strip_bracket_marker(trimmed))
+        if indent > base_indent
+            && let Some((marker_len, body)) = strip_indented_list_marker(trimmed)
         {
-            if saw_target {
-                flush_marked(&mut current, &mut marked_ref_count);
-            } else {
-                flush_unmarked(&mut current, &mut unmarked_ref_count);
-                saw_target = true;
+            flush_active_indented_item(&mut active_left, &mut groups);
+            flush_active_indented_item(&mut active_right, &mut groups);
+            let left_key = ListAlign::Left(indent);
+            if groups.contains_key(&left_key) {
+                active_left = Some(ActiveIndentedItem {
+                    group: left_key,
+                    item_indent: indent,
+                    buf: body.to_owned(),
+                });
             }
-            current.push_str(body);
-        } else if !saw_target {
-            if indent == base_indent {
-                flush_unmarked(&mut current, &mut unmarked_ref_count);
-                current.push_str(trimmed);
-            } else if !current.is_empty() {
-                current.push(' ');
-                current.push_str(trimmed);
+            let right_key = ListAlign::Right(indent + marker_len);
+            if groups.contains_key(&right_key) {
+                active_right = Some(ActiveIndentedItem {
+                    group: right_key,
+                    item_indent: indent,
+                    buf: body.to_owned(),
+                });
             }
-        } else if indent > target_indent {
-            if !current.is_empty() {
-                current.push(' ');
+            continue;
+        }
+        for slot in [&mut active_left, &mut active_right] {
+            if let Some(item) = slot.as_mut() {
+                if indent > item.item_indent {
+                    if !item.buf.is_empty() {
+                        item.buf.push(' ');
+                    }
+                    item.buf.push_str(trimmed);
+                } else {
+                    flush_active_indented_item(slot, &mut groups);
+                }
             }
-            current.push_str(trimmed);
-        } else {
-            flush_marked(&mut current, &mut marked_ref_count);
         }
     }
-    if saw_target {
-        flush_marked(&mut current, &mut marked_ref_count);
-    }
+    flush_active_indented_item(&mut active_left, &mut groups);
+    flush_active_indented_item(&mut active_right, &mut groups);
 
-    (marked_ref_count >= 1 && (unmarked_ref_count <= 1 || marked_ref_count > unmarked_ref_count))
-        .then_some(target_indent)
+    let mut candidates: Vec<&IndentedListGroup> = groups.values().collect();
+    candidates.sort_by_key(|g| (g.min_indent, Reverse(g.marker_count), Reverse(g.max_indent)));
+    candidates
+        .into_iter()
+        .find(|g| g.ref_count >= 1 && (unmarked_ref_count <= 1 || g.ref_count > unmarked_ref_count))
+        .map(|g| g.max_indent)
 }
 
 fn detect_base_indent_marker(lines: &[&str], base_indent: usize) -> Option<usize> {
@@ -1173,20 +1395,24 @@ fn leading_indent(line: &str) -> usize {
 }
 
 /// Match numbered list items `1. ` through `999. ` while rejecting 4-digit years such as `2020.`.
-fn strip_numbered_prefix(trimmed: &str) -> Option<&str> {
+fn strip_numbered_prefix_with_len(trimmed: &str) -> Option<(usize, &str)> {
     let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
     if (1..=3).contains(&digits)
         && let Some(rest) = trimmed[digits..].strip_prefix('.')
         && (rest.is_empty() || rest.starts_with([' ', '\t']))
     {
-        return Some(rest.trim_start());
+        return Some((digits + 1, rest.trim_start()));
     }
     None
 }
 
+fn strip_numbered_prefix(trimmed: &str) -> Option<&str> {
+    strip_numbered_prefix_with_len(trimmed).map(|(_, body)| body)
+}
+
 /// Match bare citation labels like `[1] ...` or `[Smith2020] ...` while rejecting Markdown links
 /// (`[DOI](...)`), RST link targets (`[1]_`), and tagged prose (`[arXiv:2107.13462]`).
-fn strip_bracket_marker(trimmed: &str) -> Option<&str> {
+fn strip_bracket_marker_with_len(trimmed: &str) -> Option<(usize, &str)> {
     let rest = trimmed.strip_prefix('[')?;
     let end = rest.find(']')?;
     let label = &rest[..end];
@@ -1195,10 +1421,18 @@ fn strip_bracket_marker(trimmed: &str) -> Option<&str> {
     }
     let after = &rest[end + 1..];
     if after.is_empty() || after.starts_with([' ', '\t']) {
-        Some(after.trim_start())
+        Some((end + 2, after.trim_start()))
     } else {
         None
     }
+}
+
+fn strip_bracket_marker(trimmed: &str) -> Option<&str> {
+    strip_bracket_marker_with_len(trimmed).map(|(_, body)| body)
+}
+
+fn strip_indented_list_marker(trimmed: &str) -> Option<(usize, &str)> {
+    strip_numbered_prefix_with_len(trimmed).or_else(|| strip_bracket_marker_with_len(trimmed))
 }
 
 fn strip_rst_citation_marker(trimmed: &str) -> Option<&str> {
@@ -2188,12 +2422,16 @@ mod tests {
 
     #[test]
     fn identifier_matching_handles_digits_nfd_and_unicode_char_thresholds() {
-        let mut source_words = FxHashSet::default();
-        source_words.insert("h2o".to_string());
-        source_words.insert("n4sid".to_string());
-        source_words.insert("levy".to_string());
-        source_words.insert("αβγ".to_string());
-        let refs = CollectedReferences::from_sets(source_words, FxHashSet::default());
+        let word_counts: FxHashMap<String, usize> = ["h2o", "n4sid", "levy", "αβγ"]
+            .into_iter()
+            .map(|w| (w.to_string(), 1))
+            .collect();
+        let refs = CollectedReferences::from_components(
+            word_counts,
+            FxHashSet::default(),
+            FxHashSet::default(),
+            FxHashMap::default(),
+        );
         assert!(refs.matches_name("H2O"));
         assert!(refs.matches_name("H2O_FRAME"));
         assert!(refs.matches_name("N4SID_ORDER"));
@@ -2207,10 +2445,18 @@ mod tests {
 
     #[test]
     fn long_word_matcher_handles_long_repeated_segments() {
-        let mut source_words = FxHashSet::default();
-        source_words.insert(format!("{}z", "a".repeat(2400)));
-        source_words.insert("hyndman".to_string());
-        let refs = CollectedReferences::from_sets(source_words, FxHashSet::default());
+        let word_counts: FxHashMap<String, usize> = [
+            (format!("{}z", "a".repeat(2400)), 1),
+            ("hyndman".to_string(), 1),
+        ]
+        .into_iter()
+        .collect();
+        let refs = CollectedReferences::from_components(
+            word_counts,
+            FxHashSet::default(),
+            FxHashSet::default(),
+            FxHashMap::default(),
+        );
         let mismatch_b = "b_".repeat(2400);
         let mismatch_a = "a_".repeat(2400);
         let matched = format!("{}_hynd_man", "a_".repeat(1200));
@@ -2406,6 +2652,83 @@ mod tests {
                 .filter_map(parse_first_author_surname)
                 .collect::<Vec<_>>(),
             vec!["cleveland", "bandara"]
+        );
+    }
+
+    #[test]
+    fn indented_citation_lists_nested_right_aligned_and_relative_dot_root() {
+        // Wrapped unmarked entry after indented notes and trailing unmarked entries must not be
+        // misattributed to the indented notes.
+        let wrapped_after_notes = split_reference_entries(&[
+            "Cleveland, R. B. (1990). Title.",
+            "  1. Note one.",
+            "  2. Note two.",
+            "Bandara, K.",
+            "    (2021). \"MSTL: A Model.\"",
+        ]);
+        assert_eq!(
+            wrapped_after_notes
+                .iter()
+                .filter_map(parse_first_author_surname)
+                .collect::<Vec<_>>(),
+            vec!["cleveland", "bandara"]
+        );
+
+        let interleaved_notes = split_reference_entries(&[
+            "Cleveland, R. B. (1990). Title.",
+            "  1. Smithson (2020) gives an overview.",
+            "  2. Additional note.",
+            "Bandara, K. (2021). Title.",
+            "Parker, K. (2022). Title.",
+        ]);
+        assert_eq!(
+            interleaved_notes
+                .iter()
+                .filter_map(parse_first_author_surname)
+                .collect::<Vec<_>>(),
+            vec!["cleveland", "bandara", "parker"]
+        );
+
+        // Non-citation notes at a shallower indent must not mask an indented citation list deeper.
+        let deeper_citations = split_reference_entries(&[
+            "Hyndman (2021) reviews these methods.",
+            "  1. Background reading.",
+            "  2. More reading.",
+            "    [1] Smithson, J. (2020). Title.",
+            "    [2] Parker, K. (2020). Title.",
+        ]);
+        assert_eq!(
+            deeper_citations
+                .iter()
+                .filter_map(parse_first_author_surname)
+                .collect::<Vec<_>>(),
+            vec!["smithson", "parker"]
+        );
+
+        // Right-aligned indented numbered lists after a dated intro keep narrower numbers too.
+        let right_aligned = split_reference_entries(&[
+            "Hyndman (2021) reviews these methods.",
+            "   8. Cleveland, R. B. (1990). Title.",
+            "   9. Bandara, K. (2021). Title.",
+            "  10. Parker, K. (2022). Title.",
+            "  11. Smithson, J. (2023). Title.",
+        ]);
+        assert_eq!(
+            right_aligned
+                .iter()
+                .filter_map(parse_first_author_surname)
+                .collect::<Vec<_>>(),
+            vec!["cleveland", "bandara", "parker", "smithson"]
+        );
+
+        // Relative `.` project root normalizes to `.` rather than an empty nonexistent path.
+        assert_eq!(
+            resolve_reference_entry_path(Path::new(""), Path::new(".")),
+            PathBuf::from(".")
+        );
+        assert_eq!(
+            resolve_reference_entry_path(Path::new("."), Path::new(".")),
+            PathBuf::from(".")
         );
     }
 
