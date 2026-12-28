@@ -49,7 +49,11 @@ pub fn check(checker: &mut Checker<'_>, stmt: &Stmt) {
             )
         })
     {
-        checker.report(&RULE,stmt.range(),"Import default_rng and draw from a local Generator instead of importing legacy random functions.");
+        checker.report(
+            &RULE,
+            stmt.range(),
+            "Import default_rng and draw from a local Generator instead of importing legacy random functions.",
+        );
     }
 }
 
@@ -122,7 +126,13 @@ pub(super) fn call<'a>(checker: &mut Checker<'a>, c: &'a ExprCall) {
     match name {
         "seed" => {
             let fix = migrate(checker, c);
-            checker.report_full(&RULE,RULE.severity,c.range(),"Create a local Generator with numpy.random.default_rng(seed). It produces a different stream from RandomState.",fix);
+            checker.report_full(
+                &RULE,
+                RULE.severity,
+                c.range(),
+                "Create a local Generator with numpy.random.default_rng(seed). It produces a different stream from RandomState.",
+                fix,
+            );
         }
         "RandomState" if !checker.module_body().iter().any(sklearn) => checker.report(
             &RULE,
@@ -138,7 +148,7 @@ pub(super) fn call<'a>(checker: &mut Checker<'a>, c: &'a ExprCall) {
             let no_replace = c
                 .arguments
                 .find_keyword("replace")
-                .is_some_and(|k| matches!(&k.value,Expr::BooleanLiteral(b) if !b.value));
+                .is_some_and(|k| matches!(&k.value, Expr::BooleanLiteral(b) if !b.value));
             if no_replace
                 && !matches!(
                     name,
@@ -162,7 +172,11 @@ pub(super) fn call<'a>(checker: &mut Checker<'a>, c: &'a ExprCall) {
                 "standard_normal" | "random" => " Pass the shape as one argument.",
                 _ => "",
             };
-            checker.report(&RULE,c.range(),format!("Create rng with numpy.random.default_rng and call rng.{new} instead of the global RandomState.{note}"));
+            checker.report(
+                &RULE,
+                c.range(),
+                format!("Create rng with numpy.random.default_rng and call rng.{new} instead of the global RandomState.{note}"),
+            );
         }
         _ => {}
     }
@@ -172,7 +186,7 @@ pub(super) fn call<'a>(checker: &mut Checker<'a>, c: &'a ExprCall) {
 fn migrate<'a>(checker: &Checker<'a>, seed: &'a ExprCall) -> Option<Fix> {
     let semantic = checker.semantic();
     let stmt = semantic.current_statement();
-    if !matches!(stmt,Stmt::Expr(e) if e.value.range()==seed.range())
+    if !matches!(stmt, Stmt::Expr(e) if e.value.range() == seed.range())
         || has_comment(checker, stmt)
         || seed.arguments.len() > 1
         || seed
@@ -199,7 +213,7 @@ fn migrate<'a>(checker: &Checker<'a>, seed: &'a ExprCall) -> Option<Fix> {
             continue;
         }
         let unsupported = any_over_stmt(sibling, |e| {
-            if matches!(e,Expr::Name(n) if n.id.as_str()==rng) {
+            if matches!(e, Expr::Name(n) if n.id.as_str() == rng) {
                 return true;
             }
             let Expr::Call(c) = e else { return false };

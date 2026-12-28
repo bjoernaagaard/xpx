@@ -27,5 +27,11 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     };
     let np = checker.slice(&*log.value);
     let text = format!("{np}.sum({np}.log{})", checker.slice(&product.arguments));
-    checker.report_full(&RULE,RULE.severity,call.range(),"The product can overflow or underflow before taking its log. For positive factors, sum their logarithms instead.",unsafe_replacement(checker,call,text));
+    checker.report_full(
+        &RULE,
+        RULE.severity,
+        call.range(),
+        "The product can overflow or underflow before taking its log. For positive factors, sum their logarithms instead.",
+        unsafe_replacement(checker, call, text),
+    );
 }

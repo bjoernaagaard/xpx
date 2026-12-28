@@ -29,7 +29,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         _ => "Use arithmetic on Polynomial objects.",
     };
     let fix = migrate(checker, call, name, np);
-    checker.report_full(&RULE,RULE.severity,call.range(),format!("numpy.{name} is a legacy polynomial API. {hint} The new API uses ascending coefficient order."),fix);
+    checker.report_full(
+        &RULE,
+        RULE.severity,
+        call.range(),
+        format!("numpy.{name} is a legacy polynomial API. {hint} The new API uses ascending coefficient order."),
+        fix,
+    );
 }
 
 fn migrate(checker: &Checker<'_>, call: &ExprCall, name: &str, np: &str) -> Option<Fix> {

@@ -34,9 +34,19 @@ pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
             return;
         }
         let fix = unsafe_replacement(checker, operand, checker.slice(&*attr.value).to_owned());
-        checker.report_full(&RULE,RULE.severity,expr.range(),"An integer mask repeatedly selects positions 0 and 1. Index with the boolean mask directly.",fix);
+        checker.report_full(
+            &RULE,
+            RULE.severity,
+            expr.range(),
+            "An integer mask repeatedly selects positions 0 and 1. Index with the boolean mask directly.",
+            fix,
+        );
     } else {
-        checker.report(&RULE,expr.range(),"Inverting integers 0 and 1 produces -1 and -2. Invert the boolean mask before converting to integers.");
+        checker.report(
+            &RULE,
+            expr.range(),
+            "Inverting integers 0 and 1 produces -1 and -2. Invert the boolean mask before converting to integers.",
+        );
     }
 }
 

@@ -50,7 +50,15 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         {
             return false;
         }
-        matched |= matches!(op, "savetxt" | "tofile");
+        let writer = matches!(op, "savetxt" | "tofile");
+        matched |= writer;
+        // Only the first reader owns the group of edits.
+        if !writer && c.start() < call.start() {
+            complete = false;
+        }
+        if !complete {
+            return matched;
+        }
         if let Some(edit) = migration(checker, c, op, checker.slice(&*reader.value)) {
             edits.push(edit);
         } else {

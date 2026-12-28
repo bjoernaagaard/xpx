@@ -59,7 +59,7 @@ pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
             let grouped = parenthesized_range(x.into(), b.into(), checker.tokens());
             if sign.is_empty() {
                 if numeric(x)
-                    || matches!(x,Expr::Call(c) if matches!(&*c.func,Expr::Attribute(a) if a.attr.as_str()=="exp"))
+                    || matches!(x, Expr::Call(c) if matches!(&*c.func, Expr::Attribute(a) if a.attr.as_str() == "exp"))
                 {
                     return;
                 }
@@ -94,5 +94,5 @@ fn numeric(expr: &Expr) -> bool {
     } else {
         expr
     };
-    matches!(e,Expr::NumberLiteral(n) if matches!(n.value,Number::Int(_)|Number::Float(_)))
+    matches!(e, Expr::NumberLiteral(n) if matches!(n.value, Number::Int(_) | Number::Float(_)))
 }

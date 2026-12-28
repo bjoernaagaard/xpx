@@ -33,7 +33,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
 }
 
 fn transpose(a: &Expr, b: &Expr) -> bool {
-    matches!(b,Expr::Attribute(t) if t.attr.as_str()=="T" && same(a,&t.value))
+    matches!(b, Expr::Attribute(t) if t.attr.as_str() == "T" && same(a, &t.value))
 }
 
 fn symmetric(checker: &Checker<'_>, matrix: &Expr) -> bool {

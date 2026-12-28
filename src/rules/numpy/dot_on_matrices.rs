@@ -49,7 +49,12 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         }
         _ => false,
     };
-    let text = if wrap {
+    let touches_keyword = checker
+        .tokens()
+        .after(call.end())
+        .first()
+        .is_some_and(|t| t.start() == call.end() && t.kind().is_keyword());
+    let text = if wrap || touches_keyword || product.contains(['\n', '\r']) {
         format!("({product})")
     } else {
         product

@@ -34,11 +34,17 @@ pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
     } else {
         unsafe_replacement(checker, expr, text)
     };
-    checker.report_full(&RULE,RULE.severity,expr.range(),"Use numpy.linalg.solve instead of forming an inverse. Solving directly reduces rounding error.",fix);
+    checker.report_full(
+        &RULE,
+        RULE.severity,
+        expr.range(),
+        "Use numpy.linalg.solve instead of forming an inverse. Solving directly reduces rounding error.",
+        fix,
+    );
 }
 
 fn operands<'a>(checker: &Checker<'_>, expr: &'a Expr) -> Option<(&'a ExprCall, String)> {
-    let chained = matches!(checker.semantic().current_expression_parent(),Some(Expr::BinOp(p)) if p.op==Operator::MatMult);
+    let chained = matches!(checker.semantic().current_expression_parent(), Some(Expr::BinOp(p)) if p.op == Operator::MatMult);
     match expr {
         Expr::BinOp(b) if b.op == Operator::MatMult => {
             let right = parenthesized_range(b.right.as_ref().into(), b.into(), checker.tokens())

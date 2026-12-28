@@ -845,3 +845,20 @@ fn log_of_product() {
     );
     assert!(check(rule,"import numpy as np\nnp.log(np.prod(x, axis=0))\nnp.log(other.prod(y))\nnp.log(x.prod())").is_empty());
 }
+
+#[test]
+fn matrix_product_preserves_token_boundaries() {
+    rewrite("dot-on-matrices", "np.dot(a, b)and ok", "(a @ b)and ok");
+    rewrite("dot-on-matrices", "np.dot(a\n .T, b)", "(a\n .T @ b)");
+}
+
+#[test]
+fn file_migration_is_atomic() {
+    let source = "import numpy as np\nnp.savetxt(p, a)\nx=np.loadtxt(p)\ny=np.genfromtxt(p)";
+    let diagnostics = check("file-roundtrip", source);
+    assert_eq!(diagnostics.len(), 2);
+    let (fixed, count) = apply_fixes(source, &diagnostics, true);
+    assert_eq!(count, 1);
+    assert_eq!(fixed.matches("np.load(").count(), 2);
+    assert!(check("file-roundtrip", &fixed).is_empty());
+}

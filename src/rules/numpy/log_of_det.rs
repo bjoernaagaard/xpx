@@ -37,5 +37,11 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         checker.slice(&*attr.value),
         checker.slice(&det.arguments)
     );
-    checker.report_full(&RULE,RULE.severity,call.range(),"The determinant can overflow or underflow before taking its log. On NumPy 2.0 or later use numpy.linalg.slogdet(...).logabsdet.",unsafe_replacement(checker,call,text));
+    checker.report_full(
+        &RULE,
+        RULE.severity,
+        call.range(),
+        "The determinant can overflow or underflow before taking its log. On NumPy 2.0 or later use numpy.linalg.slogdet(...).logabsdet.",
+        unsafe_replacement(checker, call, text),
+    );
 }

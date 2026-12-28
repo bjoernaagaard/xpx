@@ -55,7 +55,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, assign: &'a StmtAssign) {
     if !grows
         || any_over_expr(
             &assign.value,
-            |e| matches!(e,Expr::Subscript(s) if same(&s.value,out)),
+            |e| matches!(e, Expr::Subscript(s) if same(&s.value, out)),
         )
     {
         return;
@@ -76,7 +76,13 @@ pub fn check<'a>(checker: &mut Checker<'a>, assign: &'a StmtAssign) {
     }
     let fix = collapse(checker, stmt, stmts.next(), out, call);
     drop(stmts);
-    checker.report_full(&RULE,RULE.severity,assign.range(),format!("Each {name} copies the accumulated array. Collect the pieces and concatenate once after the loop."),fix);
+    checker.report_full(
+        &RULE,
+        RULE.severity,
+        assign.range(),
+        format!("Each {name} copies the accumulated array. Collect the pieces and concatenate once after the loop."),
+        fix,
+    );
 }
 
 fn collapse<'a>(
@@ -107,7 +113,7 @@ fn collapse<'a>(
         return None;
     };
     let constructor = init.value.as_call_expr()?;
-    if !matches!(init.targets.as_slice(),[x] if same(x,out))
+    if !matches!(init.targets.as_slice(), [x] if same(x, out))
         || numpy_attr(checker, &constructor.func)?.attr.as_str() != "array"
         || !one_arg(constructor)?.as_list_expr()?.elts.is_empty()
         || any_over_expr(&f.iter, |e| same(e, out))
@@ -115,7 +121,7 @@ fn collapse<'a>(
         return None;
     }
     let np = checker.slice(&*attr.value);
-    let iter = if matches!(&*f.iter,Expr::Tuple(t) if !t.parenthesized) {
+    let iter = if matches!(&*f.iter, Expr::Tuple(t) if !t.parenthesized) {
         format!("({})", checker.slice(&*f.iter))
     } else {
         checker.slice(&*f.iter).to_owned()

@@ -27,10 +27,14 @@ pub fn check<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             if matches!(name, Some("nditer" | "ndenumerate")) {
                 if !any_over_expr(
                     &f.iter,
-                    |e| matches!(e,Expr::StringLiteral(s) if s.value.to_str().contains("external_loop")),
+                    |e| matches!(e, Expr::StringLiteral(s) if s.value.to_str().contains("external_loop")),
                 ) && !any_over_body(&f.body, |e| unsupported(checker, e))
                 {
-                    checker.report(&RULE,stmt.range(),"Compute on whole arrays instead of iterating over individual NumPy elements.");
+                    checker.report(
+                        &RULE,
+                        stmt.range(),
+                        "Compute on whole arrays instead of iterating over individual NumPy elements.",
+                    );
                 }
                 return;
             }
@@ -77,7 +81,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     if !initialized(checker, &out.value)
         && !any_over_expr(
             &write.value,
-            |e| matches!(e,Expr::Call(c) if numpy_attr(checker,&c.func).is_some()),
+            |e| matches!(e, Expr::Call(c) if numpy_attr(checker, &c.func).is_some()),
         )
     {
         return;
@@ -123,7 +127,19 @@ fn initialized(checker: &Checker<'_>, out: &Expr) -> bool {
         if !matches!(stmt, Stmt::For(_) | Stmt::While(_)) {
             break;
         }
-        if let Some(siblings)=suite(checker,stmt,stmts.peek().copied()) && siblings.iter().take_while(|s|s.start()<stmt.start()).any(|s|matches!(s,Stmt::Assign(a) if matches!(a.targets.as_slice(),[target] if same(target,out)) && matches!(&*a.value,Expr::Call(c) if numpy_attr(checker,&c.func).is_some()))){return true}
+        let Some(siblings) = suite(checker, stmt, stmts.peek().copied()) else {
+            continue;
+        };
+        for sibling in siblings.iter().take_while(|s| s.start() < stmt.start()) {
+            if let Stmt::Assign(a) = sibling
+                && let [target] = a.targets.as_slice()
+                && same(target, out)
+                && let Expr::Call(c) = &*a.value
+                && numpy_attr(checker, &c.func).is_some()
+            {
+                return true;
+            }
+        }
     }
     false
 }
@@ -297,7 +313,7 @@ fn vectorize<'a>(
     let previous =
         suite(checker, stmt, checker.semantic().current_statement_parent())?.previous_sibling();
     let (range, target) = if let Some(Stmt::Assign(a)) = previous
-        && matches!(a.targets.as_slice(),[x] if same(x,&out.value))
+        && matches!(a.targets.as_slice(), [x] if same(x, &out.value))
         && let Expr::Call(c) = &*a.value
         && numpy_attr(checker, &c.func).is_some_and(|attr| {
             matches!(

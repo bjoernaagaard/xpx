@@ -37,8 +37,8 @@ pub(super) fn compat_expr(expr: &Expr) -> bool {
         Expr::Name(n) => version(n.id.as_str()),
         Expr::Attribute(a) => version(a.attr.as_str()),
         Expr::Call(c) => {
-            matches!(&*c.func,Expr::Name(n) if n.id.as_str()=="hasattr")
-                && matches!(c.arguments.find_positional(0),Some(Expr::Name(n)) if matches!(n.id.as_str(),"np"|"numpy"))
+            matches!(&*c.func, Expr::Name(n) if n.id.as_str() == "hasattr")
+                && matches!(c.arguments.find_positional(0), Some(Expr::Name(n)) if matches!(n.id.as_str(), "np" | "numpy"))
         }
         _ => false,
     })
@@ -185,7 +185,7 @@ pub(super) fn attribute(checker: &mut Checker<'_>, a: &ExprAttribute, parent: Op
                 a.range(),
                 "NumPy 2.5 deprecates typename. Use numpy.dtype(code).name.",
             );
-        } else if !matches!(parent,Some(Expr::Call(c)) if c.func.range()==a.range() && !c.arguments.keywords.is_empty())
+        } else if !matches!(parent, Some(Expr::Call(c)) if c.func.range() == a.range() && !c.arguments.keywords.is_empty())
         {
             rename(checker, a, "trunc");
         }
@@ -262,7 +262,7 @@ fn assignment<'a>(checker: &mut Checker<'a>, a: &'a ruff_python_ast::StmtAssign)
     let fix = (!method.is_empty() && !has_comment(checker, a)).then(|| {
         let name = x.id.as_str();
         let value = checker.slice(&*a.value);
-        let arg = if matches!(&*a.value,Expr::Tuple(t) if !t.parenthesized) {
+        let arg = if matches!(&*a.value, Expr::Tuple(t) if !t.parenthesized) {
             format!("({value})")
         } else {
             value.to_owned()
@@ -336,7 +336,7 @@ pub(super) fn call(checker: &mut Checker<'_>, c: &ExprCall) {
                     || args.len() == 1
                         && args.find_positional(0).is_some_and(|v| {
                             integer(v)
-                                || matches!(v,Expr::UnaryOp(u) if integer(&u.operand))
+                                || matches!(v, Expr::UnaryOp(u) if integer(&u.operand))
                                 || literal(v) == Some("NaT")
                         })) =>
         {
@@ -354,7 +354,7 @@ pub(super) fn call(checker: &mut Checker<'_>, c: &ExprCall) {
 }
 
 fn integer(e: &Expr) -> bool {
-    matches!(e,Expr::NumberLiteral(n) if matches!(n.value,Number::Int(_)))
+    matches!(e, Expr::NumberLiteral(n) if matches!(n.value, Number::Int(_)))
 }
 
 fn random_fix(checker: &Checker<'_>, c: &ExprCall, a: &ExprAttribute) -> Option<Fix> {
@@ -394,13 +394,18 @@ const UNIT: &str =
 fn literal(e: &Expr) -> Option<&str> {
     match e {
         Expr::StringLiteral(s) if !s.value.is_implicit_concatenated() => Some(s.value.to_str()),
-        Expr::BytesLiteral(b) => std::str::from_utf8(&b.value.iter().next()?.value).ok(),
+        Expr::BytesLiteral(b) if !b.value.is_implicit_concatenated() => {
+            std::str::from_utf8(&b.value.iter().next()?.value).ok()
+        }
         _ => None,
     }
 }
 
 fn datetime(checker: &mut Checker<'_>, v: &Expr) {
     let Expr::StringLiteral(s) = v else { return };
+    if s.value.is_implicit_concatenated() {
+        return;
+    }
     let Some((date, time)) = s.value.to_str().split_once('T') else {
         return;
     };
@@ -415,16 +420,15 @@ fn datetime(checker: &mut Checker<'_>, v: &Expr) {
         return;
     }
     let (clock, fix) = if let Some(clock) = time.strip_suffix('Z') {
-        let text = checker.slice(v);
-        let fix = text
-            .strip_suffix(['\'', '"'])
-            .and_then(|body| body.strip_suffix('Z'))
-            .map(|_| {
+        let fix = s.value.iter().next().and_then(|part| {
+            let contents = part.content_range();
+            checker.slice(contents).ends_with('Z').then(|| {
                 Fix::safe_edit(Edit::range_deletion(TextRange::new(
-                    v.end() - ruff_text_size::TextSize::new(2),
-                    v.end() - ruff_text_size::TextSize::new(1),
+                    contents.end() - ruff_text_size::TextSize::new(1),
+                    contents.end(),
                 )))
-            });
+            })
+        });
         (clock, fix)
     } else if let Some((clock, zone)) = time.split_once(['+', '-'])
         && (zone.len() == 4 && digits(zone)

@@ -20,9 +20,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         && semantic.matches_qualified_name(&call.func, &["numpy", "testing", name]);
     let bare = call.func.is_name_expr() && semantic.lookup_symbol(name).binding_id().is_none();
     if name != "assert_" {
-        if imported||bare&&checker.module_body().iter().any(|s|matches!(s,Stmt::ImportFrom(i) if i.level==0&&i.module.as_ref().is_some_and(|m|m.as_str()=="numpy.testing")&&i.names.iter().any(|a|a.name.as_str()=="*"))){
- checker.report(&RULE,call.range(),"Use pytest.raises around the call and match the expected exception message.");
- }
+        if imported || bare && checker.module_body().iter().any(testing_star) {
+            checker.report(
+                &RULE,
+                call.range(),
+                "Use pytest.raises around the call and match the expected exception message.",
+            );
+        }
         return;
     }
     let Stmt::Expr(stmt) = semantic.current_statement() else {
@@ -75,4 +79,15 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         "Use an assert statement so pytest can show the compared values.",
         fix,
     );
+}
+
+fn testing_star(stmt: &Stmt) -> bool {
+    let Stmt::ImportFrom(i) = stmt else {
+        return false;
+    };
+    i.level == 0
+        && i.module
+            .as_ref()
+            .is_some_and(|m| m.as_str() == "numpy.testing")
+        && i.names.iter().any(|a| a.name.as_str() == "*")
 }

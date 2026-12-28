@@ -107,10 +107,10 @@ fn iterator(checker: &Checker<'_>, call: &ExprCall) -> bool {
         checker.semantic().resolve_builtin_symbol(&call.func),
         Some("map" | "zip" | "filter" | "reversed" | "enumerate" | "iter")
     ) || call.arguments.is_empty()
-        && matches!(&*call.func,Expr::Attribute(a) if matches!(a.attr.as_str(),"values"|"items"))
+        && matches!(&*call.func, Expr::Attribute(a) if matches!(a.attr.as_str(), "values" | "items"))
 }
 
 fn set(checker: &Checker<'_>, expr: &Expr) -> bool {
     matches!(expr, Expr::Set(_) | Expr::SetComp(_))
-        || matches!(expr,Expr::Call(c) if matches!(checker.semantic().resolve_builtin_symbol(&c.func),Some("set"|"frozenset")))
+        || matches!(expr, Expr::Call(c) if matches!(checker.semantic().resolve_builtin_symbol(&c.func), Some("set" | "frozenset")))
 }
