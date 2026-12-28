@@ -697,3 +697,57 @@ from arch.unitroot import ADF, DFGLS, KPSS
         assert_eq!(check(silent), [""; 0], "{silent}");
     }
 }
+
+#[test]
+fn unseeded_constructors_get_a_seed() {
+    let source = "\
+import arch.bootstrap
+from arch.bootstrap import StationaryBootstrap
+bs = StationaryBootstrap(10, returns)
+interval = bs.conf_int(np.mean, 1000)
+spa = arch.bootstrap.SPA(
+    benchmark,
+    models,
+)
+";
+    assert_eq!(
+        fixed("arch-unseeded-draws", source),
+        "\
+import arch.bootstrap
+from arch.bootstrap import StationaryBootstrap
+bs = StationaryBootstrap(10, returns, seed=0)
+interval = bs.conf_int(np.mean, 1000)
+spa = arch.bootstrap.SPA(
+    benchmark,
+    models, seed=0
+)
+"
+    );
+}
+
+#[test]
+fn draws_that_have_a_seed_are_left_alone() {
+    let rule = "arch-unseeded-draws";
+    let header = "from arch import arch_model\nfrom arch.bootstrap import IIDBootstrap, MCS\n";
+    for silent in [
+        "IIDBootstrap(x, random_state=rs)",
+        "IIDBootstrap(x, **options)",
+        "bs = IIDBootstrap(x)\nbs.seed(1)",
+        "self.bs = IIDBootstrap(x)\nself.bs.generator = g",
+        "mcs = MCS(x, 0.1)\nmcs.state = s",
+        "class Sub(make(IIDBootstrap(x))):\n    pass",
+        "res.forecast(method='simulation', rng=r)",
+        "res.forecast(method='bootstrap', random_state=r)",
+        "res.forecast(method='bootstrap', **options)",
+        "other.simulate(p, 100)",
+        "arch_model(None).simulate(p, 100)\nd = Normal(seed=0)",
+        "res.forecast(method='simulation')\nd = dists.StudentsT(seed=0)",
+    ] {
+        assert_silent(rule, &format!("{header}{silent}\n"));
+    }
+    // A seeded distribution does not seed a bootstrap forecast.
+    let bootstrap = format!("{header}res.forecast(method='bootstrap')\nd = Normal(seed=0)\n");
+    assert_eq!(applicabilities(rule, &bootstrap), [None]);
+    let other_attribute = format!("{header}bs = IIDBootstrap(x)\nother.state = s\n");
+    assert_eq!(marked(rule, &other_attribute), ["IIDBootstrap(x)"]);
+}

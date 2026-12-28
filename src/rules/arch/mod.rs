@@ -2,6 +2,7 @@ pub mod analytic_forecast_horizon;
 pub mod arch_ignored_argument;
 pub mod arch_rejected_number;
 pub mod arch_unknown_option;
+pub mod arch_unseeded_draws;
 pub mod fit_output_in_loop;
 pub mod forecast_per_origin;
 pub mod opt_bandwidth_as_bandwidth;
@@ -25,6 +26,7 @@ pub const RULES: &[&RuleMeta] = &[
     &arch_ignored_argument::RULE,
     &arch_rejected_number::RULE,
     &arch_unknown_option::RULE,
+    &arch_unseeded_draws::RULE,
     &fit_output_in_loop::RULE,
     &forecast_per_origin::RULE,
     &opt_bandwidth_as_bandwidth::RULE,
@@ -57,6 +59,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     arch_rejected_number::check(checker, call, callee);
     arch_unknown_option::check(checker, call, callee);
     arch_ignored_argument::check(checker, call, callee);
+    arch_unseeded_draws::check(checker, call, callee);
     match callee {
         Callee::Arch(name) => {
             opt_bandwidth_as_bandwidth::check(checker, call, name);
@@ -100,6 +103,8 @@ const BOOTSTRAPS: &[&str] = &[
 
 /// The multiple comparison tests of `arch.bootstrap`.
 const COMPARISONS: &[&str] = &["SPA", "StepM", "MCS", "RealityCheck"];
+
+const DISTRIBUTIONS: &[&str] = &["Normal", "StudentsT", "SkewStudent", "GeneralizedError"];
 
 /// What a call calls: something imported from `arch`, or a method of an object of any type.
 #[derive(Clone, Copy)]
