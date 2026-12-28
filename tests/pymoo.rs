@@ -563,3 +563,52 @@ fn deprecated_in_pymoo_feasible_key() {
     .collect();
     assert_silent(rule, &silent);
 }
+
+#[test]
+fn elementwise_runner_wraps_a_bare_starmap() {
+    let rule = "elementwise-runner";
+    let call = "problem = MyProblem(elementwise_runner=pool.starmap)\n";
+    let wrapped = "problem = MyProblem(elementwise_runner=StarmapParallelization(pool.starmap))\n";
+    for (imports, after) in [
+        (
+            "import pymoo\n",
+            "import pymoo\nfrom pymoo.parallelization import StarmapParallelization\n",
+        ),
+        (
+            "from pymoo.core.problem import StarmapParallelization\n",
+            "from pymoo.core.problem import StarmapParallelization\n",
+        ),
+    ] {
+        let source = format!("{imports}{call}");
+        assert_eq!(spans(rule, &source), ["elementwise_runner=pool.starmap"]);
+        assert_eq!(fix(rule, &source), format!("{after}{wrapped}"));
+    }
+    let taken = format!("import pymoo\nStarmapParallelization = 1\n{call}");
+    assert!(check(rule, &taken)[0].fix.is_none());
+    assert_silent(
+        rule,
+        &["import pymoo\nMyProblem(elementwise_runner=runner)\n".into()],
+    );
+}
+
+#[test]
+fn elementwise_runner_on_a_problem_that_never_calls_it() {
+    let rule = "elementwise-runner";
+    let source = problem("Problem", "super().__init__(**kwargs)", "pass");
+    let built = format!("{source}Bounded(elementwise_runner=runner, k=1)\n");
+    assert_eq!(spans(rule, &built), ["elementwise_runner=runner"]);
+    assert_eq!(fix(rule, &built), format!("{source}Bounded(k=1)\n"));
+
+    let elementwise = problem("ElementwiseProblem", "super().__init__(**kwargs)", "pass");
+    let flagged = problem("Problem", "super().__init__(elementwise=True)", "pass");
+    assert_silent(
+        rule,
+        &[
+            format!("{source}Bounded(elementwise_runner=runner, elementwise=True)\n"),
+            format!("{source}Bounded(elementwise_runner=runner, **options)\n"),
+            format!("{source}Other(elementwise_runner=runner)\n"),
+            format!("{elementwise}Bounded(elementwise_runner=runner)\n"),
+            format!("{flagged}Bounded(elementwise_runner=runner)\n"),
+        ],
+    );
+}

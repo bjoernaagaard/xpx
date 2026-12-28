@@ -2,18 +2,19 @@ mod algorithm_read_after_minimize;
 mod constraint_not_declared;
 mod decision_weights;
 mod deprecated_in_pymoo;
+mod elementwise_runner;
 mod removed_in_pymoo;
 mod removed_modules;
 mod removed_names;
 
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::helpers::any_over_expr;
+use ruff_python_ast::helpers::{any_over_body, any_over_expr};
 use ruff_python_ast::name::QualifiedName;
 use ruff_python_ast::{
-    Alias, Arguments, ExceptHandler, Expr, ExprAttribute, ExprCall, ModModule, Stmt, StmtClassDef,
-    StmtImportFrom,
+    Alias, Arguments, ExceptHandler, Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt,
+    StmtClassDef, StmtImportFrom,
 };
-use ruff_python_semantic::BindingKind;
+use ruff_python_semantic::{BindingKind, Imported};
 use ruff_python_trivia::indentation_at_offset;
 use ruff_text_size::Ranged;
 use rustc_hash::FxHashSet;
@@ -26,6 +27,7 @@ pub const RULES: &[&RuleMeta] = &[
     &constraint_not_declared::RULE,
     &decision_weights::RULE,
     &deprecated_in_pymoo::RULE,
+    &elementwise_runner::RULE,
     &removed_in_pymoo::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
@@ -72,6 +74,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if checker.is_rule_enabled(&deprecated_in_pymoo::RULE) {
         deprecated_in_pymoo::check_key(checker, call);
+    }
+    if checker.is_rule_enabled(&elementwise_runner::RULE) {
+        elementwise_runner::check(checker, call);
     }
     check_pymoo_call(checker, call);
 }
@@ -134,6 +139,13 @@ fn problem_base(checker: &Checker<'_>, expr: &Expr) -> Option<ProblemBase> {
     }
 }
 
+fn inherits(checker: &Checker<'_>, class: &StmtClassDef, base: ProblemBase) -> bool {
+    class
+        .bases()
+        .iter()
+        .any(|expr| problem_base(checker, expr) == Some(base))
+}
+
 fn inherits_problem(checker: &Checker<'_>, class: &StmtClassDef) -> bool {
     class
         .bases()
@@ -160,6 +172,34 @@ fn is_super_init(checker: &Checker<'_>, call: &ExprCall) -> bool {
             Expr::Call(parent) if parent.arguments.is_empty()
                 && checker.semantic().match_builtin_expr(&parent.func, "super")
         )
+}
+
+/// Returns `true` if a call in the class, or the class statement itself, passes such a keyword.
+fn class_passes_keyword(class: &StmtClassDef, pred: impl Fn(&Keyword) -> bool) -> bool {
+    class.keywords().iter().any(&pred)
+        || any_over_body(
+            &class.body,
+            |expr| matches!(expr, Expr::Call(call) if call.arguments.keywords.iter().any(&pred)),
+        )
+}
+
+/// Returns `true` if `name` is only bound by imports of that name from a module that `is_home`
+/// accepts.
+fn is_imported_from(checker: &Checker<'_>, name: &str, is_home: impl Fn(&[&str]) -> bool) -> bool {
+    let semantic = checker.semantic();
+    let Some(binding) = semantic.lookup_symbol(name).binding_id() else {
+        return false;
+    };
+    semantic.scopes[semantic.binding(binding).scope]
+        .get_all(name)
+        .all(|id| {
+            semantic.binding(id).as_any_import().is_some_and(|import| {
+                matches!(
+                    import.qualified_name().segments(),
+                    [module @ .., member] if *member == name && is_home(module)
+                )
+            })
+        })
 }
 
 /// The values that statements anywhere in the file assign to `name`, also by unpacking.
