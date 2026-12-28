@@ -301,8 +301,9 @@ impl<'a> Targets<'a> {
 
     fn rename_source(&self, old: &str, new: &str, config: &Config) -> bool {
         let old = self.root.join(old);
+        // Explicit files bypass type filters, just like a normal check.
         if self.paths.contains(&old) {
-            return self.types.matched(&old, false).is_whitelist();
+            return true;
         }
         let new = self.root.join(new);
         // Any requested directory may have supplied the predecessor. A single
@@ -326,7 +327,7 @@ impl<'a> Targets<'a> {
             return true;
         }
         let full = self.root.join(path);
-        if full.exists() && !full.is_dir() {
+        if fs::symlink_metadata(&full).is_ok_and(|meta| meta.is_file()) {
             return false;
         }
         self.paths.iter().any(|target| {
@@ -399,7 +400,13 @@ impl<'a> Targets<'a> {
             if let Some(rule) = rules.get(key.rule.as_str()) {
                 entry.severity = options.config.effective_severity(rule, entry.severity);
                 let full = self.root.join(&key.path);
-                let path = self.files.get(&key.path).copied().unwrap_or(&full);
+                let historical;
+                let path = if let Some(&path) = self.files.get(&key.path) {
+                    path
+                } else {
+                    historical = self.historical_path(&full);
+                    historical.as_deref().unwrap_or(&full)
+                };
                 let enabled = options.config.rule_set_for_path(&options.rule_set, path);
                 let selected = if rule.pack == crate::registry::Pack::Xpx {
                     enabled.is_meta_rule_enabled(rule)

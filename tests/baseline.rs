@@ -309,7 +309,11 @@ fn tracked_renames_deletions_and_untracked_files_are_scoped() {
     let dest = "-renamed \tfile.py";
     p.git(&["mv", "--", "a.py", dest]);
     p.since(&[], 0, 2, 0);
-    p.write(dest, &format!("{source}    {BAD}"));
+    // The unstaged edit is large enough to hide the staged rename from Git's combined diff.
+    p.write(
+        dest,
+        &format!("{source}    {BAD}{}", "# change\n".repeat(30)),
+    );
     p.since(&[], 1, 2, 0);
     p.git(&["rm", "-q", "other/b.py", "vendor/skip.py"]);
     p.since(&["other/b.py"], 0, 0, 1);

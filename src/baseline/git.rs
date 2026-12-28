@@ -55,6 +55,7 @@ pub(super) struct Revision {
     commit: String,
     tracked: BTreeSet<String>,
     changed: BTreeSet<String>,
+    converted: BTreeSet<String>,
     renamed: BTreeMap<String, String>,
     moved: BTreeSet<String>,
 }
@@ -106,7 +107,11 @@ impl Revision {
         let mut changed = BTreeSet::new();
         let mut renamed = BTreeMap::new();
         let mut moved = BTreeSet::new();
+        let mut added = false;
+        let mut deleted = false;
         while let Some(status) = fields.next() {
+            added |= status[0] == b'A';
+            deleted |= status[0] == b'D';
             let from = std::str::from_utf8(fields.next().context("missing path in git diff")?);
             if matches!(status[0], b'R' | b'C') {
                 let to = std::str::from_utf8(
@@ -146,36 +151,75 @@ impl Revision {
             &[
                 "ls-files",
                 "-z",
+                &format!("--with-tree={commit}"),
                 "--",
                 ":(exclude,attr:!filter !working-tree-encoding !ident)",
             ],
         )?;
-        for name in converted.split(|&b| b == 0) {
-            if let Ok(path) = std::str::from_utf8(name)
-                && root.join(path).is_file()
-            {
-                changed.insert(path.to_owned());
-            }
-        }
-        Ok(Self {
+        let converted: BTreeSet<_> = converted
+            .split(|&b| b == 0)
+            .filter(|name| !name.is_empty())
+            .filter_map(|name| std::str::from_utf8(name).ok())
+            .map(str::to_owned)
+            .collect();
+        changed.extend(converted.iter().filter(|p| root.join(p).is_file()).cloned());
+        let mut revision = Self {
             commit,
             tracked,
             changed,
+            converted,
             renamed,
             moved,
-        })
+        };
+        if added && deleted {
+            revision.recover_staged_moves(root)?;
+        }
+        Ok(revision)
+    }
+
+    // Large unstaged edits (including an updated LFS pointer) can obscure
+    // an exact git mv in the index. Only fill gaps in the working-tree diff.
+    fn recover_staged_moves(&mut self, root: &Path) -> Result<()> {
+        let diff = git(
+            root,
+            &[
+                "diff",
+                "--cached",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--find-renames=100%",
+                "--diff-filter=R",
+                "--name-status",
+                "-z",
+                &self.commit,
+                "--",
+            ],
+        )?;
+        let mut fields = diff.split(|&b| b == 0);
+        while let (Some(b"R100"), Some(from), Some(to)) =
+            (fields.next(), fields.next(), fields.next())
+        {
+            if let (Ok(from), Ok(to)) = (std::str::from_utf8(from), std::str::from_utf8(to))
+                && self.changed.contains(from)
+                && self.changed.contains(to)
+                && !self.renamed.contains_key(to)
+                && self.moved.insert(from.to_owned())
+            {
+                self.renamed.insert(to.to_owned(), from.to_owned());
+            }
+        }
+        Ok(())
     }
 
     fn show(&self, root: &Path, path: &str) -> Result<Option<String>> {
-        let bytes = git(
-            root,
-            &[
-                "show",
-                "--no-textconv",
-                &format!("{}:{path}", self.commit),
-                "--",
-            ],
-        )
+        let object = format!("{}:{path}", self.commit);
+        // Compare checkout content on both sides, including LFS notebooks
+        // whose raw blobs are only pointers. Git applies configured filters.
+        let bytes = if self.converted.contains(path) {
+            git(root, &["cat-file", "--filters", &object])
+        } else {
+            git(root, &["show", "--no-textconv", &object, "--"])
+        }
         .with_context(|| format!("cannot read {path:?} at {}", self.commit))?;
         // Invalid historical input has no comparable diagnostics. A Git
         // failure above is still fatal, as are errors in the current file.
@@ -305,7 +349,7 @@ impl Revision {
         let mut sources = FxHashMap::default();
         for old in self.changed.intersection(&self.tracked) {
             let path = targets.root.join(old);
-            if !path.exists() {
+            if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
                 let matches = |paths: &[PathBuf]| {
                     paths.iter().any(|dir| {
                         let Ok(dir) = absolute(&config.project_root().join(dir)) else {
