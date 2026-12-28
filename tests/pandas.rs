@@ -2824,3 +2824,70 @@ fn groupby_lambda_on_a_resampler_and_with_arguments() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn groupby_lambda_arithmetic() {
+    let rule = "groupby-lambda-arithmetic";
+    for (before, after, message) in [
+        (
+            r#"share = df.groupby("region")["load"].transform(lambda group: group / group.sum())"#,
+            r#"share = df["load"] / df.groupby("region")["load"].transform("sum")"#,
+            "Divide the column by transform(\"sum\") instead.",
+        ),
+        (
+            r#"df.groupby("k")["b"].transform(lambda v: (v - v.mean()) / v.std())"#,
+            r#"(df["b"] - df.groupby("k")["b"].transform("mean")) / df.groupby("k")["b"].transform("std")"#,
+            "Compute the z-score",
+        ),
+        (
+            r#"df.groupby(["k", "s"], sort=False)["b"].transform(lambda v: v.fillna(v.mean())).sum()"#,
+            r#"df["b"].fillna(df.groupby(["k", "s"], sort=False)["b"].transform("mean")).sum()"#,
+            "Fill the gaps from transform(\"mean\")",
+        ),
+        (
+            r#"df.groupby("k")["b"].transform(lambda v: v - v.median())"#,
+            r#"df["b"] - df.groupby("k")["b"].transform("median")"#,
+            "Subtract the group value",
+        ),
+        (
+            r#"df.groupby("k")["w"].transform(lambda v: v / v.max()).round(2)"#,
+            r#"(df["w"] / df.groupby("k")["w"].transform("max")).round(2)"#,
+            "Divide the whole column by the group value.",
+        ),
+        (
+            r#"1 - df.groupby(keys())[["w", "b"]].transform(lambda v: v / v.count())"#,
+            r#"1 - (df[["w", "b"]] / df.groupby(keys())[["w", "b"]].transform("count"))"#,
+            "Divide the whole column",
+        ),
+        (
+            r#"df.groupby("k")["w"].transform(lambda v: (v - v.min()) / (v.max() - v.min()))"#,
+            r#"(df["w"] - df.groupby("k")["w"].transform("min")) / (df.groupby("k")["w"].transform("max") - df.groupby("k")["w"].transform("min"))"#,
+            r#"as in (df["w"] - df.groupby("k")["w"].transform("min")) / ("#,
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        "g.transform(lambda v: (v - v.min()) / (v.max() - v.min()))",
+        r#"load().groupby("k")["w"].transform(lambda v: v / v.sum())"#,
+        r#"df.groupby(keys())["w"].transform(lambda v: (v - v.mean()) / v.std())"#,
+        "df.groupby(\"k\")[\"w\"].transform(  # share\n    lambda v: v / v.sum())",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "g.transform(lambda v: v / v.sum())",
+        r#"df.groupby("k").transform(lambda v: v - v.mean())"#,
+        r#"df.groupby("k")["w"].transform(lambda v: v / v.max() + 1)"#,
+        r#"df.groupby("k")["w"].transform(lambda v: v - v.sum())"#,
+        r#"df.groupby("k")["w"].transform(lambda v: v - v.std())"#,
+        r#"df.groupby("k")["w"].transform(lambda v: v * v.sum())"#,
+        r#"df.groupby("k")["w"].transform(lambda v: v.sum() / v)"#,
+        r#"df.groupby("k")["w"].transform(lambda v: v.fillna(v.median()))"#,
+        r#"df.groupby("k")["w"].transform(lambda v: (v - v.mean()) / v.std(ddof=0))"#,
+        r#"df.groupby("k")["w"].transform(lambda v: (v - v.min()) / (v.max() + v.min()))"#,
+        r#"df.groupby("k")["w"].agg(lambda v: v / v.sum())"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
