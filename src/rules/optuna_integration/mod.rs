@@ -3,6 +3,7 @@ pub mod lightgbm_tuner_cv_regression_stratified;
 pub mod lightgbm_tuner_deprecated_feature_args;
 pub mod lightgbm_tuner_missing_valid_sets;
 pub mod optuna_search_cv_deprecated_distributions;
+pub mod optuna_search_cv_missing_groups;
 pub mod optuna_search_cv_nonpositive_max_iter;
 
 use ruff_diagnostics::Edit;
@@ -19,6 +20,7 @@ pub const RULES: &[&RuleMeta] = &[
     &lightgbm_tuner_deprecated_feature_args::RULE,
     &lightgbm_tuner_missing_valid_sets::RULE,
     &optuna_search_cv_deprecated_distributions::RULE,
+    &optuna_search_cv_missing_groups::RULE,
     &optuna_search_cv_nonpositive_max_iter::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
@@ -55,6 +57,13 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 
     if let Some(dist_name) = optuna_distribution_member(checker, &call.func) {
         optuna_search_cv_deprecated_distributions::check(checker, call, dist_name);
+        return;
+    }
+
+    if let Expr::Attribute(attr) = call.func.as_ref()
+        && attr.attr.as_str() == "fit"
+    {
+        optuna_search_cv_missing_groups::check(checker, call, &attr.value);
     }
 }
 

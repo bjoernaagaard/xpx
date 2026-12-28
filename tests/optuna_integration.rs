@@ -186,3 +186,29 @@ def run(est):
     assert!(fixed.contains(r#""ilu": IntDistribution(1, 100, log=True)"#));
     assert!(check("optuna-search-cv-deprecated-distributions", &fixed).is_empty());
 }
+
+#[test]
+fn optuna_search_cv_missing_groups_tracks_splitters_set_params_and_chained_fit() {
+    let source = r"from optuna import integration
+from optuna_integration import OptunaSearchCV
+from sklearn.model_selection import GroupKFold, StratifiedGroupKFold
+
+def run(est, dists, X, y, groups):
+    splitter = GroupKFold(3)
+    a = integration.OptunaSearchCV(est, dists, cv=splitter)
+    a.fit(X, y)
+    a.fit(X, y, groups=None)
+    a.fit(X, y, groups=groups)
+    a.fit(X, y, groups)
+
+    b = OptunaSearchCV(est, dists, cv=StratifiedGroupKFold(3))
+    b.set_params(cv=3)
+    b.fit(X, y)
+    b.set_params(cv=StratifiedGroupKFold(3))
+    b.fit(X, y)
+
+    OptunaSearchCV(est, dists, cv=GroupKFold(3)).fit(X, y)
+";
+    let diags = check("optuna-search-cv-missing-groups", source);
+    assert_eq!(diags.len(), 4);
+}
