@@ -490,3 +490,115 @@ res = arch_model(y).fit()
     let source = format!("{header}arch_model(y, vol='aparch', o=01.0)\n");
     assert!(fixed(rule, &source).ends_with("arch_model(y, vol='aparch', o=1)\n"));
 }
+
+#[test]
+fn unknown_options_are_reported_and_only_nc_is_fixed() {
+    let source = "\
+from arch import arch_model
+from arch.unitroot import ADF
+gjr = arch_model(returns, vol=\"gjr\", dist=\"student\")
+res = gjr.fit(cov_type=\"mle\")
+adf = ADF(prices, trend=\"nc\")
+";
+    let rule = "arch-unknown-option";
+    assert_eq!(
+        marked(rule, source),
+        ["\"gjr\"", "\"student\"", "\"mle\"", "\"nc\""]
+    );
+    assert_eq!(
+        fixed(rule, source),
+        source.replace("trend=\"nc\"", "trend=\"n\"")
+    );
+}
+
+#[test]
+fn every_option_table_accepts_its_values_and_reports_others() {
+    let rule = "arch-unknown-option";
+    let header = "\
+from arch import arch_model
+from arch.bootstrap import MCS, SPA, IIDBootstrap, RealityCheck, StepM
+from arch.unitroot import *
+from arch.unitroot import ADF, DFGLS, KPSS, PhillipsPerron, VarianceRatio, ZivotAndrews
+from arch.unitroot import auto_bandwidth
+from arch.unitroot.cointegration import CanonicalCointegratingReg, DynamicOLS
+from arch.unitroot.cointegration import FullyModifiedOLS, engle_granger, phillips_ouliaris
+am = arch_model(y)
+res = am.fit()
+bs = IIDBootstrap(y)
+"
+    .replace("from arch.unitroot import *\n", "");
+    // One call per variant of the spec, with a value that arch takes.
+    for (call, accepted) in [
+        ("arch_model(y, mean=$)", "HARX"),
+        ("arch_model(y, vol=$)", "Constant"),
+        ("arch_model(y, dist=$)", "generalized error"),
+        ("ADF(y, trend=$)", "ctt"),
+        ("engle_granger(y, x, trend=$)", "n"),
+        ("phillips_ouliaris(y, x, trend=$)", "ct"),
+        ("DynamicOLS(y, x, trend=$)", "c"),
+        ("FullyModifiedOLS(y, x, trend=$)", "c"),
+        ("CanonicalCointegratingReg(y, x, trend=$)", "c"),
+        ("DFGLS(y, trend=$)", "ct"),
+        ("KPSS(y, trend=$)", "c"),
+        ("PhillipsPerron(y, trend=$)", "n"),
+        ("VarianceRatio(y, trend=$)", "n"),
+        ("ZivotAndrews(y, trend=$)", "t"),
+        ("ADF(y, method=$)", "tstat"),
+        ("engle_granger(y, x, method=$)", "MAIC"),
+        ("DynamicOLS(y, x, method=$)", "hqic"),
+        ("PhillipsPerron(y, test_type=$)", "rho"),
+        ("phillips_ouliaris(y, x, test_type=$)", "Pz"),
+        ("auto_bandwidth(y, kernel=$)", "andrews"),
+        ("MCS(y, 0.1, method=$)", "R"),
+        ("SPA(y, x, bootstrap=$)", "moving block"),
+        ("StepM(y, x, bootstrap=$)", "moving_block"),
+        ("RealityCheck(y, x, bootstrap=$)", "sb"),
+        ("am.fit(cov_type=$)", "Robust"),
+        ("am.fit(disp=$)", "final"),
+        ("res.forecast(method=$)", "bootstrap"),
+        ("am.forecast(p, align=$)", "horizon"),
+        ("res.hedgehog_plot(plot_type=$)", "mean"),
+        ("res.hedgehog_plot(method=$)", "simulation"),
+        ("bs.conf_int(f, method=$)", "bias-corrected"),
+        ("IIDBootstrap(y).conf_int(f, tail=$)", "two"),
+    ] {
+        let line = |value: &str| format!("{header}{}\n", call.replace('$', value));
+        assert_silent(rule, &line(&format!("'{accepted}'")));
+        assert_eq!(marked(rule, &line("'zzz'")), ["'zzz'"], "{call}");
+        assert_silent(rule, &line("variable"));
+    }
+}
+
+#[test]
+fn nc_is_fixed_only_where_n_exists() {
+    let rule = "arch-unknown-option";
+    let source = "\
+from arch.unitroot import KPSS, PhillipsPerron
+KPSS(y, trend='nc')
+PhillipsPerron(y, trend=r'NC')
+";
+    assert_eq!(
+        applicabilities(rule, source),
+        [None, Some(Applicability::Unsafe)]
+    );
+    assert!(fixed(rule, source).ends_with("PhillipsPerron(y, trend=r'n')\n"));
+}
+
+#[test]
+fn options_of_other_objects_and_expected_errors_are_left_alone() {
+    let source = "\
+import pytest
+from arch import arch_model
+from other import ADF, MCS
+ADF(y, trend='zzz')
+MCS(y, method='zzz')
+other.fit(cov_type='HC0')
+other.conf_int(f, method='zzz')
+arch_model(y, vol=f'{name}')
+with pytest.raises(ValueError):
+    arch_model(y, vol='zzz')
+with self.assertWarns(UserWarning):
+    arch_model(y, vol='zzz')
+";
+    assert_silent("arch-unknown-option", source);
+}
