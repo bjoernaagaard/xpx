@@ -1,0 +1,59 @@
+//! Focused `sklego` cases: the spec examples and the variants that the golden samples do not reach.
+
+use std::path::Path;
+
+use xpx::diagnostic::apply_fixes;
+use xpx::registry::RuleSet;
+
+fn rule_set(rule: &str) -> RuleSet {
+    RuleSet::from_selectors(&[format!("sklego/{rule}")], &[]).expect("rule must be registered")
+}
+
+/// The source text that each diagnostic marks.
+fn marked<'s>(rule: &str, source: &'s str) -> Vec<&'s str> {
+    let result = xpx::check_source(source, Path::new("sample.py"), &rule_set(rule));
+    assert!(result.syntax_error.is_none(), "invalid sample: {source}");
+    result
+        .diagnostics
+        .iter()
+        .map(|d| &source[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect()
+}
+fn fixed(rule: &str, source: &str) -> String {
+    let path = Path::new("sample.py");
+    let rules = rule_set(rule);
+    let result = xpx::check_source(source, path, &rules);
+    let (output, _) = apply_fixes(source, &result.diagnostics, true);
+    let after = xpx::check_source(&output, path, &rules);
+    assert!(after.syntax_error.is_none(), "invalid fix: {output}");
+    output
+}
+
+#[test]
+fn add_lags_positive() {
+    let rule = "add-lags-positive";
+    let source = r#"from sklego.pandas_utils import add_lags
+features = add_lags(frame, "sales", [1, 2])
+add_lags(x, y, lags=(0, 3))
+add_lags(x, y, [-2, 1])
+add_lags(x, y, tuple(range(0, 5, 2)))
+add_lags(x, y, range(1))
+def shadow(add_lags):
+    return add_lags(x, y, 1)
+"#;
+    assert_eq!(
+        marked(rule, source),
+        [
+            "[1, 2]",
+            "(0, 3)",
+            "add_lags(x, y, [-2, 1])",
+            "add_lags(x, y, tuple(range(0, 5, 2)))"
+        ]
+    );
+    assert_eq!(
+        fixed(rule, source),
+        source
+            .replace("[1, 2]", "[-1, -2]")
+            .replace("(0, 3)", "(0, -3)")
+    );
+}

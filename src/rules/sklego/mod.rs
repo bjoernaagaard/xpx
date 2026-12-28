@@ -1,9 +1,10 @@
+pub mod add_lags_positive;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[];
+pub const RULES: &[&RuleMeta] = &[&add_lags_positive::RULE];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -17,7 +18,28 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
-pub fn check_call<'a>(_checker: &mut Checker<'a>, _call: &'a ExprCall) {}
+pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    let Some(name) = imported_name(checker, &call.func, "sklego") else {
+        return;
+    };
+    match name {
+        "add_lags" if checker.is_rule_enabled(&add_lags_positive::RULE) => {
+            add_lags_positive::check(checker, call);
+        }
+        _ => {}
+    }
+}
 
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
+
+fn imported_name<'a>(checker: &Checker<'a>, expr: &'a Expr, root: &str) -> Option<&'a str> {
+    if !checker.resolves_unambiguously_to_module(expr, root) {
+        return None;
+    }
+    let qualified = checker.semantic().resolve_qualified_name(expr)?;
+    match qualified.segments() {
+        [module, .., name] if *module == root => Some(name),
+        _ => None,
+    }
+}
