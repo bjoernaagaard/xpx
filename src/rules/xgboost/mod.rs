@@ -1,10 +1,11 @@
 pub mod cv_shuffled_time_series;
 pub mod early_stop_on_test;
+pub mod ineffective_max_quantile_batches;
 pub mod quantile_eval_without_train_ref;
 pub mod removed_gpu_hist;
 pub mod reused_early_stopping_callback;
 
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{CmpOp, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::{ScopeId, ScopeKind};
 use ruff_text_size::{Ranged, TextRange};
 
@@ -12,6 +13,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &ineffective_max_quantile_batches::RULE,
     &removed_gpu_hist::RULE,
     &quantile_eval_without_train_ref::RULE,
     &reused_early_stopping_callback::RULE,
@@ -47,6 +49,11 @@ pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&ineffective_max_quantile_batches::RULE)
+        && let Some(limit) = call.arguments.find_keyword("max_quantile_batches")
+    {
+        ineffective_max_quantile_batches::check(checker, call, limit);
+    }
     if checker.is_rule_enabled(&removed_gpu_hist::RULE) {
         removed_gpu_hist::check(checker, call);
     }
@@ -296,4 +303,45 @@ fn expected_failure(checker: &Checker<'_>, call: &ExprCall, exception: &str) -> 
         }
     }
     false
+}
+
+fn is_quantile(checker: &Checker<'_>, ctor: &ExprCall) -> bool {
+    is_xgboost_symbol(checker, &ctor.func, "QuantileDMatrix")
+        || is_xgboost_symbol(checker, &ctor.func, "ExtMemQuantileDMatrix")
+}
+
+fn version_operand(expr: &Expr) -> &Expr {
+    if let Expr::Call(call) = expr
+        && let [value] = call.arguments.args.as_slice()
+    {
+        value
+    } else {
+        expr
+    }
+}
+
+fn legacy_branch(checker: &Checker<'_>, call: &ExprCall, versions: &[&str]) -> bool {
+    checker.semantic().current_statements().any(|stmt| {
+        let Stmt::If(branch) = stmt else {
+            return false;
+        };
+        ruff_python_ast::stmt_if::if_elif_branches(branch).any(|arm| {
+            if !in_body(arm.body, call) {
+                return false;
+            }
+            let Some(test) = arm.test.as_compare_expr() else {
+                return false;
+            };
+            let [lhs, rhs] = test.operands.as_ref() else {
+                return false;
+            };
+            test.ops.as_ref() == [CmpOp::Lt]
+                && version_operand(rhs)
+                    .as_string_literal_expr()
+                    .is_some_and(|s| versions.contains(&s.value.to_str()))
+                && checker.with_eval_scope(guard_scope(checker, stmt), || {
+                    is_xgboost_symbol(checker, version_operand(lhs), "__version__")
+                })
+        })
+    })
 }

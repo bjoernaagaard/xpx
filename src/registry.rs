@@ -534,23 +534,11 @@ struct DeferredTypedRule {
     pack: Pack,
 }
 
-const DEFERRED_TYPED_RULES: &[DeferredTypedRule] = &[
-    DeferredTypedRule {
-        id: "mlforecast/intervals-without-calibration",
-        name: "intervals-without-calibration",
-        pack: Pack::Mlforecast,
-    },
-    DeferredTypedRule {
-        id: "statsforecast/fitted-values-without-fitted",
-        name: "fitted-values-without-fitted",
-        pack: Pack::Statsforecast,
-    },
-    DeferredTypedRule {
-        id: "statsmodels/compare-f-test-robust-covariance",
-        name: "compare-f-test-robust-covariance",
-        pack: Pack::Statsmodels,
-    },
-];
+const DEFERRED_TYPED_RULES: &[DeferredTypedRule] = &[DeferredTypedRule {
+    id: "statsmodels/compare-f-test-robust-covariance",
+    name: "compare-f-test-robust-covariance",
+    pack: Pack::Statsmodels,
+}];
 
 const _: () = assert!(PACK_RULES.len() + 1 == Pack::ALL.len());
 
@@ -971,7 +959,7 @@ fn validate_no_explicit_typed_selection(
             bail!("rule {rule_id} requires type checking (remove `--type-check off`)");
         }
         bail!(
-            "rule {rule_id} requires the typed build (build with --features typed or install xpx[typed])"
+            "rule {rule_id} requires the typed build (build from source with --features typed or run `cargo install --locked --features typed xpx`)"
         );
     };
 
@@ -1164,7 +1152,7 @@ mod tests {
         .expect_err("explicit typed rule must error in pure build");
         assert_eq!(
             err_full.to_string(),
-            "rule statsmodels/compare-f-test-robust-covariance requires the typed build (build with --features typed or install xpx[typed])"
+            "rule statsmodels/compare-f-test-robust-covariance requires the typed build (build from source with --features typed or run `cargo install --locked --features typed xpx`)"
         );
 
         let err_short = RuleSet::from_catalog(
@@ -1177,7 +1165,7 @@ mod tests {
         )
         .expect_err("explicit typed short name must error in pure build");
         assert!(err_short.to_string().contains(
-            "requires the typed build (build with --features typed or install xpx[typed])"
+            "requires the typed build (build from source with --features typed or run `cargo install --locked --features typed xpx`)"
         ));
 
         // Selecting a typed-only pack fails loudly in a pure build.

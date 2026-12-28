@@ -1766,3 +1766,70 @@ from sklearn.impute import KNNImputer
     let late_out = fixed("removed-in-sklearn", late_from);
     assert_eq!(late_out, late_from);
 }
+
+#[test]
+fn scorer_direction_respects_aliases_and_explicit_choices() {
+    let src = "
+from sklearn.metrics import make_scorer as score, mean_absolute_error as mae
+score(mae,)
+score(score_func=custom.asymmetric_loss)
+score(mase, greater_is_better=True)
+score(log_loss, **options)
+score(*args)
+score(accuracy_score)
+def shadow(score):
+    score(mae)
+";
+    let rule = "make-scorer-loss-direction";
+    assert_eq!(
+        marked(rule, src),
+        ["score(mae,)", "score(score_func=custom.asymmetric_loss)"]
+    );
+    assert_eq!(marked(rule, &fixed(rule, src)), [""; 0]);
+}
+
+#[test]
+fn prefit_threshold_sets_or_replaces_refit_only_on_resolved_calls() {
+    let src = "
+from sklearn.model_selection import TunedThresholdClassifierCV as Tune
+Tune(clf, cv='prefit', refit=True)
+Tune(clf, cv='prefit', **options)
+Tune(clf, cv='prefit', refit=False)
+def custom():
+    Tune = factory
+    Tune(clf, cv='prefit')
+";
+    let rule = "tuned-threshold-prefit-refit";
+    assert_eq!(fixed(rule, src), src.replace("refit=True", "refit=False"));
+    assert_eq!(marked(rule, src).len(), 1);
+}
+
+#[test]
+fn pipeline_scaling_matches_resolved_steps_and_preserves_grouping() {
+    let src = "
+from sklearn.pipeline import Pipeline as P, make_pipeline as build
+from sklearn.svm import SVC as Model
+from sklearn.preprocessing import RobustScaler as Scale
+build((Model()))
+P(steps=[('model', Model())])
+build(Scale(), Model())
+scaled = Scale()
+build(scaled, Model())
+P([('prep', scaled), ('model', Model())])
+P([('scaler', transform), ('model', Model())])
+build(*steps, Model())
+def shadow(Model):
+    build(Model())
+def conflict(StandardScaler):
+    build(Model())
+";
+    let rule = "unscaled-pipeline-estimator";
+    assert_eq!(
+        marked(rule, src),
+        ["Model()", "('model', Model())", "Model()"]
+    );
+    let output = fixed(rule, src);
+    assert!(output.contains("build(StandardScaler(), (Model()))"));
+    assert!(output.contains(r#"P(steps=[("scaler", StandardScaler()), ('model', Model())])"#));
+    assert_eq!(marked(rule, &output), ["Model()"]);
+}
