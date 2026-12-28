@@ -10,6 +10,7 @@ mod hand_written_normal_pdf;
 mod legacy_api;
 mod legacy_fftpack;
 mod legacy_interpolate;
+mod legacy_odeint;
 mod numpy_reexports;
 mod private_modules;
 mod removed_in_scipy;
@@ -38,6 +39,7 @@ pub const RULES: &[&RuleMeta] = &[
     &legacy_api::RULE,
     &legacy_fftpack::RULE,
     &legacy_interpolate::RULE,
+    &legacy_odeint::RULE,
     &deprecated_in_scipy::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
@@ -306,6 +308,9 @@ fn check_legacy_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     }
     match *module {
+        "integrate" if checker.is_rule_enabled(&legacy_odeint::RULE) => {
+            legacy_odeint::check(checker, call, member);
+        }
         "interpolate" if checker.is_rule_enabled(&legacy_interpolate::RULE) => {
             legacy_interpolate::check(checker, call, member);
         }

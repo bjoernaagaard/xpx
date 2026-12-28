@@ -1158,3 +1158,28 @@ fn legacy_interpolate_variants() {
         assert!(scipy_rule("legacy-interpolate", &source)[0].fix.is_none());
     }
 }
+
+#[test]
+fn legacy_odeint_adapts_callbacks_and_preserves_time_first() {
+    let source = "from scipy.integrate import odeint
+ys = odeint(lambda y, t: -k * y, y0, t)
+";
+    let diagnostics = scipy_rule("legacy-odeint", source);
+    let (fixed, count) = apply_fixes(source, &diagnostics, true);
+    assert_eq!(count, 1);
+    assert!(fixed.contains("import odeint, solve_ivp"));
+    assert!(fixed.contains("ys = solve_ivp(lambda t, y: -k * y, (t[0], t[-1]), y0, t_eval=t).y.T"));
+    assert!(scipy_rule("legacy-odeint", &fixed).is_empty());
+    let source = "from scipy import integrate as i
+i.odeint(f,y0,t,tfirst=True)
+i.odeint(f,y0,t,args=(a,),rtol=tol)
+i.odeint(f,y0,t,full_output=True)
+i.odeint(f,y0,get_times())
+";
+    let diagnostics = scipy_rule("legacy-odeint", source);
+    assert_eq!(diagnostics.len(), 4);
+    let (fixed, count) = apply_fixes(source, &diagnostics, true);
+    assert_eq!(count, 2);
+    assert!(fixed.contains("i.solve_ivp(f, (t[0], t[-1]), y0, t_eval=t).y.T"));
+    assert!(fixed.contains("lambda t, y, *args: f(y, t, *args)"));
+}
