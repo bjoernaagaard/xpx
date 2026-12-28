@@ -59,6 +59,17 @@ def build(model, X_train):
     assert!(fixed.contains("X_train, fippy.losses.squared_error)"));
     // Only the non-fixable r2_score diagnostic should remain.
     assert_eq!(check("scalar-loss-function", &fixed).len(), 1);
+
+    // Shadowed `fippy` parameter must withhold fix that would emit `fippy.losses.*`.
+    let shadowed = r"from fippy import Explainer
+from sklearn.metrics import mean_squared_error
+
+def build(fippy, model, X_train):
+    return Explainer(model.predict, X_train, loss=mean_squared_error)
+";
+    let shadowed_diags = check("scalar-loss-function", shadowed);
+    assert_eq!(shadowed_diags.len(), 1);
+    assert!(shadowed_diags[0].fix.is_none());
 }
 
 #[test]
@@ -153,6 +164,22 @@ def run(model, learner, X_train, y_train, X_val, y_val, passed_in):
 "#;
     let diags = check("loco-missing-set-y-train", source);
     assert_eq!(diags.len(), 3);
+
+    // Uncalled nested function must not suppress LOCO error; shadowed lambda/comp must not inherit outer Explainer.
+    let scope_cases = r"import fippy
+from fippy.losses import absolute_error
+
+def run(model, learner, X_train, y_train, X_val, y_val, others):
+    e = fippy.Explainer(model.predict, X_train, loss=absolute_error)
+    def setup():
+        e.set_y_train(y_train)
+    fn = lambda e: e.loco(X_val, y_val, learner=learner)
+    comp = [e.loco(X_val, y_val, learner=learner) for e in others]
+    bad = e.loco(X_val, y_val, learner=learner)
+    return setup, fn, comp, bad
+";
+    let scope_diags = check("loco-missing-set-y-train", scope_cases);
+    assert_eq!(scope_diags.len(), 1);
 }
 
 #[test]

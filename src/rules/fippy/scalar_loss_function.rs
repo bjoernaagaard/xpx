@@ -1,5 +1,6 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall};
+use ruff_python_semantic::Imported;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -56,7 +57,9 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         _ => None,
     };
 
-    if let Some(replacement) = replacement {
+    if let Some(replacement) = replacement
+        && can_use_fippy_module(checker)
+    {
         let value_edit = Edit::range_replacement(replacement.to_string(), loss_expr.range());
         let fix = match ensure_import(checker, "fippy", None) {
             Some(import_edit) => Fix::unsafe_edits(value_edit, [import_edit]),
@@ -66,6 +69,17 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     } else {
         checker.report(&RULE, call.range(), MESSAGE);
     }
+}
+
+fn can_use_fippy_module(checker: &Checker<'_>) -> bool {
+    let Some(bid) = checker.semantic().lookup_symbol("fippy").binding_id() else {
+        return true;
+    };
+    checker
+        .semantic()
+        .binding(bid)
+        .as_any_import()
+        .is_some_and(|imp| imp.qualified_name().segments() == ["fippy"])
 }
 
 fn metric_name(expr: &Expr) -> Option<&str> {

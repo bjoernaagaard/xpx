@@ -7,7 +7,7 @@ use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::fippy::{
     ExplainerAssignment, assigned_explainer_call, has_keyword_unpacking,
-    preceding_statements_in_scope,
+    preceding_statements_in_scope, receiver_resolves_to_range,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -42,18 +42,20 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str, re
     };
     let name = receiver_name.id.as_str();
 
-    let mut lacks_sampler: Option<bool> = None;
+    let mut lacks_sampler: Option<(bool, ruff_text_size::TextRange)> = None;
     for stmt in preceding_statements_in_scope(checker) {
         match assigned_explainer_call(checker, stmt, name) {
-            ExplainerAssignment::Explainer(ctor) => {
-                lacks_sampler = Some(explainer_lacks_sampler(ctor));
+            ExplainerAssignment::Explainer(ctor, range) => {
+                lacks_sampler = Some((explainer_lacks_sampler(ctor), range));
             }
             ExplainerAssignment::Other => lacks_sampler = None,
             ExplainerAssignment::Unchanged => {}
         }
     }
 
-    if lacks_sampler == Some(true) {
+    if let Some((true, range)) = lacks_sampler
+        && receiver_resolves_to_range(checker, receiver_name, range)
+    {
         checker.report(&RULE, call.range(), CONDITIONAL_MESSAGE);
     }
 }

@@ -226,7 +226,7 @@ fn containing_block<'a>(parent: &'a Stmt, child: &'a Stmt) -> Option<&'a [Stmt]>
 }
 
 pub(crate) enum ExplainerAssignment<'a> {
-    Explainer(&'a ExprCall),
+    Explainer(&'a ExprCall, TextRange),
     Other,
     Unchanged,
 }
@@ -238,26 +238,37 @@ pub(crate) fn assigned_explainer_call<'a>(
     stmt: &'a Stmt,
     target_name: &str,
 ) -> ExplainerAssignment<'a> {
-    let value = match stmt {
+    let (target_range, value) = match stmt {
         Stmt::Assign(assign)
             if assign.targets.len() == 1
                 && matches!(&assign.targets[0], Expr::Name(n) if n.id.as_str() == target_name) =>
         {
-            assign.value.as_ref()
+            (assign.targets[0].range(), assign.value.as_ref())
         }
         Stmt::AnnAssign(ann) if matches!(ann.target.as_ref(), Expr::Name(n) if n.id.as_str() == target_name) =>
         {
             let Some(val) = ann.value.as_deref() else {
                 return ExplainerAssignment::Unchanged;
             };
-            val
+            (ann.target.range(), val)
         }
         _ => return ExplainerAssignment::Unchanged,
     };
     match value {
         Expr::Call(call) if is_fippy_explainer_call(checker, call) => {
-            ExplainerAssignment::Explainer(call)
+            ExplainerAssignment::Explainer(call, target_range)
         }
         _ => ExplainerAssignment::Other,
     }
+}
+
+pub(crate) fn receiver_resolves_to_range(
+    checker: &Checker<'_>,
+    receiver: &ruff_python_ast::ExprName,
+    assign_range: TextRange,
+) -> bool {
+    checker
+        .semantic()
+        .resolve_name(receiver)
+        .is_some_and(|bid| checker.semantic().binding(bid).range() == assign_range)
 }

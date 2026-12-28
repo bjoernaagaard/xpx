@@ -1,5 +1,5 @@
-use ruff_python_ast::{ExceptHandler, Expr, ExprCall, Stmt};
-use ruff_text_size::Ranged;
+use ruff_python_ast::{ExceptHandler, Expr, ExprCall, ExprName, Stmt};
+use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 
 use crate::checker::Checker;
@@ -39,7 +39,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
                 && cv_arg(ctor)
                     .is_some_and(|cv| is_group_splitter_expr(checker, cv, &FxHashSet::default()))
         }
-        Expr::Name(name) => receiver_has_group_cv(checker, name.id.as_str()),
+        Expr::Name(name) => receiver_has_group_cv(checker, name),
         _ => false,
     };
 
@@ -82,21 +82,28 @@ fn cv_arg(call: &ExprCall) -> Option<&Expr> {
         })
 }
 
-fn receiver_has_group_cv<'a>(checker: &Checker<'a>, receiver_name: &str) -> bool {
+fn receiver_has_group_cv<'a>(checker: &Checker<'a>, receiver: &ExprName) -> bool {
+    let receiver_name = receiver.id.as_str();
     let mut group_vars: FxHashSet<&'a str> = FxHashSet::default();
-    let mut receiver_cv_is_group: Option<bool> = None;
+    let mut receiver_cv_is_group: Option<(bool, TextRange)> = None;
 
     for stmt in preceding_statements_in_scope(checker) {
-        if let Some((target, value)) = single_name_assignment(stmt) {
+        if let Some((target, target_range, value)) = single_name_assignment(stmt) {
             if target == receiver_name {
                 if let Some(set_params) = receiver_set_params_call(value, receiver_name) {
-                    apply_set_params(checker, set_params, &group_vars, &mut receiver_cv_is_group);
+                    apply_set_params(
+                        checker,
+                        set_params,
+                        &group_vars,
+                        &mut receiver_cv_is_group,
+                        Some(target_range),
+                    );
                 } else if let Expr::Call(ctor) = value
                     && integration_member(checker, &ctor.func) == Some("OptunaSearchCV")
                 {
                     let is_group = cv_arg(ctor)
                         .is_some_and(|cv| is_group_splitter_expr(checker, cv, &group_vars));
-                    receiver_cv_is_group = Some(is_group);
+                    receiver_cv_is_group = Some((is_group, target_range));
                 } else {
                     receiver_cv_is_group = None;
                 }
@@ -109,26 +116,45 @@ fn receiver_has_group_cv<'a>(checker: &Checker<'a>, receiver_name: &str) -> bool
         } else if let Stmt::Expr(expr_stmt) = stmt
             && let Some(set_params) = receiver_set_params_call(&expr_stmt.value, receiver_name)
         {
-            apply_set_params(checker, set_params, &group_vars, &mut receiver_cv_is_group);
+            apply_set_params(
+                checker,
+                set_params,
+                &group_vars,
+                &mut receiver_cv_is_group,
+                None,
+            );
         }
     }
 
-    receiver_cv_is_group == Some(true)
+    let Some((true, assign_range)) = receiver_cv_is_group else {
+        return false;
+    };
+    checker
+        .semantic()
+        .resolve_name(receiver)
+        .is_some_and(|bid| checker.semantic().binding(bid).range() == assign_range)
 }
 
 fn apply_set_params<'a>(
     checker: &Checker<'a>,
     set_params: &'a ExprCall,
     group_vars: &FxHashSet<&str>,
-    receiver_cv_is_group: &mut Option<bool>,
+    receiver_cv_is_group: &mut Option<(bool, TextRange)>,
+    rebound_range: Option<TextRange>,
 ) {
-    if receiver_cv_is_group.is_none() {
+    let Some((_, existing_range)) = *receiver_cv_is_group else {
         return;
-    }
+    };
+    let range = rebound_range.unwrap_or(existing_range);
     if let Some(cv_kw) = set_params.arguments.find_keyword("cv") {
-        *receiver_cv_is_group = Some(is_group_splitter_expr(checker, &cv_kw.value, group_vars));
+        *receiver_cv_is_group = Some((
+            is_group_splitter_expr(checker, &cv_kw.value, group_vars),
+            range,
+        ));
     } else if has_keyword_unpacking(&set_params.arguments) {
-        *receiver_cv_is_group = Some(false);
+        *receiver_cv_is_group = Some((false, range));
+    } else if rebound_range.is_some() {
+        *receiver_cv_is_group = Some((receiver_cv_is_group.is_some_and(|(v, _)| v), range));
     }
 }
 
@@ -148,14 +174,14 @@ fn receiver_set_params_call<'a>(expr: &'a Expr, receiver_name: &str) -> Option<&
     }
 }
 
-fn single_name_assignment(stmt: &Stmt) -> Option<(&str, &Expr)> {
+fn single_name_assignment(stmt: &Stmt) -> Option<(&str, TextRange, &Expr)> {
     match stmt {
         Stmt::Assign(assign) if assign.targets.len() == 1 => match &assign.targets[0] {
-            Expr::Name(n) => Some((n.id.as_str(), assign.value.as_ref())),
+            Expr::Name(n) => Some((n.id.as_str(), n.range(), assign.value.as_ref())),
             _ => None,
         },
         Stmt::AnnAssign(ann) => match (ann.target.as_ref(), ann.value.as_deref()) {
-            (Expr::Name(n), Some(val)) => Some((n.id.as_str(), val)),
+            (Expr::Name(n), Some(val)) => Some((n.id.as_str(), n.range(), val)),
             _ => None,
         },
         _ => None,

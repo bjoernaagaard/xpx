@@ -8,7 +8,7 @@ use ruff_text_size::{Ranged, TextRange};
 use crate::checker::Checker;
 use crate::edits::ensure_import;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::dspy::can_use_dspy_module;
+use crate::rules::dspy::{can_use_dspy_module, dspy_member};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "dspy/configure-in-forward",
@@ -40,7 +40,7 @@ fn is_inside_forward(checker: &Checker<'_>) -> bool {
         .any(|stmt| matches!(stmt, Stmt::FunctionDef(func) if func.name.as_str() == "forward"))
 }
 
-fn build_context_fix(checker: &Checker<'_>, call: &ExprCall) -> Option<Fix> {
+fn build_context_fix<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> Option<Fix> {
     let stmt = checker.semantic().current_statement();
     let Stmt::Expr(expr_stmt) = stmt else {
         return None;
@@ -56,6 +56,15 @@ fn build_context_fix(checker: &Checker<'_>, call: &ExprCall) -> Option<Fix> {
 
     let source = checker.source();
     if !is_standalone_line_stmt(checker, stmt) {
+        return None;
+    }
+
+    // Avoid quadratic string allocation across repeated configure() calls in one block:
+    // emit only the first overlapping block-wrapping fix per pass.
+    if block[..idx]
+        .iter()
+        .any(|prev| is_preceding_configure_stmt(checker, prev))
+    {
         return None;
     }
 
@@ -109,6 +118,17 @@ fn build_context_fix(checker: &Checker<'_>, call: &ExprCall) -> Option<Fix> {
         Some(imp) => Fix::unsafe_edits(wrap_edit, [imp]),
         None => Fix::unsafe_edit(wrap_edit),
     })
+}
+
+fn is_preceding_configure_stmt<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> bool {
+    let Stmt::Expr(expr_stmt) = stmt else {
+        return false;
+    };
+    let Expr::Call(prev_call) = expr_stmt.value.as_ref() else {
+        return false;
+    };
+    dspy_member(checker, &prev_call.func) == Some("configure")
+        && is_standalone_line_stmt(checker, stmt)
 }
 
 fn is_standalone_line_stmt(checker: &Checker<'_>, stmt: &Stmt) -> bool {

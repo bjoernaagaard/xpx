@@ -1,6 +1,7 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{Expr, ExprCall};
+use ruff_python_semantic::Imported;
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
@@ -94,15 +95,31 @@ fn build_fix(
             Edit::range_replacement(replacement_class.to_string(), attr.attr.range()),
             None,
         ),
-        Expr::Name(_) => (
-            Edit::range_replacement(replacement_class.to_string(), call.func.range()),
-            ensure_from_import(checker, "optuna.distributions", replacement_class),
-        ),
+        Expr::Name(_) => {
+            if !can_use_distribution_name(checker, replacement_class) {
+                return None;
+            }
+            (
+                Edit::range_replacement(replacement_class.to_string(), call.func.range()),
+                ensure_from_import(checker, "optuna.distributions", replacement_class),
+            )
+        }
         _ => return None,
     };
 
     let rest = extra_edit.into_iter().chain(import_edit);
     Some(Fix::unsafe_edits(rename_edit, rest))
+}
+
+fn can_use_distribution_name(checker: &Checker<'_>, name: &str) -> bool {
+    let Some(bid) = checker.semantic().lookup_symbol(name).binding_id() else {
+        return true;
+    };
+    checker
+        .semantic()
+        .binding(bid)
+        .as_any_import()
+        .is_some_and(|imp| imp.qualified_name().segments() == ["optuna", "distributions", name])
 }
 
 fn insert_step_keyword(checker: &Checker<'_>, prev_arg: &Expr, q_arg: &Expr) -> Option<Edit> {
@@ -115,5 +132,8 @@ fn insert_step_keyword(checker: &Checker<'_>, prev_arg: &Expr, q_arg: &Expr) -> 
     let target = between[comma_idx + 1..]
         .iter()
         .find(|token| !token.kind().is_trivia())?;
+    if q_arg.is_named_expr() && target.start() == q_arg.start() {
+        return None;
+    }
     Some(Edit::insertion("step=".to_string(), target.start()))
 }

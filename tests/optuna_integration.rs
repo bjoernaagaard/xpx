@@ -211,4 +211,35 @@ def run(est, dists, X, y, groups):
 ";
     let diags = check("optuna-search-cv-missing-groups", source);
     assert_eq!(diags.len(), 4);
+
+    // Shadowing via lambda, comprehension, or loop target must not inherit outer OptunaSearchCV.
+    let shadowed = r"from optuna_integration import OptunaSearchCV
+from sklearn.model_selection import GroupKFold
+
+def run(est, dists, X, y, others):
+    a = OptunaSearchCV(est, dists, cv=GroupKFold(3))
+    fn = lambda a: a.fit(X, y)
+    comp = [a.fit(X, y) for a in others]
+    for a in others:
+        a.fit(X, y)
+    return fn, comp
+";
+    assert!(check("optuna-search-cv-missing-groups", shadowed).is_empty());
+
+    // Shadowed import names and unparenthesized named expressions withhold unsafe fixes.
+    let fix_guards = r#"from optuna.distributions import DiscreteUniformDistribution
+from optuna_integration import OptunaSearchCV, PyCmaSampler
+
+def run(est, optuna, FloatDistribution):
+    s = PyCmaSampler(seed=0)
+    a = OptunaSearchCV(est, {"du": DiscreteUniformDistribution(0.0, 1.0, q := 0.1)})
+    return s, a
+"#;
+    let dep_cls = check("deprecated-integration-classes", fix_guards);
+    assert_eq!(dep_cls.len(), 1);
+    assert!(dep_cls[0].fix.is_none());
+
+    let dep_dist = check("optuna-search-cv-deprecated-distributions", fix_guards);
+    assert_eq!(dep_dist.len(), 1);
+    assert!(dep_dist[0].fix.is_none());
 }

@@ -1,5 +1,6 @@
 use ruff_diagnostics::Fix;
 use ruff_python_ast::ExprCall;
+use ruff_python_ast::helpers::side_effect;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -31,8 +32,9 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     };
 
-    if let Some(edit) =
-        remove_keyword_argument(&call.arguments, kw, checker.tokens(), checker.source())
+    if side_effect(&kw.value, |id| checker.semantic().has_builtin_binding(id)).is_absent()
+        && let Some(edit) =
+            remove_keyword_argument(&call.arguments, kw, checker.tokens(), checker.source())
     {
         checker.report_with_fix(&RULE, call.range(), MESSAGE, Fix::safe_edit(edit));
     } else {

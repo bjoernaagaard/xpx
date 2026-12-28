@@ -38,6 +38,28 @@ def objective(trial):
 }
 
 #[test]
+fn deprecated_suggest_api_withholds_safe_fix_on_unrelated_receiver_and_named_expr() {
+    let source = r#"import optuna
+import other
+
+def objective(trial):
+    a = other.suggest_uniform("u", 0.0, 1.0)
+    b = trial.suggest_discrete_uniform("du", 0.0, 1.0, q := 0.1)
+    c = trial.suggest_discrete_uniform("dp", 0.0, 1.0, (r := 0.1))
+    return a + b + c
+"#;
+    let diags = check("deprecated-suggest-api", source);
+    assert_eq!(diags.len(), 3);
+    assert!(diags[0].fix.is_none());
+    assert!(diags[1].fix.is_none());
+    assert!(diags[2].fix.is_some());
+
+    let (fixed, count) = apply_fixes(source, &diags, false);
+    assert_eq!(count, 1);
+    assert!(fixed.contains(r#"c = trial.suggest_float("dp", 0.0, 1.0, step=(r := 0.1))"#));
+}
+
+#[test]
 fn log_distribution_nonpositive_low_handles_positional_and_keyword() {
     let source = r#"import optuna
 

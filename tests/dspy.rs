@@ -92,6 +92,33 @@ def not_forward():
     let diags3 = check("configure-in-forward", tail_only);
     assert_eq!(diags3.len(), 1);
     assert!(diags3[0].fix.is_none());
+
+    // Multiple configure() calls in the same block emit only the first wrapping fix per pass.
+    let repeated = r"import dspy
+
+def forward(x):
+    dspy.configure(adapter=None)
+    dspy.configure(lm=None)
+    return x
+";
+    let diags4 = check("configure-in-forward", repeated);
+    assert_eq!(diags4.len(), 2);
+    assert!(diags4[0].fix.is_some());
+    assert!(diags4[1].fix.is_none());
+}
+
+#[test]
+fn deprecated_field_args_withholds_safe_fix_for_side_effects() {
+    let source = r#"import dspy
+
+class Sig(dspy.Signature):
+    a: str = dspy.OutputField(prefix=register(), desc="Side effect")
+    b: str = dspy.InputField(parser=(p := make_parser()), desc="Walrus")
+"#;
+    let diags = check("deprecated-field-args", source);
+    assert_eq!(diags.len(), 2);
+    assert!(diags[0].fix.is_none());
+    assert!(diags[1].fix.is_none());
 }
 
 #[test]
