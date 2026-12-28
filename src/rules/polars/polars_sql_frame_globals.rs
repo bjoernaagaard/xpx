@@ -60,14 +60,19 @@ fn bind_single_frame(checker: &Checker<'_>, call: &ExprCall, sql: &str) -> Optio
         return None;
     }
     let semantic = checker.semantic();
-    let binding = semantic.binding(semantic.lookup_symbol(table).binding_id()?);
+    let id = semantic.lookup_symbol(table).binding_id()?;
+    let binding = semantic.binding(id);
     // Only introduce a bare name for a completed, unconditional frame assignment.
     let stmt = binding.statement(semantic)?;
-    let value = stmt.as_assign_stmt()?.value.as_call_expr()?;
+    let assignment = stmt.as_assign_stmt()?;
+    let [Expr::Name(_)] = assignment.targets.as_slice() else {
+        return None;
+    };
+    let value = assignment.value.as_call_expr()?;
     if !semantic.scope_id.is_global()
         || !binding.scope.is_global()
         || !matches!(binding.kind, BindingKind::Assignment)
-        || semantic.global_scope().get_all(table).count() != 1
+        || semantic.global_scope().shadowed_binding(id).is_some()
         || checker.slice(binding.range()) != table
         || stmt.end() > call.start()
         || checker
