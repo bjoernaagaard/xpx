@@ -119,6 +119,7 @@ pub mod to_csv_index;
 pub mod to_datetime_then_localize;
 pub mod tuple_slice_on_levels;
 pub mod tz_localize_without_dst;
+pub mod unstack_without_fill;
 
 use std::path::{Component, Path};
 
@@ -267,6 +268,7 @@ pub const RULES: &[&RuleMeta] = &[
     &to_datetime_then_localize::RULE,
     &tuple_slice_on_levels::RULE,
     &tz_localize_without_dst::RULE,
+    &unstack_without_fill::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -533,6 +535,7 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str)
         }
         "contains" => literal_contains::check(checker, call),
         "unique" | "nunique" => level_values_unique::check(checker, call),
+        "unstack" => unstack_without_fill::check(checker, call),
         _ => check_date_method(checker, call, method),
     }
 }

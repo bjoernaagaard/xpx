@@ -6768,3 +6768,46 @@ fn audit8a_pandas_regressions() {
         "df = pd.read_parquet(*paths)\ndf = df[df['id'] >= 900_000]",
     );
 }
+
+#[test]
+fn unstack_without_fill() {
+    let rule = "unstack-without-fill";
+    for (before, after) in [
+        (
+            r#"table = df.groupby(["city", "grade"]).size().unstack()"#,
+            r#"table = df.groupby(["city", "grade"]).size().unstack(fill_value=0)"#,
+        ),
+        (
+            r#"df.groupby("city")["grade"].value_counts(sort=False).unstack("grade")"#,
+            r#"df.groupby("city")["grade"].value_counts(sort=False).unstack("grade", fill_value=0)"#,
+        ),
+        (
+            "df.groupby(keys).count().unstack(level=-1)",
+            "df.groupby(keys).count().unstack(level=-1, fill_value=0)",
+        ),
+        (
+            "df.groupby(keys)[\"id\"].nunique().unstack(\n    (\"a\"),  # level\n)",
+            "df.groupby(keys)[\"id\"].nunique().unstack(\n    (\"a\"), fill_value=0,  # level\n)",
+        ),
+        (
+            "df.groupby(keys).size().unstack(  # wide\n)",
+            "df.groupby(keys).size().unstack(fill_value=0  # wide\n)",
+        ),
+    ] {
+        assert_fix(rule, before, after, "Pass fill_value=0");
+    }
+    assert_manual(rule, "df.groupby(keys).size().unstack(k for k in keys)");
+    for line in [
+        "df.groupby(keys).size().unstack(fill_value=0)",
+        "df.groupby(keys).size().unstack(fill_value=None)",
+        "df.groupby(keys).size().unstack(-1, 0)",
+        "df.groupby(keys).size().unstack(-1, sort=False)",
+        "df.groupby(keys).size().unstack(*levels)",
+        "df.groupby(keys).size().unstack(**options)",
+        r#"df.groupby(keys)["n"].sum().unstack()"#,
+        "df.size.unstack()",
+        "counts.unstack()",
+    ] {
+        assert_clean(rule, line);
+    }
+}
