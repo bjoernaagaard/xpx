@@ -15,6 +15,7 @@ pub mod compare_to_nan;
 pub mod count_nonzero;
 pub mod deprecated_in_numpy_2;
 pub mod dot_on_matrices;
+pub mod eig_on_symmetric;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -43,6 +44,7 @@ pub const RULES: &[&RuleMeta] = &[
     &count_nonzero::RULE,
     &deprecated_in_numpy_2::RULE,
     &dot_on_matrices::RULE,
+    &eig_on_symmetric::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -161,6 +163,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if name == "dot" && checker.is_rule_enabled(&dot_on_matrices::RULE) {
         dot_on_matrices::check(checker, call);
+    }
+    if matches!(name, "eig" | "eigvals") && checker.is_rule_enabled(&eig_on_symmetric::RULE) {
+        eig_on_symmetric::check(checker, call, name);
     }
 }
 
@@ -317,4 +322,21 @@ fn grouped_operand(checker: &Checker<'_>, e: &Expr, range: ruff_text_size::TextR
     } else {
         format!("({text})")
     }
+}
+
+fn one_arg(call: &ExprCall) -> Option<&Expr> {
+    if call.arguments.len() != 1 {
+        return None;
+    }
+    call.arguments.find_positional(0)
+}
+
+fn linalg<'a>(checker: &Checker<'_>, call: &'a ExprCall) -> Option<&'a ExprAttribute> {
+    let attr = call.func.as_attribute_expr()?;
+    (numpy_attr(checker, &attr.value)?.attr.as_str() == "linalg").then_some(attr)
+}
+
+fn same(a: &Expr, b: &Expr) -> bool {
+    use ruff_python_ast::comparable::ComparableExpr;
+    ComparableExpr::from(a) == ComparableExpr::from(b)
 }

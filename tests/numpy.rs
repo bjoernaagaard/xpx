@@ -488,3 +488,33 @@ fn dot_on_matrices() {
         .is_empty()
     );
 }
+
+#[test]
+fn eig_on_symmetric() {
+    let rule = "eig-on-symmetric";
+    rewrite(
+        rule,
+        "values, vectors = np.linalg.eig(np.cov(data, rowvar=False))",
+        "values, vectors = np.linalg.eigh(np.cov(data, rowvar=False))",
+    );
+    for arg in [
+        "x.T @ x",
+        "x @ x.T",
+        "np.dot(x, x.T)",
+        "x + x.T",
+        "np.corrcoef(x)",
+    ] {
+        rewrite(
+            rule,
+            &format!("np.linalg.eigvals({arg})"),
+            &format!("np.linalg.eigvalsh({arg})"),
+        );
+    }
+    assert!(
+        check(
+            rule,
+            "import numpy as np\nnp.linalg.eig(a @ b.T)\nnp.linalg.eig(a.T + a)"
+        )
+        .is_empty()
+    );
+}
