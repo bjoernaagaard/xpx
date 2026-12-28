@@ -20,6 +20,7 @@ mod minimize_unknown_option;
 mod minimize_unused_argument;
 mod normal_consistent_mad;
 mod numpy_reexports;
+mod per_value_scipy_call;
 mod private_modules;
 mod removed_in_scipy;
 mod removed_keyword;
@@ -57,6 +58,7 @@ pub const RULES: &[&RuleMeta] = &[
     &minimize_unknown_option::RULE,
     &minimize_unused_argument::RULE,
     &normal_consistent_mad::RULE,
+    &per_value_scipy_call::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
 ];
@@ -112,6 +114,9 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     check_scipy_call(checker, call);
+    if checker.in_loop() && checker.is_rule_enabled(&per_value_scipy_call::RULE) {
+        per_value_scipy_call::check(checker, call);
+    }
     if let Expr::Attribute(attr) = &*call.func
         && attr.attr.as_str() == "log"
         && matches!(&*attr.value, Expr::Name(n) if matches!(n.id.as_str(), "np" | "numpy"))
@@ -473,4 +478,36 @@ fn distribution_matches(
     checker.semantic().resolve_qualified_name(dist).is_some_and(
         |name| matches!(name.segments(), ["scipy", "stats", member] if measured(member)),
     ) && checker.resolves_unambiguously_to_module(dist, "scipy")
+}
+
+// Match np.array([element for target in iterable]) only when the call consumes the loop variable directly.
+fn array_comprehension<'a>(
+    checker: &Checker<'_>,
+    wrapper: Option<&'a Expr>,
+    element: ruff_text_size::TextRange,
+    arg: &Expr,
+) -> Option<(&'a ExprCall, &'a Expr, &'a Expr)> {
+    let Expr::Call(array) = wrapper? else {
+        return None;
+    };
+    let Expr::Attribute(attr) = &*array.func else {
+        return None;
+    };
+    let [Expr::ListComp(comp)] = &*array.arguments.args else {
+        return None;
+    };
+    let [generator] = comp.generators.as_slice() else {
+        return None;
+    };
+    let (Expr::Name(target), Expr::Name(value)) = (&generator.target, arg) else {
+        return None;
+    };
+    (target.id == value.id
+        && generator.ifs.is_empty()
+        && !generator.is_async
+        && comp.elt.range() == element
+        && array.arguments.keywords.is_empty()
+        && matches!(&*attr.value, Expr::Name(n) if matches!(n.id.as_str(),"np"|"numpy"))
+        && module_member(checker, &array.func, "numpy", "array"))
+    .then_some((array, &attr.value, &generator.iter))
 }

@@ -1525,3 +1525,35 @@ fn normal_mad_direct_and_named_scales() {
     assert_eq!(&source[hits[0].range], "K * mad");
     assert!(hits[0].fix.is_none());
 }
+
+#[test]
+fn per_value_array_rewrites_and_manual_variants() {
+    let imports = "import numpy as np\nfrom scipy import stats, special\nfrom scipy.stats import norm, scoreatpercentile\nfrom scipy.special import gammaln";
+    scipy_rewrite(
+        "per-value-scipy-call",
+        imports,
+        "p = np.array([stats.norm.cdf(v) for v in x])",
+        "p = stats.norm.cdf(np.asarray(x))",
+    );
+    scipy_rewrite(
+        "per-value-scipy-call",
+        imports,
+        "np.array([special.erf(t) for t in values])",
+        "special.erf(np.asarray(values))",
+    );
+    let source = format!(
+        "{imports}
+sum(gammaln(v) for v in x)
+[norm.sf(v, scale=2) for v in x]
+[norm(loc=m).cdf(z) for m in means]
+[scoreatpercentile(x, p) for p in ps]
+[special.erf(t) for t in x if t]
+[special.erf(t) for t in x for j in y]
+[stats.norm.pdf(x) for t in y]
+[special.logsumexp(t) for t in x]
+[scoreatpercentile(x, 50) for x in rows]"
+    );
+    let hits = scipy_rule("per-value-scipy-call", &source);
+    assert_eq!(hits.len(), 4);
+    assert!(hits.iter().all(|d| d.fix.is_none()));
+}
