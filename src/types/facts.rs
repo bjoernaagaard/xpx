@@ -13,6 +13,7 @@ use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::FxHashMap;
 use ty_python_core::definition::{Definition, DefinitionKind};
+use ty_python_semantic::types::Type;
 
 use crate::types::provenance::{ModuleCallIndex, has_star_or_kw_spread};
 use crate::types::provider::{
@@ -288,23 +289,12 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
         }
     }
 
-    /// Whether `expr` is a function or class: a local one, a builtin, or a member of `NumPy`.
+    /// Whether `ty` infers that `expr` is one particular function or class.
     pub(crate) fn is_known_callable(&self, expr: &ast::Expr) -> bool {
-        let ast::Expr::Name(name) = expr else {
-            let numpy = ObjectLibrary::Numpy.root();
-            return self.provider.library_member(expr, numpy).is_some();
-        };
-        let db = self.provider.db();
-        self.provider
-            .raw_reaching_definitions(name)
-            .is_some_and(|(definitions, _, _)| {
-                definitions.iter().all(|definition| {
-                    matches!(
-                        definition.kind(db),
-                        DefinitionKind::Function(_) | DefinitionKind::Class(_)
-                    )
-                })
-            })
+        matches!(
+            self.provider.inferred_type(expr),
+            Some(Type::FunctionLiteral(_) | Type::ClassLiteral(_))
+        )
     }
 
     /// Whether another reference to the object may exist before `at`.
@@ -751,6 +741,13 @@ impl<'ast> DisturbanceFinder<'_, '_, '_, 'ast> {
                     .method_effect(attr.attr.as_str(), &call.arguments);
                 self.visit_in(&attr.value, effect);
             }
+            // `df["k"].replace(..., inplace=True)` writes into `df` before pandas 3.
+            ast::Expr::Attribute(attr)
+                if self.library == ObjectLibrary::Pandas
+                    && call.arguments.find_keyword("inplace").is_some() =>
+            {
+                self.visit_target(&attr.value, call.start());
+            }
             ast::Expr::Attribute(attr) => self.visit_in(&attr.value, None),
             callee => self.visit_expr(callee),
         }
@@ -864,7 +861,11 @@ impl<'ast> Visitor<'ast> for DisturbanceFinder<'_, '_, '_, 'ast> {
             ast::Stmt::Expr(statement) => self.visit_in(&statement.value, None),
             ast::Stmt::Return(ast::StmtReturn {
                 value: Some(value), ..
-            }) => self.visit_in(value, None),
+            }) => {
+                // A nested function hands the object to its caller.
+                let context = self.deferred.then_some(DisturbanceKind::Aliased);
+                self.visit_in(value, context);
+            }
             _ => walk_stmt(self, stmt),
         }
     }
@@ -926,12 +927,19 @@ impl<'ast> Visitor<'ast> for DisturbanceFinder<'_, '_, '_, 'ast> {
             }
             ast::Expr::Starred(starred) => self.visit_in(&starred.value, context),
             ast::Expr::Lambda(lambda) => {
-                let shadows = lambda
-                    .parameters
-                    .as_ref()
-                    .is_some_and(|parameters| parameters.includes(self.name));
-                if !shadows {
-                    self.visit_deferred(|finder| walk_expr(finder, expr));
+                // Defaults run here, outside the scope of the parameters.
+                let parameters = lambda.parameters.as_deref();
+                for default in parameters
+                    .into_iter()
+                    .flat_map(ast::Parameters::iter)
+                    .filter_map(ast::AnyParameterRef::default)
+                {
+                    self.visit_in(default, Some(DisturbanceKind::Aliased));
+                }
+                if !parameters.is_some_and(|parameters| parameters.includes(self.name)) {
+                    self.visit_deferred(|finder| {
+                        finder.visit_in(&lambda.body, Some(DisturbanceKind::Aliased));
+                    });
                 }
             }
             _ => walk_expr(self, expr),

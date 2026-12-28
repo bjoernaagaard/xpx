@@ -45,6 +45,9 @@ impl JoinKeyEvidence {
 /// Checks the keys of a `left.merge(right, ...)`, `pd.merge(left, right, ...)` or Polars
 /// `left.join(right, ...)` call. Returns `None` when the call does not name its keys as string
 /// literals, or passes arguments that this proof does not understand, such as `**kwargs`.
+///
+/// The proof takes pandas uniqueness checks at their word. An `object` key column that mixes
+/// `None`, `NaN` and `pd.NA` passes them although `merge` matches these values with each other.
 pub fn prove_join_keys<'ast>(
     facts: &FileFacts<'_, '_, 'ast>,
     call: &'ast ast::ExprCall,
@@ -837,7 +840,10 @@ fn is_column(expr: &ast::Expr, frame: &str) -> bool {
         ast::Expr::Attribute(attr) if is_frame(&attr.value) => {
             !matches!(attr.attr.as_str(), "T" | "values" | "iloc" | "loc")
         }
-        ast::Expr::Attribute(attr) => is_column(&attr.value, frame),
+        // An array, unlike a `Series`, broadcasts against a two-dimensional array.
+        ast::Expr::Attribute(attr) => {
+            !matches!(attr.attr.as_str(), "values" | "array") && is_column(&attr.value, frame)
+        }
         ast::Expr::Call(_) => method_call(expr).is_some_and(|(receiver, method, _)| {
             COLUMN_METHODS.contains(&method) && is_column(receiver, frame)
         }),

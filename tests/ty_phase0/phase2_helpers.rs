@@ -216,6 +216,7 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "r = b.groupby('k', as_index=False).agg({'v': 'cumsum'})\na.merge(r, on='k', how='left')",
             "r = b.groupby('k', as_index=False).agg(v=('v', 'head'))\na.merge(r, on='k', how='left')",
             "how = 'head'\nr = b.groupby('k', as_index=False).agg({'v': how})\na.merge(r, on='k', how='left')",
+            "r = b.groupby('k', as_index=False).agg({'v': undefined})\na.merge(r, on='k', how='left')",
             // `df[frame_mask]` replaces values with NaN and keeps every row.
             "r = b.drop_duplicates('k')\nr = r[r > 1]\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nr = r[r.isna()]\na.merge(r, on='k', how='left')",
@@ -224,6 +225,7 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "r = b.drop_duplicates('k')\nr = r[r > r['v']]\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nmask = r['v'] > 0\nmask[:] = f\na.merge(r[mask], on='k', how='left')",
             "r = b.drop_duplicates('k')\nr = r[r.values > r.v.values]\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nr = r[r.v.values > c.values]\na.merge(r, on='k', how='left')",
             // A dropped key can come back from an index of the same name.
             "r = b.drop_duplicates('k').drop(columns='k').reset_index()\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k').dropna(axis=1).reset_index()\na.merge(r, on='k', how='left')",
@@ -254,6 +256,9 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "r = b.drop_duplicates('k')\nfor r['k'] in items:\n    pass\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nr = r.assign(**f)\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nr = r.replace(1, 2)\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\ndef get():\n    return r\nget()['k'] = 1\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nlater = lambda r=r: r.update(c)\nlater()\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nr['k'].replace(1, 2, inplace=True)\na.merge(r, on='k', how='left')",
             // Control flow.
             "r = b.drop_duplicates('k')\nfor x in items:\n    a.merge(r, on='k', how='left')\n    f(r)",
             "for x in items:\n    if x:\n        r = x.drop_duplicates('k')\n    a.merge(r, on='k', how='left')\n    r['k'] = 1",
@@ -528,6 +533,7 @@ def case(any_: Any, unknown, bare: np.ndarray, anydtype: NDArray[Any], ints: NDA
         ("", "np.ones(3, dtype=input())"),
         ("a = np.ones((2, 3))\nb = np.ones((2, 4))", "a + b"),
         ("a = np.ones((2, 3))\nb = np.ones((2, 5))", "a @ b.T"),
+        ("a = np.ones((2, 3))", "a @ np.ones(2)"),
         ("rng = np.random.default_rng()", "np.array(rng.random(3))"),
         ("def make(): return np.ones(3)", "make() + 1"),
         ("", "np.full(3, float(input()))"),
@@ -834,6 +840,10 @@ fn plotting_backend_distinguishes_plotly_from_other_values() {
             "pd.options.plotting.backend = 'plotly'\nflag and pd.set_option('plotting.backend', 'matplotlib')",
             Unknown,
         ),
+        (
+            "pd.options.plotting.backend = 'matplotlib'\npd.options.plotting.backend += name",
+            Unknown,
+        ),
         // The last write wins.
         (
             "pd.options.plotting.backend = 'plotly'\npd.options.plotting.backend = 'matplotlib'",
@@ -866,6 +876,14 @@ fn plotting_backend_distinguishes_plotly_from_other_values() {
         let effects = effects_of(&[("main.py", &format!("{head}{body}\n"))]);
         assert_eq!(effects.pandas_plotting_backend, expected, "{body}");
     }
+    let conditional_first = effects_of(&[
+        ("main.py", "if flag:\n    import look\nimport look\n"),
+        (
+            "look.py",
+            "import pandas as pd\npd.options.plotting.backend = 'plotly'\n",
+        ),
+    ]);
+    assert_eq!(conditional_first.pandas_plotting_backend, Plotly);
     // The imported write runs first, and the importer overwrites it.
     let overwritten = effects_of(&[
         (
@@ -1013,6 +1031,10 @@ fn reexported_library_modules_are_followed() {
         ),
         (
             "from common import *\npio.templates.default = 'x'",
+            Definite,
+        ),
+        (
+            "from common import pio\nt = pio.templates\nt.default = 'x'",
             Definite,
         ),
         // Another object with the same attributes, such as a Jinja environment.

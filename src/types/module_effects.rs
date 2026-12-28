@@ -19,6 +19,7 @@ use ty_python_semantic::types::TypeDefinition;
 use ty_python_semantic::{Db as SemanticDb, HasType, SemanticModel};
 
 use crate::types::db::XpxDb;
+use crate::types::provenance::has_star_or_kw_spread;
 
 const MAX_IMPORT_MODULES: usize = 512;
 
@@ -69,10 +70,6 @@ impl PandasPlottingBackend {
     pub fn is_plotly(self) -> bool {
         self == Self::Plotly
     }
-
-    fn join(self, other: Self) -> Self {
-        if self == other { self } else { Self::Unknown }
-    }
 }
 
 /// Side effects discovered across executable transitive first-party imports and ancestor
@@ -113,6 +110,7 @@ fn imported_side_effects<'db>(
         db,
         entry,
         effects: ImportedSideEffects::default(),
+        backends: vec![PandasPlottingBackend::Unset],
         runs: FxHashMap::default(),
         visited_modules: BTreeSet::new(),
     };
@@ -122,6 +120,10 @@ fn imported_side_effects<'db>(
     };
     replay.run_ancestor_packages(entry, mode);
     replay.run_module(entry, mode);
+    replay.effects.pandas_plotting_backend = match replay.backends.as_slice() {
+        [only] => *only,
+        _ => PandasPlottingBackend::Unknown,
+    };
     replay.effects.visited_modules = replay.visited_modules.into_iter().collect();
     replay.effects
 }
@@ -138,6 +140,8 @@ struct ImportReplay<'db> {
     db: &'db dyn SemanticDb,
     entry: ProgramFile<'db>,
     effects: ImportedSideEffects,
+    /// Every pandas backend that may be selected at this point.
+    backends: Vec<PandasPlottingBackend>,
     /// Files already run, mapped to whether that run was certain.
     runs: FxHashMap<File, bool>,
     visited_modules: BTreeSet<String>,
@@ -203,11 +207,15 @@ impl<'db> ImportReplay<'db> {
                 effects.plotly_express_template = effects.plotly_express_template.max(certainty);
             }
             Effect::PandasBackend(value) => {
-                effects.pandas_plotting_backend = if mode.certain && !mode.replayed {
-                    value
-                } else {
-                    effects.pandas_plotting_backend.join(value)
-                };
+                if mode.certain {
+                    // An earlier run may have come before later writes, so only `Unset` is over.
+                    self.backends.retain(|backend| {
+                        mode.replayed && *backend != PandasPlottingBackend::Unset
+                    });
+                }
+                if !self.backends.contains(&value) {
+                    self.backends.push(value);
+                }
             }
         }
     }
@@ -547,7 +555,8 @@ impl<'ast> SummaryWalker<'_, 'ast> {
             }
             ast::Stmt::AugAssign(assign) if assign.target.is_attribute_expr() => {
                 self.unbind_names_in_expr(&assign.value);
-                self.assign(&assign.target, &assign.value, when);
+                // The result depends on the old value, just as if the target were assigned to itself.
+                self.assign(&assign.target, &assign.target, when);
             }
             ast::Stmt::If(if_stmt) => self.walk_if(if_stmt, when),
             ast::Stmt::Try(try_stmt) => self.walk_try(try_stmt, when),
@@ -729,7 +738,16 @@ impl<'ast> SummaryWalker<'_, 'ast> {
     fn assign(&mut self, target: &'ast ast::Expr, value: &'ast ast::Expr, when: Execution) {
         match target {
             ast::Expr::Name(name) => {
-                let refs = self.env.resolve(value);
+                let is_library_attribute = value.as_attribute_expr().is_some_and(|attr| {
+                    ATTRIBUTE_STEPS
+                        .iter()
+                        .any(|(_, step, _)| *step == attr.attr.as_str())
+                });
+                let refs = if is_library_attribute {
+                    self.library_refs(value)
+                } else {
+                    self.env.resolve(value)
+                };
                 self.env.bind(name.id.as_str(), refs);
             }
             ast::Expr::Attribute(attr) => {
@@ -887,9 +905,7 @@ fn option_call_backend(call: &ast::ExprCall, is_reset: bool) -> Option<PandasPlo
         _ => true,
     };
     let is_exact = |pattern: &ast::Expr| matches!(pattern, ast::Expr::StringLiteral(s) if !is_regex(s.value.to_str()));
-    let has_spread = arguments.args.iter().any(ast::Expr::is_starred_expr)
-        || arguments.keywords.iter().any(|kw| kw.arg.is_none());
-    if has_spread {
+    if has_star_or_kw_spread(arguments) {
         return Some(PandasPlottingBackend::Unknown);
     }
     if is_reset {

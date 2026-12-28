@@ -975,7 +975,7 @@ fn matrix_product(left: &ArrayFacts, right: &ArrayFacts) -> ArrayFacts {
             };
         }
         // Different inner lengths raise.
-        Some(([_, Some(left)], [Some(right), _])) if left != right => None,
+        Some(([.., Some(left)], [Some(right)] | [Some(right), _])) if left != right => None,
         Some(([rows, _], [_, columns])) => Some(vec![*rows, *columns]),
         Some(([rows, _], [_])) => Some(vec![*rows]),
         Some(([_], [_, columns])) => Some(vec![*columns]),
