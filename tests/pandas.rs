@@ -7548,24 +7548,29 @@ def p_alias_pop(frame: pd.DataFrame) -> pd.DataFrame:
 
 #[test]
 fn step_order_council_reset_by_default_regressions() {
-    // Pipeline ending with `.reset_index(drop=True)` still flags earlier failing step.
-    let tail_reset = "\
+    // Pipeline ending with `.reset_index(drop=True)`, starting after an early-return guard,
+    // or using `.assign(cost=cost)` with a local arithmetic variable still reports.
+    let positives = "\
 import pandas as pd
 
 def add_margin(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.assign(margin=frame[\"price\"] - frame[\"cost\"])
 
 def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
-    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    cost_val = frame[\"unit_cost\"] * 2
+    cost = pd.DataFrame(index=frame.index).assign(cost=cost_val)
     return frame.join(cost)
 
-def p(frame: pd.DataFrame) -> pd.DataFrame:
+def p_tail_reset(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame.empty:
+        return frame
     frame = add_margin(frame)
     return add_cost(frame).reset_index(drop=True)
 ";
-    assert_eq!(check("step-reads-later-column", tail_reset).len(), 1);
+    assert_eq!(check("step-reads-later-column", positives).len(), 1);
 
     let clean = "\
+import cleaning
 import pandas as pd
 
 def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
@@ -7609,11 +7614,41 @@ def p_closure(df: pd.DataFrame) -> pd.DataFrame:
     drop_it()
     return join_cost(df)
 
-def p_assert_and_target(df: pd.DataFrame, other: dict) -> pd.DataFrame:
+def p_assert_pop(df: pd.DataFrame) -> pd.DataFrame:
     df = add_cost(df)
     assert df.pop(\"cost\") is not None
+    return join_cost(df)
+
+def p_target_pop(df: pd.DataFrame, other: dict) -> pd.DataFrame:
     df = add_cost(df)
     other[df.pop(\"cost\")] = 1
+    return join_cost(df)
+
+def p_module_drop(df: pd.DataFrame) -> pd.DataFrame:
+    df = add_cost(df)
+    cleaning.drop(df, \"cost\")
+    return join_cost(df)
+
+def p_def_default_and_with(df: pd.DataFrame, cm, callbacks) -> pd.DataFrame:
+    df = add_cost(df)
+    def inner(_=df.pop(\"cost\")):
+        pass
+    return join_cost(df)
+
+def p_with_cm(df: pd.DataFrame, cm) -> pd.DataFrame:
+    df = add_cost(df)
+    with cm:
+        pass
+    return join_cost(df)
+
+def p_assign_subscript_cb(df: pd.DataFrame, callbacks) -> pd.DataFrame:
+    df = add_cost(df)
+    _ = df.assign(x=callbacks[0])
+    return join_cost(df)
+
+def p_yield(df: pd.DataFrame):
+    df = add_cost(df)
+    yield df
     return join_cost(df)
 
 def p_steps(df: pd.DataFrame) -> pd.DataFrame:

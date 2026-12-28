@@ -7,15 +7,15 @@ use ruff_python_ast::{
     Arguments, CmpOp, ExceptHandler, Expr, ExprCall, ExprFString, ExprSubscript, Operator, Stmt,
     StmtFunctionDef, UnaryOp,
 };
-use ruff_python_semantic::ScopeId;
+use ruff_python_semantic::{BindingKind, ScopeId};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::pandas::{
-    has_comment, is_module_name, is_unshadowed_builtin, pad_adjacent_identifiers,
-    parenthesized_if_multiline,
+    has_comment, is_module_name, is_non_pandas_numpy_module, is_unshadowed_builtin,
+    pad_adjacent_identifiers, parenthesized_if_multiline,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -225,7 +225,9 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         if roots.is_empty() {
             return;
         }
-        let hoistable_use = mask_use == MaskUse::Consumed && !self.in_debug_fstring;
+        let hoistable_use = mask_use == MaskUse::Consumed
+            && !self.in_debug_fstring
+            && !has_potentially_oneshot_isin(self.checker, self.func_scope, expr);
         let comparable = ComparableExpr::from(expr);
         if let Some(existing) = self
             .state
@@ -266,6 +268,8 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 if let Some(value) = ann.value.as_deref() {
                     self.scan_expr(value);
                     self.apply_write_target(&ann.target, Some(value));
+                } else {
+                    self.scan_aug_assign_target_exprs(&ann.target);
                 }
             }
             Stmt::AugAssign(aug) => {
@@ -316,7 +320,9 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 // later masks in the same statement cannot safely hoist above the statement.
                 self.stmt_had_effect = true;
                 self.invalidate_name(id);
-                if value.is_some_and(is_fresh_container_literal) {
+                if value
+                    .is_some_and(|v| is_fresh_container_literal(self.checker, self.func_scope, v))
+                {
                     self.state.fresh_containers.insert(id);
                     self.state.fresh_scalars.remove(id);
                 } else if value.is_some_and(is_scalar_literal) {
@@ -460,12 +466,18 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         match expr {
             Expr::Subscript(sub) => self.scan_subscript(sub),
             Expr::Call(call) => self.scan_call(expr, call),
-            Expr::BinOp(b) if is_bitwise_mask_expr(self.checker, expr) => {
-                if expr_may_mutate(self.checker, self.func_scope, expr) {
-                    self.scan_expr(&b.left);
-                    self.scan_expr(&b.right);
+            Expr::BinOp(b)
+                if matches!(b.op, Operator::BitAnd | Operator::BitOr | Operator::BitXor) =>
+            {
+                if is_bitwise_mask_expr(self.checker, expr) {
+                    if expr_may_mutate(self.checker, self.func_scope, expr) {
+                        self.scan_expr(&b.left);
+                        self.scan_expr(&b.right);
+                    } else {
+                        self.record_mask(expr, MaskUse::Escaping);
+                    }
                 } else {
-                    self.record_mask(expr, MaskUse::Escaping);
+                    self.scan_non_mask_bitwise(b);
                 }
             }
             Expr::UnaryOp(u)
@@ -513,21 +525,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 }
             }
             Expr::FString(fstr) => self.scan_fstring(fstr),
-            Expr::TString(tstr) => {
-                for part in &tstr.value {
-                    for interp in part.elements.interpolations() {
-                        let prev = self.in_debug_fstring;
-                        self.in_debug_fstring |= interp.debug_text.is_some();
-                        self.scan_expr(&interp.expression);
-                        if let Some(spec) = &interp.format_spec {
-                            for inner in spec.elements.interpolations() {
-                                self.scan_expr(&inner.expression);
-                            }
-                        }
-                        self.in_debug_fstring = prev;
-                    }
-                }
-            }
+            Expr::TString(tstr) => self.scan_tstring(tstr),
             Expr::Named(n) => {
                 self.stmt_had_effect = true;
                 self.scan_expr(&n.value);
@@ -575,6 +573,21 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         }
     }
 
+    fn scan_non_mask_bitwise(&mut self, binop: &'a ruff_python_ast::ExprBinOp) {
+        for side in [&binop.left, &binop.right] {
+            if let Expr::BinOp(child) = side.as_ref()
+                && matches!(
+                    child.op,
+                    Operator::BitAnd | Operator::BitOr | Operator::BitXor
+                )
+            {
+                self.scan_non_mask_bitwise(child);
+            } else {
+                self.scan_expr(side);
+            }
+        }
+    }
+
     fn scan_exprs(&mut self, exprs: &'a [Expr]) {
         for elt in exprs {
             self.scan_expr(elt);
@@ -597,12 +610,36 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         }
     }
 
+    fn scan_tstring(&mut self, tstr: &'a ruff_python_ast::ExprTString) {
+        for part in &tstr.value {
+            for interp in part.elements.interpolations() {
+                let prev = self.in_debug_fstring;
+                self.in_debug_fstring |= interp.debug_text.is_some();
+                self.scan_expr(&interp.expression);
+                if let Some(spec) = &interp.format_spec {
+                    for inner in spec.elements.interpolations() {
+                        self.scan_expr(&inner.expression);
+                    }
+                }
+                self.in_debug_fstring = prev;
+            }
+        }
+    }
+
     fn scan_subscript(&mut self, sub: &'a ExprSubscript) {
         self.scan_expr(&sub.value);
         self.scan_subscript_indices(sub);
     }
 
     fn scan_subscript_indices(&mut self, sub: &'a ExprSubscript) {
+        if slice_has_callable_lambda(&sub.slice) {
+            self.reset_all();
+            return;
+        }
+        let is_indexer = matches!(
+            sub.value.as_ref(),
+            Expr::Attribute(attr) if matches!(attr.attr.as_str(), "loc" | "iloc")
+        );
         let is_loc = matches!(
             sub.value.as_ref(),
             Expr::Attribute(attr) if attr.attr.as_str() == "loc"
@@ -615,16 +652,25 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 && !expr_may_mutate(self.checker, self.func_scope, row_sel)
             {
                 self.record_mask(row_sel, MaskUse::Consumed);
+            } else if is_potentially_callable_indexer(self.checker, row_sel) {
+                self.reset_all();
+                return;
             } else {
                 self.scan_expr(row_sel);
             }
-            self.scan_expr(col_sel);
+            if resolves_to_function_binding(self.checker, col_sel) {
+                self.reset_all();
+            } else {
+                self.scan_expr(col_sel);
+            }
             return;
         }
         if is_boolean_mask_expr(self.checker, &sub.slice)
             && !expr_may_mutate(self.checker, self.func_scope, &sub.slice)
         {
             self.record_mask(&sub.slice, MaskUse::Consumed);
+        } else if is_indexer && is_potentially_callable_indexer(self.checker, &sub.slice) {
+            self.reset_all();
         } else {
             self.scan_expr(&sub.slice);
         }
@@ -859,17 +905,116 @@ fn is_consuming_mask_reduction(method: &str) -> bool {
     )
 }
 
-fn is_fresh_container_literal(expr: &Expr) -> bool {
+fn is_fresh_container_literal(
+    checker: &Checker<'_>,
+    func_scope: Option<ScopeId>,
+    expr: &Expr,
+) -> bool {
     match expr {
         Expr::List(l) => l.elts.is_empty(),
         Expr::Dict(d) => d.items.is_empty(),
         Expr::Set(s) => s.elts.is_empty(),
         Expr::Call(call) if call.arguments.is_empty() => matches!(
             call.func.as_ref(),
-            Expr::Name(n) if matches!(n.id.as_str(), "list" | "dict" | "set")
+            Expr::Name(n)
+                if matches!(n.id.as_str(), "list" | "dict" | "set")
+                    && is_unshadowed_builtin(checker, n, func_scope)
         ),
         _ => false,
     }
+}
+
+fn slice_has_callable_lambda(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lambda(_) => true,
+        Expr::Tuple(t) => t.elts.iter().any(slice_has_callable_lambda),
+        _ => false,
+    }
+}
+
+fn resolves_to_function_binding(checker: &Checker<'_>, expr: &Expr) -> bool {
+    expr.as_name_expr()
+        .and_then(|n| checker.semantic().resolve_name(n))
+        .is_some_and(|bid| {
+            matches!(
+                checker.semantic().binding(bid).kind,
+                BindingKind::FunctionDefinition(_) | BindingKind::ClassDefinition(_)
+            )
+        })
+}
+
+fn is_potentially_callable_indexer(checker: &Checker<'_>, expr: &Expr) -> bool {
+    match expr {
+        Expr::Lambda(_) | Expr::Attribute(_) => true,
+        Expr::Name(_) => resolves_to_function_binding(checker, expr) || !is_scalar_literal(expr),
+        Expr::Tuple(t) => t
+            .elts
+            .iter()
+            .any(|e| is_potentially_callable_indexer(checker, e)),
+        _ => false,
+    }
+}
+
+fn is_repeatable_collection_expr(
+    checker: &Checker<'_>,
+    func_scope: Option<ScopeId>,
+    expr: &Expr,
+) -> bool {
+    match expr {
+        Expr::List(_) | Expr::Tuple(_) | Expr::Set(_) | Expr::Dict(_) => true,
+        Expr::Call(call) => matches!(
+            call.func.as_ref(),
+            Expr::Name(n)
+                if matches!(n.id.as_str(), "list" | "tuple" | "set" | "frozenset" | "range")
+                    && is_unshadowed_builtin(checker, n, func_scope)
+        ),
+        _ => false,
+    }
+}
+
+/// Returns `true` if `expr` contains a `.isin(arg)` call whose argument could be a one-shot
+/// iterator (so hoisting the mask would change evaluation from two iterations to one).
+fn has_potentially_oneshot_isin<'a>(
+    checker: &Checker<'a>,
+    func_scope: Option<ScopeId>,
+    expr: &'a Expr,
+) -> bool {
+    struct IsinCheck<'a, 'b> {
+        checker: &'b Checker<'a>,
+        func_scope: Option<ScopeId>,
+        found: bool,
+    }
+    impl<'a> Visitor<'a> for IsinCheck<'a, '_> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found {
+                return;
+            }
+            if let Expr::Call(call) = expr
+                && let Expr::Attribute(attr) = call.func.as_ref()
+                && attr.attr.as_str() == "isin"
+            {
+                let repeatable = call.arguments.args.first().is_some_and(|arg| {
+                    is_repeatable_collection_expr(self.checker, self.func_scope, arg)
+                        || (arg.is_name_expr()
+                            && self.checker.all_assignments_match(arg, |rhs| {
+                                is_repeatable_collection_expr(self.checker, self.func_scope, rhs)
+                            }))
+                });
+                if !repeatable {
+                    self.found = true;
+                    return;
+                }
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+    let mut check = IsinCheck {
+        checker,
+        func_scope,
+        found: false,
+    };
+    check.visit_expr(expr);
+    check.found
 }
 
 fn is_scalar_literal(expr: &Expr) -> bool {
@@ -914,11 +1059,14 @@ fn is_readonly_method_shallow(
     attr: &ruff_python_ast::ExprAttribute,
     arguments: &Arguments,
 ) -> bool {
+    if is_non_pandas_numpy_module(checker, &attr.value) {
+        return false;
+    }
     if arguments.args.iter().any(Expr::is_starred_expr)
         || arguments.keywords.iter().any(|kw| {
             kw.arg.is_none()
                 || kw.arg.as_deref() == Some("out")
-                || (kw.arg.as_deref() == Some("inplace")
+                || (matches!(kw.arg.as_deref(), Some("inplace" | "overwrite_input"))
                     && !matches!(kw.value, Expr::BooleanLiteral(ref b) if !b.value))
         })
     {
@@ -935,7 +1083,7 @@ fn is_readonly_method_shallow(
         }
         // Reductions whose positional `out` sits at index 2 on ndarray or index 2/3 on `np.*`.
         "sum" | "mean" | "std" | "var" | "prod" | "cumsum" | "cumprod" | "cummin" | "cummax"
-        | "median" | "quantile" => {
+        | "median" | "quantile" | "percentile" => {
             if on_module {
                 nargs <= 2
             } else {
@@ -953,15 +1101,17 @@ fn is_readonly_method_shallow(
         "sort_values" | "sort_index" => !has_non_none_key_arg(arguments),
         // `np.where(mask, x, y)` takes arrays, whereas `df.where(cond, fn)` can invoke a callback.
         "where" => on_module && checker.resolves_unambiguously_to_module(&attr.value, "numpy"),
+        // Require a positional key argument (and no kwargs) so `Queue.get()` / `q.get(block=False)`
+        // are never treated as pure dict lookups.
+        "get" => nargs >= 1 && arguments.keywords.is_empty(),
         "count" | "nunique" | "unique" | "describe" | "value_counts" | "head" | "tail" | "copy"
         | "astype" | "to_numpy" | "to_list" | "tolist" | "item" | "idxmin" | "idxmax" | "isna"
         | "isnull" | "notna" | "notnull" | "isin" | "between" | "duplicated" | "diff" | "shift"
-        | "pct_change" | "fillna" | "dropna" | "reset_index" | "groupby" | "rolling"
-        | "expanding" | "ewm" | "resample" | "select" | "filter" | "query" | "drop" | "merge"
-        | "join" | "contains" | "startswith" | "endswith" | "match" | "fullmatch" | "lower"
-        | "upper" | "strip" | "replace" | "slice" | "len" | "get" | "keys" | "items" | "values"
-        | "count_nonzero" | "nonzero" | "argwhere" | "flatnonzero" | "array" | "asarray"
-        | "Series" | "DataFrame" => true,
+        | "pct_change" | "fillna" | "dropna" | "reset_index" | "rolling" | "expanding" | "ewm"
+        | "resample" | "select" | "query" | "drop" | "merge" | "join" | "contains"
+        | "startswith" | "endswith" | "match" | "fullmatch" | "lower" | "upper" | "strip"
+        | "slice" | "len" | "keys" | "items" | "values" | "count_nonzero" | "nonzero"
+        | "argwhere" | "flatnonzero" | "array" | "asarray" | "Series" | "DataFrame" => true,
         _ => false,
     }
 }
@@ -1036,10 +1186,33 @@ impl<'a> Visitor<'a> for MutationCheck<'a, '_> {
             Expr::Named(_) | Expr::Await(_) | Expr::Yield(_) | Expr::YieldFrom(_) => {
                 self.found = true;
             }
-            Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_)
-                if self.reject_impure_constructs =>
-            {
-                self.found = true;
+            Expr::ListComp(c) => {
+                if self.reject_impure_constructs || generators_may_mutate(&c.generators) {
+                    self.found = true;
+                    return;
+                }
+                visitor::walk_expr(self, expr);
+            }
+            Expr::SetComp(c) => {
+                if self.reject_impure_constructs || generators_may_mutate(&c.generators) {
+                    self.found = true;
+                    return;
+                }
+                visitor::walk_expr(self, expr);
+            }
+            Expr::DictComp(c) => {
+                if self.reject_impure_constructs || generators_may_mutate(&c.generators) {
+                    self.found = true;
+                    return;
+                }
+                visitor::walk_expr(self, expr);
+            }
+            Expr::Generator(c) => {
+                if self.reject_impure_constructs || generators_may_mutate(&c.generators) {
+                    self.found = true;
+                    return;
+                }
+                visitor::walk_expr(self, expr);
             }
             Expr::Lambda(lambda) => {
                 if self.reject_impure_constructs {
@@ -1063,6 +1236,22 @@ impl<'a> Visitor<'a> for MutationCheck<'a, '_> {
             }
             _ => visitor::walk_expr(self, expr),
         }
+    }
+}
+
+fn generators_may_mutate(generators: &[ruff_python_ast::Comprehension]) -> bool {
+    generators
+        .iter()
+        .any(|g| g.is_async || !is_name_only_comp_target(&g.target))
+}
+
+fn is_name_only_comp_target(expr: &Expr) -> bool {
+    match expr {
+        Expr::Name(_) => true,
+        Expr::Tuple(t) => t.elts.iter().all(is_name_only_comp_target),
+        Expr::List(l) => l.elts.iter().all(is_name_only_comp_target),
+        Expr::Starred(s) => is_name_only_comp_target(&s.value),
+        _ => false,
     }
 }
 

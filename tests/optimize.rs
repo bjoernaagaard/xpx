@@ -405,19 +405,34 @@ fn repeated_mask_escaping_views_callbacks_and_nested_lambdas() {
         "def f(x):\n    a = ((x > 0) & (x < 3)).sum()\n    return(x > 0) & (x < 3)\n",
         "def f(x):\n    a = (x > 0).sum()\n    return f\"{(x > 0).sum()=}\", a\n",
         "def f(x, vals):\n    d = {}\n    x, d[(x > 0).sum()] = vals\n    return d[(x > 0).sum()]\n",
+        "def f(df, allowed):\n    return len(df[df[\"x\"].isin(allowed)]), len(df[df[\"x\"].isin(allowed)])\n",
     ] {
         let diags = check(no_hoist);
         assert_eq!(diags.len(), 1, "{no_hoist}");
         assert!(diags[0].fix.is_none(), "expected no fix for:\n{no_hoist}");
     }
 
-    // Eager callbacks (`sorted(key=...)`, `assign(y=reset)`, `sort_values(key=...)`) and starred
-    // NumPy ufunc calls (`np.isnan(*pair)`) act as mutation barriers.
+    // Token-adjacent replacement preserves whitespace separation so `return(x).isna().mean()`
+    // never fuses into `returnmask.mean()`.
+    let tight_return = "def f(x):\n    a = x.isna().sum()\n    return(x).isna().mean()\n";
+    let fixed_tight = apply_unsafe(tight_return);
+    assert!(fixed_tight.contains("return mask.mean()"), "{fixed_tight}");
+
+    // Eager callbacks, overwrite_input, shadowed container constructors, callable indexers,
+    // module helpers, queue `.get()`, and comprehension/annotation writes act as barriers.
     for clean in [
         "def f(x):\n    a = (x > 0).sum()\n    sorted([1], key=lambda _: x.fill(0))\n    return a, (x > 0).sum()\n",
         "def f(x, reset):\n    a = (x > 0).sum()\n    x.assign(y=reset)\n    return a, (x > 0).sum()\n",
         "def f(x, key_fn):\n    a = (x > 0).sum()\n    x.sort_values(key=key_fn)\n    return a, (x > 0).sum()\n",
         "import numpy as np\ndef f(x, pair):\n    a = x[x > 0].sum()\n    np.isnan(*pair)\n    return a + x[x > 0].sum()\n",
+        "import numpy as np\ndef f(x):\n    a = x[x > 0].sum()\n    np.median(x, overwrite_input=True)\n    return a + x[x > 0].sum()\n",
+        "def f(x, df):\n    a = x[x > 0].sum()\n    df.groupby(lambda _: x.fill(0) or 1).sum()\n    return a + x[x > 0].sum()\n",
+        "def f(x, df):\n    a = x[x > 0].sum()\n    _ = df.loc[lambda d: x.fill(0) or [0]]\n    return a + x[x > 0].sum()\n",
+        "def f(x):\n    def dict():\n        return x\n    d = dict()\n    a = x[x > 0].sum()\n    d[\"a\"] = -1\n    return a + x[x > 0].mean()\n",
+        "import cleaning\ndef f(x):\n    a = x[x > 0].sum()\n    cleaning.fillna(x)\n    return a + x[x > 0].sum()\n",
+        "def f(df, q):\n    return len(df[df.id == q.get()]), len(df[df.id == q.get()])\n",
+        "def f(x):\n    a = x[x > 0].sum()\n    x.fill(0).abc: int\n    return a + x[x > 0].sum()\n",
+        "def f(x):\n    a = x[x > 0].sum()\n    _ = [None for x[0] in [-1]]\n    return a + x[x > 0].sum()\n",
     ] {
         assert!(check(clean).is_empty(), "expected clean for:\n{clean}");
     }
