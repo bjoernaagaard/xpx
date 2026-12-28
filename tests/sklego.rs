@@ -57,3 +57,20 @@ def shadow(add_lags):
             .replace("(0, 3)", "(0, -3)")
     );
 }
+
+#[test]
+fn column_capper_fraction() {
+    let rule = "column-capper-fraction";
+    let source = "from sklego.preprocessing import ColumnCapper\ncapper = ColumnCapper(quantile_range=(0.05, 0.95))\nColumnCapper([.001, .9870,])\nColumnCapper((0, 1.0))\nColumnCapper((0.2, 95))";
+    assert_eq!(
+        marked(rule, source),
+        ["(0.05, 0.95)", "[.001, .9870,]", "(0, 1.0)"]
+    );
+    assert_eq!(
+        fixed(rule, source),
+        source
+            .replace("(0.05, 0.95)", "(5, 95)")
+            .replace("[.001, .9870,]", "[0.1, 98.70,]")
+            .replace("(0, 1.0)", "(0, 100)")
+    );
+}

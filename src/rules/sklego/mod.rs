@@ -1,10 +1,11 @@
 pub mod add_lags_positive;
+pub mod column_capper_fraction;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&add_lags_positive::RULE];
+pub const RULES: &[&RuleMeta] = &[&add_lags_positive::RULE, &column_capper_fraction::RULE];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -25,6 +26,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     match name {
         "add_lags" if checker.is_rule_enabled(&add_lags_positive::RULE) => {
             add_lags_positive::check(checker, call);
+        }
+        "ColumnCapper" if checker.is_rule_enabled(&column_capper_fraction::RULE) => {
+            column_capper_fraction::check(checker, call);
         }
         _ => {}
     }
