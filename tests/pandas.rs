@@ -654,3 +654,63 @@ fn apply_on_dates() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn apply_parse_date() {
+    let rule = "apply-parse-date";
+    let one_text = "This parses one text at a time. Write pd.to_datetime(";
+    for (before, after, message) in [
+        (
+            r#"when = df["raw"].apply(lambda text: datetime.strptime(text, "%Y-%m-%d"))"#,
+            r#"when = pd.to_datetime(df["raw"], format="%Y-%m-%d")"#,
+            "strptime parses one text at a time.",
+        ),
+        (
+            "s.map(lambda v: pd.to_datetime(v))",
+            "pd.to_datetime(s)",
+            one_text,
+        ),
+        (
+            "s.apply(lambda v: pd.Timestamp(v))",
+            "pd.to_datetime(s)",
+            one_text,
+        ),
+        (
+            "s.apply(lambda v: parser.parse(v))",
+            "pd.to_datetime(s)",
+            one_text,
+        ),
+        ("s.map(pd.Timestamp)", "pd.to_datetime(s)", one_text),
+        ("s.map(parser.parse)", "pd.to_datetime(s)", one_text),
+        (
+            r#"df["raw"].apply(pd.Timestamp)"#,
+            r#"pd.to_datetime(df["raw"])"#,
+            one_text,
+        ),
+        (
+            r#"df["raw"].apply(parser.parse)"#,
+            r#"pd.to_datetime(df["raw"])"#,
+            one_text,
+        ),
+        (
+            "s.map(lambda v: pd.to_datetime(v, format=fmt, utc=True))",
+            "pd.to_datetime(s, format=fmt, utc=True)",
+            "with the same arguments on the whole column.",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        "df.apply(pd.Timestamp)",
+        r#"df["raw"].map(pd.to_datetime)"#,
+        "s.apply(lambda v: datetime.strptime(v, formats[v]))",
+        r#"s.apply(lambda v: pd.to_datetime(v, dayfirst=v.startswith("3")))"#,
+        r#"s.apply(lambda v: time.strptime(v, "%Y"))"#,
+        "s.apply(lambda v: other.parse(v))",
+    ] {
+        assert_clean(rule, line);
+    }
+    let module = "import datetime\nimport pandas as pd\n\
+                  s.map(lambda v: datetime.datetime.strptime(v, \"%Y\"))\n";
+    assert_eq!(check(rule, module).len(), 1);
+}

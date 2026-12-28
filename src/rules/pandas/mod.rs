@@ -10,6 +10,7 @@ pub mod apply_date_part;
 pub mod apply_known_function;
 pub mod apply_math_function;
 pub mod apply_on_dates;
+pub mod apply_parse_date;
 pub mod apply_pd_series;
 
 use ruff_diagnostics::{Edit, Fix};
@@ -39,6 +40,7 @@ pub const RULES: &[&RuleMeta] = &[
     &apply_known_function::RULE,
     &apply_math_function::RULE,
     &apply_on_dates::RULE,
+    &apply_parse_date::RULE,
     &apply_pd_series::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
@@ -89,6 +91,7 @@ fn check_value_callback<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     apply_known_function::check(checker, &site);
     apply_math_function::check(checker, &site);
     apply_on_dates::check(checker, &site);
+    apply_parse_date::check(checker, &site);
 }
 
 #[inline]
