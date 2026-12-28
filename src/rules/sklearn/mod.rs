@@ -4,6 +4,7 @@ mod column_transformer_removed;
 mod cross_val_on_fitted_data;
 mod cross_val_score_per_metric;
 mod deprecated_in_sklearn;
+mod deprecated_metric_api;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -17,21 +18,31 @@ pub const RULES: &[&RuleMeta] = &[
     &cross_val_on_fitted_data::RULE,
     &cross_val_score_per_metric::RULE,
     &deprecated_in_sklearn::RULE,
+    &deprecated_metric_api::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
+    "sklearn/deprecated-metric-api",
+    FixSafety::Unsafe,
+    "The replacement metric and display keywords require scikit-learn 1.8 or 1.9. Older versions can reject them.",
+)];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
-    if checker.is_rule_enabled(&deprecated_in_sklearn::RULE) {
-        if let Stmt::ImportFrom(import) = stmt {
+    let models = checker.is_rule_enabled(&deprecated_in_sklearn::RULE);
+    let metrics = checker.is_rule_enabled(&deprecated_metric_api::RULE);
+    if let Stmt::ImportFrom(import) = stmt {
+        if models {
             deprecated_in_sklearn::check_import(checker, import);
-        } else {
-            ruff_python_ast::visitor::walk_stmt(&mut Deprecations(checker), stmt);
         }
+        if metrics {
+            deprecated_metric_api::check_import(checker, import);
+        }
+    } else if models || metrics {
+        ruff_python_ast::visitor::walk_stmt(&mut Deprecations(checker), stmt);
     }
 }
 
@@ -168,7 +179,14 @@ struct Deprecations<'c, 'a>(&'c mut Checker<'a>);
 impl<'a> ruff_python_ast::visitor::Visitor<'a> for Deprecations<'_, 'a> {
     fn visit_stmt(&mut self, _: &'a Stmt) {}
     fn visit_expr(&mut self, expr: &'a Expr) {
-        deprecated_in_sklearn::check(self.0, expr);
+        if self.0.is_rule_enabled(&deprecated_in_sklearn::RULE) {
+            deprecated_in_sklearn::check(self.0, expr);
+        }
+        if let Expr::Call(call) = expr
+            && self.0.is_rule_enabled(&deprecated_metric_api::RULE)
+        {
+            deprecated_metric_api::check(self.0, call);
+        }
         ruff_python_ast::visitor::walk_expr(self, expr);
     }
 }

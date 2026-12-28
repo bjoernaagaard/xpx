@@ -249,3 +249,42 @@ lasso_path(X, y, n_alphas=5, alphas=None)
     assert!(output.contains("LogisticRegression(C=np.inf)"));
     assert!(output.contains("lasso_path(X, y, alphas=5)"));
 }
+
+#[test]
+fn metric_keywords_and_plot_options_require_newer_sklearn() {
+    let source = "
+from sklearn.metrics import log_loss, PrecisionRecallDisplay as Display
+loss = log_loss(y_test, y_pred=proba)
+Display(p, r, estimator_name='model').plot(color='blue', ax=ax, lw=2)
+Display.from_predictions(y, y_pred=p, **opts)
+";
+    let rule = "deprecated-metric-api";
+    let result = xpx::check_source(source, Path::new("sample.py"), &rule_set(rule));
+    assert_eq!(
+        xpx::diagnostic::apply_fixes(source, &result.diagnostics, false).0,
+        source
+    );
+    let output = fixed(rule, source);
+    assert!(output.contains("loss = log_loss(y_test, y_proba=proba)"));
+    assert!(
+        output.contains(
+            "Display(p, r, name='model').plot(ax=ax, curve_kwargs={\"color\": 'blue', \"lw\": 2})"
+        ),
+        "{output}"
+    );
+    assert!(output.contains("Display.from_predictions(y, y_score=p, **opts)"));
+}
+
+#[test]
+fn metric_conflicts_keep_the_diagnostic_without_duplicate_keywords() {
+    let source = "
+from sklearn.metrics.cluster import entropy as old
+from sklearn.metrics import PrecisionRecallDisplay as D
+D.from_predictions(y, y_pred=p, y_score=q)
+D.from_estimator(m, X, y, color='red', curve_kwargs={})
+D(p, r, name='x', estimator_name='y')
+";
+    let rule = "deprecated-metric-api";
+    assert_eq!(marked(rule, source).len(), 3);
+    assert_eq!(fixed(rule, source), source);
+}
