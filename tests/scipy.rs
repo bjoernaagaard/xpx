@@ -1884,3 +1884,57 @@ sum(s.moment(a[c].values) for c in VarNames)
     assert_eq!(hits.len(), 4);
     assert!(hits.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn ttest_constant_sample_guards_and_masked_tests() {
+    let source = "
+import numpy as np
+from scipy import stats
+from scipy.stats import ttest_rel, ttest_ind
+def mean_interval(replicates, level):
+    low, high = stats.ttest_1samp(replicates, 0.0).confidence_interval(level)
+    return float(low), float(high)
+def paired(a,b):
+    if np.ptp(a - b) == 0:
+        return 0
+    return ttest_rel(a,b)
+def quiet(a,b):
+    warnings.filterwarnings('ignore')
+    return ttest_ind(a,b)
+def unrelated(stats):
+    return stats.ttest_1samp(a,0)
+stats.mstats.ttest_ind(a,b)
+stats.ttest_ind_from_stats(m1,s1,n1,m2,s2,n2)
+";
+    let hits = scipy_rule("ttest-constant-sample", source);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(&source[hits[0].range], "stats.ttest_1samp(replicates, 0.0)");
+    assert!(hits[0].fix.is_none());
+    let guarded=source.replace("    low, high =", "    if np.ptp(replicates) == 0:\n        return float(replicates[0]), float(replicates[0])\n    low, high =");
+    assert!(scipy_rule("ttest-constant-sample", &guarded).is_empty());
+}
+
+#[test]
+fn constant_sample_ignores_test_files() {
+    let rules = RuleSet::from_selectors(&["scipy/ttest-constant-sample".into()], &[]).unwrap();
+    let source = "from scipy.stats import ttest_ind\nttest_ind(a,b)";
+    for path in [
+        "src/tests/model.py",
+        "test_model.py",
+        "model_test.py",
+        "sub/conftest.py",
+    ] {
+        assert!(
+            xpx::check_source(source, Path::new(path), &rules)
+                .diagnostics
+                .is_empty(),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        xpx::check_source(source, Path::new("testing/model.py"), &rules)
+            .diagnostics
+            .len(),
+        1
+    );
+}

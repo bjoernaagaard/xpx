@@ -34,6 +34,7 @@ mod sparse_inv_then_multiply;
 mod sparse_matrix_api;
 mod special_complement;
 mod stats_in_column_loop;
+mod ttest_constant_sample;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
@@ -79,6 +80,7 @@ pub const RULES: &[&RuleMeta] = &[
     &sparse_matrix_api::RULE,
     &special_complement::RULE,
     &stats_in_column_loop::RULE,
+    &ttest_constant_sample::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -454,6 +456,9 @@ fn check_scipy_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         solve_in_loop::check(checker, call, path);
     }
     let [module, member] = path else { return };
+    if *module == "stats" && checker.is_rule_enabled(&ttest_constant_sample::RULE) {
+        ttest_constant_sample::check(checker, call, member);
+    }
     if *module == "stats"
         && checker.in_loop()
         && checker.is_rule_enabled(&stats_in_column_loop::RULE)
