@@ -22,6 +22,7 @@ pub mod json_without_type;
 pub mod module_getattr_shim;
 pub mod module_private_name;
 pub mod monotone_product_filter;
+pub mod multi_line_call_argument;
 
 use std::fmt::Write;
 
@@ -58,6 +59,7 @@ pub const RULES: &[&RuleMeta] = &[
     &module_getattr_shim::RULE,
     &module_private_name::RULE,
     &monotone_product_filter::RULE,
+    &multi_line_call_argument::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -176,6 +178,9 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&multi_line_call_argument::RULE) {
+        multi_line_call_argument::check(checker, call);
+    }
     match call.func.as_ref() {
         Expr::Attribute(a) if matches!(a.attr.as_str(), "load" | "loads") => {
             if checker.is_rule_enabled(&json_without_type::RULE) {

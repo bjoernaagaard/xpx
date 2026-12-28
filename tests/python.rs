@@ -808,3 +808,30 @@ fn monotone_product_filter() {
         [""; 0]
     );
 }
+
+#[test]
+fn multi_line_call_argument() {
+    let rule = "multi-line-call-argument";
+    let before = "frames.append(\n    pd.DataFrame(\n        {\n            \"side\": side,\n            \"cost\": cost,\n            \"value\": implied(kind, spread - d, markup),\n        }\n    )\n)";
+    let after = "value = implied(kind, spread - d, markup)\nframe = pd.DataFrame({\"side\": side, \"cost\": cost, \"value\": value})\nframes.append(frame)";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    assert_eq!(
+        fixed(rule, "def f(x):\n    return save(build(\n        x))"),
+        "def f(x):\n    build_result = build(\n        x)\n    return save(build_result)"
+    );
+    assert!(
+        fixed(rule, "def f(x):\n    out.append(row=build(\n        x))")
+            .contains("out.append(row=row)")
+    );
+    for src in [
+        "def f():\n    get().add(load(\n        x))",
+        "def f():\n    save(earlier(), load(\n        x))",
+        before,
+    ] {
+        let result = xpx::check_source(src, Path::new("x.py"), &rules(rule));
+        assert_eq!(result.diagnostics.len(), 1);
+        assert!(result.diagnostics[0].fix.is_none());
+    }
+    assert_eq!(marked(rule, "outer(inner())\nfactory(\n  x)()"), [""; 0]);
+}
