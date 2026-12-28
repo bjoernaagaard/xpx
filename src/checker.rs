@@ -1,9 +1,9 @@
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::path::Path;
 use std::sync::Arc;
 
-use ruff_diagnostics::{Applicability, Edit, Fix};
+use ruff_diagnostics::{Applicability, Edit, Fix, IsolationLevel};
 use ruff_python_ast::helpers::any_over_body;
 use ruff_python_ast::token::Tokens;
 use ruff_python_ast::visitor::{self, Visitor};
@@ -18,7 +18,8 @@ use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::config::{CollectedReferences, Config};
-use crate::diagnostic::Diagnostic;
+use crate::diagnostic::{Diagnostic, IMPORT_ALIAS_ISOLATION_GROUP};
+use crate::edits::{AliasRenames, TokenRenameIndex};
 use crate::registry::{Pack, PackSet, RuleMeta, RuleSet, Severity};
 use crate::rules;
 use crate::semantic_driver::{build_semantic_model, collect_imported_modules};
@@ -39,7 +40,11 @@ pub struct Checker<'a> {
     semantic: SemanticModel<'a>,
     scope_for_range: FxHashMap<TextRange, ScopeId>,
     non_assign_names: FxHashSet<&'a str>,
-    externally_rebound: FxHashSet<(ScopeId, &'a str)>,
+    externally_rebound: FxHashMap<ScopeId, FxHashSet<Cow<'a, str>>>,
+    rename_index: OnceCell<TokenRenameIndex<'a>>,
+    alias_renames: OnceCell<AliasRenames<'a>>,
+    pub(crate) module_private_renames: FxHashMap<&'a str, TextRange>,
+    pub(crate) isolated_edits: RefCell<FxHashSet<Edit>>,
     eval_scope: Cell<Option<ScopeId>>,
     active_packs: PackSet,
     rule_set: &'a RuleSet,
@@ -106,6 +111,10 @@ impl<'a> Checker<'a> {
             scope_for_range: build.scope_for_range,
             non_assign_names: build.non_assign_names,
             externally_rebound: build.externally_rebound,
+            rename_index: OnceCell::new(),
+            alias_renames: OnceCell::new(),
+            module_private_renames: FxHashMap::default(),
+            isolated_edits: RefCell::default(),
             eval_scope: Cell::new(None),
             active_packs,
             rule_set,
@@ -121,6 +130,7 @@ impl<'a> Checker<'a> {
 
         rules::check_module(&mut checker, module);
         checker.visit_body(&module.body);
+        checker.isolate_import_fixes();
         if source.contains("xpx:") {
             let mut diagnostics = std::mem::take(&mut checker.diagnostics);
             let source_derived_name_active = checker.source_references.is_some();
@@ -140,6 +150,26 @@ impl<'a> Checker<'a> {
             return diagnostics;
         }
         checker.diagnostics
+    }
+
+    // A module-private rename can be reported before a conflicting import is requested.
+    // Match the exact Ruff edit once all fixes are known, including for rules whose
+    // import helper returns only an Edit.
+    fn isolate_import_fixes(&mut self) {
+        let isolated = self.isolated_edits.get_mut();
+        if isolated.is_empty() {
+            return;
+        }
+        for diagnostic in &mut self.diagnostics {
+            if let Some(fix) = &diagnostic.fix
+                && fix.edits().iter().any(|edit| isolated.contains(edit))
+            {
+                diagnostic.fix = diagnostic
+                    .fix
+                    .take()
+                    .map(|fix| fix.isolate(IsolationLevel::Group(IMPORT_ALIAS_ISOLATION_GROUP)));
+            }
+        }
     }
 
     #[must_use]
@@ -286,6 +316,21 @@ impl<'a> Checker<'a> {
     #[must_use]
     pub fn tokens(&self) -> &'a Tokens {
         self.tokens
+    }
+
+    pub(crate) fn rename_index(&self) -> &TokenRenameIndex<'a> {
+        self.rename_index
+            .get_or_init(|| TokenRenameIndex::build(self))
+    }
+
+    pub(crate) fn alias_renames(&self) -> &AliasRenames<'a> {
+        self.alias_renames.get_or_init(|| AliasRenames::build(self))
+    }
+
+    pub(crate) fn externally_rebound(&self, scope: ScopeId, name: &str) -> bool {
+        self.externally_rebound
+            .get(&scope)
+            .is_some_and(|names| names.contains(name))
     }
 
     #[must_use]
@@ -543,7 +588,7 @@ impl<'a> Checker<'a> {
         root_modules: &[&str],
     ) -> Option<Vec<&'b str>> {
         if self.semantic.scopes[owning_scope].uses_star_imports()
-            || self.externally_rebound.contains(&(owning_scope, name))
+            || self.externally_rebound(owning_scope, name)
         {
             return None;
         }
@@ -597,10 +642,7 @@ impl<'a> Checker<'a> {
             return false;
         };
         let owning_scope = self.semantic.binding(binding_id).scope;
-        if self
-            .externally_rebound
-            .contains(&(owning_scope, name.id.as_str()))
-        {
+        if self.externally_rebound(owning_scope, name.id.as_str()) {
             return false;
         }
 

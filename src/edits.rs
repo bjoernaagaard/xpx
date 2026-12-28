@@ -1,14 +1,17 @@
 use std::borrow::Cow;
 
-use ruff_diagnostics::Edit;
+use ruff_diagnostics::{Edit, IsolationLevel};
 use ruff_python_ast::helpers::{is_compound_statement, is_docstring_stmt};
 use ruff_python_ast::token::{Token, TokenKind, Tokens};
 use ruff_python_ast::{Arguments, Expr, Keyword, Stmt, UnaryOp};
 use ruff_python_importer::Insertion;
-use ruff_python_semantic::{BindingKind, Imported, ScopeId, ScopeKind, SemanticModel};
+use ruff_python_semantic::{BindingId, BindingKind, Imported, ScopeId, ScopeKind, SemanticModel};
 use ruff_text_size::{Ranged, TextRange, TextSize};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::checker::Checker;
+use crate::diagnostic::IMPORT_ALIAS_ISOLATION_GROUP;
+use crate::rules::{numpy::numpy_import_alias, python::import_alias};
 
 /// Returns `true` when `expr` is a pure scalar literal constant (`int`, `float`, `complex`, `str`,
 /// `bytes`, `bool`, `None`, or unary `+`/`-` applied to a numeric literal).
@@ -131,13 +134,18 @@ pub fn insert_import_statement(checker: &Checker<'_>, import_stmt: &str) -> Edit
 /// [`Edit`] only when not already imported with that bound name.
 #[must_use]
 pub fn ensure_import(checker: &Checker<'_>, module: &str, alias: Option<&str>) -> Option<Edit> {
-    for stmt in checker.module_body() {
-        let Stmt::Import(import_stmt) = stmt else {
-            continue;
-        };
-        for name in &import_stmt.names {
-            if name.name.as_str() == module && name.asname.as_deref().map(str::trim) == alias {
-                return None;
+    // Most insertions introduce a fresh name. Avoid a full module scan for every
+    // diagnostic when the semantic model proves the name is absent.
+    let bound = alias.unwrap_or_else(|| module.split_once('.').map_or(module, |(root, _)| root));
+    if checker.semantic().global_scope().has(bound) {
+        for stmt in checker.module_body() {
+            let Stmt::Import(import_stmt) = stmt else {
+                continue;
+            };
+            for name in &import_stmt.names {
+                if name.name.as_str() == module && name.asname.as_deref().map(str::trim) == alias {
+                    return None;
+                }
             }
         }
     }
@@ -226,6 +234,51 @@ pub fn has_only_dead_star_imports(checker: &Checker<'_>) -> bool {
         })
 }
 
+/// Import edits and their required isolation travel together, including when a fix
+/// only references an existing alias and needs no insertion.
+#[derive(Default)]
+pub(crate) struct ImportEdit {
+    pub(crate) edit: Option<Edit>,
+    pub(crate) isolation: IsolationLevel,
+}
+
+impl ImportEdit {
+    /// Both names require the same import or at most one needs an insertion.
+    pub(crate) fn combine(self, other: Self) -> Self {
+        Self {
+            edit: self.edit.or(other.edit),
+            isolation: if self.isolation == IsolationLevel::NonOverlapping {
+                other.isolation
+            } else {
+                self.isolation
+            },
+        }
+    }
+
+    // Rules returning just an Edit can still isolate an insertion by its identity.
+    // Reuse has no edit to identify, so conservatively defer it in those callers.
+    pub(crate) fn into_edits<N>(self, checker: &Checker<'_>, name: N) -> Option<(N, Option<Edit>)> {
+        if self.isolation != IsolationLevel::NonOverlapping {
+            let edit = self.edit.as_ref()?;
+            let mut isolated = checker.isolated_edits.borrow_mut();
+            if !isolated.contains(edit) {
+                isolated.insert(edit.clone());
+            }
+        }
+        Some((name, self.edit))
+    }
+
+    // The CLI filters severity after Checker returns. If the rename is filtered,
+    // grouped uses still apply one per pass, up to MAX_FIX_ITERATIONS per run.
+    pub(crate) fn reuse(checker: &Checker<'_>, head: &str) -> Self {
+        let mut import = Self::default();
+        if checker.alias_renames().reuses_alias(checker, head) {
+            import.isolation = IsolationLevel::Group(IMPORT_ALIAS_ISOLATION_GROUP);
+        }
+        import
+    }
+}
+
 /// Resolve an existing scope-safe import for `target` at `offset`, or build an insertion [`Edit`]
 /// when the bound name is available and safe to insert before `offset`.
 ///
@@ -233,15 +286,24 @@ pub fn has_only_dead_star_imports(checker: &Checker<'_>) -> bool {
 /// rebound, mixed across `SubmoduleImport` and direct `Import` kinds, non-NFKC normalized,
 /// subject to class-scope `_...__...` mangling/dunder/cell collisions, declared `global`,
 /// shadowed by an unbound local/module binding (`x: T`, `del x`, `del (x, ...)`, `except ... as x`)
-/// or PEP 695 type parameter, conflicted with a concurrent rename rule (`python/import-alias`,
-/// `numpy/numpy-import-alias`, or `python/module-private-name`), or declared after `offset`, or
-/// when an inserted/extended import edit would land after `offset`.
+/// or PEP 695 type parameter, or declared after `offset`. Insertions must precede the use.
+/// A conflicting rename can be isolated by the insertion edit. Without an edit, this
+/// helper defers reuse of an alias that may be renamed.
 #[must_use]
 pub fn resolve_or_import<'a>(
     checker: &Checker<'_>,
     target: ImportTarget<'a>,
     offset: TextSize,
 ) -> Option<(Cow<'a, str>, Option<Edit>)> {
+    let (name, import) = resolve_import(checker, target, offset)?;
+    import.into_edits(checker, name)
+}
+
+pub(crate) fn resolve_import<'a>(
+    checker: &Checker<'_>,
+    target: ImportTarget<'a>,
+    offset: TextSize,
+) -> Option<(Cow<'a, str>, ImportEdit)> {
     let semantic = checker.semantic();
     if semantic
         .current_scopes()
@@ -262,11 +324,10 @@ pub fn resolve_or_import<'a>(
                 ImportBindingKind::Direct,
                 matches_module,
             ) {
-                return Some((Cow::Borrowed(alias), None));
+                return Some((Cow::Borrowed(alias), ImportEdit::reuse(checker, alias)));
             }
             if allow_bare
                 && !module.contains('.')
-                && !alias_will_be_renamed(checker, module, alias, module)
                 && is_valid_import_binding(
                     checker,
                     module,
@@ -276,12 +337,12 @@ pub fn resolve_or_import<'a>(
                     matches_module,
                 )
             {
-                return Some((Cow::Borrowed(module), None));
+                return Some((Cow::Borrowed(module), ImportEdit::reuse(checker, module)));
             }
-            let edit = insert_if_safe(checker, alias, offset, exec_scope, || {
+            let edit = insert_if_safe(checker, module, alias, offset, exec_scope, || {
                 ensure_import(checker, module, (alias != module).then_some(alias))
             })?;
-            Some((Cow::Borrowed(alias), Some(edit)))
+            Some((Cow::Borrowed(alias), edit))
         }
         ImportTarget::Member { module, member } => {
             if is_valid_import_binding(
@@ -292,12 +353,12 @@ pub fn resolve_or_import<'a>(
                 ImportBindingKind::Direct,
                 |segs| segs.iter().copied().eq(module.split('.').chain([member])),
             ) {
-                return Some((Cow::Borrowed(member), None));
+                return Some((Cow::Borrowed(member), ImportEdit::reuse(checker, member)));
             }
-            let edit = insert_if_safe(checker, member, offset, exec_scope, || {
+            let edit = insert_if_safe(checker, module, member, offset, exec_scope, || {
                 ensure_from_import_before(checker, module, member, Some(offset))
             })?;
-            Some((Cow::Borrowed(member), Some(edit)))
+            Some((Cow::Borrowed(member), edit))
         }
         ImportTarget::ModuleMember {
             module,
@@ -314,7 +375,7 @@ fn resolve_module_member<'a>(
     member: &'a str,
     offset: TextSize,
     exec_scope: ScopeId,
-) -> Option<(Cow<'a, str>, Option<Edit>)> {
+) -> Option<(Cow<'a, str>, ImportEdit)> {
     if is_valid_import_binding(
         checker,
         member,
@@ -323,7 +384,7 @@ fn resolve_module_member<'a>(
         ImportBindingKind::Direct,
         |segs| segs.iter().copied().eq(module.split('.').chain([member])),
     ) {
-        return Some((Cow::Borrowed(member), None));
+        return Some((Cow::Borrowed(member), ImportEdit::reuse(checker, member)));
     }
     if is_valid_import_binding(
         checker,
@@ -333,7 +394,10 @@ fn resolve_module_member<'a>(
         ImportBindingKind::Direct,
         |segs| segs.iter().copied().eq(module.split('.')),
     ) {
-        return Some((Cow::Owned(format!("{alias}.{member}")), None));
+        return Some((
+            Cow::Owned(format!("{alias}.{member}")),
+            ImportEdit::reuse(checker, alias),
+        ));
     }
     let semantic = checker.semantic();
     if let Some(imported) = semantic.resolve_qualified_import_name(module, member) {
@@ -350,23 +414,18 @@ fn resolve_module_member<'a>(
             } else {
                 ImportBindingKind::Direct
             };
-            // `pandas/tuple-slice-on-levels` (`IndexSlice`) already isolates non-canonical
-            // aliases via `IMPORT_ALIAS_ISOLATION_GROUP`; other `ModuleMember` callers do not,
-            // so withhold on this pass when an alias-rename rule will remove `head`.
-            if member != "IndexSlice" && alias_will_be_renamed(checker, module, alias, head) {
-                return None;
-            }
             if is_valid_import_binding(checker, head, offset, exec_scope, kind, |segs| {
                 segs.iter().copied().eq(module.split('.'))
             }) {
-                return Some((Cow::Owned(imported_name), None));
+                let import = ImportEdit::reuse(checker, head);
+                return Some((Cow::Owned(imported_name), import));
             }
         }
     }
-    let edit = insert_if_safe(checker, alias, offset, exec_scope, || {
+    let edit = insert_if_safe(checker, module, alias, offset, exec_scope, || {
         ensure_import(checker, module, (alias != module).then_some(alias))
     })?;
-    Some((Cow::Owned(format!("{alias}.{member}")), Some(edit)))
+    Some((Cow::Owned(format!("{alias}.{member}")), edit))
 }
 
 /// Returns `true` when `name` is unambiguously, unconditionally imported as `expected` in the
@@ -406,144 +465,12 @@ fn effective_execution_scope(semantic: &SemanticModel<'_>) -> ScopeId {
         .unwrap_or(semantic.scope_id)
 }
 
-/// Conservative text prefilter for Python keywords (`del` / `global`): false positives only
-/// trigger the AST walk, whereas false negatives would skip a safety guard, so `follow` must
-/// include every valid byte that can immediately follow `kw` in Python syntax.
-fn contains_keyword(text: &str, kw: &str, follow: &[u8]) -> bool {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let bytes = text.as_bytes();
-    let mut rest = text;
-    let mut base = 0;
-    while let Some(rel) = rest.find(kw) {
-        let start = base + rel;
-        let end = start + kw.len();
-        let prev_ok = start == 0
-            || (bytes[start - 1] < 0x80
-                && !bytes[start - 1].is_ascii_alphanumeric()
-                && bytes[start - 1] != b'_');
-        let next_ok = bytes.get(end).is_some_and(|b| follow.contains(b));
-        if prev_ok && next_ok {
-            return true;
-        }
-        base = end;
-        rest = &text[base..];
-    }
-    false
-}
-
 fn type_params_contain(type_params: Option<&ruff_python_ast::TypeParams>, name: &str) -> bool {
     type_params.is_some_and(|params| {
         params
             .type_params
             .iter()
             .any(|tp| tp.name().as_str() == name)
-    })
-}
-
-fn delete_target_binds_name(expr: &Expr, name: &str) -> bool {
-    match expr {
-        Expr::Name(n) => n.id.as_str() == name,
-        Expr::Tuple(t) => t.elts.iter().any(|e| delete_target_binds_name(e, name)),
-        Expr::List(l) => l.elts.iter().any(|e| delete_target_binds_name(e, name)),
-        _ => false,
-    }
-}
-
-/// Walks statements within a single scope (descending into control-flow blocks, but not into
-/// nested `def`/`class` scopes) and returns `true` if `pred` matches any statement.
-fn scope_stmts_any(stmts: &[Stmt], pred: &impl Fn(&Stmt) -> bool) -> bool {
-    stmts.iter().any(|stmt| {
-        if pred(stmt) {
-            return true;
-        }
-        match stmt {
-            Stmt::If(s) => {
-                scope_stmts_any(&s.body, pred)
-                    || s.elif_else_clauses
-                        .iter()
-                        .any(|c| scope_stmts_any(&c.body, pred))
-            }
-            Stmt::For(s) => scope_stmts_any(&s.body, pred) || scope_stmts_any(&s.orelse, pred),
-            Stmt::While(s) => scope_stmts_any(&s.body, pred) || scope_stmts_any(&s.orelse, pred),
-            Stmt::With(s) => scope_stmts_any(&s.body, pred),
-            Stmt::Match(s) => s.cases.iter().any(|c| scope_stmts_any(&c.body, pred)),
-            Stmt::Try(s) => {
-                scope_stmts_any(&s.body, pred)
-                    || s.handlers.iter().any(|h| {
-                        let ruff_python_ast::ExceptHandler::ExceptHandler(eh) = h;
-                        scope_stmts_any(&eh.body, pred)
-                    })
-                    || scope_stmts_any(&s.orelse, pred)
-                    || scope_stmts_any(&s.finalbody, pred)
-            }
-            // Nested FunctionDef/ClassDef introduce their own scopes.
-            _ => false,
-        }
-    })
-}
-
-fn scope_has_destructured_delete(checker: &Checker<'_>, kind: &ScopeKind<'_>, name: &str) -> bool {
-    let (text, body) = match kind {
-        ScopeKind::Module => (checker.source(), checker.module_body()),
-        ScopeKind::Function(func) => (checker.slice(func), func.body.as_slice()),
-        ScopeKind::Class(cls) => (checker.slice(cls), cls.body.as_slice()),
-        _ => return false,
-    };
-    contains_keyword(text, "del", b" \t\x0c([\\")
-        && scope_stmts_any(body, &|stmt| {
-            matches!(
-                stmt,
-                Stmt::Delete(del)
-                    if del.targets.iter().any(|t| {
-                        !matches!(t, Expr::Name(_)) && delete_target_binds_name(t, name)
-                    })
-            )
-        })
-}
-
-fn unmangle_for_class<'a>(name: &'a str, cls_name: &str) -> Option<&'a str> {
-    let stripped = cls_name.trim_start_matches('_');
-    if stripped.is_empty() {
-        return None;
-    }
-    let rest = name.strip_prefix('_')?.strip_prefix(stripped)?;
-    (rest.starts_with("__") && !rest.ends_with("__")).then_some(rest)
-}
-
-fn has_global_declaration(checker: &Checker<'_>, name: &str) -> bool {
-    if !contains_keyword(checker.source(), "global", b" \t\x0c\\") {
-        return false;
-    }
-    let semantic = checker.semantic();
-    let maybe_mangled = name.starts_with('_') && !name.ends_with("__") && name[1..].contains("__");
-    semantic.scopes.iter_enumerated().any(|(sid, scope)| {
-        if scope
-            .get_all(name)
-            .any(|bid| matches!(semantic.binding(bid).kind, BindingKind::Global(_)))
-        {
-            return true;
-        }
-        if !maybe_mangled {
-            return false;
-        }
-        semantic
-            .scopes
-            .ancestor_ids(sid)
-            .find_map(|aid| match semantic.scopes[aid].kind {
-                ScopeKind::Class(cls) => Some(cls.name.as_str()),
-                _ => None,
-            })
-            .and_then(|cls_name| unmangle_for_class(name, cls_name))
-            .is_some_and(|unmangled| {
-                scope
-                    .get_all(unmangled)
-                    .any(|bid| matches!(semantic.binding(bid).kind, BindingKind::Global(_)))
-            })
-    }) || scope_stmts_any(checker.module_body(), &|stmt| {
-        matches!(
-            stmt,
-            Stmt::Global(g) if g.names.iter().any(|id| id.as_str() == name)
-        )
     })
 }
 
@@ -608,10 +535,9 @@ fn is_shadowed_by_unbound_binding(
             _ => false,
         };
         if shadows
-            && (scope
+            && scope
                 .get_all(name)
                 .any(|bid| semantic.binding(bid).is_unbound())
-                || scope_has_destructured_delete(checker, &scope.kind, name))
         {
             return true;
         }
@@ -619,235 +545,255 @@ fn is_shadowed_by_unbound_binding(
     false
 }
 
-fn find_alias_imported_range(
-    checker: &Checker<'_>,
-    binding: &ruff_python_semantic::Binding<'_>,
-) -> Option<TextRange> {
-    let stmt = binding.statement(checker.semantic())?;
-    let names = match stmt {
-        Stmt::Import(i) => &i.names,
-        Stmt::ImportFrom(i) => &i.names,
-        _ => return None,
-    };
-    let alias = names
-        .iter()
-        .find(|a| a.asname.as_ref().map(Ranged::range) == Some(binding.range()))?;
-    let suffix = TextRange::new(alias.name.end(), alias.end());
-    if checker.indexer().comment_ranges().intersects(suffix) {
-        return None;
-    }
-    Some(alias.name.range())
+/// File-wide evidence for renames. Raw token spellings are intentional: a normalized
+/// binding does not guarantee that all its source occurrences can be rewritten.
+pub(crate) struct TokenRenameIndex<'a> {
+    blocked: bool,
+    idents: FxHashMap<&'a str, (usize, Option<TextRange>)>,
+    soft_keywords: FxHashMap<&'a str, usize>,
+    strings: Vec<&'a str>,
 }
 
-/// Returns `(target_name, imported_name_range, is_numpy_rule)` if `head` is an alias binding that
-/// an enabled alias-rename rule (`numpy/numpy-import-alias` or `python/import-alias`) is eligible
-/// to rename before token-level conflict checks.
-fn alias_rename_target<'a>(
-    checker: &'a Checker<'_>,
-    id: ruff_python_semantic::BindingId,
-    module: &'a str,
-    alias: Option<&str>,
-    head: &str,
-) -> Option<(&'a str, Option<TextRange>, bool)> {
-    let semantic = checker.semantic();
-    let binding = semantic.binding(id);
-    if !binding.is_alias() {
-        return None;
-    }
-    let scope = &semantic.scopes[binding.scope];
-    if matches!(scope.kind, ScopeKind::Class(_))
-        || scope.get_all(head).count() != 1
-        || semantic.rebinding_scopes(id).is_some()
-        || semantic
+impl<'a> TokenRenameIndex<'a> {
+    pub(crate) fn build(checker: &Checker<'a>) -> Self {
+        let mut blocked = checker
+            .semantic()
             .scopes
             .iter()
-            .any(ruff_python_semantic::Scope::uses_star_imports)
-    {
-        return None;
-    }
-    if module == "numpy" && matches!(binding.kind, BindingKind::Import(_)) {
-        if !checker.is_rule_enabled(&crate::rules::numpy::numpy_import_alias::RULE)
-            || matches!(head, "np" | "xp")
-            || semantic.bindings.iter_enumerated().any(|(other, other_b)| {
-                other != id
-                    && other_b
-                        .as_any_import()
-                        .is_some_and(|i| i.qualified_name().segments() == ["numpy"])
-            })
-        {
-            return None;
+            .any(ruff_python_semantic::Scope::uses_star_imports);
+        let mut idents: FxHashMap<&'a str, (usize, Option<TextRange>)> = FxHashMap::default();
+        let mut soft_keywords = FxHashMap::default();
+        let mut strings = Vec::new();
+        for token in checker.tokens() {
+            match token.kind() {
+                kind if kind == TokenKind::Identifier || kind.is_soft_keyword() => {
+                    let slice = checker.slice(token);
+                    if kind.is_soft_keyword() {
+                        *soft_keywords.entry(slice).or_default() += 1;
+                    }
+                    let entry = idents.entry(slice).or_insert((0, Some(token.range())));
+                    entry.0 += 1;
+                    if entry.0 > 1 {
+                        entry.1 = None;
+                    }
+                }
+                TokenKind::String => strings.push(checker.slice(token)),
+                TokenKind::FStringStart | TokenKind::TStringStart => blocked = true,
+                _ => {}
+            }
         }
-        return Some(("np", None, true));
+        Self {
+            blocked,
+            idents,
+            soft_keywords,
+            strings,
+        }
     }
-    if !checker.is_rule_enabled(&crate::rules::python::import_alias::RULE)
-        || alias.is_some_and(|a| head == a)
-    {
-        return None;
-    }
-    let target = match &binding.kind {
-        BindingKind::Import(_) if !module.contains('.') => module,
-        BindingKind::FromImport(fi) => *fi.qualified_name().segments().last()?,
-        _ => return None,
-    };
-    if target == head || semantic.has_builtin_binding(target) {
-        return None;
-    }
-    let imported_range = find_alias_imported_range(checker, binding)?;
-    Some((target, Some(imported_range), false))
 }
 
-/// Checks token-level conflict rules shared by `python/import-alias`, `numpy/numpy-import-alias`,
-/// and `python/module-private-name`.
-fn rename_tokens_allow(
+pub(crate) fn rename_allowed(
     checker: &Checker<'_>,
-    binding: &ruff_python_semantic::Binding<'_>,
+    id: BindingId,
     old: &str,
-    target_name: &str,
-    imported_range: Option<TextRange>,
+    name: &str,
+    imported: Option<TextRange>,
     include_soft_keywords: bool,
 ) -> bool {
-    let semantic = checker.semantic();
-    if semantic.scopes[binding.scope].get(target_name).is_some() {
+    let sem = checker.semantic();
+    let binding = sem.binding(id);
+    let scope = &sem.scopes[binding.scope];
+    if scope.kind.is_class()
+        || scope.get_all(old).nth(1).is_some()
+        || sem.rebinding_scopes(id).is_some()
+        || !sem.is_available_in_scope(name, binding.scope)
+        || sem.has_builtin_binding_in_scope(name, binding.scope)
+    {
         return false;
     }
-    let mut uses = 0usize;
-    for token in checker.tokens() {
-        match token.kind() {
-            kind if kind == TokenKind::Identifier
-                || (include_soft_keywords && kind.is_soft_keyword()) =>
-            {
-                let slice = checker.slice(token);
-                if slice == target_name && Some(token.range()) != imported_range {
-                    return false;
-                }
-                if slice == old {
-                    uses += 1;
-                }
-            }
-            TokenKind::String if checker.slice(token).contains(old) => return false,
-            TokenKind::FStringStart | TokenKind::TStringStart => return false,
-            _ => {}
-        }
+    let index = checker.rename_index();
+    if index.blocked || index.strings.iter().any(|s| s.contains(old)) {
+        return false;
+    }
+    if let Some(&(count, single_range)) = index.idents.get(name)
+        && (count > 1 || single_range != imported)
+    {
+        return false;
+    }
+    // Ruff treats deleted names as available, but a del using a different Unicode
+    // spelling can still remove the renamed binding or shadow it at a reference.
+    let deleted = |scope_id| {
+        sem.scopes.ancestor_ids(scope_id).any(|sid| {
+            sem.scopes[sid]
+                .get_all(name)
+                .any(|bid| matches!(sem.binding(bid).kind, BindingKind::Deletion))
+        })
+    };
+    if deleted(binding.scope)
+        || binding
+            .references()
+            .any(|r| deleted(sem.reference(r).scope_id()))
+    {
+        return false;
+    }
+    // Python mangles `__name` (without trailing `__`) inside class lexical scopes.
+    let mangled = name.starts_with("__") && !name.ends_with("__");
+    if mangled
+        && binding.references().any(|r| {
+            sem.scopes
+                .ancestor_ids(sem.reference(r).scope_id())
+                .any(|sid| matches!(sem.scopes[sid].kind, ScopeKind::Class(_)))
+        })
+    {
+        return false;
+    }
+    let mut uses = index.idents.get(old).map_or(0, |&(count, _)| count);
+    if !include_soft_keywords {
+        uses -= index.soft_keywords.get(old).copied().unwrap_or_default();
     }
     uses == binding.references().count() + 1
 }
 
-fn alias_will_be_renamed_binding(
-    checker: &Checker<'_>,
-    id: ruff_python_semantic::BindingId,
-    module: &str,
-    alias: Option<&str>,
-    head: &str,
-) -> bool {
-    let Some((target_name, imported_range, is_numpy_rule)) =
-        alias_rename_target(checker, id, module, alias, head)
-    else {
-        return false;
-    };
-    let binding = checker.semantic().binding(id);
-    rename_tokens_allow(
-        checker,
-        binding,
-        head,
-        target_name,
-        imported_range,
-        !is_numpy_rule,
-    )
+/// The same eligible bindings drive both rename edits and import isolation. Compute them
+/// once, since a fix may rely on a later alias in the same scope.
+#[derive(Default)]
+pub(crate) struct AliasRenames<'a> {
+    bindings: FxHashSet<BindingId>,
+    introduced: FxHashSet<(ScopeId, &'a str)>,
+    numpy_scope: Option<ScopeId>,
 }
 
-fn alias_will_be_renamed(checker: &Checker<'_>, module: &str, alias: &str, head: &str) -> bool {
-    let Some(id) = checker.semantic().lookup_symbol(head).binding_id() else {
-        return false;
-    };
-    alias_will_be_renamed_binding(checker, id, module, Some(alias), head)
-}
-
-/// Returns `true` when an enabled rename rule (`python/import-alias`, `numpy/numpy-import-alias`,
-/// or `python/module-private-name`) can introduce `bound_name` in a visible scope during the
-/// same fix pass, shadowing or overwriting a newly inserted module-level import.
-fn shadowed_by_concurrent_rename(checker: &Checker<'_>, bound_name: &str) -> bool {
-    let import_alias_on = checker.is_rule_enabled(&crate::rules::python::import_alias::RULE);
-    let numpy_alias_on = bound_name == "np"
-        && checker.is_rule_enabled(&crate::rules::numpy::numpy_import_alias::RULE);
-    let private_name_on = checker.is_rule_enabled(&crate::rules::python::module_private_name::RULE);
-    if !import_alias_on && !numpy_alias_on && !private_name_on {
-        return false;
-    }
-    let semantic = checker.semantic();
-    for sid in semantic.scopes.ancestor_ids(semantic.scope_id) {
-        let scope = &semantic.scopes[sid];
-        if !matches!(scope.kind, ScopeKind::Function(_) | ScopeKind::Module) {
-            continue;
+impl<'a> AliasRenames<'a> {
+    pub(crate) fn build(checker: &Checker<'a>) -> Self {
+        let mut renames = Self::default();
+        let python = checker.is_rule_enabled(&import_alias::RULE);
+        let numpy = checker.is_rule_enabled(&numpy_import_alias::RULE);
+        if !python && !numpy {
+            return renames;
         }
-        let is_module = matches!(scope.kind, ScopeKind::Module);
-        let introduces_name = scope.bindings().any(|(alias_name, bid)| {
-            let binding = semantic.binding(bid);
-            if is_module
-                && private_name_on
-                && alias_name.strip_prefix('_') == Some(bound_name)
-                && matches!(
-                    binding.kind,
-                    BindingKind::FunctionDefinition(_)
-                        | BindingKind::ClassDefinition(_)
-                        | BindingKind::Assignment
-                        | BindingKind::Annotation
-                )
-                && rename_tokens_allow(checker, binding, alias_name, bound_name, None, true)
-            {
-                return true;
-            }
+        let sem = checker.semantic();
+        let unique_numpy = numpy
+            && sem
+                .bindings
+                .iter()
+                .filter(|binding| {
+                    binding
+                        .as_any_import()
+                        .is_some_and(|import| import.qualified_name().segments() == ["numpy"])
+                })
+                .nth(1)
+                .is_none();
+        for (id, binding) in sem.bindings.iter_enumerated() {
             if !binding.is_alias() {
-                return false;
+                continue;
             }
-            match &binding.kind {
-                BindingKind::FromImport(fi) => {
-                    import_alias_on
-                        && fi.qualified_name().segments().last() == Some(&bound_name)
-                        && alias_will_be_renamed_binding(checker, bid, "", None, alias_name)
+            let Some((names, from)) = binding.statement(sem).and_then(import_alias::aliases) else {
+                continue;
+            };
+            let Some(alias) = names.get(names.partition_point(|a| a.end() < binding.end())) else {
+                continue;
+            };
+            let Some(old) = &alias.asname else { continue };
+            let name = alias.name.as_str();
+            let head = old.as_str();
+            if from.is_none() && name == "numpy" {
+                if unique_numpy
+                    && !matches!(head, "np" | "xp")
+                    && rename_allowed(checker, id, head, "np", None, false)
+                {
+                    renames.numpy_scope = Some(binding.scope);
+                    renames.bindings.insert(id);
                 }
-                BindingKind::Import(im) => {
-                    let segs = im.qualified_name().segments();
-                    // At module scope, renaming `import numpy as onp` -> `import numpy as np`
-                    // binds the same `numpy` module; only function-local renames shadow it.
-                    let matches_numpy = !is_module
-                        && numpy_alias_on
-                        && segs == ["numpy"]
-                        && !matches!(alias_name, "np" | "xp")
-                        && alias_will_be_renamed_binding(checker, bid, "numpy", None, alias_name);
-                    let matches_import = import_alias_on
-                        && segs == [bound_name]
-                        && alias_will_be_renamed_binding(
-                            checker, bid, bound_name, None, alias_name,
-                        );
-                    matches_numpy || matches_import
-                }
-                _ => false,
+            } else if python
+                && head != name
+                && !name.contains('.')
+                && !import_alias::is_conventional(from, name, head)
+                && !checker
+                    .indexer()
+                    .comment_ranges()
+                    .intersects(TextRange::new(alias.name.end(), alias.end()))
+                && rename_allowed(checker, id, head, name, Some(alias.name.range()), true)
+            {
+                renames.introduced.insert((binding.scope, name));
+                renames.bindings.insert(id);
             }
-        });
-        if introduces_name {
-            return true;
         }
+        renames
     }
-    false
+
+    pub(crate) fn edits(
+        &self,
+        checker: &Checker<'_>,
+        old: &ruff_python_ast::Identifier,
+        name: &str,
+    ) -> Option<Vec<Edit>> {
+        let sem = checker.semantic();
+        let id = sem.current_scope().get(old.as_str())?;
+        let binding = sem.binding(id);
+        if binding.range() != old.range() || !self.bindings.contains(&id) {
+            return None;
+        }
+        Some(
+            binding
+                .references()
+                .map(|r| Edit::range_replacement(name.to_owned(), sem.reference(r).range()))
+                .collect(),
+        )
+    }
+
+    fn reuses_alias(&self, checker: &Checker<'_>, head: &str) -> bool {
+        checker
+            .semantic()
+            .lookup_symbol(head)
+            .binding_id()
+            .is_some_and(|id| self.bindings.contains(&id))
+    }
 }
 
 fn insert_if_safe(
     checker: &Checker<'_>,
+    module: &str,
     bound_name: &str,
     offset: TextSize,
     exec_scope: ScopeId,
     build_edit: impl FnOnce() -> Option<Edit>,
-) -> Option<Edit> {
+) -> Option<ImportEdit> {
     let semantic = checker.semantic();
     if !semantic.is_available(bound_name)
         || has_class_scope_name_collision(semantic, bound_name)
         || is_shadowed_by_unbound_binding(checker, bound_name, offset, exec_scope, None)
-        || has_global_declaration(checker, bound_name)
-        || shadowed_by_concurrent_rename(checker, bound_name)
+        || checker.externally_rebound(ScopeId::global(), bound_name)
     {
         return None;
     }
-    build_edit().filter(|edit| edit.start() <= offset)
+    let renames = checker.alias_renames();
+    let mut isolation = IsolationLevel::NonOverlapping;
+    for scope in semantic.scopes.ancestor_ids(semantic.scope_id) {
+        if renames.introduced.contains(&(scope, bound_name)) {
+            isolation = IsolationLevel::Group(IMPORT_ALIAS_ISOLATION_GROUP);
+        }
+        if bound_name == "np" && renames.numpy_scope == Some(scope) {
+            // A later function-local rename makes earlier uses unbound. At module
+            // scope, isolate the insertion so safe-only fixes can still proceed.
+            if !scope.is_global() || module != "numpy" {
+                return None;
+            }
+            isolation = IsolationLevel::Group(IMPORT_ALIAS_ISOLATION_GROUP);
+        }
+    }
+    let edit = build_edit().filter(|edit| edit.start() <= offset)?;
+    // Isolate only a rename actually offered by the module rule. Safe-only runs
+    // and suppressed private names can still use the import.
+    if let Some(&range) = checker.module_private_renames.get(bound_name) {
+        checker
+            .isolated_edits
+            .borrow_mut()
+            .insert(Edit::range_replacement(bound_name.to_owned(), range));
+        isolation = IsolationLevel::Group(IMPORT_ALIAS_ISOLATION_GROUP);
+    }
+    Some(ImportEdit {
+        edit: Some(edit),
+        isolation,
+    })
 }
 
 fn has_live_star_import(checker: &Checker<'_>) -> bool {
@@ -857,7 +803,11 @@ fn has_live_star_import(checker: &Checker<'_>) -> bool {
     })
 }
 
-fn is_unconditional_in_scope(checker: &Checker<'_>, scope: ScopeId, stmt: &Stmt) -> bool {
+pub(crate) fn is_unconditional_in_scope(
+    checker: &Checker<'_>,
+    scope: ScopeId,
+    stmt: &Stmt,
+) -> bool {
     let body = match &checker.semantic().scopes[scope].kind {
         ScopeKind::Module => checker.module_body(),
         ScopeKind::Function(f) => &f.body,
@@ -894,7 +844,11 @@ fn has_mangled_nonlocal_hazard(checker: &Checker<'_>, scope: ScopeId, name: &str
     name.starts_with('_')
         && !name.ends_with("__")
         && name[1..].contains("__")
-        && contains_keyword(checker.slice(func), "nonlocal", b" \t\x0c\\")
+        && checker
+            .tokens()
+            .in_range(func.range())
+            .iter()
+            .any(|token| token.kind() == TokenKind::Nonlocal)
 }
 
 fn is_valid_import_binding(
@@ -914,8 +868,7 @@ fn is_valid_import_binding(
     };
     let scope = semantic.binding(id).scope;
     if is_shadowed_by_unbound_binding(checker, name, offset, exec_scope, Some(scope))
-        || scope_has_destructured_delete(checker, &semantic.scopes[scope].kind, name)
-        || (scope.is_global() && has_global_declaration(checker, name))
+        || (scope.is_global() && checker.externally_rebound(scope, name))
         || has_mangled_nonlocal_hazard(checker, scope, name)
     {
         return false;
@@ -1334,7 +1287,12 @@ def f(flag=False):
         assert_eq!(diags_del_reuse.len(), 1);
         assert!(diags_del_reuse[0].fix.is_none());
 
-        // Leading UTF-8 BOM before `global` or `del` must not defeat keyword prefiltering.
+        let nested = "import scipy\nimport numpy as np\ndef f(flag):\n    if flag: del [x, (np, y)]\n    return scipy.array([1])\n";
+        let diags = check_single_rule(nested, "scipy/removed-in-scipy");
+        assert_eq!(diags.len(), 1);
+        assert!(diags[0].fix.is_none());
+
+        // Leading UTF-8 BOM must not affect declaration and deletion guards.
         let bom_global = "\u{feff}global np\nimport scipy\nx = scipy.array([1])\n";
         let diags_bom_global = check_single_rule(bom_global, "scipy/removed-in-scipy");
         assert_eq!(diags_bom_global.len(), 1);
@@ -1344,18 +1302,6 @@ def f(flag=False):
         let diags_bom_del = check_single_rule(bom_del, "scipy/removed-in-scipy");
         assert_eq!(diags_bom_del.len(), 1);
         assert!(diags_bom_del[0].fix.is_none());
-
-        assert!(!contains_keyword(
-            "model = timedelta(1)",
-            "del",
-            b" \t\x0c([\\"
-        ));
-        assert!(contains_keyword("del(np, x)", "del", b" \t\x0c([\\"));
-        assert!(contains_keyword(
-            "\u{feff}global\\\nnp",
-            "global",
-            b" \t\x0c\\"
-        ));
     }
 
     #[test]
@@ -1842,6 +1788,136 @@ chart = plt.scatter(df[\"a\"], df[\"b\"])
             assert!(!after1.contains(forbidden_p1), "{after1}");
             let (after2, _) = apply_fixes(&after1, &check_rules(&after1, rules), unsafe_fixes);
             assert!(after2.contains(expected_p2), "{after2}");
+        }
+    }
+
+    #[test]
+    fn concurrent_renames_respect_filtering_and_use_one_namespace() {
+        use crate::registry::{RuleSet, Severity};
+        use crate::{CheckOptions, FixOutput, check_source_with_options};
+        use std::path::Path;
+
+        for (src, selectors, expected) in [
+            (
+                "import scipy\nimport numpy as onp\nx = scipy.array([1])\ny = onp.arange(3)\n",
+                ["scipy/removed-in-scipy", "numpy/numpy-import-alias"],
+                "import scipy\nimport numpy as np\nx = np.array([1])\ny = np.arange(3)\n",
+            ),
+            (
+                "import ｎumpy as numpy\nimport math\nx = map(math.sqrt, values)\n",
+                ["numpy/per-value-comprehension", "numpy/numpy-import-alias"],
+                "import ｎumpy as np\nimport math\nx = np.sqrt(np.asarray(values))\n",
+            ),
+            (
+                "import pandas as p\nimport numpy as np\nx = np.arange(10) == np.nan\n",
+                ["pandas/compare-to-missing", "python/import-alias"],
+                "import pandas as p\nimport numpy as np\nx = p.isna(np.arange(10))\n",
+            ),
+            (
+                "import numpy as np\nx = np.arange(10) == np.nan\nimport pandas as p\n",
+                ["pandas/compare-to-missing", "python/import-alias"],
+                "import numpy as np\nimport pandas as pd\nx = pd.isna(np.arange(10))\nimport pandas as p\n",
+            ),
+        ] {
+            let options = CheckOptions {
+                rule_set: RuleSet::from_selectors(&selectors.map(str::to_owned), &[])
+                    .expect("valid rules"),
+                min_severity: Severity::Warning,
+                fix_output: FixOutput::Diff,
+                unsafe_fixes: true,
+                ..CheckOptions::default()
+            };
+            let result = check_source_with_options(src, Path::new("example.py"), &options);
+            assert_eq!(result.diff.expect("expected a fix").fixed, expected);
+        }
+    }
+
+    #[test]
+    fn safe_numpy_insertion_survives_an_unsafe_alias_rename() {
+        use crate::config::Config;
+        use crate::{CheckOptions, FixOutput, check_source_with_options};
+        use std::path::Path;
+
+        let src = "import numpy as onp\nfrom sklearn.linear_model import LogisticRegression\nm = LogisticRegression(penalty=None)\n";
+        let mut options = CheckOptions {
+            config: Config::parse_xpx_toml(
+                "[library-versions]\nscikit-learn = '>=1.8'",
+                Path::new("."),
+                None,
+            )
+            .expect("valid version floor"),
+            rule_set: crate::registry::RuleSet::from_selectors(
+                &["sklearn".to_owned(), "numpy/numpy-import-alias".to_owned()],
+                &[],
+            )
+            .expect("valid selectors"),
+            fix_output: FixOutput::Diff,
+            ..CheckOptions::default()
+        };
+        for unsafe_fixes in [false, true] {
+            options.unsafe_fixes = unsafe_fixes;
+            let result = check_source_with_options(src, Path::new("example.py"), &options);
+            let fixed = result.diff.expect("expected a fix").fixed;
+            assert_eq!(fixed.matches("import numpy as np").count(), 1, "{fixed}");
+            assert!(fixed.contains("LogisticRegression(C=np.inf)"), "{fixed}");
+            assert_eq!(fixed.contains("import numpy as onp"), !unsafe_fixes);
+        }
+    }
+
+    #[test]
+    fn apply_condition_requires_a_live_numpy_import() {
+        for src in [
+            "import pandas as p\ndef f(df):\n    y = df['x'].map(lambda v: 1 if v > 0 else 0)\n    import numpy as np\n    return y\n",
+            "import pandas as p\nif flag: from numpy import where as w\ny = df['x'].map(lambda v: 1 if v > 0 else 0)\n",
+        ] {
+            let diags = check_rules(src, &["pandas/apply-condition", "python/import-alias"]);
+            let finding = diags
+                .iter()
+                .find(|d| d.rule.id == "pandas/apply-condition")
+                .expect("expected a finding");
+            assert!(finding.fix.is_none(), "{src}");
+        }
+    }
+
+    #[test]
+    fn alias_renames_respect_normalized_deletions() {
+        for src in [
+            "def f(ｍath, x):\n    import math as m\n    del (ｍath, x)\n    return m.sqrt(1)\n",
+            "def f(ｎp, x):\n    import numpy as onp\n    del [x, [ｎp]]\n    return onp.pi\n",
+            "import math as m\ndef f(ｍath, x):\n    del (ｍath, x)\n    return m.sqrt(1)\n",
+        ] {
+            let diags = check_rules(src, &["python/import-alias", "numpy/numpy-import-alias"]);
+            assert_eq!(diags.len(), 1, "{src}");
+            assert!(diags[0].fix.is_none(), "{src}");
+        }
+    }
+
+    #[test]
+    fn annotation_only_local_does_not_leave_a_stale_numpy_alias() {
+        let src = "import pandas as pd\nimport math\ndef f(df):\n    ｎp: int\n    import numpy as num\n    return df['x'].map(math.sqrt)\n";
+        let diags = check_rules(
+            src,
+            &["pandas/apply-math-function", "numpy/numpy-import-alias"],
+        );
+        let (fixed, _) = crate::diagnostic::apply_fixes(src, &diags, true);
+        assert_eq!(fixed, src.replace("as num", "as np"));
+    }
+
+    #[test]
+    fn safe_imports_survive_ineligible_or_unsafe_private_renames() {
+        for statement in [
+            "if cond: _np = 1",
+            "_np, b = 1, 2",
+            "_np = TypeVar('T')",
+            "_np = b = 1",
+        ] {
+            let src = format!("import scipy\n{statement}\nx = scipy.array([1])\n");
+            let diags = check_rules(
+                &src,
+                &["scipy/removed-in-scipy", "python/module-private-name"],
+            );
+            let (fixed, _) = crate::diagnostic::apply_fixes(&src, &diags, false);
+            assert!(fixed.contains("x = np.array([1])"), "{fixed}");
         }
     }
 

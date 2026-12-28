@@ -4,8 +4,8 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    Rewrite, ValueCallback, ValueLambda, column_expression, module_member, receiver_source,
-    report_rewrite,
+    Rewrite, ValueCallback, ValueLambda, column_expression, isolated_module_member,
+    receiver_source, report_rewrite,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -177,11 +177,12 @@ fn seconds_since_epoch<'a>(
     lambda: ValueLambda<'a>,
     column: &str,
 ) -> Option<Rewrite> {
-    let (timestamp, import) = module_member(checker, "pandas", "pd", "Timestamp")?;
-    let (timedelta, timedelta_import) = module_member(checker, "pandas", "pd", "Timedelta")?;
+    let (timestamp, import) = isolated_module_member(checker, "pandas", "pd", "Timestamp")?;
+    let (timedelta, timedelta_import) =
+        isolated_module_member(checker, "pandas", "pd", "Timedelta")?;
     let text = format!("({column} - {timestamp}(\"1970-01-01\")) / {timedelta}(\"1s\")");
     Some(Rewrite {
         text: column_expression(checker, site.call, lambda.body, text),
-        import: import.or(timedelta_import),
+        import: import.combine(timedelta_import),
     })
 }

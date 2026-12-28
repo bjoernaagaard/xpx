@@ -2,8 +2,8 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    Rewrite, ValueCallback, is_numpy_value_function, module_member, qualified_in, receiver_source,
-    report_rewrite,
+    Rewrite, ValueCallback, is_numpy_value_function, isolated_module_member, qualified_in,
+    receiver_source, report_rewrite,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -62,9 +62,11 @@ pub fn check<'a>(checker: &mut Checker<'a>, site: &ValueCallback<'a>) {
             "This calls math.{name} once per value. Write np.{name}({column}) on the whole column."
         );
         let rewrite =
-            module_member(checker, "numpy", "np", name).map(|(function, import)| Rewrite {
-                text: format!("{function}({column})"),
-                import,
+            isolated_module_member(checker, "numpy", "np", name).map(|(function, import)| {
+                Rewrite {
+                    text: format!("{function}({column})"),
+                    import,
+                }
             });
         report_rewrite(checker, &RULE, site.call, message, rewrite);
     }

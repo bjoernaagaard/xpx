@@ -70,7 +70,7 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::edits::{
-    ImportTarget, has_only_dead_star_imports, has_valid_import_binding, resolve_or_import,
+    ImportEdit, ImportTarget, has_only_dead_star_imports, has_valid_import_binding, resolve_import,
 };
 use crate::registry::{FixSafety, RuleMeta};
 
@@ -663,13 +663,24 @@ fn numpy_fix(
     prefix: &str,
     suffix: &str,
 ) -> Option<ruff_diagnostics::Fix> {
+    numpy_replacement(checker, range, namespace, |np| {
+        format!("{prefix}{np}.{suffix}")
+    })
+}
+
+fn numpy_replacement(
+    checker: &Checker<'_>,
+    range: ruff_text_size::TextRange,
+    namespace: Option<&str>,
+    replacement: impl FnOnce(&str) -> String,
+) -> Option<ruff_diagnostics::Fix> {
     use ruff_diagnostics::{Edit, Fix};
     if has_comment(checker, range) {
         return None;
     }
     let (np, import) = if let Some(np) = namespace {
-        (Cow::Borrowed(np), None)
-    } else if let Some(resolved) = resolve_or_import(
+        (Cow::Borrowed(np), ImportEdit::default())
+    } else if let Some(resolved) = resolve_import(
         checker,
         ImportTarget::Module {
             module: "numpy",
@@ -682,19 +693,22 @@ fn numpy_fix(
         // Under a dead `if False: from ... import *`, allow reusing an existing NumPy import
         // (matching `samples/numpy/newer-api.py`) without inserting new imports.
         if has_valid_import_binding(checker, "np", &["numpy"], range.start()) {
-            (Cow::Borrowed("np"), None)
+            (Cow::Borrowed("np"), ImportEdit::default())
         } else if has_valid_import_binding(checker, "numpy", &["numpy"], range.start()) {
-            (Cow::Borrowed("numpy"), None)
+            (Cow::Borrowed("numpy"), ImportEdit::default())
         } else {
             return None;
         }
     } else {
         return None;
     };
-    Some(Fix::unsafe_edits(
-        Edit::range_replacement(format!("{prefix}{np}.{suffix}"), range),
-        import,
-    ))
+    Some(
+        Fix::unsafe_edits(
+            Edit::range_replacement(replacement(&np), range),
+            import.edit,
+        )
+        .isolate(import.isolation),
+    )
 }
 
 fn unsafe_replacement(

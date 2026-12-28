@@ -5,7 +5,7 @@ use ruff_text_size::{Ranged, TextRange};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{has_comment, method_call, module_member, qualified_in, value_range};
+use super::{has_comment, isolated_module_member, method_call, qualified_in, value_range};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/epoch-from-int-cast",
@@ -55,22 +55,26 @@ pub fn check<'a>(checker: &mut Checker<'a>, binary: &'a ExprBinOp) {
     let fix = (!is_duration)
         .then(|| {
             let (timestamp, timestamp_import) =
-                module_member(checker, "pandas", "pd", "Timestamp")?;
+                isolated_module_member(checker, "pandas", "pd", "Timestamp")?;
             let (timedelta, timedelta_import) =
-                module_member(checker, "pandas", "pd", "Timedelta")?;
+                isolated_module_member(checker, "pandas", "pd", "Timedelta")?;
             let rest = TextRange::new(dates.end(), binary.left.end());
             if has_comment(checker, rest) || has_comment(checker, binary.right.range()) {
                 return None;
             }
-            Some(Fix::unsafe_edits(
-                Edit::range_replacement(epoch(&timestamp), binary.left.range()),
-                [Edit::range_replacement(
-                    format!("{timedelta}(\"{unit}\")"),
-                    binary.right.range(),
-                )]
-                .into_iter()
-                .chain(timestamp_import.or(timedelta_import)),
-            ))
+            let import = timestamp_import.combine(timedelta_import);
+            Some(
+                Fix::unsafe_edits(
+                    Edit::range_replacement(epoch(&timestamp), binary.left.range()),
+                    [Edit::range_replacement(
+                        format!("{timedelta}(\"{unit}\")"),
+                        binary.right.range(),
+                    )]
+                    .into_iter()
+                    .chain(import.edit),
+                )
+                .isolate(import.isolation),
+            )
         })
         .flatten();
     checker.report_full(&RULE, RULE.severity, binary.range(), message, fix);

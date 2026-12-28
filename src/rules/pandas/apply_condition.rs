@@ -1,12 +1,14 @@
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Expr, ExprCall, ExprIf};
+use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::{ImportEdit, has_valid_import_binding};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
     Rewrite, ValueCallback, ValueLambda, can_write_receiver, is_elementwise, is_value_comparison,
-    module_member, receiver_source, report_rewrite, substitute,
+    isolated_module_member, receiver_source, report_rewrite, substitute,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -122,7 +124,15 @@ fn rewrite_condition<'a>(
         .semantic()
         .resolve_qualified_import_name("numpy", "where")?
         .into_name();
-    let (series, import) = module_member(checker, "pandas", "pd", "Series")?;
+    let (head, expected): (_, &[&str]) = match np_where.strip_suffix(".where") {
+        Some(head) => (head, &["numpy"]),
+        None => (np_where.as_str(), &["numpy", "where"]),
+    };
+    if !has_valid_import_binding(checker, head, expected, site.call.start()) {
+        return None;
+    }
+    let (series, import) = isolated_module_member(checker, "pandas", "pd", "Series")?;
+    let import = import.combine(ImportEdit::reuse(checker, head));
     let column = receiver_source(checker, site.call);
     let (test, uses) = substitute(checker, &condition.test, |expr| {
         lambda.is_parameter(expr).then(|| column.to_string())

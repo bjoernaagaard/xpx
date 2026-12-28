@@ -8,8 +8,8 @@ use crate::edits::is_scalar_literal;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    binds_or_suspends, has_comment, is_name, is_value_comparison, mentions_name, module_member,
-    qualified_in, range_in_parent, single_index, single_parameter, substitute,
+    binds_or_suspends, has_comment, is_name, is_value_comparison, isolated_module_member,
+    mentions_name, qualified_in, range_in_parent, single_index, single_parameter, substitute,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -67,7 +67,7 @@ fn check_value<'a>(checker: &mut Checker<'a>, value: &'a Expr, proven_receiver: 
     if !mentions_name(&lambda.body, frame) || !is_expression_of_columns(&lambda.body, frame) {
         return;
     }
-    let col = module_member(checker, "pandas", "pd", "col");
+    let col = isolated_module_member(checker, "pandas", "pd", "col");
     let function = col.as_ref().map_or("pd.col", |(function, _)| function);
     let text = on_columns(checker, lambda, frame, function);
     let message = format!(
@@ -84,9 +84,10 @@ fn check_value<'a>(checker: &mut Checker<'a>, value: &'a Expr, proven_receiver: 
         .map(|(_, import)| {
             let edit = Edit::range_replacement(text, lambda.range());
             match min_pandas {
-                Some(floor) => checker.version_gated_edits("pandas", floor, edit, import),
-                None => Fix::unsafe_edits(edit, import),
+                Some(floor) => checker.version_gated_edits("pandas", floor, edit, import.edit),
+                None => Fix::unsafe_edits(edit, import.edit),
             }
+            .isolate(import.isolation)
         });
     checker.report_full(&RULE, RULE.severity, lambda.range(), message, fix);
 }

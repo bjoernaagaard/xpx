@@ -4,7 +4,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    Rewrite, ValueCallback, ValueLambda, module_member, qualified_in, receiver_source,
+    Rewrite, ValueCallback, ValueLambda, isolated_module_member, qualified_in, receiver_source,
     report_rewrite,
 };
 
@@ -120,8 +120,10 @@ fn parsed_with_options<'a>(
 }
 
 fn to_datetime(checker: &Checker<'_>, column: &str, options: &str) -> Option<Rewrite> {
-    module_member(checker, "pandas", "pd", "to_datetime").map(|(function, import)| Rewrite {
-        text: format!("{function}({column}{options})"),
-        import,
+    isolated_module_member(checker, "pandas", "pd", "to_datetime").map(|(function, import)| {
+        Rewrite {
+            text: format!("{function}({column}{options})"),
+            import,
+        }
     })
 }

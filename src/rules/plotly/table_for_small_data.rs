@@ -6,6 +6,7 @@ use ruff_text_size::Ranged;
 use super::{PlotlyCall, has_unpacked_keywords, is_number, is_string, plotly_call, plotly_path};
 use crate::checker::Checker;
 use crate::edits::ensure_import;
+use crate::edits::is_unconditional_in_scope;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -202,26 +203,6 @@ fn table_fix(
         call.start(),
         Edit::range_replacement(format!("go.Figure(go.{table})"), call.range()),
     )
-}
-
-fn is_unconditional_in_scope(
-    checker: &Checker<'_>,
-    scope: ruff_python_semantic::ScopeId,
-    stmt: &ruff_python_ast::Stmt,
-) -> bool {
-    match &checker.semantic().scopes[scope].kind {
-        ruff_python_semantic::ScopeKind::Module => checker
-            .module_body()
-            .iter()
-            .any(|s| s.range() == stmt.range()),
-        ruff_python_semantic::ScopeKind::Function(f) => {
-            f.body.iter().any(|s| s.range() == stmt.range())
-        }
-        ruff_python_semantic::ScopeKind::Class(c) => {
-            c.body.iter().any(|s| s.range() == stmt.range())
-        }
-        _ => false,
-    }
 }
 
 /// Fix the call with `figure`, and import `plotly.graph_objects` as `go` if no name `go` is bound.

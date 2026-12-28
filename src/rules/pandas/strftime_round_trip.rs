@@ -7,7 +7,7 @@ use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
     Rewrite, chain_edit, formatted_dates, has_bare_line_break, is_column, is_pandas_function,
-    module_member, range_in_parent, report_rewrite, value_range,
+    isolated_module_member, range_in_parent, report_rewrite, value_range,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -80,14 +80,17 @@ pub fn check_compare<'a>(checker: &mut Checker<'a>, compare: &'a ExprCompare) {
     let fix = (!is_column(day) && formatted_dates(day).is_none())
         .then(|| {
             let normalize = chain_edit(checker, strftime, text.end(), "normalize()".to_string())?;
-            let (timestamp, import) = module_member(checker, "pandas", "pd", "Timestamp")?;
-            Some(Fix::unsafe_edits(
-                normalize,
-                import.into_iter().chain([
-                    Edit::insertion(format!("{timestamp}("), day_range.start()),
-                    Edit::insertion(")".to_string(), day_range.end()),
-                ]),
-            ))
+            let (timestamp, import) = isolated_module_member(checker, "pandas", "pd", "Timestamp")?;
+            Some(
+                Fix::unsafe_edits(
+                    normalize,
+                    import.edit.into_iter().chain([
+                        Edit::insertion(format!("{timestamp}("), day_range.start()),
+                        Edit::insertion(")".to_string(), day_range.end()),
+                    ]),
+                )
+                .isolate(import.isolation),
+            )
         })
         .flatten();
     checker.report_full(&RULE, RULE.severity, compare.range(), message, fix);

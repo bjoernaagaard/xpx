@@ -6,7 +6,7 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{has_comment, is_repeatable_receiver, module_member, single_index};
+use super::{has_comment, is_repeatable_receiver, isolated_module_member, single_index};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/date-part-key",
@@ -71,9 +71,12 @@ fn monthly_grouper(
     if has_comment(checker, keys.range()) {
         return None;
     }
-    let (grouper, import) = module_member(checker, "pandas", "pd", "Grouper")?;
-    Some(Fix::unsafe_edits(
-        Edit::range_replacement(format!("{grouper}({key}freq=\"MS\")"), keys.range()),
-        import,
-    ))
+    let (grouper, import) = isolated_module_member(checker, "pandas", "pd", "Grouper")?;
+    Some(
+        Fix::unsafe_edits(
+            Edit::range_replacement(format!("{grouper}({key}freq=\"MS\")"), keys.range()),
+            import.edit,
+        )
+        .isolate(import.isolation),
+    )
 }

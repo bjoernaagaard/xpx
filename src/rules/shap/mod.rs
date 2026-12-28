@@ -13,10 +13,11 @@ use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::token::parenthesized_range;
 use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt};
-use ruff_python_semantic::{BindingKind, Imported, Scope, ScopeId, ScopeKind};
+use ruff_python_semantic::{BindingKind, Imported, Scope, ScopeKind};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::is_unconditional_in_scope;
 use crate::edits::{ensure_import, remove_keyword_argument};
 use crate::registry::{FixSafety, RuleMeta};
 
@@ -202,18 +203,6 @@ fn mentions_masker(checker: &Checker<'_>, expr: &Expr) -> bool {
                     .resolve_qualified_name(part)
                     .is_some_and(|name| matches!(name.segments(), ["shap", "maskers", _, ..])))
     })
-}
-
-fn is_unconditional_in_scope(checker: &Checker<'_>, scope: ScopeId, stmt: &Stmt) -> bool {
-    match &checker.semantic().scopes[scope].kind {
-        ScopeKind::Module => checker
-            .module_body()
-            .iter()
-            .any(|s| s.range() == stmt.range()),
-        ScopeKind::Function(f) => f.body.iter().any(|s| s.range() == stmt.range()),
-        ScopeKind::Class(c) => c.body.iter().any(|s| s.range() == stmt.range()),
-        _ => false,
-    }
 }
 
 /// Name the `shap` module at `call`, with the edit that imports it if the file does not.

@@ -22,7 +22,6 @@ pub fn check(checker: &mut Checker<'_>) {
     if body.iter().any(super::imports_hamilton) {
         return;
     }
-    let mut candidates = Vec::new();
     for stmt in body {
         let (name, range, decorators) = match stmt {
             Stmt::FunctionDef(f) => (f.name.as_str(), f.name.range(), f.decorator_list.as_slice()),
@@ -53,22 +52,17 @@ pub fn check(checker: &mut Checker<'_>) {
         else {
             continue;
         };
-        candidates.push((name, range, public, stmt.range(), decorators));
-    }
-    if candidates.is_empty() {
-        return;
-    }
-    let index = super::TokenRenameIndex::build(checker);
-    for (name, range, public, stmt_range, decorators) in candidates {
         let fix = if lex(public, Mode::Expression).next_token() == TokenKind::Identifier {
-            super::rename_references_with_index(checker, name, range, public, None, Some(&index))
-                .map(|refs| {
-                    Fix::unsafe_edits(Edit::range_replacement(public.to_owned(), range), refs)
-                })
+            super::rename_references(checker, name, range, public).map(|refs| {
+                Fix::unsafe_edits(Edit::range_replacement(public.to_owned(), range), refs)
+            })
         } else {
             None
         };
-        let span = super::definition_range(checker, stmt_range, decorators, range.start());
+        if fix.is_some() {
+            checker.module_private_renames.insert(public, range);
+        }
+        let span = super::definition_range(checker, stmt.range(), decorators, range.start());
         checker.report_full(
             &RULE,
             RULE.severity,

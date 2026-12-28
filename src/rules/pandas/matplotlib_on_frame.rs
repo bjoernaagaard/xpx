@@ -7,7 +7,9 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{has_comment, lists_every_argument, module_member, qualified_in, single_index};
+use super::{
+    has_comment, isolated_module_member, lists_every_argument, qualified_in, single_index,
+};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/matplotlib-on-frame",
@@ -32,14 +34,18 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         .options
         .filter(|_| !has_comment(checker, call.range()))
         .and_then(|options| {
-            let (function, import) = module_member(checker, "plotly.express", "px", chart.kind)?;
-            Some(Fix::unsafe_edits(
-                Edit::range_replacement(
-                    format!("{function}({}{options})", chart.frame),
-                    call.range(),
-                ),
-                import,
-            ))
+            let (function, import) =
+                isolated_module_member(checker, "plotly.express", "px", chart.kind)?;
+            Some(
+                Fix::unsafe_edits(
+                    Edit::range_replacement(
+                        format!("{function}({}{options})", chart.frame),
+                        call.range(),
+                    ),
+                    import.edit,
+                )
+                .isolate(import.isolation),
+            )
         });
     checker.report_full(&RULE, RULE.severity, call.range(), chart.message, fix);
 }

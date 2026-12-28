@@ -7,7 +7,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    has_comment, is_arithmetic, is_pandas_function, is_repeatable_receiver, module_member,
+    has_comment, is_arithmetic, is_pandas_function, is_repeatable_receiver, isolated_module_member,
     qualified_in, range_in_parent, replacement,
 };
 
@@ -178,11 +178,14 @@ fn timedelta(checker: &Checker<'_>, day: &ExprCall, count: &str) -> Option<Fix> 
     if has_comment(checker, day.range()) {
         return None;
     }
-    let (timedelta, import) = module_member(checker, "pandas", "pd", "Timedelta")?;
-    Some(Fix::unsafe_edits(
-        Edit::range_replacement(format!("{timedelta}(days={count})"), day.range()),
-        import,
-    ))
+    let (timedelta, import) = isolated_module_member(checker, "pandas", "pd", "Timedelta")?;
+    Some(
+        Fix::unsafe_edits(
+            Edit::range_replacement(format!("{timedelta}(days={count})"), day.range()),
+            import.edit,
+        )
+        .isolate(import.isolation),
+    )
 }
 
 /// `ts.resample("D", offset="6h")` or `pd.Grouper(freq="D", origin="start")`.

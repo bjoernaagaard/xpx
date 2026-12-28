@@ -1,11 +1,11 @@
-use ruff_diagnostics::{Edit, Fix, IsolationLevel};
+use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, ExprSubscript, ExprTuple};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{has_comment, module_member, range_in_parent};
+use super::{has_comment, isolated_module_member, range_in_parent};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/tuple-slice-on-levels",
@@ -55,22 +55,15 @@ fn check_levels(checker: &mut Checker<'_>, levels: &ExprTuple) {
     let message = format!(
         "{start}. Write pd.IndexSlice[{colons}] in place of the tuple, which is the same object."
     );
-    let fix = module_member(checker, "pandas", "pd", "IndexSlice").map(|(index_slice, import)| {
-        let fix = Fix::safe_edits(
-            Edit::range_replacement(format!("{index_slice}[{colons}]"), levels.range()),
-            import,
-        );
-        if !index_slice.starts_with("pd.")
-            && !index_slice.starts_with("pandas.")
-            && index_slice != "IndexSlice"
-        {
-            fix.isolate(IsolationLevel::Group(
-                crate::diagnostic::IMPORT_ALIAS_ISOLATION_GROUP,
-            ))
-        } else {
-            fix
-        }
-    });
+    let fix = isolated_module_member(checker, "pandas", "pd", "IndexSlice").map(
+        |(index_slice, import)| {
+            Fix::safe_edits(
+                Edit::range_replacement(format!("{index_slice}[{colons}]"), levels.range()),
+                import.edit,
+            )
+            .isolate(import.isolation)
+        },
+    );
     checker.report_full(&RULE, RULE.severity, levels.range(), message, fix);
 }
 

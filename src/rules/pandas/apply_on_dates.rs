@@ -4,8 +4,8 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    Rewrite, ValueCallback, ValueLambda, can_write_receiver, column_expression, module_member,
-    qualified_in, receiver_source, report_rewrite,
+    Rewrite, ValueCallback, ValueLambda, can_write_receiver, column_expression,
+    isolated_module_member, qualified_in, receiver_source, report_rewrite,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -106,7 +106,7 @@ fn first_of_month<'a>(
     let dates = site.date_accessor(checker);
     let write =
         |to_timedelta: &str| format!("{column} - {to_timedelta}({dates}.day - 1, unit=\"D\")");
-    let rewrite = module_member(checker, "pandas", "pd", "to_timedelta")
+    let rewrite = isolated_module_member(checker, "pandas", "pd", "to_timedelta")
         .filter(|_| can_write_receiver(site.receiver, 2))
         .map(|(to_timedelta, import)| Rewrite {
             text: column_expression(checker, site.call, lambda.body, write(&to_timedelta)),

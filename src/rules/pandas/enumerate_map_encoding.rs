@@ -5,8 +5,8 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    Rewrite, builtin_argument, is_name, method_without_arguments, module_member, receiver_source,
-    report_rewrite,
+    Rewrite, builtin_argument, is_name, isolated_module_member, method_without_arguments,
+    receiver_source, report_rewrite,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -57,9 +57,11 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
          pd.factorize({column}{option})[0], which numbers the values {order}."
     );
     let rewrite =
-        module_member(checker, "pandas", "pd", "factorize").map(|(function, import)| Rewrite {
-            text: format!("{function}({column}{option})[0]"),
-            import,
+        isolated_module_member(checker, "pandas", "pd", "factorize").map(|(function, import)| {
+            Rewrite {
+                text: format!("{function}({column}{option})[0]"),
+                import,
+            }
         });
     report_rewrite(checker, &RULE, call, message, rewrite);
 }

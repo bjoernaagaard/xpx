@@ -7,7 +7,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    Rewrite, is_column, is_mask, is_repeatable_receiver, module_member, qualified_in,
+    Rewrite, is_column, is_mask, is_repeatable_receiver, isolated_module_member, qualified_in,
     range_in_parent, report_rewrite,
 };
 
@@ -95,7 +95,7 @@ fn case_when<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> Option<Rewrite> {
             None => break argument_source(checker, other, arguments),
         }
     };
-    let (series, import) = module_member(checker, "pandas", "pd", "Series")?;
+    let (series, import) = isolated_module_member(checker, "pandas", "pd", "Series")?;
     Some(Rewrite {
         text: format!(
             "{series}({default}, index={}.index).case_when([{cases}])",

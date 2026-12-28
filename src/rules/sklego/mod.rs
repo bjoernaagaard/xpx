@@ -30,6 +30,7 @@ use ruff_python_semantic::Imported;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::is_unconditional_in_scope;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
@@ -257,26 +258,6 @@ fn is_pipeline(name: &str) -> bool {
         name,
         "make_pipeline" | "make_debug_pipeline" | "Pipeline" | "DebugPipeline"
     )
-}
-
-fn is_unconditional_in_scope(
-    checker: &Checker<'_>,
-    scope: ruff_python_semantic::ScopeId,
-    stmt: &Stmt,
-) -> bool {
-    match &checker.semantic().scopes[scope].kind {
-        ruff_python_semantic::ScopeKind::Module => checker
-            .module_body()
-            .iter()
-            .any(|s| s.range() == stmt.range()),
-        ruff_python_semantic::ScopeKind::Function(f) => {
-            f.body.iter().any(|s| s.range() == stmt.range())
-        }
-        ruff_python_semantic::ScopeKind::Class(c) => {
-            c.body.iter().any(|s| s.range() == stmt.range())
-        }
-        _ => false,
-    }
 }
 
 fn import_edit_fits(
