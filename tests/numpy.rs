@@ -1340,3 +1340,15 @@ fn recurrence_loop() {
     assert!(fixed.ends_with("shocks = intercept + sd * rng.standard_normal(days)\nlater, _ = scipy.signal.lfilter([1.0], [1.0, -slope], shocks, zi=[slope * first])\nlog_price = np.concatenate([[first], later])"));
     assert!(check(rule, &fixed).is_empty());
 }
+
+#[test]
+fn reduce_last() {
+    let rule = "reduce-last";
+    rewrite(
+        rule,
+        "total = np.cumsum(amounts)[-1]",
+        "total = np.sum(amounts)",
+    );
+    rewrite(rule, "np.cumprod(p)[- 1]", "np.prod(p)");
+    assert!(check(rule,"import numpy as np\nnp.cumsum(x, axis=1)[-1]\nnp.cumsum(x)[0]\ndef f(np): return np.cumsum(x)[-1]").is_empty());
+}

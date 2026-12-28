@@ -46,6 +46,7 @@ pub mod randint_single_value;
 pub mod random_draw_loop;
 pub mod read_uninitialized;
 pub mod recurrence_loop;
+pub mod reduce_last;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -105,6 +106,7 @@ pub const RULES: &[&RuleMeta] = &[
     &random_draw_loop::RULE,
     &read_uninitialized::RULE,
     &recurrence_loop::RULE,
+    &reduce_last::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -193,6 +195,11 @@ fn in_numpy_compat_context(checker: &Checker<'_>) -> bool {
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if let Expr::Subscript(sub) = expr
+        && checker.is_rule_enabled(&reduce_last::RULE)
+    {
+        reduce_last::check(checker, sub);
+    }
     if matches!(expr, Expr::Call(_) | Expr::BinOp(_))
         && checker.is_rule_enabled(&array_construction::RULE)
     {
@@ -747,4 +754,7 @@ fn range_call<'a>(checker: &Checker<'_>, f: &'a ruff_python_ast::StmtFor) -> Opt
 
 fn previous_index(checker: &Checker<'_>, expr: &Expr, index: &Expr) -> bool {
     matches!(expr,Expr::BinOp(op) if op.op==ruff_python_ast::Operator::Sub && same(&op.left,index) && checker.slice(&*op.right)=="1")
+}
+fn minus_one(checker: &Checker<'_>, expr: &Expr) -> bool {
+    matches!(expr,Expr::UnaryOp(u) if u.op==ruff_python_ast::UnaryOp::USub && checker.slice(&*u.operand)=="1")
 }
