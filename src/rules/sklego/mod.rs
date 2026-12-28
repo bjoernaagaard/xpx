@@ -9,6 +9,7 @@ pub mod dict_mapper_not_int;
 pub mod estimator_transformer_proba;
 pub mod group_time_series_split_folds;
 pub mod grouped_shrinkage_arguments;
+pub mod log_step_extra_bare;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::{Arguments, token::TokenKind};
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
@@ -30,6 +31,7 @@ pub const RULES: &[&RuleMeta] = &[
     &estimator_transformer_proba::RULE,
     &group_time_series_split_folds::RULE,
     &grouped_shrinkage_arguments::RULE,
+    &log_step_extra_bare::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -52,6 +54,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if checker.is_rule_enabled(&log_step_extra_bare::RULE) {
+        log_step_extra_bare::check(checker, expr);
+    }
     if checker.is_rule_enabled(&deprecated_in_sklego::RULE) {
         deprecated_in_sklego::check(checker, expr);
     }

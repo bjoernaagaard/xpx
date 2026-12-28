@@ -256,3 +256,25 @@ GroupedRegressor(est, groups=g, min_n_obs=20, alpha=.5)
     assert!(after.contains(r#"shrinkage_kwargs={"min_n_obs": 20, "alpha": .5}"#));
     assert_eq!(marked(rule, &after).len(), 2);
 }
+
+#[test]
+fn log_step_extra_bare() {
+    let rule = "log-step-extra-bare";
+    let source = "from sklego.pandas_utils import log_step_extra
+from sklego import pandas_utils as pu
+@log_step_extra
+def add_total(frame): return frame
+@pu.log_step_extra(len)
+def good(frame): return frame
+pu.log_step_extra()
+log_step_extra()
+";
+    assert_eq!(
+        marked(rule, source),
+        ["@log_step_extra", "pu.log_step_extra()", "log_step_extra()"]
+    );
+    let after = fixed(rule, source);
+    assert!(after.contains("import log_step_extra, log_step"));
+    assert!(after.ends_with("pu.log_step\nlog_step\n"));
+    assert_eq!(marked(rule, &after), ["@log_step_extra"]);
+}
