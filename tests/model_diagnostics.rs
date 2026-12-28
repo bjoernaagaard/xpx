@@ -200,3 +200,17 @@ compute_permutation_importance(model.predict, X_val, y_val, rng=0, random_state=
     assert!(after.syntax_error.is_none());
     assert!(after.diagnostics.is_empty());
 }
+
+#[test]
+fn audit4b_decompose_custom_ignores_non_sklearn_metrics() {
+    let source = "\
+from model_diagnostics.scoring import decompose
+from unrelated import mean_squared_error as mse
+
+decompose(y_val, y_pred, scoring_function=mse)
+";
+    let rule_set = md_rule("model_diagnostics/decompose-custom-missing-functional");
+    let res = xpx::check_source(source, Path::new("eval.py"), &rule_set);
+    assert!(res.syntax_error.is_none());
+    assert!(res.diagnostics.is_empty());
+}

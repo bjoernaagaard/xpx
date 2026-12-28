@@ -1,4 +1,5 @@
 use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::token::parenthesized_range;
 use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 
@@ -60,7 +61,18 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             && transform_call.func.range() == outer_attr.range()
             && let Some((x_name, y_expr)) = matching_fit_transform_args(call, transform_call)
         {
-            let fix = (!has_trivia(checker, &call.arguments)
+            let has_wrapping_parens =
+                parenthesized_range(call.into(), outer_attr.into(), checker.tokens()).is_some()
+                    || parenthesized_range(fit_attr.into(), call.into(), checker.tokens())
+                        .is_some()
+                    || parenthesized_range(
+                        outer_attr.into(),
+                        transform_call.into(),
+                        checker.tokens(),
+                    )
+                    .is_some();
+            let fix = (!has_wrapping_parens
+                && !has_trivia(checker, &call.arguments)
                 && !has_trivia(checker, &transform_call.arguments)
                 && !checker
                     .indexer()

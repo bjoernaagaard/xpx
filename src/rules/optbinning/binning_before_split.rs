@@ -1,6 +1,6 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::helpers::any_over_body;
 use ruff_python_ast::traversal::{self, EnclosingSuite};
+use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_python_trivia::indentation_at_offset;
 use ruff_text_size::{Ranged, TextRange};
@@ -45,12 +45,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             None => EnclosingSuite::new(checker.module_body(), stmt.into()),
         };
         if let Some(suite) = suite
-            && any_over_body(suite.next_siblings(), |expr| {
-                matches!(
-                    expr,
-                    Expr::Call(c) if function_name(&c.func) == Some("train_test_split")
-                )
-            })
+            && contains_split_in_scope(suite.next_siblings())
         {
             let fix = suite
                 .next_sibling()
@@ -80,6 +75,38 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             ),
         );
     }
+}
+
+fn contains_split_in_scope(stmts: &[Stmt]) -> bool {
+    struct ScopeSplitFinder {
+        found: bool,
+    }
+
+    impl<'a> Visitor<'a> for ScopeSplitFinder {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if self.found || matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+                return;
+            }
+            visitor::walk_stmt(self, stmt);
+        }
+
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found || matches!(expr, Expr::Lambda(_)) {
+                return;
+            }
+            if let Expr::Call(c) = expr
+                && function_name(&c.func) == Some("train_test_split")
+            {
+                self.found = true;
+                return;
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+
+    let mut finder = ScopeSplitFinder { found: false };
+    finder.visit_body(stmts);
+    finder.found
 }
 
 fn is_optbinning_binner<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {

@@ -1770,3 +1770,39 @@ np.copy(x)[0] = 1
 ";
     assert!(check(rule, clean).is_empty());
 }
+
+#[test]
+fn audit4b_numpy_fix_safety_regressions() {
+    // 1. case np.int: must not rewrite to capture pattern case int:
+    let match_src = "import numpy as np\nmatch x:\n    case np.int:\n        pass\n";
+    let m_diags = check("removed-in-numpy-2", match_src);
+    assert_eq!(m_diags.len(), 1);
+    assert!(m_diags[0].fix.is_none());
+
+    // 2. Parenthesized receivers must stay balanced.
+    rewrite("removed-in-numpy-2", "(np).lib.pad(a, 1)", "(np).pad(a, 1)");
+    let paren_copy = "import numpy as np\n(x.copy)()[0] = 1\n";
+    let pc_diags = check("write-to-copy", paren_copy);
+    assert_eq!(pc_diags.len(), 1);
+    assert!(pc_diags[0].fix.is_none());
+
+    // 3. Token boundaries on return(np).int and return(np).asscalar(a).
+    rewrite(
+        "removed-in-numpy-2",
+        "def f(a):\n    return(np).int",
+        "def f(a):\n    return int",
+    );
+    rewrite(
+        "removed-in-numpy-2",
+        "def f(a):\n    return(np).asscalar(a)",
+        "def f(a):\n    return a.item()",
+    );
+
+    // 4. Parenthesized itemset expression statement and generator ptp argument.
+    rewrite("removed-in-numpy-2", "(a.itemset(4, v))", "a.flat[4] = v");
+    rewrite(
+        "removed-in-numpy-2",
+        "a.ptp(x for x in axes)",
+        "np.ptp(a, (x for x in axes))",
+    );
+}

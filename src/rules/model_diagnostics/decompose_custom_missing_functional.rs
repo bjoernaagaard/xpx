@@ -52,14 +52,22 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 }
 
 fn known_metric_functional(checker: &Checker<'_>, expr: &Expr) -> Option<&'static str> {
-    if let Some(qname) = checker.semantic().resolve_qualified_name(expr)
-        && let Some(last) = qname.segments().last()
-        && let Some(functional) = metric_functional(last)
-    {
-        return Some(functional);
+    if let Some(qname) = checker.semantic().resolve_qualified_name(expr) {
+        if !checker.resolves_unambiguously_to_module(expr, "sklearn") {
+            return None;
+        }
+        return qname
+            .segments()
+            .last()
+            .and_then(|last| metric_functional(last));
     }
     let name = match expr {
-        Expr::Name(name) => name.id.as_str(),
+        Expr::Name(name) => {
+            if checker.semantic().resolve_name(name).is_some() {
+                return None;
+            }
+            name.id.as_str()
+        }
         Expr::Attribute(attr) => attr.attr.as_str(),
         _ => return None,
     };

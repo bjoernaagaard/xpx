@@ -28,6 +28,24 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, attr: &'a ExprAt
         return;
     }
 
-    let edit = Edit::range_replacement("summarize".to_string(), attr.attr.range());
-    checker.report_with_fix(&RULE, call.range(), MESSAGE, Fix::safe_edit(edit));
+    let unrelated_receiver = is_known_non_skore_expr(checker, &inner.value)
+        || checker.all_assignments_match(&inner.value, |rhs| is_known_non_skore_expr(checker, rhs));
+    let fix = (!unrelated_receiver).then(|| {
+        Fix::safe_edit(Edit::range_replacement(
+            "summarize".to_string(),
+            attr.attr.range(),
+        ))
+    });
+    checker.report_full(&RULE, RULE.severity, call.range(), MESSAGE, fix);
+}
+
+fn is_known_non_skore_expr(checker: &Checker<'_>, expr: &Expr) -> bool {
+    let target = match expr {
+        Expr::Call(call) => call.func.as_ref(),
+        other => other,
+    };
+    checker
+        .semantic()
+        .resolve_qualified_name(target)
+        .is_some_and(|q| q.segments().first().copied() != Some("skore"))
 }

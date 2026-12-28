@@ -546,7 +546,8 @@ fn check_two_level_attribute(
             );
         }
         ("lib", n) if is_moved_lib_name(n) => {
-            let del_range = TextRange::new(submod.value.end(), submod.end());
+            let del_range =
+                TextRange::new(expr_end_with_parens(checker, &submod.value, submod), submod.end());
             let fix = (!has_comment(checker, del_range))
                 .then(|| Fix::safe_edit(Edit::range_deletion(del_range)));
             checker.report_full(
@@ -572,8 +573,11 @@ fn check_two_level_attribute(
             | "histograms"
             | "arraypad",
         ) => {
-            let del_range = TextRange::new(submod.value.end(), attr.end());
-            let fix = (!has_comment(checker, del_range))
+            let submod_parenthesized =
+                parenthesized_range(submod.into(), attr.into(), checker.tokens()).is_some();
+            let del_range =
+                TextRange::new(expr_end_with_parens(checker, &submod.value, submod), attr.end());
+            let fix = (!submod_parenthesized && !has_comment(checker, del_range))
                 .then(|| Fix::unsafe_edit(Edit::range_deletion(del_range)));
             checker.report_full(
                 &RULE,
@@ -584,7 +588,8 @@ fn check_two_level_attribute(
             );
         }
         ("linalg", "linalg") | ("fft", "helper") | ("testing", "utils") => {
-            let del_range = TextRange::new(attr.value.end(), attr.end());
+            let del_range =
+                TextRange::new(expr_end_with_parens(checker, &attr.value, attr), attr.end());
             let fix = (!has_comment(checker, del_range))
                 .then(|| Fix::unsafe_edit(Edit::range_deletion(del_range)));
             checker.report_full(
@@ -648,8 +653,17 @@ fn check_top_level_attribute(
     let np = checker.slice(&*attr.value);
     let name = attr.attr.as_str();
     if let Some(builtin) = builtin_alias_target(name) {
-        let fix = (checker.semantic().has_builtin_binding(builtin) && !has_comment(checker, attr))
-            .then(|| Fix::safe_edit(Edit::range_replacement(builtin.to_owned(), attr.range())));
+        let in_match_case_header = matches!(
+            checker.semantic().current_statement(),
+            Stmt::Match(m) if !m.subject.range().contains_range(attr.range())
+        );
+        let fix = (!in_match_case_header
+            && checker.semantic().has_builtin_binding(builtin)
+            && !has_comment(checker, attr))
+        .then(|| {
+            let repl = with_leading_space_if_needed(checker, attr.start(), builtin);
+            Fix::safe_edit(Edit::range_replacement(repl, attr.range()))
+        });
         checker.report_full(
             &RULE,
             RULE.severity,
@@ -1134,10 +1148,17 @@ fn check_asscalar(checker: &mut Checker<'_>, call: &ExprCall) {
         arg,
         Expr::Name(_) | Expr::Attribute(_) | Expr::Call(_) | Expr::Subscript(_)
     );
+    let multiline = arg_text.contains('\n');
     let (replacement, fix) = if simple {
-        let text = format!("{arg_text}.item()");
-        let edit = (!has_comment(checker, call))
-            .then(|| Fix::safe_edit(Edit::range_replacement(text.clone(), call.range())));
+        let text = if multiline && arg_range == arg.range() {
+            format!("({arg_text}).item()")
+        } else {
+            format!("{arg_text}.item()")
+        };
+        let edit = (!has_comment(checker, call)).then(|| {
+            let repl = with_leading_space_if_needed(checker, call.start(), &text);
+            Fix::safe_edit(Edit::range_replacement(repl, call.range()))
+        });
         (text, edit)
     } else {
         let text = if arg_range == arg.range() {
@@ -1145,8 +1166,10 @@ fn check_asscalar(checker: &mut Checker<'_>, call: &ExprCall) {
         } else {
             format!("{arg_text}.item()")
         };
-        let edit = (!has_comment(checker, call))
-            .then(|| Fix::unsafe_edit(Edit::range_replacement(text.clone(), call.range())));
+        let edit = (!has_comment(checker, call)).then(|| {
+            let repl = with_leading_space_if_needed(checker, call.start(), &text);
+            Fix::unsafe_edit(Edit::range_replacement(repl, call.range()))
+        });
         (text, edit)
     };
     checker.report_full(
@@ -1194,12 +1217,20 @@ fn check_ptp_method(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttri
                 call.arguments.end() - TextSize::new(1),
             ))
             .trim();
+        let needs_gen_parens = call.arguments.args.len() == 1
+            && call.arguments.keywords.is_empty()
+            && matches!(&call.arguments.args[0], Expr::Generator(g) if !g.parenthesized);
+        let formatted_args = if needs_gen_parens {
+            format!("({inner})")
+        } else {
+            inner.to_owned()
+        };
         numpy_fix(
             checker,
             call.range(),
             None,
             "",
-            &format!("ptp({receiver}, {inner})"),
+            &format!("ptp({receiver}, {formatted_args})"),
         )
     };
     let msg = if call.arguments.is_empty() {
@@ -1289,12 +1320,18 @@ fn check_itemset_method(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprA
         None
     };
 
+    let replace_range = parenthesized_range(
+        call.into(),
+        checker.semantic().current_statement().into(),
+        checker.tokens(),
+    )
+    .unwrap_or_else(|| call.range());
     let (msg, fix) = match replacement {
         Some(text) => (
             format!("ndarray.itemset was removed in NumPy 2. Write {text}."),
             Some(Fix::unsafe_edit(Edit::range_replacement(
                 text,
-                call.range(),
+                replace_range,
             ))),
         ),
         None => (
@@ -1305,6 +1342,31 @@ fn check_itemset_method(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprA
         ),
     };
     checker.report_full(&RULE, RULE.severity, call.range(), msg, fix);
+}
+
+fn expr_end_with_parens(checker: &Checker<'_>, child: &Expr, parent: &ExprAttribute) -> TextSize {
+    parenthesized_range(child.into(), parent.into(), checker.tokens())
+        .unwrap_or_else(|| child.range())
+        .end()
+}
+
+fn with_leading_space_if_needed(checker: &Checker<'_>, start: TextSize, text: &str) -> String {
+    let idx = usize::from(start);
+    let prev_ident = idx > 0
+        && checker
+            .source()
+            .as_bytes()
+            .get(idx - 1)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    let next_ident = text
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    if prev_ident && next_ident {
+        format!(" {text}")
+    } else {
+        text.to_owned()
+    }
 }
 
 fn check_reshape_newshape(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttribute) {

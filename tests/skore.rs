@@ -157,3 +157,19 @@ good_c = report.metrics.summarize().frame(flat_index=True)
     assert!(after.syntax_error.is_none());
     assert!(after.diagnostics.is_empty());
 }
+
+#[test]
+fn audit4b_deprecated_data_analyze_withholds_safe_fix_for_unrelated_import() {
+    let source = "\
+import skore
+import other_lib
+
+client = other_lib.Client()
+client.data.analyze()
+";
+    let rule_set = skore_rule("skore/deprecated-data-analyze");
+    let res = xpx::check_source(source, Path::new("reports.py"), &rule_set);
+    assert!(res.syntax_error.is_none());
+    assert_eq!(res.diagnostics.len(), 1);
+    assert!(res.diagnostics[0].fix.is_none());
+}

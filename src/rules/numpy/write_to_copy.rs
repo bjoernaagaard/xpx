@@ -86,7 +86,11 @@ fn check_copy_method_subscript(
 
     let b = checker.slice(&*outer.slice);
     let delete_range = TextRange::new(x_range.end(), call.end());
-    let fix = (!has_comment(checker, delete_range))
+    let has_outer_parens =
+        parenthesized_range(call.func.as_ref().into(), call.into(), checker.tokens()).is_some()
+            || parenthesized_range(outer.value.as_ref().into(), outer.into(), checker.tokens())
+                .is_some();
+    let fix = (!has_outer_parens && !has_comment(checker, delete_range))
         .then(|| Fix::unsafe_edit(Edit::range_deletion(delete_range)));
     checker.report_full(
         &RULE,

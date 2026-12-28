@@ -177,3 +177,17 @@ ok3 = OptimalBinning(user_splits_fixed=[True], **opts)
     assert!(fixed.contains("b2 = ContinuousOptimalBinning(user_splits=None)"));
     assert!(check(rule, &fixed).is_empty());
 }
+
+#[test]
+fn audit4b_binning_before_split_ignores_nested_helper_split() {
+    let source = "from optbinning import OptimalBinning
+from sklearn.model_selection import train_test_split
+
+ob = OptimalBinning()
+ob.fit(X_train, y_train)
+
+def helper(X, y):
+    return train_test_split(X, y)
+";
+    assert!(check("binning-before-split", source).is_empty());
+}

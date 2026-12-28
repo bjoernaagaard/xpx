@@ -459,3 +459,15 @@ with pytest.raises(ValueError):
     assert!(fixed.contains("d = ce.CountTargetEncoder(smoothing=1.0)"));
     assert!(check(rule, &fixed).is_empty());
 }
+
+#[test]
+fn audit4b_wrapper_fit_withholds_fix_on_parenthesized_receiver() {
+    let source = "import category_encoders as ce
+from category_encoders.wrapper import PolynomialWrapper
+
+a = (PolynomialWrapper(ce.TargetEncoder()).fit(X, y)).transform(X)
+";
+    let diags = check("wrapper-fit-returns-none", source);
+    assert_eq!(diags.len(), 1);
+    assert!(diags[0].fix.is_none());
+}
