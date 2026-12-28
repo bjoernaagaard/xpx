@@ -272,3 +272,38 @@ fn drop_missing_is_reported_where_it_is_read() {
     }
     assert_silent(rule, "import linearmodels\nprint(settings.DROP_MISSING)\n");
 }
+
+#[test]
+fn effects_keywords_become_formula_terms() {
+    let rule = "effects-keyword-with-formula";
+    assert_fixed(
+        rule,
+        "\
+from linearmodels import PanelOLS
+model = PanelOLS.from_formula(\"lwage ~ 1 + exper\", data, entity_effects=True)
+model = PanelOLS.from_formula('''lwage ~ 1 + exper''', time_effects=True, data=data)
+",
+        "\
+from linearmodels import PanelOLS
+model = PanelOLS.from_formula(\"lwage ~ 1 + exper + EntityEffects\", data)
+model = PanelOLS.from_formula('''lwage ~ 1 + exper + TimeEffects''', data=data)
+",
+    );
+    for arguments in [
+        "f\"{y} ~ 1 + x\", data, entity_effects=True",
+        "\"y ~ 1 + x\", data, entity_effects=False",
+        "\"y ~ 1 + x + FixedEffects\", data, entity_effects=True",
+        "formula=\"y ~ 1 + x\", data=data, entity_effects=True",
+        "\"y ~ 1 + x\", data, entity_effects=True, time_effects=True",
+    ] {
+        assert_unfixed(
+            rule,
+            &format!("from linearmodels import PanelOLS\nPanelOLS.from_formula({arguments})\n"),
+            "has no entity_effects argument and raises TypeError. The formula holds the effects",
+        );
+    }
+    assert_silent(
+        rule,
+        "from linearmodels import PanelOLS\nPanelOLS(y, x, entity_effects=True)\n",
+    );
+}

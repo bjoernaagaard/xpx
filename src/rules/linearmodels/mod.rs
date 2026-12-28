@@ -2,18 +2,21 @@ pub mod absorb_not_categorical;
 pub mod clustered_without_clusters;
 pub mod cov_option_without_cov_type;
 pub mod deprecated_in_linearmodels;
+pub mod effects_keyword_with_formula;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 use crate::rules::arch::{self, has_keyword_unpacking, last_identifier};
 use ruff_python_ast::helpers::any_over_expr;
-use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt, StringFlags};
+use ruff_text_size::{Ranged, TextRange};
 
 pub const RULES: &[&RuleMeta] = &[
     &absorb_not_categorical::RULE,
     &clustered_without_clusters::RULE,
     &cov_option_without_cov_type::RULE,
     &deprecated_in_linearmodels::RULE,
+    &effects_keyword_with_formula::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -40,6 +43,12 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     match callee {
         Callee::Function(name) => {
             absorb_not_categorical::check(checker, call, name);
+        }
+        Callee::Builder {
+            class,
+            method: "from_formula",
+        } => {
+            effects_keyword_with_formula::check(checker, call, class);
         }
         Callee::Builder { .. } => {}
         Callee::Fit(model) => {
@@ -134,4 +143,50 @@ pub(crate) fn first_keyword<'a>(call: &'a ExprCall, names: &[&str]) -> Option<&'
         .iter()
         .filter_map(|keyword| keyword.arg.as_deref())
         .find(|name| names.contains(name))
+}
+
+/// A formula that is written as one string literal without interpolation.
+#[derive(Clone, Copy)]
+pub struct Formula<'a> {
+    /// The source text between the quotes.
+    pub text: &'a str,
+    pub text_range: TextRange,
+    range: TextRange,
+}
+
+impl Ranged for Formula<'_> {
+    fn range(&self) -> TextRange {
+        self.range
+    }
+}
+
+pub(crate) fn formula_literal<'a>(checker: &Checker<'a>, expr: &Expr) -> Option<Formula<'a>> {
+    let text_range = match expr {
+        Expr::StringLiteral(string) => string.as_single_part_string()?.content_range(),
+        Expr::FString(string) => {
+            let part = string.as_single_part_fstring()?;
+            if part.elements.interpolations().next().is_some() {
+                return None;
+            }
+            TextRange::new(
+                part.start() + part.flags.opener_len(),
+                part.end() - part.flags.closer_len(),
+            )
+        }
+        _ => return None,
+    };
+    Some(Formula {
+        text: checker.slice(text_range),
+        text_range,
+        range: expr.range(),
+    })
+}
+
+/// The words of a formula, such as the names of columns, functions and effects.
+pub(crate) fn formula_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !is_word_char(c))
+}
+
+pub(crate) fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
