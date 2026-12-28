@@ -21,8 +21,8 @@ const MESSAGE: &str =
     "Rename the declaration or Literal value to describe its purpose and update its uses.";
 
 /// Lazily initialize project-wide reference collection once per file without mutating the shared
-/// on-disk cache with virtual/in-memory buffers.
-pub fn check_module(checker: &mut Checker<'_>, _module: &ModModule) {
+/// on-disk cache with in-memory buffers, reusing the already-parsed module AST.
+pub fn check_module(checker: &mut Checker<'_>, module: &ModModule) {
     if !checker.is_rule_enabled(&RULE)
         || !checker.config().has_source_reference_config()
         || !checker.config().matches_name_path(checker.path())
@@ -31,7 +31,7 @@ pub fn check_module(checker: &mut Checker<'_>, _module: &ModModule) {
     }
     let refs = checker
         .config()
-        .collected_references_for_source(checker.path(), checker.source());
+        .collected_references_for_module(checker.path(), module);
     if !refs.is_empty() {
         checker.set_source_references(refs);
     }
@@ -328,26 +328,28 @@ fn check_literal_slice(refs: &CollectedReferences, expr: &Expr, findings: &mut V
     }
 }
 
-fn is_shadowed_by_type_param(checker: &Checker<'_>, mut expr: &Expr) -> bool {
+fn head_name_str(mut expr: &Expr) -> Option<&str> {
     while let Expr::Attribute(attr) = expr {
         expr = &attr.value;
     }
-    matches!(expr, Expr::Name(name) if checker.is_active_type_param(name.id.as_str()))
+    match expr {
+        Expr::Name(name) => Some(name.id.as_str()),
+        _ => None,
+    }
 }
 
 fn is_typing_literal(checker: &Checker<'_>, expr: &Expr) -> bool {
     const TYPING_ROOTS: &[&str] = &["typing", "typing_extensions", "_typeshed"];
-    if is_shadowed_by_type_param(checker, expr) {
+    let Some(head_name) = head_name_str(expr) else {
         return false;
-    }
+    };
 
     let semantic = checker.semantic();
     let in_annotation = semantic.in_annotation();
     let in_deferred_alias = semantic.in_deferred_type_alias_value();
-    let is_future_method_annotation = checker.in_function_signature()
+    let is_future_function_annotation = checker.in_function_signature()
         && in_annotation
         && !in_deferred_alias
-        && semantic.current_scope().kind.is_class()
         && semantic
             .flags
             .contains(SemanticModelFlags::FUTURE_ANNOTATIONS);
@@ -364,17 +366,22 @@ fn is_typing_literal(checker: &Checker<'_>, expr: &Expr) -> bool {
             expr,
             TYPING_ROOTS,
             "Literal",
-            is_future_method_annotation,
+            is_future_function_annotation,
         ) {
             return resolved;
         }
     } else if semantic.match_typing_expr(expr, "Literal") {
+        let eager_scope = checker.eager_head_binding_scope(expr);
+        if checker.is_shadowed_by_active_type_param(head_name, eager_scope) {
+            return false;
+        }
         return checker.resolves_unambiguously_to_any_module(expr, TYPING_ROOTS);
     }
 
-    if semantic
-        .current_scopes()
-        .any(ruff_python_semantic::Scope::uses_star_imports)
+    if checker.is_shadowed_by_active_type_param(head_name, None)
+        || semantic
+            .current_scopes()
+            .any(ruff_python_semantic::Scope::uses_star_imports)
     {
         return false;
     }

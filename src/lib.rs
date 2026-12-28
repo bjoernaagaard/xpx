@@ -304,7 +304,7 @@ fn filter_min_severity(mut result: FileCheckResult, min_severity: Severity) -> F
     result
 }
 
-pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
+fn check_file_once(path: &Path, options: &CheckOptions) -> FileCheckResult {
     let initial_source = match fs::read_to_string(path) {
         Ok(src) => src,
         Err(err) => {
@@ -317,7 +317,25 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
             };
         }
     };
-    let mut res = check_cached_source(path, Cow::Owned(initial_source), None, options);
+    check_cached_source(path, Cow::Owned(initial_source), options)
+}
+
+pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
+    // Scope filesystem-derived references to this standalone `check_file` call so repeated calls
+    // sharing one `CheckOptions` never observe stale references after fixes or directory changes.
+    let run_options: Cow<'_, CheckOptions> = if options
+        .rule_set
+        .is_enabled(&crate::rules::python::source_derived_name::RULE)
+        && options.config.has_filesystem_reference_config()
+    {
+        let mut fresh = options.clone();
+        fresh.config = options.config.with_fresh_references();
+        Cow::Owned(fresh)
+    } else {
+        Cow::Borrowed(options)
+    };
+
+    let mut res = check_file_once(path, run_options.as_ref());
     // If `--fix` modified this file and it contributes to project references, re-check with a
     // fresh reference snapshot so diagnostics immediately reflect newly added `References`.
     if options.fix
@@ -337,7 +355,7 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
             refreshed.config = options.config.with_fresh_references();
             let prev_applied = res.fixes_applied;
             let prev_warnings = std::mem::take(&mut res.fix_warnings);
-            res = check_file(path, &refreshed);
+            res = check_file_once(path, &refreshed);
             res.fixes_applied = prev_applied;
             res.fix_warnings = prev_warnings;
         }
@@ -596,12 +614,13 @@ fn isolate_valid_fixes(
 
 pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
     let (files, mut io_errors) = collect_python_files_with_config(paths, &options.config)?;
-    // Scope reference collection to this run when docstring reference paths are configured so
-    // consecutive `check_paths` calls sharing one `CheckOptions` never observe stale references.
+    // Scope reference collection to this run when filesystem-derived references (docstring paths
+    // or `surname-directory`) are configured so consecutive `check_paths` calls sharing one
+    // `CheckOptions` never observe stale references.
     let run_options: Cow<'_, CheckOptions> = if options
         .rule_set
         .is_enabled(&crate::rules::python::source_derived_name::RULE)
-        && options.config.has_docstring_reference_paths()
+        && options.config.has_filesystem_reference_config()
     {
         let mut fresh = options.clone();
         fresh.config = options.config.with_fresh_references();
@@ -714,21 +733,13 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
 fn check_cached_source(
     path: &Path,
     source: Cow<'_, str>,
-    initial: Option<FileCheckResult>,
     options: &CheckOptions,
 ) -> FileCheckResult {
     let effective_rules = options.config.rule_set_for_path(&options.rule_set, path);
-    let initial = initial.unwrap_or_else(|| {
-        filter_min_severity(
-            check_source_with_resolved_rules(
-                &source,
-                path,
-                effective_rules.as_ref(),
-                &options.config,
-            ),
-            options.min_severity,
-        )
-    });
+    let initial = filter_min_severity(
+        check_source_with_resolved_rules(&source, path, effective_rules.as_ref(), &options.config),
+        options.min_severity,
+    );
 
     if !options.fix {
         let mut res = initial;
@@ -783,8 +794,8 @@ fn check_path_with_cache(
         .and_then(|key| pre_read.get(&key));
 
     match cached {
-        Some(source) => check_cached_source(path, Cow::Borrowed(source), None, options),
-        None => check_file(path, options),
+        Some(source) => check_cached_source(path, Cow::Borrowed(source), options),
+        None => check_file_once(path, options),
     }
 }
 

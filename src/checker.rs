@@ -42,7 +42,7 @@ pub struct Checker<'a> {
     config: &'a Config,
     source_references: Option<Cow<'a, CollectedReferences>>,
     first_declaration_cache: FxHashMap<(ScopeId, &'a str), Option<TextRange>>,
-    active_type_params: Vec<&'a str>,
+    active_type_params: Vec<(ScopeId, &'a str)>,
     in_function_signature: bool,
     loop_depth: u32,
     diagnostics: Vec<Diagnostic>,
@@ -115,6 +115,7 @@ impl<'a> Checker<'a> {
         checker.visit_body(&module.body);
         if source.contains("xpx:") {
             let mut diagnostics = std::mem::take(&mut checker.diagnostics);
+            let source_derived_name_active = Some(checker.source_references.is_some());
             let ctx = SuppressionContext {
                 meta: MetaEmitContext {
                     source: checker.source,
@@ -122,6 +123,7 @@ impl<'a> Checker<'a> {
                     locator: checker.locator(),
                     rule_set: checker.rule_set,
                     config: checker.config,
+                    source_derived_name_active,
                 },
                 tokens: checker.tokens,
                 indexer: checker.indexer(),
@@ -154,10 +156,41 @@ impl<'a> Checker<'a> {
         self.in_function_signature
     }
 
+    /// Returns `true` if `name` is shadowed by an enclosing PEP 695 type parameter whose owner
+    /// scope is at least as close as `binding_scope` (so an inner lexical re-import inside a
+    /// generic function or class body wins over the outer type parameter).
     #[inline]
     #[must_use]
-    pub fn is_active_type_param(&self, name: &str) -> bool {
-        self.active_type_params.contains(&name)
+    pub fn is_shadowed_by_active_type_param(
+        &self,
+        name: &str,
+        binding_scope: Option<ScopeId>,
+    ) -> bool {
+        let Some(&(tp_owner_scope, _)) = self
+            .active_type_params
+            .iter()
+            .rev()
+            .find(|&&(_, tp_name)| tp_name == name)
+        else {
+            return false;
+        };
+        let Some(bound_scope) = binding_scope else {
+            return true;
+        };
+        if bound_scope == tp_owner_scope {
+            return true;
+        }
+        // Check whether `bound_scope` lies strictly inside `tp_owner_scope` along the current
+        // scope chain; if so, the inner lexical binding shadows the type parameter.
+        for ancestor in self.semantic.scopes.ancestor_ids(self.semantic.scope_id) {
+            if ancestor == bound_scope {
+                return false;
+            }
+            if ancestor == tp_owner_scope {
+                return true;
+            }
+        }
+        true
     }
 
     #[must_use]
@@ -344,10 +377,11 @@ impl<'a> Checker<'a> {
     }
 
     /// Resolves `expr` in deferred annotation/type-alias evaluation contexts against the complete
-    /// post-pass symbol table (skipping enclosing `ScopeKind::Class` when `skip_class_scope` is
-    /// true, matching PEP 563 `typing.get_type_hints(method)`), returning:
+    /// post-pass symbol table (using `ScopeId::global()` when `use_module_globals` is true,
+    /// matching PEP 563 `typing.get_type_hints(func)`), returning:
     /// - `Some(true)` if every binding in the resolved scope unambiguously refers to
-    ///   `<root>.<member>` with `<root>` in `root_modules`,
+    ///   `<root>.<member>` with `<root>` in `root_modules` (and is not shadowed by an active PEP
+    ///   695 type parameter),
     /// - `Some(false)` if bound to anything else (or shadowed/ambiguous),
     /// - `None` if `expr`'s head identifier is unbound in the effective lookup scope.
     #[must_use]
@@ -356,20 +390,24 @@ impl<'a> Checker<'a> {
         expr: &Expr,
         root_modules: &[&str],
         member: &str,
-        skip_class_scope: bool,
+        use_module_globals: bool,
     ) -> Option<bool> {
         let (head, attr_segments) = expr_head_and_attrs(expr)?;
-        let sym_bid = if skip_class_scope {
-            self.lookup_symbol_skipping_class(head.id.as_str())
+        let sym_bid = if use_module_globals {
+            self.semantic
+                .lookup_symbol_in_scope(head.id.as_str(), ScopeId::global(), false)
+                .binding_id()
         } else {
             self.semantic.lookup_symbol(head.id.as_str()).binding_id()
         };
         let sym_bid = sym_bid?;
-        let Some(binding_tail) = self.scope_bindings_tail_for_any_module(
-            self.semantic.binding(sym_bid).scope,
-            head.id.as_str(),
-            root_modules,
-        ) else {
+        let owning_scope = self.semantic.binding(sym_bid).scope;
+        if self.is_shadowed_by_active_type_param(head.id.as_str(), Some(owning_scope)) {
+            return Some(false);
+        }
+        let Some(binding_tail) =
+            self.scope_bindings_tail_for_any_module(owning_scope, head.id.as_str(), root_modules)
+        else {
             return Some(false);
         };
         let mut full_tail = binding_tail;
@@ -377,15 +415,12 @@ impl<'a> Checker<'a> {
         Some(full_tail.as_slice() == [member])
     }
 
-    fn lookup_symbol_skipping_class(&self, name: &str) -> Option<BindingId> {
-        let parent_scope = self
-            .semantic
-            .scopes
-            .ancestor_ids(self.semantic.scope_id)
-            .find(|&sid| !self.semantic.scopes[sid].kind.is_class())?;
-        self.semantic
-            .lookup_symbol_in_scope(name, parent_scope, false)
-            .binding_id()
+    /// Returns the owning scope of `expr`'s eagerly resolved head binding, if bound.
+    #[must_use]
+    pub fn eager_head_binding_scope(&self, expr: &Expr) -> Option<ScopeId> {
+        let head = expr_head_name(expr)?;
+        let bid = self.resolve_effective_binding(head)?;
+        Some(self.semantic.binding(bid).scope)
     }
 
     fn scope_bindings_tail_for_any_module<'b>(
@@ -645,14 +680,18 @@ fn expr_head_and_attrs(mut expr: &Expr) -> Option<(&ruff_python_ast::ExprName, V
     Some((name, attrs))
 }
 
-fn push_type_param_names<'a>(type_params: &'a TypeParams, out: &mut Vec<&'a str>) {
+fn push_type_param_names<'a>(
+    owner_scope: ScopeId,
+    type_params: &'a TypeParams,
+    out: &mut Vec<(ScopeId, &'a str)>,
+) {
     for param in &type_params.type_params {
         let name = match param {
             TypeParam::TypeVar(tv) => tv.name.as_str(),
             TypeParam::TypeVarTuple(tvt) => tvt.name.as_str(),
             TypeParam::ParamSpec(ps) => ps.name.as_str(),
         };
-        out.push(name);
+        out.push((owner_scope, name));
     }
 }
 
@@ -667,13 +706,35 @@ impl<'a> Visitor<'a> for Checker<'a> {
                     self.visit_decorator(dec);
                 }
                 let tp_len = self.active_type_params.len();
-                if let Some(type_params) = &func.type_params {
-                    push_type_param_names(type_params, &mut self.active_type_params);
-                    self.visit_type_params(type_params);
-                }
                 let prev_sig = self.in_function_signature;
-                self.in_function_signature = true;
-                self.visit_parameters(&func.parameters);
+                if let Some(type_params) = &func.type_params {
+                    // PEP 695 evaluates parameter defaults in the enclosing scope (outside the
+                    // function's type-parameter scope), while type-parameter bounds/defaults are
+                    // lazily evaluated in the type-parameter scope.
+                    for param in &func.parameters {
+                        if let Some(default) = param.default() {
+                            self.visit_expr(default);
+                        }
+                    }
+                    push_type_param_names(
+                        self.semantic.scope_id,
+                        type_params,
+                        &mut self.active_type_params,
+                    );
+                    let prev_flags = self.semantic.flags;
+                    self.semantic.flags |= SemanticModelFlags::DEFERRED_TYPE_ALIAS;
+                    self.visit_type_params(type_params);
+                    self.semantic.flags = prev_flags;
+                    self.in_function_signature = true;
+                    for param in &func.parameters {
+                        if let Some(annotation) = param.annotation() {
+                            self.visit_annotation(annotation);
+                        }
+                    }
+                } else {
+                    self.in_function_signature = true;
+                    self.visit_parameters(&func.parameters);
+                }
                 if let Some(returns) = &func.returns {
                     self.visit_annotation(returns);
                 }
@@ -685,15 +746,21 @@ impl<'a> Visitor<'a> for Checker<'a> {
             }
             Stmt::TypeAlias(alias) => {
                 let tp_len = self.active_type_params.len();
+                let prev_flags = self.semantic.flags;
                 if let Some(type_params) = &alias.type_params {
-                    push_type_param_names(type_params, &mut self.active_type_params);
+                    push_type_param_names(
+                        self.semantic.scope_id,
+                        type_params,
+                        &mut self.active_type_params,
+                    );
+                    self.semantic.flags |= SemanticModelFlags::DEFERRED_TYPE_ALIAS;
                     self.visit_type_params(type_params);
+                    self.semantic.flags = prev_flags;
                 }
                 self.visit_expr(&alias.name);
-                let prev = self.semantic.flags;
                 self.semantic.flags |= SemanticModelFlags::DEFERRED_TYPE_ALIAS;
                 self.visit_expr(&alias.value);
-                self.semantic.flags = prev;
+                self.semantic.flags = prev_flags;
                 self.active_type_params.truncate(tp_len);
             }
             Stmt::ClassDef(cls) => {
@@ -702,8 +769,15 @@ impl<'a> Visitor<'a> for Checker<'a> {
                 }
                 let tp_len = self.active_type_params.len();
                 if let Some(type_params) = &cls.type_params {
-                    push_type_param_names(type_params, &mut self.active_type_params);
+                    push_type_param_names(
+                        self.semantic.scope_id,
+                        type_params,
+                        &mut self.active_type_params,
+                    );
+                    let prev_flags = self.semantic.flags;
+                    self.semantic.flags |= SemanticModelFlags::DEFERRED_TYPE_ALIAS;
                     self.visit_type_params(type_params);
+                    self.semantic.flags = prev_flags;
                 }
                 if let Some(args) = &cls.arguments {
                     self.visit_arguments(args);

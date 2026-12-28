@@ -351,7 +351,7 @@ impl ParsedSuppressions {
             for entry in self.entries {
                 if entry.used
                     || !ctx.rule_set.is_enabled(entry.target_rule)
-                    || !is_rule_active_for_config(entry.target_rule, ctx.path, ctx.config)
+                    || !is_rule_active_for_config(entry.target_rule, ctx)
                 {
                     continue;
                 }
@@ -373,12 +373,12 @@ impl ParsedSuppressions {
     }
 }
 
-fn is_rule_active_for_config(rule: &RuleMeta, path: &Path, config: &Config) -> bool {
+fn is_rule_active_for_config(rule: &RuleMeta, ctx: &MetaEmitContext<'_>) -> bool {
     match rule.id {
-        "python/citation-outside-references" => config.matches_citation_path(path),
-        "python/source-derived-name" => {
-            config.matches_name_path(path) && !config.collected_references().is_empty()
-        }
+        "python/citation-outside-references" => ctx.config.matches_citation_path(ctx.path),
+        "python/source-derived-name" => ctx.source_derived_name_active.unwrap_or_else(|| {
+            ctx.config.matches_name_path(ctx.path) && !ctx.config.collected_references().is_empty()
+        }),
         _ => true,
     }
 }
@@ -389,6 +389,7 @@ pub(crate) struct MetaEmitContext<'a> {
     pub locator: &'a LineIndex,
     pub rule_set: &'a RuleSet,
     pub config: &'a Config,
+    pub source_derived_name_active: Option<bool>,
 }
 
 pub(crate) struct SuppressionContext<'a> {
@@ -447,6 +448,7 @@ pub(crate) fn check_suppressions_only(
         locator: &locator,
         rule_set,
         config,
+        source_derived_name_active: None,
     };
     parsed.emit_meta_diagnostics(&meta, &mut diagnostics);
     diagnostics

@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use ruff_python_ast::PythonVersion;
+use ruff_python_ast::{ModModule, PythonVersion};
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use serde::de::{self, MapAccess, Visitor, value::MapAccessDeserializer};
@@ -19,8 +19,7 @@ use crate::diagnostic::OutputFormat;
 pub use crate::references::CollectedReferences;
 use crate::references::{
     CollectionMode, ReferenceExtractFlags, collect_references_with_sources,
-    collect_references_with_sources_map, normalize_banned_word, reference_flags_for_virtual_path,
-    reference_python_files_map,
+    collect_references_with_sources_map, normalize_banned_word, reference_python_files_map,
 };
 use crate::registry::{RuleMeta, RuleSet, Severity, is_known_selector};
 
@@ -221,6 +220,8 @@ struct CompiledMatchers {
     excludes: Vec<CompiledExcludeEntry>,
     citation_paths: Vec<ResolvedReferencePath>,
     name_paths: Vec<ResolvedReferencePath>,
+    title_acronym_paths: Vec<ResolvedReferencePath>,
+    surname_reference_paths: Vec<ResolvedReferencePath>,
     canonical_project_root: Option<PathBuf>,
     collected_references: OnceLock<CollectedReferences>,
 }
@@ -288,6 +289,8 @@ impl Config {
                 excludes,
                 citation_paths: Vec::new(),
                 name_paths: Vec::new(),
+                title_acronym_paths: Vec::new(),
+                surname_reference_paths: Vec::new(),
                 canonical_project_root,
                 collected_references: OnceLock::new(),
             }),
@@ -326,12 +329,24 @@ impl Config {
             config.compiled.canonical_project_root.as_deref(),
             &references.name_paths,
         );
+        let title_acronym_paths = compile_reference_paths(
+            &config.project_root,
+            config.compiled.canonical_project_root.as_deref(),
+            &references.title_acronym_paths,
+        );
+        let surname_reference_paths = compile_reference_paths(
+            &config.project_root,
+            config.compiled.canonical_project_root.as_deref(),
+            &references.surname_reference_paths,
+        );
         config.references = references;
         config.compiled = Arc::new(CompiledMatchers {
             per_file_ignores: Vec::new(),
             excludes: config.compiled.excludes.clone(),
             citation_paths,
             name_paths,
+            title_acronym_paths,
+            surname_reference_paths,
             canonical_project_root: config.compiled.canonical_project_root.clone(),
             collected_references: OnceLock::new(),
         });
@@ -471,6 +486,16 @@ impl Config {
             canonical_project_root.as_deref(),
             &references.name_paths,
         );
+        let title_acronym_paths = compile_reference_paths(
+            &project_root,
+            canonical_project_root.as_deref(),
+            &references.title_acronym_paths,
+        );
+        let surname_reference_paths = compile_reference_paths(
+            &project_root,
+            canonical_project_root.as_deref(),
+            &references.surname_reference_paths,
+        );
 
         let rules: BTreeMap<String, Severity> =
             raw.rules.into_iter().map(|(k, v)| (k, v.0)).collect();
@@ -496,6 +521,8 @@ impl Config {
                 excludes,
                 citation_paths,
                 name_paths,
+                title_acronym_paths,
+                surname_reference_paths,
                 canonical_project_root,
                 collected_references: OnceLock::new(),
             }),
@@ -675,24 +702,27 @@ impl Config {
         })
     }
 
-    /// Return project-wide source words for checking `path` with `source`. On-disk references are
-    /// cached deterministically without mutating the shared cache with virtual/in-memory buffers;
-    /// when `path` is a virtual (non-existent) path matching configured reference paths, its own
-    /// docstring words are merged locally for this check only.
-    pub(crate) fn collected_references_for_source<'a>(
+    /// Return project-wide source words for checking `path` with an already-parsed `module`.
+    /// On-disk references are cached deterministically without mutating the shared cache; when
+    /// `path` matches configured reference paths (normalized identically to `matches_name_path`),
+    /// any additional words in the supplied in-memory `module` are merged locally for this check.
+    pub(crate) fn collected_references_for_module<'a>(
         &'a self,
         path: &Path,
-        source: &str,
+        module: &ModModule,
     ) -> Cow<'a, CollectedReferences> {
         let base = self.collected_references();
-        if !self.has_docstring_reference_paths() || path.exists() {
+        if !self.has_docstring_reference_paths() {
             return Cow::Borrowed(base);
         }
-        let flags = reference_flags_for_virtual_path(&self.project_root, &self.references, path);
+        let flags = ReferenceExtractFlags {
+            acronyms: self.matches_reference_paths(&self.compiled.title_acronym_paths, path),
+            surnames: self.matches_reference_paths(&self.compiled.surname_reference_paths, path),
+        };
         if !flags.acronyms && !flags.surnames {
             return Cow::Borrowed(base);
         }
-        base.merged_with_source(source, flags, &self.references)
+        base.merged_with_module(module, flags, &self.references)
             .map_or(Cow::Borrowed(base), Cow::Owned)
     }
 
@@ -734,6 +764,11 @@ impl Config {
     }
 
     #[must_use]
+    pub(crate) fn has_filesystem_reference_config(&self) -> bool {
+        self.has_docstring_reference_paths() || self.references.surname_directory.is_some()
+    }
+
+    #[must_use]
     pub(crate) fn is_references_initialized(&self) -> bool {
         self.compiled.collected_references.get().is_some()
     }
@@ -746,6 +781,8 @@ impl Config {
             excludes: self.compiled.excludes.clone(),
             citation_paths: self.compiled.citation_paths.clone(),
             name_paths: self.compiled.name_paths.clone(),
+            title_acronym_paths: self.compiled.title_acronym_paths.clone(),
+            surname_reference_paths: self.compiled.surname_reference_paths.clone(),
             canonical_project_root: self.compiled.canonical_project_root.clone(),
             collected_references: OnceLock::new(),
         });

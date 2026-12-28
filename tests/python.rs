@@ -1825,7 +1825,7 @@ def outer():
 }
 
 #[test]
-fn source_derived_name_literal_resolution_and_builtin_shadowing() {
+fn source_derived_name_literal_import_resolution() {
     let reg_cfg = Config::parse_xpx_toml(
         "[references]\nbanned-words = [\"webel\"]\n",
         Path::new("/proj"),
@@ -1933,7 +1933,7 @@ fn source_derived_name_literal_resolution_and_builtin_shadowing() {
 }
 
 #[test]
-fn source_derived_name_deferred_typing_and_builtin_shadowing() {
+fn source_derived_name_deferred_typing_resolution() {
     let reg_cfg = Config::parse_xpx_toml(
         "[references]\nbanned-words = [\"webel\"]\n",
         Path::new("/proj"),
@@ -2035,6 +2035,28 @@ fn source_derived_name_deferred_typing_and_builtin_shadowing() {
         future_earlier_res.diagnostics
     );
 
+    // PEP 563 nested factory method annotations resolve in module globals (not enclosing function locals).
+    let factory_global_custom = "from __future__ import annotations\nclass Literal:\n    pass\ndef factory():\n    from typing import Literal\n    class A:\n        def m(self, x: Literal['webel']) -> None:\n            pass\n    return A\n";
+    let fgc_res = xpx::check_source_with_config(
+        factory_global_custom,
+        Path::new("/proj/src/fgc.py"),
+        &rule_set,
+        &reg_cfg,
+    );
+    assert!(fgc_res.diagnostics.is_empty(), "{:?}", fgc_res.diagnostics);
+}
+
+#[test]
+fn source_derived_name_pep695_type_param_scoping() {
+    let reg_cfg = Config::parse_xpx_toml(
+        "[references]\nbanned-words = [\"webel\"]\n",
+        Path::new("/proj"),
+        None,
+    )
+    .expect("valid config");
+    let rule_set = RuleSet::from_selectors(&["python/source-derived-name".to_string()], &[])
+        .expect("valid rule");
+
     // PEP 695 type parameters named `Literal` shadow the imported typing `Literal`.
     for tp_src in [
         "from typing import Literal\ntype Opt[Literal] = Literal['webel']\n",
@@ -2053,6 +2075,38 @@ fn source_derived_name_deferred_typing_and_builtin_shadowing() {
             tp_res.diagnostics
         );
     }
+
+    // PEP 695 defaults execute outside the type-parameter scope, inner re-imports shadow the type
+    // parameter, and lazy type-parameter bounds see later class-local shadowing.
+    for valid_tp_src in [
+        "from typing import Literal\ndef f[Literal](x=Literal['webel']):\n    return x\n",
+        "from typing import Literal\ndef g[Literal]():\n    from typing import Literal\n    return Literal['webel']\n",
+    ] {
+        let res = xpx::check_source_with_config(
+            valid_tp_src,
+            Path::new("/proj/src/tp_ok.py"),
+            &rule_set,
+            &reg_cfg,
+        );
+        assert_eq!(
+            res.diagnostics.len(),
+            1,
+            "{valid_tp_src}\n{:?}",
+            res.diagnostics
+        );
+    }
+    let deferred_bound = "from typing import Literal\nclass A:\n    def f[T: Literal['webel']]() -> None:\n        pass\n    class Literal:\n        pass\n";
+    let bound_res = xpx::check_source_with_config(
+        deferred_bound,
+        Path::new("/proj/src/tp_bound.py"),
+        &rule_set,
+        &reg_cfg,
+    );
+    assert!(
+        bound_res.diagnostics.is_empty(),
+        "{:?}",
+        bound_res.diagnostics
+    );
 }
 
 #[test]
@@ -2091,47 +2145,68 @@ fn source_derived_name_virtual_order_independence_and_check_file_fix_refresh() {
     )
     .expect("valid rules");
 
-    // Reusing one Config across virtual source checks must not depend on invocation order.
+    // Reusing one Config across virtual source checks must not depend on invocation order, and
+    // equivalent absolute/relative virtual paths under `project_root` must behave identically.
+    let cwd = std::env::current_dir().expect("cwd");
     let vcfg_ab = Config::parse_xpx_toml(
-        "[references]\nsurname-reference-paths = [\"a.py\"]\n",
-        Path::new("/nonexistent-xpx-order"),
+        "[references]\nsurname-reference-paths = [\"nonexistent_xpx_virtual_a.py\"]\n",
+        &cwd,
         None,
     )
     .expect("valid cfg");
     let vcfg_ba = Config::parse_xpx_toml(
-        "[references]\nsurname-reference-paths = [\"a.py\"]\n",
-        Path::new("/nonexistent-xpx-order"),
+        "[references]\nsurname-reference-paths = [\"nonexistent_xpx_virtual_a.py\"]\n",
+        &cwd,
         None,
     )
     .expect("valid cfg");
-    let src_a = "\"\"\"Doc.\n\nReferences\n----------\nSmith, J. (2020).\n\"\"\"\n";
+    let src_a = "\"\"\"Doc.\n\nReferences\n----------\nSmith, J. (2020).\n\"\"\"\nsmith_rate = 1\nclean = 1  # xpx: ignore[python/source-derived-name]\n";
     let src_b = "smith_rate = 1\n";
-    let _ = xpx::check_source_with_config(
-        src_a,
-        Path::new("/nonexistent-xpx-order/a.py"),
-        &rule_set,
-        &vcfg_ab,
-    );
-    let res_b_after_a = xpx::check_source_with_config(
-        src_b,
-        Path::new("/nonexistent-xpx-order/b.py"),
-        &rule_set,
-        &vcfg_ab,
-    );
-    let res_b_first = xpx::check_source_with_config(
-        src_b,
-        Path::new("/nonexistent-xpx-order/b.py"),
-        &rule_set,
-        &vcfg_ba,
+    let abs_a = cwd.join("nonexistent_xpx_virtual_a.py");
+    let rel_a = Path::new("nonexistent_xpx_virtual_a.py");
+    let abs_b = cwd.join("nonexistent_xpx_virtual_b.py");
+    let res_a_abs = xpx::check_source_with_config(src_a, &abs_a, &rule_set, &vcfg_ab);
+    let res_a_rel = xpx::check_source_with_config(src_a, rel_a, &rule_set, &vcfg_ab);
+    assert_eq!(
+        res_a_abs.diagnostics.len(),
+        2,
+        "{:?}",
+        res_a_abs.diagnostics
     );
     assert_eq!(
-        res_b_after_a.diagnostics.len(),
-        res_b_first.diagnostics.len()
+        res_a_rel.diagnostics.len(),
+        2,
+        "{:?}",
+        res_a_rel.diagnostics
     );
+    assert!(
+        res_a_abs
+            .diagnostics
+            .iter()
+            .any(|d| d.rule.id == "xpx/unused-suppression"),
+        "virtual docstring references must activate unused-suppression checks: {:?}",
+        res_a_abs.diagnostics
+    );
+    let res_b_after_a = xpx::check_source_with_config(src_b, &abs_b, &rule_set, &vcfg_ab);
+    let res_b_first = xpx::check_source_with_config(src_b, &abs_b, &rule_set, &vcfg_ba);
+    assert_eq!(res_b_after_a.diagnostics.len(), 0);
+    assert_eq!(res_b_first.diagnostics.len(), 0);
+}
+
+#[test]
+fn source_derived_name_check_file_and_directory_refresh() {
+    let rule_set = RuleSet::from_selectors(
+        &[
+            "python/source-derived-name".to_string(),
+            "python/citation-outside-references".to_string(),
+        ],
+        &[],
+    )
+    .expect("valid rules");
 
     // `check_file` with `--fix --unsafe-fixes` adding a `References` section must immediately
-    // report newly derived names, and consecutive `check_paths` calls with the same options must
-    // agree.
+    // report newly derived names, and consecutive `check_file` / `check_paths` calls with the same
+    // options (including `surname-directory` updates) must stay fresh.
     let tmp = std::env::temp_dir().join(format!("xpx-ref-fix-refresh-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).expect("create tmp");
@@ -2144,7 +2219,7 @@ fn source_derived_name_virtual_order_independence_and_check_file_fix_refresh() {
     )
     .expect("valid cfg");
     let opts = xpx::CheckOptions {
-        rule_set,
+        rule_set: rule_set.clone(),
         config: cfg,
         fix: true,
         unsafe_fixes: true,
@@ -2152,20 +2227,51 @@ fn source_derived_name_virtual_order_independence_and_check_file_fix_refresh() {
     };
     let file_res = xpx::check_file(&target, &opts);
     assert_eq!(file_res.fixes_applied, 1);
-    assert_eq!(
-        file_res.diagnostics.len(),
-        1,
-        "check_file must refresh references after fix: {:?}",
-        file_res.diagnostics
-    );
+    assert_eq!(file_res.diagnostics.len(), 1, "{:?}", file_res.diagnostics);
     assert_eq!(
         file_res.diagnostics[0].rule.id,
         "python/source-derived-name"
     );
+    let second_file = xpx::check_file(&target, &opts);
+    assert_eq!(
+        second_file.diagnostics.len(),
+        1,
+        "consecutive check_file must not reuse stale pre-fix references: {:?}",
+        second_file.diagnostics
+    );
 
-    let first_paths = xpx::check_paths(std::slice::from_ref(&target), &opts).expect("first");
-    let second_paths = xpx::check_paths(std::slice::from_ref(&target), &opts).expect("second");
-    assert_eq!(first_paths.diagnostics.len(), 1);
-    assert_eq!(second_paths.diagnostics.len(), 1);
+    // Unsaved in-memory buffer for an existing file must override on-disk contents locally.
+    let existing = tmp.join("existing.py");
+    std::fs::write(&existing, "pass\n").expect("write existing");
+    let unsaved = xpx::check_source_with_config(
+        "\"\"\"Doc.\n\nReferences\n----------\nParker, K. (2021).\n\"\"\"\nparker_rate = 1\n",
+        &existing,
+        &rule_set,
+        &opts.config,
+    );
+    assert_eq!(unsaved.diagnostics.len(), 1, "{:?}", unsaved.diagnostics);
+
+    // Directory-only `surname-directory` config refreshes across consecutive `check_paths` calls.
+    let dir_tmp = tmp.join("dir_proj");
+    std::fs::create_dir_all(dir_tmp.join("papers")).expect("create papers");
+    let dir_target = dir_tmp.join("code.py");
+    std::fs::write(&dir_target, "parker_rate = 1\n").expect("write code.py");
+    let dir_cfg = Config::parse_xpx_toml(
+        "[references]\nsurname-directory = \"papers\"\n",
+        &dir_tmp,
+        None,
+    )
+    .expect("valid dir cfg");
+    let dir_opts = xpx::CheckOptions {
+        rule_set,
+        config: dir_cfg,
+        ..xpx::CheckOptions::default()
+    };
+    let before_dir =
+        xpx::check_paths(std::slice::from_ref(&dir_target), &dir_opts).expect("before");
+    assert!(before_dir.diagnostics.is_empty());
+    std::fs::create_dir_all(dir_tmp.join("papers/parker2020")).expect("create subdir");
+    let after_dir = xpx::check_paths(std::slice::from_ref(&dir_target), &dir_opts).expect("after");
+    assert_eq!(after_dir.diagnostics.len(), 1);
     let _ = std::fs::remove_dir_all(&tmp);
 }
