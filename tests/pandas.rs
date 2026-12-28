@@ -4092,3 +4092,47 @@ fn melt_default_names() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn merge_asof_unsorted() {
+    let rule = "merge-asof-unsorted";
+    for (before, after, message) in [
+        (
+            r#"matched = pd.merge_asof(trades, quotes, on="time")"#,
+            r#"matched = pd.merge_asof(trades.sort_values("time"), quotes.sort_values("time"), on="time")"#,
+            r#"Write pd.merge_asof(trades.sort_values("time"), quotes.sort_values("time"), on="time")."#,
+        ),
+        (
+            "pd.merge_asof(\n    a if x else b,  # trades\n    (quotes),\n    by=\"s\",\n    on=key,\n)",
+            "pd.merge_asof(\n    (a if x else b).sort_values(key),  # trades\n    (quotes).sort_values(key),\n    by=\"s\",\n    on=key,\n)",
+            "nothing here sorts them",
+        ),
+        (
+            // Another function sorts its own frames.
+            "def f(a):\n    return a.sort_values(\"t\")\ndef g(a, b):\n    return pd.merge_asof(f(a), b, on=\"t\")",
+            "def f(a):\n    return a.sort_values(\"t\")\ndef g(a, b):\n    return pd.merge_asof(f(a).sort_values(\"t\"), b.sort_values(\"t\"), on=\"t\")",
+            "nothing here sorts them",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"pd.merge_asof(left=trades, right=quotes, on="t")"#,
+        r#"pd.merge_asof(trades, right=quotes, on="t")"#,
+        r#"pd.merge_asof(trades, quotes, "t")"#,
+        r#"pd.merge_asof(trades, quotes, left_on="t", right_on="u")"#,
+        "pd.merge_asof(trades, quotes, left_index=True, right_index=True)",
+        r#"pd.merge_asof(*frames, on="t")"#,
+        "pd.merge_asof(trades, quotes, on=next(keys))",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"pd.merge_asof(a.sort_values("t"), b.sort_values("t"), on="t")"#,
+        "a = a.sort_index()\npd.merge_asof(a, b, left_index=True, right_index=True)",
+        "def f(a):\n    return a.sort_values(\"t\")\npd.merge_asof(f(a), f(b), on=\"t\")",
+        r#"other.merge_asof(a, b, on="t")"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}

@@ -70,6 +70,7 @@ pub mod lookup_per_row;
 pub mod mask_precedence;
 pub mod matplotlib_on_frame;
 pub mod melt_default_names;
+pub mod merge_asof_unsorted;
 
 use std::path::{Component, Path};
 
@@ -167,6 +168,7 @@ pub const RULES: &[&RuleMeta] = &[
     &mask_precedence::RULE,
     &matplotlib_on_frame::RULE,
     &melt_default_names::RULE,
+    &merge_asof_unsorted::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -351,6 +353,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "groupby" => date_part_key::check(checker, call),
         "to_csv" => csv_round_trip::check(checker, call),
         "to_numpy" => astype_then_to_numpy::check(checker, call),
+        "merge_asof" => merge_asof_unsorted::check(checker, call),
         "melt" => melt_default_names::check(checker, call),
         "plot" | "scatter" | "bar" | "hist" | "scatterplot" | "histplot" | "boxplot" => {
             matplotlib_on_frame::check(checker, call);
@@ -1180,6 +1183,22 @@ pub fn last_argument_end(checker: &Checker<'_>, arguments: &Arguments) -> Option
 /// Source of `call`'s receiver, including its parentheses.
 pub fn receiver_source<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> &'a str {
     checker.slice(receiver_range(checker, call))
+}
+
+/// Source of `expr` with a method call to follow, in parentheses where it needs them.
+pub fn source_as_receiver(checker: &Checker<'_>, expr: &Expr, parent: AnyNodeRef<'_>) -> String {
+    let range = range_in_parent(checker, expr, parent);
+    let source = checker.slice(range);
+    let is_primary = range != expr.range()
+        || matches!(
+            expr,
+            Expr::Name(_) | Expr::Attribute(_) | Expr::Subscript(_) | Expr::Call(_)
+        );
+    if is_primary {
+        source.to_string()
+    } else {
+        format!("({source})")
+    }
 }
 
 fn receiver_range(checker: &Checker<'_>, call: &ExprCall) -> TextRange {
