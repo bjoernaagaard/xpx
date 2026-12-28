@@ -312,7 +312,11 @@ fn effective_execution_scope(semantic: &SemanticModel<'_>) -> ScopeId {
         .unwrap_or(semantic.scope_id)
 }
 
+/// Conservative text prefilter for Python keywords (`del` / `global`): false positives only
+/// trigger the AST walk, whereas false negatives would skip a safety guard, so `follow` must
+/// include every valid byte that can immediately follow `kw` in Python syntax.
 fn contains_keyword(text: &str, kw: &str, follow: &[u8]) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let bytes = text.as_bytes();
     let mut rest = text;
     let mut base = 0;
@@ -431,6 +435,9 @@ fn is_shadowed_by_unbound_binding(
     stop_before: Option<ScopeId>,
 ) -> bool {
     let semantic = checker.semantic();
+    let effective_offset = semantic
+        .current_expression()
+        .map_or(offset, |expr| offset.max(expr.start()));
     let stop_range = stop_before.and_then(|sid| match semantic.scopes[sid].kind {
         ScopeKind::Function(f) => Some(f.range()),
         ScopeKind::Class(c) => Some(c.range()),
@@ -446,10 +453,10 @@ fn is_shadowed_by_unbound_binding(
                     && !f
                         .decorator_list
                         .iter()
-                        .any(|d| d.range().contains_inclusive(offset))
+                        .any(|d| d.range().contains(effective_offset))
                     && !f.parameters.iter().any(|p| {
                         p.default()
-                            .is_some_and(|d| d.range().contains_inclusive(offset))
+                            .is_some_and(|d| d.range().contains(effective_offset))
                     })
             }
             Stmt::ClassDef(c) => {
@@ -457,7 +464,7 @@ fn is_shadowed_by_unbound_binding(
                     && !c
                         .decorator_list
                         .iter()
-                        .any(|d| d.range().contains_inclusive(offset))
+                        .any(|d| d.range().contains(effective_offset))
             }
             Stmt::TypeAlias(ta) => type_params_contain(ta.type_params.as_deref(), name),
             _ => false,
@@ -938,6 +945,29 @@ def f(flag=False):
         let diags_del_reuse = check_single_rule(del_tuple_reuse, "scipy/removed-in-scipy");
         assert_eq!(diags_del_reuse.len(), 1);
         assert!(diags_del_reuse[0].fix.is_none());
+
+        // Leading UTF-8 BOM before `global` or `del` must not defeat keyword prefiltering.
+        let bom_global = "\u{feff}global np\nimport scipy\nx = scipy.array([1])\n";
+        let diags_bom_global = check_single_rule(bom_global, "scipy/removed-in-scipy");
+        assert_eq!(diags_bom_global.len(), 1);
+        assert!(diags_bom_global[0].fix.is_none());
+
+        let bom_del = "\u{feff}del (np, x)\nimport scipy\nx = scipy.array([1])\n";
+        let diags_bom_del = check_single_rule(bom_del, "scipy/removed-in-scipy");
+        assert_eq!(diags_bom_del.len(), 1);
+        assert!(diags_bom_del[0].fix.is_none());
+
+        assert!(!contains_keyword(
+            "model = timedelta(1)",
+            "del",
+            b" \t\x0c([\\"
+        ));
+        assert!(contains_keyword("del(np, x)", "del", b" \t\x0c([\\"));
+        assert!(contains_keyword(
+            "\u{feff}global\\\nnp",
+            "global",
+            b" \t\x0c\\"
+        ));
     }
 
     #[test]
@@ -1007,6 +1037,40 @@ class Box[np]:
         let (fixed_dec, applied_dec) = apply_fixes(cls_decorator_outside_tp, &diags_dec, false);
         assert_eq!(applied_dec, 1);
         assert!(fixed_dec.contains("@dec(np.array([1]))"), "{fixed_dec}");
+
+        // Decorated generic class base evaluates inside `[np]`; pandas must use expression offset
+        // so the `@dec` start offset does not exempt the class base.
+        let decorated_cls_base_pandas = "\
+import pandas as pd
+import math
+
+@dec
+class C[np](choose(df[\"x\"].map(math.sqrt))):
+    pass
+";
+        let diags_pd_base =
+            check_single_rule(decorated_cls_base_pandas, "pandas/apply-math-function");
+        assert_eq!(diags_pd_base.len(), 1);
+        assert!(diags_pd_base[0].fix.is_none());
+
+        // Generic function default evaluates outside `[numpy]`; `numpy::imported_as` and
+        // `numpy::numpy_fix` must agree on the expression offset and both pick `numpy`.
+        let fn_default_numpy = "\
+import numpy
+import math
+values = range(5)
+
+def f[numpy](xs=map(math.sqrt, values)):
+    pass
+";
+        let diags_np_def = check_single_rule(fn_default_numpy, "numpy/per-value-comprehension");
+        assert_eq!(diags_np_def.len(), 1);
+        let (fixed_np_def, applied_np_def) = apply_fixes(fn_default_numpy, &diags_np_def, true);
+        assert_eq!(applied_np_def, 1);
+        assert!(
+            fixed_np_def.contains("numpy.sqrt(numpy.asarray(values))"),
+            "{fixed_np_def}"
+        );
     }
 
     #[test]

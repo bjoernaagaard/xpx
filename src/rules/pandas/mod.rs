@@ -1954,7 +1954,10 @@ pub fn module_member(
     alias: &str,
     member: &str,
 ) -> Option<(String, Option<Edit>)> {
-    let at = checker.semantic().current_statement().start();
+    let semantic = checker.semantic();
+    let at = semantic
+        .current_expression()
+        .map_or_else(|| semantic.current_statement().start(), Ranged::start);
     resolve_or_import(
         checker,
         ImportTarget::ModuleMember {

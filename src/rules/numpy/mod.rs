@@ -617,12 +617,11 @@ fn resolves_to(checker: &Checker<'_>, expr: &Expr, module: &str) -> bool {
 }
 
 fn imported_as(checker: &Checker<'_>, name: &str, path: &[&str]) -> bool {
-    has_valid_import_binding(
-        checker,
-        name,
-        path,
-        checker.semantic().current_statement().start(),
-    )
+    let semantic = checker.semantic();
+    let at = semantic
+        .current_expression()
+        .map_or_else(|| semantic.current_statement().start(), Ranged::start);
+    has_valid_import_binding(checker, name, path, at)
 }
 
 fn has_comment(checker: &Checker<'_>, node: impl Ranged) -> bool {

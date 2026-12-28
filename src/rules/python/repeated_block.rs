@@ -1601,7 +1601,8 @@ def shrink(sink, values):
     fn oversized_separator_slots_match_positive_mixed_and_all_oversized_cases() {
         let u = "_".repeat(33);
 
-        // Mixed: one oversized slot (>32 separators) + one enumerable slot.
+        // Mixed: one oversized slot (>32 separators) + one enumerable slot (4 groups to exercise
+        // incremental filtering at g >= 3).
         let mixed_src = format!(
             "\
 def mixed(base, sink):
@@ -1611,6 +1612,8 @@ def mixed(base, sink):
     sink[\"out_beta\"] = raw
     raw = base[\"{u}gamma\"]
     sink[\"out_gamma\"] = raw
+    raw = base[\"{u}delta\"]
+    sink[\"out_delta\"] = raw
     return sink
 "
         );
@@ -1619,7 +1622,7 @@ def mixed(base, sink):
         let (mixed_fixed, mixed_applied) = apply_fixes(&mixed_src, &mixed_diags, true);
         assert_eq!(mixed_applied, 1);
         assert!(
-            mixed_fixed.contains("for part in (\"alpha\", \"beta\", \"gamma\"):"),
+            mixed_fixed.contains("for part in (\"alpha\", \"beta\", \"gamma\", \"delta\"):"),
             "{mixed_fixed}"
         );
 
