@@ -190,3 +190,27 @@ fn apply_axis_1() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn apply_cast() {
+    let rule = "apply-cast";
+    for (before, after) in [
+        (
+            r#"whole = df["load"].apply(int)"#,
+            r#"whole = df["load"].astype(int)"#,
+        ),
+        ("s.map(float)", "s.astype(float)"),
+        ("s.apply(lambda v: int(v))", "s.astype(int)"),
+    ] {
+        assert_fix(rule, before, after, "once per value. Write ");
+    }
+    for line in [
+        "df.apply(int)",
+        r#"df["b"].apply(str)"#,
+        r#"df["b"].apply(lambda v: int(v, 16))"#,
+        r#"df["b"].apply(lambda int: int(int))"#,
+        "def f(int): return df[\"b\"].apply(int)",
+    ] {
+        assert_clean(rule, line);
+    }
+}

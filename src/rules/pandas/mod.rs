@@ -1,6 +1,7 @@
 pub mod aggregate_then_merge_back;
 pub mod apply_arithmetic;
 pub mod apply_axis_1;
+pub mod apply_cast;
 pub mod apply_pd_series;
 
 use ruff_diagnostics::{Edit, Fix};
@@ -19,6 +20,7 @@ pub const RULES: &[&RuleMeta] = &[
     &aggregate_then_merge_back::RULE,
     &apply_arithmetic::RULE,
     &apply_axis_1::RULE,
+    &apply_cast::RULE,
     &apply_pd_series::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
@@ -60,6 +62,7 @@ fn check_value_callback<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     };
     apply_arithmetic::check(checker, &site);
+    apply_cast::check(checker, &site);
 }
 
 #[inline]
@@ -70,6 +73,8 @@ pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute)
 pub struct ValueCallback<'a> {
     pub call: &'a ExprCall,
     pub receiver: &'a Expr,
+    pub is_map: bool,
+    pub callback: &'a Expr,
     pub lambda: Option<ValueLambda<'a>>,
 }
 
@@ -104,8 +109,33 @@ impl<'a> ValueCallback<'a> {
         Some(Self {
             call,
             receiver: &attr.value,
+            is_map: attr.attr.as_str() == "map",
+            callback,
             lambda,
         })
+    }
+
+    /// The function that receives each value: `f` in `map(f)` and in `map(lambda v: f(v))`.
+    pub fn function(&self) -> Option<&'a Expr> {
+        let Some(lambda) = self.lambda else {
+            return Some(self.callback);
+        };
+        let Expr::Call(inner) = lambda.body else {
+            return None;
+        };
+        let [argument] = inner.arguments.args.as_ref() else {
+            return None;
+        };
+        (inner.arguments.keywords.is_empty()
+            && is_name(argument, lambda.parameter)
+            && !mentions_name(&inner.func, lambda.parameter))
+        .then_some(inner.func.as_ref())
+    }
+
+    /// Returns `false` for a bare function given to `apply` on something other than a column taken
+    /// by a text label, because `DataFrame.apply` hands the function whole columns.
+    pub fn runs_per_value(&self) -> bool {
+        self.lambda.is_some() || self.is_map || is_column(self.receiver)
     }
 }
 
@@ -167,6 +197,19 @@ pub fn is_string_subscript(expr: &Expr) -> bool {
         expr,
         Expr::Subscript(sub) if matches!(sub.slice.as_ref(), Expr::StringLiteral(_))
     )
+}
+
+/// Returns `true` for a column taken by a text label: `df["a"]`, `df[f"{name}_x"]` or, on a frame
+/// with a column `MultiIndex`, `df["a", "b"]`.
+pub fn is_column(expr: &Expr) -> bool {
+    let Expr::Subscript(subscript) = expr else {
+        return false;
+    };
+    let label = match subscript.slice.as_ref() {
+        Expr::Tuple(tuple) if !tuple.parenthesized => tuple.elts.first(),
+        slice => Some(slice),
+    };
+    matches!(label, Some(Expr::StringLiteral(_) | Expr::FString(_)))
 }
 
 /// Returns `true` if evaluating `expr` twice is free of call/mutation side effects (e.g.
