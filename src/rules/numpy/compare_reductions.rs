@@ -52,6 +52,7 @@ pub fn check(checker: &mut Checker<'_>, comparison: &ExprCompare) {
         checker,
         comparison.range(),
         np,
+        "",
         &format!("array_equal({x}, {y})"),
     );
     checker.report_full(&RULE,RULE.severity,comparison.range(),"Two different arrays can reduce to the same boolean. Compare the arrays with numpy.array_equal.",fix);

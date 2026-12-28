@@ -11,6 +11,7 @@ pub mod builtin_on_array;
 pub mod char_module;
 pub mod clock_seed;
 pub mod compare_reductions;
+pub mod compare_to_nan;
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
 };
@@ -34,6 +35,7 @@ pub const RULES: &[&RuleMeta] = &[
     &char_module::RULE,
     &clock_seed::RULE,
     &compare_reductions::RULE,
+    &compare_to_nan::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -75,6 +77,11 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         && checker.is_rule_enabled(&compare_reductions::RULE)
     {
         compare_reductions::check(checker, comparison);
+    }
+    if let Expr::Compare(comparison) = expr
+        && checker.is_rule_enabled(&compare_to_nan::RULE)
+    {
+        compare_to_nan::check(checker, comparison);
     }
 }
 
@@ -243,6 +250,7 @@ fn numpy_fix(
     checker: &Checker<'_>,
     range: ruff_text_size::TextRange,
     namespace: Option<&str>,
+    prefix: &str,
     suffix: &str,
 ) -> Option<ruff_diagnostics::Fix> {
     use ruff_diagnostics::{Edit, Fix};
@@ -265,7 +273,7 @@ fn numpy_fix(
         return None;
     };
     Some(Fix::unsafe_edits(
-        Edit::range_replacement(format!("{np}.{suffix}"), range),
+        Edit::range_replacement(format!("{prefix}{np}.{suffix}"), range),
         import,
     ))
 }

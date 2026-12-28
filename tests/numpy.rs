@@ -337,3 +337,29 @@ fn compare_reductions() {
         "import numpy as xp\nxp.array_equal(x, y)"
     );
 }
+
+#[test]
+fn compare_to_nan() {
+    let rule = "compare-to-nan";
+    for (before, after) in [
+        ("x == np.nan", "np.isnan(x)"),
+        ("np.nan != x", "~np.isnan(x)"),
+        ("float('NaN') == y", "np.isnan(y)"),
+        ("import math\nx != math.nan", "import math\n~np.isnan(x)"),
+        ("np.nan in np.unique(x)", "np.isnan(np.unique(x)).any()"),
+        (
+            "np.nan not in np.unique(x)",
+            "not np.isnan(np.unique(x)).any()",
+        ),
+    ] {
+        rewrite(rule, before, after);
+    }
+    assert!(check(rule,"import numpy as np\nassert_equal(x == np.nan, False)\nnp.nan in [np.nan]\ndef f(float): return x == float('nan')").is_empty());
+    assert!(
+        check(
+            rule,
+            "import numpy as np\nfrom pandas import Series\nx == np.nan"
+        )
+        .is_empty()
+    );
+}

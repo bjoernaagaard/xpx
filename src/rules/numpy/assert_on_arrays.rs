@@ -74,7 +74,7 @@ pub fn check(checker: &mut Checker<'_>, stmt: &StmtAssert) {
             "array_equal" if call.arguments.len()!=2=>return None,
             _=>format!("testing.assert_array_equal({a}, {b}{message})"),
         };
-        numpy_fix(checker,stmt.range(),namespace,&text)
+        numpy_fix(checker,stmt.range(),namespace,"",&text)
     });
     let helper = if name == "allclose" {
         "assert_allclose with the same tolerances"
