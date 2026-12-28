@@ -16,6 +16,7 @@ pub mod count_nonzero;
 pub mod deprecated_in_numpy_2;
 pub mod dot_on_matrices;
 pub mod eig_on_symmetric;
+pub mod element_loop;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -45,6 +46,7 @@ pub const RULES: &[&RuleMeta] = &[
     &deprecated_in_numpy_2::RULE,
     &dot_on_matrices::RULE,
     &eig_on_symmetric::RULE,
+    &element_loop::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -70,6 +72,10 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     }
     if checker.is_rule_enabled(&deprecated_in_numpy_2::RULE) {
         deprecated_in_numpy_2::check(checker, stmt);
+    }
+    if matches!(stmt, Stmt::For(_) | Stmt::While(_)) && checker.is_rule_enabled(&element_loop::RULE)
+    {
+        element_loop::check(checker, stmt);
     }
 }
 
@@ -339,4 +345,16 @@ fn linalg<'a>(checker: &Checker<'_>, call: &'a ExprCall) -> Option<&'a ExprAttri
 fn same(a: &Expr, b: &Expr) -> bool {
     use ruff_python_ast::comparable::ComparableExpr;
     ComparableExpr::from(a) == ComparableExpr::from(b)
+}
+
+fn suite<'a>(
+    checker: &Checker<'a>,
+    stmt: &'a Stmt,
+    parent: Option<&'a Stmt>,
+) -> Option<ruff_python_ast::traversal::EnclosingSuite<'a>> {
+    use ruff_python_ast::traversal::{self, EnclosingSuite};
+    match parent {
+        Some(p) => traversal::suite(stmt, p),
+        None => EnclosingSuite::new(checker.module_body(), stmt.into()),
+    }
 }

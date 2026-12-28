@@ -518,3 +518,32 @@ fn eig_on_symmetric() {
         .is_empty()
     );
 }
+
+#[test]
+fn element_loop() {
+    let rule = "element-loop";
+    rewrite(
+        rule,
+        "for i in range(len(a)):  # values\n    out[i] = np.sin((a)[i])",
+        "out[:] = np.sin(a)  # values",
+    );
+    rewrite(
+        rule,
+        "out = np.empty_like(a)\nfor i in range(len(a)):\n    out[i] = a[i] * 2 + np.sqrt(b[i])",
+        "out = a * 2 + np.sqrt(b)",
+    );
+    let d = check(
+        rule,
+        "import numpy as np
+x=np.zeros(n)
+for i in np.arange(n): x[i] = y[i]
+for i in np.ndindex(n): x[i] = np.sin(y[i])
+for i in range(n): x[i] = x[i-1]
+for i in range(n): x[i] = custom(y[i])
+for i in np.nditer(a, flags=['external_loop']): pass
+while i < n:
+    x[i] = y[i]
+    i += 1",
+    );
+    assert_eq!(d.len(), 3);
+}
