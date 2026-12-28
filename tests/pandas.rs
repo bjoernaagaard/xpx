@@ -3576,3 +3576,81 @@ fn integer_lag_on_datetime_index_reads_the_code_around_the_call() {
         assert_clean(rule, source);
     }
 }
+
+#[test]
+fn lambda_in_assign() {
+    let rule = "lambda-in-assign";
+    for (before, after) in [
+        (
+            r#"df = df.assign(total=lambda d: d["price"] * d["units"])"#,
+            r#"df = df.assign(total=pd.col("price") * pd.col("units"))"#,
+        ),
+        (
+            r#"df.loc[lambda d: d["a"] > 2]"#,
+            r#"df.loc[pd.col("a") > 2]"#,
+        ),
+        (
+            r#"df.loc[lambda d: ~(d["a"] > 2), "b"]"#,
+            r#"df.loc[~(pd.col("a") > 2), "b"]"#,
+        ),
+        (
+            "df[lambda d: (d['a'] > 2) & (d['b'] < x)]",
+            "df[(pd.col('a') > 2) & (pd.col('b') < x)]",
+        ),
+        (
+            "df.assign(b=lambda d: (\n    d[\"a\"]\n    .str.strip()\n))",
+            "df.assign(b=(\n    pd.col(\"a\")\n    .str.strip()\n))",
+        ),
+        (
+            r#"df.assign(b=lambda d: d["a"].where(d["c"] > 2, d["a"].max()))"#,
+            r#"df.assign(b=pd.col("a").where(pd.col("c") > 2, pd.col("a").max()))"#,
+        ),
+        (
+            r#"df.assign(b=lambda d: d["a"][d["c"] > 2])"#,
+            r#"df.assign(b=pd.col("a")[pd.col("c") > 2])"#,
+        ),
+        (
+            r#"df.assign(b=lambda d: d[f"{name}_x"])"#,
+            r#"df.assign(b=pd.col(f"{name}_x"))"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, "names a column without a lambda");
+    }
+    assert_manual(
+        rule,
+        "df.assign(b=lambda d: (\n    # doubled\n    d[\"a\"] * 2))",
+    );
+    for line in [
+        "df.assign(b=lambda d: 1)",
+        "df.assign(b=lambda d: len(d))",
+        "df.assign(b=lambda d: d.a * 2)",
+        "df.assign(b=lambda d: d[names].sum(axis=1))",
+        r#"df.assign(b=lambda d: d["a", "b"])"#,
+        r#"df.assign(b=lambda d: d["a"] + len(d))"#,
+        r#"df.assign(b=lambda d: np.log(d["a"]))"#,
+        r#"df.assign(b=lambda d: d["a"].where(np.isnan(d["b"])))"#,
+        r#"df.assign(b=lambda d: d["a"] - other["a"])"#,
+        r#"df.assign(b=lambda d: d["a"].map(lambda v: v + 1))"#,
+        r#"df.assign(b=lambda d: d["a"].isin([x for x in y]))"#,
+        r#"df.assign(b=lambda d, e=1: d["a"])"#,
+        r#"df.pipe(lambda d: d["a"] * 2)"#,
+        r#"df.assign(**{"b": lambda d: d["a"] * 2})"#,
+        r#"df.transform(b=lambda d: d["a"] * 2)"#,
+    ] {
+        assert_clean(rule, line);
+    }
+    // `pd.col` raises where Python needs a truth value, and stays as it is inside a list or a text.
+    for body in [
+        r#"d["a"] if d["b"].any() else 0"#,
+        r#"d["a"].any() and d["b"]"#,
+        r#"not d["a"].any()"#,
+        r#"1 < d["a"] < 3"#,
+        r#"1 in d["a"]"#,
+        r#"[d["a"].sum()] * 3"#,
+        r#"f'{d["a"].sum()}'"#,
+        r#"d["a"].isin([d["a"].max()])"#,
+        r#"d["a"] << 1"#,
+    ] {
+        assert_clean(rule, &format!("df.assign(b=lambda d: {body})"));
+    }
+}

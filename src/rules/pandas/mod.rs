@@ -61,6 +61,7 @@ pub mod inline_column_list;
 pub mod inplace_on_column;
 pub mod inplace_result_assigned;
 pub mod integer_lag_on_datetime_index;
+pub mod lambda_in_assign;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
@@ -147,6 +148,7 @@ pub const RULES: &[&RuleMeta] = &[
     &inplace_on_column::RULE,
     &inplace_result_assigned::RULE,
     &integer_lag_on_datetime_index::RULE,
+    &lambda_in_assign::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -166,7 +168,12 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
          sample loop has its `# xpd:` marker after the colon; tests/pandas.rs covers the fix",
     ),
 ];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
+    "pandas/lambda-in-assign",
+    FixSafety::Unsafe,
+    "`pd.col` came in pandas 3.0, so the fix raises AttributeError on an older version although \
+     the spec calls it safe",
+)];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
@@ -220,6 +227,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             index_time_mask::check(checker, subscript);
             index_year_mask::check(checker, subscript);
             inline_column_list::check_subscript(checker, subscript);
+            lambda_in_assign::check_subscript(checker, subscript);
         }
         Expr::If(conditional) => empty_guard::check(checker, conditional),
         Expr::ListComp(comprehension) => {
@@ -302,6 +310,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "assign" => {
             assign_echo_keywords::check(checker, call);
             copy_in_chain::check(checker, call);
+            lambda_in_assign::check_call(checker, call);
         }
         "reset_index" => {
             copy_in_chain::check(checker, call);
