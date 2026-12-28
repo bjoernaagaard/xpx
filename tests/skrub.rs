@@ -64,3 +64,17 @@ skrub.fuzzy_join(left, right, left_on="city_name", right_on="city")
         .replace(", keys=cols", "");
     check("skrub/joiner-conflicting-keys", source, &[3, 4, 5], &fixed);
 }
+
+#[test]
+fn minhash_murmur_with_minmax() {
+    let source = r#"from skrub import MinHashEncoder
+enc = MinHashEncoder(n_components=30, hashing="murmur", minmax_hash=True)
+MinHashEncoder(minmax_hash=True, hashing='murmur')
+MinHashEncoder(hashing="murmur", minmax_hash=1)
+MinHashEncoder(hashing='murmur')
+"#;
+    let fixed = source
+        .replace("\"murmur\", minmax_hash=True", "\"fast\", minmax_hash=True")
+        .replace("True, hashing='murmur'", "True, hashing=\"fast\"");
+    check("skrub/minhash-murmur-with-minmax", source, &[2, 3], &fixed);
+}
