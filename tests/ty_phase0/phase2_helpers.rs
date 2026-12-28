@@ -183,6 +183,8 @@ fn pandas_key_proofs_accept_sound_producers_and_preservers() {
             "r = b.groupby('k', as_index=False).agg({'v': sum, 'w': 'max'})\na.merge(r, on='k', how='left')",
             "low = 3\nr = b.drop_duplicates('k')\nr = r[(r['v'] > r['v'].mean()) | (r.w == low)]\na.merge(r, on='k', how='left')",
             "for x in items:\n    assert b['k'].is_unique\n    x.merge(b, on='k', how='left')\n    b = f(x)",
+            "r = b.drop_duplicates('k').assign(v=lambda d: d.v.astype(int) + 1)\na.merge(r, on='k', how='left')",
+            "import numpy as np\nr = b.drop_duplicates('k')\ntop = np.max(r['v'].values)\nfirst = r['v'].values[0]\na.merge(r, on='k', how='left')",
             // Both branches prove the key.
             "if flag:\n    r = b.drop_duplicates('k')\nelse:\n    r = c.drop_duplicates('k')\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k') if flag else c.drop_duplicates('k')\na.merge(r, on='k', how='left')",
@@ -238,6 +240,7 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "r = b.drop_duplicates(f)\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k', **f)\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k').assign(v=c.v)\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k').assign(v=lambda d: c.v)\na.merge(r, on='k', how='left')",
             // Writes through every path that ty does not report as a rebinding.
             "r = b.drop_duplicates('k')\nr.loc[0, 'k'] = 1\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nr.k = 1\na.merge(r, on='k', how='left')",
@@ -293,6 +296,9 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "r = b.drop_duplicates('k')\na.merge(r, on='k', how=f)",
             "r = b.drop_duplicates('k')\na.merge(r, how='left')",
             "r = b.drop_duplicates('k')\na.merge(r, left_index=True, right_index=True, how='left')",
+            "r = b.drop_duplicates('k')\nkeys = r['k'].array\nkeys[keys < 0] = 0\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nkeys = r.k.to_numpy()\nkeys[0] = 'x'\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nkeys = r['k'].values[1:]\nkeys[0] = 'x'\na.merge(r, on='k', how='left')",
             "x = a.merge(b, on='k', validate='one_to_many')\nc.merge(x, on='k', how='left')",
             // Unique `d` on both sides does not make the matches on `k` unique.
             "r = b.drop_duplicates('d').merge(c.drop_duplicates('d'), on='k', suffixes=('', '_c'))\na.merge(r, on=['k', 'd'], how='left')",
@@ -365,10 +371,19 @@ def default(b, lookup=shared.head()):
     return b.merge(lookup, on="k", how="left")
 
 pd.DataFrame().merge(shared, on="k", how="left")
+
+try:
+    import modin.pandas as mpd
+except ImportError:
+    import pandas as mpd
+
+def module_function(b, orders):
+    customers = b.drop_duplicates("k")
+    return mpd.merge(customers, orders, on="k", how="left")
 "#;
     with_source(source, |facts, source| {
         let unproven = unproven_join_lines(facts, source, ObjectLibrary::Pandas);
-        assert_eq!(unproven, BTreeSet::from([12, 15, 19, 22]));
+        assert_eq!(unproven, BTreeSet::from([12, 15, 19, 22, 33]));
     });
 }
 
@@ -1280,6 +1295,8 @@ def case(path):
     eager(pl.concat([df, df]))
     eager(pl.collect_all([lf])[0])
     pandas(frame.merge(frame, on="k").head().copy().assign(v=1).explode("v"))
+    pandas(pd.read_csv(path))
+    pandas(pd.read_csv(path, chunksize=500))
     pandas(frame.groupby("k").sum())
     pandas(pd.concat([frame, frame]))
     figure(px.scatter(frame).update_layout(title="t").update_xaxes(showgrid=False))
@@ -1324,9 +1341,10 @@ fn fallback_stubs_cover_the_vertical_slices() {
     let ws = TempWorkspace::new("stub_coverage");
     let path = ws.write("probes.py", STUB_PROBES);
     let results = stub_probe_results(&offline_db(ws.path()), &path);
-    assert_eq!(results.len(), 22);
+    assert_eq!(results.len(), 24);
     for (expression, matched) in results {
-        assert!(matched, "{expression}");
+        // With `chunksize`, the result is a reader.
+        assert_eq!(matched, !expression.contains("chunksize"), "{expression}");
     }
 }
 
@@ -1383,7 +1401,8 @@ fn real_venv_helper_parity_when_configured() {
         if expression != "go.FigureWidget()" {
             assert_eq!(matched, plain_matched, "{expression}");
         }
-        assert!(matched, "{expression}");
+        // With `chunksize`, the result is a reader.
+        assert_eq!(*matched, !expression.contains("chunksize"), "{expression}");
     }
 
     if let Some(path) = curated_sample("numpy/reductions-and-linalg.py") {

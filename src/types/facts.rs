@@ -663,6 +663,23 @@ impl ObjectLibrary {
     }
 }
 
+/// Returns how many leading positional arguments the `NumPy` function `member` only reads.
+fn count_numpy_read_arguments(member: &str, arguments: &ast::Arguments) -> usize {
+    // `np.array(a, copy=False)` returns `a` itself, and a spread can hide it or `out`.
+    if !NUMPY_READING_FUNCTIONS.contains(&member)
+        || has_star_or_kw_spread(arguments)
+        || arguments.find_keyword("copy").is_some()
+    {
+        0
+    } else if NUMPY_UNARY_UFUNCS.contains(&member) {
+        1
+    } else if member == "where" {
+        3
+    } else {
+        2
+    }
+}
+
 /// Collects the uses of one name that may disturb the object it holds.
 struct DisturbanceFinder<'f, 'a, 'db, 'ast> {
     facts: &'f FileFacts<'a, 'db, 'ast>,
@@ -701,6 +718,33 @@ impl<'ast> DisturbanceFinder<'_, '_, '_, 'ast> {
             }
             _ => false,
         }
+    }
+
+    /// Whether `expr` is the array behind one column of a tracked pandas frame. It is often
+    /// writable: `.array` always is, and `.values` and `.to_numpy()` are for string columns.
+    fn is_column_array(&self, expr: &ast::Expr) -> bool {
+        let column = match expr {
+            ast::Expr::Attribute(attr) if matches!(attr.attr.as_str(), "array" | "values") => {
+                &attr.value
+            }
+            ast::Expr::Call(call) => match call.func.as_ref() {
+                ast::Expr::Attribute(attr) if attr.attr.as_str() == "to_numpy" => &attr.value,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        self.library == ObjectLibrary::Pandas
+            && match column.as_ref() {
+                // A list of columns selects a new frame.
+                ast::Expr::Subscript(subscript) => {
+                    !subscript.slice.is_list_expr() && self.is_tracked(&subscript.value)
+                }
+                ast::Expr::Attribute(attr) => {
+                    !matches!(attr.attr.as_str(), "columns" | "index")
+                        && self.is_tracked(&attr.value)
+                }
+                _ => false,
+            }
     }
 
     /// Visits an assignment or deletion target. Writing through the tracked name disturbs it, and
@@ -792,31 +836,17 @@ impl<'ast> DisturbanceFinder<'_, '_, '_, 'ast> {
         let ast::Expr::Attribute(attr) = call.func.as_ref() else {
             return 0;
         };
-        let member = self
-            .facts
-            .provider
-            .library_member(&call.func, self.library.root());
-        match (self.library, member) {
-            (ObjectLibrary::Numpy, None) => 0,
-            (ObjectLibrary::Numpy, Some(member)) => {
-                let member = member.as_str();
-                // `np.array(a, copy=False)` returns `a` itself, and a spread can hide it or `out`.
-                if !NUMPY_READING_FUNCTIONS.contains(&member)
-                    || has_star_or_kw_spread(&call.arguments)
-                    || call.arguments.find_keyword("copy").is_some()
-                {
-                    0
-                } else if NUMPY_UNARY_UFUNCS.contains(&member) {
-                    1
-                } else if member == "where" {
-                    3
-                } else {
-                    2
-                }
-            }
+        let provider = self.facts.provider;
+        if let Some(member) = provider.library_member(&call.func, ObjectLibrary::Numpy.root()) {
+            return count_numpy_read_arguments(&member, &call.arguments);
+        }
+        if self.library == ObjectLibrary::Numpy {
+            return 0;
+        }
+        match provider.library_member(&call.func, self.library.root()) {
             // Top-level pandas and Polars functions return new objects.
-            (_, Some(member)) => all_or_none(!member.contains('.')),
-            (_, None) => all_or_none(
+            Some(member) => all_or_none(!member.contains('.')),
+            None => all_or_none(
                 matches!(attr.attr.as_str(), "merge" | "join" | "equals")
                     && !self.facts.is_foreign_frame(&attr.value, self.library),
             ),
@@ -911,6 +941,12 @@ impl<'ast> Visitor<'ast> for DisturbanceFinder<'_, '_, '_, 'ast> {
             }
             return;
         }
+        if self.is_column_array(expr) {
+            if let Some(kind) = context {
+                self.record(kind, expr.start());
+            }
+            return;
+        }
         match expr {
             ast::Expr::Call(call) => self.visit_call(call),
             ast::Expr::Attribute(attr) => {
@@ -926,8 +962,9 @@ impl<'ast> Visitor<'ast> for DisturbanceFinder<'_, '_, '_, 'ast> {
                 );
             }
             ast::Expr::Subscript(subscript) => {
-                // `(df, other)[0]` is `df` itself.
-                let is_read = self.is_tracked(&subscript.value);
+                // `(df, other)[0]` is `df` itself, and a slice of a column array is a view.
+                let is_read = self.is_tracked(&subscript.value)
+                    || (self.is_column_array(&subscript.value) && !subscript.slice.is_slice_expr());
                 let context = (!is_read).then_some(DisturbanceKind::Aliased);
                 self.visit_in(&subscript.value, context);
                 self.visit_in(&subscript.slice, None);

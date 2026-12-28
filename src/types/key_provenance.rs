@@ -8,6 +8,7 @@
 use std::cell::Cell;
 
 use ruff_python_ast as ast;
+use ruff_python_ast::helpers::any_over_expr;
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_core::definition::Definition;
 
@@ -367,9 +368,10 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 // A `Series` from another frame adds rows without a key to an empty frame.
                 "assign" => {
                     writes_no_key(arguments, query)
-                        && arguments.keywords.iter().all(|keyword| {
-                            keyword.value.is_lambda_expr() || self.facts.is_scalar(&keyword.value)
-                        })
+                        && arguments
+                            .keywords
+                            .iter()
+                            .all(|keyword| self.adds_no_rows(&keyword.value))
                         && self.is_unique(receiver, query)
                 }
                 "reset_index" => self.reset_index_is_unique(receiver, arguments, query),
@@ -616,6 +618,34 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         keeps_keys && self.is_unique(&subscript.value, query)
     }
 
+    /// Whether an `assign` value is a plain Python value, or a lambda that computes one from its
+    /// frame alone.
+    fn adds_no_rows(&self, value: &ast::Expr) -> bool {
+        if self.facts.is_scalar(value) {
+            return true;
+        }
+        let Some((lambda, parameters)) = value
+            .as_lambda_expr()
+            .and_then(|lambda| Some((lambda, lambda.parameters.as_deref()?)))
+        else {
+            return false;
+        };
+        let mut reads_frame = false;
+        let reads_other = any_over_expr(&lambda.body, |part| {
+            let ast::Expr::Name(name) = part else {
+                return false;
+            };
+            if parameters.includes(&name.id) {
+                reads_frame = true;
+                return false;
+            }
+            // `int` in `d.v.astype(int)` is harmless.
+            let is_builtin = self.facts.is_builtin(name) && self.facts.is_known_callable(part);
+            !is_builtin && !self.facts.is_scalar(part)
+        });
+        parameters.len() == 1 && reads_frame && !reads_other
+    }
+
     /// Whether `expr` is a boolean column computed from `frame`. A boolean frame is not a row
     /// filter: `df[df > 1]` keeps every row and replaces values, keys included, with NaN.
     fn is_row_mask(&self, expr: &'ast ast::Expr, frame: &ast::Expr, depth: usize) -> bool {
@@ -709,6 +739,12 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 })
             });
         if !is_understood {
+            return None;
+        }
+        // In `mpd.merge(left, right, ...)`, where `mpd` is a module that ty cannot resolve, the
+        // second frame sits in the place of `how`.
+        let how_argument = arguments.args.get(offset + how_position);
+        if how_argument.is_some_and(|how| !how.is_string_literal_expr()) {
             return None;
         }
         let right = arguments.find_argument_value(right_name, offset)?;
