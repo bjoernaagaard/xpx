@@ -1,6 +1,7 @@
 pub mod absorb_not_categorical;
 pub mod clustered_without_clusters;
 pub mod cov_option_without_cov_type;
+pub mod deprecated_in_linearmodels;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -12,15 +13,22 @@ pub const RULES: &[&RuleMeta] = &[
     &absorb_not_categorical::RULE,
     &clustered_without_clusters::RULE,
     &cov_option_without_cov_type::RULE,
+    &deprecated_in_linearmodels::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
+    "linearmodels/deprecated-in-linearmodels",
+    FixSafety::Unsafe,
+    "xpx does not know the installed release: `absorb_options=` came in linearmodels 4.18 and raises TypeError on 4.17, and before 5.0 the `ordering` import still changes the order of the formula variables, so the variants that the spec calls safe are unsafe here",
+)];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
-pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
+pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    deprecated_in_linearmodels::check_stmt(checker, stmt);
+}
 
 #[inline]
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
@@ -37,12 +45,15 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         Callee::Fit(model) => {
             clustered_without_clusters::check(checker, call, model);
             cov_option_without_cov_type::check(checker, call, model);
+            deprecated_in_linearmodels::check_fit(checker, call, model);
         }
     }
 }
 
 #[inline]
-pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
+pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
+    deprecated_in_linearmodels::check_attribute(checker, attr);
+}
 
 /// What a call calls, where `linearmodels` is involved.
 #[derive(Clone, Copy)]

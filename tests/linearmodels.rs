@@ -196,3 +196,79 @@ fn covariance_options_with_another_cov_type_have_no_fix() {
         assert_silent(rule, &format!("{import}\n{silent}\n"));
     }
 }
+
+#[test]
+fn deprecated_import_and_options_are_replaced() {
+    let rule = "deprecated-in-linearmodels";
+    assert_fixed(
+        rule,
+        "\
+from linearmodels.__future__ import ordering
+from linearmodels.iv import AbsorbingLS
+
+model = AbsorbingLS(y, x)
+one = model.fit(lsmr_options={\"atol\": 1e-10}, debiased=True)
+two = model.fit(lsmr_options=options)
+",
+        "\
+from linearmodels.iv import AbsorbingLS
+
+model = AbsorbingLS(y, x)
+one = model.fit(absorb_options={\"atol\": 1e-10}, debiased=True, method=\"lsmr\")
+two = model.fit(absorb_options=options, method=\"lsmr\")
+",
+    );
+    for call in [
+        "method=\"lsmr\", lsmr_options=o",
+        "lsmr_options=o, **options",
+    ] {
+        assert_unfixed(
+            rule,
+            &format!("from linearmodels.iv import AbsorbingLS\nAbsorbingLS(y, x).fit({call})\n"),
+            "lsmr_options of AbsorbingLS.fit is deprecated",
+        );
+    }
+}
+
+#[test]
+fn deprecated_import_leaves_a_valid_block_and_bound_names() {
+    let rule = "deprecated-in-linearmodels";
+    assert_fixed(
+        rule,
+        "\
+import linearmodels
+if old:
+    import linearmodels.__future__.ordering
+def f():
+    from linearmodels.__future__ import ordering
+    return linearmodels.OLS
+import linearmodels.__future__.ordering; x = 1
+",
+        "\
+import linearmodels
+if old:
+    pass
+def f():
+    return linearmodels.OLS
+pass; x = 1
+",
+    );
+    assert_unfixed(
+        rule,
+        "import linearmodels.__future__.ordering\nlinearmodels.OLS(y, x)\n",
+        "Delete the import.",
+    );
+}
+
+#[test]
+fn drop_missing_is_reported_where_it_is_read() {
+    let rule = "deprecated-in-linearmodels";
+    for source in [
+        "from linearmodels import OLS, DROP_MISSING\nprint(DROP_MISSING)\n",
+        "import linearmodels as lm\nlm.DROP_MISSING = True\n",
+        "import linearmodels.iv\nprint(linearmodels.DROP_MISSING)\n",
+    ] {
+        assert_unfixed(rule, source, "linearmodels.DROP_MISSING has no effect");
+    }
+    assert_silent(rule, "import linearmodels\nprint(settings.DROP_MISSING)\n");
+}
