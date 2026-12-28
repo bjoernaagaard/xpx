@@ -631,3 +631,28 @@ result = IVGMM(y, exog, endog, instruments).fit(cov_type=\"kernel\", optimal_bw=
         );
     }
 }
+
+#[test]
+fn fitted_values_as_a_regressor_are_two_stages() {
+    let rule = "manual-two-stage";
+    let import = "from linearmodels import IV2SLS, IVGMM, OLS";
+    for call in [
+        "OLS(data.lwage, pd.concat([data[[\"const\"]], first.fitted_values], axis=1)).fit()",
+        "OLS(y, first.fitted_values)",
+        "OLS(y, exog=first.fitted_values)",
+        "IVGMM(y, first.fitted_values.assign(c=1), endog=None, instruments=None)",
+    ] {
+        assert_unfixed(
+            rule,
+            &format!("{import}\n{call}\n"),
+            "two stage least squares by hand",
+        );
+    }
+    for silent in [
+        "OLS(first.fitted_values, X)",
+        "IV2SLS(y, first.fitted_values, x, z)",
+        "sm.OLS(y, first.fitted_values)",
+    ] {
+        assert_silent(rule, &format!("{import}\n{silent}\n"));
+    }
+}

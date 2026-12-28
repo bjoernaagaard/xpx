@@ -12,6 +12,7 @@ pub mod iv_arguments_swapped;
 pub mod iv_missing_arguments;
 pub mod iv_without_exog;
 pub mod kernel_default_bandwidth;
+pub mod manual_two_stage;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -36,6 +37,7 @@ pub const RULES: &[&RuleMeta] = &[
     &iv_missing_arguments::RULE,
     &iv_without_exog::RULE,
     &kernel_default_bandwidth::RULE,
+    &manual_two_stage::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -68,6 +70,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             iv_arguments_swapped::check(checker, call, name);
             iv_missing_arguments::check(checker, call, name);
             iv_without_exog::check(checker, call, name);
+            manual_two_stage::check(checker, call, name);
         }
         Callee::Builder {
             class,
