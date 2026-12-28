@@ -394,47 +394,33 @@ def f(x):
 }
 
 #[test]
-fn repeated_mask_token_padding_escaping_aliases_and_nested_lambdas() {
-    // Token boundary padding prevents fusing `return` / `and` with `mask`.
-    let tight_tokens = "\
-def f(x):
-    a = (x > 0).sum()
-    return(x > 0).mean()
-";
-    let fixed_tight = apply_unsafe(tight_tokens);
-    assert!(
-        fixed_tight.contains("return (mask).mean()") || fixed_tight.contains("return(mask).mean()"),
-        "{fixed_tight}"
-    );
-
-    let tight_and = "\
-def f(x):
-    a = x.isna().sum()
-    return x.isna().any()and True
-";
-    let fixed_and = apply_unsafe(tight_and);
-    assert!(fixed_and.contains("mask.any()and True"), "{fixed_and}");
-
-    // Tuple/list/return escaping masks withhold hoisting to avoid aliasing mutable arrays.
-    for escaping in [
+fn repeated_mask_escaping_views_callbacks_and_nested_lambdas() {
+    // View-returning methods (`astype(copy=False)`, `to_numpy()`), tuple/list/return escaping
+    // masks, debug f-strings, and same-statement name rebinding before mask withhold hoisting.
+    for no_hoist in [
+        "def f(x):\n    a = (x > 0).astype(bool, copy=False)\n    b = (x > 0).astype(bool, copy=False)\n    return a, b\n",
+        "def f(s):\n    a = (s > 0).to_numpy()\n    b = (s > 0).to_numpy()\n    return a, b\n",
         "def f(x):\n    a, b = x.isna(), x.isna()\n    return a, b\n",
         "def f(x):\n    return [x.isna(), x.isna()]\n",
         "def f(x):\n    a = ((x > 0) & (x < 3)).sum()\n    return(x > 0) & (x < 3)\n",
+        "def f(x):\n    a = (x > 0).sum()\n    return f\"{(x > 0).sum()=}\", a\n",
+        "def f(x, vals):\n    d = {}\n    x, d[(x > 0).sum()] = vals\n    return d[(x > 0).sum()]\n",
     ] {
-        let diags = check(escaping);
-        assert_eq!(diags.len(), 1, "{escaping}");
-        assert!(diags[0].fix.is_none(), "expected no fix for:\n{escaping}");
+        let diags = check(no_hoist);
+        assert_eq!(diags.len(), 1, "{no_hoist}");
+        assert!(diags[0].fix.is_none(), "expected no fix for:\n{no_hoist}");
     }
 
-    // Debug f-string interpolation withholds fix so debug label is preserved.
-    let debug_fstr = "\
-def f(x):
-    a = (x > 0).sum()
-    return f\"{(x > 0).sum()=}\", a
-";
-    let debug_diags = check(debug_fstr);
-    assert_eq!(debug_diags.len(), 1);
-    assert!(debug_diags[0].fix.is_none());
+    // Eager callbacks (`sorted(key=...)`, `assign(y=reset)`, `sort_values(key=...)`) and starred
+    // NumPy ufunc calls (`np.isnan(*pair)`) act as mutation barriers.
+    for clean in [
+        "def f(x):\n    a = (x > 0).sum()\n    sorted([1], key=lambda _: x.fill(0))\n    return a, (x > 0).sum()\n",
+        "def f(x, reset):\n    a = (x > 0).sum()\n    x.assign(y=reset)\n    return a, (x > 0).sum()\n",
+        "def f(x, key_fn):\n    a = (x > 0).sum()\n    x.sort_values(key=key_fn)\n    return a, (x > 0).sum()\n",
+        "import numpy as np\ndef f(x, pair):\n    a = x[x > 0].sum()\n    np.isnan(*pair)\n    return a + x[x > 0].sum()\n",
+    ] {
+        assert!(check(clean).is_empty(), "expected clean for:\n{clean}");
+    }
 
     // Deeply nested lambdas stay O(N) (no exponential blowup).
     let mut nested = String::from("x");

@@ -4,17 +4,18 @@ use ruff_python_ast::helpers::any_over_body;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::whitespace::indentation;
 use ruff_python_ast::{
-    Arguments, CmpOp, ExceptHandler, Expr, ExprCall, ExprFString, ExprName, ExprSubscript,
-    Operator, Stmt, StmtFunctionDef, UnaryOp,
+    Arguments, CmpOp, ExceptHandler, Expr, ExprCall, ExprFString, ExprSubscript, Operator, Stmt,
+    StmtFunctionDef, UnaryOp,
 };
-use ruff_python_semantic::{BindingKind, ScopeId};
+use ruff_python_semantic::ScopeId;
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::pandas::{
-    has_comment, is_module_name, pad_adjacent_identifiers, parenthesized_if_multiline,
+    has_comment, is_module_name, is_unshadowed_builtin, pad_adjacent_identifiers,
+    parenthesized_if_multiline,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -158,10 +159,10 @@ fn scan_suite<'a>(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MaskUse {
-    /// Consumed immediately as a subscript mask, vectorized reduction receiver, or `NumPy` mask arg;
-    /// the mask object's identity cannot escape.
+    /// Consumed immediately as a subscript mask, scalar/copying reduction receiver, or `NumPy`
+    /// mask argument; the mask object's identity cannot escape.
     Consumed,
-    /// Standalone mask value whose identity may escape into variables, containers, or returns.
+    /// Mask value whose identity or buffer view may escape into variables, containers, or returns.
     Escaping,
 }
 
@@ -255,8 +256,6 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 if assign.targets.len() == 1 {
                     self.apply_write_target(&assign.targets[0], Some(&assign.value));
                 } else {
-                    // Multi-target assignment (`xs = ys = []`) aliases targets; never treat them as
-                    // exclusive fresh containers.
                     self.escape_containers_in(&assign.value);
                     for target in &assign.targets {
                         self.apply_write_target(target, None);
@@ -270,7 +269,6 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 }
             }
             Stmt::AugAssign(aug) => {
-                // Python evaluates the target (receiver + subscript index) before the RHS value.
                 self.scan_aug_assign_target_exprs(&aug.target);
                 self.scan_expr(&aug.value);
                 self.apply_aug_assign_invalidation(&aug.target, &aug.value);
@@ -314,6 +312,9 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         match target {
             Expr::Name(name) => {
                 let id = name.id.as_str();
+                // Any name rebinding inside a statement (e.g. `x, d[(x > 0).sum()] = vals`) means
+                // later masks in the same statement cannot safely hoist above the statement.
+                self.stmt_had_effect = true;
                 self.invalidate_name(id);
                 if value.is_some_and(is_fresh_container_literal) {
                     self.state.fresh_containers.insert(id);
@@ -377,14 +378,13 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         if let Expr::Name(name) = target
             && self.state.fresh_scalars.contains(name.id.as_str())
         {
+            self.stmt_had_effect = true;
             self.invalidate_name(name.id.as_str());
             if !is_scalar_literal(value) {
                 self.state.fresh_scalars.remove(name.id.as_str());
             }
             return;
         }
-        // `view += 1` and `cols["a"] += 10` call `__iadd__`, which can mutate aliased arrays in
-        // place even when `cols` itself is a fresh container.
         self.reset_all();
     }
 
@@ -392,18 +392,18 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         match target {
             Expr::Name(name) => {
                 let id = name.id.as_str();
+                self.stmt_had_effect = true;
                 self.invalidate_name(id);
                 self.state.fresh_containers.remove(id);
                 self.state.fresh_scalars.remove(id);
             }
             Expr::Subscript(sub) => {
-                // Evaluate the receiver before the subscript index so `mutate(x)[x > 0] = 3`
-                // flushes active masks before scanning `x > 0`.
                 self.scan_expr(&sub.value);
                 self.scan_subscript_indices(sub);
                 if let Expr::Name(name) = sub.value.as_ref()
                     && self.state.fresh_containers.contains(name.id.as_str())
                 {
+                    self.stmt_had_effect = true;
                     self.invalidate_name(name.id.as_str());
                 } else {
                     self.reset_all();
@@ -555,7 +555,6 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 }
             }
             Expr::Lambda(lambda) => {
-                // Default arguments of a lambda execute immediately when the lambda is created.
                 if let Some(params) = &lambda.parameters {
                     for param in params.iter_non_variadic_params() {
                         if let Some(default) = param.default() {
@@ -647,17 +646,20 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             }
         }
 
-        // Vectorized reduction directly on a mask, e.g. `(df["a"] > 1).sum()` or `x.isna().any()`.
+        // Direct method call on a boolean mask: only scalar/copying reductions consume the mask
+        // without exposing its identity or returning a mutable view (`to_numpy` / `astype` escape).
         if let Expr::Attribute(attr) = call.func.as_ref()
             && is_readonly_method_shallow(self.checker, attr, &call.arguments)
             && is_boolean_mask_expr(self.checker, &attr.value)
             && !expr_may_mutate(self.checker, self.func_scope, &attr.value)
         {
-            self.record_mask(&attr.value, MaskUse::Consumed);
+            let mask_use = if is_consuming_mask_reduction(attr.attr.as_str()) {
+                MaskUse::Consumed
+            } else {
+                MaskUse::Escaping
+            };
+            self.record_mask(&attr.value, mask_use);
             self.scan_call_args(&call.arguments);
-            if call_has_eager_mutating_lambda(self.checker, self.func_scope, call) {
-                self.reset_all();
-            }
             return;
         }
 
@@ -697,9 +699,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             }
             return;
         }
-        if !is_readonly_call_shallow(self.checker, self.func_scope, call)
-            || call_has_eager_mutating_lambda(self.checker, self.func_scope, call)
-        {
+        if !is_readonly_call_shallow(self.checker, self.func_scope, call) {
             self.reset_all();
         }
     }
@@ -773,11 +773,12 @@ fn is_boolean_mask_expr(checker: &Checker<'_>, expr: &Expr) -> bool {
 }
 
 fn is_mask_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
-    if call
-        .arguments
-        .keywords
-        .iter()
-        .any(|kw| kw.arg.is_none() || kw.arg.as_deref() == Some("out"))
+    if call.arguments.args.iter().any(Expr::is_starred_expr)
+        || call
+            .arguments
+            .keywords
+            .iter()
+            .any(|kw| kw.arg.is_none() || kw.arg.as_deref() == Some("out"))
     {
         return false;
     }
@@ -810,11 +811,12 @@ fn is_mask_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
 }
 
 fn is_mask_consuming_numpy_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
-    if call
-        .arguments
-        .keywords
-        .iter()
-        .any(|kw| kw.arg.is_none() || kw.arg.as_deref() == Some("out"))
+    if call.arguments.args.iter().any(Expr::is_starred_expr)
+        || call
+            .arguments
+            .keywords
+            .iter()
+            .any(|kw| kw.arg.is_none() || kw.arg.as_deref() == Some("out"))
     {
         return false;
     }
@@ -828,6 +830,33 @@ fn is_mask_consuming_numpy_call(checker: &Checker<'_>, call: &ExprCall) -> bool 
         .semantic()
         .matches_qualified_name(&call.func, &["numpy", attr.attr.as_str()])
         && checker.resolves_unambiguously_to_module(&call.func, "numpy")
+}
+
+fn is_consuming_mask_reduction(method: &str) -> bool {
+    matches!(
+        method,
+        "sum"
+            | "mean"
+            | "any"
+            | "all"
+            | "count"
+            | "min"
+            | "max"
+            | "argmin"
+            | "argmax"
+            | "idxmin"
+            | "idxmax"
+            | "nunique"
+            | "std"
+            | "var"
+            | "prod"
+            | "median"
+            | "quantile"
+            | "item"
+            | "tolist"
+            | "to_list"
+            | "value_counts"
+    )
 }
 
 fn is_fresh_container_literal(expr: &Expr) -> bool {
@@ -872,12 +901,14 @@ fn fresh_container_append_name<'a>(
     .then_some(name.id.as_str())
 }
 
-fn is_eager_callback_method(method: &str) -> bool {
-    matches!(method, "assign" | "where" | "mask" | "rename")
+fn has_non_none_key_arg(arguments: &Arguments) -> bool {
+    arguments
+        .find_keyword("key")
+        .is_some_and(|kw| !kw.value.is_none_literal_expr())
 }
 
-/// Shallow read-only check on a method call (does not recursively walk argument subtrees, keeping
-/// mutation analysis strictly O(N) on deeply nested lambdas).
+/// Shallow read-only check on a method call (strictly O(1) — does not recursively walk argument
+/// subtrees, keeping mutation analysis O(N) on deeply nested expressions).
 fn is_readonly_method_shallow(
     checker: &Checker<'_>,
     attr: &ruff_python_ast::ExprAttribute,
@@ -897,8 +928,7 @@ fn is_readonly_method_shallow(
     let on_module = is_module_name(checker, &attr.value);
     let nargs = arguments.args.len();
     match method {
-        // Unary NumPy ufuncs & reductions whose 2nd positional arg can be `out` (e.g. `np.abs(x, x)`,
-        // `y.max(0, x)`, `y.round(0, x)`).
+        // Unary NumPy ufuncs & reductions whose 2nd positional arg can be `out`.
         "abs" | "round" | "min" | "max" | "any" | "all" | "argmin" | "argmax" | "isnan"
         | "isfinite" | "isinf" | "logical_not" | "sqrt" | "log" | "exp" | "sin" | "cos" => {
             nargs <= 1
@@ -920,37 +950,20 @@ fn is_readonly_method_shallow(
                 nargs <= 2
             }
         }
+        "sort_values" | "sort_index" => !has_non_none_key_arg(arguments),
+        // `np.where(mask, x, y)` takes arrays, whereas `df.where(cond, fn)` can invoke a callback.
+        "where" => on_module && checker.resolves_unambiguously_to_module(&attr.value, "numpy"),
         "count" | "nunique" | "unique" | "describe" | "value_counts" | "head" | "tail" | "copy"
         | "astype" | "to_numpy" | "to_list" | "tolist" | "item" | "idxmin" | "idxmax" | "isna"
         | "isnull" | "notna" | "notnull" | "isin" | "between" | "duplicated" | "diff" | "shift"
-        | "pct_change" | "fillna" | "dropna" | "sort_values" | "sort_index" | "reset_index"
-        | "groupby" | "rolling" | "expanding" | "ewm" | "resample" | "where" | "mask"
-        | "select" | "filter" | "query" | "assign" | "rename" | "drop" | "merge" | "join"
-        | "contains" | "startswith" | "endswith" | "match" | "fullmatch" | "lower" | "upper"
-        | "strip" | "replace" | "slice" | "len" | "get" | "keys" | "items" | "values"
+        | "pct_change" | "fillna" | "dropna" | "reset_index" | "groupby" | "rolling"
+        | "expanding" | "ewm" | "resample" | "select" | "filter" | "query" | "drop" | "merge"
+        | "join" | "contains" | "startswith" | "endswith" | "match" | "fullmatch" | "lower"
+        | "upper" | "strip" | "replace" | "slice" | "len" | "get" | "keys" | "items" | "values"
         | "count_nonzero" | "nonzero" | "argwhere" | "flatnonzero" | "array" | "asarray"
         | "Series" | "DataFrame" => true,
         _ => false,
     }
-}
-
-fn is_unshadowed_builtin(
-    checker: &Checker<'_>,
-    name: &ExprName,
-    func_scope: Option<ScopeId>,
-) -> bool {
-    let semantic = checker.semantic();
-    if let Some(bid) = semantic.resolve_name(name) {
-        return matches!(semantic.binding(bid).kind, BindingKind::Builtin);
-    }
-    let scope_id = func_scope.unwrap_or(semantic.scope_id);
-    for sid in semantic.scopes.ancestor_ids(scope_id) {
-        let scope = &semantic.scopes[sid];
-        if scope.uses_star_imports() || scope.get(name.id.as_str()).is_some() {
-            return false;
-        }
-    }
-    true
 }
 
 fn is_readonly_call_shallow(
@@ -961,50 +974,55 @@ fn is_readonly_call_shallow(
     match call.func.as_ref() {
         Expr::Attribute(attr) => is_readonly_method_shallow(checker, attr, &call.arguments),
         Expr::Name(name) => {
-            !call.arguments.args.iter().any(Expr::is_starred_expr)
-                && !call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
-                && matches!(
-                    name.id.as_str(),
-                    "len"
-                        | "sum"
-                        | "min"
-                        | "max"
-                        | "abs"
-                        | "round"
-                        | "all"
-                        | "any"
-                        | "int"
-                        | "float"
-                        | "bool"
-                        | "str"
-                        | "tuple"
-                        | "list"
-                        | "set"
-                        | "dict"
-                        | "frozenset"
-                        | "sorted"
-                        | "reversed"
-                        | "enumerate"
-                        | "zip"
-                        | "range"
-                        | "isinstance"
-                        | "issubclass"
-                        | "type"
-                        | "getattr"
-                        | "hasattr"
-                )
-                && is_unshadowed_builtin(checker, name, func_scope)
+            if call.arguments.args.iter().any(Expr::is_starred_expr)
+                || call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
+            {
+                return false;
+            }
+            if matches!(name.id.as_str(), "sorted" | "min" | "max")
+                && has_non_none_key_arg(&call.arguments)
+            {
+                return false;
+            }
+            matches!(
+                name.id.as_str(),
+                "len"
+                    | "sum"
+                    | "min"
+                    | "max"
+                    | "abs"
+                    | "round"
+                    | "all"
+                    | "any"
+                    | "int"
+                    | "float"
+                    | "bool"
+                    | "str"
+                    | "tuple"
+                    | "list"
+                    | "set"
+                    | "dict"
+                    | "frozenset"
+                    | "sorted"
+                    | "reversed"
+                    | "enumerate"
+                    | "zip"
+                    | "range"
+                    | "isinstance"
+                    | "issubclass"
+                    | "type"
+                    | "getattr"
+                    | "hasattr"
+            ) && is_unshadowed_builtin(checker, name, func_scope)
         }
         _ => false,
     }
 }
 
-/// Single-pass O(N) mutation detector. Visits each AST node at most once even on deeply nested
-/// `assign(c=lambda x: ...)` chains.
+/// Single-pass O(N) mutation detector.
 struct MutationCheck<'a, 'b> {
     checker: &'b Checker<'a>,
     func_scope: Option<ScopeId>,
-    eager_lambdas: bool,
     reject_impure_constructs: bool,
     found: bool,
 }
@@ -1035,72 +1053,23 @@ impl<'a> Visitor<'a> for MutationCheck<'a, '_> {
                         }
                     }
                 }
-                if self.eager_lambdas {
-                    self.visit_expr(&lambda.body);
-                }
             }
             Expr::Call(call) => {
                 if !is_readonly_call_shallow(self.checker, self.func_scope, call) {
                     self.found = true;
                     return;
                 }
-                self.visit_expr(&call.func);
-                let prev = self.eager_lambdas;
-                if matches!(
-                    call.func.as_ref(),
-                    Expr::Attribute(attr) if is_eager_callback_method(attr.attr.as_str())
-                ) {
-                    self.eager_lambdas = true;
-                }
-                for arg in &call.arguments.args {
-                    self.visit_expr(arg);
-                }
-                for kw in &call.arguments.keywords {
-                    self.visit_expr(&kw.value);
-                }
-                self.eager_lambdas = prev;
+                visitor::walk_expr(self, expr);
             }
             _ => visitor::walk_expr(self, expr),
         }
     }
 }
 
-fn call_has_eager_mutating_lambda<'a>(
-    checker: &Checker<'a>,
-    func_scope: Option<ScopeId>,
-    call: &'a ExprCall,
-) -> bool {
-    let Expr::Attribute(attr) = call.func.as_ref() else {
-        return false;
-    };
-    if !is_eager_callback_method(attr.attr.as_str()) {
-        return false;
-    }
-    let mut check = MutationCheck {
-        checker,
-        func_scope,
-        eager_lambdas: true,
-        reject_impure_constructs: false,
-        found: false,
-    };
-    for arg in &call.arguments.args {
-        if matches!(arg, Expr::Lambda(_)) {
-            check.visit_expr(arg);
-        }
-    }
-    for kw in &call.arguments.keywords {
-        if matches!(kw.value, Expr::Lambda(_)) {
-            check.visit_expr(&kw.value);
-        }
-    }
-    check.found
-}
-
 fn expr_may_mutate<'a>(checker: &Checker<'a>, func_scope: Option<ScopeId>, expr: &'a Expr) -> bool {
     let mut check = MutationCheck {
         checker,
         func_scope,
-        eager_lambdas: false,
         reject_impure_constructs: false,
         found: false,
     };
@@ -1131,7 +1100,6 @@ fn is_pure_repeatable_mask<'a>(
     let mut check = MutationCheck {
         checker,
         func_scope,
-        eager_lambdas: false,
         reject_impure_constructs: true,
         found: false,
     };

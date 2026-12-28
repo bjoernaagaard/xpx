@@ -1,5 +1,3 @@
-use rustc_hash::FxHashSet;
-
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
@@ -20,10 +18,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, analysis: &PipelineAnalysis<'a>) {
     if !checker.is_rule_enabled(&RULE) {
         return;
     }
-    let mut reported = FxHashSet::default();
     for &site in &analysis.joins_existing_hits {
-        if reported.insert(site) {
-            checker.report(&RULE, site, MESSAGE);
-        }
+        checker.report(&RULE, site, MESSAGE);
     }
 }

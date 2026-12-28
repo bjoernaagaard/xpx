@@ -2240,6 +2240,26 @@ pub fn is_arithmetic(expr: &Expr, is_leaf: &dyn Fn(&Expr) -> bool) -> bool {
     }
 }
 
+/// Returns `true` if `name` resolves to an unshadowed Python builtin in `scope` and its ancestors.
+pub(crate) fn is_unshadowed_builtin(
+    checker: &Checker<'_>,
+    name: &ExprName,
+    scope: Option<ScopeId>,
+) -> bool {
+    let semantic = checker.semantic();
+    if let Some(bid) = semantic.resolve_name(name) {
+        return matches!(semantic.binding(bid).kind, BindingKind::Builtin);
+    }
+    let scope_id = scope.unwrap_or(semantic.scope_id);
+    for sid in semantic.scopes.ancestor_ids(scope_id) {
+        let s = &semantic.scopes[sid];
+        if s.uses_star_imports() || s.get(name.id.as_str()).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
 pub struct ReadsLaterHit<'a> {
     pub reading_step: &'a StmtFunctionDef,
 }
@@ -2262,12 +2282,27 @@ struct StepSummary<'a> {
     unknown_columns: bool,
 }
 
-/// Incremental per-variable pipeline state, avoiding O(N^2) prefix re-evaluation on long
-/// straight-line reassignment chains.
+/// Incremental per-variable pipeline state with O(1) column lookup and move-on-reassign semantics.
 #[derive(Clone, Default)]
 struct PipelineState<'a> {
     known_added: FxHashSet<&'a str>,
-    pending_reads: Vec<(&'a StmtFunctionDef, &'a str)>,
+    pending_reads: FxHashMap<&'a str, Vec<&'a StmtFunctionDef>>,
+}
+
+impl<'a> PipelineState<'a> {
+    fn clear(&mut self) {
+        self.known_added.clear();
+        self.pending_reads.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.known_added.is_empty() && self.pending_reads.is_empty()
+    }
+
+    fn mark_added(&mut self, col: &'a str) {
+        self.known_added.insert(col);
+        self.pending_reads.remove(col);
+    }
 }
 
 struct PipelineCtx<'a, 'b> {
@@ -2340,42 +2375,36 @@ impl<'a> PipelineAnalysis<'a> {
         steps: &FxHashMap<&'a str, StepSummary<'a>>,
     ) {
         let Some(summary) = steps.get(name) else {
-            state.known_added.clear();
-            state.pending_reads.clear();
+            state.clear();
             return;
         };
         if summary.unknown_columns {
-            state.known_added.clear();
-            state.pending_reads.clear();
+            state.clear();
             return;
         }
         for &(col, site) in &summary.added_join {
             if state.known_added.contains(col) {
                 self.record_joins_existing(site);
             }
-            for &(read_func, read_col) in &state.pending_reads {
-                if read_col == col {
+            if let Some(readers) = state.pending_reads.get(col) {
+                for &read_func in readers {
                     self.record_reads_later(read_func);
                 }
             }
         }
         for &col in &summary.reads {
-            if !state.known_added.contains(col)
-                && !state
-                    .pending_reads
-                    .iter()
-                    .any(|&(f, c)| f.range() == summary.func.range() && c == col)
-            {
-                state.pending_reads.push((summary.func, col));
+            if !state.known_added.contains(col) {
+                let entry = state.pending_reads.entry(col).or_default();
+                if !entry.iter().any(|f| f.range() == summary.func.range()) {
+                    entry.push(summary.func);
+                }
             }
         }
         for &col in &summary.added_assign {
-            state.known_added.insert(col);
-            state.pending_reads.retain(|&(_, read_col)| read_col != col);
+            state.mark_added(col);
         }
         for &(col, _) in &summary.added_join {
-            state.known_added.insert(col);
-            state.pending_reads.retain(|&(_, read_col)| read_col != col);
+            state.mark_added(col);
         }
     }
 
@@ -2384,6 +2413,8 @@ impl<'a> PipelineAnalysis<'a> {
 
         for stmt in body {
             match stmt {
+                Stmt::Pass(_) | Stmt::Import(_) | Stmt::ImportFrom(_) => {}
+                Stmt::Global(_) | Stmt::Nonlocal(_) => states.clear(),
                 Stmt::If(_)
                 | Stmt::For(_)
                 | Stmt::While(_)
@@ -2402,7 +2433,9 @@ impl<'a> PipelineAnalysis<'a> {
                     }
                 }
                 Stmt::Delete(del) => {
-                    // `del df["cost"]` or `del view["cost"]` can mutate aliased frames.
+                    for target in &del.targets {
+                        invalidate_target_subexprs_in_pipeline(ctx, target, &mut states);
+                    }
                     if del.targets.iter().any(|t| !t.is_name_expr()) {
                         states.clear();
                     } else {
@@ -2423,26 +2456,35 @@ impl<'a> PipelineAnalysis<'a> {
                     }
                 }
                 Stmt::AugAssign(aug) => {
+                    invalidate_target_subexprs_in_pipeline(ctx, &aug.target, &mut states);
                     invalidate_pipeline_expr_effects(ctx, &aug.value, &mut states);
-                    if let Some(root) = target_root_name(&aug.target) {
+                    if !aug.target.is_name_expr() {
+                        states.clear();
+                    } else if let Some(root) = target_root_name(&aug.target) {
                         states.remove(root);
+                    }
+                }
+                Stmt::Assert(assert_stmt) => {
+                    invalidate_pipeline_expr_effects(ctx, &assert_stmt.test, &mut states);
+                    if let Some(msg) = assert_stmt.msg.as_deref() {
+                        invalidate_pipeline_expr_effects(ctx, msg, &mut states);
                     }
                 }
                 Stmt::Expr(expr_stmt) => {
                     if !invalidate_pipeline_expr_effects(ctx, &expr_stmt.value, &mut states) {
-                        let _ = self.eval_expr_pipeline(ctx, &expr_stmt.value, &states);
+                        let _ = self.eval_expr_pipeline(ctx, &expr_stmt.value, &mut states, None);
                     }
                 }
                 Stmt::Return(ret) => {
                     if let Some(value) = ret.value.as_deref()
                         && !invalidate_pipeline_expr_effects(ctx, value, &mut states)
                     {
-                        let _ = self.eval_expr_pipeline(ctx, value, &states);
+                        let _ = self.eval_expr_pipeline(ctx, value, &mut states, None);
                     }
                     break;
                 }
                 Stmt::Raise(_) => break,
-                _ => {}
+                _ => states.clear(),
             }
         }
     }
@@ -2454,15 +2496,24 @@ impl<'a> PipelineAnalysis<'a> {
         value: &'a Expr,
         states: &mut FxHashMap<&'a str, PipelineState<'a>>,
     ) {
-        let invalidated = invalidate_pipeline_expr_effects(ctx, value, states);
+        let mut invalidated = invalidate_pipeline_expr_effects(ctx, value, states);
+        for target in targets {
+            if invalidate_target_subexprs_in_pipeline(ctx, target, states) {
+                invalidated = true;
+            }
+        }
+        let consume_name = match targets {
+            [Expr::Name(target)] => Some(target.id.as_str()),
+            _ => None,
+        };
         let new_state = if invalidated {
             PipelineState::default()
         } else {
-            self.eval_expr_pipeline(ctx, value, states)
+            self.eval_expr_pipeline(ctx, value, states, consume_name)
         };
         match targets {
             [Expr::Name(target)] => {
-                if new_state.known_added.is_empty() && new_state.pending_reads.is_empty() {
+                if new_state.is_empty() {
                     states.remove(target.id.as_str());
                 } else {
                     states.insert(target.id.as_str(), new_state);
@@ -2471,19 +2522,25 @@ impl<'a> PipelineAnalysis<'a> {
             [Expr::Subscript(sub)] => {
                 if let Some(root) = target_root_name(&sub.value) {
                     if let Some(col) = frame_write_literal_column(sub, root) {
-                        let entry = states.entry(root).or_default();
-                        entry.known_added.insert(col);
-                        entry.pending_reads.retain(|&(_, read_col)| read_col != col);
+                        states.entry(root).or_default().mark_added(col);
                     } else {
-                        states.remove(root);
+                        states.clear();
                     }
                 }
             }
+            [Expr::Attribute(_)] => {
+                // Attribute write such as `other.columns = [...]` can mutate an aliased frame.
+                states.clear();
+            }
             _ => {
-                for target in targets {
-                    collect_target_names(target, &mut |name| {
-                        states.remove(name);
-                    });
+                if targets.iter().any(|t| !t.is_name_expr()) {
+                    states.clear();
+                } else {
+                    for target in targets {
+                        collect_target_names(target, &mut |name| {
+                            states.remove(name);
+                        });
+                    }
                 }
             }
         }
@@ -2493,13 +2550,20 @@ impl<'a> PipelineAnalysis<'a> {
         &mut self,
         ctx: &PipelineCtx<'a, '_>,
         expr: &'a Expr,
-        states: &FxHashMap<&'a str, PipelineState<'a>>,
+        states: &mut FxHashMap<&'a str, PipelineState<'a>>,
+        consume_name: Option<&str>,
     ) -> PipelineState<'a> {
         match expr {
-            Expr::Name(name) => states.get(name.id.as_str()).cloned().unwrap_or_default(),
+            Expr::Name(name) => {
+                if consume_name == Some(name.id.as_str()) {
+                    states.remove(name.id.as_str()).unwrap_or_default()
+                } else {
+                    states.get(name.id.as_str()).cloned().unwrap_or_default()
+                }
+            }
             Expr::Call(call) => {
                 if let Expr::Attribute(attr) = call.func.as_ref() {
-                    let mut state = self.eval_expr_pipeline(ctx, &attr.value, states);
+                    let mut state = self.eval_expr_pipeline(ctx, &attr.value, states, consume_name);
                     match attr.attr.as_str() {
                         "pipe" => {
                             if let Some(Expr::Name(fn_name)) = call.arguments.args.first()
@@ -2513,8 +2577,7 @@ impl<'a> PipelineAnalysis<'a> {
                             {
                                 self.apply_known_step(&mut state, fn_name.id.as_str(), ctx.steps);
                             } else {
-                                state.known_added.clear();
-                                state.pending_reads.clear();
+                                state.clear();
                             }
                             return state;
                         }
@@ -2522,15 +2585,13 @@ impl<'a> PipelineAnalysis<'a> {
                         "assign" if lists_every_argument(&call.arguments) => {
                             for kw in &call.arguments.keywords {
                                 if let Some(col) = kw.arg.as_deref() {
-                                    state.known_added.insert(col);
-                                    state.pending_reads.retain(|&(_, read_col)| read_col != col);
+                                    state.mark_added(col);
                                 }
                             }
                             return state;
                         }
                         _ => {
-                            state.known_added.clear();
-                            state.pending_reads.clear();
+                            state.clear();
                             return state;
                         }
                     }
@@ -2541,7 +2602,7 @@ impl<'a> PipelineAnalysis<'a> {
                     && let Some(first_arg) = call.arguments.args.first()
                     && !first_arg.is_starred_expr()
                 {
-                    let mut state = self.eval_expr_pipeline(ctx, first_arg, states);
+                    let mut state = self.eval_expr_pipeline(ctx, first_arg, states, consume_name);
                     self.apply_known_step(&mut state, fn_name.id.as_str(), ctx.steps);
                     return state;
                 }
@@ -2567,8 +2628,31 @@ fn invalidate_compound_in_pipeline<'a>(
     }
 }
 
-/// Returns `true` if `expr` contains an in-place mutation, walrus rebinding of a tracked name, or
-/// unsafe call touching a tracked frame (in which case tracked pipeline state is invalidated).
+fn invalidate_target_subexprs_in_pipeline<'a>(
+    ctx: &PipelineCtx<'a, '_>,
+    target: &'a Expr,
+    states: &mut FxHashMap<&'a str, PipelineState<'a>>,
+) -> bool {
+    match target {
+        Expr::Subscript(sub) => {
+            let a = invalidate_pipeline_expr_effects(ctx, &sub.value, states);
+            let b = invalidate_pipeline_expr_effects(ctx, &sub.slice, states);
+            a || b
+        }
+        Expr::Attribute(attr) => invalidate_pipeline_expr_effects(ctx, &attr.value, states),
+        Expr::Tuple(t) => t.elts.iter().fold(false, |acc, elt| {
+            acc | invalidate_target_subexprs_in_pipeline(ctx, elt, states)
+        }),
+        Expr::List(l) => l.elts.iter().fold(false, |acc, elt| {
+            acc | invalidate_target_subexprs_in_pipeline(ctx, elt, states)
+        }),
+        Expr::Starred(s) => invalidate_target_subexprs_in_pipeline(ctx, &s.value, states),
+        _ => false,
+    }
+}
+
+/// Reset-by-default expression effect check for pipelines: clears tracked state on any in-place
+/// mutation, walrus rebinding, or non-allowlisted call (including closures and unknown helpers).
 fn invalidate_pipeline_expr_effects<'a>(
     ctx: &PipelineCtx<'a, '_>,
     expr: &'a Expr,
@@ -2576,7 +2660,6 @@ fn invalidate_pipeline_expr_effects<'a>(
 ) -> bool {
     struct ExprEffectScan<'a, 'b> {
         ctx: &'b PipelineCtx<'a, 'b>,
-        states: &'b FxHashMap<&'a str, PipelineState<'a>>,
         alias_mutated: &'b mut bool,
         walrus_targets: &'b mut Vec<&'a str>,
     }
@@ -2596,7 +2679,6 @@ fn invalidate_pipeline_expr_effects<'a>(
             }
             if let Expr::Call(call) = expr
                 && !is_safe_pipeline_call(self.ctx, call)
-                && call_mentions_tracked_name(call, self.states)
             {
                 *self.alias_mutated = true;
                 return;
@@ -2608,7 +2690,6 @@ fn invalidate_pipeline_expr_effects<'a>(
     let mut walrus_targets: Vec<&'a str> = Vec::new();
     let mut scan = ExprEffectScan {
         ctx,
-        states,
         alias_mutated: &mut alias_mutated,
         walrus_targets: &mut walrus_targets,
     };
@@ -2630,46 +2711,68 @@ fn is_step_shadowed(checker: &Checker<'_>, func_scope: Option<ScopeId>, name: &s
     func_scope.is_some_and(|sid| checker.semantic().scopes[sid].get(name).is_some())
 }
 
+fn is_safe_assign_arguments(arguments: &Arguments) -> bool {
+    lists_every_argument(arguments)
+        && arguments.keywords.iter().all(|kw| {
+            // `df.assign(x=fn)` or `df.assign(x=lambda d: ...)` invokes a callable on `df`.
+            !matches!(
+                kw.value,
+                Expr::Lambda(_) | Expr::Name(_) | Expr::Attribute(_)
+            )
+        })
+}
+
 fn is_safe_pipeline_call(ctx: &PipelineCtx<'_, '_>, call: &ExprCall) -> bool {
     match call.func.as_ref() {
         Expr::Name(n) => {
-            !is_step_shadowed(ctx.checker, ctx.func_scope, n.id.as_str())
+            if !is_step_shadowed(ctx.checker, ctx.func_scope, n.id.as_str())
                 && ctx
                     .steps
                     .get(n.id.as_str())
                     .is_some_and(|summary| !summary.unknown_columns)
+            {
+                return true;
+            }
+            matches!(
+                n.id.as_str(),
+                "len" | "sum" | "min" | "max" | "abs" | "round"
+            ) && is_unshadowed_builtin(ctx.checker, n, ctx.func_scope)
+                && call
+                    .arguments
+                    .find_keyword("key")
+                    .is_none_or(|kw| kw.value.is_none_literal_expr())
         }
         Expr::Attribute(attr) => {
-            !has_inplace_or_variadic_kwargs(&call.arguments)
-                && matches!(
-                    attr.attr.as_str(),
-                    "pipe" | "copy" | "assign" | "join" | "DataFrame" | "Series" | "col"
-                )
+            if has_inplace_or_variadic_kwargs(&call.arguments) {
+                return false;
+            }
+            match attr.attr.as_str() {
+                "pipe" => {
+                    lists_every_argument(&call.arguments)
+                        && matches!(
+                            call.arguments.args.first(),
+                            Some(Expr::Name(fn_name))
+                                if !is_step_shadowed(ctx.checker, ctx.func_scope, fn_name.id.as_str())
+                                    && ctx
+                                        .steps
+                                        .get(fn_name.id.as_str())
+                                        .is_some_and(|summary| !summary.unknown_columns)
+                        )
+                }
+                "assign" => is_safe_assign_arguments(&call.arguments),
+                "sort_values" | "sort_index" => call
+                    .arguments
+                    .find_keyword("key")
+                    .is_none_or(|kw| kw.value.is_none_literal_expr()),
+                "copy" | "join" | "merge" | "drop" | "reset_index" | "set_index" | "head"
+                | "tail" | "fillna" | "dropna" | "astype" | "DataFrame" | "Series" | "col"
+                | "sum" | "mean" | "std" | "var" | "min" | "max" | "median" | "abs" | "round"
+                | "isna" | "notna" | "isin" => true,
+                _ => false,
+            }
         }
         _ => false,
     }
-}
-
-fn call_mentions_tracked_name(
-    call: &ExprCall,
-    states: &FxHashMap<&str, PipelineState<'_>>,
-) -> bool {
-    if states.is_empty() {
-        return false;
-    }
-    let has_tracked = |expr: &Expr| {
-        any_over_expr(
-            expr,
-            |inner| matches!(inner, Expr::Name(n) if states.contains_key(n.id.as_str())),
-        )
-    };
-    has_tracked(&call.func)
-        || call.arguments.args.iter().any(has_tracked)
-        || call
-            .arguments
-            .keywords
-            .iter()
-            .any(|kw| has_tracked(&kw.value))
 }
 
 fn is_unique_module_step(checker: &Checker<'_>, name: &str) -> bool {
@@ -2728,6 +2831,12 @@ fn collect_same_module_steps<'a>(
     steps
 }
 
+#[derive(Clone)]
+struct LocalFrame<'a> {
+    cols: Vec<(&'a str, TextRange)>,
+    is_series: bool,
+}
+
 struct StepSummaryBuilder<'a> {
     frame_name: &'a str,
     step_scope: Option<ScopeId>,
@@ -2736,7 +2845,7 @@ struct StepSummaryBuilder<'a> {
     local_added: FxHashSet<&'a str>,
     added_assign: Vec<&'a str>,
     added_join: Vec<(&'a str, TextRange)>,
-    local_frames: FxHashMap<&'a str, Vec<(&'a str, TextRange)>>,
+    local_frames: FxHashMap<&'a str, LocalFrame<'a>>,
     unknown_columns: bool,
 }
 
@@ -2768,6 +2877,9 @@ impl<'a> StepSummaryBuilder<'a> {
         }
     }
 
+    /// Reset-by-default mutation check for step bodies: any unknown call (including closures or
+    /// calls on frame aliases like `other = frame; strip(other)`) or in-place mutation invalidates
+    /// tracked columns.
     fn check_expr_mutations(&mut self, checker: &Checker<'a>, expr: &'a Expr) {
         let _ = any_over_expr(expr, |inner| {
             if let Expr::Named(named) = inner {
@@ -2782,18 +2894,39 @@ impl<'a> StepSummaryBuilder<'a> {
                 if mutated == self.frame_name || !self.local_frames.contains_key(mutated) {
                     self.unknown_columns = true;
                 }
-                // Any in-place mutation can mutate an aliased local frame (e.g. `alias = part;
-                // alias.pop("cost")`), so clear all tracked local frame columns conservatively.
                 self.local_frames.clear();
             } else if let Expr::Call(call) = inner
                 && !is_safe_step_helper_call(checker, self.step_scope, call)
-                && expr_mentions_frame_or_local(call, self.frame_name, &self.local_frames)
             {
                 self.unknown_columns = true;
                 self.local_frames.clear();
             }
             false
         });
+    }
+
+    fn check_target_subexpr_mutations(&mut self, checker: &Checker<'a>, target: &'a Expr) {
+        match target {
+            Expr::Subscript(sub) => {
+                self.check_expr_mutations(checker, &sub.value);
+                self.check_expr_mutations(checker, &sub.slice);
+            }
+            Expr::Attribute(attr) => {
+                self.check_expr_mutations(checker, &attr.value);
+            }
+            Expr::Tuple(t) => {
+                for elt in &t.elts {
+                    self.check_target_subexpr_mutations(checker, elt);
+                }
+            }
+            Expr::List(l) => {
+                for elt in &l.elts {
+                    self.check_target_subexpr_mutations(checker, elt);
+                }
+            }
+            Expr::Starred(s) => self.check_target_subexpr_mutations(checker, &s.value),
+            _ => {}
+        }
     }
 
     fn scan_unconditional_reads(
@@ -3057,6 +3190,10 @@ impl<'a> StepSummaryBuilder<'a> {
     ) {
         match method {
             "assign" => {
+                if !is_safe_assign_arguments(arguments) {
+                    self.unknown_columns = true;
+                    return;
+                }
                 for kw in &arguments.keywords {
                     if let Some(arg) = &kw.arg {
                         self.record_assign_col(arg.as_str());
@@ -3068,8 +3205,8 @@ impl<'a> StepSummaryBuilder<'a> {
                     self.unknown_columns = true;
                     return;
                 };
-                if let Some(cols) = extract_constructed_frame(checker, other, &self.local_frames) {
-                    for (col, site) in cols {
+                if let Some(local) = extract_constructed_frame(checker, other, &self.local_frames) {
+                    for (col, site) in local.cols {
                         self.added_join.push((col, site));
                         self.local_added.insert(col);
                     }
@@ -3095,15 +3232,18 @@ impl<'a> StepSummaryBuilder<'a> {
     fn handle_assign(&mut self, checker: &Checker<'a>, targets: &'a [Expr], value: &'a Expr) {
         self.scan_unconditional_reads(checker, value, false);
         self.check_expr_mutations(checker, value);
+        for target in targets {
+            self.check_target_subexpr_mutations(checker, target);
+        }
         match targets {
             [Expr::Name(target)] => {
                 let name = target.id.as_str();
                 if name == self.frame_name {
                     self.apply_frame_expr(checker, value);
-                } else if let Some(cols) =
+                } else if let Some(local) =
                     extract_constructed_frame(checker, value, &self.local_frames)
                 {
-                    self.local_frames.insert(name, cols);
+                    self.local_frames.insert(name, local);
                 } else {
                     self.local_frames.remove(name);
                 }
@@ -3112,26 +3252,56 @@ impl<'a> StepSummaryBuilder<'a> {
                 if let Some(col) = frame_write_literal_column(sub, self.frame_name) {
                     self.record_assign_col(col);
                 } else if let Expr::Name(target) = sub.value.as_ref()
-                    && let Some(cols) = self.local_frames.get_mut(target.id.as_str())
+                    && let Some(local) = self.local_frames.get_mut(target.id.as_str())
                 {
-                    if let Expr::StringLiteral(s) = sub.slice.as_ref() {
-                        cols.push((s.value.to_str(), sub.range()));
+                    if local.is_series {
+                        // Index assignment on a `Series` mutates rows, not its column name.
+                    } else if let Expr::StringLiteral(s) = sub.slice.as_ref() {
+                        local.cols.push((s.value.to_str(), sub.range()));
                     } else {
                         self.local_frames.remove(target.id.as_str());
                     }
                 }
             }
+            [Expr::Attribute(_)] => {
+                // Attribute write such as `other.columns = [...]` can rename columns via an alias.
+                self.unknown_columns = true;
+                self.local_frames.clear();
+            }
             _ => {
-                for target in targets {
-                    collect_target_names(target, &mut |name| {
-                        if name == self.frame_name {
-                            self.unknown_columns = true;
-                        }
-                        self.local_frames.remove(name);
-                    });
+                if targets.iter().any(|t| !t.is_name_expr()) {
+                    self.unknown_columns = true;
+                    self.local_frames.clear();
+                } else {
+                    for target in targets {
+                        collect_target_names(target, &mut |name| {
+                            if name == self.frame_name {
+                                self.unknown_columns = true;
+                            }
+                            self.local_frames.remove(name);
+                        });
+                    }
                 }
             }
         }
+    }
+    fn handle_compound_stmt(&mut self, checker: &Checker<'a>, stmt: &'a Stmt) -> bool {
+        let effects = collect_stmt_effects(checker, self.step_scope, stmt);
+        if effects.has_alias_mutation || effects.mutated_names.contains(self.frame_name) {
+            self.unknown_columns = true;
+        }
+        if effects.has_alias_mutation {
+            self.local_frames.clear();
+        } else {
+            for name in effects.mutated_names {
+                self.local_frames.remove(name);
+            }
+        }
+        if stmt_has_early_exit(stmt) {
+            self.unknown_columns = true;
+            return true;
+        }
+        false
     }
 }
 
@@ -3142,30 +3312,30 @@ fn summarize_step_function<'a>(
     step_scope: Option<ScopeId>,
 ) -> StepSummary<'a> {
     let mut builder = StepSummaryBuilder::new(frame_name, step_scope);
+    if body_has_yield(&func.body) {
+        return StepSummary {
+            func,
+            reads: builder.reads,
+            added_assign: builder.added_assign,
+            added_join: builder.added_join,
+            unknown_columns: true,
+        };
+    }
+
+    let mut returned_value = false;
     for (idx, stmt) in func.body.iter().enumerate() {
         if idx == 0 && is_docstring_stmt(stmt) {
             continue;
         }
         match stmt {
+            Stmt::Pass(_) | Stmt::Import(_) | Stmt::ImportFrom(_) => {}
             Stmt::If(_)
             | Stmt::For(_)
             | Stmt::While(_)
             | Stmt::Try(_)
             | Stmt::Match(_)
             | Stmt::With(_) => {
-                let effects = collect_stmt_effects(checker, step_scope, stmt);
-                if effects.has_alias_mutation || effects.mutated_names.contains(frame_name) {
-                    builder.unknown_columns = true;
-                }
-                if effects.has_alias_mutation {
-                    builder.local_frames.clear();
-                } else {
-                    for name in effects.mutated_names {
-                        builder.local_frames.remove(name);
-                    }
-                }
-                if stmt_has_early_exit(stmt) {
-                    builder.unknown_columns = true;
+                if builder.handle_compound_stmt(checker, stmt) {
                     break;
                 }
             }
@@ -3179,6 +3349,7 @@ fn summarize_step_function<'a>(
             }
             Stmt::Delete(del) => {
                 for target in &del.targets {
+                    builder.check_target_subexpr_mutations(checker, target);
                     if !target.is_name_expr() {
                         builder.unknown_columns = true;
                         builder.local_frames.clear();
@@ -3203,13 +3374,23 @@ fn summarize_step_function<'a>(
                 }
             }
             Stmt::AugAssign(aug) => {
+                builder.check_target_subexpr_mutations(checker, &aug.target);
                 builder.scan_unconditional_reads(checker, &aug.value, false);
                 builder.check_expr_mutations(checker, &aug.value);
-                if let Some(root) = target_root_name(&aug.target) {
+                if !aug.target.is_name_expr() {
+                    builder.unknown_columns = true;
+                    builder.local_frames.clear();
+                } else if let Some(root) = target_root_name(&aug.target) {
                     if root == frame_name {
                         builder.unknown_columns = true;
                     }
                     builder.local_frames.remove(root);
+                }
+            }
+            Stmt::Assert(assert_stmt) => {
+                builder.check_expr_mutations(checker, &assert_stmt.test);
+                if let Some(msg) = assert_stmt.msg.as_deref() {
+                    builder.check_expr_mutations(checker, msg);
                 }
             }
             Stmt::Expr(expr_stmt) => {
@@ -3218,6 +3399,7 @@ fn summarize_step_function<'a>(
             }
             Stmt::Return(ret) => {
                 if let Some(value) = ret.value.as_deref() {
+                    returned_value = true;
                     builder.scan_unconditional_reads(checker, value, false);
                     builder.check_expr_mutations(checker, value);
                     builder.apply_frame_expr(checker, value);
@@ -3228,8 +3410,15 @@ fn summarize_step_function<'a>(
                 builder.unknown_columns = true;
                 break;
             }
-            _ => {}
+            _ => {
+                builder.unknown_columns = true;
+                builder.local_frames.clear();
+            }
         }
+    }
+
+    if !returned_value {
+        builder.unknown_columns = true;
     }
 
     StepSummary {
@@ -3241,25 +3430,6 @@ fn summarize_step_function<'a>(
     }
 }
 
-fn is_unshadowed_step_builtin(
-    checker: &Checker<'_>,
-    scope: Option<ScopeId>,
-    name: &ExprName,
-) -> bool {
-    let semantic = checker.semantic();
-    if let Some(bid) = semantic.resolve_name(name) {
-        return matches!(semantic.binding(bid).kind, BindingKind::Builtin);
-    }
-    let scope_id = scope.unwrap_or(semantic.scope_id);
-    for sid in semantic.scopes.ancestor_ids(scope_id) {
-        let s = &semantic.scopes[sid];
-        if s.uses_star_imports() || s.get(name.id.as_str()).is_some() {
-            return false;
-        }
-    }
-    true
-}
-
 fn is_safe_step_helper_call(
     checker: &Checker<'_>,
     scope: Option<ScopeId>,
@@ -3267,67 +3437,33 @@ fn is_safe_step_helper_call(
 ) -> bool {
     match call.func.as_ref() {
         Expr::Attribute(attr) => {
-            !has_inplace_or_variadic_kwargs(&call.arguments)
-                && matches!(
-                    attr.attr.as_str(),
-                    "assign"
-                        | "join"
-                        | "copy"
-                        | "sort_values"
-                        | "sort_index"
-                        | "head"
-                        | "tail"
-                        | "fillna"
-                        | "dropna"
-                        | "astype"
-                        | "where"
-                        | "mask"
-                        | "query"
-                        | "DataFrame"
-                        | "Series"
-                        | "col"
-                        | "sum"
-                        | "mean"
-                        | "std"
-                        | "var"
-                        | "min"
-                        | "max"
-                        | "median"
-                        | "abs"
-                        | "round"
-                        | "clip"
-                        | "isna"
-                        | "notna"
-                        | "isin"
-                )
+            if has_inplace_or_variadic_kwargs(&call.arguments) {
+                return false;
+            }
+            match attr.attr.as_str() {
+                "assign" => is_safe_assign_arguments(&call.arguments),
+                "sort_values" | "sort_index" => call
+                    .arguments
+                    .find_keyword("key")
+                    .is_none_or(|kw| kw.value.is_none_literal_expr()),
+                "join" | "copy" | "head" | "tail" | "fillna" | "dropna" | "astype" | "query"
+                | "DataFrame" | "Series" | "col" | "sum" | "mean" | "std" | "var" | "min"
+                | "max" | "median" | "abs" | "round" | "clip" | "isna" | "notna" | "isin" => true,
+                _ => false,
+            }
         }
         Expr::Name(n) => {
             matches!(
                 n.id.as_str(),
                 "len" | "sum" | "min" | "max" | "abs" | "round"
-            ) && is_unshadowed_step_builtin(checker, scope, n)
+            ) && is_unshadowed_builtin(checker, n, scope)
+                && call
+                    .arguments
+                    .find_keyword("key")
+                    .is_none_or(|kw| kw.value.is_none_literal_expr())
         }
         _ => false,
     }
-}
-
-fn expr_mentions_frame_or_local(
-    call: &ExprCall,
-    frame_name: &str,
-    local_frames: &FxHashMap<&str, Vec<(&str, TextRange)>>,
-) -> bool {
-    let mentions = |expr: &Expr| {
-        any_over_expr(expr, |inner| {
-            matches!(
-                inner,
-                Expr::Name(n)
-                    if n.id.as_str() == frame_name || local_frames.contains_key(n.id.as_str())
-            )
-        })
-    };
-    mentions(&call.func)
-        || call.arguments.args.iter().any(mentions)
-        || call.arguments.keywords.iter().any(|kw| mentions(&kw.value))
 }
 
 fn has_inplace_or_variadic_kwargs(arguments: &Arguments) -> bool {
@@ -3370,13 +3506,18 @@ fn extract_unconditional_overlap_join_target(arguments: &Arguments) -> Option<&E
 fn extract_constructed_frame<'a>(
     checker: &Checker<'a>,
     expr: &'a Expr,
-    local_frames: &FxHashMap<&'a str, Vec<(&'a str, TextRange)>>,
-) -> Option<Vec<(&'a str, TextRange)>> {
+    local_frames: &FxHashMap<&'a str, LocalFrame<'a>>,
+) -> Option<LocalFrame<'a>> {
     match expr {
         Expr::Name(name) => local_frames.get(name.id.as_str()).cloned(),
         Expr::Call(call) => {
             if is_pandas_function(checker, &call.func, "DataFrame") {
-                return extract_dataframe_constructor_columns(&call.arguments);
+                return extract_dataframe_constructor_columns(&call.arguments).map(|cols| {
+                    LocalFrame {
+                        cols,
+                        is_series: false,
+                    }
+                });
             }
             if is_pandas_function(checker, &call.func, "Series") {
                 if !lists_every_argument(&call.arguments) {
@@ -3385,24 +3526,27 @@ fn extract_constructed_frame<'a>(
                 if let Some(kw) = call.arguments.find_keyword("name")
                     && let Expr::StringLiteral(s) = &kw.value
                 {
-                    return Some(vec![(s.value.to_str(), kw.range())]);
+                    return Some(LocalFrame {
+                        cols: vec![(s.value.to_str(), kw.range())],
+                        is_series: true,
+                    });
                 }
                 return None;
             }
             let Expr::Attribute(attr) = call.func.as_ref() else {
                 return None;
             };
-            let mut cols = extract_constructed_frame(checker, &attr.value, local_frames)?;
+            let mut local = extract_constructed_frame(checker, &attr.value, local_frames)?;
             match attr.attr.as_str() {
-                "assign" if lists_every_argument(&call.arguments) => {
+                "assign" if !local.is_series && is_safe_assign_arguments(&call.arguments) => {
                     for kw in &call.arguments.keywords {
                         if let Some(arg) = &kw.arg {
-                            cols.push((arg.as_str(), kw.range()));
+                            local.cols.push((arg.as_str(), kw.range()));
                         }
                     }
-                    Some(cols)
+                    Some(local)
                 }
-                "copy" => Some(cols),
+                "copy" => Some(local),
                 _ => None,
             }
         }
@@ -3586,6 +3730,33 @@ fn inplace_mutated_name(expr: &Expr) -> Option<&str> {
     let mutates = matches!(attr.attr.as_str(), "pop" | "insert" | "update")
         || has_inplace_or_variadic_kwargs(&call.arguments);
     mutates.then(|| target_root_name(&attr.value)).flatten()
+}
+
+fn body_has_yield(body: &[Stmt]) -> bool {
+    struct YieldFinder {
+        found: bool,
+    }
+    impl<'a> Visitor<'a> for YieldFinder {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if self.found || matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+                return;
+            }
+            visitor::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found || matches!(expr, Expr::Lambda(_)) {
+                return;
+            }
+            if matches!(expr, Expr::Yield(_) | Expr::YieldFrom(_)) {
+                self.found = true;
+                return;
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+    let mut finder = YieldFinder { found: false };
+    finder.visit_body(body);
+    finder.found
 }
 
 fn stmt_has_early_exit(stmt: &Stmt) -> bool {

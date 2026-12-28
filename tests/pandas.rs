@@ -7545,3 +7545,97 @@ def p_alias_pop(frame: pd.DataFrame) -> pd.DataFrame:
         );
     }
 }
+
+#[test]
+fn step_order_council_reset_by_default_regressions() {
+    // Pipeline ending with `.reset_index(drop=True)` still flags earlier failing step.
+    let tail_reset = "\
+import pandas as pd
+
+def add_margin(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(margin=frame[\"price\"] - frame[\"cost\"])
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return frame.join(cost)
+
+def p(frame: pd.DataFrame) -> pd.DataFrame:
+    frame = add_margin(frame)
+    return add_cost(frame).reset_index(drop=True)
+";
+    assert_eq!(check("step-reads-later-column", tail_reset).len(), 1);
+
+    let clean = "\
+import pandas as pd
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(cost=frame[\"unit_cost\"])
+
+def strip(frame: pd.DataFrame) -> pd.DataFrame:
+    del frame[\"cost\"]
+    return frame
+
+def middle_alias(frame: pd.DataFrame) -> pd.DataFrame:
+    other = frame
+    strip(other)
+    return frame
+
+def rename_cols(frame: pd.DataFrame) -> pd.DataFrame:
+    other = frame
+    other.columns = [\"old\"]
+    return frame
+
+def nothing(frame: pd.DataFrame) -> None:
+    pass
+
+def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return frame.join(cost)
+
+def join_series_row_write(frame: pd.DataFrame) -> pd.DataFrame:
+    part = pd.Series([2], name=\"other\")
+    part[\"cost\"] = 1
+    return frame.join(part)
+
+def p_pipe_strip(df: pd.DataFrame) -> pd.DataFrame:
+    df = add_cost(df)
+    df.pipe(strip)
+    return join_cost(df)
+
+def p_closure(df: pd.DataFrame) -> pd.DataFrame:
+    def drop_it():
+        del df[\"cost\"]
+    df = add_cost(df)
+    drop_it()
+    return join_cost(df)
+
+def p_assert_and_target(df: pd.DataFrame, other: dict) -> pd.DataFrame:
+    df = add_cost(df)
+    assert df.pop(\"cost\") is not None
+    df = add_cost(df)
+    other[df.pop(\"cost\")] = 1
+    return join_cost(df)
+
+def p_steps(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(middle_alias).pipe(join_cost)
+
+def p_cols(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(rename_cols).pipe(join_cost)
+
+def p_void(df: pd.DataFrame) -> pd.DataFrame:
+    df = add_cost(df)
+    df = nothing(df)
+    return join_cost(df)
+
+def p_series(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(join_series_row_write)
+";
+    assert!(
+        check("step-reads-later-column", clean).is_empty(),
+        "unexpected read hit for:\n{clean}"
+    );
+    assert!(
+        check("step-joins-existing-column", clean).is_empty(),
+        "unexpected join hit for:\n{clean}"
+    );
+}
