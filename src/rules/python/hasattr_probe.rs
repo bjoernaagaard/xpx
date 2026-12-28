@@ -14,6 +14,9 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Use a canonical attribute or a typed interface instead of probing with hasattr.",
 };
 
+const FALLBACK: &str = "Branching on hasattr($OBJ, $STR) between two attributes keeps a legacy attribute alias alive. Read one canonical attribute name.";
+const PROBE: &str = "Probing hasattr($OBJ, $STR) hides the object contract behind string duck-typing. Accept a typed interface or typing.Protocol instead.";
+
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     let [obj, key] = call.arguments.args.as_ref() else {
         return;
@@ -37,20 +40,24 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         && ComparableExpr::from(obj) == ComparableExpr::from(first.value.as_ref())
         && ComparableExpr::from(obj) == ComparableExpr::from(other.value.as_ref())
     {
-        let msg="Branching on hasattr($OBJ, $STR) between two attributes keeps a legacy attribute alias alive. Read one canonical attribute name.".replace("$OBJ",checker.slice(obj)).replace("$STR",checker.slice(key));
+        let msg = FALLBACK
+            .replace("$OBJ", checker.slice(obj))
+            .replace("$STR", checker.slice(key));
         let fix = (!checker
             .indexer()
             .comment_ranges()
             .intersects(branch.range()))
         .then(|| {
             Fix::unsafe_edit(Edit::range_replacement(
-                checker.slice(first).to_owned(),
+                super::render(checker, &branch.body),
                 branch.range(),
             ))
         });
         checker.report_full(&RULE, RULE.severity, branch.range(), msg, fix);
     } else if !super::test_path(checker.path()) {
-        let msg="Probing hasattr($OBJ, $STR) hides the object contract behind string duck-typing. Accept a typed interface or typing.Protocol instead.".replace("$OBJ",checker.slice(obj)).replace("$STR",checker.slice(key));
+        let msg = PROBE
+            .replace("$OBJ", checker.slice(obj))
+            .replace("$STR", checker.slice(key));
         checker.report(&RULE, call.range(), msg);
     }
 }

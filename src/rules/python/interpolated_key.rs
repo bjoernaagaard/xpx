@@ -13,6 +13,8 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Write searchable keys and attribute names in full.",
 };
 
+const MESSAGE: &str = "This name is built from parts, so a search for the whole name finds nothing. Write each name out whole, such as a dict from each value to its full name.";
+
 pub fn check(checker: &mut Checker<'_>, string: &ExprFString) {
     let lookup = match checker.semantic().current_expression_parent() {
         Some(Expr::BinOp(op)) if op.op == Operator::Div => return,
@@ -75,7 +77,7 @@ pub fn check(checker: &mut Checker<'_>, string: &ExprFString) {
                         .is_some()
                 })
         {
-            checker.report(&RULE,part.range(),"This name is built from parts, so a search for the whole name finds nothing. Write each name out whole, such as a dict from each value to its full name.");
+            checker.report(&RULE, part.range(), MESSAGE);
         }
     }
 }

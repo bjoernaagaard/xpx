@@ -1010,3 +1010,27 @@ fn record_without_namedtuple() {
     assert_eq!(result.diagnostics.len(), 1);
     assert!(result.diagnostics[0].fix.is_none());
 }
+
+#[test]
+fn multiline_attribute_fallback() {
+    let source = "answer = (item\n    .value) if hasattr(item, 'value') else item.old";
+    assert_eq!(fixed("hasattr-probe", source), "answer = item.value");
+}
+
+#[test]
+fn ambiguous_imports_and_module_comprehensions() {
+    assert_eq!(
+        marked(
+            "json-without-type",
+            "import other as json\nimport json\ndef read(x): return json.loads(x)"
+        ),
+        [""; 0]
+    );
+    assert_eq!(
+        marked(
+            "import-side-effect",
+            "import os\nclass C: pass\nvalues = [os.getenv(k) for k in keys]"
+        ),
+        ["os.getenv"]
+    );
+}

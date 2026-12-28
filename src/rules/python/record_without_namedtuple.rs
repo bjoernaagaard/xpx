@@ -4,8 +4,7 @@ use ruff_python_ast::{
     helpers::{any_over_stmt, is_docstring_stmt, map_callable},
 };
 use ruff_python_semantic::Imported;
-use ruff_text_size::Ranged;
-use ruff_text_size::TextRange;
+use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
@@ -18,6 +17,8 @@ pub static RULE: RuleMeta = RuleMeta {
     fix_safety: FixSafety::Unsafe,
     summary: "Use NamedTuple for small frozen records with simple fields.",
 };
+
+const MESSAGE: &str = "This small frozen record can be a NamedTuple. Write class Name(NamedTuple) to keep the fields without the decorator.";
 
 pub fn check(checker: &mut Checker<'_>, class: &StmtClassDef) {
     if class.arguments.is_some()
@@ -37,7 +38,7 @@ pub fn check(checker: &mut Checker<'_>, class: &StmtClassDef) {
         class.name.start(),
     );
     let fix = convert(checker, class, range);
-    checker.report_full(&RULE,RULE.severity,range,"This small frozen record can be a NamedTuple. Write class Name(NamedTuple) to keep the fields without the decorator.",fix);
+    checker.report_full(&RULE, RULE.severity, range, MESSAGE, fix);
 }
 
 fn frozen(checker: &Checker<'_>, decorator: &Expr) -> bool {

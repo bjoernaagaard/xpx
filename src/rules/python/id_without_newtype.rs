@@ -13,6 +13,8 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Distinguish plain ID parameters with NewType.",
 };
 
+const MESSAGE: &str = "$NAME takes two or more IDs typed as plain str or int, so a caller can swap them without a type error. Give each kind of ID its own NewType, such as UserId = NewType(\"UserId\", str).";
+
 pub fn check(checker: &mut Checker<'_>, func: &StmtFunctionDef) {
     let mut ids = func.parameters.iter_non_variadic_params().filter(|p| {
         let name = p.name().as_str();
@@ -26,6 +28,6 @@ pub fn check(checker: &mut Checker<'_>, func: &StmtFunctionDef) {
             &func.decorator_list,
             func.name.start(),
         );
-        checker.report(&RULE,range,"$NAME takes two or more IDs typed as plain str or int, so a caller can swap them without a type error. Give each kind of ID its own NewType, such as UserId = NewType(\"UserId\", str).".replace("$NAME",func.name.as_str()));
+        checker.report(&RULE, range, MESSAGE.replace("$NAME", func.name.as_str()));
     }
 }

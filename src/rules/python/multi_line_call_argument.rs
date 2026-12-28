@@ -15,6 +15,8 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Bind multiline calls to local names before passing them as arguments.",
 };
 
+const MESSAGE: &str = "This call runs over several lines inside the arguments of another call. Give its result a name on the line above, and pass the name.";
+
 pub fn check(checker: &mut Checker<'_>, inner: &ExprCall) {
     let Some(Expr::Call(outer)) = checker.semantic().current_expression_parent() else {
         return;
@@ -36,7 +38,7 @@ pub fn check(checker: &mut Checker<'_>, inner: &ExprCall) {
         outer,
         keyword.and_then(|k| k.arg.as_deref()),
     );
-    checker.report_full(&RULE,RULE.severity,inner.range(),"This call runs over several lines inside the arguments of another call. Give its result a name on the line above, and pass the name.",fix);
+    checker.report_full(&RULE, RULE.severity, inner.range(), MESSAGE, fix);
 }
 
 fn bind(

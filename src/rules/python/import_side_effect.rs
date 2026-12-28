@@ -14,6 +14,9 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Defer module-level calls and environment access until runtime.",
 };
 
+const CALL: &str = "$CALL runs when the module is imported. Move it into a function that main() or the caller runs.";
+const ENVIRONMENT: &str = "This reads or sets the environment when the module is imported. Read it once in main() and pass the value down.";
+
 pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
     let sem = checker.semantic();
     if sem.current_statement_parent().is_some() {
@@ -23,7 +26,7 @@ pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
     match expr {
         Expr::Call(call) if matches!(stmt,Stmt::Expr(e) if e.value.range()==call.range()) => {
             if !exempt(checker, &call.func) && importable(checker) {
-                let msg="$CALL runs when the module is imported. Move it into a function that main() or the caller runs.".replace("$CALL",checker.slice(call.func.as_ref()));
+                let msg = CALL.replace("$CALL", checker.slice(call.func.as_ref()));
                 checker.report(&RULE, call.range(), msg);
             }
         }
@@ -32,13 +35,10 @@ pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
                 stmt,
                 Stmt::Expr(_) | Stmt::Assign(_) | Stmt::AnnAssign(_) | Stmt::AugAssign(_)
             ) && !sem.current_expressions().any(Expr::is_lambda_expr)
-                && (matches!(a.value.as_ref(),Expr::Name(n) if n.id=="os" && sem.resolve_name(n).is_none())
-                    || sem.matches_qualified_name(&a.value, &["os"])
-                        && (checker.resolves_unambiguously_to_module(&a.value, "os")
-                            || matches!(a.value.as_ref(),Expr::Name(n) if n.id=="os")))
+                && super::module_member(checker, expr, "os", a.attr.as_str())
                 && importable(checker) =>
         {
-            checker.report(&RULE,a.range(),"This reads or sets the environment when the module is imported. Read it once in main() and pass the value down.");
+            checker.report(&RULE, a.range(), ENVIRONMENT);
         }
         _ => {}
     }

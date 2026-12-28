@@ -13,6 +13,8 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Generate ordered combinations directly instead of filtering Cartesian products.",
 };
 
+const MESSAGE: &str = "This builds every tuple of product(...) and keeps only the sorted ones. itertools.combinations_with_replacement yields exactly the sorted tuples, without the rejected ones.";
+
 pub fn check(checker: &mut Checker<'_>, stmt: &StmtFor) {
     let Expr::Call(call) = stmt.iter.as_ref() else {
         return;
@@ -35,7 +37,7 @@ pub fn check(checker: &mut Checker<'_>, stmt: &StmtFor) {
             .iter()
             .any(|s| matches!(s,Stmt::If(i) if sorted(checker,&stmt.target,&i.test)))
     {
-        checker.report(&RULE,stmt.range(),"This builds every tuple of product(...) and keeps only the sorted ones. itertools.combinations_with_replacement yields exactly the sorted tuples, without the rejected ones.");
+        checker.report(&RULE, stmt.range(), MESSAGE);
     }
 }
 

@@ -14,6 +14,8 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Pass UTF-8 bytes directly to orjson.loads.",
 };
 
+const MESSAGE: &str = "orjson reads UTF-8 bytes directly, and a str has to be turned back into UTF-8 before it is read. Pass the bytes, as orjson.loads($X).";
+
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     let [Expr::Call(decode)] = call.arguments.args.as_ref() else {
         return;
@@ -29,7 +31,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     }
     let raw = attr.value.as_ref();
-    let msg="orjson reads UTF-8 bytes directly, and a str has to be turned back into UTF-8 before it is read. Pass the bytes, as orjson.loads($X).".replace("$X",checker.slice(raw));
+    let msg = MESSAGE.replace("$X", checker.slice(raw));
     let fix = (checker.resolves_unambiguously_to_module(&call.func, "orjson")
         && !checker
             .indexer()

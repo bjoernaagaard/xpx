@@ -1,8 +1,7 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{BoolOp, CmpOp, Expr, Parameters, Stmt, comparable::ComparableExpr};
 use ruff_python_semantic::ScopeKind;
-use ruff_text_size::Ranged;
-use ruff_text_size::TextRange;
+use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
@@ -15,6 +14,10 @@ pub static RULE: RuleMeta = RuleMeta {
     fix_safety: FixSafety::Unsafe,
     summary: "Use one canonical parameter name instead of falling back to an alias.",
 };
+
+const PARAMETER: &str = "Falling back from parameter $P1 to parameter $P2 keeps a legacy parameter alias alive. Keep one canonical parameter name and update callers.";
+const KEYWORD: &str = "Falling back to $KW.pop($KEY, ...) keeps a legacy keyword parameter alias alive. Keep one canonical parameter name and update callers.";
+const CHAIN: &str = "Chaining $KW.pop($K1, None) or $KW.pop($K2, ...) keeps a legacy keyword alias alive and skips falsy values. Accept one canonical keyword name.";
 
 pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
     if let Expr::BoolOp(op) = expr
@@ -109,13 +112,18 @@ fn alias(checker: &Checker<'_>, params: &Parameters, name: &str, value: &Expr) -
     params.find(name)?;
     if let Expr::Name(other) = value {
         params.find(&other.id)?;
-        return (other.id!=name).then(||"Falling back from parameter $P1 to parameter $P2 keeps a legacy parameter alias alive. Keep one canonical parameter name and update callers.".replace("$P1",name).replace("$P2",&other.id));
+        return (other.id != name)
+            .then(|| PARAMETER.replace("$P1", name).replace("$P2", &other.id));
     }
     let (kw, key, Some(_)) = pop(value)? else {
         return None;
     };
     let kw = kw.as_name_expr()?;
-    (params.kwarg.as_ref()?.name.as_str()==kw.id).then(||"Falling back to $KW.pop($KEY, ...) keeps a legacy keyword parameter alias alive. Keep one canonical parameter name and update callers.".replace("$KW",&kw.id).replace("$KEY",checker.slice(key)))
+    (params.kwarg.as_ref()?.name.as_str() == kw.id).then(|| {
+        KEYWORD
+            .replace("$KW", &kw.id)
+            .replace("$KEY", checker.slice(key))
+    })
 }
 
 fn pop(expr: &Expr) -> Option<(&Expr, &Expr, Option<&Expr>)> {
@@ -148,7 +156,10 @@ fn chain(checker: &mut Checker<'_>, expr: &Expr, first: &Expr, second: &Expr) {
     {
         return;
     }
-    let message="Chaining $KW.pop($K1, None) or $KW.pop($K2, ...) keeps a legacy keyword alias alive and skips falsy values. Accept one canonical keyword name.".replace("$KW",checker.slice(kw)).replace("$K1",checker.slice(key)).replace("$K2",checker.slice(old));
+    let message = CHAIN
+        .replace("$KW", checker.slice(kw))
+        .replace("$K1", checker.slice(key))
+        .replace("$K2", checker.slice(old));
     let fix = if checker.indexer().comment_ranges().intersects(expr.range())
         || matches!(default, Some(Expr::Yield(_) | Expr::YieldFrom(_)))
     {

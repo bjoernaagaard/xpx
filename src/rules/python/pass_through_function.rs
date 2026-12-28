@@ -4,8 +4,7 @@ use ruff_python_ast::{
     helpers::{any_over_expr, is_docstring_stmt, is_dunder, map_callable},
 };
 use ruff_source_file::LineRanges;
-use ruff_text_size::Ranged;
-use ruff_text_size::TextRange;
+use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
@@ -109,10 +108,14 @@ fn forwarding_body(func: &StmtFunctionDef) -> Option<(&ExprCall, bool)> {
 }
 
 fn forwarded(call: &ExprCall, params: &Parameters, method: bool) -> bool {
-    call.arguments.iter_source_order().all(|arg|{
-let value=match arg.value(){Expr::Starred(s)=>s.value.as_ref(),other=>other};
-matches!(value,Expr::Name(n) if (!method || !matches!(n.id.as_str(),"self"|"cls")) && params.includes(&n.id))
-})
+    call.arguments.iter_source_order().all(|arg| {
+        let value = match arg.value() {
+            Expr::Starred(s) => s.value.as_ref(),
+            other => other,
+        };
+        let Expr::Name(n) = value else { return false };
+        (!method || !matches!(n.id.as_str(), "self" | "cls")) && params.includes(&n.id)
+    })
 }
 
 fn wrapper(call: &ExprCall, params: &Parameters) -> bool {
@@ -127,6 +130,9 @@ fn wrapper(call: &ExprCall, params: &Parameters) -> bool {
 }
 
 fn exported(checker: &Checker<'_>, name: &str) -> bool {
+    if !checker.semantic().global_scope().has("__all__") {
+        return false;
+    }
     checker.module_body().iter().any(|s| {
         let value = match s {
             Stmt::AugAssign(a) if matches!(a.target.as_ref(),Expr::Name(n) if n.id=="__all__") => {

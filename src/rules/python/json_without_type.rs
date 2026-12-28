@@ -14,6 +14,8 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Return a named shape from JSON decoding.",
 };
 
+const MESSAGE: &str = "This returns Any to the caller, so nothing names the shape of the data. Read the fields here, and return a NamedTuple, such as Quote(**json.loads(body)).";
+
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     let sem = checker.semantic();
     let Stmt::Return(ret) = sem.current_statement() else {
@@ -38,7 +40,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     if direct && typed_return(checker) {
         return;
     }
-    checker.report(&RULE,call.range(),"This returns Any to the caller, so nothing names the shape of the data. Read the fields here, and return a NamedTuple, such as Quote(**json.loads(body)).");
+    checker.report(&RULE, call.range(), MESSAGE);
 }
 
 fn typed_return(checker: &Checker<'_>) -> bool {
@@ -49,5 +51,14 @@ fn typed_return(checker: &Checker<'_>) -> bool {
     let Some(Expr::Name(shape)) = func.returns.as_deref() else {
         return false;
     };
-    sem.scopes.iter().any(|scope|matches!(scope.kind,ScopeKind::Class(class) if class.name.as_str()==shape.id && class.bases().iter().any(|base|super::leaf_name(base)==Some("TypedDict"))))
+    sem.scopes.iter().any(|scope| {
+        let ScopeKind::Class(class) = scope.kind else {
+            return false;
+        };
+        class.name.as_str() == shape.id
+            && class
+                .bases()
+                .iter()
+                .any(|base| super::leaf_name(base) == Some("TypedDict"))
+    })
 }

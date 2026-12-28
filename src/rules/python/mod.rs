@@ -159,10 +159,10 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
-    if matches!(checker.semantic().current_scope().kind, ScopeKind::Module)
-        && (matches!(expr, Expr::Call(_))
-            && matches!(checker.semantic().current_statement(), Stmt::Expr(_))
-            || matches!(expr,Expr::Attribute(a) if matches!(a.attr.as_str(),"environ"|"getenv")))
+    if (matches!(expr, Expr::Call(_))
+        && matches!(checker.semantic().current_scope().kind, ScopeKind::Module)
+        && matches!(checker.semantic().current_statement(), Stmt::Expr(_))
+        || matches!(expr,Expr::Attribute(a) if matches!(a.attr.as_str(),"environ"|"getenv")))
         && checker.is_rule_enabled(&import_side_effect::RULE)
     {
         import_side_effect::check(checker, expr);
@@ -552,16 +552,25 @@ fn leaf_name(expr: &Expr) -> Option<&str> {
 // require an unambiguous binding to recognize a differently named import.
 fn module_member(checker: &Checker<'_>, func: &Expr, module: &str, member: &str) -> bool {
     let sem = checker.semantic();
-    let literal = matches!(func,Expr::Attribute(a) if a.attr.as_str()==member && matches!(a.value.as_ref(),Expr::Name(n) if n.id==module));
-    if literal
-        && let Expr::Attribute(a) = func
-        && let Expr::Name(n) = a.value.as_ref()
+    let Expr::Attribute(attr) = func else {
+        return false;
+    };
+    if attr.attr.as_str() != member {
+        return false;
+    }
+    let literal = matches!(attr.value.as_ref(), Expr::Name(n) if n.id == module);
+    if let Expr::Name(n) = attr.value.as_ref()
+        && literal
         && sem.resolve_name(n).is_none()
     {
         return true;
     }
     sem.matches_qualified_name(func, &[module, member])
-        && (literal || checker.resolves_unambiguously_to_module(func, module))
+        && (checker.resolves_unambiguously_to_module(func, module)
+            || literal
+                && sem
+                    .current_scopes()
+                    .any(ruff_python_semantic::Scope::uses_star_imports))
 }
 
 fn deprecation_category(expr: &Expr) -> bool {

@@ -1,8 +1,7 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Alias, Stmt};
 
-use ruff_text_size::Ranged;
-use ruff_text_size::TextRange;
+use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
@@ -15,6 +14,10 @@ pub static RULE: RuleMeta = RuleMeta {
     fix_safety: FixSafety::Safe,
     summary: "Use the original import name or a conventional module alias.",
 };
+
+const FROM_ALIAS: &str = "Renaming $NAME to $ALIAS on import gives one symbol two names and breaks plain-text search. Import $NAME under its real name or qualify it with its module.";
+const MODULE_ALIAS: &str = "Aliasing $NAME as $ALIAS uses a non-standard module alias. Import $NAME without an alias so every file uses the same module name.";
+const REEXPORT: &str = "Redundant re-export alias $SAME as $SAME outside __init__.py creates a second import path. Import $SAME from its defining module directly.";
 
 pub fn check(checker: &mut Checker<'_>, stmt: &Stmt) {
     let (aliases, from) = match stmt {
@@ -41,7 +44,7 @@ pub fn check(checker: &mut Checker<'_>, stmt: &Stmt) {
             {
                 continue;
             }
-            ("Redundant re-export alias $SAME as $SAME outside __init__.py creates a second import path. Import $SAME from its defining module directly.".replace("$SAME",name),stmt.range())
+            (REEXPORT.replace("$SAME", name), stmt.range())
         } else if let Some(module) = from {
             if matches!(
                 (module, name, old),
@@ -61,7 +64,10 @@ pub fn check(checker: &mut Checker<'_>, stmt: &Stmt) {
             ) {
                 continue;
             }
-            ("Renaming $NAME to $ALIAS on import gives one symbol two names and breaks plain-text search. Import $NAME under its real name or qualify it with its module.".replace("$NAME",name).replace("$ALIAS",old),alias.range())
+            (
+                FROM_ALIAS.replace("$NAME", name).replace("$ALIAS", old),
+                alias.range(),
+            )
         } else {
             if name == "numpy"
                 || matches!(
@@ -99,7 +105,10 @@ pub fn check(checker: &mut Checker<'_>, stmt: &Stmt) {
             {
                 continue;
             }
-            ("Aliasing $NAME as $ALIAS uses a non-standard module alias. Import $NAME without an alias so every file uses the same module name.".replace("$NAME",name).replace("$ALIAS",old),alias.range())
+            (
+                MODULE_ALIAS.replace("$NAME", name).replace("$ALIAS", old),
+                alias.range(),
+            )
         };
         checker.report_full(
             &RULE,

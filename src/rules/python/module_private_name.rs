@@ -15,6 +15,8 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Use public module names and declare exports in __all__.",
 };
 
+const MESSAGE: &str = "$NAME is a module level name that starts with an underscore. Give it a public name, and list the names callers may import in __all__.";
+
 pub fn check(checker: &mut Checker<'_>) {
     let body = checker.module_body();
     if body.iter().any(super::imports_hamilton) {
@@ -58,7 +60,13 @@ pub fn check(checker: &mut Checker<'_>) {
             None
         };
         let span = super::definition_range(checker, stmt.range(), decorators, range.start());
-        checker.report_full(&RULE,RULE.severity,span,"$NAME is a module level name that starts with an underscore. Give it a public name, and list the names callers may import in __all__.".replace("$NAME",name),fix);
+        checker.report_full(
+            &RULE,
+            RULE.severity,
+            span,
+            MESSAGE.replace("$NAME", name),
+            fix,
+        );
     }
 }
 
