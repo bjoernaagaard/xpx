@@ -1,6 +1,7 @@
 mod bracket_doubling_loop;
 mod callable_metric;
 mod cdf_complement;
+mod ckdtree;
 mod default_that_warns;
 mod dense_constraint_rows;
 mod deprecated_argument;
@@ -55,6 +56,7 @@ pub const RULES: &[&RuleMeta] = &[
     &bracket_doubling_loop::RULE,
     &callable_metric::RULE,
     &cdf_complement::RULE,
+    &ckdtree::RULE,
     &default_that_warns::RULE,
     &dense_constraint_rows::RULE,
     &deprecated_argument::RULE,
@@ -580,6 +582,9 @@ fn check_scipy_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
         "interpolate" if checker.is_rule_enabled(&legacy_interpolate::RULE) => {
             legacy_interpolate::check(checker, call, member);
+        }
+        "spatial" if *member == "cKDTree" && checker.is_rule_enabled(&ckdtree::RULE) => {
+            ckdtree::check(checker, call);
         }
         "ndimage" | "stats" if checker.is_rule_enabled(&legacy_api::RULE) => {
             legacy_api::check(checker, call, module, member);

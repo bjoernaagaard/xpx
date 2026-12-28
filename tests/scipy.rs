@@ -2346,3 +2346,40 @@ fn cdf_complements_use_separate_measured_lists() {
         assert!(scipy_rule("cdf-complement", &source).is_empty(), "{clean}");
     }
 }
+
+#[test]
+fn ckdtree_calls_are_renamed_where_kdtree_is_in_scope() {
+    let imports =
+        "import scipy as sp\nfrom scipy import spatial\nfrom scipy.spatial import KDTree, cKDTree";
+    for (before, after) in [
+        ("tree = cKDTree(points)", "tree = KDTree(points)"),
+        (
+            "d = spatial.cKDTree(X, leafsize=8).query(p)",
+            "d = spatial.KDTree(X, leafsize=8).query(p)",
+        ),
+        ("sp.spatial.cKDTree(X)", "sp.spatial.KDTree(X)"),
+        (
+            "(spatial  # note\n .cKDTree)(X)",
+            "(spatial  # note\n .KDTree)(X)",
+        ),
+    ] {
+        scipy_rewrite("ckdtree", imports, before, after);
+    }
+    for unfixed in [
+        "from scipy.spatial import cKDTree\ncKDTree(X)\n",
+        "from scipy.spatial import KDTree as T, cKDTree\ncKDTree(X)\n",
+        "from scipy.spatial import cKDTree\nfrom sklearn.neighbors import KDTree\ncKDTree(X)\n",
+    ] {
+        let hits = scipy_rule("ckdtree", unfixed);
+        assert_eq!(hits.len(), 1, "{unfixed}");
+        assert!(hits[0].fix.is_none(), "{unfixed}");
+        assert_eq!(&unfixed[hits[0].range], "cKDTree(X)");
+    }
+    for clean in [
+        "from scipy.spatial import cKDTree as KDTree\nKDTree(X)\n",
+        "from scipy.spatial import cKDTree\nisinstance(tree, cKDTree)\n",
+        "import scipy\nfrom fast import cKDTree\ncKDTree(X)\n",
+    ] {
+        assert!(scipy_rule("ckdtree", clean).is_empty(), "{clean}");
+    }
+}
