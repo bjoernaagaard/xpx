@@ -113,15 +113,7 @@ fn is_binner_ctor<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
 
 fn has_trivia(checker: &Checker<'_>, args: &Arguments) -> bool {
     checker.indexer().comment_ranges().intersects(args.range())
-        || checker
-            .indexer()
-            .continuation_line_starts()
-            .iter()
-            .any(|&start| {
-                start < args.end()
-                    && checker.locator().line_index(start)
-                        >= checker.locator().line_index(args.start())
-            })
+        || crate::edits::has_continuation_on_range_lines(checker, args.range())
 }
 
 fn append_keyword_edit(checker: &Checker<'_>, args: &Arguments, keyword: &str) -> Option<Edit> {

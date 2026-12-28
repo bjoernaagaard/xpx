@@ -23,7 +23,11 @@ pub static RULE: RuleMeta = RuleMeta {
 
 const MESSAGE: &str = "This function repeats three or more structurally identical groups of at least two statements that differ in one name part. Replace them with one for loop over the varying part that builds each name from it and updates one dict with derived |= ....";
 
-const SEPARATORS: [char; 4] = ['_', '-', '.', '/'];
+const MAX_GROUP_LEN: usize = 20;
+
+const fn is_separator_byte(b: u8) -> bool {
+    matches!(b, b'_' | b'-' | b'.' | b'/')
+}
 
 pub fn check<'a>(checker: &mut Checker<'a>, func: &'a StmtFunctionDef) {
     let Some((suite, found)) = find_in_suites(checker, &func.body) else {
@@ -135,159 +139,730 @@ fn find_in_suites<'a>(
 fn find_repeated_group<'a>(checker: &Checker<'a>, suite: &'a [Stmt]) -> Option<RepeatedGroup<'a>> {
     let sigs: Vec<StmtSig<'a>> = suite.iter().map(|s| stmt_signature(checker, s)).collect();
     let n = sigs.len();
+    let max_groups = compute_max_groups(&sigs);
 
     for start in 0..n {
         if sigs[start].unsupported {
             continue;
         }
-        let max_s = ((n - start) / 3).min(20);
+        let max_s = ((n - start) / 3).min(MAX_GROUP_LEN);
         for group_len in (2..=max_s).rev() {
-            if sigs[start..start + group_len].iter().any(|s| s.unsupported) {
-                continue;
-            }
-            let mut max_group_count = 1;
-            while start + (max_group_count + 1) * group_len <= n
-                && shapes_match(
-                    &sigs[start..start + group_len],
-                    &sigs[start + max_group_count * group_len
-                        ..start + (max_group_count + 1) * group_len],
-                )
-            {
-                max_group_count += 1;
-            }
+            let max_group_count = max_groups[start][group_len];
             if max_group_count < 3 {
                 continue;
             }
-            for group_count in (3..=max_group_count).rev() {
-                if let Some((parts, varying_positions)) = extract_single_varying_part(
-                    &sigs[start..start + group_count * group_len],
+            if let Some((group_count, parts, varying_positions)) = find_best_group_count(
+                &sigs[start..start + max_group_count * group_len],
+                group_len,
+                max_group_count,
+            ) {
+                return Some(RepeatedGroup {
+                    start,
                     group_len,
                     group_count,
-                ) {
-                    return Some(RepeatedGroup {
-                        start,
-                        group_len,
-                        group_count,
-                        parts,
-                        varying_positions,
-                    });
-                }
+                    parts,
+                    varying_positions,
+                });
             }
         }
     }
     None
 }
 
-fn shapes_match(a: &[StmtSig<'_>], b: &[StmtSig<'_>]) -> bool {
-    if a.len() != b.len() {
-        return false;
+fn compute_max_groups(sigs: &[StmtSig<'_>]) -> Vec<[usize; MAX_GROUP_LEN + 1]> {
+    let n = sigs.len();
+    let max_group_len = (n / 3).min(MAX_GROUP_LEN);
+    let mut max_groups = vec![[1usize; MAX_GROUP_LEN + 1]; n];
+    for group_len in 2..=max_group_len {
+        let mut run = 0usize;
+        for i in (0..n - group_len).rev() {
+            if stmt_shape_eq(&sigs[i], &sigs[i + group_len]) {
+                run += 1;
+            } else {
+                run = 0;
+            }
+            max_groups[i][group_len] = 1 + run / group_len;
+        }
     }
-    a.iter().zip(b).all(|(sa, sb)| {
-        !sa.unsupported
-            && !sb.unsupported
-            && sa.shape_hash == sb.shape_hash
-            && sa.atoms.len() == sb.atoms.len()
-            && sa.atoms.iter().zip(&sb.atoms).all(|(x, y)| match (x, y) {
-                (Atom::Tag(tx), Atom::Tag(ty)) => tx == ty,
-                (Atom::Fixed(fx), Atom::Fixed(fy)) => fx == fy,
-                (Atom::Ident(_, _), Atom::Ident(_, _)) | (Atom::Str(_, _), Atom::Str(_, _)) => true,
-                _ => false,
-            })
-    })
+    max_groups
 }
 
-fn extract_single_varying_part<'a>(
+fn stmt_shape_eq(sa: &StmtSig<'_>, sb: &StmtSig<'_>) -> bool {
+    !sa.unsupported
+        && !sb.unsupported
+        && sa.shape_hash == sb.shape_hash
+        && sa.atoms.len() == sb.atoms.len()
+        && sa.atoms.iter().zip(&sb.atoms).all(|(x, y)| match (x, y) {
+            (Atom::Tag(tx), Atom::Tag(ty)) => tx == ty,
+            (Atom::Fixed(fx), Atom::Fixed(fy)) => fx == fy,
+            (Atom::Ident(_, _), Atom::Ident(_, _)) | (Atom::Str(_, _), Atom::Str(_, _)) => true,
+            _ => false,
+        })
+}
+
+struct VaryingSlot {
+    stmt_offset: usize,
+    atom_index: usize,
+    is_ident: bool,
+    first_range: TextRange,
+    splits: Vec<(usize, usize)>,
+    breakpoints: Vec<usize>,
+}
+
+fn atom_text<'a>(
     window: &[StmtSig<'a>],
     group_len: usize,
-    group_count: usize,
-) -> Option<(Vec<&'a str>, Vec<VaryingPos<'a>>)> {
-    let mut expected_parts: Option<Vec<&'a str>> = None;
-    let mut varying_positions = Vec::new();
-    let mut values = Vec::with_capacity(group_count);
-
-    for stmt_offset in 0..group_len {
-        let atom_len = window[stmt_offset].atoms.len();
-        for atom_index in 0..atom_len {
-            let (is_ident, first_range) = match window[stmt_offset].atoms[atom_index] {
-                Atom::Ident(_, r) => (true, r),
-                Atom::Str(_, r) => (false, r),
-                _ => continue,
-            };
-            values.clear();
-            for g in 0..group_count {
-                let (Atom::Ident(text, _) | Atom::Str(text, _)) =
-                    window[g * group_len + stmt_offset].atoms[atom_index]
-                else {
-                    return None;
-                };
-                values.push(text);
-            }
-            if values.iter().all(|&v| v == values[0]) {
-                continue;
-            }
-            let (prefix, suffix, parts) = split_by_separators(&values)?;
-            if let Some(prev) = &expected_parts {
-                if *prev != parts {
-                    return None;
-                }
-            } else {
-                expected_parts = Some(parts);
-            }
-            varying_positions.push(VaryingPos {
-                stmt_offset,
-                is_ident,
-                prefix,
-                suffix,
-                range: first_range,
-            });
-        }
+    group: usize,
+    stmt_offset: usize,
+    atom_index: usize,
+) -> Option<&'a str> {
+    match window[group * group_len + stmt_offset].atoms[atom_index] {
+        Atom::Ident(text, _) | Atom::Str(text, _) => Some(text),
+        _ => None,
     }
-
-    let parts = expected_parts?;
-    Some((parts, varying_positions))
 }
 
-fn split_by_separators<'a>(values: &[&'a str]) -> Option<(&'a str, &'a str, Vec<&'a str>)> {
-    let first = *values.first()?;
-    let mut distinct = FxHashSet::default();
-    for &v in values {
-        if !distinct.insert(v) {
-            return None;
+const MAX_FILTER_SPLITS: usize = 32;
+const MAX_OVERSIZED_COMPARE_BYTES: usize = 4096;
+
+/// Enumerate all separator-bounded `(prefix_len, suffix_len)` pairs reachable by any prefix
+/// `0..k` (`k >= 3`) on a varying slot. Returns `None` when the candidate count exceeds
+/// `MAX_FILTER_SPLITS` so the caller falls back to the exact full scan without blowup.
+fn possible_splits_for_triple(v0: &str, v1: &str, v2: &str) -> Option<Vec<(usize, usize)>> {
+    if v0 == v1 || v0 == v2 || v1 == v2 {
+        return Some(Vec::new());
+    }
+    let rp = common_prefix_len(v0, v1).min(common_prefix_len(v0, v2));
+    let max_prefix = trim_prefix_to_separator(v0, rp);
+    let rs_full = common_suffix_len(v0, v1).min(common_suffix_len(v0, v2));
+    let min_len = v0.len().min(v1.len()).min(v2.len());
+
+    let mut prefixes = Vec::new();
+    prefixes.push(0);
+    for (idx, &byte) in v0.as_bytes()[..max_prefix].iter().enumerate() {
+        if is_separator_byte(byte) {
+            prefixes.push(idx + 1);
+            if prefixes.len() > MAX_FILTER_SPLITS {
+                return None;
+            }
         }
     }
 
-    let mut raw_prefix = first.len();
-    for &v in &values[1..] {
-        raw_prefix = common_prefix_len(first, v).min(raw_prefix);
+    let mut out = Vec::new();
+    for p in prefixes {
+        let max_suffix_raw = rs_full.min(min_len - p);
+        let tail = &v0.as_bytes()[p..];
+        let min_start = tail.len().saturating_sub(max_suffix_raw);
+        if p > 0 && min_len > p {
+            out.push((p, 0));
+            if out.len() > MAX_FILTER_SPLITS {
+                return None;
+            }
+        }
+        for (offset, &byte) in tail[min_start..].iter().enumerate() {
+            if is_separator_byte(byte) {
+                let s = tail.len() - (min_start + offset);
+                if min_len > p + s {
+                    out.push((p, s));
+                    if out.len() > MAX_FILTER_SPLITS {
+                        return None;
+                    }
+                }
+            }
+        }
     }
-    let prefix_len = trim_prefix_to_separator(first, raw_prefix);
+    Some(out)
+}
 
-    let mut raw_suffix = first.len() - prefix_len;
-    for &v in &values[1..] {
-        let tail_a = &first[prefix_len..];
-        let tail_b = &v[prefix_len..];
-        raw_suffix = common_suffix_len(tail_a, tail_b).min(raw_suffix);
+fn eq_bytes_with_budget(a: &[u8], b: &[u8], budget: &mut usize) -> Option<bool> {
+    debug_assert_eq!(a.len(), b.len());
+    if a.is_empty() {
+        return Some(true);
     }
-    let suffix_len = trim_suffix_to_separator(&first[prefix_len..], raw_suffix);
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    if a[0] != b[0] {
+        return Some(false);
+    }
+    if a.len() == 1 {
+        return Some(true);
+    }
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    if a[a.len() - 1] != b[b.len() - 1] {
+        return Some(false);
+    }
+    let mid_a = &a[1..a.len() - 1];
+    let mid_b = &b[1..b.len() - 1];
+    if *budget < mid_a.len() {
+        let probe = *budget;
+        *budget = 0;
+        return if mid_a[..probe] == mid_b[..probe] {
+            None
+        } else {
+            Some(false)
+        };
+    }
+    *budget -= mid_a.len();
+    Some(mid_a == mid_b)
+}
 
-    if prefix_len == 0 && suffix_len == 0 {
+fn oversized_triple_matches_parts(
+    b0: &str,
+    b1: &str,
+    b2: &str,
+    k0: &str,
+    k1: &str,
+    k2: &str,
+) -> bool {
+    let Some(affix_len) = b0.len().checked_sub(k0.len()) else {
+        return false;
+    };
+    if affix_len == 0
+        || b1.len().checked_sub(k1.len()) != Some(affix_len)
+        || b2.len().checked_sub(k2.len()) != Some(affix_len)
+    {
+        return false;
+    }
+    let rp = common_prefix_len(b0, b1).min(common_prefix_len(b0, b2));
+    let max_prefix = trim_prefix_to_separator(b0, rp).min(affix_len);
+    let rs_full = common_suffix_len(b0, b1).min(common_suffix_len(b0, b2));
+
+    let min_p = affix_len.saturating_sub(rs_full);
+    if min_p > max_prefix {
+        return false;
+    }
+
+    // Check shortest parts first to fail fast on mismatched long strings.
+    let mut pairs = [
+        (b0.as_bytes(), k0.as_bytes()),
+        (b1.as_bytes(), k1.as_bytes()),
+        (b2.as_bytes(), k2.as_bytes()),
+    ];
+    pairs.sort_by_key(|&(_, k)| k.len());
+
+    let mut budget = MAX_OVERSIZED_COMPARE_BYTES;
+    let mut check_prefix = |p: usize| -> Option<bool> {
+        let s = affix_len - p;
+        if s > 0 && !is_separator_byte(b0.as_bytes()[b0.len() - s]) {
+            return Some(false);
+        }
+        for &(b, k) in &pairs {
+            match eq_bytes_with_budget(&b[p..p + k.len()], k, &mut budget) {
+                Some(true) => {}
+                other => return other,
+            }
+        }
+        Some(true)
+    };
+
+    if min_p == 0 {
+        match check_prefix(0) {
+            Some(true) | None => return true,
+            Some(false) => {}
+        }
+    }
+    let start_idx = min_p.saturating_sub(1);
+    for (offset, &byte) in b0.as_bytes()[start_idx..max_prefix].iter().enumerate() {
+        if is_separator_byte(byte) {
+            match check_prefix(start_idx + offset + 1) {
+                Some(true) | None => return true,
+                Some(false) => {}
+            }
+        }
+    }
+    false
+}
+
+fn oversized_slack_compatible(
+    a_v0: &str,
+    rp_a: usize,
+    rs_a: usize,
+    b_v0: &str,
+    rp_b: usize,
+    rs_b: usize,
+) -> bool {
+    let max_prefix_a = trim_prefix_to_separator(a_v0, rp_a);
+    let max_prefix_b = trim_prefix_to_separator(b_v0, rp_b);
+    let min_dp = (rp_a - max_prefix_a).max(rp_b - max_prefix_b);
+    let max_dp = a_v0.as_bytes()[..rp_a]
+        .iter()
+        .rev()
+        .zip(b_v0.as_bytes()[..rp_b].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    if min_dp > max_dp {
+        return false;
+    }
+    let max_suffix_a = trim_suffix_to_separator(a_v0, rs_a);
+    let max_suffix_b = trim_suffix_to_separator(b_v0, rs_b);
+    let min_ds = (rs_a - max_suffix_a).max(rs_b - max_suffix_b);
+    let max_ds = a_v0.as_bytes()[a_v0.len() - rs_a..]
+        .iter()
+        .zip(&b_v0.as_bytes()[b_v0.len() - rs_b..])
+        .take_while(|(x, y)| x == y)
+        .count();
+    min_ds <= max_ds
+}
+
+fn oversized_pair_compatible(a: (&str, &str, &str), b: (&str, &str, &str)) -> bool {
+    // Matching parts imply identical per-group length deltas regardless of prefix/suffix overlap.
+    if a.1.len().checked_add(b.0.len()) != b.1.len().checked_add(a.0.len())
+        || a.2.len().checked_add(b.0.len()) != b.2.len().checked_add(a.0.len())
+    {
+        return false;
+    }
+    let rp_a = common_prefix_len(a.0, a.1).min(common_prefix_len(a.0, a.2));
+    let rs_a = common_suffix_len(a.0, a.1).min(common_suffix_len(a.0, a.2));
+    let min_a = a.0.len().min(a.1.len()).min(a.2.len());
+    let rp_b = common_prefix_len(b.0, b.1).min(common_prefix_len(b.0, b.2));
+    let rs_b = common_suffix_len(b.0, b.1).min(common_suffix_len(b.0, b.2));
+    let min_b = b.0.len().min(b.1.len()).min(b.2.len());
+
+    // When common prefix and suffix overlap on a string, defer to the exact full scan.
+    if rp_a + rs_a > min_a || rp_b + rs_b > min_b {
+        return true;
+    }
+    // Every valid split leaves the differing cores byte-for-byte identical across slots.
+    if a.0.as_bytes()[rp_a..a.0.len() - rs_a] != b.0.as_bytes()[rp_b..b.0.len() - rs_b]
+        || a.1.as_bytes()[rp_a..a.1.len() - rs_a] != b.1.as_bytes()[rp_b..b.1.len() - rs_b]
+        || a.2.as_bytes()[rp_a..a.2.len() - rs_a] != b.2.as_bytes()[rp_b..b.2.len() - rs_b]
+    {
+        return false;
+    }
+    oversized_slack_compatible(a.0, rp_a, rs_a, b.0, rp_b, rs_b)
+}
+
+struct SplitCandidate {
+    ref_split: (usize, usize),
+    other_splits: Vec<(usize, Vec<(usize, usize)>)>,
+}
+
+enum CandidateFilter {
+    Tracked {
+        ref_idx: usize,
+        candidates: Vec<SplitCandidate>,
+        oversized: Vec<usize>,
+    },
+    /// Every varying slot exceeded `MAX_FILTER_SPLITS` (2+ slots): apply differing-core and
+    /// separator-slack bounds incrementally as `g` advances.
+    AllOversized,
+    /// Single varying slot: no cross-slot compatibility pruning needed.
+    SingleSlot,
+}
+
+fn oversized_scans_compatible(
+    a: &SlotScan<'_>,
+    b: &SlotScan<'_>,
+    window: &[StmtSig<'_>],
+    group_len: usize,
+    g: usize,
+) -> bool {
+    let (Some(vg_a), Some(vg_b)) = (
+        atom_text(window, group_len, g, a.stmt_offset, a.atom_index),
+        atom_text(window, group_len, g, b.stmt_offset, b.atom_index),
+    ) else {
+        return false;
+    };
+    if vg_a.len().checked_add(b.v0.len()) != vg_b.len().checked_add(a.v0.len()) {
+        return false;
+    }
+    let (rp_a, rs_a, min_a) = (a.raw_prefix, a.full_raw_suffix, a.min_len);
+    let (rp_b, rs_b, min_b) = (b.raw_prefix, b.full_raw_suffix, b.min_len);
+    if rp_a + rs_a > min_a || rp_b + rs_b > min_b {
+        return true;
+    }
+    if vg_a.as_bytes()[rp_a..vg_a.len() - rs_a] != vg_b.as_bytes()[rp_b..vg_b.len() - rs_b]
+        || a.v0.as_bytes()[rp_a..a.v0.len() - rs_a] != b.v0.as_bytes()[rp_b..b.v0.len() - rs_b]
+    {
+        return false;
+    }
+    oversized_slack_compatible(a.v0, rp_a, rs_a, b.v0, rp_b, rs_b)
+}
+
+fn oversized_group_matches_part(scan: &SlotScan<'_>, vg: &str, k_g: &[u8], g: usize) -> bool {
+    let Some(affix_len) = vg.len().checked_sub(k_g.len()) else {
+        return false;
+    };
+    if affix_len == 0 || affix_len >= scan.min_len {
+        return false;
+    }
+    let max_prefix = scan.splits[g].0.min(affix_len);
+    let min_p = affix_len.saturating_sub(scan.full_raw_suffix);
+    if min_p > max_prefix {
+        return false;
+    }
+    let mut budget = MAX_OVERSIZED_COMPARE_BYTES;
+    let mut check_prefix = |p: usize| -> Option<bool> {
+        let s = affix_len - p;
+        if s > 0 && !is_separator_byte(scan.v0.as_bytes()[scan.v0.len() - s]) {
+            return Some(false);
+        }
+        eq_bytes_with_budget(&vg.as_bytes()[p..p + k_g.len()], k_g, &mut budget)
+    };
+    if min_p == 0 {
+        match check_prefix(0) {
+            Some(true) | None => return true,
+            Some(false) => {}
+        }
+    }
+    let start_idx = min_p.saturating_sub(1);
+    for (offset, &byte) in scan.v0.as_bytes()[start_idx..max_prefix].iter().enumerate() {
+        if is_separator_byte(byte) {
+            match check_prefix(start_idx + offset + 1) {
+                Some(true) | None => return true,
+                Some(false) => {}
+            }
+        }
+    }
+    false
+}
+
+fn split_valid_at_group(scan: &SlotScan<'_>, vg: &str, p: usize, s: usize, g: usize) -> bool {
+    p <= scan.splits[g].0 && s <= scan.full_raw_suffix.min(scan.min_len - p) && vg.len() > p + s
+}
+
+impl CandidateFilter {
+    fn retain_for_group(
+        &mut self,
+        scans: &[SlotScan<'_>],
+        window: &[StmtSig<'_>],
+        group_len: usize,
+        g: usize,
+    ) -> bool {
+        match self {
+            Self::SingleSlot => true,
+            Self::AllOversized => scans[1..]
+                .iter()
+                .all(|other| oversized_scans_compatible(&scans[0], other, window, group_len, g)),
+            Self::Tracked {
+                ref_idx,
+                candidates,
+                oversized,
+            } => {
+                let ref_scan = &scans[*ref_idx];
+                if !oversized.iter().all(|&slot_idx| {
+                    oversized_scans_compatible(ref_scan, &scans[slot_idx], window, group_len, g)
+                }) {
+                    return false;
+                }
+                let Some(ref_vg) = atom_text(
+                    window,
+                    group_len,
+                    g,
+                    ref_scan.stmt_offset,
+                    ref_scan.atom_index,
+                ) else {
+                    return false;
+                };
+                candidates.retain_mut(|cand| {
+                    let (p0, s0) = cand.ref_split;
+                    if !split_valid_at_group(ref_scan, ref_vg, p0, s0, g) {
+                        return false;
+                    }
+                    let k_g = &ref_vg.as_bytes()[p0..ref_vg.len() - s0];
+                    for (slot_idx, slot_splits) in &mut cand.other_splits {
+                        let scan = &scans[*slot_idx];
+                        let Some(vg) =
+                            atom_text(window, group_len, g, scan.stmt_offset, scan.atom_index)
+                        else {
+                            return false;
+                        };
+                        slot_splits.retain(|&(p, s)| {
+                            split_valid_at_group(scan, vg, p, s, g)
+                                && &vg.as_bytes()[p..vg.len() - s] == k_g
+                        });
+                        if slot_splits.is_empty() {
+                            return false;
+                        }
+                    }
+                    oversized.iter().all(|&slot_idx| {
+                        let scan = &scans[slot_idx];
+                        atom_text(window, group_len, g, scan.stmt_offset, scan.atom_index)
+                            .is_some_and(|vg| oversized_group_matches_part(scan, vg, k_g, g))
+                    })
+                });
+                !candidates.is_empty()
+            }
+        }
+    }
+}
+
+fn build_candidate_filter(
+    window: &[StmtSig<'_>],
+    group_len: usize,
+    raw_varying: &[(usize, usize, bool, TextRange)],
+) -> Option<CandidateFilter> {
+    let mut enumerable = Vec::new();
+    let mut oversized = Vec::new();
+    for (slot_idx, &(so, ai, _, _)) in raw_varying.iter().enumerate() {
+        let (b0, b1, b2) = (
+            atom_text(window, group_len, 0, so, ai)?,
+            atom_text(window, group_len, 1, so, ai)?,
+            atom_text(window, group_len, 2, so, ai)?,
+        );
+        match possible_splits_for_triple(b0, b1, b2) {
+            Some(splits) if splits.is_empty() => return None,
+            Some(splits) => enumerable.push((slot_idx, b0, b1, b2, splits)),
+            None => oversized.push((slot_idx, b0, b1, b2)),
+        }
+    }
+    let Some(((ref_idx, a0, a1, a2, first_splits), rest_enumerable)) = enumerable.split_first()
+    else {
+        let (_, b0, b1, b2) = *oversized.first()?;
+        if oversized.len() == 1 {
+            return Some(CandidateFilter::SingleSlot);
+        }
+        let ok = oversized[1..]
+            .iter()
+            .all(|&(_, c0, c1, c2)| oversized_pair_compatible((b0, b1, b2), (c0, c1, c2)));
+        return ok.then_some(CandidateFilter::AllOversized);
+    };
+    if rest_enumerable.is_empty() && oversized.is_empty() {
+        return Some(CandidateFilter::SingleSlot);
+    }
+    if !oversized
+        .iter()
+        .all(|&(_, b0, b1, b2)| oversized_pair_compatible((a0, a1, a2), (b0, b1, b2)))
+    {
         return None;
     }
 
-    let prefix = &first[..prefix_len];
-    let suffix = &first[first.len() - suffix_len..];
-    let mut parts = Vec::with_capacity(values.len());
-    for &v in values {
-        if v.len() <= prefix_len + suffix_len {
-            return None;
+    let mut candidates = Vec::new();
+    'cand: for &(p0, s0) in first_splits {
+        let k0 = &a0[p0..a0.len() - s0];
+        let k1 = &a1[p0..a1.len() - s0];
+        let k2 = &a2[p0..a2.len() - s0];
+        let mut other_splits = Vec::with_capacity(rest_enumerable.len());
+        for &(slot_idx, b0, b1, b2, ref splits) in rest_enumerable {
+            let matching: Vec<(usize, usize)> = splits
+                .iter()
+                .copied()
+                .filter(|&(p, s)| {
+                    &b0[p..b0.len() - s] == k0
+                        && &b1[p..b1.len() - s] == k1
+                        && &b2[p..b2.len() - s] == k2
+                })
+                .collect();
+            if matching.is_empty() {
+                continue 'cand;
+            }
+            other_splits.push((slot_idx, matching));
         }
-        let part = &v[prefix_len..v.len() - suffix_len];
-        if part.is_empty() {
-            return None;
+        if !oversized
+            .iter()
+            .all(|&(_, b0, b1, b2)| oversized_triple_matches_parts(b0, b1, b2, k0, k1, k2))
+        {
+            continue 'cand;
         }
-        parts.push(part);
+        candidates.push(SplitCandidate {
+            ref_split: (p0, s0),
+            other_splits,
+        });
     }
-    Some((prefix, suffix, parts))
+    if candidates.is_empty() {
+        return None;
+    }
+    Some(CandidateFilter::Tracked {
+        ref_idx: *ref_idx,
+        candidates,
+        oversized: oversized.into_iter().map(|(idx, _, _, _)| idx).collect(),
+    })
+}
+
+struct SlotScan<'a> {
+    stmt_offset: usize,
+    atom_index: usize,
+    is_ident: bool,
+    first_range: TextRange,
+    v0: &'a str,
+    distinct: FxHashSet<&'a str>,
+    raw_prefix: usize,
+    full_raw_suffix: usize,
+    min_len: usize,
+    splits: Vec<(usize, usize)>,
+    breakpoints: Vec<usize>,
+}
+
+fn collect_varying_slots(
+    window: &[StmtSig<'_>],
+    group_len: usize,
+    mut cap: usize,
+) -> Option<(usize, Vec<VaryingSlot>)> {
+    let mut raw_varying = Vec::new();
+    let mut raw_constant = Vec::new();
+    for stmt_offset in 0..group_len {
+        for (atom_index, atom) in window[stmt_offset].atoms.iter().enumerate() {
+            let (is_ident, v0, first_range) = match *atom {
+                Atom::Ident(text, r) => (true, text, r),
+                Atom::Str(text, r) => (false, text, r),
+                _ => continue,
+            };
+            let v1 = atom_text(window, group_len, 1, stmt_offset, atom_index)?;
+            if v0 == v1 {
+                if atom_text(window, group_len, 2, stmt_offset, atom_index)? != v0 {
+                    return None;
+                }
+                raw_constant.push((stmt_offset, atom_index, v0));
+            } else {
+                raw_varying.push((stmt_offset, atom_index, is_ident, first_range));
+            }
+        }
+    }
+    if raw_varying.is_empty() {
+        return None;
+    }
+    let mut filter = build_candidate_filter(window, group_len, &raw_varying)?;
+
+    let initial_cap = cap.min(16);
+    let mut scans = Vec::with_capacity(raw_varying.len());
+    for (stmt_offset, atom_index, is_ident, first_range) in raw_varying {
+        let v0 = atom_text(window, group_len, 0, stmt_offset, atom_index)?;
+        let mut distinct = FxHashSet::default();
+        distinct.insert(v0);
+        let mut splits = Vec::with_capacity(initial_cap);
+        splits.push((0, 0));
+        scans.push(SlotScan {
+            stmt_offset,
+            atom_index,
+            is_ident,
+            first_range,
+            v0,
+            distinct,
+            raw_prefix: v0.len(),
+            full_raw_suffix: v0.len(),
+            min_len: v0.len(),
+            splits,
+            breakpoints: Vec::new(),
+        });
+    }
+
+    // Advance group-by-group across all constant and varying slots in lockstep so an early
+    // duplicate or mismatched constant stops scanning before touching the remaining suffix.
+    'groups: for g in 1..cap {
+        if g >= 3 {
+            for &(stmt_offset, atom_index, v0) in &raw_constant {
+                if atom_text(window, group_len, g, stmt_offset, atom_index)? != v0 {
+                    cap = g;
+                    break 'groups;
+                }
+            }
+        }
+        for scan in &mut scans {
+            let vg = atom_text(window, group_len, g, scan.stmt_offset, scan.atom_index)?;
+            if !scan.distinct.insert(vg) {
+                cap = g;
+                break 'groups;
+            }
+            scan.raw_prefix = common_prefix_len(scan.v0, vg).min(scan.raw_prefix);
+            scan.full_raw_suffix = common_suffix_len(scan.v0, vg).min(scan.full_raw_suffix);
+            scan.min_len = scan.min_len.min(vg.len());
+            let prefix_len = trim_prefix_to_separator(scan.v0, scan.raw_prefix);
+            let raw_suffix = scan.full_raw_suffix.min(scan.min_len - prefix_len);
+            let suffix_len = trim_suffix_to_separator(&scan.v0[prefix_len..], raw_suffix);
+            if prefix_len == 0 && suffix_len == 0 {
+                cap = g;
+                break 'groups;
+            }
+            if g >= 2 && scan.splits[g - 1] != (prefix_len, suffix_len) {
+                scan.breakpoints.push(g);
+            }
+            scan.splits.push((prefix_len, suffix_len));
+        }
+        if g >= 3 && !filter.retain_for_group(&scans, window, group_len, g) {
+            cap = g;
+            break 'groups;
+        }
+    }
+    if cap < 3 {
+        return None;
+    }
+
+    let varying_slots = scans
+        .into_iter()
+        .map(|s| VaryingSlot {
+            stmt_offset: s.stmt_offset,
+            atom_index: s.atom_index,
+            is_ident: s.is_ident,
+            first_range: s.first_range,
+            splits: s.splits,
+            breakpoints: s.breakpoints,
+        })
+        .collect();
+    Some((cap, varying_slots))
+}
+
+fn find_best_group_count<'a>(
+    window: &[StmtSig<'a>],
+    group_len: usize,
+    max_group_count: usize,
+) -> Option<(usize, Vec<&'a str>, Vec<VaryingPos<'a>>)> {
+    let (mut k, varying_slots) = collect_varying_slots(window, group_len, max_group_count)?;
+    while k >= 3 {
+        let mut failed_at = None;
+        'check_g: for g in 0..k {
+            let mut expected: Option<&'a str> = None;
+            for slot in &varying_slots {
+                let (prefix_len, suffix_len) = slot.splits[k - 1];
+                let vg = atom_text(window, group_len, g, slot.stmt_offset, slot.atom_index)?;
+                if vg.len() <= prefix_len + suffix_len {
+                    failed_at = Some(g);
+                    break 'check_g;
+                }
+                let part = &vg[prefix_len..vg.len() - suffix_len];
+                if let Some(prev) = expected {
+                    if prev != part {
+                        failed_at = Some(g);
+                        break 'check_g;
+                    }
+                } else {
+                    expected = Some(part);
+                }
+            }
+        }
+        let Some(fail_g) = failed_at else {
+            let first_slot = &varying_slots[0];
+            let (p0, s0) = first_slot.splits[k - 1];
+            let mut parts = Vec::with_capacity(k);
+            for g in 0..k {
+                let vg = atom_text(
+                    window,
+                    group_len,
+                    g,
+                    first_slot.stmt_offset,
+                    first_slot.atom_index,
+                )?;
+                parts.push(&vg[p0..vg.len() - s0]);
+            }
+            let mut varying_positions = Vec::with_capacity(varying_slots.len());
+            for slot in &varying_slots {
+                let (prefix_len, suffix_len) = slot.splits[k - 1];
+                let v0 = atom_text(window, group_len, 0, slot.stmt_offset, slot.atom_index)?;
+                varying_positions.push(VaryingPos {
+                    stmt_offset: slot.stmt_offset,
+                    is_ident: slot.is_ident,
+                    prefix: &v0[..prefix_len],
+                    suffix: &v0[v0.len() - suffix_len..],
+                    range: slot.first_range,
+                });
+            }
+            return Some((k, parts, varying_positions));
+        };
+        let prev_change = varying_slots
+            .iter()
+            .filter_map(|slot| {
+                let idx = slot.breakpoints.partition_point(|&b| b < k);
+                idx.checked_sub(1).map(|i| slot.breakpoints[i])
+            })
+            .max()
+            .unwrap_or(0);
+        k = fail_g.max(prev_change);
+    }
+    None
 }
 
 fn common_prefix_len(a: &str, b: &str) -> usize {
@@ -303,27 +878,21 @@ fn common_suffix_len(a: &str, b: &str) -> usize {
 }
 
 fn trim_prefix_to_separator(s: &str, raw_len: usize) -> usize {
-    let mut best = 0;
-    for (idx, ch) in s.char_indices() {
-        let end = idx + ch.len_utf8();
-        if end > raw_len {
-            break;
-        }
-        if SEPARATORS.contains(&ch) {
-            best = end;
-        }
-    }
-    best
+    let bytes = s.as_bytes();
+    let limit = raw_len.min(bytes.len());
+    bytes[..limit]
+        .iter()
+        .rposition(|&b| is_separator_byte(b))
+        .map_or(0, |idx| idx + 1)
 }
 
 fn trim_suffix_to_separator(s: &str, raw_len: usize) -> usize {
-    let min_start = s.len().saturating_sub(raw_len);
-    for (idx, ch) in s.char_indices() {
-        if idx >= min_start && SEPARATORS.contains(&ch) {
-            return s.len() - idx;
-        }
-    }
-    0
+    let bytes = s.as_bytes();
+    let min_start = bytes.len().saturating_sub(raw_len);
+    bytes[min_start..]
+        .iter()
+        .position(|&b| is_separator_byte(b))
+        .map_or(0, |rel| bytes.len() - (min_start + rel))
 }
 
 struct SigBuilder<'a, 'b> {
@@ -909,4 +1478,218 @@ fn format_parts_tuple(parts: &[&str]) -> String {
         let _ = write!(out, "\"{part}\"");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+    use std::path::Path;
+
+    use ruff_python_parser::parse_module;
+
+    use super::{eq_bytes_with_budget, oversized_pair_compatible};
+    use crate::checker::Checker;
+    use crate::diagnostic::apply_fixes;
+    use crate::registry::RuleSet;
+
+    fn run(src: &str) -> Vec<crate::diagnostic::Diagnostic> {
+        let rules = RuleSet::from_selectors(&["python/repeated-block".to_string()], &[])
+            .expect("valid selector");
+        let parsed = parse_module(src).expect("valid python");
+        Checker::check_module(
+            parsed.syntax(),
+            parsed.tokens(),
+            src,
+            Path::new("example.py"),
+            &rules,
+        )
+    }
+
+    #[test]
+    fn large_identical_statement_run_completes_cleanly() {
+        let mut src = String::from("def big():\n");
+        for _ in 0..1000 {
+            src.push_str("    x = compute(a, b)\n");
+        }
+        src.push_str("    return x\n");
+
+        let diags = run(&src);
+        assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn large_mismatched_varying_and_oversized_separator_runs_complete_cleanly() {
+        let mut src = String::from("def big(base, sink):\n");
+        for i in 0..450 {
+            let _ = writeln!(src, "    raw = base[\"in_{i}\"]");
+            let _ = writeln!(src, "    sink[\"out_{i}_{i}\"] = raw");
+        }
+        src.push_str("    return sink\n");
+        assert!(run(&src).is_empty());
+
+        // One slot exceeds MAX_FILTER_SPLITS (33 underscores) while another is enumerable.
+        let underscores = "_".repeat(33);
+        let mut oversized = String::from("def oversized(base, sink):\n");
+        for i in 0..300 {
+            let _ = writeln!(oversized, "    raw = base[\"{underscores}{i}\"]");
+            let _ = writeln!(oversized, "    sink[\"b_{i}_{i}\"] = raw");
+        }
+        oversized.push_str("    return sink\n");
+        assert!(run(&oversized).is_empty());
+
+        // All varying slots exceed MAX_FILTER_SPLITS with incompatible differing cores / slack.
+        let mut all_oversized = String::from("def all_oversized(base, sink):\n");
+        for i in 0..300 {
+            let _ = writeln!(all_oversized, "    raw = base[\"{underscores}{i}\"]");
+            let _ = writeln!(all_oversized, "    sink[\"{underscores}b{i}\"] = raw");
+        }
+        all_oversized.push_str("    return sink\n");
+        assert!(run(&all_oversized).is_empty());
+
+        // Overlapping prefix/suffix on cycling second slot terminates via lockstep duplicate check.
+        let mut overlapping = String::from("def overlapping(base, sink):\n");
+        for i in 0..300 {
+            let extra = "_".repeat(i % 3);
+            let _ = writeln!(overlapping, "    raw = base[\"{underscores}{i}\"]");
+            let _ = writeln!(overlapping, "    sink[\"{underscores}{extra}\"] = raw");
+        }
+        overlapping.push_str("    return sink\n");
+        assert!(run(&overlapping).is_empty());
+
+        // Repeating 3-group prefix with constant slot terminates via lockstep duplicate check.
+        let mut cycling = String::from("def cycling(base, sink):\n");
+        for _ in 0..300 {
+            cycling.push_str("    raw = base[\"p_q_\"]\n    sink.append(raw)\n");
+            cycling.push_str("    raw = base[\"p_q_r\"]\n    sink.append(raw)\n");
+            cycling.push_str("    raw = base[\"p_q_s\"]\n    sink.append(raw)\n");
+        }
+        cycling.push_str("    return sink\n");
+        assert!(run(&cycling).is_empty());
+    }
+
+    #[test]
+    fn prefix_shrink_matches_full_four_group_run() {
+        // 4th group shrinks prefix so 4 groups succeed even though 3 groups would have empty part.
+        let shrink_src = "\
+def shrink(sink, values):
+    raw = values.get(\"p_q_\", 0)
+    sink[\"s_q_\"] = raw
+    raw = values.get(\"p_q_r\", 0)
+    sink[\"s_q_r\"] = raw
+    raw = values.get(\"p_q_s\", 0)
+    sink[\"s_q_s\"] = raw
+    raw = values.get(\"p_t_u\", 0)
+    sink[\"s_t_u\"] = raw
+    return sink
+";
+        let shrink_diags = run(shrink_src);
+        assert_eq!(shrink_diags.len(), 1);
+        let (fixed_shrink, applied_shrink) = apply_fixes(shrink_src, &shrink_diags, true);
+        assert_eq!(applied_shrink, 1);
+        assert!(
+            fixed_shrink.contains("for part in (\"q_\", \"q_r\", \"q_s\", \"t_u\"):"),
+            "{fixed_shrink}"
+        );
+    }
+
+    #[test]
+    fn oversized_separator_slots_match_positive_mixed_and_all_oversized_cases() {
+        let u = "_".repeat(33);
+
+        // Mixed: one oversized slot (>32 separators) + one enumerable slot (4 groups to exercise
+        // incremental filtering at g >= 3).
+        let mixed_src = format!(
+            "\
+def mixed(base, sink):
+    raw = base[\"{u}alpha\"]
+    sink[\"out_alpha\"] = raw
+    raw = base[\"{u}beta\"]
+    sink[\"out_beta\"] = raw
+    raw = base[\"{u}gamma\"]
+    sink[\"out_gamma\"] = raw
+    raw = base[\"{u}delta\"]
+    sink[\"out_delta\"] = raw
+    return sink
+"
+        );
+        let mixed_diags = run(&mixed_src);
+        assert_eq!(mixed_diags.len(), 1);
+        let (mixed_fixed, mixed_applied) = apply_fixes(&mixed_src, &mixed_diags, true);
+        assert_eq!(mixed_applied, 1);
+        assert!(
+            mixed_fixed.contains("for part in (\"alpha\", \"beta\", \"gamma\", \"delta\"):"),
+            "{mixed_fixed}"
+        );
+
+        // All varying slots oversized (>32 separators on both slots).
+        let all_src = format!(
+            "\
+def all_oversized_match(base, sink):
+    raw = base[\"{u}alpha\"]
+    sink[\"dst{u}alpha\"] = raw
+    raw = base[\"{u}beta\"]
+    sink[\"dst{u}beta\"] = raw
+    raw = base[\"{u}gamma\"]
+    sink[\"dst{u}gamma\"] = raw
+    raw = base[\"{u}delta\"]
+    sink[\"dst{u}delta\"] = raw
+    return sink
+"
+        );
+        let all_diags = run(&all_src);
+        assert_eq!(all_diags.len(), 1);
+        let (all_fixed, all_applied) = apply_fixes(&all_src, &all_diags, true);
+        assert_eq!(all_applied, 1);
+        assert!(
+            all_fixed.contains("for part in (\"alpha\", \"beta\", \"gamma\", \"delta\"):"),
+            "{all_fixed}"
+        );
+    }
+
+    #[test]
+    fn eq_bytes_with_budget_and_length_delta_bounds() {
+        // Budget 0 defers immediately; empty slice succeeds with 0 budget.
+        let mut b = 0;
+        assert_eq!(eq_bytes_with_budget(b"", b"", &mut b), Some(true));
+        assert_eq!(eq_bytes_with_budget(b"abc", b"xyz", &mut b), None);
+
+        // Budget 1 rejects first-byte mismatch and defers on multi-byte match.
+        let mut b = 1;
+        assert_eq!(eq_bytes_with_budget(b"abc", b"xbc", &mut b), Some(false));
+        assert_eq!(b, 0);
+        let mut b = 1;
+        assert_eq!(eq_bytes_with_budget(b"ab", b"ac", &mut b), None);
+
+        // Budget 2 rejects last-byte mismatch on long strings without exhausting on full length.
+        let mut b = 2;
+        assert_eq!(
+            eq_bytes_with_budget(b"a_long_mid_x", b"a_long_mid_y", &mut b),
+            Some(false)
+        );
+        assert_eq!(b, 0);
+
+        // Partial middle probe detects early mismatch and defers when probed prefix matches.
+        let mut b = 4;
+        assert_eq!(
+            eq_bytes_with_budget(b"a12345z", b"a1x345z", &mut b),
+            Some(false)
+        );
+        let mut b = 4;
+        assert_eq!(eq_bytes_with_budget(b"a12345z", b"a123x5z", &mut b), None);
+        assert_eq!(b, 0);
+
+        // Exact fit matches and consumes full length.
+        let mut b = 5;
+        assert_eq!(eq_bytes_with_budget(b"hello", b"hello", &mut b), Some(true));
+        assert_eq!(b, 0);
+
+        // Length-delta check rejects overlapping prefix/suffix strings with mismatched deltas.
+        let u = "_".repeat(33);
+        let a = (format!("{u}0"), format!("{u}1"), format!("{u}2"));
+        let b_bad = (u.clone(), format!("{u}_"), format!("{u}__"));
+        assert!(!oversized_pair_compatible(
+            (&a.0, &a.1, &a.2),
+            (&b_bad.0, &b_bad.1, &b_bad.2)
+        ));
+    }
 }

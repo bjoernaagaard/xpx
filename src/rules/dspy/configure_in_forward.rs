@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{Expr, ExprCall, Stmt};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::checker::Checker;
 use crate::edits::ensure_import;
@@ -150,13 +150,13 @@ fn is_standalone_line_stmt(checker: &Checker<'_>, stmt: &Stmt) -> bool {
     )
 }
 
+fn continuation_in_range(starts: &[TextSize], range: TextRange) -> bool {
+    let idx = starts.partition_point(|&pos| pos < range.start());
+    starts.get(idx).is_some_and(|&pos| range.contains(pos))
+}
+
 fn has_unsafe_indent_tokens(checker: &Checker<'_>, range: TextRange) -> bool {
-    if checker
-        .indexer()
-        .continuation_line_starts()
-        .iter()
-        .any(|&pos| range.contains(pos))
-    {
+    if continuation_in_range(checker.indexer().continuation_line_starts(), range) {
         return true;
     }
     checker.tokens().in_range(range).iter().any(|token| {
@@ -225,5 +225,70 @@ fn enclosing_block<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Option<&'a [Stm
             .find(|c| contains(&c.body))
             .map(|c| c.body.as_slice()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruff_python_parser::parse_module;
+
+    use crate::checker::Checker;
+    use crate::registry::RuleSet;
+    use std::path::Path;
+
+    #[test]
+    fn continuation_partition_point_withholds_wrap_when_tail_contains_continuation() {
+        let src = "\
+import dspy
+
+class MyMod(dspy.Module):
+    def forward(self, x):
+        dspy.configure(lm=x)
+        y = x
+        return \\
+            y
+";
+        let rules = RuleSet::from_selectors(&["dspy/configure-in-forward".to_string()], &[])
+            .expect("valid selector");
+        let parsed = parse_module(src).expect("valid python");
+        let diags = Checker::check_module(
+            parsed.syntax(),
+            parsed.tokens(),
+            src,
+            Path::new("example.py"),
+            &rules,
+        );
+        assert_eq!(diags.len(), 1);
+        assert!(
+            diags[0].fix.is_none(),
+            "backslash continuation inside tail range must withhold block-wrapping fix"
+        );
+
+        // A backslash continuation strictly before `dspy.configure` must not withhold the wrap.
+        let before_src = "\
+import dspy
+
+class MyMod(dspy.Module):
+    def forward(self, x):
+        pre = (
+            x \\
+            or None
+        )
+        dspy.configure(lm=pre)
+        return pre
+";
+        let parsed_before = parse_module(before_src).expect("valid python");
+        let diags_before = Checker::check_module(
+            parsed_before.syntax(),
+            parsed_before.tokens(),
+            before_src,
+            Path::new("example.py"),
+            &rules,
+        );
+        assert_eq!(diags_before.len(), 1);
+        assert!(
+            diags_before[0].fix.is_some(),
+            "backslash continuation before configure call must not block fix"
+        );
     }
 }

@@ -1,8 +1,11 @@
+use std::borrow::Cow;
+
 use ruff_diagnostics::Edit;
-use ruff_python_ast::helpers::is_docstring_stmt;
+use ruff_python_ast::helpers::{is_compound_statement, is_docstring_stmt};
 use ruff_python_ast::token::{Token, TokenKind, Tokens};
-use ruff_python_ast::{Arguments, Keyword, Stmt};
+use ruff_python_ast::{Arguments, Expr, Keyword, Stmt};
 use ruff_python_importer::Insertion;
+use ruff_python_semantic::{BindingKind, Imported, ScopeId, ScopeKind, SemanticModel};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::checker::Checker;
@@ -129,7 +132,17 @@ pub fn ensure_import(checker: &Checker<'_>, module: &str, alias: Option<&str>) -
 /// `from <module> import ...` statement when present or inserting a new one otherwise.
 #[must_use]
 pub fn ensure_from_import(checker: &Checker<'_>, module: &str, member: &str) -> Option<Edit> {
-    let mut existing_stmt: Option<&Stmt> = None;
+    ensure_from_import_before(checker, module, member, None)
+}
+
+fn ensure_from_import_before(
+    checker: &Checker<'_>,
+    module: &str,
+    member: &str,
+    before: Option<TextSize>,
+) -> Option<Edit> {
+    let mut earlier_stmt: Option<&Stmt> = None;
+    let mut any_stmt: Option<&Stmt> = None;
     for stmt in checker.module_body() {
         let Stmt::ImportFrom(import_from) = stmt else {
             continue;
@@ -145,16 +158,800 @@ pub fn ensure_from_import(checker: &Checker<'_>, module: &str, member: &str) -> 
             return None;
         }
         if !import_from.names.iter().any(|a| a.name.as_str() == "*") {
-            existing_stmt = Some(stmt);
+            any_stmt = Some(stmt);
+            if before.is_some_and(|limit| stmt.end() <= limit) {
+                earlier_stmt = Some(stmt);
+            }
         }
     }
-    if let Some(stmt) = existing_stmt
+    if let Some(stmt) = earlier_stmt.or(any_stmt)
         && let Some(insertion) = Insertion::existing_import(stmt, checker.tokens())
     {
         return Some(insertion.into_edit(member));
     }
     let stmt = format!("from {module} import {member}");
     Some(insert_import_statement(checker, &stmt))
+}
+
+/// Target for [`resolve_or_import`].
+#[derive(Clone, Copy)]
+pub enum ImportTarget<'a> {
+    /// Resolve an existing binding for `alias` or `module`, or insert `import <module> as <alias>`.
+    Module { module: &'a str, alias: &'a str },
+    /// Resolve an existing binding for `alias` only, or insert `import <module> as <alias>`.
+    ModuleAlias { module: &'a str, alias: &'a str },
+    /// Resolve an existing binding for `member` from `module`, or insert `from <module> import <member>`.
+    Member { module: &'a str, member: &'a str },
+    /// Resolve an existing `member` or qualified `module` alias, or insert `import <module> as <alias>`.
+    ModuleMember {
+        module: &'a str,
+        alias: &'a str,
+        member: &'a str,
+    },
+}
+
+/// Returns `true` when the module has star imports, but every top-level star import sits inside
+/// an unreachable `if False:` branch with no other compound statements at module scope.
+#[must_use]
+pub fn has_only_dead_star_imports(checker: &Checker<'_>) -> bool {
+    checker.semantic().global_scope().uses_star_imports()
+        && checker.module_body().iter().all(|stmt| match stmt {
+            Stmt::ImportFrom(import) => !import.names.iter().any(|a| a.name.as_str() == "*"),
+            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => true,
+            Stmt::If(branch) => {
+                matches!(&*branch.test, Expr::BooleanLiteral(b) if !b.value)
+                    && branch.elif_else_clauses.is_empty()
+            }
+            _ => !is_compound_statement(stmt),
+        })
+}
+
+/// Resolve an existing scope-safe import for `target` at `offset`, or build an insertion [`Edit`]
+/// when the bound name is available and safe to insert before `offset`.
+///
+/// Returns `None` when any wildcard import is in scope, an existing binding is conditional,
+/// rebound, mixed across `SubmoduleImport` and direct `Import` kinds, non-NFKC normalized,
+/// subject to class-scope `_...__...` mangling/dunder/cell collisions, declared `global`,
+/// shadowed by an unbound local/module binding (`x: T`, `del x`, `del (x, ...)`, `except ... as x`)
+/// or PEP 695 type parameter, conflicted with a concurrent rename rule (`python/import-alias`,
+/// `numpy/numpy-import-alias`, or `python/module-private-name`), or declared after `offset`, or
+/// when an inserted/extended import edit would land after `offset`.
+#[must_use]
+pub fn resolve_or_import<'a>(
+    checker: &Checker<'_>,
+    target: ImportTarget<'a>,
+    offset: TextSize,
+) -> Option<(Cow<'a, str>, Option<Edit>)> {
+    let semantic = checker.semantic();
+    if semantic
+        .current_scopes()
+        .any(ruff_python_semantic::Scope::uses_star_imports)
+    {
+        return None;
+    }
+    let exec_scope = effective_execution_scope(semantic);
+    match target {
+        ImportTarget::Module { module, alias } | ImportTarget::ModuleAlias { module, alias } => {
+            let allow_bare = matches!(target, ImportTarget::Module { .. });
+            let matches_module = |segs: &[&str]| segs.iter().copied().eq(module.split('.'));
+            if is_valid_import_binding(
+                checker,
+                alias,
+                offset,
+                exec_scope,
+                ImportBindingKind::Direct,
+                matches_module,
+            ) {
+                return Some((Cow::Borrowed(alias), None));
+            }
+            if allow_bare
+                && !module.contains('.')
+                && !alias_will_be_renamed(checker, module, alias, module)
+                && is_valid_import_binding(
+                    checker,
+                    module,
+                    offset,
+                    exec_scope,
+                    ImportBindingKind::Direct,
+                    matches_module,
+                )
+            {
+                return Some((Cow::Borrowed(module), None));
+            }
+            let edit = insert_if_safe(checker, alias, offset, exec_scope, || {
+                ensure_import(checker, module, Some(alias))
+            })?;
+            Some((Cow::Borrowed(alias), Some(edit)))
+        }
+        ImportTarget::Member { module, member } => {
+            if is_valid_import_binding(
+                checker,
+                member,
+                offset,
+                exec_scope,
+                ImportBindingKind::Direct,
+                |segs| segs.iter().copied().eq(module.split('.').chain([member])),
+            ) {
+                return Some((Cow::Borrowed(member), None));
+            }
+            let edit = insert_if_safe(checker, member, offset, exec_scope, || {
+                ensure_from_import_before(checker, module, member, Some(offset))
+            })?;
+            Some((Cow::Borrowed(member), Some(edit)))
+        }
+        ImportTarget::ModuleMember {
+            module,
+            alias,
+            member,
+        } => resolve_module_member(checker, module, alias, member, offset, exec_scope),
+    }
+}
+
+fn resolve_module_member<'a>(
+    checker: &Checker<'_>,
+    module: &'a str,
+    alias: &'a str,
+    member: &'a str,
+    offset: TextSize,
+    exec_scope: ScopeId,
+) -> Option<(Cow<'a, str>, Option<Edit>)> {
+    if is_valid_import_binding(
+        checker,
+        member,
+        offset,
+        exec_scope,
+        ImportBindingKind::Direct,
+        |segs| segs.iter().copied().eq(module.split('.').chain([member])),
+    ) {
+        return Some((Cow::Borrowed(member), None));
+    }
+    if is_valid_import_binding(
+        checker,
+        alias,
+        offset,
+        exec_scope,
+        ImportBindingKind::Direct,
+        |segs| segs.iter().copied().eq(module.split('.')),
+    ) {
+        return Some((Cow::Owned(format!("{alias}.{member}")), None));
+    }
+    let semantic = checker.semantic();
+    if let Some(imported) = semantic.resolve_qualified_import_name(module, member) {
+        let imported_name = imported.into_name();
+        if imported_name.contains('.') {
+            let head = imported_name.split('.').next().unwrap_or(&imported_name);
+            let kind = if module.contains('.')
+                && imported_name
+                    .strip_suffix(member)
+                    .and_then(|prefix| prefix.strip_suffix('.'))
+                    == Some(module)
+            {
+                ImportBindingKind::Submodule
+            } else {
+                ImportBindingKind::Direct
+            };
+            // `pandas/tuple-slice-on-levels` (`IndexSlice`) already isolates non-canonical
+            // aliases via `IMPORT_ALIAS_ISOLATION_GROUP`; other `ModuleMember` callers do not,
+            // so withhold on this pass when an alias-rename rule will remove `head`.
+            if member != "IndexSlice" && alias_will_be_renamed(checker, module, alias, head) {
+                return None;
+            }
+            if is_valid_import_binding(checker, head, offset, exec_scope, kind, |segs| {
+                segs.iter().copied().eq(module.split('.'))
+            }) {
+                return Some((Cow::Owned(imported_name), None));
+            }
+        }
+    }
+    let edit = insert_if_safe(checker, alias, offset, exec_scope, || {
+        ensure_import(checker, module, Some(alias))
+    })?;
+    Some((Cow::Owned(format!("{alias}.{member}")), Some(edit)))
+}
+
+/// Returns `true` when `name` is unambiguously, unconditionally imported as `expected` in the
+/// current scope before `offset` (allowing dead `if False: from ... import *` branches at module
+/// scope, and respecting unbound-binding shadowing guards).
+#[must_use]
+pub fn has_valid_import_binding(
+    checker: &Checker<'_>,
+    name: &str,
+    expected: &[&str],
+    offset: TextSize,
+) -> bool {
+    if has_live_star_import(checker) {
+        return false;
+    }
+    let exec_scope = effective_execution_scope(checker.semantic());
+    is_valid_import_binding(
+        checker,
+        name,
+        offset,
+        exec_scope,
+        ImportBindingKind::Direct,
+        |segs| segs == expected,
+    )
+}
+
+fn effective_execution_scope(semantic: &SemanticModel<'_>) -> ScopeId {
+    semantic
+        .scopes
+        .ancestor_ids(semantic.scope_id)
+        .find(|&id| {
+            !matches!(
+                semantic.scopes[id].kind,
+                ScopeKind::Generator { .. } | ScopeKind::Lambda(_)
+            )
+        })
+        .unwrap_or(semantic.scope_id)
+}
+
+/// Conservative text prefilter for Python keywords (`del` / `global`): false positives only
+/// trigger the AST walk, whereas false negatives would skip a safety guard, so `follow` must
+/// include every valid byte that can immediately follow `kw` in Python syntax.
+fn contains_keyword(text: &str, kw: &str, follow: &[u8]) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let bytes = text.as_bytes();
+    let mut rest = text;
+    let mut base = 0;
+    while let Some(rel) = rest.find(kw) {
+        let start = base + rel;
+        let end = start + kw.len();
+        let prev_ok = start == 0
+            || (bytes[start - 1] < 0x80
+                && !bytes[start - 1].is_ascii_alphanumeric()
+                && bytes[start - 1] != b'_');
+        let next_ok = bytes.get(end).is_some_and(|b| follow.contains(b));
+        if prev_ok && next_ok {
+            return true;
+        }
+        base = end;
+        rest = &text[base..];
+    }
+    false
+}
+
+fn type_params_contain(type_params: Option<&ruff_python_ast::TypeParams>, name: &str) -> bool {
+    type_params.is_some_and(|params| {
+        params
+            .type_params
+            .iter()
+            .any(|tp| tp.name().as_str() == name)
+    })
+}
+
+fn delete_target_binds_name(expr: &Expr, name: &str) -> bool {
+    match expr {
+        Expr::Name(n) => n.id.as_str() == name,
+        Expr::Tuple(t) => t.elts.iter().any(|e| delete_target_binds_name(e, name)),
+        Expr::List(l) => l.elts.iter().any(|e| delete_target_binds_name(e, name)),
+        _ => false,
+    }
+}
+
+/// Walks statements within a single scope (descending into control-flow blocks, but not into
+/// nested `def`/`class` scopes) and returns `true` if `pred` matches any statement.
+fn scope_stmts_any(stmts: &[Stmt], pred: &impl Fn(&Stmt) -> bool) -> bool {
+    stmts.iter().any(|stmt| {
+        if pred(stmt) {
+            return true;
+        }
+        match stmt {
+            Stmt::If(s) => {
+                scope_stmts_any(&s.body, pred)
+                    || s.elif_else_clauses
+                        .iter()
+                        .any(|c| scope_stmts_any(&c.body, pred))
+            }
+            Stmt::For(s) => scope_stmts_any(&s.body, pred) || scope_stmts_any(&s.orelse, pred),
+            Stmt::While(s) => scope_stmts_any(&s.body, pred) || scope_stmts_any(&s.orelse, pred),
+            Stmt::With(s) => scope_stmts_any(&s.body, pred),
+            Stmt::Match(s) => s.cases.iter().any(|c| scope_stmts_any(&c.body, pred)),
+            Stmt::Try(s) => {
+                scope_stmts_any(&s.body, pred)
+                    || s.handlers.iter().any(|h| {
+                        let ruff_python_ast::ExceptHandler::ExceptHandler(eh) = h;
+                        scope_stmts_any(&eh.body, pred)
+                    })
+                    || scope_stmts_any(&s.orelse, pred)
+                    || scope_stmts_any(&s.finalbody, pred)
+            }
+            // Nested FunctionDef/ClassDef introduce their own scopes.
+            _ => false,
+        }
+    })
+}
+
+fn scope_has_destructured_delete(checker: &Checker<'_>, kind: &ScopeKind<'_>, name: &str) -> bool {
+    let (text, body) = match kind {
+        ScopeKind::Module => (checker.source(), checker.module_body()),
+        ScopeKind::Function(func) => (checker.slice(func), func.body.as_slice()),
+        ScopeKind::Class(cls) => (checker.slice(cls), cls.body.as_slice()),
+        _ => return false,
+    };
+    contains_keyword(text, "del", b" \t\x0c([\\")
+        && scope_stmts_any(body, &|stmt| {
+            matches!(
+                stmt,
+                Stmt::Delete(del)
+                    if del.targets.iter().any(|t| {
+                        !matches!(t, Expr::Name(_)) && delete_target_binds_name(t, name)
+                    })
+            )
+        })
+}
+
+fn unmangle_for_class<'a>(name: &'a str, cls_name: &str) -> Option<&'a str> {
+    let stripped = cls_name.trim_start_matches('_');
+    if stripped.is_empty() {
+        return None;
+    }
+    let rest = name.strip_prefix('_')?.strip_prefix(stripped)?;
+    (rest.starts_with("__") && !rest.ends_with("__")).then_some(rest)
+}
+
+fn has_global_declaration(checker: &Checker<'_>, name: &str) -> bool {
+    if !contains_keyword(checker.source(), "global", b" \t\x0c\\") {
+        return false;
+    }
+    let semantic = checker.semantic();
+    let maybe_mangled = name.starts_with('_') && !name.ends_with("__") && name[1..].contains("__");
+    semantic.scopes.iter_enumerated().any(|(sid, scope)| {
+        if scope
+            .get_all(name)
+            .any(|bid| matches!(semantic.binding(bid).kind, BindingKind::Global(_)))
+        {
+            return true;
+        }
+        if !maybe_mangled {
+            return false;
+        }
+        semantic
+            .scopes
+            .ancestor_ids(sid)
+            .find_map(|aid| match semantic.scopes[aid].kind {
+                ScopeKind::Class(cls) => Some(cls.name.as_str()),
+                _ => None,
+            })
+            .and_then(|cls_name| unmangle_for_class(name, cls_name))
+            .is_some_and(|unmangled| {
+                scope
+                    .get_all(unmangled)
+                    .any(|bid| matches!(semantic.binding(bid).kind, BindingKind::Global(_)))
+            })
+    }) || scope_stmts_any(checker.module_body(), &|stmt| {
+        matches!(
+            stmt,
+            Stmt::Global(g) if g.names.iter().any(|id| id.as_str() == name)
+        )
+    })
+}
+
+/// Returns `true` if `name` has an unbound local/module binding (`name: T`, `del name`,
+/// `del (name, ...)`, `except ... as name`) or enclosing PEP 695 type parameter that shadows an
+/// outer binding or collides with a new module-level import.
+fn is_shadowed_by_unbound_binding(
+    checker: &Checker<'_>,
+    name: &str,
+    offset: TextSize,
+    exec_scope: ScopeId,
+    stop_before: Option<ScopeId>,
+) -> bool {
+    let semantic = checker.semantic();
+    let effective_offset = semantic
+        .current_expression()
+        .map_or(offset, |expr| offset.max(expr.start()));
+    let stop_range = stop_before.and_then(|sid| match semantic.scopes[sid].kind {
+        ScopeKind::Function(f) => Some(f.range()),
+        ScopeKind::Class(c) => Some(c.range()),
+        _ => None,
+    });
+    for stmt in semantic.current_statements() {
+        if stop_range == Some(stmt.range()) {
+            break;
+        }
+        let shadowed = match stmt {
+            Stmt::FunctionDef(f) => {
+                type_params_contain(f.type_params.as_deref(), name)
+                    && !f
+                        .decorator_list
+                        .iter()
+                        .any(|d| d.range().contains(effective_offset))
+                    && !f.parameters.iter().any(|p| {
+                        p.default()
+                            .is_some_and(|d| d.range().contains(effective_offset))
+                    })
+            }
+            Stmt::ClassDef(c) => {
+                type_params_contain(c.type_params.as_deref(), name)
+                    && !c
+                        .decorator_list
+                        .iter()
+                        .any(|d| d.range().contains(effective_offset))
+            }
+            Stmt::TypeAlias(ta) => type_params_contain(ta.type_params.as_deref(), name),
+            _ => false,
+        };
+        if shadowed {
+            return true;
+        }
+    }
+    for sid in semantic.scopes.ancestor_ids(semantic.scope_id) {
+        if Some(sid) == stop_before {
+            break;
+        }
+        let scope = &semantic.scopes[sid];
+        let shadows = match scope.kind {
+            ScopeKind::Function(_) => true,
+            ScopeKind::Class(_) => sid == exec_scope,
+            ScopeKind::Module => stop_before.is_none(),
+            _ => false,
+        };
+        if shadows
+            && (scope
+                .get_all(name)
+                .any(|bid| semantic.binding(bid).is_unbound())
+                || scope_has_destructured_delete(checker, &scope.kind, name))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_alias_imported_range(
+    checker: &Checker<'_>,
+    binding: &ruff_python_semantic::Binding<'_>,
+) -> Option<TextRange> {
+    let stmt = binding.statement(checker.semantic())?;
+    let names = match stmt {
+        Stmt::Import(i) => &i.names,
+        Stmt::ImportFrom(i) => &i.names,
+        _ => return None,
+    };
+    let alias = names
+        .iter()
+        .find(|a| a.asname.as_ref().map(Ranged::range) == Some(binding.range()))?;
+    let suffix = TextRange::new(alias.name.end(), alias.end());
+    if checker.indexer().comment_ranges().intersects(suffix) {
+        return None;
+    }
+    Some(alias.name.range())
+}
+
+/// Returns `(target_name, imported_name_range, is_numpy_rule)` if `head` is an alias binding that
+/// an enabled alias-rename rule (`numpy/numpy-import-alias` or `python/import-alias`) is eligible
+/// to rename before token-level conflict checks.
+fn alias_rename_target<'a>(
+    checker: &'a Checker<'_>,
+    id: ruff_python_semantic::BindingId,
+    module: &'a str,
+    alias: Option<&str>,
+    head: &str,
+) -> Option<(&'a str, Option<TextRange>, bool)> {
+    let semantic = checker.semantic();
+    let binding = semantic.binding(id);
+    if !binding.is_alias() {
+        return None;
+    }
+    let scope = &semantic.scopes[binding.scope];
+    if matches!(scope.kind, ScopeKind::Class(_))
+        || scope.get_all(head).count() != 1
+        || semantic.rebinding_scopes(id).is_some()
+        || semantic
+            .scopes
+            .iter()
+            .any(ruff_python_semantic::Scope::uses_star_imports)
+    {
+        return None;
+    }
+    if module == "numpy" && matches!(binding.kind, BindingKind::Import(_)) {
+        if !checker.is_rule_enabled(&crate::rules::numpy::numpy_import_alias::RULE)
+            || matches!(head, "np" | "xp")
+            || semantic.bindings.iter_enumerated().any(|(other, other_b)| {
+                other != id
+                    && other_b
+                        .as_any_import()
+                        .is_some_and(|i| i.qualified_name().segments() == ["numpy"])
+            })
+        {
+            return None;
+        }
+        return Some(("np", None, true));
+    }
+    if !checker.is_rule_enabled(&crate::rules::python::import_alias::RULE)
+        || alias.is_some_and(|a| head == a)
+    {
+        return None;
+    }
+    let target = match &binding.kind {
+        BindingKind::Import(_) if !module.contains('.') => module,
+        BindingKind::FromImport(fi) => *fi.qualified_name().segments().last()?,
+        _ => return None,
+    };
+    if target == head || semantic.has_builtin_binding(target) {
+        return None;
+    }
+    let imported_range = find_alias_imported_range(checker, binding)?;
+    Some((target, Some(imported_range), false))
+}
+
+/// Checks token-level conflict rules shared by `python/import-alias`, `numpy/numpy-import-alias`,
+/// and `python/module-private-name`.
+fn rename_tokens_allow(
+    checker: &Checker<'_>,
+    binding: &ruff_python_semantic::Binding<'_>,
+    old: &str,
+    target_name: &str,
+    imported_range: Option<TextRange>,
+    include_soft_keywords: bool,
+) -> bool {
+    let semantic = checker.semantic();
+    if semantic.scopes[binding.scope].get(target_name).is_some() {
+        return false;
+    }
+    let mut uses = 0usize;
+    for token in checker.tokens() {
+        match token.kind() {
+            kind if kind == TokenKind::Identifier
+                || (include_soft_keywords && kind.is_soft_keyword()) =>
+            {
+                let slice = checker.slice(token);
+                if slice == target_name && Some(token.range()) != imported_range {
+                    return false;
+                }
+                if slice == old {
+                    uses += 1;
+                }
+            }
+            TokenKind::String if checker.slice(token).contains(old) => return false,
+            TokenKind::FStringStart | TokenKind::TStringStart => return false,
+            _ => {}
+        }
+    }
+    uses == binding.references().count() + 1
+}
+
+fn alias_will_be_renamed_binding(
+    checker: &Checker<'_>,
+    id: ruff_python_semantic::BindingId,
+    module: &str,
+    alias: Option<&str>,
+    head: &str,
+) -> bool {
+    let Some((target_name, imported_range, is_numpy_rule)) =
+        alias_rename_target(checker, id, module, alias, head)
+    else {
+        return false;
+    };
+    let binding = checker.semantic().binding(id);
+    rename_tokens_allow(
+        checker,
+        binding,
+        head,
+        target_name,
+        imported_range,
+        !is_numpy_rule,
+    )
+}
+
+fn alias_will_be_renamed(checker: &Checker<'_>, module: &str, alias: &str, head: &str) -> bool {
+    let Some(id) = checker.semantic().lookup_symbol(head).binding_id() else {
+        return false;
+    };
+    alias_will_be_renamed_binding(checker, id, module, Some(alias), head)
+}
+
+/// Returns `true` when an enabled rename rule (`python/import-alias`, `numpy/numpy-import-alias`,
+/// or `python/module-private-name`) can introduce `bound_name` in a visible scope during the
+/// same fix pass, shadowing or overwriting a newly inserted module-level import.
+fn shadowed_by_concurrent_rename(checker: &Checker<'_>, bound_name: &str) -> bool {
+    let import_alias_on = checker.is_rule_enabled(&crate::rules::python::import_alias::RULE);
+    let numpy_alias_on = bound_name == "np"
+        && checker.is_rule_enabled(&crate::rules::numpy::numpy_import_alias::RULE);
+    let private_name_on = checker.is_rule_enabled(&crate::rules::python::module_private_name::RULE);
+    if !import_alias_on && !numpy_alias_on && !private_name_on {
+        return false;
+    }
+    let semantic = checker.semantic();
+    for sid in semantic.scopes.ancestor_ids(semantic.scope_id) {
+        let scope = &semantic.scopes[sid];
+        if !matches!(scope.kind, ScopeKind::Function(_) | ScopeKind::Module) {
+            continue;
+        }
+        let is_module = matches!(scope.kind, ScopeKind::Module);
+        let introduces_name = scope.bindings().any(|(alias_name, bid)| {
+            let binding = semantic.binding(bid);
+            if is_module
+                && private_name_on
+                && alias_name.strip_prefix('_') == Some(bound_name)
+                && matches!(
+                    binding.kind,
+                    BindingKind::FunctionDefinition(_)
+                        | BindingKind::ClassDefinition(_)
+                        | BindingKind::Assignment
+                        | BindingKind::Annotation
+                )
+                && rename_tokens_allow(checker, binding, alias_name, bound_name, None, true)
+            {
+                return true;
+            }
+            if !binding.is_alias() {
+                return false;
+            }
+            match &binding.kind {
+                BindingKind::FromImport(fi) => {
+                    import_alias_on
+                        && fi.qualified_name().segments().last() == Some(&bound_name)
+                        && alias_will_be_renamed_binding(checker, bid, "", None, alias_name)
+                }
+                BindingKind::Import(im) => {
+                    let segs = im.qualified_name().segments();
+                    // At module scope, renaming `import numpy as onp` -> `import numpy as np`
+                    // binds the same `numpy` module; only function-local renames shadow it.
+                    let matches_numpy = !is_module
+                        && numpy_alias_on
+                        && segs == ["numpy"]
+                        && !matches!(alias_name, "np" | "xp")
+                        && alias_will_be_renamed_binding(checker, bid, "numpy", None, alias_name);
+                    let matches_import = import_alias_on
+                        && segs == [bound_name]
+                        && alias_will_be_renamed_binding(
+                            checker, bid, bound_name, None, alias_name,
+                        );
+                    matches_numpy || matches_import
+                }
+                _ => false,
+            }
+        });
+        if introduces_name {
+            return true;
+        }
+    }
+    false
+}
+
+fn insert_if_safe(
+    checker: &Checker<'_>,
+    bound_name: &str,
+    offset: TextSize,
+    exec_scope: ScopeId,
+    build_edit: impl FnOnce() -> Option<Edit>,
+) -> Option<Edit> {
+    let semantic = checker.semantic();
+    if !semantic.is_available(bound_name)
+        || has_class_scope_name_collision(semantic, bound_name)
+        || is_shadowed_by_unbound_binding(checker, bound_name, offset, exec_scope, None)
+        || has_global_declaration(checker, bound_name)
+        || shadowed_by_concurrent_rename(checker, bound_name)
+    {
+        return None;
+    }
+    build_edit().filter(|edit| edit.start() <= offset)
+}
+
+fn has_live_star_import(checker: &Checker<'_>) -> bool {
+    checker.semantic().current_scopes().any(|scope| {
+        scope.uses_star_imports()
+            && !(matches!(scope.kind, ScopeKind::Module) && has_only_dead_star_imports(checker))
+    })
+}
+
+fn is_unconditional_in_scope(checker: &Checker<'_>, scope: ScopeId, stmt: &Stmt) -> bool {
+    let body = match &checker.semantic().scopes[scope].kind {
+        ScopeKind::Module => checker.module_body(),
+        ScopeKind::Function(f) => &f.body,
+        ScopeKind::Class(c) => &c.body,
+        _ => return false,
+    };
+    body.binary_search_by_key(&stmt.start(), Ranged::start)
+        .is_ok_and(|idx| body[idx].range() == stmt.range())
+}
+
+#[derive(Clone, Copy)]
+enum ImportBindingKind {
+    Direct,
+    Submodule,
+}
+
+fn has_class_scope_name_collision(semantic: &SemanticModel<'_>, name: &str) -> bool {
+    // Inside any class lexical scope (class body, methods, lambdas, comprehensions, nested
+    // classes), conservatively reject private (`__foo`), dunder (`__class__`, `__firstlineno__`),
+    // and potentially mangled (`_Class__foo`) aliases so name mangling or implicit class
+    // attributes/cells cannot shadow or capture them.
+    name.starts_with('_')
+        && name.contains("__")
+        && semantic
+            .scopes
+            .ancestor_ids(semantic.scope_id)
+            .any(|sid| matches!(semantic.scopes[sid].kind, ScopeKind::Class(_)))
+}
+
+fn has_mangled_nonlocal_hazard(checker: &Checker<'_>, scope: ScopeId, name: &str) -> bool {
+    let ScopeKind::Function(func) = checker.semantic().scopes[scope].kind else {
+        return false;
+    };
+    name.starts_with('_')
+        && !name.ends_with("__")
+        && name[1..].contains("__")
+        && contains_keyword(checker.slice(func), "nonlocal", b" \t\x0c\\")
+}
+
+fn is_valid_import_binding(
+    checker: &Checker<'_>,
+    name: &str,
+    offset: TextSize,
+    exec_scope: ScopeId,
+    expected_kind: ImportBindingKind,
+    matches_segments: impl Fn(&[&str]) -> bool,
+) -> bool {
+    let semantic = checker.semantic();
+    if has_class_scope_name_collision(semantic, name) {
+        return false;
+    }
+    let Some(id) = semantic.lookup_symbol(name).binding_id() else {
+        return false;
+    };
+    let scope = semantic.binding(id).scope;
+    if is_shadowed_by_unbound_binding(checker, name, offset, exec_scope, Some(scope))
+        || scope_has_destructured_delete(checker, &semantic.scopes[scope].kind, name)
+        || (scope.is_global() && has_global_declaration(checker, name))
+        || has_mangled_nonlocal_hazard(checker, scope, name)
+    {
+        return false;
+    }
+    let mut has_earlier = false;
+    for id in semantic.scopes[scope].get_all(name) {
+        let binding = semantic.binding(id);
+        let kind_ok = match expected_kind {
+            ImportBindingKind::Direct => !matches!(binding.kind, BindingKind::SubmoduleImport(_)),
+            ImportBindingKind::Submodule => matches!(binding.kind, BindingKind::SubmoduleImport(_)),
+        };
+        let source_head_matches = checker
+            .slice(binding.range())
+            .split('.')
+            .next()
+            .map(str::trim)
+            == Some(name);
+        if !kind_ok
+            || !source_head_matches
+            || semantic.rebinding_scopes(id).is_some()
+            || !binding
+                .statement(semantic)
+                .is_some_and(|stmt| is_unconditional_in_scope(checker, scope, stmt))
+            || !binding
+                .as_any_import()
+                .is_some_and(|import| matches_segments(import.qualified_name().segments()))
+        {
+            return false;
+        }
+        if binding.start() <= offset {
+            has_earlier = true;
+        }
+    }
+    has_earlier
+}
+
+/// Returns `true` if any backslash line continuation starts on or after the physical line of
+/// `range.start()` and before `range.end()`.
+#[must_use]
+pub fn has_continuation_on_range_lines(checker: &Checker<'_>, range: TextRange) -> bool {
+    let starts = checker.indexer().continuation_line_starts();
+    if starts.is_empty() {
+        return false;
+    }
+    let locator = checker.locator();
+    let start_line_offset = locator.line_start(locator.line_index(range.start()), checker.source());
+    continuation_on_range_lines(starts, range, start_line_offset)
+}
+
+fn continuation_on_range_lines(
+    starts: &[TextSize],
+    range: TextRange,
+    start_line_offset: TextSize,
+) -> bool {
+    let idx = starts.partition_point(|&start| start < start_line_offset);
+    starts.get(idx).is_some_and(|&start| start < range.end())
 }
 
 #[cfg(test)]
@@ -250,10 +1047,6 @@ mod tests {
 
     #[test]
     fn import_helpers_insert_after_docstring_and_extend_existing_from_imports() {
-        use crate::checker::Checker;
-        use crate::registry::RuleSet;
-        use std::path::Path;
-
         // Verify ensure_import inserts after docstring and skips when already imported.
         let src = "\"\"\"Doc.\"\"\"\nimport os\n\nx = 1\n";
         let parsed = parse_module(src).expect("valid");
@@ -277,15 +1070,1060 @@ mod tests {
             out2,
             "from collections import Counter, defaultdict\nx = Counter()\n"
         );
+    }
 
-        // Sanity check Checker::check_module still compiles & runs cleanly.
-        let diags = Checker::check_module(
+    fn check_rules(src: &str, selectors: &[&str]) -> Vec<crate::diagnostic::Diagnostic> {
+        use crate::registry::RuleSet;
+        use std::path::Path;
+
+        let list: Vec<String> = selectors.iter().map(|s| (*s).to_string()).collect();
+        let rules = RuleSet::from_selectors(&list, &[]).expect("valid selectors");
+        let parsed = parse_module(src).expect("valid python");
+        Checker::check_module(
             parsed.syntax(),
             parsed.tokens(),
             src,
-            Path::new("test.py"),
-            &RuleSet::default(),
+            Path::new("example.py"),
+            &rules,
+        )
+    }
+
+    fn check_single_rule(src: &str, selector: &str) -> Vec<crate::diagnostic::Diagnostic> {
+        check_rules(src, &[selector])
+    }
+
+    #[test]
+    fn resolve_or_import_guards_imports_and_insertions_after_offset() {
+        use crate::diagnostic::apply_fixes;
+
+        // 1. Eager module scope: `import numpy as np` after `scipy.array` must be withheld.
+        let later_import = "import scipy\nx = scipy.array([1, 2])\nimport numpy as np\n";
+        let diags = check_single_rule(later_import, "scipy/removed-in-scipy");
+        assert_eq!(diags.len(), 1);
+        assert!(diags[0].fix.is_none());
+
+        // 2. Same-line `import scipy; x = scipy.array([1, 2])` inserts before `x =` (`edit.start() <= offset`).
+        let same_line_module = "import scipy; x = scipy.array([1, 2])\n";
+        let diags_same = check_single_rule(same_line_module, "scipy/removed-in-scipy");
+        assert_eq!(diags_same.len(), 1);
+        let (fixed_same, applied_same) = apply_fixes(same_line_module, &diags_same, false);
+        assert_eq!(applied_same, 1);
+        let import_pos = fixed_same.find("import numpy as np").expect("inserted");
+        let call_pos = fixed_same.find("np.array").expect("rewritten");
+        assert!(import_pos < call_pos, "{fixed_same}");
+
+        // 3. Matching `from` imports on both sides of a call extend the earlier one; when only
+        // a later `from` import exists, extending it would land after `offset` and is withheld.
+        let both_sides_from = "\
+import numpy as np
+import sklearn
+from sklearn.metrics import f1_score
+
+def evaluate(y_true, y_pred):
+    return np.mean(y_true == y_pred)
+
+from sklearn.metrics import recall_score
+";
+        let diags_both = check_single_rule(both_sides_from, "sklearn/manual-accuracy");
+        assert_eq!(diags_both.len(), 1);
+        let (fixed_both, applied_both) = apply_fixes(both_sides_from, &diags_both, true);
+        assert_eq!(applied_both, 1);
+        assert!(
+            fixed_both.contains("from sklearn.metrics import f1_score, accuracy_score"),
+            "{fixed_both}"
         );
-        assert!(diags.is_empty());
+
+        let only_later_from = "\
+import numpy as np
+import sklearn
+
+class Eval:
+    acc = np.mean(y_true == y_pred)
+
+from sklearn.metrics import f1_score
+";
+        let diags_only_later = check_single_rule(only_later_from, "sklearn/manual-accuracy");
+        assert_eq!(diags_only_later.len(), 1);
+        assert!(diags_only_later[0].fix.is_none());
+
+        let fn_later_from = "\
+import numpy as np
+import sklearn
+
+def evaluate(y_true, y_pred):
+    return np.mean(y_true == y_pred)
+
+from sklearn.metrics import f1_score
+";
+        let diags_fn_later_from = check_single_rule(fn_later_from, "sklearn/manual-accuracy");
+        assert_eq!(diags_fn_later_from.len(), 1);
+        assert!(diags_fn_later_from[0].fix.is_none());
+
+        // 4. Function body: inserting `import numpy as np` after `import scipy` (before `def f`),
+        // and reusing an earlier `import numpy as np` even when an identical import appears later.
+        let lazy_fn = "import scipy\ndef f():\n    return scipy.array([1, 2])\n";
+        let diags_fn = check_single_rule(lazy_fn, "scipy/removed-in-scipy");
+        assert_eq!(diags_fn.len(), 1);
+        let (fixed, applied) = apply_fixes(lazy_fn, &diags_fn, true);
+        assert_eq!(applied, 1);
+        assert!(fixed.contains("import numpy as np"), "{fixed}");
+        assert!(fixed.contains("return np.array([1, 2])"), "{fixed}");
+
+        let dup_numpy = "\
+import numpy as np
+import scipy
+def f():
+    return scipy.array([1])
+import numpy as np
+";
+        let diags_dup = check_single_rule(dup_numpy, "scipy/removed-in-scipy");
+        assert_eq!(diags_dup.len(), 1);
+        let (fixed_dup, applied_dup) = apply_fixes(dup_numpy, &diags_dup, false);
+        assert_eq!(applied_dup, 1);
+        assert!(fixed_dup.contains("return np.array([1])"), "{fixed_dup}");
+
+        // 5. Function called before a later module-level `import numpy`: reject the later `numpy`
+        // binding and insert `import numpy as np` in the leading import block instead.
+        let fn_before_later_numpy = "\
+import scipy
+def f():
+    return scipy.array([1])
+result = f()
+import numpy
+";
+        let diags_fn_later = check_single_rule(fn_before_later_numpy, "scipy/removed-in-scipy");
+        assert_eq!(diags_fn_later.len(), 1);
+        let (fixed_fn_later, applied_fn_later) =
+            apply_fixes(fn_before_later_numpy, &diags_fn_later, false);
+        assert_eq!(applied_fn_later, 1);
+        assert!(
+            fixed_fn_later.contains("import numpy as np"),
+            "{fixed_fn_later}"
+        );
+        assert!(
+            fixed_fn_later.contains("return np.array([1])"),
+            "{fixed_fn_later}"
+        );
+
+        // 6. Conditional local `np` plus a later module-level `import numpy` must withhold the
+        // NumPy fix instead of falling back to the unexecuted later `numpy` import.
+        let cond_np_later_numpy = "\
+from numpy import arange
+def f(x):
+    if x.size:
+        import numpy as np
+        return len(x[x > 0])
+result = f(arange(5))
+import numpy
+";
+        let diags_cond = check_single_rule(cond_np_later_numpy, "numpy/count-nonzero");
+        assert_eq!(diags_cond.len(), 1);
+        assert!(diags_cond[0].fix.is_none());
+    }
+
+    #[test]
+    fn resolve_or_import_guards_global_and_destructured_delete() {
+        // Global declaration in another function can overwrite a newly inserted module import.
+        let global_rebind = "\
+import scipy
+
+def initialize():
+    global np
+    np = 0
+
+def f():
+    return scipy.array([1])
+
+import numpy
+initialize()
+result = f()
+";
+        let diags_global = check_single_rule(global_rebind, "scipy/removed-in-scipy");
+        assert_eq!(diags_global.len(), 1);
+        assert!(diags_global[0].fix.is_none());
+
+        // Class-level `global np` before `import numpy as np` also withholds reuse.
+        let class_global_before_import = "\
+import scipy
+
+class Setup:
+    global np
+    np = 0
+
+import numpy as np
+
+def f():
+    return scipy.array([1])
+";
+        let diags_cls_global =
+            check_single_rule(class_global_before_import, "scipy/removed-in-scipy");
+        assert_eq!(diags_cls_global.len(), 1);
+        assert!(diags_cls_global[0].fix.is_none());
+
+        // Module-level `global` declarations (including inside compound statements) must withhold
+        // both `from` import extensions and new module imports to avoid SyntaxError.
+        let module_global_from = "\
+import numpy as np
+from sklearn.metrics import f1_score
+acc = np.mean(y_true == y_pred)
+global accuracy_score
+from sklearn.metrics import recall_score
+";
+        let diags_mod_global_from =
+            check_single_rule(module_global_from, "sklearn/manual-accuracy");
+        assert_eq!(diags_mod_global_from.len(), 1);
+        assert!(diags_mod_global_from[0].fix.is_none());
+
+        let module_global_if = "\
+import scipy
+x = scipy.array([1])
+if True:
+    global np
+";
+        let diags_mod_global_if = check_single_rule(module_global_if, "scipy/removed-in-scipy");
+        assert_eq!(diags_mod_global_if.len(), 1);
+        assert!(diags_mod_global_if[0].fix.is_none());
+
+        // Destructured `del (np, x)` makes `np` local in Python (UnboundLocalError on both
+        // new insertion and reuse of an earlier outer `np` import).
+        let del_tuple_insert = "\
+import scipy
+
+def f(flag=False):
+    if flag:
+        del (np, x)
+    return scipy.array([1])
+
+import numpy
+result = f()
+";
+        let diags_del_ins = check_single_rule(del_tuple_insert, "scipy/removed-in-scipy");
+        assert_eq!(diags_del_ins.len(), 1);
+        assert!(diags_del_ins[0].fix.is_none());
+
+        let del_tuple_reuse = "\
+import numpy as np
+import scipy
+
+def f(flag=False):
+    if flag:
+        del (np, x)
+    return scipy.array([1])
+";
+        let diags_del_reuse = check_single_rule(del_tuple_reuse, "scipy/removed-in-scipy");
+        assert_eq!(diags_del_reuse.len(), 1);
+        assert!(diags_del_reuse[0].fix.is_none());
+
+        // Leading UTF-8 BOM before `global` or `del` must not defeat keyword prefiltering.
+        let bom_global = "\u{feff}global np\nimport scipy\nx = scipy.array([1])\n";
+        let diags_bom_global = check_single_rule(bom_global, "scipy/removed-in-scipy");
+        assert_eq!(diags_bom_global.len(), 1);
+        assert!(diags_bom_global[0].fix.is_none());
+
+        let bom_del = "\u{feff}del (np, x)\nimport scipy\nx = scipy.array([1])\n";
+        let diags_bom_del = check_single_rule(bom_del, "scipy/removed-in-scipy");
+        assert_eq!(diags_bom_del.len(), 1);
+        assert!(diags_bom_del[0].fix.is_none());
+
+        assert!(!contains_keyword(
+            "model = timedelta(1)",
+            "del",
+            b" \t\x0c([\\"
+        ));
+        assert!(contains_keyword("del(np, x)", "del", b" \t\x0c([\\"));
+        assert!(contains_keyword(
+            "\u{feff}global\\\nnp",
+            "global",
+            b" \t\x0c\\"
+        ));
+    }
+
+    #[test]
+    fn resolve_or_import_guards_name_mangling_submodule_mix_and_nfkc_aliases() {
+        use crate::diagnostic::apply_fixes;
+
+        // Private alias `__pd` is name-mangled inside a class lexical scope (`_C__pd`); fall
+        // back to inserting `import pandas as pd` instead of emitting `__pd.IndexSlice`.
+        let mangled_alias = "\
+import pandas as __pd
+class C:
+    rows = df.loc[(\"a\", slice(None), 1), :]
+";
+        let diags_mangled = check_single_rule(mangled_alias, "pandas/tuple-slice-on-levels");
+        assert_eq!(diags_mangled.len(), 1);
+        let (fixed_mangled, applied_mangled) = apply_fixes(mangled_alias, &diags_mangled, false);
+        assert_eq!(applied_mangled, 1);
+        assert!(
+            fixed_mangled.contains("import pandas as pd"),
+            "{fixed_mangled}"
+        );
+        assert!(
+            fixed_mangled.contains("pd.IndexSlice[\"a\", :, 1]"),
+            "{fixed_mangled}"
+        );
+
+        // Class-body private binding `__pd = None` mangles to `_C__pd`, shadowing an outer
+        // `_C__pd` alias; implicit class dunders like `__firstlineno__` also shadow outer aliases.
+        let mangled_shadow = "\
+import pandas as _C__pd
+class C:
+    __pd = None
+    rows = df.loc[(\"a\", slice(None), 1), :]
+";
+        let diags_mshadow = check_single_rule(mangled_shadow, "pandas/tuple-slice-on-levels");
+        assert_eq!(diags_mshadow.len(), 1);
+        let (fixed_mshadow, applied_mshadow) = apply_fixes(mangled_shadow, &diags_mshadow, false);
+        assert_eq!(applied_mshadow, 1);
+        assert!(
+            fixed_mshadow.contains("import pandas as pd"),
+            "{fixed_mshadow}"
+        );
+        assert!(
+            fixed_mshadow.contains("pd.IndexSlice[\"a\", :, 1]"),
+            "{fixed_mshadow}"
+        );
+
+        let implicit_dunder = "\
+import pandas as __firstlineno__
+class C:
+    rows = df.loc[(\"a\", slice(None), 1), :]
+";
+        let diags_dunder = check_single_rule(implicit_dunder, "pandas/tuple-slice-on-levels");
+        assert_eq!(diags_dunder.len(), 1);
+        let (fixed_dunder, applied_dunder) = apply_fixes(implicit_dunder, &diags_dunder, false);
+        assert_eq!(applied_dunder, 1);
+        assert!(
+            fixed_dunder.contains("import pandas as pd"),
+            "{fixed_dunder}"
+        );
+        assert!(
+            fixed_dunder.contains("pd.IndexSlice[\"a\", :, 1]"),
+            "{fixed_dunder}"
+        );
+
+        // Mixing `import plotly.express` (SubmoduleImport) with `import plotly.express as plotly`
+        // (direct Import) must not reuse `plotly.scatter`; fall back to `import plotly.express as px`.
+        let mixed_submodule = "\
+import pandas as pd
+import matplotlib.pyplot as plt
+import plotly.express
+chart = plt.scatter(df[\"a\"], df[\"b\"])
+import plotly.express as plotly
+";
+        let diags_mix = check_single_rule(mixed_submodule, "pandas/matplotlib-on-frame");
+        assert_eq!(diags_mix.len(), 1);
+        let (fixed_mix, applied_mix) = apply_fixes(mixed_submodule, &diags_mix, true);
+        assert_eq!(applied_mix, 1);
+        assert!(
+            fixed_mix.contains("import plotly.express as px"),
+            "{fixed_mix}"
+        );
+        assert!(fixed_mix.contains("px.scatter("), "{fixed_mix}");
+
+        // Non-NFKC Unicode alias normalizing to a keyword (`ｃｌａｓｓ` -> `class`) must not be
+        // reused as `class.IndexSlice`; fall back to `import pandas as pd`.
+        let nfkc_keyword = "\
+import pandas as \u{ff43}\u{ff4c}\u{ff41}\u{ff53}\u{ff53}
+rows = df.loc[(\"a\", slice(None), 1), :]
+";
+        let diags_nfkc = check_single_rule(nfkc_keyword, "pandas/tuple-slice-on-levels");
+        assert_eq!(diags_nfkc.len(), 1);
+        let (fixed_nfkc, applied_nfkc) = apply_fixes(nfkc_keyword, &diags_nfkc, false);
+        assert_eq!(applied_nfkc, 1);
+        assert!(fixed_nfkc.contains("import pandas as pd"), "{fixed_nfkc}");
+        assert!(
+            fixed_nfkc.contains("pd.IndexSlice[\"a\", :, 1]"),
+            "{fixed_nfkc}"
+        );
+        assert!(parse_module(&fixed_nfkc).is_ok(), "{fixed_nfkc}");
+    }
+
+    #[test]
+    fn resolve_or_import_guards_method_and_nonlocal_mangling() {
+        use crate::diagnostic::apply_fixes;
+
+        // Method-level mangled parameters (`__pd`), implicit `__class__` cells, and class-scoped
+        // `global __pd` mutating module `_C__pd` must fall back to `import pandas as pd`.
+        let method_mangled_param = "\
+import pandas as _C__pd
+class C:
+    def f(self, __pd):
+        return df.loc[(\"a\", slice(None), 1), :]
+";
+        let diags_mparam = check_single_rule(method_mangled_param, "pandas/tuple-slice-on-levels");
+        assert_eq!(diags_mparam.len(), 1);
+        let (fixed_mparam, applied_mparam) =
+            apply_fixes(method_mangled_param, &diags_mparam, false);
+        assert_eq!(applied_mparam, 1);
+        assert!(
+            fixed_mparam.contains("pd.IndexSlice[\"a\", :, 1]"),
+            "{fixed_mparam}"
+        );
+
+        let method_implicit_class = "\
+import pandas as __class__
+class C:
+    def f(self):
+        return df.loc[(\"a\", slice(None), 1), :]
+";
+        let diags_mcls = check_single_rule(method_implicit_class, "pandas/tuple-slice-on-levels");
+        assert_eq!(diags_mcls.len(), 1);
+        let (fixed_mcls, applied_mcls) = apply_fixes(method_implicit_class, &diags_mcls, false);
+        assert_eq!(applied_mcls, 1);
+        assert!(
+            fixed_mcls.contains("pd.IndexSlice[\"a\", :, 1]"),
+            "{fixed_mcls}"
+        );
+
+        let global_mangled_rebind = "\
+import pandas as _C__pd
+class C:
+    def f(self):
+        global __pd
+        __pd = None
+C().f()
+rows = df.loc[(\"a\", slice(None), 1), :]
+";
+        let diags_gm = check_single_rule(global_mangled_rebind, "pandas/tuple-slice-on-levels");
+        assert_eq!(diags_gm.len(), 1);
+        let (fixed_gm, applied_gm) = apply_fixes(global_mangled_rebind, &diags_gm, false);
+        assert_eq!(applied_gm, 1);
+        assert!(
+            fixed_gm.contains("pd.IndexSlice[\"a\", :, 1]"),
+            "{fixed_gm}"
+        );
+
+        let nonlocal_mangled_rebind = "\
+def f(df):
+    import pandas as _C__pd
+    class C:
+        def g(self):
+            nonlocal __pd
+            __pd = None
+    C().g()
+    return df.loc[(\"a\", slice(None), 1), :]
+";
+        let diags_nl = check_single_rule(nonlocal_mangled_rebind, "pandas/tuple-slice-on-levels");
+        assert_eq!(diags_nl.len(), 1);
+        let (fixed_nl, applied_nl) = apply_fixes(nonlocal_mangled_rebind, &diags_nl, false);
+        assert_eq!(applied_nl, 1);
+        assert!(
+            fixed_nl.contains("pd.IndexSlice[\"a\", :, 1]"),
+            "{fixed_nl}"
+        );
+    }
+
+    #[test]
+    fn resolve_or_import_guards_outer_class_and_canonical_alias_order() {
+        use crate::diagnostic::apply_fixes;
+
+        // Outer class's `from pandas import IndexSlice as pd` is not visible inside `Inner`;
+        // `Inner` resolves module-level `import pandas as pd` and emits `pd.IndexSlice` (not
+        // bare `pd[...]`), just like when `Outer` has an identical `import pandas as pd`.
+        let outer_class_member_alias = "\
+import pandas as pd
+class Outer:
+    from pandas import IndexSlice as pd
+    class Inner:
+        rows = df.loc[(\"a\", slice(None), 1), :]
+";
+        let diags_outer =
+            check_single_rule(outer_class_member_alias, "pandas/tuple-slice-on-levels");
+        assert_eq!(diags_outer.len(), 1);
+        let (fixed_outer, applied_outer) =
+            apply_fixes(outer_class_member_alias, &diags_outer, false);
+        assert_eq!(applied_outer, 1);
+        assert!(
+            fixed_outer.contains("pd.IndexSlice[\"a\", :, 1]"),
+            "{fixed_outer}"
+        );
+
+        let outer_class_same_module_import = "\
+import pandas as pd
+class Outer:
+    import pandas as pd
+    class Inner:
+        rows = df.loc[(\"a\", slice(None), 1), :]
+";
+        let diags_outer_ok = check_single_rule(
+            outer_class_same_module_import,
+            "pandas/tuple-slice-on-levels",
+        );
+        assert_eq!(diags_outer_ok.len(), 1);
+        let (fixed_outer_ok, applied_outer_ok) =
+            apply_fixes(outer_class_same_module_import, &diags_outer_ok, false);
+        assert_eq!(applied_outer_ok, 1);
+        assert!(
+            fixed_outer_ok.contains("pd.IndexSlice[\"a\", :, 1]"),
+            "{fixed_outer_ok}"
+        );
+
+        // Non-canonical member alias alongside canonical `import pandas as pd` still reuses `pd`.
+        let canonical_pd_with_member_alias = "\
+import pandas as pd
+from pandas import isna as missing
+import numpy as np
+x = np.arange(10) == np.nan
+";
+        let diags_canon =
+            check_single_rule(canonical_pd_with_member_alias, "pandas/compare-to-missing");
+        assert_eq!(diags_canon.len(), 1);
+        let (fixed_canon, applied_canon) =
+            apply_fixes(canonical_pd_with_member_alias, &diags_canon, true);
+        assert_eq!(applied_canon, 1);
+        assert!(fixed_canon.contains("pd.isna("), "{fixed_canon}");
+    }
+
+    #[test]
+    fn resolve_or_import_guards_concurrent_insertion_renames() {
+        use crate::diagnostic::apply_fixes;
+
+        // 1. Safe `python/import-alias` unaliasing `from helper import pd as other` in a function
+        // would shadow a newly inserted `pd`; withhold the pandas fix while import-alias applies.
+        let safe_shadow_src = "\
+def f(df):
+    from helper import pd as other
+    return df.loc[(\"a\", slice(None), 1), :]
+import pandas
+";
+        let diags_safe = check_rules(
+            safe_shadow_src,
+            &["pandas/tuple-slice-on-levels", "python/import-alias"],
+        );
+        let (fixed_safe, applied_safe) = apply_fixes(safe_shadow_src, &diags_safe, false);
+        assert_eq!(applied_safe, 1, "{fixed_safe}");
+        assert!(
+            fixed_safe.contains("from helper import pd\n"),
+            "{fixed_safe}"
+        );
+        assert!(!fixed_safe.contains("pd.IndexSlice"), "{fixed_safe}");
+
+        // Class-scoped aliased imports are never renamed by `python/import-alias`, so do not block.
+        let class_alias_src = "\
+class C:
+    from helper import pd as other
+    rows = df.loc[(\"a\", slice(None), 1), :]
+import pandas
+";
+        let diags_cls_alias = check_rules(
+            class_alias_src,
+            &["pandas/tuple-slice-on-levels", "python/import-alias"],
+        );
+        let (fixed_cls_alias, applied_cls_alias) =
+            apply_fixes(class_alias_src, &diags_cls_alias, false);
+        assert_eq!(applied_cls_alias, 1, "{fixed_cls_alias}");
+        assert!(
+            fixed_cls_alias.contains("pd.IndexSlice[\"a\", :, 1]"),
+            "{fixed_cls_alias}"
+        );
+
+        // 2. Safe `numpy/numpy-import-alias` renaming a later local `import numpy as num` to `np`
+        // would cause UnboundLocalError if `scipy` inserted a module-level `import numpy as np`.
+        let local_np_alias = "\
+import scipy
+
+def f():
+    x = scipy.array([1])
+    import numpy as num
+    return x, num
+";
+        let diags_np_local = check_rules(
+            local_np_alias,
+            &["scipy/removed-in-scipy", "numpy/numpy-import-alias"],
+        );
+        let (fixed_np_local, applied_np_local) =
+            apply_fixes(local_np_alias, &diags_np_local, false);
+        assert_eq!(applied_np_local, 1, "{fixed_np_local}");
+        assert!(
+            fixed_np_local.contains("import numpy as np"),
+            "{fixed_np_local}"
+        );
+        assert!(!fixed_np_local.contains("np.array"), "{fixed_np_local}");
+
+        // 3. `python/module-private-name` renaming `_np = 1` to `np = 1` would overwrite a newly
+        // inserted module-level `import numpy as np`.
+        let private_np_src = "\
+import scipy
+
+_np = 1
+def f():
+    return scipy.array([1])
+import numpy
+print(f())
+";
+        let diags_priv = check_rules(
+            private_np_src,
+            &["scipy/removed-in-scipy", "python/module-private-name"],
+        );
+        let (fixed_priv, applied_priv) = apply_fixes(private_np_src, &diags_priv, true);
+        assert_eq!(applied_priv, 1, "{fixed_priv}");
+        assert!(fixed_priv.contains("\nnp = 1\n"), "{fixed_priv}");
+        assert!(!fixed_priv.contains("np.array"), "{fixed_priv}");
+
+        // 4. Module-level `import numpy as onp` (same module; Unsafe rename), `import numpy as _np`
+        // (imports are not renamed by `module-private-name`), and f-string-refused local renames
+        // must NOT block valid Safe SciPy fixes.
+        let module_onp_src = "\
+import scipy
+import numpy as onp
+
+y = scipy.array([1])
+z = onp.arange(3)
+";
+        let (fixed_onp, applied_onp) = apply_fixes(
+            module_onp_src,
+            &check_rules(
+                module_onp_src,
+                &["scipy/removed-in-scipy", "numpy/numpy-import-alias"],
+            ),
+            false,
+        );
+        assert_eq!(applied_onp, 1, "{fixed_onp}");
+        assert!(fixed_onp.contains("import numpy as np"), "{fixed_onp}");
+        assert!(fixed_onp.contains("y = np.array([1])"), "{fixed_onp}");
+
+        let import_private_np = "import scipy\nimport numpy as _np\nx = scipy.array([1])\n";
+        let (fixed_imp_priv, applied_imp_priv) = apply_fixes(
+            import_private_np,
+            &check_rules(
+                import_private_np,
+                &["scipy/removed-in-scipy", "python/module-private-name"],
+            ),
+            false,
+        );
+        assert_eq!(applied_imp_priv, 1, "{fixed_imp_priv}");
+        assert!(
+            fixed_imp_priv.contains("x = np.array([1])"),
+            "{fixed_imp_priv}"
+        );
+
+        let local_fstr_np = "\
+import scipy
+def f():
+    x = scipy.array([1])
+    import numpy as num
+    print(f\"{num}\")
+    return x
+";
+        let (fixed_lf, applied_lf) = apply_fixes(
+            local_fstr_np,
+            &check_rules(
+                local_fstr_np,
+                &["scipy/removed-in-scipy", "numpy/numpy-import-alias"],
+            ),
+            false,
+        );
+        assert_eq!(applied_lf, 1, "{fixed_lf}");
+        assert!(fixed_lf.contains("x = np.array([1])"), "{fixed_lf}");
+    }
+
+    #[test]
+    fn resolve_or_import_guards_concurrent_alias_reuse_renames() {
+        use crate::diagnostic::apply_fixes;
+
+        // 1. `pandas/tuple-slice-on-levels` preserves Safe-only fixes on `import pandas as p`
+        // (it already isolates via IMPORT_ALIAS_ISOLATION_GROUP when unsafe fixes run).
+        let safe_p_src = "import pandas as p\nx = df.loc[(\"a\", slice(None), 1), :]\n";
+        let (fixed_safe_p, applied_safe_p) = apply_fixes(
+            safe_p_src,
+            &check_rules(
+                safe_p_src,
+                &["pandas/tuple-slice-on-levels", "python/import-alias"],
+            ),
+            false,
+        );
+        assert_eq!(applied_safe_p, 1, "{fixed_safe_p}");
+        assert!(
+            fixed_safe_p.contains("p.IndexSlice[\"a\", :, 1]"),
+            "{fixed_safe_p}"
+        );
+
+        // 2. Dotted imports (`import plotly.express as pex`) and refused renames (`f"{p}"`) are
+        // not renamed by `python/import-alias`, so fixes remain available.
+        let dotted_pex = "\
+import pandas as pd
+import matplotlib.pyplot as plt
+import plotly.express as pex
+chart = plt.scatter(df[\"a\"], df[\"b\"])
+";
+        let (fixed_pex, applied_pex) = apply_fixes(
+            dotted_pex,
+            &check_rules(
+                dotted_pex,
+                &["pandas/matplotlib-on-frame", "python/import-alias"],
+            ),
+            true,
+        );
+        assert_eq!(applied_pex, 1, "{fixed_pex}");
+        assert!(fixed_pex.contains("pex.scatter("), "{fixed_pex}");
+
+        let fstring_p =
+            "import pandas as p\nimport numpy as np\nmsg = f\"{p}\"\nx = np.arange(10) == np.nan\n";
+        let (fixed_fstr, applied_fstr) = apply_fixes(
+            fstring_p,
+            &check_rules(
+                fstring_p,
+                &["pandas/compare-to-missing", "python/import-alias"],
+            ),
+            true,
+        );
+        assert_eq!(applied_fstr, 1, "{fixed_fstr}");
+        assert!(fixed_fstr.contains("p.isna("), "{fixed_fstr}");
+
+        // 3. Active concurrent renames (`from pandas import isna as missing`, `import pandas as p`,
+        // `import numpy as num`, soft-keyword `import numpy as match`, and fullwidth
+        // `import ｎumpy as numpy`) never leave undefined aliases.
+        let missing_src =
+            "from pandas import isna as missing\nimport numpy as np\nx = np.arange(10) == np.nan\n";
+        let (fixed_m, applied_m) = apply_fixes(
+            missing_src,
+            &check_rules(
+                missing_src,
+                &["pandas/compare-to-missing", "python/import-alias"],
+            ),
+            true,
+        );
+        assert_eq!(applied_m, 2, "{fixed_m}");
+        assert!(!fixed_m.contains("missing("), "{fixed_m}");
+        assert!(fixed_m.contains("pd.isna("), "{fixed_m}");
+
+        let two_pass_cases: &[(&str, &[&str], bool, &str, &str)] = &[
+            (
+                "import pandas as p\nimport numpy as np\nx = np.arange(10) == np.nan\n",
+                &["pandas/compare-to-missing", "python/import-alias"],
+                true,
+                "p.isna(",
+                "pandas.isna(",
+            ),
+            (
+                "import pandas as pd\nimport numpy as num\nimport math\ns = df[\"x\"].map(math.sqrt)\n",
+                &["pandas/apply-math-function", "numpy/numpy-import-alias"],
+                true,
+                "num.sqrt(",
+                "np.sqrt(",
+            ),
+            (
+                "import pandas as pd\nimport numpy as match\nimport math\ndef f(df):\n    match len(df):\n        case _:\n            return df[\"x\"].map(math.sqrt)\n",
+                &["pandas/apply-math-function", "numpy/numpy-import-alias"],
+                true,
+                "match.sqrt(",
+                "np.sqrt(",
+            ),
+            (
+                "import scipy\ndef f():\n    import \u{ff4e}umpy as numpy\n    return scipy.array([1])\n",
+                &["scipy/removed-in-scipy", "numpy/numpy-import-alias"],
+                false,
+                "numpy.array(",
+                "return np.array([1])",
+            ),
+        ];
+        for &(src, rules, unsafe_fixes, forbidden_p1, expected_p2) in two_pass_cases {
+            let (after1, _) = apply_fixes(src, &check_rules(src, rules), unsafe_fixes);
+            assert!(!after1.contains(forbidden_p1), "{after1}");
+            let (after2, _) = apply_fixes(&after1, &check_rules(&after1, rules), unsafe_fixes);
+            assert!(after2.contains(expected_p2), "{after2}");
+        }
+    }
+
+    #[test]
+    fn resolve_or_import_guards_pep695_type_params() {
+        use crate::diagnostic::apply_fixes;
+
+        // PEP 695 type parameters shadow `np` in function/class bodies and type alias values.
+        let fn_type_param = "\
+import scipy
+
+def f[np]():
+    return scipy.array([1])
+
+import numpy
+result = f()
+";
+        let diags_tp = check_single_rule(fn_type_param, "scipy/removed-in-scipy");
+        assert_eq!(diags_tp.len(), 1);
+        assert!(diags_tp[0].fix.is_none());
+
+        let class_type_param_reuse = "\
+import numpy as np
+import scipy
+
+class Box[np]:
+    def make(self):
+        return scipy.array([1])
+";
+        let diags_cls_tp = check_single_rule(class_type_param_reuse, "scipy/removed-in-scipy");
+        assert_eq!(diags_cls_tp.len(), 1);
+        assert!(diags_cls_tp[0].fix.is_none());
+
+        let type_alias_tp = "\
+import numpy as np
+import scipy
+
+type T[np] = scipy.array([1])
+";
+        let diags_alias_tp = check_single_rule(type_alias_tp, "scipy/removed-in-scipy");
+        assert_eq!(diags_alias_tp.len(), 1);
+        assert!(diags_alias_tp[0].fix.is_none());
+
+        // Decorators and parameter defaults evaluate in the enclosing scope, outside `[np]`.
+        let fn_default_outside_tp = "\
+import numpy as np
+import scipy
+
+def f[np](arg=scipy.array([1])):
+    return arg
+";
+        let diags_default = check_single_rule(fn_default_outside_tp, "scipy/removed-in-scipy");
+        assert_eq!(diags_default.len(), 1);
+        let (fixed_def, applied_def) = apply_fixes(fn_default_outside_tp, &diags_default, false);
+        assert_eq!(applied_def, 1);
+        assert!(fixed_def.contains("arg=np.array([1])"), "{fixed_def}");
+
+        let cls_decorator_outside_tp = "\
+import numpy as np
+import scipy
+
+@dec(scipy.array([1]))
+class Box[np]:
+    pass
+";
+        let diags_dec = check_single_rule(cls_decorator_outside_tp, "scipy/removed-in-scipy");
+        assert_eq!(diags_dec.len(), 1);
+        let (fixed_dec, applied_dec) = apply_fixes(cls_decorator_outside_tp, &diags_dec, false);
+        assert_eq!(applied_dec, 1);
+        assert!(fixed_dec.contains("@dec(np.array([1]))"), "{fixed_dec}");
+
+        // Decorated generic class base evaluates inside `[np]`; pandas must use expression offset
+        // so the `@dec` start offset does not exempt the class base.
+        let decorated_cls_base_pandas = "\
+import pandas as pd
+import math
+
+@dec
+class C[np](choose(df[\"x\"].map(math.sqrt))):
+    pass
+";
+        let diags_pd_base =
+            check_single_rule(decorated_cls_base_pandas, "pandas/apply-math-function");
+        assert_eq!(diags_pd_base.len(), 1);
+        assert!(diags_pd_base[0].fix.is_none());
+
+        // Generic function default evaluates outside `[numpy]`; `numpy::imported_as` and
+        // `numpy::numpy_fix` must agree on the expression offset and both pick `numpy`.
+        let fn_default_numpy = "\
+import numpy
+import math
+values = range(5)
+
+def f[numpy](xs=map(math.sqrt, values)):
+    pass
+";
+        let diags_np_def = check_single_rule(fn_default_numpy, "numpy/per-value-comprehension");
+        assert_eq!(diags_np_def.len(), 1);
+        let (fixed_np_def, applied_np_def) = apply_fixes(fn_default_numpy, &diags_np_def, true);
+        assert_eq!(applied_np_def, 1);
+        assert!(
+            fixed_np_def.contains("numpy.sqrt(numpy.asarray(values))"),
+            "{fixed_np_def}"
+        );
+    }
+
+    #[test]
+    fn resolve_or_import_guards_comprehensions_lambdas_and_generators() {
+        // Eager comprehensions inside module/function scopes must not use later imports
+        // or extend later `from` imports.
+        let comp_later_module =
+            "import scipy\ny = [scipy.array(x) for x in [1]]\nimport numpy as np\n";
+        let diags_comp = check_single_rule(comp_later_module, "scipy/removed-in-scipy");
+        assert_eq!(diags_comp.len(), 1);
+        assert!(diags_comp[0].fix.is_none());
+
+        let comp_later_from = "\
+import numpy as np
+import sklearn
+
+accs = [np.mean(y_true == y_pred) for _ in [1]]
+
+from sklearn.metrics import f1_score
+";
+        let diags_comp_from = check_single_rule(comp_later_from, "sklearn/manual-accuracy");
+        assert_eq!(diags_comp_from.len(), 1);
+        assert!(diags_comp_from[0].fix.is_none());
+
+        let fn_comp_later = "\
+import scipy
+def f():
+    y = [scipy.array(x) for x in [1]]
+    import numpy as np
+    return y, np
+";
+        let diags_fn_comp = check_single_rule(fn_comp_later, "scipy/removed-in-scipy");
+        assert_eq!(diags_fn_comp.len(), 1);
+        assert!(diags_fn_comp[0].fix.is_none());
+
+        // Immediately-invoked lambdas before a later import in the enclosing scope must withhold
+        // fixes that would read the later binding before it executes.
+        let lambda_later_import = "\
+import scipy
+result = (lambda: scipy.array([1]))()
+import numpy as np
+";
+        let diags_lambda = check_single_rule(lambda_later_import, "scipy/removed-in-scipy");
+        assert_eq!(diags_lambda.len(), 1);
+        assert!(diags_lambda[0].fix.is_none());
+
+        // A lambda or generator expression inside a function before a local `np` import must
+        // also reject falling back to a later module-level `import numpy`.
+        let lambda_fn_later_module = "\
+import scipy
+def f():
+    make = lambda: scipy.array([1])
+    import numpy as np
+    return make()
+result = f()
+import numpy
+";
+        let diags_lambda_mod = check_single_rule(lambda_fn_later_module, "scipy/removed-in-scipy");
+        assert_eq!(diags_lambda_mod.len(), 1);
+        assert!(diags_lambda_mod[0].fix.is_none());
+
+        let gen_fn_later_module = "\
+import scipy
+def f():
+    make = (scipy.array([x]) for x in [1])
+    import numpy as np
+    return list(make)
+result = f()
+import numpy
+";
+        let diags_gen_mod = check_single_rule(gen_fn_later_module, "scipy/removed-in-scipy");
+        assert_eq!(diags_gen_mod.len(), 1);
+        assert!(diags_gen_mod[0].fix.is_none());
+    }
+
+    #[test]
+    fn resolve_or_import_guards_unbound_locals_and_wildcards() {
+        // Annotation-only locals (`np: object`) make `np` local in Python; both inserting
+        // a module-level `np` import and reusing an outer `np` import must be withheld.
+        let ann_local = "\
+def f():
+    import scipy
+    np: object
+    return scipy.array([1])
+";
+        let diags_ann = check_single_rule(ann_local, "scipy/removed-in-scipy");
+        assert_eq!(diags_ann.len(), 1);
+        assert!(diags_ann[0].fix.is_none());
+
+        let ann_shadow_outer = "\
+import numpy as np
+import scipy
+
+def f():
+    np: object
+    return scipy.array([1])
+";
+        let diags_ann_outer = check_single_rule(ann_shadow_outer, "scipy/removed-in-scipy");
+        assert_eq!(diags_ann_outer.len(), 1);
+        assert!(diags_ann_outer[0].fix.is_none());
+
+        // Deleted locals (`del np`) and exception targets (`except Exception as np:`) also make
+        // `np` local in Python even though Ruff marks them unbound.
+        let del_local = "\
+def f(np):
+    import scipy
+    del np
+    return scipy.array([1])
+";
+        let diags_del = check_single_rule(del_local, "scipy/removed-in-scipy");
+        assert_eq!(diags_del.len(), 1);
+        assert!(diags_del[0].fix.is_none());
+
+        let except_local = "\
+import scipy
+
+def f():
+    try:
+        pass
+    except ValueError as np:
+        pass
+    return scipy.array([1])
+";
+        let diags_exc = check_single_rule(except_local, "scipy/removed-in-scipy");
+        assert_eq!(diags_exc.len(), 1);
+        assert!(diags_exc[0].fix.is_none());
+
+        // Wildcard imports (even inside `if False:`) still withhold `resolve_or_import` edits.
+        let dead_star = "\
+if False:
+    from unrelated import *
+
+def f():
+    import scipy
+    return scipy.array([1])
+";
+        let diags_star = check_single_rule(dead_star, "scipy/removed-in-scipy");
+        assert_eq!(diags_star.len(), 1);
+        assert!(diags_star[0].fix.is_none());
+
+        // `sklearn::no_penalty` stays `np`-only (via `ModuleAlias`), so a bare later `import numpy`
+        // does not divert a function called before it to `C=numpy.inf`.
+        let fn_before_bare_numpy = "\
+from sklearn.linear_model import LogisticRegression
+
+def build():
+    return LogisticRegression(penalty=None)
+
+model = build()
+import numpy
+";
+        let diags_bare = check_single_rule(fn_before_bare_numpy, "sklearn/deprecated-in-sklearn");
+        assert_eq!(diags_bare.len(), 1);
+        let (fixed_bare, applied_bare) =
+            crate::diagnostic::apply_fixes(fn_before_bare_numpy, &diags_bare, true);
+        assert_eq!(applied_bare, 1);
+        assert!(fixed_bare.contains("import numpy as np"), "{fixed_bare}");
+        assert!(fixed_bare.contains("C=np.inf"), "{fixed_bare}");
+    }
+
+    #[test]
+    fn continuation_partition_point_boundary_behavior() {
+        // Exercise the production `continuation_on_range_lines` helper exhaustively across
+        // every (start, end) pair in a UTF-8 BOM source with multiple continuations.
+        let src = "\u{feff}a = 1 \\\n+ 2\nb = 3\nc = 4 \\\n+ 5\n";
+        let parsed = parse_module(src).expect("valid");
+        let indexer = ruff_python_index::Indexer::from_tokens(parsed.tokens(), src);
+        let locator = ruff_source_file::LineIndex::from_source_text(src);
+        let starts = indexer.continuation_line_starts();
+        assert_eq!(starts.len(), 2);
+
+        let check_linear = |range: TextRange| -> bool {
+            starts.iter().any(|&start| {
+                start < range.end()
+                    && locator.line_index(start) >= locator.line_index(range.start())
+            })
+        };
+
+        let len = src.len();
+        for s in 0..=len {
+            if !src.is_char_boundary(s) {
+                continue;
+            }
+            for e in s..=len {
+                if !src.is_char_boundary(e) {
+                    continue;
+                }
+                let range = TextRange::new(
+                    TextSize::try_from(s).expect("fits"),
+                    TextSize::try_from(e).expect("fits"),
+                );
+                let start_line_offset = locator.line_start(locator.line_index(range.start()), src);
+                assert_eq!(
+                    continuation_on_range_lines(starts, range, start_line_offset),
+                    check_linear(range),
+                    "mismatch at range {s}..{e}"
+                );
+            }
+        }
     }
 }
