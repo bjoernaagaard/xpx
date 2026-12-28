@@ -3,6 +3,7 @@ pub mod configure_in_forward;
 pub mod deprecated_field_args;
 pub mod deprecated_react_v2;
 pub mod deprecated_signature_optimizer;
+pub mod deprecated_two_step_adapter;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
@@ -16,6 +17,7 @@ pub const RULES: &[&RuleMeta] = &[
     &deprecated_field_args::RULE,
     &deprecated_react_v2::RULE,
     &deprecated_signature_optimizer::RULE,
+    &deprecated_two_step_adapter::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -39,6 +41,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "InputField" | "OutputField" => deprecated_field_args::check(checker, call),
         "ReActV2" => deprecated_react_v2::check(checker, call),
         "SignatureOptimizer" => deprecated_signature_optimizer::check(checker, call),
+        "TwoStepAdapter" => deprecated_two_step_adapter::check(checker, call),
         _ => {}
     }
 }
