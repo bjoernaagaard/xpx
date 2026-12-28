@@ -1599,3 +1599,55 @@ fn csv_round_trip() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn date_part_key() {
+    let rule = "date-part-key";
+    for (before, after) in [
+        (
+            r#"monthly = df.groupby([df["time"].dt.year, df["time"].dt.month])["load"].sum()"#,
+            r#"monthly = df.groupby(pd.Grouper(key="time", freq="MS"))["load"].sum()"#,
+        ),
+        (
+            "df.groupby([df[col].dt.year, df[col].dt.month], sort=False).sum()",
+            r#"df.groupby(pd.Grouper(key=col, freq="MS"), sort=False).sum()"#,
+        ),
+        (
+            "ts.groupby([ts.index.year, ts.index.month]).sum()",
+            r#"ts.groupby(pd.Grouper(freq="MS")).sum()"#,
+        ),
+        (
+            "self.ts.groupby([\n    self.ts.index.year,\n    self.ts.index.month,\n], sort=False).sum()",
+            r#"self.ts.groupby(pd.Grouper(freq="MS"), sort=False).sum()"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, "two keys for one month");
+    }
+    for line in [
+        // The dates come from another object, so the frame has no such key.
+        r#"df["load"].groupby([df["time"].dt.year, df["time"].dt.month]).sum()"#,
+        "s.groupby([s.dt.year, s.dt.month]).sum()",
+        "df.groupby([ts.index.year, ts.index.month], sort=False).sum()",
+        r#"df.groupby([df["a", "b"].dt.year, df["a", "b"].dt.month]).sum()"#,
+        "ts.groupby([ts.index.year,  # year\n    ts.index.month]).sum()",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"df.groupby([df["d"].dt.year, df["k"]]).sum()"#,
+        r#"df.groupby([df["d"].dt.month, df["d"].dt.year]).sum()"#,
+        r#"df.groupby([df["d"].dt.year, df["e"].dt.month]).sum()"#,
+        r#"df.groupby([df["d"].dt.year, df["d"].dt.month, df["d"].dt.day]).sum()"#,
+        "df.groupby([day.year, day.month]).sum()",
+    ] {
+        assert_clean(rule, line);
+    }
+
+    // The fix imports pandas when the file only has names from it.
+    let source = "from pandas import DataFrame\nts.groupby([ts.index.year, ts.index.month])\n";
+    let (fixed, _) = apply_fixes(source, &check(rule, source), true);
+    assert_eq!(
+        fixed,
+        "from pandas import DataFrame\nimport pandas as pd\nts.groupby(pd.Grouper(freq=\"MS\"))\n"
+    );
+}

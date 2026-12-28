@@ -29,6 +29,7 @@ pub mod convert_then_drop_zone;
 pub mod copy_after_indexing;
 pub mod copy_in_chain;
 pub mod csv_round_trip;
+pub mod date_part_key;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{any_over_body, any_over_expr, map_subscript};
@@ -81,6 +82,7 @@ pub const RULES: &[&RuleMeta] = &[
     &copy_after_indexing::RULE,
     &copy_in_chain::RULE,
     &csv_round_trip::RULE,
+    &date_part_key::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
     "pandas/column-loop",
@@ -167,6 +169,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             copy_in_chain::check(checker, call);
         }
         "tz_localize" => convert_then_drop_zone::check(checker, call),
+        "groupby" => date_part_key::check(checker, call),
         "to_csv" => csv_round_trip::check(checker, call),
         "to_numpy" => astype_then_to_numpy::check(checker, call),
         _ => {}
