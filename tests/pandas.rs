@@ -1184,3 +1184,87 @@ fn compare_to_missing() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn chained_assignment() {
+    let rule = "chained-assignment";
+    for (before, after) in [
+        (
+            r#"df["load"][row] = value"#,
+            r#"df.loc[row, "load"] = value"#,
+        ),
+        (r#"df["a"][1] += 1"#, r#"df.loc[1, "a"] += 1"#),
+        (
+            r#"self.df["a"][(1, 2)] = 5"#,
+            r#"self.df.loc[(1, 2), "a"] = 5"#,
+        ),
+        (
+            r#"df[(df["a"] < 5) | b]["b"] = 1"#,
+            r#"df.loc[(df["a"] < 5) | b, "b"] = 1"#,
+        ),
+        (
+            "high = df.a > 90\ndf[high][\"b\"] = 2",
+            "high = df.a > 90\ndf.loc[high, \"b\"] = 2",
+        ),
+        (
+            r#"df[col][df["a"].isna()] = 0"#,
+            r#"df.loc[df["a"].isna(), col] = 0"#,
+        ),
+        (
+            "def f(df, col):\n    low = ~df.a\n    df[col][low] = 0",
+            "def f(df, col):\n    low = ~df.a\n    df.loc[low, col] = 0",
+        ),
+        (
+            r#"df.loc[df["a"] > 50]["b"] = 0"#,
+            r#"df.loc[df["a"] > 50, "b"] = 0"#,
+        ),
+        ("df.b[df.a > 50] = 0", r#"df.loc[df.a > 50, "b"] = 0"#),
+        (r#"df["b"].loc[1:3] = 1"#, r#"df.loc[1:3, "b"] = 1"#),
+        (r#"df["b"].at[i] = 1"#, r#"df.loc[i, "b"] = 1"#),
+        (r#"df["b"].iloc[0] = 7"#, r#"df.loc[df.index[0], "b"] = 7"#),
+        (r#"df["b"].iat[0] += 7"#, r#"df.loc[df.index[0], "b"] += 7"#),
+    ] {
+        assert_fix(rule, before, after, "under copy-on-write, so");
+    }
+    for line in [
+        r#"df.iloc[0]["b"] = 7"#,
+        r#"df[["b"]][0] = 7"#,
+        r#"df["b"][1:3] = 7"#,
+        r#"df[1:3]["b"] = 7"#,
+        r#"df["b"][lambda s: s > 1] = 7"#,
+        r#"load()["b"].iloc[0] = 7"#,
+        "df[  # rows\n    df.a > 1][\"b\"] = 7",
+        r#"df["b"].update(other)"#,
+        r#"sales_df2["b"].update(other)"#,
+        r#"x[["b"]].update(other)"#,
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"df.loc[i, "a"] = 1"#,
+        r#"config["db"]["host"] = "b""#,
+        r#"config[key]["host"] = "c""#,
+        r#"rows[0]["name"] = "b""#,
+        r#"rows[-1]["name"] = "b""#,
+        r#"x["a"][key] = {"b": 1}"#,
+        r#"x["a"][key] = []"#,
+        "grid[0][1] = 5",
+        "df[col][row] = 5",
+        "self.items[i > 3] = 5",
+        "self.items[self.x > 3] = 5",
+        "df.values[df.a > 3] = 5",
+        "df.b[mask > 1] = 5",
+        "x = df[\"a\"][0]",
+        "df[\"a\"][0], y = 1, 2",
+        "tables = {\"d\": df}\ntables[\"d\"].loc[0] = 0\ntables[\"d\"].iloc[0] = 0\ntables[\"d\"][0] = 5",
+        "def f(t: dict[str, pd.DataFrame]):\n    t[\"d\"][0] = 5",
+        "from collections.abc import Mapping\ndef f(t: Mapping[str, pd.DataFrame]):\n    t[\"d\"][0] = 5",
+        "from collections import defaultdict\nt = defaultdict(list)\nt[\"d\"][0] = 5",
+        r#"state["seen"].update(extra)"#,
+        r#"x = df["b"].update(other)"#,
+        r#"df_state = {}
+df_state["seen"].update(extra)"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}

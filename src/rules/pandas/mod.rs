@@ -16,6 +16,7 @@ pub mod apply_recomputes_aggregate;
 pub mod apply_text_method;
 pub mod assign_drops_alignment;
 pub mod astype_then_to_numpy;
+pub mod chained_assignment;
 pub mod chunked_csv_concat;
 pub mod compare_to_missing;
 pub mod concat_columns_unchecked;
@@ -61,6 +62,7 @@ pub const RULES: &[&RuleMeta] = &[
     &apply_text_method::RULE,
     &assign_drops_alignment::RULE,
     &astype_then_to_numpy::RULE,
+    &chained_assignment::RULE,
     &chunked_csv_concat::RULE,
     &compare_to_missing::RULE,
     &concat_columns_unchecked::RULE,
@@ -76,7 +78,14 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
-pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
+pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    match stmt {
+        Stmt::Assign(_) | Stmt::AugAssign(_) | Stmt::AnnAssign(_) | Stmt::Expr(_) => {
+            chained_assignment::check(checker, stmt);
+        }
+        _ => {}
+    }
+}
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
