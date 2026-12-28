@@ -50,6 +50,7 @@ pub mod groupby_first_skips_missing;
 pub mod groupby_lambda;
 pub mod groupby_lambda_arithmetic;
 pub mod groupby_lambda_window;
+pub mod groupby_loop_collects;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
@@ -61,7 +62,7 @@ use ruff_python_ast::traversal::{self, EnclosingSuite};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
     AnyNodeRef, ArgOrKeyword, Arguments, CmpOp, Comprehension, Expr, ExprAttribute, ExprCall,
-    ExprLambda, Int, ModModule, Number, Operator, Stmt, StmtFor, UnaryOp,
+    ExprLambda, ExprList, Int, ModModule, Number, Operator, Stmt, StmtFor, UnaryOp,
 };
 use ruff_python_semantic::analyze::typing;
 use ruff_python_semantic::{Binding, BindingKind, NodeId, ResolvedReferenceId};
@@ -125,6 +126,7 @@ pub const RULES: &[&RuleMeta] = &[
     &groupby_lambda::RULE,
     &groupby_lambda_arithmetic::RULE,
     &groupby_lambda_window::RULE,
+    &groupby_loop_collects::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -137,6 +139,11 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
         "pandas/filter-before-frame",
         "the fix writes two statements for an assignment, and the only sample is a `return` of \
          records without `columns=`; tests/pandas.rs covers the fix",
+    ),
+    (
+        "pandas/groupby-loop-collects",
+        "the fix replaces the whole loop and is withheld when that drops a comment, and the only \
+         sample loop has its `# xpd:` marker after the colon; tests/pandas.rs covers the fix",
     ),
 ];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -156,6 +163,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         Stmt::For(statement) => {
             column_loop::check(checker, Loop::For(statement));
             column_loop_to_long::check(checker, Loop::For(statement));
+            groupby_loop_collects::check(checker, statement);
         }
         _ => {}
     }
@@ -777,15 +785,10 @@ fn is_mapping(checker: &Checker<'_>, binding: &Binding<'_>) -> bool {
 /// An `async for` or an `else` cannot. Neither can a loop whose target is read after the loop, or
 /// one in a class body, where a comprehension does not see the names of the class.
 pub fn comprehension_clause(checker: &Checker<'_>, statement: &StmtFor) -> Option<String> {
-    let semantic = checker.semantic();
-    let is_read_after = any_over_expr(
-        &statement.target,
-        |expr| matches!(expr, Expr::Name(name) if is_read_outside(checker, name.id.as_str(), statement.range())),
-    );
     if statement.is_async
         || !statement.orelse.is_empty()
-        || semantic.current_scope().kind.is_class()
-        || is_read_after
+        || checker.semantic().current_scope().kind.is_class()
+        || is_target_read_after(checker, statement)
         || binds_or_suspends(&statement.iter)
     {
         return None;
@@ -799,6 +802,75 @@ pub fn comprehension_clause(checker: &Checker<'_>, statement: &StmtFor) -> Optio
         )),
         iterable_source(checker, &statement.iter, statement.into())
     ))
+}
+
+/// Returns `true` if a variable that the loop binds is read outside the loop.
+fn is_target_read_after(checker: &Checker<'_>, statement: &StmtFor) -> bool {
+    any_over_expr(
+        &statement.target,
+        |expr| matches!(expr, Expr::Name(name) if is_read_outside(checker, name.id.as_str(), statement.range())),
+    )
+}
+
+/// `rows = []` and a loop right after it that only runs `rows.append(value)`.
+pub struct CollectingLoop<'a> {
+    /// The statement `rows = []`.
+    pub start: &'a Stmt,
+    pub list: &'a str,
+    /// The `[]`.
+    pub empty: &'a Expr,
+    pub value: &'a Expr,
+    /// The statement after the loop.
+    pub next: Option<&'a Stmt>,
+}
+
+/// Read `statement`, the current statement, as a [`CollectingLoop`] that one expression can
+/// replace: nothing reads the loop variables afterwards.
+pub fn collecting_loop<'a>(
+    checker: &Checker<'a>,
+    statement: &'a StmtFor,
+) -> Option<CollectingLoop<'a>> {
+    let [Stmt::Expr(only)] = statement.body.as_slice() else {
+        return None;
+    };
+    let (append, arguments) = method_call(&only.value)?;
+    let ([value], []) = (arguments.args.as_ref(), arguments.keywords.as_ref()) else {
+        return None;
+    };
+    let semantic = checker.semantic();
+    let suite = enclosing_suite(
+        checker,
+        semantic.current_statement(),
+        semantic.current_statement_id()?,
+    )?;
+    let start = suite.previous_sibling()?;
+    let (list, empty) = match start {
+        Stmt::Assign(assign) => match assign.targets.as_slice() {
+            [target] => (target, assign.value.as_ref()),
+            _ => return None,
+        },
+        Stmt::AnnAssign(assign) => (assign.target.as_ref(), assign.value.as_deref()?),
+        _ => return None,
+    };
+    let list = list.as_name_expr()?.id.as_str();
+    let is_plain_start = empty.as_list_expr().is_some_and(ExprList::is_empty)
+        && empty.end() == start.end()
+        && append.attr.as_str() == "append"
+        && is_name(&append.value, list);
+    let has_one_result = !statement.is_async
+        && statement.orelse.is_empty()
+        && !value.is_starred_expr()
+        && !binds_or_suspends(value)
+        && !mentions_name(value, list)
+        && !mentions_name(&statement.iter, list)
+        && !is_target_read_after(checker, statement);
+    (is_plain_start && has_one_result).then(|| CollectingLoop {
+        start,
+        list,
+        empty,
+        value,
+        next: suite.next_sibling(),
+    })
 }
 
 /// Source of the iterable of a loop, with parentheses where only a `for` statement can omit them.

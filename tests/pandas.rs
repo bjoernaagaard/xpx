@@ -2940,3 +2940,98 @@ fn groupby_lambda_window() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn groupby_loop_collects() {
+    let rule = "groupby-loop-collects";
+    let message = "This loop appends one summary per group. Use named aggregation, as in ";
+    assert_fix(
+        rule,
+        r#"rows = []
+for region, part in df.groupby("region"):
+    rows.append((region, len(part), float(part["price"].median())))
+summary = pd.DataFrame(rows, columns=["region", "offers", "median_price"])"#,
+        r#"summary = df.groupby("region", as_index=False).agg(
+    offers=("price", "size"),
+    median_price=("price", "median"),
+)"#,
+        message,
+    );
+    assert_fix(
+        rule,
+        r#"def f(df):
+    rows: list[tuple] = []
+    for k, part in df[df["a"] > 0].groupby("k", sort=False):
+        rows.append((k, part["a"].sum(), part["b"].nunique()))
+    return pd.DataFrame(rows, columns=["k", "total", "kinds"])"#,
+        r#"def f(df):
+    return df[df["a"] > 0].groupby("k", sort=False, as_index=False).agg(
+        total=("a", "sum"),
+        kinds=("b", "nunique"),
+    )"#,
+        message,
+    );
+    let frame = r#"out = pd.DataFrame(rows, columns=["k", "n"])"#;
+    for (row, rest) in [
+        // Another first value, a value that `agg` cannot name, or no column for the size.
+        (r#"(1, part["a"].sum())"#, frame),
+        (r#"(k, part["a"].sum() + 1)"#, frame),
+        (r#"(k, part["a"].quantile(0.9))"#, frame),
+        (r#"(k, part[["a"]].sum())"#, frame),
+        (
+            r#"{"k": k, "n": part["a"].sum()}"#,
+            "out = pd.DataFrame(rows)",
+        ),
+        // Another frame, or a later read of the list or of the loop variables.
+        (r#"(k, part["a"].sum())"#, "out = pd.DataFrame(rows)"),
+        (
+            r#"(k, part["a"].sum())"#,
+            r#"out = pd.DataFrame(rows, columns=["key", "n"])"#,
+        ),
+        (
+            r#"(k, part["a"].sum())"#,
+            r#"out = pd.DataFrame(rows, columns=["k", "n b"])"#,
+        ),
+        (
+            r#"(k, part["a"].sum())"#,
+            r#"out = pd.DataFrame(rows, columns=["k", "func"])"#,
+        ),
+        (
+            r#"(k, part["a"].sum())"#,
+            "out = pd.DataFrame(rows, columns=[\"k\", \"n\"])\nprint(rows)",
+        ),
+        (
+            r#"(k, part["a"].sum())"#,
+            "out = pd.DataFrame(rows, columns=[\"k\", \"n\"])\nprint(k)",
+        ),
+        (r#"(k, part["a"].sum())"#, "print(rows)"),
+    ] {
+        assert_manual(
+            rule,
+            &format!(
+                "rows = []\nfor k, part in df.groupby(\"k\"):\n    rows.append({row})\n{rest}"
+            ),
+        );
+    }
+    for head in [
+        r#"for k, part in df.groupby(["k"]):"#,
+        r#"for k, part in df.groupby("k", as_index=True):"#,
+        r#"for k, part in df.groupby("k")[["a"]]:"#,
+        "for k, part in df.groupby(\"k\"):  # per key",
+        "for k, part in df.groupby(\"k\"):\n    print(k)",
+    ] {
+        assert_manual(
+            rule,
+            &format!("rows = []\n{head}\n    rows.append((k, part[\"a\"].sum()))\n{frame}"),
+        );
+    }
+    for line in [
+        "for _, part in df.groupby(\"k\"):\n    models.append(fit(part))",
+        "for k, part in df.groupby(\"k\"):\n    rows.append((k, len(part)))",
+        "for k, part in df.groupby(\"k\"):\n    rows[k] = part[\"a\"].sum()",
+        "for part in parts:\n    rows.append(part[\"a\"].sum())",
+        "import itertools\nfor k, part in itertools.groupby(rows):\n    out.append(np.array(part).sum())",
+    ] {
+        assert_clean(rule, line);
+    }
+}
