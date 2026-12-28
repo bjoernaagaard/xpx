@@ -6,11 +6,12 @@ mod linear_explainer_deprecated_perturbation;
 mod linear_explainer_removed_feature_dependence;
 mod plot_raw_shap_values;
 mod tree_explainer_deprecated_approximate;
+mod tree_explainer_interventional_without_data;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::token::parenthesized_range;
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt};
+use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt};
 use ruff_python_semantic::{BindingKind, Imported};
 use ruff_text_size::Ranged;
 
@@ -27,6 +28,7 @@ pub const RULES: &[&RuleMeta] = &[
     &linear_explainer_removed_feature_dependence::RULE,
     &plot_raw_shap_values::RULE,
     &tree_explainer_deprecated_approximate::RULE,
+    &tree_explainer_interventional_without_data::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -77,10 +79,13 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             linear_explainer_removed_feature_dependence::check(checker, call);
         }
     }
-    if member == "TreeExplainer"
-        && checker.is_rule_enabled(&tree_explainer_deprecated_approximate::RULE)
-    {
-        tree_explainer_deprecated_approximate::check(checker, call);
+    if member == "TreeExplainer" {
+        if checker.is_rule_enabled(&tree_explainer_deprecated_approximate::RULE) {
+            tree_explainer_deprecated_approximate::check(checker, call);
+        }
+        if checker.is_rule_enabled(&tree_explainer_interventional_without_data::RULE) {
+            tree_explainer_interventional_without_data::check(checker, call);
+        }
     }
 }
 
@@ -106,6 +111,19 @@ fn is_shap_values_call(call: &ExprCall) -> bool {
 
 fn is_string(expr: &Expr, expected: &str) -> bool {
     matches!(expr, Expr::StringLiteral(literal) if literal.value.to_str() == expected)
+}
+
+/// Returns `true` for `TreeExplainer` arguments that certainly give no background `data`.
+fn lacks_background(arguments: &Arguments) -> bool {
+    if let Some(data) = arguments.find_keyword("data") {
+        return data.value.is_none_literal_expr();
+    }
+    arguments.args.len() < 2
+        && !arguments.args.iter().any(Expr::is_starred_expr)
+        && arguments
+            .keywords
+            .iter()
+            .all(|keyword| keyword.arg.is_some())
 }
 
 /// Replace the value of `keyword`, unless that drops a comment.

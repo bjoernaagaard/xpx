@@ -389,3 +389,32 @@ fn tree_explainer_deprecated_approximate() {
         ],
     );
 }
+
+#[test]
+fn tree_explainer_interventional_without_data() {
+    let rule = "tree-explainer-interventional-without-data";
+    for (before, after) in [
+        (
+            "shap.TreeExplainer(model, feature_perturbation=\"interventional\")",
+            "shap.TreeExplainer(model, feature_perturbation=\"tree_path_dependent\")",
+        ),
+        (
+            "shap.TreeExplainer(model, data=None, feature_perturbation='interventional', **options)",
+            "shap.TreeExplainer(model, data=None, feature_perturbation=\"tree_path_dependent\", **options)",
+        ),
+    ] {
+        assert_rewrite(rule, IMPORTS, before, after);
+    }
+    assert_clean(
+        rule,
+        IMPORTS,
+        &[
+            "shap.TreeExplainer(model)",
+            "shap.TreeExplainer(model, feature_perturbation=\"auto\")",
+            "shap.TreeExplainer(model, bg, feature_perturbation=\"interventional\")",
+            "shap.TreeExplainer(model, data=bg, feature_perturbation=\"interventional\")",
+            "shap.TreeExplainer(*args, feature_perturbation=\"interventional\")",
+            "shap.TreeExplainer(model, feature_perturbation=\"interventional\", **options)",
+        ],
+    );
+}
