@@ -6502,3 +6502,43 @@ fn timedelta_per_value() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn to_csv_append_header() {
+    let rule = "to-csv-append-header";
+    for (before, after) in [
+        (
+            "for part in parts:\n    part.to_csv(path, mode=\"a\", index=False)",
+            "for part in parts:\n    part.to_csv(path, mode=\"a\", index=False, header=False)",
+        ),
+        (
+            "df.to_csv(\n    path,\n    mode='a+',\n)",
+            "df.to_csv(\n    path,\n    mode='a+', header=False,\n)",
+        ),
+    ] {
+        assert_fix(
+            rule,
+            before,
+            after,
+            "to_csv with mode=\"a\" writes the header again on every call",
+        );
+    }
+    for line in [
+        "df.to_csv(path, mode=\"a\", **options)",
+        "df.to_csv(*arguments, mode=\"a\")",
+        "df.to_csv(path,  # log\n    mode=\"a\")",
+        "df.to_csv(path, \\\n    mode=\"a\")",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "df.to_csv(path, mode=\"a\", header=not os.path.exists(path))",
+        "df.to_csv(path, \",\", \"\", None, None, False, mode=\"a\")",
+        "df.to_csv(path, mode=\"w\")",
+        "df.to_csv(path, mode=mode)",
+        "df.to_csv(path)",
+        "df.to_json(path, mode=\"a\")",
+    ] {
+        assert_clean(rule, line);
+    }
+}

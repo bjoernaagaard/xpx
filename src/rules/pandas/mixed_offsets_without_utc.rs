@@ -1,11 +1,12 @@
 use ruff_python_ast::{Expr, ExprCall};
-use ruff_source_file::LineRanges;
-use ruff_text_size::{Ranged, TextRange, TextSize};
+use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{append_argument, has_comment, is_pandas_function, lists_every_argument};
+use super::{
+    append_argument, has_comment, has_line_continuation, is_pandas_function, lists_every_argument,
+};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/mixed-offsets-without-utc",
@@ -48,16 +49,4 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 fn reads_offset(checker: &Checker<'_>, format: &Expr) -> bool {
     matches!(format, Expr::StringLiteral(_) | Expr::FString(_))
         && checker.slice(format).contains("%z")
-}
-
-/// Returns `true` if a line that ends inside `range` ends in a backslash.
-fn has_line_continuation(checker: &Checker<'_>, range: TextRange) -> bool {
-    checker
-        .indexer()
-        .continuation_line_starts()
-        .iter()
-        .any(|start| {
-            let backslash = checker.source().line_end(*start) - TextSize::from(1);
-            range.contains(backslash)
-        })
 }

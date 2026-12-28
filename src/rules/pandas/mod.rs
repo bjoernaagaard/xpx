@@ -114,6 +114,7 @@ pub mod strftime_round_trip;
 pub mod subtract_shift;
 pub mod text_time_key;
 pub mod timedelta_per_value;
+pub mod to_csv_append_header;
 
 use std::path::{Component, Path};
 
@@ -133,6 +134,7 @@ use ruff_python_ast::{
 use ruff_python_semantic::analyze::typing;
 use ruff_python_semantic::{Binding, BindingKind, NodeId, ResolvedReferenceId};
 use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
+use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::checker::Checker;
@@ -256,6 +258,7 @@ pub const RULES: &[&RuleMeta] = &[
     &subtract_shift::RULE,
     &text_time_key::RULE,
     &timedelta_per_value::RULE,
+    &to_csv_append_header::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -504,7 +507,10 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str)
         }
         "first" | "last" => groupby_first_skips_missing::check(checker, call),
         "groupby" => date_part_key::check(checker, call),
-        "to_csv" => csv_round_trip::check(checker, call),
+        "to_csv" => {
+            csv_round_trip::check(checker, call);
+            to_csv_append_header::check(checker, call);
+        }
         "to_numpy" => astype_then_to_numpy::check(checker, call),
         "sum" | "mean" | "min" | "max" | "median" | "std" | "var" | "prod" | "count" | "any"
         | "all" | "sem" | "skew" | "kurt" => reduction_level_argument::check(checker, call),
@@ -1610,6 +1616,18 @@ pub fn has_comment(checker: &Checker<'_>, range: TextRange) -> bool {
         .in_range(range)
         .iter()
         .any(|token| token.kind() == TokenKind::Comment)
+}
+
+/// Returns `true` if a line that ends inside `range` ends in a backslash.
+pub fn has_line_continuation(checker: &Checker<'_>, range: TextRange) -> bool {
+    checker
+        .indexer()
+        .continuation_line_starts()
+        .iter()
+        .any(|start| {
+            let backslash = checker.source().line_end(*start) - TextSize::from(1);
+            range.contains(backslash)
+        })
 }
 
 /// Returns `true` if the last argument has a comma after it.
