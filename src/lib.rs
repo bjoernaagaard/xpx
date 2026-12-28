@@ -33,7 +33,7 @@ use crate::diagnostic::{
     Diagnostic, apply_fixes_refs_with_edits, apply_fixes_with_edits,
     collect_import_from_ranges_from_body,
 };
-use crate::registry::RuleSet;
+use crate::registry::{RuleSet, Severity};
 use ruff_diagnostics::Edit;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
@@ -74,12 +74,25 @@ impl std::fmt::Display for FixWarning {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CheckOptions {
     pub rule_set: RuleSet,
+    pub min_severity: Severity,
     pub fix: bool,
     pub unsafe_fixes: bool,
     pub capture_sources: bool,
+}
+
+impl Default for CheckOptions {
+    fn default() -> Self {
+        Self {
+            rule_set: RuleSet::default(),
+            min_severity: Severity::Hint,
+            fix: false,
+            unsafe_fixes: false,
+            capture_sources: false,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -142,6 +155,17 @@ pub fn collect_python_files_with_errors(
             continue;
         }
         if root.is_file() {
+            let is_ipynb = |path: &Path| {
+                path.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
+            };
+            if is_ipynb(root) || fs::canonicalize(root).is_ok_and(|resolved| is_ipynb(&resolved)) {
+                io_errors.push(FileIoError {
+                    path: root.clone(),
+                    message: "Jupyter notebooks (.ipynb) are not yet supported".to_string(),
+                });
+                continue;
+            }
             push_unique(root.clone());
             continue;
         }
@@ -197,6 +221,15 @@ pub fn check_source(source: &str, path: &Path, rule_set: &RuleSet) -> FileCheckR
     }
 }
 
+fn filter_min_severity(mut result: FileCheckResult, min_severity: Severity) -> FileCheckResult {
+    if min_severity != Severity::Hint {
+        result
+            .diagnostics
+            .retain(|diag| diag.severity.meets(min_severity));
+    }
+    result
+}
+
 pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
     let initial_source = match fs::read_to_string(path) {
         Ok(src) => src,
@@ -213,10 +246,16 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
 
     let (current_source, mut result) = if options.fix {
         run_fix_loop(initial_source, path, options.unsafe_fixes, |src| {
-            check_source(src, path, &options.rule_set)
+            filter_min_severity(
+                check_source(src, path, &options.rule_set),
+                options.min_severity,
+            )
         })
     } else {
-        let res = check_source(&initial_source, path, &options.rule_set);
+        let res = filter_min_severity(
+            check_source(&initial_source, path, &options.rule_set),
+            options.min_severity,
+        );
         (initial_source, res)
     };
 

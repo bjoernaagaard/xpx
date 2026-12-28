@@ -31,6 +31,16 @@ xpx check --fix --unsafe-fixes path/to/project
 # Filter by pack or rule ID
 xpx check --select pandas,numpy --ignore pandas/plot-kind-argument path/to/project
 
+# Surface all findings while failing CI only on warnings and errors
+xpx check --fail-on warning path/to/project
+
+# Emit and autofix only errors (default `--fail-on` matches `--min-severity`)
+xpx check --min-severity error --fix path/to/project
+
+# Report findings without failing on diagnostics (syntax and IO errors still fail)
+xpx check --exit-zero path/to/project
+xpx check --fail-on never path/to/project
+
 # Emit machine-readable JSON or concise output (`--format compact` is accepted as an alias)
 xpx check --format json path/to/project
 xpx check --format concise path/to/project
@@ -39,15 +49,17 @@ xpx check --format concise path/to/project
 xpx rules
 ```
 
+`--min-severity <error|warning|info|hint>` controls which diagnostics `xpx check` reports and autofixes (default: `hint`). `--fail-on <error|warning|info|hint|never>` sets the minimum post-fix severity that triggers exit code `1` (default: `--min-severity`, so `xpx check` fails on any diagnostic unless overridden). Passing `--fail-on` below `--min-severity` or combining `--exit-zero` with `--fail-on` returns exit code `2`.
+
 `--format json` writes a JSON array (`[]` on clean runs) whose elements carry a `"kind"` of `"diagnostic"`, `"syntax-error"`, `"io-error"`, or `"fix-warning"`.
 
 ### Exit codes
 
 | Code | Meaning |
 |---:|---|
-| `0` | No diagnostics or errors |
-| `1` | Diagnostics or Python syntax errors found |
-| `2` | CLI usage error or IO error |
+| `0` | No syntax errors, IO errors, or remaining diagnostics at or above `--fail-on` |
+| `1` | Python syntax errors, or remaining diagnostics meeting `--fail-on` |
+| `2` | CLI usage error or IO error (including unsupported `.ipynb` inputs) |
 
 ## Rule Packs
 

@@ -1,5 +1,7 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{Expr, ExprCall, helpers::any_over_expr, whitespace::indentation};
+use ruff_python_ast::{
+    Expr, ExprCall, helpers::any_over_expr, token::parenthesized_range, whitespace::indentation,
+};
 use ruff_source_file::LineRanges;
 use ruff_text_size::Ranged;
 
@@ -21,32 +23,25 @@ pub fn check(checker: &mut Checker<'_>, inner: &ExprCall) {
     let Some(Expr::Call(outer)) = checker.semantic().current_expression_parent() else {
         return;
     };
-    if outer.func.range() == inner.range() || !checker.source().contains_line_break(inner.range()) {
+    if !checker.source().contains_line_break(inner.range()) {
         return;
     }
-    let keyword = outer
+    let is_positional_arg = outer
         .arguments
-        .keywords
-        .iter()
-        .find(|k| k.value.range() == inner.range());
-    if keyword.is_some_and(|k| k.arg.is_none()) {
+        .args
+        .binary_search_by_key(&inner.start(), Ranged::start)
+        .is_ok_and(|idx| outer.arguments.args[idx].range() == inner.range());
+    if !is_positional_arg {
         return;
     }
-    let fix = bind(
-        checker,
-        inner,
-        outer,
-        keyword.and_then(|k| k.arg.as_deref()),
-    );
+    if parenthesized_range(inner.into(), (&outer.arguments).into(), checker.tokens()).is_some() {
+        return;
+    }
+    let fix = bind(checker, inner, outer);
     checker.report_full(&RULE, RULE.severity, inner.range(), MESSAGE, fix);
 }
 
-fn bind(
-    checker: &Checker<'_>,
-    inner: &ExprCall,
-    outer: &ExprCall,
-    keyword: Option<&str>,
-) -> Option<Fix> {
+fn bind(checker: &Checker<'_>, inner: &ExprCall, outer: &ExprCall) -> Option<Fix> {
     let stmt = super::direct_statement(checker, outer.range())?;
     let indent = indentation(checker.source(), stmt)?;
     let first = outer.arguments.iter_source_order().next()?.value();
@@ -58,11 +53,7 @@ fn bind(
         Expr::Attribute(a) if a.value.is_name_expr() => {}
         _ => return None,
     }
-    let name = if let Some(key) = keyword {
-        key.to_owned()
-    } else {
-        format!("{}_result", super::leaf_name(&inner.func)?)
-    };
+    let name = format!("{}_result", super::leaf_name(&inner.func)?);
     if !super::free_local(checker, &name) {
         return None;
     }

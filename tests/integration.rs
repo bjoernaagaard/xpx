@@ -396,3 +396,337 @@ fn version_gated_downgrades_require_unsafe_fixes() {
         "import pymc as pm\nx = pm.Normal('x', mu=0, sigma=1)\n"
     );
 }
+
+#[test]
+fn cli_rejects_explicit_ipynb_and_keeps_directory_traversal_ignoring_them() {
+    let bin = env!("CARGO_BIN_EXE_xpx");
+    let tmp = std::env::temp_dir().join(format!("xpx-ipynb-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create temp dir");
+
+    let run_json = |args: &[&str], paths: &[&Path]| -> (Option<i32>, serde_json::Value) {
+        let mut cmd = Command::new(bin);
+        cmd.args(["check", "--format", "json"]).args(args);
+        for p in paths {
+            cmd.arg(p);
+        }
+        let out = cmd.output().expect("run xpx");
+        let parsed = serde_json::from_slice(&out.stdout).expect("valid json output");
+        (out.status.code(), parsed)
+    };
+
+    let nb_bytes = br#"{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}"#;
+    let nb_lower = tmp.join("sample.ipynb");
+    let nb_upper = tmp.join("REPORT.IPYNB");
+    fs::write(&nb_lower, nb_bytes).expect("write lowercase ipynb");
+    fs::write(&nb_upper, nb_bytes).expect("write uppercase ipynb");
+
+    // Explicit `.ipynb` exits 2 across pretty, concise, and JSON formats; `.IPYNB` matches case-insensitively.
+    for format in ["pretty", "concise"] {
+        let out = Command::new(bin)
+            .args(["check", "--format", format])
+            .arg(&nb_lower)
+            .output()
+            .expect("run xpx on ipynb");
+        assert_eq!(out.status.code(), Some(2), "--format {format} must exit 2");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(".ipynb"));
+    }
+    for nb in [&nb_lower, &nb_upper] {
+        let (code, items) = run_json(&[], &[nb.as_path()]);
+        assert_eq!(code, Some(2));
+        assert_eq!(items.as_array().map(Vec::len), Some(1));
+        assert_eq!(items[0]["kind"], "io-error");
+        assert!(
+            items[0]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(".ipynb"))
+        );
+    }
+
+    // `--fix --unsafe-fixes` refuses the notebook without modifying its bytes.
+    let fix_nb = Command::new(bin)
+        .args(["check", "--fix", "--unsafe-fixes"])
+        .arg(&nb_lower)
+        .output()
+        .expect("run xpx --fix on ipynb");
+    assert_eq!(fix_nb.status.code(), Some(2));
+    assert_eq!(fs::read(&nb_lower).expect("read notebook"), nb_bytes);
+
+    // Mixed `sample.ipynb valid.py` still checks `valid.py` and exits 2.
+    let valid_py = tmp.join("valid.py");
+    fs::write(
+        &valid_py,
+        "from arch import arch_model\narch_model(y).fit().forecast(horizon=3, reindex=False)\n",
+    )
+    .expect("write valid.py");
+    let (mixed_code, mixed_items) = run_json(
+        &["--select", "arch/reindex-is-default"],
+        &[nb_lower.as_path(), valid_py.as_path()],
+    );
+    assert_eq!(mixed_code, Some(2));
+    let mixed_arr = mixed_items.as_array().expect("json array");
+    assert!(mixed_arr.iter().any(|item| item["kind"] == "io-error"));
+    assert!(
+        mixed_arr
+            .iter()
+            .any(|item| item["kind"] == "diagnostic" && item["rule"] == "arch/reindex-is-default")
+    );
+
+    // Directory traversal ignores `.ipynb` files (invalid Python inside proves it is skipped).
+    let clean_dir = tmp.join("dir_only");
+    fs::create_dir_all(&clean_dir).expect("create clean_dir");
+    fs::write(clean_dir.join("ignored.ipynb"), b"def broken(:\n").expect("write dir ipynb");
+    fs::write(clean_dir.join("clean.py"), "x = 1\n").expect("write clean.py");
+    let (dir_code, dir_items) = run_json(&[], &[clean_dir.as_path()]);
+    assert_eq!(dir_code, Some(0));
+    assert_eq!(dir_items.as_array().map(Vec::len), Some(0));
+
+    // Extensionless scripts and `.pyi` stubs passed explicitly are actually analyzed, not skipped.
+    let script = tmp.join("myscript");
+    let stub = tmp.join("types.pyi");
+    let diag_src = "import pymc as pm\nx = pm.Normal('x', mu=0, sd=1)\n";
+    fs::write(&script, diag_src).expect("write script");
+    fs::write(&stub, diag_src).expect("write stub");
+    let (exp_code, exp_items) = run_json(
+        &["--select", "pymc/removed-sd-parameter"],
+        &[script.as_path(), stub.as_path()],
+    );
+    assert_eq!(exp_code, Some(1));
+    let exp_arr = exp_items.as_array().expect("json array");
+    assert_eq!(exp_arr.len(), 2);
+    assert!(
+        exp_arr
+            .iter()
+            .any(|i| i["path"] == script.display().to_string())
+    );
+    assert!(
+        exp_arr
+            .iter()
+            .any(|i| i["path"] == stub.display().to_string())
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_min_severity_and_fail_on_gate_visibility_and_autofix() {
+    let bin = env!("CARGO_BIN_EXE_xpx");
+    let tmp = std::env::temp_dir().join(format!("xpx-severity-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create temp dir");
+
+    // Three rules with distinct severities:
+    // - `python/import-alias`: Info (safe fix)
+    // - `arch/reindex-is-default`: Warning (unsafe fix)
+    // - `pymc/removed-sd-parameter`: Error (safe fix)
+    let selector = "python/import-alias,arch/reindex-is-default,pymc/removed-sd-parameter";
+
+    // Advisory-only file (`Info`): default exits 1; `--fail-on warning` prints finding and exits 0
+    // across pretty, concise, and JSON formats.
+    let info_only = tmp.join("info_only.py");
+    fs::write(&info_only, "import typing as typing\n").expect("write info_only.py");
+
+    let default_info = Command::new(bin)
+        .args(["check", "--select", selector, "--format", "concise"])
+        .arg(&info_only)
+        .output()
+        .expect("run default on info_only");
+    assert_eq!(default_info.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&default_info.stdout).contains("[python/import-alias]"));
+
+    for format in ["pretty", "concise", "json"] {
+        let advisory = Command::new(bin)
+            .args([
+                "check",
+                "--select",
+                selector,
+                "--fail-on",
+                "warning",
+                "--format",
+                format,
+            ])
+            .arg(&info_only)
+            .output()
+            .expect("run advisory check");
+        assert_eq!(
+            advisory.status.code(),
+            Some(0),
+            "advisory info diagnostic under --fail-on warning ({format}) should exit 0"
+        );
+        if format == "json" {
+            let items: serde_json::Value =
+                serde_json::from_slice(&advisory.stdout).expect("valid json");
+            assert_eq!(items.as_array().map(Vec::len), Some(1));
+            assert_eq!(items[0]["rule"], "python/import-alias");
+            assert_eq!(items[0]["severity"], "info");
+        } else {
+            let stdout = String::from_utf8_lossy(&advisory.stdout);
+            assert!(stdout.contains("[python/import-alias]"), "{stdout}");
+        }
+    }
+
+    // `--min-severity warning` (without `--fail-on`) hides `Info` and exits 0.
+    let hidden_info = Command::new(bin)
+        .args([
+            "check",
+            "--select",
+            selector,
+            "--min-severity",
+            "warning",
+            "--format",
+            "json",
+        ])
+        .arg(&info_only)
+        .output()
+        .expect("run min-severity warning");
+    assert_eq!(hidden_info.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&hidden_info.stdout).trim(), "[]");
+
+    // Mixed severities under `--min-severity warning --fail-on error --fix`:
+    // hidden `Info` is not rewritten, `Error` is fixed, remaining `Warning` exits 0 under `--fail-on error`.
+    let mixed = tmp.join("mixed.py");
+    let mixed_src = "\
+import typing as typing
+from arch import arch_model
+import pymc as pm
+
+def run(y):
+    _ = pm.Normal('x', mu=0, sd=1)
+    return arch_model(y).fit().forecast(horizon=3, reindex=False)
+";
+    fs::write(&mixed, mixed_src).expect("write mixed.py");
+
+    let post_fix = Command::new(bin)
+        .args([
+            "check",
+            "--select",
+            selector,
+            "--min-severity",
+            "warning",
+            "--fail-on",
+            "error",
+            "--fix",
+            "--format",
+            "json",
+        ])
+        .arg(&mixed)
+        .output()
+        .expect("run post-fix fail-on error");
+    assert_eq!(
+        post_fix.status.code(),
+        Some(0),
+        "remaining warning should exit 0 under --fail-on error after safe error fix"
+    );
+    let post_fix_items: serde_json::Value =
+        serde_json::from_slice(&post_fix.stdout).expect("valid post-fix json");
+    assert_eq!(post_fix_items.as_array().map(Vec::len), Some(1));
+    assert_eq!(post_fix_items[0]["rule"], "arch/reindex-is-default");
+    assert_eq!(post_fix_items[0]["severity"], "warning");
+
+    let updated_mixed = fs::read_to_string(&mixed).expect("read mixed.py after fix");
+    assert!(
+        updated_mixed.contains("import typing as typing"),
+        "hidden info diagnostic must not be rewritten under --min-severity warning --fix"
+    );
+    assert!(
+        updated_mixed.contains("sigma=1"),
+        "visible error diagnostic must be rewritten under --fix"
+    );
+
+    // Re-running with `--min-severity warning` (default `--fail-on` = warning) fails on the remaining warning.
+    let warn_fail = Command::new(bin)
+        .args(["check", "--select", selector, "--min-severity", "warning"])
+        .arg(&mixed)
+        .output()
+        .expect("run min-severity warning on remaining warning");
+    assert_eq!(warn_fail.status.code(), Some(1));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_exit_zero_error_precedence_and_threshold_validation() {
+    let bin = env!("CARGO_BIN_EXE_xpx");
+    let tmp = std::env::temp_dir().join(format!("xpx-exit-zero-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create temp dir");
+
+    // `--exit-zero` and `--fail-on never` emit findings and exit 0 even for `Error` diagnostics.
+    let err_file = tmp.join("err.py");
+    fs::write(
+        &err_file,
+        "import pymc as pm\nx = pm.Normal('x', mu=0, sd=1)\n",
+    )
+    .expect("write err.py");
+
+    for flag in [vec!["--exit-zero"], vec!["--fail-on", "never"]] {
+        let out = Command::new(bin)
+            .args([
+                "check",
+                "--select",
+                "pymc/removed-sd-parameter",
+                "--format",
+                "concise",
+            ])
+            .args(&flag)
+            .arg(&err_file)
+            .output()
+            .expect("run exit-zero / fail-on never");
+        assert_eq!(out.status.code(), Some(0));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("[pymc/removed-sd-parameter]"));
+    }
+
+    // Syntax errors always display and exit 1, even under `--exit-zero` / `--fail-on never`.
+    let syntax_err = tmp.join("broken.py");
+    fs::write(&syntax_err, "def broken(:\n    pass\n").expect("write broken.py");
+    for extra in [
+        vec!["--exit-zero"],
+        vec!["--fail-on", "never"],
+        vec!["--min-severity", "error", "--fail-on", "never"],
+    ] {
+        let out = Command::new(bin)
+            .args(["check", "--format", "json"])
+            .args(&extra)
+            .arg(&syntax_err)
+            .output()
+            .expect("run on syntax error");
+        assert_eq!(out.status.code(), Some(1));
+        let items: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("valid syntax json");
+        assert_eq!(items[0]["kind"], "syntax-error");
+    }
+
+    // IO errors always exit 2, even under `--exit-zero`.
+    let missing = tmp.join("missing.py");
+    let io_out = Command::new(bin)
+        .args(["check", "--exit-zero", "--format", "json"])
+        .arg(&missing)
+        .output()
+        .expect("run on missing file");
+    assert_eq!(io_out.status.code(), Some(2));
+    let io_items: serde_json::Value = serde_json::from_slice(&io_out.stdout).expect("valid json");
+    assert_eq!(io_items[0]["kind"], "io-error");
+
+    // Invalid `--fail-on` below `--min-severity` and conflicting `--exit-zero` exit 2.
+    for invalid_args in [
+        vec!["--min-severity", "error", "--fail-on", "warning"],
+        vec!["--min-severity", "warning", "--fail-on", "info"],
+        vec!["--min-severity", "info", "--fail-on", "hint"],
+        vec!["--exit-zero", "--fail-on", "warning"],
+        vec!["--exit-zero", "--fail-on", "never"],
+    ] {
+        let out = Command::new(bin)
+            .arg("check")
+            .args(&invalid_args)
+            .arg(&err_file)
+            .output()
+            .expect("run invalid cli combo");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "invalid args {invalid_args:?} must exit 2"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
