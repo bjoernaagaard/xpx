@@ -129,6 +129,15 @@ for tr, te in splitter.split(X):
 for tr, te in splitter.split(X):
     fit(params, X[tr])
     trial.report(loss, 0)
+from optuna.integration import LightGBMPruningCallback as Prune
+for tr, te in splitter.split(X):
+    fit(params, X[tr], callbacks=[Prune(trial, metric)])
+for tr, te in splitter.split(X):
+    fit(params, [X[tr] for tr in rows])
+for tr, te in splitter.split(X):
+    if cond:
+        def helper():
+            return fit(params, X[tr])
 def f(fit):
     for tr, te in splitter.split(X):
         fit(params, X[tr])
