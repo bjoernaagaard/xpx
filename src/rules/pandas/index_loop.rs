@@ -1,5 +1,3 @@
-use std::path::{Component, Path};
-
 use ruff_diagnostics::Fix;
 use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::{Expr, StmtFor};
@@ -9,8 +7,8 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    Loop, collecting_loop, is_arithmetic, is_name, is_repeatable_receiver, replacement,
-    single_index, substitute,
+    Loop, collecting_loop, is_arithmetic, is_name, is_repeatable_receiver, is_test_path,
+    replacement, single_index, substitute,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -48,21 +46,6 @@ pub fn check<'a>(checker: &mut Checker<'a>, pass: Loop<'a>) {
          as df[\"a\"] * df[\"w\"].",
         fix,
     );
-}
-
-/// Test files, `conftest.py` and everything below a `tests` folder.
-fn is_test_path(path: &Path) -> bool {
-    let in_tests = path
-        .components()
-        .any(|component| matches!(component, Component::Normal(name) if name == "tests"));
-    in_tests
-        || path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".py"))
-            .is_some_and(|stem| {
-                stem == "conftest" || stem.starts_with("test_") || stem.ends_with("_test")
-            })
 }
 
 /// `df` in `df.index`.

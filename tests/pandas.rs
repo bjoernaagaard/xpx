@@ -3654,3 +3654,54 @@ fn lambda_in_assign() {
         assert_clean(rule, &format!("df.assign(b=lambda d: {body})"));
     }
 }
+
+#[test]
+fn len_of_filter() {
+    let rule = "len-of-filter";
+    for (before, after) in [
+        (
+            r#"count = len(df[df["load"] > 50])"#,
+            r#"count = int((df["load"] > 50).sum())"#,
+        ),
+        (
+            r#"len(df[(df["a"] > 50) & (df["b"] < 0)])"#,
+            r#"int(((df["a"] > 50) & (df["b"] < 0)).sum())"#,
+        ),
+        ("len(self.df[~mask])", "int((~mask).sum())"),
+        ("len(df.loc[left | right])", "int((left | right).sum())"),
+    ] {
+        assert_fix(rule, before, after, "Sum the mask");
+    }
+    assert_manual(rule, "len(df[  # busy\n    df[\"a\"] > 50])");
+    assert_manual(rule, "int = float\nlen(df[df[\"a\"] > 50])");
+    for line in [
+        "len(df)",
+        r#"len(df[["a", "b"]])"#,
+        r#"len(df["a"])"#,
+        "len(df[mask])",
+        "len(df[left ^ right])",
+        r#"len(load()[df["a"] > 50])"#,
+        r#"len(df.loc[df["a"] > 50, "b"])"#,
+        "def len(x):\n    return 0\nlen(df[~mask])",
+    ] {
+        assert_clean(rule, line);
+    }
+    assert_skips_tests(rule, r#"len(df[df["a"] > 50])"#);
+}
+
+/// Assert that `line` is reported in a module but not in a test file.
+fn assert_skips_tests(rule: &str, line: &str) {
+    let rules = RuleSet::from_selectors(&[format!("pandas/{rule}")], &[]).unwrap();
+    let source = format!("{IMPORTS}{line}\n");
+    for (path, count) in [
+        ("example.py", 1),
+        ("latest.py", 1),
+        ("tests/example.py", 0),
+        ("test_example.py", 0),
+        ("example_test.py", 0),
+        ("conftest.py", 0),
+    ] {
+        let result = xpx::check_source(&source, Path::new(path), &rules);
+        assert_eq!(result.diagnostics.len(), count, "{rule}: {path}");
+    }
+}

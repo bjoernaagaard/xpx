@@ -62,6 +62,9 @@ pub mod inplace_on_column;
 pub mod inplace_result_assigned;
 pub mod integer_lag_on_datetime_index;
 pub mod lambda_in_assign;
+pub mod len_of_filter;
+
+use std::path::{Component, Path};
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
@@ -149,6 +152,7 @@ pub const RULES: &[&RuleMeta] = &[
     &inplace_result_assigned::RULE,
     &integer_lag_on_datetime_index::RULE,
     &lambda_in_assign::RULE,
+    &len_of_filter::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -270,6 +274,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let Expr::Attribute(attr) = call.func.as_ref() else {
         // `pivot_table(...)` after `from pandas import pivot_table`.
         groupby_lambda::check(checker, call);
+        len_of_filter::check(checker, call);
         return;
     };
     match attr.attr.as_str() {
@@ -1093,6 +1098,21 @@ pub fn has_trailing_comma(checker: &Checker<'_>, arguments: &Arguments) -> bool 
             )
         })
         .is_some_and(|token| token.kind() == TokenKind::Comma)
+}
+
+/// Test files, `conftest.py` and everything below a `tests` folder.
+pub fn is_test_path(path: &Path) -> bool {
+    let in_tests = path
+        .components()
+        .any(|component| matches!(component, Component::Normal(name) if name == "tests"));
+    in_tests
+        || path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".py"))
+            .is_some_and(|stem| {
+                stem == "conftest" || stem.starts_with("test_") || stem.ends_with("_test")
+            })
 }
 
 /// Returns `false` for a call with `*args` or `**kwargs`, which can hold any argument.
