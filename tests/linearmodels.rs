@@ -1086,6 +1086,62 @@ fn covariances_are_checked_for_each_model() {
 }
 
 #[test]
+fn use_lsdv_is_dropped() {
+    let rule = "use-lsdv";
+    assert_fixed(
+        rule,
+        "\
+from linearmodels import PanelOLS
+result = PanelOLS(y, X, entity_effects=True).fit(use_lsdv=True)
+model = PanelOLS(y, X, entity_effects=True)
+other = model.fit(use_lsdv=True, cov_type=\"robust\")
+",
+        "\
+from linearmodels import PanelOLS
+result = PanelOLS(y, X, entity_effects=True).fit()
+model = PanelOLS(y, X, entity_effects=True)
+other = model.fit(cov_type=\"robust\")
+",
+    );
+    for silent in [
+        "PanelOLS(y, X).fit(use_lsdv=False)",
+        "PanelOLS(y, X).fit(use_lsdv=flag)",
+        "PanelOLS(y, X).fit(use_lsmr=True)",
+        "PooledOLS(y, X).fit(use_lsdv=True)",
+        "model.fit(use_lsdv=True)",
+    ] {
+        assert_silent(
+            rule,
+            &format!("from linearmodels import PanelOLS, PooledOLS\n{silent}\n"),
+        );
+    }
+}
+
+/// Both rules edit the end of the arguments, and one pass must not leave a comma without an
+/// argument before it.
+#[test]
+fn use_lsdv_and_default_covariance_are_fixed_in_turn() {
+    let rules = RuleSet::from_selectors(
+        &[
+            "linearmodels/panel-default-covariance".to_string(),
+            "linearmodels/use-lsdv".to_string(),
+        ],
+        &[],
+    )
+    .unwrap();
+    let mut source = "from linearmodels import PanelOLS\nPanelOLS(y, X, entity_effects=True).fit(use_lsdv=True)\n".to_string();
+    for _ in 0..2 {
+        let result = xpx::check_source(&source, Path::new("sample.py"), &rules);
+        assert!(result.syntax_error.is_none(), "invalid fix: {source}");
+        source = apply_fixes(&source, &result.diagnostics, true).0;
+    }
+    assert_eq!(
+        source,
+        "from linearmodels import PanelOLS\nPanelOLS(y, X, entity_effects=True).fit(cov_type=\"clustered\", cluster_entity=True)\n"
+    );
+}
+
+#[test]
 fn audit3_linearmodels_regressions() {
     // P0: adjacent operators in formula must not panic.
     let adjacent = "from linearmodels.panel import FirstDifferenceOLS\nFirstDifferenceOLS.from_formula(\"y ~ 1 + + 1\", data)\n";

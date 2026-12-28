@@ -20,6 +20,7 @@ pub mod statsmodels_result_name;
 pub mod time_before_entity_index;
 pub mod too_many_effects;
 pub mod unknown_cov_type;
+pub mod use_lsdv;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -52,6 +53,7 @@ pub const RULES: &[&RuleMeta] = &[
     &time_before_entity_index::RULE,
     &too_many_effects::RULE,
     &unknown_cov_type::RULE,
+    &use_lsdv::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -109,6 +111,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             deprecated_in_linearmodels::check_fit(checker, call, model);
             panel_default_covariance::check(checker, call, model);
             unknown_cov_type::check(checker, call, model);
+            use_lsdv::check(checker, call, model);
         }
     }
 }
