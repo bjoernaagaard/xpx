@@ -4,12 +4,14 @@ mod calibrate_on_training_rows;
 mod coverage_on_seen_rows;
 mod deprecated_in_mapie;
 mod predict_and_predict_interval;
+mod predict_function_returns_labels;
 use ruff_python_ast::{AnyNodeRef, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &predict_function_returns_labels::RULE,
     &predict_and_predict_interval::RULE,
     &deprecated_in_mapie::RULE,
     &coverage_on_seen_rows::RULE,
@@ -50,6 +52,12 @@ fn check_migrations<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
 }
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&predict_function_returns_labels::RULE)
+        && member(checker, &call.func) == Some("BinaryClassificationController")
+    {
+        predict_function_returns_labels::check(checker, call);
+    }
+
     if leaf(&call.func) == Some("predict")
         && checker.is_rule_enabled(&predict_and_predict_interval::RULE)
     {

@@ -146,3 +146,19 @@ clf.predict(Y)
 "
     );
 }
+#[test]
+fn predict_function_uses_probabilities() {
+    let fixed = verify(
+        "predict-function-returns-labels",
+        "from mapie.risk_control import BinaryClassificationController as Controller
+Controller(model.predict, 'precision', target_level=0.8)
+Controller(predict_function=model.predict_proba)
+with pytest.raises(IndexError):
+    Controller(model.predict)
+def local(Controller):
+    Controller(model.predict)
+",
+        &[2],
+    );
+    assert!(fixed.contains("Controller(model.predict_proba, 'precision', target_level=0.8)"));
+}
