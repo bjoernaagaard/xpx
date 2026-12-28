@@ -2,7 +2,7 @@
 mod git;
 mod scopes;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::Write;
@@ -235,7 +235,8 @@ struct Targets<'a> {
     parent_ignores: Vec<Gitignore>,
     root: PathBuf,
     paths: Vec<PathBuf>,
-    files: BTreeSet<String>,
+    // Portable keys are canonical. Per-file ignores use the walker's spelling.
+    files: BTreeMap<String, &'a Path>,
     types: ignore::types::Types,
 }
 
@@ -277,7 +278,7 @@ impl<'a> Targets<'a> {
                 .collect(),
             root,
             paths,
-            files: BTreeSet::new(),
+            files: BTreeMap::new(),
             types: crate::python_file_types()?,
         })
     }
@@ -300,6 +301,9 @@ impl<'a> Targets<'a> {
 
     fn rename_source(&self, old: &str, new: &str, config: &Config) -> bool {
         let old = self.root.join(old);
+        if self.paths.contains(&old) {
+            return self.types.matched(&old, false).is_whitelist();
+        }
         let new = self.root.join(new);
         // Any requested directory may have supplied the predecessor. A single
         // file target shares its parent, and other moves use the repository walk.
@@ -318,11 +322,11 @@ impl<'a> Targets<'a> {
 
     /// Missing files can't be enumerated by the working-tree walk.
     fn includes(&self, path: &str, config: &Config) -> bool {
-        if self.files.contains(path) {
+        if self.files.contains_key(path) {
             return true;
         }
         let full = self.root.join(path);
-        if full.exists() {
+        if full.exists() && !full.is_dir() {
             return false;
         }
         self.paths.iter().any(|target| {
@@ -394,19 +398,21 @@ impl<'a> Targets<'a> {
             }
             if let Some(rule) = rules.get(key.rule.as_str()) {
                 entry.severity = options.config.effective_severity(rule, entry.severity);
-                let enabled = options
-                    .config
-                    .rule_set_for_path(&options.rule_set, &self.root.join(&key.path));
+                let full = self.root.join(&key.path);
+                let path = self.files.get(&key.path).copied().unwrap_or(&full);
+                let enabled = options.config.rule_set_for_path(&options.rule_set, path);
                 let selected = if rule.pack == crate::registry::Pack::Xpx {
                     enabled.is_meta_rule_enabled(rule)
                 } else {
                     enabled.is_enabled(rule)
                 };
-                if !selected || !entry.severity.meets(options.min_severity) {
+                if !selected {
                     continue;
                 }
             }
-            *counts.entry(entry).or_default() += 1;
+            if entry.severity.meets(options.min_severity) {
+                *counts.entry(entry).or_default() += 1;
+            }
         }
         counts
     }
@@ -522,7 +528,7 @@ impl BaselineArgs {
             checked
                 .iter()
                 .filter(|file| file.valid())
-                .map(|file| file.relative.clone()),
+                .map(|file| (file.relative.clone(), file.path)),
         );
 
         let mut comparison = None;

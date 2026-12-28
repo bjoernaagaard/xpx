@@ -139,6 +139,24 @@ impl Revision {
                 changed.insert(path.to_owned());
             }
         }
+        // Clean filters can remove code (e.g. development notebook cells).
+        // Ask Git for paths with content conversions even when the diff is clean.
+        let converted = git(
+            root,
+            &[
+                "ls-files",
+                "-z",
+                "--",
+                ":(exclude,attr:!filter !working-tree-encoding !ident)",
+            ],
+        )?;
+        for name in converted.split(|&b| b == 0) {
+            if let Ok(path) = std::str::from_utf8(name)
+                && root.join(path).is_file()
+            {
+                changed.insert(path.to_owned());
+            }
+        }
         Ok(Self {
             commit,
             tracked,
@@ -220,7 +238,7 @@ impl Revision {
         }
         for old in self.changed.intersection(&self.tracked) {
             if !consumed.contains(old)
-                && !targets.files.contains(old)
+                && !targets.files.contains_key(old)
                 && targets.includes(old, &prior.config)
             {
                 self.add_file(targets, old, None, &prior, &mut counts)?;
