@@ -37,6 +37,7 @@ pub mod day_frequency_with_time_zone;
 pub mod deprecated_in_pandas_3;
 pub mod divide_by_shift;
 pub mod empty_guard;
+pub mod enumerate_map_encoding;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{any_over_body, any_over_expr, map_subscript};
@@ -97,6 +98,7 @@ pub const RULES: &[&RuleMeta] = &[
     &deprecated_in_pandas_3::RULE,
     &divide_by_shift::RULE,
     &empty_guard::RULE,
+    &enumerate_map_encoding::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
     "pandas/column-loop",
@@ -179,8 +181,10 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
         "map" => {
             aggregate_then_merge_back::check(checker, call);
+            enumerate_map_encoding::check(checker, call);
             check_value_callback(checker, call);
         }
+        "replace" => enumerate_map_encoding::check(checker, call),
         "merge" => aggregate_then_merge_back::check(checker, call),
         "agg" | "aggregate" | "transform" => apply_axis_1::check(checker, call),
         "copy" => {

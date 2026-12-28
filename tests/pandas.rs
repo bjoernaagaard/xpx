@@ -2112,3 +2112,55 @@ fn empty_guard() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn enumerate_map_encoding() {
+    let rule = "enumerate-map-encoding";
+    for (before, after) in [
+        (
+            r#"codes = df["region"].map({name: code for code, name in enumerate(df["region"].unique())})"#,
+            r#"codes = pd.factorize(df["region"])[0]"#,
+        ),
+        (
+            "s.replace({v: i for i, v in enumerate(s.unique())})",
+            "pd.factorize(s)[0]",
+        ),
+        (
+            "s.map({v: i for i, v in enumerate(sorted(s.unique()))})",
+            "pd.factorize(s, sort=True)[0]",
+        ),
+        (
+            "s.map(dict(zip(s.unique(), range(len(s)))))",
+            "pd.factorize(s)[0]",
+        ),
+        (
+            "s.map(dict(zip(s.unique(), range(9), strict=False))).max()",
+            "pd.factorize(s)[0].max()",
+        ),
+    ] {
+        assert_fix(
+            rule,
+            before,
+            after,
+            "This builds a dict of codes and looks every value up in it. Write pd.factorize(",
+        );
+    }
+    assert_manual(
+        rule,
+        "s.map({  # codes\n    v: i for i, v in enumerate(s.unique())})",
+    );
+    for line in [
+        "s.map({v: i for i, v in enumerate(t.unique())})",
+        "s.map({i: v for i, v in enumerate(s.unique())})",
+        "s.map({v: i for i, v in enumerate(s.unique(), 1)})",
+        "s.map({v: i for i, v in enumerate(s.unique()) if v})",
+        "s.map({v: i + 1 for i, v in enumerate(s.unique())})",
+        "s.map(dict(zip(s.unique(), range(1, 9))))",
+        "s.map(dict(zip(s.unique(), names)))",
+        "s.map(codes)",
+        "s.map({\"a\": 0})",
+        "def enumerate(x): ...\ns.map({v: i for i, v in enumerate(s.unique())})",
+    ] {
+        assert_clean(rule, line);
+    }
+}
