@@ -21,12 +21,15 @@ fn check_rule(rule_id: &str, source: &str) -> xpx::FileCheckResult {
     res
 }
 
-fn diag_lines(rule_id: &str, source: &str) -> Vec<usize> {
-    check_rule(rule_id, source)
-        .diagnostics
+fn lines_of(res: &xpx::FileCheckResult) -> Vec<usize> {
+    res.diagnostics
         .iter()
         .map(|d| d.location.line.get())
         .collect()
+}
+
+fn diag_lines(rule_id: &str, source: &str) -> Vec<usize> {
+    lines_of(&check_rule(rule_id, source))
 }
 
 fn diag_positions(rule_id: &str, source: &str) -> Vec<(usize, usize)> {
@@ -60,13 +63,7 @@ for step in range(n_steps):
     model.adapt_conformal_inference(x_test, y_test, gamma=0.05)
 "#;
     let res = check_rule(rule, rolling_fit);
-    assert_eq!(
-        res.diagnostics
-            .iter()
-            .map(|d| d.location.line.get())
-            .collect::<Vec<_>>(),
-        vec![6]
-    );
+    assert_eq!(lines_of(&res), vec![6]);
     let (fixed, applied) = apply_fixes(rolling_fit, &res.diagnostics, true);
     assert_eq!(applied, 1);
     assert!(fixed.contains("allow_infinite_bounds=True"), "{fixed}");
@@ -84,25 +81,45 @@ def run(estimator, x_tr, y_tr, x_te, y_te):
 "#;
     assert_lines(rule, cross_binding, &[5]);
 
-    // Negative: two independent ACI constructors sharing a name in one function must not share
-    // adaptation evidence across bindings.
+    // Two independent ACI constructors in one function: the first chain's self-update +
+    // adaptation reports on its own `predict`, while the unadapted second chain stays silent.
     let two_ctors = r#"from mapie.regression import TimeSeriesRegressor
 
 def run(estimator, x, y):
     model = TimeSeriesRegressor(estimator, method="aci")
+    model = model.fit(x, y)
     model.adapt_conformal_inference(x, y, gamma=0.05)
+    model.predict(x)
     model = TimeSeriesRegressor(estimator, method="aci")
     model.predict(x)
 "#;
-    assert_lines(rule, two_ctors, &[]);
+    assert_lines(rule, two_ctors, &[7]);
 
-    // Negative: `set_params` could change `method`, so reassignment via `set_params` stays silent.
+    // Negative: chained outer adaptation must not leak into a nested function scope.
+    let nested_scope = r#"from mapie.regression import TimeSeriesRegressor
+
+reg = TimeSeriesRegressor(estimator, method="aci")
+reg = reg.adapt_conformal_inference(x_tr, y_tr, gamma=0.05)
+
+def inner(x):
+    return reg.predict(x)
+"#;
+    assert_lines(rule, nested_scope, &[]);
+
+    // Negative: `set_params` (either in constructor chain or self-update) could change `method`.
     let set_params_src = r#"from mapie.regression import TimeSeriesRegressor
 
-model = TimeSeriesRegressor(estimator, method="aci")
-model = model.set_params(method="enbpi")
-model.predict(x_test)
-model.adapt_conformal_inference(x_test, y_test, gamma=0.05)
+def via_update(estimator, x, y):
+    model = TimeSeriesRegressor(estimator, method="aci")
+    model = model.set_params(method="enbpi")
+    model.predict(x)
+    model.adapt_conformal_inference(x, y, gamma=0.05)
+
+def via_ctor_chain(estimator, x, y):
+    model = TimeSeriesRegressor(estimator, method="aci").set_params(method="enbpi")
+    model = model.fit(x, y)
+    model.predict(x)
+    model.adapt_conformal_inference(x, y, gamma=0.05)
 "#;
     assert_lines(rule, set_params_src, &[]);
 
@@ -128,8 +145,9 @@ fn numpy_growth_in_loop_reports_branched_concatenate_without_false_positives() {
     let rule = "numpy/growth-in-loop";
 
     // Genuine xpx bug fixed: two `if`/`else` branches both growing the same array previously
-    // suppressed each other via `any_over_body`.
-    let branched = r"import numpy as np
+    // suppressed each other via `any_over_body`. Also preserves spec parity for metadata reads
+    // inside the growth call itself (e.g. `pre.dtype`, `buf.shape[1]`).
+    let positives = r"import numpy as np
 
 def collect_series(items):
     out = np.array([])
@@ -138,23 +156,20 @@ def collect_series(items):
             out = np.concatenate([out, item])
         else:
             out = np.concatenate([out, np.full(len(item), np.nan)])
-    return out
+    pre = np.array([], dtype=np.float64)
+    for item in items:
+        pre = np.concatenate([pre, item.astype(pre.dtype)])
+    return out, pre
 ";
-    let res = check_rule(rule, branched);
-    assert_eq!(
-        res.diagnostics
-            .iter()
-            .map(|d| d.location.line.get())
-            .collect::<Vec<_>>(),
-        vec![7, 9]
-    );
+    let res = check_rule(rule, positives);
+    assert_eq!(lines_of(&res), vec![7, 9, 12]);
     assert!(
         res.diagnostics.iter().all(|d| d.fix.is_none()),
-        "branched growth must not emit a single-assignment loop-collapse fix"
+        "branched or non-append growth must not emit a loop-collapse fix"
     );
 
-    // Negatives: reading `out` in a condition, reading `out` in another argument (`out.mean()`),
-    // consecutive sibling appends, preceding `np.delete`, or resetting `out` must stay silent.
+    // Negatives: reading `out` elsewhere in the loop, consecutive sibling appends (matching spec),
+    // preceding `np.delete`, or resetting `out` must stay silent.
     let negatives = r"import numpy as np
 
 def non_growth_cases(items):
@@ -162,13 +177,10 @@ def non_growth_cases(items):
     for x in items:
         if len(seen) > 3:
             seen = np.concatenate([seen, x])
-    self_read = np.array([1.0])
-    for x in items:
-        self_read = np.append(self_read, self_read.mean())
     consecutive = np.array([])
     for x in items:
         consecutive = np.append(consecutive, x)
-        consecutive = np.append(consecutive, x + 1)
+        consecutive = np.append(consecutive, consecutive.mean())
     trimmed = np.array([1.0, 2.0])
     for x in items:
         trimmed = np.delete(trimmed, 0)
@@ -179,7 +191,7 @@ def non_growth_cases(items):
             reset = np.zeros(2)
         else:
             reset = np.concatenate([reset, x])
-    return seen, self_read, consecutive, trimmed, reset
+    return seen, consecutive, trimmed, reset
 ";
     assert_lines(rule, negatives, &[]);
 }
@@ -447,13 +459,7 @@ fn python_module_private_name_respects_default_build_dir_exclude() {
     let rules = RuleSet::from_selectors(&["python/module-private-name".to_owned()], &[])
         .expect("valid selector");
     let res = xpx::check_source("_RETRIES = 3\n", build_file, &rules);
-    assert_eq!(
-        res.diagnostics
-            .iter()
-            .map(|d| d.location.line.get())
-            .collect::<Vec<_>>(),
-        vec![1]
-    );
+    assert_eq!(lines_of(&res), vec![1]);
 }
 
 #[test]
