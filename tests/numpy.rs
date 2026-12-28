@@ -1325,3 +1325,18 @@ fn read_uninitialized() {
     rewrite(rule, "np.empty_like(x) == y", "np.zeros_like(x) == y");
     assert!(check(rule,"import numpy as xp\nxp.empty((n,0)).item()\nxp.nan * xp.empty(n)\nf(xp.empty(n).sum)\ndef f(xp): return xp.empty(n).sum()").is_empty());
 }
+
+#[test]
+fn recurrence_loop() {
+    let rule = "recurrence-loop";
+    rewrite(
+        rule,
+        "for i in range(1, n):\n    a[i] = a[i-1] + x[i]",
+        "a[1:n] = a[0] + np.cumsum(x[1:n])",
+    );
+    let source = "import numpy as np\nlog_price = np.empty(days + 1)\nlog_price[0] = first\nfor t in range(1, days + 1):\n    log_price[t] = intercept + slope * log_price[t - 1] + sd * rng.standard_normal()";
+    let fixed = apply_fixes(source, &check(rule, source), true).0;
+    assert!(fixed.contains("import scipy.signal"));
+    assert!(fixed.ends_with("shocks = intercept + sd * rng.standard_normal(days)\nlater, _ = scipy.signal.lfilter([1.0], [1.0, -slope], shocks, zi=[slope * first])\nlog_price = np.concatenate([[first], later])"));
+    assert!(check(rule, &fixed).is_empty());
+}

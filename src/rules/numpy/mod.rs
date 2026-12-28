@@ -45,6 +45,7 @@ pub mod printoptions_restore;
 pub mod randint_single_value;
 pub mod random_draw_loop;
 pub mod read_uninitialized;
+pub mod recurrence_loop;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -103,8 +104,13 @@ pub const RULES: &[&RuleMeta] = &[
     &randint_single_value::RULE,
     &random_draw_loop::RULE,
     &read_uninitialized::RULE,
+    &recurrence_loop::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
+    (
+        "numpy/recurrence-loop",
+        "The cumulative loop has a header comment and the other sample has a different filter input.",
+    ),
     (
         "numpy/random-draw-loop",
         "The sample loop headers contain comments that a batch replacement would remove.",
@@ -129,6 +135,11 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         && checker.is_rule_enabled(&random_draw_loop::RULE)
     {
         random_draw_loop::check(checker, f);
+    }
+    if let Stmt::For(f) = stmt
+        && checker.is_rule_enabled(&recurrence_loop::RULE)
+    {
+        recurrence_loop::check(checker, f);
     }
     if let Stmt::FunctionDef(func) = stmt
         && checker.is_rule_enabled(&array_default_argument::RULE)
@@ -732,4 +743,8 @@ fn range_call<'a>(checker: &Checker<'_>, f: &'a ruff_python_ast::StmtFor) -> Opt
         .semantic()
         .match_builtin_expr(&iter.func, "range")
         .then_some(iter)
+}
+
+fn previous_index(checker: &Checker<'_>, expr: &Expr, index: &Expr) -> bool {
+    matches!(expr,Expr::BinOp(op) if op.op==ruff_python_ast::Operator::Sub && same(&op.left,index) && checker.slice(&*op.right)=="1")
 }
