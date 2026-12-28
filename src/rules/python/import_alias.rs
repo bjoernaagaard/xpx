@@ -285,6 +285,7 @@ mod tests {
         let stub_src = "from pkg import Alpha as Alpha, Beta as b\n";
         let stub_diags = run(stub_src, "pkg.pyi");
         assert_eq!(stub_diags.len(), 1);
+        assert_eq!(&stub_src[stub_diags[0].range], "Beta as b");
 
         // Dotted multi-alias imports are not rename-eligible and withhold fixes.
         let dotted_src = "import foo.bar as a, baz.qux as b\n";

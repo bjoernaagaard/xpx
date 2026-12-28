@@ -165,6 +165,8 @@ pub fn ensure_from_import(checker: &Checker<'_>, module: &str, member: &str) -> 
 pub enum ImportTarget<'a> {
     /// Resolve an existing binding for `alias` or `module`, or insert `import <module> as <alias>`.
     Module { module: &'a str, alias: &'a str },
+    /// Resolve an existing binding for `alias` only, or insert `import <module> as <alias>`.
+    ModuleAlias { module: &'a str, alias: &'a str },
     /// Resolve an existing binding for `member` from `module`, or insert `from <module> import <member>`.
     Member { module: &'a str, member: &'a str },
     /// Resolve an existing `member` or qualified `module` alias, or insert `import <module> as <alias>`.
@@ -222,6 +224,17 @@ pub fn resolve_or_import<'a>(
                 && is_valid_import_binding(checker, module, offset, exec_scope, matches_module)
             {
                 return Some((Cow::Borrowed(module), None));
+            }
+            let edit = insert_if_safe(checker, alias, offset, exec_scope, || {
+                ensure_import(checker, module, Some(alias))
+            })?;
+            Some((Cow::Borrowed(alias), Some(edit)))
+        }
+        ImportTarget::ModuleAlias { module, alias } => {
+            if is_valid_import_binding(checker, alias, offset, exec_scope, |segs| {
+                segs.iter().copied().eq(module.split('.'))
+            }) {
+                return Some((Cow::Borrowed(alias), None));
             }
             let edit = insert_if_safe(checker, alias, offset, exec_scope, || {
                 ensure_import(checker, module, Some(alias))
@@ -735,13 +748,32 @@ def f():
         // Immediately-invoked lambdas before a later import in the enclosing scope must withhold
         // fixes that would read the later binding before it executes.
         let lambda_later_import = "\
-from sklearn.linear_model import LogisticRegression
-model = (lambda np: LogisticRegression(penalty=None))(None)
-import numpy
+import scipy
+result = (lambda: scipy.array([1]))()
+import numpy as np
 ";
-        let diags_lambda = check_single_rule(lambda_later_import, "sklearn/deprecated-in-sklearn");
+        let diags_lambda = check_single_rule(lambda_later_import, "scipy/removed-in-scipy");
         assert_eq!(diags_lambda.len(), 1);
         assert!(diags_lambda[0].fix.is_none());
+
+        // `sklearn::no_penalty` stays `np`-only (via `ModuleAlias`), so a bare later `import numpy`
+        // does not divert a function called before it to `C=numpy.inf`.
+        let fn_before_bare_numpy = "\
+from sklearn.linear_model import LogisticRegression
+
+def build():
+    return LogisticRegression(penalty=None)
+
+model = build()
+import numpy
+";
+        let diags_bare = check_single_rule(fn_before_bare_numpy, "sklearn/deprecated-in-sklearn");
+        assert_eq!(diags_bare.len(), 1);
+        let (fixed_bare, applied_bare) =
+            crate::diagnostic::apply_fixes(fn_before_bare_numpy, &diags_bare, true);
+        assert_eq!(applied_bare, 1);
+        assert!(fixed_bare.contains("import numpy as np"), "{fixed_bare}");
+        assert!(fixed_bare.contains("C=np.inf"), "{fixed_bare}");
     }
 
     #[test]

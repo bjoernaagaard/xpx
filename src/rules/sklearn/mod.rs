@@ -686,16 +686,16 @@ fn compatibility(checker: &Checker<'_>, exceptions: &[&str], bare: bool) -> bool
 }
 
 fn no_penalty(checker: &Checker<'_>, kw: &Keyword) -> Option<Fix> {
-    let (np, import) = resolve_or_import(
+    let (_, import) = resolve_or_import(
         checker,
-        ImportTarget::Module {
+        ImportTarget::ModuleAlias {
             module: "numpy",
             alias: "np",
         },
         kw.start(),
     )?;
     Some(Fix::unsafe_edits(
-        Edit::range_replacement(format!("C={np}.inf"), kw.range()),
+        Edit::range_replacement("C=np.inf".into(), kw.range()),
         import,
     ))
 }
