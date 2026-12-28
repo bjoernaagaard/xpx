@@ -1,4 +1,5 @@
 pub mod deprecated_suggest_api;
+pub mod direction_and_directions;
 pub mod log_distribution_nonpositive_low;
 pub mod log_with_step;
 pub mod unseeded_sampler;
@@ -12,6 +13,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &direction_and_directions::RULE,
     &deprecated_suggest_api::RULE,
     &log_distribution_nonpositive_low::RULE,
     &log_with_step::RULE,
@@ -43,18 +45,21 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
     }
 
-    if let Some(member) = optuna_member(checker, &call.func)
-        && matches!(
-            member,
-            "TPESampler"
-                | "RandomSampler"
-                | "CmaEsSampler"
-                | "GPSampler"
-                | "QMCSampler"
-                | "NSGAIISampler"
-                | "NSGAIIISampler"
-        )
-    {
+    let Some(member) = optuna_member(checker, &call.func) else {
+        return;
+    };
+    if member == "create_study" && checker.is_rule_enabled(&direction_and_directions::RULE) {
+        direction_and_directions::check(checker, call);
+    } else if matches!(
+        member,
+        "TPESampler"
+            | "RandomSampler"
+            | "CmaEsSampler"
+            | "GPSampler"
+            | "QMCSampler"
+            | "NSGAIISampler"
+            | "NSGAIIISampler"
+    ) {
         unseeded_sampler::check(checker, call, member);
     }
 }
