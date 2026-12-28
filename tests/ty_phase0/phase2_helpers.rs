@@ -533,6 +533,10 @@ def case(any_: Any, unknown, bare: np.ndarray, anydtype: NDArray[Any], ints: NDA
         ("", "np.array([1.0, [2.0]])"),
         ("", "np.array([unknown, 1.0])"),
         ("", "np.array([1.0], ndmin=2)"),
+        (
+            "a = np.array([3], dtype=np.uint64)\nb = np.array([1], dtype=np.int64)",
+            "a - b",
+        ),
         ("", "np.ones(3, like=other)"),
         ("a = np.ones(3)", "np.sum(a, axis=0)"),
         ("a = np.ones(3)", "np.exp(a, out=a)"),

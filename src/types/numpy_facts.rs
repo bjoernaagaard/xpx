@@ -806,9 +806,10 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
             "float" | "float16" | "float32" | "float64" | "half" | "single" | "double"
             | "longdouble" => ArrayDtype::RealFloat,
             "int" | "int8" | "int16" | "int32" | "int64" | "intp" | "uint8" | "uint16"
-            | "uint32" | "uint64" => ArrayDtype::Int,
+            | "uint32" => ArrayDtype::Int,
             "bool" | "bool_" => ArrayDtype::Bool,
             "complex" | "complex64" | "complex128" => ArrayDtype::Complex,
+            // This includes `uint64`, which becomes `float64` when combined with a signed array.
             _ => ArrayDtype::Unknown,
         }
     }
