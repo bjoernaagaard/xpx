@@ -6681,3 +6681,55 @@ fn tuple_slice_on_levels() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn tz_localize_without_dst() {
+    let rule = "tz-localize-without-dst";
+    for (before, after) in [
+        (
+            r#"local = df["time"].dt.tz_localize("Europe/Copenhagen")"#,
+            r#"local = df["time"].dt.tz_localize("Europe/Copenhagen", ambiguous="infer", nonexistent="shift_forward")"#,
+        ),
+        (
+            r#"ts.tz_localize("Europe/Copenhagen", ambiguous="NaT")"#,
+            r#"ts.tz_localize("Europe/Copenhagen", ambiguous="NaT", nonexistent="shift_forward")"#,
+        ),
+        (
+            r#"ts.tz_localize(tz="US/Eastern", nonexistent="NaT")"#,
+            r#"ts.tz_localize(tz="US/Eastern", nonexistent="NaT", ambiguous="infer")"#,
+        ),
+        (
+            r#"ts.tz_localize(f"Europe/{city}")"#,
+            r#"ts.tz_localize(f"Europe/{city}", ambiguous="infer", nonexistent="shift_forward")"#,
+        ),
+    ] {
+        assert_fix(
+            rule,
+            before,
+            after,
+            "tz_localize raises for a time that repeats",
+        );
+    }
+    for line in [
+        r#"s.dt.tz_localize("Europe/Copenhagen", "infer")"#,
+        r#"s.dt.tz_localize("Europe/Copenhagen", **options)"#,
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"s.dt.tz_localize("UTC")"#,
+        r#"s.dt.tz_localize("gmt")"#,
+        r#"s.dt.tz_localize("Z")"#,
+        r#"s.dt.tz_localize("Etc/GMT-1")"#,
+        r#"s.dt.tz_localize("+01:00")"#,
+        r#"s.dt.tz_localize("-0530")"#,
+        "s.dt.tz_localize(None)",
+        "s.dt.tz_localize(zone)",
+        r#"s.dt.tz_localize("Europe/Copenhagen", "infer", "NaT")"#,
+        r#"s.dt.tz_localize("Europe/Copenhagen", ambiguous="NaT", nonexistent="NaT")"#,
+        r#"pd.Timestamp("2024-01-01").tz_localize("Europe/Copenhagen")"#,
+        r#"pd.date_range(start(a(1)), periods=4).tz_localize("Europe/Copenhagen")"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}

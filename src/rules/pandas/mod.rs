@@ -118,6 +118,7 @@ pub mod to_csv_append_header;
 pub mod to_csv_index;
 pub mod to_datetime_then_localize;
 pub mod tuple_slice_on_levels;
+pub mod tz_localize_without_dst;
 
 use std::path::{Component, Path};
 
@@ -265,6 +266,7 @@ pub const RULES: &[&RuleMeta] = &[
     &to_csv_index::RULE,
     &to_datetime_then_localize::RULE,
     &tuple_slice_on_levels::RULE,
+    &tz_localize_without_dst::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -542,6 +544,7 @@ fn check_date_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: 
             convert_then_drop_zone::check(checker, call);
             date_range_then_localize::check(checker, call);
             to_datetime_then_localize::check(checker, call);
+            tz_localize_without_dst::check(checker, call);
         }
         "strftime" => {
             strftime_date_part::check(checker, call);
