@@ -116,3 +116,29 @@ TimeSeriesImputer(method='constant', value=None)
         &fixed,
     );
 }
+
+#[test]
+fn kmeans_metric_params_mismatch() {
+    let source = r#"from tslearn.clustering import TimeSeriesKMeans
+km = TimeSeriesKMeans(n_clusters=3, metric="dtw", metric_params={"gamma": 0.5}, random_state=0)
+TimeSeriesKMeans(metric_params=params, metric="euclidean")
+TimeSeriesKMeans(1,2,3,4, metric_params={})
+TimeSeriesKMeans(1,2,3,4,"dtw", metric_params={})
+TimeSeriesKMeans(metric_params=None)
+TimeSeriesKMeans(metric_params=params, **kw)
+TimeSeriesKMeans(metric="dtw", metric_params={"other": {"gamma": 1}})
+"#;
+    let fixed = source
+        .replace(
+            "n_clusters=3, metric=\"dtw\"",
+            "n_clusters=3, metric=\"softdtw\"",
+        )
+        .replace("metric_params=params, metric=", "metric=")
+        .replace("3,4, metric_params={}", "3,4");
+    check(
+        "tslearn/kmeans-metric-params-mismatch",
+        source,
+        &[2, 3, 4],
+        &fixed,
+    );
+}

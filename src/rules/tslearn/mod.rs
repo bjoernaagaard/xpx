@@ -2,6 +2,7 @@ pub mod dbscan_unnormalized_softdtw;
 pub mod dtw_conflicting_constraints;
 pub mod dtw_mismatched_constraint;
 pub mod imputer_constant_missing_value;
+pub mod kmeans_metric_params_mismatch;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -13,6 +14,7 @@ pub const RULES: &[&RuleMeta] = &[
     &dtw_conflicting_constraints::RULE,
     &dtw_mismatched_constraint::RULE,
     &imputer_constant_missing_value::RULE,
+    &kmeans_metric_params_mismatch::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -31,6 +33,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     };
     match name {
+        "TimeSeriesKMeans" => kmeans_metric_params_mismatch::check(checker, call),
         "TimeSeriesImputer" => imputer_constant_missing_value::check(checker, call),
         "TimeSeriesDBSCAN" => dbscan_unnormalized_softdtw::check(checker, call),
         "dtw"
