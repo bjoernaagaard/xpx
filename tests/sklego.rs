@@ -189,3 +189,25 @@ other.n_columns_";
     let mlp = "from sklego.linear_model import DeadZoneRegressor\nfrom sklearn.neural_network import MLPRegressor\nmodel.coefs_";
     assert_eq!(marked(rule, mlp), [""; 0]);
 }
+
+#[test]
+fn dict_mapper_not_int() {
+    let rule = "dict-mapper-not-int";
+    let source = r#"from sklego.preprocessing import DictMapper
+mapper = DictMapper({"low": 0.5, "high": 1.7}, default=-1)
+DictMapper(mapper={"a": "x"}, default=0)
+DictMapper({"a": 1}, float("nan"))
+DictMapper({"a": " -12 "}, default=0)
+DictMapper({"a": 1.0}, default=0)
+"#;
+    assert_eq!(marked(rule, source).len(), 3);
+    let after = fixed(rule, source);
+    assert_eq!(
+        after
+            .matches("from sklearn.preprocessing import FunctionTransformer")
+            .count(),
+        1
+    );
+    assert!(after.contains(r#"mapping={"low": 0.5, "high": 1.7}, default=-1"#));
+    assert_eq!(marked(rule, &after), [""; 0]);
+}

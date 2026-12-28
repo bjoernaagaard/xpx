@@ -5,9 +5,11 @@ pub mod debug_pipeline_default_log;
 pub mod decay_on_shuffled_rows;
 pub mod decay_without_sample_weight;
 pub mod deprecated_in_sklego;
+pub mod dict_mapper_not_int;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::{Arguments, token::TokenKind};
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_semantic::Imported;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -21,6 +23,7 @@ pub const RULES: &[&RuleMeta] = &[
     &decay_on_shuffled_rows::RULE,
     &decay_without_sample_weight::RULE,
     &deprecated_in_sklego::RULE,
+    &dict_mapper_not_int::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -79,6 +82,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "DecayEstimator" if checker.is_rule_enabled(&decay_without_sample_weight::RULE) => {
             decay_without_sample_weight::check(checker, call);
         }
+        "DictMapper" if checker.is_rule_enabled(&dict_mapper_not_int::RULE) => {
+            dict_mapper_not_int::check(checker, call);
+        }
         _ => {}
     }
 }
@@ -130,4 +136,19 @@ fn is_pipeline(name: &str) -> bool {
         name,
         "make_pipeline" | "make_debug_pipeline" | "Pipeline" | "DebugPipeline"
     )
+}
+
+// A conflicting binding makes it unsafe to introduce a bare name.
+fn needs_import(checker: &Checker<'_>, module: &str, name: &str) -> Option<bool> {
+    let semantic = checker.semantic();
+    let Some(id) = semantic.lookup_symbol(name).binding_id() else {
+        return Some(true);
+    };
+    let binding = semantic.binding(id);
+    let import = binding.as_any_import()?;
+    let (member, path) = import.qualified_name().segments().split_last()?;
+    (*member == name
+        && path.iter().copied().eq(module.split('.'))
+        && semantic.scopes[binding.scope].get_all(name).count() == 1)
+        .then_some(false)
 }
