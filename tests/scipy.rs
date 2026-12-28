@@ -1938,3 +1938,19 @@ fn constant_sample_ignores_test_files() {
         1
     );
 }
+
+#[test]
+fn scipy_rewrites_keep_adjacent_keywords_separate() {
+    scipy_rewrite(
+        "special-complement",
+        "from scipy import special",
+        "def f(x): return(1 - special.erf(x)) * scale",
+        "def f(x): return special.erfc(x) * scale",
+    );
+    scipy_rewrite(
+        "stats-in-column-loop",
+        "from scipy import stats",
+        "def f(X, y): return[stats.pearsonr(X[:, j], y).statistic for j in range(X.shape[1])]",
+        "def f(X, y): return list(stats.pearsonr(X, y[:, None], axis=0).statistic)",
+    );
+}

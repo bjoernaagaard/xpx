@@ -1,6 +1,6 @@
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use ruff_diagnostics::{Edit, Fix};
+use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall, ExprName, ExprSubscript, Stmt, helpers::any_over_expr};
 use ruff_python_semantic::BindingKind;
 use ruff_text_size::Ranged;
@@ -182,10 +182,11 @@ fn batch<'a>(checker: &Checker<'a>, call: &'a ExprCall, member: &str) -> Option<
             if field != "statistic" || y == target {
                 return None;
             }
-            return Some(super::replace_expression(
+            return Some(Fix::unsafe_edit(super::call_edit(
+                checker,
                 comp.range(),
                 format!("{x}[{cols}].corrwith({y}, method=\"{method}\")"),
-            ));
+            )));
         }
         let other = right.as_subscript_expr()?;
         let y = &other.value.as_name_expr()?.id;
@@ -202,7 +203,7 @@ fn batch<'a>(checker: &Checker<'a>, call: &'a ExprCall, member: &str) -> Option<
             "{pd}.Series({func}({x}[{cols}], {y}[{cols}], axis=0, nan_policy=\"omit\").{field}, index={cols})"
         );
         return Some(Fix::unsafe_edits(
-            Edit::range_replacement(replacement, comp.range()),
+            super::call_edit(checker, comp.range(), replacement),
             import,
         ));
     }
@@ -224,8 +225,9 @@ fn batch<'a>(checker: &Checker<'a>, call: &'a ExprCall, member: &str) -> Option<
     {
         return None;
     }
-    Some(super::replace_expression(
+    Some(Fix::unsafe_edit(super::call_edit(
+        checker,
         comp.range(),
         format!("list({func}({x}, {y}[:, None], axis=0).{field})"),
-    ))
+    )))
 }

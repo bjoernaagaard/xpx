@@ -608,15 +608,37 @@ fn array_comprehension<'a>(
     .then_some((array, &attr.value, &generator.iter))
 }
 
-// Removing a surrounding call or comprehension can remove the parentheses
-// that allowed implicit line continuation in the original expression.
-fn replace_expression(
+// A keyword can touch an opening delimiter, as in return[...]. A new
+// function name in its place needs a token boundary.
+fn call_edit(
+    checker: &Checker<'_>,
     range: ruff_text_size::TextRange,
     mut replacement: String,
+) -> Edit {
+    if checker
+        .tokens()
+        .before(range.start())
+        .last()
+        .is_some_and(|t| t.end() == range.start() && t.kind().is_keyword())
+    {
+        replacement.insert(0, ' ');
+    }
+    expression_edit(range, replacement)
+}
+
+fn replace_expression(
+    range: ruff_text_size::TextRange,
+    replacement: String,
 ) -> ruff_diagnostics::Fix {
+    ruff_diagnostics::Fix::unsafe_edit(expression_edit(range, replacement))
+}
+
+// Removing a surrounding call or comprehension can remove the parentheses
+// that allowed implicit line continuation in the original expression.
+fn expression_edit(range: ruff_text_size::TextRange, mut replacement: String) -> Edit {
     if replacement.contains(['\n', '\r']) {
         replacement.insert(0, '(');
         replacement.push(')');
     }
-    ruff_diagnostics::Fix::unsafe_edit(Edit::range_replacement(replacement, range))
+    Edit::range_replacement(replacement, range)
 }

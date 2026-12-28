@@ -150,7 +150,7 @@ fn factor_once(
         return None;
     }
     let setup = Edit::insertion(format!("{lu} = {factor}{newline}{indent}"), anchor.start());
-    let replacement = Edit::range_replacement(solve, call.range());
+    let replacement = super::call_edit(checker, call.range(), solve);
     Some(Fix::unsafe_edits(
         setup,
         [replacement].into_iter().chain(import),

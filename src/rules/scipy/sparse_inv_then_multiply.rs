@@ -1,5 +1,6 @@
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall, Operator, token::parenthesized_range};
 use ruff_text_size::Ranged;
 
@@ -52,8 +53,13 @@ pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
     let fix = if comment {
         None
     } else {
-        super::existing_replacement(checker, inv, "scipy.sparse.linalg", "spsolve")
-            .map(|solve| super::replace_expression(expr.range(), format!("{solve}({a}, {b})")))
+        super::existing_replacement(checker, inv, "scipy.sparse.linalg", "spsolve").map(|solve| {
+            Fix::unsafe_edit(super::call_edit(
+                checker,
+                expr.range(),
+                format!("{solve}({a}, {b})"),
+            ))
+        })
     };
     checker.report_full(
         &RULE, RULE.severity, expr.range(),

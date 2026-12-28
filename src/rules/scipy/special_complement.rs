@@ -1,5 +1,6 @@
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprBinOp, ExprCall, Number, Operator, token::parenthesized_range};
 use ruff_text_size::Ranged;
 
@@ -62,7 +63,7 @@ pub fn check(checker: &mut Checker<'_>, bin: &ExprBinOp) {
         {
             range = group;
         }
-        super::replace_expression(range, format!("{func}{args}"))
+        Fix::unsafe_edit(super::call_edit(checker, range, format!("{func}{args}")))
     });
     let op = bin.op.as_str();
     checker.report_full(
