@@ -1709,3 +1709,44 @@ def other(x):
     assert!(hits.iter().all(|d| d.fix.is_none()));
     assert_eq!(&source[hits[0].range], "x -= x.mean(axis=1, keepdims=True)");
 }
+
+#[test]
+fn solve_in_loop_reuses_sparse_and_dense_factors() {
+    scipy_rewrite(
+        "solve-in-loop",
+        "from scipy.sparse.linalg import spsolve, splu",
+        "xs = [spsolve(A, b) for b in sides]",
+        "lu = splu(A.tocsc())\nxs = [lu.solve(b) for b in sides]",
+    );
+    scipy_rewrite(
+        "solve-in-loop",
+        "import scipy.linalg as la",
+        "def f(A):\n    for b in sides:\n        yield la.solve(A, b)",
+        "def f(A):\n    lu = la.lu_factor(A)\n    for b in sides:\n        yield la.lu_solve(lu, b)",
+    );
+    let source = "from scipy.sparse.linalg import spsolve\nxs = [spsolve(A, b) for b in sides]";
+    let (fixed, count) = apply_fixes(source, &scipy_rule("solve-in-loop", source), true);
+    assert_eq!(count, 1);
+    assert!(fixed.contains("import spsolve, splu\nlu = splu(A.tocsc())"));
+}
+
+#[test]
+fn solve_in_loop_rejects_changing_matrices() {
+    let source = "
+from scipy import linalg
+from scipy.linalg import solve
+for i in indices:
+    A[i] = i
+    linalg.solve(A,b)
+    linalg.solve(B,b)
+    B += C
+[linalg.solve(A,b) for A,b in pairs]
+[solve(A,b) for b in sides]
+[linalg.solve(self.A,b) for b in sides]
+while ready:
+    linalg.solve(A,b,assume_a='pos')
+";
+    let hits = scipy_rule("solve-in-loop", source);
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().all(|d| d.fix.is_none()));
+}

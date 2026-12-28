@@ -29,6 +29,7 @@ mod removed_keyword;
 mod removed_members;
 mod rng_keyword;
 mod row_wise_spearman;
+mod solve_in_loop;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
@@ -69,6 +70,7 @@ pub const RULES: &[&RuleMeta] = &[
     &removed_keyword::RULE,
     &rng_keyword::RULE,
     &row_wise_spearman::RULE,
+    &solve_in_loop::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -416,6 +418,9 @@ fn check_scipy_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if checker.is_rule_enabled(&rng_keyword::RULE) {
         rng_keyword::check(checker, call, path);
+    }
+    if checker.in_loop() && checker.is_rule_enabled(&solve_in_loop::RULE) {
+        solve_in_loop::check(checker, call, path);
     }
     let [module, member] = path else { return };
     if checker.is_rule_enabled(&deprecated_argument::RULE) {
