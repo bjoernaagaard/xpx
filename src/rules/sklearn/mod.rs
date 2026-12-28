@@ -15,6 +15,7 @@ mod manual_accuracy;
 mod manual_bootstrap_loop;
 mod manual_cv_loop;
 mod manual_importance_loop;
+mod manual_precision;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -39,6 +40,7 @@ pub const RULES: &[&RuleMeta] = &[
     &manual_bootstrap_loop::RULE,
     &manual_cv_loop::RULE,
     &manual_importance_loop::RULE,
+    &manual_precision::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -95,6 +97,13 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if checker.is_rule_enabled(&manual_precision::RULE)
+        && let Expr::BinOp(ratio) = expr
+        && ratio.op == ruff_python_ast::Operator::Div
+    {
+        manual_precision::check(checker, ratio);
+    }
+
     if checker.is_rule_enabled(&graphical_lasso_loop::RULE)
         && checker.in_loop()
         && let Expr::Subscript(sub) = expr

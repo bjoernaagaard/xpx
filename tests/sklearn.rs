@@ -575,3 +575,23 @@ for col in features:
     assert_eq!(&hits[..2], ["rng.shuffle(X[:, j])", "X[:, 0] = v"]);
     assert_eq!(fixed("manual-importance-loop", source), source);
 }
+
+#[test]
+fn precision_requires_matching_class_labels() {
+    let source = "
+import sklearn
+import numpy as np
+n1 = np.count_nonzero(y_pred == 1)
+q1 = np.count_nonzero((y_true == 1) & (y_pred == 1)) / n1
+q2 = np.sum((yt == k) & (yp == k)) / n
+q3 = np.sum((yt == 0) & (yp == 1)) / n
+q4 = np.sum((yt == k) | (yp == k)) / n
+";
+    assert_eq!(
+        marked("manual-precision", source),
+        [
+            "np.count_nonzero((y_true == 1) & (y_pred == 1)) / n1",
+            "np.sum((yt == k) & (yp == k)) / n"
+        ]
+    );
+}
