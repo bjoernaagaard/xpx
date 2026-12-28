@@ -1362,3 +1362,24 @@ fn log_distribution_methods_use_separate_measured_lists() {
     );
     assert!(scipy_rule("log-of-dist-method", &skipped).is_empty());
 }
+
+#[test]
+fn log_scipy_det_accepts_both_absolute_value_forms() {
+    let imports = "import numpy as np\nfrom scipy import linalg\nfrom scipy.linalg import det";
+    for before in [
+        "logdet = np.log(linalg.det(cov))",
+        "logdet = np.log(abs(det(cov)))",
+        "logdet = np.log(np.abs(det(cov)))",
+    ] {
+        scipy_rewrite(
+            "log-of-scipy-det",
+            imports,
+            before,
+            "logdet = np.linalg.slogdet(cov)[1]",
+        );
+    }
+    let skipped = format!(
+        "{imports}\nnp.log(np.linalg.det(cov))\nnp.log(det(cov, check_finite=False))\ndef local(abs): return np.log(abs(det(cov)))"
+    );
+    assert!(scipy_rule("log-of-scipy-det", &skipped).is_empty());
+}

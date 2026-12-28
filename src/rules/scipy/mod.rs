@@ -14,6 +14,7 @@ mod legacy_odeint;
 mod legacy_optimize;
 mod legacy_signal;
 mod log_of_dist_method;
+mod log_of_scipy_det;
 mod numpy_reexports;
 mod private_modules;
 mod removed_in_scipy;
@@ -47,6 +48,7 @@ pub const RULES: &[&RuleMeta] = &[
     &legacy_optimize::RULE,
     &legacy_signal::RULE,
     &log_of_dist_method::RULE,
+    &log_of_scipy_det::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
 ];
@@ -99,9 +101,13 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         && call.arguments.keywords.is_empty()
         && let [Expr::Call(inner)] = &*call.arguments.args
         && module_member(checker, &call.func, "numpy", "log")
-        && checker.is_rule_enabled(&log_of_dist_method::RULE)
     {
-        log_of_dist_method::check(checker, call, inner);
+        if checker.is_rule_enabled(&log_of_scipy_det::RULE) {
+            log_of_scipy_det::check(checker, call, inner, &attr.value);
+        }
+        if checker.is_rule_enabled(&log_of_dist_method::RULE) {
+            log_of_dist_method::check(checker, call, inner);
+        }
     }
     if matches!(&*call.func, Expr::Attribute(attr) if attr.attr.as_str() == "permuted")
         && checker.is_rule_enabled(&hand_rolled_permutation_test::RULE)
