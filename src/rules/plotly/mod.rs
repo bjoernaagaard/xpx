@@ -6,8 +6,10 @@ mod mercator_choropleth;
 mod pandas_backend;
 mod pattern_fill;
 mod polar_bar_area;
+mod redundant_color;
 
 use ruff_diagnostics::Edit;
+use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::name::QualifiedName;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
@@ -24,6 +26,7 @@ pub const RULES: &[&RuleMeta] = &[
     &mercator_choropleth::RULE,
     &pattern_fill::RULE,
     &polar_bar_area::RULE,
+    &redundant_color::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -39,6 +42,7 @@ const CALL_CHECKS: &[(&RuleMeta, CallCheck)] = &[
     (&mercator_choropleth::RULE, mercator_choropleth::check),
     (&pattern_fill::RULE, pattern_fill::check),
     (&polar_bar_area::RULE, polar_bar_area::check),
+    (&redundant_color::RULE, redundant_color::check),
 ];
 
 #[inline]
@@ -179,4 +183,8 @@ fn last_name(callee: &Expr) -> Option<&str> {
         Expr::Attribute(attr) => Some(attr.attr.as_str()),
         _ => None,
     }
+}
+
+fn same(left: &Expr, right: &Expr) -> bool {
+    ComparableExpr::from(left) == ComparableExpr::from(right)
 }

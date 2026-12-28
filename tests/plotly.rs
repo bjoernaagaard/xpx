@@ -496,3 +496,56 @@ fn polar_bar_area() {
     );
     assert_clean(RULE, &["px.scatter_polar(wind)", "go.Scatterpolar(r=r)"]);
 }
+
+#[test]
+fn redundant_color() {
+    const RULE: &str = "redundant-color";
+    assert_fixes(
+        RULE,
+        &[
+            (
+                "fig = px.bar(df, x=\"day\", y=\"tip\", color=\"day\")",
+                "fig = px.bar(df, x=\"day\", y=\"tip\")",
+            ),
+            (
+                "px.bar(\n    df,  # tips\n    x='day',\n    color='tip',\n    y=\"tip\",\n)",
+                "px.bar(\n    df,  # tips\n    x='day',\n    y=\"tip\",\n)",
+            ),
+            (
+                "go.Bar(x=names, y=df['sales'], marker_color=df[\"sales\"])",
+                "go.Bar(x=names, y=df['sales'])",
+            ),
+        ],
+    );
+    assert!(
+        message(RULE, "px.bar(df, x='a', y='b', color='b')")
+            .starts_with("color='b' repeats the column that y already shows")
+    );
+    let text = message(RULE, "go.Bar(x=n, y=v, marker={'color': v})");
+    assert!(
+        text.starts_with(
+            "The marker color v repeats the values or categories used for coordinate y."
+        ),
+        "{text}"
+    );
+    assert_unfixed(
+        RULE,
+        &[
+            "go.Bar(x=n, y=v, marker=dict(color=v))",
+            "go.Bar(x=['red'], y=v, marker={'color': ['red']})",
+            "go.Bar(\n    x=n,  # names\n    y=v,\n    marker_color=v,\n)",
+        ],
+    );
+    assert_clean(
+        RULE,
+        &[
+            "px.bar(df, x='day', y='tip', color='shop')",
+            "px.bar(df, x=column, color=column)",
+            "px.pie(df, x='day', color='day')",
+            "go.Bar(x='red', y=v, marker_color='red')",
+            "go.Bar(x=1, y=v, marker_color=1)",
+            "go.Bar(x=n, y=v, marker_color=v, **options)",
+            "go.Scatter(x=n, y=v, marker_color=v)",
+        ],
+    );
+}
