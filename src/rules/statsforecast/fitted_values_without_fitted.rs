@@ -60,7 +60,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &ExprCall, receiver: &'a Expr)
 fn is_statsforecast(checker: &Checker<'_>, rhs: &Expr) -> bool {
     let Expr::Call(ctor) = rhs else { return false };
     checker.resolves_unambiguously_to_module(&ctor.func, "statsforecast")
-        && !crate::rules::cvxpy::conditional_class_binding(checker, &ctor.func)
+        && !crate::rules::cvxpy::ambiguous_class_binding(checker, &ctor.func)
         && checker
             .semantic()
             .resolve_qualified_name(&ctor.func)

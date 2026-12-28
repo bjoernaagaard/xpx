@@ -21,7 +21,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     };
     if !lists_every_argument(&call.arguments)
-        || crate::rules::cvxpy::conditional_class_binding(checker, &call.func)
+        || crate::rules::cvxpy::ambiguous_class_binding(checker, &call.func)
         || any_arg(call, |e| scaler(checker, e))
     {
         return;
@@ -98,7 +98,7 @@ fn explicit_step(expr: &Expr) -> bool {
 fn sensitive(checker: &Checker<'_>, expr: &Expr) -> bool {
     let Expr::Call(call) = expr else { return false };
     checker.resolves_unambiguously_to_module(&call.func, "sklearn")
-        && !crate::rules::cvxpy::conditional_class_binding(checker, &call.func)
+        && !crate::rules::cvxpy::ambiguous_class_binding(checker, &call.func)
         && checker
             .semantic()
             .resolve_qualified_name(&call.func)

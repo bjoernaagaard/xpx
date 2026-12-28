@@ -18,7 +18,7 @@ pub static RULE: RuleMeta = RuleMeta {
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall, limit: &Keyword) {
     if limit.value.is_none_literal_expr()
         || !is_quantile(checker, call)
-        || crate::rules::cvxpy::conditional_class_binding(checker, &call.func)
+        || crate::rules::cvxpy::ambiguous_class_binding(checker, &call.func)
         || legacy_branch(checker, call, &["3.3", "3.3.0"])
     {
         return;

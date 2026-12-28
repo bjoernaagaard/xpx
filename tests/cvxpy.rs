@@ -356,6 +356,16 @@ class Known:
     x = lib.Variable((2, 3))
     y = x.flatten()
     z = lib.reshape(x, (3, 2))
+def nested():
+    from cvxpy import reshape
+    class SameStatement:
+        reshape = reshape(x, (3, 2))
+    class Later:
+        y = reshape(x, (3, 2))
+        reshape = None
+    class AnnotationOnly:
+        reshape: object
+        y = reshape(x, (3, 2))
 ";
     let rules = cvxpy_rules("cvxpy/implicit-reshape-order");
     let result = xpx::check_source(source, Path::new("conditional.py"), &rules);

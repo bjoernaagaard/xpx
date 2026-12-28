@@ -21,13 +21,16 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     if args.find_keyword("greater_is_better").is_some()
         || !lists_every_argument(args)
         || member(checker, &call.func, "metrics") != Some("make_scorer")
-        || crate::rules::cvxpy::conditional_class_binding(checker, &call.func)
+        || crate::rules::cvxpy::ambiguous_class_binding(checker, &call.func)
     {
         return;
     }
     let Some(score) = args.find_argument_value("score_func", 0) else {
         return;
     };
+    if crate::rules::cvxpy::ambiguous_class_binding(checker, score) {
+        return;
+    }
     let qualified = checker.semantic().resolve_qualified_name(score);
     let name = qualified
         .as_ref()

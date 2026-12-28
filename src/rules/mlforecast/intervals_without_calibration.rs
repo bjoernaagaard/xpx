@@ -40,7 +40,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
     };
     if method.attr.as_str() != "fit"
         || !is_name(&method.value, &model.id)
-        || crate::rules::cvxpy::conditional_class_binding(checker, receiver)
+        || crate::rules::cvxpy::ambiguous_class_binding(checker, receiver)
         || !lists_every_argument(fit)
         || fit.args.len() > 1
         || fit
@@ -50,7 +50,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
             rhs.end() < stmt.start()
                 && rhs.as_call_expr().is_some_and(|ctor| {
                     mlforecast_callable(checker, &ctor.func) == Some("MLForecast")
-                        && !crate::rules::cvxpy::conditional_class_binding(checker, &ctor.func)
+                        && !crate::rules::cvxpy::ambiguous_class_binding(checker, &ctor.func)
                 })
         })
     {

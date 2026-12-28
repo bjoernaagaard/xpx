@@ -23,7 +23,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
             .find_keyword("refit")
             .is_some_and(|kw| ruff_python_ast::helpers::is_const_false(&kw.value))
         || member(checker, &call.func, "model_selection") != Some("TunedThresholdClassifierCV")
-        || crate::rules::cvxpy::conditional_class_binding(checker, &call.func)
+        || crate::rules::cvxpy::ambiguous_class_binding(checker, &call.func)
     {
         return;
     }
