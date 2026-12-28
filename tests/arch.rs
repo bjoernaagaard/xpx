@@ -224,3 +224,55 @@ fn rescale_needs_a_unit_read_and_no_scale_read() {
     );
     assert_silent(rule, &format!("{model}f = res.forecast()\ns = res.scale\n"));
 }
+
+#[test]
+fn compute_is_inserted_once_after_the_assignment() {
+    let source = "\
+from arch.bootstrap import MCS
+def run(losses):
+    mcs = MCS(losses, size=0.1, seed=0)  # bootstrap
+    kept = mcs.included
+    return kept, mcs.pvalues
+";
+    assert_eq!(
+        fixed("results-before-compute", source),
+        "\
+from arch.bootstrap import MCS
+def run(losses):
+    mcs = MCS(losses, size=0.1, seed=0)  # bootstrap
+    mcs.compute()
+    kept = mcs.included
+    return kept, mcs.pvalues
+"
+    );
+}
+
+#[test]
+fn a_test_that_can_be_computed_elsewhere_is_left_alone() {
+    let rule = "results-before-compute";
+    let source = "\
+import arch.bootstrap
+import pytest
+spa = arch.bootstrap.SPA(b, m)
+spa.pvalues
+";
+    assert_eq!(marked(rule, source), ["spa.pvalues"]);
+    for silent in [
+        "helper(spa)\n",
+        "alias = spa\n",
+        "spa.compute()\n",
+        "del spa\n",
+    ] {
+        assert_silent(rule, &format!("{source}{silent}"));
+    }
+    let expected = source.replace(
+        "spa.pvalues",
+        "with pytest.raises(RuntimeError):\n    spa.pvalues",
+    );
+    assert_silent(rule, &expected);
+    let unrelated = source.replace(
+        "import arch.bootstrap\n",
+        "import arch\nimport other as arch\n",
+    );
+    assert_silent(rule, &unrelated);
+}

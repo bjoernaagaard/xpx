@@ -2,10 +2,13 @@ pub mod fit_output_in_loop;
 pub mod opt_bandwidth_as_bandwidth;
 pub mod reindex_is_default;
 pub mod rescaled_units;
+pub mod results_before_compute;
 pub mod unscaled_returns;
 
 use ruff_diagnostics::Edit;
+use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::token::TokenKind;
+use ruff_python_ast::whitespace::indentation;
 use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 
@@ -17,6 +20,7 @@ pub const RULES: &[&RuleMeta] = &[
     &opt_bandwidth_as_bandwidth::RULE,
     &reindex_is_default::RULE,
     &rescaled_units::RULE,
+    &results_before_compute::RULE,
     &unscaled_returns::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
@@ -32,7 +36,9 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
-pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
+pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
+    results_before_compute::check(checker, attr);
+}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let Some(callee) = callee(checker, call) else {
@@ -64,6 +70,9 @@ const MODEL_CONSTRUCTORS: &[&str] = &[
     "MAMean",
     "ZeroMean",
 ];
+
+/// The multiple comparison tests of `arch.bootstrap`.
+const COMPARISONS: &[&str] = &["SPA", "StepM", "MCS", "RealityCheck"];
 
 /// What a call calls: something imported from `arch`, or a method of an object of any type.
 #[derive(Clone, Copy)]
@@ -117,11 +126,16 @@ pub(crate) fn traces_to_call<'a>(
     }
 }
 
+/// Returns `true` if `expr` is an instance of one of the `arch` classes in `classes`.
+pub(crate) fn is_instance_of<'a>(checker: &Checker<'a>, expr: &'a Expr, classes: &[&str]) -> bool {
+    traces_to_call(checker, expr, &|call| {
+        arch_callable(checker, &call.func).is_some_and(|name| classes.contains(&name))
+    })
+}
+
 /// Returns `true` for a model that `arch_model` or a mean class builds.
 pub(crate) fn is_arch_model<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
-    traces_to_call(checker, expr, &|call| {
-        arch_callable(checker, &call.func).is_some_and(|name| MODEL_CONSTRUCTORS.contains(&name))
-    })
+    is_instance_of(checker, expr, MODEL_CONSTRUCTORS)
 }
 
 /// Returns `true` for the result of `fit` or `fix` on an `arch` model.
@@ -141,6 +155,27 @@ pub(crate) fn fit_receiver(call: &ExprCall) -> Option<&Expr> {
         Expr::Attribute(func) if matches!(func.attr.as_str(), "fit" | "fix") => Some(&func.value),
         _ => None,
     }
+}
+
+/// Returns `true` inside a `with` block that expects an error or a warning.
+pub(crate) fn expected_to_raise(checker: &Checker<'_>) -> bool {
+    let is_expectation = |expr: &Expr| {
+        matches!(
+            last_identifier(expr),
+            Some(
+                "raises"
+                    | "warns"
+                    | "assertRaises"
+                    | "assertRaisesRegex"
+                    | "assertWarns"
+                    | "assertWarnsRegex"
+            )
+        )
+    };
+    checker.semantic().current_statements().any(|stmt| {
+        matches!(stmt, Stmt::With(with)
+            if with.items.iter().any(|item| any_over_expr(&item.context_expr, is_expectation)))
+    })
 }
 
 /// `name` for the expressions `name` and `<object>.name`.
@@ -181,4 +216,17 @@ pub(crate) fn append_keyword(
         _ => ", ",
     };
     Some(Edit::insertion(format!("{separator}{keyword}"), last.end()))
+}
+
+/// The indentation of a statement that starts its own logical line, where a statement fits before it.
+pub(crate) fn own_line_indentation<'a>(checker: &Checker<'a>, stmt: &Stmt) -> Option<&'a str> {
+    let source = checker.source();
+    if checker
+        .indexer()
+        .preceded_by_continuations(stmt.start(), source)
+        .is_some()
+    {
+        return None;
+    }
+    indentation(source, stmt)
 }
