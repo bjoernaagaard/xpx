@@ -36,6 +36,7 @@ pub mod datetime_unit_check;
 pub mod day_frequency_with_time_zone;
 pub mod deprecated_in_pandas_3;
 pub mod divide_by_shift;
+pub mod empty_guard;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{any_over_body, any_over_expr, map_subscript};
@@ -95,6 +96,7 @@ pub const RULES: &[&RuleMeta] = &[
     &day_frequency_with_time_zone::RULE,
     &deprecated_in_pandas_3::RULE,
     &divide_by_shift::RULE,
+    &empty_guard::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
     "pandas/column-loop",
@@ -140,6 +142,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             datetime_unit_check::check(checker, expr);
         }
         Expr::Subscript(subscript) => date_range_slice::check(checker, subscript),
+        Expr::If(conditional) => empty_guard::check(checker, conditional),
         Expr::ListComp(comprehension) => {
             let comprehension = Loop::Comprehension(expr, &comprehension.generators);
             column_loop::check(checker, comprehension);
@@ -577,6 +580,28 @@ pub fn is_mask(expr: &Expr) -> bool {
         ),
         _ => false,
     }
+}
+
+/// `np.nan`, `pd.NA`, `pd.NaT`, `math.nan` or `float("nan")`.
+pub fn is_missing<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
+    if let Expr::Call(call) = expr {
+        return checker.semantic().match_builtin_expr(&call.func, "float")
+            && call.arguments.keywords.is_empty()
+            && matches!(
+                call.arguments.args.as_ref(),
+                [Expr::StringLiteral(text)] if matches!(text.value.to_str(), "nan" | "NaN")
+            );
+    }
+    [
+        ("numpy", &["nan", "NaN", "NAN"][..]),
+        ("pandas", &["NA", "NaT"]),
+        ("math", &["nan"]),
+    ]
+    .iter()
+    .any(|(module, members)| {
+        qualified_in(checker, expr, module)
+            .is_some_and(|name| matches!(name.segments(), [_, member] if members.contains(member)))
+    })
 }
 
 /// Returns `true` for a name that the file shows holds a dict: every binding in the scope that

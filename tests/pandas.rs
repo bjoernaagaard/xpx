@@ -2069,3 +2069,46 @@ fn divide_by_shift() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn empty_guard() {
+    let rule = "empty-guard";
+    let message = "is nan for an empty Series already, with no error and no warning.";
+    for (before, after) in [
+        (
+            r#"share = (capped["upper"] < LOW_PRICE).mean() if len(capped) else float("nan")"#,
+            r#"share = (capped["upper"] < LOW_PRICE).mean()"#,
+        ),
+        (
+            r#"float(df["a"].quantile(0.9)) if len(df) > 0 else np.nan"#,
+            r#"float(df["a"].quantile(0.9))"#,
+        ),
+        (
+            r#"x = 1 + (df["a"].dropna().max() if not df.empty else math.nan)"#,
+            r#"x = 1 + (df["a"].dropna().max())"#,
+        ),
+        (
+            "x = (\n    df[\"a\"]\n    .std()) if df.size else pd.NA",
+            "x = (\n    df[\"a\"]\n    .std())",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    assert_manual(
+        rule,
+        "x = (\n    df[\"a\"].min()  # lowest\n    if len(df)\n    else np.nan\n)",
+    );
+    for line in [
+        r#"df["a"].sum() if len(df) else float("nan")"#,
+        r#"df["a"].mean() if len(df) else 0.0"#,
+        r#"df["a"].mean() if ready else np.nan"#,
+        r#"df["a"].mean() if len(df) > 1 else np.nan"#,
+        r#"df["a"].mean() if df.empty else np.nan"#,
+        r#"np.mean(df["a"]) if len(df) else np.nan"#,
+        r#"df["a"].to_numpy().mean() if len(df) else np.nan"#,
+        "values.mean() if len(values) else np.nan",
+        "def len(x): ...\ndf[\"a\"].mean() if len(df) else np.nan",
+    ] {
+        assert_clean(rule, line);
+    }
+}

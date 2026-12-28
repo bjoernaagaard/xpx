@@ -6,7 +6,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    Rewrite, has_comment, is_column, method_call, module_member, qualified_in, range_in_parent,
+    Rewrite, has_comment, is_column, is_missing, method_call, module_member, range_in_parent,
     value_range,
 };
 
@@ -162,28 +162,6 @@ fn none_in_mask<'a>(
         ),
         Some(Rewrite::from(text)),
     ))
-}
-
-/// `np.nan`, `pd.NA`, `pd.NaT`, `math.nan` or `float("nan")`.
-fn is_missing<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
-    if let Expr::Call(call) = expr {
-        return checker.semantic().match_builtin_expr(&call.func, "float")
-            && call.arguments.keywords.is_empty()
-            && matches!(
-                call.arguments.args.as_ref(),
-                [Expr::StringLiteral(text)] if matches!(text.value.to_str(), "nan" | "NaN")
-            );
-    }
-    [
-        ("numpy", &["nan", "NaN", "NAN"][..]),
-        ("pandas", &["NA", "NaT"]),
-        ("math", &["nan"]),
-    ]
-    .iter()
-    .any(|(module, members)| {
-        qualified_in(checker, expr, module)
-            .is_some_and(|name| matches!(name.segments(), [_, member] if members.contains(member)))
-    })
 }
 
 /// Returns `true` for the result of a `NumPy` call, or a name that holds nothing else.
