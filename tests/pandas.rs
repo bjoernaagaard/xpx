@@ -6621,3 +6621,63 @@ fn to_datetime_then_localize() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn tuple_slice_on_levels() {
+    let rule = "tuple-slice-on-levels";
+    for (before, after, message) in [
+        (
+            r#"rows = df.loc[("a", slice(None), 1), :]"#,
+            r#"rows = df.loc[pd.IndexSlice["a", :, 1], :]"#,
+            r#"Write pd.IndexSlice["a", :, 1] in place of the tuple, which is the same object."#,
+        ),
+        (
+            r#"df.loc[:, ("x", slice(None))] = 0"#,
+            r#"df.loc[:, pd.IndexSlice["x", :]] = 0"#,
+            r#"Write pd.IndexSlice["x", :]"#,
+        ),
+        (
+            "df.loc[(slice(None),)]",
+            "df.loc[pd.IndexSlice[:,]]",
+            "Write pd.IndexSlice[:,]",
+        ),
+        (
+            r#"df.loc[(slice("a", "b"), slice(None), slice(3), slice(1, 9, 2)), :]"#,
+            r#"df.loc[pd.IndexSlice["a":"b", :, :3, 1:9:2], :]"#,
+            r#"Write pd.IndexSlice["a":"b", :, :3, 1:9:2]"#,
+        ),
+        (
+            "df.loc[(\n    \"a\",  # region\n    (slice(None)),\n), :]",
+            "df.loc[pd.IndexSlice[\n    \"a\",  # region\n    :,\n], :]",
+            "pd.IndexSlice writes a selection",
+        ),
+    ] {
+        let source = format!("{IMPORTS}{before}\n");
+        let diagnostics = check(rule, &source);
+        assert_eq!(diagnostics.len(), 1, "{before}");
+        assert!(diagnostics[0].message.contains(message), "{before}");
+        let (fixed, _) = apply_fixes(&source, &diagnostics, false);
+        assert_eq!(fixed, format!("{IMPORTS}{after}\n"));
+        assert!(check(rule, &fixed).is_empty());
+    }
+    for line in [
+        "df.loc[(slice(*bounds), slice(None)), :]",
+        "df.loc[(slice(), 1), :]",
+        "df.loc[(slice(1, 2, 3, 4), 1), :]",
+        "df.loc[(*keys, slice(None)), :]",
+        "df.loc[(slice(\n    \"a\",  # first\n    \"b\"), 1), :]",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"df.loc[("a", "x", 1), :]"#,
+        r#"df.loc["a", slice(None)]"#,
+        r#"df.loc[pd.IndexSlice["a", :, 1], :]"#,
+        r#"df.xs(("a", slice(None)))"#,
+        r#"df[("a", slice(None))]"#,
+        r#"df.loc[[("a", slice(None))], :]"#,
+        "def slice(x):\n    return x\ndf.loc[(\"a\", slice(None)), :]",
+    ] {
+        assert_clean(rule, line);
+    }
+}

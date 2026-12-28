@@ -117,6 +117,7 @@ pub mod timedelta_per_value;
 pub mod to_csv_append_header;
 pub mod to_csv_index;
 pub mod to_datetime_then_localize;
+pub mod tuple_slice_on_levels;
 
 use std::path::{Component, Path};
 
@@ -263,6 +264,7 @@ pub const RULES: &[&RuleMeta] = &[
     &to_csv_append_header::RULE,
     &to_csv_index::RULE,
     &to_datetime_then_localize::RULE,
+    &tuple_slice_on_levels::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -368,6 +370,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             read_then_head::check_subscript(checker, subscript);
             repeat_rows_by_index::check(checker, subscript);
             sort_then_head::check_subscript(checker, subscript);
+            tuple_slice_on_levels::check(checker, subscript);
         }
         Expr::If(conditional) => empty_guard::check(checker, conditional),
         Expr::ListComp(comprehension) => {
