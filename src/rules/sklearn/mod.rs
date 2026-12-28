@@ -38,6 +38,7 @@ mod score_after_predict;
 mod score_on_training_rows;
 mod stateful_function_transformer;
 mod transformed_target_pair;
+mod tsne_exact;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::token::parenthesized_range;
@@ -86,13 +87,14 @@ pub const RULES: &[&RuleMeta] = &[
     &random_state_without_shuffle::RULE,
     &refit_per_n_estimators::RULE,
     &removed_in_sklearn::RULE,
-    &transformed_target_pair::RULE,
-    &stateful_function_transformer::RULE,
-    &score_on_training_rows::RULE,
-    &score_after_predict::RULE,
-    &scaler_fit_before_split::RULE,
-    &scaled_target_without_inverse::RULE,
     &removed_metric_api::RULE,
+    &scaled_target_without_inverse::RULE,
+    &scaler_fit_before_split::RULE,
+    &score_after_predict::RULE,
+    &score_on_training_rows::RULE,
+    &stateful_function_transformer::RULE,
+    &transformed_target_pair::RULE,
+    &tsne_exact::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -222,6 +224,10 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 
     if checker.is_rule_enabled(&transformed_target_pair::RULE) {
         transformed_target_pair::check(checker, call);
+    }
+
+    if checker.is_rule_enabled(&tsne_exact::RULE) {
+        tsne_exact::check(checker, call);
     }
 
     if checker.is_rule_enabled(&deprecated_in_sklearn::RULE) {

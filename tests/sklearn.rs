@@ -1654,3 +1654,21 @@ def shadowed(T):
     assert_eq!(out.matches("T(transformer=scaler)").count(), 2);
     assert_eq!(marked(rule, &out), ["T(func=op)", "T(inverse_func=inv)"]);
 }
+
+#[test]
+fn tsne_exact_only_removes_the_literal_method_on_sklearn() {
+    let source = r#"
+from sklearn.manifold import TSNE as Embed
+embedding = Embed(method="exact", random_state=0).fit_transform(X)
+Embed(method=choice)
+Embed(method='barnes_hut')
+def other(Embed):
+    return Embed(method="exact")
+"#;
+    let rule = "tsne-exact";
+    assert_eq!(
+        marked(rule, source),
+        [r#"Embed(method="exact", random_state=0)"#]
+    );
+    assert!(fixed(rule, source).contains("embedding = Embed(random_state=0).fit_transform(X)"));
+}
