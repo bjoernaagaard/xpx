@@ -128,3 +128,36 @@ H().hashing_trick(X, N=64)
     assert!(fixed.contains(r#"H(cols=["city", "shop"], n_components=1024)"#));
     assert!(check(rule, &fixed).is_empty());
 }
+
+#[test]
+fn handle_options_follow_each_encoder_contract() {
+    let rule = "invalid-handle-option";
+    let source = r#"import category_encoders as ce
+encoder = ce.OneHotEncoder(cols=["city"], handle_unknown="ignore")
+ce.MultiHotEncoder(handle_missing="ignore", handle_unknown="indicator")
+ce.MultiHotEncoder(handle_missing="bad", handle_unknown="ignore")
+ce.RankHotEncoder(handle_missing="ignore", handle_unknown="indicator")
+ce.CountEncoder(handle_missing="other")
+ce.BinaryEncoder(handle_missing="indicator")
+ce.TargetEncoder(handle_unknown=f"{option}")
+ce.HashingEncoder(handle_missing=None, handle_unknown=flag, n_components=4)
+ce.HashingEncoder(handle_unknown=1, handle_missing=2,)
+with pytest.raises(TypeError):
+    ce.HashingEncoder(handle_missing=1)
+with self.assertRaises(ValueError):
+    ce.OrdinalEncoder(handle_unknown="ignore")
+try:
+    ce.WOEEncoder(handle_missing="indicator")
+except ValueError:
+    pass
+"#;
+    let (fixed, count) = apply_fixes(source, &check(rule, source), true);
+    assert_eq!(count, 5);
+    assert!(fixed.contains(r#"ce.OneHotEncoder(cols=["city"], handle_unknown="value")"#));
+    assert!(
+        fixed.contains(r#"ce.MultiHotEncoder(handle_missing="value", handle_unknown="value")"#)
+    );
+    assert!(fixed.contains("ce.HashingEncoder(n_components=4)"));
+    assert!(fixed.contains("ce.HashingEncoder()"));
+    assert!(check(rule, &fixed).is_empty());
+}

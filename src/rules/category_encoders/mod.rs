@@ -3,6 +3,7 @@ mod deprecated_in_category_encoders;
 mod encode_before_split;
 mod encoder_noise_without_seed;
 mod hashing_default_components;
+mod invalid_handle_option;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
     Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt, token::TokenKind,
@@ -13,6 +14,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &invalid_handle_option::RULE,
     &hashing_default_components::RULE,
     &encoder_noise_without_seed::RULE,
     &encode_before_split::RULE,
@@ -52,6 +54,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if name == "HashingEncoder" && checker.is_rule_enabled(&hashing_default_components::RULE) {
         hashing_default_components::check(checker, call);
+    }
+    if checker.is_rule_enabled(&invalid_handle_option::RULE) {
+        invalid_handle_option::check(checker, call, name);
     }
     if checker.is_rule_enabled(&cols_left_to_dtype::RULE) {
         cols_left_to_dtype::check(checker, call, name);
@@ -116,4 +121,19 @@ fn append_keyword(checker: &Checker<'_>, args: &Arguments, keyword: &str) -> Opt
         format!("{prefix}{keyword}"),
         last.end(),
     )))
+}
+
+fn handles_errors(checker: &Checker<'_>) -> bool {
+    checker.semantic().current_statements().any(|stmt| match stmt {
+        Stmt::Try(block) => !block.handlers.is_empty(),
+        Stmt::With(block) => block.items.iter().any(|item| {
+            let Expr::Call(call) = &item.context_expr else {return false};
+            match function_name(&call.func) {
+                Some("assertRaises"|"assertRaisesRegex") => true,
+                Some("raises") => matches!(&*call.func,Expr::Attribute(attr) if matches!(&*attr.value,Expr::Name(n) if n.id=="pytest")),
+                _ => false,
+            }
+        }),
+        _ => false,
+    })
 }
