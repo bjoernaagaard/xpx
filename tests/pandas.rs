@@ -5173,3 +5173,43 @@ fn read_csv_slow_option() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn read_json_lines_engine() {
+    let rule = "read-json-lines-engine";
+    for (before, after) in [
+        (
+            "df = pd.read_json(path, lines=True)",
+            "df = pd.read_json(path, lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "pd.read_json(\n    path,\n    lines=True,  # one record per line\n)",
+            "pd.read_json(\n    path,\n    lines=True, engine=\"pyarrow\",  # one record per line\n)",
+        ),
+    ] {
+        assert_fix(rule, before, after, "Pass engine=\"pyarrow\" to parse");
+    }
+    for line in [
+        "pd.read_json(path, lines=True, **options)",
+        "import json\npd.DataFrame([json.loads(line) for line in f])",
+        "import json\npd.DataFrame(json.loads(line) for line in f)",
+        "import json\npd.DataFrame([json.loads(line) for line in f], columns=names)",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "pd.read_json(path)",
+        "pd.read_json(path, lines=False)",
+        "pd.read_json(path, lines=True, engine=\"ujson\")",
+        "pd.read_json(path, lines=True, chunksize=100)",
+        "pd.read_json(path, lines=True, nrows=100)",
+        "import io\npd.read_json(io.StringIO(text), lines=True)",
+        "import io\nbuffer = io.StringIO(text)\npd.read_json(buffer, lines=True)",
+        "other.read_json(path, lines=True)",
+        "import json\npd.DataFrame([json.loads(line) for line in f if line])",
+        "import json\npd.DataFrame([json.loads(line)[\"a\"] for line in f])",
+        "import json\npd.DataFrame([json.loads(text) for line in f])",
+    ] {
+        assert_clean(rule, line);
+    }
+}

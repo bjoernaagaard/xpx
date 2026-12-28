@@ -89,6 +89,7 @@ pub mod query_string;
 pub mod range_mask;
 pub mod read_csv_converters;
 pub mod read_csv_slow_option;
+pub mod read_json_lines_engine;
 
 use std::path::{Component, Path};
 
@@ -205,6 +206,7 @@ pub const RULES: &[&RuleMeta] = &[
     &range_mask::RULE,
     &read_csv_converters::RULE,
     &read_csv_slow_option::RULE,
+    &read_json_lines_engine::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -381,7 +383,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "select_dtypes" => object_dtype_check::check_call(checker, call),
         "to_pickle" | "to_hdf" => pickle_or_hdf_storage::check(checker, call),
         "to_datetime" | "is_object_dtype" | "read_pickle" | "read_hdf" | "HDFStore"
-        | "read_csv" | "read_table" => check_pandas_function(checker, call),
+        | "read_csv" | "read_table" | "read_json" | "DataFrame" => {
+            check_pandas_function(checker, call);
+        }
         "copy" => {
             copy_after_indexing::check(checker, call);
             copy_in_chain::check(checker, call);
@@ -434,6 +438,7 @@ fn check_pandas_function<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     pickle_or_hdf_storage::check(checker, call);
     read_csv_converters::check(checker, call);
     read_csv_slow_option::check(checker, call);
+    read_json_lines_engine::check(checker, call);
 }
 
 /// Dispatch the rules that read a single callback given to `apply` or `map`.
