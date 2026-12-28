@@ -52,6 +52,7 @@ pub mod groupby_lambda_arithmetic;
 pub mod groupby_lambda_window;
 pub mod groupby_loop_collects;
 pub mod groupby_then_reset_index;
+pub mod in_column;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
@@ -129,6 +130,7 @@ pub const RULES: &[&RuleMeta] = &[
     &groupby_lambda_window::RULE,
     &groupby_loop_collects::RULE,
     &groupby_then_reset_index::RULE,
+    &in_column::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -188,6 +190,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         Expr::Compare(compare) => {
             compare_to_missing::check(checker, compare);
             datetime_unit_check::check(checker, expr);
+            in_column::check(checker, compare);
         }
         Expr::Subscript(subscript) => date_range_slice::check(checker, subscript),
         Expr::If(conditional) => empty_guard::check(checker, conditional),

@@ -3072,3 +3072,35 @@ fn groupby_then_reset_index() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn in_column() {
+    let rule = "in-column";
+    for (before, after, message) in [
+        (
+            r#"found = 2 in df["load"]"#,
+            r#"found = (df["load"] == 2).any()"#,
+            r#"Write (df["load"] == 2).any(), or df["load"].isin(values) for many values."#,
+        ),
+        (
+            r#"x = a and (b or c) not in self.raw_df["load"]"#,
+            r#"x = a and not (self.raw_df["load"] == (b or c)).any()"#,
+            "The not in operator on a column checks its index labels",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    assert_manual(rule, "found = (2 in  # id\n    df[\"load\"])");
+    for line in [
+        r#"2 in data["load"]"#,
+        "2 in df[column]",
+        r#"2 in df[["load"]]"#,
+        r#"2 in df["load"].to_numpy()"#,
+        r#""load" in df.columns"#,
+        r#"2 in df["load"] in tables"#,
+        r#"2 == df["load"]"#,
+        "frame = {}\n2 in frame[\"load\"]",
+    ] {
+        assert_clean(rule, line);
+    }
+}
