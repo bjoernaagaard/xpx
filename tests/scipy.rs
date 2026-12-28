@@ -1383,3 +1383,35 @@ fn log_scipy_det_accepts_both_absolute_value_forms() {
     );
     assert!(scipy_rule("log-of-scipy-det", &skipped).is_empty());
 }
+
+#[test]
+fn log_special_preserves_arguments_and_checks_direct_imports() {
+    let imports = "import numpy as np\nfrom scipy import special\nfrom scipy.special import factorial, gammaln, expit, gamma";
+    for (before, after) in [
+        (
+            "loglike = np.log(special.ndtr(q * xb)).sum()",
+            "loglike = special.log_ndtr(q * xb).sum()",
+        ),
+        ("np.log(special.gamma(x))", "special.gammaln(x)"),
+        (
+            "np.log(special.factorial(n - 1))",
+            "special.gammaln(n - 1 + 1)",
+        ),
+        ("np.log(special.beta(a, b))", "special.betaln(a, b)"),
+        ("np.log(special.expit(x))", "special.log_expit(x)"),
+        (
+            "np.log(special.softmax(x, axis=0))",
+            "special.log_softmax(x, axis=0)",
+        ),
+        ("np.log(gamma(x))", "gammaln(x)"),
+        ("np.log(factorial(n))", "gammaln(n + 1)"),
+    ] {
+        scipy_rewrite("log-of-special", imports, before, after);
+    }
+    let source = format!(
+        "{imports}\nnp.log(expit(x))\nnp.log(factorial(n << 2))\nnp.log(special.factorial(n, exact=True))"
+    );
+    let hits = scipy_rule("log-of-special", &source);
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].fix.is_none());
+}

@@ -15,6 +15,7 @@ mod legacy_optimize;
 mod legacy_signal;
 mod log_of_dist_method;
 mod log_of_scipy_det;
+mod log_of_special;
 mod numpy_reexports;
 mod private_modules;
 mod removed_in_scipy;
@@ -49,6 +50,7 @@ pub const RULES: &[&RuleMeta] = &[
     &legacy_signal::RULE,
     &log_of_dist_method::RULE,
     &log_of_scipy_det::RULE,
+    &log_of_special::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
 ];
@@ -104,6 +106,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     {
         if checker.is_rule_enabled(&log_of_scipy_det::RULE) {
             log_of_scipy_det::check(checker, call, inner, &attr.value);
+        }
+        if checker.is_rule_enabled(&log_of_special::RULE) {
+            log_of_special::check(checker, call, inner);
         }
         if checker.is_rule_enabled(&log_of_dist_method::RULE) {
             log_of_dist_method::check(checker, call, inner);
