@@ -1,5 +1,6 @@
 pub mod importance_on_training_rows;
 pub mod marginalize_missing_n_samples;
+pub mod refit_incompatible_args;
 pub mod scalar_loss_function;
 pub mod shapley_parallel_n_jobs;
 
@@ -14,6 +15,7 @@ use crate::registry::{FixSafety, RuleMeta};
 pub const RULES: &[&RuleMeta] = &[
     &importance_on_training_rows::RULE,
     &marginalize_missing_n_samples::RULE,
+    &refit_incompatible_args::RULE,
     &scalar_loss_function::RULE,
     &shapley_parallel_n_jobs::RULE,
 ];
@@ -40,11 +42,13 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             "shapley" => {
                 importance_on_training_rows::check(checker, call);
                 marginalize_missing_n_samples::check(checker, call);
+                refit_incompatible_args::check(checker, call);
                 shapley_parallel_n_jobs::check(checker, call);
             }
             "loo" => {
                 importance_on_training_rows::check(checker, call);
                 marginalize_missing_n_samples::check(checker, call);
+                refit_incompatible_args::check(checker, call);
             }
             "loco" | "pfi" | "cfi" | "rfi" | "sage" => {
                 importance_on_training_rows::check(checker, call);

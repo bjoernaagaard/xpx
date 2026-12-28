@@ -110,3 +110,27 @@ def run(explainer, X_val, y_val, kw):
     );
     assert!(check("marginalize-missing-n-samples", &fixed).is_empty());
 }
+
+#[test]
+fn refit_incompatible_args_deletes_forbidden_kwargs_and_flags_missing_learner() {
+    let source = r#"import fippy
+
+def run(explainer, learner, X_val, y_val, kw):
+    a = explainer.loo(X_val, y_val, "refit", distribution="marginal", n_samples=20, learner=learner)
+    b = explainer.shapley(X_val, y_val, restriction="refit")
+    c = explainer.loo(X_val, y_val, "refit", learner=None)
+    d = explainer.loo(X_val, y_val, "refit", learner=learner)
+    e = explainer.loo(X_val, y_val, "refit", **kw)
+    return a, b, c, d, e
+"#;
+    let diags = check("refit-incompatible-args", source);
+    assert_eq!(diags.len(), 3);
+    assert!(diags[0].fix.is_some());
+    assert!(diags[1].fix.is_none());
+    assert!(diags[2].fix.is_none());
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 1);
+    assert!(fixed.contains(r#"a = explainer.loo(X_val, y_val, "refit", learner=learner)"#));
+    assert_eq!(check("refit-incompatible-args", &fixed).len(), 2);
+}
