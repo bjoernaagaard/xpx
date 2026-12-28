@@ -1505,3 +1505,85 @@ fn audit6_python_regressions() {
         "from typing import TYPE_CHECKING\nfrom dataclasses import dataclass\nif TYPE_CHECKING:\n    from typing import NamedTuple\n@dataclass(frozen=True)\nclass Order:\n    id: int\n    total: float\n",
     );
 }
+
+#[test]
+fn audit7a_python_regressions() {
+    let check_one_no_fix = |rule: &str, src: &str| {
+        let res = xpx::check_source(src, Path::new("example.py"), &rules(rule));
+        assert!(res.syntax_error.is_none());
+        assert_eq!(res.diagnostics.len(), 1, "{rule}: {src}");
+        assert!(res.diagnostics[0].fix.is_none(), "{rule}: expected no fix");
+    };
+
+    // 1. repeated-block distinguishes BoolOp `and` vs `or`.
+    let diff_boolop = "def f(base):\n    north_a = base[\"north_x\"] and base[\"north_y\"]\n    north_b = north_a\n    south_a = base[\"south_x\"] or base[\"south_y\"]\n    south_b = south_a\n    east_a = base[\"east_x\"] and base[\"east_y\"]\n    east_b = east_a\n    return north_b, south_b, east_b\n";
+    assert_eq!(marked("repeated-block", diff_boolop), [""; 0]);
+
+    // 2. repeated-block retries shorter valid 3-group prefix when a 4th shape-matching group has incompatible names.
+    let prefix3 = "def record(sink, values):\n    raw = values.get(\"north_in\", 0)\n    sink[\"north_out\"] = raw * 2\n    raw = values.get(\"south_in\", 0)\n    sink[\"south_out\"] = raw * 2\n    raw = values.get(\"east_in\", 0)\n    sink[\"east_out\"] = raw * 2\n    raw = values.get(\"unrelated\", 0)\n    sink[\"other\"] = raw * 2\n    return sink\n";
+    assert_eq!(marked("repeated-block", prefix3).len(), 1);
+    assert!(fixed("repeated-block", prefix3).contains("sink[\"other\"] = raw * 2"));
+
+    // 3. strptime-without-fromisoformat ignores shadowed datetime, respects lexical date import, and parenthesizes yield.
+    assert_eq!(
+        marked(
+            "strptime-without-fromisoformat",
+            "def f(datetime, text):\n    return datetime.strptime(text, \"%Y-%m-%d\")\n"
+        ),
+        [""; 0]
+    );
+    let scoped_date = "from datetime import datetime\n\ndef other():\n    from datetime import date\n    return date\n\ndef parse(text):\n    return datetime.strptime(text, \"%Y-%m-%d\").date()\n";
+    let fixed_scoped = fixed("strptime-without-fromisoformat", scoped_date);
+    assert!(
+        fixed_scoped.contains("return datetime.fromisoformat(text).date()"),
+        "{fixed_scoped}"
+    );
+    let yield_arg = "from datetime import datetime\n\ndef gen():\n    return datetime.strptime((yield text), \"%Y-%m-%d\")\n";
+    let fixed_yield = fixed("strptime-without-fromisoformat", yield_arg);
+    assert!(
+        fixed_yield.contains("datetime.fromisoformat((yield text))"),
+        "{fixed_yield}"
+    );
+
+    // 4. slotted-base-without-slots resolves base lexically and withholds fix on class-variable conflict.
+    let nested_shadow = "def helper():\n    class Base:\n        __slots__ = (\"x\",)\n\nclass Base:\n    pass\n\nclass Sub(Base):\n    pass\n";
+    assert_eq!(marked("slotted-base-without-slots", nested_shadow), [""; 0]);
+    check_one_no_fix(
+        "slotted-base-without-slots",
+        "class Base:\n    __slots__ = (\"x\",)\n\nclass Sub(Base):\n    size = 0\n    def __init__(self, size):\n        self.size = size\n",
+    );
+
+    // 5. setdefault-without-defaultdict detects inside comprehensions, checks builtin factory, and counts AST calls structurally.
+    let comp_sd = "def f(keys):\n    d = {}\n    return [d.setdefault(k, []) for k in keys]\n";
+    assert_eq!(marked("setdefault-without-defaultdict", comp_sd).len(), 1);
+    assert!(
+        fixed("setdefault-without-defaultdict", comp_sd).contains("d = defaultdict(list)"),
+        "{}",
+        fixed("setdefault-without-defaultdict", comp_sd)
+    );
+    check_one_no_fix(
+        "setdefault-without-defaultdict",
+        "def f(keys):\n    list = custom_list\n    d = {}\n    d.setdefault(keys[0], [])\n",
+    );
+    let paren_two =
+        "def f(k1, k2):\n    d = {}\n    (d).setdefault(k1, [])\n    d .setdefault(k2, [])\n";
+    let res = xpx::check_source(
+        paren_two,
+        Path::new("example.py"),
+        &rules("setdefault-without-defaultdict"),
+    );
+    assert_eq!(res.diagnostics.len(), 2);
+    assert!(res.diagnostics.iter().all(|d| d.fix.is_none()));
+
+    // 6. symbol-alias withholds fix when canonical binding is rebound later.
+    check_one_no_fix(
+        "symbol-alias",
+        "class Client:\n    pass\n\nLegacy = Client\nClient = make_client()\nx = Legacy()\n",
+    );
+
+    // 7. unpacked-comprehension withholds fix when another statement shares the assignment's physical line.
+    check_one_no_fix(
+        "unpacked-comprehension",
+        "def f(pairs):\n    out = {**{k: v for k, v in pairs}}; return out\n",
+    );
+}

@@ -106,6 +106,14 @@ rhale.fit("wind", binning_method=Agglomerative())
     assert_eq!(count, 1);
     assert!(fixed.contains(r#"rhale.fit("all", binning_method="agglomerative")"#));
     assert_eq!(check("deprecated-greedy-binning", &fixed).len(), 2);
+
+    // Unrelated calls with binning_method="greedy" still diagnose per spec, but do not receive a safe rewrite.
+    let unrelated = r#"import effector
+custom(binning_method="greedy")
+"#;
+    let unrelated_diags = check("deprecated-greedy-binning", unrelated);
+    assert_eq!(unrelated_diags.len(), 1);
+    assert!(unrelated_diags[0].fix.is_none());
 }
 
 #[test]

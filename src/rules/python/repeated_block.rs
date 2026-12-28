@@ -50,6 +50,7 @@ enum Atom<'a> {
 struct StmtSig<'a> {
     atoms: Vec<Atom<'a>>,
     shape_hash: u64,
+    unsupported: bool,
 }
 
 struct RepeatedGroup<'a> {
@@ -136,32 +137,41 @@ fn find_repeated_group<'a>(checker: &Checker<'a>, suite: &'a [Stmt]) -> Option<R
     let n = sigs.len();
 
     for start in 0..n {
-        let max_s = (n - start) / 3;
+        if sigs[start].unsupported {
+            continue;
+        }
+        let max_s = ((n - start) / 3).min(20);
         for group_len in (2..=max_s).rev() {
-            let mut group_count = 1;
-            while start + (group_count + 1) * group_len <= n
-                && shapes_match(
-                    &sigs[start..start + group_len],
-                    &sigs[start + group_count * group_len..start + (group_count + 1) * group_len],
-                )
-            {
-                group_count += 1;
-            }
-            if group_count < 3 {
+            if sigs[start..start + group_len].iter().any(|s| s.unsupported) {
                 continue;
             }
-            if let Some((parts, varying_positions)) = extract_single_varying_part(
-                &sigs[start..start + group_count * group_len],
-                group_len,
-                group_count,
-            ) {
-                return Some(RepeatedGroup {
-                    start,
+            let mut max_group_count = 1;
+            while start + (max_group_count + 1) * group_len <= n
+                && shapes_match(
+                    &sigs[start..start + group_len],
+                    &sigs[start + max_group_count * group_len
+                        ..start + (max_group_count + 1) * group_len],
+                )
+            {
+                max_group_count += 1;
+            }
+            if max_group_count < 3 {
+                continue;
+            }
+            for group_count in (3..=max_group_count).rev() {
+                if let Some((parts, varying_positions)) = extract_single_varying_part(
+                    &sigs[start..start + group_count * group_len],
                     group_len,
                     group_count,
-                    parts,
-                    varying_positions,
-                });
+                ) {
+                    return Some(RepeatedGroup {
+                        start,
+                        group_len,
+                        group_count,
+                        parts,
+                        varying_positions,
+                    });
+                }
             }
         }
     }
@@ -173,7 +183,9 @@ fn shapes_match(a: &[StmtSig<'_>], b: &[StmtSig<'_>]) -> bool {
         return false;
     }
     a.iter().zip(b).all(|(sa, sb)| {
-        sa.shape_hash == sb.shape_hash
+        !sa.unsupported
+            && !sb.unsupported
+            && sa.shape_hash == sb.shape_hash
             && sa.atoms.len() == sb.atoms.len()
             && sa.atoms.iter().zip(&sb.atoms).all(|(x, y)| match (x, y) {
                 (Atom::Tag(tx), Atom::Tag(ty)) => tx == ty,
@@ -317,10 +329,14 @@ fn trim_suffix_to_separator(s: &str, raw_len: usize) -> usize {
 struct SigBuilder<'a, 'b> {
     checker: &'b Checker<'a>,
     atoms: Vec<Atom<'a>>,
+    unsupported: bool,
 }
 
 impl<'a> Visitor<'a> for SigBuilder<'a, '_> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if self.unsupported {
+            return;
+        }
         let tag = match stmt {
             Stmt::Assign(_) => 1,
             Stmt::AnnAssign(_) => 2,
@@ -328,6 +344,7 @@ impl<'a> Visitor<'a> for SigBuilder<'a, '_> {
                 self.atoms.push(Atom::Tag(3));
                 self.atoms.push(Atom::Fixed(op_str(a.op)));
                 visitor::walk_stmt(self, stmt);
+                self.atoms.push(Atom::Tag(255));
                 return;
             }
             Stmt::Expr(_) => 4,
@@ -339,7 +356,13 @@ impl<'a> Visitor<'a> for SigBuilder<'a, '_> {
             Stmt::Assert(_) => 10,
             Stmt::Delete(_) => 11,
             Stmt::Raise(_) => 12,
-            _ => 13,
+            Stmt::Pass(_) => 13,
+            Stmt::Break(_) => 14,
+            Stmt::Continue(_) => 15,
+            _ => {
+                self.unsupported = true;
+                return;
+            }
         };
         self.atoms.push(Atom::Tag(tag));
         visitor::walk_stmt(self, stmt);
@@ -347,6 +370,9 @@ impl<'a> Visitor<'a> for SigBuilder<'a, '_> {
     }
 
     fn visit_expr(&mut self, expr: &'a Expr) {
+        if self.unsupported {
+            return;
+        }
         match expr {
             Expr::Name(name) => {
                 self.atoms.push(Atom::Ident(name.id.as_str(), name.range()));
@@ -368,8 +394,7 @@ impl<'a> Visitor<'a> for SigBuilder<'a, '_> {
             }
             Expr::UnaryOp(un) => {
                 self.atoms.push(Atom::Tag(28));
-                self.atoms
-                    .push(Atom::Fixed(self.checker.slice(un).get(..1).unwrap_or("")));
+                self.atoms.push(Atom::Fixed(unary_op_str(un.op)));
                 self.visit_expr(&un.operand);
             }
             Expr::Subscript(sub) => {
@@ -378,7 +403,11 @@ impl<'a> Visitor<'a> for SigBuilder<'a, '_> {
                 self.atoms.push(Atom::Tag(30));
                 self.visit_expr(&sub.slice);
             }
-            Expr::NumberLiteral(_) | Expr::BooleanLiteral(_) | Expr::NoneLiteral(_) => {
+            Expr::NumberLiteral(_)
+            | Expr::BooleanLiteral(_)
+            | Expr::NoneLiteral(_)
+            | Expr::BytesLiteral(_)
+            | Expr::EllipsisLiteral(_) => {
                 self.atoms.push(Atom::Tag(31));
                 self.atoms.push(Atom::Fixed(self.checker.slice(expr)));
             }
@@ -392,6 +421,58 @@ impl<'a> Visitor<'a> for SigBuilder<'a, '_> {
                     self.visit_expr(right);
                 }
             }
+            Expr::BoolOp(_)
+            | Expr::If(_)
+            | Expr::Slice(_)
+            | Expr::Tuple(_)
+            | Expr::List(_)
+            | Expr::Dict(_)
+            | Expr::Set(_)
+            | Expr::Starred(_)
+            | Expr::Await(_) => self.visit_compound_expr(expr),
+            _ => {
+                self.unsupported = true;
+            }
+        }
+    }
+}
+
+impl<'a> SigBuilder<'a, '_> {
+    fn visit_compound_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::BoolOp(bool_op) => {
+                self.atoms.push(Atom::Tag(40));
+                self.atoms.push(Atom::Fixed(match bool_op.op {
+                    ruff_python_ast::BoolOp::And => "and",
+                    ruff_python_ast::BoolOp::Or => "or",
+                }));
+                for val in &bool_op.values {
+                    self.visit_expr(val);
+                    self.atoms.push(Atom::Tag(41));
+                }
+                self.atoms.push(Atom::Tag(42));
+            }
+            Expr::If(if_expr) => {
+                self.atoms.push(Atom::Tag(43));
+                self.visit_expr(&if_expr.test);
+                self.atoms.push(Atom::Tag(44));
+                self.visit_expr(&if_expr.body);
+                self.atoms.push(Atom::Tag(45));
+                self.visit_expr(&if_expr.orelse);
+            }
+            Expr::Slice(slice) => {
+                self.atoms.push(Atom::Tag(46));
+                for (tag, part) in [
+                    (47, slice.lower.as_deref()),
+                    (49, slice.upper.as_deref()),
+                    (51, slice.step.as_deref()),
+                ] {
+                    self.atoms.push(Atom::Tag(tag));
+                    if let Some(expr) = part {
+                        self.visit_expr(expr);
+                    }
+                }
+            }
             Expr::Tuple(_) => {
                 self.atoms.push(Atom::Tag(33));
                 visitor::walk_expr(self, expr);
@@ -402,20 +483,35 @@ impl<'a> Visitor<'a> for SigBuilder<'a, '_> {
                 visitor::walk_expr(self, expr);
                 self.atoms.push(Atom::Tag(36));
             }
-            Expr::Dict(_) => {
+            Expr::Dict(dict) => {
                 self.atoms.push(Atom::Tag(37));
-                visitor::walk_expr(self, expr);
+                for item in &dict.items {
+                    if let Some(key) = &item.key {
+                        self.atoms.push(Atom::Tag(52));
+                        self.visit_expr(key);
+                    } else {
+                        self.atoms.push(Atom::Tag(53));
+                    }
+                    self.visit_expr(&item.value);
+                }
                 self.atoms.push(Atom::Tag(38));
             }
-            _ => {
-                self.atoms.push(Atom::Tag(39));
+            Expr::Set(_) => {
+                self.atoms.push(Atom::Tag(54));
                 visitor::walk_expr(self, expr);
+                self.atoms.push(Atom::Tag(55));
             }
+            Expr::Starred(starred) => {
+                self.atoms.push(Atom::Tag(56));
+                self.visit_expr(&starred.value);
+            }
+            Expr::Await(await_expr) => {
+                self.atoms.push(Atom::Tag(57));
+                self.visit_expr(&await_expr.value);
+            }
+            _ => self.unsupported = true,
         }
     }
-}
-
-impl<'a> SigBuilder<'a, '_> {
     fn visit_call_expr(&mut self, call: &'a ruff_python_ast::ExprCall) {
         self.atoms.push(Atom::Tag(20));
         match call.func.as_ref() {
@@ -449,6 +545,7 @@ fn stmt_signature<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> StmtSig<'a> {
     let mut builder = SigBuilder {
         checker,
         atoms: Vec::new(),
+        unsupported: false,
     };
     builder.visit_stmt(stmt);
 
@@ -470,6 +567,17 @@ fn stmt_signature<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> StmtSig<'a> {
     StmtSig {
         atoms: builder.atoms,
         shape_hash: hasher.finish(),
+        unsupported: builder.unsupported,
+    }
+}
+
+fn unary_op_str(op: ruff_python_ast::UnaryOp) -> &'static str {
+    use ruff_python_ast::UnaryOp::*;
+    match op {
+        Invert => "~",
+        Not => "not",
+        UAdd => "+",
+        USub => "-",
     }
 }
 

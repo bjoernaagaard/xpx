@@ -6,6 +6,7 @@ use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::whitespace::indentation;
 use ruff_python_ast::{Expr, ExprDict, Stmt};
 use ruff_python_semantic::ScopeKind;
+use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
@@ -111,7 +112,19 @@ fn expand_dict_fix(checker: &Checker<'_>, dict: &ExprDict) -> Option<Fix> {
         return None;
     }
 
-    let indent = indentation(checker.source(), stmt)?;
+    // Refuse expansion when another statement or non-whitespace shares the assignment's physical lines.
+    let source = checker.source();
+    let line_start = source.line_start(stmt.start());
+    let line_end = source.line_end(stmt.end());
+    let before = &source[usize::from(line_start)..usize::from(stmt.start())];
+    let after = &source[usize::from(stmt.end())..usize::from(line_end)];
+    if !before.bytes().all(|b| matches!(b, b' ' | b'\t'))
+        || !after.bytes().all(|b| matches!(b, b' ' | b'\t'))
+    {
+        return None;
+    }
+
+    let indent = indentation(source, stmt)?;
     let nl = checker.stylist().line_ending().as_str();
     let base_prefix = format!("{nl}{indent}");
 

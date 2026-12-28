@@ -334,16 +334,24 @@ fn inline_alias_fix(
         return None;
     }
 
-    let target_binding = sem.lookup_symbol(target_name).binding_id();
+    let target_binding = sem.lookup_symbol(target_name).binding_id()?;
+    let target_info = sem.binding(target_binding);
+    if sem.scopes[target_info.scope].get_all(target_name).count() != 1
+        || sem.rebinding_scopes(target_binding).is_some()
+        || (target_info.scope != binding.scope && scope.get_all(target_name).count() > 0)
+    {
+        return None;
+    }
+
     let mut ref_edits = Vec::new();
     for ref_id in binding.references() {
         let reference = sem.reference(ref_id);
         let ref_scope = reference.scope_id();
-        // Ensure `target_name` is not shadowed by a different binding in the reference's scope.
+        // Ensure `target_name` resolves to the exact same canonical binding in the reference's scope.
         let resolved_in_ref_scope = sem
             .lookup_symbol_in_scope(target_name, ref_scope, false)
             .binding_id();
-        if resolved_in_ref_scope != target_binding {
+        if resolved_in_ref_scope != Some(target_binding) {
             return None;
         }
         ref_edits.push(Edit::range_replacement(

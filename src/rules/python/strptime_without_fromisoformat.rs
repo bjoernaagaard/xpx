@@ -1,6 +1,6 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Stmt};
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall};
+use ruff_python_semantic::Imported;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -34,7 +34,11 @@ struct StrptimeMatch<'a> {
     is_date_only: bool,
 }
 
-fn match_strptime<'a>(call: &'a ExprCall, attr: &'a ExprAttribute) -> Option<StrptimeMatch<'a>> {
+fn match_strptime<'a>(
+    checker: &Checker<'_>,
+    call: &'a ExprCall,
+    attr: &'a ExprAttribute,
+) -> Option<StrptimeMatch<'a>> {
     if attr.attr.as_str() != "strptime" || !call.arguments.keywords.is_empty() {
         return None;
     }
@@ -51,9 +55,20 @@ fn match_strptime<'a>(call: &'a ExprCall, attr: &'a ExprAttribute) -> Option<Str
     if !is_iso_format(fmt) {
         return None;
     }
+    let sem = checker.semantic();
     let target = match attr.value.as_ref() {
-        Expr::Name(name) if name.id == "datetime" => StrptimeTarget::Bare,
+        Expr::Name(name) if name.id == "datetime" => {
+            if sem.resolve_name(name).is_some() && !is_datetime_class(checker, attr.value.as_ref())
+            {
+                return None;
+            }
+            StrptimeTarget::Bare
+        }
         Expr::Attribute(inner) if inner.attr.as_str() == "datetime" => {
+            let unbound_literal = matches!(inner.value.as_ref(), Expr::Name(n) if n.id == "datetime" && sem.resolve_name(n).is_none());
+            if !unbound_literal && !is_datetime_class(checker, attr.value.as_ref()) {
+                return None;
+            }
             StrptimeTarget::Qualified(&inner.value)
         }
         _ => return None,
@@ -63,6 +78,26 @@ fn match_strptime<'a>(call: &'a ExprCall, attr: &'a ExprAttribute) -> Option<Str
         text,
         is_date_only: fmt == "%Y-%m-%d",
     })
+}
+
+fn is_datetime_class(checker: &Checker<'_>, expr: &Expr) -> bool {
+    let sem = checker.semantic();
+    sem.matches_qualified_name(expr, &["datetime", "datetime"])
+        && (checker.resolves_unambiguously_to_module(expr, "datetime")
+            || sem
+                .current_scopes()
+                .any(ruff_python_semantic::Scope::uses_star_imports))
+}
+
+fn format_arg(checker: &Checker<'_>, expr: &Expr) -> String {
+    let src = checker.slice(expr);
+    let needs_parens = matches!(expr, Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Named(_))
+        || (matches!(expr, Expr::Tuple(t) if !t.is_empty()) && !src.starts_with('('));
+    if needs_parens {
+        format!("({src})")
+    } else {
+        src.to_owned()
+    }
 }
 
 fn check_date_call(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttribute) {
@@ -75,51 +110,51 @@ fn check_date_call(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttrib
     let Expr::Attribute(inner_attr) = inner_call.func.as_ref() else {
         return;
     };
-    let Some(matched) = match_strptime(inner_call, inner_attr) else {
+    let Some(matched) = match_strptime(checker, inner_call, inner_attr) else {
         return;
     };
     if !matched.is_date_only {
         return;
     }
-    let text_src = checker.slice(matched.text);
+    let arg_src = format_arg(checker, matched.text);
     let replacement = match matched.target {
         StrptimeTarget::Qualified(module) => {
-            format!("{}.date.fromisoformat({text_src})", checker.slice(module))
+            format!("{}.date.fromisoformat({arg_src})", checker.slice(module))
         }
         StrptimeTarget::Bare => {
-            if !has_datetime_date_import(checker) {
+            if !has_datetime_date_in_scope(checker) {
                 return;
             }
-            format!("date.fromisoformat({text_src})")
+            format!("date.fromisoformat({arg_src})")
         }
     };
-    let message = format_message(text_src);
+    let message = format_message(checker.slice(matched.text));
     let fix = Fix::unsafe_edit(Edit::range_replacement(replacement, call.range()));
     checker.report_full(&RULE, RULE.severity, call.range(), message, Some(fix));
 }
 
 fn check_strptime_call(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttribute) {
-    let Some(matched) = match_strptime(call, attr) else {
+    let Some(matched) = match_strptime(checker, call, attr) else {
         return;
     };
     if matched.is_date_only && is_wrapped_in_date_call(checker, call) {
         let handled_by_outer = match matched.target {
             StrptimeTarget::Qualified(_) => true,
-            StrptimeTarget::Bare => has_datetime_date_import(checker),
+            StrptimeTarget::Bare => has_datetime_date_in_scope(checker),
         };
         if handled_by_outer {
             return;
         }
     }
-    let text_src = checker.slice(matched.text);
+    let arg_src = format_arg(checker, matched.text);
     let replacement = match matched.target {
         StrptimeTarget::Qualified(module) => format!(
-            "{}.datetime.fromisoformat({text_src})",
+            "{}.datetime.fromisoformat({arg_src})",
             checker.slice(module)
         ),
-        StrptimeTarget::Bare => format!("datetime.fromisoformat({text_src})"),
+        StrptimeTarget::Bare => format!("datetime.fromisoformat({arg_src})"),
     };
-    let message = format_message(text_src);
+    let message = format_message(checker.slice(matched.text));
     let fix = Fix::unsafe_edit(Edit::range_replacement(replacement, call.range()));
     checker.report_full(&RULE, RULE.severity, call.range(), message, Some(fix));
 }
@@ -140,30 +175,17 @@ fn is_wrapped_in_date_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
     )
 }
 
-fn has_datetime_date_import(checker: &Checker<'_>) -> bool {
-    struct DateImportFinder(bool);
-    impl<'a> StatementVisitor<'a> for DateImportFinder {
-        fn visit_stmt(&mut self, stmt: &'a Stmt) {
-            if self.0 {
-                return;
-            }
-            if let Stmt::ImportFrom(import_from) = stmt
-                && import_from.level == 0
-                && import_from.module.as_deref() == Some("datetime")
-                && import_from
-                    .names
-                    .iter()
-                    .any(|a| a.name.as_str() == "date" && a.asname.is_none())
-            {
-                self.0 = true;
-                return;
-            }
-            walk_stmt(self, stmt);
-        }
-    }
-    let mut finder = DateImportFinder(false);
-    finder.visit_body(checker.module_body());
-    finder.0
+fn has_datetime_date_in_scope(checker: &Checker<'_>) -> bool {
+    let sem = checker.semantic();
+    let Some(binding_id) = sem.lookup_symbol("date").binding_id() else {
+        return false;
+    };
+    let binding = sem.binding(binding_id);
+    binding
+        .as_any_import()
+        .is_some_and(|imp| imp.qualified_name().segments() == ["datetime", "date"])
+        && sem.scopes[binding.scope].get_all("date").count() == 1
+        && sem.rebinding_scopes(binding_id).is_none()
 }
 
 fn is_iso_format(fmt: &str) -> bool {

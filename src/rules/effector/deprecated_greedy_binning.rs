@@ -4,7 +4,9 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::effector::effector_member;
+use crate::rules::effector::{effector_member, is_effector_instance};
+
+const EFFECTOR_METHODS: &[&str] = &["ALE", "RHALE", "PDP", "DerPDP", "ShapDP", "FeatureEffect"];
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "effector/deprecated-greedy-binning",
@@ -24,12 +26,20 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         && let Expr::StringLiteral(lit) = &kw.value
         && lit.value.to_str() == "greedy"
     {
-        let fix = Fix::safe_edit(Edit::range_replacement(
-            "\"agglomerative\"".to_string(),
-            kw.value.range(),
-        ));
-        checker.report_with_fix(
+        let is_proven_effector = effector_member(checker, &call.func).is_some()
+            || matches!(
+                call.func.as_ref(),
+                Expr::Attribute(attr) if is_effector_instance(checker, &attr.value, EFFECTOR_METHODS)
+            );
+        let fix = is_proven_effector.then(|| {
+            Fix::safe_edit(Edit::range_replacement(
+                "\"agglomerative\"".to_string(),
+                kw.value.range(),
+            ))
+        });
+        checker.report_full(
             &RULE,
+            RULE.severity,
             kw.range(),
             "binning_method='greedy' is a deprecated alias in effector. Use binning_method='agglomerative' instead.",
             fix,

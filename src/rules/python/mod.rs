@@ -132,6 +132,10 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
         "python/unpacked-comprehension",
         "The golden sample returns the dict literal directly with an inline marker comment; expansion applies to comment-free function-local assignments and is tested in tests/python.rs.",
     ),
+    (
+        "python/setdefault-without-defaultdict",
+        "The star import in style.py prevents proving that the container factory builtin (list/dict/set) is unshadowed. Autofixes for explicit-import files are tested in tests/python.rs.",
+    ),
 ];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 

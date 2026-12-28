@@ -5,7 +5,7 @@ use ruff_python_ast::helpers::is_docstring_stmt;
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::whitespace::indentation;
-use ruff_python_ast::{Decorator, Expr, Stmt, StmtClassDef};
+use ruff_python_ast::{Decorator, Expr, ExprName, Stmt, StmtClassDef};
 use ruff_source_file::LineRanges;
 use ruff_text_size::Ranged;
 use rustc_hash::FxHashSet;
@@ -23,7 +23,7 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 pub fn check<'a>(checker: &mut Checker<'a>, cls: &'a StmtClassDef) {
-    let Some(base_name) = single_plain_base(cls) else {
+    let Some(base_expr) = single_plain_base(cls) else {
         return;
     };
     if assigns_slots(cls)
@@ -33,11 +33,11 @@ pub fn check<'a>(checker: &mut Checker<'a>, cls: &'a StmtClassDef) {
         return;
     }
 
-    let classes = collect_classes(checker.module_body());
-    let Some(inherited_slots) = slotted_chain_without_dict(&classes, base_name) else {
+    let Some(inherited_slots) = slotted_chain_without_dict(checker, base_expr) else {
         return;
     };
 
+    let base_name = base_expr.id.as_str();
     let span = super::definition_range(checker, cls.range(), &cls.decorator_list, cls.name.start());
     let message = format!(
         "{base_name} has __slots__, but this subclass does not, so its instances get a __dict__ again and the saving of {base_name} is lost. Add __slots__ with the names of the fields this class adds, or __slots__ = () when it adds none."
@@ -46,7 +46,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, cls: &'a StmtClassDef) {
     checker.report_full(&RULE, RULE.severity, span, message, fix);
 }
 
-fn single_plain_base(cls: &StmtClassDef) -> Option<&str> {
+fn single_plain_base(cls: &StmtClassDef) -> Option<&ExprName> {
     let args = cls.arguments.as_deref()?;
     if !args.keywords.is_empty() {
         return None;
@@ -54,7 +54,7 @@ fn single_plain_base(cls: &StmtClassDef) -> Option<&str> {
     let [Expr::Name(base)] = args.args.as_ref() else {
         return None;
     };
-    Some(base.id.as_str())
+    Some(base)
 }
 
 fn slots_assignment_rhs(cls: &StmtClassDef) -> Option<&Expr> {
@@ -192,40 +192,36 @@ fn is_dictless_base_expr(expr: &Expr) -> bool {
     }
 }
 
-fn collect_classes(body: &[Stmt]) -> Vec<&StmtClassDef> {
-    struct ClassCollector<'a>(Vec<&'a StmtClassDef>);
-    impl<'a> StatementVisitor<'a> for ClassCollector<'a> {
-        fn visit_stmt(&mut self, stmt: &'a Stmt) {
-            if let Stmt::ClassDef(cls) = stmt {
-                self.0.push(cls);
-            }
-            walk_stmt(self, stmt);
-        }
-    }
-    let mut collector = ClassCollector(Vec::new());
-    collector.visit_body(body);
-    collector.0
-}
-
 fn slotted_chain_without_dict<'a>(
-    classes: &[&'a StmtClassDef],
-    base_name: &str,
+    checker: &Checker<'a>,
+    base_expr: &'a ExprName,
 ) -> Option<FxHashSet<&'a str>> {
+    let sem = checker.semantic();
     let mut inherited = FxHashSet::default();
     let mut visited = FxHashSet::default();
-    let mut current = base_name;
+    let mut current_binding_id = sem.resolve_name(base_expr)?;
+    let mut current_name = base_expr.id.as_str();
 
-    while visited.insert(current) {
-        let base_cls = classes
-            .iter()
-            .copied()
-            .find(|c| c.name.as_str() == current)?;
+    while visited.insert(current_binding_id) {
+        let binding = sem.binding(current_binding_id);
+        if sem.scopes[binding.scope].get_all(current_name).count() != 1
+            || sem.rebinding_scopes(current_binding_id).is_some()
+        {
+            return None;
+        }
+        let Some(Stmt::ClassDef(base_cls)) = binding.statement(sem) else {
+            return None;
+        };
         let slots = slots_without_dict(base_cls)?;
         inherited.extend(slots);
         if bases_without_dict(base_cls) {
             return Some(inherited);
         }
-        current = single_plain_base(base_cls)?;
+        let next_base = single_plain_base(base_cls)?;
+        current_name = next_base.id.as_str();
+        current_binding_id = sem
+            .lookup_symbol_in_scope(current_name, binding.scope, false)
+            .binding_id()?;
     }
     None
 }
@@ -238,7 +234,7 @@ fn slots_fix(
     let first_stmt = cls.body.first()?;
     let source = checker.source();
 
-    let new_fields = collect_new_self_fields(cls, inherited_slots);
+    let new_fields = collect_new_self_fields(cls, inherited_slots)?;
     let slots_stmt = format_slots_assignment(&new_fields);
 
     // Handle `class Sub(Base): pass` (either single-line or multi-line with pass-only body).
@@ -277,19 +273,77 @@ fn slots_fix(
     }
 }
 
-fn collect_new_self_fields<'a>(cls: &'a StmtClassDef, inherited: &FxHashSet<&str>) -> Vec<&'a str> {
-    let mut defined_members = FxHashSet::default();
-    for stmt in &cls.body {
+fn collect_class_bindings(body: &[Stmt]) -> FxHashSet<&str> {
+    fn record_names<'a>(target: &'a Expr, out: &mut FxHashSet<&'a str>) {
+        match target {
+            Expr::Name(n) => {
+                out.insert(n.id.as_str());
+            }
+            Expr::Tuple(t) => {
+                for elt in &t.elts {
+                    record_names(elt, out);
+                }
+            }
+            Expr::List(l) => {
+                for elt in &l.elts {
+                    record_names(elt, out);
+                }
+            }
+            Expr::Starred(s) => record_names(&s.value, out),
+            _ => {}
+        }
+    }
+
+    let mut bindings = FxHashSet::default();
+    for stmt in body {
         match stmt {
             Stmt::FunctionDef(f) => {
-                defined_members.insert(f.name.as_str());
+                bindings.insert(f.name.as_str());
             }
             Stmt::ClassDef(c) => {
-                defined_members.insert(c.name.as_str());
+                bindings.insert(c.name.as_str());
+            }
+            Stmt::Assign(a) => {
+                for target in &a.targets {
+                    record_names(target, &mut bindings);
+                }
+            }
+            Stmt::AnnAssign(a) if a.value.is_some() => {
+                record_names(&a.target, &mut bindings);
+            }
+            Stmt::AugAssign(a) => {
+                record_names(&a.target, &mut bindings);
+            }
+            Stmt::Import(imp) => {
+                for alias in &imp.names {
+                    let bound = alias.asname.as_ref().map_or_else(
+                        || alias.name.as_str().split('.').next().unwrap_or(""),
+                        |a| a.as_str(),
+                    );
+                    if !bound.is_empty() {
+                        bindings.insert(bound);
+                    }
+                }
+            }
+            Stmt::ImportFrom(imp) => {
+                for alias in &imp.names {
+                    if alias.name.as_str() != "*" {
+                        let bound = alias.asname.as_ref().unwrap_or(&alias.name).as_str();
+                        bindings.insert(bound);
+                    }
+                }
             }
             _ => {}
         }
     }
+    bindings
+}
+
+fn collect_new_self_fields<'a>(
+    cls: &'a StmtClassDef,
+    inherited: &FxHashSet<&str>,
+) -> Option<Vec<&'a str>> {
+    let class_bindings = collect_class_bindings(&cls.body);
 
     let mut fields = Vec::new();
     let mut seen = FxHashSet::default();
@@ -306,46 +360,55 @@ fn collect_new_self_fields<'a>(cls: &'a StmtClassDef, inherited: &FxHashSet<&str
             continue;
         };
         let self_name = first_param.parameter.name.as_str();
-        collect_self_attr_assigns(
+        if collect_self_attr_assigns(
             &method.body,
             self_name,
             inherited,
-            &defined_members,
+            &class_bindings,
             &mut seen,
             &mut fields,
-        );
+        ) {
+            return None;
+        }
     }
-    fields
+    Some(fields)
 }
 
 fn collect_self_attr_assigns<'a>(
     body: &'a [Stmt],
     self_name: &str,
     inherited: &FxHashSet<&str>,
-    defined_members: &FxHashSet<&str>,
+    class_bindings: &FxHashSet<&str>,
     seen: &mut FxHashSet<&'a str>,
     out: &mut Vec<&'a str>,
-) {
+) -> bool {
     struct SelfAttrFinder<'a, 'b> {
         self_name: &'b str,
         inherited: &'b FxHashSet<&'b str>,
-        defined_members: &'b FxHashSet<&'b str>,
+        class_bindings: &'b FxHashSet<&'b str>,
         seen: &'b mut FxHashSet<&'a str>,
         out: &'b mut Vec<&'a str>,
+        conflict: bool,
     }
 
     impl<'a> SelfAttrFinder<'a, '_> {
         fn record_target(&mut self, target: &'a Expr) {
+            if self.conflict {
+                return;
+            }
             match target {
                 Expr::Attribute(attr) if matches!(attr.value.as_ref(), Expr::Name(n) if n.id.as_str() == self.self_name) =>
                 {
                     let name = attr.attr.as_str();
                     let is_dunder = name.starts_with("__") && name.ends_with("__");
-                    if !is_dunder
-                        && !self.inherited.contains(name)
-                        && !self.defined_members.contains(name)
-                        && self.seen.insert(name)
-                    {
+                    if is_dunder || self.inherited.contains(name) {
+                        return;
+                    }
+                    if self.class_bindings.contains(name) {
+                        self.conflict = true;
+                        return;
+                    }
+                    if self.seen.insert(name) {
                         self.out.push(name);
                     }
                 }
@@ -366,6 +429,9 @@ fn collect_self_attr_assigns<'a>(
 
     impl<'a> StatementVisitor<'a> for SelfAttrFinder<'a, '_> {
         fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if self.conflict {
+                return;
+            }
             match stmt {
                 Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
                 Stmt::Assign(assign) => {
@@ -383,11 +449,13 @@ fn collect_self_attr_assigns<'a>(
     let mut finder = SelfAttrFinder {
         self_name,
         inherited,
-        defined_members,
+        class_bindings,
         seen,
         out,
+        conflict: false,
     };
     finder.visit_body(body);
+    finder.conflict
 }
 
 fn format_slots_assignment(fields: &[&str]) -> String {
