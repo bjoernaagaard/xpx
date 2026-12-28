@@ -18,14 +18,8 @@ pub static RULE: RuleMeta = RuleMeta {
 
 const MESSAGE: &str = "reindex=False is the default of forecast since arch 6.2, so this argument does nothing. Drop it.";
 
-pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Expr) {
     if !checker.is_rule_enabled(&RULE) {
-        return;
-    }
-    let Expr::Attribute(attr) = call.func.as_ref() else {
-        return;
-    };
-    if attr.attr.as_str() != "forecast" {
         return;
     }
     let Some(kw) = call.arguments.find_keyword("reindex") else {
@@ -34,7 +28,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if !matches!(kw.value, Expr::BooleanLiteral(ref lit) if !lit.value) {
         return;
     }
-    if !is_arch_model_or_result(checker, &attr.value) {
+    if !is_arch_model_or_result(checker, receiver) {
         return;
     }
 
