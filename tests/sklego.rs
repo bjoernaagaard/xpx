@@ -367,3 +367,27 @@ fn keep_parentheses_required_by_assignment_expressions() {
     let source = "from sklego.preprocessing import DictMapper\nDictMapper({'a': 0.5}, default=(missing := -1))";
     assert!(fixed("dict-mapper-not-int", source).contains("default=(missing := -1)"));
 }
+
+#[test]
+fn regression_outlier_column_name() {
+    let rule = "regression-outlier-column-name";
+    let source = r#"from sklego.meta import RegressionOutlierDetector as Detector
+detector = Detector(LinearRegression(), column="y").fit(frame)
+Detector(model, 'y').fit(load())
+Detector(model, column=position).fit(frame.to_numpy())
+Detector(model, 2)
+"#;
+    assert_eq!(
+        marked(rule, source),
+        [
+            r#"Detector(LinearRegression(), column="y")"#,
+            "Detector(model, 'y')"
+        ]
+    );
+    assert_eq!(
+        fixed(rule, source),
+        source
+            .replace(r#"column="y""#, r#"column=frame.columns.get_loc("y")"#)
+            .replace(".fit(frame)", ".fit(frame.to_numpy())")
+    );
+}

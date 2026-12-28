@@ -13,6 +13,7 @@ pub mod log_step_extra_bare;
 pub mod monotonic_spline_without_positive;
 pub mod outlier_threshold;
 pub mod pca_outlier_after_scaler;
+pub mod regression_outlier_column_name;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Arguments, token::TokenKind};
@@ -39,6 +40,7 @@ pub const RULES: &[&RuleMeta] = &[
     &monotonic_spline_without_positive::RULE,
     &outlier_threshold::RULE,
     &pca_outlier_after_scaler::RULE,
+    &regression_outlier_column_name::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -136,6 +138,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             if checker.is_rule_enabled(&outlier_threshold::RULE) =>
         {
             outlier_threshold::check(checker, call, name);
+        }
+        "RegressionOutlierDetector"
+            if checker.is_rule_enabled(&regression_outlier_column_name::RULE) =>
+        {
+            regression_outlier_column_name::check(checker, call);
         }
         _ => {}
     }
