@@ -95,20 +95,47 @@ pub(crate) fn unique_local_rhs<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Opt
     }
 }
 
+/// A skipped class-body assignment or import can fall through to a global
+/// with the same spelling. Only trust class bindings directly in the body.
+pub(crate) fn conditional_class_binding(checker: &Checker<'_>, expr: &Expr) -> bool {
+    use ruff_python_ast::{name::UnqualifiedName, traversal::EnclosingSuite};
+    let semantic = checker.semantic();
+    let scope = semantic.current_scope();
+    let ruff_python_semantic::ScopeKind::Class(class) = scope.kind else {
+        return false;
+    };
+    let Some(path) = UnqualifiedName::from_expr(expr) else {
+        return false;
+    };
+    let Some(head) = path.segments().first() else {
+        return false;
+    };
+    scope.get_all(head).any(|id| {
+        semantic
+            .binding(id)
+            .statement(semantic)
+            .is_none_or(|stmt| EnclosingSuite::new(&class.body, stmt.into()).is_none())
+    })
+}
+
 /// Resolve inline constructors or a single earlier assignment in this scope.
 /// Do not reinterpret a constructor's imports in a different lexical scope.
 fn constructor<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a ExprCall> {
     use ruff_text_size::Ranged;
-    if let Expr::Call(call) = expr {
-        return Some(call);
-    }
-    let semantic = checker.semantic();
-    let binding = semantic.binding(semantic.only_binding(expr.as_name_expr()?)?);
-    if binding.scope != semantic.scope_id || binding.statement(semantic)?.end() > expr.start() {
-        return None;
-    }
-    let rhs = unique_local_rhs(checker, expr)?;
-    rhs.as_call_expr()
+    let call = if let Expr::Call(call) = expr {
+        call
+    } else {
+        let semantic = checker.semantic();
+        let binding = semantic.binding(semantic.only_binding(expr.as_name_expr()?)?);
+        if binding.scope != semantic.scope_id
+            || binding.statement(semantic)?.end() > expr.start()
+            || conditional_class_binding(checker, expr)
+        {
+            return None;
+        }
+        unique_local_rhs(checker, expr)?.as_call_expr()?
+    };
+    (!conditional_class_binding(checker, &call.func)).then_some(call)
 }
 
 fn leaf<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<(&'a str, &'a ExprCall)> {

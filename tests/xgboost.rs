@@ -241,6 +241,11 @@ else:
     Matrix(X, max_quantile_batches=2)
 def shadow(Matrix):
     Matrix(X, max_quantile_batches=2)
+from other import Batch
+class Conditional:
+    if flag:
+        from xgboost import QuantileDMatrix as Batch
+    Batch(X, max_quantile_batches=2)
 ";
     let rules = xgboost_rules("xgboost/ineffective-max-quantile-batches");
     let path = Path::new("batch.py");

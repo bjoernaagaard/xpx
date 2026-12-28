@@ -336,3 +336,35 @@ f"{cp.vec(x)} {cp.reshape(x, (3,), order=None)}"
     assert_eq!(result.diagnostics.len(), 2);
     assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn conditional_class_bindings_can_fall_back_to_numpy() {
+    let source = "import cvxpy as cp
+import numpy as np
+from numpy import reshape
+x = np.arange(6).reshape(2, 3)
+class Conditional:
+    if flag:
+        x = cp.Variable((2, 3))
+        from cvxpy import reshape
+        import cvxpy as lib
+    y = x.flatten()
+    z = reshape(x, (3, 2))
+    w = lib.Variable(3).flatten()
+class Known:
+    import cvxpy as lib
+    x = lib.Variable((2, 3))
+    y = x.flatten()
+    z = lib.reshape(x, (3, 2))
+";
+    let rules = cvxpy_rules("cvxpy/implicit-reshape-order");
+    let result = xpx::check_source(source, Path::new("conditional.py"), &rules);
+    assert_eq!(
+        result
+            .diagnostics
+            .iter()
+            .map(|d| d.location.line.get())
+            .collect::<Vec<_>>(),
+        [16, 17]
+    );
+}

@@ -21,6 +21,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     if args.find_keyword("greater_is_better").is_some()
         || !lists_every_argument(args)
         || member(checker, &call.func, "metrics") != Some("make_scorer")
+        || crate::rules::cvxpy::conditional_class_binding(checker, &call.func)
     {
         return;
     }

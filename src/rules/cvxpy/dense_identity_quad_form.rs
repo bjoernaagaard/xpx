@@ -29,6 +29,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             | ["cvxpy", "atoms", "quad_form", "quad_form"]
     ) || !checker.resolves_unambiguously_to_module(&call.func, "cvxpy")
         || !checker.resolves_unambiguously_to_module(&identity.func, "numpy")
+        || super::conditional_class_binding(checker, &call.func)
+        || super::conditional_class_binding(checker, &identity.func)
         || !checker
             .semantic()
             .resolve_qualified_name(&identity.func)

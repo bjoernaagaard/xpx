@@ -62,7 +62,9 @@ fn signature<'a>(
     checker: &Checker<'a>,
     call: &'a ExprCall,
 ) -> Option<(&'static str, &'static [&'static str])> {
-    if checker.resolves_unambiguously_to_module(&call.func, "cvxpy") {
+    if checker.resolves_unambiguously_to_module(&call.func, "cvxpy")
+        && !super::conditional_class_binding(checker, &call.func)
+    {
         let path = checker.semantic().resolve_qualified_name(&call.func)?;
         return match path.segments() {
             ["cvxpy", "reshape"]
