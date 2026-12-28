@@ -6868,3 +6868,60 @@ fn value_counts_share() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn write_through_values() {
+    let rule = "write-through-values";
+    let message = "The array behind a column is read-only under copy-on-write";
+    for (before, after) in [
+        (
+            r#"df["load"].values[0] = value"#,
+            r#"df.loc[df.index[0], "load"] = value"#,
+        ),
+        (
+            r#"df["load"].to_numpy()[-1] += 1"#,
+            r#"df.loc[df.index[-1], "load"] += 1"#,
+        ),
+        (
+            r#"self.df[f"{name}_x"].values[i]: float = 2.0"#,
+            r#"self.df.loc[self.df.index[i], f"{name}_x"]: float = 2.0"#,
+        ),
+        (
+            r#"last = df["a"].values[i] = 9"#,
+            r#"last = df.loc[df.index[i], "a"] = 9"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"df["a"].values[1:3] = 9"#,
+        r#"df["a"].values[df["a"] > 1] = 9"#,
+        r#"df["a"].values[i + 1] = 9"#,
+        r#"df["a"].to_numpy()[[0, 1]] = 9"#,
+        "df[column].values[0] = 9",
+        r#"df["a", "b"].values[0] = 9"#,
+        "df.values[0, 1] = 9",
+        "df.a.values[0] *= 2",
+        "s.to_numpy()[0] = 9",
+        r#"load()["a"].values[0] = 9"#,
+        r#"next(parts).df["a"].values[0] = 9"#,
+        "columns = {\"a\": s}\ncolumns[\"a\"].values[0] = 9",
+        "df[\n    \"a\"  # load\n].values[0] = 9",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"x = df["a"].values[0]"#,
+        r#"df["a"].values[0]: int"#,
+        r#"df["a"].to_numpy(copy=True)[0] = 9"#,
+        r#"df["a"].values[0][1] = 9"#,
+        r#"df["a"].values[0].size = 9"#,
+        r#"df["a"].values = 9"#,
+        r#"x, df["a"].values[0] = 1, 2"#,
+        r#"rows[df["a"].values[0]] = 9"#,
+        "data.values()[0] = 9",
+        r#"df.loc[df.index[0], "a"] = 9"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}

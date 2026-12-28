@@ -121,6 +121,7 @@ pub mod tuple_slice_on_levels;
 pub mod tz_localize_without_dst;
 pub mod unstack_without_fill;
 pub mod value_counts_share;
+pub mod write_through_values;
 
 use std::path::{Component, Path};
 
@@ -271,6 +272,7 @@ pub const RULES: &[&RuleMeta] = &[
     &tz_localize_without_dst::RULE,
     &unstack_without_fill::RULE,
     &value_counts_share::RULE,
+    &write_through_values::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -314,6 +316,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             deprecated_in_pandas_3::check_option(checker, stmt);
             frame_growth_in_loop::check(checker, stmt);
             index_plus_offset::check(checker, stmt);
+            write_through_values::check(checker, stmt);
             match stmt {
                 Stmt::Assign(statement) => {
                     inplace_result_assigned::check(checker, statement);
