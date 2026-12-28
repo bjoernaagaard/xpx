@@ -642,3 +642,32 @@ fn int_mask_as_index() {
     assert_eq!(d.len(), 1);
     assert!(d[0].fix.is_none());
 }
+
+#[test]
+fn inv_then_multiply() {
+    let rule = "inv-then-multiply";
+    rewrite(
+        rule,
+        "beta = np.linalg.inv(X.T @ X) @ X.T @ y",
+        "beta = np.linalg.solve(X.T @ X, X.T @ y)",
+    );
+    for e in [
+        "np.linalg.inv(a) @ b",
+        "np.linalg.inv(a).dot(b)",
+        "np.dot(np.linalg.inv(a), b)",
+    ] {
+        rewrite(rule, e, "np.linalg.solve(a, b)");
+    }
+    rewrite(
+        rule,
+        "np.linalg.inv(a) @ b @ (c + d)",
+        "np.linalg.solve(a, b @ (c + d))",
+    );
+    assert!(
+        check(
+            rule,
+            "import numpy as np\na @ np.linalg.inv(b)\nnp.dot(np.linalg.inv(a),b,out=c)"
+        )
+        .is_empty()
+    );
+}
