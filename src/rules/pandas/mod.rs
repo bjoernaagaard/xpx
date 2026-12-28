@@ -16,6 +16,7 @@ pub mod apply_recomputes_aggregate;
 pub mod apply_text_method;
 pub mod assign_drops_alignment;
 pub mod astype_then_to_numpy;
+pub mod concat_columns_unchecked;
 pub mod convert_then_drop_zone;
 pub mod copy_after_indexing;
 pub mod copy_in_chain;
@@ -57,6 +58,7 @@ pub const RULES: &[&RuleMeta] = &[
     &apply_text_method::RULE,
     &assign_drops_alignment::RULE,
     &astype_then_to_numpy::RULE,
+    &concat_columns_unchecked::RULE,
     &convert_then_drop_zone::RULE,
     &copy_after_indexing::RULE,
     &copy_in_chain::RULE,
@@ -79,6 +81,10 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if is_pandas_function(checker, &call.func, "concat") {
+        concat_columns_unchecked::check(checker, call);
+        return;
+    }
     let Expr::Attribute(attr) = call.func.as_ref() else {
         return;
     };

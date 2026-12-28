@@ -1033,3 +1033,24 @@ fn convert_then_drop_zone() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn concat_columns_unchecked() {
+    let rule = "concat-columns-unchecked";
+    for line in [
+        "both = pd.concat([left, right], axis=1)",
+        r#"both = pd.concat([left, right], axis="columns", sort=True)"#,
+        "from pandas import concat\nconcat([left, right], axis=1)",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"pd.concat([left, right], axis=1, join="inner")"#,
+        r#"pd.concat([left, right], join="outer", axis=1)"#,
+        "pd.concat([left, right])",
+        "pd.concat([left, right], axis=0)",
+        "np.concat([left, right], axis=1)",
+    ] {
+        assert_clean(rule, line);
+    }
+}
