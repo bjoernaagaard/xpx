@@ -45,3 +45,31 @@ b.fit(x_test, None)
     assert_eq!(diags.len(), 2);
     assert!(diags.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn continuous_binning_woe_metric_variants_and_fix() {
+    let rule = "continuous-binning-woe-metric";
+    let source = r#"from optbinning import ContinuousOptimalBinning, ContinuousOptimalPWBinning, OptimalBinning
+
+coptb = ContinuousOptimalBinning(monotonic_trend="ascending")
+coptb.fit(x_train, y_train)
+z1 = coptb.transform(x_val, metric="woe")
+z2 = ContinuousOptimalBinning().fit_transform(x_train, y_train, metric="event_rate")
+z3 = ContinuousOptimalPWBinning().fit(x_train, y_train).transform(x_val, metric="mean_woe")
+ok1 = coptb.transform(x_val, metric="mean")
+optb = OptimalBinning().fit(x_train, y_train)
+ok2 = optb.transform(x_val, metric="woe")
+"#;
+    let diags = check(rule, source);
+    assert_eq!(diags.len(), 3);
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 3);
+    assert!(fixed.contains(r#"z1 = coptb.transform(x_val, metric="mean")"#));
+    assert!(fixed.contains(
+        r#"z2 = ContinuousOptimalBinning().fit_transform(x_train, y_train, metric="mean")"#
+    ));
+    assert!(fixed.contains(
+        r#"z3 = ContinuousOptimalPWBinning().fit(x_train, y_train).transform(x_val, metric="mean")"#
+    ));
+    assert!(check(rule, &fixed).is_empty());
+}

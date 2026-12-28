@@ -1,11 +1,15 @@
 mod binning_before_split;
+mod continuous_binning_woe_metric;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&binning_before_split::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &binning_before_split::RULE,
+    &continuous_binning_woe_metric::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -19,10 +23,16 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if matches!(function_name(&call.func), Some("fit" | "fit_transform"))
+    let fname = function_name(&call.func);
+    if matches!(fname, Some("fit" | "fit_transform"))
         && checker.is_rule_enabled(&binning_before_split::RULE)
     {
         binning_before_split::check(checker, call);
+    }
+    if matches!(fname, Some("transform" | "fit_transform"))
+        && checker.is_rule_enabled(&continuous_binning_woe_metric::RULE)
+    {
+        continuous_binning_woe_metric::check(checker, call);
     }
 }
 
