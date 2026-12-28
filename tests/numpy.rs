@@ -400,3 +400,28 @@ np.sum(x is None)
         .is_empty()
     );
 }
+
+#[test]
+fn rewrites_preserve_argument_grouping() {
+    rewrite(
+        "assert-on-arrays",
+        "assert np.allclose(a, b, rtol=(r := tolerance()))",
+        "np.testing.assert_allclose(a, b, rtol=(r := tolerance()), atol=1e-08, equal_nan=False)",
+    );
+    for (rule, code) in [
+        ("argument-in-wrong-slot", "np.vstack(a, dtype=float, *more)"),
+        ("array-construction", "np.ones(i for i in shape) * 2"),
+        (
+            "axis-reduce-loop",
+            "[np.quantile(X[:, j], q[j]) for j in range(n)]",
+        ),
+        (
+            "axis-reduce-loop",
+            "[np.mean(X[:, j]) for j in range(1, n)]",
+        ),
+    ] {
+        let source = format!("import numpy as np\n{code}");
+        let diagnostics = check(rule, &source);
+        assert!(diagnostics.iter().all(|d| d.fix.is_none()), "{code}");
+    }
+}

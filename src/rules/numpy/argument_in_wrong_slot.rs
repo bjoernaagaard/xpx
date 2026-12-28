@@ -14,6 +14,7 @@ pub static RULE: RuleMeta = RuleMeta {
     fix_safety: FixSafety::Unsafe,
     summary: "Pass array shapes, sequences and quantiles in the intended argument slots.",
 };
+
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     let Expr::Attribute(attr) = &*call.func else {
         return;
@@ -30,6 +31,11 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         return;
     }
     let args = &call.arguments;
+    // A starred argument may follow a keyword in source order. Grouping
+    // such arguments into a tuple could put a keyword inside that tuple.
+    if args.args.iter().any(Expr::is_starred_expr) {
+        return;
+    }
     let (message, fix) = match name {
         "linspace"
             if args

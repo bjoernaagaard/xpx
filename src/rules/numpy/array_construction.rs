@@ -16,6 +16,7 @@ pub static RULE: RuleMeta = RuleMeta {
     fix_safety: FixSafety::Mixed,
     summary: "Build arrays directly with arange, full or a constructor dtype.",
 };
+
 pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
     let result = match expr {
         Expr::BinOp(bin) if bin.op == Operator::Mult => scaled(checker, bin),
@@ -31,7 +32,11 @@ pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
                 Fix::unsafe_edit(edit)
             }
         });
-        checker.report_full(&RULE,RULE.severity,expr.range(),"Build the result directly with arange, full or a dtype argument to avoid an intermediate allocation.",fix);
+        checker.report_full(
+        &RULE, RULE.severity, expr.range(),
+        "Build the result directly with arange, full or a dtype argument to avoid an intermediate allocation.",
+        fix,
+    );
     }
 }
 
@@ -104,7 +109,11 @@ fn scaled(checker: &Checker<'_>, bin: &ExprBinOp) -> Option<(String, FixSafety)>
         return None;
     }
     let np = checker.slice(&*attr.value);
-    let shape = checker.slice(argument_range(checker, single(call)?, &call.arguments));
+    let shape = single(call)?;
+    if shape.is_generator_expr() {
+        return None;
+    }
+    let shape = checker.slice(argument_range(checker, shape, &call.arguments));
     Some((
         format!(
             "{np}.full({shape}, {}, dtype={np}.float64)",

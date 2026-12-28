@@ -2,9 +2,10 @@ use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
-use super::{has_comment, imported_as, resolves_to};
+use super::{argument_range, has_comment, imported_as, resolves_to};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+
 pub static RULE: RuleMeta = RuleMeta {
     id: "numpy/almost-equal-assert",
     name: "almost-equal-assert",
@@ -78,8 +79,8 @@ fn replacement(checker: &Checker<'_>, call: &ExprCall, name: &str) -> Option<Fix
     };
     let text = format!(
         "{prefix}assert_allclose({}, {}, {tolerance})",
-        checker.slice(a),
-        checker.slice(b)
+        checker.slice(argument_range(checker, a, args)),
+        checker.slice(argument_range(checker, b, args))
     );
     Some(Fix::unsafe_edit(Edit::range_replacement(
         text,

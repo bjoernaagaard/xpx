@@ -97,7 +97,10 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
                     .is_some_and(|k| checker.slice(&k.value) == "1")
                 && input.range() == slice.range =>
         {
-            checker.report(&RULE,call.range(),"Sum all column groups in one matrix product using a column-by-group indicator matrix.");
+            checker.report(
+            &RULE, call.range(),
+            "Sum all column groups in one matrix product using a column-by-group indicator matrix.",
+        );
             return;
         }
         _ if guarded(checker, call) => return,
@@ -192,10 +195,18 @@ fn loop_index(checker: &Checker<'_>, index: &ExprName, row: bool) -> bool {
     {
         return true;
     }
-    semantic.current_statements().take_while(|stmt|!stmt.is_function_def_stmt()).any(|stmt|{
-        let Stmt::For(f)=stmt else {return false;};
-        f.target.range().contains_range(binding.range()) && (!row || f.target.is_name_expr() && matches!(&*f.iter,Expr::Call(c) if semantic.match_builtin_expr(&c.func,"range")))
-    })
+    semantic
+        .current_statements()
+        .take_while(|stmt| !stmt.is_function_def_stmt())
+        .any(|stmt| {
+            let Stmt::For(f) = stmt else {
+                return false;
+            };
+            let range =
+                matches!(&*f.iter, Expr::Call(c) if semantic.match_builtin_expr(&c.func, "range"));
+            f.target.range().contains_range(binding.range())
+                && (!row || f.target.is_name_expr() && range)
+        })
 }
 
 fn vectorized(
@@ -247,6 +258,52 @@ fn vectorized(
     }
 }
 
+// Only drop loops whose index starts at zero and is used solely
+// to select the slice. Other forms need a choice of output indices.
+fn can_vectorize(
+    checker: &Checker<'_>,
+    target: &Expr,
+    iter: &Expr,
+    call: &ExprCall,
+    slice: &Slice,
+) -> bool {
+    let Expr::Call(sequence) = iter else {
+        return false;
+    };
+    if sequence.arguments.len() != 1 || sequence.arguments.find_positional(0).is_none() {
+        return false;
+    }
+    let index = checker.slice(slice.index);
+    let semantic = checker.semantic();
+    let first = match target {
+        Expr::Name(n) if semantic.match_builtin_expr(&sequence.func, "range") => n,
+        Expr::Tuple(t) if semantic.match_builtin_expr(&sequence.func, "enumerate") => {
+            let Some(Expr::Name(n)) = t.elts.first() else {
+                return false;
+            };
+            n
+        }
+        _ => return false,
+    };
+    if first.id != index {
+        return false;
+    }
+    let depends_on_target = |expr: &Expr| {
+        any_over_expr(expr, |e| {
+            let Expr::Name(n) = e else {
+                return false;
+            };
+            if e.range() == slice.index {
+                return false;
+            }
+            semantic
+                .resolve_name(n)
+                .is_some_and(|id| target.range().contains_range(semantic.binding(id).range()))
+        })
+    };
+    !depends_on_target(&call.func) && !call.arguments.args.iter().any(depends_on_target)
+}
+
 fn replace_loop(
     checker: &Checker<'_>,
     call: &ExprCall,
@@ -257,9 +314,10 @@ fn replace_loop(
     let mut parents = semantic.current_expressions().skip(1);
     let mut value = call.range();
     let mut parent = parents.next();
-    if let Some(Expr::Subscript(s)) = parent
-        && matches!(&*call.func,Expr::Attribute(a) if a.attr.as_str()=="corrcoef")
-    {
+    if matches!(&*call.func, Expr::Attribute(a) if a.attr.as_str() == "corrcoef") {
+        let Some(Expr::Subscript(s)) = parent else {
+            return None;
+        };
         let [a, b] = s.slice.as_tuple_expr()?.elts.as_slice() else {
             return None;
         };
@@ -273,7 +331,12 @@ fn replace_loop(
         let [g] = c.generators.as_slice() else {
             return None;
         };
-        if !g.ifs.is_empty() || g.is_async || c.elt.range() != value || has_comment(checker, c) {
+        if !g.ifs.is_empty()
+            || g.is_async
+            || c.elt.range() != value
+            || has_comment(checker, c)
+            || !can_vectorize(checker, &g.target, &g.iter, call, slice)
+        {
             return None;
         }
         return Some(Fix::unsafe_edit(Edit::range_replacement(text, c.range())));
@@ -284,7 +347,11 @@ fn replace_loop(
     let Stmt::For(f) = stmt else {
         return None;
     };
-    if f.body.len() != 1 || !f.orelse.is_empty() || f.is_async {
+    if f.body.len() != 1
+        || !f.orelse.is_empty()
+        || f.is_async
+        || !can_vectorize(checker, &f.target, &f.iter, call, slice)
+    {
         return None;
     }
     let (range, target) = match body {

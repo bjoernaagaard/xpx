@@ -14,6 +14,7 @@ pub static RULE: RuleMeta = RuleMeta {
     fix_safety: FixSafety::Unsafe,
     summary: "Use linspace for a grid with an inexact step.",
 };
+
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     let args = &call.arguments;
     let [start, stop, ..] = args.args.as_ref() else {
@@ -52,7 +53,11 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     } else {
         None
     };
-    checker.report_full(&RULE,RULE.severity,call.range(),"Rounding can change the length of arange or include the stop value. Use linspace with an explicit count and endpoint=False.",fix);
+    checker.report_full(
+        &RULE, RULE.severity, call.range(),
+        "Rounding can change the length of arange or include the stop value. Use linspace with an explicit count and endpoint=False.",
+        fix,
+    );
 }
 
 fn operand(checker: &Checker<'_>, expr: &Expr) -> String {

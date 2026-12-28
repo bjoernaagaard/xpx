@@ -13,6 +13,7 @@ pub static RULE: RuleMeta = RuleMeta {
     fix_safety: FixSafety::Unsafe,
     summary: "Compare arrays directly instead of comparing their boolean reductions.",
 };
+
 pub fn check(checker: &mut Checker<'_>, comparison: &ExprCompare) {
     let ([CmpOp::Eq], [Expr::Call(left), Expr::Call(right)]) =
         (&*comparison.ops, &*comparison.operands)
@@ -55,5 +56,9 @@ pub fn check(checker: &mut Checker<'_>, comparison: &ExprCompare) {
         "",
         &format!("array_equal({x}, {y})"),
     );
-    checker.report_full(&RULE,RULE.severity,comparison.range(),"Two different arrays can reduce to the same boolean. Compare the arrays with numpy.array_equal.",fix);
+    checker.report_full(
+        &RULE, RULE.severity, comparison.range(),
+        "Two different arrays can reduce to the same boolean. Compare the arrays with numpy.array_equal.",
+        fix,
+    );
 }

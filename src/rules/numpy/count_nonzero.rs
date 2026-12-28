@@ -15,6 +15,7 @@ pub static RULE: RuleMeta = RuleMeta {
     fix_safety: FixSafety::Mixed,
     summary: "Count matches with count_nonzero or test for any match with any.",
 };
+
 pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str) {
     if call.arguments.len() != 1 {
         return;

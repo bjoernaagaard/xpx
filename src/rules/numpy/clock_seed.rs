@@ -14,6 +14,7 @@ pub static RULE: RuleMeta = RuleMeta {
     fix_safety: FixSafety::Unsafe,
     summary: "Let NumPy choose operating-system entropy instead of seeding from the clock.",
 };
+
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     let args = &call.arguments;
     if args.len() != 1

@@ -13,6 +13,7 @@ pub static RULE: RuleMeta = RuleMeta {
     fix_safety: FixSafety::Unsafe,
     summary: "Use NumPy testing assertions to show differing elements.",
 };
+
 pub fn check(checker: &mut Checker<'_>, stmt: &StmtAssert) {
     let Expr::Call(call) = &*stmt.test else {
         return;
@@ -59,22 +60,28 @@ pub fn check(checker: &mut Checker<'_>, stmt: &StmtAssert) {
                 )
             })
     };
-    let fix=pair.and_then(|(a,b)|{
-        let message=match stmt.msg.as_deref(){
-            Some(m @ (Expr::StringLiteral(_)|Expr::FString(_)|Expr::BytesLiteral(_)))=>format!(", err_msg={}",checker.slice(m)),
-            Some(_)=>return None,
-            None=>String::new(),
-        };
-        let text=match name{
-            "allclose"=>{
-                if !message.is_empty() && call.arguments.len()!=2 {return None;}
-                let (rtol,atol)=tolerances(checker,call)?;
-                format!("testing.assert_allclose({a}, {b}, rtol={rtol}, atol={atol}, equal_nan=False{message})")
+    let fix = pair.and_then(|(a, b)| {
+        let message = match stmt.msg.as_deref() {
+            Some(m @ (Expr::StringLiteral(_) | Expr::FString(_) | Expr::BytesLiteral(_))) => {
+                format!(", err_msg={}", checker.slice(m))
             }
-            "array_equal" if call.arguments.len()!=2=>return None,
-            _=>format!("testing.assert_array_equal({a}, {b}{message})"),
+            Some(_) => return None,
+            None => String::new(),
         };
-        numpy_fix(checker,stmt.range(),namespace,"",&text)
+        let text = match name {
+            "allclose" => {
+                if !message.is_empty() && call.arguments.len() != 2 {
+                    return None;
+                }
+                let (rtol, atol) = tolerances(checker, call)?;
+                format!(
+                    "testing.assert_allclose({a}, {b}, rtol={rtol}, atol={atol}, equal_nan=False{message})"
+                )
+            }
+            "array_equal" if call.arguments.len() != 2 => return None,
+            _ => format!("testing.assert_array_equal({a}, {b}{message})"),
+        };
+        numpy_fix(checker, stmt.range(), namespace, "", &text)
     });
     let helper = if name == "allclose" {
         "assert_allclose with the same tolerances"
@@ -100,7 +107,7 @@ fn tolerances<'a>(checker: &Checker<'a>, call: &ExprCall) -> Option<(&'a str, &'
         return None;
     }
     Some((
-        rtol.map_or("1e-05", |e| checker.slice(e)),
-        atol.map_or("1e-08", |e| checker.slice(e)),
+        rtol.map_or("1e-05", |e| checker.slice(argument_range(checker, e, args))),
+        atol.map_or("1e-08", |e| checker.slice(argument_range(checker, e, args))),
     ))
 }

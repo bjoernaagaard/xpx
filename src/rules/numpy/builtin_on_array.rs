@@ -14,6 +14,7 @@ pub static RULE: RuleMeta = RuleMeta {
     fix_safety: FixSafety::Unsafe,
     summary: "Use NumPy operations instead of iterating over arrays in Python.",
 };
+
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     if call.arguments.len() != 1 || !checker.semantic().match_builtin_expr(&call.func, name) {
         return;

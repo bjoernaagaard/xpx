@@ -13,6 +13,7 @@ pub static RULE: RuleMeta = RuleMeta {
     fix_safety: FixSafety::None,
     summary: "Specify an axis when appending nested rows.",
 };
+
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     if !matches!(call.arguments.len(), 2 | 3) || !call.arguments.keywords.is_empty() {
         return;
@@ -21,6 +22,9 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         && matches!(rows.elts.first(), Some(Expr::List(_)))
         && numpy_attr(checker, &call.func).is_some()
     {
-        checker.report(&RULE,call.range(),"Without axis, NumPy flattens both arrays. Pass axis=0 to add rows or axis=1 to add columns.");
+        checker.report(
+            &RULE, call.range(),
+            "Without axis, NumPy flattens both arrays. Pass axis=0 to add rows or axis=1 to add columns.",
+        );
     }
 }

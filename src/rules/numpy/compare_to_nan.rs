@@ -14,6 +14,7 @@ pub static RULE: RuleMeta = RuleMeta {
     fix_safety: FixSafety::Unsafe,
     summary: "Test for NaN with numpy.isnan.",
 };
+
 pub fn check(checker: &mut Checker<'_>, comparison: &ExprCompare) {
     let ([op], [left, right]) = (&*comparison.ops, &*comparison.operands) else {
         return;

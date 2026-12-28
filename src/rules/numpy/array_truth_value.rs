@@ -17,16 +17,18 @@ pub static RULE: RuleMeta = RuleMeta {
     fix_safety: FixSafety::Unsafe,
     summary: "Combine array masks with elementwise operators.",
 };
+
 pub fn check(checker: &mut Checker<'_>, sub: &ExprSubscript) {
     if !matches!(&*sub.value, Expr::Name(_) | Expr::Attribute(_)) {
         return;
     }
     let mask = &*sub.slice;
+    let bitwise = |expr: &Expr| matches!(expr, Expr::BinOp(b) if matches!(b.op, Operator::BitAnd | Operator::BitOr));
     match mask {
-        Expr::BoolOp(_)=>{},
-        Expr::UnaryOp(u) if u.op==UnaryOp::Not=>{},
-        Expr::Compare(c) if c.ops.len()>1 && !c.operands.iter().any(|e|matches!(e,Expr::BinOp(b) if matches!(b.op,Operator::BitAnd|Operator::BitOr)))=>{},
-        _=>return,
+        Expr::BoolOp(_) => {}
+        Expr::UnaryOp(u) if u.op == UnaryOp::Not => {}
+        Expr::Compare(c) if c.ops.len() > 1 && !c.operands.iter().any(bitwise) => {}
+        _ => return,
     }
     let array = checker.slice(&*sub.value);
     if !any_over_expr(
@@ -38,7 +40,11 @@ pub fn check(checker: &mut Checker<'_>, sub: &ExprSubscript) {
     let fix = replacement(checker, mask)
         .filter(|_| !has_comment(checker, mask))
         .map(|text| Fix::unsafe_edit(Edit::range_replacement(text, mask.range())));
-    checker.report_full(&RULE,RULE.severity,sub.range(),"Testing the truth of a whole array raises ValueError. Combine parenthesized comparisons with &, | or ~.",fix);
+    checker.report_full(
+        &RULE, RULE.severity, sub.range(),
+        "Testing the truth of a whole array raises ValueError. Combine parenthesized comparisons with &, | or ~.",
+        fix,
+    );
 }
 
 fn replacement(checker: &Checker<'_>, mask: &Expr) -> Option<String> {
@@ -84,6 +90,12 @@ fn replacement(checker: &Checker<'_>, mask: &Expr) -> Option<String> {
 }
 
 fn simple(checker: &Checker<'_>, expr: &Expr) -> bool {
-    is_dotted_name(expr)
-        || matches!(expr,Expr::NumberLiteral(n) if matches!(n.value,Number::Int(_)) || matches!(n.value,Number::Float(_)) && !checker.slice(expr).contains(['-','+','_']))
+    match expr {
+        Expr::NumberLiteral(n) => match n.value {
+            Number::Int(_) => true,
+            Number::Float(_) => !checker.slice(expr).contains(['-', '+', '_']),
+            Number::Complex { .. } => false,
+        },
+        _ => is_dotted_name(expr),
+    }
 }

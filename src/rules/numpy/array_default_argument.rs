@@ -16,6 +16,7 @@ pub static RULE: RuleMeta = RuleMeta {
     fix_safety: FixSafety::Unsafe,
     summary: "Create mutable array defaults inside the function.",
 };
+
 pub fn check(checker: &mut Checker<'_>, func: &StmtFunctionDef) {
     for param in &func.parameters {
         let Some(Expr::Call(default)) = param.default() else {
@@ -54,25 +55,49 @@ pub fn check(checker: &mut Checker<'_>, func: &StmtFunctionDef) {
         } else {
             None
         };
-        checker.report_full(&RULE,RULE.severity,param.range(),format!("Every call shares the default array for {name}. Default to None and build the array inside the function before modifying it."),fix);
+        let message = format!(
+            "Every call shares the default array for {name}. Default to None and build the array inside the function before modifying it."
+        );
+        checker.report_full(&RULE, RULE.severity, param.range(), message, fix);
     }
 }
 
 fn mutated(checker: &Checker<'_>, scope: &Scope<'_>, name: &str) -> bool {
     let semantic = checker.semantic();
-    scope.get_all(name).any(|id|{
-        let binding=semantic.binding(id);
-        if matches!(binding.statement(semantic),Some(Stmt::AugAssign(aug)) if matches!(&*aug.target,Expr::Name(n) if n.id==name)){return true;}
-        binding.references().any(|id|{
-            let reference=semantic.reference(id);
-            if reference.scope_id()!=binding.scope{return false;}
-            let Some(parent)=reference.expression_id().and_then(|node|semantic.parent_expression_id(node)) else {return false;};
-            match semantic.expression(parent){
-                Some(Expr::Subscript(sub))=>sub.ctx.is_store() && sub.value.range()==reference.range(),
-                Some(Expr::Attribute(attr)) if matches!(attr.attr.as_str(),"fill"|"sort"|"resize"|"put"|"itemset"|"setfield"|"partition")=>{
-                    matches!(semantic.parent_expression_id(parent).and_then(|p|semantic.expression(p)),Some(Expr::Call(c)) if c.func.range()==attr.range())
+    scope.get_all(name).any(|id| {
+        let binding = semantic.binding(id);
+        if let Some(Stmt::AugAssign(aug)) = binding.statement(semantic)
+            && matches!(&*aug.target, Expr::Name(n) if n.id == name)
+        {
+            return true;
+        }
+        binding.references().any(|id| {
+            let reference = semantic.reference(id);
+            if reference.scope_id() != binding.scope {
+                return false;
+            }
+            let Some(parent) = reference
+                .expression_id()
+                .and_then(|node| semantic.parent_expression_id(node))
+            else {
+                return false;
+            };
+            match semantic.expression(parent) {
+                Some(Expr::Subscript(sub)) => {
+                    sub.ctx.is_store() && sub.value.range() == reference.range()
                 }
-                _=>false,
+                Some(Expr::Attribute(attr))
+                    if matches!(
+                        attr.attr.as_str(),
+                        "fill" | "sort" | "resize" | "put" | "itemset" | "setfield" | "partition"
+                    ) =>
+                {
+                    let receiver = semantic
+                        .parent_expression_id(parent)
+                        .and_then(|p| semantic.expression(p));
+                    matches!(receiver, Some(Expr::Call(c)) if c.func.range() == attr.range())
+                }
+                _ => false,
             }
         })
     })

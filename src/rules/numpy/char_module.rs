@@ -14,6 +14,7 @@ pub static RULE: RuleMeta = RuleMeta {
     fix_safety: FixSafety::Unsafe,
     summary: "Use numpy.strings on NumPy 2.0 and later.",
 };
+
 pub fn check(checker: &mut Checker<'_>, attr: &ExprAttribute) {
     let Some(char_module) = numpy_attr(checker, &attr.value) else {
         return;
