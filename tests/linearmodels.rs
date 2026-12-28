@@ -86,3 +86,50 @@ model = AbsorbingLS(data.y, data[[\"x\"]], absorb=data[[\"firm\"]].astype(\"cate
         "import linearmodels\nfrom mine import AbsorbingLS\nAbsorbingLS(y, x, absorb=firm)\n",
     );
 }
+
+#[test]
+fn clustered_fit_gets_groups_on_panel_models_only() {
+    let rule = "clustered-without-clusters";
+    assert_fixed(
+        rule,
+        "\
+from linearmodels import PanelOLS
+result = PanelOLS(y, X, entity_effects=True).fit(cov_type=\"clustered\")
+other = PanelOLS.from_formula(\"y ~ 1 + x\", data).fit(
+    cov_type=\"One-Way\",  # clustered
+)
+",
+        "\
+from linearmodels import PanelOLS
+result = PanelOLS(y, X, entity_effects=True).fit(cov_type=\"clustered\", cluster_entity=True)
+other = PanelOLS.from_formula(\"y ~ 1 + x\", data).fit(
+    cov_type=\"One-Way\", cluster_entity=True  # clustered
+)
+",
+    );
+    let import = "from linearmodels import IV2SLS, IVGMM, PanelOLS";
+    assert_unfixed(
+        rule,
+        &format!("{import}\nIV2SLS(a, b, c, d).fit(cov_type=\"clustered\")\n"),
+        "For linearmodels OLS, IV2SLS",
+    );
+    let raises = "IVGMM(a, b, c, d).fit(cov_type=\"clustered\")";
+    assert_unfixed(
+        rule,
+        &format!("{import}\n{raises}\n"),
+        "fit raises TypeError",
+    );
+    for silent in [
+        &format!("with pytest.raises(TypeError):\n    {raises}"),
+        &format!("try:\n    {raises}\nexcept TypeError:\n    pass"),
+        &format!("if hasattr(lm, \"IVGMM\"):\n    {raises}"),
+        &format!("r = {raises} if hasattr(lm, \"x\") else None"),
+        "PanelOLS(y, X).fit(cov_type=\"clustered\", clusters=c)",
+        "PanelOLS(y, X).fit(cov_type=\"clustered\", **options)",
+        "PanelOLS(y, X).fit(cov_type=\"robust\")",
+        "m = PanelOLS(y, X)\nm = other(y, X)\nm.fit(cov_type=\"clustered\")",
+        "m = PanelOLS(y, X)\nf = lambda m: m.fit(cov_type=\"clustered\")",
+    ] {
+        assert_silent(rule, &format!("{import}\n{silent}\n"));
+    }
+}

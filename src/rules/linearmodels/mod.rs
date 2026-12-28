@@ -1,10 +1,16 @@
 pub mod absorb_not_categorical;
+pub mod clustered_without_clusters;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use crate::rules::arch::{self, has_keyword_unpacking, last_identifier};
+use ruff_python_ast::helpers::any_over_expr;
+use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
-pub const RULES: &[&RuleMeta] = &[&absorb_not_categorical::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &absorb_not_categorical::RULE,
+    &clustered_without_clusters::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -18,23 +24,91 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    let Some(name) = linearmodels_callable(checker, call) else {
+    let Some(callee) = callee(checker, call) else {
         return;
     };
-    absorb_not_categorical::check(checker, call, name);
+    match callee {
+        Callee::Function(name) => {
+            absorb_not_categorical::check(checker, call, name);
+        }
+        Callee::Builder { .. } => {}
+        Callee::Fit(model) => {
+            clustered_without_clusters::check(checker, call, model);
+        }
+    }
 }
 
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
-/// The unqualified name of the class or function of `linearmodels` that `call` calls.
-fn linearmodels_callable<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> Option<&'a str> {
-    if !checker.resolves_unambiguously_to_module(&call.func, "linearmodels") {
-        return None;
+/// What a call calls, where `linearmodels` is involved.
+#[derive(Clone, Copy)]
+pub enum Callee<'a> {
+    /// A class or function of `linearmodels`, such as `PanelOLS(...)` or `compare(...)`.
+    Function(&'a str),
+    /// A class method that builds a model, such as `PanelOLS.from_formula(...)`.
+    Builder { class: &'a str, method: &'a str },
+    /// `<model>.fit(...)` on an object of any type.
+    Fit(&'a Expr),
+}
+
+pub(crate) fn callee<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> Option<Callee<'a>> {
+    if checker.resolves_unambiguously_to_module(&call.func, "linearmodels") {
+        let qualified_name = checker.semantic().resolve_qualified_name(&call.func)?;
+        return match qualified_name.segments() {
+            [
+                "linearmodels",
+                ..,
+                class,
+                method @ ("from_formula" | "multivariate_ls" | "multivariate_iv"),
+            ] => Some(Callee::Builder { class, method }),
+            ["linearmodels", .., name] => Some(Callee::Function(name)),
+            _ => None,
+        };
     }
-    let qualified_name = checker.semantic().resolve_qualified_name(&call.func)?;
-    match qualified_name.segments() {
-        ["linearmodels", .., name] => Some(name),
+    match call.func.as_ref() {
+        Expr::Attribute(func) if func.attr.as_str() == "fit" => Some(Callee::Fit(&func.value)),
         _ => None,
     }
+}
+
+/// Returns `true` if `expr` builds a model of one of `classes`, or is a variable that is only
+/// assigned such models.
+pub(crate) fn is_model<'a>(checker: &Checker<'a>, expr: &'a Expr, classes: &[&str]) -> bool {
+    let is_built = |value: &'a Expr| {
+        matches!(value, Expr::Call(call)
+        if matches!(
+            callee(checker, call),
+            Some(Callee::Function(class) | Callee::Builder { class, .. })
+                if classes.contains(&class)
+        ))
+    };
+    is_built(expr) || checker.all_assignments_match(expr, is_built)
+}
+
+/// Returns `true` if a call unpacks `*args` or `**kwargs`, which can hold any argument.
+pub(crate) fn has_unpacking(arguments: &Arguments) -> bool {
+    has_keyword_unpacking(arguments) || arguments.args.iter().any(Expr::is_starred_expr)
+}
+
+/// Returns `true` where the code expects an error: in a `with` block that asserts one, in a `try`
+/// that catches one, and behind a check for an attribute or a version.
+pub(crate) fn expected_to_raise(checker: &Checker<'_>) -> bool {
+    let is_probe = |expr: &Expr| {
+        last_identifier(expr)
+            .is_some_and(|name| matches!(name, "hasattr" | "getattr" | "__version__"))
+    };
+    arch::expected_to_raise(checker)
+        || checker
+            .semantic()
+            .current_statements()
+            .any(|stmt| match stmt {
+                Stmt::Try(try_stmt) => !try_stmt.handlers.is_empty(),
+                Stmt::If(if_stmt) => any_over_expr(&if_stmt.test, is_probe),
+                _ => false,
+            })
+        || checker
+            .semantic()
+            .current_expressions()
+            .any(|expr| expr.is_if_expr() && any_over_expr(expr, is_probe))
 }
