@@ -635,3 +635,30 @@ fn import_alias() {
         assert!(result.diagnostics[0].fix.is_none());
     }
 }
+
+#[test]
+fn import_side_effect() {
+    let rule = "import-side-effect";
+    let before = "import logging\nimport os\n\nimport dspy\n\nlogging.basicConfig(level=logging.INFO)\ndspy.configure(lm=dspy.LM(\"openai/gpt-4o-mini\"))\nREGION = os.environ.get(\"REGION\", \"eu\")\n\n\ndef answer(question: str) -> str:\n    return dspy.Predict(\"question -> answer\")(question=question).answer";
+    let after = "import logging\nimport os\n\nimport dspy\n\n\ndef answer(question: str) -> str:\n    return dspy.Predict(\"question -> answer\")(question=question).answer\n\n\ndef main() -> None:\n    logging.basicConfig(level=logging.INFO)\n    dspy.configure(lm=dspy.LM(\"openai/gpt-4o-mini\"))\n    print(answer(os.environ.get(\"QUESTION\", \"What is xpd?\")))";
+    assert_eq!(marked(rule, before).len(), 3);
+    assert_eq!(marked(rule, after), [""; 0]);
+    for src in [
+        "setup()",
+        "setup()\n# %%\nclass A: pass",
+        "def f(): pass\nx=lambda: os.getenv('x')\na.append(2)\nregister_handler()\npytest.importorskip('x')\nif ready: setup()",
+        "def install(): globals().update({})\ninstall()",
+    ] {
+        assert_eq!(marked(rule, src), [""; 0]);
+    }
+    assert_eq!(
+        marked(rule, "def f(): pass\nos.environ['x']=1\nsetup()"),
+        ["os.environ", "setup()"]
+    );
+    assert_eq!(
+        xpx::check_source(before, Path::new("__main__.py"), &rules(rule))
+            .diagnostics
+            .len(),
+        0
+    );
+}

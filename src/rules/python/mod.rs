@@ -16,6 +16,7 @@ pub mod generic_verb_name;
 pub mod hasattr_probe;
 pub mod id_without_newtype;
 pub mod import_alias;
+pub mod import_side_effect;
 
 use std::fmt::Write;
 
@@ -46,6 +47,7 @@ pub const RULES: &[&RuleMeta] = &[
     &hasattr_probe::RULE,
     &id_without_newtype::RULE,
     &import_alias::RULE,
+    &import_side_effect::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -101,6 +103,14 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if matches!(checker.semantic().current_scope().kind, ScopeKind::Module)
+        && (matches!(expr, Expr::Call(_))
+            && matches!(checker.semantic().current_statement(), Stmt::Expr(_))
+            || matches!(expr,Expr::Attribute(a) if matches!(a.attr.as_str(),"environ"|"getenv")))
+        && checker.is_rule_enabled(&import_side_effect::RULE)
+    {
+        import_side_effect::check(checker, expr);
+    }
     match expr {
         Expr::ListComp(_) | Expr::SetComp(_) | Expr::Generator(_) | Expr::DictComp(_) => {
             check_comprehension(checker, expr);
