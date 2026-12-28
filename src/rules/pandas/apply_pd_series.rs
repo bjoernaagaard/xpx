@@ -5,6 +5,8 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
+use super::{is_repeatable_receiver, is_string_subscript};
+
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/apply-pd-series",
     name: "apply-pd-series",
@@ -53,30 +55,6 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             "apply(pd.Series) builds one Series per row. Build the frame once with DataFrame({series_src}.tolist(), index={series_src}.index)."
         );
         checker.report(&RULE, call.range(), message);
-    }
-}
-
-fn is_string_subscript(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::Subscript(sub) if matches!(sub.slice.as_ref(), Expr::StringLiteral(_))
-    )
-}
-
-/// Returns `true` if evaluating `expr` twice is free of call/mutation side effects (e.g.
-/// `df["pair"]`, `self.df["pair"]`, not `next(frames)["pair"]`).
-fn is_repeatable_receiver(expr: &Expr) -> bool {
-    match expr {
-        Expr::Name(_)
-        | Expr::StringLiteral(_)
-        | Expr::NumberLiteral(_)
-        | Expr::BooleanLiteral(_)
-        | Expr::NoneLiteral(_) => true,
-        Expr::Attribute(attr) => is_repeatable_receiver(&attr.value),
-        Expr::Subscript(sub) => {
-            is_repeatable_receiver(&sub.value) && is_repeatable_receiver(&sub.slice)
-        }
-        _ => false,
     }
 }
 
