@@ -1,6 +1,7 @@
 pub mod almost_equal_assert;
 pub mod append_flattens;
 pub mod arange_float_step;
+pub mod argument_in_wrong_slot;
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
 };
@@ -14,6 +15,7 @@ pub const RULES: &[&RuleMeta] = &[
     &almost_equal_assert::RULE,
     &append_flattens::RULE,
     &arange_float_step::RULE,
+    &argument_in_wrong_slot::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -45,6 +47,30 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if name == "arange" && checker.is_rule_enabled(&arange_float_step::RULE) {
         arange_float_step::check(checker, call);
+    }
+    if matches!(
+        name,
+        "zeros"
+            | "ones"
+            | "empty"
+            | "full"
+            | "reshape"
+            | "vstack"
+            | "hstack"
+            | "dstack"
+            | "column_stack"
+            | "concatenate"
+            | "stack"
+            | "random"
+            | "random_sample"
+            | "rand"
+            | "randn"
+            | "linspace"
+            | "quantile"
+            | "nanquantile"
+    ) && checker.is_rule_enabled(&argument_in_wrong_slot::RULE)
+    {
+        argument_in_wrong_slot::check(checker, call, name);
     }
 }
 
@@ -121,4 +147,13 @@ fn numpy_attr<'a>(checker: &Checker<'_>, expr: &'a Expr) -> Option<&'a ExprAttri
             .semantic()
             .matches_qualified_name(&attr.value, &["numpy"]))
     .then_some(attr)
+}
+
+fn argument_range(
+    checker: &Checker<'_>,
+    expr: &Expr,
+    args: &ruff_python_ast::Arguments,
+) -> ruff_text_size::TextRange {
+    ruff_python_ast::token::parenthesized_range(expr.into(), args.into(), checker.tokens())
+        .unwrap_or_else(|| expr.range())
 }

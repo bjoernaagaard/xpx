@@ -92,3 +92,33 @@ np.arange(0, 1, 0.50)",
     assert_eq!(diagnostics.len(), 1);
     assert!(diagnostics[0].fix.is_none());
 }
+
+#[test]
+fn argument_in_wrong_slot() {
+    let rule = "argument-in-wrong-slot";
+    for (before, after) in [
+        ("np.zeros(3, 4)", "np.zeros((3, 4))"),
+        ("np.full(3, 4, 0)", "np.full((3, 4), 0)"),
+        ("np.reshape(a, 2, 3)", "np.reshape(a, (2, 3))"),
+        ("np.vstack(a, b)", "np.vstack((a, b))"),
+        (
+            "np.hstack(a, b, c, dtype=float)",
+            "np.hstack((a, b, c), dtype=float)",
+        ),
+        ("np.stack(a, np.ones(3))", "np.stack((a, np.ones(3)))"),
+        ("np.random.rand((3,4))", "np.random.rand(3,4)"),
+        ("np.random.random(3,4)", "np.random.random((3,4))"),
+        ("np.quantile(a, 95)", "np.percentile(a, 95)"),
+        (
+            "np.nanquantile(a, q=(.5, 1.2), axis=0)",
+            "np.nanpercentile(a, q=(.5, 1.2), axis=0)",
+        ),
+    ] {
+        rewrite(rule, before, after);
+    }
+    assert!(
+        check(rule, "import numpy as np\nnp.linspace(0,1,num=1/n)")[0]
+            .fix
+            .is_none()
+    );
+}
