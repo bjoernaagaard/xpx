@@ -1,5 +1,6 @@
 pub mod absorb_not_categorical;
 pub mod clustered_without_clusters;
+pub mod cov_option_without_cov_type;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -10,6 +11,7 @@ use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt}
 pub const RULES: &[&RuleMeta] = &[
     &absorb_not_categorical::RULE,
     &clustered_without_clusters::RULE,
+    &cov_option_without_cov_type::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -34,6 +36,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         Callee::Builder { .. } => {}
         Callee::Fit(model) => {
             clustered_without_clusters::check(checker, call, model);
+            cov_option_without_cov_type::check(checker, call, model);
         }
     }
 }
@@ -111,4 +114,13 @@ pub(crate) fn expected_to_raise(checker: &Checker<'_>) -> bool {
             .semantic()
             .current_expressions()
             .any(|expr| expr.is_if_expr() && any_over_expr(expr, is_probe))
+}
+
+/// The name of the first keyword of a call that is one of `names`.
+pub(crate) fn first_keyword<'a>(call: &'a ExprCall, names: &[&str]) -> Option<&'a str> {
+    call.arguments
+        .keywords
+        .iter()
+        .filter_map(|keyword| keyword.arg.as_deref())
+        .find(|name| names.contains(name))
 }

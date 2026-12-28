@@ -133,3 +133,66 @@ other = PanelOLS.from_formula(\"y ~ 1 + x\", data).fit(
         assert_silent(rule, &format!("{import}\n{silent}\n"));
     }
 }
+
+#[test]
+fn covariance_options_get_their_cov_type() {
+    let rule = "cov-option-without-cov-type";
+    assert_fixed(
+        rule,
+        "\
+from linearmodels import FamaMacBeth, LinearFactorModel, PanelOLS
+result = PanelOLS(y, X, entity_effects=True).fit(cluster_entity=True)
+fama = FamaMacBeth(y, X).fit(bandwidth=3)
+panel = PanelOLS(y, X).fit(kernel=\"parzen\")
+factor = LinearFactorModel(p, f).fit(bandwidth=3)
+",
+        "\
+from linearmodels import FamaMacBeth, LinearFactorModel, PanelOLS
+result = PanelOLS(y, X, entity_effects=True).fit(cluster_entity=True, cov_type=\"clustered\")
+fama = FamaMacBeth(y, X).fit(bandwidth=3, cov_type=\"kernel\")
+panel = PanelOLS(y, X).fit(kernel=\"parzen\", cov_type=\"kernel\")
+factor = LinearFactorModel(p, f).fit(bandwidth=3, cov_type=\"kernel\")
+",
+    );
+}
+
+#[test]
+fn covariance_options_with_another_cov_type_have_no_fix() {
+    let rule = "cov-option-without-cov-type";
+    let import = "from linearmodels import FamaMacBeth, PanelOLS, TradedFactorModel";
+    for (call, text) in [
+        (
+            "PanelOLS(y, X).fit(cov_type=\"kernel\", cluster_time=True)",
+            "cluster_time belongs to cov_type=\"clustered\"",
+        ),
+        (
+            "PanelOLS(y, X).fit(cov_type=\"robust\", bandwidth=3)",
+            "bandwidth belongs to cov_type=\"kernel\", and this fit call",
+        ),
+        (
+            "FamaMacBeth(y, X).fit(cov_type=\"robust\", kernel=\"parzen\")",
+            "FamaMacBeth reads kernel only",
+        ),
+        (
+            "TradedFactorModel(p, f).fit(cov_type=\"robust\", bandwidth=3)",
+            "bandwidth belongs to cov_type=\"kernel\" on a factor model",
+        ),
+    ] {
+        assert_unfixed(rule, &format!("{import}\n{call}\n"), text);
+    }
+    // One `cov_type` cannot serve both options, so neither report has a fix.
+    let both = format!("{import}\nPanelOLS(y, X).fit(cluster_entity=True, bandwidth=3)\n");
+    let found = reports(rule, &both);
+    assert_eq!(found.len(), 2);
+    assert!(found.iter().all(|(_, has_fix)| !has_fix));
+    for silent in [
+        "FamaMacBeth(y, X).fit(\"kernel\", bandwidth=3)",
+        "TradedFactorModel(p, f).fit(cov_type=\"unadjusted\", bandwidth=3)",
+        "PanelOLS(y, X).fit(cov_type=name, bandwidth=3)",
+        "PanelOLS(y, X).fit(bandwidth=3, **options)",
+        "with self.assertRaises(ValueError):\n    PanelOLS(y, X).fit(bandwidth=3)",
+        "with pytest.raises(ValueError):\n    TradedFactorModel(p, f).fit(bandwidth=3)",
+    ] {
+        assert_silent(rule, &format!("{import}\n{silent}\n"));
+    }
+}
