@@ -31,6 +31,7 @@ pub mod record_without_namedtuple;
 pub mod test_rerun;
 pub mod test_skip;
 pub mod test_suppressed_health_check;
+pub mod toml_without_tomllib;
 pub mod vague_module_name;
 pub mod wildcard_import;
 
@@ -78,6 +79,7 @@ pub const RULES: &[&RuleMeta] = &[
     &test_rerun::RULE,
     &test_skip::RULE,
     &test_suppressed_health_check::RULE,
+    &toml_without_tomllib::RULE,
     &vague_module_name::RULE,
     &wildcard_import::RULE,
 ];
@@ -109,6 +111,10 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
         "python/comprehension-merges-dicts",
         "The golden comprehension contains an inline marker comment that expanding the loop would discard. A comment-free rewrite is covered in tests/python.rs.",
+    ),
+    (
+        "python/toml-without-tomllib",
+        "The golden sample only exercises bare `import tomli` and `toml.load(...)`, which are diagnostic-only. Autofixes for `from tomli import ...` and `import tomli as ...` are tested in tests/python.rs.",
     ),
 ];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -154,6 +160,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             }
             if checker.is_rule_enabled(&test_rerun::RULE) {
                 test_rerun::check_stmt(checker, stmt);
+            }
+            if checker.is_rule_enabled(&toml_without_tomllib::RULE) {
+                toml_without_tomllib::check_stmt(checker, stmt);
             }
         }
         Stmt::FunctionDef(func) => {
@@ -278,6 +287,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             }
             if checker.is_rule_enabled(&json_without_type::RULE) {
                 json_without_type::check(checker, call);
+            }
+            if checker.is_rule_enabled(&toml_without_tomllib::RULE) {
+                toml_without_tomllib::check_call(checker, call);
             }
         }
         Expr::Name(n) if n.id == "hasattr" && checker.is_rule_enabled(&hasattr_probe::RULE) => {

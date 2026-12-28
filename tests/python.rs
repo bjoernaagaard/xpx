@@ -1198,3 +1198,37 @@ fn test_skip() {
             .is_empty()
     );
 }
+
+#[test]
+fn toml_without_tomllib() {
+    let rule = "toml-without-tomllib";
+    assert_eq!(
+        fixed(rule, "from tomli import loads\n"),
+        "from tomllib import loads\n"
+    );
+    assert_eq!(
+        fixed(rule, "import tomli as tomllib\n"),
+        "import tomllib as tomllib\n"
+    );
+
+    // Bare `import tomli`, submodule imports, and `toml.load`/`loads` are diagnostic-only.
+    for src in [
+        "import tomli\n",
+        "from tomli._parser import load\n",
+        "import toml\ntoml.load(path)\n",
+        "import toml\ntoml.loads(text)\n",
+    ] {
+        let res = xpx::check_source(src, Path::new("example.py"), &rules(rule));
+        assert_eq!(res.diagnostics.len(), 1, "{src}");
+        assert!(res.diagnostics[0].fix.is_none(), "{src}");
+    }
+
+    // Fallback imports inside try/if and toml.dump/dumps are ignored.
+    for ok in [
+        "try:\n    import tomllib\nexcept ModuleNotFoundError:\n    import tomli as tomllib\n",
+        "if sys.version_info < (3, 11):\n    from tomli import loads\n",
+        "import toml\ntoml.dumps({'a': 1})\ntoml.dump({'a': 1}, f)\n",
+    ] {
+        assert_eq!(marked(rule, ok), [""; 0], "{ok}");
+    }
+}
