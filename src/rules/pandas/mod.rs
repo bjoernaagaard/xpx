@@ -84,6 +84,7 @@ pub mod object_dtype_check;
 pub mod pickle_or_hdf_storage;
 pub mod pivot_table_default_mean;
 pub mod plot_kind_argument;
+pub mod positional_key_on_labels;
 
 use std::path::{Component, Path};
 
@@ -195,6 +196,7 @@ pub const RULES: &[&RuleMeta] = &[
     &pickle_or_hdf_storage::RULE,
     &pivot_table_default_mean::RULE,
     &plot_kind_argument::RULE,
+    &positional_key_on_labels::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -279,6 +281,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             index_year_mask::check(checker, subscript);
             inline_column_list::check_subscript(checker, subscript);
             lambda_in_assign::check_subscript(checker, subscript);
+            positional_key_on_labels::check(checker, subscript);
         }
         Expr::If(conditional) => empty_guard::check(checker, conditional),
         Expr::ListComp(comprehension) => {

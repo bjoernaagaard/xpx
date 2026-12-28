@@ -4890,3 +4890,62 @@ fn plot_kind_argument() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn positional_key_on_labels() {
+    let rule = "positional-key-on-labels";
+    for (before, after, message) in [
+        (
+            r#"top = df["region"].value_counts()[0]"#,
+            r#"top = df["region"].value_counts().iloc[0]"#,
+            "For the count at that position write .iloc[0].",
+        ),
+        (
+            "s.value_counts(normalize=True)[-1]",
+            "s.value_counts(normalize=True).iloc[-1]",
+            "write .iloc[-1].",
+        ),
+        (
+            "first = df.iloc[0][0]",
+            "first = df.iloc[0, 0]",
+            "Write df.iloc[0, 0].",
+        ),
+        (
+            "(df.iloc[(i)])[(1)]",
+            "df.iloc[(i), 1]",
+            "Write df.iloc[(i), 1].",
+        ),
+        ("df.iloc[-1][2]", "df.iloc[-1, 2]", "Write df.iloc[-1, 2]."),
+        (
+            "df.dtypes[0]",
+            "df.dtypes.iloc[0]",
+            "Write df.dtypes.iloc[0].",
+        ),
+        (
+            "(df.isna().sum())[1]",
+            "(df.isna().sum()).iloc[1]",
+            "Write df.isna().sum().iloc[1].",
+        ),
+        (
+            "df.mean()[-1]",
+            "df.mean().iloc[-1]",
+            "Write df.mean().iloc[-1].",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    assert_manual(rule, "df.iloc[\n    0  # first\n][1]");
+    for line in [
+        r#"s.value_counts()["x"]"#,
+        "s.value_counts()[key]",
+        "s.value_counts().iloc[0]",
+        r#"df.iloc[:5]["a"]"#,
+        "df.iloc[:5][0]",
+        "df.iloc[0, 1][0]",
+        "df.to_numpy().sum(axis=0)[0]",
+        "df.sum()[0:2]",
+        "rows[0]",
+    ] {
+        assert_clean(rule, line);
+    }
+}
