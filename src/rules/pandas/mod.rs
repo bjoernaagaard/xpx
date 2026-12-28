@@ -15,6 +15,7 @@ pub mod apply_pd_series;
 pub mod apply_recomputes_aggregate;
 pub mod apply_text_method;
 pub mod assign_drops_alignment;
+pub mod astype_then_to_numpy;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{any_over_expr, map_subscript};
@@ -52,6 +53,7 @@ pub const RULES: &[&RuleMeta] = &[
     &apply_recomputes_aggregate::RULE,
     &apply_text_method::RULE,
     &assign_drops_alignment::RULE,
+    &astype_then_to_numpy::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -86,6 +88,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
         "merge" => aggregate_then_merge_back::check(checker, call),
         "agg" | "aggregate" | "transform" => apply_axis_1::check(checker, call),
+        "to_numpy" => astype_then_to_numpy::check(checker, call),
         _ => {}
     }
 }

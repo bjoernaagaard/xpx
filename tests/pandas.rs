@@ -838,3 +838,52 @@ fn assign_drops_alignment() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn astype_then_to_numpy() {
+    let rule = "astype-then-to-numpy";
+    for (before, after) in [
+        (
+            r#"limit = rows["Economic Maximum"].astype(float).to_numpy()"#,
+            r#"limit = rows["Economic Maximum"].to_numpy(dtype=float)"#,
+        ),
+        (
+            r#"s.astype(dtype="float32").to_numpy()"#,
+            r#"s.to_numpy(dtype="float32")"#,
+        ),
+        (
+            "x = (\n    (a + b)\n    .astype(np.int64)\n    .to_numpy()\n)",
+            "x = (\n    (a + b)\n    .to_numpy(dtype=np.int64)\n)",
+        ),
+        (
+            r#"s.astype("datetime64[ns]").to_numpy()"#,
+            r#"s.to_numpy(dtype="datetime64[ns]")"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, "astype builds a Series only");
+    }
+    for line in [
+        // to_numpy raises TypeError for a dtype that NumPy does not have.
+        r#"s.astype("Int64").to_numpy()"#,
+        r#"s.astype("category").to_numpy()"#,
+        r#"s.astype("int64[pyarrow]").to_numpy()"#,
+        "s.astype(pd.Int64Dtype()).to_numpy()",
+        "x = (s  # load\n    .astype(float).to_numpy())",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "s.astype(str).to_numpy()",
+        "s.astype(bytes).to_numpy()",
+        r#"s.astype("string[pyarrow]").to_numpy()"#,
+        r#"s.astype("U10").to_numpy()"#,
+        "s.astype(np.str_).to_numpy()",
+        r#"s.astype(pd.StringDtype("pyarrow")).to_numpy()"#,
+        r#"df.astype({"a": float}).to_numpy()"#,
+        "s.astype(float).to_numpy(copy=True)",
+        "s.astype(float, copy=False).to_numpy()",
+        "s.to_numpy(dtype=float)",
+    ] {
+        assert_clean(rule, line);
+    }
+}
