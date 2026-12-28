@@ -129,3 +129,60 @@ def run(est, dists):
     assert!(fixed.contains("b = OptunaSearchCV(est, dists, max_iter=100)"));
     assert!(check("optuna-search-cv-nonpositive-max-iter", &fixed).is_empty());
 }
+
+#[test]
+fn optuna_search_cv_deprecated_distributions_rewrites_all_five_forms() {
+    let source = r#"import optuna
+from optuna.distributions import (
+    DiscreteUniformDistribution,
+    IntLogUniformDistribution,
+    IntUniformDistribution,
+    LogUniformDistribution,
+    UniformDistribution,
+)
+from optuna_integration import OptunaSearchCV
+
+def run(est):
+    a = OptunaSearchCV(
+        est,
+        {
+            "u": optuna.distributions.UniformDistribution(0.1, 10.0),
+            "lu": optuna.distributions.LogUniformDistribution(1e-3, 10.0),
+            "du_pos": optuna.distributions.DiscreteUniformDistribution(0.0, 1.0, (0.1)),
+            "du_kw": DiscreteUniformDistribution(low=0.0, high=1.0, q=0.1),
+            "iu": IntUniformDistribution(1, 10),
+            "ilu": IntLogUniformDistribution(1, 100),
+        },
+    )
+    outside = UniformDistribution(0.1, 10.0)
+    return a, outside
+"#;
+    let diags = check("optuna-search-cv-deprecated-distributions", source);
+    assert_eq!(diags.len(), 6);
+
+    let mut fixed = source.to_string();
+    let mut total = 0;
+    for _ in 0..5 {
+        let current = check("optuna-search-cv-deprecated-distributions", &fixed);
+        let (next, applied) = apply_fixes(&fixed, &current, true);
+        if applied == 0 {
+            break;
+        }
+        fixed = next;
+        total += applied;
+    }
+    assert_eq!(total, 6);
+    assert!(fixed.contains("FloatDistribution"));
+    assert!(fixed.contains("IntDistribution"));
+    assert!(fixed.contains(r#""u": optuna.distributions.FloatDistribution(0.1, 10.0)"#));
+    assert!(
+        fixed.contains(r#""lu": optuna.distributions.FloatDistribution(1e-3, 10.0, log=True)"#)
+    );
+    assert!(
+        fixed.contains(r#""du_pos": optuna.distributions.FloatDistribution(0.0, 1.0, step=(0.1))"#)
+    );
+    assert!(fixed.contains(r#""du_kw": FloatDistribution(low=0.0, high=1.0, step=0.1)"#));
+    assert!(fixed.contains(r#""iu": IntDistribution(1, 10)"#));
+    assert!(fixed.contains(r#""ilu": IntDistribution(1, 100, log=True)"#));
+    assert!(check("optuna-search-cv-deprecated-distributions", &fixed).is_empty());
+}

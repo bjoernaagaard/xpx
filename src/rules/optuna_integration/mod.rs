@@ -2,6 +2,7 @@ pub mod deprecated_integration_classes;
 pub mod lightgbm_tuner_cv_regression_stratified;
 pub mod lightgbm_tuner_deprecated_feature_args;
 pub mod lightgbm_tuner_missing_valid_sets;
+pub mod optuna_search_cv_deprecated_distributions;
 pub mod optuna_search_cv_nonpositive_max_iter;
 
 use ruff_diagnostics::Edit;
@@ -17,6 +18,7 @@ pub const RULES: &[&RuleMeta] = &[
     &lightgbm_tuner_cv_regression_stratified::RULE,
     &lightgbm_tuner_deprecated_feature_args::RULE,
     &lightgbm_tuner_missing_valid_sets::RULE,
+    &optuna_search_cv_deprecated_distributions::RULE,
     &optuna_search_cv_nonpositive_max_iter::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
@@ -48,6 +50,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             }
             _ => {}
         }
+        return;
+    }
+
+    if let Some(dist_name) = optuna_distribution_member(checker, &call.func) {
+        optuna_search_cv_deprecated_distributions::check(checker, call, dist_name);
     }
 }
 
@@ -70,6 +77,20 @@ pub(crate) fn integration_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> O
         };
     }
     None
+}
+
+pub(crate) fn optuna_distribution_member<'a>(
+    checker: &Checker<'a>,
+    expr: &'a Expr,
+) -> Option<&'a str> {
+    if !checker.resolves_unambiguously_to_module(expr, "optuna") {
+        return None;
+    }
+    let qname = checker.semantic().resolve_qualified_name(expr)?;
+    match qname.segments() {
+        ["optuna", .., member] => Some(member),
+        _ => None,
+    }
 }
 
 pub(crate) fn has_keyword_unpacking(args: &Arguments) -> bool {
