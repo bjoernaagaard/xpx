@@ -466,3 +466,21 @@ KFold().split(X, groups=g)
     assert!(output.contains("groups=patient_id, cv=GroupKFold(n_splits=5)"));
     assert_eq!(marked("groups-ignored", &output).len(), 3);
 }
+
+#[test]
+fn leave_one_out_changes_only_implicit_regression_scores() {
+    let source = "
+from sklearn.model_selection import cross_val_score, LeaveOneOut as LOO
+from sklearn.linear_model import Ridge
+from sklearn.feature_selection import RFECV
+scores = cross_val_score(Ridge(), X, y, cv=LOO())
+RFECV(est, scoring='roc_auc_ovr', cv=LOO())
+cross_val_score(est, X, y, cv=LOO(), scoring='r2')
+cross_val_score(Ridge(), X, y, cv=LOO(), **opts)
+cross_val_score(Ridge(), X, y, cv=LOO(), scoring='accuracy')
+";
+    assert_eq!(marked("leave-one-out-score", source).len(), 3);
+    let output = fixed("leave-one-out-score", source);
+    assert!(output.contains(r#"cv=LOO(), scoring="neg_mean_squared_error")"#));
+    assert_eq!(marked("leave-one-out-score", &output).len(), 2);
+}

@@ -10,6 +10,7 @@ mod fit_on_test;
 mod fit_params_keyword;
 mod graphical_lasso_loop;
 mod groups_ignored;
+mod leave_one_out_score;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -29,6 +30,7 @@ pub const RULES: &[&RuleMeta] = &[
     &fit_params_keyword::RULE,
     &graphical_lasso_loop::RULE,
     &groups_ignored::RULE,
+    &leave_one_out_score::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -68,6 +70,10 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&leave_one_out_score::RULE) {
+        leave_one_out_score::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&groups_ignored::RULE) {
         groups_ignored::check(checker, call);
     }
