@@ -3,6 +3,7 @@ mod constraint_not_declared;
 mod decision_weights;
 mod deprecated_in_pymoo;
 mod elementwise_runner;
+mod evaluate_indexing;
 mod removed_in_pymoo;
 mod removed_modules;
 mod removed_names;
@@ -28,6 +29,7 @@ pub const RULES: &[&RuleMeta] = &[
     &decision_weights::RULE,
     &deprecated_in_pymoo::RULE,
     &elementwise_runner::RULE,
+    &evaluate_indexing::RULE,
     &removed_in_pymoo::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
@@ -56,6 +58,12 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         }
         Stmt::Assign(assign) if checker.is_rule_enabled(&constraint_not_declared::RULE) => {
             constraint_not_declared::check(checker, assign);
+        }
+        Stmt::FunctionDef(function)
+            if function.name.as_str() == "_evaluate"
+                && checker.is_rule_enabled(&evaluate_indexing::RULE) =>
+        {
+            evaluate_indexing::check(checker, function);
         }
         _ => {}
     }

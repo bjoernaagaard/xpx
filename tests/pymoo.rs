@@ -612,3 +612,79 @@ fn elementwise_runner_on_a_problem_that_never_calls_it() {
         ],
     );
 }
+
+#[test]
+fn evaluate_indexing_columns_of_one_solution() {
+    let rule = "evaluate-indexing";
+    for (before, after) in [
+        (
+            "out['F'] = x[:, 0] + x[ : , 1:]",
+            "out['F'] = x[0] + x[ 1:]",
+        ),
+        ("out['F'] = x[:, (0)]", "out['F'] = x[(0)]"),
+        (
+            "out['F'] = [x[:, i] for i in y]",
+            "out['F'] = [x[i] for i in y]",
+        ),
+        // Nothing is left to write here.
+        ("out['F'] = x[:,]", "out['F'] = x[:,]"),
+    ] {
+        let source = problem("ElementwiseProblem", "pass", before);
+        assert!(!check(rule, &source).is_empty(), "{before}");
+        assert_eq!(
+            fix(rule, &source),
+            problem("ElementwiseProblem", "pass", after)
+        );
+    }
+    let read = "out['F'] = x[:, 0]";
+    let base = "ElementwiseProblem";
+    assert_silent(
+        rule,
+        &[
+            problem(base, "super().__init__(elementwise=False)", read),
+            problem(base, "pass", "x = np.atleast_2d(x); out['F'] = x[:, 0]"),
+            problem(base, "pass", "out['F'] = y[:, 0] + x[1:, 0] + x[0]"),
+            problem(base, "pass", "f = lambda x: x[:, 0]; out['F'] = f(x)"),
+            problem("Problem", "pass", read),
+            problem("Other", "pass", read),
+            problem(base, "pass", read).replace("_evaluate", "other"),
+        ],
+    );
+}
+
+#[test]
+fn evaluate_indexing_rows_of_the_population() {
+    let rule = "evaluate-indexing";
+    let source = problem("Problem", "pass", "out['F'] = x[0] ** 2 + x[1] ** 2");
+    assert_eq!(spans(rule, &source), ["x[0]", "x[1]"]);
+    assert_eq!(
+        fix(rule, &source),
+        problem("Problem", "pass", "out['F'] = x[:, 0] ** 2 + x[:, 1] ** 2")
+    );
+    let mixed = problem("Problem", "pass", "out['F'] = x[0][1] + y[x[2], 1] + x[3]");
+    assert_eq!(spans(rule, &mixed), ["x[3]"]);
+
+    let read = "out['F'] = x[0]";
+    let mut sources: Vec<String> = [
+        "out['F'] = x[0] + x.sum()",
+        "out['F'] = x[0] + x[0, 1]",
+        "out['F'] = x[0] + x[-1]",
+        "out['F'] = [x[0] for _ in y]",
+        "out['F'] = apply(lambda: x[0])",
+        "x = x[0]",
+    ]
+    .iter()
+    .map(|body| problem("Problem", "pass", body))
+    .collect();
+    for init in [
+        "super().__init__(elementwise=flag)",
+        "super().__init__(elementwise_evaluation=True)",
+        "super().__init__(n_var=2, **kwargs)",
+    ] {
+        sources.push(problem("Problem", init, read));
+    }
+    sources.push(problem("ElementwiseProblem", "pass", read));
+    assert_silent(rule, &sources);
+    let off = problem("Problem", "super().__init__(elementwise=False)", read);
+    assert_eq!(spans(rule, &off), ["x[0]"]);
+}
