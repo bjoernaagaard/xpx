@@ -124,3 +124,30 @@ fn comprehension_multi_line() {
         2
     );
 }
+
+#[test]
+fn comprehension_two_fors() {
+    let rule = "comprehension-two-fors";
+    let before = r"def checks(cases):
+    return [check for case in cases for check in case.checks]";
+    let after = r"def checks(cases):
+    found = []
+    for case in cases:
+        found.extend(case.checks)
+    return found";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    assert_eq!(fixed(rule, before), after);
+    assert_eq!(marked(rule, "[x for x in [a for a in b]]"), [""; 0]);
+    assert_eq!(
+        marked(rule, "{x for y in z for x in y}\n(x for y in z for x in y)").len(),
+        2
+    );
+    assert!(
+        fixed(
+            rule,
+            "def f(lines):\n    return {k:v for line in lines for k,v in [line.split('=')]}"
+        )
+        .contains("k,v = line.split(")
+    );
+}

@@ -2,6 +2,7 @@ pub mod citation_outside_references;
 pub mod comprehension_among_arguments;
 pub mod comprehension_merges_dicts;
 pub mod comprehension_multi_line;
+pub mod comprehension_two_fors;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use std::fmt::Write;
@@ -17,6 +18,7 @@ pub const RULES: &[&RuleMeta] = &[
     &comprehension_among_arguments::RULE,
     &comprehension_merges_dicts::RULE,
     &comprehension_multi_line::RULE,
+    &comprehension_two_fors::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -117,6 +119,9 @@ fn check_comprehension(checker: &mut Checker<'_>, expr: &Expr) {
     if checker.is_rule_enabled(&comprehension_multi_line::RULE) {
         comprehension_multi_line::check(checker, expr);
     }
+    if checker.is_rule_enabled(&comprehension_two_fors::RULE) {
+        comprehension_two_fors::check(checker, expr);
+    }
 }
 
 fn render(checker: &Checker<'_>, expr: &Expr) -> String {
@@ -165,15 +170,23 @@ fn expand_loop(
     let nl = checker.stylist().line_ending().as_str();
     let mut prefix = format!("{nl}{indent}");
     let mut out = format!("{name} = {empty}");
-    for generator in generators {
+    let flatten = key.is_none() && can_extend(generators, value);
+    let (loops, item) = if flatten {
+        let (last, rest) = generators.split_last()?;
+        (rest, &last.iter)
+    } else {
+        (generators, value)
+    };
+    for generator in loops {
         write_generator(checker, &mut out, &mut prefix, generator)?;
     }
     out.push_str(&prefix);
-    let item = write_item(checker, &mut out, &prefix, value)?;
+    let item = write_item(checker, &mut out, &prefix, item)?;
     if let Some(key) = key {
         write!(out, "{name}[{}] = ", render(checker, key)).ok()?;
     } else {
-        write!(out, "{name}.append(").ok()?;
+        let method = if flatten { "extend" } else { "append" };
+        write!(out, "{name}.{method}(").ok()?;
     }
     out.push_str(&item);
     if key.is_none() {
@@ -200,10 +213,18 @@ fn write_generator(
     }
     let indent = checker.stylist().indentation().as_str();
     let target = checker.slice(&generator.target);
-    let iter = render(checker, &generator.iter);
-    let qualifier = if generator.is_async { "async " } else { "" };
-    write!(out, "{prefix}{qualifier}for {target} in {iter}:").ok()?;
-    prefix.push_str(indent);
+    if !generator.is_async
+        && let Expr::List(list) = &generator.iter
+        && let [value] = list.elts.as_slice()
+        && !value.is_starred_expr()
+    {
+        write!(out, "{prefix}{target} = {}", render(checker, value)).ok()?;
+    } else {
+        let iter = render(checker, &generator.iter);
+        let qualifier = if generator.is_async { "async " } else { "" };
+        write!(out, "{prefix}{qualifier}for {target} in {iter}:").ok()?;
+        prefix.push_str(indent);
+    }
     for condition in &generator.ifs {
         write!(out, "{prefix}if {}:", render(checker, condition)).ok()?;
         prefix.push_str(indent);
@@ -213,7 +234,9 @@ fn write_generator(
 
 fn collection_loop(checker: &Checker<'_>, expr: &Expr) -> Option<Fix> {
     let name = match expr {
-        Expr::ListComp(comp) => plural(&comp.elt).filter(|s| free_local(checker, s)),
+        Expr::ListComp(comp) if !can_extend(&comp.generators, &comp.elt) => {
+            plural(&comp.elt).filter(|s| free_local(checker, s))
+        }
         _ => None,
     };
     expand_loop(
@@ -222,4 +245,13 @@ fn collection_loop(checker: &Checker<'_>, expr: &Expr) -> Option<Fix> {
         name.as_deref().unwrap_or("found"),
         |checker, _, _, value| Some(render(checker, value)),
     )
+}
+
+fn can_extend(generators: &[Comprehension], value: &Expr) -> bool {
+    let [_, .., last] = generators else {
+        return false;
+    };
+    !last.is_async
+        && last.ifs.is_empty()
+        && matches!((&last.target,value),(Expr::Name(a),Expr::Name(b)) if a.id==b.id)
 }
