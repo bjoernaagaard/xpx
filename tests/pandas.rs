@@ -5372,3 +5372,91 @@ fn read_then_head() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn reassign_ladder() {
+    let rule = "reassign-ladder";
+    for (before, after) in [
+        (
+            r#"df = df.dropna(subset=["price"])
+df = df.rename(columns={"qty": "units"})
+df = df.assign(total=pd.col("price") * pd.col("units"))"#,
+            r#"df = (
+    df.dropna(subset=["price"])
+    .rename(columns={"qty": "units"})
+    .assign(total=pd.col("price") * pd.col("units"))
+)"#,
+        ),
+        (
+            r#"def f(df):
+    df = df.fillna(df.mean())  # gaps
+    # Names.
+    df = df.rename(
+        columns={
+
+            "a": """b
+c""",
+        },
+    )
+
+    df = df.head()  # few
+    return df"#,
+            r#"def f(df):
+    df = (
+        df.fillna(df.mean())  # gaps
+        # Names.
+        .rename(
+            columns={
+
+                "a": """b
+c""",
+            },
+        )
+
+        .head()
+    )  # few
+    return df"#,
+        ),
+    ] {
+        assert_fix(
+            rule,
+            before,
+            after,
+            "df is assigned three or more times in a row",
+        );
+    }
+    let cells = "df = df.dropna()\n# %%\ndf = df.head()\ndf = df.round()\n# a note\ndf = df.tail()";
+    let diagnostics = check(rule, &format!("{IMPORTS}{cells}\n"));
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].location.line.get(), 8);
+    assert!(
+        diagnostics[0]
+            .message
+            .contains("as in df = df.head(...).round(...).tail(...), in parentheses")
+    );
+    for line in [
+        // A later step reads the frame of the step before it.
+        "df = df.dropna()\ndf = df.assign(x=df[\"a\"])\ndf = df.head()",
+        "df = df.dropna(); df = df.round(); df = df.head()",
+        "df = df.dropna()\ndf = (df.round())\ndf = df.head()",
+        "s = s.replace(\"a\", \"b\")\ns = s.replace(\"c\", \"d\")\ns = s.dropna()",
+    ] {
+        let diagnostics = check(rule, &format!("{IMPORTS}{line}\n"));
+        assert_eq!(diagnostics.len(), 1, "{line}");
+        assert_eq!(
+            diagnostics[0].fix.is_none(),
+            !line.starts_with("s ="),
+            "{line}"
+        );
+    }
+    for line in [
+        "df = df.dropna()\ndf = df.head()",
+        "df = df.dropna()\ndf = df.head()\nprint(df)\ndf = df.round()",
+        "df = df.dropna()\n# %%\ndf = df.head()\n# In[2]:\ndf = df.round()",
+        "df = df.dropna()\ndf = other.head()\ndf = df.round()",
+        "name = name.strip()\nname = name.lower()\nname = name.title()",
+        "s = s.replace(\"a\", \"b\")\ns = s.replace(\"c\", \"d\")\ns = s.replace(\"e\", \"\")",
+    ] {
+        assert_clean(rule, line);
+    }
+}

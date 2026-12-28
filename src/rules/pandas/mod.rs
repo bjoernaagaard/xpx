@@ -93,6 +93,7 @@ pub mod read_json_lines_engine;
 pub mod read_parquet_all_columns;
 pub mod read_parquet_then_filter;
 pub mod read_then_head;
+pub mod reassign_ladder;
 
 use std::path::{Component, Path};
 
@@ -213,6 +214,7 @@ pub const RULES: &[&RuleMeta] = &[
     &read_parquet_all_columns::RULE,
     &read_parquet_then_filter::RULE,
     &read_then_head::RULE,
+    &reassign_ladder::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -255,6 +257,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
                 Stmt::Assign(statement) => {
                     inplace_result_assigned::check(checker, statement);
                     read_parquet_then_filter::check(checker, stmt);
+                    reassign_ladder::check(checker, stmt);
                 }
                 Stmt::Expr(statement) => inplace_on_column::check(checker, statement),
                 _ => {}
