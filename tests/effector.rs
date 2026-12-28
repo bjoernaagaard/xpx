@@ -193,3 +193,32 @@ ok4 = ShapDP(X_val, model.predict, backend=chosen_backend)
     assert!(fixed.contains(r#"b = effector.ShapDP(X_val, model.predict, backend="shap")"#));
     assert!(check("invalid-shap-backend", &fixed).is_empty());
 }
+
+#[test]
+fn mask_and_rule_conflict_covers_all_query_methods_and_removes_rule() {
+    let source = r#"from effector import ALE
+
+ale = ALE(X_val, model.predict)
+a = ale.eval("wind", xs, mask=tight_mask, rule="interconnector < 200")
+b = ale.eval_heter("wind", xs, mask=tight_mask, rule="x > 0")
+c = ale.heter_score("wind", mask=tight_mask, rule="x > 0")
+d = ale.importance("wind", mask=tight_mask, rule="x > 0")
+e = ale.importances(mask=tight_mask, rule="x > 0")
+f = ale.plot("wind", mask=tight_mask, rule="x > 0")
+g = ale.payload("wind", mask=tight_mask, rule="x > 0")
+
+# Negative cases
+ok1 = ale.eval("wind", xs, rule="interconnector < 200")
+ok2 = ale.eval("wind", xs, mask=tight_mask, rule=None)
+ok3 = ale.eval("wind", xs, mask=None, rule="x > 0")
+ok4 = ale.other("wind", mask=tight_mask, rule="x > 0")
+"#;
+    let diags = check("mask-and-rule-conflict", source);
+    assert_eq!(diags.len(), 7);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 7);
+    assert!(fixed.contains(r#"a = ale.eval("wind", xs, mask=tight_mask)"#));
+    assert!(fixed.contains("e = ale.importances(mask=tight_mask)"));
+    assert!(check("mask-and-rule-conflict", &fixed).is_empty());
+}

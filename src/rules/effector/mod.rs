@@ -4,6 +4,7 @@ pub mod deprecated_greedy_binning;
 pub mod feature_effect_uncentered_plot;
 pub mod find_regions_feature_conflict;
 pub mod invalid_shap_backend;
+pub mod mask_and_rule_conflict;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -17,6 +18,7 @@ pub const RULES: &[&RuleMeta] = &[
     &feature_effect_uncentered_plot::RULE,
     &find_regions_feature_conflict::RULE,
     &invalid_shap_backend::RULE,
+    &mask_and_rule_conflict::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -36,7 +38,13 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if let Expr::Attribute(attr) = call.func.as_ref() {
         match attr.attr.as_str() {
             "fit" => ale_non_fixed_binning::check(checker, call, attr),
-            "plot" => feature_effect_uncentered_plot::check(checker, call, attr),
+            "plot" => {
+                feature_effect_uncentered_plot::check(checker, call, attr);
+                mask_and_rule_conflict::check(checker, call);
+            }
+            "eval" | "eval_heter" | "heter_score" | "importance" | "importances" | "payload" => {
+                mask_and_rule_conflict::check(checker, call);
+            }
             "find_regions" => find_regions_feature_conflict::check(checker, call),
             _ => {}
         }
