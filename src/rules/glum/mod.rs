@@ -3,6 +3,7 @@ pub mod monotonic_constraints_conflict;
 pub mod monotonic_constraints_without_formula;
 pub mod removed_newton_cg_solver;
 pub mod scale_predictors_without_intercept;
+pub mod tweedie_invalid_power;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -15,6 +16,7 @@ pub const RULES: &[&RuleMeta] = &[
     &monotonic_constraints_without_formula::RULE,
     &removed_newton_cg_solver::RULE,
     &scale_predictors_without_intercept::RULE,
+    &tweedie_invalid_power::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -42,6 +44,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             monotonic_constraints_without_formula::check(checker, call);
             removed_newton_cg_solver::check(checker, call);
             scale_predictors_without_intercept::check(checker, call);
+        }
+        Some("TweedieDistribution" | "TweedieLink") => {
+            tweedie_invalid_power::check(checker, call);
         }
         _ => {}
     }

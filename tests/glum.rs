@@ -125,3 +125,28 @@ ok3 = GeneralizedLinearRegressor(scale_predictors=True)
     );
     assert!(check("scale-predictors-without-intercept", &fixed).is_empty());
 }
+
+#[test]
+fn tweedie_invalid_power_checks_positional_and_keyword_bounds() {
+    let source = r"import glum
+from glum import TweedieDistribution, TweedieLink
+
+a = TweedieDistribution(0.5)
+b = glum.TweedieLink(power=0.25)
+c = TweedieDistribution(power=0.99)
+ok1 = TweedieDistribution(0.0)
+ok2 = TweedieDistribution(power=1.0)
+ok3 = TweedieDistribution(power=1.5)
+ok4 = TweedieLink(-0.5)
+ok5 = TweedieLink(power=2)
+";
+    let diags = check("tweedie-invalid-power", source);
+    assert_eq!(diags.len(), 3);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 3);
+    assert!(fixed.contains("a = TweedieDistribution(1.5)"));
+    assert!(fixed.contains("b = glum.TweedieLink(power=1.5)"));
+    assert!(fixed.contains("c = TweedieDistribution(power=1.5)"));
+    assert!(check("tweedie-invalid-power", &fixed).is_empty());
+}
