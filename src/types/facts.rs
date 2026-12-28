@@ -1,0 +1,803 @@
+//! Per-file facts shared by the domain helpers: the call index, the control-flow layout, and what
+//! can happen to a local object between the point that proves a fact and the point that uses it.
+//!
+//! `ty` answers which definitions reach a name. It does not model writes into the object a name
+//! holds, so this module finds the uses that may change, share or leak that object.
+
+use std::cell::{OnceCell, RefCell};
+use std::rc::Rc;
+
+use ruff_db::parsed::ParsedModuleRef;
+use ruff_python_ast as ast;
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use ruff_text_size::{Ranged, TextRange, TextSize};
+use rustc_hash::FxHashMap;
+use ty_python_core::definition::Definition;
+
+use crate::types::provenance::ModuleCallIndex;
+use crate::types::provider::{
+    ProbeId, TyTypeProvider, TypeProvider, TypeUncertainty, same_file_definition_value,
+};
+
+/// Library whose objects a query is about. It decides which operations leave an object unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ObjectLibrary {
+    Pandas,
+    Polars,
+    Numpy,
+}
+
+/// Lazily computed facts for one parsed file. Build it once per file and share it between rules.
+pub struct FileFacts<'a, 'db, 'ast> {
+    provider: &'a TyTypeProvider<'db>,
+    parsed: &'ast ParsedModuleRef,
+    call_index: OnceCell<ModuleCallIndex<'ast>>,
+    layout: OnceCell<FileLayout<'ast>>,
+    disturbances: RefCell<FxHashMap<DisturbanceKey<'ast>, Rc<[Disturbance]>>>,
+}
+
+/// Scope range, variable name and library.
+type DisturbanceKey<'ast> = (TextRange, &'ast str, ObjectLibrary);
+
+/// How a use may invalidate a fact about an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DisturbanceKind {
+    /// Another name, container or view may now refer to the object.
+    Aliased,
+    /// The contents may have changed, directly or in a call that receives the object.
+    Mutated,
+    /// The shape or dtype may have changed in place.
+    Reshaped,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Disturbance {
+    pub(crate) kind: DisturbanceKind,
+    pub(crate) at: TextSize,
+    /// The use sits in a nested function or class, so it can run at any time.
+    pub(crate) deferred: bool,
+}
+
+/// Control-flow layout of a file.
+#[derive(Default)]
+struct FileLayout<'ast> {
+    functions: Vec<&'ast ast::StmtFunctionDef>,
+    suites: Vec<TextRange>,
+    loops: Vec<TextRange>,
+    guards: Vec<&'ast ast::Stmt>,
+}
+
+impl<'ast> Visitor<'ast> for FileLayout<'ast> {
+    fn visit_body(&mut self, body: &'ast [ast::Stmt]) {
+        if let (Some(first), Some(last)) = (body.first(), body.last()) {
+            self.suites.push(first.range().cover(last.range()));
+        }
+        for stmt in body {
+            self.visit_stmt(stmt);
+        }
+    }
+
+    fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
+        match stmt {
+            ast::Stmt::FunctionDef(function) => self.functions.push(function),
+            ast::Stmt::For(_) | ast::Stmt::While(_) => self.loops.push(stmt.range()),
+            ast::Stmt::Assert(_) | ast::Stmt::If(_) => self.guards.push(stmt),
+            _ => {}
+        }
+        walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, _: &'ast ast::Expr) {}
+}
+
+impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
+    pub fn new(provider: &'a TyTypeProvider<'db>, parsed: &'ast ParsedModuleRef) -> Self {
+        Self {
+            provider,
+            parsed,
+            call_index: OnceCell::new(),
+            layout: OnceCell::new(),
+            disturbances: RefCell::new(FxHashMap::default()),
+        }
+    }
+
+    pub fn provider(&self) -> &'a TyTypeProvider<'db> {
+        self.provider
+    }
+
+    pub fn parsed(&self) -> &'ast ParsedModuleRef {
+        self.parsed
+    }
+
+    pub(crate) fn call_index(&self) -> &ModuleCallIndex<'ast> {
+        self.call_index
+            .get_or_init(|| ModuleCallIndex::build(self.parsed.syntax()))
+    }
+
+    fn layout(&self) -> &FileLayout<'ast> {
+        self.layout.get_or_init(|| {
+            let mut layout = FileLayout::default();
+            layout.visit_body(&self.parsed.syntax().body);
+            layout
+        })
+    }
+
+    /// `assert` and `if` statements that run before `at` whenever `at` runs.
+    pub(crate) fn dominating_guards(&self, at: TextRange) -> impl Iterator<Item = &'ast ast::Stmt> {
+        let scope = self.scope_range(at);
+        self.layout().guards.iter().copied().filter(move |guard| {
+            self.dominates(guard.range(), at) && self.scope_range(guard.range()) == scope
+        })
+    }
+
+    /// Range of the function body around `at`, or of the module.
+    fn scope_range(&self, at: TextRange) -> TextRange {
+        self.enclosing_function(at)
+            .map_or_else(|| self.parsed.syntax().range(), Ranged::range)
+    }
+
+    /// Returns the innermost function whose body contains `at`. Decorators, annotations and
+    /// defaults run in the scope around the function, so they do not count.
+    fn enclosing_function(&self, at: TextRange) -> Option<&'ast ast::StmtFunctionDef> {
+        let body_contains = |function: &ast::StmtFunctionDef| match function.body.as_slice() {
+            [first, .., last] => first.range().cover(last.range()).contains_range(at),
+            [only] => only.range().contains_range(at),
+            [] => false,
+        };
+        self.layout()
+            .functions
+            .iter()
+            .copied()
+            .filter(|function| body_contains(function))
+            .min_by_key(|function| function.range().len())
+    }
+
+    /// Whether `earlier` always runs before `later` within one pass through their shared block.
+    fn dominates(&self, earlier: TextRange, later: TextRange) -> bool {
+        earlier.end() <= later.start()
+            && self
+                .layout()
+                .suites
+                .iter()
+                .filter(|suite| suite.contains_range(earlier))
+                .min_by_key(|suite| suite.len())
+                .is_some_and(|suite| suite.contains_range(later))
+    }
+
+    /// Returns the definitions that reach `name` when `ty` identifies all of them and they all
+    /// belong to the scope of this use.
+    pub(crate) fn local_definitions(&self, name: &ast::ExprName) -> Option<Vec<Definition<'db>>> {
+        let (definitions, all_bindings, crosses_scope) =
+            self.provider.raw_reaching_definitions(name)?;
+        let db = self.provider.db();
+        let scope = self.provider.model().scope(name.into())?;
+        let is_local = all_bindings
+            && !crosses_scope
+            && !definitions.is_empty()
+            && definitions
+                .iter()
+                .all(|definition| definition.file_scope(db) == scope);
+        is_local.then_some(definitions)
+    }
+
+    /// Returns the value assigned by a plain, non-unpacking definition in this file.
+    pub(crate) fn definition_value(&self, definition: Definition<'db>) -> Option<&'ast ast::Expr> {
+        let db = self.provider.db();
+        let file = self.provider.program_file().file(db);
+        same_file_definition_value(db, file, self.parsed, definition)
+    }
+
+    /// Returns the most severe disturbance of the object held by `name` that can happen after
+    /// `anchor` and before `at` finishes evaluating.
+    ///
+    /// This covers the text between them, every loop around `at` whose next pass does not go
+    /// through `anchor` again, and nested functions, which can run at any time.
+    pub(crate) fn disturbance_between(
+        &self,
+        name: &'ast ast::ExprName,
+        library: ObjectLibrary,
+        anchor: TextRange,
+        at: TextRange,
+    ) -> Option<DisturbanceKind> {
+        let anchor_dominates = self.dominates(anchor, at);
+        let repeats = |offset: TextSize| {
+            self.layout().loops.iter().any(|range| {
+                range.contains_range(at)
+                    && range.contains_inclusive(offset)
+                    && !(anchor_dominates && range.contains_range(anchor))
+            })
+        };
+        self.disturbances(name, library)
+            .iter()
+            .filter(|event| {
+                event.deferred
+                    || (event.at >= anchor.end() && event.at < at.end())
+                    || repeats(event.at)
+            })
+            .map(|event| event.kind)
+            .max()
+    }
+
+    /// Whether another reference to the object may exist before `at`.
+    pub(crate) fn is_aliased_before(
+        &self,
+        name: &'ast ast::ExprName,
+        library: ObjectLibrary,
+        at: TextRange,
+    ) -> bool {
+        self.disturbances(name, library).iter().any(|event| {
+            event.kind == DisturbanceKind::Aliased && (event.deferred || event.at < at.end())
+        })
+    }
+
+    /// Whether the shape or dtype of the object may change in place anywhere in its scope.
+    pub(crate) fn may_be_reshaped(&self, name: &'ast ast::ExprName) -> bool {
+        self.disturbances(name, ObjectLibrary::Numpy)
+            .iter()
+            .any(|event| event.kind == DisturbanceKind::Reshaped)
+    }
+
+    fn disturbances(&self, name: &'ast ast::ExprName, library: ObjectLibrary) -> Rc<[Disturbance]> {
+        let function = self.enclosing_function(name.range());
+        let scope = function.map_or_else(|| self.parsed.syntax().range(), Ranged::range);
+        let key = (scope, name.id.as_str(), library);
+        if let Some(cached) = self.disturbances.borrow().get(&key) {
+            return Rc::clone(cached);
+        }
+        let mut finder = DisturbanceFinder {
+            facts: self,
+            name: name.id.as_str(),
+            library,
+            context: None,
+            deferred: false,
+            events: Vec::new(),
+        };
+        let body = function.map_or(&self.parsed.syntax().body, |function| &function.body);
+        finder.visit_body(body);
+        let events: Rc<[Disturbance]> = finder.events.into();
+        self.disturbances
+            .borrow_mut()
+            .insert(key, Rc::clone(&events));
+        events
+    }
+
+    /// Whether `ty` proves that `expr` is an object of another library, such as a local class with
+    /// the method names of a frame. Unknown types are not foreign.
+    pub(crate) fn is_foreign_frame(&self, expr: &ast::Expr, library: ObjectLibrary) -> bool {
+        let (root, probes): (&str, &[ProbeId]) = match library {
+            ObjectLibrary::Pandas => ("pandas", &[ProbeId::PandasDataFrame]),
+            ObjectLibrary::Polars => (
+                "polars",
+                &[ProbeId::PolarsDataFrame, ProbeId::PolarsLazyFrame],
+            ),
+            ObjectLibrary::Numpy => return false,
+        };
+        let (fqns, uncertainty) = self.provider.nominal_fqns(expr);
+        let is_library_class =
+            |module: &str| module == root || module.split('.').next() == Some(root);
+        uncertainty == TypeUncertainty::None
+            && fqns.iter().any(|fqn| !is_library_class(&fqn.module))
+            && !probes
+                .iter()
+                .any(|&probe| self.provider.matches_probe(expr, probe).matched)
+    }
+
+    /// Whether `name` can only be the builtin of that name.
+    pub(crate) fn is_builtin(&self, name: &ast::ExprName) -> bool {
+        self.provider
+            .raw_reaching_definitions(name)
+            .is_some_and(|(definitions, _, _)| definitions.is_empty())
+    }
+}
+
+/// Builtins that only read their arguments.
+const READING_BUILTINS: &[&str] = &[
+    "bool",
+    "id",
+    "isinstance",
+    "len",
+    "print",
+    "repr",
+    "str",
+    "type",
+];
+
+/// pandas methods that return a new object and leave the frame unchanged without `inplace=True`.
+const PANDAS_READING_METHODS: &[&str] = &[
+    "agg",
+    "aggregate",
+    "all",
+    "any",
+    "assign",
+    "astype",
+    "copy",
+    "corr",
+    "count",
+    "describe",
+    "drop",
+    "drop_duplicates",
+    "dropna",
+    "duplicated",
+    "equals",
+    "explode",
+    "fillna",
+    "filter",
+    "groupby",
+    "head",
+    "info",
+    "isin",
+    "isna",
+    "isnull",
+    "items",
+    "iterrows",
+    "itertuples",
+    "join",
+    "max",
+    "mean",
+    "median",
+    "melt",
+    "memory_usage",
+    "merge",
+    "min",
+    "nlargest",
+    "notna",
+    "notnull",
+    "nsmallest",
+    "nunique",
+    "pivot",
+    "pivot_table",
+    "query",
+    "rename",
+    "replace",
+    "reset_index",
+    "round",
+    "sample",
+    "select_dtypes",
+    "set_index",
+    "sort_index",
+    "sort_values",
+    "std",
+    "sum",
+    "tail",
+    "to_csv",
+    "to_dict",
+    "to_excel",
+    "to_json",
+    "to_parquet",
+    "to_string",
+    "value_counts",
+    "var",
+];
+
+/// Polars methods that return a new object and leave the frame unchanged.
+const POLARS_READING_METHODS: &[&str] = &[
+    "bottom_k",
+    "cast",
+    "clone",
+    "collect",
+    "collect_schema",
+    "count",
+    "describe",
+    "drop",
+    "drop_nulls",
+    "equals",
+    "explain",
+    "explode",
+    "fill_null",
+    "filter",
+    "gather_every",
+    "get_column",
+    "glimpse",
+    "group_by",
+    "head",
+    "is_duplicated",
+    "is_empty",
+    "is_unique",
+    "iter_rows",
+    "join",
+    "join_asof",
+    "lazy",
+    "limit",
+    "max",
+    "mean",
+    "min",
+    "n_unique",
+    "null_count",
+    "pivot",
+    "rename",
+    "reverse",
+    "rows",
+    "sample",
+    "select",
+    "slice",
+    "sort",
+    "sum",
+    "tail",
+    "to_dicts",
+    "to_pandas",
+    "top_k",
+    "unique",
+    "unpivot",
+    "with_columns",
+    "with_row_index",
+    "write_csv",
+    "write_json",
+    "write_parquet",
+];
+
+/// `ndarray` methods that return a new array or a scalar.
+const NUMPY_READING_METHODS: &[&str] = &[
+    "all", "any", "argmax", "argmin", "argsort", "astype", "conj", "copy", "cumsum", "dot", "item",
+    "max", "mean", "min", "nonzero", "prod", "round", "std", "sum", "tolist", "trace", "var",
+];
+
+/// `NumPy` functions that only read their arguments and never return a writable view of them.
+const NUMPY_READING_FUNCTIONS: &[&str] = &[
+    "abs",
+    "absolute",
+    "all",
+    "allclose",
+    "any",
+    "argsort",
+    "array",
+    "array_equal",
+    "concatenate",
+    "cov",
+    "cumsum",
+    "diag",
+    "dot",
+    "einsum",
+    "exp",
+    "full_like",
+    "hstack",
+    "isfinite",
+    "isnan",
+    "linalg.cond",
+    "linalg.det",
+    "linalg.eig",
+    "linalg.eigh",
+    "linalg.inv",
+    "linalg.norm",
+    "linalg.solve",
+    "log",
+    "matmul",
+    "max",
+    "mean",
+    "median",
+    "min",
+    "ones_like",
+    "outer",
+    "prod",
+    "sort",
+    "sqrt",
+    "square",
+    "stack",
+    "std",
+    "sum",
+    "trace",
+    "vdot",
+    "vstack",
+    "where",
+    "zeros_like",
+];
+
+/// Frame attributes that expose the frame itself or its buffers. All others read a column or
+/// metadata, which is a copy under the copy-on-write rules of pandas 3 and Polars.
+const FRAME_VIEWS: &[&str] = &["T", "at", "flags", "iat", "iloc", "loc", "array", "values"];
+
+/// Method names that write into a frame. A bound method taken from here can be called later.
+const FRAME_WRITERS: &[&str] = &[
+    "extend",
+    "insert",
+    "insert_column",
+    "drop_in_place",
+    "pop",
+    "replace_column",
+    "update",
+];
+
+const NUMPY_VIEWS: &[&str] = &["T", "base", "data", "flat", "imag", "mT", "real"];
+const NUMPY_METADATA: &[&str] = &["dtype", "itemsize", "nbytes", "ndim", "shape", "size"];
+
+impl ObjectLibrary {
+    pub(crate) fn root(self) -> &'static str {
+        match self {
+            Self::Pandas => "pandas",
+            Self::Polars => "polars",
+            Self::Numpy => "numpy",
+        }
+    }
+
+    fn is_view(self, attr: &str) -> bool {
+        match self {
+            Self::Pandas | Self::Polars => FRAME_VIEWS.contains(&attr),
+            Self::Numpy => NUMPY_VIEWS.contains(&attr),
+        }
+    }
+
+    fn reads_attribute(self, attr: &str) -> bool {
+        match self {
+            Self::Pandas | Self::Polars => !FRAME_WRITERS.contains(&attr) && !attr.starts_with('_'),
+            Self::Numpy => NUMPY_METADATA.contains(&attr),
+        }
+    }
+
+    fn method_effect(self, method: &str, arguments: &ast::Arguments) -> Option<DisturbanceKind> {
+        let reads = match self {
+            Self::Pandas => PANDAS_READING_METHODS,
+            Self::Polars => POLARS_READING_METHODS,
+            Self::Numpy => NUMPY_READING_METHODS,
+        };
+        // `inplace=`, `astype(copy=False)`, `out=` and unknown `**kwargs` can break the promise.
+        let is_plain = arguments.keywords.iter().all(|keyword| {
+            keyword
+                .arg
+                .as_ref()
+                .is_some_and(|arg| !matches!(arg.as_str(), "inplace" | "in_place" | "copy" | "out"))
+        });
+        if reads.contains(&method) && is_plain {
+            None
+        } else if self == Self::Numpy && method == "resize" {
+            Some(DisturbanceKind::Reshaped)
+        } else {
+            Some(DisturbanceKind::Mutated)
+        }
+    }
+}
+
+/// Collects the uses of one name that may disturb the object it holds.
+struct DisturbanceFinder<'f, 'a, 'db, 'ast> {
+    facts: &'f FileFacts<'a, 'db, 'ast>,
+    name: &'ast str,
+    library: ObjectLibrary,
+    /// What happens to the object when the next visited expression evaluates to it. `None` means
+    /// that it is only read. Every visit resets this to `Aliased`, the safe default.
+    context: Option<DisturbanceKind>,
+    deferred: bool,
+    events: Vec<Disturbance>,
+}
+
+impl<'ast> DisturbanceFinder<'_, '_, '_, 'ast> {
+    fn visit_in(&mut self, expr: &'ast ast::Expr, context: Option<DisturbanceKind>) {
+        self.context = context;
+        self.visit_expr(expr);
+    }
+
+    fn record(&mut self, kind: DisturbanceKind, at: TextSize) {
+        self.events.push(Disturbance {
+            kind,
+            at,
+            deferred: self.deferred,
+        });
+    }
+
+    /// Whether `expr` evaluates to the tracked object or to a view that shares its data.
+    fn is_tracked(&self, expr: &ast::Expr) -> bool {
+        match expr {
+            ast::Expr::Name(name) => name.id.as_str() == self.name,
+            ast::Expr::Attribute(attr) => {
+                self.library.is_view(attr.attr.as_str()) && self.is_tracked(&attr.value)
+            }
+            ast::Expr::Subscript(subscript) => {
+                self.library == ObjectLibrary::Numpy && self.is_tracked(&subscript.value)
+            }
+            _ => false,
+        }
+    }
+
+    /// Visits an assignment or deletion target. Writing through the tracked name disturbs it, and
+    /// rebinding the bare name does not, because `ty` reports that as a new definition. `at` is the
+    /// moment of the write, which for an assignment comes after its value is evaluated.
+    fn visit_target(&mut self, target: &'ast ast::Expr, at: TextSize) {
+        match target {
+            ast::Expr::Name(_) => {}
+            ast::Expr::Tuple(ast::ExprTuple { elts, .. })
+            | ast::Expr::List(ast::ExprList { elts, .. }) => {
+                for element in elts {
+                    self.visit_target(element, at);
+                }
+            }
+            ast::Expr::Starred(starred) => self.visit_target(&starred.value, at),
+            _ => {
+                let mut base = target;
+                loop {
+                    base = match base {
+                        ast::Expr::Attribute(attr) => &attr.value,
+                        ast::Expr::Subscript(subscript) => {
+                            self.visit_in(&subscript.slice, None);
+                            &subscript.value
+                        }
+                        _ => break,
+                    };
+                }
+                if matches!(base, ast::Expr::Name(name) if name.id.as_str() == self.name) {
+                    let kind = if self.library == ObjectLibrary::Numpy && target.is_attribute_expr()
+                    {
+                        DisturbanceKind::Reshaped
+                    } else {
+                        DisturbanceKind::Mutated
+                    };
+                    self.record(kind, at);
+                } else {
+                    self.visit_in(base, None);
+                }
+            }
+        }
+    }
+
+    fn visit_deferred(&mut self, visit: impl FnOnce(&mut Self)) {
+        let outer = std::mem::replace(&mut self.deferred, true);
+        visit(self);
+        self.deferred = outer;
+    }
+
+    fn visit_call(&mut self, call: &'ast ast::ExprCall) {
+        let argument_context = if self.call_only_reads(call) {
+            None
+        } else {
+            Some(DisturbanceKind::Mutated)
+        };
+        match call.func.as_ref() {
+            ast::Expr::Attribute(attr) if self.is_tracked(&attr.value) => {
+                let effect = self
+                    .library
+                    .method_effect(attr.attr.as_str(), &call.arguments);
+                self.visit_in(&attr.value, effect);
+            }
+            ast::Expr::Attribute(attr) => self.visit_in(&attr.value, None),
+            callee => self.visit_expr(callee),
+        }
+        for argument in &call.arguments.args {
+            self.visit_in(argument, argument_context);
+        }
+        for keyword in &call.arguments.keywords {
+            let writes = keyword.arg.as_ref().is_some_and(|arg| arg == "out");
+            let context = if writes {
+                Some(DisturbanceKind::Mutated)
+            } else {
+                argument_context
+            };
+            self.visit_in(&keyword.value, context);
+        }
+    }
+
+    /// Whether a call only reads the objects it receives as arguments.
+    fn call_only_reads(&self, call: &ast::ExprCall) -> bool {
+        if let ast::Expr::Name(name) = call.func.as_ref() {
+            return READING_BUILTINS.contains(&name.id.as_str()) && self.facts.is_builtin(name);
+        }
+        let ast::Expr::Attribute(attr) = call.func.as_ref() else {
+            return false;
+        };
+        let member = self
+            .facts
+            .provider
+            .library_member(&call.func, self.library.root());
+        match (self.library, member) {
+            (ObjectLibrary::Numpy, member) => {
+                member.is_some_and(|member| NUMPY_READING_FUNCTIONS.contains(&member.as_str()))
+            }
+            // Top-level pandas and Polars functions return new objects.
+            (_, Some(member)) => !member.contains('.'),
+            (_, None) => {
+                matches!(attr.attr.as_str(), "merge" | "join" | "equals")
+                    && !self.facts.is_foreign_frame(&attr.value, self.library)
+            }
+        }
+    }
+}
+
+impl<'ast> Visitor<'ast> for DisturbanceFinder<'_, '_, '_, 'ast> {
+    fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
+        self.context = Some(DisturbanceKind::Aliased);
+        match stmt {
+            ast::Stmt::FunctionDef(function) => {
+                for decorator in &function.decorator_list {
+                    self.visit_decorator(decorator);
+                }
+                for default in function
+                    .parameters
+                    .iter()
+                    .filter_map(ast::AnyParameterRef::default)
+                {
+                    self.visit_expr(default);
+                }
+                if !function.parameters.includes(self.name) {
+                    self.visit_deferred(|finder| finder.visit_body(&function.body));
+                }
+            }
+            ast::Stmt::ClassDef(_) => self.visit_deferred(|finder| walk_stmt(finder, stmt)),
+            ast::Stmt::Global(ast::StmtGlobal { names, .. })
+            | ast::Stmt::Nonlocal(ast::StmtNonlocal { names, .. }) => {
+                if names.iter().any(|name| name.as_str() == self.name) {
+                    self.record(DisturbanceKind::Reshaped, stmt.start());
+                }
+            }
+            ast::Stmt::Assign(assign) => {
+                self.visit_expr(&assign.value);
+                for target in &assign.targets {
+                    self.visit_target(target, assign.value.end());
+                }
+            }
+            ast::Stmt::AnnAssign(assign) => {
+                if let Some(value) = assign.value.as_deref() {
+                    self.visit_expr(value);
+                    self.visit_target(&assign.target, value.end());
+                }
+            }
+            ast::Stmt::AugAssign(assign) => {
+                self.visit_expr(&assign.value);
+                self.visit_target(&assign.target, assign.value.end());
+            }
+            ast::Stmt::Delete(delete) => {
+                for target in &delete.targets {
+                    self.visit_target(target, target.start());
+                }
+            }
+            ast::Stmt::Expr(statement) => self.visit_in(&statement.value, None),
+            ast::Stmt::Return(ast::StmtReturn {
+                value: Some(value), ..
+            }) => self.visit_in(value, None),
+            _ => walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'ast ast::Expr) {
+        let context = self.context.replace(DisturbanceKind::Aliased);
+        if self.is_tracked(expr) {
+            if let Some(kind) = context {
+                self.record(kind, expr.start());
+            }
+            if let ast::Expr::Subscript(subscript) = expr {
+                self.visit_in(&subscript.slice, None);
+            }
+            return;
+        }
+        match expr {
+            ast::Expr::Call(call) => self.visit_call(call),
+            ast::Expr::Attribute(attr) => {
+                let reads = !self.is_tracked(&attr.value)
+                    || self.library.reads_attribute(attr.attr.as_str());
+                self.visit_in(
+                    &attr.value,
+                    if reads {
+                        None
+                    } else {
+                        Some(DisturbanceKind::Aliased)
+                    },
+                );
+            }
+            ast::Expr::Subscript(subscript) => {
+                self.visit_in(&subscript.value, None);
+                self.visit_in(&subscript.slice, None);
+            }
+            ast::Expr::BinOp(binary) => {
+                self.visit_in(&binary.left, None);
+                self.visit_in(&binary.right, None);
+            }
+            ast::Expr::UnaryOp(unary) => self.visit_in(&unary.operand, None),
+            ast::Expr::Compare(compare) => {
+                for operand in &compare.operands {
+                    self.visit_in(operand, None);
+                }
+            }
+            ast::Expr::List(ast::ExprList { elts, .. })
+            | ast::Expr::Tuple(ast::ExprTuple { elts, .. }) => {
+                for element in elts {
+                    self.visit_in(element, context);
+                }
+            }
+            ast::Expr::Starred(starred) => self.visit_in(&starred.value, context),
+            ast::Expr::Lambda(lambda) => {
+                let shadows = lambda
+                    .parameters
+                    .as_ref()
+                    .is_some_and(|parameters| parameters.includes(self.name));
+                if !shadows {
+                    self.visit_deferred(|finder| walk_expr(finder, expr));
+                }
+            }
+            _ => walk_expr(self, expr),
+        }
+    }
+}

@@ -1,0 +1,811 @@
+//! Proves that the join keys of a pandas or Polars frame are unique.
+//!
+//! The proof starts at a join and works backwards. `ty` supplies the definitions that reach each
+//! frame variable, [`FileFacts`] rejects frames that something may have changed since, and this
+//! module knows which frame operations create, keep or end key uniqueness. Anything it does not
+//! recognize ends the proof.
+
+use std::cell::Cell;
+
+use ruff_python_ast as ast;
+use ruff_text_size::{Ranged, TextRange};
+use ty_python_core::definition::Definition;
+
+use crate::types::facts::{FileFacts, ObjectLibrary};
+use crate::types::provenance::has_star_or_kw_spread;
+use crate::types::provider::{ProbeId, TypeProvider};
+
+/// Upper bound on expressions visited for one join.
+const MAX_PROOF_STEPS: usize = 128;
+const MAX_PROOF_DEPTH: usize = 16;
+
+/// Which rows of a join its key proof covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinKeyEvidence {
+    pub left_unique: bool,
+    pub right_unique: bool,
+    kind: JoinKind,
+}
+
+impl JoinKeyEvidence {
+    /// Whether the join cannot repeat a row: a left join needs a unique right key, a right join
+    /// needs a unique left key, and every other join needs both.
+    pub fn cannot_repeat_rows(self) -> bool {
+        match self.kind {
+            JoinKind::Left => self.right_unique,
+            JoinKind::Right => self.left_unique,
+            JoinKind::Inner | JoinKind::Outer | JoinKind::Dynamic => {
+                self.left_unique && self.right_unique
+            }
+        }
+    }
+}
+
+/// Checks the keys of a `left.merge(right, ...)`, `pd.merge(left, right, ...)` or Polars
+/// `left.join(right, ...)` call. Returns `None` when the call does not name its keys as string
+/// literals, or passes arguments that this proof does not understand, such as `**kwargs`.
+pub fn prove_join_keys<'ast>(
+    facts: &FileFacts<'_, '_, 'ast>,
+    call: &'ast ast::ExprCall,
+    library: ObjectLibrary,
+) -> Option<JoinKeyEvidence> {
+    let proof = KeyProof {
+        facts,
+        library,
+        steps_left: Cell::new(MAX_PROOF_STEPS),
+    };
+    let join = proof.parse_join(call)?;
+    let at = call.range();
+    Some(JoinKeyEvidence {
+        left_unique: proof.is_unique(join.left, Query::columns(&join.left_keys, at)),
+        right_unique: proof.is_unique(join.right, Query::columns(&join.right_keys, at)),
+        kind: join.kind,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Outer,
+    /// `how=` is not a literal.
+    Dynamic,
+}
+
+struct Join<'ast> {
+    left: &'ast ast::Expr,
+    right: &'ast ast::Expr,
+    left_keys: Vec<&'ast str>,
+    right_keys: Vec<&'ast str>,
+    kind: JoinKind,
+    /// `validate="one_to_one"`, which raises unless both keys are unique.
+    validated_one_to_one: bool,
+    /// Both sides share the key names, so the result has one column per key.
+    shares_keys: bool,
+}
+
+/// Where a frame holds the keys. `groupby(k)` without `as_index=False` moves them to the index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyPlace {
+    Columns,
+    Index,
+}
+
+/// "Are rows distinct on `keys`, held in `place`, when `at` is evaluated?"
+#[derive(Clone, Copy)]
+struct Query<'q, 'ast> {
+    keys: &'q [&'ast str],
+    place: KeyPlace,
+    at: TextRange,
+    depth: usize,
+}
+
+impl<'q, 'ast> Query<'q, 'ast> {
+    fn columns(keys: &'q [&'ast str], at: TextRange) -> Self {
+        Self {
+            keys,
+            place: KeyPlace::Columns,
+            at,
+            depth: 0,
+        }
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.keys.contains(&key)
+    }
+
+    /// Distinct rows on some of the keys are also distinct on all of them.
+    fn covers(&self, proven: &[&str]) -> bool {
+        !proven.is_empty() && proven.iter().all(|key| self.contains(key))
+    }
+}
+
+/// Methods that return some rows of a frame, each at most once, or all rows in another order.
+const PANDAS_ROW_METHODS: &[&str] = &[
+    "copy",
+    "drop",
+    "dropna",
+    "head",
+    "nlargest",
+    "nsmallest",
+    "query",
+    "sort_index",
+    "sort_values",
+    "tail",
+];
+const POLARS_ROW_METHODS: &[&str] = &[
+    "bottom_k",
+    "clone",
+    "collect",
+    "drop",
+    "drop_nulls",
+    "filter",
+    "gather_every",
+    "head",
+    "lazy",
+    "limit",
+    "reverse",
+    "slice",
+    "sort",
+    "tail",
+    "top_k",
+];
+
+/// Aggregations that return exactly one row per group.
+const PANDAS_AGGREGATIONS: &[&str] = &[
+    "agg",
+    "aggregate",
+    "all",
+    "any",
+    "count",
+    "first",
+    "last",
+    "max",
+    "mean",
+    "median",
+    "min",
+    "nunique",
+    "prod",
+    "sem",
+    "size",
+    "std",
+    "sum",
+    "var",
+];
+const POLARS_AGGREGATIONS: &[&str] = &[
+    "agg", "all", "count", "first", "last", "len", "max", "mean", "median", "min", "n_unique",
+    "sum",
+];
+
+/// Column methods that return one column of the same length.
+const COLUMN_METHODS: &[&str] = &[
+    "abs",
+    "astype",
+    "clip",
+    "contains",
+    "endswith",
+    "fillna",
+    "len",
+    "lower",
+    "round",
+    "startswith",
+    "strip",
+    "upper",
+];
+
+/// Join arguments that do not affect which rows match.
+const JOIN_ARGUMENTS: &[&str] = &[
+    "coalesce",
+    "copy",
+    "how",
+    "indicator",
+    "left_on",
+    "maintain_order",
+    "on",
+    "right_on",
+    "sort",
+    "suffix",
+    "suffixes",
+    "validate",
+];
+
+struct KeyProof<'f, 'a, 'db, 'ast> {
+    facts: &'f FileFacts<'a, 'db, 'ast>,
+    library: ObjectLibrary,
+    steps_left: Cell<usize>,
+}
+
+impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
+    /// Uses one step of the budget. Returns `false` when none is left, which ends the proof.
+    fn take_step(&self) -> bool {
+        let steps_left = self.steps_left.get();
+        self.steps_left.set(steps_left.saturating_sub(1));
+        steps_left > 0
+    }
+
+    fn is_unique(&self, expr: &'ast ast::Expr, mut query: Query<'_, 'ast>) -> bool {
+        if query.depth >= MAX_PROOF_DEPTH || !self.take_step() {
+            return false;
+        }
+        query.depth += 1;
+        if self.facts.is_foreign_frame(expr, self.library) {
+            return false;
+        }
+        match expr {
+            ast::Expr::Name(name) => self.name_is_unique(name, query),
+            ast::Expr::Call(call) => self.call_is_unique(call, query),
+            ast::Expr::Subscript(subscript) => self.subscript_is_unique(subscript, query),
+            ast::Expr::If(conditional) => {
+                self.is_unique(&conditional.body, query)
+                    && self.is_unique(&conditional.orelse, query)
+            }
+            _ => false,
+        }
+    }
+
+    fn name_is_unique(&self, name: &'ast ast::ExprName, query: Query<'_, 'ast>) -> bool {
+        let Some(definitions) = self.facts.local_definitions(name) else {
+            return false;
+        };
+        if query.place == KeyPlace::Columns && self.guard_proves(name, &definitions, query) {
+            return true;
+        }
+        definitions.iter().all(|&definition| {
+            let Some(value) = self.facts.definition_value(definition) else {
+                return false;
+            };
+            let at = value.range();
+            self.is_undisturbed(name, at, query.at) && self.is_unique(value, Query { at, ..query })
+        })
+    }
+
+    fn is_undisturbed(&self, name: &'ast ast::ExprName, anchor: TextRange, at: TextRange) -> bool {
+        self.facts
+            .disturbance_between(name, self.library, anchor, at)
+            .is_none()
+    }
+
+    /// Whether a check that stops on a duplicate always runs before the query point, sees the same
+    /// definitions of `name`, and is followed by no write.
+    fn guard_proves(
+        &self,
+        name: &'ast ast::ExprName,
+        definitions: &[Definition<'db>],
+        query: Query<'_, 'ast>,
+    ) -> bool {
+        self.facts.dominating_guards(query.at).any(|guard| {
+            let checked = match guard {
+                ast::Stmt::Assert(assert) => {
+                    self.checked_frame(&assert.test, true, name.id.as_str(), query)
+                }
+                ast::Stmt::If(if_stmt) if ends_control_flow(&if_stmt.body) => {
+                    self.checked_frame(&if_stmt.test, false, name.id.as_str(), query)
+                }
+                _ => None,
+            };
+            checked.is_some_and(|frame| {
+                self.facts
+                    .local_definitions(frame)
+                    .is_some_and(|seen| seen == definitions)
+                    && self.is_undisturbed(name, guard.range(), query.at)
+                    && !self.facts.is_aliased_before(name, self.library, query.at)
+            })
+        })
+    }
+
+    /// Returns the frame that `test` proves unique on some of the query keys when it evaluates to
+    /// `holds`, if that frame is the variable `name`.
+    fn checked_frame(
+        &self,
+        test: &'ast ast::Expr,
+        holds: bool,
+        name: &str,
+        query: Query<'_, 'ast>,
+    ) -> Option<&'ast ast::ExprName> {
+        match test {
+            ast::Expr::UnaryOp(unary) if unary.op == ast::UnaryOp::Not => {
+                self.checked_frame(&unary.operand, !holds, name, query)
+            }
+            // A true `and` makes every part true, and a false `or` makes every part false.
+            ast::Expr::BoolOp(bool_op) if (bool_op.op == ast::BoolOp::And) == holds => bool_op
+                .values
+                .iter()
+                .find_map(|value| self.checked_frame(value, holds, name, query)),
+            _ => {
+                let (frame, keys) = self.uniqueness_check(test, holds)?;
+                let frame = frame.as_name_expr()?;
+                (frame.id.as_str() == name && query.covers(&keys)).then_some(frame)
+            }
+        }
+    }
+
+    /// Matches one comparison-free uniqueness check and returns its frame and keys. With `holds`,
+    /// the check is true for unique keys. Without it, the check is true for duplicates.
+    fn uniqueness_check(
+        &self,
+        test: &'ast ast::Expr,
+        holds: bool,
+    ) -> Option<(&'ast ast::Expr, Vec<&'ast str>)> {
+        if holds && self.library == ObjectLibrary::Pandas {
+            let attr = test.as_attribute_expr()?;
+            return (attr.attr.as_str() == "is_unique")
+                .then_some(())
+                .and_then(|()| column_of(&attr.value));
+        }
+        let (reduced, reducer, arguments) = method_call(test)?;
+        if !arguments.is_empty() || reducer != if holds { "all" } else { "any" } {
+            return None;
+        }
+        let (checked, method, arguments) = method_call(reduced)?;
+        match (self.library, method) {
+            (ObjectLibrary::Polars, "is_unique") if holds => {
+                arguments.is_empty().then(|| column_of(checked)).flatten()
+            }
+            (ObjectLibrary::Polars, "is_duplicated") if !holds => {
+                arguments.is_empty().then(|| column_of(checked)).flatten()
+            }
+            (ObjectLibrary::Pandas, "duplicated") if !holds => {
+                if let Some(column) = column_of(checked) {
+                    return Some(column);
+                }
+                let keys = self.key_list(arguments.find_argument_value("subset", 0)?)?;
+                Some((checked, keys))
+            }
+            _ => None,
+        }
+    }
+
+    fn call_is_unique(&self, call: &'ast ast::ExprCall, query: Query<'_, 'ast>) -> bool {
+        let Some((receiver, method, arguments)) = method_parts(call) else {
+            return false;
+        };
+        if has_star_or_kw_spread(arguments) || arguments.find_keyword("inplace").is_some() {
+            return false;
+        }
+        if let Some(join) = self.parse_join(call) {
+            return self.join_is_unique(&join, query);
+        }
+        let columns = query.place == KeyPlace::Columns;
+        match self.library {
+            ObjectLibrary::Pandas => match method {
+                "drop_duplicates" => columns && self.deduplicates(receiver, arguments, query),
+                "assign" => writes_no_key(arguments, query) && self.is_unique(receiver, query),
+                "reset_index" => self.reset_index_is_unique(receiver, arguments, query),
+                _ if PANDAS_ROW_METHODS.contains(&method) => self.is_unique(receiver, query),
+                _ => {
+                    PANDAS_AGGREGATIONS.contains(&method)
+                        && Self::aggregation_keeps_keys(method, arguments, query)
+                        && self.pandas_group_is_unique(receiver, query)
+                }
+            },
+            ObjectLibrary::Polars => match method {
+                "unique" => self.deduplicates(receiver, arguments, query),
+                "with_columns" => {
+                    writes_no_key(arguments, query) && self.is_unique(receiver, query)
+                }
+                "select" => {
+                    self.positional_keys(arguments)
+                        .is_some_and(|kept| query.keys.iter().all(|key| kept.contains(key)))
+                        && self.is_unique(receiver, query)
+                }
+                _ if POLARS_ROW_METHODS.contains(&method) => self.is_unique(receiver, query),
+                _ => {
+                    POLARS_AGGREGATIONS.contains(&method)
+                        && self.polars_group_is_unique(receiver, query)
+                }
+            },
+            ObjectLibrary::Numpy => false,
+        }
+    }
+
+    fn deduplicates(
+        &self,
+        receiver: &ast::Expr,
+        arguments: &'ast ast::Arguments,
+        query: Query<'_, 'ast>,
+    ) -> bool {
+        !self.facts.is_foreign_frame(receiver, self.library)
+            && arguments
+                .find_argument_value("subset", 0)
+                .and_then(|subset| self.key_list(subset))
+                .is_some_and(|keys| query.covers(&keys))
+    }
+
+    /// `reset_index()` moves group keys from the index back to columns and keeps all columns.
+    fn reset_index_is_unique(
+        &self,
+        receiver: &'ast ast::Expr,
+        arguments: &'ast ast::Arguments,
+        query: Query<'_, 'ast>,
+    ) -> bool {
+        let is_understood = arguments.args.is_empty()
+            && arguments.keywords.iter().all(|keyword| {
+                match keyword.arg.as_ref().map(ast::Identifier::as_str) {
+                    Some("drop") => keyword.value.is_boolean_literal_expr(),
+                    Some("name") => keyword
+                        .value
+                        .as_string_literal_expr()
+                        .is_some_and(|name| !query.contains(name.value.to_str())),
+                    _ => false,
+                }
+            });
+        let drops_index = arguments
+            .find_keyword("drop")
+            .is_some_and(|keyword| is_literal_bool(&keyword.value, true));
+        is_understood
+            && query.place == KeyPlace::Columns
+            && (self.is_unique(receiver, query)
+                || (!drops_index
+                    && self.is_unique(
+                        receiver,
+                        Query {
+                            place: KeyPlace::Index,
+                            ..query
+                        },
+                    )))
+    }
+
+    /// pandas lets an aggregation replace the key column with an aggregate of the same name, for
+    /// example `groupby("k", as_index=False).agg(k=("v", "count"))`.
+    fn aggregation_keeps_keys(
+        method: &str,
+        arguments: &ast::Arguments,
+        query: Query<'_, 'ast>,
+    ) -> bool {
+        if !matches!(method, "agg" | "aggregate") {
+            return true;
+        }
+        let names_no_key = |expr: &ast::Expr| {
+            expr.as_string_literal_expr()
+                .is_some_and(|name| !query.contains(name.value.to_str()))
+        };
+        arguments
+            .keywords
+            .iter()
+            .all(|keyword| keyword.arg.as_ref().is_some_and(|arg| !query.contains(arg)))
+            && arguments.args.iter().all(|argument| match argument {
+                ast::Expr::StringLiteral(_) | ast::Expr::Lambda(_) => true,
+                ast::Expr::List(list) => list.elts.iter().all(ast::Expr::is_string_literal_expr),
+                ast::Expr::Dict(dict) => dict
+                    .items
+                    .iter()
+                    .all(|item| item.key.as_ref().is_some_and(names_no_key)),
+                _ => false,
+            })
+    }
+
+    /// Matches `frame.groupby(keys, ...)`, optionally followed by a selection of other columns.
+    fn pandas_group_is_unique(&self, group: &'ast ast::Expr, query: Query<'_, 'ast>) -> bool {
+        let (group, selected) = match group {
+            ast::Expr::Subscript(subscript) => {
+                let Some(selected) = self.key_list(&subscript.slice) else {
+                    return false;
+                };
+                (subscript.value.as_ref(), selected)
+            }
+            _ => (group, Vec::new()),
+        };
+        let Some((frame, "groupby", arguments)) = method_call(group) else {
+            return false;
+        };
+        let is_understood = arguments.args.len() <= 1
+            && arguments.keywords.iter().all(|keyword| {
+                keyword.arg.as_ref().is_some_and(|arg| {
+                    matches!(
+                        arg.as_str(),
+                        "by" | "as_index" | "sort" | "observed" | "dropna" | "group_keys"
+                    )
+                })
+            });
+        let place = match arguments.find_keyword("as_index").map(|kw| &kw.value) {
+            None => Some(KeyPlace::Index),
+            Some(value) if is_literal_bool(value, true) => Some(KeyPlace::Index),
+            Some(value) if is_literal_bool(value, false) => Some(KeyPlace::Columns),
+            Some(_) => None,
+        };
+        is_understood
+            && place == Some(query.place)
+            && !self.facts.is_foreign_frame(frame, self.library)
+            && !has_star_or_kw_spread(arguments)
+            && arguments
+                .find_argument_value("by", 0)
+                .and_then(|by| self.key_list(by))
+                .is_some_and(|keys| {
+                    query.covers(&keys) && !selected.iter().any(|column| keys.contains(column))
+                })
+    }
+
+    /// Matches `frame.group_by(keys)`. Polars raises when an aggregate reuses a key name.
+    fn polars_group_is_unique(&self, group: &'ast ast::Expr, query: Query<'_, 'ast>) -> bool {
+        let Some((frame, "group_by", arguments)) = method_call(group) else {
+            return false;
+        };
+        let is_understood = arguments.keywords.iter().all(|keyword| {
+            keyword
+                .arg
+                .as_ref()
+                .is_some_and(|arg| arg == "maintain_order")
+        });
+        is_understood
+            && !self.facts.is_foreign_frame(frame, self.library)
+            && self
+                .positional_keys(arguments)
+                .is_some_and(|keys| query.covers(&keys))
+    }
+
+    /// Whether the result of a join has distinct keys: each side then adds a key at most once.
+    fn join_is_unique(&self, join: &Join<'ast>, query: Query<'_, 'ast>) -> bool {
+        let keeps_keys = match (self.library, join.kind) {
+            (_, JoinKind::Dynamic) => false,
+            (_, JoinKind::Inner) => true,
+            (ObjectLibrary::Pandas, _) => true,
+            // Validation in Polars ignores null keys, and an outer join adds null keys.
+            (_, JoinKind::Left) => !join.validated_one_to_one,
+            _ => false,
+        };
+        keeps_keys
+            && join.shares_keys
+            && query.place == KeyPlace::Columns
+            && query.covers(&join.left_keys)
+            && (join.validated_one_to_one
+                || (self.is_unique(join.left, query) && self.is_unique(join.right, query)))
+    }
+
+    fn subscript_is_unique(
+        &self,
+        subscript: &'ast ast::ExprSubscript,
+        query: Query<'_, 'ast>,
+    ) -> bool {
+        let slice = subscript.slice.as_ref();
+        if let ast::Expr::Attribute(indexer) = subscript.value.as_ref() {
+            let selects_rows = match indexer.attr.as_str() {
+                "loc" => slice.is_slice_expr() || self.is_row_mask(slice, 0),
+                "iloc" => slice.is_slice_expr(),
+                _ => false,
+            };
+            return selects_rows
+                && self.library == ObjectLibrary::Pandas
+                && self.is_unique(&indexer.value, query);
+        }
+        let keeps_keys = match slice {
+            ast::Expr::Slice(_) => true,
+            ast::Expr::List(_) => self.key_list(slice).is_some_and(|columns| {
+                query.place == KeyPlace::Index || query.keys.iter().all(|key| columns.contains(key))
+            }),
+            // One column of an aggregated frame keeps its group keys in the index.
+            ast::Expr::StringLiteral(_) => query.place == KeyPlace::Index,
+            _ => self.library == ObjectLibrary::Pandas && self.is_row_mask(slice, 0),
+        };
+        keeps_keys && self.is_unique(&subscript.value, query)
+    }
+
+    /// Whether `expr` is a boolean column. A boolean frame is not a row filter: `df[df > 1]`
+    /// keeps every row and replaces values, keys included, with NaN.
+    fn is_row_mask(&self, expr: &'ast ast::Expr, depth: usize) -> bool {
+        if depth >= MAX_PROOF_DEPTH || !self.take_step() {
+            return false;
+        }
+        match expr {
+            ast::Expr::Compare(compare) => {
+                let mut operands = compare.operands.iter();
+                operands.clone().any(is_column)
+                    && !operands.any(|operand| {
+                        self.facts
+                            .provider()
+                            .matches_probe(operand, ProbeId::PandasDataFrame)
+                            .matched
+                    })
+            }
+            ast::Expr::BinOp(binary)
+                if matches!(
+                    binary.op,
+                    ast::Operator::BitAnd | ast::Operator::BitOr | ast::Operator::BitXor
+                ) =>
+            {
+                self.is_row_mask(&binary.left, depth + 1)
+                    && self.is_row_mask(&binary.right, depth + 1)
+            }
+            ast::Expr::UnaryOp(unary) if unary.op == ast::UnaryOp::Invert => {
+                self.is_row_mask(&unary.operand, depth + 1)
+            }
+            ast::Expr::Call(_) => method_call(expr).is_some_and(|(receiver, method, _)| {
+                method == "duplicated"
+                    || (matches!(
+                        method,
+                        "between" | "isin" | "isna" | "isnull" | "notna" | "notnull"
+                    ) && is_column(receiver))
+            }),
+            ast::Expr::Name(name) => {
+                self.facts
+                    .local_definitions(name)
+                    .is_some_and(|definitions| {
+                        definitions.iter().all(|&definition| {
+                            self.facts
+                                .definition_value(definition)
+                                .is_some_and(|value| self.is_row_mask(value, depth + 1))
+                        })
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    fn parse_join(&self, call: &'ast ast::ExprCall) -> Option<Join<'ast>> {
+        let (receiver, method, arguments) = method_parts(call)?;
+        let is_method = method
+            == if self.library == ObjectLibrary::Pandas {
+                "merge"
+            } else {
+                "join"
+            };
+        if !is_method || has_star_or_kw_spread(arguments) {
+            return None;
+        }
+        let is_function = self
+            .facts
+            .provider()
+            .library_member(&call.func, self.library.root())
+            .is_some();
+        // `pd.merge(left, right, how, on)` takes the left frame first.
+        let offset = usize::from(is_function);
+        let left = if is_function {
+            arguments.find_argument_value("left", 0)?
+        } else {
+            receiver
+        };
+        let (right_name, how_position, on_position) = match self.library {
+            ObjectLibrary::Pandas => ("right", 1, 2),
+            ObjectLibrary::Polars => ("other", 2, 1),
+            ObjectLibrary::Numpy => return None,
+        };
+        let is_understood = arguments.args.len() <= offset + 3
+            && arguments.keywords.iter().all(|keyword| {
+                keyword.arg.as_ref().is_some_and(|arg| {
+                    JOIN_ARGUMENTS.contains(&arg.as_str())
+                        || arg == right_name
+                        || (is_function && arg == "left")
+                })
+            });
+        if !is_understood {
+            return None;
+        }
+        let right = arguments.find_argument_value(right_name, offset)?;
+        let how = arguments.find_argument_value("how", offset + how_position);
+        let kind = match how {
+            None => JoinKind::Inner,
+            Some(ast::Expr::StringLiteral(how)) => match how.value.to_str() {
+                "inner" => JoinKind::Inner,
+                "left" => JoinKind::Left,
+                "right" => JoinKind::Right,
+                "outer" | "full" => JoinKind::Outer,
+                _ => return None,
+            },
+            Some(_) => JoinKind::Dynamic,
+        };
+        let on = arguments.find_argument_value("on", offset + on_position);
+        let (left_keys, right_keys) = if let Some(on) = on {
+            let keys = self.key_list(on)?;
+            (keys.clone(), keys)
+        } else {
+            (
+                self.key_list(&arguments.find_keyword("left_on")?.value)?,
+                self.key_list(&arguments.find_keyword("right_on")?.value)?,
+            )
+        };
+        let validated_one_to_one = arguments.find_keyword("validate").is_some_and(|keyword| {
+            keyword
+                .value
+                .as_string_literal_expr()
+                .is_some_and(|value| matches!(value.value.to_str(), "one_to_one" | "1:1"))
+        });
+        Some(Join {
+            left,
+            right,
+            left_keys,
+            right_keys,
+            kind,
+            validated_one_to_one,
+            shares_keys: on.is_some(),
+        })
+    }
+
+    /// Reads one column name, or a non-empty list or tuple of them. Polars reads `"^...$"` as a
+    /// pattern that can match several columns, so such a name is not a key.
+    fn key_list(&self, expr: &'ast ast::Expr) -> Option<Vec<&'ast str>> {
+        let single = std::slice::from_ref(expr);
+        let elements = match expr {
+            ast::Expr::List(list) => list.elts.as_slice(),
+            // pandas reads a tuple as the name of one column.
+            ast::Expr::Tuple(tuple) if self.library == ObjectLibrary::Polars => {
+                tuple.elts.as_slice()
+            }
+            _ => single,
+        };
+        self.string_keys(elements)
+    }
+
+    /// Reads the keys of `select("a", "b")` or `group_by(["a", "b"])`.
+    fn positional_keys(&self, arguments: &'ast ast::Arguments) -> Option<Vec<&'ast str>> {
+        match &*arguments.args {
+            [only] => self.key_list(only),
+            many => self.string_keys(many),
+        }
+    }
+
+    fn string_keys(&self, elements: &'ast [ast::Expr]) -> Option<Vec<&'ast str>> {
+        let keys: Vec<&str> = elements
+            .iter()
+            .map(|element| {
+                let key = element.as_string_literal_expr()?.value.to_str();
+                let is_pattern = self.library == ObjectLibrary::Polars
+                    && key.starts_with('^')
+                    && key.ends_with('$');
+                (!is_pattern).then_some(key)
+            })
+            .collect::<Option<_>>()?;
+        (!keys.is_empty()).then_some(keys)
+    }
+}
+
+/// Whether every column that `assign` or `with_columns` writes has a known name outside the keys.
+fn writes_no_key(arguments: &ast::Arguments, query: Query<'_, '_>) -> bool {
+    let alias_of = |expr: &ast::Expr| {
+        let (_, "alias", arguments) = method_call(expr)? else {
+            return None;
+        };
+        let name = arguments.find_argument_value("name", 0)?;
+        Some(!query.contains(name.as_string_literal_expr()?.value.to_str()))
+    };
+    arguments
+        .args
+        .iter()
+        .all(|argument| alias_of(argument).unwrap_or(false))
+        && arguments
+            .keywords
+            .iter()
+            .all(|keyword| keyword.arg.as_ref().is_some_and(|arg| !query.contains(arg)))
+}
+
+fn method_parts(call: &ast::ExprCall) -> Option<(&ast::Expr, &str, &ast::Arguments)> {
+    let attr = call.func.as_attribute_expr()?;
+    Some((&attr.value, attr.attr.as_str(), &call.arguments))
+}
+
+fn method_call(expr: &ast::Expr) -> Option<(&ast::Expr, &str, &ast::Arguments)> {
+    method_parts(expr.as_call_expr()?)
+}
+
+/// Splits `frame["k"]` into the frame and its one key.
+fn column_of(expr: &ast::Expr) -> Option<(&ast::Expr, Vec<&str>)> {
+    let subscript = expr.as_subscript_expr()?;
+    let key = subscript.slice.as_string_literal_expr()?.value.to_str();
+    Some((&subscript.value, vec![key]))
+}
+
+/// Whether `expr` reads one column, such as `df["v"]`, `df.v` or `df["v"].str.len()`.
+fn is_column(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Subscript(subscript) => subscript.slice.is_string_literal_expr(),
+        ast::Expr::Attribute(attr) => match attr.value.as_ref() {
+            ast::Expr::Name(_) => !matches!(attr.attr.as_str(), "T" | "values" | "iloc" | "loc"),
+            value => is_column(value),
+        },
+        ast::Expr::Call(_) => method_call(expr).is_some_and(|(receiver, method, _)| {
+            COLUMN_METHODS.contains(&method) && is_column(receiver)
+        }),
+        _ => false,
+    }
+}
+
+fn is_literal_bool(expr: &ast::Expr, expected: bool) -> bool {
+    expr.as_boolean_literal_expr()
+        .is_some_and(|literal| literal.value == expected)
+}
+
+fn ends_control_flow(body: &[ast::Stmt]) -> bool {
+    matches!(
+        body.last(),
+        Some(ast::Stmt::Raise(_) | ast::Stmt::Return(_))
+    )
+}

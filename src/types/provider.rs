@@ -103,6 +103,8 @@ pub enum ProbeId {
     NumpyNdarrayInt64,
     NumpyNdarrayInt32,
     NumpyNdarrayBool,
+    NumpyNdarray1d,
+    NumpyNdarray2d,
     NumpyFloat64,
     NumpyFloat32,
     NumpyFloat16,
@@ -112,6 +114,7 @@ pub enum ProbeId {
     PandasDataFrame,
     PandasSeries,
     PlotlyFigure,
+    PlotlyFigureWidget,
     StatsmodelsOls,
     StatsmodelsRegressionResults,
     SkfolioMeanRisk,
@@ -143,6 +146,8 @@ impl ProbeId {
             Self::NumpyNdarrayInt64 => "_probe_np_ndarray_int64",
             Self::NumpyNdarrayInt32 => "_probe_np_ndarray_int32",
             Self::NumpyNdarrayBool => "_probe_np_ndarray_bool",
+            Self::NumpyNdarray1d => "_probe_np_ndarray_1d",
+            Self::NumpyNdarray2d => "_probe_np_ndarray_2d",
             Self::NumpyFloat64 => "_probe_np_float64",
             Self::NumpyFloat32 => "_probe_np_float32",
             Self::NumpyFloat16 => "_probe_np_float16",
@@ -152,6 +157,7 @@ impl ProbeId {
             Self::PandasDataFrame => "_probe_pd_dataframe",
             Self::PandasSeries => "_probe_pd_series",
             Self::PlotlyFigure => "_probe_plotly_figure",
+            Self::PlotlyFigureWidget => "_probe_plotly_figure_widget",
             Self::StatsmodelsOls => "_probe_sm_ols",
             Self::StatsmodelsRegressionResults => "_probe_sm_regression_results",
             Self::SkfolioMeanRisk => "_probe_skf_mean_risk",
@@ -181,6 +187,8 @@ impl ProbeId {
             | Self::NumpyNdarrayInt64
             | Self::NumpyNdarrayInt32
             | Self::NumpyNdarrayBool
+            | Self::NumpyNdarray1d
+            | Self::NumpyNdarray2d
             | Self::NumpyFloat64
             | Self::NumpyFloat32
             | Self::NumpyFloat16
@@ -188,7 +196,7 @@ impl ProbeId {
             | Self::NumpyInt32
             | Self::NumpyBool => Some("numpy"),
             Self::PandasDataFrame | Self::PandasSeries => Some("pandas"),
-            Self::PlotlyFigure => Some("plotly"),
+            Self::PlotlyFigure | Self::PlotlyFigureWidget => Some("plotly"),
             Self::StatsmodelsOls | Self::StatsmodelsRegressionResults => Some("statsmodels"),
             Self::SkfolioMeanRisk => Some("skfolio"),
             Self::CvxpyExpression | Self::CvxpyVariable => Some("cvxpy"),
@@ -256,6 +264,9 @@ impl ProbeId {
                 Self::NumpyNdarrayInt64,
                 Self::NumpyNdarrayFloat32,
             ],
+            // An unknown shape is assignable to both, so each rank conflicts with the other.
+            Self::NumpyNdarray1d => &[Self::NumpyNdarray2d],
+            Self::NumpyNdarray2d => &[Self::NumpyNdarray1d],
             Self::NumpyFloat64 => &[
                 Self::NumpyFloat32,
                 Self::NumpyFloat16,
@@ -421,6 +432,37 @@ impl<'db> TyTypeProvider<'db> {
             res.identifies_all_bindings(),
             res.crosses_scope_declaration(),
         ))
+    }
+
+    /// Returns the attribute path of `expr` below the library module `root`, such as `linalg.norm`
+    /// for `np.linalg.norm`. The base must be inferred as that exact module, so rebound aliases,
+    /// ambiguous imports and first-party modules that shadow the library return `None`.
+    pub fn library_member(&self, expr: &ast::Expr, root: &str) -> Option<String> {
+        let mut path = Vec::new();
+        let mut base = expr;
+        while let ast::Expr::Attribute(attr) = base {
+            path.push(attr.attr.as_str());
+            base = &attr.value;
+        }
+        if path.is_empty() || !base.is_name_expr() {
+            return None;
+        }
+        let env = self.db.program_environment();
+        let TypeDefinition::Module(module) = self.inferred_type(base)?.definition(self.db, &env)?
+        else {
+            return None;
+        };
+        let submodule = module.name(self.db).as_str().strip_prefix(root)?;
+        if is_shadowed_library_module(self.db, root) {
+            return None;
+        }
+        if let Some(submodule) = submodule.strip_prefix('.') {
+            path.push(submodule);
+        } else if !submodule.is_empty() {
+            return None;
+        }
+        path.reverse();
+        Some(path.join("."))
     }
 
     /// Resolves a nominal instance probe [`Type`] from `_xpx_probes.pyi` using public `HasType`
