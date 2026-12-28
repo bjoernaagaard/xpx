@@ -120,6 +120,7 @@ pub mod to_datetime_then_localize;
 pub mod tuple_slice_on_levels;
 pub mod tz_localize_without_dst;
 pub mod unstack_without_fill;
+pub mod value_counts_share;
 
 use std::path::{Component, Path};
 
@@ -269,6 +270,7 @@ pub const RULES: &[&RuleMeta] = &[
     &tuple_slice_on_levels::RULE,
     &tz_localize_without_dst::RULE,
     &unstack_without_fill::RULE,
+    &value_counts_share::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -353,6 +355,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             epoch_from_int_cast::check(checker, binary);
             range_mask::check(checker, binary);
             subtract_shift::check(checker, binary);
+            value_counts_share::check(checker, binary);
         }
         Expr::Compare(compare) => {
             compare_to_missing::check(checker, compare);

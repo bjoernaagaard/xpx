@@ -6811,3 +6811,60 @@ fn unstack_without_fill() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn value_counts_share() {
+    let rule = "value-counts-share";
+    for (before, after) in [
+        (
+            r#"shares = df["region"].value_counts() / len(df["region"])"#,
+            r#"shares = df["region"].value_counts(normalize=True)"#,
+        ),
+        (
+            "shares = (s.value_counts() / s.size).round(2)",
+            "shares = (s.value_counts(normalize=True)).round(2)",
+        ),
+        (
+            "shares = 100 * (self.df[mask].region.value_counts()\n    / len(self.df[mask].region))",
+            "shares = 100 * (self.df[mask].region.value_counts(normalize=True))",
+        ),
+        (
+            "shares = (a + b).value_counts() / len(a + b)",
+            "shares = (a + b).value_counts(normalize=True)",
+        ),
+    ] {
+        assert_fix(
+            rule,
+            before,
+            after,
+            "value_counts(normalize=True) returns the shares directly. Write ",
+        );
+    }
+    let source = format!("{IMPORTS}s.value_counts() / s.size\n");
+    assert!(
+        check(rule, &source)[0]
+            .message
+            .ends_with("Write s.value_counts(normalize=True).")
+    );
+    for line in [
+        "next(parts).value_counts() / len(next(parts))",
+        r#"df.groupby("k")["a"].value_counts() / len(df.groupby("k")["a"])"#,
+        "shares = (s.value_counts()  # rows\n    / len(s))",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"df["k"].value_counts(normalize=True)"#,
+        r#"df["k"].value_counts() / len(df)"#,
+        r#"df["k"].value_counts() / df["j"].size"#,
+        "s.value_counts(dropna=False) / len(s)",
+        "s.value_counts() // len(s)",
+        "s.value_counts() * len(s)",
+        "len(s) / s.value_counts()",
+        "s.value_counts() / s.size()",
+        "s.value_counts() / s.count()",
+        "def len(x):\n    return 1\ns.value_counts() / len(s)",
+    ] {
+        assert_clean(rule, line);
+    }
+}
