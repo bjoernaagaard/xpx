@@ -38,8 +38,9 @@ xpx check --fix --show-fixes path/to/project
 xpx check --diff --show-fixes path/to/project
 xpx check --show-fixes path/to/project
 
-# Preview autofixes for code piped on stdin using a virtual path for config/per-file-ignores
+# Preview or apply autofixes for code piped on stdin using a virtual path for config/per-file-ignores
 xpx check --diff --stdin-filename src/app.py < src/app.py
+xpx check --fix - --stdin-filename src/app.py < src/app.py
 
 # Filter by pack or rule ID
 xpx check --select pandas,numpy --ignore pandas/plot-kind-argument path/to/project
@@ -54,8 +55,10 @@ xpx check --min-severity error --fix path/to/project
 xpx check --exit-zero path/to/project
 xpx check --fail-on never path/to/project
 
-# Emit machine-readable JSON or concise output (`--format compact` is accepted as an alias)
+# Emit machine-readable JSON, SARIF 2.1.0, GitHub workflow annotations, or concise output (`--format compact` is an alias)
 xpx check --format json path/to/project
+xpx check --format sarif path/to/project
+xpx check --format github path/to/project
 xpx check --format concise path/to/project
 
 # Use an explicit configuration file or ignore project configuration
@@ -70,9 +73,13 @@ xpx rules
 
 `--diff` runs the exact same converged, validated autofix pipeline in memory without writing to disk, printing deterministic unified diffs (`--- <path>` / `+++ <path>`) to `stdout` sorted by file path (overriding `--format`). It conflicts with `--fix` and `--statistics` (exit code `2`), honors `--unsafe-fixes`, `--min-severity`, `--fail-on`, `--exit-zero`, and `--stdin-filename`, and exits `1` when previewed changes or remaining diagnostics meet `--fail-on` (so advisory-only diffs below `--fail-on` print without failing CI).
 
-`--show-fixes` prints a deterministic per-rule summary of applied (`--fix`) or previewed (`--diff`) fixes to `stderr` (sorted by count descending, then rule ID ascending) without corrupting `--diff`, `--format json`, or `--format github` `stdout`, and renders suggested fix patches in `--format pretty` output.
+`--show-fixes` prints a deterministic per-rule summary of applied (`--fix`) or previewed (`--diff`) fixes to `stderr` (sorted by count descending, then rule ID ascending) without corrupting `--diff`, `--format json`, `--format sarif`, `--format github`, or stdin `--fix` `stdout`, and renders suggested fix patches in `--format pretty` output.
+
+`xpx check - --stdin-filename <PATH> --fix` (with optional `--unsafe-fixes`) runs the in-memory autofix pipeline without writing to disk and writes only the fixed (or unchanged, including on syntax errors) Python source to `stdout`, sending any remaining diagnostics, fix summaries, syntax errors, and IO errors to `stderr`. Explicit `--format json|sarif|github` and `--statistics` fail with exit code `2` alongside stdin `--fix`, while a structured `format` inherited from config falls back to concise diagnostics on `stderr`.
 
 `--format json` writes a JSON array (`[]` on clean runs) whose elements carry a `"kind"` of `"diagnostic"`, `"syntax-error"`, `"io-error"`, or `"fix-warning"`. Fixable diagnostics include a `"fix"` object with `"applicability"` (`"safe"`, `"unsafe"`, or `"display-only"`) and `"edits"` (`[{ "start", "end", "location": { "line", "column" }, "end_location": { "line", "column" }, "content" }]`).
+
+`--format sarif` writes an OASIS SARIF 2.1.0 JSON log (`columnKind: "unicodeCodePoints"`) with deduplicated `tool.driver.rules`, deterministically sorted `results` carrying RFC 3986 artifact URIs, 1-based line/column spans, and stable `primaryLocationLineHash` fingerprints, plus syntax, IO, and autofix notifications under `runs[0].invocations[0].toolExecutionNotifications`.
 
 ### Configuration
 

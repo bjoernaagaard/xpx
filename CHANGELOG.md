@@ -6,6 +6,8 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ### Added
 
+- OASIS SARIF 2.1.0 output (`xpx check --format sarif`, also configurable via `format = "sarif"`) with deduplicated `tool.driver.rules`, RFC 3986 normalized artifact URIs, 1-based Unicode code-point spans, deterministic `primaryLocationLineHash` fingerprints, and `toolExecutionNotifications` for syntax, IO, and autofix errors (#21).
+- In-memory stdin autofixing (`xpx check - --stdin-filename <PATH> --fix`, compatible with `--unsafe-fixes` and `--show-fixes`) writing fixed Python source cleanly to `stdout` while routing remaining diagnostics and errors to `stderr` without touching disk (#21).
 - Read-only fix previews (`xpx check --diff`, compatible with `--unsafe-fixes` and `--stdin-filename`) rendered as deterministic unified diffs via `similar`, reusing the exact converged in-memory fix pipeline without writing to disk (#20).
 - `--show-fixes` flag displaying deterministic per-rule applied/previewed fix summaries on `stderr` (preserving machine-readable `stdout`) and native suggested fix patches in `--format pretty` output (#20).
 - Additive structured `"fix"` metadata (`applicability` and `edits` with byte offsets, 1-based line/column spans, and replacement content) on fixable diagnostic items in `--format json` output (#20).
