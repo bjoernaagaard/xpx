@@ -5,6 +5,7 @@ mod cross_val_on_fitted_data;
 mod cross_val_score_per_metric;
 mod deprecated_in_sklearn;
 mod deprecated_metric_api;
+mod fit_before_split;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -19,6 +20,7 @@ pub const RULES: &[&RuleMeta] = &[
     &cross_val_score_per_metric::RULE,
     &deprecated_in_sklearn::RULE,
     &deprecated_metric_api::RULE,
+    &fit_before_split::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -51,6 +53,10 @@ pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&fit_before_split::RULE) {
+        fit_before_split::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&cross_val_score_per_metric::RULE)
         && member(checker, &call.func, "model_selection") == Some("cross_val_score")
     {
@@ -208,4 +214,11 @@ fn has_trivia(checker: &Checker<'_>, call: &ExprCall) -> bool {
                     && checker.locator().line_index(start)
                         >= checker.locator().line_index(args.start())
             })
+}
+
+fn supervised_transform(checker: &Checker<'_>, step: &Expr, fit: &ExprCall) -> bool {
+    matches!(&*fit.arguments.args,[_,y] if !y.is_none_literal_expr())
+        && fit.arguments.keywords.is_empty()
+        && supervised_step(checker, step)
+        && !matches!(step,Expr::Call(c) if matches!(&*c.func,Expr::Name(n) if n.id=="TargetEncoder"))
 }

@@ -288,3 +288,54 @@ D(p, r, name='x', estimator_name='y')
     assert_eq!(marked(rule, source).len(), 3);
     assert_eq!(fixed(rule, source), source);
 }
+
+#[test]
+fn split_then_fit_selector_or_sampler() {
+    let source = "
+from sklearn.model_selection import train_test_split
+X = selector.fit_transform(X, y)
+X_train, X_test, y_train, y_test = train_test_split(X, y, random_state=0)
+more, labels = SMOTE().fit_resample(data, target)
+a, b, c, d = train_test_split(more, labels)
+";
+    let output = fixed("fit-before-split", source);
+    assert!(output.contains("X_train, X_test, y_train, y_test = train_test_split(X, y, random_state=0)\nX_train = selector.fit_transform(X_train, y_train)\nX_test = selector.transform(X_test)"),"{output}");
+    assert!(
+        output.contains(
+            "a, b, c, d = train_test_split(data, target)\na, c = SMOTE().fit_resample(a, c)"
+        ),
+        "{output}"
+    );
+}
+
+#[test]
+fn leakage_tracks_the_frame_target_and_split() {
+    let source = "
+from sklearn.model_selection import train_test_split as split
+means = df.groupby('city')['label'].transform('mean')
+other = df.groupby('city')['other'].transform('mean')
+columns = df.corr()['label'].abs().head(3).index
+y = df['label'].values
+split(df[columns], y)
+";
+    assert_eq!(
+        marked("fit-before-split", source),
+        [
+            "df.groupby('city')['label'].transform('mean')",
+            "columns = df.corr()['label'].abs().head(3).index"
+        ]
+    );
+}
+
+#[test]
+fn moving_a_fit_keeps_the_trailing_comment_and_constructor() {
+    let source = "
+from sklearn.model_selection import train_test_split
+def run(X, y):
+    chosen = SelectKBest(k=2).fit_transform(X, y)  # select two
+    train, test, yt, yv = train_test_split(chosen, y)
+";
+    let output = fixed("fit-before-split", source);
+    assert!(output.contains("# select two"));
+    assert!(output.contains("train_test_split(X, y)\n    transformer = SelectKBest(k=2)\n    train = transformer.fit_transform(train, yt)"),"{output}");
+}

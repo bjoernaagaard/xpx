@@ -1,5 +1,5 @@
 use super::{
-    following, import_member, member, single_use, supervised_step, target_name, under_sampler,
+    following, import_member, member, single_use, supervised_transform, target_name, under_sampler,
 };
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
@@ -61,11 +61,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, fit: &'a ExprCall, method: &'a ExprA
             return;
         }
     } else {
-        if !matches!(&*fit.arguments.args,[_,y] if !y.is_none_literal_expr())
-            || !fit.arguments.keywords.is_empty()
-            || !supervised_step(checker, step)
-            || checker.slice(step).starts_with("TargetEncoder(")
-        {
+        if !supervised_transform(checker, step, fit) {
             return;
         }
         if let Some(Expr::Call(cv)) = checker.semantic().current_expression_parent()
