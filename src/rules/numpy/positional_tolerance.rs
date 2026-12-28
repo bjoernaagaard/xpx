@@ -19,7 +19,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     let [a, b, tol] = &*args.args else { return };
     if tol.is_starred_expr()
         || args.find_keyword("atol").is_some()
-        || args.keywords.first().is_some_and(|k| k.arg.is_none())
+        || args.keywords.iter().any(|k| k.arg.is_none())
         || checker.slice(tol).to_ascii_lowercase().contains("rtol")
         || numpy_attr(checker, &call.func).is_none()
     {

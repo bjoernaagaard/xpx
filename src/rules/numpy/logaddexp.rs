@@ -59,7 +59,7 @@ pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
     }) {
         return;
     }
-    let fix = if can_fix && !any_over_expr(x, Expr::is_call_expr) {
+    let fix = if can_fix && !x.is_starred_expr() && !any_over_expr(x, Expr::is_call_expr) {
         let v = grouped_operand(checker, x, x.range());
         let exp = format!("{np}.exp({v} - {np}.max({v}))");
         let text = if softmax {
@@ -91,6 +91,9 @@ fn exponential<'a>(checker: &Checker<'a>, expr: &Expr, np: &str) -> Option<&'a s
     }
     let c = expr.as_call_expr()?;
     let x = one_arg(c)?;
+    if x.is_starred_expr() {
+        return None;
+    }
     // A generator can omit its own parentheses only as the sole argument.
     let range = if matches!(x, Expr::Generator(g) if !g.parenthesized) {
         c.arguments.range()

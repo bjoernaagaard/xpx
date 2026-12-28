@@ -22,7 +22,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         if numpy_attr(checker, &func.value).is_none_or(|a| a.attr.as_str() != "random") {
             return;
         }
-    } else if args.find_keyword("endpoint").is_some() {
+    } else if args.find_keyword("endpoint").is_some()
+        || args.keywords.iter().any(|k| k.arg.is_none())
+        || checker
+            .semantic()
+            .resolve_qualified_name(&func.value)
+            .is_some()
+    {
         return;
     }
     let (range, replacement) = match &*args.args {

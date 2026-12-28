@@ -91,13 +91,18 @@ fn arithmetic(checker: &Checker<'_>, body: &Expr, target: &str) -> Option<(Vec<T
             | Expr::Slice(_)
             | Expr::Tuple(_)
             | Expr::List(_)
+            | Expr::Set(_)
             | Expr::Dict(_)
             | Expr::Subscript(_)
-            | Expr::Named(_) => return true,
+            | Expr::Named(_)
+            | Expr::Yield(_)
+            | Expr::YieldFrom(_)
+            | Expr::Await(_)
+            | Expr::Starred(_) => return true,
             Expr::Compare(c) => {
                 if c.ops
                     .iter()
-                    .any(|op| matches!(op, CmpOp::In | CmpOp::NotIn))
+                    .any(|op| matches!(op, CmpOp::In | CmpOp::NotIn | CmpOp::Is | CmpOp::IsNot))
                 {
                     return true;
                 }

@@ -51,7 +51,8 @@ fn rename(checker: &Checker<'_>, old: &Identifier) -> Option<Fix> {
     let scope = semantic.current_scope();
     if matches!(scope.kind, ScopeKind::Class(_))
         || semantic
-            .current_scopes()
+            .scopes
+            .iter()
             .any(ruff_python_semantic::Scope::uses_star_imports)
         || !semantic.is_available("np")
     {
@@ -62,10 +63,9 @@ fn rename(checker: &Checker<'_>, old: &Identifier) -> Option<Fix> {
     if binding.range() != old.range()
         || scope.get_all(old.as_str()).count() != 1
         || semantic.rebinding_scopes(id).is_some()
-        || scope.bindings().any(|(_, other)| {
+        || semantic.bindings.iter_enumerated().any(|(other, other_b)| {
             other != id
-                && semantic
-                    .binding(other)
+                && other_b
                     .as_any_import()
                     .is_some_and(|i| i.qualified_name().segments() == ["numpy"])
         })
