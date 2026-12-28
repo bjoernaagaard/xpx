@@ -1466,3 +1466,45 @@ import pymoo.termination
     silent.push(set_up("a.setup(problem, ('n_gen', 7))").replace("NSGA2(pop", "Box(pop"));
     assert_silent(rule, &silent);
 }
+
+#[test]
+fn unread_history_forms() {
+    let rule = "unread-history";
+    let import = "from pymoo.optimize import minimize\n";
+    let run =
+        "res = minimize(problem, a, ('n_gen', 200), seed=1, save_history=True)\nprint(res.F)\n";
+    let source = format!("{import}{run}");
+    assert_eq!(spans(rule, &source), ["save_history=True"]);
+    assert_eq!(
+        fix(rule, &source),
+        source.replace(", save_history=True", "")
+    );
+
+    // A name is not a read of the attribute, and a comment is not code.
+    let named = format!("{import}history = [] # res.history\n{run}");
+    assert_eq!(spans(rule, &named).len(), 1);
+    let commented = source.replace("seed=1, save", "seed=1, # all\n save");
+    assert!(check(rule, &commented)[0].fix.is_none());
+
+    let mut silent = [
+        "print(res.history)",
+        "print(res.algorithm.save_history)",
+        "getattr(res, 'history')",
+        "print(f'history {res}')",
+        "import pickle",
+        "from joblib import dump",
+        "import dill as d",
+    ]
+    .map(|line| format!("{source}{line}\n"))
+    .to_vec();
+    silent.push(source.replace("=True", "=False"));
+    silent.push(source.replace("=True", "=keep"));
+    silent.push(source.replace("pymoo", "scipy"));
+    silent.push(format!(
+        "{import}def f():\n    return minimize(p, a, save_history=True)\n"
+    ));
+    silent.push(format!(
+        "{import}class Run:\n    res = minimize(p, a, save_history=True)\n"
+    ));
+    assert_silent(rule, &silent);
+}
