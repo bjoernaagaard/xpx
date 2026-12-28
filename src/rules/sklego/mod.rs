@@ -3,6 +3,7 @@ pub mod column_capper_fraction;
 pub mod dataset_frame_and_xy;
 pub mod debug_pipeline_default_log;
 pub mod decay_on_shuffled_rows;
+pub mod decay_without_sample_weight;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::{Arguments, token::TokenKind};
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
@@ -17,6 +18,7 @@ pub const RULES: &[&RuleMeta] = &[
     &dataset_frame_and_xy::RULE,
     &debug_pipeline_default_log::RULE,
     &decay_on_shuffled_rows::RULE,
+    &decay_without_sample_weight::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -58,6 +60,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         {
             debug_pipeline_default_log::check(checker, call);
         }
+        "DecayEstimator" if checker.is_rule_enabled(&decay_without_sample_weight::RULE) => {
+            decay_without_sample_weight::check(checker, call);
+        }
         _ => {}
     }
 }
@@ -97,4 +102,16 @@ fn append_keyword(checker: &Checker<'_>, args: &Arguments, keyword: &str) -> Opt
         _ => ", ",
     };
     Some(Edit::insertion(format!("{prefix}{keyword}"), last.end()))
+}
+
+fn model_name<'a, 'ast: 'a>(checker: &Checker<'ast>, call: &'a ExprCall) -> Option<&'a str> {
+    imported_name(checker, &call.func, "sklearn")
+        .or_else(|| imported_name(checker, &call.func, "sklego"))
+}
+
+fn is_pipeline(name: &str) -> bool {
+    matches!(
+        name,
+        "make_pipeline" | "make_debug_pipeline" | "Pipeline" | "DebugPipeline"
+    )
 }

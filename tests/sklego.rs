@@ -134,3 +134,23 @@ model = Decay(Ridge()).fit(X_train, y_train)";
         [""; 0]
     );
 }
+
+#[test]
+fn decay_without_sample_weight() {
+    let rule = "decay-without-sample-weight";
+    let source = "from sklego.meta import DecayEstimator
+from sklearn.pipeline import make_pipeline
+from sklearn.neighbors import KNeighborsClassifier as KNN
+model = DecayEstimator(make_pipeline(StandardScaler(), Ridge()))
+DecayEstimator(model=KNN())
+DecayEstimator(make_pipeline(A(), B(), C()))
+DecayEstimator(make_pipeline(A(), B()), decay_kwargs={})";
+    assert_eq!(marked(rule, source).len(), 4);
+    assert_eq!(
+        fixed(rule, source),
+        source.replace(
+            "DecayEstimator(make_pipeline(StandardScaler(), Ridge()))",
+            "make_pipeline(StandardScaler(), DecayEstimator(Ridge()))"
+        )
+    );
+}
