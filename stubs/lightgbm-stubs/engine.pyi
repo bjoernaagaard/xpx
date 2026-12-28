@@ -1,0 +1,6 @@
+from typing import Any
+
+from lightgbm.basic import Booster, Dataset
+
+def train(params: dict[str, Any], train_set: Dataset, *args: Any, **kwargs: Any) -> Booster: ...
+def cv(params: dict[str, Any], train_set: Dataset, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
