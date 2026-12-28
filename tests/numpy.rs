@@ -946,3 +946,22 @@ np.array([labels == j for i in keys])",
     assert_eq!(ds.len(), 2);
     assert!(ds.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn mergesort_kind() {
+    let rule = "mergesort-kind";
+    rewrite(
+        rule,
+        r#"order = np.argsort(scores, kind="mergesort")"#,
+        r#"order = np.argsort(scores, kind="stable")"#,
+    );
+    let src = "import numpy as np
+np.sort(a, kind='mergesort')
+a.argsort(kind='mergesort')
+jax.numpy.sort(a, kind='mergesort')
+def f(np): np.sort(a, kind='mergesort')";
+    let ds = check(rule, src);
+    assert_eq!(ds.len(), 2);
+    assert_eq!(apply_fixes(src, &ds, false).1, 1);
+    assert_eq!(apply_fixes(src, &ds, true).1, 2);
+}

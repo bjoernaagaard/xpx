@@ -32,6 +32,7 @@ pub mod logaddexp;
 pub mod manual_covariance;
 pub mod mask_operator_precedence;
 pub mod mask_per_label;
+pub mod mergesort_kind;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -77,6 +78,7 @@ pub const RULES: &[&RuleMeta] = &[
     &manual_covariance::RULE,
     &mask_operator_precedence::RULE,
     &mask_per_label::RULE,
+    &mergesort_kind::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -262,6 +264,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if name == "log" && checker.is_rule_enabled(&log_of_product::RULE) {
         log_of_product::check(checker, call);
+    }
+    if matches!(name, "sort" | "argsort") && checker.is_rule_enabled(&mergesort_kind::RULE) {
+        mergesort_kind::check(checker, call);
     }
 }
 
