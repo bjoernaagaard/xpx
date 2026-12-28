@@ -5,6 +5,7 @@ pub mod deprecated_in_linearmodels;
 pub mod effects_keyword_with_formula;
 pub mod effects_outside_panel_ols;
 pub mod first_difference_constant;
+pub mod formula_power_term;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -22,6 +23,7 @@ pub const RULES: &[&RuleMeta] = &[
     &effects_keyword_with_formula::RULE,
     &effects_outside_panel_ols::RULE,
     &first_difference_constant::RULE,
+    &formula_power_term::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -57,6 +59,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             effects_keyword_with_formula::check(checker, call, class);
             effects_outside_panel_ols::check(checker, call, class);
             first_difference_constant::check_formula(checker, call, class);
+            formula_power_term::check(checker, call);
         }
         Callee::Builder { .. } => {}
         Callee::Fit(model) => {

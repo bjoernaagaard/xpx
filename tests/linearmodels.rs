@@ -399,3 +399,34 @@ fn first_difference_loses_its_constant() {
         assert_silent(rule, &format!("{import}\n{silent}\n"));
     }
 }
+
+#[test]
+fn powers_of_values_are_wrapped() {
+    let rule = "formula-power-term";
+    assert_fixed(
+        rule,
+        "\
+from linearmodels import IV2SLS, SUR
+model = IV2SLS.from_formula(\"lwage ~ 1 + exper + exper**2\", data)
+model = IV2SLS.from_formula(\"y ~ a ** 2 + b**3+c + [d ~ e**2]\", data)
+model = SUR.from_formula({\"one\": \"y ~ 1 + x**2\", \"two\": \"z ~ 1 + x\"}, data)
+",
+        "\
+from linearmodels import IV2SLS, SUR
+model = IV2SLS.from_formula(\"lwage ~ 1 + exper + I(exper**2)\", data)
+model = IV2SLS.from_formula(\"y ~ I(a ** 2) + I(b**3)+c + [d ~ I(e**2)]\", data)
+model = SUR.from_formula({\"one\": \"y ~ 1 + I(x**2)\", \"two\": \"z ~ 1 + x\"}, data)
+",
+    );
+    for formula in [
+        "y ~ 1 + (a + b)**2",
+        "y ~ I(a**2)",
+        "y ~ a**b",
+        "y ~ a**2:b",
+    ] {
+        assert_silent(
+            rule,
+            &format!("from linearmodels import IV2SLS\nIV2SLS.from_formula(\"{formula}\", data)\n"),
+        );
+    }
+}
