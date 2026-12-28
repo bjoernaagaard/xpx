@@ -11,6 +11,7 @@ pub mod group_time_series_split_folds;
 pub mod grouped_shrinkage_arguments;
 pub mod log_step_extra_bare;
 pub mod monotonic_spline_without_positive;
+pub mod outlier_threshold;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Arguments, token::TokenKind};
@@ -35,6 +36,7 @@ pub const RULES: &[&RuleMeta] = &[
     &grouped_shrinkage_arguments::RULE,
     &log_step_extra_bare::RULE,
     &monotonic_spline_without_positive::RULE,
+    &outlier_threshold::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -119,6 +121,14 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             if checker.is_rule_enabled(&monotonic_spline_without_positive::RULE) =>
         {
             monotonic_spline_without_positive::check(checker, call);
+        }
+        "PCAOutlierDetection"
+        | "UMAPOutlierDetection"
+        | "GMMOutlierDetector"
+        | "BayesianGMMOutlierDetector"
+            if checker.is_rule_enabled(&outlier_threshold::RULE) =>
+        {
+            outlier_threshold::check(checker, call, name);
         }
         _ => {}
     }

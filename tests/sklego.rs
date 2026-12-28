@@ -298,3 +298,39 @@ make_pipeline(Spline(), Ridge(positive=True))
             .replace("positive=False", "positive=True")
     );
 }
+
+#[test]
+fn outlier_threshold() {
+    let rule = "outlier-threshold";
+    let source = "from sklearn.base import clone
+from sklego.decomposition import PCAOutlierDetection as PCA
+from sklego.mixture import GMMOutlierDetector as GMM
+pca = PCA(n_components=2)
+gmm = GMM(threshold=0.05)
+GMM(.1)
+GMM(.4, 'quantile')
+GMM(.2, 'stddev')
+GMM(1.0001)
+GMM(1.0)
+GMM(2, **params)
+clone(PCA())
+PCA(*params)
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "PCA(n_components=2)",
+            "0.05",
+            "GMM(.1)",
+            "GMM(.4, 'quantile')",
+            "GMM(1.0001)"
+        ]
+    );
+    assert_eq!(
+        fixed(rule, source),
+        source
+            .replace("0.05", "1 - 0.05")
+            .replace("GMM(.1)", "GMM(1 - .1)")
+            .replace("GMM(.4,", "GMM(1 - .4,")
+    );
+}
