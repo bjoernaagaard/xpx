@@ -1815,3 +1815,87 @@ fn datetime_unit_check() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn day_frequency_with_time_zone() {
+    let rule = "day-frequency-with-time-zone";
+    let zone = "ts = df.set_index(\"time\").tz_localize(\"Europe/Copenhagen\")\n";
+    for (before, after, message) in [
+        (
+            r#"day_before = ts.shift(freq="D")"#,
+            r#"day_before = ts.shift(freq="24h")"#,
+            "Write \"24h\" to keep 24 hours.",
+        ),
+        (
+            "ts.shift(1, '1D')",
+            r#"ts.shift(1, "24h")"#,
+            "Write \"24h\"",
+        ),
+        (
+            r#"ts["b"].pct_change(freq="D")"#,
+            r#"ts["b"].pct_change(freq="24h")"#,
+            "Write \"24h\"",
+        ),
+        (
+            "ts.index + pd.offsets.Day(1)",
+            "ts.index + pd.Timedelta(days=1)",
+            "Write ts.index + pd.Timedelta(days=1) to keep 24 hours.",
+        ),
+        (
+            "(ts.index) - pd.tseries.offsets.Day(-n)",
+            "(ts.index) - pd.Timedelta(days=-n)",
+            "Write (ts.index) - pd.Timedelta(days=-n) to keep 24 hours.",
+        ),
+        (
+            "from pandas.tseries.offsets import Day\nx = t + Day(2)",
+            "from pandas.tseries.offsets import Day\nx = t + pd.Timedelta(days=2)",
+            "Write t + pd.Timedelta(days=2) to keep 24 hours.",
+        ),
+    ] {
+        assert_fix(
+            rule,
+            &format!("{zone}{before}"),
+            &format!("{zone}{after}"),
+            message,
+        );
+    }
+    for line in [
+        r#"ts.shift(freq="2D")"#,
+        "ts.index - pd.offsets.Day()",
+        "ts.index + pd.offsets.Day(n=2)",
+        "ts.index + pd.offsets.Day(len(ts))",
+        r#"ts.resample("D", offset="6h").sum()"#,
+        r#"ts.resample(rule="7D", origin="start").sum()"#,
+        r#"ts.groupby(pd.Grouper(freq="D", offset="6h")).sum()"#,
+    ] {
+        assert_manual(rule, &format!("{zone}{line}"));
+    }
+    for line in [
+        "x = pd.date_range(a, b, tz=zone)",
+        "x = pd.to_datetime(raw, utc=True)",
+        "def load(tz=None): ...",
+        "x = s.dt.tz_convert('UTC')",
+    ] {
+        assert_manual(rule, &format!("{line}\nts.shift(freq=\"3D\")"));
+    }
+    for line in [
+        r#"ts.shift(freq="24h")"#,
+        r#"ts.shift("D")"#,
+        r#"by_period.shift(freq="D")"#,
+        r#"ts.resample("D").sum()"#,
+        r#"ts.resample("D", origin="start_day").sum()"#,
+        r#"ts.resample("24h", offset="6h").sum()"#,
+        r#"ts.groupby(pd.Grouper("D", freq="h", offset="6h")).sum()"#,
+        "ts.index + offsets.Day(1)",
+        "ts.index * pd.offsets.Day(1)",
+    ] {
+        assert_clean(rule, &format!("{zone}{line}"));
+    }
+    for line in [
+        "ts.shift(freq=\"D\")",
+        "x = pd.to_datetime(raw, utc=False)  # tz_localize\nts.shift(freq=\"D\")",
+        "x = \"tz=UTC\", tz == 1\nts.resample(\"D\", offset=\"6h\")",
+    ] {
+        assert_clean(rule, line);
+    }
+}

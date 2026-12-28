@@ -33,6 +33,7 @@ pub mod date_part_key;
 pub mod date_range_slice;
 pub mod date_range_then_localize;
 pub mod datetime_unit_check;
+pub mod day_frequency_with_time_zone;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{any_over_body, any_over_expr, map_subscript};
@@ -89,6 +90,7 @@ pub const RULES: &[&RuleMeta] = &[
     &date_range_slice::RULE,
     &date_range_then_localize::RULE,
     &datetime_unit_check::RULE,
+    &day_frequency_with_time_zone::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
     "pandas/column-loop",
@@ -122,7 +124,9 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         Expr::Call(_) => {
             assign_drops_alignment::check(checker, expr);
             datetime_unit_check::check(checker, expr);
+            day_frequency_with_time_zone::check(checker, expr);
         }
+        Expr::BinOp(_) => day_frequency_with_time_zone::check(checker, expr),
         Expr::Compare(compare) => {
             compare_to_missing::check(checker, compare);
             datetime_unit_check::check(checker, expr);
