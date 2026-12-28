@@ -1,4 +1,5 @@
 mod default_that_warns;
+mod dense_constraint_rows;
 mod deprecated_argument;
 mod deprecated_in_scipy;
 mod distance_per_pair;
@@ -49,6 +50,7 @@ use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
     &default_that_warns::RULE,
+    &dense_constraint_rows::RULE,
     &deprecated_argument::RULE,
     &deprecated_in_scipy::RULE,
     &distance_per_pair::RULE,
@@ -96,6 +98,13 @@ pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if let Stmt::Expr(expr) = stmt
+        && let Expr::Call(call) = &*expr.value
+        && matches!(&*call.func, Expr::Attribute(attr) if attr.attr.as_str() == "append")
+        && checker.is_rule_enabled(&dense_constraint_rows::RULE)
+    {
+        dense_constraint_rows::check(checker, stmt, call);
+    }
     if let Stmt::AugAssign(assign) = stmt
         && checker.is_rule_enabled(&row_wise_spearman::RULE)
     {

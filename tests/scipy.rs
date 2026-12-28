@@ -2060,3 +2060,83 @@ def shadow(resize, read, solve):
         "solve(A, b, callback=(log), callback_type='legacy', atol=tol)",
     );
 }
+
+#[test]
+fn dense_constraint_rows_example_and_nested_builder() {
+    let source = "
+import numpy as np
+from scipy.optimize import LinearConstraint
+def constraints():
+    row = np.zeros(n_var)
+    row[columns] = values
+    rows.append(row)
+    ...
+    LinearConstraint(np.asarray(rows), lower, upper)
+def nested():
+    def add(columns, values):
+        row = np.zeros(n_var, dtype=float)
+        row[columns] = values
+        lower.append(0)
+        rows.append(row)
+    return LinearConstraint(np.asarray(rows), lower, upper)
+";
+    let diagnostics = scipy_rule("dense-constraint-rows", source);
+    assert_eq!(diagnostics.len(), 2);
+    for d in diagnostics {
+        assert_eq!(&source[d.range], "rows.append(row)");
+        assert_eq!(d.severity, Severity::Warning);
+        assert!(d.fix.is_none());
+    }
+    let after = "
+from scipy.optimize import LinearConstraint
+from scipy.sparse import coo_array
+def constraints():
+    row_ids.extend([len(lower)] * len(columns))
+    col_ids.extend(columns)
+    data.extend(values)
+    ...
+    LinearConstraint(coo_array((data, (row_ids, col_ids)), shape=(len(lower), n_var)).tocsc(), lower, upper)
+";
+    assert!(scipy_rule("dense-constraint-rows", after).is_empty());
+}
+
+#[test]
+fn dense_constraint_rows_requires_matching_siblings_and_imports() {
+    let source = "
+import numpy
+import scipy.optimize as opt
+def build():
+    for k in keys:
+        row = numpy.zeros(n)
+        row[k] = value
+        rows.append(row)
+    return opt.LinearConstraint(rows)
+";
+    let diagnostics = scipy_rule("dense-constraint-rows", source);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(&source[diagnostics[0].range], "rows.append(row)");
+    for (before, after) in [
+        ("row[k]", "other[k]"),
+        ("row[k] = value", "row[k] += value"),
+        ("numpy.zeros", "numpy.ones"),
+        ("rows.append(row)", "rows.append(other)"),
+        ("rows.append(row)", "if k: rows.append(row)"),
+        ("rows.append(row)", "saved = rows.append(row)"),
+        (
+            "opt.LinearConstraint(rows)",
+            "custom.LinearConstraint(rows)",
+        ),
+        ("build()", "build(numpy)"),
+        ("build()", "build(opt)"),
+        (
+            "        row[k] = value\n        rows.append(row)",
+            "        rows.append(row)\n        row[k] = value",
+        ),
+    ] {
+        let changed = source.replace(before, after);
+        assert!(
+            scipy_rule("dense-constraint-rows", &changed).is_empty(),
+            "{changed}"
+        );
+    }
+}
