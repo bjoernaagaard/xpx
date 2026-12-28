@@ -48,6 +48,16 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
 fn can_read_history(checker: &Checker<'_>) -> bool {
     let mut after_dot = false;
     checker.tokens().iter().any(|token| {
+        if matches!(
+            token.kind(),
+            TokenKind::NonLogicalNewline
+                | TokenKind::Comment
+                | TokenKind::Newline
+                | TokenKind::Indent
+                | TokenKind::Dedent
+        ) {
+            return false;
+        }
         let is_member = std::mem::replace(&mut after_dot, token.kind() == TokenKind::Dot);
         let names_history = || checker.slice(token).contains("history");
         match token.kind() {

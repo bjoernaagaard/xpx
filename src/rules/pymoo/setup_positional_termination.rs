@@ -62,10 +62,59 @@ fn is_termination(checker: &Checker<'_>, argument: &Expr) -> bool {
     }
 }
 
+const ALGORITHM_CLASSES: &[&str] = &[
+    "AGEMOEA",
+    "AGEMOEA2",
+    "BGA",
+    "BIPOPCMAES",
+    "BRKGA",
+    "CMAES",
+    "CMOPSO",
+    "CTAEA",
+    "DE",
+    "DIRECT",
+    "DNSGA2",
+    "EPPSO",
+    "ES",
+    "G3PCX",
+    "GA",
+    "GDE3",
+    "GDE32NN",
+    "GDE3MNN",
+    "GDE3PCD",
+    "ISRES",
+    "KGB",
+    "MOEAD",
+    "MOPSO_CD",
+    "MixedVariableGA",
+    "NRBO",
+    "NSDE",
+    "NSDER",
+    "NSGA2",
+    "NSGA3",
+    "NelderMead",
+    "NicheGA",
+    "OmniOptimizer",
+    "PINSGA2",
+    "PSO",
+    "ParallelMOEAD",
+    "PatternSearch",
+    "RNSGA2",
+    "RNSGA3",
+    "RVEA",
+    "RandomSearch",
+    "SMSEMOA",
+    "SPEA2",
+    "SRES",
+    "SimpleCMAES",
+    "UNSGA3",
+];
+
 fn is_new_algorithm(checker: &Checker<'_>, value: &Expr) -> bool {
     matches!(
         value,
         Expr::Call(call) if pymoo_path(checker, &call.func)
-            .is_some_and(|path| matches!(path.segments(), ["pymoo", "algorithms", _, ..]))
+            .and_then(|path| path.segments().last().copied())
+            .is_some_and(|class| ALGORITHM_CLASSES.contains(&class))
     )
 }

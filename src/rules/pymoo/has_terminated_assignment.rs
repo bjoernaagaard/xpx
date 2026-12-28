@@ -55,5 +55,8 @@ fn is_load_call(checker: &Checker<'_>, expr: &Expr) -> bool {
         || checker
             .semantic()
             .resolve_qualified_name(&call.func)
-            .is_some_and(|path| matches!(path.segments(), ["numpy" | "pickle" | "dill", "load"]))
+            .is_some_and(|path| {
+                matches!(path.segments(), [root @ ("numpy" | "pickle" | "dill"), "load"]
+                    if checker.resolves_unambiguously_to_module(&call.func, root))
+            })
 }

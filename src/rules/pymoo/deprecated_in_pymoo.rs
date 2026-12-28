@@ -136,15 +136,19 @@ fn is_named_like_a_population(checker: &Checker<'_>, object: &Expr) -> bool {
 fn is_dictionary(checker: &Checker<'_>, value: &Expr) -> bool {
     match value {
         Expr::Dict(_) | Expr::DictComp(_) => true,
-        Expr::Call(call) => checker
-            .semantic()
-            .resolve_qualified_name(&call.func)
-            .is_some_and(|path| {
-                matches!(
-                    path.segments(),
-                    ["" | "builtins", "dict"] | ["collections", _] | ["json", "load" | "loads"]
-                )
-            }),
+        Expr::Call(call) => {
+            let semantic = checker.semantic();
+            semantic.match_builtin_expr(&call.func, "dict")
+                || semantic
+                    .resolve_qualified_name(&call.func)
+                    .is_some_and(|path| {
+                        matches!(
+                            path.segments(),
+                            [root @ "collections", _] | [root @ "json", "load" | "loads"]
+                                if checker.resolves_unambiguously_to_module(&call.func, root)
+                        )
+                    })
+        }
         _ => false,
     }
 }

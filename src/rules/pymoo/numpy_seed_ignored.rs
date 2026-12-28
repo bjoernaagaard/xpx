@@ -1,5 +1,6 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::is_docstring_stmt;
+use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_ast::traversal::{EnclosingSuite, suite};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Expr, ExprCall, Parameters, Stmt, StmtClassDef, StmtFunctionDef};
@@ -216,6 +217,7 @@ fn draw_from_random_state(
     if module.contains(['\n', '\r'])
         || call.start() < first_statement.start()
         || !checker.semantic().is_available("rng")
+        || root_bound_inside_method(checker, &function.value, method)
     {
         return None;
     }
@@ -234,6 +236,9 @@ fn draw_from_random_state(
         first_statement.start(),
     )];
     if !method.parameters.includes("random_state") {
+        if has_global_or_nonlocal(method, "random_state") {
+            return None;
+        }
         edits.push(add_random_state(&method.parameters)?);
     }
     if takes_dimensions {
@@ -242,13 +247,66 @@ fn draw_from_random_state(
         edits.push(Edit::insertion("(".to_owned(), dimensions.start()));
         edits.push(Edit::insertion(")".to_owned(), dimensions.end()));
     }
+    let mut replacement = format!("rng.{}", generator_method(member)?);
+    if checker
+        .tokens()
+        .before(function.start())
+        .last()
+        .is_some_and(|t| t.end() == function.start() && t.kind().is_keyword())
+    {
+        replacement.insert(0, ' ');
+    }
     Some(Fix::unsafe_edits(
-        Edit::range_replacement(
-            format!("rng.{}", generator_method(member)?),
-            function.range(),
-        ),
+        Edit::range_replacement(replacement, function.range()),
         edits,
     ))
+}
+
+fn root_bound_inside_method(
+    checker: &Checker<'_>,
+    mut expr: &Expr,
+    method: &StmtFunctionDef,
+) -> bool {
+    while let Expr::Attribute(attr) = expr {
+        expr = &attr.value;
+    }
+    let Some(name) = expr.as_name_expr() else {
+        return true;
+    };
+    let semantic = checker.semantic();
+    semantic
+        .resolve_name(name)
+        .is_some_and(|id| method.range().contains_range(semantic.binding(id).range))
+}
+
+fn has_global_or_nonlocal(method: &StmtFunctionDef, target: &str) -> bool {
+    struct ScopeDeclFinder<'a> {
+        target: &'a str,
+        found: bool,
+    }
+    impl<'a> StatementVisitor<'a> for ScopeDeclFinder<'_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if self.found {
+                return;
+            }
+            match stmt {
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                Stmt::Global(g) if g.names.iter().any(|n| n.as_str() == self.target) => {
+                    self.found = true;
+                }
+                Stmt::Nonlocal(n) if n.names.iter().any(|n| n.as_str() == self.target) => {
+                    self.found = true;
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+    }
+    let mut finder = ScopeDeclFinder {
+        target,
+        found: false,
+    };
+    finder.visit_body(&method.body);
+    finder.found
 }
 
 /// The method of `numpy.random.Generator` that draws what the global function draws.

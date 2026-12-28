@@ -1547,3 +1547,54 @@ fn unseeded_run_forms() {
     .map(|run| format!("{imports}{run}\n"));
     assert_silent(rule, &silent);
 }
+
+#[test]
+fn audit8b_pymoo_regressions() {
+    // P0 #1: MixedVariableGA from pymoo.core.mixed is recognized by setup-positional-termination.
+    let mixed_ga = "from pymoo.core.mixed import MixedVariableGA\nalg = MixedVariableGA(pop_size=20)\nalg.setup(problem, ('n_gen', 10))\n";
+    assert_eq!(spans("setup-positional-termination", mixed_ga).len(), 1);
+
+    // P0 #2: Rebound pickle import does not trigger has-terminated-assignment.
+    let rebound_pickle = "import pickle\nimport pymoo\npickle = fake_loader\nalg = pickle.load(f)\nalg.has_terminated = False\n";
+    assert!(check("has-terminated-assignment", rebound_pickle).is_empty());
+
+    // P0 #3: Rebound collections/json import does not suppress deprecated-in-pymoo on pop.get("feasible").
+    let rebound_json =
+        "import json\nimport pymoo\njson = custom\npop = json.loads(raw)\npop.get('feasible')\n";
+    assert_eq!(check("deprecated-in-pymoo", rebound_json).len(), 1);
+
+    // P0 #4: alg = alg.result() after minimize is still reported.
+    let self_assign = "from pymoo.optimize import minimize\nres = minimize(problem, alg, ('n_gen', 10))\nalg = alg.result()\n";
+    assert_eq!(check("algorithm-read-after-minimize", self_assign).len(), 1);
+
+    // P0 #5: Multiline attribute read `res.\n history` suppresses unread-history.
+    let multiline_history = "from pymoo.optimize import minimize\nres = minimize(problem, a, ('n_gen', 20), save_history=True)\nprint((res.\n    history))\n";
+    assert!(check("unread-history", multiline_history).is_empty());
+
+    // P1 #1: evaluate-indexing inserts `:, ` after `[` without gluing `else(x)[1]`.
+    let glued_sub = "from pymoo.core.problem import Problem\nclass P(Problem):\n    def _evaluate(self, x, out):\n        out['F'] = x[0] if ok else(x)[1]\n";
+    let fixed_sub = fix("evaluate-indexing", glued_sub);
+    assert!(
+        fixed_sub.contains("x[:, 0] if ok else(x)[:, 1]"),
+        "{fixed_sub}"
+    );
+
+    // P1 #2: numpy-seed-ignored preserves keyword boundary on `else(np.random).rand()`.
+    let glued_rng = "import numpy as np\nfrom pymoo.core.mutation import Mutation\nclass M(Mutation):\n    def _do(self, problem, X):\n        return 0 if ok else(np.random).rand()\n";
+    let fixed_rng = fix("numpy-seed-ignored", glued_rng);
+    assert!(
+        fixed_rng.contains("0 if ok else rng.random()"),
+        "{fixed_rng}"
+    );
+
+    // P1 #3 & #4: numpy-seed-ignored withholds fix on method-local numpy import or global random_state.
+    let local_np = "from pymoo.core.mutation import Mutation\nclass M(Mutation):\n    def _do(self, problem, X):\n        import numpy as np\n        return np.random.rand()\n";
+    let diags_local = check("numpy-seed-ignored", local_np);
+    assert_eq!(diags_local.len(), 1);
+    assert!(diags_local[0].fix.is_none());
+
+    let global_rs = "import numpy as np\nfrom pymoo.core.mutation import Mutation\nclass M(Mutation):\n    def _do(self, problem, X):\n        global random_state\n        return np.random.rand()\n";
+    let diags_global = check("numpy-seed-ignored", global_rs);
+    assert_eq!(diags_global.len(), 1);
+    assert!(diags_global[0].fix.is_none());
+}

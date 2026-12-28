@@ -126,6 +126,23 @@ fn run_of(checker: &Checker<'_>, stmt: &Stmt, algorithm: &str) -> Option<Run> {
 fn is_bound_again(checker: &Checker<'_>, algorithm: &ExprName, run: TextRange) -> bool {
     let semantic = checker.semantic();
     let since_the_run = TextRange::new(run.start(), algorithm.start());
+    let current_stmt = semantic.current_statement();
+    let current_assign_rhs = match current_stmt {
+        Stmt::Assign(a) if a.value.range().contains_range(algorithm.range()) => Some(a.range()),
+        Stmt::AnnAssign(a)
+            if a.value
+                .as_deref()
+                .is_some_and(|v| v.range().contains_range(algorithm.range())) =>
+        {
+            Some(a.range())
+        }
+        _ => None,
+    };
+    let in_enclosing_loop = |range: TextRange| {
+        semantic.current_statements().any(|stmt| {
+            matches!(stmt, Stmt::For(_) | Stmt::While(_)) && stmt.range().contains_range(range)
+        })
+    };
     let in_enclosing_block = |range: TextRange| {
         semantic.current_statements().any(|stmt| {
             matches!(
@@ -140,6 +157,14 @@ fn is_bound_again(checker: &Checker<'_>, algorithm: &ExprName, run: TextRange) -
             .get_all(algorithm.id.as_str())
             .map(|id| semantic.binding(id));
         if bindings.any(|binding| {
+            let is_current_lhs = current_assign_rhs.is_some_and(|stmt_range| {
+                binding
+                    .statement(semantic)
+                    .is_some_and(|s| s.range() == stmt_range)
+            });
+            if is_current_lhs && !in_enclosing_loop(binding.range) {
+                return false;
+            }
             in_comprehension
                 || matches!(binding.kind, BindingKind::NamedExprAssignment)
                 || since_the_run.contains_range(binding.range)

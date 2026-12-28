@@ -122,12 +122,19 @@ fn report_row(checker: &mut Checker<'_>, input: &str, row: &ExprSubscript) {
          solution."
     );
     let has_comment = checker.indexer().comment_ranges().intersects(row.range());
-    let fix = (!has_comment).then(|| {
-        Fix::unsafe_edit(Edit::range_replacement(
-            format!("{input}[:, {index}]"),
-            row.range(),
-        ))
-    });
+    let fix = (!has_comment)
+        .then(|| {
+            let lsqb = checker
+                .tokens()
+                .in_range(TextRange::new(row.value.end(), row.slice.start()))
+                .iter()
+                .find(|token| token.kind() == TokenKind::Lsqb)?;
+            Some(Fix::unsafe_edit(Edit::insertion(
+                ":, ".to_owned(),
+                lsqb.end(),
+            )))
+        })
+        .flatten();
     checker.report_full(&RULE, RULE.severity, row.range(), message, fix);
 }
 
