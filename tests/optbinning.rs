@@ -101,3 +101,33 @@ ok3 = OptimalBinning(min_bin_size=var_size)
     assert!(fixed.contains(r#"b6 = BinningProcess(["x0"], max_bin_size=1.0)"#));
     assert!(check(rule, &fixed).is_empty());
 }
+
+#[test]
+fn invalid_monotonic_trend_rewrites_and_allows_valid() {
+    let rule = "invalid-monotonic-trend";
+    let source = r#"import optbinning
+from optbinning import ContinuousOptimalBinning, MulticlassOptimalBinning, OptimalBinning
+
+b1 = OptimalBinning(monotonic_trend="increasing")
+b2 = ContinuousOptimalBinning(monotonic_trend="decreasing")
+b3 = optbinning.OptimalBinning(monotonic_trend=1)
+b4 = OptimalBinning(monotonic_trend=-1)
+b5 = OptimalBinning(monotonic_trend=True)
+b6 = OptimalBinning(monotonic_trend="up")
+ok1 = OptimalBinning(monotonic_trend="ascending")
+ok2 = OptimalBinning(monotonic_trend=None)
+ok3 = MulticlassOptimalBinning(monotonic_trend=["ascending", "descending"])
+ok4 = OptimalBinning(monotonic_trend=trend_var)
+"#;
+    let diags = check(rule, source);
+    assert_eq!(diags.len(), 6);
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 6);
+    assert!(fixed.contains(r#"b1 = OptimalBinning(monotonic_trend="ascending")"#));
+    assert!(fixed.contains(r#"b2 = ContinuousOptimalBinning(monotonic_trend="descending")"#));
+    assert!(fixed.contains(r#"b3 = optbinning.OptimalBinning(monotonic_trend="auto")"#));
+    assert!(fixed.contains(r#"b4 = OptimalBinning(monotonic_trend="auto")"#));
+    assert!(fixed.contains(r#"b5 = OptimalBinning(monotonic_trend="auto")"#));
+    assert!(fixed.contains(r#"b6 = OptimalBinning(monotonic_trend="auto")"#));
+    assert!(check(rule, &fixed).is_empty());
+}

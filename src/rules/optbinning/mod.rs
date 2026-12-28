@@ -1,6 +1,7 @@
 mod binning_before_split;
 mod continuous_binning_woe_metric;
 mod invalid_bin_size;
+mod invalid_monotonic_trend;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -11,6 +12,7 @@ pub const RULES: &[&RuleMeta] = &[
     &binning_before_split::RULE,
     &continuous_binning_woe_metric::RULE,
     &invalid_bin_size::RULE,
+    &invalid_monotonic_trend::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -41,6 +43,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     };
     if invalid_bin_size::accepts(name) && checker.is_rule_enabled(&invalid_bin_size::RULE) {
         invalid_bin_size::check(checker, call);
+    }
+    if invalid_monotonic_trend::accepts(name)
+        && checker.is_rule_enabled(&invalid_monotonic_trend::RULE)
+    {
+        invalid_monotonic_trend::check(checker, call);
     }
 }
 
