@@ -211,7 +211,7 @@ fn cli_readme_commands_and_flags_work_end_to_end() {
     let sample = tmp.join("sample.py");
     fs::write(
         &sample,
-        "from arch import arch_model\n\ndef run(y):\n    return arch_model(y).fit().forecast(horizon=3, reindex=False)\n",
+        "from arch import arch_model\nimport pandas as pd\n\ndef run(y, df):\n    _ = df[\"a\"].apply(pd.Series)\n    return arch_model(y).fit().forecast(horizon=3, reindex=False)\n",
     )
     .expect("write sample");
 
@@ -244,7 +244,7 @@ fn cli_readme_commands_and_flags_work_end_to_end() {
     assert_eq!(compact.status.code(), Some(1));
     assert_eq!(String::from_utf8_lossy(&compact.stdout), concise_out);
 
-    // Comma-delimited `--select` and `--ignore` work together; `xpx rules` lists registered rules.
+    // Comma-delimited `--select` and `--ignore` work together (`pandas` survives while `arch` is ignored).
     let ignored = Command::new(bin)
         .args([
             "check",
@@ -252,11 +252,16 @@ fn cli_readme_commands_and_flags_work_end_to_end() {
             "arch,pandas",
             "--ignore",
             "arch/reindex-is-default",
+            "--format",
+            "concise",
         ])
         .arg(&sample)
         .output()
         .expect("run ignore");
-    assert_eq!(ignored.status.code(), Some(0));
+    assert_eq!(ignored.status.code(), Some(1));
+    let ignored_out = String::from_utf8_lossy(&ignored.stdout);
+    assert!(!ignored_out.contains("[arch/reindex-is-default]"));
+    assert!(ignored_out.contains("[pandas/apply-pd-series]"));
 
     let rules_out = Command::new(bin).arg("rules").output().expect("run rules");
     assert_eq!(rules_out.status.code(), Some(0));

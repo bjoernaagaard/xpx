@@ -247,71 +247,81 @@ where
 
     let mut total_applied = 0usize;
     // Each warning is tracked alongside its diagnostic range (mapped across accepted edits) so
-    // retrying a diagnostic refreshes or clears only that diagnostic's warning without dropping
-    // unrelated failures from the same rule.
+    // only fixes that actually apply or fail again on retry clear/refresh their prior warning.
     let mut tracked_warnings: Vec<(Option<TextRange>, FixWarning)> = Vec::new();
 
     for _ in 0..MAX_FIX_ITERATIONS {
         if result.diagnostics.is_empty() {
             break;
         }
-        let eligible_keys: FxHashSet<(&'static str, TextRange)> = result
-            .diagnostics
-            .iter()
-            .filter(|d| is_fix_eligible(d, unsafe_fixes))
-            .map(|d| (d.rule.id, d.range))
-            .collect();
-        if eligible_keys.is_empty() {
+        let pass = apply_fixes_with_edits(&current_source, &result.diagnostics, unsafe_fixes);
+        if pass.applied == 0 || pass.source == current_source {
             break;
         }
-        let (updated, applied, applied_edits) =
-            apply_fixes_with_edits(&current_source, &result.diagnostics, unsafe_fixes);
-        if applied == 0 || updated == current_source {
-            break;
-        }
-        tracked_warnings.retain(|(range, warning)| {
-            !range.is_some_and(|r| {
-                warning
-                    .rule
-                    .is_some_and(|rule| eligible_keys.contains(&(rule, r)))
-            })
-        });
         // Single parse+check pass: if the combined pass introduces a syntax error, isolate and
         // skip only the offending fix(es) so valid fixes in the same pass still apply.
-        let next = check(&updated);
+        let next = check(&pass.source);
         if let Some(err) = next.syntax_error {
-            let (isolated_source, isolated_applied, isolated_edits, skipped_warnings) =
-                isolate_valid_fixes(
-                    &current_source,
-                    path,
-                    &result.diagnostics,
-                    unsafe_fixes,
-                    &err.message,
-                );
-            tracked_warnings.extend(skipped_warnings);
-            if isolated_applied == 0 || isolated_source == current_source {
+            let isolated = isolate_valid_fixes(
+                &current_source,
+                path,
+                &result.diagnostics,
+                unsafe_fixes,
+                &err.message,
+            );
+            let mut resolved_keys: FxHashSet<(&'static str, TextRange)> =
+                isolated.keys.into_iter().collect();
+            for (range, warning) in &isolated.warnings {
+                if let (Some(r), Some(rule)) = (*range, warning.rule) {
+                    resolved_keys.insert((rule, r));
+                }
+            }
+            clear_resolved_warnings(&mut tracked_warnings, &resolved_keys);
+            tracked_warnings.extend(isolated.warnings);
+            if isolated.applied == 0 || isolated.source == current_source {
                 break;
             }
-            remap_tracked_warnings(&mut tracked_warnings, &isolated_edits);
-            current_source = isolated_source;
-            total_applied += isolated_applied;
+            remap_tracked_warnings(&mut tracked_warnings, &isolated.edits);
+            current_source = isolated.source;
+            total_applied += isolated.applied;
             result = check(&current_source);
             if result.syntax_error.is_some() {
                 break;
             }
             continue;
         }
-        remap_tracked_warnings(&mut tracked_warnings, &applied_edits);
-        current_source = updated;
-        total_applied += applied;
+        let applied_keys: FxHashSet<(&'static str, TextRange)> = pass.keys.into_iter().collect();
+        clear_resolved_warnings(&mut tracked_warnings, &applied_keys);
+        remap_tracked_warnings(&mut tracked_warnings, &pass.edits);
+        current_source = pass.source;
+        total_applied += pass.applied;
         result = next;
     }
 
+    if !tracked_warnings.is_empty() {
+        let locator = LineIndex::from_source_text(&current_source);
+        for (range, mut warning) in tracked_warnings {
+            if let Some(r) = range {
+                warning.line = Some(locator.line_index(r.start()).get());
+            }
+            result.fix_warnings.push(warning);
+        }
+    }
     result.fixes_applied = total_applied;
-    result
-        .fix_warnings
-        .extend(tracked_warnings.into_iter().map(|(_, w)| w));
     (current_source, result)
+}
+
+fn clear_resolved_warnings(
+    tracked: &mut Vec<(Option<TextRange>, FixWarning)>,
+    resolved_keys: &FxHashSet<(&'static str, TextRange)>,
+) {
+    tracked.retain(|(range, warning)| {
+        !range.is_some_and(|r| {
+            warning
+                .rule
+                .is_some_and(|rule| resolved_keys.contains(&(rule, r)))
+        })
+    });
 }
 
 fn remap_tracked_warnings(
@@ -339,7 +349,12 @@ fn remap_range_after_edits(range: TextRange, applied_edits: &[Edit]) -> Option<T
             start += delta;
             end += delta;
         } else if edit.start() < range.end() {
-            return None;
+            if !range.contains_range(edit.range()) {
+                return None;
+            }
+            let old_len = isize::try_from(edit.range().len().to_usize()).ok()?;
+            let new_len = isize::try_from(edit.content().map_or(0, str::len)).ok()?;
+            end += new_len - old_len;
         }
     }
     let new_start = TextSize::try_from(usize::try_from(start).ok()?).ok()?;
@@ -357,12 +372,13 @@ fn is_fix_eligible(diag: &Diagnostic, unsafe_fixes: bool) -> bool {
         })
 }
 
-type IsolatedPass = (
-    String,
-    usize,
-    Vec<Edit>,
-    Vec<(Option<TextRange>, FixWarning)>,
-);
+struct IsolatedPass {
+    source: String,
+    applied: usize,
+    edits: Vec<Edit>,
+    keys: Vec<(&'static str, TextRange)>,
+    warnings: Vec<(Option<TextRange>, FixWarning)>,
+}
 
 fn isolate_valid_fixes(
     source: &str,
@@ -378,11 +394,12 @@ fn isolate_valid_fixes(
 
     if eligible.len() == 1 {
         let diag = eligible[0];
-        return (
-            source.to_string(),
-            0,
-            Vec::new(),
-            vec![(
+        return IsolatedPass {
+            source: source.to_string(),
+            applied: 0,
+            edits: Vec::new(),
+            keys: Vec::new(),
+            warnings: vec![(
                 Some(diag.range),
                 FixWarning {
                     path: path.to_path_buf(),
@@ -391,29 +408,30 @@ fn isolate_valid_fixes(
                     message: format!("skipped autofix (produced invalid Python: {combined_error})"),
                 },
             )],
-        );
+        };
     }
 
     let mut accepted: Vec<&Diagnostic> = Vec::with_capacity(eligible.len());
     let mut accepted_source = source.to_string();
     let mut accepted_count = 0usize;
     let mut accepted_edits = Vec::new();
+    let mut accepted_keys = Vec::new();
     let mut warnings = Vec::new();
 
     for &diag in &eligible {
         accepted.push(diag);
-        let (trial_source, trial_count, trial_edits) =
-            apply_fixes_refs_with_edits(source, &accepted, unsafe_fixes);
-        if trial_count == accepted_count || trial_source == accepted_source {
+        let trial = apply_fixes_refs_with_edits(source, &accepted, unsafe_fixes);
+        if trial.applied == accepted_count || trial.source == accepted_source {
             // Conflicted with an already-accepted fix or was a no-op duplicate in this pass.
             accepted.pop();
             continue;
         }
-        match parse_module(&trial_source) {
+        match parse_module(&trial.source) {
             Ok(_) => {
-                accepted_source = trial_source;
-                accepted_count = trial_count;
-                accepted_edits = trial_edits;
+                accepted_source = trial.source;
+                accepted_count = trial.applied;
+                accepted_edits = trial.edits;
+                accepted_keys = trial.keys;
             }
             Err(err) => {
                 accepted.pop();
@@ -447,7 +465,13 @@ fn isolate_valid_fixes(
         ));
     }
 
-    (accepted_source, accepted_count, accepted_edits, warnings)
+    IsolatedPass {
+        source: accepted_source,
+        applied: accepted_count,
+        edits: accepted_edits,
+        keys: accepted_keys,
+        warnings,
+    }
 }
 
 pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
@@ -658,36 +682,105 @@ mod tests {
     }
 
     #[test]
-    fn fix_loop_retains_warning_when_later_pass_clears_offending_diagnostic() {
+    fn fix_loop_remaps_nested_edits_inside_warning_range() {
         use ruff_text_size::{TextRange, TextSize};
 
-        let path = Path::new("retain.py");
-        let initial = "a = 1\nb = 2\n".to_string();
-
-        let (final_src, res) = run_fix_loop(initial, path, false, |src| {
+        let path = Path::new("nested.py");
+        let (src_ok, res_ok) = run_fix_loop("x = f(1)\n".to_string(), path, false, |src| {
             synthetic_check(src, path, |src| {
-                if let Some(pos) = src.find("a = 1\n") {
-                    let a = TextSize::try_from(pos).expect("offset");
-                    let b = TextSize::try_from(src.find("b = 2\n").expect("b")).expect("offset");
-                    vec![
-                        synthetic_diag(path, 1, TextRange::new(a, a + TextSize::from(5)), "a = 10"),
-                        synthetic_diag(
-                            path,
-                            2,
-                            TextRange::new(b, b + TextSize::from(5)),
-                            "b = (broken",
-                        ),
-                    ]
-                } else {
-                    Vec::new()
+                let mut diags = Vec::new();
+                if let Some(pos) = src.find("f(1)") {
+                    let s = TextSize::try_from(pos).expect("offset");
+                    diags.push(synthetic_diag(
+                        path,
+                        1,
+                        TextRange::new(s, s + TextSize::from(4)),
+                        "g((broken",
+                    ));
+                    let inner_s = s + TextSize::from(2);
+                    diags.push(synthetic_diag(
+                        path,
+                        1,
+                        TextRange::new(inner_s, inner_s + TextSize::from(1)),
+                        "10",
+                    ));
+                } else if let Some(pos) = src.find("f(10)") {
+                    let s = TextSize::try_from(pos).expect("offset");
+                    diags.push(synthetic_diag(
+                        path,
+                        1,
+                        TextRange::new(s, s + TextSize::from(5)),
+                        "g(10)",
+                    ));
                 }
+                diags
             })
         });
+        assert_eq!(src_ok, "x = g(10)\n");
+        assert_eq!(res_ok.fixes_applied, 2);
+        assert_eq!(res_ok.fix_warnings, Vec::new());
+    }
 
-        assert_eq!(final_src, "a = 10\nb = 2\n");
-        assert_eq!(res.fixes_applied, 1);
-        assert_eq!(res.fix_warnings.len(), 1);
-        assert_eq!(res.fix_warnings[0].line, Some(2));
+    #[test]
+    fn fix_loop_updates_lines_and_keeps_conflict_skipped_warnings() {
+        use ruff_diagnostics::IsolationLevel;
+        use ruff_text_size::{TextRange, TextSize};
+
+        let path = Path::new("shift.py");
+        let grouped = |line: usize, range: TextRange, replacement: &str| {
+            let mut diag = synthetic_diag(path, line, range, replacement);
+            diag.fix = diag.fix.map(|f| f.isolate(IsolationLevel::Group(9)));
+            diag
+        };
+        let (src_shift, res_shift) =
+            run_fix_loop("a = 1\nb = 2\nc = 3\n".to_string(), path, false, |src| {
+                synthetic_check(src, path, |src| {
+                    let mut diags = Vec::new();
+                    if let Some(pos) = src.find("a = 1\n") {
+                        let s = TextSize::try_from(pos).expect("offset");
+                        diags.push(synthetic_diag(
+                            path,
+                            1,
+                            TextRange::new(s, s + TextSize::from(5)),
+                            "import os\na = 10",
+                        ));
+                    }
+                    if src.contains("a = 1\n")
+                        && let Some(pos) = src.find("b = 2\n")
+                    {
+                        let s = TextSize::try_from(pos).expect("offset");
+                        diags.push(grouped(
+                            2,
+                            TextRange::new(s, s + TextSize::from(5)),
+                            "b = (broken",
+                        ));
+                    } else if src.contains("c = 3\n")
+                        && let Some(pos) = src.find("c = 3\n")
+                    {
+                        let s = TextSize::try_from(pos).expect("offset");
+                        diags.push(grouped(
+                            4,
+                            TextRange::new(s, s + TextSize::from(5)),
+                            "c = 30",
+                        ));
+                        // Still present on pass 2, but loses isolation group 9 to `c = 30` and
+                        // then vanishes on pass 3 — its warning must NOT be erased on pass 2.
+                        if let Some(b_pos) = src.find("b = 2\n") {
+                            let bs = TextSize::try_from(b_pos).expect("offset");
+                            diags.push(grouped(
+                                3,
+                                TextRange::new(bs, bs + TextSize::from(5)),
+                                "b = (broken",
+                            ));
+                        }
+                    }
+                    diags
+                })
+            });
+        assert_eq!(src_shift, "import os\na = 10\nb = 2\nc = 30\n");
+        assert_eq!(res_shift.fixes_applied, 2);
+        assert_eq!(res_shift.fix_warnings.len(), 1);
+        assert_eq!(res_shift.fix_warnings[0].line, Some(3));
     }
 
     #[test]

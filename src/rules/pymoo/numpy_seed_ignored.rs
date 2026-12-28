@@ -94,11 +94,11 @@ fn enclosing_operator_method<'a>(checker: &Checker<'a>) -> Option<&'a StmtFuncti
 struct SeedUses<'c, 'a> {
     checker: &'c Checker<'a>,
     unseeded_runs: Vec<&'a ExprCall>,
-    seeded_functions: Vec<ruff_text_size::TextRange>,
+    seeded_functions: Vec<TextRange>,
     has_other_draw: bool,
     in_operator: bool,
     in_operator_method: bool,
-    enclosing_function: Option<ruff_text_size::TextRange>,
+    enclosing_function: Option<TextRange>,
 }
 
 fn body_span(body: &[Stmt]) -> Option<TextRange> {
@@ -447,6 +447,9 @@ impl<'a> Visitor<'a> for MethodDraws<'_, 'a> {
                 for dec in &cls.decorator_list {
                     self.visit_decorator(dec);
                 }
+                if let Some(type_params) = &cls.type_params {
+                    self.visit_type_params(type_params);
+                }
                 if let Some(args) = &cls.arguments {
                     self.visit_arguments(args);
                 }
@@ -504,7 +507,10 @@ impl<'a> Visitor<'a> for MethodDraws<'_, 'a> {
                 return;
             }
             Expr::Call(call)
-                if self.checker.is_available_in_scope("rng", self.scope_id)
+                if self
+                    .checker
+                    .semantic()
+                    .is_available_in_scope("rng", self.scope_id)
                     && let Some(member) = self.checker.with_eval_scope(self.scope_id, || {
                         numpy_random_member(self.checker, &call.func)
                     })

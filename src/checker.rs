@@ -155,15 +155,6 @@ impl<'a> Checker<'a> {
         out
     }
 
-    /// Returns `true` if `name` is unbound in `scope_id` and all its ancestor scopes.
-    #[must_use]
-    pub fn is_available_in_scope(&self, name: &str, scope_id: ScopeId) -> bool {
-        self.semantic
-            .scopes
-            .ancestor_ids(scope_id)
-            .all(|sid| !self.semantic.scopes[sid].has(name))
-    }
-
     /// Returns `true` if `name` is bound anywhere in the file as a parameter, loop var,
     /// `with` var, exception target, or walrus target.
     #[must_use]

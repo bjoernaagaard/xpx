@@ -399,6 +399,13 @@ fn intra_fix_edits_overlap(a: &Edit, b: &Edit) -> bool {
 /// non-canonical import alias, preventing both from applying in the same pass.
 pub(crate) const IMPORT_ALIAS_ISOLATION_GROUP: u32 = 0x494D_5041;
 
+pub(crate) struct AppliedPass {
+    pub source: String,
+    pub applied: usize,
+    pub edits: Vec<Edit>,
+    pub keys: Vec<(&'static str, TextRange)>,
+}
+
 /// Apply one conflict-free pass of eligible fixes in O(N) forward order, respecting
 /// [`Fix::isolation`] and deduplicating identical idempotent import insertions.
 #[must_use]
@@ -407,15 +414,15 @@ pub fn apply_fixes(
     diagnostics: &[Diagnostic],
     include_unsafe: bool,
 ) -> (String, usize) {
-    let (updated, applied, _) = apply_fixes_iter(source, diagnostics.iter(), include_unsafe);
-    (updated, applied)
+    let pass = apply_fixes_iter(source, diagnostics.iter(), include_unsafe);
+    (pass.source, pass.applied)
 }
 
 pub(crate) fn apply_fixes_with_edits(
     source: &str,
     diagnostics: &[Diagnostic],
     include_unsafe: bool,
-) -> (String, usize, Vec<Edit>) {
+) -> AppliedPass {
     apply_fixes_iter(source, diagnostics.iter(), include_unsafe)
 }
 
@@ -423,7 +430,7 @@ pub(crate) fn apply_fixes_refs_with_edits(
     source: &str,
     diagnostics: &[&Diagnostic],
     include_unsafe: bool,
-) -> (String, usize, Vec<Edit>) {
+) -> AppliedPass {
     apply_fixes_iter(source, diagnostics.iter().copied(), include_unsafe)
 }
 
@@ -431,12 +438,13 @@ fn apply_fixes_iter<'a>(
     source: &str,
     diagnostics: impl IntoIterator<Item = &'a Diagnostic>,
     include_unsafe: bool,
-) -> (String, usize, Vec<Edit>) {
+) -> AppliedPass {
     // Maintained sorted by `(start, end)` and pairwise non-overlapping.
     let mut accepted_edits: Vec<Edit> = Vec::new();
     let mut seen_groups: FxHashSet<u32> = FxHashSet::default();
     let mut import_from_ranges: Option<Vec<TextRange>> = None;
     let mut applied_fixes = 0;
+    let mut applied_keys: Vec<(&'static str, TextRange)> = Vec::new();
 
     for diag in diagnostics {
         let Some(fix) = &diag.fix else {
@@ -501,10 +509,16 @@ fn apply_fixes_iter<'a>(
             accepted_edits.insert(pos, edit.clone());
         }
         applied_fixes += 1;
+        applied_keys.push((diag.rule.id, diag.range));
     }
 
     if accepted_edits.is_empty() {
-        return (source.to_string(), 0, Vec::new());
+        return AppliedPass {
+            source: source.to_string(),
+            applied: 0,
+            edits: Vec::new(),
+            keys: Vec::new(),
+        };
     }
 
     let mut updated = String::with_capacity(source.len());
@@ -523,7 +537,12 @@ fn apply_fixes_iter<'a>(
     }
     updated.push_str(&source[cursor..]);
 
-    (updated, applied_fixes, applied_edits)
+    AppliedPass {
+        source: updated,
+        applied: applied_fixes,
+        edits: applied_edits,
+        keys: applied_keys,
+    }
 }
 
 #[cfg(test)]
