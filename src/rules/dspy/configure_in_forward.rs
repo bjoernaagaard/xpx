@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{Expr, ExprCall, Stmt};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::checker::Checker;
 use crate::edits::ensure_import;
@@ -150,10 +150,13 @@ fn is_standalone_line_stmt(checker: &Checker<'_>, stmt: &Stmt) -> bool {
     )
 }
 
-fn has_unsafe_indent_tokens(checker: &Checker<'_>, range: TextRange) -> bool {
-    let starts = checker.indexer().continuation_line_starts();
+fn continuation_in_range(starts: &[TextSize], range: TextRange) -> bool {
     let idx = starts.partition_point(|&pos| pos < range.start());
-    if starts.get(idx).is_some_and(|&pos| range.contains(pos)) {
+    starts.get(idx).is_some_and(|&pos| range.contains(pos))
+}
+
+fn has_unsafe_indent_tokens(checker: &Checker<'_>, range: TextRange) -> bool {
+    if continuation_in_range(checker.indexer().continuation_line_starts(), range) {
         return true;
     }
     checker.tokens().in_range(range).iter().any(|token| {
@@ -230,12 +233,13 @@ mod tests {
     use ruff_python_parser::parse_module;
     use ruff_text_size::{TextRange, TextSize};
 
+    use super::continuation_in_range;
     use crate::checker::Checker;
     use crate::registry::RuleSet;
     use std::path::Path;
 
     #[test]
-    fn continuation_partition_point_withholds_wrap_when_tail_starts_on_continuation() {
+    fn continuation_partition_point_withholds_wrap_when_tail_contains_continuation() {
         let src = "\
 import dspy
 
@@ -262,7 +266,7 @@ class MyMod(dspy.Module):
             "backslash continuation inside tail range must withhold block-wrapping fix"
         );
 
-        // Exhaustively verify `partition_point` matches linear `range.contains(pos)` on all boundaries.
+        // Exhaustively verify `continuation_in_range` matches linear `range.contains(pos)`.
         let indexer = ruff_python_index::Indexer::from_tokens(parsed.tokens(), src);
         let starts = indexer.continuation_line_starts();
         assert_eq!(starts.len(), 1);
@@ -273,10 +277,12 @@ class MyMod(dspy.Module):
                     continue;
                 }
                 let range = TextRange::new(s, e);
-                let idx = starts.partition_point(|&pos| pos < range.start());
-                let via_partition = starts.get(idx).is_some_and(|&pos| range.contains(pos));
                 let via_linear = starts.iter().any(|&pos| range.contains(pos));
-                assert_eq!(via_partition, via_linear, "mismatch for {range:?}");
+                assert_eq!(
+                    continuation_in_range(starts, range),
+                    via_linear,
+                    "mismatch for {range:?}"
+                );
             }
         }
     }

@@ -1677,11 +1677,17 @@ pub fn has_comment(checker: &Checker<'_>, range: TextRange) -> bool {
 
 /// Returns `true` if a line that ends inside `range` ends in a backslash.
 pub fn has_line_continuation(checker: &Checker<'_>, range: TextRange) -> bool {
-    let starts = checker.indexer().continuation_line_starts();
+    backslash_in_range(
+        checker.indexer().continuation_line_starts(),
+        checker.source(),
+        range,
+    )
+}
+
+fn backslash_in_range(starts: &[TextSize], source: &str, range: TextRange) -> bool {
     if starts.is_empty() {
         return false;
     }
-    let source = checker.source();
     let idx =
         starts.partition_point(|&start| source.line_end(start) - TextSize::from(1) < range.start());
     starts
@@ -2205,6 +2211,8 @@ mod tests {
     use ruff_source_file::LineRanges;
     use ruff_text_size::{TextRange, TextSize};
 
+    use super::backslash_in_range;
+
     #[test]
     fn continuation_partition_point_matches_linear_on_all_boundaries() {
         let src = "\u{feff}x = 1 \\\n+ 2\ny = 3\nz = 4 \\\n+ 5\n";
@@ -2225,17 +2233,15 @@ mod tests {
                     TextSize::try_from(s).expect("fits"),
                     TextSize::try_from(e).expect("fits"),
                 );
-                let idx = starts.partition_point(|&start| {
-                    src.line_end(start) - TextSize::from(1) < range.start()
-                });
-                let via_partition = starts
-                    .get(idx)
-                    .is_some_and(|&start| range.contains(src.line_end(start) - TextSize::from(1)));
                 let via_linear = starts.iter().any(|&start| {
                     let backslash = src.line_end(start) - TextSize::from(1);
                     range.contains(backslash)
                 });
-                assert_eq!(via_partition, via_linear, "mismatch for range {s}..{e}");
+                assert_eq!(
+                    backslash_in_range(starts, src, range),
+                    via_linear,
+                    "mismatch for range {s}..{e}"
+                );
             }
         }
     }

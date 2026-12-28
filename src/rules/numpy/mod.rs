@@ -69,7 +69,9 @@ use ruff_python_semantic::Imported;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
-use crate::edits::{ImportTarget, has_only_dead_star_imports, resolve_or_import};
+use crate::edits::{
+    ImportTarget, has_only_dead_star_imports, has_valid_import_binding, resolve_or_import,
+};
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
@@ -570,12 +572,6 @@ pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
     }
 }
 
-// The semantic model records even unreachable wildcard imports. Only relax the
-// star guard when every module-level star must be in an unconditional dead branch.
-fn dead_stars_only(checker: &Checker<'_>) -> bool {
-    has_only_dead_star_imports(checker)
-}
-
 fn resolves_to(checker: &Checker<'_>, expr: &Expr, module: &str) -> bool {
     if checker.resolves_unambiguously_to_module(expr, module) {
         return true;
@@ -617,24 +613,16 @@ fn resolves_to(checker: &Checker<'_>, expr: &Expr, module: &str) -> bool {
                     import.qualified_name().segments().first() == Some(&module)
                 })
         })
-        && dead_stars_only(checker)
+        && has_only_dead_star_imports(checker)
 }
 
 fn imported_as(checker: &Checker<'_>, name: &str, path: &[&str]) -> bool {
-    let semantic = checker.semantic();
-    let Some(id) = semantic.lookup_symbol(name).binding_id() else {
-        return false;
-    };
-    let scope_id = semantic.binding(id).scope;
-    let scope = &semantic.scopes[scope_id];
-    (!scope.uses_star_imports() || (scope_id.is_global() && dead_stars_only(checker)))
-        && scope.get_all(name).all(|bid| {
-            semantic.rebinding_scopes(bid).is_none()
-                && semantic
-                    .binding(bid)
-                    .as_any_import()
-                    .is_some_and(|import| import.qualified_name().segments() == path)
-        })
+    has_valid_import_binding(
+        checker,
+        name,
+        path,
+        checker.semantic().current_statement().start(),
+    )
 }
 
 fn has_comment(checker: &Checker<'_>, node: impl Ranged) -> bool {

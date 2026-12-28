@@ -34,8 +34,15 @@ pub fn check(checker: &mut Checker<'_>, stmt: &Stmt) {
     };
     let mut pending = Vec::new();
     let mut rename_count = 0usize;
+    let sem = checker.semantic();
+    let scope_can_rename = !matches!(sem.current_scope().kind, ScopeKind::Class(_))
+        && !sem
+            .scopes
+            .iter()
+            .any(ruff_python_semantic::Scope::uses_star_imports);
     for alias in aliases {
-        let Some((message, range, needs_rename)) = classify_alias(checker, stmt, alias, from)
+        let Some((message, range, needs_rename)) =
+            classify_alias(checker, stmt, alias, from, scope_can_rename)
         else {
             continue;
         };
@@ -56,6 +63,7 @@ fn classify_alias(
     stmt: &Stmt,
     alias: &Alias,
     from: Option<&str>,
+    scope_can_rename: bool,
 ) -> Option<(String, TextRange, bool)> {
     let old = alias.asname.as_ref()?;
     let name = alias.name.as_str();
@@ -139,8 +147,30 @@ fn classify_alias(
         )
     };
     let suffix = TextRange::new(alias.name.end(), alias.end());
-    let needs_rename = old != name && !checker.indexer().comment_ranges().intersects(suffix);
+    let needs_rename = scope_can_rename
+        && old != name
+        && !name.contains('.')
+        && !checker.indexer().comment_ranges().intersects(suffix)
+        && alias_binding_eligible(checker, name, old, alias.asname.as_ref()?.range());
     Some((message, range, needs_rename))
+}
+
+fn alias_binding_eligible(
+    checker: &Checker<'_>,
+    name: &str,
+    old: &str,
+    old_range: TextRange,
+) -> bool {
+    let sem = checker.semantic();
+    let scope = sem.current_scope();
+    if !sem.is_available(name) || sem.has_builtin_binding(name) {
+        return false;
+    }
+    scope.get(old).is_some_and(|id| {
+        sem.binding(id).range() == old_range
+            && scope.get_all(old).count() == 1
+            && sem.rebinding_scopes(id).is_none()
+    })
 }
 
 fn unalias(
@@ -158,6 +188,8 @@ fn unalias(
     if name == old.as_str() {
         return Some(Fix::safe_edit(remove));
     }
+    // Keep calling `super::rename_references` in the single-alias case so `src/rules/python/mod.rs`
+    // stays untouched and warning-free under `-D dead-code`.
     let refs = match index {
         Some(index) => super::rename_references_with_index(
             checker,
@@ -236,5 +268,11 @@ mod tests {
         let stub_src = "from pkg import Alpha as Alpha, Beta as b\n";
         let stub_diags = run(stub_src, "pkg.pyi");
         assert_eq!(stub_diags.len(), 1);
+
+        // Dotted multi-alias imports are not rename-eligible and never build a token index.
+        let dotted_src = "import foo.bar as a, baz.qux as b\n";
+        let dotted_diags = run(dotted_src, "example.py");
+        assert_eq!(dotted_diags.len(), 2);
+        assert!(dotted_diags.iter().all(|d| d.fix.is_none()));
     }
 }
