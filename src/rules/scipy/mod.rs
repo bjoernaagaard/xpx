@@ -1,6 +1,7 @@
 mod deprecated_argument;
 mod deprecated_in_scipy;
 mod distance_per_pair;
+mod empty_csr_write;
 mod numpy_reexports;
 mod private_modules;
 mod removed_in_scipy;
@@ -20,6 +21,7 @@ use crate::registry::{FixSafety, RuleMeta};
 pub const RULES: &[&RuleMeta] = &[
     &deprecated_argument::RULE,
     &distance_per_pair::RULE,
+    &empty_csr_write::RULE,
     &deprecated_in_scipy::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
@@ -32,6 +34,9 @@ pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if checker.is_rule_enabled(&empty_csr_write::RULE) {
+        empty_csr_write::check(checker, stmt);
+    }
     if checker.is_rule_enabled(&deprecated_in_scipy::RULE) {
         deprecated_in_scipy::check_import(checker, stmt);
     }
@@ -184,4 +189,8 @@ fn module_member(checker: &Checker<'_>, expr: &Expr, module: &str, member: &str)
         .semantic()
         .matches_qualified_name(expr, &[module, member])
         && checker.resolves_unambiguously_to_module(expr, module)
+}
+fn same(a: &Expr, b: &Expr) -> bool {
+    use ruff_python_ast::comparable::ComparableExpr;
+    ComparableExpr::from(a) == ComparableExpr::from(b)
 }

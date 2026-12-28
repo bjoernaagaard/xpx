@@ -921,3 +921,33 @@ distance.euclidean(a, b)
         )
     );
 }
+
+#[test]
+fn empty_csr_writes_distinguish_qualified_and_bare_constructors() {
+    let source = "from scipy import sparse
+from scipy.sparse import csc_array
+def build(self):
+    A = sparse.csr_matrix((n, n))
+    for i, j, v in triples:
+        A[i, j] = v
+    self.b = csc_array(X.shape)
+    self.b[1, :] += v
+    C = sparse.csr_array((data, ij))
+    C[0] = 2
+    D = sparse.csr_array((n, n))
+    D = D.tolil()
+    D[0] = 1
+";
+    let diagnostics = scipy_rule("empty-csr-write", source);
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|d| &source[d.range])
+            .collect::<Vec<_>>(),
+        ["sparse.csr_matrix", "csc_array(X.shape)"]
+    );
+    assert_eq!(
+        apply_fixes(source, &diagnostics, true),
+        (source.replace("csr_matrix", "lil_matrix"), 1)
+    );
+}
