@@ -62,7 +62,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         )
         .map(Fix::unsafe_edit)
     };
-    checker.report_full(&RULE,RULE.severity,call.range(),"LeaveOneOut tests one row per fold. R² and ROC AUC need multiple rows. Score the combined cross_val_predict results or use KFold.",fix);
+    checker.report_full(
+        &RULE,
+        RULE.severity,
+        call.range(),
+        "LeaveOneOut tests one row per fold. R² and ROC AUC need multiple rows. Score the combined cross_val_predict results or use KFold.",
+        fix,
+    );
 }
 
 fn regressor(checker: &Checker<'_>, call: &ExprCall) -> bool {

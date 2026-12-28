@@ -345,6 +345,7 @@ fn supervised_transform(checker: &Checker<'_>, step: &Expr, fit: &ExprCall) -> b
         && supervised_step(checker, step)
         && !matches!(step,Expr::Call(c) if matches!(&*c.func,Expr::Name(n) if n.id=="TargetEncoder"))
 }
+
 fn same(a: &Expr, b: &Expr) -> bool {
     use ruff_python_ast::comparable::ComparableExpr;
     ComparableExpr::from(a) == ComparableExpr::from(b)
@@ -360,6 +361,7 @@ fn numpy_call(checker: &Checker<'_>, call: &ExprCall, name: &str) -> bool {
         .matches_qualified_name(&call.func, &["numpy", name])
         && checker.resolves_unambiguously_to_module(&call.func, "numpy")
 }
+
 fn cv_function(checker: &Checker<'_>, call: &ExprCall) -> bool {
     matches!(
         member(checker, &call.func, "model_selection"),
@@ -386,6 +388,7 @@ fn search(checker: &Checker<'_>, call: &ExprCall) -> bool {
 fn origin<'a>(checker: &Checker<'a>, expr: &'a Expr, pred: impl Fn(&'a Expr) -> bool) -> bool {
     pred(expr) || checker.all_assignments_match(expr, pred)
 }
+
 fn single_arg(call: &ExprCall) -> Option<&Expr> {
     let [arg] = &*call.arguments.args else {
         return None;
@@ -400,6 +403,7 @@ fn equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
     };
     matches!(&*compare.ops, [ruff_python_ast::CmpOp::Eq]).then_some((left, right))
 }
+
 fn method(call: &ExprCall) -> Option<&str> {
     Some(call.func.as_attribute_expr()?.attr.as_str())
 }
@@ -420,17 +424,36 @@ fn any_arg(call: &ExprCall, mut pred: impl FnMut(&Expr) -> bool) -> bool {
 }
 
 fn indexed_by(expr: &Expr, name: &str) -> bool {
-    matches!(expr,Expr::Subscript(s) if ruff_python_ast::helpers::any_over_expr(&s.slice,|e|matches!(e,Expr::Name(n) if n.id==name)))
+    let Expr::Subscript(sub) = expr else {
+        return false;
+    };
+    ruff_python_ast::helpers::any_over_expr(
+        &sub.slice,
+        |e| matches!(e, Expr::Name(n) if n.id == name),
+    )
 }
+
 fn has_call(body: &[Stmt], pred: impl Fn(&ExprCall) -> bool) -> bool {
     ruff_python_ast::helpers::any_over_body(body, |e| matches!(e,Expr::Call(c) if pred(c)))
 }
+
 fn evaluates(c: &ExprCall) -> bool {
     matches!(
         method(c),
         Some("predict" | "predict_proba" | "decision_function" | "score")
     )
 }
+
 fn group_splitter(checker: &Checker<'_>, expr: &Expr) -> bool {
-    matches!(expr,Expr::Call(c) if matches!(member(checker,&c.func,"model_selection"),Some("GroupKFold"|"StratifiedGroupKFold"|"GroupShuffleSplit"|"LeaveOneGroupOut"|"LeavePGroupsOut")))
+    let Expr::Call(call) = expr else { return false };
+    matches!(
+        member(checker, &call.func, "model_selection"),
+        Some(
+            "GroupKFold"
+                | "StratifiedGroupKFold"
+                | "GroupShuffleSplit"
+                | "LeaveOneGroupOut"
+                | "LeavePGroupsOut"
+        )
+    )
 }

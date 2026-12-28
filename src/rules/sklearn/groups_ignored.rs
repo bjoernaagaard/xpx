@@ -70,7 +70,13 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             import_member(checker, "sklearn.model_selection", "GroupKFold")?,
         ))
     });
-    checker.report_full(&RULE,RULE.severity,call.range(),"This splitter ignores groups, so rows from one group can appear in both training and test folds. Use GroupKFold or GroupShuffleSplit.",fix);
+    checker.report_full(
+        &RULE,
+        RULE.severity,
+        call.range(),
+        "This splitter ignores groups, so rows from one group can appear in both training and test folds. Use GroupKFold or GroupShuffleSplit.",
+        fix,
+    );
 }
 
 fn integer(expr: &Expr) -> bool {
@@ -78,10 +84,29 @@ fn integer(expr: &Expr) -> bool {
 }
 
 fn plain(checker: &Checker<'_>, expr: &Expr) -> bool {
-    matches!(expr,Expr::Call(c) if matches!(member(checker,&c.func,"model_selection"),
-Some("KFold"|"StratifiedKFold"|"ShuffleSplit"|"StratifiedShuffleSplit"|"RepeatedKFold"|"RepeatedStratifiedKFold"|"TimeSeriesSplit"|"LeaveOneOut"|"LeavePOut")))
+    let Expr::Call(call) = expr else { return false };
+    matches!(
+        member(checker, &call.func, "model_selection"),
+        Some(
+            "KFold"
+                | "StratifiedKFold"
+                | "ShuffleSplit"
+                | "StratifiedShuffleSplit"
+                | "RepeatedKFold"
+                | "RepeatedStratifiedKFold"
+                | "TimeSeriesSplit"
+                | "LeaveOneOut"
+                | "LeavePOut"
+        )
+    )
 }
 
 fn plain_search(checker: &Checker<'_>, expr: &Expr) -> bool {
-    matches!(expr,Expr::Call(c) if search(checker,c)&&!has_unpacking(c)&&c.arguments.find_keyword("cv").is_none_or(|k|integer(&k.value)||plain(checker,&k.value)))
+    let Expr::Call(call) = expr else { return false };
+    search(checker, call)
+        && !has_unpacking(call)
+        && call
+            .arguments
+            .find_keyword("cv")
+            .is_none_or(|k| integer(&k.value) || plain(checker, &k.value))
 }

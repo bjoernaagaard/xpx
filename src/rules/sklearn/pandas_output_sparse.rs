@@ -30,13 +30,21 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if sparse_encoder(checker, call)
         && has_call(checker.module_body(), |c| pandas(c, "transform_output"))
     {
-        checker.report_full(&RULE,RULE.severity,call.range(),"This file enables pandas output. Set sparse_output=False so OneHotEncoder returns dense data.",dense_fix(checker,call));
+        checker.report_full(
+            &RULE,
+            RULE.severity,
+            call.range(),
+            "This file enables pandas output. Set sparse_output=False so OneHotEncoder returns dense data.",
+            dense_fix(checker, call),
+        );
     }
 }
 
 fn pandas(call: &ExprCall, key: &str) -> bool {
-    matches!(call.arguments.find_keyword(key).map(|k|&k.value),
-Some(Expr::StringLiteral(s)) if s.value.to_str()=="pandas")
+    matches!(
+        call.arguments.find_keyword(key).map(|k| &k.value),
+        Some(Expr::StringLiteral(s)) if s.value.to_str() == "pandas"
+    )
 }
 
 fn sparse_encoder(checker: &Checker<'_>, call: &ExprCall) -> bool {

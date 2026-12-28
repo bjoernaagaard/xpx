@@ -30,7 +30,9 @@ pub fn check(checker: &mut Checker<'_>, stmt: &Stmt) {
     }) {
         return;
     }
-    let range=for_loop.is_some_and(|f|matches!(&*f.iter,Expr::Call(c) if checker.semantic().match_builtin_expr(&c.func,"range")));
+    let range = for_loop.is_some_and(|f| {
+        matches!(&*f.iter, Expr::Call(c) if checker.semantic().match_builtin_expr(&c.func, "range"))
+    });
     let index = for_loop
         .and_then(|f| f.target.as_name_expr())
         .map(|n| n.id.as_str());
@@ -79,10 +81,15 @@ fn folds(checker: &Checker<'_>, f: &StmtFor) -> bool {
         return false;
     };
     if matches!(iter,Expr::Call(c) if method(c)==Some("split")) {
-        return !any_over_expr(
-            iter,
-            |e| matches!(e,Expr::Call(c) if called(c)==Some("WalkForward")&&matches!(c.arguments.find_keyword("expand_train").map(|k|&k.value),Some(Expr::BooleanLiteral(b)) if b.value)),
-        ) && any_over_body(&f.body, |e| indexed_by(e, &tr.id));
+        let expanding = any_over_expr(iter, |expr| {
+            let Expr::Call(call) = expr else { return false };
+            called(call) == Some("WalkForward")
+                && call
+                    .arguments
+                    .find_keyword("expand_train")
+                    .is_some_and(|k| matches!(&k.value, Expr::BooleanLiteral(b) if b.value))
+        });
+        return !expanding && any_over_body(&f.body, |e| indexed_by(e, &tr.id));
     }
     has_call(&f.body, |c| {
         fits(c) && any_arg(c, |e| indexed_by(e, &tr.id))
@@ -123,29 +130,51 @@ fn sweep(checker: &Checker<'_>, body: &[Stmt], name: &str) -> bool {
 }
 
 fn date_windows(body: &[Stmt]) -> bool {
-    any_over_body(
-        body,
-        |e| matches!(e,Expr::Subscript(s) if matches!(&*s.value,Expr::Attribute(a) if a.attr.as_str()=="loc")&&matches!(&*s.slice,Expr::Slice(slice) if slice.step.is_none()&&matches!(slice.upper.as_deref(),Some(Expr::Name(_))))),
-    )
+    any_over_body(body, |e| {
+        let Expr::Subscript(sub) = e else {
+            return false;
+        };
+        let Expr::Slice(slice) = &*sub.slice else {
+            return false;
+        };
+        matches!(&*sub.value, Expr::Attribute(a) if a.attr.as_str() == "loc")
+            && slice.step.is_none()
+            && matches!(slice.upper.as_deref(), Some(Expr::Name(_)))
+    })
 }
 
 fn cutoffs(body: &[Stmt], name: &str) -> bool {
     let has = |ops: &[CmpOp]| {
-        any_over_body(
-            body,
-            |e| matches!(e,Expr::Compare(c) if matches!(&*c.ops,[op] if ops.contains(op))&&matches!(&*c.operands,[_,Expr::Name(n)] if n.id==name)),
-        )
+        any_over_body(body, |e| {
+            let Expr::Compare(c) = e else { return false };
+            matches!(&*c.ops, [op] if ops.contains(op))
+                && matches!(&*c.operands, [_, Expr::Name(n)] if n.id == name)
+        })
     };
     has(&[CmpOp::Lt, CmpOp::LtE]) && has(&[CmpOp::Gt, CmpOp::GtE])
 }
 
 fn expanding(body: &[Stmt], name: &str) -> bool {
-    let index = |e: &Expr| matches!(e,Expr::Name(n) if n.id==name);
-    any_over_body(
-        body,
-        |e| matches!(e,Expr::Subscript(s) if matches!(&*s.slice,Expr::Slice(slice) if slice.step.is_none()&&slice.upper.as_deref().is_some_and(index))),
-    ) && any_over_body(
-        body,
-        |e| matches!(e,Expr::Subscript(s) if index(&s.slice)||matches!(&*s.slice,Expr::Slice(slice) if slice.step.is_none()&&slice.lower.as_deref().is_some_and(index))),
-    )
+    let index = |e: &Expr| matches!(e, Expr::Name(n) if n.id == name);
+    let prefix = any_over_body(body, |e| {
+        let Expr::Subscript(sub) = e else {
+            return false;
+        };
+        let Expr::Slice(slice) = &*sub.slice else {
+            return false;
+        };
+        slice.step.is_none() && slice.upper.as_deref().is_some_and(index)
+    });
+    prefix
+        && any_over_body(body, |e| {
+            let Expr::Subscript(sub) = e else {
+                return false;
+            };
+            match &*sub.slice {
+                Expr::Slice(slice) => {
+                    slice.step.is_none() && slice.lower.as_deref().is_some_and(index)
+                }
+                expr => index(expr),
+            }
+        })
 }

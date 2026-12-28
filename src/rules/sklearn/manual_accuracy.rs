@@ -45,7 +45,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
             )
         })
     };
-    checker.report_full(&RULE,RULE.severity,call.range(),"The mean of matching labels is accuracy. Use accuracy_score to check label types and lengths.",fix);
+    checker.report_full(
+        &RULE,
+        RULE.severity,
+        call.range(),
+        "The mean of matching labels is accuracy. Use accuracy_score to check label types and lengths.",
+        fix,
+    );
 }
 
 fn asarray<'a>(checker: &Checker<'_>, expr: &'a Expr) -> Option<&'a Expr> {
@@ -54,5 +60,25 @@ fn asarray<'a>(checker: &Checker<'_>, expr: &'a Expr) -> Option<&'a Expr> {
 }
 
 fn label(expr: &Expr) -> bool {
-    matches!(expr,Expr::Name(n) if matches!(n.id.as_str(),"y"|"ytrue"|"y_true"|"ypred"|"y_pred"|"yhat"|"y_hat"|"ytest"|"y_test"|"label"|"labels"|"pred"|"preds"|"prediction"|"predictions"|"target"|"targets"|"truth"))
+    let Expr::Name(n) = expr else { return false };
+    matches!(
+        n.id.as_str(),
+        "y" | "ytrue"
+            | "y_true"
+            | "ypred"
+            | "y_pred"
+            | "yhat"
+            | "y_hat"
+            | "ytest"
+            | "y_test"
+            | "label"
+            | "labels"
+            | "pred"
+            | "preds"
+            | "prediction"
+            | "predictions"
+            | "target"
+            | "targets"
+            | "truth"
+    )
 }

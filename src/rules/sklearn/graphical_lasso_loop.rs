@@ -17,15 +17,27 @@ pub fn check(checker: &mut Checker<'_>, sub: &ExprSubscript) {
     let Some((matrix, others)) = block(checker, sub) else {
         return;
     };
-    if checker.semantic().current_statements().any(|stmt|{
-let Stmt::For(loop_)=stmt else{return false};
-any_over_body(&loop_.body,|expr|{
-let Expr::Subscript(row)=expr else{return false};
-row.ctx==ExprContext::Store && same(&row.value,matrix) && matches!(&*row.slice,Expr::Tuple(t) if matches!(t.elts.as_slice(),[_,cols] if same(others,cols)))
-})
-}){
-checker.report(&RULE,sub.range(),"This loop updates rows from covariance blocks. Consider sklearn.covariance.graphical_lasso and compare its dual-gap tolerance with the original stopping criterion.");
-}
+    let written_back = checker.semantic().current_statements().any(|stmt| {
+        let Stmt::For(loop_) = stmt else { return false };
+        any_over_body(&loop_.body, |expr| {
+            let Expr::Subscript(row) = expr else {
+                return false;
+            };
+            let Expr::Tuple(index) = &*row.slice else {
+                return false;
+            };
+            row.ctx == ExprContext::Store
+                && same(&row.value, matrix)
+                && matches!(index.elts.as_slice(), [_, cols] if same(others, cols))
+        })
+    });
+    if written_back {
+        checker.report(
+            &RULE,
+            sub.range(),
+            "This loop updates rows from covariance blocks. Consider sklearn.covariance.graphical_lasso and compare its dual-gap tolerance with the original stopping criterion.",
+        );
+    }
 }
 
 fn block<'a>(checker: &Checker<'_>, sub: &'a ExprSubscript) -> Option<(&'a Expr, &'a Expr)> {

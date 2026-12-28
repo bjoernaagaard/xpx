@@ -62,12 +62,20 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     });
     if !routed {
         if request || transform {
-            checker.report(&RULE,call.range(),"Metadata requests and Pipeline transform_input require routing. Call sklearn.set_config(enable_metadata_routing=True) first.");
+            checker.report(
+                &RULE,
+                call.range(),
+                "Metadata requests and Pipeline transform_input require routing. Call sklearn.set_config(enable_metadata_routing=True) first.",
+            );
         }
         return;
     }
     if prefixed {
-        checker.report(&RULE,call.range(),"With routing enabled, pass plain metadata names to fit and call set_fit_request on the receiving step.");
+        checker.report(
+            &RULE,
+            call.range(),
+            "With routing enabled, pass plain metadata names to fit and call set_fit_request on the receiving step.",
+        );
     }
     if !cv {
         return;
@@ -97,7 +105,11 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     if let Some(params) = params
         && needs_request(checker, call, &params.value)
     {
-        checker.report(&RULE,call.range(),"No estimator requested this metadata. Use set_fit_request and set_score_request for the supplied params.");
+        checker.report(
+            &RULE,
+            call.range(),
+            "No estimator requested this metadata. Use set_fit_request and set_score_request for the supplied params.",
+        );
     }
 }
 

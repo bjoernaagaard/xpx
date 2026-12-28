@@ -19,7 +19,11 @@ pub static RULE: RuleMeta = RuleMeta {
 
 pub fn check<'a>(checker: &mut Checker<'a>, loop_: &'a StmtFor) {
     if loop_.target.is_name_expr() && ablation(loop_) {
-        checker.report(&RULE,loop_.range(),"This loop drops features and refits the estimator. Consider backward SequentialFeatureSelector or RFECV for cross-validated feature selection.");
+        checker.report(
+            &RULE,
+            loop_.range(),
+            "This loop drops features and refits the estimator. Consider backward SequentialFeatureSelector or RFECV for cross-validated feature selection.",
+        );
     }
     if has_call(&loop_.body, evaluates) {
         Importance { checker, loop_ }.visit_body(&loop_.body);
@@ -51,11 +55,24 @@ impl<'a> Visitor<'a> for Importance<'_, 'a> {
         match stmt {
             Stmt::FunctionDef(_) | Stmt::ClassDef(_) | Stmt::For(_) => return,
             Stmt::Assign(a) if let [Expr::Subscript(sub)] = a.targets.as_slice() => {
-                match &*a.value{
-Expr::Call(c) if matches!(called(c),Some("permutation"|"shuffle"|"sample"))&&self.scored(&sub.value,false)=>self.checker.report(&RULE,a.range(),PERMUTE),
-Expr::Name(_) if same(&a.value,&self.loop_.target)&&self.scored(&sub.value,true)=>self.checker.report(&RULE,a.range(),"This loop predicts at each grid value of a feature. Use sklearn.inspection.partial_dependence."),
-_=>{}
-}
+                match &*a.value {
+                    Expr::Call(c)
+                        if matches!(called(c), Some("permutation" | "shuffle" | "sample"))
+                            && self.scored(&sub.value, false) =>
+                    {
+                        self.checker.report(&RULE, a.range(), PERMUTE);
+                    }
+                    Expr::Name(_)
+                        if same(&a.value, &self.loop_.target) && self.scored(&sub.value, true) =>
+                    {
+                        self.checker.report(
+                            &RULE,
+                            a.range(),
+                            "This loop predicts at each grid value of a feature. Use sklearn.inspection.partial_dependence.",
+                        );
+                    }
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -76,17 +93,24 @@ _=>{}
 fn ablation(f: &StmtFor) -> bool {
     let group = &*f.target;
     has_call(&f.body, |c| method(c) == Some("fit"))
-        && any_over_body(&f.body, |expr| {
-            match expr{
-Expr::ListComp(comp)=>comp.generators.iter().any(|g|g.ifs.iter().any(|cond|any_over_expr(cond,|e|matches!(e,Expr::Compare(c) if matches!(&*c.ops,[CmpOp::NotIn|CmpOp::NotEq])&&matches!(&*c.operands,[_,v] if same(v,group)))))),
-Expr::Call(c) if method(c)==Some("drop")=>drops(c,group),
-_=>false,
-}
+        && any_over_body(&f.body, |expr| match expr {
+            Expr::ListComp(comp) => comp.generators.iter().flat_map(|g| &g.ifs).any(|cond| {
+                any_over_expr(cond, |e| {
+                    let Expr::Compare(c) = e else { return false };
+                    matches!(&*c.ops, [CmpOp::NotIn | CmpOp::NotEq])
+                        && matches!(&*c.operands, [_, v] if same(v, group))
+                })
+            }),
+            Expr::Call(c) if method(c) == Some("drop") => drops(c, group),
+            _ => false,
         })
-        && !any_over_body(
-            &f.body,
-            |e| matches!(e,Expr::Subscript(s) if same(&s.slice,group)||matches!(&*s.slice,Expr::Tuple(t) if matches!(t.elts.as_slice(),[_,v] if same(v,group)))),
-        )
+        && !any_over_body(&f.body, |e| {
+            let Expr::Subscript(s) = e else { return false };
+            match &*s.slice {
+                Expr::Tuple(t) => matches!(t.elts.as_slice(), [_, v] if same(v, group)),
+                index => same(index, group),
+            }
+        })
 }
 
 fn drops(c: &ExprCall, group: &Expr) -> bool {

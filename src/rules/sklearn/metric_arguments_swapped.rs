@@ -88,7 +88,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
             )],
         )
     });
-    checker.report_full(&RULE,severity,call.range(),format!("{metric} expects true values first and predictions or scores second. Swap the first two arguments."),fix);
+    checker.report_full(
+        &RULE,
+        severity,
+        call.range(),
+        format!("{metric} expects true values first and predictions or scores second. Swap the first two arguments."),
+        fix,
+    );
 }
 
 fn score_name(name: &str) -> bool {

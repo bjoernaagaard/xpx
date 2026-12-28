@@ -32,7 +32,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
                 checker.source(),
             )
             .map(Fix::unsafe_edit);
-            checker.report_full(&RULE,RULE.severity,call.range(),format!("{name} rejects fit_params on scikit-learn 1.9. Pass its entries to fit instead."),fix);
+            checker.report_full(
+                &RULE,
+                RULE.severity,
+                call.range(),
+                format!("{name} rejects fit_params on scikit-learn 1.9. Pass its entries to fit instead."),
+                fix,
+            );
             return;
         }
         _ => return,

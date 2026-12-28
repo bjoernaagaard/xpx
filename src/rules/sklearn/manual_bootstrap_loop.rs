@@ -39,7 +39,11 @@ pub fn check(checker: &mut Checker<'_>, loop_: &StmtFor) {
                 })
         })
     {
-        checker.report(&RULE,loop_.range(),"This loop refits on bootstrap samples. BaggingRegressor or BaggingClassifier can fit the resampled estimators in parallel.");
+        checker.report(
+            &RULE,
+            loop_.range(),
+            "This loop refits on bootstrap samples. BaggingRegressor or BaggingClassifier can fit the resampled estimators in parallel.",
+        );
     }
 }
 

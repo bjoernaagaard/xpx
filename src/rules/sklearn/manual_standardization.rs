@@ -50,6 +50,10 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         .current_statements()
         .any(|s| matches!(s,Stmt::FunctionDef(f) if has_call(&f.body,|c|called(c)==Some("std"))))
     {
-        checker.report(&RULE,range,"StandardScaler centers columns, handles near-zero scales and stores mean_ and scale_ for new data.");
+        checker.report(
+            &RULE,
+            range,
+            "StandardScaler centers columns, handles near-zero scales and stores mean_ and scale_ for new data.",
+        );
     }
 }

@@ -29,6 +29,10 @@ pub fn check(checker: &mut Checker<'_>, ratio: &ExprBinOp) {
     if same(left, right)
         && (numpy_call(checker, count, "count_nonzero") || numpy_call(checker, count, "sum"))
     {
-        checker.report(&RULE,ratio.range(),"Use precision_score with average=None for per-class precision, or recall_score when the denominator counts true labels.");
+        checker.report(
+            &RULE,
+            ratio.range(),
+            "Use precision_score with average=None for per-class precision, or recall_score when the denominator counts true labels.",
+        );
     }
 }
