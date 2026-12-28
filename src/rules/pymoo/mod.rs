@@ -14,12 +14,13 @@ mod moead_arguments;
 mod mutation_prob_per_individual;
 mod n_constr_keyword;
 mod numpy_seed_ignored;
+mod objectives_stacked_by_row;
 mod removed_in_pymoo;
 mod removed_modules;
 mod removed_names;
 
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::helpers::{any_over_body, any_over_expr};
+use ruff_python_ast::helpers::{any_over_body, any_over_expr, is_const_false};
 use ruff_python_ast::name::QualifiedName;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{
@@ -51,6 +52,7 @@ pub const RULES: &[&RuleMeta] = &[
     &mutation_prob_per_individual::RULE,
     &n_constr_keyword::RULE,
     &numpy_seed_ignored::RULE,
+    &objectives_stacked_by_row::RULE,
     &removed_in_pymoo::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
@@ -91,6 +93,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             }
             if checker.is_rule_enabled(&has_terminated_assignment::RULE) {
                 has_terminated_assignment::check(checker, assign);
+            }
+            if checker.is_rule_enabled(&objectives_stacked_by_row::RULE) {
+                objectives_stacked_by_row::check(checker, assign);
             }
         }
         Stmt::FunctionDef(function)
@@ -341,6 +346,22 @@ fn class_passes_keyword(class: &StmtClassDef, pred: impl Fn(&Keyword) -> bool) -
             &class.body,
             |expr| matches!(expr, Expr::Call(call) if call.arguments.keywords.iter().any(&pred)),
         )
+}
+
+/// Returns `true` if a `Problem` class can be built to evaluate one solution at a time.
+fn can_be_elementwise(class: &StmtClassDef) -> bool {
+    class_passes_keyword(class, |kw| {
+        matches!(
+            kw.arg.as_deref(),
+            Some("elementwise" | "elementwise_evaluation")
+        ) && !is_const_false(&kw.value)
+    }) || any_over_body(&class.body, |expr| {
+        let Expr::Call(call) = expr else {
+            return false;
+        };
+        has_unpacked_keywords(&call.arguments)
+            && matches!(&*call.func, Expr::Attribute(init) if init.attr.as_str() == "__init__")
+    })
 }
 
 /// Returns `true` if `name` is only bound by imports of that name from a module that `is_home`

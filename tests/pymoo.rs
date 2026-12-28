@@ -1215,3 +1215,66 @@ fn numpy_seed_ignored_operator_draws() {
     silent.push(sampling("self, n", "return np.random.random(n)").replace("_do", "draw"));
     assert_silent(rule, &silent);
 }
+
+#[test]
+fn objectives_stacked_by_row_forms() {
+    let rule = "objectives-stacked-by-row";
+    let init = "super().__init__(n_var=2, n_obj=2)";
+    let class = |base: &str, init: &str, body: &str| {
+        let imports = "import autograd.numpy as anp\nimport numpy\nimport numpy as np\n";
+        format!("{imports}{}", problem(base, init, body))
+    };
+    for call in [
+        "np.array([f1, f2])",
+        "np.asarray([f1, f2],)",
+        "numpy.vstack([f1, *others])",
+        "anp.stack([f1, f2])",
+        "np.row_stack([f1, f2])",
+    ] {
+        let source = class("Problem", init, &format!("out['F'] = {call}"));
+        assert_eq!(spans(rule, &source), [call]);
+        let (module, rest) = call.split_once('.').expect("a module");
+        let (_, list) = rest.split_once('(').expect("an argument");
+        let stacked = format!("{module}.column_stack({list}");
+        let result = fix(rule, &source);
+        assert_eq!(result, source.replace(call, &stacked));
+        assert_silent(rule, &[result]);
+    }
+    let stacked = "out['G'] = np.array([g1, g2])";
+    let not_elementwise = "super().__init__(n_var=2, elementwise=False)";
+    let source = class("Problem", not_elementwise, stacked);
+    let diagnostics = check(rule, &source);
+    assert_eq!(diagnostics.len(), 1);
+    assert!(
+        diagnostics[0]
+            .message
+            .ends_with("Write np.column_stack([g1, g2]).")
+    );
+
+    let mut sources: Vec<String> = [
+        "out['F'] = np.array([f1, f2]).T",
+        "out['F'] = np.array([f1])",
+        "out['F'] = np.array([f(row) for row in x])",
+        "out['F'] = np.stack([f1, f2], axis=1)",
+        "out['F'] = np.array([f1, f2], float)",
+        "out['F'] = np.array(values)",
+        "out['F'] = np.concatenate([f1, f2])",
+        "out['F'] = other.array([f1, f2])",
+        "out['dF'] = np.array([f1, f2])",
+        "self.out['F'] = np.array([f1, f2])",
+        "out = np.array([f1, f2])",
+    ]
+    .iter()
+    .map(|body| class("Problem", init, body))
+    .collect();
+    for init in [
+        "super().__init__(n_var=2, elementwise=elementwise)",
+        "super().__init__(n_var=2, elementwise_evaluation=True)",
+        "super().__init__(n_var=2, **kwargs)",
+    ] {
+        sources.push(class("Problem", init, stacked));
+    }
+    sources.push(class("ElementwiseProblem", init, stacked));
+    sources.push(class("Other", init, stacked));
+    assert_silent(rule, &sources);
+}

@@ -1,13 +1,13 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::helpers::{any_over_body, is_const_false, is_const_true};
+use ruff_python_ast::helpers::is_const_true;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
-    Comprehension, Expr, ExprSubscript, Number, Parameter, Stmt, StmtClassDef, StmtFunctionDef,
+    Comprehension, Expr, ExprSubscript, Number, Parameter, Stmt, StmtFunctionDef,
 };
 use ruff_text_size::{Ranged, TextRange};
 
-use super::{ProblemBase, class_passes_keyword, enclosing_class, has_unpacked_keywords, inherits};
+use super::{ProblemBase, can_be_elementwise, class_passes_keyword, enclosing_class, inherits};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
@@ -137,22 +137,6 @@ fn is_parameter(checker: &Checker<'_>, name: &Expr, parameter: TextRange) -> boo
     name.as_name_expr()
         .and_then(|name| semantic.resolve_name(name))
         .is_some_and(|id| semantic.binding(id).range == parameter)
-}
-
-/// Returns `true` if a `Problem` class can be built to evaluate one solution at a time.
-fn can_be_elementwise(class: &StmtClassDef) -> bool {
-    class_passes_keyword(class, |kw| {
-        matches!(
-            kw.arg.as_deref(),
-            Some("elementwise" | "elementwise_evaluation")
-        ) && !is_const_false(&kw.value)
-    }) || any_over_body(&class.body, |expr| {
-        let Expr::Call(call) = expr else {
-            return false;
-        };
-        has_unpacked_keywords(&call.arguments)
-            && matches!(&*call.func, Expr::Attribute(init) if init.attr.as_str() == "__init__")
-    })
 }
 
 impl<'a> InputUses<'a> {
