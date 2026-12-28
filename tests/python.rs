@@ -495,3 +495,35 @@ fn front_insert_in_loop() {
     assert_eq!(result.diagnostics.len(), 1);
     assert!(result.diagnostics[0].fix.is_none());
 }
+
+#[test]
+fn generic_verb_name() {
+    let rule = "generic-verb-name";
+    let before = "def clean(text: str) -> str:
+    return \" \".join(text.split())";
+    let after = "def clean_title(text: str) -> str:
+    return \" \".join(text.split())";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+
+    assert_eq!(
+        marked(
+            rule,
+            "@cache\nasync def read(): pass\nclass C:\n    def run(self): pass\ndef outer():\n    def build(): pass"
+        ),
+        ["async def read(): pass"]
+    );
+    for decorator in [
+        "pytest.fixture()",
+        "typing.overload",
+        "handler.register(int)",
+        "singledispatch",
+    ] {
+        let source = format!("@{decorator}\ndef check(): pass");
+        assert_eq!(marked(rule, &source), [""; 0]);
+    }
+    for import in ["import hamilton.driver as h", "from hamilton import driver"] {
+        let source = format!("{import}\ndef update(): pass");
+        assert_eq!(marked(rule, &source), [""; 0]);
+    }
+}

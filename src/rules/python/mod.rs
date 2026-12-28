@@ -12,6 +12,7 @@ pub mod error_message_prefix;
 pub mod fallback_on_exception;
 pub mod fraction_to_float;
 pub mod front_insert_in_loop;
+pub mod generic_verb_name;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use std::fmt::Write;
@@ -37,6 +38,7 @@ pub const RULES: &[&RuleMeta] = &[
     &fallback_on_exception::RULE,
     &fraction_to_float::RULE,
     &front_insert_in_loop::RULE,
+    &generic_verb_name::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -61,6 +63,9 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 #[inline]
 pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
     citation_outside_references::check(checker);
+    if checker.is_rule_enabled(&generic_verb_name::RULE) {
+        generic_verb_name::check(checker);
+    }
 }
 
 #[inline]
