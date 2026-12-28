@@ -1214,3 +1214,33 @@ def f(np): np.set_printoptions(**saved)",
     assert_eq!(ds.len(), 1);
     assert!(ds[0].fix.is_none());
 }
+
+#[test]
+fn randint_single_value() {
+    let rule = "randint-single-value";
+    for (before, after) in [
+        (
+            "coin = rng.integers(0, 1, size=10)",
+            "coin = rng.integers(0, 2, size=10)",
+        ),
+        ("np.random.randint(1)", "np.random.randint(0, 2)"),
+        (
+            "np.random.randint((1), size=n)",
+            "np.random.randint(0, 2, size=n)",
+        ),
+        ("rng.integers(1,size=n)", "rng.integers(0, 2,size=n)"),
+    ] {
+        rewrite(rule, before, after);
+    }
+    assert!(
+        check(
+            rule,
+            "import numpy as np
+rng.integers(0,1,endpoint=False)
+np.random.randint(1,dtype=int)
+random.randint(0,1)
+def f(np): return np.random.randint(1)"
+        )
+        .is_empty()
+    );
+}

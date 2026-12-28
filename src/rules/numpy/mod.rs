@@ -42,6 +42,7 @@ pub mod percentile_of_fraction;
 pub mod positional_tolerance;
 pub mod power_half;
 pub mod printoptions_restore;
+pub mod randint_single_value;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -97,6 +98,7 @@ pub const RULES: &[&RuleMeta] = &[
     &positional_tolerance::RULE,
     &power_half::RULE,
     &printoptions_restore::RULE,
+    &randint_single_value::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
     "numpy/numpy-import-alias",
@@ -332,6 +334,11 @@ fn check_numeric_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     }
     if name == "set_printoptions" && checker.is_rule_enabled(&printoptions_restore::RULE) {
         printoptions_restore::check(checker, call);
+    }
+    if matches!(name, "randint" | "integers")
+        && checker.is_rule_enabled(&randint_single_value::RULE)
+    {
+        randint_single_value::check(checker, call, name);
     }
 }
 
