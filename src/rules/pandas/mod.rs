@@ -68,6 +68,7 @@ pub mod list_over_column;
 pub mod literal_contains;
 pub mod lookup_per_row;
 pub mod mask_precedence;
+pub mod matplotlib_on_frame;
 
 use std::path::{Component, Path};
 
@@ -163,6 +164,7 @@ pub const RULES: &[&RuleMeta] = &[
     &literal_contains::RULE,
     &lookup_per_row::RULE,
     &mask_precedence::RULE,
+    &matplotlib_on_frame::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -347,6 +349,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "groupby" => date_part_key::check(checker, call),
         "to_csv" => csv_round_trip::check(checker, call),
         "to_numpy" => astype_then_to_numpy::check(checker, call),
+        "plot" | "scatter" | "bar" | "hist" | "scatterplot" | "histplot" | "boxplot" => {
+            matplotlib_on_frame::check(checker, call);
+        }
         "contains" => literal_contains::check(checker, call),
         "unique" | "nunique" => level_values_unique::check(checker, call),
         "shift" | "rolling" | "diff" | "pct_change" | "ewm" => {

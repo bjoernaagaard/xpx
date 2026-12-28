@@ -3966,3 +3966,106 @@ fn mask_precedence() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn matplotlib_on_frame() {
+    let rule = "matplotlib-on-frame";
+    let plt =
+        "import matplotlib.pyplot as plt\nimport plotly.express as px\nimport seaborn as sns\n";
+    for (before, after, message) in [
+        (
+            r#"plt.scatter(df["score"], df["cost"])"#,
+            r#"px.scatter(df, x="score", y="cost")"#,
+            r#"Write px.scatter(df, x="score", y="cost") (or set"#,
+        ),
+        (
+            r#"plt.plot(df["score"], df["cost"], color="black")"#,
+            r#"px.line(df, x="score", y="cost")"#,
+            r#"call df.plot.line(x="score", y="cost"))"#,
+        ),
+        (
+            r#"plt.bar(df["team"], df["score"])"#,
+            r#"px.bar(df, x="team", y="score")"#,
+            "This draws two columns of df",
+        ),
+        (
+            r#"plt.hist(df["score"])"#,
+            r#"px.histogram(df, x="score")"#,
+            r#"Write px.histogram(df, x="score")"#,
+        ),
+        (
+            r#"plt.hist(df["score"], bins=4, color="red")"#,
+            r#"px.histogram(df, x="score", nbins=4)"#,
+            "takes nbins= where matplotlib takes bins=.",
+        ),
+        (
+            r#"sns.scatterplot(data=df, x="score", y="cost", hue="team", s=4)"#,
+            r#"px.scatter(df, x="score", y="cost", color="team")"#,
+            "seaborn draws df with matplotlib. Write px.scatter(df, ...)",
+        ),
+        (
+            r#"sns.histplot(data=df, x="score", bins=bins)"#,
+            r#"px.histogram(df, x="score", nbins=bins)"#,
+            "Write px.histogram(df, ...)",
+        ),
+        (
+            r#"sns.boxplot(y="score", data=df)"#,
+            r#"px.box(df, y="score")"#,
+            "Write px.box(df, ...)",
+        ),
+    ] {
+        assert_fix(
+            rule,
+            &format!("{plt}{before}"),
+            &format!("{plt}{after}"),
+            message,
+        );
+    }
+    for line in [
+        r#"plt.plot(df["a"], df["b"], df["a"], df["c"])"#,
+        r#"plt.scatter(df["a"], df["b"], **options)"#,
+        r#"plt.hist(df["a"], 20)"#,
+        r#"plt.hist(df["a"], bins=[0, 1, 5])"#,
+        r#"sns.histplot(data=df, x="a", y="b")"#,
+        r#"sns.histplot(data=df, x="a", bins="auto")"#,
+        "sns.boxplot(data=df, **options)",
+        "plt.scatter(df[\"a\"],  # score\n    df[\"b\"])",
+    ] {
+        assert_manual(rule, &format!("{plt}{line}"));
+    }
+    for line in [
+        r#"plt.scatter([1, 2], df["b"])"#,
+        r#"plt.scatter(df["a"], other["b"])"#,
+        r#"plt.scatter(df[a], df["b"])"#,
+        r#"plt.plot(df["a"])"#,
+        r#"plt.barh(df["a"], df["b"])"#,
+        r#"ax.scatter(df["a"], df["b"])"#,
+        r#"sns.barplot(data=df, x="a", y="b")"#,
+        r#"sns.boxplot(df, y="a")"#,
+        r#"sns.boxplot(data=load(), y="a")"#,
+        r#"df.plot(x="a", y="b")"#,
+    ] {
+        assert_clean(rule, &format!("{plt}{line}"));
+    }
+}
+
+#[test]
+fn matplotlib_on_frame_adds_the_plotly_import() {
+    let rule = "matplotlib-on-frame";
+    let source = format!(
+        "{IMPORTS}from matplotlib import pyplot as plt\nplt.bar(df[\"a\"], df[\"b\"])\nplt.hist(df[\"a\"])\n"
+    );
+    let (fixed, count) = apply_fixes(&source, &check(rule, &source), true);
+    assert_eq!(count, 2);
+    assert_eq!(
+        fixed,
+        format!(
+            "{IMPORTS}from matplotlib import pyplot as plt\nimport plotly.express as px\npx.bar(df, x=\"a\", y=\"b\")\npx.histogram(df, x=\"a\")\n"
+        )
+    );
+    // The name is taken.
+    assert_manual(
+        rule,
+        "import matplotlib.pyplot as plt\npx = 3\nplt.hist(df[\"a\"])",
+    );
+}
