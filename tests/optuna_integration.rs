@@ -45,3 +45,20 @@ def build(trial):
     assert!(fixed.contains("a = optuna.samplers.CmaEsSampler(seed=0)"));
     assert_eq!(check("deprecated-integration-classes", &fixed).len(), 6);
 }
+
+#[test]
+fn lightgbm_tuner_missing_valid_sets_checks_kwarg_positional_and_splats() {
+    let source = r"from optuna_integration import LightGBMTuner
+
+def tune(params, dtrain, dval, args, kwargs):
+    a = LightGBMTuner(params, dtrain)
+    b = LightGBMTuner(params, dtrain, valid_sets=None)
+    ok1 = LightGBMTuner(params, dtrain, valid_sets=[dval])
+    ok2 = LightGBMTuner(params, dtrain, 100, [dval])
+    ok3 = LightGBMTuner(params, dtrain, **kwargs)
+    ok4 = LightGBMTuner(params, *args)
+    return a, b, ok1, ok2, ok3, ok4
+";
+    let diags = check("lightgbm-tuner-missing-valid-sets", source);
+    assert_eq!(diags.len(), 2);
+}
