@@ -105,17 +105,26 @@ pub(crate) fn reference_python_files_map(
     references: &ReferencesConfig,
     config: &Config,
 ) -> BTreeMap<PathBuf, ReferenceExtractFlags> {
-    let mut files: BTreeMap<PathBuf, ReferenceExtractFlags> = BTreeMap::new();
+    // Merge flags by resolved root path before walking so identical roots (e.g.
+    // `title-acronym-paths = ["src"]` and `surname-reference-paths = ["src"]`) are walked once.
+    let mut roots: BTreeMap<PathBuf, ReferenceExtractFlags> = BTreeMap::new();
     for path in &references.title_acronym_paths {
         let resolved = resolve_reference_entry_path(project_root, path);
-        for file in collect_reference_python_files(&resolved, config) {
-            files.entry(file).or_default().acronyms = true;
-        }
+        let key = canonical_or_lexical(&resolved);
+        roots.entry(key).or_default().acronyms = true;
     }
     for path in &references.surname_reference_paths {
         let resolved = resolve_reference_entry_path(project_root, path);
-        for file in collect_reference_python_files(&resolved, config) {
-            files.entry(file).or_default().surnames = true;
+        let key = canonical_or_lexical(&resolved);
+        roots.entry(key).or_default().surnames = true;
+    }
+
+    let mut files: BTreeMap<PathBuf, ReferenceExtractFlags> = BTreeMap::new();
+    for (root, flags) in roots {
+        for file in collect_reference_python_files(&root, config) {
+            let entry = files.entry(file).or_default();
+            entry.acronyms |= flags.acronyms;
+            entry.surnames |= flags.surnames;
         }
     }
     files
@@ -188,11 +197,20 @@ pub(crate) fn collect_references_with_parsed_map(
     }
 
     if let Some(base_files) = files_map {
-        let mut files = base_files.clone();
-        // Also support in-memory/virtual paths passed in `pre_parsed` that match a configured
-        // reference path even when not present on disk.
+        for (file, &flags) in base_files {
+            match pre_parsed.get(file) {
+                Some(Some(module)) => collect_from_parsed_module(module, flags, &mut insert_word),
+                Some(None) => {}
+                None => collect_from_python_file(file, flags, &mut insert_word),
+            }
+        }
+        // Support in-memory/virtual paths passed in `pre_parsed` that do not exist on disk
+        // without overriding exclusions or flags already determined by the filesystem walk.
         for (path, maybe_mod) in pre_parsed {
-            if maybe_mod.is_none() {
+            let Some(module) = maybe_mod else {
+                continue;
+            };
+            if base_files.contains_key(path) || path.exists() {
                 continue;
             }
             let mut flags = ReferenceExtractFlags::default();
@@ -203,16 +221,7 @@ pub(crate) fn collect_references_with_parsed_map(
                 flags.surnames = true;
             }
             if flags.acronyms || flags.surnames {
-                let entry = files.entry(path.clone()).or_default();
-                entry.acronyms |= flags.acronyms;
-                entry.surnames |= flags.surnames;
-            }
-        }
-        for (file, flags) in files {
-            match pre_parsed.get(&file) {
-                Some(Some(module)) => collect_from_parsed_module(module, flags, &mut insert_word),
-                Some(None) => {}
-                None => collect_from_python_file(&file, flags, &mut insert_word),
+                collect_from_parsed_module(module, flags, &mut insert_word);
             }
         }
     }
@@ -453,31 +462,36 @@ struct ReferenceEntry {
 }
 
 fn split_reference_entries(lines: &[&str]) -> Vec<ReferenceEntry> {
-    let Some(base_indent) = lines
+    let mut non_empty = lines.iter().copied().filter(|line| !line.trim().is_empty());
+    let Some(first) = non_empty.next() else {
+        return Vec::new();
+    };
+    let second = non_empty.next();
+
+    let base_indent = lines
         .iter()
         .filter(|line| !line.trim().is_empty())
         .map(|line| leading_indent(line))
         .min()
-    else {
-        return Vec::new();
+        .unwrap_or(0);
+
+    // Enter marked mode only when the first non-empty line is a marker (including right-aligned
+    // lists like ` 8.` / ` 9.` / `10.` or ` .. [9]` / `.. [10]`), or when the second non-empty
+    // line is a marker immediately following a plain introductory prose line (no quote or year).
+    let first_trimmed = first.trim();
+    let first_marker_indent = if starts_with_ref_marker(first_trimmed) {
+        Some(leading_indent(first))
+    } else if let Some(second_line) = second
+        && starts_with_ref_marker(second_line.trim())
+        && !first_trimmed.contains(['"', '\u{201C}'])
+        && !contains_bibliography_year(first_trimmed)
+    {
+        Some(leading_indent(second_line))
+    } else {
+        None
     };
 
-    let first_non_empty = lines.iter().copied().find(|line| !line.trim().is_empty());
-    let intro_line = first_non_empty.is_some_and(|line| {
-        let trimmed = line.trim();
-        !starts_with_ref_marker(trimmed) && trimmed.ends_with(':')
-    });
-
-    // Only treat a section as marked when a marker appears at `base_indent` (or after an
-    // introductory prose line ending with `:`). An indented continuation line such as
-    // `    37. Springer.` inside an unmarked entry must never discard earlier entries.
-    let marker_indent = lines
-        .iter()
-        .filter(|line| starts_with_ref_marker(line.trim_start()))
-        .map(|line| leading_indent(line))
-        .find(|&indent| indent == base_indent || intro_line);
-
-    if let Some(max_marker_indent) = marker_indent {
+    if let Some(max_marker_indent) = first_marker_indent {
         split_marked_entries(lines, max_marker_indent.max(base_indent))
     } else {
         split_unmarked_entries(lines, base_indent)
@@ -597,6 +611,13 @@ fn is_roman_numeral(seg: &str) -> bool {
     )
 }
 
+fn is_all_caps_alnum_acronym(seg: &str) -> bool {
+    let upper_count = seg.bytes().filter(u8::is_ascii_uppercase).count();
+    let has_digit = seg.bytes().any(|b| b.is_ascii_digit());
+    let has_lower = seg.bytes().any(|b| b.is_ascii_lowercase());
+    upper_count >= 2 && has_digit && !has_lower
+}
+
 fn parse_leading_title_acronym(title: &str) -> Option<String> {
     let trimmed = title.trim_start();
     let (prefix, _) = trimmed.split_once(':')?;
@@ -616,10 +637,7 @@ fn parse_leading_title_acronym(title: &str) -> Option<String> {
         .as_bytes()
         .windows(2)
         .any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase());
-    let upper_count = token.bytes().filter(u8::is_ascii_uppercase).count();
-    let has_digit = token.bytes().any(|b| b.is_ascii_digit());
-    let is_alnum_acronym = upper_count >= 2 && has_digit;
-    if !has_consecutive_upper && !is_alnum_acronym {
+    if !has_consecutive_upper && !is_all_caps_alnum_acronym(token) {
         return None;
     }
     // Reject titlecase + Roman numeral tokens such as `"Part-II:"` while allowing `"Auto-ARIMA:"`.
@@ -630,9 +648,7 @@ fn parse_leading_title_acronym(title: &str) -> Option<String> {
                 .as_bytes()
                 .windows(2)
                 .any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase());
-            let seg_alnum_acronym = seg.bytes().filter(u8::is_ascii_uppercase).count() >= 2
-                && seg.bytes().any(|b| b.is_ascii_digit());
-            if (seg_upper_pair || seg_alnum_acronym) && !is_roman_numeral(seg) {
+            if (seg_upper_pair || is_all_caps_alnum_acronym(seg)) && !is_roman_numeral(seg) {
                 has_non_roman_acronym_seg = true;
             }
         }
@@ -1033,53 +1049,23 @@ fn parse_first_author_surname(entry: &ReferenceEntry) -> Option<String> {
         }
 
         // Accept `Given Surname, <coauthor with initial>` (`Kasun Bandara, Rob J. Hyndman (2021)`)
-        // or `Given1 Surname1 and/& Given2 Surname2 (YYYY)` (`John Smith and Jane Parker (2020)`),
         // while rejecting plain titles/organizations (`Deep Learning, Goodfellow et al.`,
-        // `World Health Organization (2020)`, `European Central Bank (2020)`).
+        // `Time Series and Panel Data (2015)`, `World Health Organization (2020)`,
+        // `European Central Bank (2020)`).
         let second_rest = skip_nobiliary_particles(after_first.trim_start());
         let (second_word, after_second) = take_name_word(second_rest);
         if !second_word.is_empty()
             && is_capitalized_name_word(second_word)
             && !is_non_surname_lead(second_word)
+            && let Some(after_comma) = after_second.strip_prefix(',')
+            && has_initial_before_title_or_year(after_comma)
         {
-            let matched_comma_coauthor = after_second
-                .strip_prefix(',')
-                .is_some_and(has_initial_before_title_or_year);
-            let matched_and_coauthor = after_second
-                .trim_start()
-                .strip_prefix("and ")
-                .or_else(|| after_second.trim_start().strip_prefix("& "))
-                .is_some_and(|coauthor| {
-                    has_two_word_person_coauthor(coauthor, &text, entry.marked)
-                });
-            if matched_comma_coauthor || matched_and_coauthor {
-                let folded = fold_ascii_letters(second_word);
-                return (folded.len() >= 4).then_some(folded);
-            }
+            let folded = fold_ascii_letters(second_word);
+            return (folded.len() >= 4).then_some(folded);
         }
     }
 
     None
-}
-
-fn has_two_word_person_coauthor(coauthor: &str, full_entry: &str, marked: bool) -> bool {
-    let rest = skip_nobiliary_particles(skip_leading_initials(coauthor.trim_start()));
-    let (given, after_given) = take_name_word(rest);
-    if given.is_empty()
-        || !is_capitalized_name_word(given)
-        || is_non_surname_lead(given)
-        || !after_given.starts_with([' ', '\t'])
-    {
-        return false;
-    }
-    let after_mid = skip_nobiliary_particles(skip_leading_initials(after_given.trim_start()));
-    let (surname, tail) = take_name_word(after_mid);
-    !surname.is_empty()
-        && is_capitalized_name_word(surname)
-        && !is_non_surname_lead(surname)
-        && (has_valid_author_tail(tail, full_entry, marked)
-            || marked
-            || contains_bibliography_year(full_entry))
 }
 
 fn fold_ascii_letters(input: &str) -> String {
@@ -1241,6 +1227,7 @@ mod tests {
             r#".. [5] LeDell (2020). "H2O: Scalable Machine Learning.""#,
             r#".. [6] Hyndman (2021). "Forecasting: Principles and Practice.""#,
             r#".. [7] Anon (2022). "Part-II: Not an acronym.""#,
+            r#".. [8] Anon (2022). "Part2B: Not an acronym.""#,
         ]);
         let mut acronyms = Vec::new();
         for entry in &entries {
@@ -1264,10 +1251,11 @@ mod tests {
             ".. [8] Smith, et al. (2020). \"Comma et al.\"",
             ".. [9] John P. Smith (2020). \"Middle initial.\"",
             ".. [10] Rob J. Hyndman (2021). \"Short given + initial.\"",
-            ".. [11] Robert Hyndman and George Athanasopoulos (2021). \"Forecasting.\"",
-            ".. [12] Deep Learning, Goodfellow et al. (2016).",
-            ".. [13] Time Series Analysis, Box and Jenkins (1976).",
-            ".. [14] European Central Bank (2020). \"Report.\"",
+            ".. [11] Deep Learning, Goodfellow et al. (2016).",
+            ".. [12] Time Series Analysis, Box and Jenkins (1976).",
+            ".. [13] Time Series and Panel Data (2015).",
+            ".. [14] Deep Learning and Neural Networks for Image Classification (2020).",
+            ".. [15] European Central Bank (2020). \"Report.\"",
         ]);
         let marked_surnames: Vec<String> = marked_entries
             .iter()
@@ -1285,13 +1273,26 @@ mod tests {
                 "smith",
                 "smith",
                 "hyndman",
-                "hyndman",
             ]
         );
+    }
 
-        // Indented numbered entries following an introductory line ending with `:`.
+    #[test]
+    fn reference_entry_splitter_handles_alignment_intro_lines_and_wrapped_continuations() {
+        // Right-aligned numbered list (` 8.`, ` 9.`, `10.`) and indented list after plain intro.
+        let right_aligned = split_reference_entries(&[
+            " 8. Hyndman, R. J. (2008). \"MSTL: ...\"",
+            " 9. Cleveland, R. B. (1990). \"STL: ...\"",
+            "10. Parker, J. (2020). \"Notes.\"",
+        ]);
+        let ra_surnames: Vec<String> = right_aligned
+            .iter()
+            .filter_map(parse_first_author_surname)
+            .collect();
+        assert_eq!(ra_surnames, vec!["hyndman", "cleveland", "parker"]);
+
         let indented_entries = split_reference_entries(&[
-            "See the following references:",
+            "See the following",
             "  1. Smith, J. (2020). \"Indented numbered.\"",
         ]);
         let indented_surnames: Vec<String> = indented_entries
@@ -1299,6 +1300,23 @@ mod tests {
             .filter_map(parse_first_author_surname)
             .collect();
         assert_eq!(indented_surnames, vec!["smith"]);
+
+        // Wrapped title ending in `:` followed by indented `37. Springer.` stays unmarked.
+        let wrapped_colon = split_reference_entries(&[
+            "Smith (2020). \"MSTL:",
+            "   A seasonal model.\" Journal, vol.",
+            "   37. Springer.",
+        ]);
+        let wc_surnames: Vec<String> = wrapped_colon
+            .iter()
+            .filter_map(parse_first_author_surname)
+            .collect();
+        assert_eq!(wc_surnames, vec!["smith"]);
+        let mut wc_acronyms = Vec::new();
+        for entry in &wrapped_colon {
+            extract_title_acronyms(entry, &mut |w| wc_acronyms.push(w));
+        }
+        assert_eq!(wc_acronyms, vec!["mstl"]);
 
         // Unmarked section keeps entries before indented marker-like continuations (`37. Springer.`),
         // Markdown/arXiv links, and wrapped 4-digit years, accepts `Smith 2020.`, and rejects

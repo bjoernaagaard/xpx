@@ -10,6 +10,8 @@ pub mod suppression;
 #[cfg(feature = "typed")]
 pub mod types;
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -315,53 +317,10 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
             };
         }
     };
-
-    let effective_rules = options.config.rule_set_for_path(&options.rule_set, path);
-    let (current_source, mut result) = if options.fix {
-        run_fix_loop(initial_source, path, options.unsafe_fixes, |src| {
-            filter_min_severity(
-                check_source_with_resolved_rules(
-                    src,
-                    path,
-                    effective_rules.as_ref(),
-                    &options.config,
-                ),
-                options.min_severity,
-            )
-        })
-    } else {
-        let res = filter_min_severity(
-            check_source_with_resolved_rules(
-                &initial_source,
-                path,
-                effective_rules.as_ref(),
-                &options.config,
-            ),
-            options.min_severity,
-        );
-        (initial_source, res)
-    };
-
-    if options.fix
-        && result.fixes_applied > 0
-        && let Err(err) = fs::write(path, &current_source)
-    {
-        return FileCheckResult {
-            io_error: Some(FileIoError {
-                path: path.to_path_buf(),
-                message: format!("failed to write fixed file: {err}"),
-            }),
-            ..FileCheckResult::default()
-        };
-    }
-
-    if options.capture_sources && !result.diagnostics.is_empty() {
-        result.source = Some(current_source);
-    }
-
-    result
+    check_cached_source(path, Cow::Owned(initial_source), None, options)
 }
 
+#[cfg(test)]
 fn run_fix_loop<F>(
     current_source: String,
     path: &Path,
@@ -739,7 +698,7 @@ enum CachedRefFile {
 
 fn check_cached_source(
     path: &Path,
-    source: &str,
+    source: Cow<'_, str>,
     initial: Option<FileCheckResult>,
     options: &CheckOptions,
 ) -> FileCheckResult {
@@ -747,7 +706,7 @@ fn check_cached_source(
     let initial = initial.unwrap_or_else(|| {
         filter_min_severity(
             check_source_with_resolved_rules(
-                source,
+                &source,
                 path,
                 effective_rules.as_ref(),
                 &options.config,
@@ -759,13 +718,13 @@ fn check_cached_source(
     if !options.fix {
         let mut res = initial;
         if options.capture_sources && !res.diagnostics.is_empty() {
-            res.source = Some(source.to_owned());
+            res.source = Some(source.into_owned());
         }
         return res;
     }
 
     let (final_source, mut res) = run_fix_loop_with_initial(
-        source.to_owned(),
+        source.into_owned(),
         initial,
         path,
         options.unsafe_fixes,
@@ -825,10 +784,10 @@ fn check_path_with_cache(
                 ),
                 options.min_severity,
             );
-            check_cached_source(path, source, Some(initial), options)
+            check_cached_source(path, Cow::Borrowed(source), Some(initial), options)
         }
         Some(CachedRefFile::NoReferences(source)) => {
-            check_cached_source(path, source, None, options)
+            check_cached_source(path, Cow::Borrowed(source), None, options)
         }
         None => check_file(path, options),
     }
@@ -840,7 +799,7 @@ fn precollect_overlapping_references(
     files: &[PathBuf],
     options: &CheckOptions,
 ) -> (
-    Option<std::collections::BTreeMap<PathBuf, references::ReferenceExtractFlags>>,
+    Option<BTreeMap<PathBuf, references::ReferenceExtractFlags>>,
     FxHashMap<PathBuf, CachedRefFile>,
 ) {
     if !options
