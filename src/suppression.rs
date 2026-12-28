@@ -111,7 +111,7 @@ impl ParsedSuppressions {
                 }
                 let line = locator.line_index(token.start()).get();
                 parsed.parse_comment_token(text, token.start(), line);
-            } else if token.kind() == TokenKind::String && token.is_triple_quoted_string() {
+            } else if token.kind() == TokenKind::String {
                 let start_line = locator.line_index(token.start()).get();
                 let end_offset = (token.end() - TextSize::from(1)).max(token.start());
                 let end_line = locator.line_index(end_offset).get();
@@ -597,12 +597,15 @@ import pandas as pd
 import typing as typing  # noqa: PLC0414  # xpx: ignore[python/import-alias]
 
 def f(df):
-    return df['x'].apply(pd.Series)  # type: ignore[arg-type]  # xpx: ignore[pandas/apply-pd-series] -- ok
+    a = df['x'].apply(pd.Series)  # type: ignore[arg-type]  # xpx: ignore[pandas/apply-pd-series] -- ok
+    b = df['y'].apply(pd.Series); hasattr(a, 'foo')  # xpx: ignore[pandas/apply-pd-series, python/hasattr-probe]
+    return a, b
 ";
         let rules = RuleSet::from_selectors(
             &[
                 "python/import-alias".to_string(),
                 "pandas/apply-pd-series".to_string(),
+                "python/hasattr-probe".to_string(),
             ],
             &[],
         )
@@ -760,7 +763,9 @@ def f(df):
     c = df['z'].apply(pd.Series).query(\"\"\"
         y > 1
     \"\"\")  # xpx: ignore[pandas/apply-pd-series]
-    return a, b, c
+    d = df['w'].apply(pd.Series).query(\"a \\
+        b\")  # xpx: ignore[pandas/apply-pd-series]
+    return a, b, c, d
 ";
         let rules =
             RuleSet::from_selectors(&["pandas/apply-pd-series".to_string()], &[]).expect("valid");

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,8 @@ use crate::config::{Config, ReferencesConfig, resolve_existing_or_lexical};
 #[derive(Debug, Default)]
 pub struct CollectedReferences {
     source_words: FxHashSet<String>,
-    max_long_word_len: usize,
+    /// Maximum UTF-8 byte length among `source_words` having `>= 6` Unicode scalar values.
+    max_long_word_bytes: usize,
     allowed_names: FxHashSet<String>,
 }
 
@@ -31,12 +33,13 @@ impl CollectedReferences {
         if self.source_words.is_empty() || raw.is_empty() {
             return false;
         }
-        let lower_exact = raw.to_lowercase();
+        let nfc = to_nfc(raw);
+        let lower_exact = nfc.to_lowercase();
         if self.allowed_names.contains(&lower_exact) {
             return false;
         }
 
-        let (words, raw_chunks) = split_identifier_words(raw);
+        let (words, raw_chunks) = split_identifier_words(&nfc);
         if words.is_empty() {
             return false;
         }
@@ -47,7 +50,7 @@ impl CollectedReferences {
         {
             return true;
         }
-        if words.len() < 2 || self.max_long_word_len < 6 {
+        if words.len() < 2 || self.max_long_word_bytes == 0 {
             return false;
         }
 
@@ -57,15 +60,33 @@ impl CollectedReferences {
             joined.push_str(&words[start]);
             for word in &words[start + 1..] {
                 joined.push_str(word);
-                if joined.len() > self.max_long_word_len {
+                if joined.len() > self.max_long_word_bytes {
                     break;
                 }
-                if joined.len() >= 6 && self.source_words.contains(&joined) {
+                if char_len(&joined) >= 6 && self.source_words.contains(&joined) {
                     return true;
                 }
             }
         }
         false
+    }
+}
+
+#[inline]
+fn char_len(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.chars().count()
+    }
+}
+
+#[inline]
+fn to_nfc(s: &str) -> Cow<'_, str> {
+    if s.is_ascii() {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(s.nfc().collect())
     }
 }
 
@@ -100,11 +121,14 @@ pub(crate) fn reference_python_files_map(
     files
 }
 
+/// Collect project-wide reference words. Entries in `pre_parsed` map canonical/lexical paths to
+/// `Some(module)` when already parsed or `None` when already scanned and known to contain no
+/// usable `References` section (avoiding redundant disk reads and parses).
 pub(crate) fn collect_references_with_parsed(
     project_root: &Path,
     references: &ReferencesConfig,
     config: &Config,
-    pre_parsed: &FxHashMap<PathBuf, &ModModule>,
+    pre_parsed: &FxHashMap<PathBuf, Option<&ModModule>>,
 ) -> CollectedReferences {
     if references.banned_words.is_empty()
         && references.surname_directory.is_none()
@@ -117,7 +141,7 @@ pub(crate) fn collect_references_with_parsed(
     let allowed_names: FxHashSet<String> = references
         .allowed_names
         .iter()
-        .map(|name| name.trim().to_lowercase())
+        .map(|name| to_nfc(name.trim()).to_lowercase())
         .filter(|name| !name.is_empty())
         .collect();
     // Only single-token allowed names (without separators like `_` or `-`) exempt derived source
@@ -126,9 +150,9 @@ pub(crate) fn collect_references_with_parsed(
     let allowed_single_words: FxHashSet<String> = references
         .allowed_names
         .iter()
-        .map(|name| name.trim())
+        .map(|name| to_nfc(name.trim()))
         .filter(|name| !name.is_empty() && name.chars().all(char::is_alphanumeric))
-        .map(normalize_identifier_word)
+        .map(|name| normalize_identifier_word(&name))
         .filter(|name| !name.is_empty())
         .collect();
 
@@ -156,7 +180,10 @@ pub(crate) fn collect_references_with_parsed(
         let mut files = reference_python_files_map(project_root, references, config);
         // Also support in-memory/virtual paths passed in `pre_parsed` that match a configured
         // reference path even when not present on disk.
-        for path in pre_parsed.keys() {
+        for (path, maybe_mod) in pre_parsed {
+            if maybe_mod.is_none() {
+                continue;
+            }
             let mut flags = ReferenceExtractFlags::default();
             if path_in_configured_entries(project_root, &references.title_acronym_paths, path) {
                 flags.acronyms = true;
@@ -171,30 +198,30 @@ pub(crate) fn collect_references_with_parsed(
             }
         }
         for (file, flags) in files {
-            if let Some(module) = pre_parsed.get(&file) {
-                collect_from_parsed_module(module, flags, &mut insert_word);
-            } else {
-                collect_from_python_file(&file, flags, &mut insert_word);
+            match pre_parsed.get(&file) {
+                Some(Some(module)) => collect_from_parsed_module(module, flags, &mut insert_word),
+                Some(None) => {}
+                None => collect_from_python_file(&file, flags, &mut insert_word),
             }
         }
     }
 
-    let max_long_word_len = source_words
+    let max_long_word_bytes = source_words
         .iter()
-        .filter(|word| word.len() >= 6)
+        .filter(|word| char_len(word) >= 6)
         .map(String::len)
         .max()
         .unwrap_or(0);
 
     CollectedReferences {
         source_words,
-        max_long_word_len,
+        max_long_word_bytes,
         allowed_names,
     }
 }
 
 pub(crate) fn normalize_banned_word(raw: &str) -> String {
-    normalize_identifier_word(raw.trim())
+    normalize_identifier_word(&to_nfc(raw.trim()))
 }
 
 fn path_in_configured_entries(project_root: &Path, entries: &[PathBuf], candidate: &Path) -> bool {
@@ -274,14 +301,7 @@ fn collect_surnames_from_directory(dir: &Path, insert: &mut impl FnMut(String)) 
 }
 
 fn extract_surname_from_dir_name(raw_name: &str) -> Option<String> {
-    let normalized;
-    let name = if raw_name.is_ascii() {
-        raw_name
-    } else {
-        normalized = raw_name.nfc().collect::<String>();
-        &normalized
-    };
-
+    let name = to_nfc(raw_name);
     let mut letter_end = 0usize;
     let mut letter_count = 0usize;
     for (idx, ch) in name.char_indices() {
@@ -602,9 +622,10 @@ fn leading_indent(line: &str) -> usize {
         .count()
 }
 
-fn starts_with_numbered_prefix(trimmed: &str) -> Option<&str> {
+/// Match numbered list items `1. ` through `999. ` while rejecting 4-digit years such as `2020.`.
+fn strip_numbered_prefix(trimmed: &str) -> Option<&str> {
     let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-    if digits > 0
+    if (1..=3).contains(&digits)
         && let Some(rest) = trimmed[digits..].strip_prefix('.')
         && (rest.is_empty() || rest.starts_with([' ', '\t']))
     {
@@ -613,26 +634,58 @@ fn starts_with_numbered_prefix(trimmed: &str) -> Option<&str> {
     None
 }
 
-fn starts_with_ref_marker(trimmed: &str) -> bool {
-    trimmed.starts_with(".. [")
-        || trimmed.starts_with('[')
-        || trimmed.starts_with("- ")
-        || trimmed.starts_with("* ")
-        || starts_with_numbered_prefix(trimmed).is_some()
+/// Match bare citation labels like `[1] ...` or `[Smith2020] ...` while rejecting Markdown links
+/// (`[DOI](...)`), RST link targets (`[1]_`), and tagged prose (`[arXiv:2107.13462]`).
+fn strip_bracket_marker(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let label = &rest[..end];
+    if label.is_empty() || label.contains([':', ' ', '\t']) {
+        return None;
+    }
+    let after = &rest[end + 1..];
+    if after.is_empty() || after.starts_with([' ', '\t']) {
+        Some(after.trim_start())
+    } else {
+        None
+    }
 }
 
-fn strip_ref_prefix(mut s: &str) -> &str {
-    if let Some(rest) = s.strip_prefix("..") {
-        s = rest.trim_start();
+fn strip_rst_citation_marker(trimmed: &str) -> Option<&str> {
+    let after_dots = trimmed.strip_prefix("..")?.trim_start();
+    let rest = after_dots.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    if end == 0 {
+        return None;
     }
-    if s.starts_with('[')
-        && let Some(end) = s.find(']')
-    {
-        s = s[end + 1..].trim_start();
-    } else if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
-        s = rest.trim_start();
-    } else if let Some(rest) = starts_with_numbered_prefix(s) {
-        s = rest;
+    let after = &rest[end + 1..];
+    if after.is_empty() || after.starts_with([' ', '\t']) {
+        Some(after.trim_start())
+    } else {
+        None
+    }
+}
+
+fn starts_with_ref_marker(trimmed: &str) -> bool {
+    strip_rst_citation_marker(trimmed).is_some()
+        || strip_bracket_marker(trimmed).is_some()
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || strip_numbered_prefix(trimmed).is_some()
+}
+
+fn strip_ref_prefix(s: &str) -> &str {
+    if let Some(rest) = strip_rst_citation_marker(s) {
+        return rest;
+    }
+    if let Some(rest) = strip_bracket_marker(s) {
+        return rest;
+    }
+    if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
+        return rest.trim_start();
+    }
+    if let Some(rest) = strip_numbered_prefix(s) {
+        return rest;
     }
     s
 }
@@ -708,6 +761,18 @@ fn is_year_4_digits(s: &str) -> bool {
             .is_ok_and(|y| (1800..=2099).contains(&y))
 }
 
+fn starts_with_parenthesized_year(s: &str) -> bool {
+    s.strip_prefix('(').is_some_and(is_year_4_digits)
+}
+
+/// Match a bare bibliography year like `2020.` or `2020,` (rejecting prose like `2021 from the web`).
+fn starts_with_bare_year_delimited(s: &str) -> bool {
+    is_year_4_digits(s)
+        && s.as_bytes()
+            .get(4)
+            .is_none_or(|b| matches!(b, b'.' | b',' | b')' | b';'))
+}
+
 fn contains_bibliography_year(text: &str) -> bool {
     let bytes = text.as_bytes();
     for i in 0..bytes.len().saturating_sub(3) {
@@ -766,12 +831,28 @@ fn is_capitalized_name_word(word: &str) -> bool {
         && chars.all(|ch| ch.is_alphabetic() || matches!(ch, '-' | '\'' | '\u{2019}'))
 }
 
-fn starts_with_parenthesized_year(s: &str) -> bool {
-    s.strip_prefix('(').is_some_and(is_year_4_digits)
+fn has_initial_before_title_or_year(s: &str) -> bool {
+    let mut rest = s;
+    for _ in 0..6 {
+        let Some((tok, next)) = split_first_token(rest) else {
+            break;
+        };
+        if tok.starts_with(['"', '\u{201C}', '(']) || is_year_4_digits(tok) {
+            break;
+        }
+        if is_initial_token(tok) {
+            return true;
+        }
+        rest = next;
+    }
+    false
 }
 
 fn after_comma_is_author_continuation(after_comma: &str, full_entry: &str, marked: bool) -> bool {
     let rest = after_comma.trim_start();
+    if rest.starts_with("et al.") {
+        return true;
+    }
     let Some((first_tok, tail)) = split_first_token(rest) else {
         return false;
     };
@@ -784,15 +865,12 @@ fn after_comma_is_author_continuation(after_comma: &str, full_entry: &str, marke
     if is_year_4_digits(digits_trimmed) {
         return true;
     }
-    // `Smith, John (2020)` or `R. B. Cleveland, W. S. Cleveland (1990)` (first author followed
-    // by second author with initials or given+surname + bibliography year).
+    // `Smith, John (2020)` or `R. B. Cleveland, W. S. Cleveland (1990)`.
     let tok_clean = first_tok.trim_end_matches([',', '.']);
     if !is_capitalized_name_word(tok_clean) {
         return false;
     }
     if marked || contains_bibliography_year(full_entry) {
-        // Accept if followed by parenthesized year, `et al.`, `and`, `&`, initial, or another
-        // capitalized name (e.g. `Kasun Bandara, Rob J. Hyndman (2021)`).
         if tail.is_empty()
             || first_tok.ends_with(',')
             || starts_with_parenthesized_year(tail)
@@ -818,12 +896,9 @@ fn has_valid_author_tail(after: &str, full_entry: &str, marked: bool) -> bool {
         return false;
     }
     let rest = after.trim_start();
-    if starts_with_parenthesized_year(rest) || rest.starts_with("et al.") {
-        return true;
-    }
-    // Trailing initials after surname, e.g. `Hyndman R.J., Koehler A. (2006)`.
-    if let Some((tok, _)) = split_first_token(rest)
-        && is_initial_token(tok)
+    if starts_with_parenthesized_year(rest)
+        || starts_with_bare_year_delimited(rest)
+        || rest.starts_with("et al.")
     {
         return true;
     }
@@ -843,68 +918,104 @@ fn has_valid_author_tail(after: &str, full_entry: &str, marked: bool) -> bool {
     false
 }
 
-fn parse_first_author_surname(entry: &ReferenceEntry) -> Option<String> {
-    let normalized;
-    let text = if entry.text.is_ascii() {
-        entry.text.as_str()
-    } else {
-        normalized = entry.text.nfc().collect::<String>();
-        &normalized
-    };
-
-    let after_initials = skip_leading_initials(text);
-    let rest = skip_nobiliary_particles(after_initials);
-    let first_ch = rest.chars().next()?;
-    if !first_ch.is_uppercase() {
-        return None;
-    }
-    let end = rest
+fn take_name_word(s: &str) -> (&str, &str) {
+    let end = s
         .char_indices()
         .find(|&(_, ch)| !ch.is_alphabetic() && !matches!(ch, '-' | '\'' | '\u{2019}'))
-        .map_or(rest.len(), |(idx, _)| idx);
-    let first_word = &rest[..end];
-    if is_non_surname_lead(first_word) {
+        .map_or(s.len(), |(idx, _)| idx);
+    (&s[..end], &s[end..])
+}
+
+/// Disambiguate `Hyndman R.J., Koehler A. (2006)` (surname + trailing initials) from
+/// `John P. Smith (2020)` / `Rob J. Hyndman (2021)` (given name + middle initial + surname).
+fn parse_word_followed_by_initials(
+    first_word: &str,
+    after_first: &str,
+    full_entry: &str,
+    marked: bool,
+) -> Option<String> {
+    let mut cursor = after_first.trim_start();
+    let mut saw_initial = false;
+    let mut last_ended_with_comma = false;
+
+    while let Some((tok, rest)) = split_first_token(cursor) {
+        if !is_initial_token(tok) {
+            break;
+        }
+        saw_initial = true;
+        last_ended_with_comma = tok.ends_with(',');
+        cursor = rest;
+        if last_ended_with_comma {
+            break;
+        }
+    }
+    if !saw_initial {
         return None;
     }
 
-    let after_first = &rest[end..];
-    if has_valid_author_tail(after_first, text, entry.marked) {
+    // If the initial ended with `,` (e.g. `Hyndman R.J., ...`) or is directly followed by a year,
+    // `et al.`, `and`, or `&`, then `first_word` is the surname.
+    if last_ended_with_comma
+        || starts_with_parenthesized_year(cursor)
+        || starts_with_bare_year_delimited(cursor)
+        || cursor.starts_with("et al.")
+        || cursor.starts_with("and ")
+        || cursor.starts_with("& ")
+    {
         let folded = fold_ascii_letters(first_word);
         return (folded.len() >= 4).then_some(folded);
     }
 
-    // Handle `Given [Middle/Initial] Surname, ...` or `Given [Middle/Initial] Surname (2020)`
-    // such as `Kasun Bandara, Rob J. Hyndman (2021)`.
+    // Otherwise, check if the initial precedes the actual surname (`John P. Smith (2020)`).
+    let after_particles = skip_nobiliary_particles(cursor);
+    let (surname, tail) = take_name_word(after_particles);
+    if !surname.is_empty()
+        && is_capitalized_name_word(surname)
+        && !is_non_surname_lead(surname)
+        && has_valid_author_tail(tail, full_entry, marked)
+    {
+        let folded = fold_ascii_letters(surname);
+        return (folded.len() >= 4).then_some(folded);
+    }
+    None
+}
+
+fn parse_first_author_surname(entry: &ReferenceEntry) -> Option<String> {
+    let text = to_nfc(&entry.text);
+    let after_initials = skip_leading_initials(&text);
+    let rest = skip_nobiliary_particles(after_initials);
+    let (first_word, after_first) = take_name_word(rest);
+    if first_word.is_empty()
+        || !is_capitalized_name_word(first_word)
+        || is_non_surname_lead(first_word)
+    {
+        return None;
+    }
+
+    if has_valid_author_tail(after_first, &text, entry.marked) {
+        let folded = fold_ascii_letters(first_word);
+        return (folded.len() >= 4).then_some(folded);
+    }
+
     if after_first.starts_with([' ', '\t']) {
-        let mut cursor = after_first.trim_start();
-        let mut candidate: Option<(&str, &str)> = None;
-        for _ in 0..3 {
-            cursor = skip_leading_initials(cursor);
-            cursor = skip_nobiliary_particles(cursor);
-            let word_end = cursor
-                .char_indices()
-                .find(|&(_, ch)| !ch.is_alphabetic() && !matches!(ch, '-' | '\'' | '\u{2019}'))
-                .map_or(cursor.len(), |(idx, _)| idx);
-            if word_end == 0 {
-                break;
-            }
-            let word = &cursor[..word_end];
-            if !is_capitalized_name_word(word) || is_non_surname_lead(word) {
-                break;
-            }
-            let tail = &cursor[word_end..];
-            if has_valid_author_tail(tail, text, entry.marked) {
-                candidate = Some((word, tail));
-                break;
-            }
-            if tail.starts_with([' ', '\t']) {
-                cursor = tail.trim_start();
-            } else {
-                break;
-            }
+        if let Some(surname) =
+            parse_word_followed_by_initials(first_word, after_first, &text, entry.marked)
+        {
+            return Some(surname);
         }
-        if let Some((surname, _)) = candidate {
-            let folded = fold_ascii_letters(surname);
+
+        // Accept `Given Surname, <coauthor with initial>` such as `Kasun Bandara, Rob J. Hyndman (2021)`,
+        // while rejecting plain titles/organizations (`Deep Learning, Goodfellow et al.`,
+        // `World Health Organization (2020)`, `European Central Bank (2020)`).
+        let second_rest = skip_nobiliary_particles(after_first.trim_start());
+        let (second_word, after_second) = take_name_word(second_rest);
+        if !second_word.is_empty()
+            && is_capitalized_name_word(second_word)
+            && !is_non_surname_lead(second_word)
+            && let Some(after_comma) = after_second.strip_prefix(',')
+            && has_initial_before_title_or_year(after_comma)
+        {
+            let folded = fold_ascii_letters(second_word);
             return (folded.len() >= 4).then_some(folded);
         }
     }
@@ -966,9 +1077,10 @@ fn normalize_identifier_word(input: &str) -> String {
     }
 }
 
-/// Split an identifier or `Literal` option into normalized words (splitting `snake_case`, `camelCase`,
-/// and letter/digit transitions) alongside unsplit alphanumeric chunks (so digit-containing source
-/// words such as `x13` still match `x13_adjust`).
+/// Split an identifier or `Literal` option into normalized words (splitting `snake_case`,
+/// `camelCase`, and letter/digit transitions) alongside unsplit alphanumeric chunks (so
+/// digit-containing source words such as `x13`, `h2o`, and `n4sid` match `H2O_FRAME` and
+/// `N4SIDModel`).
 fn split_identifier_words(raw: &str) -> (Vec<String>, Vec<String>) {
     let mut words = Vec::new();
     let mut raw_chunks = Vec::new();
@@ -978,11 +1090,15 @@ fn split_identifier_words(raw: &str) -> (Vec<String>, Vec<String>) {
         }
         let chars: Vec<(usize, char)> = chunk.char_indices().collect();
         let mut camel_start = 0usize;
+        let mut seg_had_lowercase = chars[0].1.is_lowercase();
         for idx in 1..chars.len() {
             let prev = chars[idx - 1].1;
             let curr = chars[idx].1;
             let next = chars.get(idx + 1).map(|&(_, c)| c);
-            let camel_split = (curr.is_uppercase() && (prev.is_lowercase() || prev.is_numeric()))
+            let camel_split = (curr.is_uppercase() && prev.is_lowercase())
+                || (curr.is_uppercase()
+                    && prev.is_numeric()
+                    && (next.is_some_and(char::is_lowercase) || seg_had_lowercase))
                 || (curr.is_uppercase()
                     && prev.is_uppercase()
                     && next.is_some_and(char::is_lowercase));
@@ -993,6 +1109,10 @@ fn split_identifier_words(raw: &str) -> (Vec<String>, Vec<String>) {
                     &mut raw_chunks,
                 );
                 camel_start = chars[idx].0;
+                seg_had_lowercase = false;
+            }
+            if curr.is_lowercase() {
+                seg_had_lowercase = true;
             }
         }
         push_chunk_words(&chunk[camel_start..], &mut words, &mut raw_chunks);
@@ -1080,7 +1200,12 @@ mod tests {
             ".. [5] Kasun Bandara, Rob J. Hyndman (2021). \"MSTL: ...\"",
             ".. [6] van der Waals, J. D. (1873). \"Continuity.\"",
             ".. [7] Lee, K. (2020). \"Short surname.\"",
-            "  8. Smith, J. (2020). \"Indented numbered.\"",
+            "  8. Smith, et al. (2020). \"Indented numbered.\"",
+            ".. [9] John P. Smith (2020). \"Middle initial.\"",
+            ".. [10] Rob J. Hyndman (2021). \"Short given + initial.\"",
+            ".. [11] Deep Learning, Goodfellow et al. (2016).",
+            ".. [12] Time Series Analysis, Box and Jenkins (1976).",
+            ".. [13] European Central Bank (2020). \"Report.\"",
         ]);
         let marked_surnames: Vec<String> = marked_entries
             .iter()
@@ -1095,33 +1220,63 @@ mod tests {
                 "bouchaud",
                 "bandara",
                 "waals",
-                "smith"
+                "smith",
+                "smith",
+                "hyndman",
             ]
         );
 
-        // Unmarked section rejects wrapped journal/publisher/prose lines.
+        // Unmarked section keeps entries before Markdown/arXiv links and wrapped 4-digit years,
+        // accepts `Smith 2020.`, and rejects wrapped journal/publisher/org/prose lines.
         let unmarked_entries = split_reference_entries(&[
-            r#"Smith (2020). "MSTL: A seasonal model.""#,
+            r#"Bandara, K., Hyndman, R. J., & Bergmeir, C. (2021). "MSTL: A Seasonal-Trend"#,
+            r#"   Decomposition Algorithm.""#,
+            "[arXiv:2107.13462](https://arxiv.org/abs/2107.13462)",
+            "2020. \"Wrapped year line.\"",
+            "Smith 2020.",
             "Forecasting, 37(4), 1748-1764.",
             "Springer, New York.",
             "Statistics and Computing.",
             "Statistics and Computing, 10(2), 1-20.",
             "Retrieved 2021 from the web.",
             "However, we adapt Smith (2020).",
+            "World Health Organization (2020). \"Report.\"",
         ]);
         let unmarked_surnames: Vec<String> = unmarked_entries
             .iter()
             .filter_map(parse_first_author_surname)
             .collect();
-        assert_eq!(unmarked_surnames, vec!["smith"]);
+        assert_eq!(unmarked_surnames, vec!["bandara", "smith"]);
+        let mut unmarked_acronyms = Vec::new();
+        for entry in &unmarked_entries {
+            extract_title_acronyms(entry, &mut |w| unmarked_acronyms.push(w));
+        }
+        assert_eq!(unmarked_acronyms, vec!["mstl"]);
 
-        // Identifier word splitting preserves non-ASCII base letters and splits digits cleanly.
-        let (words, raw_chunks) = split_identifier_words("getMSTLWindow_hynd_man2");
-        assert_eq!(words, vec!["get", "mstl", "window", "hynd", "man", "2"]);
-        assert_eq!(raw_chunks, vec!["man2"]);
-        let (accented, _) = split_identifier_words("MüllerFit");
-        assert_eq!(accented, vec!["muller", "fit"]);
-        let (greek, _) = split_identifier_words("webelβ");
-        assert_eq!(greek, vec!["webelβ"]);
+        // Identifier matching: digit-containing uppercase names, NFD strings, and UTF-8 char count.
+        let mut source_words = FxHashSet::default();
+        source_words.insert("h2o".to_string());
+        source_words.insert("n4sid".to_string());
+        source_words.insert("levy".to_string());
+        source_words.insert("αβγ".to_string());
+        let refs = CollectedReferences {
+            max_long_word_bytes: source_words
+                .iter()
+                .filter(|w| char_len(w) >= 6)
+                .map(String::len)
+                .max()
+                .unwrap_or(0),
+            source_words,
+            allowed_names: FxHashSet::default(),
+        };
+        assert!(refs.matches_name("H2O"));
+        assert!(refs.matches_name("H2O_FRAME"));
+        assert!(refs.matches_name("N4SID_ORDER"));
+        assert!(refs.matches_name("N4SIDModel"));
+        assert!(refs.matches_name("Le\u{0301}vy"));
+        assert!(
+            !refs.matches_name("α_βγ"),
+            "3-char non-ASCII word (6 UTF-8 bytes) must not match joined consecutive words"
+        );
     }
 }

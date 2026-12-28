@@ -363,7 +363,7 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
 }
 
 fn run_fix_loop<F>(
-    mut current_source: String,
+    current_source: String,
     path: &Path,
     unsafe_fixes: bool,
     mut check: F,
@@ -371,7 +371,20 @@ fn run_fix_loop<F>(
 where
     F: FnMut(&str) -> FileCheckResult,
 {
-    let mut result = check(&current_source);
+    let initial = check(&current_source);
+    run_fix_loop_with_initial(current_source, initial, path, unsafe_fixes, check)
+}
+
+fn run_fix_loop_with_initial<F>(
+    mut current_source: String,
+    mut result: FileCheckResult,
+    path: &Path,
+    unsafe_fixes: bool,
+    mut check: F,
+) -> (String, FileCheckResult)
+where
+    F: FnMut(&str) -> FileCheckResult,
+{
     if result.syntax_error.is_some() {
         return (current_source, result);
     }
@@ -614,35 +627,52 @@ fn isolate_valid_fixes(
 pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
     let (files, mut io_errors) = collect_python_files_with_config(paths, &options.config)?;
     let pre_parsed = precollect_overlapping_references(&files, options);
-    let results: Vec<(PathBuf, FileCheckResult)> = files
+    let mut results: Vec<(PathBuf, FileCheckResult)> = files
         .par_iter()
         .map(|path| {
-            let key = (!pre_parsed.is_empty()).then(|| references::canonical_or_lexical(path));
-            let res = if !options.fix
-                && let Some(key) = key
-                && let Some((source, parsed)) = pre_parsed.get(&key)
-            {
-                let effective_rules = options.config.rule_set_for_path(&options.rule_set, path);
-                let mut res = filter_min_severity(
-                    check_parsed_with_resolved_rules(
-                        parsed,
-                        source,
-                        path,
-                        effective_rules.as_ref(),
-                        &options.config,
-                    ),
-                    options.min_severity,
-                );
-                if options.capture_sources && !res.diagnostics.is_empty() {
-                    res.source = Some(source.clone());
-                }
-                res
-            } else {
-                check_file(path, options)
-            };
-            (path.clone(), res)
+            (
+                path.clone(),
+                check_path_with_cache(path, options, &pre_parsed),
+            )
         })
         .collect();
+
+    // If `--fix` modified a file under `title-acronym-paths` or `surname-reference-paths` (for
+    // example `python/citation-outside-references` adding a `References` section), refresh the
+    // cached project references and re-check `name-paths` files so the reported diagnostics reflect
+    // the post-fix workspace.
+    if options.fix
+        && options
+            .rule_set
+            .is_enabled(&crate::rules::python::source_derived_name::RULE)
+        && options.config.has_docstring_reference_paths()
+    {
+        let ref_files = options.config.reference_python_files_map();
+        let ref_file_modified = results.iter().any(|(path, res)| {
+            res.fixes_applied > 0 && ref_files.contains_key(&references::canonical_or_lexical(path))
+        });
+        if ref_file_modified {
+            let mut refreshed = options.clone();
+            refreshed.fix = false;
+            refreshed.config = options.config.with_fresh_references();
+            let refreshed_results: Vec<(PathBuf, FileCheckResult)> = results
+                .into_par_iter()
+                .map(|(path, prev)| {
+                    if prev.io_error.is_some()
+                        || prev.syntax_error.is_some()
+                        || !refreshed.config.matches_name_path(&path)
+                    {
+                        return (path, prev);
+                    }
+                    let mut next = check_file(&path, &refreshed);
+                    next.fixes_applied = prev.fixes_applied;
+                    next.fix_warnings = prev.fix_warnings;
+                    (path, next)
+                })
+                .collect();
+            results = refreshed_results;
+        }
+    }
 
     let mut summary = CheckSummary {
         files_checked: files.len(),
@@ -686,48 +716,151 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
     Ok(summary)
 }
 
-/// Parse overlapping files that appear in both `files` and `[references]` docstring paths once,
-/// seeding project-wide reference collection and avoiding duplicate parses during checking.
+enum CachedRefFile {
+    Parsed {
+        source: String,
+        parsed: Parsed<ModModule>,
+    },
+    SyntaxError(SyntaxDiagnostic),
+    NoReferences,
+}
+
+fn check_path_with_cache(
+    path: &Path,
+    options: &CheckOptions,
+    pre_parsed: &FxHashMap<PathBuf, CachedRefFile>,
+) -> FileCheckResult {
+    let cached = (!pre_parsed.is_empty())
+        .then(|| references::canonical_or_lexical(path))
+        .and_then(|key| pre_parsed.get(&key));
+
+    match cached {
+        Some(CachedRefFile::SyntaxError(err)) => FileCheckResult {
+            syntax_error: Some(err.clone()),
+            ..FileCheckResult::default()
+        },
+        Some(CachedRefFile::Parsed { source, parsed }) => {
+            let effective_rules = options.config.rule_set_for_path(&options.rule_set, path);
+            let initial = filter_min_severity(
+                check_parsed_with_resolved_rules(
+                    parsed,
+                    source,
+                    path,
+                    effective_rules.as_ref(),
+                    &options.config,
+                ),
+                options.min_severity,
+            );
+            let (final_source, mut res) = if options.fix {
+                run_fix_loop_with_initial(
+                    source.clone(),
+                    initial,
+                    path,
+                    options.unsafe_fixes,
+                    |src| {
+                        filter_min_severity(
+                            check_source_with_resolved_rules(
+                                src,
+                                path,
+                                effective_rules.as_ref(),
+                                &options.config,
+                            ),
+                            options.min_severity,
+                        )
+                    },
+                )
+            } else {
+                (source.clone(), initial)
+            };
+
+            if options.fix
+                && res.fixes_applied > 0
+                && let Err(err) = fs::write(path, &final_source)
+            {
+                return FileCheckResult {
+                    io_error: Some(FileIoError {
+                        path: path.to_path_buf(),
+                        message: format!("failed to write fixed file: {err}"),
+                    }),
+                    ..FileCheckResult::default()
+                };
+            }
+            if options.capture_sources && !res.diagnostics.is_empty() {
+                res.source = Some(final_source);
+            }
+            res
+        }
+        Some(CachedRefFile::NoReferences) | None => check_file(path, options),
+    }
+}
+
+/// Parse overlapping files that appear in both `files` and `[references]` docstring paths once in
+/// parallel, seeding project-wide reference collection and avoiding duplicate disk reads/parses.
 fn precollect_overlapping_references(
     files: &[PathBuf],
     options: &CheckOptions,
-) -> FxHashMap<PathBuf, (String, Parsed<ModModule>)> {
+) -> FxHashMap<PathBuf, CachedRefFile> {
     if !options
         .rule_set
         .is_enabled(&crate::rules::python::source_derived_name::RULE)
         || !options.config.has_docstring_reference_paths()
         || options.config.is_references_initialized()
+        || !files.iter().any(|p| options.config.matches_name_path(p))
     {
         return FxHashMap::default();
     }
 
     let ref_files = options.config.reference_python_files_map();
-    let mut cached: FxHashMap<PathBuf, (String, Parsed<ModModule>)> = FxHashMap::default();
-    for path in files {
-        let key = references::canonical_or_lexical(path);
-        if !ref_files.contains_key(&key) {
-            continue;
-        }
-        let Ok(meta) = fs::metadata(path) else {
-            continue;
-        };
-        if meta.len() > u64::from(u32::MAX) {
-            continue;
-        }
-        let Ok(source) = fs::read_to_string(path) else {
-            continue;
-        };
-        if source.len() > u32::MAX as usize || !source.contains("References") {
-            continue;
-        }
-        if let Ok(parsed) = parse_module(&source) {
-            cached.insert(key, (source, parsed));
-        }
-    }
-
-    let borrowed: FxHashMap<PathBuf, &ModModule> = cached
+    let overlapping: Vec<(PathBuf, &PathBuf)> = files
         .iter()
-        .map(|(path, (_, parsed))| (path.clone(), parsed.syntax()))
+        .filter_map(|path| {
+            let key = references::canonical_or_lexical(path);
+            ref_files.contains_key(&key).then_some((key, path))
+        })
+        .collect();
+
+    let entries: Vec<(PathBuf, CachedRefFile)> = overlapping
+        .par_iter()
+        .filter_map(|(key, path)| {
+            let meta = fs::metadata(path).ok()?;
+            if meta.len() > u64::from(u32::MAX) {
+                return None;
+            }
+            let source = fs::read_to_string(path).ok()?;
+            if source.len() > u32::MAX as usize {
+                return None;
+            }
+            if !source.contains("References") {
+                return Some((key.clone(), CachedRefFile::NoReferences));
+            }
+            match parse_module(&source) {
+                Ok(parsed) => Some((key.clone(), CachedRefFile::Parsed { source, parsed })),
+                Err(err) => {
+                    let locator = LineIndex::from_source_text(&source);
+                    let location = locator.line_column(err.location.start(), &source);
+                    Some((
+                        key.clone(),
+                        CachedRefFile::SyntaxError(SyntaxDiagnostic {
+                            path: (*path).clone(),
+                            location,
+                            message: err.error.to_string(),
+                        }),
+                    ))
+                }
+            }
+        })
+        .collect();
+
+    let cached: FxHashMap<PathBuf, CachedRefFile> = entries.into_iter().collect();
+    let borrowed: FxHashMap<PathBuf, Option<&ModModule>> = cached
+        .iter()
+        .map(|(path, entry)| {
+            let module = match entry {
+                CachedRefFile::Parsed { parsed, .. } => Some(parsed.syntax()),
+                CachedRefFile::SyntaxError(_) | CachedRefFile::NoReferences => None,
+            };
+            (path.clone(), module)
+        })
         .collect();
     options.config.init_references_with_parsed(&borrowed);
     cached

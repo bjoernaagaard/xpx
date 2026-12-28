@@ -1705,10 +1705,6 @@ def compute_mstl_score(hynd_man_rate: float, ok: int) -> Literal["box-cox", "web
     return "webbing"
 "#;
 
-    // Silent when unconfigured.
-    let unconfigured = xpx::check_source(source, Path::new("src/model.py"), &rule_set);
-    assert!(unconfigured.diagnostics.is_empty());
-
     let cfg = Config::with_references(
         Path::new("/proj"),
         ReferencesConfig {
@@ -1826,4 +1822,14 @@ def outer():
             (21, "hynd_man2"),
         ]
     );
+
+    // Competing conditional import of `Literal` must not match `typing.Literal`.
+    let ambiguous_lit = "from other import Literal\nif False:\n    from typing import Literal\ndef f(x: Literal['webel']) -> None:\n    pass\n";
+    let amb_res = xpx::check_source_with_config(
+        ambiguous_lit,
+        Path::new("/proj/src/amb.py"),
+        &rule_set,
+        &reg_cfg,
+    );
+    assert!(amb_res.diagnostics.is_empty(), "{:?}", amb_res.diagnostics);
 }

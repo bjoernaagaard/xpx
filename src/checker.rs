@@ -12,7 +12,7 @@ use ruff_source_file::LineIndex;
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::config::Config;
+use crate::config::{CollectedReferences, Config};
 use crate::diagnostic::Diagnostic;
 use crate::registry::{Pack, PackSet, RuleMeta, RuleSet, Severity};
 use crate::rules;
@@ -37,6 +37,7 @@ pub struct Checker<'a> {
     active_packs: PackSet,
     rule_set: &'a RuleSet,
     config: &'a Config,
+    source_references: Option<&'a CollectedReferences>,
     loop_depth: u32,
     diagnostics: Vec<Diagnostic>,
 }
@@ -93,6 +94,7 @@ impl<'a> Checker<'a> {
             active_packs,
             rule_set,
             config,
+            source_references: None,
             loop_depth: 0,
             diagnostics: Vec::new(),
         };
@@ -119,8 +121,19 @@ impl<'a> Checker<'a> {
     }
 
     #[must_use]
-    pub const fn config(&self) -> &Config {
+    pub const fn config(&self) -> &'a Config {
         self.config
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn source_references(&self) -> Option<&'a CollectedReferences> {
+        self.source_references
+    }
+
+    #[inline]
+    pub fn set_source_references(&mut self, refs: &'a CollectedReferences) {
+        self.source_references = Some(refs);
     }
 
     #[must_use]

@@ -21,28 +21,25 @@ pub static RULE: RuleMeta = RuleMeta {
 const MESSAGE: &str =
     "Rename the declaration or Literal value to describe its purpose and update its uses.";
 
-/// Lazily initialize project-wide reference collection once per config, reusing the already-parsed
+/// Lazily initialize project-wide reference collection once per file, reusing the already-parsed
 /// module when the checked file itself is under `title-acronym-paths` / `surname-reference-paths`.
-pub fn check_module(checker: &Checker<'_>, module: &ModModule) {
-    if !checker.is_rule_enabled(&RULE) || !checker.config().matches_name_path(checker.path()) {
+pub fn check_module(checker: &mut Checker<'_>, module: &ModModule) {
+    if !checker.is_rule_enabled(&RULE)
+        || !checker.config().has_source_reference_config()
+        || !checker.config().matches_name_path(checker.path())
+    {
         return;
     }
-    let _ = checker
+    let refs = checker
         .config()
         .collected_references_with_module(checker.path(), module);
-}
-
-#[inline]
-fn active_references<'a>(checker: &'a Checker<'_>) -> Option<&'a CollectedReferences> {
-    if !checker.config().matches_name_path(checker.path()) {
-        return None;
+    if !refs.is_empty() {
+        checker.set_source_references(refs);
     }
-    let refs = checker.config().collected_references();
-    (!refs.is_empty()).then_some(refs)
 }
 
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
-    let Some(refs) = active_references(checker) else {
+    let Some(refs) = checker.source_references() else {
         return;
     };
     let mut findings = Vec::new();
@@ -117,7 +114,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 }
 
 pub fn check_expr(checker: &mut Checker<'_>, expr: &Expr) {
-    let Some(refs) = active_references(checker) else {
+    let Some(refs) = checker.source_references() else {
         return;
     };
     let mut findings = Vec::new();
@@ -408,7 +405,9 @@ fn check_literal_slice(refs: &CollectedReferences, expr: &Expr, findings: &mut V
 
 fn is_typing_literal(checker: &Checker<'_>, expr: &Expr) -> bool {
     if checker.semantic().match_typing_expr(expr, "Literal") {
-        return true;
+        return checker.resolves_unambiguously_to_module(expr, "typing")
+            || checker.resolves_unambiguously_to_module(expr, "typing_extensions")
+            || checker.resolves_unambiguously_to_module(expr, "_typeshed");
     }
     match expr {
         Expr::Name(name) if name.id == "Literal" => checker.semantic().resolve_name(name).is_none(),

@@ -683,15 +683,26 @@ impl Config {
     ) -> &CollectedReferences {
         self.compiled.collected_references.get_or_init(|| {
             let mut pre_parsed = FxHashMap::default();
-            pre_parsed.insert(canonical_or_lexical(path), module);
+            pre_parsed.insert(canonical_or_lexical(path), Some(module));
             collect_references_with_parsed(&self.project_root, &self.references, self, &pre_parsed)
         })
     }
 
-    pub(crate) fn init_references_with_parsed(&self, pre_parsed: &FxHashMap<PathBuf, &ModModule>) {
+    pub(crate) fn init_references_with_parsed(
+        &self,
+        pre_parsed: &FxHashMap<PathBuf, Option<&ModModule>>,
+    ) {
         let _ = self.compiled.collected_references.get_or_init(|| {
             collect_references_with_parsed(&self.project_root, &self.references, self, pre_parsed)
         });
+    }
+
+    #[must_use]
+    pub(crate) fn has_source_reference_config(&self) -> bool {
+        !self.references.banned_words.is_empty()
+            || self.references.surname_directory.is_some()
+            || !self.references.title_acronym_paths.is_empty()
+            || !self.references.surname_reference_paths.is_empty()
     }
 
     #[must_use]
@@ -703,6 +714,20 @@ impl Config {
     #[must_use]
     pub(crate) fn is_references_initialized(&self) -> bool {
         self.compiled.collected_references.get().is_some()
+    }
+
+    #[must_use]
+    pub(crate) fn with_fresh_references(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.compiled = Arc::new(CompiledMatchers {
+            per_file_ignores: self.compiled.per_file_ignores.clone(),
+            excludes: self.compiled.excludes.clone(),
+            citation_paths: self.compiled.citation_paths.clone(),
+            name_paths: self.compiled.name_paths.clone(),
+            canonical_project_root: self.compiled.canonical_project_root.clone(),
+            collected_references: OnceLock::new(),
+        });
+        cloned
     }
 
     #[must_use]

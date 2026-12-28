@@ -166,7 +166,7 @@ pub fn check_module<'a>(checker: &mut Checker<'a>, module: &'a ModModule) {
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
-    if checker.is_rule_enabled(&source_derived_name::RULE) {
+    if checker.source_references().is_some() {
         source_derived_name::check_stmt(checker, stmt);
     }
     match stmt {
@@ -258,7 +258,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
-    if checker.is_rule_enabled(&source_derived_name::RULE) {
+    if checker.source_references().is_some() {
         source_derived_name::check_expr(checker, expr);
     }
     match expr {
