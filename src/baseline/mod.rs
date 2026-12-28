@@ -17,7 +17,7 @@ use crate::config::{Config, resolve_existing_or_lexical};
 use crate::diagnostic::canonicalize_existing_ancestor;
 use crate::registry::{META_RULES, Severity, all_rules};
 use crate::{CheckOptions, CheckSummary, FileCheckResult, collect_python_files_with_config};
-pub(crate) use scopes::{capture_scopes, recording_snapshot};
+pub(crate) use scopes::{capture_scopes, historical_name_check, recording_snapshot};
 
 #[derive(Debug, clap::Args)]
 pub struct BaselineArgs {
@@ -491,6 +491,11 @@ impl BaselineArgs {
         // Save the rule variant's intrinsic severity, but show and filter by
         // the configured one. Reapply the current overrides on every read.
         let recording = self.write_baseline.is_some() && !options.config.rules().is_empty();
+        let mode = if recording {
+            scopes::Mode::Record
+        } else {
+            scopes::Mode::Compare
+        };
         let minimum = options.min_severity;
         if recording {
             options.min_severity = Severity::Hint;
@@ -500,7 +505,7 @@ impl BaselineArgs {
             .par_iter()
             .map(|path| {
                 let rel = relative(&targets.root, &absolute(path)?)?;
-                let (mut result, scopes) = scopes::with_scopes(recording, || {
+                let (mut result, scopes) = scopes::with_scopes(mode, || {
                     crate::check_path_with_cache(path, &options, &cache)
                 });
                 if recording {

@@ -9,9 +9,19 @@ use ruff_python_ast::{ModModule, Stmt};
 use ruff_python_semantic::{ScopeKind, SemanticModel};
 use ruff_text_size::{Ranged, TextRange};
 
+#[derive(Default, Clone, Copy)]
+pub(super) enum Mode {
+    #[default]
+    Compare,
+    Record,
+    Historical {
+        check_names: bool,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct Scopes {
-    recording: bool,
+    mode: Mode,
     named: Vec<(TextRange, String)>,
     tokens: Vec<Token>,
 }
@@ -23,10 +33,20 @@ thread_local! {
 }
 
 pub(crate) fn recording_snapshot() -> bool {
-    CAPTURE.with_borrow(|slot| slot.as_ref().is_some_and(|s| s.recording))
+    CAPTURE.with_borrow(|slot| {
+        slot.as_ref()
+            .is_some_and(|s| matches!(s.mode, Mode::Record))
+    })
 }
 
-pub(super) fn with_scopes<T>(recording: bool, check: impl FnOnce() -> T) -> (T, Scopes) {
+pub(crate) fn historical_name_check() -> Option<bool> {
+    CAPTURE.with_borrow(|slot| match slot.as_ref()?.mode {
+        Mode::Historical { check_names } => Some(check_names),
+        _ => None,
+    })
+}
+
+pub(super) fn with_scopes<T>(mode: Mode, check: impl FnOnce() -> T) -> (T, Scopes) {
     struct Restore(Option<Scopes>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -34,7 +54,7 @@ pub(super) fn with_scopes<T>(recording: bool, check: impl FnOnce() -> T) -> (T, 
         }
     }
     let _restore = Restore(CAPTURE.replace(Some(Scopes {
-        recording,
+        mode,
         ..Scopes::default()
     })));
     let result = check();

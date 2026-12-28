@@ -133,6 +133,18 @@ impl<'a> Checker<'a> {
         };
 
         rules::check_module(&mut checker, module);
+        // Historical modules already have a complete reference corpus. The
+        // live buffer overlay can otherwise replace a different file through
+        // a working-tree symlink, or add back a deleted, ignored module.
+        if config.has_docstring_reference_paths()
+            && let Some(check_names) = crate::baseline::historical_name_check()
+        {
+            checker.source_references = (check_names
+                && rule_set.is_enabled(&rules::python::source_derived_name::RULE))
+            .then(|| config.collected_references())
+            .filter(|refs| !refs.is_empty())
+            .map(Cow::Borrowed);
+        }
         checker.visit_body(&module.body);
         checker.isolate_import_fixes();
         if source.contains("xpx:") {
