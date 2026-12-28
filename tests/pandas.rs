@@ -5508,3 +5508,34 @@ fn reduction_level_argument() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn reindex_to_date_range() {
+    let rule = "reindex-to-date-range";
+    for (before, after) in [
+        (
+            r#"full = ts.reindex(pd.date_range(ts.index.min(), ts.index.max(), freq="15min"))"#,
+            r#"full = ts.asfreq("15min")"#,
+        ),
+        (
+            r#"df["a"].reindex(pd.date_range(df["a"].index.min(), df["a"].index.max(), freq=step))"#,
+            r#"df["a"].asfreq(step)"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, "asfreq fills in the missing steps");
+    }
+    assert_manual(
+        rule,
+        "ts.reindex(pd.date_range(ts.index.min(), ts.index.max(), freq=\"h\"  # hours\n))",
+    );
+    for line in [
+        r#"ts.reindex(pd.date_range(other.index.min(), ts.index.max(), freq="h"))"#,
+        r#"ts.reindex(pd.date_range(ts.index.max(), ts.index.min(), freq="h"))"#,
+        "ts.reindex(pd.date_range(ts.index.min(), ts.index.max()))",
+        r#"ts.reindex(pd.date_range(ts.index.min(), ts.index.max(), freq="h", tz="UTC"))"#,
+        r#"ts.reindex(pd.date_range(ts.index.min(), ts.index.max(), freq="h"), fill_value=0)"#,
+        r#"ts.reindex(other.date_range(ts.index.min(), ts.index.max(), freq="h"))"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
