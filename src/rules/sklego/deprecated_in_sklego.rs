@@ -28,14 +28,10 @@ pub fn check_import(checker: &mut Checker<'_>, stmt: &StmtImportFrom) {
         return;
     }
     for alias in &stmt.names {
-        // Aliased imports (`as X`) preserve the local binding; unaliased imports can break
-        // `__all__` or collide with an existing local binding, so keep them unsafe.
-        renamed(
-            checker,
-            alias.name.as_str(),
-            alias.name.range(),
-            alias.asname.is_some(),
-        );
+        // `PandasTypeSelector` is a subclass of `TypeSelector` in scikit-lego 0.9, so renaming an
+        // import (even aliased) can change `isinstance(..., Old)` checks or `__all__`. Keep import
+        // renames unsafe.
+        renamed(checker, alias.name.as_str(), alias.name.range(), false);
     }
 }
 
@@ -46,7 +42,17 @@ pub fn check<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             reference(checker, expr, n.id.as_str(), n.range(), false);
         }
         Expr::Attribute(a) if a.ctx == ExprContext::Load => {
-            reference(checker, expr, a.attr.as_str(), a.attr.range(), true);
+            let is_direct_call = matches!(
+                checker.semantic().current_expression_parent(),
+                Some(Expr::Call(call)) if std::ptr::eq(call.func.as_ref(), expr)
+            );
+            reference(
+                checker,
+                expr,
+                a.attr.as_str(),
+                a.attr.range(),
+                is_direct_call,
+            );
             attribute(checker, a);
         }
         _ => {}

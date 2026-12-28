@@ -2,7 +2,6 @@ use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
-use super::{has_unpacked_keywords, is_unambiguous_problem_init};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
@@ -31,20 +30,8 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     }
     let edit = Edit::range_replacement("n_ieq_constr".to_owned(), name.range());
-    // `n_ieq_constr` sits at positional index 2 on `Problem(...)` (index 3 with `self`), so guard
-    // against positional, `**kwargs`, or multiple-inheritance `super()` dispatch ambiguity.
-    let collision_risk = has_unpacked_keywords(&call.arguments)
-        || !is_unambiguous_problem_init(checker, call)
-        || call.arguments.args.len() > 2
-        || call
-            .arguments
-            .args
-            .iter()
-            .any(ruff_python_ast::Expr::is_starred_expr);
-    let fix = if collision_risk {
-        Fix::unsafe_edit(edit)
-    } else {
-        checker.version_gated_edit("pymoo", &[0, 6, 0], edit)
-    };
-    checker.report_with_fix(&RULE, name.range(), MESSAGE, fix);
+    // In pymoo 0.6.x `Problem(n_constr=...)` stores `"n_constr"` in `self.data`, whereas
+    // `Problem(n_ieq_constr=...)` leaves `self.data` empty, so keep this rename conservatively
+    // `Unsafe` even when `pymoo >= 0.6.0` is declared.
+    checker.report_with_fix(&RULE, name.range(), MESSAGE, Fix::unsafe_edit(edit));
 }

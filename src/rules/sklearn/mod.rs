@@ -784,7 +784,7 @@ fn curve_kwargs(
     let mut reordered = false;
     let mut tail_has_effect = false;
     for kw in args.keywords.iter().filter(|k| k.start() >= first.start()) {
-        if contains_effect(&kw.value, |s| checker.semantic().has_builtin_binding(s)) {
+        if !is_pure_drop_value(checker, &kw.value) {
             tail_has_effect = true;
         }
         if plot_arg(kw) {

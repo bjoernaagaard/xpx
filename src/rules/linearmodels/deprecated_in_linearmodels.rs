@@ -36,7 +36,10 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             NESTED_ORDERING_MESSAGE
         };
         let fix = is_binding_needless(checker, stmt, bound_name)
-            .then(|| delete_ordering_import(checker, stmt))
+            .then(|| {
+                let promotable = is_strictly_unused_unexported(checker, stmt, bound_name);
+                delete_ordering_import(checker, stmt, promotable)
+            })
             .flatten();
         checker.report_full(&RULE, RULE.severity, stmt.range(), message, fix);
     } else if let Stmt::ImportFrom(import) = stmt
@@ -180,7 +183,69 @@ fn is_unconditional_linearmodels_import(stmt: &Stmt) -> bool {
     ordering_import(stmt).is_none() && is_any_linearmodels_import(stmt)
 }
 
-fn delete_ordering_import<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Option<Fix> {
+/// Returns `true` only when `stmt`'s binding of `name` has zero resolved references in scope AND
+/// `name` is not exported via `__all__` (so deleting the import cannot drop a submodule attribute
+/// read like `linearmodels.__future__.ordering` or break `from mod import *` / `__all__`).
+fn is_strictly_unused_unexported(checker: &Checker<'_>, stmt: &Stmt, name: &str) -> bool {
+    let semantic = checker.semantic();
+    let scope = semantic.current_scope();
+    let Some(this_binding) = scope
+        .get_all(name)
+        .map(|id| semantic.binding(id))
+        .find(|binding| stmt.range().contains_range(binding.range()))
+    else {
+        return false;
+    };
+    this_binding.is_unused() && !is_exported_in_dunder_all(checker, name)
+}
+
+fn is_exported_in_dunder_all(checker: &Checker<'_>, name: &str) -> bool {
+    for stmt in checker.module_body() {
+        let value = match stmt {
+            Stmt::Assign(assign)
+                if assign
+                    .targets
+                    .iter()
+                    .any(|t| matches!(t, Expr::Name(n) if n.id.as_str() == "__all__")) =>
+            {
+                Some(assign.value.as_ref())
+            }
+            Stmt::AnnAssign(assign) if matches!(assign.target.as_ref(), Expr::Name(n) if n.id.as_str() == "__all__") => {
+                assign.value.as_deref()
+            }
+            Stmt::AugAssign(assign) if matches!(assign.target.as_ref(), Expr::Name(n) if n.id.as_str() == "__all__") =>
+            {
+                return true;
+            }
+            _ => None,
+        };
+        let Some(expr) = value else {
+            continue;
+        };
+        let elts = match expr {
+            Expr::List(list) => Some(list.elts.as_slice()),
+            Expr::Tuple(tuple) => Some(tuple.elts.as_slice()),
+            _ => None,
+        };
+        let Some(elts) = elts else {
+            return true;
+        };
+        for elt in elts {
+            match elt {
+                Expr::StringLiteral(s) if s.value.to_str() == name => return true,
+                Expr::StringLiteral(_) => {}
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
+fn delete_ordering_import<'a>(
+    checker: &Checker<'a>,
+    stmt: &'a Stmt,
+    promotable: bool,
+) -> Option<Fix> {
     if has_comment(checker, stmt.range()) {
         return None;
     }
@@ -207,7 +272,11 @@ fn delete_ordering_import<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Option<F
         }
         (Edit::range_deletion(line), true)
     };
-    let fix = checker.version_gated_edit("linearmodels", &[5, 0], edit);
+    let fix = if promotable {
+        checker.version_gated_edit("linearmodels", &[5, 0], edit)
+    } else {
+        Fix::unsafe_edit(edit)
+    };
     Some(match (is_deletion, parent) {
         (true, Some(parent)) => fix.isolate(IsolationLevel::Group(u32::from(parent.start()))),
         _ => fix,

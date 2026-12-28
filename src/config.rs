@@ -382,7 +382,9 @@ impl Config {
     /// In each directory, `xpx.toml` takes precedence over `pyproject.toml`. A `pyproject.toml`
     /// without `[tool.xpx]` is skipped for tool settings so discovery continues to parent
     /// directories, while automatic `[project].dependencies` floors are resolved per file from
-    /// each file's nearest Python project boundary (`[project]` or `[tool.poetry]`).
+    /// each file's nearest Python project boundary (`pyproject.toml` defining `[project]`,
+    /// `[tool.poetry]`, or `[build-system]`, malformed `pyproject.toml`, `setup.cfg`, or
+    /// `setup.py`).
     pub fn discover(paths: &[PathBuf]) -> Result<Self> {
         let cwd =
             std::env::current_dir().context("failed to determine current working directory")?;
@@ -436,7 +438,8 @@ impl Config {
                     nearest_project = Some((dir.to_path_buf(), doc));
                     saw_boundary = true;
                 }
-            } else if !saw_boundary
+            }
+            if !saw_boundary
                 && (fs::symlink_metadata(dir.join("setup.cfg")).is_ok()
                     || fs::symlink_metadata(dir.join("setup.py")).is_ok())
             {
@@ -718,6 +721,25 @@ impl Config {
         self.python_version
     }
 
+    /// Return a copy of this configuration with `python_version` overridden (e.g. from CLI
+    /// `--python-version`), clearing any cached per-directory floor entries and refreshing the
+    /// fallback project floors so environment markers evaluate against the effective version.
+    #[must_use]
+    pub fn with_python_version(mut self, version: PythonVersion) -> Self {
+        if self.python_version == Some(version) {
+            return self;
+        }
+        self.python_version = Some(version);
+        if let Ok(mut cache) = self.compiled.pyproject_deps_cache.lock() {
+            cache.clear();
+        }
+        if self.auto_discover_pyproject_deps {
+            let refreshed = self.resolve_floors_in_dir(&self.project_root);
+            self.library_versions = refreshed;
+        }
+        self
+    }
+
     #[must_use]
     pub fn python(&self) -> Option<&Path> {
         self.python.as_deref()
@@ -749,8 +771,12 @@ impl Config {
         let Some(file_dir) = resolve_existing_parent_dir(path) else {
             return Arc::clone(&self.library_versions);
         };
+        self.resolve_floors_in_dir(&file_dir)
+    }
+
+    fn resolve_floors_in_dir(&self, file_dir: &Path) -> Arc<LibraryVersions> {
         if let Ok(cache) = self.compiled.pyproject_deps_cache.lock()
-            && let Some(cached) = cache.get(&file_dir)
+            && let Some(cached) = cache.get(file_dir)
         {
             return Arc::clone(cached);
         }
@@ -804,7 +830,7 @@ impl Config {
         });
 
         if let Ok(mut cache) = self.compiled.pyproject_deps_cache.lock() {
-            cache.insert(file_dir, Arc::clone(&effective));
+            cache.insert(file_dir.to_path_buf(), Arc::clone(&effective));
         }
         effective
     }
@@ -1115,7 +1141,10 @@ fn resolve_existing_parent_dir(path: &Path) -> Option<PathBuf> {
     } else {
         std::env::current_dir().ok()?.join(path)
     };
-    let parent = resolve_existing_or_lexical(&abs).parent()?.to_path_buf();
+    // Follow symlinks to the physical target so an explicit symlink inside a modern project
+    // pointing to a file in a legacy project resolves the target file's own project boundary.
+    let physical = fs::canonicalize(&abs).unwrap_or_else(|_| resolve_existing_or_lexical(&abs));
+    let parent = physical.parent()?.to_path_buf();
     parent.is_dir().then_some(parent)
 }
 

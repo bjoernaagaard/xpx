@@ -8,7 +8,6 @@ use crate::rules::arch::append_keyword;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ExprContext, Keyword, Number, StmtImportFrom, UnaryOp,
-    helpers::contains_effect,
 };
 use ruff_text_size::Ranged;
 
@@ -98,8 +97,7 @@ pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
             "GradientBoostingClassifier" | "GradientBoostingRegressor",
         ] => {
             if let Some(kw) = args.find_keyword("criterion") {
-                let pure = !has_unpacking(call)
-                    && !contains_effect(&kw.value, |s| checker.semantic().has_builtin_binding(s));
+                let pure = !has_unpacking(call) && is_pure_drop_value(checker, &kw.value);
                 let fix = remove(checker, call, kw).map(|edit| {
                     if pure {
                         checker.version_gated_edit("scikit-learn", &[1, 9], edit)

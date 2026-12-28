@@ -387,18 +387,6 @@ fn is_problem_init(checker: &Checker<'_>, call: &ExprCall) -> bool {
     }
 }
 
-/// Returns `true` if `call` unambiguously targets a pymoo `Problem.__init__` rather than a
-/// multiple-inheritance `super().__init__` chain that may dispatch to a mixin first.
-pub(super) fn is_unambiguous_problem_init(checker: &Checker<'_>, call: &ExprCall) -> bool {
-    if is_super_init(checker, call) {
-        return enclosing_class(checker).is_some_and(|class| {
-            let bases = class.bases();
-            bases.len() == 1 && !bases[0].is_starred_expr()
-        });
-    }
-    true
-}
-
 /// Returns `true` if a call in the class, or the class statement itself, passes such a keyword.
 fn class_passes_keyword(class: &StmtClassDef, pred: impl Fn(&Keyword) -> bool) -> bool {
     class.keywords().iter().any(&pred)

@@ -3,7 +3,7 @@ use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{expected_to_raise, has_unpacking, instance, leaf, member, time_series};
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{AnyNodeRef, ExprCall};
+use ruff_python_ast::{AnyNodeRef, Expr, ExprCall};
 use ruff_text_size::{Ranged, TextRange};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -27,10 +27,10 @@ pub fn check<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
             for alias in &import.names {
                 if alias.name.as_str() == "BinaryClassificationRisk" && !expected_to_raise(checker)
                 {
-                    // Renaming an aliased import preserves the local binding (`as X`); unaliased
-                    // imports can leave dangling references (e.g. inside `pytest.warns`) or break
-                    // `__all__`, so keep unaliased imports unsafe.
-                    risk(checker, alias.name.range(), alias.asname.is_some());
+                    // `BinaryClassificationRisk` is a subclass of `BinaryRisk` in MAPIE 1.4, so
+                    // renaming an import (even aliased) can change `isinstance(..., Old)` checks
+                    // or `__all__`. Keep import renames unsafe.
+                    risk(checker, alias.name.range(), false);
                 }
             }
         }
@@ -41,8 +41,12 @@ pub fn check<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
                 && member(checker, expr) == Some("BinaryClassificationRisk")
                 && !expected_to_raise(checker)
             {
+                let is_direct_call = matches!(
+                    checker.semantic().current_expression_parent(),
+                    Some(Expr::Call(call)) if std::ptr::eq(call.func.as_ref(), expr)
+                );
                 let (range, promotable) = match expr.as_attribute_expr() {
-                    Some(a) => (a.attr.range(), a.ctx.is_load()),
+                    Some(a) => (a.attr.range(), a.ctx.is_load() && is_direct_call),
                     None => (expr.range(), false),
                 };
                 risk(checker, range, promotable);

@@ -42,69 +42,35 @@ df.assign(d=lambda d: d['a'] ** 2)
 df.assign(e=lambda d: k + d['a'])
 df.assign(f=lambda d: d['a'] + k)
 df.assign(g=lambda d: '%s' % d['a'])
+df.assign(h=lambda d: d['a'].max() - d['a'])
+df.assign(i=lambda d: 0.5 - d['a'].size)
 pd.read_json('x.json', typ='series')[lambda d: d['a'] > 0]
-unknown_frame.assign(h=lambda d: d['a'] * 2)
+unknown_frame.assign(j=lambda d: d['a'] * 2)
 ";
     let rule = "pandas/lambda-in-assign";
 
-    assert_eq!(
-        fix_applicabilities(rule, src, &Config::default()),
-        vec![Applicability::Unsafe; 8]
-    );
-    // 3.0.0 promotes plain `d['a'] * 2` on proven DataFrame; unary `-` needs 3.0.1, `**` needs
-    // 3.0.2; captured variables, `'%s' % ...`, `read_json(typ='series')`, and unverified frames
-    // stay Unsafe.
-    assert_eq!(
-        fix_applicabilities(
-            rule,
-            src,
-            &config_from_toml("[library-versions]\npandas = \">=3.0\"\n")
-        ),
-        vec![
-            Applicability::Safe,
-            Applicability::Unsafe,
-            Applicability::Unsafe,
-            Applicability::Unsafe,
-            Applicability::Unsafe,
-            Applicability::Unsafe,
-            Applicability::Unsafe,
-            Applicability::Unsafe,
-        ]
-    );
-    assert_eq!(
-        fix_applicabilities(
-            rule,
-            src,
-            &config_from_toml("[library-versions]\npandas = \">=3.0.1\"\n")
-        ),
-        vec![
-            Applicability::Safe,
-            Applicability::Safe,
-            Applicability::Unsafe,
-            Applicability::Unsafe,
-            Applicability::Unsafe,
-            Applicability::Unsafe,
-            Applicability::Unsafe,
-            Applicability::Unsafe,
-        ]
-    );
-    assert_eq!(
-        fix_applicabilities(
-            rule,
-            src,
-            &config_from_toml("[library-versions]\npandas = \">=3.0.2\"\n")
-        ),
-        vec![
-            Applicability::Safe,
-            Applicability::Safe,
-            Applicability::Safe,
-            Applicability::Unsafe,
-            Applicability::Unsafe,
-            Applicability::Unsafe,
-            Applicability::Unsafe,
-            Applicability::Unsafe,
-        ]
-    );
+    // Table of (optional config, expected Safe indices among the 10 expressions above):
+    // 0: `d['a'] * 2` (3.0), 1: `-d['a']` (3.0.1), 2: `d['a'] ** 2` (3.0.2);
+    // 3..10 stay Unsafe (captured vars, `'%s' % ...`, scalar-left `Expression._with_op`
+    // reductions, `read_json(typ='series')`, and unverified receivers).
+    for (spec, expected_safe) in [
+        (None, &[][..]),
+        (Some(">=3.0"), &[0][..]),
+        (Some(">=3.0.1"), &[0, 1][..]),
+        (Some(">=3.0.2"), &[0, 1, 2][..]),
+    ] {
+        let cfg = spec.map_or_else(Config::default, |s| {
+            config_from_toml(&format!("[library-versions]\npandas = \"{s}\"\n"))
+        });
+        let got = fix_applicabilities(rule, src, &cfg);
+        assert_eq!(got.len(), 10);
+        let safe_indices: Vec<usize> = got
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| (*a == Applicability::Safe).then_some(i))
+            .collect();
+        assert_eq!(safe_indices, expected_safe, "spec={spec:?}");
+    }
 }
 
 #[test]
@@ -553,8 +519,8 @@ HashingEncoder(max_sample=next(it))
         ]
     );
 
-    // `linearmodels`: unused `ordering` import promotes at 5.0; conditional prior import and
-    // `lsmr_options` stay Unsafe.
+    // `linearmodels`: unused non-exported `ordering` import promotes at 5.0; `__all__` export,
+    // submodule attribute read, conditional prior import, and `lsmr_options` never promote.
     let lm_src = "\
 from linearmodels.__future__ import ordering
 from linearmodels.iv.absorbing import AbsorbingLS
@@ -567,6 +533,31 @@ AbsorbingLS(y, x).fit(lsmr_options={'atol': 1e-6})
             &config_from_toml("[library-versions]\nlinearmodels = \">=5.0\"\n")
         ),
         vec![Applicability::Safe, Applicability::Unsafe]
+    );
+    let lm_submod = "\
+import linearmodels
+import linearmodels.__future__.ordering
+print(linearmodels.__future__.ordering)
+";
+    assert_eq!(
+        fix_applicabilities(
+            "linearmodels/deprecated-in-linearmodels",
+            lm_submod,
+            &config_from_toml("[library-versions]\nlinearmodels = \">=5.0\"\n")
+        ),
+        vec![Applicability::Unsafe]
+    );
+    let lm_all = "\
+from linearmodels.__future__ import ordering
+__all__ = ['ordering']
+";
+    assert_eq!(
+        fix_applicabilities(
+            "linearmodels/deprecated-in-linearmodels",
+            lm_all,
+            &config_from_toml("[library-versions]\nlinearmodels = \">=5.0\"\n")
+        ),
+        vec![Applicability::Unsafe]
     );
     let lm_cond = "\
 if enabled:
@@ -602,12 +593,13 @@ print(linearmodels.__version__)
         vec![Applicability::Safe]
     );
 
-    // `mapie/deprecated-in-mapie`: aliased import & proven receiver promote; unaliased, store
-    // target, and unknown receiver stay Unsafe.
+    // `mapie/deprecated-in-mapie`: direct constructor attribute calls & proven receiver promote;
+    // imports, `isinstance` class uses, store targets, and unknown receivers stay Unsafe.
     let mapie_dep = "\
 from mapie.risk_control import BinaryClassificationRisk as BCR
-from mapie.risk_control import BinaryClassificationRisk
 import mapie.risk_control as rc
+rc.BinaryClassificationRisk()
+isinstance(x, rc.BinaryClassificationRisk)
 rc.BinaryClassificationRisk = Fake
 from mapie.regression import CrossConformalRegressor
 est = CrossConformalRegressor()
@@ -621,6 +613,7 @@ unknown_m.predict(X, aggregate_predictions='mean')
             &config_from_toml("[library-versions]\nmapie = \">=1.4.1\"\n")
         ),
         vec![
+            Applicability::Unsafe,
             Applicability::Safe,
             Applicability::Unsafe,
             Applicability::Unsafe,
@@ -654,10 +647,11 @@ res.pop.get('feasible')
         ),
         vec![Applicability::Safe, Applicability::Safe]
     );
+    // `pymoo/n-constr-keyword` stays Unsafe even at 0.6.0 (`Problem(n_constr=...)` populates
+    // `self.data["n_constr"]` while `n_ieq_constr=` leaves `self.data` empty).
     let pymoo_constr = "\
 from pymoo.core.problem import Problem
 Problem(n_var=2, n_obj=1, n_constr=1)
-Problem(2, 1, 0, n_constr=1)
 ";
     assert_eq!(
         fix_applicabilities(
@@ -665,7 +659,7 @@ Problem(2, 1, 0, n_constr=1)
             pymoo_constr,
             &config_from_toml("[library-versions]\npymoo = \">=0.6.0\"\n")
         ),
-        vec![Applicability::Safe, Applicability::Unsafe]
+        vec![Applicability::Unsafe]
     );
 
     // `sklego`: `as_frame=` at 0.5.1 (only without positional collision); proven `coefs_` vs unverified.
@@ -959,6 +953,89 @@ fn cli_monorepo_project_boundaries_never_leak_parent_floors() {
             fs::read_to_string(path).expect("read subpackage"),
             sample,
             "{label} subpackage must not inherit parent pandas>=3.0 floor"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_python_version_override_and_symlink_target_boundaries() {
+    let bin = env!("CARGO_BIN_EXE_xpx");
+    let tmp = std::env::temp_dir().join(format!("xpx-lib-versions-py-sym-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("modern")).expect("create modern");
+    fs::create_dir_all(tmp.join("legacy")).expect("create legacy");
+
+    // 1. CLI `--python-version 3.11` overrides `[tool.xpx] python-version = "3.12"` so
+    // `numpy>=2; python_version >= '3.12'` does NOT activate.
+    fs::write(
+        tmp.join("pyproject.toml"),
+        r#"[project]
+name = "py-override"
+dependencies = [
+    "numpy>=1.26",
+    "numpy>=2 ; python_version >= '3.12'",
+]
+
+[tool.xpx]
+python-version = "3.12"
+"#,
+    )
+    .expect("write py-override pyproject");
+    let py_target = tmp.join("example.py");
+    let np_sample = "import numpy as np\nnp.trapz(y)\n";
+    fs::write(&py_target, np_sample).expect("write example.py");
+
+    let py311 = Command::new(bin)
+        .args([
+            "check",
+            "--python-version",
+            "3.11",
+            "--fix",
+            "--select",
+            "numpy/removed-in-numpy-2",
+        ])
+        .arg(&py_target)
+        .output()
+        .expect("run xpx with --python-version 3.11");
+    assert_eq!(py311.status.code(), Some(1));
+    assert_eq!(
+        fs::read_to_string(&py_target).expect("read after py311"),
+        np_sample,
+        "--python-version 3.11 must prevent python_version >= 3.12 numpy>=2 floor from activating"
+    );
+
+    // 2. Explicit symlink inside `modern/` pointing to `legacy/model.py` resolves `legacy/`'s
+    // `pandas>=1.5` boundary rather than `modern/`'s `pandas>=3.0`.
+    #[cfg(unix)]
+    {
+        fs::write(
+            tmp.join("modern/pyproject.toml"),
+            "[project]\nname = \"modern\"\ndependencies = [\"pandas>=3.0\"]\n",
+        )
+        .expect("write modern pyproject");
+        fs::write(
+            tmp.join("legacy/pyproject.toml"),
+            "[project]\nname = \"legacy\"\ndependencies = [\"pandas>=1.5\"]\n",
+        )
+        .expect("write legacy pyproject");
+        let pd_sample = "import pandas as pd\ndf = pd.DataFrame({'a': [1]})\nout = df.assign(b=lambda d: d['a'] * 2)\n";
+        let legacy_file = tmp.join("legacy/model.py");
+        fs::write(&legacy_file, pd_sample).expect("write legacy model.py");
+        let symlink_path = tmp.join("modern/linked.py");
+        std::os::unix::fs::symlink("../legacy/model.py", &symlink_path).expect("create symlink");
+
+        let sym_out = Command::new(bin)
+            .args(["check", "--fix", "--select", "pandas/lambda-in-assign"])
+            .arg(&symlink_path)
+            .output()
+            .expect("run xpx on symlink");
+        assert_eq!(sym_out.status.code(), Some(1));
+        assert_eq!(
+            fs::read_to_string(&legacy_file).expect("read legacy target"),
+            pd_sample,
+            "symlink target in legacy package must not be rewritten using modern/ pandas>=3.0"
         );
     }
 

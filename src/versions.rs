@@ -251,17 +251,51 @@ impl LibraryVersions {
 /// Guard against upstream `pep508_rs 0.9.2` marker algebra bugs before parsing a requirement:
 /// - `u64::MAX` segments inside a marker overflow/wrap `minor + 1` in `python_version_to_full_version`.
 /// - `~=` inside a marker strips trailing zeros (e.g. `~= '3.11.0'` becomes `~= '3.11'`).
+/// - Wildcard or non-final version literals in markers (e.g. `python_version != '3.11.0.*'` or
+///   `python_version >= '3.11.post1'`) are mis-normalized by `algebra.rs` into broader/true ranges.
 fn has_unsafe_marker_clause(raw: &str) -> bool {
     let Some((_, marker)) = raw.split_once(';') else {
         return false;
     };
-    marker.contains("~=") || contains_u64_max_component(marker)
+    marker.contains("~=")
+        || contains_u64_max_component(marker)
+        || marker_has_non_plain_version_literal(marker)
 }
 
 fn contains_u64_max_component(text: &str) -> bool {
     const U64_MAX_STR: &str = "18446744073709551615";
     text.split(|c: char| !c.is_ascii_digit())
         .any(|run| run.trim_start_matches('0') == U64_MAX_STR)
+}
+
+/// Returns `true` if any quoted literal in `marker` starts with an ASCII digit (a version value)
+/// and contains a character outside ASCII digits and `.` (such as `*`, `post`, `dev`, `rc`, `+`).
+fn marker_has_non_plain_version_literal(marker: &str) -> bool {
+    let bytes = marker.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let quote = bytes[i];
+        if quote == b'\'' || quote == b'"' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != quote {
+                end += 1;
+            }
+            if end < bytes.len()
+                && start < end
+                && bytes[start].is_ascii_digit()
+                && bytes[start..end]
+                    .iter()
+                    .any(|&b| !b.is_ascii_digit() && b != b'.')
+            {
+                return true;
+            }
+            i = end.saturating_add(1);
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 /// Guard against `u64::MAX` overflow inside `pep440_rs`'s `Ranges<Version>` conversion
@@ -527,21 +561,28 @@ dependencies = [
         assert_eq!(combined.floor_satisfies("pandas", &ver("3.0")), Some(true));
 
         // Upstream `pep508_rs 0.9.2` marker algebra guards:
-        // (1) `u64::MAX` inside a marker must not panic or wrap to `>=3.0`, and
-        // (2) `~=` inside a marker (`~= '3.11.0'`) must not broaden across 3.12.
+        // (1) `u64::MAX` inside a marker must not panic or wrap to `>=3.0`,
+        // (2) `~=` inside a marker (`~= '3.11.0'`) must not broaden across 3.12, and
+        // (3) 3-segment wildcards (`!= '3.11.0.*'`) and post-releases (`>= '3.11.post1'`) must
+        //     not simplify to `TRUE` or broaden to `>=3.11`.
         let marker_edge = r#"
 [project]
 name = "demo"
 requires-python = ">=3.11,<3.13"
 dependencies = [
+    "numpy>=1.26",
     "numpy>=2 ; python_version > '3.18446744073709551615'",
+    "numpy>=2 ; python_version != '3.11.0.*'",
+    "scipy>=1.15 ; python_version >= '3.11.post1'",
     "pandas>=2",
     "pandas>=3 ; python_version ~= '3.11.0'",
 ]
 "#;
         let guarded = LibraryVersions::from_pyproject_str(marker_edge, Path::new(""), None)
             .expect("dependencies present");
-        assert_eq!(guarded.floor_satisfies("numpy", &ver("2.0")), None);
+        assert_eq!(guarded.floor_satisfies("numpy", &ver("1.26")), Some(true));
+        assert_eq!(guarded.floor_satisfies("numpy", &ver("2.0")), Some(false));
+        assert_eq!(guarded.floor_satisfies("scipy", &ver("1.15")), None);
         assert_eq!(guarded.floor_satisfies("pandas", &ver("2.0")), Some(true));
         assert_eq!(guarded.floor_satisfies("pandas", &ver("3.0")), Some(false));
     }

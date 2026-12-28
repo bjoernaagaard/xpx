@@ -375,6 +375,10 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
         .clone()
         .or_else(|| config.python().map(Path::to_path_buf));
     let python_version = args.python_version.or_else(|| config.python_version());
+    let config = match args.python_version {
+        Some(version) => config.with_python_version(version),
+        None => config,
+    };
 
     Ok(ResolvedCheck {
         options: CheckOptions {

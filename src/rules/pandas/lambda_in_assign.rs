@@ -107,9 +107,15 @@ fn is_proven_pandas_dataframe<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool
             "DataFrame" | "merge" | "merge_asof" | "merge_ordered" | "pivot" | "pivot_table"
             | "crosstab" | "melt" | "read_parquet" | "read_feather" | "read_orc" | "read_xml"
             | "read_clipboard" => true,
-            "read_csv" | "read_table" | "read_fwf" | "read_stata" | "read_sql"
-            | "read_sql_query" | "read_sql_table" => {
+            "read_csv" | "read_table" | "read_fwf" | "read_stata" => {
                 !call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
+                    && call.arguments.find_keyword("chunksize").is_none()
+                    && call.arguments.find_keyword("iterator").is_none()
+            }
+            "read_sql" | "read_sql_query" | "read_sql_table" => {
+                !call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
+                    && !call.arguments.args.iter().any(Expr::is_starred_expr)
+                    && call.arguments.args.len() <= 5
                     && call.arguments.find_keyword("chunksize").is_none()
                     && call.arguments.find_keyword("iterator").is_none()
             }
@@ -125,12 +131,70 @@ fn is_proven_pandas_dataframe<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool
     direct(expr) || checker.all_assignments_match(expr, direct)
 }
 
+/// Returns `true` when `expr` is provably a `pandas.Series` (not a scalar reduction like
+/// `.max()`, `.size`, `.nunique()`, or `.iloc[0]`).
+///
+/// pandas' `Expression._with_op` calls `getattr(left, "__op__")(right)` directly without Python's
+/// reflected-operator fallback, so a scalar active operand silently yields `NotImplemented`.
+fn is_proven_series_expr(expr: &Expr, frame: &str) -> bool {
+    if let Some(label) = column_label(expr, frame) {
+        return matches!(label, Expr::StringLiteral(_));
+    }
+    match expr {
+        Expr::UnaryOp(unary) => is_proven_series_expr(&unary.operand, frame),
+        Expr::BinOp(binary) => {
+            is_proven_series_expr(&binary.left, frame)
+                || (!mentions_name(&binary.left, frame)
+                    && is_proven_series_expr(&binary.right, frame))
+        }
+        Expr::Compare(compare) => compare.as_single().is_some_and(|(left, _, right)| {
+            is_proven_series_expr(left, frame)
+                || (!mentions_name(left, frame) && is_proven_series_expr(right, frame))
+        }),
+        Expr::Call(call) => {
+            matches!(
+                call.func.as_ref(),
+                Expr::Attribute(attr)
+                    if is_proven_series_expr(&attr.value, frame)
+                        && matches!(
+                            attr.attr.as_str(),
+                            "abs"
+                                | "astype"
+                                | "bfill"
+                                | "clip"
+                                | "cummax"
+                                | "cummin"
+                                | "cumprod"
+                                | "cumsum"
+                                | "diff"
+                                | "ffill"
+                                | "fillna"
+                                | "isna"
+                                | "isnull"
+                                | "mask"
+                                | "notna"
+                                | "notnull"
+                                | "pct_change"
+                                | "rank"
+                                | "round"
+                                | "shift"
+                                | "where"
+                        )
+            )
+        }
+        _ => false,
+    }
+}
+
 /// Returns the minimum pandas release required to safely promote a `pd.col` rewrite, or `None`
-/// if eager evaluation, dynamic column labels, or an unsupported left operand makes it unsafe.
+/// if eager evaluation, dynamic column labels, a scalar active operand, or an unsupported left
+/// operand makes it unsafe.
 ///
 /// `pd.col` added unary `+`/`-` in pandas 3.0.1 and `**`/`@` in pandas 3.0.2; a non-literal
 /// external operand can change eager-vs-lazy evaluation order (e.g. walrus `k := 2`) or raise
-/// `TypeError` (`series + pd.col("a")`), and `"%s" % pd.col("a")` eagerly formats the `Expression`.
+/// `TypeError` (`series + pd.col("a")`), `"%s" % pd.col("a")` eagerly formats the `Expression`,
+/// and scalar reductions like `d["t"].max() - d["t"]` or `0.5 - d["a"].size` produce
+/// `NotImplemented` under `Expression._with_op`.
 fn safe_pd_col_floor(expr: &Expr, frame: &str) -> Option<&'static [u64]> {
     if let Some(label) = column_label(expr, frame) {
         return matches!(label, Expr::StringLiteral(_)).then_some(&[3, 0]);
@@ -161,8 +225,13 @@ fn safe_pd_col_floor(expr: &Expr, frame: &str) -> Option<&'static [u64]> {
             Some(merge(inner, op_floor))
         }
         Expr::BinOp(binary) => {
-            if !mentions_name(&binary.left, frame) {
-                if !is_scalar_literal(&binary.left) {
+            if mentions_name(&binary.left, frame) {
+                if !is_proven_series_expr(&binary.left, frame) {
+                    return None;
+                }
+            } else {
+                if !is_scalar_literal(&binary.left) || !is_proven_series_expr(&binary.right, frame)
+                {
                     return None;
                 }
                 // `str.__mod__` / `bytes.__mod__` eagerly format the `pd.col` `Expression` object
@@ -186,7 +255,11 @@ fn safe_pd_col_floor(expr: &Expr, frame: &str) -> Option<&'static [u64]> {
         }
         Expr::Compare(compare) => {
             let (left, _, right) = compare.as_single()?;
-            if !mentions_name(left, frame) && !is_scalar_literal(left) {
+            if mentions_name(left, frame) {
+                if !is_proven_series_expr(left, frame) {
+                    return None;
+                }
+            } else if !is_scalar_literal(left) || !is_proven_series_expr(right, frame) {
                 return None;
             }
             Some(merge(
