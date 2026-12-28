@@ -31,13 +31,16 @@ mod prefit_before_cross_validation;
 mod random_state_without_shuffle;
 mod refit_per_n_estimators;
 mod removed_in_sklearn;
+mod removed_metric_api;
 
 use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::token::parenthesized_range;
 use ruff_python_ast::{
     ExceptHandler, Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt, helpers::any_over_expr,
 };
 use ruff_python_semantic::Imported;
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextRange};
+use std::fmt::Write;
 
 use crate::checker::Checker;
 use crate::edits::{ensure_import, remove_keyword_argument};
@@ -77,6 +80,7 @@ pub const RULES: &[&RuleMeta] = &[
     &random_state_without_shuffle::RULE,
     &refit_per_n_estimators::RULE,
     &removed_in_sklearn::RULE,
+    &removed_metric_api::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -89,6 +93,11 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     ),
 ];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
+    (
+        "sklearn/removed-metric-api",
+        FixSafety::Mixed,
+        "response_method and the ROC display keywords require scikit-learn 1.4 or 1.7. Only version-independent default removals are safe.",
+    ),
     (
         "sklearn/removed-in-sklearn",
         FixSafety::Mixed,
@@ -147,6 +156,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         if checker.is_rule_enabled(&deprecated_in_sklearn::RULE) {
             deprecated_in_sklearn::check_import(checker, import);
         }
+        if checker.is_rule_enabled(&removed_metric_api::RULE) {
+            removed_metric_api::check_import(checker, import);
+        }
         if checker.is_rule_enabled(&deprecated_metric_api::RULE) {
             deprecated_metric_api::check_import(checker, import);
         }
@@ -155,6 +167,12 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if checker.is_rule_enabled(&removed_metric_api::RULE)
+        && matches!(expr, Expr::Call(_) | Expr::Attribute(_))
+    {
+        removed_metric_api::check(checker, expr);
+    }
+
     if let Expr::Dict(dict) = expr
         && checker.is_rule_enabled(&removed_in_sklearn::RULE)
     {
@@ -626,4 +644,76 @@ fn no_penalty(checker: &Checker<'_>, kw: &Keyword) -> Option<Fix> {
         Edit::range_replacement("C=np.inf".into(), kw.range()),
         ensure_import(checker, "numpy", Some("np")),
     ))
+}
+
+fn rename(call: &ExprCall, kw: &Keyword, name: &str) -> Option<Fix> {
+    if call.arguments.find_keyword(name).is_some() {
+        return None;
+    }
+    Some(Fix::unsafe_edit(Edit::range_replacement(
+        name.into(),
+        kw.arg.as_ref()?.range(),
+    )))
+}
+
+fn plot_arg(kw: &Keyword) -> bool {
+    !matches!(
+        kw.arg.as_deref(),
+        None | Some(
+            "estimator"
+                | "X"
+                | "y"
+                | "y_true"
+                | "y_score"
+                | "y_pred"
+                | "sample_weight"
+                | "drop_intermediate"
+                | "response_method"
+                | "pos_label"
+                | "name"
+                | "ax"
+                | "curve_kwargs"
+                | "plot_chance_level"
+                | "chance_level_kw"
+                | "despine"
+        )
+    )
+}
+
+fn curve_kwargs(
+    checker: &Checker<'_>,
+    call: &ExprCall,
+    plot_arg: fn(&Keyword) -> bool,
+) -> Option<Fix> {
+    let args = &call.arguments;
+    if has_unpacking(call)
+        || args.find_keyword("curve_kwargs").is_some()
+        || has_trivia(checker, call)
+    {
+        return None;
+    }
+    let first = args.keywords.iter().find(|kw| plot_arg(kw))?;
+    let last = args.keywords.last()?;
+    if args.args.iter().any(|arg| arg.start() > first.start()) {
+        return None;
+    }
+    let mut kept = String::new();
+    let mut moved = String::new();
+    for kw in args.keywords.iter().filter(|k| k.start() >= first.start()) {
+        if plot_arg(kw) {
+            if !moved.is_empty() {
+                moved.push_str(", ");
+            }
+            let range = parenthesized_range((&kw.value).into(), kw.into(), checker.tokens())
+                .unwrap_or_else(|| kw.value.range());
+            write!(moved, "\"{}\": {}", kw.arg.as_ref()?, checker.slice(range)).ok()?;
+        } else {
+            write!(kept, "{}, ", checker.slice(kw)).ok()?;
+        }
+    }
+    write!(kept, "curve_kwargs={{{moved}}}").ok()?;
+    Some(Fix::unsafe_edit(Edit::range_replacement(
+        kept,
+        TextRange::new(first.start(), last.end()),
+    )))
 }

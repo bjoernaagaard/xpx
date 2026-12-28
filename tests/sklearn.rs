@@ -1428,3 +1428,64 @@ SGDRegressor(n_iter=5, max_iter=10)
 "
     ));
 }
+
+#[test]
+fn removed_metrics_use_root_losses_and_response_methods() {
+    let source = "
+from sklearn.metrics import mean_squared_error, make_scorer
+import sklearn.metrics as m
+rmse = mean_squared_error(y_test, y_pred, squared=False)
+scorer = make_scorer(roc_auc_score, needs_proba=True)
+m.log_loss(y, p, eps='auto')
+m.make_scorer(f, needs_threshold=False)
+m.make_scorer(f, needs_threshold=True)
+m.plot_det_curve
+m.jaccard_similarity_score
+";
+    let out = fixed("removed-metric-api", source);
+    assert!(out.contains(", root_mean_squared_error"));
+    assert!(out.contains("rmse = root_mean_squared_error(y_test, y_pred)"));
+    assert!(out.contains(r#"make_scorer(roc_auc_score, response_method="predict_proba")"#));
+    assert!(out.contains("m.log_loss(y, p)\nm.make_scorer(f)\n"));
+    assert!(out.contains(r#"response_method=("decision_function", "predict_proba")"#));
+    assert!(out.contains("m.DetCurveDisplay.from_estimator"));
+    assert_eq!(
+        marked("removed-metric-api", &out),
+        ["m.jaccard_similarity_score"]
+    );
+}
+
+#[test]
+fn removed_metrics_with_conflicts_or_dynamic_values() {
+    let source = "
+from sklearn.metrics import RocCurveDisplay as D
+import sklearn.metrics as m
+m.mean_squared_error(y, p, squared=flag)
+m.mean_squared_error(y, p, squared=False, **opts)
+m.make_scorer(f, needs_proba=flag)
+m.make_scorer(f, needs_threshold=True, response_method=mode)
+D(name='a', estimator_name='b')
+D.from_predictions(y, y_pred=p, y_score=q)
+D.from_estimator(model, X, y, color=c, **opts)
+def other(m):
+    m.log_loss(y, p, eps=0)
+";
+    assert_eq!(marked("removed-metric-api", source).len(), 7);
+    assert_eq!(fixed("removed-metric-api", source), source);
+}
+
+#[test]
+fn removed_roc_display_handles_extra_keywords() {
+    let source = "
+from sklearn.metrics import RocCurveDisplay as D
+D(estimator_name=n, **opts)
+D.from_predictions(y, y_pred=p, **opts)
+D.from_cv_results(cv_results=res, color=c, ax=ax, lw=2)
+D.from_estimator(model, X, y, color=c, chance_level_kwargs=opts)
+";
+    let out = fixed("removed-metric-api", source);
+    assert!(out.contains("D(name=n, **opts)"));
+    assert!(out.contains("D.from_predictions(y, y_score=p, **opts)"));
+    assert!(out.contains(r#"cv_results=res, ax=ax, curve_kwargs={"color": c, "lw": 2}"#));
+    assert!(out.contains(r#"chance_level_kwargs=opts, curve_kwargs={"color": c}"#));
+}
