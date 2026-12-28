@@ -1,5 +1,6 @@
 mod bracket_doubling_loop;
 mod callable_metric;
+mod cdf_complement;
 mod default_that_warns;
 mod dense_constraint_rows;
 mod deprecated_argument;
@@ -42,7 +43,7 @@ mod ttest_constant_sample;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
-use ruff_python_ast::{ExceptHandler, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{ExceptHandler, Expr, ExprAttribute, ExprBinOp, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 use ruff_text_size::{Ranged, TextSize};
 
@@ -53,6 +54,7 @@ use crate::registry::{FixSafety, RuleMeta};
 pub const RULES: &[&RuleMeta] = &[
     &bracket_doubling_loop::RULE,
     &callable_metric::RULE,
+    &cdf_complement::RULE,
     &default_that_warns::RULE,
     &dense_constraint_rows::RULE,
     &deprecated_argument::RULE,
@@ -157,6 +159,12 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         && checker.is_rule_enabled(&normal_consistent_mad::RULE)
     {
         normal_consistent_mad::check(checker, bin);
+    }
+    if let Expr::BinOp(bin) = expr
+        && bin.op == ruff_python_ast::Operator::Sub
+        && checker.is_rule_enabled(&cdf_complement::RULE)
+    {
+        cdf_complement::check(checker, bin);
     }
     if let Expr::BinOp(bin) = expr
         && bin.op == ruff_python_ast::Operator::Div
@@ -721,6 +729,18 @@ fn call_edit(
         replacement.insert(0, ' ');
     }
     Edit::range_replacement(replacement, range)
+}
+
+// A call that replaces an operand does not need the parentheses that grouped the operand.
+fn operand_range(checker: &Checker<'_>, bin: &ExprBinOp) -> ruff_text_size::TextRange {
+    if let Some(Expr::BinOp(parent)) = checker.semantic().current_expression_parent()
+        && let Some(group) =
+            ruff_python_ast::token::parenthesized_range(bin.into(), parent.into(), checker.tokens())
+        && !has_comment(checker, group)
+    {
+        return group;
+    }
+    bin.range()
 }
 
 fn replace_expression(

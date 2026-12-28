@@ -2297,3 +2297,52 @@ fn callable_metrics_become_names_and_keep_their_parameters() {
     assert_eq!(hits.len(), 1);
     assert!(hits[0].fix.is_none());
 }
+
+#[test]
+fn cdf_complements_use_separate_measured_lists() {
+    let imports = "from scipy import stats\nfrom scipy.stats import norm";
+    for (before, after) in [
+        (
+            "pvalue = 2 * (1 - stats.norm.cdf(np.abs(z)))",
+            "pvalue = 2 * stats.norm.sf(np.abs(z))",
+        ),
+        ("p = 1.0 - norm.cdf(z, loc=1)", "p = norm.sf(z, loc=1)"),
+        ("p = 1. - stats.t(5).cdf(z)", "p = stats.t(5).sf(z)"),
+        (
+            "p = 1 - stats.beta.cdf(z, 2, 3)",
+            "p = stats.beta.sf(z, 2, 3)",
+        ),
+        (
+            "p = 1 - stats.poisson.sf(k, 3)",
+            "p = stats.poisson.cdf(k, 3)",
+        ),
+        (
+            "p = (1 - stats.lognorm(s).sf(z)) ** 2",
+            "p = stats.lognorm(s).cdf(z) ** 2",
+        ),
+        (
+            "p = a if b else(1 - norm.sf(z))",
+            "p = a if b else(norm.cdf(z))",
+        ),
+        ("p = a and(1 - norm.sf(z)) * 2", "p = a and norm.cdf(z) * 2"),
+        ("p = 1 - norm.cdf(\n    z\n)", "p = (norm.sf(\n    z\n))"),
+    ] {
+        scipy_rewrite("cdf-complement", imports, before, after);
+    }
+    for clean in [
+        "2 - norm.cdf(z)",
+        "norm.cdf(z) - 1",
+        "1 - stats.lognorm.cdf(z, 1)",
+        "1 - stats.f.cdf(z, 3, 4)",
+        "1 - stats.poisson.cdf(k, 3)",
+        "1 - stats.beta.sf(z, 2, 3)",
+        "1 - stats.pareto.sf(z, 2)",
+        "1 - stats.binom.cdf(3, 10, 0.2)",
+        "1 - model.cdf(z)",
+        "1 - norm.cdf(\n    z  # score\n)",
+        "def f(norm):\n    return 1 - norm.cdf(z)",
+    ] {
+        let source = format!("{imports}\n{clean}\n");
+        assert!(scipy_rule("cdf-complement", &source).is_empty(), "{clean}");
+    }
+}

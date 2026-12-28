@@ -56,13 +56,7 @@ pub fn check(checker: &mut Checker<'_>, bin: &ExprBinOp) {
         checker.slice(&call.arguments).to_owned()
     };
     let fix = super::existing_replacement(checker, call, "scipy.special", target).map(|func| {
-        let mut range = bin.range();
-        if let Some(Expr::BinOp(parent)) = checker.semantic().current_expression_parent()
-            && let Some(group) = parenthesized_range(bin.into(), parent.into(), checker.tokens())
-            && !super::has_comment(checker, group)
-        {
-            range = group;
-        }
+        let range = super::operand_range(checker, bin);
         Fix::unsafe_edit(super::call_edit(checker, range, format!("{func}{args}")))
     });
     let op = bin.op.as_str();
