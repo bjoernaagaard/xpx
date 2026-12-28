@@ -1,6 +1,7 @@
 pub mod monotonic_cst_multi_samples_leaf;
 pub mod oob_without_bootstrap;
 pub mod quantile_out_of_range;
+pub mod unseeded_quantile_forest;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::token::TokenKind;
@@ -14,6 +15,7 @@ pub const RULES: &[&RuleMeta] = &[
     &monotonic_cst_multi_samples_leaf::RULE,
     &oob_without_bootstrap::RULE,
     &quantile_out_of_range::RULE,
+    &unseeded_quantile_forest::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -40,6 +42,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         monotonic_cst_multi_samples_leaf::check(checker, call);
         oob_without_bootstrap::check(checker, call, ctor);
         quantile_out_of_range::check_ctor(checker, call);
+        unseeded_quantile_forest::check(checker, call, ctor);
     }
 }
 

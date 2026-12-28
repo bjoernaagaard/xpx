@@ -115,3 +115,48 @@ ok5 = reg.predict(X, quantiles=[0, 1])
     assert!(fixed.contains("e = reg.score(X, y, quantiles=0.015)"));
     assert_eq!(check("quantile-out-of-range", &fixed).len(), 2);
 }
+
+#[test]
+fn unseeded_quantile_forest_fixes_calls_and_respects_test_path_ignores() {
+    let source = r"import quantile_forest
+from quantile_forest import ExtraTreesQuantileRegressor, RandomForestQuantileRegressor
+
+a = RandomForestQuantileRegressor(n_estimators=200)
+b = quantile_forest.ExtraTreesQuantileRegressor()
+c = RandomForestQuantileRegressor(n_estimators=50,)
+
+# Negative cases
+ok1 = RandomForestQuantileRegressor(random_state=0)
+ok2 = RandomForestQuantileRegressor(*args)
+ok3 = ExtraTreesQuantileRegressor(**kwargs)
+";
+    let diags = check("unseeded-quantile-forest", source);
+    assert_eq!(diags.len(), 3);
+    assert!(
+        diags[0]
+            .message
+            .starts_with("RandomForestQuantileRegressor ")
+    );
+    assert!(diags[1].message.starts_with("ExtraTreesQuantileRegressor "));
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 3);
+    assert!(fixed.contains("a = RandomForestQuantileRegressor(n_estimators=200, random_state=0)"));
+    assert!(fixed.contains("b = quantile_forest.ExtraTreesQuantileRegressor(random_state=0)"));
+    assert!(fixed.contains("c = RandomForestQuantileRegressor(n_estimators=50, random_state=0)"));
+    assert!(check("unseeded-quantile-forest", &fixed).is_empty());
+
+    // Ignored test paths
+    for ignored in [
+        "tests/test_models.py",
+        "pkg/tests/helpers.py",
+        "test_forest.py",
+        "forest_test.py",
+        "conftest.py",
+    ] {
+        assert!(
+            check_at("unseeded-quantile-forest", source, ignored).is_empty(),
+            "expected {ignored} to be ignored"
+        );
+    }
+}
