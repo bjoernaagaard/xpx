@@ -3230,3 +3230,72 @@ fn index_plus_offset() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn index_time_mask() {
+    let rule = "index-time-mask";
+    let time = "from datetime import time\nimport datetime as dt\n";
+    for (before, after) in [
+        (
+            "noon = ts[ts.index.time == time(12)]",
+            "noon = ts.at_time(time(12))",
+        ),
+        (
+            "(a + b).loc[(a + b).index.time == dt.time(12, 30)].sum()",
+            "(a + b).at_time(dt.time(12, 30)).sum()",
+        ),
+        (
+            "ts.loc[ts.index.time == datetime(2024, 1, 1, 12).time()]",
+            "ts.at_time(datetime(2024, 1, 1, 12).time())",
+        ),
+        (
+            "ts[ts.index.time == start.time()]",
+            "ts.at_time(start.time())",
+        ),
+    ] {
+        assert_fix_safety(
+            rule,
+            &format!("{time}{before}"),
+            &format!("{time}{after}"),
+            true,
+        );
+    }
+    for (before, after) in [
+        (
+            "working = ts[(ts.index.hour >= 8) & (ts.index.hour < 16)]",
+            r#"working = ts.between_time("8:00", "16:00", inclusive="left")"#,
+        ),
+        (
+            "ts.loc[(ts.index.hour >= 0) & (ts.index.hour < 23)]",
+            r#"ts.between_time("0:00", "23:00", inclusive="left")"#,
+        ),
+    ] {
+        assert_fix_safety(rule, before, after, false);
+    }
+    for line in [
+        // A time with a zone never equals `index.time`.
+        "from datetime import time\nts[ts.index.time == time(12, tzinfo=zone)]",
+        "from datetime import time\nts[ts.index.time == time(12, 0, 0, 0, zone)]",
+        "from datetime import time\nload()[load().index.time == time(12)]",
+        "from datetime import time\nts[ts.index.time == time(  # noon\n    12)]",
+        // The masks select nothing.
+        "ts[(ts.index.hour >= 22) & (ts.index.hour < 6)]",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"ts[ts.index.time == "12:00"]"#,
+        "import time\nts[ts.index.time == time.time()]",
+        "from datetime import time\nts[ts.index.time == time(12)] = 0",
+        "from datetime import time\nts[ts.index.time >= time(12)]",
+        "from datetime import time\nts[other.index.time == time(12)]",
+        "ts[(ts.index.hour >= 8) & (ts.index.hour < 24)]",
+        "ts[(ts.index.hour >= start) & (ts.index.hour < end)]",
+        "ts[(ts.index.hour > 8) & (ts.index.hour < 16)]",
+        "ts[(ts.index.hour >= 8) | (ts.index.hour < 16)]",
+        "ts[(ts.index.hour >= 8) & (ts.index.hour < 16)] = 0",
+        "ts[(ts.index.hour >= 8) & (ts.index.hour < 0)]",
+    ] {
+        assert_clean(rule, line);
+    }
+}

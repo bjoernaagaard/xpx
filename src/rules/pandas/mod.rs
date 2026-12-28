@@ -55,6 +55,7 @@ pub mod groupby_then_reset_index;
 pub mod in_column;
 pub mod index_loop;
 pub mod index_plus_offset;
+pub mod index_time_mask;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
@@ -66,7 +67,7 @@ use ruff_python_ast::traversal::{self, EnclosingSuite};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
     AnyNodeRef, ArgOrKeyword, Arguments, CmpOp, Comprehension, Expr, ExprAttribute, ExprCall,
-    ExprLambda, ExprList, Int, ModModule, Number, Operator, Stmt, StmtFor, UnaryOp,
+    ExprLambda, ExprList, ExprSubscript, Int, ModModule, Number, Operator, Stmt, StmtFor, UnaryOp,
 };
 use ruff_python_semantic::analyze::typing;
 use ruff_python_semantic::{Binding, BindingKind, NodeId, ResolvedReferenceId};
@@ -135,6 +136,7 @@ pub const RULES: &[&RuleMeta] = &[
     &in_column::RULE,
     &index_loop::RULE,
     &index_plus_offset::RULE,
+    &index_time_mask::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -198,7 +200,10 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             datetime_unit_check::check(checker, expr);
             in_column::check(checker, compare);
         }
-        Expr::Subscript(subscript) => date_range_slice::check(checker, subscript),
+        Expr::Subscript(subscript) => {
+            date_range_slice::check(checker, subscript);
+            index_time_mask::check(checker, subscript);
+        }
         Expr::If(conditional) => empty_guard::check(checker, conditional),
         Expr::ListComp(comprehension) => {
             let comprehension = Loop::Comprehension(expr, &comprehension.generators);
@@ -671,6 +676,49 @@ pub fn single_index(expr: &Expr) -> Option<(&Expr, &Expr)> {
         Expr::Tuple(tuple) if !tuple.parenthesized
     );
     (!has_many).then_some((subscript.value.as_ref(), subscript.slice.as_ref()))
+}
+
+/// `frame[mask]` or `frame.loc[mask]`.
+#[derive(Clone, Copy)]
+pub struct RowSelection<'a> {
+    pub frame: &'a Expr,
+    pub mask: &'a Expr,
+    /// The node around `frame`.
+    parent: AnyNodeRef<'a>,
+}
+
+impl<'a> RowSelection<'a> {
+    pub fn from_subscript(subscript: &'a ExprSubscript) -> Option<Self> {
+        let mask = subscript.slice.as_ref();
+        if !is_mask(mask) {
+            return None;
+        }
+        let (frame, parent) = match subscript.value.as_ref() {
+            Expr::Attribute(attr) if attr.attr.as_str() == "loc" => {
+                (attr.value.as_ref(), attr.into())
+            }
+            frame => (frame, subscript.into()),
+        };
+        Some(Self {
+            frame,
+            mask,
+            parent,
+        })
+    }
+
+    /// `year` in `frame.index.year`.
+    pub fn index_part(self, expr: &'a Expr) -> Option<&'a str> {
+        let part = expr.as_attribute_expr()?;
+        let index = part.value.as_attribute_expr()?;
+        (index.attr.as_str() == "index"
+            && ComparableExpr::from(&index.value) == ComparableExpr::from(self.frame))
+        .then_some(part.attr.as_str())
+    }
+
+    /// Source of the frame, including its parentheses.
+    pub fn frame_source(self, checker: &Checker<'a>) -> &'a str {
+        checker.slice(range_in_parent(checker, self.frame, self.parent))
+    }
 }
 
 /// Returns `true` if `function` is the function `name` of pandas.
