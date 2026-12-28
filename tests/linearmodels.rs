@@ -995,6 +995,97 @@ model = PanelOLS.from_formula(formula=\"y ~ EntityEffects + TimeEffects\", data=
 }
 
 #[test]
+fn statsmodels_covariances_are_translated() {
+    let rule = "unknown-cov-type";
+    assert_fixed(
+        rule,
+        "\
+from linearmodels import IV2SLS, IVLIML, OLS
+iv = IV2SLS(y, exog, endog, instruments).fit(cov_type=\"nonrobust\")
+one = OLS(y, X).fit(cov_type='hc1')
+two = IVLIML(a, b, c, d).fit(cov_type=(\"HC1\"))
+three = OLS(y, X).fit(debiased=True, cov_type=\"HC1\")
+four = OLS(y, X).fit(cov_type=\"HC0\")
+",
+        "\
+from linearmodels import IV2SLS, IVLIML, OLS
+iv = IV2SLS(y, exog, endog, instruments).fit(cov_type=\"unadjusted\", debiased=True)
+one = OLS(y, X).fit(cov_type=\"robust\", debiased=True)
+two = IVLIML(a, b, c, d).fit(cov_type=\"robust\", debiased=True)
+three = OLS(y, X).fit(debiased=True, cov_type=\"HC1\")
+four = OLS(y, X).fit(cov_type=\"robust\")
+",
+    );
+}
+
+#[test]
+fn covariances_are_checked_for_each_model() {
+    let rule = "unknown-cov-type";
+    for (model, bad, good, text) in [
+        (
+            "PanelOLS",
+            "HC1",
+            "Driscoll-Kraay",
+            "PanelOLS, PooledOLS, RandomEffects and FirstDifferenceOLS take",
+        ),
+        ("BetweenOLS", "kernel", "conventional", "BetweenOLS takes"),
+        ("FamaMacBeth", "clustered", "kernel", "FamaMacBeth takes"),
+        (
+            "AbsorbingLS",
+            "HAC",
+            "one-way",
+            "OLS, IV2SLS, IVLIML and AbsorbingLS take",
+        ),
+        (
+            "OLS",
+            "cluster",
+            "KernelCovariance",
+            "\"cluster\" is \"clustered\" with clusters=",
+        ),
+        (
+            "IVGMMCUE",
+            "HC0",
+            "homoskedastic",
+            "IVGMM, IVGMMCUE and IVJIVE take",
+        ),
+        ("IV3SLS", "HC0", "hac", "SUR and IV3SLS take"),
+        ("IVSystemGMM", "clustered", "HAC", "IVSystemGMM takes"),
+        (
+            "LinearFactorModelGMM",
+            "unadjusted",
+            "robust",
+            "The linearmodels factor models take",
+        ),
+    ] {
+        let source = |name| {
+            format!(
+                "from linearmodels import {model}\nm = {model}(a, b)\nm.fit(cov_type=\"{name}\")\n"
+            )
+        };
+        assert_unfixed(rule, &source(bad), text);
+        let message = format!("so cov_type=\"{bad}\" raises an error at fit.");
+        assert_unfixed(rule, &source(bad), &message);
+        assert_silent(rule, &source(good));
+    }
+    let import = "from linearmodels import OLS";
+    // The options can hold `debiased` too.
+    assert_unfixed(
+        rule,
+        &format!("{import}\nOLS(y, X).fit(cov_type=\"HC1\", **options)\n"),
+        "\"HC1\" is \"robust\" with debiased=True",
+    );
+    for silent in [
+        "OLS(y, X).fit(cov_type=name)",
+        "OLS(y, X).fit()",
+        "sm.OLS(y, X).fit(cov_type=\"HC1\")",
+        "with pytest.raises(ValueError):\n    OLS(y, X).fit(cov_type=\"HC1\")",
+        "try:\n    OLS(y, X).fit(cov_type=\"HC1\")\nexcept ValueError:\n    pass",
+    ] {
+        assert_silent(rule, &format!("{import}\n{silent}\n"));
+    }
+}
+
+#[test]
 fn audit3_linearmodels_regressions() {
     // P0: adjacent operators in formula must not panic.
     let adjacent = "from linearmodels.panel import FirstDifferenceOLS\nFirstDifferenceOLS.from_formula(\"y ~ 1 + + 1\", data)\n";

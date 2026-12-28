@@ -5,7 +5,9 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::{append_keyword, is_option, keyword_value};
-use crate::rules::linearmodels::{expected_to_raise, first_keyword, has_unpacking, is_model};
+use crate::rules::linearmodels::{
+    FACTOR_MODELS, expected_to_raise, first_keyword, has_unpacking, is_model,
+};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "linearmodels/cov-option-without-cov-type",
@@ -32,11 +34,6 @@ const MODELS: &[&str] = &[
     "SUR",
     "IV3SLS",
     "IVSystemGMM",
-];
-const FACTOR_MODELS: &[&str] = &[
-    "TradedFactorModel",
-    "LinearFactorModel",
-    "LinearFactorModelGMM",
 ];
 
 /// A covariance that has options of its own, and what to say when a call gives them without it.

@@ -19,6 +19,7 @@ pub mod removed_in_linearmodels;
 pub mod statsmodels_result_name;
 pub mod time_before_entity_index;
 pub mod too_many_effects;
+pub mod unknown_cov_type;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -50,6 +51,7 @@ pub const RULES: &[&RuleMeta] = &[
     &statsmodels_result_name::RULE,
     &time_before_entity_index::RULE,
     &too_many_effects::RULE,
+    &unknown_cov_type::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -106,6 +108,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             cov_option_without_cov_type::check(checker, call, model);
             deprecated_in_linearmodels::check_fit(checker, call, model);
             panel_default_covariance::check(checker, call, model);
+            unknown_cov_type::check(checker, call, model);
         }
     }
 }
@@ -143,6 +146,13 @@ const ALL_MODELS: &[&str] = &[
     "SUR",
     "IV3SLS",
     "IVSystemGMM",
+    "TradedFactorModel",
+    "LinearFactorModel",
+    "LinearFactorModelGMM",
+];
+
+/// The asset pricing models.
+const FACTOR_MODELS: &[&str] = &[
     "TradedFactorModel",
     "LinearFactorModel",
     "LinearFactorModelGMM",
