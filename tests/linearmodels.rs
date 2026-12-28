@@ -601,3 +601,33 @@ fn missing_exog_becomes_a_column_of_ones() {
         );
     }
 }
+
+#[test]
+fn kernels_get_a_bandwidth() {
+    let rule = "kernel-default-bandwidth";
+    assert_fixed(
+        rule,
+        "\
+from linearmodels import IVGMM
+result = IVGMM(y, exog, endog, instruments, weight_type=\"kernel\").fit()
+result = IVGMM(y, exog, endog, instruments).fit(cov_type=\"kernel\")
+",
+        "\
+from linearmodels import IVGMM
+result = IVGMM(y, exog, endog, instruments, weight_type=\"kernel\", optimal_bw=True).fit()
+result = IVGMM(y, exog, endog, instruments).fit(cov_type=\"kernel\", optimal_bw=True)
+",
+    );
+    for silent in [
+        "IVGMM(a, b, c, d, weight_type=\"kernel\", bandwidth=4)",
+        "IVGMM(a, b, c, d, weight_type=\"kernel\", **options)",
+        "IVGMM(a, b, c, d, weight_type=\"robust\")",
+        "IVSystemGMM(equations).fit(cov_type=\"kernel\")",
+        "IV2SLS(a, b, c, d).fit(cov_type=\"kernel\")",
+    ] {
+        assert_silent(
+            rule,
+            &format!("from linearmodels import IV2SLS, IVGMM, IVSystemGMM\n{silent}\n"),
+        );
+    }
+}

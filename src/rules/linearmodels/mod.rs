@@ -11,6 +11,7 @@ pub mod invalid_compare_precision;
 pub mod iv_arguments_swapped;
 pub mod iv_missing_arguments;
 pub mod iv_without_exog;
+pub mod kernel_default_bandwidth;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -34,6 +35,7 @@ pub const RULES: &[&RuleMeta] = &[
     &iv_arguments_swapped::RULE,
     &iv_missing_arguments::RULE,
     &iv_without_exog::RULE,
+    &kernel_default_bandwidth::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -57,6 +59,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let Some(callee) = callee(checker, call) else {
         return;
     };
+    kernel_default_bandwidth::check(checker, call, callee);
     match callee {
         Callee::Function(name) => {
             absorb_not_categorical::check(checker, call, name);
