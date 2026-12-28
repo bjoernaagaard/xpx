@@ -18,6 +18,7 @@ mod log_of_scipy_det;
 mod log_of_special;
 mod minimize_unknown_option;
 mod minimize_unused_argument;
+mod normal_consistent_mad;
 mod numpy_reexports;
 mod private_modules;
 mod removed_in_scipy;
@@ -55,6 +56,7 @@ pub const RULES: &[&RuleMeta] = &[
     &log_of_special::RULE,
     &minimize_unknown_option::RULE,
     &minimize_unused_argument::RULE,
+    &normal_consistent_mad::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
 ];
@@ -86,6 +88,15 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if let Expr::BinOp(bin) = expr
+        && matches!(
+            bin.op,
+            ruff_python_ast::Operator::Mult | ruff_python_ast::Operator::Div
+        )
+        && checker.is_rule_enabled(&normal_consistent_mad::RULE)
+    {
+        normal_consistent_mad::check(checker, bin);
+    }
     if let Expr::BinOp(bin) = expr
         && bin.op == ruff_python_ast::Operator::Div
     {

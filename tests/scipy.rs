@@ -1495,3 +1495,33 @@ fn minimize_unused_argument_deletes_only_ignored_keywords() {
     );
     assert!(scipy_rule("minimize-unused-argument", &skipped).is_empty());
 }
+
+#[test]
+fn normal_mad_direct_and_named_scales() {
+    let imports = "from scipy.stats import median_abs_deviation, norm";
+    for before in [
+        "scale = 1.4826 * median_abs_deviation(x)",
+        "scale = median_abs_deviation(x) * 1.482602",
+        "scale = median_abs_deviation(x) / norm.ppf(0.75)",
+    ] {
+        scipy_rewrite(
+            "normal-consistent-mad",
+            imports,
+            before,
+            r#"scale = median_abs_deviation(x, scale="normal")"#,
+        );
+    }
+    scipy_rewrite(
+        "normal-consistent-mad",
+        imports,
+        "1.4826 * median_abs_deviation(x, axis=1,)",
+        r#"median_abs_deviation(x, axis=1, scale="normal",)"#,
+    );
+    let source = format!(
+        "{imports}\nK = 1 / norm.ppf(0.75)\ndef f(x):\n    mad = median_abs_deviation(x)\n    return K * mad\n1.4826 * median_abs_deviation(x, scale=2)\ndef g(x, K):\n    mad = median_abs_deviation(x)\n    return K * mad"
+    );
+    let hits = scipy_rule("normal-consistent-mad", &source);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(&source[hits[0].range], "K * mad");
+    assert!(hits[0].fix.is_none());
+}
