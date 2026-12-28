@@ -81,6 +81,7 @@ pub mod nested_np_where;
 pub mod numpy_round_trip;
 pub mod object_dates;
 pub mod object_dtype_check;
+pub mod pickle_or_hdf_storage;
 
 use std::path::{Component, Path};
 
@@ -189,6 +190,7 @@ pub const RULES: &[&RuleMeta] = &[
     &numpy_round_trip::RULE,
     &object_dates::RULE,
     &object_dtype_check::RULE,
+    &pickle_or_hdf_storage::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -359,6 +361,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "from_tuples" => multiindex_from_tuples::check(checker, call),
         "where" => nested_np_where::check(checker, call),
         "select_dtypes" => object_dtype_check::check_call(checker, call),
+        "to_pickle" | "to_hdf" => pickle_or_hdf_storage::check(checker, call),
         "to_datetime" | "is_object_dtype" | "read_pickle" | "read_hdf" | "HDFStore"
         | "read_csv" | "read_table" => check_pandas_function(checker, call),
         "copy" => {
@@ -409,6 +412,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 fn check_pandas_function<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     mixed_offsets_without_utc::check(checker, call);
     object_dtype_check::check_call(checker, call);
+    pickle_or_hdf_storage::check(checker, call);
 }
 
 /// Dispatch the rules that read a single callback given to `apply` or `map`.
@@ -1066,6 +1070,197 @@ pub fn iterable_source(checker: &Checker<'_>, iterable: &Expr, parent: AnyNodeRe
     } else {
         source.to_string()
     }
+}
+
+/// Every call of the pandas function `reader`, such as `read_csv`, with the same path.
+///
+/// A literal path is the same file anywhere in the module. Another expression can mean another file
+/// elsewhere, so both calls must be in one function or both at module level.
+pub fn reads_of_path<'a>(checker: &Checker<'a>, path: &'a Expr, reader: &str) -> Vec<&'a ExprCall> {
+    let function = checker
+        .semantic()
+        .current_statements()
+        .find_map(Stmt::as_function_def_stmt);
+    let mut scan = PathScan::default();
+    if path.is_string_literal_expr() {
+        scan.visit_body(checker.module_body());
+    } else if let Some(function) = function {
+        scan.skips_functions = true;
+        scan.visit_body(&function.body);
+    } else {
+        scan.skips_functions = true;
+        scan.visit_body(checker.module_body());
+    }
+    let path = ComparableExpr::from(path);
+    scan.calls
+        .into_iter()
+        .filter(|call| {
+            call.arguments
+                .args
+                .first()
+                .is_some_and(|read| ComparableExpr::from(read) == path)
+                && is_pandas_function(checker, &call.func, reader)
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct PathScan<'a> {
+    skips_functions: bool,
+    calls: Vec<&'a ExprCall>,
+    texts: Vec<&'a Expr>,
+}
+
+impl<'a> Visitor<'a> for PathScan<'a> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if !(self.skips_functions && stmt.is_function_def_stmt()) {
+            visitor::walk_stmt(self, stmt);
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Call(call) => self.calls.push(call),
+            Expr::StringLiteral(_) => self.texts.push(expr),
+            _ => {}
+        }
+        visitor::walk_expr(self, expr);
+    }
+}
+
+/// Write and read Parquet, and give the file the matching suffix in place of one of `suffixes`.
+///
+/// This needs every use of the path to be one of these calls, because other code, such as
+/// `path.unlink()` or `open("clean.csv")`, would look for the old file.
+pub fn store_as_parquet<'a>(
+    checker: &Checker<'a>,
+    write: &'a ExprCall,
+    path: &'a Expr,
+    reads: &[&'a ExprCall],
+    suffixes: &[&str],
+) -> Option<Fix> {
+    let writer = write.func.as_attribute_expr()?;
+    // A Series has no `to_parquet`.
+    if is_column(&writer.value) {
+        return None;
+    }
+    let mut uses = vec![path.range()];
+    for read in reads {
+        uses.push(read.arguments.args.first()?.range());
+    }
+    let (path_source, name_edit) = parquet_path(checker, path, &mut uses, suffixes)?;
+    let mut edits = vec![
+        Edit::range_replacement("to_parquet".to_string(), writer.attr.range()),
+        whole_arguments(checker, &write.arguments, &path_source)?,
+    ];
+    for read in reads {
+        let reader = read.func.as_attribute_expr()?;
+        edits.push(Edit::range_replacement(
+            "read_parquet".to_string(),
+            reader.attr.range(),
+        ));
+        edits.push(whole_arguments(checker, &read.arguments, &path_source)?);
+    }
+    edits.extend(name_edit);
+    let mut edits = edits.into_iter();
+    Some(Fix::unsafe_edits(edits.next()?, edits))
+}
+
+fn whole_arguments(checker: &Checker<'_>, arguments: &Arguments, path: &str) -> Option<Edit> {
+    (!has_comment(checker, arguments.range()))
+        .then(|| Edit::range_replacement(format!("({path})"), arguments.range()))
+}
+
+/// Source of the path for the new calls, and the edit where a variable gets the path.
+fn parquet_path<'a>(
+    checker: &Checker<'a>,
+    path: &'a Expr,
+    uses: &mut Vec<TextRange>,
+    suffixes: &[&str],
+) -> Option<(String, Option<Edit>)> {
+    let (mut found, result) = match path {
+        Expr::StringLiteral(literal) => {
+            let mut scan = PathScan::default();
+            scan.visit_body(checker.module_body());
+            let same: Vec<TextRange> = scan
+                .texts
+                .into_iter()
+                .filter(
+                    |text| matches!(text, Expr::StringLiteral(text) if text.value.to_str() == literal.value.to_str()),
+                )
+                .map(Ranged::range)
+                .collect();
+            (same, (parquet_suffix(checker.slice(path), suffixes)?, None))
+        }
+        Expr::Name(name) => {
+            let semantic = checker.semantic();
+            let name = name.id.as_str();
+            let read = reads_of_local(checker, name)?
+                .into_iter()
+                .map(|id| semantic.reference(id).range())
+                .collect();
+            let binding = semantic.binding(semantic.current_scope().get(name)?);
+            let Some(Stmt::Assign(assign)) = binding.statement(semantic) else {
+                return None;
+            };
+            if assign.targets.len() != 1 {
+                return None;
+            }
+            let text = path_filename_literal(&assign.value)?;
+            let edit = Edit::range_replacement(
+                parquet_suffix(checker.slice(text), suffixes)?,
+                text.range(),
+            );
+            (read, (name.to_string(), Some(edit)))
+        }
+        _ => return None,
+    };
+    let by_start = |range: &TextRange| range.start();
+    found.sort_by_key(by_start);
+    uses.sort_by_key(by_start);
+    (found == *uses).then_some(result)
+}
+
+/// Extract the filename string literal from recognized path constructions only
+/// (`"a.csv"`, `Path("a.csv")`, `dir / "a.csv"`, `os.path.join(..., "a.csv")`).
+fn path_filename_literal(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::StringLiteral(_) => Some(expr),
+        Expr::BinOp(binary) if binary.op == Operator::Div => binary
+            .right
+            .is_string_literal_expr()
+            .then_some(&binary.right),
+        Expr::Call(call) if call.arguments.keywords.is_empty() => {
+            let callee_name = match call.func.as_ref() {
+                Expr::Name(n) => n.id.as_str(),
+                Expr::Attribute(a) => a.attr.as_str(),
+                _ => return None,
+            };
+            match callee_name {
+                "Path" | "PurePath" | "PosixPath" | "WindowsPath" | "PurePosixPath"
+                | "PureWindowsPath" => {
+                    let last = call.arguments.args.last()?;
+                    last.is_string_literal_expr().then_some(last)
+                }
+                "join" => {
+                    let last = call.arguments.args.last()?;
+                    last.is_string_literal_expr().then_some(last)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `"clean.csv"` -> `"clean.parquet"`.
+fn parquet_suffix(literal: &str, suffixes: &[&str]) -> Option<String> {
+    let stem = literal.strip_suffix(['"', '\''])?;
+    let quote = &literal[stem.len()..];
+    let name = suffixes
+        .iter()
+        .find_map(|suffix| stem.strip_suffix(suffix))?;
+    Some(format!("{name}.parquet{quote}"))
 }
 
 /// Every read of a variable that the current scope assigns exactly once.

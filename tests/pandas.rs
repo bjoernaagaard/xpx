@@ -4740,3 +4740,72 @@ fn object_dtype_check() {
         "if \"str\" in names:\n    def f(s):\n        return s.dtype == object",
     );
 }
+
+#[test]
+fn pickle_or_hdf_storage() {
+    let rule = "pickle-or-hdf-storage";
+    let apply = |source: &str| {
+        let source = format!("{IMPORTS}{source}\n");
+        let diagnostics = check(rule, &source);
+        assert_eq!(diagnostics.len(), 2, "{source}");
+        let fixed = apply_fixes(&source, &diagnostics, true).0;
+        fixed[IMPORTS.len()..].trim_end().to_string()
+    };
+    for (before, after) in [
+        (
+            "df.to_pickle(\"clean.pkl\")\nagain = pd.read_pickle(\"clean.pkl\")",
+            "df.to_parquet(\"clean.parquet\")\nagain = pd.read_parquet(\"clean.parquet\")",
+        ),
+        (
+            "def f(df):\n    path = FOLDER / \"clean.pickle\"\n    df.to_pickle(path)\n    return pd.read_pickle(path)",
+            "def f(df):\n    path = FOLDER / \"clean.parquet\"\n    df.to_parquet(path)\n    return pd.read_parquet(path)",
+        ),
+        (
+            "df.to_hdf(\"a.h5\", key=\"frame\")\npd.read_hdf(\"a.h5\", key=\"frame\")",
+            "df.to_parquet(\"a.parquet\")\npd.read_parquet(\"a.parquet\")",
+        ),
+    ] {
+        assert_eq!(apply(before), after);
+    }
+    for source in [
+        // Another key, another option, a column, an unknown suffix or another use of the file.
+        "df.to_hdf(\"a.h5\", key=\"x\")\npd.read_hdf(\"a.h5\", key=\"y\")",
+        "df.to_pickle(\"a.pkl\", protocol=4)\npd.read_pickle(\"a.pkl\")",
+        "df[\"a\"].to_pickle(\"a.pkl\")\npd.read_pickle(\"a.pkl\")",
+        "df.to_pickle(\"a.pkl.gz\")\npd.read_pickle(\"a.pkl.gz\")",
+        "df.to_pickle(\"a.pkl\")\npd.read_pickle(\"a.pkl\")\nopen(\"a.pkl\")",
+    ] {
+        assert_eq!(apply(source), source);
+    }
+    for line in [
+        "df.to_pickle(path)",
+        "pd.read_pickle(path)",
+        "from pandas import read_pickle\nread_pickle(path)",
+    ] {
+        assert_manual(rule, line);
+        assert!(
+            check(rule, &format!("{IMPORTS}{line}\n"))[0]
+                .message
+                .starts_with("read_pickle runs what the file tells it to call")
+        );
+    }
+    for line in [
+        r#"df.to_hdf(path, key="x")"#,
+        "pd.read_hdf(path)",
+        "with pd.HDFStore(path) as store:\n    pass",
+    ] {
+        assert_manual(rule, line);
+        assert!(
+            check(rule, &format!("{IMPORTS}{line}\n"))[0]
+                .message
+                .starts_with("HDF needs the PyTables package")
+        );
+    }
+    for line in [
+        "df.to_parquet(path)",
+        "other.read_pickle(path)",
+        "HDFStore(path)",
+    ] {
+        assert_clean(rule, line);
+    }
+}
