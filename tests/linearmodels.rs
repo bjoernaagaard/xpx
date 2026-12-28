@@ -707,6 +707,58 @@ formula = RandomEffects.from_formula(\"y ~ 1 + x\", data).fit(debiased=True, cov
 }
 
 #[test]
+fn panel_ols_gets_entity_effects() {
+    let rule = "panel-ols-without-effects";
+    assert_fixed(
+        rule,
+        "\
+import linearmodels as lm
+from linearmodels import PanelOLS
+fixed = PanelOLS(y, X).fit()
+weighted = lm.PanelOLS(y, X, weights=w).fit()
+formula = PanelOLS.from_formula('lwage ~ 1 + exper', data)
+named = PanelOLS.from_formula(data=data, formula=\"\"\"y ~ x\"\"\")
+",
+        "\
+import linearmodels as lm
+from linearmodels import PanelOLS
+fixed = PanelOLS(y, X, entity_effects=True).fit()
+weighted = lm.PanelOLS(y, X, weights=w, entity_effects=True).fit()
+formula = PanelOLS.from_formula('lwage ~ 1 + exper + EntityEffects', data)
+named = PanelOLS.from_formula(data=data, formula=\"\"\"y ~ x + EntityEffects\"\"\")
+",
+    );
+    let import = "from linearmodels import PanelOLS, PooledOLS";
+    // `effects-keyword-with-formula` moves the effect of the keyword into the formula.
+    assert_unfixed(
+        rule,
+        &format!("{import}\nPanelOLS.from_formula(\"y ~ x\", data, time_effects=True)\n"),
+        "In linearmodels, \"y ~ x\" has no EntityEffects or TimeEffects term",
+    );
+    for silent in [
+        "PanelOLS(y, X, entity_effects=False)",
+        "PanelOLS(y, X, time_effects=True)",
+        "PanelOLS(y, X, other_effects=z)",
+        "PanelOLS(y, X, **options)",
+        "PanelOLS(*parts)",
+        "PooledOLS(y, X)",
+        "PanelOLS.from_formula(\"y ~ x + TimeEffects\", data)",
+        "PanelOLS.from_formula(\"y ~ x + FixedEffects\", data)",
+        "PanelOLS.from_formula(\"y ~ x + C(firm)\", data)",
+        "PanelOLS.from_formula(\"y ~ x\", data, other_effects=z)",
+        "PanelOLS.from_formula(\"y ~ x\", data, **options)",
+        "PanelOLS.from_formula(f\"y ~ {x}\", data)",
+        "PanelOLS.from_formula(formula, data)",
+        "PooledOLS.from_formula(\"y ~ x\", data)",
+    ] {
+        assert_silent(rule, &format!("{import}\n{silent}\n"));
+    }
+    // `ABC(` is not the categorical term `C(`.
+    let other = format!("{import}\nPanelOLS.from_formula(\"y ~ ABC(x)\", data)\n");
+    assert_eq!(reports(rule, &other).len(), 1);
+}
+
+#[test]
 fn audit3_linearmodels_regressions() {
     // P0: adjacent operators in formula must not panic.
     let adjacent = "from linearmodels.panel import FirstDifferenceOLS\nFirstDifferenceOLS.from_formula(\"y ~ 1 + + 1\", data)\n";

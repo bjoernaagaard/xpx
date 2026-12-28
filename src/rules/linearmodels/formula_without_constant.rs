@@ -5,7 +5,8 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::linearmodels::{
-    Formula, formula_terms, formula_words, formulas, is_word_char, skip_whitespace,
+    Formula, formula_terms, formula_words, formulas, has_categorical_term, is_word_char,
+    skip_whitespace,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -100,9 +101,7 @@ fn settles_intercept(formula: &str) -> bool {
         .is_some()
         || formula.match_indices('-').any(is_minus_one)
         || formula_words(formula).any(|word| CONSTANT_WORDS.contains(&word))
-        || formula
-            .match_indices("C(")
-            .any(|(start, _)| !formula[..start].ends_with(is_word_char))
+        || has_categorical_term(formula)
 }
 
 fn add_constant(formula: Formula<'_>) -> Option<Edit> {

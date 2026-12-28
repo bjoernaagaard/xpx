@@ -14,6 +14,7 @@ pub mod iv_without_exog;
 pub mod kernel_default_bandwidth;
 pub mod manual_two_stage;
 pub mod panel_default_covariance;
+pub mod panel_ols_without_effects;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -40,6 +41,7 @@ pub const RULES: &[&RuleMeta] = &[
     &kernel_default_bandwidth::RULE,
     &manual_two_stage::RULE,
     &panel_default_covariance::RULE,
+    &panel_ols_without_effects::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -73,6 +75,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             iv_missing_arguments::check(checker, call, name);
             iv_without_exog::check(checker, call, name);
             manual_two_stage::check(checker, call, name);
+            panel_ols_without_effects::check(checker, call, name);
         }
         Callee::Builder {
             class,
@@ -83,6 +86,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             first_difference_constant::check_formula(checker, call, class);
             formula_power_term::check(checker, call);
             formula_without_constant::check(checker, call, class);
+            panel_ols_without_effects::check_formula(checker, call, class);
         }
         Callee::Builder { .. } => {}
         Callee::Fit(model) => {
@@ -238,6 +242,13 @@ pub(crate) fn formula_literal<'a>(checker: &Checker<'a>, expr: &Expr) -> Option<
 /// The words of a formula, such as the names of columns, functions and effects.
 pub(crate) fn formula_words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !is_word_char(c))
+}
+
+/// Returns `true` for a formula with a term such as `C(occupation)`.
+pub(crate) fn has_categorical_term(formula: &str) -> bool {
+    formula
+        .match_indices("C(")
+        .any(|(start, _)| !formula[..start].ends_with(is_word_char))
 }
 
 pub(crate) fn is_word_char(c: char) -> bool {
