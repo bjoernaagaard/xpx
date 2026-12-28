@@ -5979,3 +5979,122 @@ fn silent_dtype_coercion() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn sort_then_head() {
+    let rule = "sort-then-head";
+    for (before, after, message) in [
+        (
+            r#"smallest = df.sort_values("load").head(10)"#,
+            r#"smallest = df.nsmallest(10, "load")"#,
+            r#"nsmallest finds the rows without sorting the whole frame. Write df.nsmallest(10, "load")."#,
+        ),
+        (
+            r#"largest = df.sort_values("load", ascending=False).head(10)"#,
+            r#"largest = df.nlargest(10, "load")"#,
+            r#"Write df.nlargest(10, "load")."#,
+        ),
+        (
+            "x = (\n    df[df[\"a\"] > 1]\n    .sort_values(\"b\")\n    .head(n=5)\n)",
+            "x = (\n    df[df[\"a\"] > 1]\n    .nsmallest(5, \"b\")\n)",
+            "nsmallest finds the rows",
+        ),
+        (
+            r#"df["a"].sort_values().head(3)"#,
+            r#"df["a"].nsmallest(3)"#,
+            r#"nsmallest finds the values without sorting the whole column. Write df["a"].nsmallest(3)."#,
+        ),
+        (
+            r#"self.df.sort_values("w").iloc[0]"#,
+            r#"self.df.iloc[self.df["w"].argmin()]"#,
+            r#"argmin finds the row without sorting the whole frame. Write self.df.iloc[self.df["w"].argmin()]."#,
+        ),
+        (
+            r#"df.sort_values("w", ascending=False).iloc[0]"#,
+            r#"df.iloc[df["w"].argmax()]"#,
+            "argmax finds the row",
+        ),
+        (
+            r#"df["a"].sort_values().iloc[0]"#,
+            r#"df["a"].min()"#,
+            r#"read one value. Call df["a"].min()."#,
+        ),
+        (
+            r#"df["a"].sort_values().values[0]"#,
+            r#"df["a"].min()"#,
+            "read one value.",
+        ),
+        (
+            r#"df["a"].sort_values(ascending=False).iloc[0]"#,
+            r#"df["a"].max()"#,
+            r#"Call df["a"].max()."#,
+        ),
+        (
+            r#"df["a"].sort_values(ascending=False).values[0]"#,
+            r#"df["a"].max()"#,
+            "read one value.",
+        ),
+        (
+            r#"df["a"].sort_values().iloc[-1]"#,
+            r#"df["a"].max()"#,
+            r#"its last value, which is NaN when a value is missing. Write df["a"].max()."#,
+        ),
+        (
+            r#"df["a"].sort_values().index[0]"#,
+            r#"df["a"].idxmin()"#,
+            r#"read one label. Call df["a"].idxmin()."#,
+        ),
+        (
+            r#"df.sort_values("w").iloc[-1]"#,
+            r#"df.iloc[df["w"].argmax()]"#,
+            r#"read its last row. Write df.iloc[df["w"].argmax()]."#,
+        ),
+        (
+            r#"df.sort_values("w").tail(5)"#,
+            r#"df.nlargest(5, "w")"#,
+            r#"Write df.nlargest(5, "w"), which lists them largest first."#,
+        ),
+        (
+            r#"sorted(df["a"])[0]"#,
+            r#"df["a"].min()"#,
+            r#"Write df["a"].min()."#,
+        ),
+        (
+            r#"sorted(df["a"])[-1]"#,
+            r#"df["a"].max()"#,
+            r#"Write df["a"].max()."#,
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"df.sort_values(["k", "b"]).tail(5)"#,
+        r#"df.sort_values(["k", "b"]).iloc[-1]"#,
+        r#"df.sort_values(by="b").tail(5)"#,
+        r#"df.sort_values("b").tail(-5)"#,
+        r#"df[df["a"] > 1].sort_values("b").tail(5)"#,
+        r#"load().sort_values("b").iloc[-1]"#,
+        r#"load().frame.sort_values("b").iloc[0]"#,
+        r#"(df.sort_values("b")).head(5)"#,
+        "df.sort_values(\"b\").head(  # few\n    5)",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"df.sort_values("b").head(-3)"#,
+        r#"df.sort_values("b").head()"#,
+        r#"df.sort_values(["k", "b"]).head(5)"#,
+        r#"df.sort_values("b", ignore_index=True).head(5)"#,
+        r#"df["b"].sort_values(ascending=False).head(5)"#,
+        r#"df["b"].sort_values(ascending=False).iloc[-1]"#,
+        r#"df.sort_values("b", ascending=False).tail(5)"#,
+        r#"df.sort_values("b").iloc[5]"#,
+        r#"df[df["a"] > 1].sort_values("b").iloc[0]"#,
+        r#"df["b"].sort_values().values[-1]"#,
+        "sorted(values)[0]",
+        r#"sorted(df["a"], key=str)[0]"#,
+        r#"sorted(df["a"])[1]"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}

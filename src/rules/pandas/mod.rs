@@ -105,6 +105,7 @@ pub mod row_loop;
 pub mod row_window_on_uneven_times;
 pub mod set_index_then_resample;
 pub mod silent_dtype_coercion;
+pub mod sort_then_head;
 
 use std::path::{Component, Path};
 
@@ -238,6 +239,7 @@ pub const RULES: &[&RuleMeta] = &[
     &row_window_on_uneven_times::RULE,
     &set_index_then_resample::RULE,
     &silent_dtype_coercion::RULE,
+    &sort_then_head::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -340,6 +342,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             read_parquet_all_columns::check(checker, subscript);
             read_then_head::check_subscript(checker, subscript);
             repeat_rows_by_index::check(checker, subscript);
+            sort_then_head::check_subscript(checker, subscript);
         }
         Expr::If(conditional) => empty_guard::check(checker, conditional),
         Expr::ListComp(comprehension) => {
@@ -437,7 +440,11 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str)
             pivot_table_default_mean::check(checker, call);
         }
         "from_tuples" => multiindex_from_tuples::check(checker, call),
-        "head" => read_then_head::check_call(checker, call),
+        "head" => {
+            read_then_head::check_call(checker, call);
+            sort_then_head::check_call(checker, call);
+        }
+        "tail" => sort_then_head::check_call(checker, call),
         "query" => query_string::check(checker, call),
         "where" => nested_np_where::check(checker, call),
         "select_dtypes" => object_dtype_check::check_call(checker, call),
@@ -1500,6 +1507,39 @@ pub fn replacement(checker: &Checker<'_>, range: TextRange, text: String) -> Opt
         text
     };
     Some(Fix::unsafe_edit(Edit::range_replacement(text, range)))
+}
+
+/// An unsafe fix that writes `code` in place of `method` and everything after it up to `end`, as in
+/// `df.nsmallest(5, "a")` for `df.sort_values("a").head(5)`.
+///
+/// The fix is withheld when it would drop a comment or one parenthesis of a pair.
+pub fn chain_replacement(
+    checker: &Checker<'_>,
+    method: &ExprAttribute,
+    end: TextSize,
+    code: String,
+) -> Option<Fix> {
+    let range = TextRange::new(method.attr.start(), end);
+    (has_balanced_brackets(checker, range) && !has_comment(checker, range))
+        .then(|| Fix::unsafe_edit(Edit::range_replacement(code, range)))
+}
+
+/// Returns `false` if `range` closes a bracket that it does not open.
+pub fn has_balanced_brackets(checker: &Checker<'_>, range: TextRange) -> bool {
+    let mut depth = 0_u32;
+    for token in checker.tokens().in_range(range) {
+        match token.kind() {
+            TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => depth += 1,
+            TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace => {
+                let Some(outer) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = outer;
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// An unsafe fix that deletes `range`, unless that would drop a comment.
