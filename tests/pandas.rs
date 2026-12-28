@@ -597,3 +597,60 @@ fn apply_math_function_imports_numpy_only_when_the_name_is_free() {
     let taken = "import math\nimport pandas as pd\nnp = 1\ns.map(math.sqrt)\n";
     assert!(check(rule, taken)[0].fix.is_none());
 }
+
+#[test]
+fn apply_on_dates() {
+    let rule = "apply-on-dates";
+    let arithmetic = "Date arithmetic per value runs in Python. Write ";
+    for (before, after, message) in [
+        (
+            r#"next_week = df["time"].apply(lambda time: time + pd.Timedelta(days=7))"#,
+            r#"next_week = df["time"] + pd.Timedelta(days=7)"#,
+            arithmetic,
+        ),
+        (
+            "s.map(lambda t: t - timedelta(days=1) * 2).max()",
+            "(s - timedelta(days=1) * 2).max()",
+            arithmetic,
+        ),
+        (
+            "s.map(lambda t: t + pd.offsets.MonthEnd(1))",
+            "s + pd.offsets.MonthEnd(1)",
+            arithmetic,
+        ),
+        (
+            "s.map(lambda t: t - pd.DateOffset(months=1))",
+            "s - pd.DateOffset(months=1)",
+            arithmetic,
+        ),
+        (
+            "s.map(lambda t: t.replace(day=1)).dt.year",
+            r#"(s - pd.to_timedelta(s.dt.day - 1, unit="D")).dt.year"#,
+            "replace per value runs in Python.",
+        ),
+        (
+            r#"s.apply(lambda t: t.strftime("%Y-%m"))"#,
+            r#"s.dt.strftime("%Y-%m")"#,
+            "strftime per value runs in Python.",
+        ),
+        (
+            r#"df.index.map(lambda t: t.strftime("%Y"))"#,
+            r#"df.index.strftime("%Y")"#,
+            "strftime per value runs in Python.",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    assert_manual(rule, "s.apply(lambda t: t.strftime(formats[t.year]))");
+    assert_manual(rule, "next(columns).apply(lambda t: t.replace(day=1))");
+    for line in [
+        "s.apply(lambda t: t + pd.Timedelta(days=t.day))",
+        "s.apply(lambda t: t + offset)",
+        "s.apply(lambda t: pd.Timedelta(days=1) + t)",
+        "s.apply(lambda t: t * pd.Timedelta(days=1))",
+        "s.apply(lambda t: t.replace(day=2))",
+        "s.apply(lambda t: t.replace(day=1, hour=0))",
+    ] {
+        assert_clean(rule, line);
+    }
+}
