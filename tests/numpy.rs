@@ -425,3 +425,44 @@ fn rewrites_preserve_argument_grouping() {
         assert!(diagnostics.iter().all(|d| d.fix.is_none()), "{code}");
     }
 }
+
+#[test]
+fn deprecated_in_numpy_2() {
+    let rule = "deprecated-in-numpy-2";
+    for (before, after) in [
+        ("np.fix(x)", "np.trunc(x)"),
+        ("np.maximum(x, y, z)", "np.maximum(x, y, out=z)"),
+        (
+            "from numpy.core.numeric import ones",
+            "from numpy import ones",
+        ),
+        ("np.core.defchararray", "np.char"),
+        (
+            "state.random_integers(n * 2)",
+            "state.randint(1, (n * 2) + 1)",
+        ),
+        (
+            "np.fft.irfftn(a, s=dims,)",
+            "np.fft.irfftn(a, s=dims, axes=range(-len(dims), 0),)",
+        ),
+        (
+            "def f():\n    a = np.zeros(2)\n    a.shape = (2, 1)",
+            "def f():\n    a = np.zeros(2)\n    a = a.reshape((2, 1))",
+        ),
+    ] {
+        rewrite(rule, before, after);
+    }
+    let source = "import numpy as np
+np.fix(x, out=y)
+if np.__version__ < '2': np.fix(x)
+np.core.numeric.normalize_axis_index
+from numpy import core as c
+np.fft.fftn(x, s=(size(),))
+np.timedelta64(-5)
+a.astype('>m8')
+rng.random_integers(high=n)
+np.datetime64('2024-01-01T12:00-0400')";
+    let d = check(rule, source);
+    assert_eq!(d.len(), 7);
+    assert!(d.iter().all(|x| x.fix.is_none()));
+}

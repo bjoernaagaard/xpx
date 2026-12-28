@@ -13,6 +13,7 @@ pub mod clock_seed;
 pub mod compare_reductions;
 pub mod compare_to_nan;
 pub mod count_nonzero;
+pub mod deprecated_in_numpy_2;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -39,6 +40,7 @@ pub const RULES: &[&RuleMeta] = &[
     &compare_reductions::RULE,
     &compare_to_nan::RULE,
     &count_nonzero::RULE,
+    &deprecated_in_numpy_2::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -61,6 +63,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         && checker.is_rule_enabled(&assert_on_arrays::RULE)
     {
         assert_on_arrays::check(checker, assertion);
+    }
+    if checker.is_rule_enabled(&deprecated_in_numpy_2::RULE) {
+        deprecated_in_numpy_2::check(checker, stmt);
     }
 }
 
