@@ -12,8 +12,8 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    Loop, comprehension_clause, is_dict_name, is_name, is_repeatable_receiver, iterable_source,
-    mentions_name, method_call, range_in_parent, replacement, single_index,
+    Loop, comprehension_clause, is_dict_name, is_name, is_repeatable, is_repeatable_receiver,
+    iterable_source, mentions_name, method_call, range_in_parent, replacement, single_index,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -313,13 +313,6 @@ fn has_literals_only(arguments: &Arguments) -> bool {
         .keywords
         .iter()
         .all(|keyword| keyword.arg.is_some())
-}
-
-fn is_repeatable(iterable: &Expr) -> bool {
-    match iterable {
-        Expr::List(list) => list.elts.iter().all(is_repeatable_receiver),
-        _ => is_repeatable_receiver(iterable),
-    }
 }
 
 /// Returns `true` when `iterable` is known to be a single-use iterator (which cannot be iterated

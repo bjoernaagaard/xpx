@@ -45,6 +45,7 @@ pub mod frame_growth_in_loop;
 pub mod frame_rebuilt_from_columns;
 pub mod groupby_apply;
 pub mod groupby_apply_reads_key;
+pub mod groupby_filter_lambda;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
@@ -115,6 +116,7 @@ pub const RULES: &[&RuleMeta] = &[
     &frame_rebuilt_from_columns::RULE,
     &groupby_apply::RULE,
     &groupby_apply_reads_key::RULE,
+    &groupby_filter_lambda::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -236,7 +238,10 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             convert_then_drop_zone::check(checker, call);
             date_range_then_localize::check(checker, call);
         }
-        "filter" => filter_items::check(checker, call),
+        "filter" => {
+            filter_items::check(checker, call);
+            groupby_filter_lambda::check(checker, call);
+        }
         "groupby" => date_part_key::check(checker, call),
         "to_csv" => csv_round_trip::check(checker, call),
         "to_numpy" => astype_then_to_numpy::check(checker, call),
@@ -537,6 +542,27 @@ pub fn is_repeatable_receiver(expr: &Expr) -> bool {
         }
         Expr::Tuple(tuple) => tuple.elts.iter().all(is_repeatable_receiver),
         _ => false,
+    }
+}
+
+/// Like [`is_repeatable_receiver`], and also accepts lists, slices, masks and arithmetic, which
+/// build a new value each time and change nothing.
+pub fn is_repeatable(expr: &Expr) -> bool {
+    match expr {
+        Expr::Attribute(attr) => is_repeatable(&attr.value),
+        Expr::Subscript(subscript) => {
+            is_repeatable(&subscript.value) && is_repeatable(&subscript.slice)
+        }
+        Expr::List(list) => list.elts.iter().all(is_repeatable),
+        Expr::Tuple(tuple) => tuple.elts.iter().all(is_repeatable),
+        Expr::Slice(slice) => [&slice.lower, &slice.upper, &slice.step]
+            .into_iter()
+            .flatten()
+            .all(|bound| is_repeatable(bound)),
+        Expr::Compare(compare) => compare.operands.iter().all(is_repeatable),
+        Expr::BinOp(binary) => is_repeatable(&binary.left) && is_repeatable(&binary.right),
+        Expr::UnaryOp(unary) => is_repeatable(&unary.operand),
+        _ => is_repeatable_receiver(expr),
     }
 }
 

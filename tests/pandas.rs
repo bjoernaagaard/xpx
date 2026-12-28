@@ -2610,3 +2610,42 @@ fn groupby_apply_reads_key() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn groupby_filter_lambda() {
+    let rule = "groupby-filter-lambda";
+    for (before, after) in [
+        (
+            r#"selected = df.groupby("region").filter(lambda group: len(group) > 10)"#,
+            r#"selected = df[df.groupby("region")["region"].transform("size") > 10]"#,
+        ),
+        (
+            r#"df[df["a"] > 0].groupby("k").filter(lambda g: len(g) == 1).head()"#,
+            r#"df[df["a"] > 0][df[df["a"] > 0].groupby("k")["k"].transform("size") == 1].head()"#,
+        ),
+        (
+            r#"(a + b).groupby("k").filter(lambda g: (len(g)) > 1)"#,
+            r#"(a + b)[(a + b).groupby("k")["k"].transform("size") > 1]"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, "transform(\"size\")");
+    }
+    for line in [
+        r#"load().groupby("k").filter(lambda g: len(g) > 1)"#,
+        r#"df.groupby("k").filter(lambda g: len(g) > 1 < limit)"#,
+        "df.groupby(\"k\").filter(  # large groups\n    lambda g: len(g) > 1)",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"df.groupby("k").filter(lambda g: g["b"].mean() > 0)"#,
+        r#"df.groupby("k").filter(lambda g: len(g) > limit)"#,
+        r#"df.groupby("k").filter(lambda g: 10 < len(g))"#,
+        r#"df.groupby("k").filter(lambda g: len(df) > 10)"#,
+        r#"df.groupby(["k", "s"]).filter(lambda g: len(g) > 10)"#,
+        r#"df.groupby("k", sort=False).filter(lambda g: len(g) > 10)"#,
+        r#"df.groupby("k").filter(lambda g: len(g) > 10, dropna=False)"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
