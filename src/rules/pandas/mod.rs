@@ -16,6 +16,7 @@ pub mod apply_recomputes_aggregate;
 pub mod apply_text_method;
 pub mod assign_drops_alignment;
 pub mod astype_then_to_numpy;
+pub mod copy_after_indexing;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{any_over_expr, map_subscript};
@@ -54,6 +55,7 @@ pub const RULES: &[&RuleMeta] = &[
     &apply_text_method::RULE,
     &assign_drops_alignment::RULE,
     &astype_then_to_numpy::RULE,
+    &copy_after_indexing::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -88,6 +90,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
         "merge" => aggregate_then_merge_back::check(checker, call),
         "agg" | "aggregate" | "transform" => apply_axis_1::check(checker, call),
+        "copy" => copy_after_indexing::check(checker, call),
         "to_numpy" => astype_then_to_numpy::check(checker, call),
         _ => {}
     }
@@ -354,6 +357,37 @@ pub fn single_index(expr: &Expr) -> Option<(&Expr, &Expr)> {
         Expr::Tuple(tuple) if !tuple.parenthesized
     );
     (!has_many).then_some((subscript.value.as_ref(), subscript.slice.as_ref()))
+}
+
+/// Returns `true` for a row mask: a comparison, `&`, `|`, `^` or `~`, or a method such as `isin`.
+pub fn is_mask(expr: &Expr) -> bool {
+    match expr {
+        Expr::Compare(_) => true,
+        Expr::BinOp(binary) => matches!(
+            binary.op,
+            Operator::BitAnd | Operator::BitOr | Operator::BitXor
+        ),
+        Expr::UnaryOp(unary) => unary.op == UnaryOp::Invert,
+        Expr::Call(call) => matches!(
+            call.func.as_ref(),
+            Expr::Attribute(attr) if matches!(
+                attr.attr.as_str(),
+                "isin"
+                    | "isna"
+                    | "isnull"
+                    | "notna"
+                    | "notnull"
+                    | "between"
+                    | "duplicated"
+                    | "contains"
+                    | "startswith"
+                    | "endswith"
+                    | "match"
+                    | "fullmatch"
+            )
+        ),
+        _ => false,
+    }
 }
 
 /// Returns `true` for a name that the file shows holds a dict: every binding in the scope that

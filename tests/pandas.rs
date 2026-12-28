@@ -887,3 +887,38 @@ fn astype_then_to_numpy() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn copy_after_indexing() {
+    let rule = "copy-after-indexing";
+    for (before, after) in [
+        (
+            r#"part = df[["load", "wind"]].copy()"#,
+            r#"part = df[["load", "wind"]]"#,
+        ),
+        (r#"df[df["a"] > 5].copy()"#, r#"df[df["a"] > 5]"#),
+        ("df[(a & b)].copy()", "df[(a & b)]"),
+        ("df[~a].copy()", "df[~a]"),
+        (r#"df[df["k"].isin(x)].copy()"#, r#"df[df["k"].isin(x)]"#),
+        (r#"df.loc[:, "a"].copy()"#, r#"df.loc[:, "a"]"#),
+        ("self.df.iloc[:3].copy()", "self.df.iloc[:3]"),
+        (
+            "x = (\n    (df[a > 1])\n    .copy()\n)",
+            "x = (\n    (df[a > 1])\n)",
+        ),
+    ] {
+        assert_fix(rule, before, after, "Drop .copy()");
+    }
+    assert_manual(rule, "x = (df[a > 1]  # high\n    .copy())");
+    for line in [
+        r#"d["a"].copy()"#,
+        "values[:3].copy()",
+        "df[mask].copy()",
+        "df[a > 1].copy(deep=True)",
+        "df.at[0, 1].copy()",
+        "df[a > 1, b].copy()",
+        "df[a + b].copy()",
+    ] {
+        assert_clean(rule, line);
+    }
+}
