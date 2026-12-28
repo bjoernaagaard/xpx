@@ -4,10 +4,16 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+    inputs:
+      check_only:
+        description: "Run only the core format, clippy, and test gate"
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -42,6 +48,7 @@ jobs:
 
   perf:
     name: Build Timings, Binary Size & Benchmarks
+    if: ${{ inputs.check_only != true }}
     runs-on: ubicloud-standard-4
     steps:
       - uses: actions/checkout@v7
@@ -78,6 +85,7 @@ jobs:
 
   python-packaging:
     name: Build & Smoke-Test Python Wheel + sdist
+    if: ${{ inputs.check_only != true }}
     runs-on: ubicloud-standard-4
     steps:
       - uses: actions/checkout@v7
@@ -119,6 +127,7 @@ jobs:
 
   pre-commit:
     name: Pre-commit Checks
+    if: ${{ inputs.check_only != true }}
     runs-on: ubicloud-standard-4
     steps:
       - uses: actions/checkout@v7
