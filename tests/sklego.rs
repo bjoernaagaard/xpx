@@ -211,3 +211,16 @@ DictMapper({"a": 1.0}, default=0)
     assert!(after.contains(r#"mapping={"low": 0.5, "high": 1.7}, default=-1"#));
     assert_eq!(marked(rule, &after), [""; 0]);
 }
+
+#[test]
+fn estimator_transformer_proba() {
+    let rule = "estimator-transformer-proba";
+    let source = r#"from sklego.meta import EstimatorTransformer
+features = EstimatorTransformer(LogisticRegression(), predict_func="predict_proba")
+features = EstimatorTransformer(LogisticRegression(), predict_func="decision_function")
+EstimatorTransformer(model, "predict_log_proba")
+EstimatorTransformer(model, other="predict_proba")
+"#;
+    assert_eq!(marked(rule, source).len(), 2);
+    assert_eq!(fixed(rule, source), source);
+}

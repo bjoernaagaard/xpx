@@ -6,6 +6,7 @@ pub mod decay_on_shuffled_rows;
 pub mod decay_without_sample_weight;
 pub mod deprecated_in_sklego;
 pub mod dict_mapper_not_int;
+pub mod estimator_transformer_proba;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::{Arguments, token::TokenKind};
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
@@ -24,6 +25,7 @@ pub const RULES: &[&RuleMeta] = &[
     &decay_without_sample_weight::RULE,
     &deprecated_in_sklego::RULE,
     &dict_mapper_not_int::RULE,
+    &estimator_transformer_proba::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -84,6 +86,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
         "DictMapper" if checker.is_rule_enabled(&dict_mapper_not_int::RULE) => {
             dict_mapper_not_int::check(checker, call);
+        }
+        "EstimatorTransformer" if checker.is_rule_enabled(&estimator_transformer_proba::RULE) => {
+            estimator_transformer_proba::check(checker, call);
         }
         _ => {}
     }
