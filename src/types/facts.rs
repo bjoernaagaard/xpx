@@ -12,9 +12,9 @@ use ruff_python_ast as ast;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::FxHashMap;
-use ty_python_core::definition::Definition;
+use ty_python_core::definition::{Definition, DefinitionKind};
 
-use crate::types::provenance::ModuleCallIndex;
+use crate::types::provenance::{ModuleCallIndex, has_star_or_kw_spread};
 use crate::types::provider::{
     ProbeId, TyTypeProvider, TypeProvider, TypeUncertainty, same_file_definition_value,
 };
@@ -230,23 +230,81 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
         anchor: TextRange,
         at: TextRange,
     ) -> Option<DisturbanceKind> {
-        let anchor_dominates = self.dominates(anchor, at);
-        let repeats = |offset: TextSize| {
-            self.layout().loops.iter().any(|range| {
-                range.contains_range(at)
-                    && range.contains_inclusive(offset)
-                    && !(anchor_dominates && range.contains_range(anchor))
-            })
-        };
+        let runs_between = self.runs_between(anchor, at);
         self.disturbances(name, library)
             .iter()
-            .filter(|event| {
-                event.deferred
-                    || (event.at >= anchor.end() && event.at < at.end())
-                    || repeats(event.at)
-            })
+            .filter(|event| event.deferred || runs_between(event.at))
             .map(|event| event.kind)
             .max()
+    }
+
+    /// Returns a test for whether the code at an offset can run after `anchor` and before `at`.
+    fn runs_between(&self, anchor: TextRange, at: TextRange) -> impl Fn(TextSize) -> bool {
+        let anchor_dominates = self.dominates(anchor, at);
+        move |offset| {
+            let repeats = || {
+                self.layout().loops.iter().any(|range| {
+                    range.contains_range(at)
+                        && range.contains_inclusive(offset)
+                        && !(anchor_dominates && range.contains_range(anchor))
+                })
+            };
+            (offset >= anchor.end() && offset < at.end()) || repeats()
+        }
+    }
+
+    /// Whether one of `definitions` can rebind its name after `anchor` and before `at`. Equal
+    /// reaching definitions do not rule this out, because in a loop both points see all of them.
+    pub(crate) fn rebinds_between(
+        &self,
+        definitions: &[Definition<'db>],
+        anchor: TextRange,
+        at: TextRange,
+    ) -> bool {
+        let runs_between = self.runs_between(anchor, at);
+        definitions.iter().any(|&definition| {
+            let bound_at = self.definition_value(definition).map_or_else(
+                || {
+                    definition
+                        .focus_range(self.provider.db(), self.parsed)
+                        .range()
+                        .start()
+                },
+                Ranged::end,
+            );
+            runs_between(bound_at)
+        })
+    }
+
+    /// Whether an assignment may bind an object that another expression still refers to, such as
+    /// `b = a`, `b = frames[0]` or `b, c = pair`. Calls count as returning a new object.
+    pub(crate) fn binds_shared_object(&self, definition: Definition<'db>) -> bool {
+        match definition.kind(self.provider.db()) {
+            DefinitionKind::Assignment(_) | DefinitionKind::AnnotatedAssignment(_) => !self
+                .definition_value(definition)
+                .is_some_and(ast::Expr::is_call_expr),
+            DefinitionKind::NamedExpression(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether `expr` is a function or class: a local one, a builtin, or a member of `NumPy`.
+    pub(crate) fn is_known_callable(&self, expr: &ast::Expr) -> bool {
+        let ast::Expr::Name(name) = expr else {
+            let numpy = ObjectLibrary::Numpy.root();
+            return self.provider.library_member(expr, numpy).is_some();
+        };
+        let db = self.provider.db();
+        self.provider
+            .raw_reaching_definitions(name)
+            .is_some_and(|(definitions, _, _)| {
+                definitions.iter().all(|definition| {
+                    matches!(
+                        definition.kind(db),
+                        DefinitionKind::Function(_) | DefinitionKind::Class(_)
+                    )
+                })
+            })
     }
 
     /// Whether another reference to the object may exist before `at`.
@@ -584,7 +642,10 @@ impl ObjectLibrary {
                 .is_some_and(|arg| !matches!(arg.as_str(), "inplace" | "in_place" | "copy" | "out"))
         });
         // The fifth positional parameter of `ndarray.astype` is `copy`.
-        if reads.contains(&method) && is_plain && arguments.args.len() <= 4 {
+        let is_plain = is_plain
+            && arguments.args.len() <= 4
+            && !arguments.args.iter().any(ast::Expr::is_starred_expr);
+        if reads.contains(&method) && is_plain {
             None
         } else if self == Self::Numpy && method == "resize" {
             Some(DisturbanceKind::Reshaped)
@@ -722,8 +783,9 @@ impl<'ast> DisturbanceFinder<'_, '_, '_, 'ast> {
             (ObjectLibrary::Numpy, None) => 0,
             (ObjectLibrary::Numpy, Some(member)) => {
                 let member = member.as_str();
-                // `np.array(a, copy=False)` returns `a` itself.
+                // `np.array(a, copy=False)` returns `a` itself, and a spread can hide it or `out`.
                 if !NUMPY_READING_FUNCTIONS.contains(&member)
+                    || has_star_or_kw_spread(&call.arguments)
                     || call.arguments.find_keyword("copy").is_some()
                 {
                     0

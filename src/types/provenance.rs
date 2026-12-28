@@ -498,7 +498,8 @@ pub fn unique_reaching_call<'ast>(
 /// `receiver.<method>(...)` satisfies `pred`.
 ///
 /// The receiver is identified by its CFG-aware reaching definitions, not by its name: a call counts
-/// only when it sees exactly the definitions that reach `receiver`. Every form of rebinding
+/// only when it sees exactly the definitions that reach `receiver`, and none of them can run
+/// between the two (in a loop, both see a rebinding that sits between them). Every form of rebinding
 /// (assignment, `del`, import, loop target, pattern capture, walrus) changes that set. A nested or
 /// conditional `receiver.<method>(...)` leaves the state unknown, so it ends the proof.
 pub fn has_prior_method_call<'ast, P>(
@@ -530,7 +531,15 @@ where
             continue;
         };
         let is_only_call = finder.calls.len() == 1 && direct_call(stmt) == Some(last.0);
+        if is_only_call && last.0.end() > before_range.start() {
+            // `model.fit(model.predict(x))` predicts first.
+            break;
+        }
+        let between = TextRange::new(last.0.end(), before_range.start().max(last.0.end()));
         matched = is_only_call
+            && !definitions
+                .iter()
+                .any(|site| between.contains_inclusive(site.range.start()))
             && local_definition_sites(provider, last.1).as_ref() == Some(&definitions)
             && pred(last.0);
     }

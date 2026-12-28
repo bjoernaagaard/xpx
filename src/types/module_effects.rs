@@ -15,7 +15,8 @@ use ruff_python_ast::visitor::{Visitor, walk_expr, walk_pattern};
 use rustc_hash::FxHashMap;
 use ty_module_resolver::{Module, ModuleName, SearchPath, file_to_module, resolve_real_module};
 use ty_python_core::ProgramFile;
-use ty_python_semantic::Db as SemanticDb;
+use ty_python_semantic::types::TypeDefinition;
+use ty_python_semantic::{Db as SemanticDb, HasType, SemanticModel};
 
 use crate::types::db::XpxDb;
 
@@ -338,7 +339,11 @@ fn module_import_summary<'db>(
             .is_none_or(|module| first_party_runtime_file(db, module).is_none())
     };
     let mut walker = SummaryWalker {
-        env: AliasEnv::default(),
+        model: SemanticModel::new(db, program_file),
+        env: AliasEnv {
+            names: FxHashMap::default(),
+            unbound: OTHER,
+        },
         summary: ModuleSummary::default(),
         plotly_is_library: is_library("plotly"),
         pandas_is_library: is_library("pandas"),
@@ -361,7 +366,7 @@ const PANDAS_OPTIONS: Refs = 1 << 7;
 const PANDAS_PLOTTING: Refs = 1 << 8;
 const PANDAS_SET_OPTION: Refs = 1 << 9;
 const PANDAS_RESET_OPTION: Refs = 1 << 10;
-/// An object from another first-party module, which may re-export any library object.
+/// An object from another module, which may re-export a library module. `ty` resolves it on use.
 const IMPORTED: Refs = 1 << 11;
 
 /// Attribute steps between tracked library objects.
@@ -374,14 +379,6 @@ const ATTRIBUTE_STEPS: &[(Refs, &str, Refs)] = &[
     (PANDAS_OPTIONS, "plotting", PANDAS_PLOTTING),
     (PANDAS, "set_option", PANDAS_SET_OPTION),
     (PANDAS, "reset_option", PANDAS_RESET_OPTION),
-    (IMPORTED, "io", IMPORTED),
-    (IMPORTED, "express", IMPORTED),
-    (IMPORTED, "options", IMPORTED),
-    (IMPORTED, "templates", PLOTLY_TEMPLATES | OTHER),
-    (IMPORTED, "defaults", EXPRESS_DEFAULTS | OTHER),
-    (IMPORTED, "plotting", PANDAS_PLOTTING | OTHER),
-    (IMPORTED, "set_option", PANDAS_SET_OPTION | OTHER),
-    (IMPORTED, "reset_option", PANDAS_RESET_OPTION | OTHER),
 ];
 
 fn attribute_refs(base: Refs, attr: &str) -> Refs {
@@ -392,6 +389,10 @@ fn attribute_refs(base: Refs, attr: &str) -> Refs {
             known |= from;
             refs |= to;
         }
+    }
+    if base & IMPORTED != 0 {
+        known |= IMPORTED;
+        refs |= IMPORTED;
     }
     if base & !known != 0 {
         refs | OTHER
@@ -411,26 +412,32 @@ fn module_refs(module: &str) -> Refs {
 }
 
 /// Flow-sensitive map from module-level names to the library objects they may hold.
-#[derive(Default, Clone)]
-struct AliasEnv<'ast>(FxHashMap<&'ast str, Refs>);
+#[derive(Clone)]
+struct AliasEnv<'ast> {
+    names: FxHashMap<&'ast str, Refs>,
+    /// What a name without an entry may hold. A star import can bind any of them.
+    unbound: Refs,
+}
 
 impl<'ast> AliasEnv<'ast> {
     fn get(&self, name: &str) -> Refs {
-        self.0.get(name).copied().unwrap_or(OTHER)
+        self.names.get(name).copied().unwrap_or(self.unbound)
     }
 
     fn bind(&mut self, name: &'ast str, refs: Refs) {
-        self.0.insert(name, refs);
+        self.names.insert(name, refs);
     }
 
     /// Merges a second control-flow path into this one.
     fn join(&mut self, other: &Self) {
-        for (name, refs) in &mut self.0 {
+        for (name, refs) in &mut self.names {
             *refs |= other.get(name);
         }
-        for (&name, &refs) in &other.0 {
-            self.0.entry(name).or_insert(refs | OTHER);
+        for (&name, &refs) in &other.names {
+            let unbound = self.unbound;
+            self.names.entry(name).or_insert(refs | unbound);
         }
+        self.unbound |= other.unbound;
     }
 
     fn resolve(&self, expr: &ast::Expr) -> Refs {
@@ -448,7 +455,8 @@ impl<'ast> AliasEnv<'ast> {
     }
 }
 
-struct SummaryWalker<'ast> {
+struct SummaryWalker<'db, 'ast> {
+    model: SemanticModel<'db>,
     env: AliasEnv<'ast>,
     summary: ModuleSummary,
     /// False when a first-party module shadows the library of the same name.
@@ -499,7 +507,7 @@ fn is_main_guard(operands: &[ast::Expr]) -> bool {
     (is_name(left) && is_main(right)) || (is_main(left) && is_name(right))
 }
 
-impl<'ast> SummaryWalker<'ast> {
+impl<'ast> SummaryWalker<'_, 'ast> {
     fn push(&mut self, when: Execution, action: Action) {
         self.summary.steps.push(Step { when, action });
     }
@@ -535,9 +543,11 @@ impl<'ast> SummaryWalker<'ast> {
             }
             ast::Stmt::Expr(statement) => {
                 self.unbind_names_in_expr(&statement.value);
-                if let ast::Expr::Call(call) = statement.value.as_ref() {
-                    self.walk_option_call(call, when);
-                }
+                self.walk_expression_statement(&statement.value, when);
+            }
+            ast::Stmt::AugAssign(assign) if assign.target.is_attribute_expr() => {
+                self.unbind_names_in_expr(&assign.value);
+                self.assign(&assign.target, &assign.value, when);
             }
             ast::Stmt::If(if_stmt) => self.walk_if(if_stmt, when),
             ast::Stmt::Try(try_stmt) => self.walk_try(try_stmt, when),
@@ -576,6 +586,56 @@ impl<'ast> SummaryWalker<'ast> {
                 unbinder.visit_stmt(stmt);
             }
         }
+    }
+
+    /// Finds option calls in an expression statement, such as `flag and pd.set_option(...)`.
+    fn walk_expression_statement(&mut self, expr: &'ast ast::Expr, when: Execution) {
+        match expr {
+            ast::Expr::Call(call) => self.walk_option_call(call, when),
+            ast::Expr::BoolOp(bool_op) => {
+                for value in &bool_op.values {
+                    self.walk_expression_statement(value, when.conditional());
+                }
+            }
+            ast::Expr::If(conditional) => {
+                self.walk_expression_statement(&conditional.body, when.conditional());
+                self.walk_expression_statement(&conditional.orelse, when.conditional());
+            }
+            _ => {}
+        }
+    }
+
+    /// Resolves `expr` to library objects. Names from other modules are resolved by `ty`, which
+    /// follows re-exports such as `from common import pio`.
+    fn library_refs(&self, expr: &ast::Expr) -> Refs {
+        let refs = self.env.resolve(expr);
+        if refs & IMPORTED == 0 {
+            return refs;
+        }
+        let db = self.model.db();
+        let env = self.model.program_environment();
+        let mut path = Vec::new();
+        let mut base = expr;
+        let inferred = loop {
+            let definition = base
+                .inferred_type(&self.model)
+                .and_then(|ty| ty.definition(db, &env));
+            if let Some(TypeDefinition::Module(module)) = definition {
+                let module = module.name(db).as_str();
+                let root = if self.is_tracked_library(module) {
+                    module_refs(module)
+                } else {
+                    OTHER
+                };
+                break path.into_iter().rev().fold(root, attribute_refs);
+            }
+            let ast::Expr::Attribute(attr) = base else {
+                break OTHER;
+            };
+            path.push(attr.attr.as_str());
+            base = &attr.value;
+        };
+        (refs & !IMPORTED) | inferred
     }
 
     fn walk_if(&mut self, if_stmt: &'ast ast::StmtIf, when: Execution) {
@@ -673,13 +733,13 @@ impl<'ast> SummaryWalker<'ast> {
                 self.env.bind(name.id.as_str(), refs);
             }
             ast::Expr::Attribute(attr) => {
-                let base = self.env.resolve(&attr.value);
                 let (owner, effect) = match attr.attr.as_str() {
                     "default" => (PLOTLY_TEMPLATES, Effect::GlobalTemplate),
                     "template" => (EXPRESS_DEFAULTS, Effect::ExpressTemplate),
                     "backend" => (PANDAS_PLOTTING, Effect::PandasBackend(backend_of(value))),
                     _ => return,
                 };
+                let base = self.library_refs(&attr.value);
                 self.push_effect(base, owner, effect, when);
             }
             _ => self.unbind_names_in_expr(target),
@@ -699,7 +759,15 @@ impl<'ast> SummaryWalker<'ast> {
     }
 
     fn walk_option_call(&mut self, call: &'ast ast::ExprCall, when: Execution) {
-        let callee = self.env.resolve(&call.func);
+        // Any other imported callee is not an option function, so it needs no type inference.
+        let callee = match call.func.as_ref() {
+            ast::Expr::Attribute(attr)
+                if matches!(attr.attr.as_str(), "set_option" | "reset_option") =>
+            {
+                self.library_refs(&call.func)
+            }
+            callee => self.env.resolve(callee),
+        };
         if callee & (PANDAS_SET_OPTION | PANDAS_RESET_OPTION) == 0 {
             return;
         }
@@ -726,7 +794,11 @@ impl<'ast> SummaryWalker<'ast> {
                 Some(local) => (local.as_str(), module),
                 None => (root, root),
             };
-            let refs = if tracked { module_refs(bound) } else { OTHER };
+            let refs = if tracked {
+                module_refs(bound)
+            } else {
+                IMPORTED
+            };
             self.env.bind(local, refs);
             if !tracked {
                 self.push(
@@ -760,9 +832,10 @@ impl<'ast> SummaryWalker<'ast> {
             let name = alias.name.as_str();
             if name == "*" {
                 // A star import can rebind any name that is visible so far.
-                for refs in self.env.0.values_mut() {
+                for refs in self.env.names.values_mut() {
                     *refs |= OTHER;
                 }
+                self.env.unbound = IMPORTED;
                 continue;
             }
             let local = alias.asname.as_ref().map_or(name, ast::Identifier::as_str);
@@ -886,6 +959,14 @@ impl<'ast> Visitor<'ast> for Unbinder<'_, 'ast> {
             }
             ast::Expr::Lambda(_) => {}
             _ => walk_expr(self, expr),
+        }
+    }
+
+    fn visit_comprehension(&mut self, comprehension: &'ast ast::Comprehension) {
+        // The target belongs to the comprehension's own scope.
+        self.visit_expr(&comprehension.iter);
+        for condition in &comprehension.ifs {
+            self.visit_expr(condition);
         }
     }
 

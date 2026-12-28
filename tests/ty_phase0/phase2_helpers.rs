@@ -180,6 +180,9 @@ fn pandas_key_proofs_accept_sound_producers_and_preservers() {
             "r = b.drop_duplicates('k').drop(columns=['v']).dropna(subset=['w'])\na.merge(r, on='k', how='left')",
             "r = b.groupby('k', as_index=False).agg({'v': ['sum', 'max'], 'w': lambda s: s.iloc[0]})\na.merge(r, on='k', how='left')",
             "if b.duplicated('k').any():\n    raise ValueError\nelse:\n    print(b)\na.merge(b, on='k', how='left')",
+            "r = b.groupby('k', as_index=False).agg({'v': sum, 'w': 'max'})\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nr = r[(r['v'] > r['v'].mean()) | (r.w == flag)]\na.merge(r, on='k', how='left')",
+            "for x in items:\n    assert b['k'].is_unique\n    x.merge(b, on='k', how='left')\n    b = f(x)",
             // Both branches prove the key.
             "if flag:\n    r = b.drop_duplicates('k')\nelse:\n    r = c.drop_duplicates('k')\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k') if flag else c.drop_duplicates('k')\na.merge(r, on='k', how='left')",
@@ -212,6 +215,7 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "r = b.groupby('k', as_index=False).agg('head')\na.merge(r, on='k', how='left')",
             "r = b.groupby('k', as_index=False).agg({'v': 'cumsum'})\na.merge(r, on='k', how='left')",
             "r = b.groupby('k', as_index=False).agg(v=('v', 'head'))\na.merge(r, on='k', how='left')",
+            "how = 'head'\nr = b.groupby('k', as_index=False).agg({'v': how})\na.merge(r, on='k', how='left')",
             // `df[frame_mask]` replaces values with NaN and keeps every row.
             "r = b.drop_duplicates('k')\nr = r[r > 1]\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nr = r[r.isna()]\na.merge(r, on='k', how='left')",
@@ -219,6 +223,7 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "r = b.drop_duplicates('k')\nr = r[c.scores > 0]\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nr = r[r > r['v']]\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nmask = r['v'] > 0\nmask[:] = f\na.merge(r[mask], on='k', how='left')",
+            "r = b.drop_duplicates('k')\nr = r[r.values > r.v.values]\na.merge(r, on='k', how='left')",
             // A dropped key can come back from an index of the same name.
             "r = b.drop_duplicates('k').drop(columns='k').reset_index()\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k').dropna(axis=1).reset_index()\na.merge(r, on='k', how='left')",
@@ -268,6 +273,11 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "assert b['v'].is_unique\na.merge(b, on='k', how='left')",
             "if b.duplicated('k').any():\n    print('duplicate')\na.merge(b, on='k', how='left')",
             "if b.duplicated('k').all():\n    raise ValueError\na.merge(b, on='k', how='left')",
+            "for x in items:\n    assert b['k'].is_unique\n    if x:\n        b = f(x)\n    x.merge(b, on='k', how='left')",
+            "assert b['k'].is_unique and f(b)\na.merge(b, on='k', how='left')",
+            "r = b if flag else c\nassert r['k'].is_unique\nb['k'] = 1\na.merge(r, on='k', how='left')",
+            "r = items[0]\nassert r['k'].is_unique\nitems[0]['k'] = 1\na.merge(r, on='k', how='left')",
+            "r, other = b, c\nassert r['k'].is_unique\nb['k'] = 1\na.merge(r, on='k', how='left')",
             // Joins: the wrong side, unknown arguments, or no named key.
             "r = b.drop_duplicates('k')\na.merge(r, on='k')",
             "r = b.drop_duplicates('k')\na.merge(r, on='k', how='outer')",
@@ -517,6 +527,7 @@ def case(any_: Any, unknown, bare: np.ndarray, anydtype: NDArray[Any], ints: NDA
         ("def f(): return 1.0", "f() + 1.0"),
         ("", "np.ones(3, dtype=input())"),
         ("a = np.ones((2, 3))\nb = np.ones((2, 4))", "a + b"),
+        ("a = np.ones((2, 3))\nb = np.ones((2, 5))", "a @ b.T"),
         ("rng = np.random.default_rng()", "np.array(rng.random(3))"),
         ("def make(): return np.ones(3)", "make() + 1"),
         ("", "np.full(3, float(input()))"),
@@ -540,7 +551,7 @@ fn right_product(setup: &str, matrix: &str, vector: &str) -> xpx::types::Diagona
 }
 
 #[test]
-fn diagonal_rewrite_requires_finite_signless_operands_of_matching_length() {
+fn diagonal_rewrite_requires_matching_lengths() {
     let safe = right_product("a = np.eye(6)\nv = np.ones(6)", "a", "v**2");
     assert!(safe.is_value_preserving(), "{safe:?}");
     let named = right_product("n = 4\na = np.zeros((2, n))\nv = np.full(n, 0.5)", "a", "v");
@@ -551,7 +562,10 @@ fn diagonal_rewrite_requires_finite_signless_operands_of_matching_length() {
     assert!(mismatch.operands_match);
     assert_eq!(mismatch.shape, ShapeCompatibility::Incompatible);
     assert!(!mismatch.is_value_preserving());
+}
 
+#[test]
+fn diagonal_rewrite_requires_finite_signless_values() {
     for (setup, matrix, vector, reason) in [
         (
             "v = np.ones(2)",
@@ -643,6 +657,12 @@ fn diagonal_rewrite_requires_finite_signless_operands_of_matching_length() {
             "np.ones((2, 2))",
             "v",
             "diagonal view",
+        ),
+        (
+            "v = np.ones(2)\nw = np.array(v, **options)\nw[0] = np.inf",
+            "np.ones((2, 2))",
+            "v",
+            "hidden copy=False",
         ),
         (
             "v = np.ones(2)",
@@ -810,6 +830,10 @@ fn plotting_backend_distinguishes_plotly_from_other_values() {
             "options = pd.options if flag else fake\noptions.plotting.backend = 'plotly'",
             Unknown,
         ),
+        (
+            "pd.options.plotting.backend = 'plotly'\nflag and pd.set_option('plotting.backend', 'matplotlib')",
+            Unknown,
+        ),
         // The last write wins.
         (
             "pd.options.plotting.backend = 'plotly'\npd.options.plotting.backend = 'matplotlib'",
@@ -945,8 +969,14 @@ fn conditional_and_rebound_template_aliases_are_not_definite() {
             ),
             NotSet,
         ),
-        // Another module may re-export the library.
-        (format!("from common import pio\n{set}"), Maybe),
+        (
+            format!("import plotly.io as pio\nnames = [pio for pio in rows]\n{set}"),
+            Definite,
+        ),
+        (
+            "import plotly.io as pio\npio.templates.default += '+x'".to_string(),
+            Definite,
+        ),
         // Aliases that still hold the module.
         (format!("import plotly\npio = plotly.io\n{set}"), Definite),
         (
@@ -966,6 +996,34 @@ fn conditional_and_rebound_template_aliases_are_not_definite() {
         ("plotly/io.py", "class templates: ...\n"),
     ]);
     assert_eq!(shadowed.plotly_global_template, NotSet);
+}
+
+#[test]
+fn reexported_library_modules_are_followed() {
+    use EffectCertainty::{Definite, NotSet};
+    let common = "import plotly.io as pio\nclass Env: ...\nenv = Env()\n";
+    for (body, expected) in [
+        (
+            "from common import pio\npio.templates.default = 'x'",
+            Definite,
+        ),
+        (
+            "import common\ncommon.pio.templates.default = 'x'",
+            Definite,
+        ),
+        (
+            "from common import *\npio.templates.default = 'x'",
+            Definite,
+        ),
+        // Another object with the same attributes, such as a Jinja environment.
+        (
+            "from common import env\nenv.templates.default = 'x'",
+            NotSet,
+        ),
+    ] {
+        let effects = effects_of(&[("main.py", &format!("{body}\n")), ("common.py", common)]);
+        assert_eq!(effects.plotly_global_template, expected, "{body}");
+    }
 }
 
 #[test]
@@ -1085,6 +1143,18 @@ def refit_in_argument(make, data):
     model.fit(model.fit(data))
     model.predict()
 
+def rebound_between(make, data):
+    model = make()
+    for x in data:
+        model.fit(data)
+        if x:
+            model = make()
+        model.predict()
+
+def predict_inside_fit(make, data):
+    model = make()
+    model.fit(model.predict())
+
 def parameter(model, data):
     model.fit(data)
     model.predict()
@@ -1094,9 +1164,14 @@ def parameter(model, data):
         for stmt in &facts.parsed().syntax().body {
             let function = stmt.as_function_def_stmt().expect("function");
             let predict = find_method_calls(&function.body, "predict")[0];
+            // Phase 2B passes the block that holds the call.
+            let suite = match &function.body[..] {
+                [_, ast::Stmt::For(block)] => &block.body,
+                body => body,
+            };
             let matched = has_prior_method_call(
                 facts.provider(),
-                &function.body,
+                suite,
                 receiver_of(predict),
                 "fit",
                 predict.range(),
@@ -1273,13 +1348,11 @@ fn real_venv_helper_parity_when_configured() {
     };
     let bundled = database(ws.path(), true);
     let plain = database(ws.path(), false);
-    let mounted = bundled.mounted_stub_libraries();
     let with_stubs = stub_probe_results(&bundled, &path);
     let without_stubs = stub_probe_results(&plain, &path);
     for ((expression, matched), (_, plain_matched)) in with_stubs.iter().zip(&without_stubs) {
-        // plotly ships no types, so only the bundled stubs can describe it.
-        let is_plotly = expression.starts_with("px.") || expression.starts_with("go.");
-        if !(is_plotly && mounted.contains("plotly")) {
+        // The real `FigureWidget` needs the optional `anywidget` package.
+        if expression != "go.FigureWidget()" {
             assert_eq!(matched, plain_matched, "{expression}");
         }
         assert!(matched, "{expression}");
