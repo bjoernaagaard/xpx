@@ -132,3 +132,26 @@ ok = pm.Normal("ok", mu=0.0, sigma=1.0)
     assert!(fixed.contains(r#"b = HalfNormal("noise", sigma=1.0)"#));
     assert!(check("removed-sd-parameter", &fixed).is_empty());
 }
+
+#[test]
+fn single_chain_or_unchecked_convergence_handles_both_variants() {
+    let source = r"import pymc as pm
+from pymc import sample_smc
+
+a = pm.sample(draws=1000, chains=1, random_seed=0)
+b = pm.sample(draws=1000, chains=0, compute_convergence_checks=False, random_seed=0)
+c = sample_smc(draws=500, chains=1, random_seed=0)
+ok = pm.sample(draws=1000, chains=4, compute_convergence_checks=True, random_seed=0)
+";
+    let diags = check("single-chain-or-unchecked-convergence", source);
+    assert_eq!(diags.len(), 4);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 4);
+    assert!(fixed.contains("a = pm.sample(draws=1000, chains=4, random_seed=0)"));
+    assert!(fixed.contains(
+        "b = pm.sample(draws=1000, chains=4, compute_convergence_checks=True, random_seed=0)"
+    ));
+    assert!(fixed.contains("c = sample_smc(draws=500, chains=4, random_seed=0)"));
+    assert!(check("single-chain-or-unchecked-convergence", &fixed).is_empty());
+}

@@ -3,6 +3,7 @@ pub mod deprecated_return_inferencedata_false;
 pub mod deprecated_root_namespace;
 pub mod removed_data_container;
 pub mod removed_sd_parameter;
+pub mod single_chain_or_unchecked_convergence;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -15,6 +16,7 @@ pub const RULES: &[&RuleMeta] = &[
     &deprecated_root_namespace::RULE,
     &removed_data_container::RULE,
     &removed_sd_parameter::RULE,
+    &single_chain_or_unchecked_convergence::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
@@ -47,11 +49,13 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             "sample" => {
                 deprecated_nuts_sampler_kwargs::check(checker, call);
                 deprecated_return_inferencedata_false::check(checker, call);
+                single_chain_or_unchecked_convergence::check(checker, call);
             }
-            "sample_prior_predictive"
-            | "sample_posterior_predictive"
-            | "sample_smc"
-            | "find_MAP" => {
+            "sample_smc" => {
+                deprecated_return_inferencedata_false::check(checker, call);
+                single_chain_or_unchecked_convergence::check(checker, call);
+            }
+            "sample_prior_predictive" | "sample_posterior_predictive" | "find_MAP" => {
                 deprecated_return_inferencedata_false::check(checker, call);
             }
             "Normal"
