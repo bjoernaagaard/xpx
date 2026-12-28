@@ -189,3 +189,40 @@ fn array_truth_value() {
     assert_eq!(diagnostics.len(), 1);
     assert!(diagnostics[0].fix.is_none());
 }
+
+#[test]
+fn assert_on_arrays() {
+    let rule = "assert-on-arrays";
+    for (args, tol) in [
+        ("", "rtol=1e-05, atol=1e-08"),
+        (", rtol=r", "rtol=r, atol=1e-08"),
+        (", atol=t", "rtol=1e-05, atol=t"),
+        (", atol=t, rtol=r", "rtol=r, atol=t"),
+        (", r, t", "rtol=r, atol=t"),
+        (", r, atol=t", "rtol=r, atol=t"),
+    ] {
+        rewrite(
+            rule,
+            &format!("assert np.allclose(a, b{args})"),
+            &format!("np.testing.assert_allclose(a, b, {tol}, equal_nan=False)"),
+        );
+    }
+    for expr in ["np.array_equal(a,b)", "(a == b).all()", "np.all(a == b)"] {
+        rewrite(
+            rule,
+            &format!("assert {expr}, 'oops'"),
+            "np.testing.assert_array_equal(a, b, err_msg='oops')",
+        );
+    }
+    rewrite(
+        rule,
+        "assert np.allclose(a,b), 'oops'",
+        "np.testing.assert_allclose(a, b, rtol=1e-05, atol=1e-08, equal_nan=False, err_msg='oops')",
+    );
+    let diagnostics = check(
+        rule,
+        "import numpy as np\nassert np.allclose(a,b,equal_nan=True)\nassert np.array_equal(a,b), msg",
+    );
+    assert_eq!(diagnostics.len(), 2);
+    assert!(diagnostics.iter().all(|d| d.fix.is_none()));
+}

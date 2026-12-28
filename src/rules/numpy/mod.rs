@@ -5,6 +5,7 @@ pub mod argument_in_wrong_slot;
 pub mod array_construction;
 pub mod array_default_argument;
 pub mod array_truth_value;
+pub mod assert_on_arrays;
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
 };
@@ -22,6 +23,7 @@ pub const RULES: &[&RuleMeta] = &[
     &array_construction::RULE,
     &array_default_argument::RULE,
     &array_truth_value::RULE,
+    &assert_on_arrays::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -35,6 +37,11 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         && checker.is_rule_enabled(&array_default_argument::RULE)
     {
         array_default_argument::check(checker, func);
+    }
+    if let Stmt::Assert(assertion) = stmt
+        && checker.is_rule_enabled(&assert_on_arrays::RULE)
+    {
+        assert_on_arrays::check(checker, assertion);
     }
 }
 
@@ -186,4 +193,36 @@ fn elementwise_comparison(c: &ruff_python_ast::ExprCompare) -> bool {
     !c.ops
         .iter()
         .any(|op| matches!(op, CmpOp::In | CmpOp::NotIn | CmpOp::Is | CmpOp::IsNot))
+}
+
+// A method form such as (a == b).all() supplies no NumPy qualifier.
+fn numpy_fix(
+    checker: &Checker<'_>,
+    range: ruff_text_size::TextRange,
+    namespace: Option<&str>,
+    suffix: &str,
+) -> Option<ruff_diagnostics::Fix> {
+    use ruff_diagnostics::{Edit, Fix};
+    if has_comment(checker, range) {
+        return None;
+    }
+    let mut import = None;
+    let np = if let Some(np) = namespace {
+        np
+    } else if imported_as(checker, "np", &["numpy"]) {
+        "np"
+    } else if imported_as(checker, "numpy", &["numpy"]) {
+        "numpy"
+    } else if checker.semantic().is_available("np")
+        && !checker.semantic().global_scope().uses_star_imports()
+    {
+        import = crate::edits::ensure_import(checker, "numpy", Some("np"));
+        "np"
+    } else {
+        return None;
+    };
+    Some(Fix::unsafe_edits(
+        Edit::range_replacement(format!("{np}.{suffix}"), range),
+        import,
+    ))
 }
