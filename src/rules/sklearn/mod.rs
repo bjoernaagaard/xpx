@@ -40,6 +40,7 @@ mod stateful_function_transformer;
 mod transformed_target_pair;
 mod tsne_exact;
 mod unknown_scoring_name;
+mod vectorizer_fit_then_transform;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::token::parenthesized_range;
@@ -97,6 +98,7 @@ pub const RULES: &[&RuleMeta] = &[
     &transformed_target_pair::RULE,
     &tsne_exact::RULE,
     &unknown_scoring_name::RULE,
+    &vectorizer_fit_then_transform::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -352,6 +354,12 @@ fn check_estimator_method<'a>(
         && matches!(method.attr.as_str(), "fit" | "fit_transform")
     {
         scaler_fit_before_split::check(checker, call, method);
+    }
+
+    if checker.is_rule_enabled(&vectorizer_fit_then_transform::RULE)
+        && matches!(method.attr.as_str(), "fit" | "transform")
+    {
+        vectorizer_fit_then_transform::check(checker, call, method);
     }
 
     if checker.is_rule_enabled(&predict_per_row::RULE)

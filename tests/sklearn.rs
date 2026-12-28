@@ -1697,3 +1697,24 @@ def other(cross_validate):
     assert!(out.contains("scoring='neg_root_mean_squared_log_error'"));
     assert_eq!(marked(rule, &out), ["'auc'"]);
 }
+
+#[test]
+fn vectorizers_merge_chains_but_only_flag_separate_calls() {
+    let source = "
+from sklearn.feature_extraction.text import TfidfVectorizer as V, CountVectorizer
+vectorizer = V()
+X = vectorizer.fit(docs).transform(docs)
+counts = (CountVectorizer().fit(docs)).transform(docs)
+vectorizer.fit(docs)
+Y = vectorizer.transform(docs)
+Z = vectorizer.fit(docs).transform(test)
+def other(vectorizer):
+    return vectorizer.fit(docs).transform(docs)
+";
+    let rule = "vectorizer-fit-then-transform";
+    let out = fixed(rule, source);
+    assert!(out.contains("X = vectorizer.fit_transform(docs)"));
+    assert!(out.contains("counts = (CountVectorizer()).fit_transform(docs)"));
+    assert!(out.contains("Z = vectorizer.fit(docs).transform(test)"));
+    assert_eq!(marked(rule, &out), ["vectorizer.fit(docs)"]);
+}
