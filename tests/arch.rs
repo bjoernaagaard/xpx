@@ -109,3 +109,66 @@ for i in range(3):
 ";
     assert_silent("fit-output-in-loop", source);
 }
+
+#[test]
+fn decimal_returns_are_multiplied() {
+    let rule = "unscaled-returns";
+    let source = "\
+from arch import arch_model
+returns = prices.pct_change().dropna()
+res = arch_model(returns).fit(disp=\"off\")
+";
+    assert_eq!(
+        fixed(rule, source),
+        "\
+from arch import arch_model
+returns = prices.pct_change().dropna()
+res = arch_model((returns) * 100).fit(disp=\"off\")
+"
+    );
+}
+
+#[test]
+fn every_form_of_decimal_returns_is_read() {
+    let rule = "unscaled-returns";
+    for series in [
+        "p.pct_change()",
+        "np.log(p).diff()[1:]",
+        "p.apply(np.log).diff().dropna()",
+        "np.log(p / p.shift(1)).dropna()",
+        "(np.log(p) - np.log(p.shift(1))).dropna()",
+        "np.log(p) - np.log(p).shift(1)",
+        "p.pct_change().iloc[1:].to_numpy()",
+    ] {
+        let source = format!("from arch.univariate import ZeroMean\nZeroMean(y={series})\n");
+        assert_eq!(marked(rule, &source).len(), 1, "{series}");
+    }
+    for series in [
+        "p.pct_change() * 100",
+        "p.pct_change().mul(100).dropna()",
+        "p.pct_change() / p.pct_change().std()",
+        "np.log(p)",
+        "p.diff()",
+        "scale(p.pct_change())",
+        "p.pct_change(), rescale=False",
+        "p.pct_change(), **options",
+    ] {
+        let source = format!("from arch.univariate import ZeroMean\nZeroMean({series})\n");
+        assert_silent(rule, &source);
+    }
+}
+
+#[test]
+fn a_column_that_is_rescaled_anywhere_is_left_alone() {
+    let rule = "unscaled-returns";
+    let decimal = "\
+from arch import arch_model
+frame[\"ret\"] = frame[\"close\"].pct_change()
+arch_model(frame[\"ret\"].dropna())
+";
+    assert_eq!(marked(rule, decimal).len(), 1);
+    let rescaled = format!("{decimal}frame[\"ret\"] *= 100\n");
+    assert_silent(rule, &rescaled);
+    let filled = decimal.replace("dropna()", "fillna(2 * k)");
+    assert_silent(rule, &filled);
+}

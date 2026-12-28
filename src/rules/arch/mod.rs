@@ -1,6 +1,7 @@
 pub mod fit_output_in_loop;
 pub mod opt_bandwidth_as_bandwidth;
 pub mod reindex_is_default;
+pub mod unscaled_returns;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::token::TokenKind;
@@ -14,6 +15,7 @@ pub const RULES: &[&RuleMeta] = &[
     &fit_output_in_loop::RULE,
     &opt_bandwidth_as_bandwidth::RULE,
     &reindex_is_default::RULE,
+    &unscaled_returns::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -37,6 +39,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     match callee {
         Callee::Arch(name) => {
             opt_bandwidth_as_bandwidth::check(checker, call, name);
+            unscaled_returns::check(checker, call, name);
         }
         Callee::Method { name, receiver } => match name {
             "fit" => fit_output_in_loop::check(checker, call, receiver),
@@ -133,6 +136,15 @@ pub(crate) fn is_arch_model_or_result<'a>(checker: &Checker<'a>, expr: &'a Expr)
 pub(crate) fn fit_receiver(call: &ExprCall) -> Option<&Expr> {
     match call.func.as_ref() {
         Expr::Attribute(func) if matches!(func.attr.as_str(), "fit" | "fix") => Some(&func.value),
+        _ => None,
+    }
+}
+
+/// `name` for the expressions `name` and `<object>.name`.
+pub(crate) fn last_identifier(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Name(name) => Some(name.id.as_str()),
+        Expr::Attribute(attr) => Some(attr.attr.as_str()),
         _ => None,
     }
 }
