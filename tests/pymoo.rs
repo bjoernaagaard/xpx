@@ -391,3 +391,55 @@ fn algorithm_read_after_minimize_skips_other_objects() {
     sources.push(format!("algorithm.pop\n{RUN}"));
     assert_silent(rule, &sources);
 }
+
+fn problem(base: &str, init: &str, body: &str) -> String {
+    format!(
+        "\
+from pymoo.core.problem import ElementwiseProblem, Problem
+
+class Bounded({base}):
+    def __init__(self, **kwargs):
+        {init}
+
+    def _evaluate(self, x, out, *args, **kwargs):
+        {body}
+"
+    )
+}
+
+#[test]
+fn constraint_not_declared_reports_each_count() {
+    let rule = "constraint-not-declared";
+    let init = "super().__init__(n_var=2, n_obj=1, xl=0.0, xu=1.0)";
+    let source = problem("Problem", init, "out['G'] = out[\"H\"] = x[:, 0]");
+    assert_eq!(spans(rule, &source), ["out['G']", "out[\"H\"]"]);
+    let diagnostics = check(rule, &source);
+    assert!(diagnostics.iter().all(|d| d.fix.is_none()));
+    assert!(diagnostics[0].message.contains("never passes n_ieq_constr"));
+    assert!(diagnostics[1].message.contains("never passes n_eq_constr"));
+
+    let declared = "super().__init__(n_var=2, n_ieq_constr=1)";
+    let both = "out['G'] = 1; out['H'] = 2";
+    let source = problem("ElementwiseProblem", declared, both);
+    assert_eq!(spans(rule, &source), ["out['H']"]);
+}
+
+#[test]
+fn constraint_not_declared_needs_a_visible_init() {
+    let write = "out['G'] = 0.5 - x[:, 0]";
+    let mut sources: Vec<String> = [
+        "super().__init__(n_var=2, n_constr=1)",
+        "super().__init__(2, n_obj=1)",
+        "super().__init__(n_var=2, **kwargs)",
+        "super().__init__()",
+        "super().__init__(n_var=2); self.n_ieq_constr = 1",
+        "pass",
+    ]
+    .iter()
+    .map(|init| problem("Problem", init, write))
+    .collect();
+    let init = "super().__init__(n_var=2)";
+    sources.push(problem("Other", init, write));
+    sources.push(problem("Problem", init, "y = out['G']; out['F'] = y"));
+    assert_silent("constraint-not-declared", &sources);
+}

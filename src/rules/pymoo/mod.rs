@@ -1,20 +1,28 @@
 mod algorithm_read_after_minimize;
+mod constraint_not_declared;
 mod removed_in_pymoo;
 mod removed_modules;
 mod removed_names;
 
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::name::QualifiedName;
-use ruff_python_ast::{Arguments, ExceptHandler, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{
+    Arguments, ExceptHandler, Expr, ExprAttribute, ExprCall, ModModule, Stmt, StmtClassDef,
+};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
     &algorithm_read_after_minimize::RULE,
+    &constraint_not_declared::RULE,
     &removed_in_pymoo::RULE,
 ];
-pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
+pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
+    "pymoo/constraint-not-declared",
+    "Both variants have only a legacy fix plan, which asks for the number of constraints. A guessed \
+     count can still raise.",
+)];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
 #[inline]
@@ -24,6 +32,11 @@ pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     if checker.is_rule_enabled(&removed_in_pymoo::RULE) {
         removed_in_pymoo::check_import(checker, stmt);
+    }
+    if let Stmt::Assign(assign) = stmt
+        && checker.is_rule_enabled(&constraint_not_declared::RULE)
+    {
+        constraint_not_declared::check(checker, assign);
     }
 }
 
@@ -62,6 +75,50 @@ fn is_minimize_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
 
 fn has_unpacked_keywords(arguments: &Arguments) -> bool {
     arguments.keywords.iter().any(|kw| kw.arg.is_none())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProblemBase {
+    /// `Problem` evaluates the whole population in one call.
+    Problem,
+    /// `ElementwiseProblem` evaluates one solution at a time.
+    Elementwise,
+}
+
+fn problem_base(checker: &Checker<'_>, expr: &Expr) -> Option<ProblemBase> {
+    match pymoo_path(checker, expr)?.segments() {
+        ["pymoo", "core", "problem", "Problem"] => Some(ProblemBase::Problem),
+        ["pymoo", "core", "problem", "ElementwiseProblem"] => Some(ProblemBase::Elementwise),
+        _ => None,
+    }
+}
+
+fn inherits_problem(checker: &Checker<'_>, class: &StmtClassDef) -> bool {
+    class
+        .bases()
+        .iter()
+        .any(|expr| problem_base(checker, expr).is_some())
+}
+
+/// The innermost class around the current node.
+fn enclosing_class<'a>(checker: &Checker<'a>) -> Option<&'a StmtClassDef> {
+    checker
+        .semantic()
+        .current_statements()
+        .find_map(Stmt::as_class_def_stmt)
+}
+
+/// Match `super().__init__(...)`.
+fn is_super_init(checker: &Checker<'_>, call: &ExprCall) -> bool {
+    let Expr::Attribute(init) = &*call.func else {
+        return false;
+    };
+    init.attr.as_str() == "__init__"
+        && matches!(
+            &*init.value,
+            Expr::Call(parent) if parent.arguments.is_empty()
+                && checker.semantic().match_builtin_expr(&parent.func, "super")
+        )
 }
 
 /// Returns `true` if the current node is in code that supports several `pymoo` versions, or that
