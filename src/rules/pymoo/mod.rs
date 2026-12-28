@@ -12,6 +12,7 @@ mod indicator_normalize_ignored;
 mod minimize_ignored_keyword;
 mod moead_arguments;
 mod mutation_prob_per_individual;
+mod n_constr_keyword;
 mod removed_in_pymoo;
 mod removed_modules;
 mod removed_names;
@@ -46,6 +47,7 @@ pub const RULES: &[&RuleMeta] = &[
     &minimize_ignored_keyword::RULE,
     &moead_arguments::RULE,
     &mutation_prob_per_individual::RULE,
+    &n_constr_keyword::RULE,
     &removed_in_pymoo::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
@@ -53,12 +55,20 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
     "Both variants have only a legacy fix plan, which asks for the number of constraints. A guessed \
      count can still raise.",
 )];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
-    "pymoo/deprecated-in-pymoo",
-    FixSafety::Unsafe,
-    "xpx does not know the installed release: pymoo.parallelization came in pymoo 0.6.1.6 and \
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
+    (
+        "pymoo/deprecated-in-pymoo",
+        FixSafety::Unsafe,
+        "xpx does not know the installed release: pymoo.parallelization came in pymoo 0.6.1.6 and \
          the key FEAS in 0.6.0, so the variants that the spec calls safe break older releases.",
-)];
+    ),
+    (
+        "pymoo/n-constr-keyword",
+        FixSafety::Unsafe,
+        "n_ieq_constr came in pymoo 0.6.0. Before that, Problem stores it unread and has \
+         no constraints, so the fix that the spec calls safe breaks older releases.",
+    ),
+];
 
 #[inline]
 pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
@@ -167,6 +177,9 @@ fn check_pymoo_call(checker: &mut Checker<'_>, call: &ExprCall) {
 fn check_problem_init(checker: &mut Checker<'_>, call: &ExprCall) {
     if checker.is_rule_enabled(&ignored_problem_keyword::RULE) {
         ignored_problem_keyword::check(checker, call);
+    }
+    if checker.is_rule_enabled(&n_constr_keyword::RULE) {
+        n_constr_keyword::check(checker, call);
     }
 }
 

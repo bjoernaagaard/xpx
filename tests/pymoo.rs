@@ -1031,3 +1031,27 @@ from pymoo.operators.mutation.pm import PM
     .collect();
     assert_silent(rule, &silent);
 }
+
+#[test]
+fn n_constr_keyword_example() {
+    let rule = "n-constr-keyword";
+    let init = "super().__init__(n_var=4, n_obj=2, n_constr=4, xl=xl, xu=xu)";
+    let source = problem("Problem", init, "pass");
+    assert_eq!(spans(rule, &source), ["n_constr"]);
+    assert_eq!(
+        fix(rule, &source),
+        source.replace("n_constr=", "n_ieq_constr=")
+    );
+    assert_silent(
+        rule,
+        &[
+            problem(
+                "Problem",
+                "super().__init__(n_constr=1, n_ieq_constr=1)",
+                "pass",
+            ),
+            problem("Problem", "settings(n_constr=1)", "pass"),
+            problem("Other", init, "pass"),
+        ],
+    );
+}
