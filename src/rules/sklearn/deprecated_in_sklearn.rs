@@ -413,9 +413,10 @@ fn alphas(checker: &mut Checker<'_>, call: &ExprCall) {
             && kw.value.is_none_literal_expr()
             && !has_unpacking(call)
         {
+            // Unlike `LassoCV` (1.7), `lasso_path`/`enet_path` only accept integer `alphas=` in 1.9+.
             let fix = checker.version_gated_edit(
                 "scikit-learn",
-                &[1, 7],
+                &[1, 9],
                 Edit::range_replacement("100".into(), kw.value.range()),
             );
             checker.report_with_fix(
@@ -435,10 +436,10 @@ fn alphas(checker: &mut Checker<'_>, call: &ExprCall) {
             let fix = if has_unpacking(call) {
                 Fix::unsafe_edit(rename)
             } else {
-                checker.version_gated_edit("scikit-learn", &[1, 7], rename)
+                checker.version_gated_edit("scikit-learn", &[1, 9], rename)
             };
             (
-                "Use alphas for the count on scikit-learn 1.7 and later.",
+                "Use alphas for the count on scikit-learn 1.9 and later.",
                 Some(fix),
             )
         }
@@ -449,7 +450,7 @@ fn alphas(checker: &mut Checker<'_>, call: &ExprCall) {
             } else {
                 range = call.range();
                 remove(checker, call, kw).map(|drop| {
-                    checker.version_gated_edits("scikit-learn", &[1, 7], rename, [drop])
+                    checker.version_gated_edits("scikit-learn", &[1, 9], rename, [drop])
                 })
             };
             ("Drop alphas=None and rename n_alphas to alphas.", fix)

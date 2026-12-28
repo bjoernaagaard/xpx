@@ -4,7 +4,6 @@ use std::process::Command;
 
 use ruff_diagnostics::Applicability;
 use xpx::config::Config;
-use xpx::diagnostic::apply_fixes;
 use xpx::registry::RuleSet;
 
 fn rule_set(id: &str) -> RuleSet {
@@ -33,34 +32,74 @@ fn fix_applicabilities(rule: &str, source: &str, config: &Config) -> Vec<Applica
 }
 
 #[test]
-fn pandas_lambda_in_assign_promotes_only_at_pandas_3_0() {
-    let src = "import pandas as pd\ndf = df.assign(b=lambda d: d[\"a\"] * 2)\n";
+fn pandas_lambda_in_assign_respects_receiver_proof_and_operator_floors() {
+    let src = "\
+import pandas as pd
+df = pd.DataFrame({'a': [1, 2]})
+df.assign(b=lambda d: d['a'] * 2)
+df.assign(c=lambda d: -d['a'])
+df.assign(d=lambda d: d['a'] ** 2)
+df.assign(e=lambda d: k + d['a'])
+df.assign(f=lambda d: d['a'] + next(seq))
+unknown_frame.assign(g=lambda d: d['a'] * 2)
+";
     let rule = "pandas/lambda-in-assign";
 
     assert_eq!(
         fix_applicabilities(rule, src, &Config::default()),
-        vec![Applicability::Unsafe]
+        vec![Applicability::Unsafe; 6]
     );
-    assert_eq!(
-        fix_applicabilities(
-            rule,
-            src,
-            &config_from_toml("[library-versions]\npandas = \">=2.2, <3.0\"\n")
-        ),
-        vec![Applicability::Unsafe]
-    );
+    // 3.0.0 promotes plain `d['a'] * 2` on proven frame; unary `-` needs 3.0.1, `**` needs 3.0.2;
+    // non-literal left `k + d['a']`, effectful `next(seq)`, and unverified receiver stay Unsafe.
     assert_eq!(
         fix_applicabilities(
             rule,
             src,
             &config_from_toml("[library-versions]\npandas = \">=3.0\"\n")
         ),
-        vec![Applicability::Safe]
+        vec![
+            Applicability::Safe,
+            Applicability::Unsafe,
+            Applicability::Unsafe,
+            Applicability::Unsafe,
+            Applicability::Unsafe,
+            Applicability::Unsafe,
+        ]
+    );
+    assert_eq!(
+        fix_applicabilities(
+            rule,
+            src,
+            &config_from_toml("[library-versions]\npandas = \">=3.0.1\"\n")
+        ),
+        vec![
+            Applicability::Safe,
+            Applicability::Safe,
+            Applicability::Unsafe,
+            Applicability::Unsafe,
+            Applicability::Unsafe,
+            Applicability::Unsafe,
+        ]
+    );
+    assert_eq!(
+        fix_applicabilities(
+            rule,
+            src,
+            &config_from_toml("[library-versions]\npandas = \">=3.0.2\"\n")
+        ),
+        vec![
+            Applicability::Safe,
+            Applicability::Safe,
+            Applicability::Safe,
+            Applicability::Unsafe,
+            Applicability::Unsafe,
+            Applicability::Unsafe,
+        ]
     );
 }
 
 #[test]
-fn numpy_rules_respect_per_variant_floors_and_behavioral_guards() {
+fn numpy_rules_respect_per_variant_floors_and_safety_guards() {
     let char_src = "\
 import numpy as np
 a = np.char.upper(x)
@@ -68,13 +107,13 @@ b = np.char.slice(x, 1, 3)
 c = np.char.equal(x, y)
 d = np.char.multiply(x, 2)
 e = np.char.partition(x, ',')
+np.char.upper = spy
 ";
-    // Unconfigured: all 5 unsafe.
     assert_eq!(
         fix_applicabilities("numpy/char-module", char_src, &Config::default()),
-        vec![Applicability::Unsafe; 5]
+        vec![Applicability::Unsafe; 6]
     );
-    // NumPy 2.0: `upper` promotes; `slice` requires 2.3; `equal`/`multiply`/`partition` stay Unsafe.
+    // NumPy 2.0 promotes `upper` (load only); `slice` needs 2.3; behavioral changes & store stay Unsafe.
     assert_eq!(
         fix_applicabilities(
             "numpy/char-module",
@@ -87,9 +126,9 @@ e = np.char.partition(x, ',')
             Applicability::Unsafe,
             Applicability::Unsafe,
             Applicability::Unsafe,
+            Applicability::Unsafe,
         ]
     );
-    // NumPy 2.3: `upper` and `slice` promote; behavioral-change functions still stay Unsafe.
     assert_eq!(
         fix_applicabilities(
             "numpy/char-module",
@@ -102,22 +141,24 @@ e = np.char.partition(x, ',')
             Applicability::Unsafe,
             Applicability::Unsafe,
             Applicability::Unsafe,
+            Applicability::Unsafe,
         ]
     );
 
     let removed_src = "\
 import numpy as np
 _ = np.quantile(a, 0.5, interpolation='linear')
-_ = np.quantile(a, 0.5, interpolation='linear', **kw)
+_ = np.quantile(a, 0.5, interpolation=None)
+_ = np.quantile(a, 0.5, None, None, False, 'linear', interpolation='lower')
 _ = np.AxisError
 _ = np.RankWarning
 _ = np.trapz(y, x)
 ";
     assert_eq!(
         fix_applicabilities("numpy/removed-in-numpy-2", removed_src, &Config::default()),
-        vec![Applicability::Unsafe; 5]
+        vec![Applicability::Unsafe; 6]
     );
-    // 1.22 unlocks `interpolation=` -> `method=` (only without `**kw`).
+    // 1.22 unlocks string-literal `interpolation=` without positional collision (not `None` or 6 pos args).
     assert_eq!(
         fix_applicabilities(
             "numpy/removed-in-numpy-2",
@@ -130,9 +171,10 @@ _ = np.trapz(y, x)
             Applicability::Unsafe,
             Applicability::Unsafe,
             Applicability::Unsafe,
+            Applicability::Unsafe,
         ]
     );
-    // 1.25 unlocks `np.AxisError` -> `np.exceptions.AxisError`, NOT `RankWarning` or `trapz` (2.0).
+    // 1.25 unlocks `np.AxisError`; 2.0 unlocks `RankWarning` and `trapz`.
     assert_eq!(
         fix_applicabilities(
             "numpy/removed-in-numpy-2",
@@ -142,12 +184,12 @@ _ = np.trapz(y, x)
         vec![
             Applicability::Safe,
             Applicability::Unsafe,
+            Applicability::Unsafe,
             Applicability::Safe,
             Applicability::Unsafe,
             Applicability::Unsafe,
         ]
     );
-    // 2.0 unlocks `RankWarning` and `trapz` too; `**kw` still stays Unsafe.
     assert_eq!(
         fix_applicabilities(
             "numpy/removed-in-numpy-2",
@@ -157,6 +199,7 @@ _ = np.trapz(y, x)
         vec![
             Applicability::Safe,
             Applicability::Unsafe,
+            Applicability::Unsafe,
             Applicability::Safe,
             Applicability::Safe,
             Applicability::Safe,
@@ -165,7 +208,7 @@ _ = np.trapz(y, x)
 }
 
 #[test]
-fn scipy_rules_promote_at_1_15_and_1_18_while_keeping_zoom_unsafe() {
+fn scipy_rules_promote_at_1_15_while_keeping_zoom_unsafe() {
     let signal_src = "from scipy import signal\nsignal.sosfreqz(sos)\n";
     assert_eq!(
         fix_applicabilities(
@@ -193,7 +236,7 @@ ndimage.zoom(arr, 2.0, grid_mode=True)
         fix_applicabilities(
             "scipy/default-that-warns",
             warn_src,
-            &config_from_toml("[library-versions]\nscipy = \">=1.17\"\n")
+            &config_from_toml("[library-versions]\nscipy = \">=1.14\"\n")
         ),
         vec![Applicability::Unsafe, Applicability::Unsafe]
     );
@@ -201,51 +244,72 @@ ndimage.zoom(arr, 2.0, grid_mode=True)
         fix_applicabilities(
             "scipy/default-that-warns",
             warn_src,
-            &config_from_toml("[library-versions]\nscipy = \">=1.18\"\n")
+            &config_from_toml("[library-versions]\nscipy = \">=1.15\"\n")
         ),
         vec![Applicability::Safe, Applicability::Unsafe]
     );
 }
 
 #[test]
-fn pymc_distinguishes_rule_since_6_0_from_replacement_floor_6_4() {
+fn pymc_distinguishes_since_6_0_from_6_4_and_convert_data_5_15_1() {
     let nuts_src = "\
 import pymc as pm
 with pm.Model():
     pm.sample(nuts_sampler_kwargs={'target_accept': 0.9})
+    pm.sample(nuts_sampler_kwargs=None)
     pm.sample(nuts={'target_accept': 0.8}, nuts_sampler_kwargs={'max_treedepth': 12})
 ";
-    // PyMC 6.0 matches rule `since: "6.0"`, but `nuts=` for external samplers requires 6.4+.
     assert_eq!(
         fix_applicabilities(
             "pymc/deprecated-nuts-sampler-kwargs",
             nuts_src,
             &config_from_toml("[library-versions]\npymc = \">=6.0\"\n")
         ),
-        vec![Applicability::Unsafe, Applicability::Unsafe]
+        vec![Applicability::Unsafe; 3]
     );
-    // PyMC 6.4 promotes the rename, while duplicate `nuts=`+`nuts_sampler_kwargs=` stays Unsafe.
+    // At 6.4+, dict literal promotes; `None` and duplicate `nuts=` stay Unsafe.
     assert_eq!(
         fix_applicabilities(
             "pymc/deprecated-nuts-sampler-kwargs",
             nuts_src,
             &config_from_toml("[library-versions]\npymc = \">=6.4\"\n")
         ),
-        vec![Applicability::Safe, Applicability::Unsafe]
+        vec![
+            Applicability::Safe,
+            Applicability::Unsafe,
+            Applicability::Unsafe,
+        ]
     );
 
     let root_src = "\
 import pymc as pm
 _ = pm.floatX
+_ = pm.convert_data
 _ = pm.compute_log_prior
 ";
     assert_eq!(
         fix_applicabilities(
             "pymc/deprecated-root-namespace",
             root_src,
-            &config_from_toml("[library-versions]\npymc = \">=5.0\"\n")
+            &config_from_toml("[library-versions]\npymc = \">=5.15.0\"\n")
         ),
-        vec![Applicability::Safe, Applicability::Unsafe]
+        vec![
+            Applicability::Safe,
+            Applicability::Unsafe,
+            Applicability::Unsafe,
+        ]
+    );
+    assert_eq!(
+        fix_applicabilities(
+            "pymc/deprecated-root-namespace",
+            root_src,
+            &config_from_toml("[library-versions]\npymc = \">=5.15.1\"\n")
+        ),
+        vec![
+            Applicability::Safe,
+            Applicability::Safe,
+            Applicability::Unsafe,
+        ]
     );
     assert_eq!(
         fix_applicabilities(
@@ -253,15 +317,17 @@ _ = pm.compute_log_prior
             root_src,
             &config_from_toml("[library-versions]\npymc = \">=6.0\"\n")
         ),
-        vec![Applicability::Safe, Applicability::Safe]
+        vec![Applicability::Safe; 3]
     );
 }
 
 #[test]
-fn arch_rules_respect_4_12_5_0_6_2_and_receiver_proof() {
+fn arch_rules_respect_4_12_5_0_6_2_and_non_version_guards() {
     let reindex_src = "\
 from arch import arch_model
-arch_model(y).fit().forecast(horizon=3, reindex=False)
+res = arch_model(y).fit()
+res.forecast(horizon=3, reindex=False)
+res.forecast(horizon=3, reindex=False, **opts)
 ";
     assert_eq!(
         fix_applicabilities(
@@ -269,7 +335,7 @@ arch_model(y).fit().forecast(horizon=3, reindex=False)
             reindex_src,
             &config_from_toml("[library-versions]\narch = \">=6.1\"\n")
         ),
-        vec![Applicability::Unsafe]
+        vec![Applicability::Unsafe, Applicability::Unsafe]
     );
     assert_eq!(
         fix_applicabilities(
@@ -277,7 +343,7 @@ arch_model(y).fit().forecast(horizon=3, reindex=False)
             reindex_src,
             &config_from_toml("[library-versions]\narch = \">=6.2\"\n")
         ),
-        vec![Applicability::Safe]
+        vec![Applicability::Safe, Applicability::Unsafe]
     );
 
     let removed_src = "\
@@ -288,7 +354,6 @@ res.hedgehog_plot(type='mean')
 unknown_obj.hedgehog_plot(type='mean')
 Normal(random_state=rs)
 ";
-    // 4.12 unlocks proven `res.hedgehog_plot`, keeps unverified receiver and `Normal` (5.0) Unsafe.
     assert_eq!(
         fix_applicabilities(
             "arch/removed-in-arch",
@@ -301,7 +366,6 @@ Normal(random_state=rs)
             Applicability::Unsafe,
         ]
     );
-    // 5.0 also unlocks `Normal(random_state=...)`; unverified receiver still stays Unsafe.
     assert_eq!(
         fix_applicabilities(
             "arch/removed-in-arch",
@@ -317,27 +381,26 @@ Normal(random_state=rs)
 }
 
 #[test]
-fn sklearn_rules_normalize_names_and_gate_pr14_and_versioned_variants() {
+fn sklearn_rules_normalize_names_and_enforce_exact_floors_and_guards() {
     let removed_src = "\
-from sklearn.linear_model import SGDClassifier, LogisticRegression
+from sklearn.linear_model import SGDClassifier, LogisticRegression, LassoCV
 from sklearn.ensemble import AdaBoostClassifier, GradientBoostingClassifier
 from sklearn.preprocessing import OneHotEncoder
 SGDClassifier(loss='log')
 GradientBoostingClassifier(loss='deviance')
 AdaBoostClassifier(algorithm='SAMME')
 OneHotEncoder(sparse=False)
+LassoCV(n_alphas=50)
 LogisticRegression(penalty='none')
 ";
-    // Unconfigured: all 5 version-gated edits (including PR #14 log_loss & SAMME) stay Unsafe.
     assert_eq!(
         fix_applicabilities(
             "sklearn/removed-in-sklearn",
             removed_src,
             &Config::default()
         ),
-        vec![Applicability::Unsafe; 5]
+        vec![Applicability::Unsafe; 6]
     );
-    // `scikit_learn>=1.1` (PEP 503 normalized) unlocks both `log_loss` edits only.
     let pyproj_1_1 =
         config_from_pyproject("[project]\ndependencies = [\"scikit_learn>=1.1\"]\n[tool.xpx]\n");
     assert_eq!(
@@ -348,13 +411,14 @@ LogisticRegression(penalty='none')
             Applicability::Unsafe,
             Applicability::Unsafe,
             Applicability::Unsafe,
+            Applicability::Unsafe,
         ]
     );
-    // `sklearn = ">=1.6"` (import-root alias) unlocks `AdaBoostClassifier(algorithm='SAMME')` and `OneHotEncoder(sparse=)`.
-    let cfg_1_6 = config_from_toml("[library-versions]\nsklearn = \">=1.6\"\n");
+    let cfg_1_7 = config_from_toml("[library-versions]\nsklearn = \">=1.7\"\n");
     assert_eq!(
-        fix_applicabilities("sklearn/removed-in-sklearn", removed_src, &cfg_1_6),
+        fix_applicabilities("sklearn/removed-in-sklearn", removed_src, &cfg_1_7),
         vec![
+            Applicability::Safe,
             Applicability::Safe,
             Applicability::Safe,
             Applicability::Safe,
@@ -362,14 +426,13 @@ LogisticRegression(penalty='none')
             Applicability::Unsafe,
         ]
     );
-    // `scikit-learn = ">=1.8"` unlocks `C=np.inf` too.
     let cfg_1_8 = config_from_toml("[library-versions]\nscikit-learn = \">=1.8\"\n");
     assert_eq!(
         fix_applicabilities("sklearn/removed-in-sklearn", removed_src, &cfg_1_8),
-        vec![Applicability::Safe; 5]
+        vec![Applicability::Safe; 6]
     );
 
-    // `lasso_path` integer `alphas=` came in 1.7 (distinct from deprecation `since: 1.9`).
+    // `lasso_path` integer `alphas=` requires 1.9 (unlike `LassoCV` which gained it in 1.7).
     let dep_src = "\
 from sklearn.linear_model import lasso_path
 from sklearn.manifold import MDS
@@ -382,11 +445,11 @@ DecisionTreeRegressor(criterion='friedman_mse')
         fix_applicabilities(
             "sklearn/deprecated-in-sklearn",
             dep_src,
-            &config_from_toml("[library-versions]\nscikit-learn = \">=1.7\"\n")
+            &config_from_toml("[library-versions]\nscikit-learn = \">=1.8\"\n")
         ),
         vec![
-            Applicability::Safe,
             Applicability::Unsafe,
+            Applicability::Safe,
             Applicability::Unsafe,
         ]
     );
@@ -399,27 +462,26 @@ DecisionTreeRegressor(criterion='friedman_mse')
         vec![Applicability::Safe; 3]
     );
 
-    // Metric API rules: 1.4 (`response_method`), 1.7 (`RocCurveDisplay`), 1.8 (`PrecisionRecallDisplay`), 1.9 (`y_proba`).
+    // Metric API rules: `from_cv_results` stays Unsafe; reordered effectful kwargs stay Unsafe.
     let rem_metric = "\
 from sklearn.metrics import make_scorer, RocCurveDisplay
 make_scorer(f, needs_proba=True)
 RocCurveDisplay(fpr=a, tpr=b, estimator_name='m')
+RocCurveDisplay.from_cv_results(cv_res, X, y, color='red')
+RocCurveDisplay.from_estimator(est, X, y, color=get_color(), ax=get_ax())
 ";
-    assert_eq!(
-        fix_applicabilities(
-            "sklearn/removed-metric-api",
-            rem_metric,
-            &config_from_toml("[library-versions]\nscikit-learn = \">=1.4\"\n")
-        ),
-        vec![Applicability::Safe, Applicability::Unsafe]
-    );
     assert_eq!(
         fix_applicabilities(
             "sklearn/removed-metric-api",
             rem_metric,
             &config_from_toml("[library-versions]\nscikit-learn = \">=1.7\"\n")
         ),
-        vec![Applicability::Safe, Applicability::Safe]
+        vec![
+            Applicability::Safe,
+            Applicability::Safe,
+            Applicability::Unsafe,
+            Applicability::Unsafe,
+        ]
     );
 
     let dep_metric = "\
@@ -446,32 +508,28 @@ log_loss(y, y_pred=proba)
 }
 
 #[test]
-fn category_encoders_linearmodels_and_mapie_respect_declared_floors() {
-    // category_encoders: 2.6 (`get_feature_names_out`) vs 2.6.4 (`max_sample=`).
+fn category_encoders_linearmodels_and_mapie_respect_floors_and_guards() {
     let ce_src = "\
 from category_encoders import OneHotEncoder, HashingEncoder
 enc = OneHotEncoder()
 enc.get_feature_names()
 HashingEncoder(max_sample=100)
+HashingEncoder(max_sample=next(it))
 ";
     assert_eq!(
         fix_applicabilities(
             "category_encoders/deprecated-in-category-encoders",
             ce_src,
-            &config_from_toml("[library-versions]\ncategory_encoders = \">=2.6\"\n")
+            &config_from_toml("[library-versions]\ncategory_encoders = \">=2.6.4\"\n")
         ),
-        vec![Applicability::Safe, Applicability::Unsafe]
-    );
-    assert_eq!(
-        fix_applicabilities(
-            "category_encoders/deprecated-in-category-encoders",
-            ce_src,
-            &config_from_toml("[library-versions]\ncategory-encoders = \">=2.6.4\"\n")
-        ),
-        vec![Applicability::Safe, Applicability::Safe]
+        vec![
+            Applicability::Safe,
+            Applicability::Safe,
+            Applicability::Unsafe,
+        ]
     );
 
-    // linearmodels: 4.18 (`absorb_options=`) vs 5.0 (`ordering` import).
+    // `linearmodels`: `ordering` import promotes at 5.0; `lsmr_options` stays Unsafe (solver change).
     let lm_src = "\
 from linearmodels.__future__ import ordering
 from linearmodels.iv.absorbing import AbsorbingLS
@@ -481,20 +539,12 @@ AbsorbingLS(y, x).fit(lsmr_options={'atol': 1e-6})
         fix_applicabilities(
             "linearmodels/deprecated-in-linearmodels",
             lm_src,
-            &config_from_toml("[library-versions]\nlinearmodels = \">=4.18\"\n")
-        ),
-        vec![Applicability::Unsafe, Applicability::Safe]
-    );
-    assert_eq!(
-        fix_applicabilities(
-            "linearmodels/deprecated-in-linearmodels",
-            lm_src,
             &config_from_toml("[library-versions]\nlinearmodels = \">=5.0\"\n")
         ),
-        vec![Applicability::Safe, Applicability::Safe]
+        vec![Applicability::Safe, Applicability::Unsafe]
     );
 
-    // mapie: `mapie._typing` -> `numpy.typing` depends on `numpy` (1.20/1.21), NOT `mapie`!
+    // `mapie._typing` -> `numpy.typing` depends on `numpy` (1.20/1.21), NOT `mapie`.
     let mapie_typing = "from mapie._typing import ArrayLike, NDArray\n";
     assert_eq!(
         fix_applicabilities(
@@ -513,32 +563,32 @@ AbsorbingLS(y, x).fit(lsmr_options={'atol': 1e-6})
         vec![Applicability::Safe]
     );
 
-    // mapie/deprecated-in-mapie: 1.4 (`BinaryRisk`) vs 1.4.1 (`aggregate_point_predictions`).
+    // `mapie/deprecated-in-mapie`: aliased import & proven receiver promote; unaliased & unknown stay Unsafe.
     let mapie_dep = "\
+from mapie.risk_control import BinaryClassificationRisk as BCR
 from mapie.risk_control import BinaryClassificationRisk
-m.predict(X, aggregate_predictions='mean')
+from mapie.regression import CrossConformalRegressor
+est = CrossConformalRegressor()
+est.predict(X, aggregate_predictions='mean')
+unknown_m.predict(X, aggregate_predictions='mean')
 ";
-    assert_eq!(
-        fix_applicabilities(
-            "mapie/deprecated-in-mapie",
-            mapie_dep,
-            &config_from_toml("[library-versions]\nmapie = \">=1.4\"\n")
-        ),
-        vec![Applicability::Safe, Applicability::Unsafe]
-    );
     assert_eq!(
         fix_applicabilities(
             "mapie/deprecated-in-mapie",
             mapie_dep,
             &config_from_toml("[library-versions]\nmapie = \">=1.4.1\"\n")
         ),
-        vec![Applicability::Safe, Applicability::Safe]
+        vec![
+            Applicability::Safe,
+            Applicability::Unsafe,
+            Applicability::Safe,
+            Applicability::Unsafe,
+        ]
     );
 }
 
 #[test]
-fn pymoo_and_sklego_respect_declared_floors() {
-    // pymoo: 0.6.0 (`n_ieq_constr`, `FEAS`) vs 0.6.1.6 (`pymoo.parallelization`).
+fn pymoo_and_sklego_respect_floors_and_guards() {
     let pymoo_dep = "\
 from pymoo.core.problem import StarmapParallelization
 from pymoo.optimize import minimize
@@ -561,44 +611,53 @@ res.pop.get('feasible')
         ),
         vec![Applicability::Safe, Applicability::Safe]
     );
-    let pymoo_constr =
-        "from pymoo.core.problem import Problem\nProblem(n_var=2, n_obj=1, n_constr=1)\n";
+    let pymoo_constr = "\
+from pymoo.core.problem import Problem
+Problem(n_var=2, n_obj=1, n_constr=1)
+Problem(2, 1, 0, n_constr=1)
+";
     assert_eq!(
         fix_applicabilities(
             "pymoo/n-constr-keyword",
             pymoo_constr,
             &config_from_toml("[library-versions]\npymoo = \">=0.6.0\"\n")
         ),
-        vec![Applicability::Safe]
+        vec![Applicability::Safe, Applicability::Unsafe]
     );
 
-    // sklego: `give_pandas=` -> `as_frame=` requires 0.5.1 (distinct from removal `since: 0.6.6`).
-    let sklego_rem = "from sklego.datasets import load_penguins\nload_penguins(give_pandas=True)\n";
-    assert_eq!(
-        fix_applicabilities(
-            "sklego/removed-in-sklego",
-            sklego_rem,
-            &config_from_toml("[library-versions]\nsklearn = \">=1.8\"\nsklego = \">=0.5.0\"\n")
-        ),
-        vec![Applicability::Unsafe]
-    );
+    // `sklego`: `as_frame=` at 0.5.1 (only without positional collision); proven `coefs_` vs unverified.
+    let sklego_rem = "\
+from sklego.datasets import load_penguins
+load_penguins(give_pandas=True)
+load_penguins(True, False, give_pandas=True)
+";
     assert_eq!(
         fix_applicabilities(
             "sklego/removed-in-sklego",
             sklego_rem,
             &config_from_toml("[library-versions]\nsklego = \">=0.5.1\"\n")
         ),
-        vec![Applicability::Safe]
+        vec![Applicability::Safe, Applicability::Unsafe]
     );
-    let sklego_dep =
-        "from sklego.model_selection import TimeGapSplit\nTimeGapSplit(date_serie=s)\n";
+    let sklego_dep = "\
+from sklego.model_selection import TimeGapSplit
+from sklego.linear_model import DeadZoneRegressor
+TimeGapSplit(date_serie=s)
+reg = DeadZoneRegressor().fit(X, y)
+_ = reg.coefs_
+_ = other_obj.coefs_
+";
     assert_eq!(
         fix_applicabilities(
             "sklego/deprecated-in-sklego",
             sklego_dep,
             &config_from_toml("[library-versions]\nscikit-lego = \">=0.9.9\"\n")
         ),
-        vec![Applicability::Safe]
+        vec![
+            Applicability::Safe,
+            Applicability::Safe,
+            Applicability::Unsafe,
+        ]
     );
 }
 
@@ -607,7 +666,8 @@ import pandas as pd
 import pymc as pm
 from scipy import signal
 
-df = df.assign(b=lambda d: d[\"a\"] * 2)
+df = pd.DataFrame({'a': [1, 2]})
+out = df.assign(b=lambda d: d[\"a\"] * 2)
 signal.sosfreqz(sos)
 with pm.Model():
     pm.sample(nuts_sampler_kwargs={'target_accept': 0.9})
@@ -754,21 +814,73 @@ fn cli_library_versions_overrides_no_config_and_validation() {
     assert_eq!(bad_spec.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad_spec.stderr).contains("library-versions"));
 
-    // Confirm safe-only apply_fixes helper works end-to-end when promoted.
-    let cfg = config_from_toml("[library-versions]\npandas = \">=3.0\"\n");
-    let res = xpx::check_source_with_config(
-        "import pandas as pd\ndf = df.assign(b=lambda d: d['a'] + 1)\n",
-        Path::new("a.py"),
-        &rule_set("pandas/lambda-in-assign"),
-        &cfg,
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_monorepo_project_boundaries_never_leak_parent_floors() {
+    let bin = env!("CARGO_BIN_EXE_xpx");
+    let tmp = std::env::temp_dir().join(format!("xpx-lib-versions-mono-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    for dir in ["src", "pkgs/legacy", "pkgs/dynamic", "pkgs/poetry"] {
+        fs::create_dir_all(tmp.join(dir)).expect("create subpackage dir");
+    }
+
+    let sample = "import pandas as pd\ndf = pd.DataFrame({'a': [1]})\nout = df.assign(b=lambda d: d['a'] * 2)\n";
+    fs::write(
+        tmp.join("pyproject.toml"),
+        "[project]\nname = \"root\"\ndependencies = [\"pandas>=3.0\"]\n",
+    )
+    .expect("write root pyproject");
+    fs::write(
+        tmp.join("pkgs/legacy/pyproject.toml"),
+        "[project]\nname = \"legacy\"\ndependencies = [\"pandas>=1.5\"]\n",
+    )
+    .expect("write legacy pyproject");
+    fs::write(
+        tmp.join("pkgs/dynamic/pyproject.toml"),
+        "[project]\nname = \"dynamic\"\ndynamic = [\"dependencies\"]\n",
+    )
+    .expect("write dynamic pyproject");
+    fs::write(
+        tmp.join("pkgs/poetry/pyproject.toml"),
+        "[tool.poetry]\nname = \"poetry-pkg\"\n",
+    )
+    .expect("write poetry pyproject");
+
+    let root_py = tmp.join("src/root_mod.py");
+    let legacy_py = tmp.join("pkgs/legacy/old.py");
+    let dynamic_py = tmp.join("pkgs/dynamic/dyn.py");
+    let poetry_py = tmp.join("pkgs/poetry/poet.py");
+    for f in [&root_py, &legacy_py, &dynamic_py, &poetry_py] {
+        fs::write(f, sample).expect("write python sample");
+    }
+
+    let out = Command::new(bin)
+        .args(["check", "--fix", "--select", "pandas/lambda-in-assign"])
+        .arg(&tmp)
+        .output()
+        .expect("run xpx across monorepo");
+    assert_eq!(out.status.code(), Some(1));
+
+    // Root file inherits root's `pandas>=3.0` and is safely rewritten.
+    assert!(
+        fs::read_to_string(&root_py)
+            .expect("read root")
+            .contains("pd.col('a') * 2")
     );
-    let (fixed, applied) = apply_fixes(
-        "import pandas as pd\ndf = df.assign(b=lambda d: d['a'] + 1)\n",
-        &res.diagnostics,
-        false,
-    );
-    assert_eq!(applied, 1);
-    assert!(fixed.contains("pd.col('a') + 1"));
+    // All three nested project boundaries must NOT inherit root's `pandas>=3.0`.
+    for (label, path) in [
+        ("legacy", &legacy_py),
+        ("dynamic", &dynamic_py),
+        ("poetry", &poetry_py),
+    ] {
+        assert_eq!(
+            fs::read_to_string(path).expect("read subpackage"),
+            sample,
+            "{label} subpackage must not inherit parent pandas>=3.0 floor"
+        );
+    }
 
     let _ = fs::remove_dir_all(&tmp);
 }

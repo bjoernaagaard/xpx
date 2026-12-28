@@ -27,7 +27,10 @@ pub fn check<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
             for alias in &import.names {
                 if alias.name.as_str() == "BinaryClassificationRisk" && !expected_to_raise(checker)
                 {
-                    risk(checker, alias.name.range());
+                    // Renaming an aliased import preserves the local binding (`as X`); unaliased
+                    // imports can leave dangling references (e.g. inside `pytest.warns`) or break
+                    // `__all__`, so keep unaliased imports unsafe.
+                    risk(checker, alias.name.range(), alias.asname.is_some());
                 }
             }
         }
@@ -38,21 +41,23 @@ pub fn check<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
                 && member(checker, expr) == Some("BinaryClassificationRisk")
                 && !expected_to_raise(checker)
             {
-                let range = expr
-                    .as_attribute_expr()
-                    .map_or_else(|| expr.range(), |a| a.attr.range());
-                risk(checker, range);
+                let (range, promotable) = match expr.as_attribute_expr() {
+                    Some(a) => (a.attr.range(), true),
+                    None => (expr.range(), false),
+                };
+                risk(checker, range, promotable);
             }
         }
     }
 }
 
-fn risk(checker: &mut Checker<'_>, range: TextRange) {
-    let fix = checker.version_gated_edit(
-        "mapie",
-        &[1, 4],
-        Edit::range_replacement("BinaryRisk".to_owned(), range),
-    );
+fn risk(checker: &mut Checker<'_>, range: TextRange, promotable: bool) {
+    let edit = Edit::range_replacement("BinaryRisk".to_owned(), range);
+    let fix = if promotable {
+        checker.version_gated_edit("mapie", &[1, 4], edit)
+    } else {
+        Fix::unsafe_edit(edit)
+    };
     checker.report_with_fix(
         &RULE,
         range,
@@ -88,6 +93,21 @@ fn keywords<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             || (name.as_str() == "ensemble"
                 && instance(checker, &attr.value, &["JackknifeAfterBootstrapRegressor"]))
         {
+            let proven_receiver = name.as_str() == "ensemble"
+                || instance(
+                    checker,
+                    &attr.value,
+                    &[
+                        "CrossConformalRegressor",
+                        "JackknifeAfterBootstrapRegressor",
+                    ],
+                );
+            let positional_safe = !call
+                .arguments
+                .args
+                .iter()
+                .any(ruff_python_ast::Expr::is_starred_expr)
+                && call.arguments.args.len() <= 1;
             let fix = call
                 .arguments
                 .find_keyword("aggregate_point_predictions")
@@ -97,10 +117,10 @@ fn keywords<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                         "aggregate_point_predictions".to_owned(),
                         name.range(),
                     );
-                    if has_unpacking(call) {
-                        Fix::unsafe_edit(edit)
-                    } else {
+                    if !has_unpacking(call) && proven_receiver && positional_safe {
                         checker.version_gated_edit("mapie", &[1, 4, 1], edit)
+                    } else {
+                        Fix::unsafe_edit(edit)
                     }
                 });
             checker.report_full(

@@ -62,6 +62,7 @@ fn relocated_submodule(name: &str) -> Option<(&'static str, Option<&'static [u64
         | "NotConstantValueError"
         | "TraceDirectoryError"
         | "UndefinedMomentException" => Some(("exceptions", None)),
+        "convert_data" => Some(("pytensorf", Some(&[5, 15, 1]))),
         "gradient"
         | "hessian"
         | "hessian_diag"
@@ -70,7 +71,6 @@ fn relocated_submodule(name: &str) -> Option<(&'static str, Option<&'static [u64
         | "intX"
         | "cont_inputs"
         | "inputvars"
-        | "convert_data"
         | "convert_observed_data" => Some(("pytensorf", Some(&[5, 0]))),
         _ => None,
     }

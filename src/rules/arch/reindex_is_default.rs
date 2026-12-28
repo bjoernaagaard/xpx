@@ -1,10 +1,11 @@
+use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::is_arch_model_or_result;
+use crate::rules::arch::{has_keyword_unpacking, is_arch_model_or_result};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "arch/reindex-is-default",
@@ -34,7 +35,11 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
     if let Some(edit) =
         remove_keyword_argument(&call.arguments, kw, checker.tokens(), checker.source())
     {
-        let fix = checker.version_gated_edit("arch", &[6, 2], edit);
+        let fix = if has_keyword_unpacking(&call.arguments) {
+            Fix::unsafe_edit(edit)
+        } else {
+            checker.version_gated_edit("arch", &[6, 2], edit)
+        };
         checker.report_with_fix(&RULE, kw.range(), MESSAGE, fix);
     } else {
         checker.report(&RULE, kw.range(), MESSAGE);

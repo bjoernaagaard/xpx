@@ -1468,12 +1468,18 @@ fn check_interpolation_kw(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     }
     let Some(arg_id) = &kw.arg else { return };
-    // `method=` was added in NumPy 1.22 and raises TypeError on older releases.
+    // `method=` was added in NumPy 1.22 (positional index 5 on quantile/percentile) and rejects
+    // `None` (unlike `interpolation=None`), so only promote string literals with no unpacking or
+    // positional collision.
     let edit = Edit::range_replacement("method".into(), arg_id.range());
-    let fix = if args.keywords.iter().any(|k| k.arg.is_none()) {
-        Fix::unsafe_edit(edit)
-    } else {
+    let safe_call = matches!(kw.value, Expr::StringLiteral(_))
+        && !args.keywords.iter().any(|k| k.arg.is_none())
+        && !args.args.iter().any(Expr::is_starred_expr)
+        && args.args.len() <= 5;
+    let fix = if safe_call {
         checker.version_gated_edit("numpy", &[1, 22], edit)
+    } else {
+        Fix::unsafe_edit(edit)
     };
     checker.report_with_fix(
         &RULE,

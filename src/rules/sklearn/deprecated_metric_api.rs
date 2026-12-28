@@ -67,7 +67,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         );
     }
     if display == Some("PrecisionRecallDisplay") && call.arguments.keywords.iter().any(plot_arg) {
-        let fix = curve_kwargs(checker, call, plot_arg, &[1, 9]);
+        let fix = curve_kwargs(checker, call, plot_arg, Some(&[1, 9]));
         checker.report_full(&RULE,RULE.severity,call.range(),
             "Since 1.9, pass matplotlib arguments in curve_kwargs. Scikit-learn 1.11 stops accepting them directly.",fix);
     }

@@ -2,8 +2,8 @@ use super::{category_member, function_name};
 use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use ruff_diagnostics::Edit;
-use ruff_python_ast::{Expr, ExprCall};
+use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::{Expr, ExprCall, helpers::contains_effect};
 use ruff_python_semantic::{BindingKind, Imported};
 use ruff_text_size::Ranged;
 
@@ -51,8 +51,15 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         && category_member(checker, &call.func) == Some("HashingEncoder")
     {
         // `max_sample=` controlled multiprocessing batch sizes before category_encoders 2.6.4.
+        let pure = !contains_effect(&kw.value, |s| checker.semantic().has_builtin_binding(s));
         let fix = remove_keyword_argument(&call.arguments, kw, checker.tokens(), checker.source())
-            .map(|edit| checker.version_gated_edit("category-encoders", &[2, 6, 4], edit));
+            .map(|edit| {
+                if pure {
+                    checker.version_gated_edit("category-encoders", &[2, 6, 4], edit)
+                } else {
+                    Fix::unsafe_edit(edit)
+                }
+            });
         checker.report_full(
             &RULE,
             RULE.severity,

@@ -228,7 +228,9 @@ fn roc(checker: &mut Checker<'_>, call: &ExprCall) {
         let fix = if call.arguments.find_keyword("label").is_some() {
             None
         } else {
-            curve_kwargs(checker, call, roc_plot_arg, &[1, 7])
+            // `from_cv_results` never accepted forwarded matplotlib kwargs and stays Unsafe.
+            let min_sklearn = (m.attr.as_str() != "from_cv_results").then_some(&[1, 7][..]);
+            curve_kwargs(checker, call, roc_plot_arg, min_sklearn)
         };
         checker.report_full(&RULE,RULE.severity,call.range(),"RocCurveDisplay no longer forwards matplotlib arguments. Use name= for the legend label and curve_kwargs= for style.",fix);
     }

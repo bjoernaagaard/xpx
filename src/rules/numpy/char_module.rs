@@ -40,8 +40,8 @@ pub fn check(checker: &mut Checker<'_>, attr: &ExprAttribute) {
     };
     let edit = Edit::range_replacement("strings".to_owned(), char_module.attr.range());
     let fix = match min_numpy {
-        Some(floor) => checker.version_gated_edit("numpy", floor, edit),
-        None => Fix::unsafe_edit(edit),
+        Some(floor) if attr.ctx.is_load() => checker.version_gated_edit("numpy", floor, edit),
+        _ => Fix::unsafe_edit(edit),
     };
     checker.report_with_fix(
         &RULE,

@@ -37,6 +37,18 @@ pub fn normalize_distribution_name(raw: &str) -> Result<PackageName, pep508_rs::
     PackageName::from_str(raw).map(canonical_distribution_name)
 }
 
+/// Returns `true` if a parsed `pyproject.toml` table defines a Python project boundary
+/// (`[project]` or `[tool.poetry]`), stopping parent dependency floor inheritance.
+#[must_use]
+pub fn has_project_boundary(doc: &toml::Value) -> bool {
+    doc.get("project").is_some_and(toml::Value::is_table)
+        || doc
+            .get("tool")
+            .and_then(toml::Value::as_table)
+            .and_then(|tool| tool.get("poetry"))
+            .is_some_and(toml::Value::is_table)
+}
+
 /// Declared minimum library version ranges extracted from `pyproject.toml` `[project].dependencies`
 /// and optional `[tool.xpx.library-versions]` / `[library-versions]` overrides.
 ///
@@ -83,7 +95,8 @@ impl LibraryVersions {
     /// Parse and strictly validate `[library-versions]` / `[tool.xpx.library-versions]` overrides.
     ///
     /// Rejects invalid package names, duplicate canonical package keys (e.g. both `sklearn` and
-    /// `scikit-learn`), empty strings, and invalid PEP 440 version/specifier strings.
+    /// `scikit-learn`), empty strings, invalid PEP 440 version/specifier strings, and extreme
+    /// components that would overflow range upper bounds.
     pub fn from_overrides(raw: &BTreeMap<String, String>, label: &str) -> Result<Self> {
         let mut floors = BTreeMap::new();
         let mut seen: BTreeMap<PackageName, &str> = BTreeMap::new();
@@ -106,7 +119,19 @@ impl LibraryVersions {
                      `library-versions`: {err}"
                 )
             })?;
-            floors.insert(canonical, Ranges::<Version>::from(specifiers));
+            if !specifiers_safe_for_ranges(&specifiers) {
+                bail!(
+                    "invalid {label}: version specifier `{raw_spec}` for `{raw_name}` in \
+                     `library-versions` contains an out-of-range version component"
+                );
+            }
+            // Conservatively withhold ambiguous local-version ranges (`!=2.0` vs `==2.0+local`).
+            let range = if specifiers.iter().any(|s| s.version().is_local()) {
+                Ranges::empty()
+            } else {
+                Ranges::<Version>::from(specifiers)
+            };
+            floors.insert(canonical, range);
         }
 
         Ok(Self { floors })
@@ -125,28 +150,38 @@ impl LibraryVersions {
         let deps = project.get("dependencies")?.as_array()?;
         let requires_python = project.get("requires-python").and_then(toml::Value::as_str);
         let py_bounds = python_bounds(python_version, requires_python);
-        let working_dir = (!project_root.as_os_str().is_empty()).then_some(project_root);
 
         let mut floors: BTreeMap<PackageName, Ranges<Version>> = BTreeMap::new();
-        let mut url_tainted: BTreeSet<PackageName> = BTreeSet::new();
+        let mut tainted: BTreeSet<PackageName> = BTreeSet::new();
 
         for item in deps {
             let Some(raw) = item.as_str() else {
                 continue;
             };
-            let parsed = match working_dir {
-                Some(dir) => Requirement::<VerbatimUrl>::parse(raw, dir),
-                None => Requirement::<VerbatimUrl>::from_str(raw),
+            // Record parser warnings: `pep508_rs` discards unsupported/malformed marker
+            // expressions (turning them into `MarkerTree::TRUE`), so any warning must suppress
+            // floor extraction for that requirement.
+            let mut had_marker_warning = false;
+            let mut reporter = |_kind, _msg| {
+                had_marker_warning = true;
             };
-            let Ok(req) = parsed else {
+            let Ok(req) =
+                Requirement::<VerbatimUrl>::parse_reporter(raw, project_root, &mut reporter)
+            else {
                 continue;
             };
-            if !marker_always_active(&req.marker, py_bounds.as_ref()) {
+            if had_marker_warning || !marker_always_active(&req.marker, py_bounds.as_ref()) {
                 continue;
             }
             let pkg = canonical_distribution_name(req.name);
             match req.version_or_url {
                 Some(VersionOrUrl::VersionSpecifier(specs)) => {
+                    if !specifiers_safe_for_ranges(&specs)
+                        || specs.iter().any(|s| s.version().is_local())
+                    {
+                        tainted.insert(pkg);
+                        continue;
+                    }
                     let next = Ranges::<Version>::from(specs);
                     floors
                         .entry(pkg)
@@ -154,17 +189,28 @@ impl LibraryVersions {
                         .or_insert(next);
                 }
                 Some(VersionOrUrl::Url(_)) => {
-                    url_tainted.insert(pkg);
+                    tainted.insert(pkg);
                 }
                 None => {}
             }
         }
 
-        for pkg in url_tainted {
+        for pkg in tainted {
             floors.remove(&pkg);
         }
 
         Some(Self { floors })
+    }
+
+    /// Extract declared floors from a parsed `pyproject.toml` document.
+    #[must_use]
+    pub fn from_pyproject_doc(
+        doc: &toml::Value,
+        project_root: &Path,
+        python_version: Option<PythonVersion>,
+    ) -> Option<Self> {
+        let project = doc.get("project")?.as_table()?;
+        Self::from_pyproject_project(project, project_root, python_version)
     }
 
     /// Extract declared floors from raw `pyproject.toml` text, returning `None` if parsing fails
@@ -176,8 +222,7 @@ impl LibraryVersions {
         python_version: Option<PythonVersion>,
     ) -> Option<Self> {
         let value: toml::Value = toml::from_str(content).ok()?;
-        let project = value.get("project")?.as_table()?;
-        Self::from_pyproject_project(project, project_root, python_version)
+        Self::from_pyproject_doc(&value, project_root, python_version)
     }
 
     /// Combine `base` floors (from `pyproject.toml` `[project].dependencies`) with explicit
@@ -193,6 +238,34 @@ impl LibraryVersions {
     }
 }
 
+/// Guard against `u64::MAX` overflow inside `pep440_rs`'s `Ranges<Version>` conversion
+/// (`TildeEqual`, `EqualStar`, `NotEqualStar`, and `GreaterThan` increment a version component).
+fn specifiers_safe_for_ranges(specs: &VersionSpecifiers) -> bool {
+    specs.iter().all(|spec| {
+        let v = spec.version();
+        match spec.operator() {
+            Operator::TildeEqual => {
+                let release = v.release();
+                release.len() >= 2 && release[release.len() - 2] < u64::MAX
+            }
+            Operator::EqualStar | Operator::NotEqualStar => {
+                v.release().last().is_none_or(|&n| n < u64::MAX)
+                    && v.post().is_none_or(|n| n < u64::MAX)
+                    && v.pre().is_none_or(|p| p.number < u64::MAX)
+            }
+            Operator::GreaterThan => {
+                v.dev().is_none_or(|n| n < u64::MAX) && v.post().is_none_or(|n| n < u64::MAX)
+            }
+            Operator::Equal
+            | Operator::ExactEqual
+            | Operator::NotEqual
+            | Operator::LessThan
+            | Operator::LessThanEqual
+            | Operator::GreaterThanEqual => true,
+        }
+    })
+}
+
 /// Parse an override value in `[library-versions]`, accepting either a PEP 440 specifier list
 /// (e.g. `">=3.0"`, `">=2.0, <3.0"`, `"~=2.6"`) or a bare PEP 440 version floor (e.g. `"3.0"`,
 /// interpreted as `>=3.0`).
@@ -201,39 +274,48 @@ fn parse_override_specifiers(raw: &str) -> Result<VersionSpecifiers> {
     if trimmed.is_empty() {
         bail!("version specifier cannot be empty");
     }
-    if let Ok(specs) = VersionSpecifiers::from_str(trimmed)
-        && !specs.is_empty()
-    {
-        return Ok(specs);
-    }
-    if let Ok(version) = Version::from_str(trimmed) {
-        let spec = VersionSpecifier::from_version(Operator::GreaterThanEqual, version)?;
-        return Ok(VersionSpecifiers::from(spec));
-    }
     match VersionSpecifiers::from_str(trimmed) {
-        Err(err) => bail!("{err}"),
+        Ok(specs) if !specs.is_empty() => Ok(specs),
         Ok(_) => bail!("version specifier cannot be empty"),
+        Err(spec_err) => {
+            if let Ok(version) = Version::from_str(trimmed) {
+                let spec = VersionSpecifier::from_version(Operator::GreaterThanEqual, version)?;
+                return Ok(VersionSpecifiers::from(spec));
+            }
+            bail!("{spec_err}")
+        }
     }
 }
 
+/// Compute the conservative Python version bounding range for simplifying `python_version`
+/// markers. When both `python-version` and `[project].requires-python` are present, takes their
+/// union so markers must hold across both declared Python support sets.
 fn python_bounds(
     python_version: Option<PythonVersion>,
     requires_python: Option<&str>,
 ) -> Option<(Bound<Version>, Bound<Version>)> {
-    if let Some(py) = python_version {
-        let floor = Version::new([u64::from(py.major), u64::from(py.minor)]);
-        return Some((Bound::Included(floor), Bound::Unbounded));
-    }
-    let req = requires_python?.trim();
-    if req.is_empty() {
-        return None;
-    }
-    let specs = VersionSpecifiers::from_str(req).ok()?;
-    if specs.is_empty() {
-        return None;
-    }
-    let range = release_specifiers_to_ranges(specs);
-    let (lower, upper) = range.bounding_range()?;
+    let cfg_range = python_version
+        .map(|py| Ranges::higher_than(Version::new([u64::from(py.major), u64::from(py.minor)])));
+    let req_range = requires_python.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let specs = VersionSpecifiers::from_str(trimmed).ok()?;
+        if specs.is_empty() || !specifiers_safe_for_ranges(&specs) {
+            return None;
+        }
+        let range = release_specifiers_to_ranges(specs);
+        (!range.is_empty()).then_some(range)
+    });
+
+    let combined = match (cfg_range, req_range) {
+        (Some(a), Some(b)) => a.union(&b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    let (lower, upper) = combined.bounding_range()?;
     Some((lower.cloned(), upper.cloned()))
 }
 
@@ -294,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn evaluates_pep440_lower_upper_and_unsatisfiable_bounds() {
+    fn evaluates_pep440_lower_upper_unsatisfiable_local_and_overflow_bounds() {
         let pyproject = r#"
 [project]
 name = "demo"
@@ -311,6 +393,8 @@ dependencies = [
     "mapie @ https://example.com/mapie-1.4.1.whl",
     "pymoo",
     "category-encoders>=2.6.4a1",
+    "polars==18446744073709551615.*",
+    "shap>=2.0, !=2.0, ==2.0+local",
 ]
 "#;
         let versions = LibraryVersions::from_pyproject_str(pyproject, Path::new(""), None)
@@ -324,24 +408,17 @@ dependencies = [
         assert_eq!(versions.floor_satisfies("scipy", &ver("1.19")), Some(false));
         assert_eq!(versions.floor_satisfies("pymc", &ver("6.4")), Some(true));
         assert_eq!(versions.floor_satisfies("pymc", &ver("6.4.1")), Some(false));
-        // Intersected multiple constraints (`>=5.0` and `>=6.2` -> `>=6.2`).
         assert_eq!(versions.floor_satisfies("arch", &ver("6.2")), Some(true));
         assert_eq!(versions.floor_satisfies("arch", &ver("6.3")), Some(false));
-        // PEP 503 + import-root alias lookup.
         assert_eq!(versions.floor_satisfies("sklearn", &ver("1.7")), Some(true));
         assert_eq!(
             versions.floor_satisfies("scikit-learn", &ver("1.8")),
             Some(false)
         );
-        // Upper bound only -> no lower bound -> unknown (`None`).
         assert_eq!(versions.floor_satisfies("sklego", &ver("0.7")), None);
-        // Unsatisfiable (`>=5.0, <4.0`) -> unknown (`None`).
         assert_eq!(versions.floor_satisfies("linearmodels", &ver("4.18")), None);
-        // URL-only -> unknown (`None`).
         assert_eq!(versions.floor_satisfies("mapie", &ver("1.4")), None);
-        // Unpinned -> unknown (`None`).
         assert_eq!(versions.floor_satisfies("pymoo", &ver("0.6")), None);
-        // Prerelease lower bound does not satisfy final release floor.
         assert_eq!(
             versions.floor_satisfies("category_encoders", &ver("2.6.4")),
             Some(false)
@@ -350,10 +427,13 @@ dependencies = [
             versions.floor_satisfies("category_encoders", &ver("2.6")),
             Some(true)
         );
+        // Extreme u64::MAX wildcard and ambiguous local-version ranges never panic and yield None.
+        assert_eq!(versions.floor_satisfies("polars", &ver("1.0")), None);
+        assert_eq!(versions.floor_satisfies("shap", &ver("2.0")), None);
     }
 
     #[test]
-    fn evaluates_environment_markers_conservatively() {
+    fn evaluates_environment_markers_conservatively_including_discarded_and_requires_python() {
         let pyproject = r#"
 [project]
 name = "demo"
@@ -364,19 +444,26 @@ dependencies = [
     "arch>=6.2 ; python_version >= '3.11' and sys_platform == 'linux'",
     "pymc>=6.4 ; extra == 'bayes'",
     "pymoo>=0.6.1.6 ; python_version >= '3.11' or sys_platform == 'win32'",
+    "sklego>=0.9 ; python_version in '3.11,3.12'",
+    "mapie>=1.4 ; platform_system ~= 'Linux'",
 ]
 "#;
-        // Without python-version or requires-python, every non-tautological marker is ignored.
+        // Without python-version or requires-python, every non-tautological or warning-discarded
+        // marker is ignored.
         let no_py = LibraryVersions::from_pyproject_str(pyproject, Path::new(""), None)
             .expect("dependencies present");
-        assert_eq!(no_py.floor_satisfies("pandas", &ver("3.0")), None);
-        assert_eq!(no_py.floor_satisfies("numpy", &ver("2.0")), None);
-        assert_eq!(no_py.floor_satisfies("scipy", &ver("1.18")), None);
-        assert_eq!(no_py.floor_satisfies("arch", &ver("6.2")), None);
-        assert_eq!(no_py.floor_satisfies("pymc", &ver("6.4")), None);
-        assert_eq!(no_py.floor_satisfies("pymoo", &ver("0.6.1.6")), None);
+        for pkg in [
+            "pandas", "numpy", "scipy", "arch", "pymc", "pymoo", "sklego", "mapie",
+        ] {
+            assert_eq!(
+                no_py.floor_satisfies(pkg, &ver("0.1")),
+                None,
+                "{pkg} should remain None without proven Python floor"
+            );
+        }
 
-        // With python-version = 3.12, markers provably true for all >=3.12 activate; others stay None.
+        // With python-version = 3.12, markers provably true for >=3.12 activate; discarded markers
+        // (`python_version in '3.11,3.12'`, `platform_system ~= 'Linux'`) still stay None.
         let py312 = LibraryVersions::from_pyproject_str(
             pyproject,
             Path::new(""),
@@ -389,6 +476,29 @@ dependencies = [
         assert_eq!(py312.floor_satisfies("arch", &ver("6.2")), None);
         assert_eq!(py312.floor_satisfies("pymc", &ver("6.4")), None);
         assert_eq!(py312.floor_satisfies("pymoo", &ver("0.6.1.6")), Some(true));
+        assert_eq!(py312.floor_satisfies("sklego", &ver("0.9")), None);
+        assert_eq!(py312.floor_satisfies("mapie", &ver("1.4")), None);
+
+        // When `requires-python = ">=3.9"` is lower than configured `python-version = "3.13"`,
+        // the union keeps the conservative lower bound `3.9` so `python_version >= '3.11'` does
+        // not activate.
+        let lower_req = r#"
+[project]
+name = "demo"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=2.0 ; python_version >= '3.11'",
+    "pandas>=3.0 ; python_version >= '3.9'",
+]
+"#;
+        let combined = LibraryVersions::from_pyproject_str(
+            lower_req,
+            Path::new(""),
+            Some(PythonVersion::PY313),
+        )
+        .expect("dependencies present");
+        assert_eq!(combined.floor_satisfies("numpy", &ver("2.0")), None);
+        assert_eq!(combined.floor_satisfies("pandas", &ver("3.0")), Some(true));
     }
 
     #[test]
@@ -410,7 +520,6 @@ dependencies = [
         assert_eq!(merged.floor_satisfies("pandas", &ver("3.0")), Some(true));
         assert_eq!(merged.floor_satisfies("sklearn", &ver("1.8")), Some(true));
         assert_eq!(merged.floor_satisfies("scipy", &ver("1.15")), Some(true));
-        // Override `numpy = "<2.0"` suppresses inherited `numpy>=2.0` floor.
         assert_eq!(merged.floor_satisfies("numpy", &ver("2.0")), None);
 
         // Rejects duplicate canonical names.
@@ -419,13 +528,15 @@ dependencies = [
         dup.insert("scikit-learn".to_string(), ">=1.7".to_string());
         assert!(LibraryVersions::from_overrides(&dup, "test").is_err());
 
-        // Rejects empty, invalid specifier, invalid package name, and local bare version.
+        // Rejects empty, invalid specifier, invalid package name, local bare version, and u64::MAX overflow.
         for (pkg, spec) in [
             ("pandas", ""),
             ("pandas", "   "),
             ("pandas", "not-a-version"),
             ("pandas", "3.0+local"),
             ("bad name!", ">=1.0"),
+            ("numpy", "==18446744073709551615.*"),
+            ("numpy", "~=18446744073709551615.0"),
         ] {
             let mut bad = BTreeMap::new();
             bad.insert(pkg.to_string(), spec.to_string());

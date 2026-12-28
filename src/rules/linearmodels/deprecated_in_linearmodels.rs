@@ -1,6 +1,7 @@
 use ruff_diagnostics::{Edit, Fix, IsolationLevel};
 use ruff_python_ast::traversal::suite;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Stmt};
+use ruff_python_semantic::Imported;
 use ruff_source_file::LineRanges;
 use ruff_text_size::Ranged;
 
@@ -77,12 +78,14 @@ pub fn check_fit<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, model: &'a E
         return;
     }
     let has_new_form = first_keyword(call, &["method", "absorb_options"]).is_some();
+    // Adding `method="lsmr"` changes solver selection compared to `method="auto"` (which can choose
+    // HDFE) and also changes behavior when `lsmr_options=None`, so keep this combined edit unsafe.
     let fix = if has_new_form || has_unpacking(&call.arguments) {
         None
     } else {
         append_keyword(checker, &call.arguments, "method=\"lsmr\"").map(|method| {
             let rename = Edit::range_replacement("absorb_options".to_string(), name.range());
-            checker.version_gated_edits("linearmodels", &[4, 18], rename, [method])
+            Fix::unsafe_edits(rename, [method])
         })
     };
     checker.report_full(
@@ -127,13 +130,16 @@ fn is_binding_needless(checker: &Checker<'_>, stmt: &Stmt, name: &str) -> bool {
     if this_binding.is_unused() {
         return true;
     }
-    // Safe to remove if an earlier non-ordering binding of `name` in the same scope already
-    // dominates every reference to this binding (e.g. `import linearmodels` at top level).
+    // Safe to remove if an earlier non-ordering import of `linearmodels` in the same scope already
+    // dominates every reference to this binding (never treat an arbitrary assignment as equivalent).
     scope
         .get_all(name)
         .map(|id| semantic.binding(id))
         .any(|other| {
             other.start() < stmt.start()
+                && other.as_any_import().is_some_and(|imp| {
+                    imp.qualified_name().segments().first() == Some(&"linearmodels")
+                })
                 && other
                     .statement(semantic)
                     .is_some_and(|s| ordering_import(s).is_none())

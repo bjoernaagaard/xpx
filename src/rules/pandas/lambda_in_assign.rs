@@ -1,5 +1,5 @@
-use ruff_diagnostics::Edit;
-use ruff_python_ast::helpers::any_over_expr;
+use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::helpers::{any_over_expr, contains_effect};
 use ruff_python_ast::{Expr, ExprCall, ExprLambda, ExprSubscript, Operator, UnaryOp};
 use ruff_text_size::{Ranged, TextRange};
 
@@ -8,7 +8,7 @@ use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
     binds_or_suspends, has_comment, is_name, is_value_comparison, mentions_name, module_member,
-    range_in_parent, single_index, single_parameter, substitute,
+    qualified_in, range_in_parent, single_index, single_parameter, substitute,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -25,9 +25,13 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if !checker.is_rule_enabled(&RULE) {
         return;
     }
+    let proven_receiver = matches!(
+        call.func.as_ref(),
+        Expr::Attribute(attr) if is_proven_pandas_dataframe(checker, &attr.value)
+    );
     for keyword in &call.arguments.keywords {
         if keyword.arg.is_some() {
-            check_value(checker, &keyword.value);
+            check_value(checker, &keyword.value, proven_receiver);
         }
     }
 }
@@ -37,17 +41,22 @@ pub fn check_subscript<'a>(checker: &mut Checker<'a>, subscript: &'a ExprSubscri
     if !checker.is_rule_enabled(&RULE) {
         return;
     }
+    let receiver = match subscript.value.as_ref() {
+        Expr::Attribute(attr) if attr.attr.as_str() == "loc" => attr.value.as_ref(),
+        other => other,
+    };
+    let proven_receiver = is_proven_pandas_dataframe(checker, receiver);
     match subscript.slice.as_ref() {
         Expr::Tuple(indexes) if !indexes.parenthesized => {
             for index in indexes {
-                check_value(checker, index);
+                check_value(checker, index, proven_receiver);
             }
         }
-        index => check_value(checker, index),
+        index => check_value(checker, index, proven_receiver),
     }
 }
 
-fn check_value<'a>(checker: &mut Checker<'a>, value: &'a Expr) {
+fn check_value<'a>(checker: &mut Checker<'a>, value: &'a Expr, proven_receiver: bool) {
     let Expr::Lambda(lambda) = value else {
         return;
     };
@@ -64,17 +73,124 @@ fn check_value<'a>(checker: &mut Checker<'a>, value: &'a Expr) {
         "pd.col names a column without a lambda, so the expression reads as what it computes. \
          Write {text}, which gave an equal frame."
     );
+    let min_pandas = if proven_receiver {
+        safe_pd_col_floor(checker, &lambda.body, frame)
+    } else {
+        None
+    };
     let fix = col
         .filter(|_| !has_comment(checker, lambda.range()))
         .map(|(_, import)| {
-            checker.version_gated_edits(
-                "pandas",
-                &[3, 0],
-                Edit::range_replacement(text, lambda.range()),
-                import,
-            )
+            let edit = Edit::range_replacement(text, lambda.range());
+            match min_pandas {
+                Some(floor) => checker.version_gated_edits("pandas", floor, edit, import),
+                None => Fix::unsafe_edits(edit, import),
+            }
         });
     checker.report_full(&RULE, RULE.severity, lambda.range(), message, fix);
+}
+
+/// Returns `true` when `expr` is proven to be a `pandas.DataFrame` (never a `Series`, `Index`,
+/// `TextFileReader`, or unrelated third-party frame).
+fn is_proven_pandas_dataframe<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
+    let direct = |candidate: &'a Expr| -> bool {
+        let Expr::Call(call) = candidate else {
+            return false;
+        };
+        let Some(qname) = qualified_in(checker, &call.func, "pandas") else {
+            return false;
+        };
+        let ["pandas", name] = qname.segments() else {
+            return false;
+        };
+        match *name {
+            "DataFrame" | "merge" | "merge_asof" | "merge_ordered" | "pivot" | "pivot_table"
+            | "crosstab" | "melt" | "read_parquet" | "read_feather" | "read_orc" | "read_fwf"
+            | "read_stata" | "read_xml" | "read_sql_table" | "read_clipboard" => true,
+            "read_csv" | "read_table" | "read_json" | "read_sql" | "read_sql_query" => {
+                !call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
+                    && call.arguments.find_keyword("chunksize").is_none()
+                    && call.arguments.find_keyword("iterator").is_none()
+            }
+            _ => false,
+        }
+    };
+    direct(expr) || checker.all_assignments_match(expr, direct)
+}
+
+/// Returns the minimum pandas release required to safely promote a `pd.col` rewrite, or `None`
+/// if eager evaluation, dynamic column labels, or a non-literal left operand makes it unsafe.
+///
+/// `pd.col` added unary `+`/`-` in pandas 3.0.1 and `**`/`@` in pandas 3.0.2; a non-literal left
+/// operand like `series + pd.col("a")` raises `TypeError` even on pandas 3.1.
+fn safe_pd_col_floor(checker: &Checker<'_>, expr: &Expr, frame: &str) -> Option<&'static [u64]> {
+    if let Some(label) = column_label(expr, frame) {
+        return matches!(label, Expr::StringLiteral(_)).then_some(&[3, 0]);
+    }
+    if !mentions_name(expr, frame) {
+        let pure = !contains_effect(expr, |s| checker.semantic().has_builtin_binding(s));
+        return pure.then_some(&[3, 0]);
+    }
+    let merge = |a: &'static [u64], b: &'static [u64]| if a >= b { a } else { b };
+    match expr {
+        Expr::Attribute(attr) => safe_pd_col_floor(checker, &attr.value, frame),
+        Expr::Subscript(sub) => Some(merge(
+            safe_pd_col_floor(checker, &sub.value, frame)?,
+            safe_pd_col_floor(checker, &sub.slice, frame)?,
+        )),
+        Expr::Call(call) => {
+            let mut floor = safe_pd_col_floor(checker, &call.func, frame)?;
+            for arg in call.arguments.iter_source_order() {
+                floor = merge(floor, safe_pd_col_floor(checker, arg.value(), frame)?);
+            }
+            Some(floor)
+        }
+        Expr::UnaryOp(unary) => {
+            let inner = safe_pd_col_floor(checker, &unary.operand, frame)?;
+            let op_floor: &'static [u64] = match unary.op {
+                UnaryOp::UAdd | UnaryOp::USub => &[3, 0, 1],
+                _ => &[3, 0],
+            };
+            Some(merge(inner, op_floor))
+        }
+        Expr::BinOp(binary) => {
+            if !mentions_name(&binary.left, frame) && !is_scalar_literal(&binary.left) {
+                return None;
+            }
+            let left = safe_pd_col_floor(checker, &binary.left, frame)?;
+            let right = safe_pd_col_floor(checker, &binary.right, frame)?;
+            let op_floor: &'static [u64] = match binary.op {
+                Operator::Pow | Operator::MatMult => &[3, 0, 2],
+                _ => &[3, 0],
+            };
+            Some(merge(merge(left, right), op_floor))
+        }
+        Expr::Compare(compare) => {
+            let (left, _, right) = compare.as_single()?;
+            if !mentions_name(left, frame) && !is_scalar_literal(left) {
+                return None;
+            }
+            Some(merge(
+                safe_pd_col_floor(checker, left, frame)?,
+                safe_pd_col_floor(checker, right, frame)?,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn is_scalar_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::NumberLiteral(_)
+        | Expr::StringLiteral(_)
+        | Expr::BytesLiteral(_)
+        | Expr::BooleanLiteral(_)
+        | Expr::NoneLiteral(_) => true,
+        Expr::UnaryOp(u) if matches!(u.op, UnaryOp::UAdd | UnaryOp::USub) => {
+            matches!(u.operand.as_ref(), Expr::NumberLiteral(_))
+        }
+        _ => false,
+    }
 }
 
 /// Source of the lambda body, including its parentheses, with `pd.col("a")` for `d["a"]`.

@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::path::Path;
+use std::sync::Arc;
 
 use ruff_diagnostics::{Applicability, Edit, Fix};
 use ruff_python_ast::helpers::any_over_body;
@@ -24,6 +25,7 @@ use crate::semantic_driver::{build_semantic_model, collect_imported_modules};
 use crate::suppression::{
     MetaEmitContext, SuppressionContext, apply_suppressions, check_suppressions_only,
 };
+use crate::versions::LibraryVersions;
 
 pub struct Checker<'a> {
     source: &'a str,
@@ -46,6 +48,7 @@ pub struct Checker<'a> {
     first_declaration_cache: FxHashMap<(ScopeId, &'a str), Option<TextRange>>,
     active_type_params: Vec<(ScopeId, &'a str)>,
     function_signature_tp_start: Option<usize>,
+    library_versions: Arc<LibraryVersions>,
     loop_depth: u32,
     diagnostics: Vec<Diagnostic>,
 }
@@ -89,6 +92,7 @@ impl<'a> Checker<'a> {
         if module_has_future_annotations(&module.body) {
             build.semantic.flags |= SemanticModelFlags::FUTURE_ANNOTATIONS;
         }
+        let library_versions = config.library_versions_for_path(path);
         let mut checker = Self {
             source,
             tokens,
@@ -110,6 +114,7 @@ impl<'a> Checker<'a> {
             first_declaration_cache: FxHashMap::default(),
             active_type_params: Vec::new(),
             function_signature_tp_start: None,
+            library_versions,
             loop_depth: 0,
             diagnostics: Vec::new(),
         };
@@ -217,8 +222,7 @@ impl<'a> Checker<'a> {
         dist_or_pack: &str,
         min_version: &pep440_rs::Version,
     ) -> Option<bool> {
-        self.config
-            .library_versions()
+        self.library_versions
             .floor_satisfies(dist_or_pack, min_version)
     }
 
@@ -231,7 +235,7 @@ impl<'a> Checker<'a> {
         dist_or_pack: &str,
         min_release: &[u64],
     ) -> Applicability {
-        if self.config.library_versions().is_empty() {
+        if self.library_versions.is_empty() {
             return Applicability::Unsafe;
         }
         let min = pep440_rs::Version::new(min_release);

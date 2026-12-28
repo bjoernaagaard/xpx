@@ -31,7 +31,16 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     }
     let edit = Edit::range_replacement("n_ieq_constr".to_owned(), name.range());
-    let fix = if has_unpacked_keywords(&call.arguments) {
+    // `n_ieq_constr` sits at positional index 2 on `Problem(...)` (index 3 with `self`), so guard
+    // against positional or `**kwargs` collisions.
+    let collision_risk = has_unpacked_keywords(&call.arguments)
+        || call.arguments.args.len() > 2
+        || call
+            .arguments
+            .args
+            .iter()
+            .any(ruff_python_ast::Expr::is_starred_expr);
+    let fix = if collision_risk {
         Fix::unsafe_edit(edit)
     } else {
         checker.version_gated_edit("pymoo", &[0, 6, 0], edit)

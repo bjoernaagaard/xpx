@@ -45,7 +45,8 @@ mod vectorizer_fit_then_transform;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::token::parenthesized_range;
 use ruff_python_ast::{
-    ExceptHandler, Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt, helpers::any_over_expr,
+    ExceptHandler, Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt,
+    helpers::{any_over_expr, contains_effect},
 };
 use ruff_python_semantic::Imported;
 use ruff_text_size::{Ranged, TextRange};
@@ -748,7 +749,7 @@ fn curve_kwargs(
     checker: &Checker<'_>,
     call: &ExprCall,
     plot_arg: fn(&Keyword) -> bool,
-    min_sklearn: &[u64],
+    min_sklearn: Option<&[u64]>,
 ) -> Option<Fix> {
     let args = &call.arguments;
     if has_unpacking(call)
@@ -764,7 +765,12 @@ fn curve_kwargs(
     }
     let mut kept = String::new();
     let mut moved = String::new();
+    let mut reordered = false;
+    let mut tail_has_effect = false;
     for kw in args.keywords.iter().filter(|k| k.start() >= first.start()) {
+        if contains_effect(&kw.value, |s| checker.semantic().has_builtin_binding(s)) {
+            tail_has_effect = true;
+        }
         if plot_arg(kw) {
             if !moved.is_empty() {
                 moved.push_str(", ");
@@ -773,13 +779,16 @@ fn curve_kwargs(
                 .unwrap_or_else(|| kw.value.range());
             write!(moved, "\"{}\": {}", kw.arg.as_ref()?, checker.slice(range)).ok()?;
         } else {
+            reordered = true;
             write!(kept, "{}, ", checker.slice(kw)).ok()?;
         }
     }
     write!(kept, "curve_kwargs={{{moved}}}").ok()?;
-    Some(checker.version_gated_edit(
-        "scikit-learn",
-        min_sklearn,
-        Edit::range_replacement(kept, TextRange::new(first.start(), last.end())),
-    ))
+    let edit = Edit::range_replacement(kept, TextRange::new(first.start(), last.end()));
+    Some(match min_sklearn {
+        Some(floor) if !(reordered && tail_has_effect) => {
+            checker.version_gated_edit("scikit-learn", floor, edit)
+        }
+        _ => Fix::unsafe_edit(edit),
+    })
 }

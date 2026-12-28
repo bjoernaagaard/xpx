@@ -28,7 +28,14 @@ pub fn check_import(checker: &mut Checker<'_>, stmt: &StmtImportFrom) {
         return;
     }
     for alias in &stmt.names {
-        renamed(checker, alias.name.as_str(), alias.name.range());
+        // Aliased imports (`as X`) preserve the local binding; unaliased imports can break
+        // `__all__` or collide with an existing local binding, so keep them unsafe.
+        renamed(
+            checker,
+            alias.name.as_str(),
+            alias.name.range(),
+            alias.asname.is_some(),
+        );
     }
 }
 
@@ -36,25 +43,31 @@ pub fn check<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
     match expr {
         Expr::Call(call) => keyword(checker, call),
         Expr::Name(n) if n.ctx == ExprContext::Load => {
-            reference(checker, expr, n.id.as_str(), n.range());
+            reference(checker, expr, n.id.as_str(), n.range(), false);
         }
         Expr::Attribute(a) if a.ctx == ExprContext::Load => {
-            reference(checker, expr, a.attr.as_str(), a.attr.range());
+            reference(checker, expr, a.attr.as_str(), a.attr.range(), true);
             attribute(checker, a);
         }
         _ => {}
     }
 }
 
-fn reference(checker: &mut Checker<'_>, expr: &Expr, name: &str, range: TextRange) {
+fn reference(
+    checker: &mut Checker<'_>,
+    expr: &Expr,
+    name: &str,
+    range: TextRange,
+    promotable: bool,
+) {
     if matches!(name, "KlusterFoldValidation" | "PandasTypeSelector")
         && imported_name(checker, expr, "sklego") == Some(name)
     {
-        renamed(checker, name, range);
+        renamed(checker, name, range, promotable);
     }
 }
 
-fn renamed(checker: &mut Checker<'_>, name: &str, range: TextRange) {
+fn renamed(checker: &mut Checker<'_>, name: &str, range: TextRange, promotable: bool) {
     let (replacement, min_sklego, message): (&str, &[u64], &str) = match name {
         "KlusterFoldValidation" => (
             "ClusterFoldValidation",
@@ -68,11 +81,12 @@ fn renamed(checker: &mut Checker<'_>, name: &str, range: TextRange) {
         ),
         _ => return,
     };
-    let fix = checker.version_gated_edit(
-        "scikit-lego",
-        min_sklego,
-        Edit::range_replacement(replacement.into(), range),
-    );
+    let edit = Edit::range_replacement(replacement.into(), range);
+    let fix = if promotable {
+        checker.version_gated_edit("scikit-lego", min_sklego, edit)
+    } else {
+        Fix::unsafe_edit(edit)
+    };
     checker.report_with_fix(&RULE, range, message, fix);
 }
 
@@ -84,8 +98,9 @@ fn keyword(checker: &mut Checker<'_>, call: &ExprCall) {
         && args.find_keyword("date_series").is_none()
         && imported_name(checker, &call.func, "sklego") == Some("TimeGapSplit")
     {
+        // `date_series` is positional parameter 0 on `TimeGapSplit`.
         let edit = Edit::range_replacement("date_series".into(), key.range());
-        let fix = if has_unpacking {
+        let fix = if has_unpacking || !args.args.is_empty() {
             Fix::unsafe_edit(edit)
         } else {
             checker.version_gated_edit("scikit-lego", &[0, 9, 9], edit)
@@ -145,11 +160,22 @@ fn attribute<'a>(checker: &mut Checker<'a>, a: &'a ExprAttribute) {
         "coefs_" => ("coef_", "0.7.0", &[0, 7, 0]),
         _ => ("n_features_in_", "0.7.0", &[0, 7, 0]),
     };
+    let proven_receiver = if classes.is_empty() {
+        let coef_classes = &["ProbWeightRegression", "DeadZoneRegressor"];
+        let is_coef = |expr| from_class(checker, expr, coef_classes);
+        is_coef(&a.value) || checker.all_assignments_match(&a.value, is_coef)
+    } else {
+        true
+    };
     let message = format!(
         "{attr} warns since scikit-lego {since} and returns {replacement}. Read {replacement} instead."
     );
     let edit = Edit::range_replacement(replacement.into(), a.attr.range());
-    let fix = checker.version_gated_edit("scikit-lego", min_sklego, edit);
+    let fix = if proven_receiver {
+        checker.version_gated_edit("scikit-lego", min_sklego, edit)
+    } else {
+        Fix::unsafe_edit(edit)
+    };
     checker.report_with_fix(&RULE, a.range(), message, fix);
 }
 
