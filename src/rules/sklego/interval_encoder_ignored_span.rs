@@ -77,6 +77,16 @@ fn remove_span(checker: &Checker<'_>, args: &Arguments, span: ArgOrKeyword<'_>) 
         [first, second] => {
             Edit::range_deletion(TextRange::new(full(first).end(), full(second).end()))
         }
+        [_, second, third]
+            if args.find_keyword("method").is_none()
+                && third.is_named_expr()
+                && full(third) == third.range() =>
+        {
+            Edit::range_replacement(
+                format!("method={}", super::argument_text(checker, third)),
+                TextRange::new(full(second).start(), third.end()),
+            )
+        }
         [_, second, third] if args.find_keyword("method").is_none() => Edit::range_replacement(
             "method=".into(),
             TextRange::new(full(second).start(), full(third).start()),

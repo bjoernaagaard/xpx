@@ -727,6 +727,7 @@ import sklego as lego
 Encode((8), (.5), ("decreasing"))
 Encode(8, -0.5, method="normal")
 Encode(span=0, n_chunks=8)
+Encode(8, 0, m := "normal")
 Encode(8, 1, "normal")
 Encode(8, *args, method="increasing")
 other.IntervalEncoder(8, 0)
@@ -742,10 +743,17 @@ lego.IntervalEncoder(8, 0)
             .iter()
             .map(|d| d.severity)
             .collect::<Vec<_>>(),
-        [Severity::Warning, Severity::Error, Severity::Error]
+        [
+            Severity::Warning,
+            Severity::Error,
+            Severity::Error,
+            Severity::Error
+        ]
     );
     assert_eq!(apply_fixes(source, &result.diagnostics, false).1, 0);
-    let output = fixed(rule, source);
+    let (output, count) = apply_fixes(source, &result.diagnostics, true);
+    assert_eq!(count, 4);
+    assert!(output.contains(r#"Encode(8, method=(m := "normal"))"#));
     assert!(output.contains(r#"Encode((8), method=("decreasing"))"#));
     assert!(output.contains(r#"Encode(8, method="normal")"#));
     assert_eq!(marked(rule, &output), [] as [&str; 0]);
