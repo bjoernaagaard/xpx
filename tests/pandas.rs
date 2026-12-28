@@ -526,3 +526,74 @@ fn apply_known_function() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn apply_math_function() {
+    let rule = "apply-math-function";
+    for (before, after, message) in [
+        (
+            r#"root = df["wind"].map(np.sqrt)"#,
+            r#"root = np.sqrt(df["wind"])"#,
+            r#"This calls np.sqrt once per value. Write np.sqrt(df["wind"]) on"#,
+        ),
+        (
+            "s.apply(lambda v: np.log(v))",
+            "np.log(s)",
+            "This calls np.log once",
+        ),
+        (
+            "s.map(math.sqrt)",
+            "np.sqrt(s)",
+            "This calls math.sqrt once",
+        ),
+        (
+            "s.apply(lambda v: math.log(v))",
+            "np.log(s)",
+            "Write np.log(s) on",
+        ),
+        (
+            r#"df["w"].apply(math.floor)"#,
+            r#"np.floor(df["w"])"#,
+            "math.floor",
+        ),
+        (
+            "s.map(abs)",
+            "s.abs()",
+            "This calls abs once per value. Write s.abs()",
+        ),
+        ("s.apply(lambda v: abs(v))", "s.abs()", "Write s.abs() on"),
+        (
+            r#"df["b"].apply(abs)"#,
+            r#"df["b"].abs()"#,
+            "This calls abs once",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    assert_manual(rule, "df.index.map(abs)");
+    for line in [
+        r#"df["w"].apply(np.sqrt)"#,
+        r#"df[["b", "w"]].apply(abs)"#,
+        "df.apply(math.sqrt)",
+        r#"df["w"].apply(lambda v: np.log(v) + 1)"#,
+        r#"df["w"].map(math.factorial)"#,
+        r#"df["w"].map(np.cumsum)"#,
+        r#"df["w"].apply(lambda v: math.log(v, 2))"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
+
+#[test]
+fn apply_math_function_imports_numpy_only_when_the_name_is_free() {
+    let rule = "apply-math-function";
+    let source = "import math\nimport pandas as pd\ns.map(math.sqrt)\n";
+    let (fixed, count) = apply_fixes(source, &check(rule, source), true);
+    assert_eq!(count, 1);
+    assert_eq!(
+        fixed,
+        "import math\nimport pandas as pd\nimport numpy as np\nnp.sqrt(s)\n"
+    );
+    let taken = "import math\nimport pandas as pd\nnp = 1\ns.map(math.sqrt)\n";
+    assert!(check(rule, taken)[0].fix.is_none());
+}
