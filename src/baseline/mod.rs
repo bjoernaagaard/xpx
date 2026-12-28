@@ -282,18 +282,33 @@ impl<'a> Targets<'a> {
 
     // Rules can inspect parent directory names. Preserve the spelling the
     // walker would have used even when the file no longer exists.
-    fn historical_path(&self, full: &Path) -> Option<PathBuf> {
-        self.paths
-            .iter()
-            .zip(self.inputs)
-            .find_map(|(root, input)| {
-                let suffix = full.strip_prefix(root).ok()?;
-                Some(if suffix.as_os_str().is_empty() {
-                    input.to_owned()
-                } else {
-                    input.join(suffix)
-                })
-            })
+    fn historical_path(&self, full: &Path, config: &Config) -> Option<PathBuf> {
+        let mut first = None;
+        for (physical, input) in self.paths.iter().zip(self.inputs) {
+            let Ok(suffix) = full.strip_prefix(physical) else {
+                continue;
+            };
+            let candidate = if suffix.as_os_str().is_empty() {
+                input.to_owned()
+            } else {
+                let candidate = input.join(suffix);
+                if !self.types.matched(suffix, false).is_whitelist()
+                    || config.is_excluded_entry(&candidate, input, false)
+                    || self.ignored(full, physical)
+                {
+                    continue;
+                }
+                candidate
+            };
+            if [full, &candidate].iter().any(|path| {
+                path.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
+            }) {
+                return Some(candidate);
+            }
+            first.get_or_insert(candidate);
+        }
+        first
     }
 
     fn rename_source(&self, old: &str, new: &str, config: &Config) -> bool {
@@ -401,7 +416,7 @@ impl<'a> Targets<'a> {
                 let path = if let Some(&path) = self.files.get(&key.path) {
                     path
                 } else {
-                    historical = self.historical_path(&full);
+                    historical = self.historical_path(&full, &options.config);
                     historical.as_deref().unwrap_or(&full)
                 };
                 let enabled = options.config.rule_set_for_path(&options.rule_set, path);
@@ -560,7 +575,7 @@ impl BaselineArgs {
             }
         } else {
             let mut counts = match (git, snapshot) {
-                (Some(rev), _) => rev.counts(&targets, &options, &checked)?,
+                (Some(rev), _) => rev.counts(&mut targets, &options, &checked)?,
                 (_, Some(snapshot)) => targets.counts(snapshot, &options),
                 _ => bail!("expected a baseline or Git revision"),
             };

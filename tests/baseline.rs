@@ -379,8 +379,10 @@ fn citation_link_selects_the_rule_and_its_suppressions_at_each_revision() {
             "# Smith (2020)\npass  # xpx: ignore[python/citation-outside-references]\n",
         );
     }
+    p.write(".gitignore", "/local.py\n");
+    std::os::unix::fs::symlink("a.py", p.0.join("local.py")).expect("ignored link");
     let link = p.0.join("selected.py");
-    std::os::unix::fs::symlink("a.py", &link).expect("old link");
+    std::os::unix::fs::symlink("local.py", &link).expect("old link");
     p.commit();
     fs::remove_file(&link).expect("remove link");
     std::os::unix::fs::symlink("b.py", link).expect("new link");

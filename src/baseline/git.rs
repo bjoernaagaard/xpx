@@ -95,6 +95,7 @@ pub(super) struct Revision {
     name_roots: Vec<Selection>,
     citations: Vec<Selection>,
     added: BTreeSet<PathBuf>,
+    untracked: OnceCell<BTreeSet<PathBuf>>,
     changed: BTreeSet<String>,
     converted: BTreeSet<String>,
     renamed: BTreeMap<String, String>,
@@ -208,6 +209,7 @@ impl Revision {
             name_roots: Vec::new(),
             citations: Vec::new(),
             added,
+            untracked: OnceCell::new(),
             changed,
             converted,
             renamed,
@@ -284,12 +286,31 @@ impl Revision {
             })
     }
 
+    // Deduplication keeps the first input spelling, with notebook aliases
+    // taking precedence. A retargeted link can change that choice even
+    // when the underlying Python files are byte-for-byte unchanged.
+    fn restore_inputs(&self, targets: &mut Targets<'_>) -> Result<bool> {
+        let cwd = std::env::current_dir()?;
+        let mut changed = false;
+        for (physical, input) in targets.paths.iter_mut().zip(targets.inputs) {
+            let path = cwd.join(input);
+            if let Some((old, _)) = self.resolve_reference(&targets.root, &path, &mut 40)?
+                && old != *physical
+            {
+                *physical = old;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
     pub(super) fn counts(
         mut self,
-        targets: &Targets<'_>,
+        targets: &mut Targets<'_>,
         options: &CheckOptions,
         checked: &[Checked<'_>],
     ) -> Result<Counts> {
+        let retargeted = self.restore_inputs(targets)?;
         let mut prior = options.clone();
         let cross_file = options.config.has_source_reference_config()
             && options
@@ -316,9 +337,22 @@ impl Revision {
             if !file.valid() || (old != path && !targets.rename_source(old, path, &prior.config)) {
                 continue;
             }
+            let previous;
+            let input = if retargeted && old == path {
+                let Some(spelling) = targets.historical_path(&targets.root.join(old), config)
+                else {
+                    // This target entered the requested scope via the new link.
+                    continue;
+                };
+                previous = spelling;
+                previous.as_path()
+            } else {
+                file.path
+            };
             // A clean tracked file under identical settings has exactly the same
             // multiset. No subprocess or second check is needed for that file.
             if old == path
+                && input == file.path
                 && !self.changed.contains(path)
                 && !self.context_changed(targets, file, config, cross_file)?
             {
@@ -326,7 +360,7 @@ impl Revision {
                     *counts.entry(entry.clone()).or_default() += 1;
                 }
             } else {
-                self.add_file(targets, old, Some(file), &prior, &mut counts)?;
+                self.add_file(targets, old, Some((path, input)), &prior, &mut counts)?;
             }
         }
         for old in self.changed.intersection(&self.tracked) {
@@ -344,7 +378,7 @@ impl Revision {
         &self,
         targets: &Targets<'_>,
         old: &str,
-        current: Option<&Checked<'_>>,
+        current: Option<(&str, &Path)>,
         options: &CheckOptions,
         counts: &mut Counts,
     ) -> Result<()> {
@@ -362,13 +396,13 @@ impl Revision {
         };
         // Path-sensitive rules must see the same spelling on both sides.
         let original = root.join(old);
-        let path = current.map_or(old, |file| file.relative.as_str());
-        let spelling = targets.historical_path(&original);
+        let path = current.map_or(old, |(key, _)| key);
+        let spelling = targets.historical_path(&original, &options.config);
         let sibling;
         let check_path = match (current, spelling.as_deref()) {
-            (Some(file), _) if old == path => file.path,
+            (Some((_, input)), _) if old == path => input,
             (_, Some(path)) => path,
-            (Some(file), _) if file.path.is_relative() => {
+            (Some((_, input)), _) if input.is_relative() => {
                 sibling = relative_to_cwd(&original)?;
                 &sibling
             }
@@ -520,8 +554,8 @@ impl Revision {
             }
             resolved.push(part);
             spelling.push(part);
-            // An external alias can lead back into the checkout. Once
-            // inside, only committed links may redirect this path.
+            // An external alias can lead back into the checkout. Ignored
+            // links, like ignored references, have no version in Git.
             let external;
             let link = if let Some(slot) = self.links.get(&resolved) {
                 if let Some(target) = slot.get() {
@@ -532,9 +566,9 @@ impl Revision {
                     let target = std::str::from_utf8(&bytes)?;
                     slot.get_or_init(|| PathBuf::from(target))
                 }
-            } else if !resolved.starts_with(root)
-                && !root.starts_with(&resolved)
+            } else if !root.starts_with(&resolved)
                 && let Ok(target) = resolved.read_link()
+                && (!resolved.starts_with(root) || self.ignored_link(root, &resolved)?)
             {
                 external = target;
                 &external
@@ -552,6 +586,43 @@ impl Revision {
             resolved = dest;
         }
         Ok(Some((resolved, spelling)))
+    }
+
+    fn untracked(&self, root: &Path) -> Result<&BTreeSet<PathBuf>> {
+        if let Some(files) = self.untracked.get() {
+            return Ok(files);
+        }
+        let bytes = git(
+            root,
+            &["ls-files", "-z", "--others", "--exclude-standard", "--"],
+        )?;
+        Ok(self.untracked.get_or_init(|| {
+            bytes
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| std::str::from_utf8(s).ok())
+                .map(PathBuf::from)
+                .collect()
+        }))
+    }
+
+    fn ignored_link(&self, root: &Path, link: &Path) -> Result<bool> {
+        let key = relative(root, link)?;
+        // A live link replacing a committed file or directory cannot
+        // supply historical contents, even if it is now ignored.
+        let others = self.untracked(root)?;
+        let prefix = format!("{key}/");
+        Ok(!self.tracked.contains(&key)
+            && !self.changed.contains(&key)
+            && !self.renamed.contains_key(&key)
+            && !Path::new(&key)
+                .ancestors()
+                .any(|dir| self.added.contains(dir) || others.contains(dir))
+            && !self
+                .tracked
+                .range(prefix..)
+                .next()
+                .is_some_and(|p| Path::new(p).starts_with(&key)))
     }
 
     fn reference_roots(
@@ -585,7 +656,7 @@ impl Revision {
         let config = &options.config;
         let refs = config.references();
         let root = &targets.root;
-        let project = absolute(config.project_root())?;
+        let project = std::env::current_dir()?.join(config.project_root());
         let mut live = ReferencesConfig::default();
         self.name_roots = if refs.name_paths.is_empty() {
             self.selections(root, config, &[PathBuf::from(".")])?
@@ -610,16 +681,7 @@ impl Revision {
         let mut files = crate::references::reference_python_files_map(&project, &live, config);
         // Keep configured ignored files and submodule references like other
         // external inputs. Ordinary untracked files belong only to today.
-        let others = git(
-            root,
-            &["ls-files", "-z", "--others", "--exclude-standard", "--"],
-        )?;
-        let others: BTreeSet<_> = others
-            .split(|&b| b == 0)
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| std::str::from_utf8(s).ok())
-            .map(Path::new)
-            .collect();
+        let others = self.untracked(root)?;
         files.retain(|p, _| {
             !p.starts_with(root)
                 || relative(root, p).is_ok_and(|key| {
@@ -641,7 +703,7 @@ impl Revision {
                             path.extension().and_then(|s| s.to_str()),
                             Some("py" | "pyi")
                         ) && path.strip_prefix(dir).is_ok_and(|rel| {
-                            let base = if spelling.starts_with(root) {
+                            let base = if spelling.starts_with(&project) {
                                 spelling
                             } else {
                                 dir
