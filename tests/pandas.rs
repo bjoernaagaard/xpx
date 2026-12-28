@@ -5319,3 +5319,56 @@ fn read_parquet_then_filter() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn read_then_head() {
+    let rule = "read-then-head";
+    for (before, after, message) in [
+        (
+            "sample = pd.read_csv(path).head(1000)",
+            "sample = pd.read_csv(path, nrows=1000)",
+            "keeps 1000 rows. Pass nrows=1000 to read_csv.",
+        ),
+        (
+            "pd.read_csv(path).head(n=(count))",
+            "pd.read_csv(path, nrows=(count))",
+            "Pass nrows=(count) to read_csv.",
+        ),
+        (
+            "pd.read_csv(path, sep=\";\",).head()",
+            "pd.read_csv(path, sep=\";\", nrows=5,)",
+            "keeps the first 5 rows. Write pd.read_csv(path, sep=\";\", nrows=5).",
+        ),
+        (
+            "(pd.read_csv(path)).iloc[:10].sum()",
+            "(pd.read_csv(path, nrows=10)).sum()",
+            "keeps the first 10 rows. Write pd.read_csv(path, nrows=10).",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        "pd.read_csv(path).iloc[:count]",
+        "pd.read_csv(path, **options).head()",
+        "pd.read_csv(path, skipfooter=1).head()",
+        "pd.read_csv(path).head(  # rows\n    3)",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "pd.read_csv(path, nrows=9).head(3)",
+        "pd.read_csv(path, chunksize=9).head()",
+        "pd.read_csv(path, iterator=True).head()",
+        "pd.read_csv(path).tail(3)",
+        "pd.read_csv(path).head(-3)",
+        "pd.read_csv(path).iloc[:-3]",
+        "pd.read_csv(path).iloc[1:3]",
+        "pd.read_csv(path).iloc[:3, 0]",
+        "pd.read_csv(path).iloc[:9:3]",
+        "pd.read_csv(path).loc[:3]",
+        "pd.read_excel(path).head()",
+        "df.head()",
+    ] {
+        assert_clean(rule, line);
+    }
+}

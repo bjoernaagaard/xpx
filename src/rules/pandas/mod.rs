@@ -92,6 +92,7 @@ pub mod read_csv_slow_option;
 pub mod read_json_lines_engine;
 pub mod read_parquet_all_columns;
 pub mod read_parquet_then_filter;
+pub mod read_then_head;
 
 use std::path::{Component, Path};
 
@@ -211,6 +212,7 @@ pub const RULES: &[&RuleMeta] = &[
     &read_json_lines_engine::RULE,
     &read_parquet_all_columns::RULE,
     &read_parquet_then_filter::RULE,
+    &read_then_head::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -301,6 +303,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             lambda_in_assign::check_subscript(checker, subscript);
             positional_key_on_labels::check(checker, subscript);
             read_parquet_all_columns::check(checker, subscript);
+            read_then_head::check_subscript(checker, subscript);
         }
         Expr::If(conditional) => empty_guard::check(checker, conditional),
         Expr::ListComp(comprehension) => {
@@ -386,6 +389,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             pivot_table_default_mean::check(checker, call);
         }
         "from_tuples" => multiindex_from_tuples::check(checker, call),
+        "head" => read_then_head::check_call(checker, call),
         "query" => query_string::check(checker, call),
         "where" => nested_np_where::check(checker, call),
         "select_dtypes" => object_dtype_check::check_call(checker, call),
