@@ -26,6 +26,10 @@ const MESSAGE: &str = "This function repeats three or more structurally identica
 const SEPARATORS: [char; 4] = ['_', '-', '.', '/'];
 const MAX_GROUP_LEN: usize = 20;
 
+const fn is_separator_byte(b: u8) -> bool {
+    matches!(b, b'_' | b'-' | b'.' | b'/')
+}
+
 pub fn check<'a>(checker: &mut Checker<'a>, func: &'a StmtFunctionDef) {
     let Some((suite, found)) = find_in_suites(checker, &func.body) else {
         return;
@@ -220,6 +224,7 @@ fn atom_text<'a>(
 }
 
 const MAX_FILTER_SPLITS: usize = 32;
+const MAX_OVERSIZED_COMPARE_BYTES: usize = 4096;
 
 /// Enumerate all separator-bounded `(prefix_len, suffix_len)` pairs reachable by any prefix
 /// `0..k` (`k >= 3`) on a varying slot. Returns `None` when the candidate count exceeds
@@ -295,29 +300,46 @@ fn oversized_triple_matches_parts(
     let max_prefix = trim_prefix_to_separator(b0, rp).min(affix_len);
     let rs_full = common_suffix_len(b0, b1).min(common_suffix_len(b0, b2));
 
-    let check_prefix = |p: usize| -> bool {
+    // Check shortest parts first to fail fast on mismatched long strings.
+    let mut pairs = [
+        (b0.as_bytes(), k0.as_bytes()),
+        (b1.as_bytes(), k1.as_bytes()),
+        (b2.as_bytes(), k2.as_bytes()),
+    ];
+    pairs.sort_by_key(|&(_, k)| k.len());
+
+    let mut budget = MAX_OVERSIZED_COMPARE_BYTES;
+    let mut check_prefix = |p: usize| -> Option<bool> {
         let s = affix_len - p;
         if s > rs_full {
-            return false;
+            return Some(false);
         }
-        if s > 0 && !matches!(b0.as_bytes()[b0.len() - s], b'_' | b'-' | b'.' | b'/') {
-            return false;
+        if s > 0 && !is_separator_byte(b0.as_bytes()[b0.len() - s]) {
+            return Some(false);
         }
-        &b0.as_bytes()[p..p + k0.len()] == k0.as_bytes()
-            && &b1.as_bytes()[p..p + k1.len()] == k1.as_bytes()
-            && &b2.as_bytes()[p..p + k2.len()] == k2.as_bytes()
+        for &(b, k) in &pairs {
+            let cost = k.len().max(1);
+            if budget < cost {
+                return None;
+            }
+            budget -= cost;
+            if &b[p..p + k.len()] != k {
+                return Some(false);
+            }
+        }
+        Some(true)
     };
 
-    if check_prefix(0) {
-        return true;
+    match check_prefix(0) {
+        Some(true) | None => return true,
+        Some(false) => {}
     }
-    for (idx, ch) in b0.char_indices() {
-        let end = idx + ch.len_utf8();
-        if end > max_prefix {
-            break;
-        }
-        if SEPARATORS.contains(&ch) && check_prefix(end) {
-            return true;
+    for (idx, &byte) in b0.as_bytes()[..max_prefix].iter().enumerate() {
+        if is_separator_byte(byte) {
+            match check_prefix(idx + 1) {
+                Some(true) | None => return true,
+                Some(false) => {}
+            }
         }
     }
     false
@@ -428,32 +450,33 @@ fn oversized_group_matches_part(scan: &SlotScan<'_>, vg: &str, k_g: &[u8], g: us
         return false;
     }
     let max_prefix = scan.splits[g].0.min(affix_len);
-    let check_prefix = |p: usize| -> bool {
+    let mut budget = MAX_OVERSIZED_COMPARE_BYTES;
+    let mut check_prefix = |p: usize| -> Option<bool> {
         let s = affix_len - p;
         let max_s = scan.full_raw_suffix.min(scan.min_len - p);
         if s > max_s {
-            return false;
+            return Some(false);
         }
-        if s > 0
-            && !matches!(
-                scan.v0.as_bytes()[scan.v0.len() - s],
-                b'_' | b'-' | b'.' | b'/'
-            )
-        {
-            return false;
+        if s > 0 && !is_separator_byte(scan.v0.as_bytes()[scan.v0.len() - s]) {
+            return Some(false);
         }
-        &vg.as_bytes()[p..p + k_g.len()] == k_g
+        let cost = k_g.len().max(1);
+        if budget < cost {
+            return None;
+        }
+        budget -= cost;
+        Some(&vg.as_bytes()[p..p + k_g.len()] == k_g)
     };
-    if check_prefix(0) {
-        return true;
+    match check_prefix(0) {
+        Some(true) | None => return true,
+        Some(false) => {}
     }
-    for (idx, ch) in scan.v0.char_indices() {
-        let end = idx + ch.len_utf8();
-        if end > max_prefix {
-            break;
-        }
-        if SEPARATORS.contains(&ch) && check_prefix(end) {
-            return true;
+    for (idx, &byte) in scan.v0.as_bytes()[..max_prefix].iter().enumerate() {
+        if is_separator_byte(byte) {
+            match check_prefix(idx + 1) {
+                Some(true) | None => return true,
+                Some(false) => {}
+            }
         }
     }
     false
@@ -808,7 +831,7 @@ fn trim_prefix_to_separator(s: &str, raw_len: usize) -> usize {
     let limit = raw_len.min(bytes.len());
     bytes[..limit]
         .iter()
-        .rposition(|&b| matches!(b, b'_' | b'-' | b'.' | b'/'))
+        .rposition(|&b| is_separator_byte(b))
         .map_or(0, |idx| idx + 1)
 }
 
@@ -817,7 +840,7 @@ fn trim_suffix_to_separator(s: &str, raw_len: usize) -> usize {
     let min_start = bytes.len().saturating_sub(raw_len);
     bytes[min_start..]
         .iter()
-        .position(|&b| matches!(b, b'_' | b'-' | b'.' | b'/'))
+        .position(|&b| is_separator_byte(b))
         .map_or(0, |rel| bytes.len() - (min_start + rel))
 }
 
@@ -1493,7 +1516,7 @@ mod tests {
     }
 
     #[test]
-    fn breakpoint_backtracking_handles_prefix_shrink() {
+    fn prefix_shrink_matches_full_four_group_run() {
         // 4th group shrinks prefix so 4 groups succeed even though 3 groups would have empty part.
         let shrink_src = "\
 def shrink(sink, values):

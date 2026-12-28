@@ -362,15 +362,14 @@ fn has_live_star_import(checker: &Checker<'_>) -> bool {
 }
 
 fn is_unconditional_in_scope(checker: &Checker<'_>, scope: ScopeId, stmt: &Stmt) -> bool {
-    match &checker.semantic().scopes[scope].kind {
-        ScopeKind::Module => checker
-            .module_body()
-            .iter()
-            .any(|s| s.range() == stmt.range()),
-        ScopeKind::Function(f) => f.body.iter().any(|s| s.range() == stmt.range()),
-        ScopeKind::Class(c) => c.body.iter().any(|s| s.range() == stmt.range()),
-        _ => false,
-    }
+    let body = match &checker.semantic().scopes[scope].kind {
+        ScopeKind::Module => checker.module_body(),
+        ScopeKind::Function(f) => &f.body,
+        ScopeKind::Class(c) => &c.body,
+        _ => return false,
+    };
+    body.binary_search_by_key(&stmt.start(), Ranged::start)
+        .is_ok_and(|idx| body[idx].range() == stmt.range())
 }
 
 fn is_valid_import_binding(
@@ -389,13 +388,9 @@ fn is_valid_import_binding(
         return false;
     }
     let in_class_body = matches!(semantic.scopes[exec_scope].kind, ScopeKind::Class(_));
-    let in_lambda = semantic
-        .scopes
-        .ancestor_ids(semantic.scope_id)
-        .take_while(|&id| id != exec_scope)
-        .any(|id| matches!(semantic.scopes[id].kind, ScopeKind::Lambda(_)));
-    let runs_later =
-        |start: TextSize| (scope == exec_scope || in_class_body || in_lambda) && start > offset;
+    let runs_later = |start: TextSize| {
+        (scope == exec_scope || in_class_body || exec_scope != semantic.scope_id) && start > offset
+    };
     semantic.scopes[scope].get_all(name).all(|id| {
         let binding = semantic.binding(id);
         semantic.rebinding_scopes(id).is_none()
@@ -753,8 +748,8 @@ import numpy as np
         assert_eq!(diags_lambda.len(), 1);
         assert!(diags_lambda[0].fix.is_none());
 
-        // A lambda inside a function before a local `np` import must also reject falling back
-        // to a later module-level `import numpy`.
+        // A lambda or generator expression inside a function before a local `np` import must
+        // also reject falling back to a later module-level `import numpy`.
         let lambda_fn_later_module = "\
 import scipy
 def f():
@@ -767,6 +762,19 @@ import numpy
         let diags_lambda_mod = check_single_rule(lambda_fn_later_module, "scipy/removed-in-scipy");
         assert_eq!(diags_lambda_mod.len(), 1);
         assert!(diags_lambda_mod[0].fix.is_none());
+
+        let gen_fn_later_module = "\
+import scipy
+def f():
+    make = (scipy.array([x]) for x in [1])
+    import numpy as np
+    return list(make)
+result = f()
+import numpy
+";
+        let diags_gen_mod = check_single_rule(gen_fn_later_module, "scipy/removed-in-scipy");
+        assert_eq!(diags_gen_mod.len(), 1);
+        assert!(diags_gen_mod[0].fix.is_none());
 
         // `sklearn::no_penalty` stays `np`-only (via `ModuleAlias`), so a bare later `import numpy`
         // does not divert a function called before it to `C=numpy.inf`.
