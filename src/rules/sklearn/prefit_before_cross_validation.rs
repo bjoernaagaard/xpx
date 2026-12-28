@@ -3,7 +3,10 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::own_line_indentation;
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{Expr, ExprCall, Stmt, StmtAssign, helpers::any_over_body};
+use ruff_python_ast::{
+    Expr, ExprCall, Stmt, StmtAssign,
+    visitor::{self, Visitor},
+};
 use ruff_source_file::LineRanges;
 use ruff_text_size::Ranged;
 
@@ -34,10 +37,13 @@ pub fn check<'a>(checker: &mut Checker<'a>, assignment: &'a StmtAssign) {
         return;
     }
     let later = following(checker);
-    if !any_over_body(later, |e| {
-        let Expr::Call(c) = e else { return false };
-        validation(checker, c, target) || grid_fit(checker, c, target)
-    }) {
+    let mut finder = LaterCvFinder {
+        checker,
+        target,
+        found: false,
+    };
+    finder.visit_body(later);
+    if !finder.found {
         return;
     }
     let fix = later.first().and_then(|next| {
@@ -58,6 +64,34 @@ pub fn check<'a>(checker: &mut Checker<'a>, assignment: &'a StmtAssign) {
         "Fit preprocessing within each fold by passing an unfitted Pipeline to cross-validation.",
         fix,
     );
+}
+
+struct LaterCvFinder<'c, 'a> {
+    checker: &'c Checker<'a>,
+    target: &'a Expr,
+    found: bool,
+}
+
+impl<'a> Visitor<'a> for LaterCvFinder<'_, 'a> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if self.found || matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+            return;
+        }
+        visitor::walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if self.found {
+            return;
+        }
+        if let Expr::Call(c) = expr
+            && (validation(self.checker, c, self.target) || grid_fit(self.checker, c, self.target))
+        {
+            self.found = true;
+            return;
+        }
+        visitor::walk_expr(self, expr);
+    }
 }
 
 fn validation(checker: &Checker<'_>, call: &ExprCall, target: &Expr) -> bool {

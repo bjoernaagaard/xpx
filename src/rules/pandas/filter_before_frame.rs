@@ -8,7 +8,7 @@ use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
     binds_or_suspends, is_name, is_pandas_function, is_value_comparison, iterable_source,
-    mentions_name, replacement, single_index,
+    mentions_name, range_in_parent, replacement, single_index,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -121,7 +121,7 @@ fn mask_after_frame(checker: &Checker<'_>, call: &ExprCall, records: &ExprListCo
             newline = checker.stylist().line_ending().as_str(),
             label = checker.slice(label),
             op = op.as_str(),
-            value = checker.slice(value),
+            value = checker.slice(range_in_parent(checker, value, test.into())),
         ),
     )
 }

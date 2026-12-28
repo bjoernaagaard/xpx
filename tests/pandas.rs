@@ -2539,3 +2539,34 @@ fn audit2_pandas_regressions() {
         "arr = np.zeros(3, dtype=[(\"value\", float)])\narr[\"value\"][0] = 1",
     );
 }
+
+#[test]
+fn audit3_pandas_regressions() {
+    // Side-effecting copy= must withhold fix; foreign module receiver xr.align must not fire.
+    assert_manual(
+        "deprecated-in-pandas-3",
+        "pd.concat(parts, copy=record_choice())",
+    );
+    assert_clean(
+        "deprecated-in-pandas-3",
+        "import xarray as xr\nxr.align(a, b, copy=False)",
+    );
+
+    // Parenthesized callable and unparenthesized generator in date-range-then-localize withhold fix.
+    assert_manual(
+        "date-range-then-localize",
+        "(pd.date_range(a, b).tz_localize)(zone)",
+    );
+    assert_manual(
+        "date-range-then-localize",
+        "pd.date_range(a, b).tz_localize(z for z in zones)",
+    );
+
+    // filter-before-frame preserves parenthesized conditional operand.
+    assert_fix(
+        "filter-before-frame",
+        "out = pd.DataFrame([r for r in rows if r[0] == (a if flag else b)])",
+        "out = pd.DataFrame(rows)\nout = out[out[0] == (a if flag else b)]",
+        "tests every record in Python",
+    );
+}

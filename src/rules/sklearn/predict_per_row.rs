@@ -49,14 +49,30 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
             .take_while(|s| !matches!(s, Stmt::FunctionDef(_) | Stmt::ClassDef(_)))
             .any(|s| {
                 let Stmt::For(f) = s else { return false };
-                binds(&f.target) && !data.is_some_and(|x| {
-                    any_over_body(&f.body, |e| {
-                        matches!(e, Expr::Subscript(sub) if sub.ctx.is_store() && same(&sub.value, x))
+                f.body
+                    .iter()
+                    .any(|b| b.range().contains_range(call.range()))
+                    && binds(&f.target)
+                    && !data.is_some_and(|x| {
+                        any_over_body(&f.body, |e| {
+                            matches!(e, Expr::Subscript(sub) if sub.ctx.is_store() && same(base_container(&sub.value), x))
+                        })
                     })
-                })
             });
     if local || in_for {
         checker.report(&RULE, call.range(), message);
+    }
+}
+
+fn base_container(mut expr: &Expr) -> &Expr {
+    loop {
+        match expr {
+            Expr::Subscript(sub) => expr = &sub.value,
+            Expr::Attribute(attr) if matches!(attr.attr.as_str(), "iloc" | "loc") => {
+                expr = &attr.value;
+            }
+            _ => return expr,
+        }
     }
 }
 

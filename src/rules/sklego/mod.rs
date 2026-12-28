@@ -193,6 +193,12 @@ fn is_pipeline(name: &str) -> bool {
 // A conflicting binding makes it unsafe to introduce a bare name.
 fn needs_import(checker: &Checker<'_>, module: &str, name: &str) -> Option<bool> {
     let semantic = checker.semantic();
+    if semantic
+        .current_scopes()
+        .any(ruff_python_semantic::Scope::uses_star_imports)
+    {
+        return None;
+    }
     let Some(id) = semantic.lookup_symbol(name).binding_id() else {
         return Some(true);
     };

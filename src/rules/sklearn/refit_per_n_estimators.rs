@@ -32,6 +32,7 @@ pub fn check(checker: &mut Checker<'_>, assignment: &StmtAssign) {
     let Some(anchor) = checker
         .semantic()
         .current_statements()
+        .take_while(|s| !matches!(s, Stmt::FunctionDef(_) | Stmt::ClassDef(_)))
         .find(|s| s.is_for_stmt())
     else {
         return;

@@ -656,3 +656,55 @@ fn fitted_values_as_a_regressor_are_two_stages() {
         assert_silent(rule, &format!("{import}\n{silent}\n"));
     }
 }
+
+#[test]
+fn audit3_linearmodels_regressions() {
+    // P0: adjacent operators in formula must not panic.
+    let adjacent = "from linearmodels.panel import FirstDifferenceOLS\nFirstDifferenceOLS.from_formula(\"y ~ 1 + + 1\", data)\n";
+    let rules =
+        RuleSet::from_selectors(&["linearmodels/first-difference-constant".to_string()], &[])
+            .unwrap();
+    let res = xpx::check_source(adjacent, Path::new("model.py"), &rules);
+    assert!(res.syntax_error.is_none());
+    assert_eq!(res.diagnostics.len(), 1);
+    assert!(res.diagnostics[0].fix.is_none());
+
+    // Used ordering import followed by a later rebinding must not be deleted; trailing comment must not be dropped.
+    let used_then_rebound =
+        "import linearmodels.__future__.ordering\nprint(linearmodels)\nlinearmodels = None\n";
+    assert_unfixed("deprecated-in-linearmodels", used_then_rebound, "ordering");
+    let with_comment = "import linearmodels.__future__.ordering  # keep comment\nx = 1\n";
+    assert_unfixed("deprecated-in-linearmodels", with_comment, "ordering");
+
+    // Non-repeatable dependent or shadowed len withholds iv-without-exog fix.
+    let non_repeat = "from linearmodels import IV2SLS\nIV2SLS(next(samples), None, x, z)\n";
+    assert_unfixed("iv-without-exog", non_repeat, "exog is None");
+    let shadowed_len =
+        "from linearmodels import IV2SLS\ndef f(len):\n    return IV2SLS(y, None, x, z)\n";
+    assert_unfixed("iv-without-exog", shadowed_len, "exog is None");
+
+    // Mixed-pack statement deletion in a nested block must never leave an empty function body.
+    let mixed = "import pandas as pd\ndef setup():\n    import linearmodels.__future__.ordering\n    pd.set_option(\"mode.copy_on_write\", True)\n";
+    let mixed_rules = RuleSet::from_selectors(
+        &[
+            "linearmodels/deprecated-in-linearmodels".to_string(),
+            "pandas/deprecated-in-pandas-3".to_string(),
+        ],
+        &[],
+    )
+    .unwrap();
+    let mut cur = mixed.to_string();
+    for _ in 0..4 {
+        let r = xpx::check_source(&cur, Path::new("mix.py"), &mixed_rules);
+        assert!(r.syntax_error.is_none(), "invalid python:\n{cur}");
+        let (next, n) = apply_fixes(&cur, &r.diagnostics, true);
+        if n == 0 {
+            break;
+        }
+        cur = next;
+    }
+    let final_r = xpx::check_source(&cur, Path::new("mix.py"), &mixed_rules);
+    assert!(final_r.syntax_error.is_none(), "invalid python:\n{cur}");
+    assert!(final_r.diagnostics.is_empty(), "remaining:\n{cur}");
+    assert!(cur.contains("pass"));
+}

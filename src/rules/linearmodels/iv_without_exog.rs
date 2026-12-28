@@ -5,7 +5,7 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::linearmodels::INSTRUMENT_MODELS;
-use crate::rules::pandas::module_member;
+use crate::rules::pandas::{is_repeatable_receiver, module_member};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "linearmodels/iv-without-exog",
@@ -32,9 +32,12 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     {
         return;
     }
-    let fix = module_member(checker, "numpy", "np", "ones").map(|(ones, import)| {
-        let column = format!("{ones}((len({}), 1))", checker.slice(dependent));
-        Fix::unsafe_edits(Edit::range_replacement(column, exog.range()), import)
-    });
+    let fix = (is_repeatable_receiver(dependent) && checker.semantic().has_builtin_binding("len"))
+        .then(|| module_member(checker, "numpy", "np", "ones"))
+        .flatten()
+        .map(|(ones, import)| {
+            let column = format!("{ones}((len({}), 1))", checker.slice(dependent));
+            Fix::unsafe_edits(Edit::range_replacement(column, exog.range()), import)
+        });
     checker.report_full(&RULE, RULE.severity, call.range(), MESSAGE, fix);
 }

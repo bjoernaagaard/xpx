@@ -96,7 +96,7 @@ fn remove_constant(formula: Formula<'_>) -> Option<Edit> {
         } else {
             continue;
         };
-        kept.push_str(&text[copied..start]);
+        kept.push_str(text.get(copied..start)?);
         copied = end;
     }
     if copied == 0 {

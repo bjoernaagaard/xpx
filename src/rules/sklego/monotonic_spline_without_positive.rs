@@ -43,7 +43,11 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
             if is_const_true(&kw.value) {
                 return false;
             }
-            Some(Edit::range_replacement("True".into(), kw.value.range()))
+            (!checker
+                .indexer()
+                .comment_ranges()
+                .intersects(kw.value.range()))
+            .then(|| Edit::range_replacement("True".into(), kw.value.range()))
         } else {
             append_keyword(checker, args, "positive=True")
         };

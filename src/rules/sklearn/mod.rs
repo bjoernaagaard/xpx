@@ -377,6 +377,12 @@ fn import_member(
     name: &str,
 ) -> Option<std::option::IntoIter<ruff_diagnostics::Edit>> {
     let semantic = checker.semantic();
+    if semantic
+        .current_scopes()
+        .any(ruff_python_semantic::Scope::uses_star_imports)
+    {
+        return None;
+    }
     if let Some(id) = semantic.lookup_symbol(name).binding_id() {
         let binding = semantic.binding(id);
         let import = binding.as_any_import()?;

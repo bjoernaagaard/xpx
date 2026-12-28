@@ -1,6 +1,8 @@
-use ruff_diagnostics::{Edit, Fix};
+use ruff_diagnostics::{Edit, Fix, IsolationLevel};
+use ruff_python_ast::helpers::side_effect;
 use ruff_python_ast::name::QualifiedName;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ExprStringLiteral, Stmt};
+use ruff_python_semantic::Imported;
 use ruff_python_trivia::indentation_at_offset;
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -10,7 +12,8 @@ use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    enclosing_suite, has_comment, has_name_word, is_pandas_function, qualified_in, range_in_parent,
+    enclosing_suite, has_comment, has_name_word, is_numpy_value, is_pandas_function, qualified_in,
+    range_in_parent,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -47,11 +50,11 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             }
         }
         (Some(["pandas", "concat" | "merge"]), _) => {
-            copy_keyword(checker, call, Fix::safe_edit);
+            copy_keyword(checker, call, true);
         }
         (_, "astype") => {
             if is_frame_or_column(call) {
-                copy_keyword(checker, call, Fix::unsafe_edit);
+                copy_keyword(checker, call, false);
             }
         }
         (
@@ -59,7 +62,14 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             "rename" | "rename_axis" | "merge" | "reindex" | "reindex_like" | "set_axis"
             | "infer_objects" | "align" | "tz_localize" | "tz_convert" | "transpose"
             | "to_timestamp" | "to_period",
-        ) => copy_keyword(checker, call, Fix::safe_edit),
+        ) => {
+            if let Expr::Attribute(attr) = call.func.as_ref()
+                && !is_foreign_receiver(checker, &attr.value)
+            {
+                let safe = is_likely_pandas_receiver(call);
+                copy_keyword(checker, call, safe);
+            }
+        }
         _ => {}
     }
 }
@@ -168,12 +178,21 @@ fn old_unit(checker: &mut Checker<'_>, text: &ExprStringLiteral, subject: &str, 
 }
 
 /// Drop `copy=` from a call.
-fn copy_keyword(checker: &mut Checker<'_>, call: &ExprCall, into_fix: fn(Edit) -> Fix) {
+fn copy_keyword(checker: &mut Checker<'_>, call: &ExprCall, allow_safe: bool) {
     let Some(copy) = call.arguments.find_keyword("copy") else {
         return;
     };
-    let fix = remove_keyword_argument(&call.arguments, copy, checker.tokens(), checker.source())
-        .map(into_fix);
+    let fix = side_effect(&copy.value, |id| checker.semantic().has_builtin_binding(id))
+        .is_absent()
+        .then(|| remove_keyword_argument(&call.arguments, copy, checker.tokens(), checker.source()))
+        .flatten()
+        .map(|edit| {
+            if allow_safe && copy.value.is_literal_expr() {
+                Fix::safe_edit(edit)
+            } else {
+                Fix::unsafe_edit(edit)
+            }
+        });
     checker.report_full(
         &RULE,
         RULE.severity,
@@ -182,6 +201,40 @@ fn copy_keyword(checker: &mut Checker<'_>, call: &ExprCall, into_fix: fn(Edit) -
          Drop copy=.",
         fix,
     );
+}
+
+fn is_foreign_receiver<'a>(checker: &Checker<'a>, receiver: &'a Expr) -> bool {
+    if is_numpy_value(checker, receiver) {
+        return true;
+    }
+    if let Some(qname) = checker.semantic().resolve_qualified_name(receiver)
+        && qname.segments().first() != Some(&"pandas")
+    {
+        return true;
+    }
+    if let Expr::Name(name) = receiver
+        && let Some(bid) = checker.semantic().resolve_name(name)
+        && checker
+            .semantic()
+            .binding(bid)
+            .as_any_import()
+            .is_some_and(|imp| imp.qualified_name().segments().first() != Some(&"pandas"))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_likely_pandas_receiver(call: &ExprCall) -> bool {
+    let Expr::Attribute(attr) = call.func.as_ref() else {
+        return false;
+    };
+    is_frame_or_column(call)
+        || has_name_word(
+            &attr.value,
+            &["df", "frame", "series", "s", "ts", "idx", "index"],
+        )
+        || matches!(attr.value.as_ref(), Expr::Call(_) | Expr::Subscript(_))
 }
 
 /// Returns `true` if `call` is a method of a column such as `df["a"]` or of a value named like a
@@ -213,7 +266,13 @@ pub fn check_option<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     if !checker.is_rule_enabled(&RULE) || !is_copy_on_write_option(checker, stmt) {
         return;
     }
-    let fix = delete_option(checker, stmt).map(Fix::unsafe_edit);
+    let fix = delete_option(checker, stmt).map(|(edit, is_deletion)| {
+        let fix = Fix::unsafe_edit(edit);
+        match (is_deletion, checker.semantic().current_statement_parent()) {
+            (true, Some(parent)) => fix.isolate(IsolationLevel::Group(u32::from(parent.start()))),
+            _ => fix,
+        }
+    });
     checker.report_full(
         &RULE,
         RULE.severity,
@@ -250,7 +309,7 @@ fn is_copy_on_write_option(checker: &Checker<'_>, stmt: &Stmt) -> bool {
 }
 
 /// Delete the option, or write `pass` where a block would have no statement left.
-fn delete_option<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Option<Edit> {
+fn delete_option<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Option<(Edit, bool)> {
     let semantic = checker.semantic();
     if has_comment(checker, stmt.range()) {
         return None;
@@ -267,7 +326,10 @@ fn delete_option<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Option<Edit> {
             .indexer()
             .in_multi_statement_line(stmt, checker.source());
     if empties_block || shares_line {
-        return Some(Edit::range_replacement("pass".to_string(), stmt.range()));
+        return Some((
+            Edit::range_replacement("pass".to_string(), stmt.range()),
+            false,
+        ));
     }
     let line = checker.source().full_lines_range(stmt.range());
     // A comment after the statement stays on its line.
@@ -276,5 +338,5 @@ fn delete_option<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Option<Edit> {
     } else {
         line
     };
-    Some(Edit::range_deletion(deleted))
+    Some((Edit::range_deletion(deleted), true))
 }

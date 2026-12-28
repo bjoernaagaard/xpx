@@ -1,12 +1,12 @@
 use ruff_python_ast::{Expr, ExprCall};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
     add_argument, has_comment, has_trailing_comma, is_pandas_function, lists_every_argument,
-    range_in_parent, value_range,
+    method_suffix_range, range_in_parent,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -47,13 +47,15 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "tz={}",
         checker.slice(range_in_parent(checker, zone, (&call.arguments).into()))
     );
-    // `f(zone := "UTC")` is valid, and `f(tz=zone := "UTC")` is not.
-    let fix = (lists_every_argument(&range.arguments) && !zone.is_named_expr())
-        .then(|| {
-            let localized = TextRange::new(value_range(checker, localize).end(), call.end());
-            add_argument(checker, range, &argument, localized)
-        })
-        .flatten();
+    // `f(zone := "UTC")` and unparenthesized generators are invalid after `tz=`.
+    let fix = (lists_every_argument(&range.arguments)
+        && !zone.is_named_expr()
+        && !matches!(zone, Expr::Generator(generator) if !generator.parenthesized))
+    .then(|| {
+        let localized = method_suffix_range(checker, call)?;
+        add_argument(checker, range, &argument, localized)
+    })
+    .flatten();
     let message = format!(
         "date_range takes tz=, which steps over a daylight saving change where tz_localize \
          raises. Write {}({}, {argument}).",

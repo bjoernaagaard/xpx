@@ -1,4 +1,4 @@
-use ruff_diagnostics::{Edit, Fix};
+use ruff_diagnostics::{Edit, Fix, IsolationLevel};
 use ruff_python_ast::traversal::suite;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Stmt};
 use ruff_source_file::LineRanges;
@@ -8,6 +8,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::{append_keyword, own_line_indentation};
 use crate::rules::linearmodels::{first_keyword, has_unpacking, is_model};
+use crate::rules::pandas::has_comment;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "linearmodels/deprecated-in-linearmodels",
@@ -34,8 +35,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         } else {
             NESTED_ORDERING_MESSAGE
         };
-        let fix = is_binding_needless(checker, bound_name)
-            .then(|| Fix::unsafe_edit(delete_ordering_import(checker, stmt)));
+        let fix = is_binding_needless(checker, stmt, bound_name)
+            .then(|| delete_ordering_import(checker, stmt))
+            .flatten();
         checker.report_full(&RULE, RULE.severity, stmt.range(), message, fix);
     } else if let Stmt::ImportFrom(import) = stmt
         && import.level == 0
@@ -111,32 +113,66 @@ fn ordering_import(stmt: &Stmt) -> Option<&'static str> {
         .then_some(bound_name)
 }
 
-/// Returns `true` if the scope still binds every name it reads without the import of `name`.
-fn is_binding_needless(checker: &Checker<'_>, name: &str) -> bool {
+/// Returns `true` if deleting `stmt`'s binding of `name` cannot break any reference in the scope.
+fn is_binding_needless(checker: &Checker<'_>, stmt: &Stmt, name: &str) -> bool {
     let semantic = checker.semantic();
-    let mut bindings = semantic.current_scope().get_all(name);
-    match (bindings.next(), bindings.next()) {
-        (Some(only), None) => semantic.binding(only).is_unused(),
-        _ => true,
+    let scope = semantic.current_scope();
+    let Some(this_binding) = scope
+        .get_all(name)
+        .map(|id| semantic.binding(id))
+        .find(|binding| stmt.range().contains_range(binding.range()))
+    else {
+        return false;
+    };
+    if this_binding.is_unused() {
+        return true;
     }
+    // Safe to remove if an earlier non-ordering binding of `name` in the same scope already
+    // dominates every reference to this binding (e.g. `import linearmodels` at top level).
+    scope
+        .get_all(name)
+        .map(|id| semantic.binding(id))
+        .any(|other| {
+            other.start() < stmt.start()
+                && other
+                    .statement(semantic)
+                    .is_some_and(|s| ordering_import(s).is_none())
+                && this_binding
+                    .references()
+                    .all(|ref_id| semantic.reference(ref_id).start() > other.start())
+        })
 }
 
-fn delete_ordering_import<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Edit {
+fn delete_ordering_import<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Option<Fix> {
+    if has_comment(checker, stmt.range()) {
+        return None;
+    }
+    let parent = checker.semantic().current_statement_parent();
     // One pass can delete every such import, and a block needs a statement.
-    let empties_block = checker
-        .semantic()
-        .current_statement_parent()
-        .is_some_and(|parent| {
-            suite(stmt, parent)
-                .is_none_or(|block| block.iter().all(|stmt| ordering_import(stmt).is_some()))
-        });
-    if empties_block
+    let empties_block = parent.is_some_and(|parent| {
+        suite(stmt, parent)
+            .is_none_or(|block| block.iter().all(|stmt| ordering_import(stmt).is_some()))
+    });
+    let (edit, is_deletion) = if empties_block
         || own_line_indentation(checker, stmt).is_none()
         || checker
             .indexer()
             .in_multi_statement_line(stmt, checker.source())
     {
-        return Edit::range_replacement("pass".to_string(), stmt.range());
-    }
-    Edit::range_deletion(checker.source().full_lines_range(stmt.range()))
+        (
+            Edit::range_replacement("pass".to_string(), stmt.range()),
+            false,
+        )
+    } else {
+        let line = checker.source().full_lines_range(stmt.range());
+        if has_comment(checker, line) {
+            return None;
+        }
+        (Edit::range_deletion(line), true)
+    };
+    let fix = Fix::unsafe_edit(edit);
+    Some(match (is_deletion, parent) {
+        (true, Some(parent)) => fix.isolate(IsolationLevel::Group(u32::from(parent.start()))),
+        _ => fix,
+    })
 }

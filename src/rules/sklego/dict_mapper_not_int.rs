@@ -1,5 +1,5 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{Expr, ExprCall, Number};
+use ruff_python_ast::{Expr, ExprCall, Number, UnaryOp};
 use ruff_text_size::Ranged;
 
 use super::{argument_text, imported_name, needs_import};
@@ -43,7 +43,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
 
 fn fraction(checker: &Checker<'_>, value: &Expr) -> bool {
     let value = match value {
-        Expr::UnaryOp(op) => op.operand.as_ref(),
+        Expr::UnaryOp(op) if matches!(op.op, UnaryOp::UAdd | UnaryOp::USub) => op.operand.as_ref(),
         _ => value,
     };
     value
@@ -88,18 +88,24 @@ fn transformer(
     mapping: &Expr,
     fallback: &Expr,
 ) -> Option<Fix> {
-    if call.arguments.len() != 2 || checker.indexer().comment_ranges().intersects(call.range()) {
+    if call.arguments.len() != 2
+        || mapping.is_starred_expr()
+        || fallback.is_starred_expr()
+        || call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
+        || checker.indexer().comment_ranges().intersects(call.range())
+    {
         return None;
     }
+    let nl = checker.stylist().line_ending().as_str();
     let imports = match (
         needs_import(checker, "sklearn.preprocessing", "FunctionTransformer")?,
         needs_import(checker, "numpy", "vectorize")?,
     ) {
-        (true, true) => Some(
-            "from sklearn.preprocessing import FunctionTransformer\nfrom numpy import vectorize",
-        ),
-        (true, false) => Some("from sklearn.preprocessing import FunctionTransformer"),
-        (false, true) => Some("from numpy import vectorize"),
+        (true, true) => Some(format!(
+            "from sklearn.preprocessing import FunctionTransformer{nl}from numpy import vectorize"
+        )),
+        (true, false) => Some("from sklearn.preprocessing import FunctionTransformer".to_string()),
+        (false, true) => Some("from numpy import vectorize".to_string()),
         _ => None,
     };
     let replacement = format!(
@@ -110,6 +116,6 @@ fn transformer(
     let edit = Edit::range_replacement(replacement, call.range());
     Some(Fix::unsafe_edits(
         edit,
-        imports.map(|s| insert_import_statement(checker, s)),
+        imports.map(|s| insert_import_statement(checker, &s)),
     ))
 }
