@@ -34,15 +34,10 @@ pub fn check(checker: &mut Checker<'_>, stmt: &Stmt) {
     };
     let mut pending = Vec::new();
     let mut rename_count = 0usize;
-    let sem = checker.semantic();
-    let scope_can_rename = !matches!(sem.current_scope().kind, ScopeKind::Class(_))
-        && !sem
-            .scopes
-            .iter()
-            .any(ruff_python_semantic::Scope::uses_star_imports);
+    let in_class_scope = matches!(checker.semantic().current_scope().kind, ScopeKind::Class(_));
     for alias in aliases {
         let Some((message, range, needs_rename)) =
-            classify_alias(checker, stmt, alias, from, scope_can_rename)
+            classify_alias(checker, stmt, alias, from, !in_class_scope)
         else {
             continue;
         };
@@ -51,7 +46,13 @@ pub fn check(checker: &mut Checker<'_>, stmt: &Stmt) {
         }
         pending.push((alias, message, range));
     }
-    let index = (rename_count > 1).then(|| super::TokenRenameIndex::build(checker));
+    let index = (rename_count > 1
+        && !checker
+            .semantic()
+            .scopes
+            .iter()
+            .any(ruff_python_semantic::Scope::uses_star_imports))
+    .then(|| super::TokenRenameIndex::build(checker));
     for (alias, message, range) in pending {
         let fix = unalias(checker, alias, index.as_ref());
         checker.report_full(&RULE, RULE.severity, range, message, fix);
@@ -65,9 +66,9 @@ fn classify_alias(
     from: Option<&str>,
     scope_can_rename: bool,
 ) -> Option<(String, TextRange, bool)> {
-    let old = alias.asname.as_ref()?;
+    let asname = alias.asname.as_ref()?;
     let name = alias.name.as_str();
-    let old = old.as_str();
+    let old = asname.as_str();
     let (message, range) = if old == name {
         if checker
             .path()
@@ -151,7 +152,7 @@ fn classify_alias(
         && old != name
         && !name.contains('.')
         && !checker.indexer().comment_ranges().intersects(suffix)
-        && alias_binding_eligible(checker, name, old, alias.asname.as_ref()?.range());
+        && alias_binding_eligible(checker, name, old, asname.range());
     Some((message, range, needs_rename))
 }
 
@@ -255,7 +256,7 @@ mod tests {
         );
         assert!(fixed_once.contains("Alpha, Beta as b"), "{fixed_once}");
 
-        // Function-local multi-alias import: renames are Safe.
+        // Function-local multi-alias import: renames are Safe and rewrite references.
         let local_src =
             "def f():\n    from pkg import Alpha as a, Beta as b\n    return a() + b()\n";
         let local_diags = run(local_src, "example.py");
@@ -263,6 +264,22 @@ mod tests {
         let (fixed_local, applied_local) = apply_fixes(local_src, &local_diags, false);
         assert_eq!(applied_local, 1);
         assert!(fixed_local.contains("Alpha, Beta as b"), "{fixed_local}");
+        assert!(
+            fixed_local.contains("return Alpha() + b()"),
+            "{fixed_local}"
+        );
+        let second_diags = run(&fixed_local, "example.py");
+        assert_eq!(second_diags.len(), 1);
+        let (fixed_second, applied_second) = apply_fixes(&fixed_local, &second_diags, false);
+        assert_eq!(applied_second, 1);
+        assert!(
+            fixed_second.contains("from pkg import Alpha, Beta"),
+            "{fixed_second}"
+        );
+        assert!(
+            fixed_second.contains("return Alpha() + Beta()"),
+            "{fixed_second}"
+        );
 
         // `.pyi` stub re-exports remain exempt while non-identical aliases still flag.
         let stub_src = "from pkg import Alpha as Alpha, Beta as b\n";

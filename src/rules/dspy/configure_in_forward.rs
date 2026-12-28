@@ -266,17 +266,18 @@ class MyMod(dspy.Module):
             "backslash continuation inside tail range must withhold block-wrapping fix"
         );
 
-        // Exhaustively verify `continuation_in_range` matches linear `range.contains(pos)`.
-        let indexer = ruff_python_index::Indexer::from_tokens(parsed.tokens(), src);
+        // Sweep all (start, end) boundaries across a two-continuation snippet.
+        let multi = "a = 1 \\\n+ 2\nb = 3\nc = 4 \\\n+ 5\n";
+        let parsed_multi = parse_module(multi).expect("valid python");
+        let indexer = ruff_python_index::Indexer::from_tokens(parsed_multi.tokens(), multi);
         let starts = indexer.continuation_line_starts();
-        assert_eq!(starts.len(), 1);
-        let c = starts[0];
-        for s in [c - TextSize::from(1), c, c + TextSize::from(1)] {
-            for e in [s, s + TextSize::from(1), c + TextSize::from(2)] {
-                if e < s {
-                    continue;
-                }
-                let range = TextRange::new(s, e);
+        assert_eq!(starts.len(), 2);
+        for s in 0..=multi.len() {
+            for e in s..=multi.len() {
+                let range = TextRange::new(
+                    TextSize::try_from(s).expect("fits"),
+                    TextSize::try_from(e).expect("fits"),
+                );
                 let via_linear = starts.iter().any(|&pos| range.contains(pos));
                 assert_eq!(
                     continuation_in_range(starts, range),

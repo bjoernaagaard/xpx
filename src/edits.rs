@@ -287,13 +287,13 @@ fn effective_execution_scope(semantic: &SemanticModel<'_>) -> ScopeId {
         .unwrap_or(semantic.scope_id)
 }
 
-/// Returns `true` if `name` has an annotation-only binding (`name: T`) that shadows an outer
-/// binding or collides with a new module-level import.
+/// Returns `true` if `name` has an unbound local/module binding (`name: T`, `del name`, or
+/// `except ... as name`) that shadows an outer binding or collides with a new module-level import.
 ///
-/// In Python, `name: T` inside a function makes `name` a local variable (`UnboundLocalError` if
-/// read before assignment), even though `SemanticModel::lookup_symbol` / `is_available` skips
-/// `BindingKind::Annotation`.
-fn is_shadowed_by_annotation(
+/// In Python, those bindings still mark `name` as a local variable (`UnboundLocalError` if read
+/// before assignment), even though `SemanticModel::lookup_symbol` / `is_available` treats them as
+/// unbound.
+fn is_shadowed_by_unbound_binding(
     semantic: &SemanticModel<'_>,
     name: &str,
     exec_scope: ScopeId,
@@ -311,9 +311,14 @@ fn is_shadowed_by_annotation(
             _ => false,
         };
         if shadows
-            && scope
-                .get_all(name)
-                .any(|bid| matches!(semantic.binding(bid).kind, BindingKind::Annotation))
+            && scope.get_all(name).any(|bid| {
+                matches!(
+                    semantic.binding(bid).kind,
+                    BindingKind::Annotation
+                        | BindingKind::Deletion
+                        | BindingKind::UnboundException(_)
+                )
+            })
         {
             return true;
         }
@@ -330,7 +335,7 @@ fn insert_if_safe(
 ) -> Option<Edit> {
     let semantic = checker.semantic();
     if !semantic.is_available(bound_name)
-        || is_shadowed_by_annotation(semantic, bound_name, exec_scope, None)
+        || is_shadowed_by_unbound_binding(semantic, bound_name, exec_scope, None)
     {
         return None;
     }
@@ -372,7 +377,7 @@ fn is_valid_import_binding(
         return false;
     };
     let scope = semantic.binding(id).scope;
-    if is_shadowed_by_annotation(semantic, name, exec_scope, Some(scope)) {
+    if is_shadowed_by_unbound_binding(semantic, name, exec_scope, Some(scope)) {
         return false;
     }
     let in_class_body = matches!(semantic.scopes[exec_scope].kind, ScopeKind::Class(_));
@@ -686,6 +691,35 @@ def f():
         let diags_ann_outer = check_single_rule(ann_shadow_outer, "scipy/removed-in-scipy");
         assert_eq!(diags_ann_outer.len(), 1);
         assert!(diags_ann_outer[0].fix.is_none());
+
+        // Deleted locals (`del np`) and exception targets (`except Exception as np:`) also make
+        // `np` local in Python even though Ruff marks them unbound.
+        let del_local = "\
+if False:
+    from unrelated import *
+
+def f(np):
+    import scipy
+    del np
+    return scipy.array([1])
+";
+        let diags_del = check_single_rule(del_local, "scipy/removed-in-scipy");
+        assert_eq!(diags_del.len(), 1);
+        assert!(diags_del[0].fix.is_none());
+
+        let except_local = "\
+import scipy
+
+def f():
+    try:
+        pass
+    except ValueError as np:
+        pass
+    return scipy.array([1])
+";
+        let diags_exc = check_single_rule(except_local, "scipy/removed-in-scipy");
+        assert_eq!(diags_exc.len(), 1);
+        assert!(diags_exc[0].fix.is_none());
     }
 
     #[test]

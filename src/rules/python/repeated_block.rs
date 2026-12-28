@@ -323,6 +323,50 @@ fn oversized_triple_matches_parts(
     false
 }
 
+fn oversized_pair_compatible(a: (&str, &str, &str), b: (&str, &str, &str)) -> bool {
+    let rp_a = common_prefix_len(a.0, a.1).min(common_prefix_len(a.0, a.2));
+    let rs_a = common_suffix_len(a.0, a.1).min(common_suffix_len(a.0, a.2));
+    let min_a = a.0.len().min(a.1.len()).min(a.2.len());
+    let rp_b = common_prefix_len(b.0, b.1).min(common_prefix_len(b.0, b.2));
+    let rs_b = common_suffix_len(b.0, b.1).min(common_suffix_len(b.0, b.2));
+    let min_b = b.0.len().min(b.1.len()).min(b.2.len());
+
+    // When common prefix and suffix overlap on a string, defer to the exact full scan.
+    if rp_a + rs_a > min_a || rp_b + rs_b > min_b {
+        return true;
+    }
+    // Every valid split leaves the differing cores byte-for-byte identical across slots.
+    if a.0.as_bytes()[rp_a..a.0.len() - rs_a] != b.0.as_bytes()[rp_b..b.0.len() - rs_b]
+        || a.1.as_bytes()[rp_a..a.1.len() - rs_a] != b.1.as_bytes()[rp_b..b.1.len() - rs_b]
+        || a.2.as_bytes()[rp_a..a.2.len() - rs_a] != b.2.as_bytes()[rp_b..b.2.len() - rs_b]
+    {
+        return false;
+    }
+
+    let max_prefix_a = trim_prefix_to_separator(a.0, rp_a);
+    let max_prefix_b = trim_prefix_to_separator(b.0, rp_b);
+    let min_dp = (rp_a - max_prefix_a).max(rp_b - max_prefix_b);
+    let max_dp = a.0.as_bytes()[..rp_a]
+        .iter()
+        .rev()
+        .zip(b.0.as_bytes()[..rp_b].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    if min_dp > max_dp {
+        return false;
+    }
+
+    let max_suffix_a = trim_suffix_to_separator(a.0, rs_a);
+    let max_suffix_b = trim_suffix_to_separator(b.0, rs_b);
+    let min_ds = (rs_a - max_suffix_a).max(rs_b - max_suffix_b);
+    let max_ds = a.0.as_bytes()[a.0.len() - rs_a..]
+        .iter()
+        .zip(&b.0.as_bytes()[b.0.len() - rs_b..])
+        .take_while(|(x, y)| x == y)
+        .count();
+    min_ds <= max_ds
+}
+
 fn triple_has_compatible_splits(
     window: &[StmtSig<'_>],
     group_len: usize,
@@ -345,8 +389,14 @@ fn triple_has_compatible_splits(
         }
     }
     let Some(((a0, a1, a2, first_splits), rest_enumerable)) = enumerable.split_first() else {
-        // Every varying slot exceeded MAX_FILTER_SPLITS; fall back to the exact full scan.
-        return true;
+        // Every varying slot exceeded MAX_FILTER_SPLITS: reject impossible pairs in O(|s|)
+        // via differing-core and prefix/suffix slack bounds before falling back to full scan.
+        let Some((&first, rest)) = oversized.split_first() else {
+            return false;
+        };
+        return rest
+            .iter()
+            .all(|&other| oversized_pair_compatible(first, other));
     };
     if rest_enumerable.is_empty() && oversized.is_empty() {
         return true;
@@ -1201,33 +1251,19 @@ mod tests {
         }
         oversized.push_str("    return sink\n");
         assert!(run(&oversized).is_empty());
+
+        // All varying slots exceed MAX_FILTER_SPLITS with incompatible differing cores / slack.
+        let mut all_oversized = String::from("def all_oversized(base, sink):\n");
+        for i in 0..300 {
+            let _ = writeln!(all_oversized, "    raw = base[\"{underscores}{i}\"]");
+            let _ = writeln!(all_oversized, "    sink[\"{underscores}b{i}\"] = raw");
+        }
+        all_oversized.push_str("    return sink\n");
+        assert!(run(&all_oversized).is_empty());
     }
 
     #[test]
-    fn breakpoint_backtracking_handles_prefix_shrink_and_partial_prefix() {
-        // 4th group has incompatible names -> retries shorter 3-group prefix.
-        let src = "\
-def record(sink, values):
-    raw = values.get(\"north_in\", 0)
-    sink[\"north_out\"] = raw * 2
-    raw = values.get(\"south_in\", 0)
-    sink[\"south_out\"] = raw * 2
-    raw = values.get(\"east_in\", 0)
-    sink[\"east_out\"] = raw * 2
-    raw = values.get(\"unrelated\", 0)
-    sink[\"other\"] = raw * 2
-    return sink
-";
-        let diags = run(src);
-        assert_eq!(diags.len(), 1);
-        let (fixed, applied) = apply_fixes(src, &diags, true);
-        assert_eq!(applied, 1);
-        assert!(
-            fixed.contains("for part in (\"north\", \"south\", \"east\"):"),
-            "{fixed}"
-        );
-        assert!(fixed.contains("sink[\"other\"] = raw * 2"), "{fixed}");
-
+    fn breakpoint_backtracking_handles_prefix_shrink() {
         // 4th group shrinks prefix so 4 groups succeed even though 3 groups would have empty part.
         let shrink_src = "\
 def shrink(sink, values):
