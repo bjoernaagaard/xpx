@@ -27,6 +27,7 @@ pub mod legacy_polynomial;
 pub mod legacy_random;
 pub mod legacy_testing_helper;
 pub mod log_of_det;
+pub mod log_of_product;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -67,6 +68,7 @@ pub const RULES: &[&RuleMeta] = &[
     &legacy_random::RULE,
     &legacy_testing_helper::RULE,
     &log_of_det::RULE,
+    &log_of_product::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -230,6 +232,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     check_array_calls(checker, call, name);
     if name == "log" && checker.is_rule_enabled(&log_of_det::RULE) {
         log_of_det::check(checker, call);
+    }
+    if name == "log" && checker.is_rule_enabled(&log_of_product::RULE) {
+        log_of_product::check(checker, call);
     }
 }
 

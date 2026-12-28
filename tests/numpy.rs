@@ -834,3 +834,14 @@ fn log_of_det() {
         .is_empty()
     );
 }
+
+#[test]
+fn log_of_product() {
+    let rule = "log-of-product";
+    rewrite(
+        rule,
+        "log_likelihood = np.log(np.prod(probabilities))",
+        "log_likelihood = np.sum(np.log(probabilities))",
+    );
+    assert!(check(rule,"import numpy as np\nnp.log(np.prod(x, axis=0))\nnp.log(other.prod(y))\nnp.log(x.prod())").is_empty());
+}
