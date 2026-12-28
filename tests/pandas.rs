@@ -3469,3 +3469,41 @@ fn inplace_on_column() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn inplace_result_assigned() {
+    let rule = "inplace-result-assigned";
+    for (before, after) in [
+        ("df = df.dropna(inplace=True)", "df = df.dropna()"),
+        (
+            r#"df["a"] = df["a"].fillna(0, inplace=True)"#,
+            r#"df["a"] = df["a"].fillna(0)"#,
+        ),
+        (
+            r#"df = df.sort_values(inplace=True, by="a")"#,
+            r#"df = df.sort_values(by="a")"#,
+        ),
+    ] {
+        assert_fix(rule, before, after, "returns None, so df");
+    }
+    assert_fix(
+        rule,
+        "first = second = df.dropna(inplace=True)",
+        "first = second = df.dropna()",
+        "so second is None",
+    );
+    assert_manual(
+        rule,
+        "df = df.drop(\n    columns=[\"a\"],  # unused\n    inplace=True)",
+    );
+    for line in [
+        "df.dropna(inplace=True)",
+        "df = df.dropna()",
+        "df = df.dropna(inplace=False)",
+        "df = df.dropna(inplace=flag)",
+        "df = dropna(df, inplace=True)",
+        "df = df.pipe(clean, options(inplace=True))",
+    ] {
+        assert_clean(rule, line);
+    }
+}

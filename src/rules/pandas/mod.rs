@@ -59,6 +59,7 @@ pub mod index_time_mask;
 pub mod index_year_mask;
 pub mod inline_column_list;
 pub mod inplace_on_column;
+pub mod inplace_result_assigned;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
@@ -143,6 +144,7 @@ pub const RULES: &[&RuleMeta] = &[
     &index_year_mask::RULE,
     &inline_column_list::RULE,
     &inplace_on_column::RULE,
+    &inplace_result_assigned::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -176,8 +178,10 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             deprecated_in_pandas_3::check_option(checker, stmt);
             frame_growth_in_loop::check(checker, stmt);
             index_plus_offset::check(checker, stmt);
-            if let Stmt::Expr(statement) = stmt {
-                inplace_on_column::check(checker, statement);
+            match stmt {
+                Stmt::Assign(statement) => inplace_result_assigned::check(checker, statement),
+                Stmt::Expr(statement) => inplace_on_column::check(checker, statement),
+                _ => {}
             }
         }
         Stmt::For(statement) => {
