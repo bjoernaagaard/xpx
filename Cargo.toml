@@ -72,7 +72,8 @@ harness = false
 required-features = ["typed"]
 
 [profile.release]
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 strip = true
 
 [lints.rust]
