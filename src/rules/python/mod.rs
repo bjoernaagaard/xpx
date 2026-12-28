@@ -17,6 +17,7 @@ pub mod hasattr_probe;
 pub mod id_without_newtype;
 pub mod import_alias;
 pub mod import_side_effect;
+pub mod interpolated_key;
 
 use std::fmt::Write;
 
@@ -48,6 +49,7 @@ pub const RULES: &[&RuleMeta] = &[
     &id_without_newtype::RULE,
     &import_alias::RULE,
     &import_side_effect::RULE,
+    &interpolated_key::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -112,6 +114,9 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         import_side_effect::check(checker, expr);
     }
     match expr {
+        Expr::FString(s) if checker.is_rule_enabled(&interpolated_key::RULE) => {
+            interpolated_key::check(checker, s);
+        }
         Expr::ListComp(_) | Expr::SetComp(_) | Expr::Generator(_) | Expr::DictComp(_) => {
             check_comprehension(checker, expr);
         }
@@ -450,5 +455,13 @@ fn imports_hamilton(stmt: &Stmt) -> bool {
         Stmt::Import(i) => i.names.iter().any(|alias| hamilton(alias.name.as_str())),
         Stmt::ImportFrom(i) => i.level == 0 && i.module.as_deref().is_some_and(hamilton),
         _ => false,
+    }
+}
+
+fn leaf_name(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Name(n) => Some(&n.id),
+        Expr::Attribute(a) => Some(&a.attr),
+        _ => None,
     }
 }

@@ -662,3 +662,30 @@ fn import_side_effect() {
         0
     );
 }
+
+#[test]
+fn interpolated_key() {
+    let rule = "interpolated-key";
+    let before = "def event_name(entity: str, action: str) -> str:\n    return f\"github.{entity}.{action}\"";
+    let after = "EVENT_NAMES = {\n    (\"pr\", \"merged\"): \"github.pr.merged\",\n    (\"pr\", \"closed\"): \"github.pr.closed\",\n}\n\n\ndef event_name(entity: str, action: str) -> str:\n    return EVENT_NAMES[entity, action]";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    assert_eq!(
+        marked(
+            rule,
+            "importlib.import_module(f'plugin_{name}')\ngetattr(obj, F'key_{i}')"
+        ),
+        ["f'plugin_{name}'", "F'key_{i}'"]
+    );
+    for src in [
+        "f'a.{x}'",
+        "f'key.{x}.yml'",
+        "f'key.{x} more'",
+        "f'path/key.{x}'",
+        "Path(f'key.{x}')",
+        "base / f'key.{x}'",
+        "f'{zone}_mw'",
+    ] {
+        assert_eq!(marked(rule, src), [""; 0]);
+    }
+}
