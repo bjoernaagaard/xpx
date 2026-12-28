@@ -1,4 +1,5 @@
 pub mod almost_equal_assert;
+pub mod append_flattens;
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
 };
@@ -8,7 +9,7 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&almost_equal_assert::RULE];
+pub const RULES: &[&RuleMeta] = &[&almost_equal_assert::RULE, &append_flattens::RULE];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -33,6 +34,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     ) && checker.is_rule_enabled(&almost_equal_assert::RULE)
     {
         almost_equal_assert::check(checker, call, name);
+    }
+    if matches!(name, "append" | "insert") && checker.is_rule_enabled(&append_flattens::RULE) {
+        append_flattens::check(checker, call);
     }
 }
 
@@ -98,4 +102,15 @@ fn imported_as(checker: &Checker<'_>, name: &str, path: &[&str]) -> bool {
 
 fn has_comment(checker: &Checker<'_>, node: impl Ranged) -> bool {
     checker.indexer().comment_ranges().intersects(node.range())
+}
+
+fn numpy_attr<'a>(checker: &Checker<'_>, expr: &'a Expr) -> Option<&'a ExprAttribute> {
+    let Expr::Attribute(attr) = expr else {
+        return None;
+    };
+    (resolves_to(checker, &attr.value, "numpy")
+        && checker
+            .semantic()
+            .matches_qualified_name(&attr.value, &["numpy"]))
+    .then_some(attr)
 }

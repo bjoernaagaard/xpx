@@ -52,3 +52,19 @@ fn almost_equal_assert() {
         .is_none()
     );
 }
+
+#[test]
+fn append_flattens() {
+    let rule = "append-flattens";
+    let diagnostics = check(
+        rule,
+        "import numpy as xp
+xp.append(m, [[5, 5]])
+xp.insert(m, 0, [[1]])
+xp.append(m, [[5, 5]], axis=0)
+xp.append(m, [5, 5])
+def f(xp): xp.append(m, [[5, 5]])",
+    );
+    assert_eq!(diagnostics.len(), 2);
+    assert!(diagnostics.iter().all(|d| d.fix.is_none()));
+}
