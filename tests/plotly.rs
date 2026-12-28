@@ -549,3 +549,43 @@ fn redundant_color() {
         ],
     );
 }
+
+#[test]
+fn sunburst_as_pie() {
+    const RULE: &str = "sunburst-as-pie";
+    assert_fixes(
+        RULE,
+        &[
+            (
+                "fig = px.sunburst(df, path=[\"region\", \"shop\"], values=\"sales\")",
+                "fig = px.treemap(df, path=[\"region\", \"shop\"], values=\"sales\")",
+            ),
+            (
+                "px.sunburst(df, path=['day'])",
+                "px.treemap(df, path=['day'])",
+            ),
+            (
+                "go.Sunburst(labels=l, parents=p, values=v)",
+                "go.Treemap(labels=l, parents=p, values=v)",
+            ),
+        ],
+    );
+    assert_unfixed(
+        RULE,
+        &[
+            "go.Sunburst(values=v, rotation=90)",
+            "go.Sunburst(values=v, insidetextorientation='radial')",
+            "go.Sunburst(values=v, leaf=dict(opacity=1))",
+            "go.Sunburst(values=v, leaf_opacity=1)",
+        ],
+    );
+    assert_clean(
+        RULE,
+        &[
+            "go.Sunburst(labels=l, parents=p)",
+            "go.Sunburst(labels=l, path=p)",
+            "px.sunburst(df, names='n', parents='p')",
+            "px.treemap(df, path=['day'], values='v')",
+        ],
+    );
+}

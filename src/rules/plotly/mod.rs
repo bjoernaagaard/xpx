@@ -7,6 +7,7 @@ mod pandas_backend;
 mod pattern_fill;
 mod polar_bar_area;
 mod redundant_color;
+mod sunburst_as_pie;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::comparable::ComparableExpr;
@@ -27,6 +28,7 @@ pub const RULES: &[&RuleMeta] = &[
     &pattern_fill::RULE,
     &polar_bar_area::RULE,
     &redundant_color::RULE,
+    &sunburst_as_pie::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -43,6 +45,7 @@ const CALL_CHECKS: &[(&RuleMeta, CallCheck)] = &[
     (&pattern_fill::RULE, pattern_fill::check),
     (&polar_bar_area::RULE, polar_bar_area::check),
     (&redundant_color::RULE, redundant_color::check),
+    (&sunburst_as_pie::RULE, sunburst_as_pie::check),
 ];
 
 #[inline]
