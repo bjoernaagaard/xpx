@@ -210,8 +210,11 @@ pub fn has_only_dead_star_imports(checker: &Checker<'_>) -> bool {
 /// when the bound name is available and safe to insert before `offset`.
 ///
 /// Returns `None` when any wildcard import is in scope, an existing binding is conditional,
-/// rebound, shadowed by an unbound local/module binding (`x: T`, `del x`, `except ... as x`), or
-/// declared after `offset`, or when an inserted/extended import edit would land after `offset`.
+/// rebound, mixed across `SubmoduleImport` and direct `Import` kinds, non-NFKC normalized,
+/// private-mangled inside a class lexical scope (`__name`), declared `global`, shadowed by an
+/// unbound local/module binding (`x: T`, `del x`, `del (x, ...)`, `except ... as x`) or PEP 695
+/// type parameter, or declared after `offset`, or when an inserted/extended import edit would land
+/// after `offset`.
 #[must_use]
 pub fn resolve_or_import<'a>(
     checker: &Checker<'_>,
@@ -230,12 +233,26 @@ pub fn resolve_or_import<'a>(
         ImportTarget::Module { module, alias } | ImportTarget::ModuleAlias { module, alias } => {
             let allow_bare = matches!(target, ImportTarget::Module { .. });
             let matches_module = |segs: &[&str]| segs.iter().copied().eq(module.split('.'));
-            if is_valid_import_binding(checker, alias, offset, exec_scope, matches_module) {
+            if is_valid_import_binding(
+                checker,
+                alias,
+                offset,
+                exec_scope,
+                ImportBindingKind::Direct,
+                matches_module,
+            ) {
                 return Some((Cow::Borrowed(alias), None));
             }
             if allow_bare
                 && !module.contains('.')
-                && is_valid_import_binding(checker, module, offset, exec_scope, matches_module)
+                && is_valid_import_binding(
+                    checker,
+                    module,
+                    offset,
+                    exec_scope,
+                    ImportBindingKind::Direct,
+                    matches_module,
+                )
             {
                 return Some((Cow::Borrowed(module), None));
             }
@@ -245,9 +262,14 @@ pub fn resolve_or_import<'a>(
             Some((Cow::Borrowed(alias), Some(edit)))
         }
         ImportTarget::Member { module, member } => {
-            if is_valid_import_binding(checker, member, offset, exec_scope, |segs| {
-                segs.iter().copied().eq(module.split('.').chain([member]))
-            }) {
+            if is_valid_import_binding(
+                checker,
+                member,
+                offset,
+                exec_scope,
+                ImportBindingKind::Direct,
+                |segs| segs.iter().copied().eq(module.split('.').chain([member])),
+            ) {
                 return Some((Cow::Borrowed(member), None));
             }
             let edit = insert_if_safe(checker, member, offset, exec_scope, || {
@@ -260,15 +282,30 @@ pub fn resolve_or_import<'a>(
             alias,
             member,
         } => {
-            if is_valid_import_binding(checker, member, offset, exec_scope, |segs| {
-                segs.iter().copied().eq(module.split('.').chain([member]))
-            }) {
+            if is_valid_import_binding(
+                checker,
+                member,
+                offset,
+                exec_scope,
+                ImportBindingKind::Direct,
+                |segs| segs.iter().copied().eq(module.split('.').chain([member])),
+            ) {
                 return Some((Cow::Borrowed(member), None));
             }
             if let Some(imported) = semantic.resolve_qualified_import_name(module, member) {
                 let imported_name = imported.into_name();
                 let head = imported_name.split('.').next().unwrap_or(&imported_name);
-                if is_valid_import_binding(checker, head, offset, exec_scope, |segs| {
+                let kind = if module.contains('.')
+                    && imported_name
+                        .strip_suffix(member)
+                        .and_then(|prefix| prefix.strip_suffix('.'))
+                        == Some(module)
+                {
+                    ImportBindingKind::Submodule
+                } else {
+                    ImportBindingKind::Direct
+                };
+                if is_valid_import_binding(checker, head, offset, exec_scope, kind, |segs| {
                     segs.iter().copied().eq(module.split('.'))
                 }) {
                     return Some((Cow::Owned(imported_name), None));
@@ -296,7 +333,14 @@ pub fn has_valid_import_binding(
         return false;
     }
     let exec_scope = effective_execution_scope(checker.semantic());
-    is_valid_import_binding(checker, name, offset, exec_scope, |segs| segs == expected)
+    is_valid_import_binding(
+        checker,
+        name,
+        offset,
+        exec_scope,
+        ImportBindingKind::Direct,
+        |segs| segs == expected,
+    )
 }
 
 fn effective_execution_scope(semantic: &SemanticModel<'_>) -> ScopeId {
@@ -531,14 +575,33 @@ fn is_unconditional_in_scope(checker: &Checker<'_>, scope: ScopeId, stmt: &Stmt)
         .is_ok_and(|idx| body[idx].range() == stmt.range())
 }
 
+#[derive(Clone, Copy)]
+enum ImportBindingKind {
+    Direct,
+    Submodule,
+}
+
+fn is_mangled_in_class(semantic: &SemanticModel<'_>, name: &str) -> bool {
+    name.starts_with("__")
+        && !name.ends_with("__")
+        && semantic
+            .scopes
+            .ancestor_ids(semantic.scope_id)
+            .any(|sid| matches!(semantic.scopes[sid].kind, ScopeKind::Class(_)))
+}
+
 fn is_valid_import_binding(
     checker: &Checker<'_>,
     name: &str,
     offset: TextSize,
     exec_scope: ScopeId,
+    expected_kind: ImportBindingKind,
     matches_segments: impl Fn(&[&str]) -> bool,
 ) -> bool {
     let semantic = checker.semantic();
+    if is_mangled_in_class(semantic, name) {
+        return false;
+    }
     let Some(id) = semantic.lookup_symbol(name).binding_id() else {
         return false;
     };
@@ -552,7 +615,19 @@ fn is_valid_import_binding(
     let mut has_earlier = false;
     for id in semantic.scopes[scope].get_all(name) {
         let binding = semantic.binding(id);
-        if semantic.rebinding_scopes(id).is_some()
+        let kind_ok = match expected_kind {
+            ImportBindingKind::Direct => !matches!(binding.kind, BindingKind::SubmoduleImport(_)),
+            ImportBindingKind::Submodule => matches!(binding.kind, BindingKind::SubmoduleImport(_)),
+        };
+        let source_head_matches = checker
+            .slice(binding.range())
+            .split('.')
+            .next()
+            .map(str::trim)
+            == Some(name);
+        if !kind_ok
+            || !source_head_matches
+            || semantic.rebinding_scopes(id).is_some()
             || !binding
                 .statement(semantic)
                 .is_some_and(|stmt| is_unconditional_in_scope(checker, scope, stmt))
@@ -968,6 +1043,69 @@ def f(flag=False):
             "global",
             b" \t\x0c\\"
         ));
+    }
+
+    #[test]
+    fn resolve_or_import_guards_name_mangling_submodule_mix_and_nfkc_aliases() {
+        use crate::diagnostic::apply_fixes;
+
+        // Private alias `__pd` is name-mangled inside a class lexical scope (`_C__pd`); fall
+        // back to inserting `import pandas as pd` instead of emitting `__pd.IndexSlice`.
+        let mangled_alias = "\
+import pandas as __pd
+class C:
+    rows = df.loc[(\"a\", slice(None), 1), :]
+import pandas as __pd
+";
+        let diags_mangled = check_single_rule(mangled_alias, "pandas/tuple-slice-on-levels");
+        assert_eq!(diags_mangled.len(), 1);
+        let (fixed_mangled, applied_mangled) = apply_fixes(mangled_alias, &diags_mangled, false);
+        assert_eq!(applied_mangled, 1);
+        assert!(
+            fixed_mangled.contains("import pandas as pd"),
+            "{fixed_mangled}"
+        );
+        assert!(
+            fixed_mangled.contains("pd.IndexSlice[\"a\", :, 1]"),
+            "{fixed_mangled}"
+        );
+
+        // Mixing `import plotly.express` (SubmoduleImport) with `import plotly.express as plotly`
+        // (direct Import) must not reuse `plotly.scatter`; fall back to `import plotly.express as px`.
+        let mixed_submodule = "\
+import pandas as pd
+import matplotlib.pyplot as plt
+import plotly.express
+chart = plt.scatter(df[\"a\"], df[\"b\"])
+import plotly.express as plotly
+";
+        let diags_mix = check_single_rule(mixed_submodule, "pandas/matplotlib-on-frame");
+        assert_eq!(diags_mix.len(), 1);
+        let (fixed_mix, applied_mix) = apply_fixes(mixed_submodule, &diags_mix, true);
+        assert_eq!(applied_mix, 1);
+        assert!(
+            fixed_mix.contains("import plotly.express as px"),
+            "{fixed_mix}"
+        );
+        assert!(fixed_mix.contains("px.scatter("), "{fixed_mix}");
+
+        // Non-NFKC Unicode alias normalizing to a keyword (`ｃｌａｓｓ` -> `class`) must not be
+        // reused as `class.IndexSlice`; fall back to `import pandas as pd`.
+        let nfkc_keyword = "\
+import pandas as \u{ff43}\u{ff4c}\u{ff41}\u{ff53}\u{ff53}
+rows = df.loc[(\"a\", slice(None), 1), :]
+import pandas as \u{ff43}\u{ff4c}\u{ff41}\u{ff53}\u{ff53}
+";
+        let diags_nfkc = check_single_rule(nfkc_keyword, "pandas/tuple-slice-on-levels");
+        assert_eq!(diags_nfkc.len(), 1);
+        let (fixed_nfkc, applied_nfkc) = apply_fixes(nfkc_keyword, &diags_nfkc, false);
+        assert_eq!(applied_nfkc, 1);
+        assert!(fixed_nfkc.contains("import pandas as pd"), "{fixed_nfkc}");
+        assert!(
+            fixed_nfkc.contains("pd.IndexSlice[\"a\", :, 1]"),
+            "{fixed_nfkc}"
+        );
+        assert!(parse_module(&fixed_nfkc).is_ok(), "{fixed_nfkc}");
     }
 
     #[test]

@@ -23,7 +23,6 @@ pub static RULE: RuleMeta = RuleMeta {
 
 const MESSAGE: &str = "This function repeats three or more structurally identical groups of at least two statements that differ in one name part. Replace them with one for loop over the varying part that builds each name from it and updates one dict with derived |= ....";
 
-const SEPARATORS: [char; 4] = ['_', '-', '.', '/'];
 const MAX_GROUP_LEN: usize = 20;
 
 const fn is_separator_byte(b: u8) -> bool {
@@ -240,13 +239,9 @@ fn possible_splits_for_triple(v0: &str, v1: &str, v2: &str) -> Option<Vec<(usize
 
     let mut prefixes = Vec::new();
     prefixes.push(0);
-    for (idx, ch) in v0.char_indices() {
-        let end = idx + ch.len_utf8();
-        if end > max_prefix {
-            break;
-        }
-        if SEPARATORS.contains(&ch) {
-            prefixes.push(end);
+    for (idx, &byte) in v0.as_bytes()[..max_prefix].iter().enumerate() {
+        if is_separator_byte(byte) {
+            prefixes.push(idx + 1);
             if prefixes.len() > MAX_FILTER_SPLITS {
                 return None;
             }
@@ -256,7 +251,7 @@ fn possible_splits_for_triple(v0: &str, v1: &str, v2: &str) -> Option<Vec<(usize
     let mut out = Vec::new();
     for p in prefixes {
         let max_suffix_raw = rs_full.min(min_len - p);
-        let tail = &v0[p..];
+        let tail = &v0.as_bytes()[p..];
         let min_start = tail.len().saturating_sub(max_suffix_raw);
         if p > 0 && min_len > p {
             out.push((p, 0));
@@ -264,9 +259,9 @@ fn possible_splits_for_triple(v0: &str, v1: &str, v2: &str) -> Option<Vec<(usize
                 return None;
             }
         }
-        for (idx, ch) in tail.char_indices() {
-            if idx >= min_start && SEPARATORS.contains(&ch) {
-                let s = tail.len() - idx;
+        for (offset, &byte) in tail[min_start..].iter().enumerate() {
+            if is_separator_byte(byte) {
+                let s = tail.len() - (min_start + offset);
                 if min_len > p + s {
                     out.push((p, s));
                     if out.len() > MAX_FILTER_SPLITS {
