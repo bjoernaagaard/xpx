@@ -1352,3 +1352,19 @@ fn reduce_last() {
     rewrite(rule, "np.cumprod(p)[- 1]", "np.prod(p)");
     assert!(check(rule,"import numpy as np\nnp.cumsum(x, axis=1)[-1]\nnp.cumsum(x)[0]\ndef f(np): return np.cumsum(x)[-1]").is_empty());
 }
+
+#[test]
+fn result_discarded() {
+    let rule = "result-discarded";
+    rewrite(
+        rule,
+        "np.append(lengths, 1)",
+        "lengths = np.append(lengths, 1)",
+    );
+    rewrite(
+        rule,
+        "self.data.astype(float)",
+        "self.data = self.data.astype(float)",
+    );
+    assert!(check(rule,"import numpy as np\nnp.clip(a,0,1,a)\na.round(2,a)\nwith pytest.raises(TypeError): np.asarray(a)\n# %%\nnp.sort(a)\n# In[2]:\nnp.sort(b)").is_empty());
+}

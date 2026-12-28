@@ -47,6 +47,7 @@ pub mod random_draw_loop;
 pub mod read_uninitialized;
 pub mod recurrence_loop;
 pub mod reduce_last;
+pub mod result_discarded;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -107,6 +108,7 @@ pub const RULES: &[&RuleMeta] = &[
     &read_uninitialized::RULE,
     &recurrence_loop::RULE,
     &reduce_last::RULE,
+    &result_discarded::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -339,6 +341,9 @@ fn check_numeric_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     if matches!(name, "empty" | "empty_like") && checker.is_rule_enabled(&read_uninitialized::RULE)
     {
         read_uninitialized::check(checker, call, name);
+    }
+    if call.func.is_attribute_expr() && checker.is_rule_enabled(&result_discarded::RULE) {
+        result_discarded::check(checker, call, name);
     }
     if name == "log" && checker.is_rule_enabled(&log_of_det::RULE) {
         log_of_det::check(checker, call);
