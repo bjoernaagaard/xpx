@@ -84,3 +84,47 @@ def f(ebm):
     assert!(fixed.contains("ebm.monotonize(0, passthrough=0.0)"));
     assert!(check("ebm-invalid-monotonize-args", &fixed).is_empty());
 }
+
+#[test]
+fn ebm_monotonize_with_interactions_detects_and_sets_interactions_zero() {
+    let source = r#"from interpret.glassbox import ExplainableBoostingClassifier, ExplainableBoostingRegressor
+
+def cases(X_train, y_train, **kwargs):
+    e1 = ExplainableBoostingRegressor(random_state=0).fit(X_train, y_train)
+    e1.monotonize(0, increasing=True)
+
+    e2 = ExplainableBoostingClassifier(interactions=3, random_state=0)
+    e2.fit(X_train, y_train)
+    e2.monotonize(0, increasing=False)
+
+    e3 = ExplainableBoostingRegressor()
+    e3 = e3.fit(X_train, y_train)
+    e3.monotonize(0)
+
+    ok1 = ExplainableBoostingRegressor(interactions=0).fit(X_train, y_train)
+    ok1.monotonize(0)
+    ok2 = ExplainableBoostingRegressor(interactions=0.0).fit(X_train, y_train)
+    ok2.monotonize(0)
+    ok3 = ExplainableBoostingRegressor(interactions=None).fit(X_train, y_train)
+    ok3.monotonize(0)
+    ok4 = ExplainableBoostingRegressor(interactions=[]).fit(X_train, y_train)
+    ok4.monotonize(0)
+    ok5 = ExplainableBoostingRegressor(interactions="0x").fit(X_train, y_train)
+    ok5.monotonize(0)
+    ok6 = ExplainableBoostingClassifier(interactions=3, exclude=[(0, 1)]).fit(X_train, y_train)
+    ok6.monotonize(0)
+    ok7 = ExplainableBoostingRegressor(**kwargs).fit(X_train, y_train)
+    ok7.monotonize(0)
+"#;
+    let diags = check("ebm-monotonize-with-interactions", source);
+    assert_eq!(diags.len(), 3);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 3);
+    assert!(fixed.contains(
+        "e1 = ExplainableBoostingRegressor(random_state=0, interactions=0).fit(X_train, y_train)"
+    ));
+    assert!(fixed.contains("e2 = ExplainableBoostingClassifier(interactions=0, random_state=0)"));
+    assert!(fixed.contains("e3 = ExplainableBoostingRegressor(interactions=0)"));
+    assert!(check("ebm-monotonize-with-interactions", &fixed).is_empty());
+}
