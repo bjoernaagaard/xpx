@@ -110,6 +110,7 @@ pub mod stack_dropna;
 pub mod stack_then_reset_index;
 pub mod str_replace_regex_default;
 pub mod strftime_date_part;
+pub mod strftime_round_trip;
 
 use std::path::{Component, Path};
 
@@ -248,6 +249,7 @@ pub const RULES: &[&RuleMeta] = &[
     &stack_then_reset_index::RULE,
     &str_replace_regex_default::RULE,
     &strftime_date_part::RULE,
+    &strftime_round_trip::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -339,6 +341,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             mask_precedence::check(checker, compare);
             merge_indicator_anti_join::check(checker, compare);
             object_dtype_check::check_compare(checker, compare);
+            strftime_round_trip::check_compare(checker, compare);
         }
         Expr::Subscript(subscript) => {
             date_range_slice::check(checker, subscript);
@@ -540,6 +543,7 @@ fn check_pandas_function<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     read_csv_slow_option::check(checker, call);
     read_json_lines_engine::check(checker, call);
     silent_dtype_coercion::check(checker, call);
+    strftime_round_trip::check(checker, call);
 }
 
 /// Dispatch the rules that read a single callback given to `apply` or `map`.
@@ -1550,9 +1554,19 @@ pub fn chain_replacement(
     end: TextSize,
     code: String,
 ) -> Option<Fix> {
+    chain_edit(checker, method, end, code).map(Fix::unsafe_edit)
+}
+
+/// The edit of [`chain_replacement`].
+pub fn chain_edit(
+    checker: &Checker<'_>,
+    method: &ExprAttribute,
+    end: TextSize,
+    code: String,
+) -> Option<Edit> {
     let range = TextRange::new(method.attr.start(), end);
     (has_balanced_brackets(checker, range) && !has_comment(checker, range))
-        .then(|| Fix::unsafe_edit(Edit::range_replacement(code, range)))
+        .then(|| Edit::range_replacement(code, range))
 }
 
 /// Returns `false` if `range` closes a bracket that it does not open.

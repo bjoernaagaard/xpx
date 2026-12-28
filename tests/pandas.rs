@@ -6276,3 +6276,67 @@ fn strftime_date_part() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn strftime_round_trip() {
+    let rule = "strftime-round-trip";
+    for (before, after, message) in [
+        (
+            r#"day = pd.to_datetime(df["time"].dt.strftime("%Y-%m-%d"))"#,
+            r#"day = df["time"].dt.normalize()"#,
+            r#"to drop the time. Call df["time"].dt.normalize()."#,
+        ),
+        (
+            "day = pd.to_datetime(\n    df[\"time\"]\n    .dt.strftime(\"%Y-%m-%d\")\n)",
+            "day = (df[\"time\"]\n    .dt.normalize())",
+            "to drop the time.",
+        ),
+        (
+            r#"pd.to_datetime(s.dt.strftime("%Y-%m-%d %H"))"#,
+            r#"s.dt.floor("h")"#,
+            r#"to drop the minutes. Call s.dt.floor("h")."#,
+        ),
+        (
+            r#"pd.to_datetime(s.dt.strftime("%Y-%m-%d %H:00:00"))"#,
+            r#"s.dt.floor("h")"#,
+            "to drop the minutes.",
+        ),
+        (
+            r#"df[df["d"].dt.strftime("%Y-%m-%d") == "2022-06-01"]"#,
+            r#"df[df["d"].dt.normalize() == pd.Timestamp("2022-06-01")]"#,
+            r#"Write df["d"].dt.normalize() == pd.Timestamp("2022-06-01")."#,
+        ),
+        (
+            r#"s.dt.strftime("%Y-%m-%d") != day"#,
+            "s.dt.normalize() != pd.Timestamp(day)",
+            "Write s.dt.normalize() != pd.Timestamp(day).",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    assert_manual(
+        rule,
+        "pd.to_datetime(  # day\n    s.dt.strftime(\"%Y-%m-%d\"))",
+    );
+    assert_manual(
+        rule,
+        r#"a.dt.strftime("%Y-%m-%d") == b.dt.strftime("%Y-%m-%d")"#,
+    );
+    for line in [
+        r#"pd.to_datetime(s.dt.strftime("%Y-%m"))"#,
+        r#"pd.to_datetime(s.dt.strftime("%Y-%m-%d"), utc=True)"#,
+        r#"parser.parse(s.dt.strftime("%Y-%m-%d"))"#,
+        r#"s.dt.strftime("%Y-%m-%d") > "2022-06-01""#,
+        r#"s.dt.strftime("%Y-%m") == "2022-06""#,
+        r#"stamp.strftime("%Y-%m-%d") == "2022-06-01""#,
+    ] {
+        assert_clean(rule, line);
+    }
+    let source = "from pandas import DataFrame\nx = s.dt.strftime(\"%Y-%m-%d\") == day\n";
+    let (fixed, _) = apply_fixes(source, &check(rule, source), true);
+    assert_eq!(
+        fixed,
+        "from pandas import DataFrame\nimport pandas as pd\nx = s.dt.normalize() == \
+         pd.Timestamp(day)\n"
+    );
+}
