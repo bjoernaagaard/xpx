@@ -29,6 +29,8 @@ jobs:
   check:
     name: Format, Clippy & Tests
     runs-on: ubicloud-standard-4
+    env:
+      XPX_REQUIRE_GOLDEN: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2

@@ -43,10 +43,12 @@ struct SpecIndex {
 }
 
 fn curated_rules_root() -> PathBuf {
-    std::env::var_os("XPX_CURATED_RULES_DIR").map_or_else(
-        || PathBuf::from("/home/bsa/Code/curated-rules"),
-        PathBuf::from,
-    )
+    std::env::var_os("XPX_CURATED_RULES_DIR")
+        .filter(|v| !v.is_empty())
+        .map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/curated"),
+            PathBuf::from,
+        )
 }
 
 fn load_spec_index(root: &Path) -> Option<SpecIndex> {
@@ -74,6 +76,12 @@ fn load_spec_index(root: &Path) -> Option<SpecIndex> {
         by_full_id,
         by_short_name,
     })
+}
+
+fn virtual_sample_path(samples_root: &Path, path: &Path) -> PathBuf {
+    // Strip the checkout prefix (e.g. `tests/fixtures/curated/samples`) so ancestor `tests`
+    // components never trigger `is_test_path` rules on non-test golden samples.
+    Path::new("samples").join(path.strip_prefix(samples_root).unwrap_or(path))
 }
 
 fn collect_all_sample_files(samples_root: &Path) -> Vec<PathBuf> {
@@ -321,16 +329,18 @@ fn golden_samples_match_registered_rules() {
     let registered_by_id: BTreeMap<&str, &'static RuleMeta> =
         all_rules().iter().copied().map(|r| (r.id, r)).collect();
     let rule_set = RuleSet::default();
-    let sample_config = Config::with_citation_paths(&samples_root, ["."]);
+    let sample_config = Config::with_citation_paths(Path::new("samples"), ["."]);
     let mut hits_per_rule: BTreeMap<&str, usize> = all_rules().iter().map(|r| (r.id, 0)).collect();
     let mut failures = Vec::new();
 
     for path in collect_all_sample_files(&samples_root) {
         let sample_pack = pack_for_sample(&samples_root, &path);
+        let virtual_path = virtual_sample_path(&samples_root, &path);
         let source = fs::read_to_string(&path).expect("failed to read golden sample");
         let expected = parse_expected_markers(&source, sample_pack, &spec, &registered_by_id);
 
-        let result = xpx::check_source_with_config(&source, &path, &rule_set, &sample_config);
+        let result =
+            xpx::check_source_with_config(&source, &virtual_path, &rule_set, &sample_config);
         assert!(
             result.syntax_error.is_none(),
             "unexpected syntax error in {}: {:?}",
@@ -440,12 +450,14 @@ fn autofixes_produce_valid_python_and_safe_fixes_clear_diagnostics() {
 
     let unexercised_allowlist = unexercised_fix_allowlist();
     let rule_set = RuleSet::default();
-    let sample_config = Config::with_citation_paths(&samples_root, ["."]);
+    let sample_config = Config::with_citation_paths(Path::new("samples"), ["."]);
     let mut safe_rules_exercised: BTreeSet<&str> = BTreeSet::new();
 
     for path in collect_all_sample_files(&samples_root) {
+        let virtual_path = virtual_sample_path(&samples_root, &path);
         let source = fs::read_to_string(&path).expect("failed to read sample");
-        let initial = xpx::check_source_with_config(&source, &path, &rule_set, &sample_config);
+        let initial =
+            xpx::check_source_with_config(&source, &virtual_path, &rule_set, &sample_config);
         for diag in &initial.diagnostics {
             if diag
                 .fix
@@ -457,10 +469,14 @@ fn autofixes_produce_valid_python_and_safe_fixes_clear_diagnostics() {
         }
 
         let (safe_fixed, safe_applied) =
-            apply_fixes_to_fixpoint(&source, &path, &rule_set, &sample_config, false);
+            apply_fixes_to_fixpoint(&source, &virtual_path, &rule_set, &sample_config, false);
         if safe_applied > 0 {
-            let after =
-                xpx::check_source_with_config(&safe_fixed, &path, &rule_set, &sample_config);
+            let after = xpx::check_source_with_config(
+                &safe_fixed,
+                &virtual_path,
+                &rule_set,
+                &sample_config,
+            );
             assert!(
                 after.syntax_error.is_none(),
                 "safe autofix produced invalid Python in {}: {:?}",
@@ -481,10 +497,10 @@ fn autofixes_produce_valid_python_and_safe_fixes_clear_diagnostics() {
         }
 
         let (all_fixed, all_applied) =
-            apply_fixes_to_fixpoint(&source, &path, &rule_set, &sample_config, true);
+            apply_fixes_to_fixpoint(&source, &virtual_path, &rule_set, &sample_config, true);
         if all_applied > 0 {
             let after_all =
-                xpx::check_source_with_config(&all_fixed, &path, &rule_set, &sample_config);
+                xpx::check_source_with_config(&all_fixed, &virtual_path, &rule_set, &sample_config);
             assert!(
                 after_all.syntax_error.is_none(),
                 "unsafe autofix produced invalid Python in {}: {:?}",
@@ -574,11 +590,13 @@ fn registered_rules_match_pure_spec_metadata_and_exercise_fixes() {
     }
 
     let rule_set = RuleSet::default();
-    let sample_config = Config::with_citation_paths(&samples_root, ["."]);
+    let sample_config = Config::with_citation_paths(Path::new("samples"), ["."]);
     let mut rules_with_emitted_fix: BTreeSet<&str> = BTreeSet::new();
     for path in collect_all_sample_files(&samples_root) {
+        let virtual_path = virtual_sample_path(&samples_root, &path);
         let source = fs::read_to_string(&path).expect("failed to read sample");
-        let result = xpx::check_source_with_config(&source, &path, &rule_set, &sample_config);
+        let result =
+            xpx::check_source_with_config(&source, &virtual_path, &rule_set, &sample_config);
         for diag in &result.diagnostics {
             if diag.fix.is_some() {
                 rules_with_emitted_fix.insert(diag.rule.id);
@@ -626,7 +644,11 @@ fn citation_outside_references_stays_silent_without_citation_paths_on_golden_sam
     let rule_set =
         RuleSet::from_selectors(&["python/citation-outside-references".to_string()], &[])
             .expect("valid selector");
-    let unconfigured = xpx::check_source(&source, &sample, &rule_set);
+    let unconfigured = xpx::check_source(
+        &source,
+        Path::new("samples/python/source_names.py"),
+        &rule_set,
+    );
     assert!(
         unconfigured.diagnostics.is_empty(),
         "citation-outside-references must stay silent when citation-paths is unconfigured, got: {:?}",
