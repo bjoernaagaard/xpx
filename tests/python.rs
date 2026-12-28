@@ -964,3 +964,49 @@ fn pass_through_function() {
         assert_eq!(marked(rule, src), [""; 0], "{src}");
     }
 }
+
+#[test]
+fn record_without_namedtuple() {
+    let rule = "record-without-namedtuple";
+    let before = "from dataclasses import dataclass\n\n\n@dataclass(frozen=True, slots=True)\nclass Order:\n    price: float\n    quantity: int = 1";
+    let after = "from typing import NamedTuple\n\n\nclass Order(NamedTuple):\n    price: float\n    quantity: int = 1";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    assert_eq!(fixed(rule, before), after);
+    for dec in [
+        "attrs.define(frozen=True)",
+        "attr.s(frozen=True, order=False)",
+        "attrs.frozen()",
+        "frozen",
+        "pydantic.dataclasses.dataclass(frozen=True)",
+    ] {
+        let src = format!("@{dec}\nclass C:\n    x: int");
+        assert!(fixed(rule, &src).contains("class C(NamedTuple):"));
+    }
+    for body in [
+        "x: 'Optional[list[int]]'",
+        "x: np.ndarray",
+        "_x: int",
+        "x:int=field()",
+        "x:int\n    def __post_init__(self): pass",
+        "a:int\n    b:int\n    c:int\n    d:int\n    e:int",
+    ] {
+        let src = format!("@attrs.frozen()\nclass C:\n    {body}");
+        assert_eq!(marked(rule, &src), [""; 0]);
+    }
+    for options in [
+        "eq=False",
+        "order=True",
+        "kw_only=True",
+        "repr=False",
+        "slots=None",
+        "unsafe_hash=True",
+    ] {
+        let src = format!("@dataclass(frozen=True, {options})\nclass C:\n    x:int");
+        assert_eq!(marked(rule, &src), [""; 0]);
+    }
+    let src = "@dataclass(frozen=True)\nclass C:\n    x:int\n    def f(self): pass";
+    let result = xpx::check_source(src, Path::new("x.py"), &rules(rule));
+    assert_eq!(result.diagnostics.len(), 1);
+    assert!(result.diagnostics[0].fix.is_none());
+}

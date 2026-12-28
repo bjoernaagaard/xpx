@@ -27,6 +27,7 @@ pub mod optional_numpy_scalar;
 pub mod orjson_loads_decoded;
 pub mod parameter_alias;
 pub mod pass_through_function;
+pub mod record_without_namedtuple;
 
 use std::fmt::Write;
 
@@ -68,6 +69,7 @@ pub const RULES: &[&RuleMeta] = &[
     &orjson_loads_decoded::RULE,
     &parameter_alias::RULE,
     &pass_through_function::RULE,
+    &record_without_namedtuple::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -115,6 +117,12 @@ pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     match stmt {
+        Stmt::ClassDef(c)
+            if !c.decorator_list.is_empty()
+                && checker.is_rule_enabled(&record_without_namedtuple::RULE) =>
+        {
+            record_without_namedtuple::check(checker, c);
+        }
         Stmt::Import(_) | Stmt::ImportFrom(_) if checker.is_rule_enabled(&import_alias::RULE) => {
             import_alias::check(checker, stmt);
         }
