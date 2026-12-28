@@ -2449,6 +2449,7 @@ pub(crate) fn is_non_generator_iterable<'a>(
         Expr::Set(s) => !s.elts.iter().any(Expr::is_starred_expr),
         Expr::Dict(d) => d.items.iter().all(|item| item.key.is_some()),
         Expr::StringLiteral(_) => true,
+        Expr::Attribute(attr) if matches!(attr.attr.as_str(), "index" | "columns") => true,
         Expr::Call(call) => match call.func.as_ref() {
             Expr::Name(n) if is_unshadowed_builtin(checker, n, scope) => match n.id.as_str() {
                 "range" => true,
@@ -2471,6 +2472,35 @@ pub(crate) fn is_non_generator_iterable<'a>(
         Expr::Name(_) => checker.all_assignments_match(expr, |rhs| {
             is_non_generator_iterable_rhs(checker, scope, rhs)
         }),
+        _ => false,
+    }
+}
+
+/// Returns `true` if a consuming library method or constructor (`isin`, `join`, `Series`,
+/// `DataFrame`, `array`, `asarray`) receives an iterable argument that is not provably a
+/// non-generator collection (covering positional and keyword forms including `index`/`columns`).
+pub(crate) fn call_consumes_unproven_iterable<'a>(
+    checker: &Checker<'a>,
+    scope: Option<ScopeId>,
+    attr: &ruff_python_ast::ExprAttribute,
+    arguments: &'a Arguments,
+) -> bool {
+    let check =
+        |arg: Option<&'a Expr>| arg.is_some_and(|e| !is_non_generator_iterable(checker, scope, e));
+    match attr.attr.as_str() {
+        "isin" => check(arguments.find_argument_value("values", 0)),
+        "Series" => {
+            check(arguments.find_argument_value("data", 0))
+                || check(arguments.find_argument_value("index", 1))
+        }
+        "DataFrame" => {
+            check(arguments.find_argument_value("data", 0))
+                || check(arguments.find_argument_value("index", 1))
+                || check(arguments.find_argument_value("columns", 2))
+        }
+        "array" => check(arguments.find_argument_value("object", 0)),
+        "asarray" => check(arguments.find_argument_value("a", 0)),
+        "join" => attr.value.is_string_literal_expr() && check(arguments.args.first()),
         _ => false,
     }
 }
@@ -2567,6 +2597,9 @@ pub(crate) fn helper_object_call_suspicious(
         return true;
     }
     if is_module_name(checker, &attr.value) {
+        return false;
+    }
+    if attr.attr.as_str() == "quantile" && attr.value.is_subscript_expr() {
         return false;
     }
     if matches!(
@@ -2924,6 +2957,12 @@ impl<'a> PipelineAnalysis<'a> {
         value: &'a Expr,
         states: &mut FxHashMap<&'a str, PipelineState<'a>>,
     ) {
+        let tracked: FxHashSet<&'a str> = states.keys().copied().collect();
+        if expr_has_pipeline_effects(ctx, value, &tracked)
+            && let Some(prefix) = find_safe_pipeline_prefix(ctx, value, &tracked)
+        {
+            let _ = self.eval_expr_pipeline(ctx, prefix, states, hint);
+        }
         let mut invalidated = invalidate_pipeline_expr_effects(ctx, value, states);
         for target in targets {
             if invalidate_target_subexprs_in_pipeline(ctx, target, states) {
@@ -2945,15 +2984,9 @@ impl<'a> PipelineAnalysis<'a> {
             )
         };
         if !invalidated && expr_calls_inplace_step(ctx, value) {
-            // An in-place step assigned to another variable (e.g. `_ = add_cost_ip(df)`)
-            // also mutates the argument frame in place.
-            match targets {
-                [Expr::Name(t)] if target_root_name(value) != Some(t.id.as_str()) => {
-                    states.clear();
-                }
-                [Expr::Name(_)] => {}
-                _ => states.clear(),
-            }
+            // An in-place step may mutate aliased frames as well as its argument; `new_state`
+            // is re-inserted for the assigned name immediately below.
+            states.clear();
         }
         match targets {
             [Expr::Name(target)] => {
@@ -3278,7 +3311,32 @@ fn invalidate_target_subexprs_in_pipeline<'a>(
     }
 }
 
-fn body_has_mutating_generator<'a>(
+fn is_lazy_mutating_map_or_filter(
+    checker: &Checker<'_>,
+    scope: Option<ScopeId>,
+    call: &ExprCall,
+) -> bool {
+    let Expr::Name(n) = call.func.as_ref() else {
+        return false;
+    };
+    if !matches!(n.id.as_str(), "map" | "filter") || !is_unshadowed_builtin(checker, n, scope) {
+        return false;
+    }
+    match call.arguments.args.first() {
+        Some(Expr::NoneLiteral(_)) if n.id.as_str() == "filter" => false,
+        Some(Expr::Name(fn_name))
+            if matches!(
+                fn_name.id.as_str(),
+                "int" | "float" | "bool" | "str" | "abs" | "len"
+            ) && is_unshadowed_builtin(checker, fn_name, scope) =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
+pub(crate) fn body_has_mutating_generator<'a>(
     checker: &Checker<'a>,
     scope: Option<ScopeId>,
     body: &'a [Stmt],
@@ -3299,11 +3357,20 @@ fn body_has_mutating_generator<'a>(
             if self.found || matches!(expr, Expr::Lambda(_)) {
                 return;
             }
-            if let Expr::Generator(_) = expr
-                && !expr_is_pure_generator_body(self.checker, self.scope, expr)
-            {
-                self.found = true;
-                return;
+            match expr {
+                Expr::Generator(gen_expr) => {
+                    if !generator_expr_body_is_pure(self.checker, self.scope, gen_expr) {
+                        self.found = true;
+                        return;
+                    }
+                }
+                Expr::Call(call)
+                    if is_lazy_mutating_map_or_filter(self.checker, self.scope, call) =>
+                {
+                    self.found = true;
+                    return;
+                }
+                _ => {}
             }
             visitor::walk_expr(self, expr);
         }
@@ -3317,10 +3384,12 @@ fn body_has_mutating_generator<'a>(
     finder.found
 }
 
-fn expr_is_pure_generator_body<'a>(
+/// Checks whether a generator expression's own body/clauses are pure, without rejecting an
+/// opaque outermost `comp.iter` (so `sum(v for v in xs)` does not disable analysis).
+fn generator_expr_body_is_pure<'a>(
     checker: &Checker<'a>,
     scope: Option<ScopeId>,
-    expr: &'a Expr,
+    gen_expr: &'a ruff_python_ast::ExprGenerator,
 ) -> bool {
     struct PureCheck<'a, 'b> {
         checker: &'b Checker<'a>,
@@ -3332,11 +3401,36 @@ fn expr_is_pure_generator_body<'a>(
             if self.impure {
                 return;
             }
-            if matches!(
-                expr,
-                Expr::Named(_) | Expr::Await(_) | Expr::Yield(_) | Expr::YieldFrom(_)
-            ) || inplace_mutated_name(expr).is_some()
-            {
+            match expr {
+                Expr::Named(_) | Expr::Await(_) | Expr::Yield(_) | Expr::YieldFrom(_) => {
+                    self.impure = true;
+                    return;
+                }
+                Expr::ListComp(c) if generators_may_mutate(&c.generators) => {
+                    self.impure = true;
+                    return;
+                }
+                Expr::SetComp(c) if generators_may_mutate(&c.generators) => {
+                    self.impure = true;
+                    return;
+                }
+                Expr::DictComp(c) if generators_may_mutate(&c.generators) => {
+                    self.impure = true;
+                    return;
+                }
+                Expr::Generator(c) if generators_may_mutate(&c.generators) => {
+                    self.impure = true;
+                    return;
+                }
+                Expr::Subscript(sub)
+                    if slice_may_invoke_callable(self.checker, self.scope, &sub.slice) =>
+                {
+                    self.impure = true;
+                    return;
+                }
+                _ => {}
+            }
+            if inplace_mutated_name(expr).is_some() {
                 self.impure = true;
                 return;
             }
@@ -3349,12 +3443,20 @@ fn expr_is_pure_generator_body<'a>(
             visitor::walk_expr(self, expr);
         }
     }
+    if generators_may_mutate(&gen_expr.generators) {
+        return false;
+    }
     let mut check = PureCheck {
         checker,
         scope,
         impure: false,
     };
-    check.visit_expr(expr);
+    check.visit_expr(&gen_expr.elt);
+    for comp in &gen_expr.generators {
+        for cond in &comp.ifs {
+            check.visit_expr(cond);
+        }
+    }
     !check.impure
 }
 
@@ -3657,7 +3759,8 @@ fn is_safe_pipeline_call<'a>(
 ) -> bool {
     match call.func.as_ref() {
         Expr::Name(n) => {
-            if !is_step_shadowed(ctx.checker, ctx.func_scope, n)
+            if lists_every_argument(&call.arguments)
+                && !is_step_shadowed(ctx.checker, ctx.func_scope, n)
                 && ctx
                     .steps
                     .get(n.id.as_str())
@@ -3666,7 +3769,12 @@ fn is_safe_pipeline_call<'a>(
                 return true;
             }
             if is_direct_pandas_constructor_or_col(ctx.checker, &call.func) {
-                return !has_inplace_or_variadic_kwargs(&call.arguments);
+                return !has_inplace_or_variadic_kwargs(&call.arguments)
+                    && !direct_pandas_call_consumes_unproven_iterable(
+                        ctx.checker,
+                        ctx.func_scope,
+                        call,
+                    );
             }
             is_safe_builtin_call(ctx.checker, ctx.func_scope, n, &call.arguments)
         }
@@ -3674,6 +3782,12 @@ fn is_safe_pipeline_call<'a>(
             if is_non_pandas_numpy_module(ctx.checker, &attr.value)
                 || has_inplace_or_variadic_kwargs(&call.arguments)
                 || helper_object_call_suspicious(ctx.checker, attr, &call.arguments)
+                || call_consumes_unproven_iterable(
+                    ctx.checker,
+                    ctx.func_scope,
+                    attr,
+                    &call.arguments,
+                )
                 || helper_method_takes_tracked_arg(ctx.checker, attr, &call.arguments, |name| {
                     tracked.contains(name)
                 })
@@ -3720,6 +3834,25 @@ fn is_safe_pipeline_call<'a>(
         }
         _ => false,
     }
+}
+
+fn direct_pandas_call_consumes_unproven_iterable<'a>(
+    checker: &Checker<'a>,
+    scope: Option<ScopeId>,
+    call: &'a ExprCall,
+) -> bool {
+    let check =
+        |arg: Option<&'a Expr>| arg.is_some_and(|e| !is_non_generator_iterable(checker, scope, e));
+    if is_pandas_function(checker, &call.func, "Series") {
+        return check(call.arguments.find_argument_value("data", 0))
+            || check(call.arguments.find_argument_value("index", 1));
+    }
+    if is_pandas_function(checker, &call.func, "DataFrame") {
+        return check(call.arguments.find_argument_value("data", 0))
+            || check(call.arguments.find_argument_value("index", 1))
+            || check(call.arguments.find_argument_value("columns", 2));
+    }
+    false
 }
 
 fn is_direct_pandas_constructor_or_col(checker: &Checker<'_>, func: &Expr) -> bool {
@@ -3792,14 +3925,20 @@ struct LocalFrame<'a> {
     is_series: bool,
 }
 
+#[derive(Default)]
+struct TempChainState<'a> {
+    added: FxHashSet<&'a str>,
+    joined: bool,
+}
+
 struct StepSummaryBuilder<'a> {
     frame_name: &'a str,
     step_scope: Option<ScopeId>,
     reads: Vec<&'a str>,
     read_set: FxHashSet<&'a str>,
     local_added: FxHashSet<&'a str>,
-    temp_chain_added: FxHashSet<&'a str>,
-    temp_chain_joined: bool,
+    temp_chain: TempChainState<'a>,
+    frame_joined_unknown: bool,
     added_assign: Vec<&'a str>,
     added_join: Vec<(&'a str, TextRange)>,
     local_frames: FxHashMap<&'a str, LocalFrame<'a>>,
@@ -3815,8 +3954,8 @@ impl<'a> StepSummaryBuilder<'a> {
             reads: Vec::new(),
             read_set: FxHashSet::default(),
             local_added: FxHashSet::default(),
-            temp_chain_added: FxHashSet::default(),
-            temp_chain_joined: false,
+            temp_chain: TempChainState::default(),
+            frame_joined_unknown: false,
             added_assign: Vec::new(),
             added_join: Vec::new(),
             local_frames: FxHashMap::default(),
@@ -3826,15 +3965,19 @@ impl<'a> StepSummaryBuilder<'a> {
     }
 
     fn record_read(&mut self, col: &'a str) {
-        if !self.local_added.contains(col) && self.read_set.insert(col) {
+        if !self.frame_joined_unknown
+            && !self.local_added.contains(col)
+            && self.read_set.insert(col)
+        {
             self.reads.push(col);
         }
     }
 
     fn record_deferred_col_read(&mut self, col: &'a str) {
-        if !self.temp_chain_joined
+        if !self.frame_joined_unknown
+            && !self.temp_chain.joined
             && !self.local_added.contains(col)
-            && !self.temp_chain_added.contains(col)
+            && !self.temp_chain.added.contains(col)
             && self.read_set.insert(col)
         {
             self.reads.push(col);
@@ -3975,38 +4118,39 @@ impl<'a> StepSummaryBuilder<'a> {
                 self.scan_unconditional_reads(checker, &a.value, in_frame_context);
             }
             Expr::List(l) => {
+                // Pandas does not evaluate `pd.col(...)` inside literal containers or formatted strings.
                 for elt in &l.elts {
-                    self.scan_unconditional_reads(checker, elt, in_frame_context);
+                    self.scan_unconditional_reads(checker, elt, false);
                 }
             }
             Expr::Tuple(t) => {
                 for elt in &t.elts {
-                    self.scan_unconditional_reads(checker, elt, in_frame_context);
+                    self.scan_unconditional_reads(checker, elt, false);
                 }
             }
             Expr::Set(s) => {
                 for elt in &s.elts {
-                    self.scan_unconditional_reads(checker, elt, in_frame_context);
+                    self.scan_unconditional_reads(checker, elt, false);
                 }
             }
             Expr::Dict(d) => {
                 for item in &d.items {
                     if let Some(key) = &item.key {
-                        self.scan_unconditional_reads(checker, key, in_frame_context);
+                        self.scan_unconditional_reads(checker, key, false);
                     }
-                    self.scan_unconditional_reads(checker, &item.value, in_frame_context);
+                    self.scan_unconditional_reads(checker, &item.value, false);
                 }
             }
-            Expr::Starred(s) => self.scan_unconditional_reads(checker, &s.value, in_frame_context),
+            Expr::Starred(s) => self.scan_unconditional_reads(checker, &s.value, false),
             Expr::Named(n) => self.scan_unconditional_reads(checker, &n.value, in_frame_context),
             Expr::FString(fstr) => {
                 for part in fstr.value.f_strings() {
-                    self.scan_interpolated_reads(checker, &part.elements, in_frame_context);
+                    self.scan_interpolated_reads(checker, &part.elements, false);
                 }
             }
             Expr::TString(tstr) => {
                 for part in &tstr.value {
-                    self.scan_interpolated_reads(checker, &part.elements, in_frame_context);
+                    self.scan_interpolated_reads(checker, &part.elements, false);
                 }
             }
             Expr::Slice(s) => {
@@ -4057,7 +4201,7 @@ impl<'a> StepSummaryBuilder<'a> {
         }
         let target_is_frame = expr_chain_roots_at(&sub.value, self.frame_name);
         if target_is_frame && chain_modifies_temp_columns(&sub.value, "") {
-            self.with_frame_chain(checker, |this, chain_added| {
+            self.with_frame_chain(|this, chain_added| {
                 this.scan_frame_chain_expr(checker, &sub.value, chain_added);
                 this.scan_unconditional_reads(checker, &sub.slice, true);
             });
@@ -4110,7 +4254,7 @@ impl<'a> StepSummaryBuilder<'a> {
         if let Expr::Attribute(attr) = call.func.as_ref() {
             let roots_at_frame = expr_chain_roots_at(&attr.value, self.frame_name);
             if roots_at_frame && chain_modifies_temp_columns(&attr.value, attr.attr.as_str()) {
-                self.with_frame_chain(checker, |this, chain_added| {
+                self.with_frame_chain(|this, chain_added| {
                     this.scan_frame_chain_call(checker, call, chain_added);
                 });
                 return;
@@ -4134,18 +4278,14 @@ impl<'a> StepSummaryBuilder<'a> {
         }
     }
 
-    fn with_frame_chain(
-        &mut self,
-        _checker: &Checker<'a>,
-        f: impl FnOnce(&mut Self, &mut Vec<&'a str>),
-    ) {
-        let prev_joined = self.temp_chain_joined;
+    fn with_frame_chain(&mut self, f: impl FnOnce(&mut Self, &mut Vec<&'a str>)) {
+        let prev_joined = self.temp_chain.joined;
         let mut chain_added = Vec::new();
         f(self, &mut chain_added);
         for name in chain_added {
-            self.temp_chain_added.remove(name);
+            self.temp_chain.added.remove(name);
         }
-        self.temp_chain_joined = prev_joined;
+        self.temp_chain.joined = prev_joined;
     }
 
     fn scan_frame_chain_expr(
@@ -4198,13 +4338,13 @@ impl<'a> StepSummaryBuilder<'a> {
                 && let Some(arg) = &kw.arg
             {
                 let name = arg.as_str();
-                if self.temp_chain_added.insert(name) {
+                if self.temp_chain.added.insert(name) {
                     chain_added.push(name);
                 }
             }
         }
         if matches!(attr.attr.as_str(), "join" | "merge") {
-            self.temp_chain_joined = true;
+            self.temp_chain.joined = true;
         }
     }
 
@@ -4247,7 +4387,20 @@ impl<'a> StepSummaryBuilder<'a> {
                     self.apply_frame_method(checker, attr.attr.as_str(), &call.arguments);
                 }
                 Expr::Subscript(sub) => {
-                    let is_row_filter = is_mask(&sub.slice) || sub.slice.is_slice_expr();
+                    let is_row_filter = is_mask(&sub.slice)
+                        || sub.slice.is_slice_expr()
+                        || matches!(
+                            sub.slice.as_ref(),
+                            Expr::Tuple(t)
+                                if matches!(
+                                    t.elts.as_slice(),
+                                    [row_sel, Expr::Slice(col_slice)]
+                                        if (is_mask(row_sel) || row_sel.is_slice_expr())
+                                            && col_slice.lower.is_none()
+                                            && col_slice.upper.is_none()
+                                            && col_slice.step.is_none()
+                                )
+                        );
                     if !is_row_filter {
                         self.unknown_columns = true;
                     }
@@ -4297,6 +4450,8 @@ impl<'a> StepSummaryBuilder<'a> {
                         self.added_join.push((col, site));
                         self.local_added.insert(col);
                     }
+                } else {
+                    self.frame_joined_unknown = true;
                 }
             }
             "dropna" => {
@@ -4650,6 +4805,7 @@ fn is_safe_step_helper_call<'a>(
             if is_non_pandas_numpy_module(checker, &attr.value)
                 || has_inplace_or_variadic_kwargs(&call.arguments)
                 || helper_object_call_suspicious(checker, attr, &call.arguments)
+                || call_consumes_unproven_iterable(checker, scope, attr, &call.arguments)
                 || helper_method_takes_tracked_arg(checker, attr, &call.arguments, is_tracked)
             {
                 return false;
@@ -4674,7 +4830,8 @@ fn is_safe_step_helper_call<'a>(
         }
         Expr::Name(n) => {
             if is_direct_pandas_constructor_or_col(checker, &call.func) {
-                return !has_inplace_or_variadic_kwargs(&call.arguments);
+                return !has_inplace_or_variadic_kwargs(&call.arguments)
+                    && !direct_pandas_call_consumes_unproven_iterable(checker, scope, call);
             }
             is_safe_builtin_call(checker, scope, n, &call.arguments)
         }
@@ -4886,6 +5043,9 @@ fn expr_chain_roots_at(expr: &Expr, name: &str) -> bool {
                     Expr::Attribute(attr) if attr.attr.as_str() == "loc" => &attr.value,
                     other => other,
                 };
+            }
+            Expr::Attribute(attr) if attr.attr.as_str() == "loc" => {
+                cursor = &attr.value;
             }
             _ => return false,
         }

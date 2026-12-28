@@ -2486,7 +2486,7 @@ fn mock_return_echo_skips_real_tests_and_non_echo_mocks() {
     // Negative: real tests, decorators, fixtures, side_effect, wraps, consumers, call contracts,
     // real-code arguments, aliases, reassignments, mismatched literal, or non-unittest Mock.
     for clean in [
-        // Decorated (@patch or pytest.mark)
+        // Decorated (@patch or pytest.mark) or method on decorated class
         "\
 from unittest.mock import Mock, patch
 
@@ -2494,6 +2494,15 @@ from unittest.mock import Mock, patch
 def test_patched() -> None:
     price = Mock(return_value=80)
     assert price(100) == 80
+",
+        "\
+from unittest.mock import Mock, patch
+
+@patch(\"pricing.tax\")
+class TestPatchedSuite:
+    def test_method(self) -> None:
+        price = Mock(return_value=80)
+        assert price(100) == 80
 ",
         // Fixture parameter
         "\

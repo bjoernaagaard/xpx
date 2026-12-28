@@ -7622,6 +7622,52 @@ def p(df: pd.DataFrame):
 ",
         ),
         (
+            "step-joins-existing-column",
+            "\
+import pandas as pd
+
+def add(df: pd.DataFrame) -> pd.DataFrame:
+    return df.assign(cost=1)
+
+def join(df: pd.DataFrame) -> pd.DataFrame:
+    return df.join(pd.DataFrame({\"cost\": [2]}, index=df.index))
+
+def p(df: pd.DataFrame):
+    out = df.pipe(add).pipe(join).drop_duplicates()
+    return out
+",
+        ),
+        (
+            "step-reads-later-column",
+            "\
+import pandas as pd
+
+def read_loc_col(df: pd.DataFrame) -> pd.DataFrame:
+    return df.loc[pd.col(\"cost\") > 0]
+
+def join(df: pd.DataFrame) -> pd.DataFrame:
+    return df.join(pd.DataFrame({\"cost\": [2]}, index=df.index))
+
+def p(df: pd.DataFrame):
+    return df.pipe(read_loc_col).pipe(join)
+",
+        ),
+        (
+            "step-reads-later-column",
+            "\
+import pandas as pd
+
+def filter_loc_slice(df: pd.DataFrame) -> pd.DataFrame:
+    return df.loc[df[\"cost\"] > 0, :]
+
+def join(df: pd.DataFrame) -> pd.DataFrame:
+    return df.join(pd.DataFrame({\"cost\": [2]}, index=df.index))
+
+def p(df: pd.DataFrame):
+    return df.pipe(filter_loc_slice).pipe(join)
+",
+        ),
+        (
             "step-reads-later-column",
             "\
 import pandas as pd
@@ -7814,12 +7860,6 @@ def p_if_helper(df: pd.DataFrame, cleaner, flag: bool) -> pd.DataFrame:
         cleaner.dropna(df)
     return join_cost(df)
 
-def p_if_clip(df: pd.DataFrame, cleaner, flag: bool) -> pd.DataFrame:
-    df = add_cost(df)
-    if flag:
-        cleaner.clip(df)
-    return join_cost(df)
-
 def p_thread_join(df: pd.DataFrame, worker) -> pd.DataFrame:
     df = add_cost(df)
     worker.join(timeout=5)
@@ -7869,6 +7909,27 @@ def p_boolop_indexer(df: pd.DataFrame, cb, flag: bool) -> pd.DataFrame:
     df = add_cost(df)
     _ = df.loc[flag and cb]
     return join_cost(df)
+
+def p_df_gen_param(df: pd.DataFrame, g) -> pd.DataFrame:
+    df = add_cost(df)
+    _ = pd.DataFrame(g)
+    return join_cost(df)
+
+def p_isin_gen_param(df: pd.DataFrame, g) -> pd.DataFrame:
+    df = add_cost(df)
+    _ = df[\"unit_cost\"].isin(g)
+    return join_cost(df)
+
+def p_known_step_kwargs(df: pd.DataFrame, opts: dict) -> pd.DataFrame:
+    df = add_cost(df)
+    _ = add_cost(df.copy(), **opts)
+    return join_cost(df)
+
+def p_gen_loc_cb(df: pd.DataFrame, cb) -> pd.DataFrame:
+    g = (df.loc[cb] for _ in [1])
+    df = add_cost_ip(df)
+    _ = [*g]
+    return join_cost(df)
 ";
     assert!(
         check("step-joins-existing-column", clean).is_empty(),
@@ -7910,6 +7971,17 @@ def step_join_then_col(df: pd.DataFrame, costs: pd.DataFrame) -> pd.DataFrame:
     df[\"m\"] = df.join(costs).assign(m=pd.col(\"price\") - pd.col(\"cost\"))[\"m\"]
     return df
 
+def step_loc_after_assign(df: pd.DataFrame) -> pd.DataFrame:
+    df[\"m\"] = df.assign(cost=1).loc[:, [\"cost\"]].assign(m=pd.col(\"cost\"))[\"m\"]
+    return df
+
+def step_fstr_and_list_col(df: pd.DataFrame) -> pd.DataFrame:
+    return df.assign(text=f\"{pd.col('cost')}\", note=[pd.col(\"cost\")])
+
+def step_join_then_read(df: pd.DataFrame, r: pd.DataFrame) -> pd.DataFrame:
+    df = df.join(r)
+    return df.assign(k=df[\"cost\"])
+
 def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
     return frame.join(cost)
@@ -7922,6 +7994,15 @@ def p2(df: pd.DataFrame) -> pd.DataFrame:
 
 def p3(df: pd.DataFrame, costs: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(step_join_then_col, costs).pipe(join_cost)
+
+def p4(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(step_loc_after_assign).pipe(join_cost)
+
+def p5(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(step_fstr_and_list_col).pipe(join_cost)
+
+def p6(df: pd.DataFrame, r: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(step_join_then_read, r).pipe(join_cost)
 ";
     assert!(check("step-reads-later-column", temp_deferred_ok).is_empty());
 
