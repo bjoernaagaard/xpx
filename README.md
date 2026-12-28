@@ -1,6 +1,6 @@
 # xpx
 
-`xpx` is a standalone Python static analyzer written in Rust on Astral's `ruff_python_parser` and `ruff_python_semantic` crates. `xpx` ships 558 rules across 35 active packs covering Python and scientific libraries such as `pandas` and `numpy`. Each library pack runs only when a file imports one of its root modules, keeping analysis fast on unrelated files.
+`xpx` checks Python code with **604 analysis rules across 41 active packs**, plus two `xpx` rules that check inline suppressions. It runs as a standalone Rust binary built on Astral's Python parser and semantic model. Library packs run only when a file imports a matching module.
 
 ## Installation
 
@@ -10,10 +10,14 @@ uv tool install xpx
 pip install xpx
 ```
 
-To build a wheel locally from source (requires Rust `1.101`):
+The 0.2.0 PyPI wheels contain only the pure analyzer. It uses syntax and name resolution without running a type checker. CI caps the stripped Linux release binary at 12 MiB. There is no `xpx[typed]` extra.
+
+From a source checkout with Rust `1.101`, you can build a wheel or install the experimental `typed` build. The Cargo feature includes Astral's ty infrastructure. No rules require it in 0.2.0.
 
 ```bash
 uv build --wheel
+# or
+cargo install --path . --features typed
 ```
 
 ## Usage
@@ -38,8 +42,9 @@ xpx check --fix --show-fixes path/to/project
 xpx check --diff --show-fixes path/to/project
 xpx check --show-fixes path/to/project
 
-# Preview or apply autofixes for code piped on stdin using a virtual path for config/per-file-ignores
-xpx check --diff --stdin-filename src/app.py < src/app.py
+# Use a virtual path for config and per-file ignores when reading stdin
+xpx check - --stdin-filename src/app.py < src/app.py
+xpx check --diff - --stdin-filename src/app.py < src/app.py
 xpx check --fix - --stdin-filename src/app.py < src/app.py
 
 # Filter by pack or rule ID
@@ -65,9 +70,26 @@ xpx check --format concise path/to/project
 xpx check --config path/to/xpx.toml path/to/project
 xpx check --no-config path/to/project
 
-# List all registered rules
-xpx rules
+# Count findings and fixable findings by rule
+xpx check --statistics path/to/project
+xpx check --statistics --format json path/to/project
 ```
+
+### Find rules
+
+```bash
+xpx rules
+xpx rules --format json
+xpx rules --pack pandas --severity warning --fixable
+xpx rule pandas/apply-pd-series
+xpx rule pandas/apply-pd-series --format json
+```
+
+Combine `--pack`, `--severity` (exact default severity) and `--fixable` to narrow the catalog. `--fixable` includes rules that offer unsafe fixes. Use `xpx rule <id>` to inspect a rule's summary, default severity, fix safety and type requirements.
+
+### Output and CI
+
+Use `--format github` for GitHub Actions annotations. For a count by rule, use `--statistics` with text or JSON output. Counts include the number of findings with a suggested fix, even if the fix is unsafe.
 
 `--min-severity <error|warning|info|hint>` controls which diagnostics `xpx check` reports and autofixes (default: `hint`). `--fail-on <error|warning|info|hint|never>` sets the minimum post-fix severity that triggers exit code `1` (default: `--min-severity`, so `xpx check` fails on any diagnostic unless overridden). Passing `--fail-on` below `--min-severity` or combining `--exit-zero` with `--fail-on` returns exit code `2`.
 
@@ -138,7 +160,23 @@ surname-directory = "papers"
 allowed-names = ["distortion"]
 ```
 
-- **Declared library version floors (`[project].dependencies` and `[tool.xpx.library-versions]`):** Version-gated autofixes remain conservatively `Unsafe` by default so `--fix` never rewrites code to an API unavailable on older supported releases. When a file's nearest Python project boundary (`pyproject.toml` defining `[project]`/`[tool.poetry]`/`[build-system]`, stopping at malformed `pyproject.toml`, `setup.cfg`, or `setup.py`) declares `[project].dependencies`, or `[tool.xpx.library-versions]` (`[library-versions]` in `xpx.toml`) specifies an explicit override with a satisfiable lower bound (`>=`, exact `==`, `~=`, `>`; wildcard `==3.0.*` has lower bound `3.0.dev0` and stays conservative against `3.0`) that provably satisfies a replacement's minimum version—and all non-version safety invariants hold—`xpx` promotes that edit to `Safe`. Package names are normalized per PEP 503 with import-root aliases (`sklearn` -> `scikit-learn`, `sklego` -> `scikit-lego`, `hamilton` -> `sf-hamilton`). Lockfiles (`uv.lock`, `poetry.lock`, `requirements.lock`) and installed environments are never read as minimum support floors, and requirements gated by unproven or malformed environment markers are ignored conservatively.
+### Minimum library versions
+
+Some fixes introduce APIs that older releases lack. For example, replacing `np.trapz` with `np.trapezoid` requires NumPy 2.0. A version-gated fix stays unsafe unless the declared minimum supports the replacement and the fix passes all other safety checks.
+
+`xpx` reads `[project].dependencies` from the nearest Python project for each file. It does not infer minimums from `requirements.txt`, lockfiles or installed packages.
+
+To override a minimum or declare one from `requirements.txt`, use your existing configuration file. In `pyproject.toml`, add the package under `[tool.xpx.library-versions]`. A separate `xpx.toml` takes precedence over all `[tool.xpx]` settings in the same directory. If you use `xpx.toml`, write the override this way.
+
+```toml
+[library-versions]
+numpy = ">=2.0"
+```
+
+A satisfiable lower bound can come from `>=`, `==`, `~=` or `>`. A wildcard like `==3.0.*` includes prereleases and cannot establish a floor of `3.0`. Dependencies with unproven markers are ignored. Names follow PEP 503 normalization and accept aliases such as `sklearn` for `scikit-learn`, `sklego` for `scikit-lego` and `hamilton` for `sf-hamilton`.
+
+### File selection, severity and references
+
 - `per-file-ignores` matches project-relative globs (use `./name.py` to anchor a single-segment filename at the project root; bare filenames without `/` match at any depth).
 - `[tool.xpx.rules]` overrides severities per rule or pack (`<pack>/<rule>` > `<rule>` > `<pack>`), feeding into `--min-severity`, `--fail-on`, and `--fix`.
 - `exclude` replaces the default directory exclusions (`build`, `dist`, `venv`, `.venv`, `__pycache__`, `node_modules`, `site-packages`, `.tox`, `.nox`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `_build`, `buck-out`, `.eggs`, `.git`, `.hg`, `.svn`, etc.) and `extend-exclude` appends to them during directory traversal. Hidden files/directories and `.gitignore` rules are still filtered by the directory walker independently, and explicitly passed file paths or target directories are still checked.
@@ -169,22 +207,24 @@ import typing as typing  # noqa: PLC0414  # xpx: ignore[python/import-alias]
 
 ## Rule Packs
 
-`python` runs on every file. Every other pack activates only when a file imports a matching root module.
+`xpx rules --format json` lists 606 entries, including the two suppression checks. The `python` and `xpx` packs need no imports. Of the 44 declared packs, only `feature-engineering` and `time-series` have no rules.
 
 | Pack | Rules | Pack | Rules | Pack | Rules |
 |---|---:|---|---:|---|---:|
-| `arch` | 13 | `mapie` | 14 | `quantile_forest` | 4 |
-| `category_encoders` | 16 | `model_diagnostics` | 5 | `scipy` | 41 |
-| `cvxpy` | 3 | `numpy` | 63 | `shap` | 10 |
-| `dspy` | 11 | `optbinning` | 6 | `skfolio` | 1 |
-| `effector` | 8 | `optuna` | 4 | `sklearn` | 43 |
-| `feature_engine` | 6 | `optuna_integration` | 7 | `sklego` | 23 |
-| `fippy` | 7 | `pandas` | 125 | `skore` | 5 |
-| `glum` | 6 | `plotly` | 11 | `skrub` | 6 |
-| `hamilton` | 1 | `polars` | 2 | `tslearn` | 8 |
-| `interpret` | 5 | `pymc` | 7 | `venn_abers` | 5 |
-| `lightgbm` | 1 | `pymoo` | 23 | `xgboost` | 1 |
-| `linearmodels` | 24 | `python` | 43 | | |
+| `arch` | 13 | `mapie` | 14 | `scipy` | 41 |
+| `category_encoders` | 16 | `mlforecast` | 4 | `shap` | 10 |
+| `coreforecast` | 3 | `model_diagnostics` | 5 | `skfolio` | 7 |
+| `cvxpy` | 8 | `numpy` | 63 | `sklearn` | 46 |
+| `dspy` | 11 | `optbinning` | 6 | `sklego` | 24 |
+| `effector` | 8 | `optuna` | 5 | `skore` | 5 |
+| `feature_engine` | 6 | `optuna_integration` | 7 | `skrub` | 6 |
+| `fippy` | 7 | `pandas` | 125 | `statsforecast` | 1 |
+| `glum` | 6 | `plotly` | 11 | `statsmodels` | 6 |
+| `hamilton` | 1 | `polars` | 6 | `tslearn` | 8 |
+| `hierarchicalforecast` | 1 | `pymc` | 7 | `utilsforecast` | 2 |
+| `interpret` | 5 | `pymoo` | 23 | `venn_abers` | 5 |
+| `lightgbm` | 5 | `python` | 43 | `xgboost` | 6 |
+| `linearmodels` | 24 | `quantile_forest` | 4 | `xpx` | 2 |
 
 ## Pre-commit
 
@@ -193,7 +233,7 @@ Use the wheel-only mirror repository ([`bjoernaagaard/xpx-pre-commit`](https://g
 ```yaml
 repos:
   - repo: https://github.com/bjoernaagaard/xpx-pre-commit
-    rev: v0.1.1
+    rev: v0.2.0
     hooks:
       - id: xpx-check
 ```
