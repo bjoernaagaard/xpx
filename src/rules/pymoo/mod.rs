@@ -6,6 +6,7 @@ mod elementwise_runner;
 mod evaluate_indexing;
 mod evaluate_returns_value;
 mod has_terminated_assignment;
+mod hv_reference_point;
 mod removed_in_pymoo;
 mod removed_modules;
 mod removed_names;
@@ -34,6 +35,7 @@ pub const RULES: &[&RuleMeta] = &[
     &evaluate_indexing::RULE,
     &evaluate_returns_value::RULE,
     &has_terminated_assignment::RULE,
+    &hv_reference_point::RULE,
     &removed_in_pymoo::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
@@ -111,6 +113,11 @@ fn check_pymoo_call(checker: &mut Checker<'_>, call: &ExprCall) {
             if checker.is_rule_enabled(&decision_weights::RULE) =>
         {
             decision_weights::check_pseudo_weights(checker, call);
+        }
+        ["pymoo", "indicators", "hv", "HV" | "Hypervolume"]
+            if checker.is_rule_enabled(&hv_reference_point::RULE) =>
+        {
+            hv_reference_point::check(checker, call);
         }
         _ => {}
     }

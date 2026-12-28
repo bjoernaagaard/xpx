@@ -747,3 +747,42 @@ fn has_terminated_assignment_on_a_loaded_object() {
         ],
     );
 }
+
+#[test]
+fn hv_reference_point_forms() {
+    let rule = "hv-reference-point";
+    let imports = "from pymoo.indicators.hv import HV, Hypervolume\n";
+    for point in [
+        "res.F.max(axis=0)",
+        "F.max(0)",
+        "np.max(F, axis=0)",
+        "np.amax(F, axis=0)",
+    ] {
+        let source = format!("{imports}hv = HV(ref_point={point})(res.F)\n");
+        assert_eq!(spans(rule, &source), [format!("ref_point={point}")]);
+        assert_eq!(check(rule, &source)[0].severity, Severity::Warning);
+        assert_eq!(
+            fix(rule, &source),
+            source.replace(point, &format!("{point} * 1.1"))
+        );
+    }
+    let empty = format!("{imports}Hypervolume()\n");
+    let diagnostics = check(rule, &empty);
+    assert_eq!(spans(rule, &empty), ["Hypervolume()"]);
+    assert_eq!(diagnostics[0].severity, Severity::Error);
+    assert!(diagnostics[0].fix.is_none());
+
+    let silent: Vec<String> = [
+        "HV(ref_point=np.array([1.1, 1.1]))",
+        "HV(ref_point=F.max(axis=0) * 1.1)",
+        "HV(ref_point=F.max(axis=1))",
+        "HV(ref_point=F.min(axis=0))",
+        "HV(ref_point=F.max())",
+        "HV(pf=pf)",
+        "Other()",
+    ]
+    .iter()
+    .map(|call| format!("{imports}{call}\n"))
+    .collect();
+    assert_silent(rule, &silent);
+}
