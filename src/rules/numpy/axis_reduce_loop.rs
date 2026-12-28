@@ -137,6 +137,7 @@ struct Slice {
     range: TextRange,
     array: TextRange,
     index: TextRange,
+    unparenthesized_named: bool,
 }
 
 fn find_slice(checker: &Checker<'_>, input: &Expr, row: bool) -> Option<Slice> {
@@ -151,10 +152,17 @@ fn find_slice(checker: &Checker<'_>, input: &Expr, row: bool) -> Option<Slice> {
         if !loop_index(checker, index, row) {
             return false;
         }
+        let parenthesized = ruff_python_ast::token::parenthesized_range(
+            sub.value.as_ref().into(),
+            sub.into(),
+            checker.tokens(),
+        );
+        let array = parenthesized.unwrap_or_else(|| sub.value.range());
         found = Some(Slice {
             range: sub.range(),
-            array: sub.value.range(),
+            array,
             index: index.range(),
+            unparenthesized_named: sub.value.is_named_expr() && parenthesized.is_none(),
         });
         true
     });
@@ -216,6 +224,9 @@ fn vectorized(
     input: &Expr,
     slice: &Slice,
 ) -> Option<String> {
+    if slice.unparenthesized_named {
+        return None;
+    }
     let args = &call.arguments;
     let array = checker.slice(slice.array);
     if !args.keywords.is_empty() || args.args.iter().any(Expr::is_starred_expr) {

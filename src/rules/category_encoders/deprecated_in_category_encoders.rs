@@ -42,8 +42,22 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         && !call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
         && category_member(checker, &call.func) == Some("HashingEncoder")
     {
+        let is_pure = matches!(
+            kw.value,
+            Expr::NumberLiteral(_)
+                | Expr::StringLiteral(_)
+                | Expr::BooleanLiteral(_)
+                | Expr::NoneLiteral(_)
+                | Expr::Name(_)
+        );
         let fix = remove_keyword_argument(&call.arguments, kw, checker.tokens(), checker.source())
-            .map(Fix::safe_edit);
+            .map(|edit| {
+                if is_pure {
+                    Fix::safe_edit(edit)
+                } else {
+                    Fix::unsafe_edit(edit)
+                }
+            });
         checker.report_full(
             &RULE,
             RULE.severity,

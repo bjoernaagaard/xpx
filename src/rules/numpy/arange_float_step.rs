@@ -1,5 +1,5 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{Expr, ExprCall, Number};
+use ruff_python_ast::{Expr, ExprCall, Number, UnaryOp};
 use ruff_text_size::Ranged;
 
 use super::{has_comment, numpy_attr};
@@ -25,7 +25,9 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     };
     if !inexact(checker, step)
         || (args.len() != 3
-            && (args.args.len() != 2 || args.keywords.iter().any(|kw| kw.arg.is_none())))
+            && (args.args.len() < 2
+                || args.args.len() > 3
+                || args.keywords.iter().any(|kw| kw.arg.is_none())))
     {
         return;
     }
@@ -73,7 +75,9 @@ fn operand(checker: &Checker<'_>, expr: &Expr) -> String {
 }
 
 fn inexact(checker: &Checker<'_>, mut expr: &Expr) -> bool {
-    while let Expr::UnaryOp(unary) = expr {
+    while let Expr::UnaryOp(unary) = expr
+        && matches!(unary.op, UnaryOp::UAdd | UnaryOp::USub)
+    {
         expr = &unary.operand;
     }
     let Expr::NumberLiteral(n) = expr else {
@@ -82,16 +86,17 @@ fn inexact(checker: &Checker<'_>, mut expr: &Expr) -> bool {
     let Number::Float(value) = n.value else {
         return false;
     };
-    let text = checker.slice(expr);
-    if text.contains("e-") || text.contains("E-") {
-        return true;
+    let raw = checker.slice(expr);
+    let cleaned = raw.replace('_', "");
+    if cleaned.contains("e-") || cleaned.contains("E-") {
+        return (value * 64.0).fract() != 0.0;
     }
-    if text.contains(['e', 'E', '_']) {
+    if cleaned.contains(['e', 'E']) {
         return false;
     }
     // Multiples of 1/64 have at most six fractional digits. Check the
     // literal too, so rounding a longer decimal cannot hide an inexact step.
-    text.split_once('.').is_some_and(|(_, fraction)| {
+    cleaned.split_once('.').is_some_and(|(_, fraction)| {
         fraction.trim_end_matches('0').len() > 6 || (value * 64.0).fract() != 0.0
     })
 }

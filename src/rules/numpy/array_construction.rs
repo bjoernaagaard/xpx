@@ -131,6 +131,7 @@ fn cast(checker: &Checker<'_>, call: &ExprCall, dtype: &Expr) -> Option<(String,
         "arange"
             if args.keywords.is_empty()
                 && !args.args.is_empty()
+                && args.args.len() <= 3
                 && !args.args.iter().any(|arg| {
                     any_over_expr(arg, |e| match e {
                         Expr::NumberLiteral(n) => matches!(n.value, Number::Float(_)),

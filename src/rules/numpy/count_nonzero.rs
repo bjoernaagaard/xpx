@@ -70,7 +70,12 @@ fn check_sum(checker: &mut Checker<'_>, call: &ExprCall, attr: &ruff_python_ast:
                 checker.slice(&*attr.value),
                 checker.slice(&call.arguments)
             );
-            Fix::safe_edit(Edit::range_replacement(text, parent.range()))
+            let edit = Edit::range_replacement(text, parent.range());
+            if checker.semantic().seen_module(Modules::PANDAS) {
+                Fix::unsafe_edit(edit)
+            } else {
+                Fix::safe_edit(edit)
+            }
         });
         checker.report_full(
             &RULE,

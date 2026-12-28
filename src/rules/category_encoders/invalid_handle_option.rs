@@ -28,13 +28,26 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str) {
         ("HashingEncoder accepts neither handle_unknown nor handle_missing. Remove these arguments to avoid TypeError.".to_owned(),
             drop_options(checker,args,first,second))
     } else {
-        let replace = |kw: &Keyword| Edit::range_replacement("\"value\"".into(), kw.value.range());
-        let fix = Fix::unsafe_edits(replace(first), second.map(replace));
+        let has_comment = checker
+            .indexer()
+            .comment_ranges()
+            .intersects(first.value.range())
+            || second.is_some_and(|kw| {
+                checker
+                    .indexer()
+                    .comment_ranges()
+                    .intersects(kw.value.range())
+            });
+        let fix = (!has_comment).then(|| {
+            let replace =
+                |kw: &Keyword| Edit::range_replacement("\"value\"".into(), kw.value.range());
+            Fix::unsafe_edits(replace(first), second.map(replace))
+        });
         let message = format!(
             "{name} rejects {} at fit in category_encoders 2.10 and later. Use the default \"value\".",
             checker.slice(first)
         );
-        (message, Some(fix))
+        (message, fix)
     };
     checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
 }
@@ -89,11 +102,17 @@ fn drop_options(
     if a.end() <= b.start() {
         return Some(Fix::unsafe_edits(a, [b]));
     }
-    // Both leading options own the same comma. Delete through the next argument instead.
-    let end = args.iter_source_order().nth(2).map_or_else(
-        || args.end() - ruff_text_size::TextSize::new(1),
-        |arg| arg.start(),
-    );
+    // Both options own the same comma. Delete through the next argument after `second` instead.
+    let end = args
+        .iter_source_order()
+        .find(|arg| arg.start() > second.start())
+        .map_or_else(
+            || args.end() - ruff_text_size::TextSize::new(1),
+            |arg| arg.start(),
+        );
+    if first.start() > end {
+        return None;
+    }
     let range = TextRange::new(first.start(), end);
     if checker.indexer().comment_ranges().intersects(range) {
         return None;

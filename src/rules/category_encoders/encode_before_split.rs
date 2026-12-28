@@ -8,6 +8,7 @@ use ruff_python_ast::{
     helpers::any_over_body,
     traversal::{self, EnclosingSuite},
 };
+use ruff_python_semantic::Imported;
 use ruff_python_trivia::indentation_at_offset;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
@@ -95,8 +96,9 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             let next = suite.next_sibling()?;
             let binding = checker
                 .semantic()
-                .lookup_symbol(var.id.as_str())
-                .binding_id()?;
+                .current_scope()
+                .get_all(var.id.as_str())
+                .find(|&id| checker.semantic().binding(id).range() == var.range())?;
             if checker.semantic().binding(binding).references.len() != 1 {
                 return None;
             }
@@ -213,8 +215,19 @@ fn pipeline(
         return None;
     }
     let import = ensure_from_import(checker, "sklearn.pipeline", "make_pipeline");
-    if import.is_some() && !checker.semantic().is_available("make_pipeline") {
-        return None;
+    if import.is_some() {
+        if !checker.semantic().is_available("make_pipeline") {
+            return None;
+        }
+    } else {
+        let bid = checker
+            .semantic()
+            .lookup_symbol("make_pipeline")
+            .binding_id()?;
+        let imp = checker.semantic().binding(bid).as_any_import()?;
+        if imp.qualified_name().segments() != ["sklearn", "pipeline", "make_pipeline"] {
+            return None;
+        }
     }
     let pipe = format!(
         "make_pipeline({}, {})",
