@@ -1,11 +1,15 @@
 pub mod deprecated_alphas_param;
+pub mod monotonic_constraints_conflict;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&deprecated_alphas_param::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &deprecated_alphas_param::RULE,
+    &monotonic_constraints_conflict::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -19,8 +23,15 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if glum_member(checker, &call.func) == Some("GeneralizedLinearRegressor") {
-        deprecated_alphas_param::check(checker, call);
+    match glum_member(checker, &call.func) {
+        Some("GeneralizedLinearRegressor") => {
+            deprecated_alphas_param::check(checker, call);
+            monotonic_constraints_conflict::check(checker, call);
+        }
+        Some("GeneralizedLinearRegressorCV") => {
+            monotonic_constraints_conflict::check(checker, call);
+        }
+        _ => {}
     }
 }
 

@@ -30,3 +30,36 @@ ok3 = GeneralizedLinearRegressorCV(alphas=[0.1, 1.0], cv=5)
     assert!(fixed.contains("b = glum.GeneralizedLinearRegressor(alpha=[0.5])"));
     assert!(check("deprecated-alphas-param", &fixed).is_empty());
 }
+
+#[test]
+fn monotonic_constraints_conflict_covers_ineq_positions_and_l1_ratio() {
+    let source = r#"from glum import GeneralizedLinearRegressor, GeneralizedLinearRegressorCV
+
+a = GeneralizedLinearRegressor(formula="x1 + x2", monotonic_constraints={"x1": "increasing"}, A_ineq=A, b_ineq=b)
+b = GeneralizedLinearRegressor(A_ineq=A, b_ineq=b, formula="x1 + x2", monotonic_constraints={"x1": "increasing"})
+c = GeneralizedLinearRegressorCV(formula="x1 + x2", monotonic_constraints={"x1": "increasing"}, l1_ratio=0.5)
+d = GeneralizedLinearRegressor(formula="x1 + x2", monotonic_constraints={"x1": "increasing"}, l1_ratio=1)
+ok1 = GeneralizedLinearRegressor(formula="x1 + x2", monotonic_constraints={"x1": "increasing"}, l1_ratio=0)
+ok2 = GeneralizedLinearRegressor(formula="x1 + x2", monotonic_constraints={"x1": "increasing"}, l1_ratio=0.0)
+ok3 = GeneralizedLinearRegressor(formula="x1 + x2", monotonic_constraints=None, A_ineq=A, b_ineq=b, l1_ratio=0.5)
+ok4 = GeneralizedLinearRegressor(formula="x1 + x2", monotonic_constraints={"x1": "increasing"}, A_ineq=None, b_ineq=None)
+"#;
+    let diags = check("monotonic-constraints-conflict", source);
+    assert_eq!(diags.len(), 4);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 4);
+    assert!(fixed.contains(
+        r#"a = GeneralizedLinearRegressor(formula="x1 + x2", monotonic_constraints={"x1": "increasing"})"#
+    ));
+    assert!(fixed.contains(
+        r#"b = GeneralizedLinearRegressor(formula="x1 + x2", monotonic_constraints={"x1": "increasing"})"#
+    ));
+    assert!(fixed.contains(
+        r#"c = GeneralizedLinearRegressorCV(formula="x1 + x2", monotonic_constraints={"x1": "increasing"}, l1_ratio=0)"#
+    ));
+    assert!(fixed.contains(
+        r#"d = GeneralizedLinearRegressor(formula="x1 + x2", monotonic_constraints={"x1": "increasing"}, l1_ratio=0)"#
+    ));
+    assert!(check("monotonic-constraints-conflict", &fixed).is_empty());
+}
