@@ -1268,3 +1268,85 @@ df_state["seen"].update(extra)"#,
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn concat_in_loop() {
+    let rule = "concat-in-loop";
+    for (before, after) in [
+        (
+            "\
+out = pd.DataFrame()
+for path in paths:
+    out = pd.concat([out, pd.read_csv(path)])",
+            "\
+frames = [pd.read_csv(path) for path in paths]
+out = pd.concat(frames)",
+        ),
+        (
+            "\
+def f(a, b):
+    out = pd.DataFrame()
+
+    for x, y in a, b:
+        out = pd.concat([out, g(x, y)], ignore_index=True)
+    return out",
+            "\
+def f(a, b):
+    frames = [g(x, y) for x, y in (a, b)]
+    out = pd.concat(frames, ignore_index=True)
+    return out",
+        ),
+        (
+            "\
+out = df.head(0)
+for start in (0, 2):
+    out = pd.concat([out, df.iloc[start : start + 2]])",
+            "\
+out = df.head(0)
+out = pd.concat([out, *[df.iloc[start : start + 2] for start in (0, 2)]])",
+        ),
+        (
+            "\
+frames = load()
+out = pd.DataFrame()
+for frame in frames:
+    out = pd.concat([out, frame])",
+            "\
+frames = load()
+out = pd.DataFrame()
+out = pd.concat([out, *[frame for frame in frames]])",
+        ),
+        (
+            "for x in xs if ok else ys:\n    self.out = pd.concat([self.out, x])",
+            "self.out = pd.concat([self.out, *[x for x in (xs if ok else ys)]])",
+        ),
+    ] {
+        assert_fix(rule, before, after, "out grows by one concat per pass");
+    }
+    for line in [
+        "for x in xs:\n    out = pd.concat([out, x]).reset_index(drop=True)",
+        "for x in xs:\n    out = pd.concat([out, x], keys=[1, 2])",
+        "for x in xs:\n    out = pd.concat([x, out])",
+        "for x in xs:\n    x = clean(x)\n    out = pd.concat([out, x])",
+        "for x in xs:\n    # grow\n    out = pd.concat([out, x])",
+        "for x in xs:\n    out = pd.concat([out, x])\nelse:\n    done()",
+        "for x in xs:\n    out = pd.concat([out, x])\nprint(x)",
+        "for x in xs:\n    if x:\n        out = pd.concat([out, x])",
+        "while more():\n    out = pd.concat([out, load()])",
+        "for x in xs:\n    out = pd.concat([out, x.drop(\"a\", axis=1)], sort=len(out) > 1, names=n)",
+        "from pandas import concat\nfor x in xs:\n    a = out = concat((out, x))",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "out = pd.concat([out, x])",
+        "for x in xs:\n    out = pd.concat([out, x], axis=1)",
+        "for x in xs:\n    panel = pd.concat(x.parts)",
+        "for x in xs:\n    out.append(pd.concat([out, x]))",
+        "for x in xs:\n    out = np.concat([out, x])",
+        "for x in xs:\n    def f(out):\n        out = pd.concat([out, x])",
+        "for x in xs:\n    pass\nelse:\n    out = pd.concat([out, x])",
+    ] {
+        assert_clean(rule, line);
+    }
+}

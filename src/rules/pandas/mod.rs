@@ -20,6 +20,7 @@ pub mod chained_assignment;
 pub mod chunked_csv_concat;
 pub mod compare_to_missing;
 pub mod concat_columns_unchecked;
+pub mod concat_in_loop;
 pub mod concat_then_category;
 pub mod convert_then_drop_zone;
 pub mod copy_after_indexing;
@@ -33,7 +34,7 @@ use ruff_python_ast::token::{TokenKind, parenthesized_range};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
     AnyNodeRef, Arguments, CmpOp, Expr, ExprAttribute, ExprCall, ExprLambda, Int, ModModule,
-    Number, Operator, Stmt, UnaryOp,
+    Number, Operator, Stmt, StmtFor, UnaryOp,
 };
 use ruff_python_semantic::analyze::typing;
 use ruff_python_semantic::{Binding, BindingKind};
@@ -66,6 +67,7 @@ pub const RULES: &[&RuleMeta] = &[
     &chunked_csv_concat::RULE,
     &compare_to_missing::RULE,
     &concat_columns_unchecked::RULE,
+    &concat_in_loop::RULE,
     &concat_then_category::RULE,
     &convert_then_drop_zone::RULE,
     &copy_after_indexing::RULE,
@@ -82,6 +84,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     match stmt {
         Stmt::Assign(_) | Stmt::AugAssign(_) | Stmt::AnnAssign(_) | Stmt::Expr(_) => {
             chained_assignment::check(checker, stmt);
+            concat_in_loop::check(checker, stmt);
         }
         _ => {}
     }
@@ -503,6 +506,63 @@ fn is_mapping(checker: &Checker<'_>, binding: &Binding<'_>) -> bool {
             .is_some_and(names_mapping),
         _ => false,
     }
+}
+
+/// `for target in iterable`, ready for a comprehension, when `statement` can become one.
+///
+/// An `async for` or an `else` cannot. Neither can a loop whose target is read after the loop, or
+/// one in a class body, where a comprehension does not see the names of the class.
+pub fn comprehension_clause(checker: &Checker<'_>, statement: &StmtFor) -> Option<String> {
+    let semantic = checker.semantic();
+    let is_read_after = any_over_expr(
+        &statement.target,
+        |expr| matches!(expr, Expr::Name(name) if is_read_outside(checker, name.id.as_str(), statement.range())),
+    );
+    if statement.is_async
+        || !statement.orelse.is_empty()
+        || semantic.current_scope().kind.is_class()
+        || is_read_after
+        || binds_or_suspends(&statement.iter)
+    {
+        return None;
+    }
+    let range = range_in_parent(checker, &statement.iter, statement.into());
+    let is_bare = range == statement.iter.range();
+    let iterable = checker.slice(range);
+    let iterable = match statement.iter.as_ref() {
+        Expr::Tuple(tuple) if is_bare && !tuple.parenthesized => format!("({iterable})"),
+        Expr::If(_) | Expr::Lambda(_) if is_bare => format!("({iterable})"),
+        _ => iterable.to_string(),
+    };
+    Some(format!(
+        "for {} in {iterable}",
+        checker.slice(range_in_parent(
+            checker,
+            &statement.target,
+            statement.into()
+        ))
+    ))
+}
+
+/// Returns `true` for an expression that a comprehension cannot hold or would scope differently:
+/// a walrus, `yield` or `await`.
+pub fn binds_or_suspends(expr: &Expr) -> bool {
+    any_over_expr(expr, |inner| {
+        matches!(
+            inner,
+            Expr::Named(_) | Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Await(_)
+        )
+    })
+}
+
+/// Returns `true` if a read of `name`, as bound in the current scope, sits outside `range`.
+pub fn is_read_outside(checker: &Checker<'_>, name: &str, range: TextRange) -> bool {
+    let semantic = checker.semantic();
+    semantic
+        .current_scope()
+        .get_all(name)
+        .flat_map(|id| semantic.binding(id).references())
+        .any(|id| !range.contains_range(semantic.reference(id).range()))
 }
 
 /// An unsafe fix that writes `text` in place of `range`, unless that would drop a comment.
