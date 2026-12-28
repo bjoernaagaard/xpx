@@ -69,3 +69,29 @@ dist = dtw(s1, s2, global_constraint="sakoe_chiba", sakoe_chiba_radius=2)
         &fixed,
     );
 }
+
+#[test]
+fn dtw_mismatched_constraint() {
+    let source = r#"from tslearn.metrics import dtw
+dist = dtw(s1, s2, global_constraint="itakura", sakoe_chiba_radius=2)
+dtw(a,b,global_constraint=2,itakura_max_slope=3)
+dtw(a,b,global_constraint=1,sakoe_chiba_radius=3,itakura_max_slope=None)
+dtw(a,b,global_constraint=2,sakoe_chiba_radius=1)
+"#;
+    let fixed = source
+        .replace("\"itakura\"", "\"sakoe_chiba\"")
+        .replace("constraint=2,itakura", "constraint=\"itakura\",itakura")
+        .replace("constraint=1,", "constraint=\"sakoe_chiba\",");
+    check(
+        "tslearn/dtw-mismatched-constraint",
+        source,
+        &[2, 3, 4],
+        &fixed,
+    );
+    let rules =
+        RuleSet::from_selectors(&["tslearn/dtw-mismatched-constraint".to_owned()], &[]).unwrap();
+    let both = "from tslearn.metrics import dtw\ndtw(a,b,global_constraint='sakoe_chiba',sakoe_chiba_radius=2,itakura_max_slope=3)";
+    let result = xpx::check_source(both, Path::new("example.py"), &rules);
+    assert_eq!(result.diagnostics.len(), 1);
+    assert!(result.diagnostics[0].fix.is_none());
+}

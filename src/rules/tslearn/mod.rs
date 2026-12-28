@@ -1,5 +1,6 @@
 pub mod dbscan_unnormalized_softdtw;
 pub mod dtw_conflicting_constraints;
+pub mod dtw_mismatched_constraint;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -9,6 +10,7 @@ use crate::registry::{FixSafety, RuleMeta};
 pub const RULES: &[&RuleMeta] = &[
     &dbscan_unnormalized_softdtw::RULE,
     &dtw_conflicting_constraints::RULE,
+    &dtw_mismatched_constraint::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -49,6 +51,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         | "cdist_frechet"
         | "compute_mask" => {
             dtw_conflicting_constraints::check(checker, call);
+            dtw_mismatched_constraint::check(checker, call);
         }
         _ => {}
     }
