@@ -1,6 +1,7 @@
 pub mod deprecated_suggest_api;
 pub mod log_distribution_nonpositive_low;
 pub mod log_with_step;
+pub mod unseeded_sampler;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::token::TokenKind;
@@ -14,6 +15,7 @@ pub const RULES: &[&RuleMeta] = &[
     &deprecated_suggest_api::RULE,
     &log_distribution_nonpositive_low::RULE,
     &log_with_step::RULE,
+    &unseeded_sampler::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -40,10 +42,36 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             _ => {}
         }
     }
+
+    if let Some(member) = optuna_member(checker, &call.func)
+        && matches!(
+            member,
+            "TPESampler"
+                | "RandomSampler"
+                | "CmaEsSampler"
+                | "GPSampler"
+                | "QMCSampler"
+                | "NSGAIISampler"
+                | "NSGAIIISampler"
+        )
+    {
+        unseeded_sampler::check(checker, call, member);
+    }
 }
 
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
+
+pub(crate) fn optuna_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
+    if !checker.resolves_unambiguously_to_module(expr, "optuna") {
+        return None;
+    }
+    let qname = checker.semantic().resolve_qualified_name(expr)?;
+    let segments = qname.segments();
+    (segments.first() == Some(&"optuna"))
+        .then(|| segments.last().copied())
+        .flatten()
+}
 
 pub(crate) fn append_keyword_edit(
     checker: &Checker<'_>,
