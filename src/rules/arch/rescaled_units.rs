@@ -139,7 +139,26 @@ impl<'a> ScaledReads<'_, 'a> {
 }
 
 impl<'a> Visitor<'a> for ScaledReads<'_, 'a> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+            return;
+        }
+        ruff_python_ast::visitor::walk_stmt(self, stmt);
+    }
+
     fn visit_expr(&mut self, expr: &'a Expr) {
+        if expr.is_lambda_expr() {
+            return;
+        }
+        let is_load = match expr {
+            Expr::Subscript(s) => s.ctx.is_load(),
+            Expr::Attribute(a) => a.ctx.is_load(),
+            _ => true,
+        };
+        if !is_load {
+            walk_expr(self, expr);
+            return;
+        }
         let Some(divisor) = self.divisor(expr) else {
             walk_expr(self, expr);
             return;

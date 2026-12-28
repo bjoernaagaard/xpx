@@ -361,6 +361,9 @@ fn is_control_flow_boundary(stmt: &Stmt) -> bool {
 
 fn build_status_check_fix(checker: &Checker<'_>, stmt: &Stmt, prob_name: &str) -> Option<Fix> {
     let source = checker.source();
+    if checker.indexer().in_multi_statement_line(stmt, source) {
+        return None;
+    }
     let locator = checker.locator();
     let start_line = locator.line_index(stmt.start());
     let line_start = locator.line_start(start_line, source);

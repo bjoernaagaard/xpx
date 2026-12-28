@@ -168,7 +168,9 @@ fn check_size(checker: &mut Checker<'_>, keyword: &Keyword) {
         return;
     }
     let value = checker.slice(&keyword.value);
-    let advice = if is_percentage {
+    let is_two_digit_decimal =
+        is_percentage && value.len() == 2 && value.bytes().all(|byte| byte.is_ascii_digit());
+    let advice = if is_two_digit_decimal {
         format!("Write size=0.{value} for a {value}% interval.")
     } else {
         "Write 0.95 for a 95% interval.".to_string()
@@ -176,7 +178,7 @@ fn check_size(checker: &mut Checker<'_>, keyword: &Keyword) {
     let message = format!(
         "size is the coverage of the interval as a fraction between 0 and 1, and {value} is not. {SIZE_FACT} {advice}"
     );
-    let fix = is_percentage
+    let fix = is_two_digit_decimal
         .then(|| Fix::unsafe_edit(Edit::insertion("0.".to_string(), keyword.value.start())));
     checker.report_full(&RULE, RULE.severity, keyword.range(), message, fix);
 }

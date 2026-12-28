@@ -63,11 +63,14 @@ pub fn check<'a>(
 
 /// Returns `true` if an `arch_model` call builds a model that is not one of squared returns.
 fn has_no_analytic_forecast(model: &ExprCall) -> bool {
-    if has_keyword_unpacking(&model.arguments) {
+    if has_keyword_unpacking(&model.arguments)
+        || model.arguments.args.iter().any(Expr::is_starred_expr)
+    {
         return false;
     }
-    let vol = keyword_value(model, "vol");
+    let vol = model.arguments.find_argument_value("vol", 4);
+    let power = model.arguments.find_argument_value("power", 8);
     vol.is_some_and(|vol| is_option(vol, &["egarch", "aparch", "fiaparch"]))
-        || (keyword_value(model, "power").is_some_and(is_other_power)
+        || (power.is_some_and(is_other_power)
             && vol.is_none_or(|vol| is_option(vol, &["garch", "figarch"])))
 }

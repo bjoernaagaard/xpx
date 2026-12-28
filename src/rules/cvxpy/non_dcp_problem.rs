@@ -119,7 +119,7 @@ pub fn check_solve_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 fn is_default_dcp_solve(call: &ExprCall) -> bool {
     for kw in &call.arguments.keywords {
         let Some(arg) = &kw.arg else {
-            // `**kwargs` may specify `qcp=True` or `gp=True`.
+            // `**kwargs` may specify `qcp=True`, `gp=True`, or `method=...`.
             return false;
         };
         if matches!(arg.as_str(), "qcp" | "gp" | "dqcp" | "dgp") {
@@ -127,6 +127,8 @@ fn is_default_dcp_solve(call: &ExprCall) -> bool {
             if !is_false {
                 return false;
             }
+        } else if arg.as_str() == "method" && !kw.value.is_none_literal_expr() {
+            return false;
         }
     }
     true
@@ -420,10 +422,13 @@ fn analyze_call<'a>(checker: &Checker<'a>, call: &'a ExprCall, depth: u8) -> Dcp
             return DcpInfo::UNKNOWN;
         };
         let inner = analyze_expr(checker, arg, depth);
-        let curvature = match inner.curvature {
-            Curvature::Constant => Curvature::Constant,
-            Curvature::Affine => Curvature::Convex,
-            Curvature::Unknown => Curvature::Unknown,
+        let curvature = match (inner.curvature, inner.sign) {
+            (Curvature::Constant, _) => Curvature::Constant,
+            (Curvature::Affine, _)
+            | (Curvature::Convex, Sign::Nonneg)
+            | (Curvature::Concave, Sign::Nonpos) => Curvature::Convex,
+            (Curvature::Unknown, _) => Curvature::Unknown,
+            (Curvature::Convex | Curvature::Concave, Sign::Unknown) => Curvature::Unknown,
             _ => Curvature::NonDcp,
         };
         return DcpInfo {

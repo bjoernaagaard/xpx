@@ -20,15 +20,17 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 pub fn check<'a>(checker: &mut Checker<'a>, attribute: &'a ExprAttribute) {
-    if !matches!(
-        attribute.attr.as_str(),
-        "pvalues"
-            | "critical_values"
-            | "better_models"
-            | "superior_models"
-            | "included"
-            | "excluded"
-    ) || !checker.is_rule_enabled(&RULE)
+    if !attribute.ctx.is_load()
+        || !matches!(
+            attribute.attr.as_str(),
+            "pvalues"
+                | "critical_values"
+                | "better_models"
+                | "superior_models"
+                | "included"
+                | "excluded"
+        )
+        || !checker.is_rule_enabled(&RULE)
         || !is_instance_of(checker, &attribute.value, COMPARISONS)
     {
         return;

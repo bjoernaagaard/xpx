@@ -166,10 +166,9 @@ impl<'a> Visitor<'a> for TimeScopeScanner<'a, '_> {
             }
             Expr::Attribute(attr) => {
                 if matches!(attr.attr.as_str(), "Datetime" | "Date")
-                    && (matches!(attr.value.as_ref(), Expr::Name(n) if n.id.as_str() == "pl")
-                        || self
-                            .checker
-                            .resolves_unambiguously_to_module(&attr.value, "polars"))
+                    && self
+                        .checker
+                        .resolves_unambiguously_to_module(&attr.value, "polars")
                 {
                     self.has_time_evidence = true;
                 }
@@ -194,8 +193,21 @@ impl<'a> Visitor<'a> for TimeScopeScanner<'a, '_> {
 impl<'a> TimeScopeScanner<'a, '_> {
     fn inspect_call(&mut self, call: &'a ExprCall) {
         match call.func.as_ref() {
-            Expr::Name(name) if matches!(name.id.as_str(), "datetime_range" | "date_range") => {
-                self.has_time_evidence = true;
+            Expr::Name(_) => {
+                if self
+                    .checker
+                    .resolves_unambiguously_to_module(call.func.as_ref(), "polars")
+                    && let Some(qname) = self
+                        .checker
+                        .semantic()
+                        .resolve_qualified_name(call.func.as_ref())
+                    && matches!(
+                        qname.segments().last(),
+                        Some(&"datetime_range" | &"date_range")
+                    )
+                {
+                    self.has_time_evidence = true;
+                }
             }
             Expr::Attribute(attr) => {
                 let method = attr.attr.as_str();

@@ -156,20 +156,31 @@ fn arch_callable<'a>(checker: &Checker<'a>, func: &'a Expr) -> Option<&'a str> {
 }
 
 /// Returns `true` if `expr` is a call that satisfies `pred`, or a variable that the file assigns
-/// from such calls and binds in no other way.
+/// from such calls (directly or through simple aliases) and binds in no other way.
 pub(crate) fn traces_to_call<'a>(
     checker: &Checker<'a>,
     expr: &'a Expr,
     pred: &dyn Fn(&'a ExprCall) -> bool,
 ) -> bool {
+    traces_to_call_depth(checker, expr, pred, 0)
+}
+
+fn traces_to_call_depth<'a>(
+    checker: &Checker<'a>,
+    expr: &'a Expr,
+    pred: &dyn Fn(&'a ExprCall) -> bool,
+    depth: u8,
+) -> bool {
+    if depth >= 4 {
+        return false;
+    }
     match expr {
         Expr::Call(call) => pred(call),
         Expr::Name(name) => {
             !checker.has_non_assign_binding_in_module(name.id.as_str())
-                && checker.all_assignments_match(
-                    expr,
-                    |value| matches!(value, Expr::Call(call) if pred(call)),
-                )
+                && checker.all_assignments_match(expr, |value| {
+                    traces_to_call_depth(checker, value, pred, depth + 1)
+                })
         }
         _ => false,
     }

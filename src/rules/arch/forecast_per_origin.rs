@@ -52,7 +52,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
     {
         return;
     }
-    let Some(origin_loop) = find_origin_loop(checker, origin) else {
+    let Some(origin_loop) = find_origin_loop(checker, call, origin) else {
         return;
     };
     let message = format!(
@@ -63,15 +63,28 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
     checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
 }
 
-/// Find the enclosing loop over `range(...)` that binds `origin` and fits nothing.
-fn find_origin_loop<'a>(checker: &Checker<'a>, origin: &ExprName) -> Option<OriginLoop<'a>> {
+/// Find the enclosing loop over `range(...)` that binds `origin` in the same scope and fits nothing.
+fn find_origin_loop<'a>(
+    checker: &Checker<'a>,
+    call: &ExprCall,
+    origin: &ExprName,
+) -> Option<OriginLoop<'a>> {
     let semantic = checker.semantic();
     if !semantic.has_builtin_binding("range") {
         return None;
     }
-    let is_origin = |target: &Expr| matches!(target, Expr::Name(name) if name.id == origin.id);
+    let origin_binding_range = semantic
+        .resolve_name(origin)
+        .map(|bid| semantic.binding(bid).range());
+    let is_origin = |target: &Expr| {
+        matches!(target, Expr::Name(name) if name.id == origin.id
+            && origin_binding_range.is_none_or(|r| r == name.range()))
+    };
 
     for expr in semantic.current_expressions() {
+        if expr.is_lambda_expr() {
+            return None;
+        }
         let generators = match expr {
             Expr::ListComp(comp) => &comp.generators[..],
             Expr::SetComp(comp) => &comp.generators[..],
@@ -91,16 +104,29 @@ fn find_origin_loop<'a>(checker: &Checker<'a>, origin: &ExprName) -> Option<Orig
             });
         }
     }
-    semantic.current_statements().find_map(|stmt| {
+    for stmt in semantic.current_statements() {
+        if matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+            break;
+        }
         let Stmt::For(for_stmt) = stmt else {
-            return None;
+            continue;
         };
-        let range_call = as_range_call(&for_stmt.iter)?;
-        (is_origin(&for_stmt.target) && !any_over_stmt(stmt, is_fit_call)).then_some(OriginLoop {
-            anchor: stmt,
-            range_call,
-        })
-    })
+        let in_body = for_stmt
+            .body
+            .iter()
+            .any(|s| s.range().contains_range(call.range()));
+        if !in_body {
+            continue;
+        }
+        if is_origin(&for_stmt.target) {
+            let range_call = as_range_call(&for_stmt.iter)?;
+            return (!any_over_stmt(stmt, is_fit_call)).then_some(OriginLoop {
+                anchor: stmt,
+                range_call,
+            });
+        }
+    }
+    None
 }
 
 fn as_range_call(expr: &Expr) -> Option<&ExprCall> {
@@ -115,6 +141,13 @@ fn as_range_call(expr: &Expr) -> Option<&ExprCall> {
 fn is_fit_call(expr: &Expr) -> bool {
     matches!(expr, Expr::Call(call)
         if matches!(call.func.as_ref(), Expr::Attribute(func) if matches!(func.attr.as_str(), "fit" | "fix")))
+}
+
+fn has_impure_call(expr: &Expr) -> bool {
+    any_over_expr(expr, |e| {
+        matches!(e, Expr::Call(call)
+            if !matches!(call.func.as_ref(), Expr::Name(name) if name.id.as_str() == "len"))
+    })
 }
 
 /// Move one forecast before the loop, and read the row of each origin from it.
@@ -136,6 +169,15 @@ fn hoist_fix<'a>(
         _ => return None,
     };
     if !range_arguments.keywords.is_empty()
+        || first.is_some_and(has_impure_call)
+        || call
+            .arguments
+            .find_keyword("reindex")
+            .is_some_and(|kw| !matches!(&kw.value, Expr::BooleanLiteral(lit) if !lit.value))
+        || checker
+            .semantic()
+            .current_expressions()
+            .any(Expr::is_generator_expr)
         || !can_hoist(checker, call, origin, first, origin_loop.anchor)
     {
         return None;
@@ -155,10 +197,18 @@ fn hoist_fix<'a>(
         Some(_) => format!("{} - ({first_source})", origin.id),
     };
     let start = &call.arguments.find_keyword("start")?.value;
-    let hoisted = format!(
-        "{FORECASTS} = {}{first_source}{}{}{}",
+    let hoisted_expr = format!(
+        "{}{first_source}{}",
         &source[TextRange::new(call.start(), start.start())],
         &source[TextRange::new(start.end(), call.end())],
+    );
+    let rhs = if hoisted_expr.contains(['\n', '\r']) {
+        format!("({hoisted_expr})")
+    } else {
+        hoisted_expr
+    };
+    let hoisted = format!(
+        "{FORECASTS} = {rhs}{}{}",
         checker.stylist().line_ending().as_str(),
         own_line_indentation(checker, origin_loop.anchor)?,
     );

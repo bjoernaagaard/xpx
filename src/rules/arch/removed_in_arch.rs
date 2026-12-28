@@ -50,10 +50,14 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         },
         Stmt::Assign(assign) => {
             for target in &assign.targets {
-                check_read_only(checker, stmt, target);
+                if check_read_only(checker, stmt, target) {
+                    break;
+                }
             }
         }
-        Stmt::AnnAssign(assign) => check_read_only(checker, stmt, &assign.target),
+        Stmt::AnnAssign(assign) if assign.value.is_some() => {
+            check_read_only(checker, stmt, &assign.target);
+        }
         _ => {}
     }
 }
@@ -142,6 +146,7 @@ fn check_utility_import(checker: &mut Checker<'_>, stmt: &Stmt, import: &StmtImp
         .in_range(stmt.range())
         .iter()
         .any(|token| token.kind() == TokenKind::Comment)
+        || has_overlapping_bound_names(&kept, &moved)
     {
         None
     } else {
@@ -155,8 +160,8 @@ fn check_utility_import(checker: &mut Checker<'_>, stmt: &Stmt, import: &StmtImp
         Some(Edit::range_replacement(
             format!(
                 "from arch.utility import {}{separator}from arch.utility.cov import {}",
-                join_aliases(checker, &kept),
-                join_aliases(checker, &moved),
+                join_aliases(&kept),
+                join_aliases(&moved),
             ),
             stmt.range(),
         ))
@@ -170,28 +175,49 @@ fn check_utility_import(checker: &mut Checker<'_>, stmt: &Stmt, import: &StmtImp
     );
 }
 
-fn join_aliases(checker: &Checker<'_>, aliases: &[&Alias]) -> String {
-    let names: Vec<&str> = aliases.iter().map(|alias| checker.slice(*alias)).collect();
+fn bound_alias_name(alias: &Alias) -> &str {
+    alias
+        .asname
+        .as_ref()
+        .map_or(alias.name.as_str(), |asname| asname.as_str())
+}
+
+fn has_overlapping_bound_names(kept: &[&Alias], moved: &[&Alias]) -> bool {
+    kept.iter().any(|k| {
+        let k_name = bound_alias_name(k);
+        moved.iter().any(|m| bound_alias_name(m) == k_name)
+    })
+}
+
+fn join_aliases(aliases: &[&Alias]) -> String {
+    let names: Vec<String> = aliases
+        .iter()
+        .map(|alias| match &alias.asname {
+            Some(asname) => format!("{} as {}", alias.name, asname),
+            None => alias.name.to_string(),
+        })
+        .collect();
     names.join(", ")
 }
 
-fn check_read_only<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt, target: &'a Expr) {
+fn check_read_only<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt, target: &'a Expr) -> bool {
     let Expr::Attribute(attribute) = target else {
-        return;
+        return false;
     };
     let classes = match attribute.attr.as_str() {
         "block_size" => BLOCK_BOOTSTRAPS,
         "bootstrap" => COMPARISONS,
-        _ => return,
+        _ => return false,
     };
     if !is_bound_instance(checker, &attribute.value, classes) || is_compat_code(checker) {
-        return;
+        return false;
     }
     let message = format!(
         "{} of this object is read only since arch 9.0, and the assignment raises AttributeError. Create a new object with the value you want.",
         attribute.attr,
     );
     checker.report(&RULE, stmt.range(), message);
+    true
 }
 
 /// Returns `true` for a variable that the file assigns from `classes` and nothing else.
@@ -266,7 +292,7 @@ fn check_distribution_positional(checker: &mut Checker<'_>, call: &ExprCall) {
     );
     // An argument in parentheses keeps them: `Normal((rs))` becomes `Normal(seed=(rs))`.
     let after_paren = call.arguments.start() + TextSize::from(1);
-    let fix = (!first.is_generator_expr())
+    let fix = (!first.is_generator_expr() && !first.is_named_expr())
         .then(|| Fix::unsafe_edit(Edit::insertion("seed=".to_string(), after_paren)));
     checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
 }
@@ -298,14 +324,21 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str, r
             if is_compat_code(checker) {
                 return;
             }
-            // `plot_type` is in every release since 4.19 at least, so the fix is safe on a result.
-            let fix = rename_keyword(call, keyword, "plot_type").map(|edit| {
-                if is_arch_result(checker, receiver) {
-                    Fix::safe_edit(edit)
-                } else {
-                    Fix::unsafe_edit(edit)
-                }
-            });
+            // `plot_type` is in every release since 4.19 at least, so the fix is safe on a result
+            // when neither `**kwargs` nor positional arguments can already supply `plot_type`.
+            let can_safely_rename = !call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
+                && !call.arguments.args.iter().any(Expr::is_starred_expr)
+                && call.arguments.args.len() < 7;
+            let fix = can_safely_rename
+                .then(|| rename_keyword(call, keyword, "plot_type"))
+                .flatten()
+                .map(|edit| {
+                    if is_arch_result(checker, receiver) {
+                        Fix::safe_edit(edit)
+                    } else {
+                        Fix::unsafe_edit(edit)
+                    }
+                });
             report_keyword_name(checker, keyword, PLOT_TYPE_MESSAGE, fix);
         }
         "seed" | "get_state" | "set_state" => {
@@ -361,7 +394,13 @@ fn state_property(
         let message = format!(
             "arch 8.0 removed get_state from the bootstraps, and this call raises AttributeError. Write {object}.state, which holds the state of the bootstrap's generator."
         );
-        let edit = Edit::range_replacement(format!("{object}.state"), call.range());
+        let tail = &checker.source()[call.end().to_usize()..];
+        let pad = if tail.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+            " "
+        } else {
+            ""
+        };
+        let edit = Edit::range_replacement(format!("{object}.state{pad}"), call.range());
         return Some((message, edit));
     }
     let [state] = &*call.arguments.args else {
@@ -388,7 +427,7 @@ fn state_property(
         checker.tokens(),
         checker.source(),
     );
-    let edit = Edit::range_replacement(format!("{object}.state = {value}"), call.range());
+    let edit = Edit::range_replacement(format!("{object}.state = {value}"), statement.range());
     Some((message, edit))
 }
 

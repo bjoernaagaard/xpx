@@ -271,8 +271,19 @@ fn build_reorder_fix(
         return None;
     }
 
+    let fit_end_line = locator.line_index(fit_stmt.end());
+    let fit_line_end = locator.line_end(fit_end_line, source);
     let split_end_line = locator.line_index(split_stmt.end());
     let split_line_end = locator.line_end(split_end_line, source);
+    if fit_line_end > split_line_start
+        || checker
+            .tokens()
+            .in_range(TextRange::new(fit_line_end, split_line_start))
+            .iter()
+            .any(|t| t.kind() == ruff_python_ast::token::TokenKind::Comment)
+    {
+        return None;
+    }
     let split_text = &source[split_line_start.to_usize()..split_stmt.end().to_usize()];
 
     if input_arg_range.start() < fit_stmt.start() || input_arg_range.end() > fit_stmt.end() {
@@ -280,8 +291,10 @@ fn build_reorder_fix(
     }
     let before_arg = &source[fit_line_start.to_usize()..input_arg_range.start().to_usize()];
     let after_arg = &source[input_arg_range.end().to_usize()..fit_stmt.end().to_usize()];
+    let fit_trailing = &source[fit_stmt.end().to_usize()..fit_line_end.to_usize()];
     let split_trailing = &source[split_stmt.end().to_usize()..split_line_end.to_usize()];
-    let replacement = format!("{split_text}\n{before_arg}{train_name}{after_arg}{split_trailing}");
+    let replacement =
+        format!("{split_text}{split_trailing}\n{before_arg}{train_name}{after_arg}{fit_trailing}");
 
     Some(Fix::unsafe_edit(Edit::range_replacement(
         replacement,

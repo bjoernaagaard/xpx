@@ -55,7 +55,7 @@ fn check_node_function<'a>(checker: &mut Checker<'a>, func: &'a StmtFunctionDef)
     if func
         .decorator_list
         .iter()
-        .any(|d| is_excluded_decorator(&d.expression))
+        .any(|d| is_excluded_decorator(checker, &d.expression))
     {
         return;
     }
@@ -88,11 +88,19 @@ fn check_node_function<'a>(checker: &mut Checker<'a>, func: &'a StmtFunctionDef)
     finder.visit_body(&func.body);
 }
 
-fn is_excluded_decorator(expr: &Expr) -> bool {
+fn is_excluded_decorator(checker: &Checker<'_>, expr: &Expr) -> bool {
     let mut cur = match expr {
         Expr::Call(call) => call.func.as_ref(),
         other => other,
     };
+    if let Some(qname) = checker.semantic().resolve_qualified_name(cur)
+        && qname
+            .segments()
+            .last()
+            .is_some_and(|seg| EXCLUDED_DECORATORS.contains(seg))
+    {
+        return true;
+    }
     loop {
         match cur {
             Expr::Attribute(attr) => {
@@ -327,6 +335,14 @@ impl<'a> MutationFinder<'a, '_> {
         };
         let param = base.id.as_str();
         if !self.active_params.contains(param) {
+            return;
+        }
+        if let Some(bid) = self.checker.semantic().resolve_name(base)
+            && !matches!(
+                self.checker.semantic().binding(bid).kind,
+                ruff_python_semantic::BindingKind::Argument
+            )
+        {
             return;
         }
         let msg = format!(
