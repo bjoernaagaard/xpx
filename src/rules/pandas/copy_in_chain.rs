@@ -1,4 +1,4 @@
-use ruff_python_ast::helpers::is_const_true;
+use ruff_python_ast::helpers::is_const_false;
 use ruff_python_ast::{Arguments, Expr, ExprCall};
 use ruff_text_size::{Ranged, TextRange};
 
@@ -77,7 +77,7 @@ fn copy_before<'a>(
 ) -> Option<(String, TextRange)> {
     let (copy, copy_arguments) = method_call(receiver)?;
     (copy.attr.as_str() == "copy"
-        && (copy_arguments.is_empty() || method != "drop")
+        && (copy_arguments.is_empty() || (method != "drop" && has_depth_only(copy_arguments)))
         && returns_new_frame(method, arguments))
     .then(|| {
         (
@@ -89,12 +89,21 @@ fn copy_before<'a>(
     })
 }
 
+/// Returns `true` for `copy(deep=...)` and `copy(True)`. `np.copy(values)` gets the array itself.
+fn has_depth_only(arguments: &Arguments) -> bool {
+    match (arguments.args.as_ref(), arguments.keywords.as_ref()) {
+        ([depth], []) => depth.is_boolean_literal_expr(),
+        ([], [keyword]) => keyword.arg.as_deref() == Some("deep"),
+        _ => false,
+    }
+}
+
 /// A call with `inplace=True` changes its own frame, so the copy before it protects the original.
 fn returns_new_frame(method: &str, arguments: &Arguments) -> bool {
-    let is_inplace = arguments
+    let may_be_inplace = arguments
         .find_keyword("inplace")
-        .is_some_and(|inplace| is_const_true(&inplace.value));
-    !is_inplace
+        .is_some_and(|inplace| !is_const_false(&inplace.value));
+    !may_be_inplace
         && match method {
             "rename" | "assign" | "reset_index" | "set_index" | "astype" | "fillna" => true,
             // Dropping rows by label is slow enough that the copy hardly counts.

@@ -981,6 +981,10 @@ fn copy_in_chain() {
         "df.rename(columns=names).copy(deep=False)",
         "df.copy().rename(columns=names, inplace=True)",
         "np.concat([a, b]).copy()",
+        // A function named copy, whose argument the fix would drop.
+        "np.copy(data).astype(float)",
+        "import copy\ncopy.copy(df).rename(columns=names)",
+        "df.copy().fillna(0, inplace=flag)",
     ] {
         assert_clean(rule, line);
     }
