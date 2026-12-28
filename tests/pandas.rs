@@ -2364,3 +2364,61 @@ fn frame_growth_in_loop() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn frame_rebuilt_from_columns() {
+    let rule = "frame-rebuilt-from-columns";
+    for (before, after) in [
+        (
+            r#"lots = pd.DataFrame(
+    {
+        "lot": raw["Auction Lot ID"],
+        "side": raw["Buy Sell"].str.lower(),
+        "cleared_mw": raw["Cleared Volume"],
+    }
+)"#,
+            r#"NAMES = {"Auction Lot ID": "lot", "Buy Sell": "side", "Cleared Volume": "cleared_mw"}
+
+lots = raw.rename(columns=NAMES)[list(NAMES.values())]
+lots = lots.assign(side=lots["side"].str.lower())"#,
+        ),
+        (
+            "def f(df):\n    return pd.DataFrame({\"a\": df[\"x\"], \"b\": df[\"y\"], \"c\": df[\"z\"]})",
+            "def f(df):\n    names = {\"x\": \"a\", \"y\": \"b\", \"z\": \"c\"}\n    return df.rename(columns=names)[list(names.values())]",
+        ),
+        (
+            "def f(df):\n    df = pd.DataFrame({\"a\": df[\"x\"] / df[\"x\"].max(), \"b\": df[\"y\"], \"c\": df[\"z\"] + 1})",
+            "def f(df):\n    names = {\"x\": \"a\", \"y\": \"b\", \"z\": \"c\"}\n    df = df.rename(columns=names)[list(names.values())]\n    df = df.assign(a=df[\"a\"] / df[\"a\"].max(), c=df[\"c\"] + 1)",
+        ),
+    ] {
+        assert_fix(rule, before, after, "one at a time. Use ");
+    }
+    for line in [
+        r#"x = pd.DataFrame({"a": r["x"], "b": r["y"], "c": r["z"], "day": 1})"#,
+        r#"x = pd.DataFrame({"a": r["x"], "b": r["x"], "c": r["z"]})"#,
+        r#"x = pd.DataFrame({"a": r["x"] + r["y"], "b": r["y"], "c": r["z"]})"#,
+        r#"x = pd.DataFrame({"a": r["x"] + len(r), "b": r["y"], "c": r["z"]})"#,
+        r#"x = pd.DataFrame({"a": r["x"], "b": r["y"], "c": r["z"]}, index=index)"#,
+        r#"x = pd.DataFrame({"a b": r["x"] + 1, "b": r["y"], "c": r["z"]})"#,
+        r#"x = pd.DataFrame({"a": r["x"] + x, "b": r["y"], "c": r["z"]})"#,
+        r#"x = pd.DataFrame({"a": r[key], "b": r["y"], "c": r["z"]})"#,
+        r#"print(pd.DataFrame({"a": r["x"], "b": r["y"], "c": r["z"]}))"#,
+        "NAMES = 1\nx = pd.DataFrame({\"a\": r[\"x\"], \"b\": r[\"y\"], \"c\": r[\"z\"]})",
+        "x = pd.DataFrame({\n    \"a\": r[\"x\"],  # first\n    \"b\": r[\"y\"],\n    \"c\": r[\"z\"],\n})",
+        "def f(r):\n    return pd.DataFrame({\"a\": r[\"x\"] + 1, \"b\": r[\"y\"], \"c\": r[\"z\"]})",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"pd.DataFrame({"a": df["x"], "b": df["y"], "day": 1})"#,
+        r#"pd.DataFrame({"a": df["x"], "b": df["y"], "c": other["z"]})"#,
+        r#"pd.DataFrame({"a": df["x"] + df["y"] + df["z"], "b": 1, "c": 2})"#,
+        r#"pd.DataFrame({"a": point[0], "b": point[1], "c": point[2]})"#,
+        r#"pd.DataFrame({"a": m[:, 0], "b": m[:, 1], "c": m[:, 2]})"#,
+        r#"pd.DataFrame({**x, "a": df["x"], "b": df["y"]})"#,
+        r#"dict({"a": df["x"], "b": df["y"], "c": df["z"]})"#,
+        "data = {}\npd.DataFrame({\"a\": data[\"x\"], \"b\": data[\"y\"], \"c\": data[\"z\"]})",
+    ] {
+        assert_clean(rule, line);
+    }
+}

@@ -1,13 +1,11 @@
 use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Expr, ExprCall};
-use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
-use ruff_text_size::{TextRange, TextSize};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{Rewrite, method_without_arguments, receiver_source, report_rewrite};
+use super::{Rewrite, is_identifier, method_without_arguments, receiver_source, report_rewrite};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/aggregate-then-merge-back",
@@ -203,16 +201,4 @@ fn is_label_or_labels(expr: &Expr) -> bool {
         Expr::List(list) => list.elts.iter().all(Expr::is_string_literal_expr),
         _ => false,
     }
-}
-
-/// Returns `true` if `name` can be a keyword argument.
-fn is_identifier(name: &str) -> bool {
-    let Ok(length) = TextSize::try_from(name.len()) else {
-        return false;
-    };
-    let range = TextRange::up_to(length);
-    SimpleTokenizer::new(name, range)
-        .next()
-        .is_some_and(|token| token.kind == SimpleTokenKind::Name && token.range == range)
-        && !matches!(name, "True" | "False" | "None")
 }

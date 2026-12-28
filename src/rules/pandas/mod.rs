@@ -42,6 +42,7 @@ pub mod epoch_from_int_cast;
 pub mod filter_before_frame;
 pub mod filter_items;
 pub mod frame_growth_in_loop;
+pub mod frame_rebuilt_from_columns;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
@@ -57,7 +58,8 @@ use ruff_python_ast::{
 };
 use ruff_python_semantic::analyze::typing;
 use ruff_python_semantic::{Binding, BindingKind, NodeId, ResolvedReferenceId};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::checker::Checker;
 use crate::edits::ensure_import;
@@ -108,6 +110,7 @@ pub const RULES: &[&RuleMeta] = &[
     &filter_before_frame::RULE,
     &filter_items::RULE,
     &frame_growth_in_loop::RULE,
+    &frame_rebuilt_from_columns::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -185,6 +188,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     deprecated_in_pandas_3::check(checker, call);
     filter_before_frame::check(checker, call);
+    frame_rebuilt_from_columns::check(checker, call);
     if is_pandas_function(checker, &call.func, "concat") {
         chunked_csv_concat::check(checker, call);
         concat_columns_unchecked::check(checker, call);
@@ -477,6 +481,18 @@ pub fn has_name_word(expr: &Expr, words: &[&str]) -> bool {
             .map_or(word, |digit| &word[..digit]);
         words.iter().any(|wanted| wanted.eq_ignore_ascii_case(word))
     })
+}
+
+/// Returns `true` if `name` can be a keyword argument.
+pub fn is_identifier(name: &str) -> bool {
+    let Ok(length) = TextSize::try_from(name.len()) else {
+        return false;
+    };
+    let range = TextRange::up_to(length);
+    SimpleTokenizer::new(name, range)
+        .next()
+        .is_some_and(|token| token.kind == SimpleTokenKind::Name && token.range == range)
+        && !matches!(name, "True" | "False" | "None")
 }
 
 /// Returns `true` for a subscript with a text label, such as `df["a"]`.
