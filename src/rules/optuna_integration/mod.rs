@@ -1,14 +1,19 @@
 pub mod deprecated_integration_classes;
+pub mod lightgbm_tuner_cv_regression_stratified;
 pub mod lightgbm_tuner_deprecated_feature_args;
 pub mod lightgbm_tuner_missing_valid_sets;
 
+use ruff_diagnostics::Edit;
+use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
     &deprecated_integration_classes::RULE,
+    &lightgbm_tuner_cv_regression_stratified::RULE,
     &lightgbm_tuner_deprecated_feature_args::RULE,
     &lightgbm_tuner_missing_valid_sets::RULE,
 ];
@@ -33,6 +38,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 lightgbm_tuner_missing_valid_sets::check(checker, call);
             }
             "LightGBMTunerCV" => {
+                lightgbm_tuner_cv_regression_stratified::check(checker, call);
                 lightgbm_tuner_deprecated_feature_args::check(checker, call);
             }
             _ => {}
@@ -63,4 +69,43 @@ pub(crate) fn integration_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> O
 
 pub(crate) fn has_keyword_unpacking(args: &Arguments) -> bool {
     args.keywords.iter().any(|kw| kw.arg.is_none())
+}
+
+pub(crate) fn append_keyword(
+    checker: &Checker<'_>,
+    arguments: &Arguments,
+    keyword: &str,
+) -> Option<Edit> {
+    if matches!(&*arguments.args, [Expr::Generator(generator)] if !generator.parenthesized) {
+        return None;
+    }
+    let range = arguments.range();
+    let last = checker
+        .tokens()
+        .in_range(TextRange::new(range.start(), range.end()))
+        .iter()
+        .rev()
+        .filter(|token| !token.kind().is_trivia())
+        .nth(1)?;
+    let separator = match last.kind() {
+        _ if arguments.is_empty() => "",
+        TokenKind::Comma => " ",
+        _ => ", ",
+    };
+    Some(Edit::insertion(format!("{separator}{keyword}"), last.end()))
+}
+
+pub(crate) fn set_keyword(
+    checker: &Checker<'_>,
+    arguments: &Arguments,
+    name: &str,
+    value: &str,
+) -> Option<Edit> {
+    match arguments.find_keyword(name) {
+        Some(keyword) => Some(Edit::range_replacement(
+            value.to_string(),
+            keyword.value.range(),
+        )),
+        None => append_keyword(checker, arguments, &format!("{name}={value}")),
+    }
 }

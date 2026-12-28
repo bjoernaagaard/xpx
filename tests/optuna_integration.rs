@@ -82,3 +82,30 @@ def tune(params, dtrain, dval):
     assert!(fixed.contains("b = LightGBMTunerCV(params, dtrain)"));
     assert!(check("lightgbm-tuner-deprecated-feature-args", &fixed).is_empty());
 }
+
+#[test]
+fn lightgbm_tuner_cv_regression_stratified_sets_stratified_false() {
+    let source = r#"from optuna_integration import LightGBMTunerCV
+
+def tune(dtrain, folds, kwargs):
+    a = LightGBMTunerCV({"objective": "regression", "metric": "rmse"}, dtrain, nfold=5)
+    b = LightGBMTunerCV(params={"objective": "huber"}, train_set=dtrain, stratified=True)
+    ok1 = LightGBMTunerCV({"objective": "regression"}, dtrain, stratified=False)
+    ok2 = LightGBMTunerCV({"objective": "rmse"}, dtrain, folds=folds)
+    ok3 = LightGBMTunerCV({"objective": "binary"}, dtrain, nfold=5)
+    ok4 = LightGBMTunerCV({"objective": "l2"}, dtrain, **kwargs)
+    return a, b, ok1, ok2, ok3, ok4
+"#;
+    let diags = check("lightgbm-tuner-cv-regression-stratified", source);
+    assert_eq!(diags.len(), 2);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 2);
+    assert!(fixed.contains(
+        r#"a = LightGBMTunerCV({"objective": "regression", "metric": "rmse"}, dtrain, nfold=5, stratified=False)"#
+    ));
+    assert!(fixed.contains(
+        r#"b = LightGBMTunerCV(params={"objective": "huber"}, train_set=dtrain, stratified=False)"#
+    ));
+    assert!(check("lightgbm-tuner-cv-regression-stratified", &fixed).is_empty());
+}
