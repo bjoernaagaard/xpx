@@ -1,14 +1,18 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
+use std::marker::PhantomData;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context, Result, bail};
+use clap::ValueEnum;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ruff_python_ast::PythonVersion;
 use serde::Deserialize;
+use serde::de::{self, MapAccess, Visitor, value::MapAccessDeserializer};
 
 use crate::diagnostic::OutputFormat;
 use crate::registry::{RuleMeta, RuleSet, Severity, is_known_selector};
@@ -44,8 +48,7 @@ pub const DEFAULT_EXCLUDES: &[&str] = &[
 ];
 
 /// Minimum post-fix diagnostic severity that causes `xpx check` to exit with code `1`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum FailOn {
     Error,
     Warning,
@@ -98,107 +101,48 @@ enum ExcludeScope {
     BasenameOnly,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(try_from = "String", bound = "")]
+struct Named<T: ValueEnum>(T);
+
+impl<T: ValueEnum> TryFrom<String> for Named<T> {
+    type Error = String;
+
+    fn try_from(raw: String) -> std::result::Result<Self, Self::Error> {
+        T::from_str(&raw, false).map(Self)
+    }
+}
+
+struct TableOnlyVisitor<T>(PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for TableOnlyVisitor<T> {
+    type Value = T;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a TOML table")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<Self::Value, A::Error> {
+        T::deserialize(MapAccessDeserializer::new(map))
+    }
+}
+
 fn deserialize_table_only<'de, T, D>(deserializer: D) -> std::result::Result<T, D::Error>
 where
-    T: serde::de::DeserializeOwned,
-    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+    D: de::Deserializer<'de>,
 {
-    let value = toml::Value::deserialize(deserializer)?;
-    if !value.is_table() {
-        return Err(serde::de::Error::custom("expected a TOML table"));
-    }
-    T::deserialize(value).map_err(serde::de::Error::custom)
+    deserializer.deserialize_map(TableOnlyVisitor(PhantomData))
 }
 
-fn parse_fail_on_str(s: &str) -> std::result::Result<FailOn, String> {
-    match s {
-        "error" => Ok(FailOn::Error),
-        "warning" => Ok(FailOn::Warning),
-        "info" => Ok(FailOn::Info),
-        "hint" => Ok(FailOn::Hint),
-        "never" => Ok(FailOn::Never),
-        other => Err(format!(
-            "unknown `fail-on` value `{other}`, expected one of `error`, `warning`, `info`, `hint`, `never`"
-        )),
-    }
-}
-
-fn parse_severity_str(s: &str) -> std::result::Result<Severity, String> {
-    match s {
-        "error" => Ok(Severity::Error),
-        "warning" => Ok(Severity::Warning),
-        "info" => Ok(Severity::Info),
-        "hint" => Ok(Severity::Hint),
-        other => Err(format!(
-            "unknown severity `{other}`, expected one of `error`, `warning`, `info`, `hint`"
-        )),
-    }
-}
-
-fn parse_format_str(s: &str) -> std::result::Result<OutputFormat, String> {
-    match s {
-        "pretty" => Ok(OutputFormat::Pretty),
-        "concise" | "compact" => Ok(OutputFormat::Concise),
-        "json" => Ok(OutputFormat::Json),
-        other => Err(format!(
-            "unknown `format` value `{other}`, expected one of `pretty`, `concise`, `compact`, `json`"
-        )),
-    }
-}
-
-fn deserialize_opt_fail_on<'de, D>(deserializer: D) -> std::result::Result<Option<FailOn>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let Some(raw) = Option::<String>::deserialize(deserializer)? else {
-        return Ok(None);
-    };
-    parse_fail_on_str(&raw)
-        .map(Some)
-        .map_err(serde::de::Error::custom)
-}
-
-fn deserialize_opt_severity<'de, D>(
+fn deserialize_opt_table_only<'de, T, D>(
     deserializer: D,
-) -> std::result::Result<Option<Severity>, D::Error>
+) -> std::result::Result<Option<T>, D::Error>
 where
-    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+    D: de::Deserializer<'de>,
 {
-    let Some(raw) = Option::<String>::deserialize(deserializer)? else {
-        return Ok(None);
-    };
-    parse_severity_str(&raw)
-        .map(Some)
-        .map_err(serde::de::Error::custom)
-}
-
-fn deserialize_opt_format<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<OutputFormat>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let Some(raw) = Option::<String>::deserialize(deserializer)? else {
-        return Ok(None);
-    };
-    parse_format_str(&raw)
-        .map(Some)
-        .map_err(serde::de::Error::custom)
-}
-
-fn deserialize_rules_map<'de, D>(
-    deserializer: D,
-) -> std::result::Result<BTreeMap<String, Severity>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let raw = BTreeMap::<String, String>::deserialize(deserializer)?;
-    let mut out = BTreeMap::new();
-    for (selector, sev_str) in raw {
-        let sev = parse_severity_str(&sev_str).map_err(serde::de::Error::custom)?;
-        out.insert(selector, sev);
-    }
-    Ok(out)
+    deserialize_table_only(deserializer).map(Some)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -219,15 +163,11 @@ struct RawConfig {
     select: Option<Vec<String>>,
     ignore: Option<Vec<String>>,
     per_file_ignores: BTreeMap<String, Vec<String>>,
-    #[serde(deserialize_with = "deserialize_rules_map")]
-    rules: BTreeMap<String, Severity>,
-    #[serde(deserialize_with = "deserialize_opt_fail_on")]
-    fail_on: Option<FailOn>,
-    #[serde(deserialize_with = "deserialize_opt_severity")]
-    min_severity: Option<Severity>,
+    rules: BTreeMap<String, Named<Severity>>,
+    fail_on: Option<Named<FailOn>>,
+    min_severity: Option<Named<Severity>>,
     unsafe_fixes: Option<bool>,
-    #[serde(deserialize_with = "deserialize_opt_format")]
-    format: Option<OutputFormat>,
+    format: Option<Named<OutputFormat>>,
     exclude: Option<Vec<String>>,
     extend_exclude: Vec<String>,
     python_version: Option<String>,
@@ -238,32 +178,14 @@ struct RawConfig {
 
 #[derive(Debug, Deserialize)]
 struct PyProject {
+    #[serde(default, deserialize_with = "deserialize_opt_table_only")]
     tool: Option<PyProjectTool>,
 }
 
 #[derive(Debug, Deserialize)]
 struct PyProjectTool {
-    #[serde(default, deserialize_with = "deserialize_opt_raw_config")]
+    #[serde(default, deserialize_with = "deserialize_opt_table_only")]
     xpx: Option<RawConfig>,
-}
-
-fn deserialize_opt_raw_config<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<RawConfig>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let Some(value) = Option::<toml::Value>::deserialize(deserializer)? else {
-        return Ok(None);
-    };
-    if !value.is_table() {
-        return Err(serde::de::Error::custom(
-            "expected `[tool.xpx]` to be a TOML table",
-        ));
-    }
-    RawConfig::deserialize(value)
-        .map(Some)
-        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone)]
@@ -277,6 +199,7 @@ struct CompiledPerFileIgnore {
 struct CompiledExcludeEntry {
     matcher: GlobSet,
     match_full_prefix: bool,
+    dir_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -514,17 +437,20 @@ impl Config {
             &references.citation_paths,
         );
 
+        let rules: BTreeMap<String, Severity> =
+            raw.rules.into_iter().map(|(k, v)| (k, v.0)).collect();
+
         Ok(Self {
             project_root,
             source_file,
             select: raw.select,
             ignore: raw.ignore,
             per_file_ignores: raw.per_file_ignores,
-            rules: raw.rules,
-            fail_on: raw.fail_on,
-            min_severity: raw.min_severity,
+            rules,
+            fail_on: raw.fail_on.map(|v| v.0),
+            min_severity: raw.min_severity.map(|v| v.0),
             unsafe_fixes: raw.unsafe_fixes,
-            format: raw.format,
+            format: raw.format.map(|v| v.0),
             exclude: raw.exclude,
             extend_exclude: raw.extend_exclude,
             python_version,
@@ -680,7 +606,12 @@ impl Config {
 
         let candidate_lexical = resolve_candidate_lexical(&self.project_root, path);
         for entry in &self.compiled.citation_paths {
-            if lexical_starts_with(&candidate_lexical, &entry.lexical) {
+            if lexical_starts_with(&candidate_lexical, &entry.lexical)
+                || entry
+                    .canonical
+                    .as_ref()
+                    .is_some_and(|canon| lexical_starts_with(&candidate_lexical, canon))
+            {
                 return true;
             }
         }
@@ -699,6 +630,12 @@ impl Config {
     /// Returns `true` if `path` (visited under `walk_root`) matches `exclude` or `extend-exclude`.
     #[must_use]
     pub fn is_excluded(&self, path: &Path, walk_root: &Path) -> bool {
+        self.is_excluded_entry(path, walk_root, path.is_dir())
+    }
+
+    /// Returns `true` if a walk entry at `path` (with known `is_dir`) matches `exclude` or `extend-exclude`.
+    #[must_use]
+    pub fn is_excluded_entry(&self, path: &Path, walk_root: &Path, is_dir: bool) -> bool {
         if self.compiled.excludes.is_empty() {
             return false;
         }
@@ -710,7 +647,13 @@ impl Config {
         ) else {
             return false;
         };
-        matches_exclude_entries(&self.compiled.excludes, &rel, skip_components, scope)
+        matches_exclude_entries(
+            &self.compiled.excludes,
+            &rel,
+            skip_components,
+            scope,
+            is_dir,
+        )
     }
 }
 
@@ -746,7 +689,7 @@ fn validate_raw_config(raw: &RawConfig, label: &str) -> Result<()> {
             bail!("invalid {label}: unknown rule or pack selector `{selector}` in `rules`");
         }
     }
-    if let (Some(fail_on), Some(min_severity)) = (raw.fail_on, raw.min_severity)
+    if let (Some(Named(fail_on)), Some(Named(min_severity))) = (raw.fail_on, raw.min_severity)
         && let Some(threshold) = fail_on.threshold()
         && !threshold.meets(min_severity)
     {
@@ -944,9 +887,11 @@ fn compile_exclude_pattern(
     field: &str,
     label: &str,
 ) -> Result<CompiledExcludeEntry> {
+    let had_trailing_slash = pattern.ends_with('/') || (cfg!(windows) && pattern.ends_with('\\'));
     let (normalized, anchored) = normalize_glob_pattern(pattern, field, label, false)?;
     let match_full_prefix = anchored || normalized.contains('/');
-    let directory = normalized.strip_suffix("/**").unwrap_or(&normalized);
+    let directory = normalized.trim_end_matches("/**");
+    let dir_only = had_trailing_slash || directory.len() < normalized.len();
     if directory.is_empty() {
         bail!("invalid {label}: empty glob pattern in `{field}`");
     }
@@ -954,6 +899,7 @@ fn compile_exclude_pattern(
     Ok(CompiledExcludeEntry {
         matcher,
         match_full_prefix,
+        dir_only,
     })
 }
 
@@ -1205,12 +1151,23 @@ fn project_relative_path(
         return Some(rel.to_path_buf());
     }
 
+    if let Some(canon_root) = canonical_project_root
+        && let Ok(rel) = norm_path.strip_prefix(canon_root)
+    {
+        return Some(rel.to_path_buf());
+    }
+
     if project_root.is_absolute()
         && norm_path.is_relative()
         && let Ok(cwd) = std::env::current_dir()
     {
         let abs = resolve_existing_or_lexical(&cwd.join(path));
         if let Ok(rel) = abs.strip_prefix(project_root) {
+            return Some(rel.to_path_buf());
+        }
+        if let Some(canon_root) = canonical_project_root
+            && let Ok(rel) = abs.strip_prefix(canon_root)
+        {
             return Some(rel.to_path_buf());
         }
     }
@@ -1263,7 +1220,9 @@ fn matches_exclude_entries(
     rel_path: &Path,
     skip_components: usize,
     scope: ExcludeScope,
+    is_dir: bool,
 ) -> bool {
+    let last_idx = normal_component_count(rel_path).saturating_sub(1);
     let mut prefix = String::new();
     let mut comp_idx = 0usize;
     for comp in rel_path.components() {
@@ -1278,6 +1237,9 @@ fn matches_exclude_entries(
 
         if comp_idx >= skip_components {
             for entry in entries {
+                if entry.dir_only && comp_idx == last_idx && !is_dir {
+                    continue;
+                }
                 let matched = if entry.match_full_prefix {
                     matches!(scope, ExcludeScope::ProjectRelative)
                         && entry.matcher.is_match(&prefix)
@@ -1581,6 +1543,31 @@ extend-exclude = ["generated/**", "tests/*.py", "./root_only.py"]
         let external_walk = Path::new("/other/pkg");
         assert!(!cfg.is_excluded(Path::new("/other/pkg/root_only.py"), external_walk));
         assert!(cfg.is_excluded(Path::new("/other/pkg/build/out.py"), external_walk));
+
+        // Directory-only wildcard excludes (`/**`, trailing `/`) must not skip regular files.
+        let star_dirs = Config::parse_xpx_toml("exclude = [\"*/**\"]\n", Path::new("/proj"), None)
+            .expect("valid config");
+        let root = Path::new("/proj");
+        assert!(!star_dirs.is_excluded_entry(Path::new("/proj/main.py"), root, false));
+        assert!(star_dirs.is_excluded_entry(Path::new("/proj/src/app.py"), root, false));
+
+        let dir_only_cfg = Config::parse_xpx_toml(
+            "exclude = [\"gen*/**\", \"src/*/**\", \"nested/**/**\"]\n",
+            Path::new("/proj"),
+            None,
+        )
+        .expect("valid config");
+        assert!(!dir_only_cfg.is_excluded_entry(Path::new("/proj/main.py"), root, false));
+        assert!(!dir_only_cfg.is_excluded_entry(Path::new("/proj/generate.py"), root, false));
+        assert!(!dir_only_cfg.is_excluded_entry(Path::new("/proj/src/app.py"), root, false));
+        assert!(dir_only_cfg.is_excluded_entry(Path::new("/proj/generated"), root, true));
+        assert!(dir_only_cfg.is_excluded_entry(Path::new("/proj/generated/x.py"), root, false));
+        assert!(dir_only_cfg.is_excluded_entry(Path::new("/proj/src/sub/deep.py"), root, false));
+        assert!(!dir_only_cfg.is_excluded_entry(
+            Path::new("/proj/nested/a.py"),
+            Path::new("/proj/nested"),
+            false
+        ));
     }
 
     #[test]
@@ -1624,6 +1611,15 @@ extend-exclude = ["generated/**", "tests/*.py", "./root_only.py"]
         }
         assert!(
             Config::parse_pyproject_toml("[tool]\nxpx = []\n", Path::new("/proj"), None).is_err()
+        );
+        assert!(Config::parse_pyproject_toml("tool = []\n", Path::new("/proj"), None).is_err());
+        assert!(
+            Config::parse_pyproject_toml(
+                "tool = [{ ignore = [\"python\"] }]\n",
+                Path::new("/proj"),
+                None,
+            )
+            .is_err()
         );
 
         // `./style.py` stays root-anchored and must not match nested `sub/style.py`.
@@ -1689,6 +1685,28 @@ extend-exclude = ["generated/**", "tests/*.py", "./root_only.py"]
         symlink(&shared_cfg, fake_proj.join("xpx.toml")).expect("symlink xpx.toml");
         let loaded = Config::load_file(&fake_src.join("../xpx.toml")).expect("load symlink cfg");
         assert!(loaded.matches_citation_path(&fake_file));
+
+        // Symlinked project root + `..` + symlinked leaf file keeps `per-file-ignores` and
+        // `citation-paths` matching via the canonical project root before dereferencing the leaf.
+        let alias = tmp.join("alias");
+        symlink(&fake_proj, &alias).expect("symlink project alias");
+        let ext_file = shared.join("ext.py");
+        fs::write(&ext_file, "x = 1\n").expect("write ext.py");
+        let leaf_link = fake_src.join("link.py");
+        symlink(&ext_file, &leaf_link).expect("symlink leaf file");
+        let alias_cfg = Config::parse_xpx_toml(
+            "[per-file-ignores]\n\"src/**\" = [\"python/import-alias\"]\n[references]\ncitation-paths = [\"src\"]\n",
+            &alias,
+            None,
+        )
+        .expect("valid alias config");
+        let via_parent = alias.join("src/../src/link.py");
+        assert!(alias_cfg.matches_citation_path(&via_parent));
+        assert!(
+            !alias_cfg
+                .rule_set_for_path(&RuleSet::default(), &via_parent)
+                .is_enabled(&crate::rules::python::import_alias::RULE)
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

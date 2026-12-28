@@ -185,7 +185,12 @@ pub fn collect_python_files_with_config(
         let mut builder = WalkBuilder::new(root);
         builder.types(matcher.clone());
         builder.filter_entry(move |entry| {
-            entry.depth() == 0 || !walk_config.is_excluded(entry.path(), &walk_root)
+            entry.depth() == 0
+                || !walk_config.is_excluded_entry(
+                    entry.path(),
+                    &walk_root,
+                    entry.file_type().is_some_and(|ft| ft.is_dir()),
+                )
         });
         let walker = builder.build();
         for entry in walker {
