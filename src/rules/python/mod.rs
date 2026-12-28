@@ -33,6 +33,7 @@ pub mod test_rerun;
 pub mod test_skip;
 pub mod test_suppressed_health_check;
 pub mod toml_without_tomllib;
+pub mod unpacked_comprehension;
 pub mod vague_module_name;
 pub mod wildcard_import;
 
@@ -82,6 +83,7 @@ pub const RULES: &[&RuleMeta] = &[
     &test_skip::RULE,
     &test_suppressed_health_check::RULE,
     &toml_without_tomllib::RULE,
+    &unpacked_comprehension::RULE,
     &vague_module_name::RULE,
     &wildcard_import::RULE,
 ];
@@ -117,6 +119,10 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
         "python/toml-without-tomllib",
         "The golden sample only exercises bare `import tomli` and `toml.load(...)`, which are diagnostic-only. Autofixes for `from tomli import ...` and `import tomli as ...` are tested in tests/python.rs.",
+    ),
+    (
+        "python/unpacked-comprehension",
+        "The golden sample returns the dict literal directly with an inline marker comment; expansion applies to comment-free function-local assignments and is tested in tests/python.rs.",
     ),
 ];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -223,6 +229,12 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         }
         Expr::Subscript(sub) if checker.is_rule_enabled(&dict_str_any::RULE) => {
             dict_str_any::check(checker, sub);
+        }
+        Expr::Dict(dict)
+            if dict.items.iter().any(|i| i.key.is_none())
+                && checker.is_rule_enabled(&unpacked_comprehension::RULE) =>
+        {
+            unpacked_comprehension::check(checker, dict);
         }
         Expr::Call(call)
             if matches!(call.arguments.len(), 2 | 3)

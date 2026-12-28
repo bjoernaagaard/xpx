@@ -1284,3 +1284,30 @@ fn strptime_without_fromisoformat() {
         assert_eq!(marked(rule, ok), [""; 0], "{ok}");
     }
 }
+
+#[test]
+fn unpacked_comprehension() {
+    let rule = "unpacked-comprehension";
+    let before = "def row(model, limits):\n    out = {\"id\": model.id, **{f\"limit_{k}\": v for k, v in limits.items()}}\n    return out\n";
+    let after = "def row(model, limits):\n    out = {\"id\": model.id}\n    for k, v in limits.items():\n        out[f\"limit_{k}\"] = v\n    return out\n";
+    assert_eq!(
+        marked(rule, before),
+        ["**{f\"limit_{k}\": v for k, v in limits.items()}"]
+    );
+    assert_eq!(marked(rule, after), [""; 0]);
+    assert_eq!(fixed(rule, before), after);
+
+    // Return statement and previously-used target withhold autofix.
+    let ret = "def row(model, limits):\n    return {\"id\": model.id, **{k: v for k, v in limits.items()}}\n";
+    let res = xpx::check_source(ret, Path::new("example.py"), &rules(rule));
+    assert_eq!(res.diagnostics.len(), 1);
+    assert!(res.diagnostics[0].fix.is_none());
+
+    let reused = "def row(limits):\n    out = {}\n    out = {\"a\": 1, **{k: v for k, v in limits.items()}}\n    return out\n";
+    let res = xpx::check_source(reused, Path::new("example.py"), &rules(rule));
+    assert_eq!(res.diagnostics.len(), 1);
+    assert!(res.diagnostics[0].fix.is_none());
+
+    // Plain dict unpacking is fine.
+    assert_eq!(marked(rule, "x = {\"id\": 1, **extra}\n"), [""; 0]);
+}
