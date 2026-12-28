@@ -1350,3 +1350,78 @@ out = pd.concat([out, *[frame for frame in frames]])",
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn assign_echo_keywords() {
+    let rule = "assign-echo-keywords";
+    let message = "passes three or more local variables as name=name keywords";
+    assert_fix(
+        rule,
+        r#"def add_metrics(frame: pd.DataFrame) -> pd.DataFrame:
+    net = frame["imports"] - frame["exports"]
+    total = frame["imports"] + frame["exports"]
+    ratio = frame["imports"] / frame["exports"]
+    return frame.assign(net=net, total=total, ratio=ratio)"#,
+        r#"def add_metrics(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(
+        net=frame["imports"] - frame["exports"],
+        total=frame["imports"] + frame["exports"],
+        ratio=frame["imports"] / frame["exports"],
+    )"#,
+        message,
+    );
+    assert_fix(
+        rule,
+        r#"def f(frame):
+    start(frame)
+    a = 1, 2
+    b = (
+        frame["b"]
+        * 2
+    )
+
+    c = frame["c"]
+    out = frame.assign(
+        x=0,
+        c=c,  # last
+        b=b,
+        a=a,
+    )
+    return out"#,
+        r#"def f(frame):
+    start(frame)
+    out = frame.assign(
+        x=0,
+        c=frame["c"],  # last
+        b=(
+        frame["b"]
+        * 2
+    ),
+        a=(1, 2),
+    )
+    return out"#,
+        message,
+    );
+    for body in [
+        // Read twice, assigned twice, not right before the call, or with a comment.
+        "a = 1\n    b = a\n    c = 3\n    return df.assign(a=a, b=b, c=c)",
+        "a = 1\n    b = 2\n    c = 3\n    return df.assign(a=a, b=b, c=c), a",
+        "a = 0\n    a = 1\n    b = 2\n    c = 3\n    return df.assign(a=a, b=b, c=c)",
+        "a = 1\n    b = 2\n    c = 3\n    df = g(df)\n    return df.assign(a=a, b=b, c=c)",
+        "a = 1\n    b = 2  # two\n    c = 3\n    return df.assign(a=a, b=b, c=c)",
+        "a = 1\n    b = 2\n    c = yield\n    return df.assign(a=a, b=b, c=c)",
+        "a = 1\n    b = 2\n    c = 3\n    return lambda: df.assign(a=a, b=b, c=c)",
+        "return df.assign(a=a, b=b, c=c)",
+    ] {
+        assert_manual(rule, &format!("def f(df):\n    {body}"));
+    }
+    assert_manual(rule, "a = 1\nb = 2\nc = 3\ndf.assign(a=a, b=b, c=c)");
+    for line in [
+        "df.assign(a=a, b=b, c=d)",
+        "df.assign(a=a, b=b)",
+        "df.assign(**new)",
+        "make(a=a, b=b, c=c)",
+    ] {
+        assert_clean(rule, line);
+    }
+}

@@ -15,6 +15,7 @@ pub mod apply_pd_series;
 pub mod apply_recomputes_aggregate;
 pub mod apply_text_method;
 pub mod assign_drops_alignment;
+pub mod assign_echo_keywords;
 pub mod astype_then_to_numpy;
 pub mod chained_assignment;
 pub mod chunked_csv_concat;
@@ -31,13 +32,14 @@ use ruff_python_ast::helpers::{any_over_expr, map_subscript};
 use ruff_python_ast::identifier::Identifier;
 use ruff_python_ast::name::QualifiedName;
 use ruff_python_ast::token::{TokenKind, parenthesized_range};
+use ruff_python_ast::traversal::{self, EnclosingSuite};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
     AnyNodeRef, Arguments, CmpOp, Expr, ExprAttribute, ExprCall, ExprLambda, Int, ModModule,
     Number, Operator, Stmt, StmtFor, UnaryOp,
 };
 use ruff_python_semantic::analyze::typing;
-use ruff_python_semantic::{Binding, BindingKind};
+use ruff_python_semantic::{Binding, BindingKind, NodeId};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
@@ -62,6 +64,7 @@ pub const RULES: &[&RuleMeta] = &[
     &apply_recomputes_aggregate::RULE,
     &apply_text_method::RULE,
     &assign_drops_alignment::RULE,
+    &assign_echo_keywords::RULE,
     &astype_then_to_numpy::RULE,
     &chained_assignment::RULE,
     &chunked_csv_concat::RULE,
@@ -129,7 +132,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             concat_then_category::check(checker, call);
             copy_in_chain::check(checker, call);
         }
-        "rename" | "assign" | "reset_index" | "set_index" | "fillna" | "drop" => {
+        "assign" => {
+            assign_echo_keywords::check(checker, call);
+            copy_in_chain::check(checker, call);
+        }
+        "rename" | "reset_index" | "set_index" | "fillna" | "drop" => {
             copy_in_chain::check(checker, call);
         }
         "tz_localize" => convert_then_drop_zone::check(checker, call),
@@ -542,6 +549,18 @@ pub fn comprehension_clause(checker: &Checker<'_>, statement: &StmtFor) -> Optio
             statement.into()
         ))
     ))
+}
+
+/// The statements next to `statement`, which is the statement with the id `statement_id`.
+pub fn enclosing_suite<'a>(
+    checker: &Checker<'a>,
+    statement: &'a Stmt,
+    statement_id: NodeId,
+) -> Option<EnclosingSuite<'a>> {
+    match checker.semantic().parent_statement(statement_id) {
+        Some(parent) => traversal::suite(statement, parent),
+        None => EnclosingSuite::new(checker.module_body(), statement.into()),
+    }
 }
 
 /// Returns `true` for an expression that a comprehension cannot hold or would scope differently:

@@ -1,7 +1,7 @@
 use ruff_diagnostics::Fix;
 use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::helpers::any_over_expr;
-use ruff_python_ast::{Expr, ExprCall, Stmt, traversal};
+use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_python_trivia::indentation_at_offset;
 use ruff_text_size::{Ranged, TextRange};
 
@@ -9,8 +9,8 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    binds_or_suspends, comprehension_clause, has_column_axis, is_pandas_function, method_call,
-    replacement,
+    binds_or_suspends, comprehension_clause, enclosing_suite, has_column_axis, is_pandas_function,
+    method_call, replacement,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -154,12 +154,8 @@ fn concat_once(checker: &Checker<'_>, stmt: &Stmt, grown: &Expr, concat: &ExprCa
 
 /// The statement `out = pd.DataFrame()` right before the loop.
 fn empty_start<'a>(checker: &Checker<'a>, statement: &'a Stmt, grown: &Expr) -> Option<&'a Stmt> {
-    let semantic = checker.semantic();
-    let loop_id = semantic.current_statement_parent_id()?;
-    let suite = match semantic.parent_statement(loop_id) {
-        Some(parent) => traversal::suite(statement, parent)?,
-        None => traversal::EnclosingSuite::new(checker.module_body(), statement.into())?,
-    };
+    let loop_id = checker.semantic().current_statement_parent_id()?;
+    let suite = enclosing_suite(checker, statement, loop_id)?;
     let previous = suite.previous_sibling()?;
     let Stmt::Assign(assign) = previous else {
         return None;
