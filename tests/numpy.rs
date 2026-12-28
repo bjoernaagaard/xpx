@@ -259,3 +259,25 @@ fn axis_reduce_loop() {
     assert_eq!(diagnostics.len(), 1);
     assert!(diagnostics[0].fix.is_none());
 }
+
+#[test]
+fn builtin_on_array() {
+    let rule = "builtin-on-array";
+    for (before, after) in [
+        ("max(np.abs(signal))", "np.abs(signal).max(axis=0)"),
+        ("sum(np.arange(5))", "np.arange(5).sum(axis=0)"),
+        ("sum(np.sqrt(a) < 1)", "(np.sqrt(a) < 1).sum(axis=0)"),
+        ("min(a > np.log(b))", "(a > np.log(b)).min(axis=0)"),
+        ("sorted(np.add(a,b))", "np.sort(np.add(a,b))"),
+        ("list(np.exp(a))", "np.exp(a).tolist()"),
+    ] {
+        rewrite(rule, before, after);
+    }
+    assert!(
+        check(
+            rule,
+            "import numpy as np\nany(np.log(a))\ndef f(sum): return sum(np.abs(a))"
+        )
+        .is_empty()
+    );
+}
