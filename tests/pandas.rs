@@ -4584,3 +4584,36 @@ def with_share(rows):
     let start = usize::from(check(rule, &source)[0].range.start());
     assert!(source[start..].starts_with("async def f"));
 }
+
+#[test]
+fn object_dates() {
+    let rule = "object-dates";
+    for (before, after) in [
+        (
+            r#"days = df["time"].dt.date"#,
+            r#"days = df["time"].dt.normalize()"#,
+        ),
+        (
+            r#"df.groupby(df["time"].dt.date).size()"#,
+            r#"df.groupby(df["time"].dt.normalize()).size()"#,
+        ),
+    ] {
+        assert_fix(
+            rule,
+            before,
+            after,
+            "dt.date makes a column of Python objects.",
+        );
+    }
+    assert_manual(rule, r#"df["time"].dt.time"#);
+    for line in [
+        r#"df["time"].dt.date == day"#,
+        r#"df[day <= (df["time"].dt.date)]"#,
+        r#"pl.col("time").dt.date()"#,
+        r#"df["time"].dt.normalize()"#,
+        "dt.date",
+        "event.date",
+    ] {
+        assert_clean(rule, line);
+    }
+}

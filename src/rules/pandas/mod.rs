@@ -79,6 +79,7 @@ pub mod multiindex_from_tuples;
 pub mod named_agg_lambda;
 pub mod nested_np_where;
 pub mod numpy_round_trip;
+pub mod object_dates;
 
 use std::path::{Component, Path};
 
@@ -185,6 +186,7 @@ pub const RULES: &[&RuleMeta] = &[
     &named_agg_lambda::RULE,
     &nested_np_where::RULE,
     &numpy_round_trip::RULE,
+    &object_dates::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -426,7 +428,9 @@ fn check_value_callback<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 }
 
 #[inline]
-pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
+pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
+    object_dates::check(checker, attr);
+}
 
 /// A `for` statement, or a comprehension with its `for` clauses.
 #[derive(Clone, Copy)]
