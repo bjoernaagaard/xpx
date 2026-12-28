@@ -34,7 +34,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str, re
     let mut has_y_train: Option<bool> = None;
     for stmt in preceding_statements_in_scope(checker) {
         match assigned_explainer_call(checker, stmt, name) {
-            ExplainerAssignment::Explainer => has_y_train = Some(false),
+            ExplainerAssignment::Explainer(_) => has_y_train = Some(false),
             ExplainerAssignment::Other => has_y_train = None,
             ExplainerAssignment::Unchanged => {
                 if has_y_train == Some(false) && stmt_calls_set_y_train(stmt, name) {

@@ -1,3 +1,4 @@
+pub mod conditional_without_sampler;
 pub mod importance_on_training_rows;
 pub mod loco_missing_set_y_train;
 pub mod marginalize_missing_n_samples;
@@ -14,6 +15,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &conditional_without_sampler::RULE,
     &importance_on_training_rows::RULE,
     &loco_missing_set_y_train::RULE,
     &marginalize_missing_n_samples::RULE,
@@ -43,6 +45,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         let method = attr.attr.as_str();
         match method {
             "shapley" => {
+                conditional_without_sampler::check(checker, call, method, &attr.value);
                 importance_on_training_rows::check(checker, call);
                 loco_missing_set_y_train::check(checker, call, method, &attr.value);
                 marginalize_missing_n_samples::check(checker, call);
@@ -50,6 +53,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 shapley_parallel_n_jobs::check(checker, call);
             }
             "loo" => {
+                conditional_without_sampler::check(checker, call, method, &attr.value);
                 importance_on_training_rows::check(checker, call);
                 loco_missing_set_y_train::check(checker, call, method, &attr.value);
                 marginalize_missing_n_samples::check(checker, call);
@@ -59,7 +63,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 importance_on_training_rows::check(checker, call);
                 loco_missing_set_y_train::check(checker, call, method, &attr.value);
             }
-            "pfi" | "cfi" | "rfi" | "sage" => {
+            "cfi" | "rfi" | "sage" => {
+                conditional_without_sampler::check(checker, call, method, &attr.value);
+                importance_on_training_rows::check(checker, call);
+            }
+            "pfi" => {
                 importance_on_training_rows::check(checker, call);
             }
             _ => {}
@@ -217,19 +225,19 @@ fn containing_block<'a>(parent: &'a Stmt, child: &'a Stmt) -> Option<&'a [Stmt]>
     }
 }
 
-pub(crate) enum ExplainerAssignment {
-    Explainer,
+pub(crate) enum ExplainerAssignment<'a> {
+    Explainer(&'a ExprCall),
     Other,
     Unchanged,
 }
 
 /// Inspects whether `stmt` assigns directly to `target_name` as a `fippy.Explainer(...)` call
 /// or reassigns it to something else.
-pub(crate) fn assigned_explainer_call(
-    checker: &Checker<'_>,
-    stmt: &Stmt,
+pub(crate) fn assigned_explainer_call<'a>(
+    checker: &Checker<'a>,
+    stmt: &'a Stmt,
     target_name: &str,
-) -> ExplainerAssignment {
+) -> ExplainerAssignment<'a> {
     let value = match stmt {
         Stmt::Assign(assign)
             if assign.targets.len() == 1
@@ -248,7 +256,7 @@ pub(crate) fn assigned_explainer_call(
     };
     match value {
         Expr::Call(call) if is_fippy_explainer_call(checker, call) => {
-            ExplainerAssignment::Explainer
+            ExplainerAssignment::Explainer(call)
         }
         _ => ExplainerAssignment::Other,
     }

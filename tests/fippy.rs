@@ -154,3 +154,32 @@ def run(model, learner, X_train, y_train, X_val, y_val, passed_in):
     let diags = check("loco-missing-set-y-train", source);
     assert_eq!(diags.len(), 3);
 }
+
+#[test]
+fn conditional_without_sampler_covers_both_variants_and_positional_sampler() {
+    let source = r#"import fippy
+from fippy.losses import absolute_error
+from fippy.samplers import GaussianSampler
+
+def run(model, X_train, X_val, y_val):
+    no_s = fippy.Explainer(model.predict, X_train, loss=absolute_error)
+    a = no_s.cfi(X_val, y_val)
+    b = no_s.rfi(X_val, y_val, G=["x"])
+    c = no_s.sage(X_val, y_val, distribution="conditional", n_samples=20)
+    d = no_s.loo(X_val, y_val, "resample", distribution="marginal", G=["wind"])
+    none_s = fippy.Explainer(model.predict, X_train, loss=absolute_error, sampler=None)
+    e = none_s.shapley(X_val, y_val, "marginalize", distribution="conditional", n_samples=20)
+    pos_s = fippy.Explainer(model.predict, X_train, absolute_error, GaussianSampler(X_train))
+    ok1 = pos_s.cfi(X_val, y_val)
+    ok2 = no_s.loo(X_val, y_val, "resample", distribution="marginal", G=None)
+    return a, b, c, d, e, ok1, ok2
+"#;
+    let diags = check("conditional-without-sampler", source);
+    assert_eq!(diags.len(), 5);
+    assert!(diags[3].fix.is_some());
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 1);
+    assert!(fixed.contains(r#"d = no_s.loo(X_val, y_val, "resample", distribution="marginal")"#));
+    assert_eq!(check("conditional-without-sampler", &fixed).len(), 4);
+}
