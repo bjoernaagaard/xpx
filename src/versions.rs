@@ -160,11 +160,8 @@ impl LibraryVersions {
             let Some(raw) = item.as_str() else {
                 continue;
             };
-            // Guard upstream `pep508_rs 0.9.2` marker algebra issues before parsing:
-            // (1) `python_version > '3.<u64::MAX>'` overflows/wraps `minor + 1` inside marker
-            //     simplification, and
-            // (2) `python_version ~= '3.11.0'` strips trailing zeros to `~=3.11`, broadening it
-            //     to cover `3.12`. Conservatively skip any requirement with such a marker clause.
+            // Conservatively skip markers hitting upstream `pep508_rs 0.9.2` parser or algebra
+            // limitations (see `has_unsafe_marker_clause`).
             if has_unsafe_marker_clause(raw) {
                 continue;
             }

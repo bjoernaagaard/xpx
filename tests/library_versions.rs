@@ -47,16 +47,20 @@ df.assign(i=lambda d: 0.5 - d['a'].size)
 df.assign(j=lambda d: (d['a'] @ d['b']) - d['a'])
 df.assign(k=lambda d: d['a'].__class__.__name__)
 df.assign(l=lambda d: d['a'].clip(**d['b']))
+try:
+    df.assign(m=lambda d: d['a'] + d['optional'])
+except KeyError:
+    pass
 pd.read_json('x.json', typ='series')[lambda d: d['a'] > 0]
-unknown_frame.assign(m=lambda d: d['a'] * 2)
+unknown_frame.assign(n=lambda d: d['a'] * 2)
 ";
     let rule = "pandas/lambda-in-assign";
 
-    // Table of (optional config, expected Safe indices among the 13 expressions above):
+    // Table of (optional config, expected Safe indices among the 14 expressions above):
     // 0: `d['a'] * 2` (3.0), 1: `-d['a']` (3.0.1), 2: `d['a'] ** 2` (3.0.2);
-    // 3..13 stay Unsafe (captured vars, `'%s' % ...`, scalar-left `Expression._with_op`
-    // reductions and `@`, dunder attributes, `**` unpacking, `read_json(typ='series')`, and
-    // unverified receivers).
+    // 3..14 stay Unsafe (captured vars, `'%s' % ...`, scalar-left `Expression._with_op`
+    // reductions and `@`, dunder attributes, `**` unpacking, `try`/`except KeyError`,
+    // `read_json(typ='series')`, and unverified receivers).
     for (spec, expected_safe) in [
         (None, &[][..]),
         (Some(">=3.0"), &[0][..]),
@@ -67,7 +71,7 @@ unknown_frame.assign(m=lambda d: d['a'] * 2)
             config_from_toml(&format!("[library-versions]\npandas = \"{s}\"\n"))
         });
         let got = fix_applicabilities(rule, src, &cfg);
-        assert_eq!(got.len(), 13);
+        assert_eq!(got.len(), 14);
         let safe_indices: Vec<usize> = got
             .iter()
             .enumerate()

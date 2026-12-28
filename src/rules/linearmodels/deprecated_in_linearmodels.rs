@@ -2,6 +2,7 @@ use ruff_diagnostics::{Edit, Fix, IsolationLevel};
 use ruff_python_ast::helpers::any_over_body;
 use ruff_python_ast::traversal::suite;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Stmt};
+use ruff_python_semantic::ScopeKind;
 use ruff_source_file::LineRanges;
 use ruff_text_size::Ranged;
 
@@ -194,6 +195,9 @@ fn is_strictly_unused_unexported(checker: &Checker<'_>, stmt: &Stmt, name: &str)
     }
     let semantic = checker.semantic();
     let scope = semantic.current_scope();
+    if matches!(scope.kind, ScopeKind::Class(_)) {
+        return false;
+    }
     let mut bindings = scope.get_all(name);
     let (Some(only_id), None) = (bindings.next(), bindings.next()) else {
         return false;
