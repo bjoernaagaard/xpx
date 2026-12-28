@@ -455,3 +455,35 @@ except ValueError:
     );
     assert_eq!(fixed(rule, source), source);
 }
+
+#[test]
+fn scorer_called_as_metric() {
+    let rule = "scorer-called-as-metric";
+    let source = r#"from sklearn.metrics import make_scorer as wrap
+from sklego.metrics import p_percent_score as fairness
+from sklego import metrics
+search = GridSearchCV(model, grid, scoring=wrap(fairness("sex")))
+fairness(y_test, y_pred)
+metrics.equal_opportunity_score(yvalid, pred)
+wrap(metrics.subset_score(mask, accuracy), response_method="predict")
+fairness("sex")(model, X_test, y_test)
+fairness(column, positive)
+fairness(y_test, 1)
+metrics.correlation_score(labels, predictions)
+def local(wrap):
+    return wrap(fairness("sex"))
+"#;
+    assert_eq!(
+        marked(rule, source),
+        [
+            r#"wrap(fairness("sex"))"#,
+            "fairness(y_test, y_pred)",
+            "metrics.equal_opportunity_score(yvalid, pred)",
+            r#"wrap(metrics.subset_score(mask, accuracy), response_method="predict")"#
+        ]
+    );
+    assert_eq!(
+        fixed(rule, source),
+        source.replacen(r#"wrap(fairness("sex"))"#, r#"fairness("sex")"#, 1)
+    );
+}
