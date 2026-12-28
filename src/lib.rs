@@ -40,7 +40,7 @@ pub use ruff_text_size as text_size;
 use crate::checker::Checker;
 use crate::config::{Config, TypeCheckMode};
 use crate::diagnostic::{
-    Diagnostic, apply_fixes_refs_with_edits, apply_fixes_with_edits,
+    AppliedFixRecord, Diagnostic, apply_fixes_refs_with_edits, apply_fixes_with_edits,
     collect_import_from_ranges_from_body,
 };
 use crate::registry::{RuleSet, Severity};
@@ -85,11 +85,28 @@ impl std::fmt::Display for FixWarning {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDiff {
+    pub path: PathBuf,
+    pub original: String,
+    pub fixed: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FixOutput {
+    /// Write applied fixes to disk when `fix` is enabled.
+    #[default]
+    InPlace,
+    /// Preview fixes in memory and collect `FileDiff` entries without writing to disk.
+    Diff,
+}
+
 #[derive(Debug, Clone)]
 pub struct CheckOptions {
     pub rule_set: RuleSet,
     pub min_severity: Severity,
     pub fix: bool,
+    pub fix_output: FixOutput,
     pub unsafe_fixes: bool,
     pub capture_sources: bool,
     pub python: Option<PathBuf>,
@@ -104,6 +121,7 @@ impl Default for CheckOptions {
             rule_set: RuleSet::default(),
             min_severity: Severity::Hint,
             fix: false,
+            fix_output: FixOutput::InPlace,
             unsafe_fixes: false,
             capture_sources: false,
             python: None,
@@ -118,6 +136,9 @@ impl Default for CheckOptions {
 pub struct CheckSummary {
     pub files_checked: usize,
     pub fixes_applied: usize,
+    pub fix_counts: BTreeMap<&'static str, usize>,
+    pub max_fixed_severity: Option<Severity>,
+    pub diffs: Vec<FileDiff>,
     pub io_errors: Vec<FileIoError>,
     pub syntax_errors: Vec<SyntaxDiagnostic>,
     pub fix_warnings: Vec<FixWarning>,
@@ -132,6 +153,9 @@ pub struct FileCheckResult {
     pub fix_warnings: Vec<FixWarning>,
     pub diagnostics: Vec<Diagnostic>,
     pub fixes_applied: usize,
+    pub fix_counts: BTreeMap<&'static str, usize>,
+    pub max_fixed_severity: Option<Severity>,
+    pub diff: Option<FileDiff>,
     pub source: Option<String>,
     pub(crate) import_from_ranges: Option<Vec<TextRange>>,
 }
@@ -242,6 +266,16 @@ pub fn check_source_with_config(
     check_source_with_resolved_rules(source, path, effective_rules.as_ref(), config)
 }
 
+/// Checks an in-memory source buffer using `options`, honoring `min_severity`, `config`,
+/// `capture_sources`, and read-only `diff` previews without ever writing to disk.
+pub fn check_source_with_options(
+    source: &str,
+    path: &Path,
+    options: &CheckOptions,
+) -> FileCheckResult {
+    check_cached_source(path, Cow::Borrowed(source), options, FixExecution::InMemory)
+}
+
 fn check_source_with_resolved_rules(
     source: &str,
     path: &Path,
@@ -312,6 +346,12 @@ fn filter_min_severity(mut result: FileCheckResult, min_severity: Severity) -> F
     result
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FixExecution {
+    AllowDiskWrite,
+    InMemory,
+}
+
 fn check_file_once(path: &Path, options: &CheckOptions) -> FileCheckResult {
     let initial_source = match fs::read_to_string(path) {
         Ok(src) => src,
@@ -325,7 +365,12 @@ fn check_file_once(path: &Path, options: &CheckOptions) -> FileCheckResult {
             };
         }
     };
-    check_cached_source(path, Cow::Owned(initial_source), options)
+    check_cached_source(
+        path,
+        Cow::Owned(initial_source),
+        options,
+        FixExecution::AllowDiskWrite,
+    )
 }
 
 fn options_with_fresh_references(options: &CheckOptions) -> Cow<'_, CheckOptions> {
@@ -351,6 +396,7 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
     // If `--fix` modified this file and it contributes to project references, re-check with a
     // fresh reference snapshot so diagnostics immediately reflect newly added `References`.
     if options.fix
+        && options.fix_output == FixOutput::InPlace
         && res.fixes_applied > 0
         && res.io_error.is_none()
         && res.syntax_error.is_none()
@@ -364,15 +410,38 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
         if ref_files.contains_key(&references::canonical_or_lexical(path)) {
             let mut refreshed = options.clone();
             refreshed.fix = false;
+            refreshed.fix_output = FixOutput::InPlace;
             refreshed.config = options.config.with_fresh_references();
             let prev_applied = res.fixes_applied;
+            let prev_fix_counts = std::mem::take(&mut res.fix_counts);
+            let prev_max_severity = res.max_fixed_severity;
             let prev_warnings = std::mem::take(&mut res.fix_warnings);
             res = check_file_once(path, &refreshed);
             res.fixes_applied = prev_applied;
+            res.fix_counts = prev_fix_counts;
+            res.max_fixed_severity = prev_max_severity;
             res.fix_warnings = prev_warnings;
         }
     }
     res
+}
+
+fn merge_severity(current: &mut Option<Severity>, candidate: Severity) {
+    match current {
+        Some(existing) if existing.meets(candidate) => {}
+        _ => *current = Some(candidate),
+    }
+}
+
+fn record_applied_fixes(
+    counts: &mut BTreeMap<&'static str, usize>,
+    max_severity: &mut Option<Severity>,
+    records: &[AppliedFixRecord],
+) {
+    for record in records {
+        *counts.entry(record.rule).or_insert(0) += 1;
+        merge_severity(max_severity, record.severity);
+    }
 }
 
 fn run_fix_loop_with_initial<F>(
@@ -390,6 +459,8 @@ where
     }
 
     let mut total_applied = 0usize;
+    let mut fix_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut max_fixed_severity: Option<Severity> = None;
     // Each warning is tracked alongside its diagnostic range (mapped across accepted edits) so
     // only fixes that actually apply or fail again on retry clear/refresh their prior warning.
     let mut tracked_warnings: Vec<(Option<TextRange>, FixWarning)> = Vec::new();
@@ -414,7 +485,7 @@ where
             let isolated =
                 isolate_valid_fixes(&current_source, path, &result, unsafe_fixes, &err.message);
             let mut resolved_keys: FxHashSet<(&'static str, TextRange)> =
-                isolated.keys.into_iter().collect();
+                isolated.records.iter().map(|r| (r.rule, r.range)).collect();
             for (range, warning) in &isolated.warnings {
                 if let (Some(r), Some(rule)) = (*range, warning.rule) {
                     resolved_keys.insert((rule, r));
@@ -425,6 +496,7 @@ where
             if isolated.applied == 0 || isolated.source == current_source {
                 break;
             }
+            record_applied_fixes(&mut fix_counts, &mut max_fixed_severity, &isolated.records);
             remap_tracked_warnings(&mut tracked_warnings, &isolated.edits, &isolated.source);
             current_source = isolated.source;
             total_applied += isolated.applied;
@@ -434,8 +506,10 @@ where
             }
             continue;
         }
-        let applied_keys: FxHashSet<(&'static str, TextRange)> = pass.keys.into_iter().collect();
+        let applied_keys: FxHashSet<(&'static str, TextRange)> =
+            pass.records.iter().map(|r| (r.rule, r.range)).collect();
         clear_resolved_warnings(&mut tracked_warnings, &applied_keys);
+        record_applied_fixes(&mut fix_counts, &mut max_fixed_severity, &pass.records);
         remap_tracked_warnings(&mut tracked_warnings, &pass.edits, &pass.source);
         current_source = pass.source;
         total_applied += pass.applied;
@@ -446,6 +520,8 @@ where
         .fix_warnings
         .extend(tracked_warnings.into_iter().map(|(_, warning)| warning));
     result.fixes_applied = total_applied;
+    result.fix_counts = fix_counts;
+    result.max_fixed_severity = max_fixed_severity;
     (current_source, result)
 }
 
@@ -523,7 +599,7 @@ struct IsolatedPass {
     source: String,
     applied: usize,
     edits: Vec<Edit>,
-    keys: Vec<(&'static str, TextRange)>,
+    records: Vec<AppliedFixRecord>,
     warnings: Vec<(Option<TextRange>, FixWarning)>,
 }
 
@@ -547,7 +623,7 @@ fn isolate_valid_fixes(
             source: source.to_string(),
             applied: 0,
             edits: Vec::new(),
-            keys: Vec::new(),
+            records: Vec::new(),
             warnings: vec![(
                 Some(diag.range),
                 FixWarning {
@@ -564,7 +640,7 @@ fn isolate_valid_fixes(
     let mut accepted_source = source.to_string();
     let mut accepted_count = 0usize;
     let mut accepted_edits = Vec::new();
-    let mut accepted_keys = Vec::new();
+    let mut accepted_records = Vec::new();
     let mut warnings = Vec::new();
 
     for &diag in &eligible {
@@ -581,7 +657,7 @@ fn isolate_valid_fixes(
                 accepted_source = trial.source;
                 accepted_count = trial.applied;
                 accepted_edits = trial.edits;
-                accepted_keys = trial.keys;
+                accepted_records = trial.records;
             }
             Err(err) => {
                 accepted.pop();
@@ -619,7 +695,7 @@ fn isolate_valid_fixes(
         source: accepted_source,
         applied: accepted_count,
         edits: accepted_edits,
-        keys: accepted_keys,
+        records: accepted_records,
         warnings,
     }
 }
@@ -646,6 +722,7 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
     // cached project references and re-check `name-paths` files so the reported diagnostics reflect
     // the post-fix workspace.
     if options.fix
+        && options.fix_output == FixOutput::InPlace
         && results.iter().any(|(_, res)| res.fixes_applied > 0)
         && options
             .rule_set
@@ -659,6 +736,7 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
         if ref_file_modified {
             let mut refreshed = options.clone();
             refreshed.fix = false;
+            refreshed.fix_output = FixOutput::InPlace;
             refreshed.config = options.config.with_fresh_references();
             let refreshed_paths: Vec<PathBuf> = results
                 .iter()
@@ -682,6 +760,8 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
                     }
                     let mut next = check_path_with_cache(&path, &refreshed, &refreshed_cache);
                     next.fixes_applied = prev.fixes_applied;
+                    next.fix_counts = prev.fix_counts;
+                    next.max_fixed_severity = prev.max_fixed_severity;
                     next.fix_warnings = prev.fix_warnings;
                     (path, next)
                 })
@@ -697,6 +777,15 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
 
     for (path, result) in results {
         summary.fixes_applied += result.fixes_applied;
+        for (rule, count) in result.fix_counts {
+            *summary.fix_counts.entry(rule).or_insert(0) += count;
+        }
+        if let Some(sev) = result.max_fixed_severity {
+            merge_severity(&mut summary.max_fixed_severity, sev);
+        }
+        if let Some(diff) = result.diff {
+            summary.diffs.push(diff);
+        }
         if let Some(err) = result.io_error {
             io_errors.push(err);
         }
@@ -710,6 +799,7 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
         summary.diagnostics.extend(result.diagnostics);
     }
 
+    summary.diffs.sort_by(|a, b| a.path.cmp(&b.path));
     io_errors.sort_by(|a, b| a.path.cmp(&b.path).then(a.message.cmp(&b.message)));
     summary.io_errors = io_errors;
     summary
@@ -736,6 +826,7 @@ fn check_cached_source(
     path: &Path,
     source: Cow<'_, str>,
     options: &CheckOptions,
+    execution: FixExecution,
 ) -> FileCheckResult {
     let effective_rules = options.config.rule_set_for_path(&options.rule_set, path);
     let initial = filter_min_severity(
@@ -743,13 +834,24 @@ fn check_cached_source(
         options.min_severity,
     );
 
-    if !options.fix {
+    let is_diff = options.fix_output == FixOutput::Diff;
+    let run_fixes = options.fix || is_diff;
+    let has_eligible = initial.syntax_error.is_none()
+        && initial
+            .diagnostics
+            .iter()
+            .any(|diag| is_fix_eligible(diag, options.unsafe_fixes));
+
+    if !run_fixes || !has_eligible {
         let mut res = initial;
         if options.capture_sources && !res.diagnostics.is_empty() {
             res.source = Some(source.into_owned());
         }
         return res;
     }
+
+    let preview_only = is_diff || execution == FixExecution::InMemory;
+    let original_for_diff = preview_only.then(|| source.as_ref().to_owned());
 
     let (final_source, mut res) = run_fix_loop_with_initial(
         source.into_owned(),
@@ -769,19 +871,40 @@ fn check_cached_source(
         },
     );
 
-    if res.fixes_applied > 0
-        && let Err(err) = fs::write(path, &final_source)
-    {
-        return FileCheckResult {
-            io_error: Some(FileIoError {
+    if preview_only {
+        if options.capture_sources && !res.diagnostics.is_empty() {
+            res.source = Some(final_source.clone());
+        }
+        if let Some(original) = original_for_diff
+            && res.fixes_applied > 0
+            && final_source != original
+        {
+            res.diff = Some(FileDiff {
                 path: path.to_path_buf(),
-                message: format!("failed to write fixed file: {err}"),
-            }),
-            ..FileCheckResult::default()
-        };
-    }
-    if options.capture_sources && !res.diagnostics.is_empty() {
-        res.source = Some(final_source);
+                original,
+                fixed: final_source,
+            });
+        } else if res.fixes_applied > 0 {
+            // Fixes converged back to the original bytes; no diff would be written.
+            res.fixes_applied = 0;
+            res.fix_counts.clear();
+            res.max_fixed_severity = None;
+        }
+    } else {
+        if res.fixes_applied > 0
+            && let Err(err) = fs::write(path, &final_source)
+        {
+            return FileCheckResult {
+                io_error: Some(FileIoError {
+                    path: path.to_path_buf(),
+                    message: format!("failed to write fixed file: {err}"),
+                }),
+                ..FileCheckResult::default()
+            };
+        }
+        if options.capture_sources && !res.diagnostics.is_empty() {
+            res.source = Some(final_source);
+        }
     }
     res
 }
@@ -796,7 +919,12 @@ fn check_path_with_cache(
         .and_then(|key| pre_read.get(&key));
 
     match cached {
-        Some(source) => check_cached_source(path, Cow::Borrowed(source), options),
+        Some(source) => check_cached_source(
+            path,
+            Cow::Borrowed(source),
+            options,
+            FixExecution::AllowDiskWrite,
+        ),
         None => check_file_once(path, options),
     }
 }

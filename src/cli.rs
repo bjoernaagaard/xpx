@@ -9,12 +9,15 @@ use serde::Serialize;
 
 pub use xpx::config::FailOn;
 use xpx::config::{Config, TypeCheckMode, parse_python_version};
-use xpx::diagnostic::{OutputFormat, format_diagnostics, format_statistics};
+use xpx::diagnostic::{
+    FormatOptions, OutputFormat, format_diagnostics_with_options, format_diffs, format_fix_summary,
+    format_statistics,
+};
 use xpx::python_ast::PythonVersion;
 use xpx::registry::{
     FixSafety, META_RULES, Pack, RuleMeta, RuleSet, RuleTier, Severity, all_rules,
 };
-use xpx::{CheckOptions, CheckSummary, FileIoError};
+use xpx::{CheckOptions, CheckSummary, FileIoError, FixOutput};
 
 pub const EXIT_OK: u8 = 0;
 pub const EXIT_FINDINGS: u8 = 1;
@@ -87,10 +90,14 @@ pub struct ConfigArgs {
 #[derive(Debug, Args)]
 pub struct FixArgs {
     /// Apply autofixes in place (safe only unless `--unsafe-fixes` or config `unsafe-fixes = true` is set)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "diff")]
     pub fix: bool,
 
-    /// Include unsafe autofixes when `--fix` is set
+    /// Preview autofixes as a unified diff without modifying files on disk
+    #[arg(long)]
+    pub diff: bool,
+
+    /// Include unsafe autofixes when `--fix` or `--diff` is set
     #[arg(long)]
     pub unsafe_fixes: bool,
 }
@@ -105,8 +112,12 @@ pub struct CheckArgs {
     pub stdin_filename: Option<PathBuf>,
 
     /// Show deterministic per-rule diagnostic counts instead of individual diagnostics
-    #[arg(long)]
+    #[arg(long, conflicts_with = "diff")]
     pub statistics: bool,
+
+    /// Show a per-rule summary of applied/previewed fixes (and suggested fix patches in pretty output)
+    #[arg(long)]
+    pub show_fixes: bool,
 
     #[command(flatten)]
     pub fix: FixArgs,
@@ -327,8 +338,9 @@ fn load_config(args: &CheckArgs, input: InputMode<'_>) -> Result<Config> {
 }
 
 fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Result<ResolvedCheck> {
-    if args.fix.unsafe_fixes && !args.fix.fix {
-        bail!("`--unsafe-fixes` requires `--fix`");
+    let fix_active = args.fix.fix || args.fix.diff;
+    if args.fix.unsafe_fixes && !fix_active {
+        bail!("`--unsafe-fixes` requires `--fix` or `--diff`");
     }
     if matches!(input, InputMode::Stdin(_)) && args.fix.fix {
         bail!("`--fix` is not supported when reading from stdin");
@@ -369,7 +381,7 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
     };
     let rule_set = RuleSet::from_optional_selectors_with_mode(select, ignore, args.type_check)?;
     let unsafe_fixes =
-        args.fix.fix && (args.fix.unsafe_fixes || config.unsafe_fixes().unwrap_or(false));
+        fix_active && (args.fix.unsafe_fixes || config.unsafe_fixes().unwrap_or(false));
     let python = args
         .python
         .clone()
@@ -385,8 +397,13 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
             rule_set,
             min_severity,
             fix: args.fix.fix,
+            fix_output: if args.fix.diff {
+                FixOutput::Diff
+            } else {
+                FixOutput::InPlace
+            },
             unsafe_fixes,
-            capture_sources: !args.statistics && format.needs_sources(),
+            capture_sources: !args.fix.diff && !args.statistics && format.needs_sources(),
             python,
             python_version,
             type_check: args.type_check,
@@ -435,12 +452,12 @@ fn check_stdin_reader(
         return summary;
     }
 
-    let mut result =
-        xpx::check_source_with_config(&source, virtual_path, &options.rule_set, &options.config);
-    if options.min_severity != Severity::Hint {
-        result
-            .diagnostics
-            .retain(|diag| diag.severity.meets(options.min_severity));
+    let result = xpx::check_source_with_options(&source, virtual_path, options);
+    summary.fixes_applied = result.fixes_applied;
+    summary.fix_counts = result.fix_counts;
+    summary.max_fixed_severity = result.max_fixed_severity;
+    if let Some(diff) = result.diff {
+        summary.diffs.push(diff);
     }
     if let Some(err) = result.io_error {
         summary.io_errors.push(err);
@@ -453,8 +470,8 @@ fn check_stdin_reader(
     summary
         .diagnostics
         .sort_by(|a, b| a.location.cmp(&b.location).then(a.rule.id.cmp(b.rule.id)));
-    if options.capture_sources && !summary.diagnostics.is_empty() {
-        summary.sources.insert(virtual_path.to_path_buf(), source);
+    if let Some(captured) = result.source {
+        summary.sources.insert(virtual_path.to_path_buf(), captured);
     }
     summary
 }
@@ -479,7 +496,7 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
         }
     };
 
-    let emit_stderr_errors = !resolved.format.is_structured() || args.statistics;
+    let emit_stderr_errors = args.fix.diff || !resolved.format.is_structured() || args.statistics;
     if emit_stderr_errors {
         for warning in &summary.fix_warnings {
             eprintln!("warning: {warning}");
@@ -498,18 +515,33 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
         }
     }
 
-    let rendered = if args.statistics {
+    let rendered = if args.fix.diff {
+        format_diffs(&summary.diffs)
+    } else if args.statistics {
         format_statistics(&summary, resolved.format)
     } else {
-        format_diagnostics(&summary, resolved.format, should_style_stdout())
+        format_diagnostics_with_options(
+            &summary,
+            resolved.format,
+            FormatOptions {
+                styled: should_style_stdout(),
+                show_fixes: args.show_fixes,
+            },
+        )
     };
     if !rendered.is_empty() {
         write_stdout(&rendered)?;
     }
 
-    if !resolved.format.is_structured() {
+    if args.fix.diff || !resolved.format.is_structured() {
         if summary.fixes_applied > 0 {
-            eprintln!("Fixed {} issue(s).", summary.fixes_applied);
+            if args.show_fixes {
+                eprint!("{}", format_fix_summary(&summary, args.fix.diff));
+            } else if args.fix.diff {
+                eprintln!("Would fix {} issue(s).", summary.fixes_applied);
+            } else {
+                eprintln!("Fixed {} issue(s).", summary.fixes_applied);
+            }
         }
         let findings = summary.syntax_errors.len() + summary.diagnostics.len();
         if findings == 0 && summary.io_errors.is_empty() {
@@ -522,6 +554,8 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
                 summary.io_errors.len()
             );
         }
+    } else if args.show_fixes && summary.fixes_applied > 0 {
+        eprint!("{}", format_fix_summary(&summary, false));
     }
 
     let has_failing_diagnostic = resolved.fail_on.is_some_and(|threshold| {
@@ -530,10 +564,17 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
             .iter()
             .any(|diag| diag.severity.meets(threshold))
     });
+    let has_failing_preview = args.fix.diff
+        && !summary.diffs.is_empty()
+        && resolved.fail_on.is_some_and(|threshold| {
+            summary
+                .max_fixed_severity
+                .is_some_and(|sev| sev.meets(threshold))
+        });
 
     if !summary.io_errors.is_empty() {
         Ok(ExitCode::from(EXIT_ERROR))
-    } else if !summary.syntax_errors.is_empty() || has_failing_diagnostic {
+    } else if !summary.syntax_errors.is_empty() || has_failing_diagnostic || has_failing_preview {
         Ok(ExitCode::from(EXIT_FINDINGS))
     } else {
         Ok(ExitCode::from(EXIT_OK))
@@ -870,5 +911,24 @@ python-version = "3.11"
         let stats = parse_check(&["--statistics"]).expect("parses");
         let stats_res = resolve_for_test(&stats, Config::default()).expect("ok");
         assert!(!stats_res.options.capture_sources);
+
+        // `--diff` conflicts with `--fix` and `--statistics` at clap parse time.
+        assert!(parse_check(&["--diff", "--fix"]).is_err());
+        assert!(parse_check(&["--diff", "--statistics"]).is_err());
+
+        // `--diff` allows `--unsafe-fixes`, stdin, and `--show-fixes`, and disables `capture_sources`.
+        let diff_args = parse_check(&[
+            "--stdin-filename",
+            "src/app.py",
+            "--diff",
+            "--unsafe-fixes",
+            "--show-fixes",
+        ])
+        .expect("parses");
+        let diff_res = resolve_for_test(&diff_args, Config::default()).expect("ok");
+        assert_eq!(diff_res.options.fix_output, FixOutput::Diff);
+        assert!(!diff_res.options.fix);
+        assert!(diff_res.options.unsafe_fixes);
+        assert!(!diff_res.options.capture_sources);
     }
 }

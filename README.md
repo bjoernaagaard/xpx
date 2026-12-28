@@ -29,6 +29,18 @@ xpx check --fix path/to/project
 # Include unsafe autofixes
 xpx check --fix --unsafe-fixes path/to/project
 
+# Preview autofixes as a unified diff without modifying files on disk
+xpx check --diff path/to/project
+xpx check --diff --unsafe-fixes path/to/project
+
+# Show a per-rule summary of applied or previewed fixes (and suggested fix patches in pretty output)
+xpx check --fix --show-fixes path/to/project
+xpx check --diff --show-fixes path/to/project
+xpx check --show-fixes path/to/project
+
+# Preview autofixes for code piped on stdin using a virtual path for config/per-file-ignores
+xpx check --diff --stdin-filename src/app.py < src/app.py
+
 # Filter by pack or rule ID
 xpx check --select pandas,numpy --ignore pandas/plot-kind-argument path/to/project
 
@@ -56,7 +68,11 @@ xpx rules
 
 `--min-severity <error|warning|info|hint>` controls which diagnostics `xpx check` reports and autofixes (default: `hint`). `--fail-on <error|warning|info|hint|never>` sets the minimum post-fix severity that triggers exit code `1` (default: `--min-severity`, so `xpx check` fails on any diagnostic unless overridden). Passing `--fail-on` below `--min-severity` or combining `--exit-zero` with `--fail-on` returns exit code `2`.
 
-`--format json` writes a JSON array (`[]` on clean runs) whose elements carry a `"kind"` of `"diagnostic"`, `"syntax-error"`, `"io-error"`, or `"fix-warning"`.
+`--diff` runs the exact same converged, validated autofix pipeline in memory without writing to disk, printing deterministic unified diffs (`--- <path>` / `+++ <path>`) sorted by file path. It conflicts with `--fix` and `--statistics` (exit code `2`), honors `--unsafe-fixes`, `--min-severity`, `--fail-on`, `--exit-zero`, and `--stdin-filename`, and exits `1` when previewed changes or remaining diagnostics meet `--fail-on` (so advisory-only diffs below `--fail-on` print without failing CI).
+
+`--show-fixes` prints a deterministic per-rule summary of applied (`--fix`) or previewed (`--diff`) fixes to `stderr` (sorted by count descending, then rule ID ascending) without corrupting `--diff`, `--format json`, or `--format github` `stdout`, and renders suggested fix patches in `--format pretty` output.
+
+`--format json` writes a JSON array (`[]` on clean runs) whose elements carry a `"kind"` of `"diagnostic"`, `"syntax-error"`, `"io-error"`, or `"fix-warning"`. Fixable diagnostics include a `"fix"` object with `"applicability"` (`"safe"`, `"unsafe"`, or `"display-only"`) and `"edits"` (`[{ "start", "end", "location": { "line", "column" }, "end_location": { "line", "column" }, "content" }]`).
 
 ### Configuration
 
@@ -140,8 +156,8 @@ import typing as typing  # noqa: PLC0414  # xpx: ignore[python/import-alias]
 
 | Code | Meaning |
 |---:|---|
-| `0` | No syntax errors, IO errors, or remaining diagnostics at or above `--fail-on` |
-| `1` | Python syntax errors, or remaining diagnostics meeting `--fail-on` |
+| `0` | No syntax errors, IO errors, or remaining diagnostics (or previewed `--diff` fixes) at or above `--fail-on` |
+| `1` | Python syntax errors, remaining diagnostics meeting `--fail-on`, or previewed `--diff` fixes meeting `--fail-on` |
 | `2` | CLI usage, configuration, or IO error (including unsupported `.ipynb` inputs) |
 
 ## Rule Packs

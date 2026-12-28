@@ -6,6 +6,9 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ### Added
 
+- Read-only fix previews (`xpx check --diff`, compatible with `--unsafe-fixes` and `--stdin-filename`) rendered as deterministic unified diffs via `similar`, reusing the exact converged in-memory fix pipeline without writing to disk (#20).
+- `--show-fixes` flag displaying deterministic per-rule applied/previewed fix summaries on `stderr` (preserving machine-readable `stdout`) and native suggested fix patches in `--format pretty` output (#20).
+- Additive structured `"fix"` metadata (`applicability` and `edits` with byte offsets, 1-based line/column spans, and replacement content) on fixable diagnostic items in `--format json` output (#20).
 - Declared minimum library version floor detection from `pyproject.toml` `[project].dependencies` (parsed via `pep508_rs` / `pep440_rs`, scoped per file to the nearest project boundary, honoring upper bounds, and conservatively ignoring unproven environment markers) and explicit `[tool.xpx.library-versions]` / `[library-versions]` overrides to safely promote eligible version-gated autofixes across 20 rules (`arch`, `category_encoders`, `linearmodels`, `mapie`, `numpy`, `pandas`, `pymc`, `pymoo`, `scipy`, `sklearn`, `sklego`) without ever reading lockfiles or installed environments (#7).
 - Project configuration discovery (`xpx.toml` taking precedence over `pyproject.toml` `[tool.xpx]`) with strict unknown-key rejection, `--config <PATH>`, and `--no-config` CLI flags (#6).
 - Support for `select`, `ignore`, `per-file-ignores`, `[tool.xpx.rules]` per-rule/pack severity overrides, `fail-on`, `min-severity`, `unsafe-fixes`, `format`, `exclude`, `extend-exclude`, `python-version`, `python`, and `[tool.xpx.references]` (#6).
