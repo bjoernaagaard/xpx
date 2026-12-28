@@ -13,7 +13,7 @@ use ty_python_core::definition::Definition;
 
 use crate::types::facts::{FileFacts, ObjectLibrary};
 use crate::types::provenance::has_star_or_kw_spread;
-use crate::types::provider::{ProbeId, TypeProvider};
+use crate::types::provider::{ProbeId, TypeProvider, TypeUncertainty};
 
 /// Upper bound on expressions visited for one join.
 const MAX_PROOF_STEPS: usize = 128;
@@ -49,6 +49,9 @@ impl JoinKeyEvidence {
 /// `None`, `NaN` and `pd.NA` passes them although `merge` matches these values with each other.
 /// Integer keys above 2**53 pass them too, and can still collide when `merge` compares them with a
 /// float column. `validate=` does not detect that either.
+///
+/// A frame that arrives with several column levels, for example as a parameter, is not recognized.
+/// `df[df["v"] > 0]` then replaces keys with `NaN` instead of dropping rows.
 ///
 /// A column saved in a variable is not followed. `s = df["k"]; s[0] = 1` leaves `df` alone in pandas
 /// 3, but `s.array[0] = 1` writes into it.
@@ -143,7 +146,6 @@ const PANDAS_ROW_METHODS: &[&str] = &[
     "tail",
 ];
 const POLARS_ROW_METHODS: &[&str] = &[
-    "bottom_k",
     "clone",
     "collect",
     "drop",
@@ -154,9 +156,7 @@ const POLARS_ROW_METHODS: &[&str] = &[
     "limit",
     "reverse",
     "slice",
-    "sort",
     "tail",
-    "top_k",
 ];
 
 /// Aggregations that return exactly one row per group.
@@ -459,8 +459,14 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 "select" => {
                     self.positional_keys(arguments)
                         .is_some_and(|kept| query.keys.iter().all(|key| kept.contains(key)))
-                        && self.all_fit_rows(arguments)
+                        && arguments
+                            .keywords
+                            .iter()
+                            .all(|kw| self.fits_rows(&kw.value))
                         && self.is_unique(receiver, query)
+                }
+                "bottom_k" | "sort" | "top_k" => {
+                    self.sorts_by_rows(method, arguments) && self.is_unique(receiver, query)
                 }
                 "filter" => self.all_fit_rows(arguments) && self.is_unique(receiver, query),
                 _ if POLARS_ROW_METHODS.contains(&method) => self.is_unique(receiver, query),
@@ -679,7 +685,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         let slice = subscript.slice.as_ref();
         if let ast::Expr::Attribute(indexer) = subscript.value.as_ref() {
             let selects_rows = match indexer.attr.as_str() {
-                "loc" => slice.is_slice_expr() || self.is_row_mask(slice, &indexer.value, 0),
+                "loc" => slice.is_slice_expr() || self.filters_rows(slice, &indexer.value),
                 "iloc" => slice.is_slice_expr(),
                 _ => false,
             };
@@ -702,8 +708,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
             // One column of an aggregated frame keeps its group keys in the index.
             ast::Expr::StringLiteral(_) => query.place == KeyPlace::Index,
             _ => {
-                self.library == ObjectLibrary::Pandas
-                    && self.is_row_mask(slice, &subscript.value, 0)
+                self.library == ObjectLibrary::Pandas && self.filters_rows(slice, &subscript.value)
             }
         };
         keeps_keys && self.is_unique(&subscript.value, query)
@@ -736,6 +741,39 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 .all(|operand| self.is_row_aligned(operand, frame)),
             _ => is_column(expr, frame) || self.facts.is_scalar(expr),
         }
+    }
+
+    /// Whether the sort keys of `sort`, `top_k` or `bottom_k` have one value per row.
+    fn sorts_by_rows(&self, method: &str, arguments: &ast::Arguments) -> bool {
+        let fits = |by: &ast::Expr| match by {
+            ast::Expr::List(list) => list.elts.iter().all(|key| self.fits_rows(key)),
+            _ => self.fits_rows(by),
+        };
+        // The positional argument of `top_k` and `bottom_k` is the number of rows.
+        (method != "sort" || arguments.args.iter().all(fits))
+            && arguments
+                .keywords
+                .iter()
+                .all(|keyword| match keyword.arg.as_deref() {
+                    Some("by") => fits(&keyword.value),
+                    Some(_) => true,
+                    None => false,
+                })
+    }
+
+    /// Whether `expr` is a Python collection, which `is_in` reads as one set of values. A Polars
+    /// list column is matched row by row instead.
+    fn is_collection(&self, expr: &ast::Expr) -> bool {
+        let (classes, uncertainty) = self.facts.provider().nominal_fqns(expr);
+        uncertainty == TypeUncertainty::None
+            && !classes.is_empty()
+            && classes.iter().all(|class| {
+                class.module == "builtins"
+                    && matches!(
+                        class.name.as_str(),
+                        "frozenset" | "list" | "range" | "set" | "tuple"
+                    )
+            })
     }
 
     fn all_fit_rows(&self, arguments: &ast::Arguments) -> bool {
@@ -787,7 +825,10 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                     _ => receiver,
                 };
                 let is_row_method = match method {
-                    "alias" | "cast" | "is_in" => true,
+                    "alias" | "cast" => true,
+                    "is_in" => arguments
+                        .find_argument_value("other", 0)
+                        .is_some_and(|values| self.is_collection(values) || self.fits_rows(values)),
                     // `mapping_strategy="explode"` changes the number of rows.
                     "over" if arguments.find_keyword("mapping_strategy").is_some() => false,
                     _ => POLARS_ROW_EXPRESSIONS.contains(&method) && self.all_fit_rows(arguments),
@@ -795,6 +836,71 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 is_row_method && self.fits_rows(receiver)
             }
             _ => self.facts.is_scalar(expr),
+        }
+    }
+
+    fn filters_rows(&self, mask: &'ast ast::Expr, frame: &'ast ast::Expr) -> bool {
+        self.is_row_mask(mask, frame, 0) && !self.may_have_column_levels(frame, &mut Vec::new())
+    }
+
+    /// Whether `expr` derives from a call that can give a pandas frame several column levels. Then
+    /// `df["v"]` is a frame, and no guard on the keys makes `df["v"] > 0` a row filter.
+    fn may_have_column_levels(
+        &self,
+        expr: &'ast ast::Expr,
+        visited: &mut Vec<Definition<'db>>,
+    ) -> bool {
+        match expr {
+            ast::Expr::Name(name) => {
+                let definitions = self.facts.local_definitions(name).unwrap_or_default();
+                definitions.into_iter().any(|definition| {
+                    if visited.contains(&definition) {
+                        return false;
+                    }
+                    visited.push(definition);
+                    self.facts
+                        .definition_value(definition)
+                        .is_some_and(|value| self.may_have_column_levels(value, visited))
+                })
+            }
+            ast::Expr::Call(call) => {
+                if !self.take_step() {
+                    return true;
+                }
+                let arguments = &call.arguments;
+                let adds_levels = method_parts(call).is_some_and(|(receiver, method, _)| {
+                    let has_levels = match method {
+                        "agg" | "aggregate" => match arguments.find_argument_value("func", 0) {
+                            Some(ast::Expr::Dict(dict)) => !dict
+                                .items
+                                .iter()
+                                .all(|item| self.reduces_groups(&item.value)),
+                            function => function.is_some_and(|f| !self.reduces_groups(f)),
+                        },
+                        _ => matches!(method, "describe" | "pivot" | "pivot_table" | "unstack"),
+                    };
+                    has_levels || self.may_have_column_levels(receiver, visited)
+                });
+                let keywords = arguments.keywords.iter().map(|keyword| &keyword.value);
+                adds_levels
+                    || arguments
+                        .args
+                        .iter()
+                        .chain(keywords)
+                        .any(|value| self.may_have_column_levels(value, visited))
+            }
+            ast::Expr::Subscript(subscript) => {
+                self.may_have_column_levels(&subscript.value, visited)
+            }
+            ast::Expr::Attribute(attr) => self.may_have_column_levels(&attr.value, visited),
+            ast::Expr::If(branches) => [&branches.body, &branches.orelse]
+                .into_iter()
+                .any(|branch| self.may_have_column_levels(branch, visited)),
+            ast::Expr::List(list) => list
+                .elts
+                .iter()
+                .any(|element| self.may_have_column_levels(element, visited)),
+            _ => false,
         }
     }
 
