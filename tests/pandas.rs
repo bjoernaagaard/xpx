@@ -451,3 +451,28 @@ fn apply_date_method() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn apply_date_part() {
+    let rule = "apply-date-part";
+    assert_fix(
+        rule,
+        r#"years = df["time"].apply(lambda time: time.year)"#,
+        r#"years = df["time"].dt.year"#,
+        r#"Use df["time"].dt.year instead of a Python function per value."#,
+    );
+    assert_fix(
+        rule,
+        "(end - start).map(lambda t: t.days)",
+        "(end - start).dt.days",
+        "Use (end - start).dt.days instead",
+    );
+    assert_fix(
+        rule,
+        "df.index.map(lambda t: t.hour)",
+        "df.index.hour",
+        "Use df.index.hour instead",
+    );
+    assert_clean(rule, "s.map(lambda t: other.year)");
+    assert_clean(rule, "s.map(lambda t: t.microsecond)");
+}
