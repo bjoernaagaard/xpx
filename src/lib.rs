@@ -678,6 +678,7 @@ enum CachedRefFile {
         source: String,
         parsed: Parsed<ModModule>,
     },
+    SourceOnly(String),
     SyntaxError(SyntaxDiagnostic),
 }
 
@@ -771,6 +772,9 @@ fn check_path_with_cache(
             );
             check_cached_source(path, Cow::Borrowed(source), Some(initial), options)
         }
+        Some(CachedRefFile::SourceOnly(source)) => {
+            check_cached_source(path, Cow::Borrowed(source), None, options)
+        }
         None => check_file(path, options),
     }
 }
@@ -814,6 +818,9 @@ fn precollect_overlapping_references(
             if source.len() > u32::MAX as usize {
                 return None;
             }
+            if !references::source_may_contain_references(&source) {
+                return Some((key.clone(), CachedRefFile::SourceOnly(source)));
+            }
             match parse_module(&source) {
                 Ok(parsed) => Some((key.clone(), CachedRefFile::Parsed { source, parsed })),
                 Err(err) => {
@@ -838,7 +845,7 @@ fn precollect_overlapping_references(
         .map(|(path, entry)| {
             let module = match entry {
                 CachedRefFile::Parsed { parsed, .. } => Some(parsed.syntax()),
-                CachedRefFile::SyntaxError(_) => None,
+                CachedRefFile::SourceOnly(_) | CachedRefFile::SyntaxError(_) => None,
             };
             (path.clone(), module)
         })

@@ -1901,22 +1901,57 @@ fn source_derived_name_literal_resolution_and_builtin_shadowing() {
         shadow_res.diagnostics
     );
 
-    // Module-level declarations shadowing a Python builtin (`max`) must still be detected.
+    // Runtime expressions inside a `from __future__ import annotations` class execute immediately,
+    // so a later class-local `Literal` does not shadow `RuntimeAlias = Literal['webel']`.
+    let runtime_alias = "from __future__ import annotations\nfrom typing import Literal\nclass A:\n    RuntimeAlias = Literal['webel']\n    class Literal:\n        pass\n";
+    let runtime_res = xpx::check_source_with_config(
+        runtime_alias,
+        Path::new("/proj/src/runtime.py"),
+        &rule_set,
+        &reg_cfg,
+    );
+    assert_eq!(
+        runtime_res.diagnostics.len(),
+        1,
+        "{:?}",
+        runtime_res.diagnostics
+    );
+
+    // Postponed annotation shadowed by a different typing member (`Optional` vs `Literal`) must not match.
+    let diff_member = "from __future__ import annotations\nfrom typing import Literal as Option\nclass A:\n    field: Option['webel']\n    from typing import Optional as Option\n";
+    let diff_res = xpx::check_source_with_config(
+        diff_member,
+        Path::new("/proj/src/diff_member.py"),
+        &rule_set,
+        &reg_cfg,
+    );
+    assert!(
+        diff_res.diagnostics.is_empty(),
+        "{:?}",
+        diff_res.diagnostics
+    );
+
+    // Module-level declarations shadowing a Python builtin (`max`) must still be detected, and
+    // many repeated reassignments must report only the first declaration in linear time.
     let builtin_cfg = Config::parse_xpx_toml(
-        "[references]\nbanned-words = [\"max\"]\n",
+        "[references]\nbanned-words = [\"max\", \"webel\"]\n",
         Path::new("/proj"),
         None,
     )
     .expect("valid config");
+    let mut repeated = String::from("max = 1\nmax = 2\n");
+    for _ in 0..2000 {
+        repeated.push_str("webel = 0\n");
+    }
     let builtin_res = xpx::check_source_with_config(
-        "max = 1\nmax = 2\n",
+        &repeated,
         Path::new("/proj/src/builtin.py"),
         &rule_set,
         &builtin_cfg,
     );
     assert_eq!(
         builtin_res.diagnostics.len(),
-        1,
+        2,
         "{:?}",
         builtin_res.diagnostics
     );

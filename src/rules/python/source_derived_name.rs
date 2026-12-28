@@ -1,8 +1,7 @@
-use ruff_python_ast::visitor::{Visitor, walk_pattern};
 use ruff_python_ast::{
     Comprehension, Expr, ModModule, Parameters, Pattern, Stmt, TypeParam, TypeParams,
 };
-use ruff_python_semantic::{BindingKind, ScopeId, ScopeKind};
+use ruff_python_semantic::{ScopeId, ScopeKind};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
@@ -100,11 +99,6 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
                 check_type_params(refs, type_params, &mut findings);
             }
         }
-        Stmt::Match(match_stmt) => {
-            for case in &match_stmt.cases {
-                check_pattern(checker, refs, scope_id, &case.pattern, &mut findings);
-            }
-        }
         _ => {}
     }
 
@@ -113,7 +107,57 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     }
 }
 
-pub fn check_expr(checker: &mut Checker<'_>, expr: &Expr) {
+pub fn check_pattern<'a>(checker: &mut Checker<'a>, pattern: &'a Pattern) {
+    let Some(refs) = checker.source_references() else {
+        return;
+    };
+    let scope_id = checker.semantic().scope_id;
+    let mut findings = Vec::new();
+    match pattern {
+        Pattern::MatchAs(p) => {
+            if let Some(name) = &p.name {
+                check_variable_binding(
+                    checker,
+                    refs,
+                    scope_id,
+                    name.as_str(),
+                    name.range(),
+                    &mut findings,
+                );
+            }
+        }
+        Pattern::MatchStar(p) => {
+            if let Some(name) = &p.name {
+                check_variable_binding(
+                    checker,
+                    refs,
+                    scope_id,
+                    name.as_str(),
+                    name.range(),
+                    &mut findings,
+                );
+            }
+        }
+        Pattern::MatchMapping(p) => {
+            if let Some(rest) = p.rest() {
+                check_variable_binding(
+                    checker,
+                    refs,
+                    scope_id,
+                    rest.as_str(),
+                    rest.range(),
+                    &mut findings,
+                );
+            }
+        }
+        _ => {}
+    }
+    for range in findings {
+        checker.report(&RULE, range, MESSAGE);
+    }
+}
+
+pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
     let Some(refs) = checker.source_references() else {
         return;
     };
@@ -176,11 +220,11 @@ pub fn check_expr(checker: &mut Checker<'_>, expr: &Expr) {
     }
 }
 
-fn check_comprehension_targets(
-    checker: &Checker<'_>,
+fn check_comprehension_targets<'a>(
+    checker: &mut Checker<'a>,
     refs: &CollectedReferences,
     comp_range: TextRange,
-    generators: &[Comprehension],
+    generators: &'a [Comprehension],
     findings: &mut Vec<TextRange>,
 ) {
     let scope_id = checker
@@ -202,47 +246,20 @@ fn check_declaration(
     }
 }
 
-fn check_variable_binding(
-    checker: &Checker<'_>,
+fn check_variable_binding<'a>(
+    checker: &mut Checker<'a>,
     refs: &CollectedReferences,
     scope_id: ScopeId,
-    name: &str,
+    name: &'a str,
     range: TextRange,
     findings: &mut Vec<TextRange>,
 ) {
     if !refs.matches_name(name) {
         return;
     }
-    if is_first_variable_declaration(checker, scope_id, name, range) {
+    if checker.first_variable_declaration_range(scope_id, name) == Some(range) {
         findings.push(range);
     }
-}
-
-fn is_first_variable_declaration(
-    checker: &Checker<'_>,
-    scope_id: ScopeId,
-    name: &str,
-    range: TextRange,
-) -> bool {
-    let semantic = checker.semantic();
-    let scope = &semantic.scopes[scope_id];
-    let mut earliest: Option<TextRange> = None;
-    for bid in scope.get_all(name) {
-        let binding = semantic.binding(bid);
-        match binding.kind {
-            // Rebinding an already-declared outer variable via `global`/`nonlocal`.
-            BindingKind::Global(Some(_)) | BindingKind::Nonlocal(_, _) => return false,
-            BindingKind::Global(None)
-            | BindingKind::Deletion
-            | BindingKind::UnboundException(_)
-            | BindingKind::Builtin => {}
-            _ => {
-                // `Scope::get_all` iterates newest-to-oldest, so the last matching binding is earliest.
-                earliest = Some(binding.range());
-            }
-        }
-    }
-    earliest == Some(range)
 }
 
 fn enclosing_non_comprehension_scope(checker: &Checker<'_>) -> ScopeId {
@@ -255,11 +272,11 @@ fn enclosing_non_comprehension_scope(checker: &Checker<'_>) -> ScopeId {
     ScopeId::global()
 }
 
-fn check_target(
-    checker: &Checker<'_>,
+fn check_target<'a>(
+    checker: &mut Checker<'a>,
     refs: &CollectedReferences,
     scope_id: ScopeId,
-    target: &Expr,
+    target: &'a Expr,
     findings: &mut Vec<TextRange>,
 ) {
     match target {
@@ -288,74 +305,6 @@ fn check_target(
         }
         _ => {}
     }
-}
-
-struct PatternBindingCollector<'a, 'b> {
-    checker: &'b Checker<'a>,
-    refs: &'b CollectedReferences,
-    scope_id: ScopeId,
-    findings: &'b mut Vec<TextRange>,
-}
-
-impl<'a> Visitor<'a> for PatternBindingCollector<'a, '_> {
-    fn visit_pattern(&mut self, pattern: &'a Pattern) {
-        match pattern {
-            Pattern::MatchAs(p) => {
-                if let Some(name) = &p.name {
-                    check_variable_binding(
-                        self.checker,
-                        self.refs,
-                        self.scope_id,
-                        name.as_str(),
-                        name.range(),
-                        self.findings,
-                    );
-                }
-            }
-            Pattern::MatchStar(p) => {
-                if let Some(name) = &p.name {
-                    check_variable_binding(
-                        self.checker,
-                        self.refs,
-                        self.scope_id,
-                        name.as_str(),
-                        name.range(),
-                        self.findings,
-                    );
-                }
-            }
-            Pattern::MatchMapping(p) => {
-                if let Some(rest) = p.rest() {
-                    check_variable_binding(
-                        self.checker,
-                        self.refs,
-                        self.scope_id,
-                        rest.as_str(),
-                        rest.range(),
-                        self.findings,
-                    );
-                }
-            }
-            _ => {}
-        }
-        walk_pattern(self, pattern);
-    }
-}
-
-fn check_pattern<'a>(
-    checker: &Checker<'a>,
-    refs: &CollectedReferences,
-    scope_id: ScopeId,
-    pattern: &'a Pattern,
-    findings: &mut Vec<TextRange>,
-) {
-    let mut collector = PatternBindingCollector {
-        checker,
-        refs,
-        scope_id,
-        findings,
-    };
-    collector.visit_pattern(pattern);
 }
 
 fn check_parameters(
@@ -404,43 +353,13 @@ fn check_literal_slice(refs: &CollectedReferences, expr: &Expr, findings: &mut V
     }
 }
 
-fn has_future_annotations(checker: &Checker<'_>) -> bool {
-    if checker
-        .path()
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("pyi"))
-    {
-        return true;
-    }
-    let mut stmts = checker.module_body().iter();
-    if let Some(Stmt::Expr(expr_stmt)) = stmts.clone().next()
-        && expr_stmt.value.is_string_literal_expr()
-    {
-        stmts.next();
-    }
-    for stmt in stmts {
-        let Stmt::ImportFrom(import_from) = stmt else {
-            break;
-        };
-        if import_from.level != 0 || import_from.module.as_deref() != Some("__future__") {
-            break;
-        }
-        if import_from
-            .names
-            .iter()
-            .any(|alias| alias.name.as_str() == "annotations")
-        {
-            return true;
-        }
-    }
-    false
-}
-
 fn is_typing_literal(checker: &Checker<'_>, expr: &Expr) -> bool {
     const TYPING_ROOTS: &[&str] = &["typing", "typing_extensions", "_typeshed"];
     if checker.semantic().match_typing_expr(expr, "Literal") {
+        let is_postponed_annotation =
+            checker.semantic().in_annotation() && checker.semantic().future_annotations_or_stub();
         return checker.resolves_unambiguously_to_any_module(expr, TYPING_ROOTS)
-            && (!has_future_annotations(checker)
+            && (!is_postponed_annotation
                 || checker.symbol_resolves_unambiguously_to_any_module(expr, TYPING_ROOTS));
     }
     if checker

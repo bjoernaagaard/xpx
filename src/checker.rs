@@ -4,10 +4,12 @@ use std::path::Path;
 use ruff_diagnostics::Fix;
 use ruff_python_ast::token::Tokens;
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{Comprehension, Expr, ModModule, Stmt};
+use ruff_python_ast::{Comprehension, Expr, ModModule, Pattern, Stmt};
 use ruff_python_codegen::Stylist;
 use ruff_python_index::Indexer;
-use ruff_python_semantic::{BindingId, BindingKind, Imported, ScopeId, ScopeKind, SemanticModel};
+use ruff_python_semantic::{
+    BindingId, BindingKind, Imported, ScopeId, ScopeKind, SemanticModel, SemanticModelFlags,
+};
 use ruff_source_file::LineIndex;
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -38,6 +40,7 @@ pub struct Checker<'a> {
     rule_set: &'a RuleSet,
     config: &'a Config,
     source_references: Option<&'a CollectedReferences>,
+    first_declaration_cache: FxHashMap<(ScopeId, &'a str), Option<TextRange>>,
     loop_depth: u32,
     diagnostics: Vec<Diagnostic>,
 }
@@ -77,7 +80,10 @@ impl<'a> Checker<'a> {
             return check_suppressions_only(source, tokens, path, rule_set, config);
         }
 
-        let build = build_semantic_model(module, path);
+        let mut build = build_semantic_model(module, path);
+        if module_has_future_annotations(&module.body) {
+            build.semantic.flags |= SemanticModelFlags::FUTURE_ANNOTATIONS;
+        }
         let mut checker = Self {
             source,
             tokens,
@@ -95,6 +101,7 @@ impl<'a> Checker<'a> {
             rule_set,
             config,
             source_references: None,
+            first_declaration_cache: FxHashMap::default(),
             loop_depth: 0,
             diagnostics: Vec::new(),
         };
@@ -264,6 +271,41 @@ impl<'a> Checker<'a> {
         self.resolves_unambiguously_to_any_module(expr, &[root_module])
     }
 
+    /// Returns the earliest eligible variable declaration range for `(scope_id, name)`, cached
+    /// per `(scope_id, name)` so repeated reassignments run in O(1) amortized time. Returns `None`
+    /// when the name rebinds an enclosing variable via `global`/`nonlocal`.
+    pub fn first_variable_declaration_range(
+        &mut self,
+        scope_id: ScopeId,
+        name: &'a str,
+    ) -> Option<TextRange> {
+        if let Some(&cached) = self.first_declaration_cache.get(&(scope_id, name)) {
+            return cached;
+        }
+        let scope = &self.semantic.scopes[scope_id];
+        let mut earliest: Option<TextRange> = None;
+        for bid in scope.get_all(name) {
+            let binding = self.semantic.binding(bid);
+            match binding.kind {
+                BindingKind::Global(Some(_)) | BindingKind::Nonlocal(_, _) => {
+                    earliest = None;
+                    break;
+                }
+                BindingKind::Global(None)
+                | BindingKind::Deletion
+                | BindingKind::UnboundException(_)
+                | BindingKind::Builtin => {}
+                _ => {
+                    // `Scope::get_all` iterates newest-to-oldest, so the last matching binding is earliest.
+                    earliest = Some(binding.range());
+                }
+            }
+        }
+        self.first_declaration_cache
+            .insert((scope_id, name), earliest);
+        earliest
+    }
+
     /// Returns `true` if every binding of `expr`'s head identifier in its owning scope resolves to
     /// an import rooted at one of `root_modules` with a consistent imported member (supporting
     /// compatibility fallbacks such as `typing` / `typing_extensions` while rejecting competing
@@ -276,15 +318,17 @@ impl<'a> Checker<'a> {
         let Some(bid) = self.resolve_effective_binding(head) else {
             return false;
         };
-        self.scope_bindings_match_any_module(
+        self.scope_bindings_tail_for_any_module(
             self.semantic.binding(bid).scope,
             head.id.as_str(),
             root_modules,
         )
+        .is_some()
     }
 
     /// Checks complete post-pass symbol resolution for `expr`'s head identifier (used for
-    /// postponed annotations where later bindings in the current scope shadow outer imports).
+    /// postponed annotations where later bindings in the current scope shadow outer imports),
+    /// verifying that the final binding resolves to the same imported member as the eager binding.
     #[must_use]
     pub fn symbol_resolves_unambiguously_to_any_module(
         &self,
@@ -294,62 +338,73 @@ impl<'a> Checker<'a> {
         let Some(head) = expr_head_name(expr) else {
             return false;
         };
-        let Some(bid) = self.semantic.lookup_symbol(head.id.as_str()).binding_id() else {
+        let Some(eager_bid) = self.resolve_effective_binding(head) else {
             return false;
         };
-        self.scope_bindings_match_any_module(
-            self.semantic.binding(bid).scope,
+        let Some(sym_bid) = self.semantic.lookup_symbol(head.id.as_str()).binding_id() else {
+            return false;
+        };
+        let Some(eager_tail) = self.scope_bindings_tail_for_any_module(
+            self.semantic.binding(eager_bid).scope,
             head.id.as_str(),
             root_modules,
-        )
+        ) else {
+            return false;
+        };
+        let Some(sym_tail) = self.scope_bindings_tail_for_any_module(
+            self.semantic.binding(sym_bid).scope,
+            head.id.as_str(),
+            root_modules,
+        ) else {
+            return false;
+        };
+        eager_tail == sym_tail
     }
 
-    fn scope_bindings_match_any_module(
-        &self,
+    fn scope_bindings_tail_for_any_module<'b>(
+        &'b self,
         owning_scope: ScopeId,
         name: &str,
         root_modules: &[&str],
-    ) -> bool {
+    ) -> Option<Vec<&'b str>> {
         if self.semantic.scopes[owning_scope].uses_star_imports()
             || self.externally_rebound.contains(&(owning_scope, name))
         {
-            return false;
+            return None;
         }
-        let mut expected_tail: Option<Vec<&str>> = None;
+        let mut expected_tail: Option<Vec<&'b str>> = None;
         for candidate_id in self.semantic.scopes[owning_scope].get_all(name) {
             let b = self.semantic.binding(candidate_id);
             if matches!(b.kind, BindingKind::Annotation) {
                 continue;
             }
             if self.semantic.rebinding_scopes(candidate_id).is_some() {
-                return false;
+                return None;
             }
-            let Some(import) = b.as_any_import() else {
-                return false;
-            };
+            let import = b.as_any_import()?;
             let qname = import.qualified_name();
             let segments = qname.segments();
             if !segments
                 .first()
                 .is_some_and(|root| root_modules.contains(root))
             {
-                return false;
+                return None;
             }
             // `import a.b` binds `a` to the top-level package `a`, matching `import a` or `import a.c`.
-            let tail: &[&str] = if matches!(b.kind, BindingKind::SubmoduleImport(_)) {
+            let tail: &[&'b str] = if matches!(b.kind, BindingKind::SubmoduleImport(_)) {
                 &[]
             } else {
                 &segments[1..]
             };
             if let Some(ref prev) = expected_tail {
                 if prev.as_slice() != tail {
-                    return false;
+                    return None;
                 }
             } else {
                 expected_tail = Some(tail.to_vec());
             }
         }
-        expected_tail.is_some()
+        expected_tail
     }
 
     /// Returns `true` if `expr` is a variable whose resolved binding scope binds it solely via
@@ -515,6 +570,31 @@ impl<'a> Checker<'a> {
     }
 }
 
+fn module_has_future_annotations(body: &[Stmt]) -> bool {
+    let mut stmts = body.iter();
+    if let Some(Stmt::Expr(expr_stmt)) = stmts.clone().next()
+        && expr_stmt.value.is_string_literal_expr()
+    {
+        stmts.next();
+    }
+    for stmt in stmts {
+        let Stmt::ImportFrom(import_from) = stmt else {
+            break;
+        };
+        if import_from.level != 0 || import_from.module.as_deref() != Some("__future__") {
+            break;
+        }
+        if import_from
+            .names
+            .iter()
+            .any(|alias| alias.name.as_str() == "annotations")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn expr_head_name(mut expr: &Expr) -> Option<&ruff_python_ast::ExprName> {
     while let Expr::Attribute(attr) = expr {
         expr = &attr.value;
@@ -579,6 +659,20 @@ impl<'a> Visitor<'a> for Checker<'a> {
         }
 
         self.semantic.pop_node();
+    }
+
+    fn visit_annotation(&mut self, expr: &'a Expr) {
+        let prev = self.semantic.flags;
+        self.semantic.flags |= SemanticModelFlags::ANNOTATION;
+        self.visit_expr(expr);
+        self.semantic.flags = prev;
+    }
+
+    fn visit_pattern(&mut self, pattern: &'a Pattern) {
+        if self.source_references.is_some() {
+            rules::python::source_derived_name::check_pattern(self, pattern);
+        }
+        visitor::walk_pattern(self, pattern);
     }
 
     fn visit_expr(&mut self, expr: &'a Expr) {

@@ -1,10 +1,11 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 use ignore::types::TypesBuilder;
+use rayon::prelude::*;
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_ast::{Expr, ModModule, Stmt};
 use ruff_python_parser::parse_module;
@@ -13,16 +14,145 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::config::{Config, ReferencesConfig, resolve_existing_or_lexical};
 
+#[derive(Debug, Default)]
+struct AcNode {
+    children: Vec<(u8, usize)>,
+    fail: usize,
+    dict_link: usize,
+    match_len: usize,
+}
+
+/// Linear-time Aho-Corasick matcher for multi-word (`>= 6` char) source words joined across
+/// consecutive identifier segments, avoiding quadratic/cubic blowup on long identifiers.
+#[derive(Debug, Default)]
+struct LongWordMatcher {
+    nodes: Vec<AcNode>,
+}
+
+impl LongWordMatcher {
+    fn build(source_words: &FxHashSet<String>) -> Self {
+        let mut long_words: Vec<&str> = source_words
+            .iter()
+            .map(String::as_str)
+            .filter(|w| char_len(w) >= 6)
+            .collect();
+        if long_words.is_empty() {
+            return Self::default();
+        }
+        long_words.sort_unstable();
+
+        let mut nodes = vec![AcNode::default()];
+        for word in long_words {
+            let mut cur = 0usize;
+            for b in word.bytes() {
+                if let Some(&(_, next)) = nodes[cur].children.last().filter(|&&(ch, _)| ch == b) {
+                    cur = next;
+                } else {
+                    let next = nodes.len();
+                    nodes[cur].children.push((b, next));
+                    nodes.push(AcNode::default());
+                    cur = next;
+                }
+            }
+            nodes[cur].match_len = word.len();
+        }
+
+        let mut queue = VecDeque::new();
+        let root_children: Vec<(u8, usize)> = nodes[0].children.clone();
+        for (_, child) in root_children {
+            queue.push_back(child);
+        }
+        while let Some(u) = queue.pop_front() {
+            let children: Vec<(u8, usize)> = nodes[u].children.clone();
+            let u_fail = nodes[u].fail;
+            for (b, v) in children {
+                let mut f = u_fail;
+                while f != 0 && Self::child(&nodes, f, b).is_none() {
+                    f = nodes[f].fail;
+                }
+                let fail = Self::child(&nodes, f, b).unwrap_or(0);
+                nodes[v].fail = fail;
+                nodes[v].dict_link = if nodes[fail].match_len > 0 {
+                    fail
+                } else {
+                    nodes[fail].dict_link
+                };
+                queue.push_back(v);
+            }
+        }
+
+        Self { nodes }
+    }
+
+    #[inline]
+    fn child(nodes: &[AcNode], state: usize, byte: u8) -> Option<usize> {
+        nodes[state]
+            .children
+            .binary_search_by_key(&byte, |&(ch, _)| ch)
+            .ok()
+            .map(|idx| nodes[state].children[idx].1)
+    }
+
+    fn matches_joined_words(&self, words: &[String]) -> bool {
+        if self.nodes.is_empty() || words.len() < 2 {
+            return false;
+        }
+        let total_len: usize = words.iter().map(String::len).sum();
+        let mut word_idx_at = vec![None; total_len + 1];
+        let mut pos = 0usize;
+        for (idx, word) in words.iter().enumerate() {
+            word_idx_at[pos] = Some(idx);
+            pos += word.len();
+        }
+        word_idx_at[total_len] = Some(words.len());
+
+        let mut state = 0usize;
+        let mut offset = 0usize;
+        for (word_i, word) in words.iter().enumerate() {
+            for b in word.bytes() {
+                while state != 0 && Self::child(&self.nodes, state, b).is_none() {
+                    state = self.nodes[state].fail;
+                }
+                state = Self::child(&self.nodes, state, b).unwrap_or(0);
+                offset += 1;
+            }
+            let mut m = if self.nodes[state].match_len > 0 {
+                state
+            } else {
+                self.nodes[state].dict_link
+            };
+            while m != 0 {
+                let start_off = offset - self.nodes[m].match_len;
+                if let Some(start_word_i) = word_idx_at[start_off]
+                    && word_i > start_word_i
+                {
+                    return true;
+                }
+                m = self.nodes[m].dict_link;
+            }
+        }
+        false
+    }
+}
+
 /// Project-wide reference words and allowlists collected from `[tool.xpx.references]`.
 #[derive(Debug, Default)]
 pub struct CollectedReferences {
     source_words: FxHashSet<String>,
-    /// Maximum UTF-8 byte length among `source_words` having `>= 6` Unicode scalar values.
-    max_long_word_bytes: usize,
+    long_word_matcher: LongWordMatcher,
     allowed_names: FxHashSet<String>,
 }
 
 impl CollectedReferences {
+    fn from_sets(source_words: FxHashSet<String>, allowed_names: FxHashSet<String>) -> Self {
+        let long_word_matcher = LongWordMatcher::build(&source_words);
+        Self {
+            source_words,
+            long_word_matcher,
+            allowed_names,
+        }
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.source_words.is_empty()
@@ -50,25 +180,7 @@ impl CollectedReferences {
         {
             return true;
         }
-        if words.len() < 2 || self.max_long_word_bytes == 0 {
-            return false;
-        }
-
-        let mut joined = String::new();
-        for start in 0..words.len() {
-            joined.clear();
-            joined.push_str(&words[start]);
-            for word in &words[start + 1..] {
-                joined.push_str(word);
-                if joined.len() > self.max_long_word_bytes {
-                    break;
-                }
-                if char_len(&joined) >= 6 && self.source_words.contains(&joined) {
-                    return true;
-                }
-            }
-        }
-        false
+        self.long_word_matcher.matches_joined_words(&words)
     }
 }
 
@@ -196,11 +308,27 @@ pub(crate) fn collect_references_with_parsed_map(
     }
 
     if let Some(base_files) = files_map {
+        let mut uncached: Vec<(&PathBuf, ReferenceExtractFlags)> = Vec::new();
         for (file, &flags) in base_files {
             match pre_parsed.get(file) {
                 Some(Some(module)) => collect_from_parsed_module(module, flags, &mut insert_word),
                 Some(None) => {}
-                None => collect_from_python_file(file, flags, &mut insert_word),
+                None => uncached.push((file, flags)),
+            }
+        }
+        if !uncached.is_empty() {
+            let collected_batches: Vec<Vec<String>> = uncached
+                .par_iter()
+                .map(|&(file, flags)| {
+                    let mut words = Vec::new();
+                    collect_from_python_file(file, flags, &mut |w| words.push(w));
+                    words
+                })
+                .collect();
+            for batch in collected_batches {
+                for word in batch {
+                    insert_word(word);
+                }
             }
         }
         // Support in-memory/virtual paths passed in `pre_parsed` that do not exist on disk
@@ -225,18 +353,7 @@ pub(crate) fn collect_references_with_parsed_map(
         }
     }
 
-    let max_long_word_bytes = source_words
-        .iter()
-        .filter(|word| char_len(word) >= 6)
-        .map(String::len)
-        .max()
-        .unwrap_or(0);
-
-    CollectedReferences {
-        source_words,
-        max_long_word_bytes,
-        allowed_names,
-    }
+    CollectedReferences::from_sets(source_words, allowed_names)
 }
 
 pub(crate) fn normalize_banned_word(raw: &str) -> String {
@@ -370,6 +487,24 @@ impl<'a> StatementVisitor<'a> for DocstringCollector<'a> {
     }
 }
 
+/// Fast conservative prefilter for Python files that could decode a `References` docstring
+/// heading (including implicit string concatenation like `"Ref" "erences"` or escape sequences
+/// like `"Ref\x65rences"`).
+pub(crate) fn source_may_contain_references(source: &str) -> bool {
+    if source.contains("References") {
+        return true;
+    }
+    if !source.contains(['"', '\'']) {
+        return false;
+    }
+    (source.contains("Ref") && source.contains("ences"))
+        || source.contains("\\x")
+        || source.contains("\\u")
+        || source.contains("\\U")
+        || source.contains("\\N")
+        || source.contains("\\1")
+}
+
 fn collect_from_python_file(
     path: &Path,
     flags: ReferenceExtractFlags,
@@ -384,7 +519,7 @@ fn collect_from_python_file(
     let Ok(source) = fs::read_to_string(path) else {
         return;
     };
-    if source.len() > u32::MAX as usize {
+    if source.len() > u32::MAX as usize || !source_may_contain_references(&source) {
         return;
     }
     let Ok(parsed) = parse_module(&source) else {
@@ -481,9 +616,9 @@ fn split_reference_entries(lines: &[&str]) -> Vec<ReferenceEntry> {
     }
 }
 
-fn looks_like_unmarked_reference_line(trimmed: &str) -> bool {
+fn looks_like_reference_entry(trimmed: &str, marked: bool) -> bool {
     let entry = ReferenceEntry {
-        marked: false,
+        marked,
         text: trimmed.to_owned(),
     };
     if parse_first_author_surname(&entry).is_some() {
@@ -501,9 +636,10 @@ fn looks_like_unmarked_reference_line(trimmed: &str) -> bool {
 ///    multi-line, quoted, or dated introductory prose.
 /// 3. Second non-empty line starts with a marker after a plain intro line (no quote, year, or
 ///    unmarked reference content).
-/// 4. A `base_indent` line starts with a marker and no earlier `base_indent` line looks like an
-///    unmarked reference (so trailing notes or wrapped `37. Springer.` lines do not discard prior
-///    unmarked entries).
+/// 4. A `base_indent` line starts with a marker when either no earlier `base_indent` block looks
+///    like an unmarked reference, or the marker line's own body looks like a reference entry (so
+///    `Hyndman (2021) reviews...` followed by `1. Cleveland...` enters marked mode while trailing
+///    notes or wrapped `37. Springer.` lines do not discard prior unmarked entries).
 fn detect_marked_indent(
     lines: &[&str],
     first: &str,
@@ -526,20 +662,40 @@ fn detect_marked_indent(
         && starts_with_ref_marker(second_line.trim())
         && !first_trimmed.contains(['"', '\u{201C}'])
         && !contains_bibliography_year(first_trimmed)
-        && !looks_like_unmarked_reference_line(first_trimmed)
+        && !looks_like_reference_entry(first_trimmed, false)
     {
         return Some(leading_indent(second_line));
     }
+    detect_base_indent_marker(lines, base_indent)
+}
+
+fn detect_base_indent_marker(lines: &[&str], base_indent: usize) -> Option<usize> {
     let mut saw_unmarked_ref = false;
+    let mut current = String::new();
     for &line in lines {
         let trimmed = line.trim();
-        if trimmed.is_empty() || leading_indent(line) != base_indent {
+        if trimmed.is_empty() {
+            if !current.is_empty() {
+                saw_unmarked_ref |= looks_like_reference_entry(&current, false);
+                current.clear();
+            }
             continue;
         }
-        if starts_with_ref_marker(trimmed) {
-            return (!saw_unmarked_ref).then_some(base_indent);
+        if leading_indent(line) == base_indent {
+            if !current.is_empty() {
+                saw_unmarked_ref |= looks_like_reference_entry(&current, false);
+                current.clear();
+            }
+            if starts_with_ref_marker(trimmed) {
+                return (!saw_unmarked_ref
+                    || looks_like_reference_entry(strip_ref_prefix(trimmed), true))
+                .then_some(base_indent);
+            }
+            current.push_str(trimmed);
+        } else if !current.is_empty() {
+            current.push(' ');
+            current.push_str(trimmed);
         }
-        saw_unmarked_ref |= looks_like_unmarked_reference_line(trimmed);
     }
     None
 }
@@ -993,21 +1149,20 @@ struct AuthorContext<'a> {
     first_has_initial: bool,
 }
 
-fn coauthor_tail_is_boundary(coauthor_tail: &str) -> bool {
+fn coauthor_tail_is_boundary(coauthor_tail: &str, allow_colon: bool) -> bool {
     let tail_trimmed = coauthor_tail.trim_start();
     let after_period = coauthor_tail
         .strip_prefix('.')
         .unwrap_or(coauthor_tail)
         .trim_start();
-    coauthor_tail.starts_with([',', ':'])
+    coauthor_tail.starts_with(',')
+        || (allow_colon && coauthor_tail.starts_with(':'))
         || after_period.starts_with(['(', '[', '"', '\u{201C}'])
         || starts_with_bare_year_delimited(after_period)
         || tail_trimmed.starts_with("and ")
         || tail_trimmed.starts_with("& ")
         || (coauthor_tail.starts_with([' ', '\t'])
-            && (starts_with_parenthesized_year(tail_trimmed)
-                || starts_with_bare_year_delimited(tail_trimmed)
-                || tail_trimmed.starts_with("et al.")
+            && (tail_trimmed.starts_with("et al.")
                 || split_first_token(tail_trimmed).is_some_and(|(tok, _)| is_initial_token(tok))))
 }
 
@@ -1028,23 +1183,25 @@ fn has_valid_author_tail(after: &str, ctx: AuthorContext<'_>) -> bool {
     // `Smith and Jones (2020)` / `Box & Jenkins (1976)`: require capitalized co-author followed by
     // an author boundary so prose titles like
     // `Data and Methods for Regional Weather Forecasting (2020)` are rejected.
-    if let Some(coauthor) = rest
+    if let Some((coauthor, is_ampersand)) = rest
         .strip_prefix("and ")
-        .or_else(|| rest.strip_prefix("& "))
+        .map(|s| (s, false))
+        .or_else(|| rest.strip_prefix("& ").map(|s| (s, true)))
     {
+        let allow_colon = is_ampersand || ctx.first_has_initial;
         let coauthor = skip_nobiliary_particles(skip_leading_initials(coauthor.trim_start()));
         let (coauthor_word, coauthor_tail) = take_name_word(coauthor);
         if !is_capitalized_name_word(coauthor_word) || is_non_surname_lead(coauthor_word) {
             return false;
         }
-        let mut valid_coauthor_end = coauthor_tail_is_boundary(coauthor_tail);
+        let mut valid_coauthor_end = coauthor_tail_is_boundary(coauthor_tail, allow_colon);
         if !valid_coauthor_end && ctx.first_has_initial && coauthor_tail.starts_with([' ', '\t']) {
             // `John P. Smith and Jane Parker (1990)` / `J. Smith & Jane Parker (1990)`.
             let next_rest = skip_nobiliary_particles(coauthor_tail.trim_start());
             let (surname_word, surname_tail) = take_name_word(next_rest);
             if is_capitalized_name_word(surname_word)
                 && !is_non_surname_lead(surname_word)
-                && coauthor_tail_is_boundary(surname_tail)
+                && coauthor_tail_is_boundary(surname_tail, allow_colon)
             {
                 valid_coauthor_end = true;
             }
@@ -1659,16 +1816,7 @@ mod tests {
         source_words.insert("n4sid".to_string());
         source_words.insert("levy".to_string());
         source_words.insert("αβγ".to_string());
-        let refs = CollectedReferences {
-            max_long_word_bytes: source_words
-                .iter()
-                .filter(|w| char_len(w) >= 6)
-                .map(String::len)
-                .max()
-                .unwrap_or(0),
-            source_words,
-            allowed_names: FxHashSet::default(),
-        };
+        let refs = CollectedReferences::from_sets(source_words, FxHashSet::default());
         assert!(refs.matches_name("H2O"));
         assert!(refs.matches_name("H2O_FRAME"));
         assert!(refs.matches_name("N4SID_ORDER"));
@@ -1678,5 +1826,75 @@ mod tests {
             !refs.matches_name("α_βγ"),
             "3-char non-ASCII word (6 UTF-8 bytes) must not match joined consecutive words"
         );
+    }
+
+    #[test]
+    fn long_word_matcher_handles_pathological_inputs_in_linear_time() {
+        let mut source_words = FxHashSet::default();
+        source_words.insert(format!("{}z", "a".repeat(2400)));
+        source_words.insert("hyndman".to_string());
+        let refs = CollectedReferences::from_sets(source_words, FxHashSet::default());
+        let mismatch_b = "b_".repeat(2400);
+        let mismatch_a = "a_".repeat(2400);
+        let matched = format!("{}_hynd_man", "a_".repeat(1200));
+        assert!(!refs.matches_name(&mismatch_b));
+        assert!(!refs.matches_name(&mismatch_a));
+        assert!(refs.matches_name(&matched));
+    }
+
+    #[test]
+    fn reference_splitting_and_colon_titles_handle_round7_edge_cases() {
+        // Intro mentioning a citation before a numbered/bulleted/bracketed list keeps the list.
+        let citation_intro = split_reference_entries(&[
+            "Hyndman (2021) reviews these methods.",
+            "1. Cleveland, R. B. (1990). Title.",
+            "2. Bandara, K. (2021). Title.",
+        ]);
+        assert_eq!(
+            citation_intro
+                .iter()
+                .filter_map(parse_first_author_surname)
+                .collect::<Vec<_>>(),
+            vec!["cleveland", "bandara"]
+        );
+
+        // Wrapped unmarked entries before a trailing note stay in unmarked mode.
+        let wrapped_unmarked = split_reference_entries(&[
+            "Cleveland, William S.",
+            "    (1990). \"STL: A Seasonal-Trend Decomposition.\"",
+            "",
+            "- Adapted from the R package.",
+        ]);
+        assert_eq!(
+            wrapped_unmarked
+                .iter()
+                .filter_map(parse_first_author_surname)
+                .collect::<Vec<_>>(),
+            vec!["cleveland"]
+        );
+
+        let wrapped_short_surname = split_reference_entries(&[
+            "Box, G. E. P. (1976). \"ARIMA:",
+            "    Time Series Analysis.\"",
+            "- Adapted from the R package.",
+        ]);
+        let mut acronyms = Vec::new();
+        for entry in &wrapped_short_surname {
+            extract_title_acronyms(entry, &mut |w| acronyms.push(w));
+        }
+        assert_eq!(acronyms, vec!["arima"]);
+
+        // Unquoted `X and Y: Title (YYYY)` titles must not yield surnames, while `&` / initialed
+        // citations keep working.
+        for rejected in [
+            ("Trees and Forests: A Survey (2019).", false),
+            ("Bias and Variance: A Primer (2019).", true),
+        ] {
+            let entry = ReferenceEntry {
+                marked: rejected.1,
+                text: rejected.0.to_string(),
+            };
+            assert_eq!(parse_first_author_surname(&entry), None, "{}", rejected.0);
+        }
     }
 }
