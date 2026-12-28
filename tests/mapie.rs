@@ -58,3 +58,19 @@ Split(model, confidence_level=[0.1, 0.9])
     assert!(fixed.contains("confidence_level=0.90"));
     assert!(fixed.contains("confidence_level=alpha"));
 }
+#[test]
+fn separate_training_and_calibration() {
+    verify(
+        "calibrate-on-training-rows",
+        "import mapie
+model.fit(X, y)
+wrapped.conformalize(X, y)
+X, y = held_out
+wrapped.conformalize(X, y)
+wrapped.conformalize(X_train_val, y)
+wrapped.conformalize(X_training, y)
+wrapped.conformalize(X_train[:10], y)
+",
+        &[3, 7],
+    );
+}

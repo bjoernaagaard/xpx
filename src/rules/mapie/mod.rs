@@ -1,11 +1,13 @@
 mod aci_without_infinite_bounds;
 mod alpha_as_confidence_level;
+mod calibrate_on_training_rows;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &calibrate_on_training_rows::RULE,
     &alpha_as_confidence_level::RULE,
     &aci_without_infinite_bounds::RULE,
 ];
@@ -22,6 +24,12 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if matches!(leaf(&call.func), Some("fit" | "calibrate" | "conformalize"))
+        && checker.is_rule_enabled(&calibrate_on_training_rows::RULE)
+    {
+        calibrate_on_training_rows::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&alpha_as_confidence_level::RULE) {
         alpha_as_confidence_level::check(checker, call);
     }
@@ -109,4 +117,47 @@ fn expected_to_raise(checker: &Checker<'_>) -> bool {
  let func=expr.as_call_expr().map_or(expr,|c|&c.func);
  matches!(leaf(func),Some("raises"|"warns"|"assertRaises"|"assertRaisesRegex"|"assertWarns"|"assertWarnsRegex"))
  })))
+}
+
+fn siblings<'a>(checker: &Checker<'a>) -> Option<ruff_python_ast::traversal::EnclosingSuite<'a>> {
+    use ruff_python_ast::traversal::{EnclosingSuite, suite};
+    let semantic = checker.semantic();
+    let stmt = semantic.current_statement();
+    match semantic.current_statement_parent() {
+        Some(parent) => suite(stmt, parent),
+        None => EnclosingSuite::new(checker.module_body(), stmt.into()),
+    }
+}
+
+fn previous_calls(
+    checker: &Checker<'_>,
+    rows: &Expr,
+    mut matches: impl FnMut(&Expr) -> bool,
+) -> bool {
+    use ruff_python_ast::helpers::any_over_expr;
+    use ruff_text_size::Ranged;
+    let Some(block) = siblings(checker) else {
+        return false;
+    };
+    let semantic = checker.semantic();
+    let before = semantic.current_statement().start();
+    let start = rows
+        .as_name_expr()
+        .and_then(|name| semantic.resolve_name(name))
+        .map(|id| semantic.binding(id).start());
+    let end = block.partition_point(|s| s.start() < before);
+    for stmt in block[..end].iter().rev() {
+        if start.is_some_and(|offset| stmt.start() <= offset) {
+            break;
+        }
+        let value = match stmt {
+            Stmt::Expr(e) => &e.value,
+            Stmt::Assign(a) => &a.value,
+            _ => continue,
+        };
+        if any_over_expr(value, &mut matches) {
+            return true;
+        }
+    }
+    false
 }
