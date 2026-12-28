@@ -9,6 +9,7 @@ mod nan_into_pipeline;
 mod ordinal_mapping_pairs;
 mod ordinal_mapping_unknown;
 mod removed_in_category_encoders;
+mod sklearn_ships_encoder;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
     Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt, token::TokenKind,
@@ -19,17 +20,18 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
-    &removed_in_category_encoders::RULE,
-    &ordinal_mapping_unknown::RULE,
-    &ordinal_mapping_pairs::RULE,
-    &nan_into_pipeline::RULE,
-    &named_cols_after_array_step::RULE,
-    &invalid_handle_option::RULE,
-    &hashing_default_components::RULE,
-    &encoder_noise_without_seed::RULE,
-    &encode_before_split::RULE,
-    &deprecated_in_category_encoders::RULE,
     &cols_left_to_dtype::RULE,
+    &deprecated_in_category_encoders::RULE,
+    &encode_before_split::RULE,
+    &encoder_noise_without_seed::RULE,
+    &hashing_default_components::RULE,
+    &invalid_handle_option::RULE,
+    &named_cols_after_array_step::RULE,
+    &nan_into_pipeline::RULE,
+    &ordinal_mapping_pairs::RULE,
+    &ordinal_mapping_unknown::RULE,
+    &removed_in_category_encoders::RULE,
+    &sklearn_ships_encoder::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -85,6 +87,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if name == "OrdinalEncoder" && checker.is_rule_enabled(&ordinal_mapping_unknown::RULE) {
         ordinal_mapping_unknown::check(checker, call);
+    }
+    if checker.is_rule_enabled(&sklearn_ships_encoder::RULE) {
+        sklearn_ships_encoder::check(checker, call, name);
     }
     if checker.is_rule_enabled(&cols_left_to_dtype::RULE) {
         cols_left_to_dtype::check(checker, call, name);
@@ -177,4 +182,11 @@ fn sklearn_name<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> Option<&'a str
     } else {
         function_name(&call.func)
     }
+}
+
+fn inside_column_transformer(checker: &Checker<'_>) -> bool {
+    let mut parents = checker.semantic().current_expressions().skip(1);
+    matches!(parents.next(),Some(Expr::Tuple(_))) && parents.any(|expr| {
+        matches!(expr,Expr::Call(outer) if matches!(sklearn_name(checker,outer),Some("ColumnTransformer"|"make_column_transformer")))
+    })
 }

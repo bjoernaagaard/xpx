@@ -300,3 +300,34 @@ with pytest.raises(KeyError):
     assert!(fixed.contains("u.SupervisedTransformerMixin"));
     assert!(check(rule, &format!("{fixed}df.assign(intercept=1)")).is_empty());
 }
+
+#[test]
+fn sklearn_replacements_choose_columns_and_manage_imports() {
+    let rule = "sklearn-ships-encoder";
+    let source = r#"import category_encoders as ce
+encoder = ce.OneHotEncoder(cols=["city", "shop"])
+X_encoded = encoder.fit_transform(X)
+ce.OrdinalEncoder(cols="all")
+ce.TargetEncoder(return_df=True)
+ce.TargetEncoder(smoothing=5)
+ce.OrdinalEncoder(use_cat_names=True)
+ce.OneHotEncoder(**kwargs)
+ce.wrapper.NestedCVWrapper(ce.TargetEncoder())
+make_column_transformer((ce.OneHotEncoder(), ["city"]))
+"#;
+    let diagnostics = check(rule, source);
+    assert_eq!(diagnostics.len(), 3);
+    for (diagnostic,expected) in diagnostics.iter().zip([
+        r#"make_column_transformer((sklearn.preprocessing.OneHotEncoder(handle_unknown="ignore", sparse_output=False), ["city", "shop"]), remainder="passthrough")"#,
+        r#"sklearn.preprocessing.OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)"#,
+        "sklearn.preprocessing.TargetEncoder()",
+    ]) {
+        let (fixed,count) = apply_fixes(source,std::slice::from_ref(diagnostic),true);
+        assert_eq!(count,1);
+        assert!(fixed.contains(expected));
+        assert!(fixed.contains("import sklearn.preprocessing"));
+        assert_eq!(check(rule,&fixed).len(),2);
+    }
+    let source = "import category_encoders as ce\ndef f(sklearn): return ce.TargetEncoder()";
+    assert!(check(rule, source)[0].fix.is_none());
+}

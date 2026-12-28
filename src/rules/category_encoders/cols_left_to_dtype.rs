@@ -1,7 +1,7 @@
-use super::{append_keyword, function_name, has_trivia, has_unpacking};
+use super::{append_keyword, has_trivia, has_unpacking, inside_column_transformer};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use ruff_python_ast::{Expr, ExprCall};
+use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -39,12 +39,14 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str) {
         _ => return,
     };
     let args = &call.arguments;
-    if args.args.len() > 1 || has_unpacking(args)
-        || args.find_keyword("cols").is_some() || args.find_keyword("mapping").is_some()
-        || !matches!(checker.semantic().current_expression_parent(), Some(Expr::Tuple(_)))
-        || !checker.semantic().current_expressions().skip(2).any(|expr| {
-            matches!(expr, Expr::Call(outer) if matches!(function_name(&outer.func), Some("ColumnTransformer" | "make_column_transformer")))
-        }) {return;}
+    if args.args.len() > 1
+        || has_unpacking(args)
+        || args.find_keyword("cols").is_some()
+        || args.find_keyword("mapping").is_some()
+        || !inside_column_transformer(checker)
+    {
+        return;
+    }
     let alternative = if shared {
         " The scikit-learn class of the same name also encodes every selected column."
     } else {
