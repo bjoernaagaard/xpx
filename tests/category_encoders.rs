@@ -205,3 +205,21 @@ make_pipeline(ce.CountEncoder(handle_unknown=None), SimpleImputer())
     assert!(fixed.contains(r#"ce.CountEncoder(handle_unknown="value")"#));
     assert_eq!(check(rule, &fixed).len(), 1);
 }
+
+#[test]
+fn ordinal_pairs_preserve_categories_and_codes() {
+    let source = r#"import category_encoders as ce
+mapping = [{"col": "size", "mapping": [("small", 1), ("medium", 2), ("large", 3)]}]
+encoder = ce.OrdinalEncoder(cols=["size"], mapping=mapping)
+other = {"mapping": [("k", 1)]}
+mixed = {"col":"a", "mapping":[("k",1), *rest]}
+malformed = {"col":"a", "mapping":[("k",1), (2,)]}
+"#;
+    let rule = "ordinal-mapping-pairs";
+    let diagnostics = check(rule, source);
+    assert_eq!(diagnostics.len(), 2);
+    let (fixed, count) = apply_fixes(source, &diagnostics, true);
+    assert_eq!(count, 1);
+    assert!(fixed.contains(r#""mapping": {"small": 1, "medium": 2, "large": 3}"#));
+    assert_eq!(check(rule, &fixed).len(), 1);
+}
