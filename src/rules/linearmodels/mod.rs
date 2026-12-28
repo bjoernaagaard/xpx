@@ -7,6 +7,7 @@ pub mod effects_outside_panel_ols;
 pub mod first_difference_constant;
 pub mod formula_power_term;
 pub mod formula_without_constant;
+pub mod invalid_compare_precision;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -26,6 +27,7 @@ pub const RULES: &[&RuleMeta] = &[
     &first_difference_constant::RULE,
     &formula_power_term::RULE,
     &formula_without_constant::RULE,
+    &invalid_compare_precision::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -53,6 +55,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         Callee::Function(name) => {
             absorb_not_categorical::check(checker, call, name);
             first_difference_constant::check_exog(checker, call, name);
+            invalid_compare_precision::check(checker, call, name);
         }
         Callee::Builder {
             class,

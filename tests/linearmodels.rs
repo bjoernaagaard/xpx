@@ -475,3 +475,37 @@ system = SUR.from_formula({\"one\": \"y~ 1 + x\", \"two\": \"z ~ 1 + x\"}, data)
         );
     }
 }
+
+#[test]
+fn compare_precision_gets_a_known_name() {
+    let rule = "invalid-compare-precision";
+    assert_fixed(
+        rule,
+        "\
+from linearmodels.panel import compare
+table = compare({\"pooled\": pooled, \"fixed\": fixed}, precision=\"se\")
+table = compare(results, precision='T-Stats')
+table = compare(results, precision=\"pvalue\")
+",
+        "\
+from linearmodels.panel import compare
+table = compare({\"pooled\": pooled, \"fixed\": fixed}, precision=\"std_errors\")
+table = compare(results, precision='tstats')
+table = compare(results, precision=\"pvalues\")
+",
+    );
+    let import = "from linearmodels.iv import compare";
+    assert_unfixed(
+        rule,
+        &format!("{import}\ncompare(results, precision=\"ci\")\n"),
+        "Write precision=\"std_errors\" for standard errors under the coefficients.",
+    );
+    for silent in [
+        "compare(results, precision=\"Std-Errors\")",
+        "compare(results, precision=choice)",
+        "other.compare(results, precision=\"se\")",
+        "try:\n    compare(results, precision=\"se\")\nexcept ValueError:\n    pass",
+    ] {
+        assert_silent(rule, &format!("{import}\n{silent}\n"));
+    }
+}
