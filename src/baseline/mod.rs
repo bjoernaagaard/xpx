@@ -17,7 +17,7 @@ use crate::config::{Config, resolve_existing_or_lexical};
 use crate::diagnostic::canonicalize_existing_ancestor;
 use crate::registry::{META_RULES, Severity, all_rules};
 use crate::{CheckOptions, CheckSummary, FileCheckResult, collect_python_files_with_config};
-pub(crate) use scopes::capture_scopes;
+pub(crate) use scopes::{capture_scopes, recording_snapshot};
 
 #[derive(Debug, clap::Args)]
 pub struct BaselineArgs {
@@ -66,7 +66,7 @@ struct Fingerprint {
     hash: String,
 }
 
-#[derive(Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd)]
 #[serde(deny_unknown_fields)]
 struct Entry {
     fingerprint: Fingerprint,
@@ -81,7 +81,9 @@ struct Snapshot {
     entries: Vec<Entry>,
 }
 
-type Counts = BTreeMap<Fingerprint, usize>;
+// Keep separate counts for each effective severity within a fingerprint.
+// A warning must never consume a new error, regardless of source order.
+type Counts = BTreeMap<Entry, usize>;
 
 fn fingerprints(path: &str, result: &mut FileCheckResult, scopes: &scopes::Scopes) -> Vec<Entry> {
     if result.diagnostics.is_empty() {
@@ -230,6 +232,7 @@ fn repository_ignores(root: &Path) -> Vec<Gitignore> {
 struct Targets<'a> {
     inputs: &'a [PathBuf],
     ignores: Vec<Gitignore>,
+    parent_ignores: Vec<Gitignore>,
     root: PathBuf,
     paths: Vec<PathBuf>,
     files: BTreeSet<String>,
@@ -265,6 +268,13 @@ impl<'a> Targets<'a> {
         Ok(Self {
             inputs,
             ignores: repository_ignores(&root),
+            parent_ignores: root
+                .ancestors()
+                .skip(1)
+                .map(|dir| dir.join(".ignore"))
+                .filter(|file| file.is_file())
+                .map(|file| Gitignore::new(file).0)
+                .collect(),
             root,
             paths,
             files: BTreeSet::new(),
@@ -291,12 +301,10 @@ impl<'a> Targets<'a> {
     fn rename_source(&self, old: &str, new: &str, config: &Config) -> bool {
         let old = self.root.join(old);
         let new = self.root.join(new);
-        // Keep a shared explicit directory (including hidden directories).
-        // Moves from outside the walk still need an eligible predecessor.
-        let root = self
-            .paths
+        // Any requested directory may have supplied the predecessor. A single
+        // file target shares its parent, and other moves use the repository walk.
+        self.paths
             .iter()
-            .filter(|target| new.starts_with(target))
             .filter_map(|target| {
                 if *target == new {
                     target.parent()
@@ -304,10 +312,8 @@ impl<'a> Targets<'a> {
                     Some(target.as_path())
                 }
             })
-            .filter(|root| old.starts_with(root))
-            .max_by_key(|root| root.components().count())
-            .unwrap_or(&self.root);
-        self.discoverable(&old, root, config)
+            .chain([self.root.as_path()])
+            .any(|root| self.discoverable(&old, root, config))
     }
 
     /// Missing files can't be enumerated by the working-tree walk.
@@ -330,9 +336,6 @@ impl<'a> Targets<'a> {
     fn discoverable(&self, full: &Path, root: &Path, config: &Config) -> bool {
         full.strip_prefix(root).is_ok_and(|rel| {
             self.types.matched(rel, false).is_whitelist()
-                && !rel
-                    .iter()
-                    .any(|part| part.as_encoded_bytes().starts_with(b"."))
                 && !config.is_excluded_entry(full, root, false)
                 && !self.ignored(full, root)
         })
@@ -355,15 +358,21 @@ impl<'a> Targets<'a> {
             }
             dir.push(part);
             // .ignore has priority over even a more deeply nested .gitignore.
+            // A hidden directory is walked only when an ignore file re-includes
+            // it. Python files are selected by type, so hidden ones are walked.
             if !walk_root.starts_with(&dir)
                 && ignores
                     .iter()
                     .rev()
+                    .chain(&self.parent_ignores)
                     .chain(gitignores.iter().rev())
                     .chain(self.ignores.iter().rev())
                     .map(|r| r.matched(&dir, dir != path))
                     .find(|m| !m.is_none())
-                    .is_some_and(|m| m.is_ignore())
+                    .map_or(
+                        dir != path && part.as_encoded_bytes().starts_with(b"."),
+                        |m| m.is_ignore(),
+                    )
             {
                 return true;
             }
@@ -371,32 +380,20 @@ impl<'a> Targets<'a> {
         false
     }
 
-    fn counts(
-        &self,
-        snapshot: Snapshot,
-        options: &CheckOptions,
-        checked: &[Checked<'_>],
-    ) -> Counts {
-        let visible: BTreeSet<_> = checked
-            .iter()
-            .flat_map(|f| f.entries.iter().map(|e| &e.fingerprint))
-            .collect();
+    fn counts(&self, snapshot: Snapshot, options: &CheckOptions) -> Counts {
         let mut counts = Counts::new();
         let rules: BTreeMap<_, _> = all_rules()
             .iter()
             .chain(META_RULES.iter())
             .map(|&r| (r.id, r))
             .collect();
-        for entry in snapshot.entries {
-            let key = entry.fingerprint;
+        for mut entry in snapshot.entries {
+            let key = &entry.fingerprint;
             if !self.includes(&key.path, &options.config) {
                 continue;
             }
-            // The current severity controls matching. Stored severities only
-            // affect which unmatched entries are eligible for pruning.
-            if !visible.contains(&key)
-                && let Some(rule) = rules.get(key.rule.as_str())
-            {
+            if let Some(rule) = rules.get(key.rule.as_str()) {
+                entry.severity = options.config.effective_severity(rule, entry.severity);
                 let enabled = options
                     .config
                     .rule_set_for_path(&options.rule_set, &self.root.join(&key.path));
@@ -405,16 +402,11 @@ impl<'a> Targets<'a> {
                 } else {
                     enabled.is_enabled(rule)
                 };
-                if !selected
-                    || !options
-                        .config
-                        .effective_severity(rule, entry.severity)
-                        .meets(options.min_severity)
-                {
+                if !selected || !entry.severity.meets(options.min_severity) {
                     continue;
                 }
             }
-            *counts.entry(key).or_default() += 1;
+            *counts.entry(entry).or_default() += 1;
         }
         counts
     }
@@ -438,10 +430,9 @@ fn compare(checked: &mut [Checked<'_>], counts: &mut Counts) -> Comparison {
     for file in checked {
         let mut entries = file.entries.iter();
         file.result.diagnostics.retain(|_| {
-            let key = &entries
+            let key = entries
                 .next()
-                .expect("each checked diagnostic has a fingerprint")
-                .fingerprint;
+                .expect("each checked diagnostic has a fingerprint");
             if let Some(count) = counts.get_mut(key)
                 && *count > 0
             {
@@ -487,14 +478,38 @@ impl BaselineArgs {
         }
         let mut options = crate::options_with_fresh_references(options).into_owned();
         options.capture_sources = true;
+        // Save the rule variant's intrinsic severity, but show and filter by
+        // the configured one. Reapply the current overrides on every read.
+        let recording = self.write_baseline.is_some() && !options.config.rules().is_empty();
+        let minimum = options.min_severity;
+        if recording {
+            options.min_severity = Severity::Hint;
+        }
         let (_, cache) = crate::precollect_overlapping_references(&files, &options);
         let mut checked = files
             .par_iter()
             .map(|path| {
                 let rel = relative(&targets.root, &absolute(path)?)?;
-                let (mut result, scopes) =
-                    scopes::with_scopes(|| crate::check_path_with_cache(path, &options, &cache));
+                let (mut result, scopes) = scopes::with_scopes(recording, || {
+                    crate::check_path_with_cache(path, &options, &cache)
+                });
+                if recording {
+                    result.diagnostics.retain_mut(|d| {
+                        if d.rule.pack == crate::registry::Pack::Xpx {
+                            d.severity = d.rule.severity;
+                        }
+                        options
+                            .config
+                            .effective_severity(d.rule, d.severity)
+                            .meets(minimum)
+                    });
+                }
                 let entries = fingerprints(&rel, &mut result, &scopes);
+                if recording {
+                    for d in &mut result.diagnostics {
+                        d.severity = options.config.effective_severity(d.rule, d.severity);
+                    }
+                }
                 Ok(Checked {
                     relative: rel,
                     path,
@@ -531,7 +546,7 @@ impl BaselineArgs {
         } else {
             let mut counts = match (git, snapshot) {
                 (Some(rev), _) => rev.counts(&targets, &options, &checked)?,
-                (_, Some(snapshot)) => targets.counts(snapshot, &options, &checked),
+                (_, Some(snapshot)) => targets.counts(snapshot, &options),
                 _ => bail!("expected a baseline or Git revision"),
             };
             let mut report = compare(&mut checked, &mut counts);

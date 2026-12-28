@@ -737,7 +737,13 @@ impl<'a> Checker<'a> {
         if !self.is_rule_enabled(rule) {
             return;
         }
-        let severity = self.config.effective_severity(rule, severity);
+        // Preserve the severity selected by this rule's semantic context
+        // when a snapshot needs to survive changes to project overrides.
+        let severity = if self.config.rules().is_empty() || crate::baseline::recording_snapshot() {
+            severity
+        } else {
+            self.config.effective_severity(rule, severity)
+        };
         let location = self.locator().line_column(range.start(), self.source);
         self.diagnostics.push(Diagnostic {
             rule,

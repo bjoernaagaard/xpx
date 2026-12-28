@@ -37,6 +37,20 @@ pub(super) fn root(dir: &Path) -> Result<PathBuf> {
     absolute(Path::new(path.strip_suffix('\n').unwrap_or(path)))
 }
 
+// Keep "../" for a sibling directory so parent names outside the repository
+// can't affect path-sensitive rules.
+fn relative_to_cwd(path: &Path) -> Result<PathBuf> {
+    let cwd = absolute(Path::new("."))?;
+    let mut up = PathBuf::new();
+    for dir in cwd.ancestors() {
+        if let Ok(rest) = path.strip_prefix(dir) {
+            return Ok(up.join(rest));
+        }
+        up.push("..");
+    }
+    Ok(path.to_owned())
+}
+
 pub(super) struct Revision {
     commit: String,
     tracked: BTreeSet<String>,
@@ -113,6 +127,18 @@ impl Revision {
                 changed.insert(from.to_owned());
             }
         }
+        // Git diff can omit real edits on assume-unchanged (lowercase)
+        // and skip-worktree (S) paths. Leave absent sparse files alone.
+        let index = git(root, &["ls-files", "-v", "-z", "--"])?;
+        for item in index.split(|&b| b == 0) {
+            if let [tag, b' ', name @ ..] = item
+                && (tag.is_ascii_lowercase() || *tag == b'S')
+                && let Ok(path) = std::str::from_utf8(name)
+                && (!tag.eq_ignore_ascii_case(&b'S') || root.join(path).is_file())
+            {
+                changed.insert(path.to_owned());
+            }
+        }
         Ok(Self {
             commit,
             tracked,
@@ -186,7 +212,7 @@ impl Revision {
                 && !(cross_file && prior.config.matches_name_path(file.path))
             {
                 for entry in &file.entries {
-                    *counts.entry(entry.fingerprint.clone()).or_default() += 1;
+                    *counts.entry(entry.clone()).or_default() += 1;
                 }
             } else {
                 self.add_file(targets, old, Some(file), &prior, &mut counts)?;
@@ -227,20 +253,23 @@ impl Revision {
         let original = root.join(old);
         let path = current.map_or(old, |file| file.relative.as_str());
         let spelling = targets.historical_path(&original);
+        let sibling;
         let check_path = match (current, spelling.as_deref()) {
             (Some(file), _) if old == path => file.path,
             (_, Some(path)) => path,
-            (Some(file), _) if file.path.is_relative() => original
-                .strip_prefix(absolute(Path::new("."))?)
-                .unwrap_or(&original),
+            (Some(file), _) if file.path.is_relative() => {
+                sibling = relative_to_cwd(&original)?;
+                &sibling
+            }
             _ => &original,
         };
-        let (mut result, scopes) =
-            scopes::with_scopes(|| check_source_with_options(&source, check_path, options));
+        let (mut result, scopes) = scopes::with_scopes(false, || {
+            check_source_with_options(&source, check_path, options)
+        });
         // As with historical Python syntax errors, malformed notebooks
         // contribute no findings and can be fixed or deleted.
         for entry in fingerprints(path, &mut result, &scopes) {
-            *counts.entry(entry.fingerprint).or_default() += 1;
+            *counts.entry(entry).or_default() += 1;
         }
         Ok(())
     }

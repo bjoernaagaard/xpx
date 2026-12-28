@@ -168,6 +168,46 @@ fn duplicates_do_not_cancel_a_fix_in_another_scope() {
 }
 
 #[test]
+fn an_existing_warning_cannot_hide_a_new_error_at_the_same_snippet() {
+    let p = Project::new("severity");
+    let imports = "from sklearn.metrics import roc_auc_score, log_loss\n";
+    let warning = "pred = clf.predict(X)\nroc_auc_score(y, pred)\n";
+    let error = "pred = clf.predict(X)\nlog_loss(y, pred)\n";
+    p.write("a.py", &format!("{imports}{warning}"));
+    p.commit();
+    p.write("xpx.toml", "[rules]\n'sklearn/auc-from-labels' = 'hint'\n");
+    let saved = p.run(&["--write-baseline", "base.json", "--format", "json"], 0);
+    let output: Value = serde_json::from_slice(&saved.stdout).expect("JSON");
+    assert_eq!(output[0]["severity"], "hint");
+    fs::remove_file(p.0.join("xpx.toml")).expect("remove override");
+    p.write("a.py", &format!("{imports}{error}{warning}"));
+    for [flag, value] in [["--baseline", "base.json"], ["--since", "HEAD"]] {
+        for threshold in ["--fail-on", "--min-severity"] {
+            let out = p.run(
+                &[
+                    flag,
+                    value,
+                    "--select",
+                    "sklearn/auc-from-labels",
+                    "--format",
+                    "json",
+                    threshold,
+                    "error",
+                ],
+                1,
+            );
+            let report: Value = serde_json::from_slice(&out.stdout).expect("JSON");
+            assert_eq!(report["diagnostics"][0]["severity"], "error");
+            let unchanged = usize::from(threshold == "--fail-on");
+            assert_eq!(
+                report["summary"],
+                json!({"new":1,"unchanged":unchanged,"resolved":0})
+            );
+        }
+    }
+}
+
+#[test]
 fn stale_warnings_are_read_only_in_all_formats() {
     let p = Project::new("prune");
     p.write("a.py", &format!("{IMPORT}{BAD}"));
@@ -208,16 +248,26 @@ fn stale_warnings_are_read_only_in_all_formats() {
 fn errors_never_replace_a_snapshot_or_disable_the_gate() {
     let p = Project::new("errors");
     for args in [
-        &["--prune-baseline"][..],
-        &["--write-baseline", "out", "--fix"],
+        &["--write-baseline", "out", "--fix"][..],
         &["--baseline", "out", "--since", "HEAD"],
         &["--since", "HEAD", "--diff"],
         &["--write-baseline", "out", "--baseline", "out"],
-        &["--write-baseline", "out", "-"],
-        &["--baseline", "out", "--stdin-filename", "stdin.py"],
-        &["--since", "HEAD", "--exit-zero"],
     ] {
-        p.run(args, 2);
+        assert!(String::from_utf8_lossy(&p.run(args, 2).stderr).contains("cannot be used with"));
+    }
+    for (args, reason) in [
+        (&["--prune-baseline"][..], "--baseline <PATH>"),
+        (&["--write-baseline", "out", "-"], "require files on disk"),
+        (
+            &["--baseline", "out", "--stdin-filename", "stdin.py"],
+            "require files on disk",
+        ),
+        (
+            &["--since", "HEAD", "--exit-zero"],
+            "requires a Git repository",
+        ),
+    ] {
+        assert!(String::from_utf8_lossy(&p.run(args, 2).stderr).contains(reason));
     }
     for bad in [
         "invalid",

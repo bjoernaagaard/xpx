@@ -1,6 +1,6 @@
 //! Capture named scopes during the normal Python or notebook check. Both parsers
 //! own their ASTs, so retain scope ranges and tokens only until this file is matched.
-use std::cell::Cell;
+use std::cell::RefCell;
 
 use crate::diagnostic::{Diagnostic, fnv1a_64_update};
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
@@ -11,6 +11,7 @@ use ruff_text_size::{Ranged, TextRange};
 
 #[derive(Default)]
 pub(super) struct Scopes {
+    recording: bool,
     named: Vec<(TextRange, String)>,
     tokens: Vec<Token>,
 }
@@ -18,17 +19,24 @@ pub(super) struct Scopes {
 thread_local! {
     // File checks are synchronous within a Rayon worker. A normal check leaves
     // this slot empty and allocates nothing, including for notebook cells.
-    static CAPTURE: Cell<Option<Scopes>> = const { Cell::new(None) };
+    static CAPTURE: RefCell<Option<Scopes>> = const { RefCell::new(None) };
 }
 
-pub(super) fn with_scopes<T>(check: impl FnOnce() -> T) -> (T, Scopes) {
+pub(crate) fn recording_snapshot() -> bool {
+    CAPTURE.with_borrow(|slot| slot.as_ref().is_some_and(|s| s.recording))
+}
+
+pub(super) fn with_scopes<T>(recording: bool, check: impl FnOnce() -> T) -> (T, Scopes) {
     struct Restore(Option<Scopes>);
     impl Drop for Restore {
         fn drop(&mut self) {
             CAPTURE.set(self.0.take());
         }
     }
-    let _restore = Restore(CAPTURE.replace(Some(Scopes::default())));
+    let _restore = Restore(CAPTURE.replace(Some(Scopes {
+        recording,
+        ..Scopes::default()
+    })));
     let result = check();
     (
         result,
