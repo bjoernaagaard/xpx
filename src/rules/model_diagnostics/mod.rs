@@ -1,4 +1,5 @@
 pub mod decompose_custom_missing_functional;
+pub mod diagnostics_on_training_rows;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::token::TokenKind;
@@ -8,7 +9,10 @@ use ruff_text_size::{Ranged, TextRange};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&decompose_custom_missing_functional::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &decompose_custom_missing_functional::RULE,
+    &diagnostics_on_training_rows::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -25,8 +29,22 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let Some(name) = imported_name(checker, &call.func) else {
         return;
     };
-    if name == "decompose" {
-        decompose_custom_missing_functional::check(checker, call);
+    match name {
+        "decompose" => {
+            decompose_custom_missing_functional::check(checker, call);
+            diagnostics_on_training_rows::check(checker, call, name);
+        }
+        "plot_murphy_diagram"
+        | "compute_bias"
+        | "plot_bias"
+        | "plot_reliability_diagram"
+        | "compute_marginal"
+        | "plot_marginal"
+        | "compute_permutation_importance"
+        | "plot_permutation_importance" => {
+            diagnostics_on_training_rows::check(checker, call, name);
+        }
+        _ => {}
     }
 }
 
@@ -45,6 +63,13 @@ pub(crate) fn imported_name<'a, 'ast: 'a>(
         ["model_diagnostics", .., name] => Some(name),
         _ => None,
     }
+}
+
+pub(crate) fn positional_arg(args: &Arguments, index: usize) -> Option<&Expr> {
+    if args.args.iter().take(index + 1).any(Expr::is_starred_expr) {
+        return None;
+    }
+    args.args.get(index)
 }
 
 pub(crate) fn has_keyword_unpacking(args: &Arguments) -> bool {
