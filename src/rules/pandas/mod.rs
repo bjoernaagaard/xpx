@@ -87,6 +87,7 @@ pub mod plot_kind_argument;
 pub mod positional_key_on_labels;
 pub mod query_string;
 pub mod range_mask;
+pub mod read_csv_converters;
 
 use std::path::{Component, Path};
 
@@ -201,6 +202,7 @@ pub const RULES: &[&RuleMeta] = &[
     &positional_key_on_labels::RULE,
     &query_string::RULE,
     &range_mask::RULE,
+    &read_csv_converters::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -428,6 +430,7 @@ fn check_pandas_function<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     mixed_offsets_without_utc::check(checker, call);
     object_dtype_check::check_call(checker, call);
     pickle_or_hdf_storage::check(checker, call);
+    read_csv_converters::check(checker, call);
 }
 
 /// Dispatch the rules that read a single callback given to `apply` or `map`.

@@ -5057,3 +5057,47 @@ fn range_mask() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn read_csv_converters() {
+    let rule = "read-csv-converters";
+    let message = "converters calls a Python function once per value.";
+    for (before, after) in [
+        (
+            r#"df = pd.read_csv(path, converters={"price": float, "name": str.strip})"#,
+            "df = pd.read_csv(path, dtype={\"price\": float})\ndf[\"name\"] = df[\"name\"].str.strip()",
+        ),
+        (
+            r#"return_value = f(pd.read_table(path, converters={"a": int, "b": str}))"#,
+            r#"return_value = f(pd.read_table(path, dtype={"a": int, "b": str}))"#,
+        ),
+        (
+            "def f():\n    df = pd.read_csv(path, converters={\"a\": str.lower}, nrows=3)  # head\n    return df",
+            "def f():\n    df = pd.read_csv(path, nrows=3)  # head\n    df[\"a\"] = df[\"a\"].str.lower()\n    return df",
+        ),
+    ] {
+        assert_fix(rule, before, after, message);
+    }
+    for line in [
+        r#"df = pd.read_csv(path, converters={"a": parse})"#,
+        r#"df = pd.read_csv(path, converters={"a": bool})"#,
+        "df = pd.read_csv(path, converters={0: float})",
+        "df = pd.read_csv(path, converters=converters)",
+        r#"df = pd.read_csv(path, converters={"a": float}, dtype={"b": int})"#,
+        r#"df = pd.read_csv(path, converters={"a": float}, **options)"#,
+        r#"df = pd.read_csv(path, converters={"a": str.strip}, chunksize=10)"#,
+        r#"print(pd.read_csv(path, converters={"a": str.strip}))"#,
+        r#"df = pd.read_csv(path, converters={"a": str.strip}); print(df)"#,
+        r#"if x: df = pd.read_csv(path, converters={"a": str.strip})"#,
+        "df = pd.read_csv(path, converters={\"a\": float  # price\n})",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"pd.read_csv(path, dtype={"a": float})"#,
+        r#"pd.read_excel(path, converters={"a": float})"#,
+        r#"other.read_csv(path, converters={"a": float})"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
