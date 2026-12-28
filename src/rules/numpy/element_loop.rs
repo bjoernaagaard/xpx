@@ -1,4 +1,4 @@
-use super::{has_comment, numpy_attr, one_arg, same, suite};
+use super::{elementwise, has_comment, numpy_attr, one_arg, same, suite};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use ruff_python_ast::{
@@ -170,94 +170,6 @@ fn unsupported(checker: &Checker<'_>, e: &Expr) -> bool {
         Expr::Lambda(_) | Expr::ListComp(_) | Expr::Generator(_) => true,
         Expr::Call(c) => !elementwise(checker, &c.func),
         _ => false,
-    }
-}
-
-fn elementwise(checker: &Checker<'_>, func: &Expr) -> bool {
-    let Expr::Attribute(a) = func else {
-        return matches!(
-            checker.semantic().resolve_builtin_symbol(func),
-            Some("abs" | "min" | "max")
-        );
-    };
-    let name = a.attr.as_str();
-    let common = matches!(
-        name,
-        "sqrt"
-            | "cbrt"
-            | "exp"
-            | "exp2"
-            | "expm1"
-            | "log"
-            | "log2"
-            | "log10"
-            | "log1p"
-            | "sin"
-            | "cos"
-            | "tan"
-            | "hypot"
-            | "sinh"
-            | "cosh"
-            | "tanh"
-            | "floor"
-            | "ceil"
-            | "trunc"
-            | "fabs"
-            | "degrees"
-            | "radians"
-            | "fmod"
-    );
-    if numpy_attr(checker, func).is_some() {
-        common
-            || matches!(
-                name,
-                "square"
-                    | "arcsin"
-                    | "arccos"
-                    | "arctan"
-                    | "arctan2"
-                    | "arcsinh"
-                    | "arccosh"
-                    | "arctanh"
-                    | "rint"
-                    | "round"
-                    | "sign"
-                    | "abs"
-                    | "absolute"
-                    | "power"
-                    | "maximum"
-                    | "minimum"
-                    | "fmax"
-                    | "fmin"
-                    | "where"
-                    | "clip"
-                    | "isnan"
-                    | "isfinite"
-                    | "isinf"
-                    | "deg2rad"
-                    | "rad2deg"
-                    | "logaddexp"
-                    | "mod"
-                    | "remainder"
-            )
-    } else {
-        (common
-            || matches!(
-                name,
-                "asin"
-                    | "acos"
-                    | "atan"
-                    | "atan2"
-                    | "asinh"
-                    | "acosh"
-                    | "atanh"
-                    | "pow"
-                    | "copysign"
-            ))
-            && super::resolves_to(checker, &a.value, "math")
-            && checker
-                .semantic()
-                .matches_qualified_name(&a.value, &["math"])
     }
 }
 

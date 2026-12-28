@@ -37,6 +37,7 @@ pub mod nan_to_int;
 pub mod needless_copy;
 pub mod nonuniform_central_difference;
 pub mod numpy_import_alias;
+pub mod per_value_comprehension;
 
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
@@ -87,6 +88,7 @@ pub const RULES: &[&RuleMeta] = &[
     &needless_copy::RULE,
     &nonuniform_central_difference::RULE,
     &numpy_import_alias::RULE,
+    &per_value_comprehension::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
     "numpy/numpy-import-alias",
@@ -281,6 +283,10 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         count_nonzero::check(checker, call, name);
     }
     check_array_calls(checker, call, name);
+    check_numeric_calls(checker, call, name);
+}
+
+fn check_numeric_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     if name == "log" && checker.is_rule_enabled(&log_of_det::RULE) {
         log_of_det::check(checker, call);
     }
@@ -297,6 +303,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         && checker.is_rule_enabled(&needless_copy::RULE)
     {
         needless_copy::check(checker, call, name);
+    }
+    if matches!(name, "array" | "asarray" | "map")
+        && checker.is_rule_enabled(&per_value_comprehension::RULE)
+    {
+        per_value_comprehension::check(checker, call, name);
     }
 }
 
@@ -599,4 +610,92 @@ fn numpy_nan<'a>(checker: &Checker<'_>, expr: &'a Expr) -> Option<&'a str> {
         .value
         .as_name_expr()
         .map(|n| n.id.as_str())
+}
+
+fn elementwise(checker: &Checker<'_>, func: &Expr) -> bool {
+    let Expr::Attribute(a) = func else {
+        return matches!(
+            checker.semantic().resolve_builtin_symbol(func),
+            Some("abs" | "min" | "max")
+        );
+    };
+    let name = a.attr.as_str();
+    let common = matches!(
+        name,
+        "sqrt"
+            | "cbrt"
+            | "exp"
+            | "exp2"
+            | "expm1"
+            | "log"
+            | "log2"
+            | "log10"
+            | "log1p"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "hypot"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "floor"
+            | "ceil"
+            | "trunc"
+            | "fabs"
+            | "degrees"
+            | "radians"
+            | "fmod"
+    );
+    if numpy_attr(checker, func).is_some() {
+        common
+            || matches!(
+                name,
+                "square"
+                    | "arcsin"
+                    | "arccos"
+                    | "arctan"
+                    | "arctan2"
+                    | "arcsinh"
+                    | "arccosh"
+                    | "arctanh"
+                    | "rint"
+                    | "round"
+                    | "sign"
+                    | "abs"
+                    | "absolute"
+                    | "power"
+                    | "maximum"
+                    | "minimum"
+                    | "fmax"
+                    | "fmin"
+                    | "where"
+                    | "clip"
+                    | "isnan"
+                    | "isfinite"
+                    | "isinf"
+                    | "deg2rad"
+                    | "rad2deg"
+                    | "logaddexp"
+                    | "mod"
+                    | "remainder"
+            )
+    } else {
+        (common
+            || matches!(
+                name,
+                "asin"
+                    | "acos"
+                    | "atan"
+                    | "atan2"
+                    | "asinh"
+                    | "acosh"
+                    | "atanh"
+                    | "pow"
+                    | "copysign"
+            ))
+            && resolves_to(checker, &a.value, "math")
+            && checker
+                .semantic()
+                .matches_qualified_name(&a.value, &["math"])
+    }
 }

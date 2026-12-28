@@ -1064,3 +1064,50 @@ fn numpy_import_alias() {
         .is_empty()
     );
 }
+
+#[test]
+fn per_value_comprehension() {
+    rewrite(
+        "per-value-comprehension",
+        "r = np.array([np.sqrt(x) for x in a])",
+        "r = np.sqrt(np.asarray(a))",
+    );
+    let rule = "per-value-comprehension";
+    for (before, after) in [
+        (
+            "y = np.array([x*x + 1 for x in a])",
+            "y = np.asarray(a)*np.asarray(a) + 1",
+        ),
+        (
+            "np.asarray([x+1 for x in a]).sum()",
+            "(np.asarray(a)+1).sum()",
+        ),
+        (
+            "y = np.array([i*2 for i in range(len(a))])",
+            "y = np.arange(len(a))*2",
+        ),
+        (
+            "2 * np.array([i+1 for i in range(3)])",
+            "2 * (np.arange(3)+1)",
+        ),
+        ("list(map(np.sqrt, a))", "list(np.sqrt(np.asarray(a)))"),
+    ] {
+        rewrite(rule, before, after);
+    }
+    let ds = check(
+        rule,
+        "import numpy as np
+import math
+roots = np.array([math.sqrt(x) for x in values])
+np.array([x+1 for x in read()])
+np.array([i*2 for i in range(f())])
+np.array([min(i,2) for i in range(n)])
+np.array([x ** i for i in range(n)])
+np.array([i + 1 for i in a.shape])
+np.array([x+y for x in a for y in b])
+np.array([x*x for x in a if x])
+map(np.sqrt,[x,y])",
+    );
+    assert_eq!(ds.len(), 4);
+    assert!(ds.iter().all(|d| d.fix.is_none()));
+}
