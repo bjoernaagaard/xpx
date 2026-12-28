@@ -2381,6 +2381,7 @@ dependencies = [
  "salsa",
  "serde",
  "serde_json",
+ "similar",
  "toml",
  "ty_module_resolver",
  "ty_python_core",
