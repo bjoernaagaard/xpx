@@ -134,3 +134,23 @@ def run(explainer, learner, X_val, y_val, kw):
     assert!(fixed.contains(r#"a = explainer.loo(X_val, y_val, "refit", learner=learner)"#));
     assert_eq!(check("refit-incompatible-args", &fixed).len(), 2);
 }
+
+#[test]
+fn loco_missing_set_y_train_tracks_construction_and_reassignment() {
+    let source = r#"import fippy
+from fippy.losses import absolute_error
+
+def run(model, learner, X_train, y_train, X_val, y_val, passed_in):
+    e = fippy.Explainer(model.predict, X_train, loss=absolute_error)
+    a = e.loco(X_val, y_val, learner=learner)
+    b = e.shapley(X_val, y_val, restriction="refit", learner=learner)
+    e.set_y_train(y_train)
+    c = e.loco(X_val, y_val, learner=learner)
+    d = passed_in.loco(X_val, y_val, learner=learner)
+    e = fippy.Explainer(model.predict, X_train, loss=absolute_error)
+    f = e.loo(X_val, y_val, "refit", learner=learner)
+    return a, b, c, d, f
+"#;
+    let diags = check("loco-missing-set-y-train", source);
+    assert_eq!(diags.len(), 3);
+}
