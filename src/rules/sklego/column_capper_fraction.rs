@@ -34,7 +34,8 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         Edit::range_replacement(lower, low.range()),
         [Edit::range_replacement(upper, high.range())],
     );
-    checker.report_with_fix(&RULE,range.range(),"ColumnCapper reads quantile_range in percent, so this range caps at percentiles below 1. On 10,000 normal values (0.05, 0.95) changed 9,910 of them, where (5, 95) changed 1,000. Multiply both numbers by 100.",fix);
+    let message = "ColumnCapper reads quantile_range in percent, so this range caps at percentiles below 1. On 10,000 normal values (0.05, 0.95) changed 9,910 of them, where (5, 95) changed 1,000. Multiply both numbers by 100.";
+    checker.report_with_fix(&RULE, range.range(), message, fix);
 }
 
 // Move the decimal point in the literal so the edit preserves decimal precision.

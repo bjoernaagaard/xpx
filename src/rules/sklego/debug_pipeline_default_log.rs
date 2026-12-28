@@ -34,6 +34,8 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     {
         return;
     }
-    let edit=Edit::range_replacement(r#"lambda output, execution_time, **_: print(f"{type(output[1]).__name__}: {execution_time:.3f}s")"#.into(),callback.value.range());
-    checker.report_with_fix(&RULE,callback.range(),"log_callback=\"default\" logs at level INFO, which Python hides until logging is set up, so the pipeline printed 0 characters. Call logging.basicConfig(level=logging.INFO) first, or pass a callback that prints.",Fix::unsafe_edit(edit));
+    let callback_fn = r#"lambda output, execution_time, **_: print(f"{type(output[1]).__name__}: {execution_time:.3f}s")"#;
+    let edit = Edit::range_replacement(callback_fn.into(), callback.value.range());
+    let message = "log_callback=\"default\" logs at level INFO, which Python hides until logging is set up, so the pipeline printed 0 characters. Call logging.basicConfig(level=logging.INFO) first, or pass a callback that prints.";
+    checker.report_with_fix(&RULE, callback.range(), message, Fix::unsafe_edit(edit));
 }

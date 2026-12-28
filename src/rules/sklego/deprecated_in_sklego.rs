@@ -82,7 +82,8 @@ fn keyword(checker: &mut Checker<'_>, call: &ExprCall) {
         && imported_name(checker, &call.func, "sklego") == Some("TimeGapSplit")
     {
         let edit = Edit::range_replacement("date_series".into(), key.range());
-        checker.report_with_fix(&RULE,date.range(),"TimeGapSplit renamed date_serie= to date_series= in scikit-lego 0.9.9, and date_serie= warns. Pass date_series= instead.",Fix::unsafe_edit(edit));
+        let message = "TimeGapSplit renamed date_serie= to date_series= in scikit-lego 0.9.9, and date_serie= warns. Pass date_series= instead.";
+        checker.report_with_fix(&RULE, date.range(), message, Fix::unsafe_edit(edit));
     }
     if let Some(penalty) = args.find_keyword("penalty")
         && matches!(checker.slice(&penalty.value), "'none'" | "\"none\"")
@@ -90,13 +91,16 @@ fn keyword(checker: &mut Checker<'_>, call: &ExprCall) {
             imported_name(checker, &call.func, "sklego")
     {
         let edit = Edit::range_replacement("None".into(), penalty.value.range());
-        checker.report_with_fix(&RULE,penalty.range(),format!("{name} warns on penalty=\"none\" since scikit-lego 0.9.1. Pass penalty=None, which fits the same coefficients."),Fix::unsafe_edit(edit));
+        let message = format!(
+            "{name} warns on penalty=\"none\" since scikit-lego 0.9.1. Pass penalty=None, which fits the same coefficients."
+        );
+        checker.report_with_fix(&RULE, penalty.range(), message, Fix::unsafe_edit(edit));
     }
 }
 
 fn attribute<'a>(checker: &mut Checker<'a>, a: &'a ExprAttribute) {
     let attr = a.attr.as_str();
-    if matches!(a.value.as_ref(),Expr::Name(n) if matches!(n.id.as_str(),"self"|"cls")) {
+    if matches!(a.value.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "self" | "cls")) {
         return;
     }
     let classes: &[&str] = match attr {
@@ -112,7 +116,10 @@ fn attribute<'a>(checker: &mut Checker<'a>, a: &'a ExprAttribute) {
         "n_levels_" => &["HierarchicalRegressor", "HierarchicalClassifier"],
         "coefs_" if coefficient_context(checker) => &[],
         "allowed_strategies" | "allowed_methods" | "allowed_effects" => {
-            checker.report(&RULE,a.range(),format!("{attr} warns since scikit-lego 0.7.0. The values it returns are fixed, so write them out where the code needs them."));
+            let message = format!(
+                "{attr} warns since scikit-lego 0.7.0. The values it returns are fixed, so write them out where the code needs them."
+            );
+            checker.report(&RULE, a.range(), message);
             return;
         }
         _ => return,
@@ -124,11 +131,14 @@ fn attribute<'a>(checker: &mut Checker<'a>, a: &'a ExprAttribute) {
     {
         return;
     }
-    let (replacement,message)=match attr{
-"n_levels_"=>("n_fitted_levels_","n_levels_ warns since scikit-lego 0.9.0 and returns n_fitted_levels_. Read n_fitted_levels_ instead.".to_owned()),
-"coefs_"=>("coef_","coefs_ warns since scikit-lego 0.7.0 and returns coef_. Read coef_ instead.".to_owned()),
-_=>("n_features_in_",format!("{attr} warns since scikit-lego 0.7.0 and returns n_features_in_. Read n_features_in_ instead.")),
-};
+    let (replacement, since) = match attr {
+        "n_levels_" => ("n_fitted_levels_", "0.9.0"),
+        "coefs_" => ("coef_", "0.7.0"),
+        _ => ("n_features_in_", "0.7.0"),
+    };
+    let message = format!(
+        "{attr} warns since scikit-lego {since} and returns {replacement}. Read {replacement} instead."
+    );
     let edit = Edit::range_replacement(replacement.into(), a.attr.range());
     checker.report_with_fix(&RULE, a.range(), message, Fix::unsafe_edit(edit));
 }

@@ -33,7 +33,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     }
 
     if args.find_argument_value("method", 1).is_some_and(
-        |value| !matches!(value,Expr::StringLiteral(s) if s.value.to_str()=="quantile"),
+        |value| !matches!(value, Expr::StringLiteral(s) if s.value.to_str() == "quantile"),
     ) {
         return;
     }

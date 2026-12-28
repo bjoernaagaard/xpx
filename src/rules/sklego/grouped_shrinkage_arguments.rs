@@ -1,3 +1,4 @@
+use super::argument_text;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{ExprCall, Keyword};
 use ruff_text_size::Ranged;
@@ -45,7 +46,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         let Some(key) = kw.arg.as_deref() else {
             continue;
         };
-        let value = checker.slice(&kw.value);
+        let value = argument_text(checker, &kw.value);
         let message = format!(
             "{name} no longer takes {key}= as a keyword and raises TypeError since scikit-lego 0.9.2. Pass shrinkage_kwargs={{\"{key}\": {value}}}."
         );
@@ -80,7 +81,7 @@ fn wrap(checker: &Checker<'_>, call: &ExprCall, kw: &Keyword) -> Option<Fix> {
     if checker.indexer().comment_ranges().intersects(kw.range()) {
         return None;
     }
-    let value = checker.slice(&kw.value);
+    let value = argument_text(checker, &kw.value);
     let other = if key == "alpha" { "min_n_obs" } else { "alpha" };
     if let Some(second) = call.arguments.find_keyword(other) {
         if second.start() < kw.start() {
@@ -88,7 +89,7 @@ fn wrap(checker: &Checker<'_>, call: &ExprCall, kw: &Keyword) -> Option<Fix> {
         }
         let remove =
             remove_keyword_argument(&call.arguments, second, checker.tokens(), checker.source())?;
-        let second_value = checker.slice(&second.value);
+        let second_value = argument_text(checker, &second.value);
         let replacement =
             format!(r#"shrinkage_kwargs={{"{key}": {value}, "{other}": {second_value}}}"#);
         return Some(Fix::unsafe_edits(

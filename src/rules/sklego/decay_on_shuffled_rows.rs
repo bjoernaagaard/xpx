@@ -22,7 +22,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     }
     let shuffle = args.find_keyword("shuffle").map(|kw| &kw.value);
-    if matches!(shuffle,Some(Expr::BooleanLiteral(b)) if !b.value) {
+    if matches!(shuffle, Some(Expr::BooleanLiteral(b)) if !b.value) {
         return;
     }
     if !any_over_body(
@@ -44,5 +44,12 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         Some(_) => None,
         None => append_keyword(checker, args, "shuffle=False"),
     };
-    checker.report_full(&RULE,RULE.severity,range,"DecayEstimator weights rows by position, the last row most, and train_test_split shuffles the rows. On data whose slope changed from 1 to 3, the model fitted on shuffled rows had the slope 1.62 as the mean of 30 shuffles, where the same rows in time order gave 3.03. Pass shuffle=False, or sort the training rows by time before the fit.",edit.map(Fix::unsafe_edit));
+    let message = "DecayEstimator weights rows by position, the last row most, and train_test_split shuffles the rows. On data whose slope changed from 1 to 3, the model fitted on shuffled rows had the slope 1.62 as the mean of 30 shuffles, where the same rows in time order gave 3.03. Pass shuffle=False, or sort the training rows by time before the fit.";
+    checker.report_full(
+        &RULE,
+        RULE.severity,
+        range,
+        message,
+        edit.map(Fix::unsafe_edit),
+    );
 }

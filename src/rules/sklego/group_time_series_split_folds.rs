@@ -12,7 +12,7 @@ pub static RULE: RuleMeta = RuleMeta {
     pack: Pack::Sklego,
     severity: Severity::Warning,
     fix_safety: FixSafety::Unsafe,
-    summary: "`GroupTimeSeriesSplit` tries every combination of split points above five folds too.",
+    summary: "More than five folds can make `GroupTimeSeriesSplit` expensive.",
 };
 
 const MESSAGE: &str = "GroupTimeSeriesSplit tries every combination of split points, so each extra fold multiplies the time. With 60 groups split took 1.08 s at n_splits=5 and 10.48 s at n_splits=6. Use 5 folds or fewer, or merge the groups into coarser periods first.";

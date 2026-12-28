@@ -2,7 +2,7 @@ use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
-use super::{is_pipeline, model_name};
+use super::{argument_text, is_pipeline, model_name};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
@@ -55,9 +55,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     };
     if is_pipeline(model) {
         let fix = move_inside(checker, call, inner, model);
-        checker.report_full(&RULE,RULE.severity,call.range(),"DecayEstimator passes sample_weight to the model's fit, and a Pipeline raises ValueError \"Pipeline.fit does not accept the sample_weight parameter\". Put the DecayEstimator around the last step, inside the pipeline.",fix);
+        let message = "DecayEstimator passes sample_weight to the model's fit, and a Pipeline raises ValueError \"Pipeline.fit does not accept the sample_weight parameter\". Put the DecayEstimator around the last step, inside the pipeline.";
+        checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
     } else if UNWEIGHTED.contains(&model) {
-        checker.report(&RULE,call.range(),format!("DecayEstimator passes sample_weight to the model's fit, which {model} does not take, so fit raises TypeError \"does not have 'sample_weight'\". Use a model that takes sample_weight."));
+        let message = format!(
+            "DecayEstimator passes sample_weight to the model's fit, which {model} does not take, so fit raises TypeError \"does not have 'sample_weight'\". Use a model that takes sample_weight."
+        );
+        checker.report(&RULE, call.range(), message);
     }
 }
 
@@ -83,9 +87,9 @@ fn move_inside(
     let replacement = format!(
         "{}({}, {}({}))",
         checker.slice(&*inner.func),
-        checker.slice(first),
+        argument_text(checker, first),
         checker.slice(&*outer.func),
-        checker.slice(last)
+        argument_text(checker, last)
     );
     Some(Fix::unsafe_edit(Edit::range_replacement(
         replacement,

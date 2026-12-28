@@ -359,3 +359,11 @@ make_pipeline(StandardScaler(), PCA(n_components=1, threshold=2.0, variant="abso
     );
     assert_eq!(fixed(rule, source), source);
 }
+
+#[test]
+fn keep_parentheses_required_by_assignment_expressions() {
+    let source = "from sklego.meta import GroupedRegressor\nGroupedRegressor(est, groups=g, alpha=(a := 0.1))";
+    assert!(fixed("grouped-shrinkage-arguments", source).contains(r#"{"alpha": (a := 0.1)}"#));
+    let source = "from sklego.preprocessing import DictMapper\nDictMapper({'a': 0.5}, default=(missing := -1))";
+    assert!(fixed("dict-mapper-not-int", source).contains("default=(missing := -1)"));
+}

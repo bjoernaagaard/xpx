@@ -2,7 +2,7 @@ use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, Number};
 use ruff_text_size::Ranged;
 
-use super::{imported_name, needs_import};
+use super::{argument_text, imported_name, needs_import};
 use crate::checker::Checker;
 use crate::edits::insert_import_statement;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
@@ -75,7 +75,7 @@ fn nan(checker: &Checker<'_>, value: &Expr) -> bool {
             .iter()
             .any(|root| imported_name(checker, value, root) == Some("nan")),
         Expr::Call(c) if checker.semantic().match_builtin_expr(&c.func, "float") => {
-            matches!(c.arguments.args.as_ref(),[Expr::StringLiteral(s)] if s.value.to_str()=="nan")
+            matches!(c.arguments.args.as_ref(), [Expr::StringLiteral(s)] if s.value.to_str() == "nan")
                 && c.arguments.keywords.is_empty()
         }
         _ => false,
@@ -104,8 +104,8 @@ fn transformer(
     };
     let replacement = format!(
         "FunctionTransformer(lambda X, mapping={}, default={}: vectorize(lambda value: mapping.get(value, default), otypes=[object])(X))",
-        checker.slice(mapping),
-        checker.slice(fallback)
+        argument_text(checker, mapping),
+        argument_text(checker, fallback)
     );
     let edit = Edit::range_replacement(replacement, call.range());
     Some(Fix::unsafe_edits(

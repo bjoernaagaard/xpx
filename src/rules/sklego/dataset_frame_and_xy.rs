@@ -30,5 +30,8 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     }
     let fix = remove_keyword_argument(&call.arguments, xy, checker.tokens(), checker.source())
         .map(Fix::unsafe_edit);
-    checker.report_full(&RULE,RULE.severity,call.range(),format!("{name} ignores return_X_y=True when as_frame=True and returns one DataFrame with the target in it, so unpacking into X and y raises ValueError \"too many values to unpack\". Drop return_X_y and take the target column from the frame."),fix);
+    let message = format!(
+        "{name} ignores return_X_y=True when as_frame=True and returns one DataFrame with the target in it, so unpacking into X and y raises ValueError \"too many values to unpack\". Drop return_X_y and take the target column from the frame."
+    );
+    checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
 }

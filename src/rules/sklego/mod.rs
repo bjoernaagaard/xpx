@@ -160,7 +160,7 @@ fn imported_name<'a, 'ast: 'a>(
 }
 
 fn append_keyword(checker: &Checker<'_>, args: &Arguments, keyword: &str) -> Option<Edit> {
-    if matches!(args.args.as_ref(),[Expr::Generator(gen_expr)] if !gen_expr.parenthesized) {
+    if matches!(args.args.as_ref(), [Expr::Generator(gen_expr)] if !gen_expr.parenthesized) {
         return None;
     }
     let last = checker
@@ -233,4 +233,15 @@ fn pipeline_contains(
                 model_name(checker, step).is_some_and(|name| predicate(step, name))
             })
         })
+}
+
+// Ruff's expression ranges exclude grouping parentheses. A value moved to a
+// dictionary entry or a parameter default may require them again.
+fn argument_text<'a>(checker: &Checker<'a>, value: &Expr) -> std::borrow::Cow<'a, str> {
+    let text = checker.slice(value);
+    if value.is_named_expr() || value.is_yield_expr() || value.is_yield_from_expr() {
+        format!("({text})").into()
+    } else {
+        text.into()
+    }
 }
