@@ -30,6 +30,7 @@ mod removed_members;
 mod rng_keyword;
 mod row_wise_spearman;
 mod solve_in_loop;
+mod sparse_inv_then_multiply;
 
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
@@ -71,6 +72,7 @@ pub const RULES: &[&RuleMeta] = &[
     &rng_keyword::RULE,
     &row_wise_spearman::RULE,
     &solve_in_loop::RULE,
+    &sparse_inv_then_multiply::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -105,6 +107,11 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if matches!(expr, Expr::BinOp(_) | Expr::Call(_))
+        && checker.is_rule_enabled(&sparse_inv_then_multiply::RULE)
+    {
+        sparse_inv_then_multiply::check(checker, expr);
+    }
     if let Expr::BinOp(bin) = expr
         && matches!(
             bin.op,
@@ -471,6 +478,20 @@ fn replacement_name(
     }
     let (name, import) = member_import(checker, module, member, call.start())?;
     Some((name.into(), import))
+}
+
+// Some rewrites only apply when the replacement is already in scope.
+fn existing_replacement(
+    checker: &Checker<'_>,
+    call: &ExprCall,
+    module: &str,
+    member: &str,
+) -> Option<String> {
+    if call.func.is_name_expr() && checker.semantic().is_available(member) {
+        return None;
+    }
+    let (name, import) = replacement_name(checker, call, module, member)?;
+    import.is_none().then_some(name)
 }
 
 fn rewriteable_call(checker: &Checker<'_>, call: &ExprCall) -> bool {

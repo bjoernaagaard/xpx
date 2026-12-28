@@ -1750,3 +1750,31 @@ while ready:
     assert_eq!(hits.len(), 2);
     assert!(hits.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn sparse_inverse_uses_only_available_solvers() {
+    scipy_rewrite(
+        "sparse-inv-then-multiply",
+        "from scipy.sparse import linalg as spla",
+        "x = spla.inv(A) @ b",
+        "x = spla.spsolve(A, b)",
+    );
+    scipy_rewrite(
+        "sparse-inv-then-multiply",
+        "from scipy.sparse.linalg import inv, spsolve",
+        "x = inv(A).dot((b + c))",
+        "x = spsolve(A, (b + c))",
+    );
+    let source = "
+from scipy.sparse.linalg import inv
+import scipy as sp
+inv(A) @ b
+sp.linalg.inv(A) @ b
+sp.sparse.linalg.inv(A).dot(b, out=c)
+sp.sparse.linalg.inv(A) @ (b # keep
+    + c)
+";
+    let hits = scipy_rule("sparse-inv-then-multiply", source);
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].fix.is_none());
+}
