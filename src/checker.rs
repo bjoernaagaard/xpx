@@ -276,16 +276,47 @@ impl<'a> Checker<'a> {
         let Some(bid) = self.resolve_effective_binding(head) else {
             return false;
         };
-        let owning_scope = self.semantic.binding(bid).scope;
+        self.scope_bindings_match_any_module(
+            self.semantic.binding(bid).scope,
+            head.id.as_str(),
+            root_modules,
+        )
+    }
+
+    /// Checks complete post-pass symbol resolution for `expr`'s head identifier (used for
+    /// postponed annotations where later bindings in the current scope shadow outer imports).
+    #[must_use]
+    pub fn symbol_resolves_unambiguously_to_any_module(
+        &self,
+        expr: &Expr,
+        root_modules: &[&str],
+    ) -> bool {
+        let Some(head) = expr_head_name(expr) else {
+            return false;
+        };
+        let Some(bid) = self.semantic.lookup_symbol(head.id.as_str()).binding_id() else {
+            return false;
+        };
+        self.scope_bindings_match_any_module(
+            self.semantic.binding(bid).scope,
+            head.id.as_str(),
+            root_modules,
+        )
+    }
+
+    fn scope_bindings_match_any_module(
+        &self,
+        owning_scope: ScopeId,
+        name: &str,
+        root_modules: &[&str],
+    ) -> bool {
         if self.semantic.scopes[owning_scope].uses_star_imports()
-            || self
-                .externally_rebound
-                .contains(&(owning_scope, head.id.as_str()))
+            || self.externally_rebound.contains(&(owning_scope, name))
         {
             return false;
         }
         let mut expected_tail: Option<Vec<&str>> = None;
-        for candidate_id in self.semantic.scopes[owning_scope].get_all(head.id.as_str()) {
+        for candidate_id in self.semantic.scopes[owning_scope].get_all(name) {
             let b = self.semantic.binding(candidate_id);
             if matches!(b.kind, BindingKind::Annotation) {
                 continue;

@@ -1822,6 +1822,18 @@ def outer():
             (21, "hynd_man2"),
         ]
     );
+}
+
+#[test]
+fn source_derived_name_literal_resolution_and_builtin_shadowing() {
+    let reg_cfg = Config::parse_xpx_toml(
+        "[references]\nbanned-words = [\"webel\"]\n",
+        Path::new("/proj"),
+        None,
+    )
+    .expect("valid config");
+    let rule_set = RuleSet::from_selectors(&["python/source-derived-name".to_string()], &[])
+        .expect("valid rule");
 
     // Competing conditional import or wildcard-import shadowing of `Literal` must not match,
     // while `typing` / `typing_extensions` compatibility fallbacks MUST still match.
@@ -1861,7 +1873,8 @@ def outer():
         compat_res.diagnostics
     );
 
-    // Postponed annotation where `Literal` is bound later to an unrelated object must not match.
+    // Postponed annotation where `Literal` is bound later to an unrelated object (including
+    // class-local shadowing of a module `from typing import Literal`) must not match.
     let postponed_lit = "from __future__ import annotations\ndef f(x: Literal['webel']) -> None:\n    pass\nclass Literal:\n    pass\n";
     let post_res = xpx::check_source_with_config(
         postponed_lit,
@@ -1873,5 +1886,38 @@ def outer():
         post_res.diagnostics.is_empty(),
         "{:?}",
         post_res.diagnostics
+    );
+
+    let class_shadow_lit = "from __future__ import annotations\nfrom typing import Literal\nclass A:\n    x: Literal['webel']\n    class Literal:\n        pass\n";
+    let shadow_res = xpx::check_source_with_config(
+        class_shadow_lit,
+        Path::new("/proj/src/shadow.py"),
+        &rule_set,
+        &reg_cfg,
+    );
+    assert!(
+        shadow_res.diagnostics.is_empty(),
+        "{:?}",
+        shadow_res.diagnostics
+    );
+
+    // Module-level declarations shadowing a Python builtin (`max`) must still be detected.
+    let builtin_cfg = Config::parse_xpx_toml(
+        "[references]\nbanned-words = [\"max\"]\n",
+        Path::new("/proj"),
+        None,
+    )
+    .expect("valid config");
+    let builtin_res = xpx::check_source_with_config(
+        "max = 1\nmax = 2\n",
+        Path::new("/proj/src/builtin.py"),
+        &rule_set,
+        &builtin_cfg,
+    );
+    assert_eq!(
+        builtin_res.diagnostics.len(),
+        1,
+        "{:?}",
+        builtin_res.diagnostics
     );
 }

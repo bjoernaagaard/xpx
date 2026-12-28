@@ -405,20 +405,18 @@ pub(crate) fn apply_suppressions(ctx: &SuppressionContext<'_>, diagnostics: &mut
         return;
     }
 
-    let multiline_spans = build_multiline_line_spans(
+    let jump_intervals = build_line_jump_intervals(
         &parsed.multiline_string_lines,
         ctx.indexer,
         ctx.meta.locator,
     );
-    let continuation_lines = build_continuation_line_set(ctx.indexer, ctx.meta.locator);
     let mut candidates = Vec::with_capacity(4);
 
     diagnostics.retain(|diag| {
         collect_candidate_lines(
             diag.range,
             ctx.meta.locator,
-            &multiline_spans,
-            &continuation_lines,
+            &jump_intervals,
             &mut candidates,
         );
         !parsed.suppress_diagnostic(&candidates, diag.rule.id)
@@ -454,12 +452,12 @@ pub(crate) fn check_suppressions_only(
     diagnostics
 }
 
-fn build_multiline_line_spans(
+fn build_line_jump_intervals(
     string_lines: &[(usize, usize)],
     indexer: &Indexer,
     locator: &LineIndex,
 ) -> Vec<(usize, usize)> {
-    let mut spans: Vec<(usize, usize)> = string_lines.to_vec();
+    let mut intervals: Vec<(usize, usize)> = string_lines.to_vec();
     for range in indexer.interpolated_string_ranges().values() {
         let start_line = locator.line_index(range.start()).get();
         let end_offset = if range.is_empty() {
@@ -469,46 +467,41 @@ fn build_multiline_line_spans(
         };
         let end_line = locator.line_index(end_offset).get();
         if end_line > start_line {
-            spans.push((start_line, end_line));
+            intervals.push((start_line, end_line));
         }
     }
-    spans.sort_unstable();
-    spans.dedup();
-    spans
-}
-
-fn build_continuation_line_set(indexer: &Indexer, locator: &LineIndex) -> Vec<usize> {
-    let mut lines: Vec<usize> = indexer
-        .continuation_line_starts()
-        .iter()
-        .map(|&offset| locator.line_index(offset).get())
-        .collect();
-    lines.sort_unstable();
-    lines.dedup();
-    lines
-}
-
-fn resolve_line(
-    mut line: usize,
-    multiline_spans: &[(usize, usize)],
-    continuation_lines: &[usize],
-) -> usize {
-    loop {
-        if let Some(end_line) = multiline_spans
-            .iter()
-            .filter(|&&(start, end)| start <= line && line < end)
-            .map(|&(_, end)| end)
-            .max()
+    for &offset in indexer.continuation_line_starts() {
+        let line = locator.line_index(offset).get();
+        intervals.push((line, line.saturating_add(1)));
+    }
+    if intervals.is_empty() {
+        return intervals;
+    }
+    intervals.sort_unstable();
+    // Merge overlapping and touching `[start, end)` intervals so any line inside a merged interval
+    // resolves directly to its final destination `end` in O(log K).
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
         {
-            line = end_line;
-            continue;
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
         }
-        if continuation_lines.binary_search(&line).is_ok() {
-            line += 1;
-            continue;
-        }
-        return line;
     }
+    merged
+}
+
+fn resolve_line(line: usize, jump_intervals: &[(usize, usize)]) -> usize {
+    let idx = jump_intervals.partition_point(|&(start, _)| start <= line);
+    if idx > 0 {
+        let (_, end) = jump_intervals[idx - 1];
+        if line < end {
+            return end;
+        }
+    }
+    line
 }
 
 fn push_unique_line(out: &mut Vec<usize>, line: usize) {
@@ -520,17 +513,13 @@ fn push_unique_line(out: &mut Vec<usize>, line: usize) {
 fn collect_candidate_lines(
     range: TextRange,
     locator: &LineIndex,
-    multiline_spans: &[(usize, usize)],
-    continuation_lines: &[usize],
+    jump_intervals: &[(usize, usize)],
     out: &mut Vec<usize>,
 ) {
     out.clear();
     let start_line = locator.line_index(range.start()).get();
     push_unique_line(out, start_line);
-    push_unique_line(
-        out,
-        resolve_line(start_line, multiline_spans, continuation_lines),
-    );
+    push_unique_line(out, resolve_line(start_line, jump_intervals));
 
     let end_offset = if range.is_empty() {
         range.start()
@@ -539,10 +528,7 @@ fn collect_candidate_lines(
     };
     let end_line = locator.line_index(end_offset).get();
     push_unique_line(out, end_line);
-    push_unique_line(
-        out,
-        resolve_line(end_line, multiline_spans, continuation_lines),
-    );
+    push_unique_line(out, resolve_line(end_line, jump_intervals));
 }
 
 fn skip_hspaces(text: &str, mut pos: usize) -> usize {
@@ -841,5 +827,22 @@ def f(df):
         assert_eq!(promoted.diagnostics.len(), 1);
         assert_eq!(promoted.diagnostics[0].rule.id, "xpx/unused-suppression");
         assert_eq!(promoted.diagnostics[0].severity, Severity::Error);
+    }
+
+    #[test]
+    fn chained_multiline_strings_resolve_in_linear_time() {
+        let mut src = String::new();
+        for _ in 0..800 {
+            src.push_str("hasattr(a, \"x\"); s = \"\"\"\n\"\"\"; ");
+        }
+        src.push_str("hasattr(a, \"x\")  # xpx: ignore[python/hasattr-probe]\n");
+        let rules = RuleSet::from_selectors(&["python/hasattr-probe".to_string()], &[])
+            .expect("valid rule");
+        let res = crate::check_source(&src, Path::new("chained.py"), &rules);
+        assert!(
+            res.diagnostics.is_empty(),
+            "trailing suppression should suppress chained multiline-string diagnostics cleanly: {:?}",
+            res.diagnostics
+        );
     }
 }

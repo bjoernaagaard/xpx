@@ -105,31 +105,21 @@ pub(crate) fn reference_python_files_map(
     references: &ReferencesConfig,
     config: &Config,
 ) -> BTreeMap<PathBuf, ReferenceExtractFlags> {
-    // Merge flags by canonical root so identical roots (e.g. `title-acronym-paths = ["src"]` and
-    // `surname-reference-paths = ["src"]`) are walked once, while preserving the original resolved
-    // path so path-based exclusions remain anchored to symlinked project roots.
-    let mut roots: BTreeMap<PathBuf, (PathBuf, ReferenceExtractFlags)> = BTreeMap::new();
+    // Merge flags by resolved lexical root so identical roots (e.g. `title-acronym-paths = ["src"]`
+    // and `surname-reference-paths = ["src"]`) are walked once while symlink aliases keep their
+    // own path-based exclusions; collected files are deduplicated by canonical path below.
+    let mut roots: BTreeMap<PathBuf, ReferenceExtractFlags> = BTreeMap::new();
     for path in &references.title_acronym_paths {
         let resolved = resolve_reference_entry_path(project_root, path);
-        let key = canonical_or_lexical(&resolved);
-        roots
-            .entry(key)
-            .or_insert_with(|| (resolved, ReferenceExtractFlags::default()))
-            .1
-            .acronyms = true;
+        roots.entry(resolved).or_default().acronyms = true;
     }
     for path in &references.surname_reference_paths {
         let resolved = resolve_reference_entry_path(project_root, path);
-        let key = canonical_or_lexical(&resolved);
-        roots
-            .entry(key)
-            .or_insert_with(|| (resolved, ReferenceExtractFlags::default()))
-            .1
-            .surnames = true;
+        roots.entry(resolved).or_default().surnames = true;
     }
 
     let mut files: BTreeMap<PathBuf, ReferenceExtractFlags> = BTreeMap::new();
-    for (_, (walk_root, flags)) in roots {
+    for (walk_root, flags) in roots {
         for file in collect_reference_python_files(&walk_root, config) {
             let entry = files.entry(file).or_default();
             entry.acronyms |= flags.acronyms;
@@ -394,7 +384,7 @@ fn collect_from_python_file(
     let Ok(source) = fs::read_to_string(path) else {
         return;
     };
-    if source.len() > u32::MAX as usize || !source.contains("References") {
+    if source.len() > u32::MAX as usize {
         return;
     }
     let Ok(parsed) = parse_module(&source) else {
@@ -484,38 +474,74 @@ fn split_reference_entries(lines: &[&str]) -> Vec<ReferenceEntry> {
         .min()
         .unwrap_or(0);
 
-    // Enter marked mode when:
-    // 1. The first non-empty line is a marker (handling right-aligned lists like ` 8.`/`10.`),
-    // 2. The second non-empty line is a marker after a plain intro line (no quote, year, or author),
-    // 3. Any line at `base_indent` starts with a marker (handling multi-line or dated intros).
-    let first_trimmed = first.trim();
-    let first_marker_indent = if starts_with_ref_marker(first_trimmed) {
-        Some(leading_indent(first))
-    } else if let Some(second_line) = second
-        && starts_with_ref_marker(second_line.trim())
-        && !first_trimmed.contains(['"', '\u{201C}'])
-        && !contains_bibliography_year(first_trimmed)
-        && parse_first_author_surname(&ReferenceEntry {
-            marked: false,
-            text: first_trimmed.to_owned(),
-        })
-        .is_none()
-    {
-        Some(leading_indent(second_line))
-    } else if lines
-        .iter()
-        .any(|line| leading_indent(line) == base_indent && starts_with_ref_marker(line.trim()))
-    {
-        Some(base_indent)
-    } else {
-        None
-    };
-
-    if let Some(max_marker_indent) = first_marker_indent {
+    if let Some(max_marker_indent) = detect_marked_indent(lines, first, second, base_indent) {
         split_marked_entries(lines, max_marker_indent.max(base_indent))
     } else {
         split_unmarked_entries(lines, base_indent)
     }
+}
+
+fn looks_like_unmarked_reference_line(trimmed: &str) -> bool {
+    let entry = ReferenceEntry {
+        marked: false,
+        text: trimmed.to_owned(),
+    };
+    if parse_first_author_surname(&entry).is_some() {
+        return true;
+    }
+    let mut found_acronym = false;
+    extract_title_acronyms(&entry, &mut |_| found_acronym = true);
+    found_acronym
+}
+
+/// Determine whether a `References` section uses marked entries and return the maximum indentation
+/// at which markers appear:
+/// 1. First non-empty line starts with a marker (handles right-aligned lists like ` 8.`/`10.`).
+/// 2. Any line starts with an unambiguous RST citation marker (`.. [1]`), even when indented after
+///    multi-line, quoted, or dated introductory prose.
+/// 3. Second non-empty line starts with a marker after a plain intro line (no quote, year, or
+///    unmarked reference content).
+/// 4. A `base_indent` line starts with a marker and no earlier `base_indent` line looks like an
+///    unmarked reference (so trailing notes or wrapped `37. Springer.` lines do not discard prior
+///    unmarked entries).
+fn detect_marked_indent(
+    lines: &[&str],
+    first: &str,
+    second: Option<&str>,
+    base_indent: usize,
+) -> Option<usize> {
+    let first_trimmed = first.trim();
+    if starts_with_ref_marker(first_trimmed) {
+        return Some(leading_indent(first));
+    }
+    if let Some(max_rst_indent) = lines
+        .iter()
+        .filter(|line| strip_rst_citation_marker(line.trim()).is_some())
+        .map(|line| leading_indent(line))
+        .max()
+    {
+        return Some(max_rst_indent);
+    }
+    if let Some(second_line) = second
+        && starts_with_ref_marker(second_line.trim())
+        && !first_trimmed.contains(['"', '\u{201C}'])
+        && !contains_bibliography_year(first_trimmed)
+        && !looks_like_unmarked_reference_line(first_trimmed)
+    {
+        return Some(leading_indent(second_line));
+    }
+    let mut saw_unmarked_ref = false;
+    for &line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || leading_indent(line) != base_indent {
+            continue;
+        }
+        if starts_with_ref_marker(trimmed) {
+            return (!saw_unmarked_ref).then_some(base_indent);
+        }
+        saw_unmarked_ref |= looks_like_unmarked_reference_line(trimmed);
+    }
+    None
 }
 
 fn split_marked_entries(lines: &[&str], max_marker_indent: usize) -> Vec<ReferenceEntry> {
@@ -952,9 +978,42 @@ fn after_comma_is_author_continuation(after_comma: &str, full_entry: &str, marke
     false
 }
 
-fn has_valid_author_tail(after: &str, full_entry: &str, marked: bool) -> bool {
+fn coauthor_name_has_initial(s: &str) -> bool {
+    split_first_token(s).is_some_and(|(first, rest)| {
+        is_initial_token(first)
+            || (is_capitalized_name_word(first)
+                && split_first_token(rest).is_some_and(|(second, _)| is_initial_token(second)))
+    })
+}
+
+#[derive(Clone, Copy)]
+struct AuthorContext<'a> {
+    full_entry: &'a str,
+    marked: bool,
+    first_has_initial: bool,
+}
+
+fn coauthor_tail_is_boundary(coauthor_tail: &str) -> bool {
+    let tail_trimmed = coauthor_tail.trim_start();
+    let after_period = coauthor_tail
+        .strip_prefix('.')
+        .unwrap_or(coauthor_tail)
+        .trim_start();
+    coauthor_tail.starts_with([',', ':'])
+        || after_period.starts_with(['(', '[', '"', '\u{201C}'])
+        || starts_with_bare_year_delimited(after_period)
+        || tail_trimmed.starts_with("and ")
+        || tail_trimmed.starts_with("& ")
+        || (coauthor_tail.starts_with([' ', '\t'])
+            && (starts_with_parenthesized_year(tail_trimmed)
+                || starts_with_bare_year_delimited(tail_trimmed)
+                || tail_trimmed.starts_with("et al.")
+                || split_first_token(tail_trimmed).is_some_and(|(tok, _)| is_initial_token(tok))))
+}
+
+fn has_valid_author_tail(after: &str, ctx: AuthorContext<'_>) -> bool {
     if let Some(after_comma) = after.strip_prefix(',') {
-        return after_comma_is_author_continuation(after_comma, full_entry, marked);
+        return after_comma_is_author_continuation(after_comma, ctx.full_entry, ctx.marked);
     }
     if !after.starts_with([' ', '\t']) {
         return false;
@@ -967,7 +1026,7 @@ fn has_valid_author_tail(after: &str, full_entry: &str, marked: bool) -> bool {
         return true;
     }
     // `Smith and Jones (2020)` / `Box & Jenkins (1976)`: require capitalized co-author followed by
-    // an author boundary (comma, year, `et al.`, or initials) so prose titles like
+    // an author boundary so prose titles like
     // `Data and Methods for Regional Weather Forecasting (2020)` are rejected.
     if let Some(coauthor) = rest
         .strip_prefix("and ")
@@ -978,15 +1037,19 @@ fn has_valid_author_tail(after: &str, full_entry: &str, marked: bool) -> bool {
         if !is_capitalized_name_word(coauthor_word) || is_non_surname_lead(coauthor_word) {
             return false;
         }
-        let tail_trimmed = coauthor_tail.trim_start();
-        let valid_coauthor_end = coauthor_tail.starts_with(',')
-            || (coauthor_tail.starts_with([' ', '\t'])
-                && (starts_with_parenthesized_year(tail_trimmed)
-                    || starts_with_bare_year_delimited(tail_trimmed)
-                    || tail_trimmed.starts_with("et al.")
-                    || split_first_token(tail_trimmed)
-                        .is_some_and(|(tok, _)| is_initial_token(tok))));
-        return valid_coauthor_end && (marked || contains_bibliography_year(full_entry));
+        let mut valid_coauthor_end = coauthor_tail_is_boundary(coauthor_tail);
+        if !valid_coauthor_end && ctx.first_has_initial && coauthor_tail.starts_with([' ', '\t']) {
+            // `John P. Smith and Jane Parker (1990)` / `J. Smith & Jane Parker (1990)`.
+            let next_rest = skip_nobiliary_particles(coauthor_tail.trim_start());
+            let (surname_word, surname_tail) = take_name_word(next_rest);
+            if is_capitalized_name_word(surname_word)
+                && !is_non_surname_lead(surname_word)
+                && coauthor_tail_is_boundary(surname_tail)
+            {
+                valid_coauthor_end = true;
+            }
+        }
+        return valid_coauthor_end && (ctx.marked || contains_bibliography_year(ctx.full_entry));
     }
     false
 }
@@ -1042,10 +1105,15 @@ fn parse_word_followed_by_initials(
     // Otherwise, check if the initial precedes the actual surname (`John P. Smith (2020)`).
     let after_particles = skip_nobiliary_particles(cursor);
     let (surname, tail) = take_name_word(after_particles);
+    let ctx = AuthorContext {
+        full_entry,
+        marked,
+        first_has_initial: true,
+    };
     if !surname.is_empty()
         && is_capitalized_name_word(surname)
         && !is_non_surname_lead(surname)
-        && has_valid_author_tail(tail, full_entry, marked)
+        && has_valid_author_tail(tail, ctx)
     {
         let folded = fold_ascii_letters(surname);
         return (folded.len() >= 4).then_some(folded);
@@ -1056,6 +1124,7 @@ fn parse_word_followed_by_initials(
 fn parse_first_author_surname(entry: &ReferenceEntry) -> Option<String> {
     let text = to_nfc(&entry.text);
     let after_initials = skip_leading_initials(&text);
+    let first_has_initial = after_initials.len() < text.len();
     let rest = skip_nobiliary_particles(after_initials);
     let (first_word, after_first) = take_name_word(rest);
     if first_word.is_empty()
@@ -1065,7 +1134,12 @@ fn parse_first_author_surname(entry: &ReferenceEntry) -> Option<String> {
         return None;
     }
 
-    if has_valid_author_tail(after_first, &text, entry.marked) {
+    let ctx = AuthorContext {
+        full_entry: &text,
+        marked: entry.marked,
+        first_has_initial,
+    };
+    if has_valid_author_tail(after_first, ctx) {
         let folded = fold_ascii_letters(first_word);
         return (folded.len() >= 4).then_some(folded);
     }
@@ -1080,18 +1154,21 @@ fn parse_first_author_surname(entry: &ReferenceEntry) -> Option<String> {
         // Accept `Given Surname, <coauthor with initial>` (`Kasun Bandara, Rob J. Hyndman (2021)`)
         // or `Given Surname and/& <coauthor with initial>` (`John Smith and Jane P. Parker (2020)`)
         // while rejecting plain titles/organizations (`Deep Learning, Goodfellow et al.`,
-        // `Time Series and Panel Data (2015)`, `World Health Organization (2020)`,
-        // `European Central Bank (2020)`).
+        // `Neural Networks and Deep Learning. M. Nielsen (2015).`,
+        // `World Health Organization (2020)`, `European Central Bank (2020)`).
         let second_rest = skip_nobiliary_particles(after_first.trim_start());
         let (second_word, after_second) = take_name_word(second_rest);
         if !second_word.is_empty()
             && is_capitalized_name_word(second_word)
             && !is_non_surname_lead(second_word)
-            && let Some(coauthor_rest) = after_second
+            && (after_second
                 .strip_prefix(',')
-                .or_else(|| after_second.trim_start().strip_prefix("and "))
-                .or_else(|| after_second.trim_start().strip_prefix("& "))
-            && has_initial_before_title_or_year(coauthor_rest)
+                .is_some_and(has_initial_before_title_or_year)
+                || after_second
+                    .trim_start()
+                    .strip_prefix("and ")
+                    .or_else(|| after_second.trim_start().strip_prefix("& "))
+                    .is_some_and(coauthor_name_has_initial))
         {
             let folded = fold_ascii_letters(second_word);
             return (folded.len() >= 4).then_some(folded);
@@ -1387,8 +1464,9 @@ mod tests {
         }
         assert_eq!(unmarked_acronyms, vec!["mstl"]);
 
-        // Multi-line/dated intro before base-indent `.. [1]` enters marked mode, while an
-        // unmarked author line before indented `37. Springer.` stays unmarked.
+        // Multi-line/dated intro before `.. [1]` (including indented RST markers) enters marked
+        // mode, while unmarked bibliographies before trailing notes or flush-left numbers stay
+        // unmarked.
         let multiline_intro = split_reference_entries(&[
             "See Hyndman (2021) for an overview.",
             "The \"classic\" papers:",
@@ -1400,6 +1478,42 @@ mod tests {
                 .filter_map(parse_first_author_surname)
                 .collect::<Vec<_>>(),
             vec!["bandara"]
+        );
+
+        let indented_rst =
+            split_reference_entries(&["See Hyndman (2021).", "  .. [1] Cleveland, R. B. (1990)."]);
+        assert_eq!(
+            indented_rst
+                .iter()
+                .filter_map(parse_first_author_surname)
+                .collect::<Vec<_>>(),
+            vec!["cleveland"]
+        );
+
+        let trailing_note = split_reference_entries(&[
+            "Cleveland, R. B. (1990). \"STL: A Seasonal-Trend Decomposition.\"",
+            "Bandara, K. (2021). \"MSTL: A Seasonal Model.\"",
+            "",
+            "- Adapted from the R package.",
+        ]);
+        assert_eq!(
+            trailing_note
+                .iter()
+                .filter_map(parse_first_author_surname)
+                .collect::<Vec<_>>(),
+            vec!["cleveland", "bandara"]
+        );
+
+        let flush_left_num = split_reference_entries(&[
+            "Smith, J. (2020). \"A title.\" Journal, vol.",
+            "37. Springer.",
+        ]);
+        assert_eq!(
+            flush_left_num
+                .iter()
+                .filter_map(parse_first_author_surname)
+                .collect::<Vec<_>>(),
+            vec!["smith"]
         );
 
         let author_before_indented_num = split_reference_entries(&[
@@ -1414,6 +1528,77 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["smith", "cleveland"]
         );
+    }
+
+    #[test]
+    fn coauthor_boundary_and_title_rejection_cases() {
+        for valid in [
+            "John P. Smith and Jane Parker (1990)",
+            "J. Smith & Jane Parker (1990)",
+            "Smith and Jones. (2020). \"Title.\"",
+            "Smith and Jones. 2020. Title.",
+            "Smith and Jones \"Title\" (2020)",
+            "Smith and Jones [2020]",
+            "Smith and Jones (in press, 2020)",
+            "Smith and Jones and Brown (2020)",
+            "Smith & Jones: Title (2020)",
+        ] {
+            let entry = ReferenceEntry {
+                marked: false,
+                text: valid.to_string(),
+            };
+            assert_eq!(
+                parse_first_author_surname(&entry).as_deref(),
+                Some("smith"),
+                "expected `smith` for `{valid}`"
+            );
+        }
+
+        for rejected in [
+            "Neural Networks and Deep Learning. M. Nielsen (2015).",
+            "Time Series and Panel Data, M. H. Pesaran (2015).",
+            "Applied Regression and Multilevel Models. A. Gelman, J. Hill (2006).",
+            "Data and Methods for Regional Weather Forecasting (2020).",
+        ] {
+            let entry = ReferenceEntry {
+                marked: false,
+                text: rejected.to_string(),
+            };
+            assert_eq!(
+                parse_first_author_surname(&entry),
+                None,
+                "must reject title `{rejected}`"
+            );
+        }
+    }
+
+    #[test]
+    fn encoded_and_concatenated_references_docstrings_are_collected() {
+        let tmp = std::env::temp_dir().join(format!("xpx-ref-encoded-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create tmp");
+        fs::write(
+            tmp.join("concat.py"),
+            "\"Ref\" \"erences\\n----------\\nSmith, J. (2020). \\\"MSTL: A Model.\\\"\\n\"\n",
+        )
+        .expect("write concat.py");
+        fs::write(
+            tmp.join("escaped.py"),
+            "\"Ref\\x65rences\\n----------\\nParker, K. (2021).\\n\"\n",
+        )
+        .expect("write escaped.py");
+
+        let cfg = Config::parse_xpx_toml(
+            "[references]\ntitle-acronym-paths = [\".\"]\nsurname-reference-paths = [\".\"]\n",
+            &tmp,
+            None,
+        )
+        .expect("valid config");
+        let refs = cfg.collected_references();
+        assert!(refs.matches_name("smith_rate"));
+        assert!(refs.matches_name("mstl_model"));
+        assert!(refs.matches_name("parker_rate"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[cfg(unix)]
@@ -1448,6 +1633,21 @@ mod tests {
         let refs = cfg.collected_references();
         assert!(refs.matches_name("hyndman_rate"));
         assert!(!refs.matches_name("cleveland_rate"));
+
+        // Aliased roots (`real_lib` + symlink `lib`) keep each root's own exclusions regardless of
+        // whether `title-acronym-paths` or `surname-reference-paths` lists the symlink.
+        let alias_cfg = Config::parse_xpx_toml(
+            "extend-exclude = [\"lib/vendor\"]\n[references]\ntitle-acronym-paths = [\"../real_lib\"]\nsurname-reference-paths = [\"lib\"]\n",
+            &proj,
+            None,
+        )
+        .expect("valid alias config");
+        let alias_refs = alias_cfg.collected_references();
+        assert!(alias_refs.matches_name("hyndman_rate"));
+        assert!(
+            !alias_refs.matches_name("cleveland_rate"),
+            "surname exclusion on `lib/vendor` must not be bypassed by acronym root `../real_lib`"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

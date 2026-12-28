@@ -234,7 +234,8 @@ fn is_first_variable_declaration(
             BindingKind::Global(Some(_)) | BindingKind::Nonlocal(_, _) => return false,
             BindingKind::Global(None)
             | BindingKind::Deletion
-            | BindingKind::UnboundException(_) => {}
+            | BindingKind::UnboundException(_)
+            | BindingKind::Builtin => {}
             _ => {
                 // `Scope::get_all` iterates newest-to-oldest, so the last matching binding is earliest.
                 earliest = Some(binding.range());
@@ -403,12 +404,44 @@ fn check_literal_slice(refs: &CollectedReferences, expr: &Expr, findings: &mut V
     }
 }
 
+fn has_future_annotations(checker: &Checker<'_>) -> bool {
+    if checker
+        .path()
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pyi"))
+    {
+        return true;
+    }
+    let mut stmts = checker.module_body().iter();
+    if let Some(Stmt::Expr(expr_stmt)) = stmts.clone().next()
+        && expr_stmt.value.is_string_literal_expr()
+    {
+        stmts.next();
+    }
+    for stmt in stmts {
+        let Stmt::ImportFrom(import_from) = stmt else {
+            break;
+        };
+        if import_from.level != 0 || import_from.module.as_deref() != Some("__future__") {
+            break;
+        }
+        if import_from
+            .names
+            .iter()
+            .any(|alias| alias.name.as_str() == "annotations")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_typing_literal(checker: &Checker<'_>, expr: &Expr) -> bool {
+    const TYPING_ROOTS: &[&str] = &["typing", "typing_extensions", "_typeshed"];
     if checker.semantic().match_typing_expr(expr, "Literal") {
-        return checker.resolves_unambiguously_to_any_module(
-            expr,
-            &["typing", "typing_extensions", "_typeshed"],
-        );
+        return checker.resolves_unambiguously_to_any_module(expr, TYPING_ROOTS)
+            && (!has_future_annotations(checker)
+                || checker.symbol_resolves_unambiguously_to_any_module(expr, TYPING_ROOTS));
     }
     if checker
         .semantic()
