@@ -18,6 +18,7 @@ pub mod id_without_newtype;
 pub mod import_alias;
 pub mod import_side_effect;
 pub mod interpolated_key;
+pub mod json_without_type;
 
 use std::fmt::Write;
 
@@ -50,6 +51,7 @@ pub const RULES: &[&RuleMeta] = &[
     &import_alias::RULE,
     &import_side_effect::RULE,
     &interpolated_key::RULE,
+    &json_without_type::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -152,6 +154,11 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     match call.func.as_ref() {
+        Expr::Attribute(a) if matches!(a.attr.as_str(), "load" | "loads") => {
+            if checker.is_rule_enabled(&json_without_type::RULE) {
+                json_without_type::check(checker, call);
+            }
+        }
         Expr::Name(n) if n.id == "hasattr" && checker.is_rule_enabled(&hasattr_probe::RULE) => {
             hasattr_probe::check(checker, call);
         }
@@ -464,4 +471,21 @@ fn leaf_name(expr: &Expr) -> Option<&str> {
         Expr::Attribute(a) => Some(&a.attr),
         _ => None,
     }
+}
+
+// Some pure rules also cover isolated snippets with an unbound module
+// name. Keep the literal diagnostic in files with a wildcard import, but
+// require an unambiguous binding to recognize a differently named import.
+fn module_member(checker: &Checker<'_>, func: &Expr, module: &str, member: &str) -> bool {
+    let sem = checker.semantic();
+    let literal = matches!(func,Expr::Attribute(a) if a.attr.as_str()==member && matches!(a.value.as_ref(),Expr::Name(n) if n.id==module));
+    if literal
+        && let Expr::Attribute(a) = func
+        && let Expr::Name(n) = a.value.as_ref()
+        && sem.resolve_name(n).is_none()
+    {
+        return true;
+    }
+    sem.matches_qualified_name(func, &[module, member])
+        && (literal || checker.resolves_unambiguously_to_module(func, module))
 }

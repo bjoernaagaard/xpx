@@ -689,3 +689,14 @@ fn interpolated_key() {
         assert_eq!(marked(rule, src), [""; 0]);
     }
 }
+
+#[test]
+fn json_without_type() {
+    let rule = "json-without-type";
+    let before = "import json\n\n\ndef quote(body: bytes) -> dict:\n    return json.loads(body)";
+    let after = "import json\nfrom typing import NamedTuple\n\n\nclass Quote(NamedTuple):\n    price: float\n\n\ndef quote(body: bytes) -> Quote:\n    return Quote(**json.loads(body))";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    let src = "import json as j\nclass Shape(typing.TypedDict): pass\ndef f(x)->Shape: return j.load(x)\ndef g(x)->Shape: return j.loads(x)['a'][0]\ndef h(x): return j.load(x)[0][0][0]\ndef k(j): return j.loads(1)";
+    assert_eq!(marked(rule, src), ["j.loads(x)"]);
+}
