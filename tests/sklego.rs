@@ -224,3 +224,16 @@ EstimatorTransformer(model, other="predict_proba")
     assert_eq!(marked(rule, source).len(), 2);
     assert_eq!(fixed(rule, source), source);
 }
+
+#[test]
+fn group_time_series_split_folds() {
+    let rule = "group-time-series-split-folds";
+    let source = "from sklego.model_selection import GroupTimeSeriesSplit as Split\nfolds = Split(n_splits=6)\nSplit(10)\nSplit(5)\nSplit(n_splits=compute(6))\nSplit(0x10)";
+    assert_eq!(marked(rule, source), ["6", "10"]);
+    assert_eq!(
+        fixed(rule, source),
+        source
+            .replace("n_splits=6", "n_splits=5")
+            .replace("Split(10)", "Split(5)")
+    );
+}

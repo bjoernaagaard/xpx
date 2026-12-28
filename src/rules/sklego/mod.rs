@@ -7,6 +7,7 @@ pub mod decay_without_sample_weight;
 pub mod deprecated_in_sklego;
 pub mod dict_mapper_not_int;
 pub mod estimator_transformer_proba;
+pub mod group_time_series_split_folds;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::{Arguments, token::TokenKind};
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
@@ -26,6 +27,7 @@ pub const RULES: &[&RuleMeta] = &[
     &deprecated_in_sklego::RULE,
     &dict_mapper_not_int::RULE,
     &estimator_transformer_proba::RULE,
+    &group_time_series_split_folds::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -89,6 +91,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
         "EstimatorTransformer" if checker.is_rule_enabled(&estimator_transformer_proba::RULE) => {
             estimator_transformer_proba::check(checker, call);
+        }
+        "GroupTimeSeriesSplit" if checker.is_rule_enabled(&group_time_series_split_folds::RULE) => {
+            group_time_series_split_folds::check(checker, call);
         }
         _ => {}
     }
@@ -156,4 +161,11 @@ fn needs_import(checker: &Checker<'_>, module: &str, name: &str) -> Option<bool>
         && path.iter().copied().eq(module.split('.'))
         && semantic.scopes[binding.scope].get_all(name).count() == 1)
         .then_some(false)
+}
+
+fn positive_decimal(checker: &Checker<'_>, expr: &Expr) -> bool {
+    expr.as_number_literal_expr()
+        .is_some_and(|n| matches!(n.value, ruff_python_ast::Number::Int(_)))
+        && !checker.slice(expr).starts_with('0')
+        && checker.slice(expr).bytes().all(|b| b.is_ascii_digit())
 }

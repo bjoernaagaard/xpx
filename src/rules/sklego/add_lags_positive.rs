@@ -1,3 +1,4 @@
+use super::positive_decimal;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, Number};
 use ruff_text_size::Ranged;
@@ -33,7 +34,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     };
     let mut edits = values
         .iter()
-        .filter(|v| positive(checker, v))
+        .filter(|v| positive_decimal(checker, v))
         .map(|v| Edit::insertion("-".into(), v.start()));
     let Some(first) = edits.next() else { return };
     if values.iter().all(integer) {
@@ -53,12 +54,6 @@ fn integer(expr: &Expr) -> bool {
         .is_some_and(|n| matches!(n.value, Number::Int(_)))
 }
 
-fn positive(checker: &Checker<'_>, expr: &Expr) -> bool {
-    integer(expr)
-        && !checker.slice(expr).starts_with('0')
-        && checker.slice(expr).bytes().all(|b| b.is_ascii_digit())
-}
-
 fn positive_range(checker: &Checker<'_>, call: &ExprCall) -> bool {
     let semantic = checker.semantic();
     let range = if semantic.match_builtin_expr(&call.func, "list")
@@ -74,11 +69,13 @@ fn positive_range(checker: &Checker<'_>, call: &ExprCall) -> bool {
     if !semantic.match_builtin_expr(&range.func, "range") {
         return false;
     }
-    let above_one = |v: &Expr| positive(checker, v) && checker.slice(v) != "1";
+    let above_one = |v: &Expr| positive_decimal(checker, v) && checker.slice(v) != "1";
     match range.arguments.args.as_ref() {
         [stop] => above_one(stop),
-        [start, stop] => positive(checker, start) || above_one(stop),
-        [start, stop, step] => positive(checker, start) || (above_one(stop) && integer(step)),
+        [start, stop] => positive_decimal(checker, start) || above_one(stop),
+        [start, stop, step] => {
+            positive_decimal(checker, start) || (above_one(stop) && integer(step))
+        }
         _ => false,
     }
 }
