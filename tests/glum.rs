@@ -99,3 +99,29 @@ ok = GeneralizedLinearRegressor(family="poisson", solver="auto")
     assert!(fixed.contains(r#"c = glum.GeneralizedLinearRegressor(solver="auto")"#));
     assert!(check("removed-newton-cg-solver", &fixed).is_empty());
 }
+
+#[test]
+fn scale_predictors_without_intercept_rewrites_fit_intercept_to_true() {
+    let source = r"from glum import GeneralizedLinearRegressor, GeneralizedLinearRegressorCV
+
+a = GeneralizedLinearRegressor(scale_predictors=True, fit_intercept=False)
+b = GeneralizedLinearRegressorCV(fit_intercept=False, scale_predictors=True)
+ok1 = GeneralizedLinearRegressor(scale_predictors=True, fit_intercept=True)
+ok2 = GeneralizedLinearRegressor(scale_predictors=False, fit_intercept=False)
+ok3 = GeneralizedLinearRegressor(scale_predictors=True)
+";
+    let diags = check("scale-predictors-without-intercept", source);
+    assert_eq!(diags.len(), 2);
+
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 2);
+    assert!(
+        fixed.contains("a = GeneralizedLinearRegressor(scale_predictors=True, fit_intercept=True)")
+    );
+    assert!(
+        fixed.contains(
+            "b = GeneralizedLinearRegressorCV(fit_intercept=True, scale_predictors=True)"
+        )
+    );
+    assert!(check("scale-predictors-without-intercept", &fixed).is_empty());
+}
