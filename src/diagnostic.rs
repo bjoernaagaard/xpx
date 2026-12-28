@@ -1,7 +1,8 @@
-use std::collections::HashMap;
-use std::fmt::Write as _;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::{self, Write as _};
 use std::hash::BuildHasher;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use annotate_snippets::{AnnotationKind, Level, Renderer, Snippet, renderer::DecorStyle};
 use ruff_diagnostics::{Applicability, Edit, Fix, IsolationLevel};
@@ -13,7 +14,7 @@ use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 
-use crate::registry::{RuleMeta, Severity};
+use crate::registry::{Pack, RuleMeta, Severity};
 use crate::{CheckSummary, FileIoError, FixWarning, SyntaxDiagnostic};
 
 #[derive(Debug, Clone)]
@@ -33,6 +34,92 @@ pub enum OutputFormat {
     #[value(alias = "compact")]
     Concise,
     Json,
+    Github,
+}
+
+impl OutputFormat {
+    /// Returns `true` for machine-readable / structured formats that include all errors and
+    /// warnings directly on stdout rather than printing human chatter to stderr.
+    #[inline]
+    #[must_use]
+    pub const fn is_structured(self) -> bool {
+        matches!(self, Self::Json | Self::Github)
+    }
+
+    /// Returns `true` when rendering diagnostics benefits from captured source buffers
+    /// (for code snippets or end-position `LineIndex` lookups).
+    #[inline]
+    #[must_use]
+    pub const fn needs_sources(self) -> bool {
+        matches!(self, Self::Pretty | Self::Github)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RuleStatistic {
+    pub rule: &'static str,
+    pub pack: Pack,
+    pub count: usize,
+    pub fixable: usize,
+    pub summary: &'static str,
+}
+
+#[must_use]
+pub fn compute_statistics(diagnostics: &[Diagnostic]) -> Vec<RuleStatistic> {
+    let mut counts: BTreeMap<&'static str, RuleStatistic> = BTreeMap::new();
+    for diag in diagnostics {
+        let entry = counts.entry(diag.rule.id).or_insert_with(|| RuleStatistic {
+            rule: diag.rule.id,
+            pack: diag.rule.pack,
+            count: 0,
+            fixable: 0,
+            summary: diag.rule.summary,
+        });
+        entry.count += 1;
+        if diag.fix.is_some() {
+            entry.fixable += 1;
+        }
+    }
+    let mut stats: Vec<RuleStatistic> = counts.into_values().collect();
+    stats.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.rule.cmp(b.rule)));
+    stats
+}
+
+#[must_use]
+pub fn format_statistics(summary: &CheckSummary, format: OutputFormat) -> String {
+    let stats = compute_statistics(&summary.diagnostics);
+    match format {
+        OutputFormat::Json => format_statistics_json(&stats),
+        OutputFormat::Pretty | OutputFormat::Concise | OutputFormat::Github => {
+            format_statistics_text(&stats)
+        }
+    }
+}
+
+fn format_statistics_json(stats: &[RuleStatistic]) -> String {
+    let mut json = serde_json::to_string_pretty(stats).unwrap_or_else(|_| "[]".to_string());
+    json.push('\n');
+    json
+}
+
+fn format_statistics_text(stats: &[RuleStatistic]) -> String {
+    let Some(first) = stats.first() else {
+        return String::new();
+    };
+    let count_width = first.count.to_string().len();
+    let rule_width = stats.iter().map(|s| s.rule.len()).max().unwrap_or(1);
+    let max_fixable = stats.iter().map(|s| s.fixable).max().unwrap_or(0);
+    let fixable_width = max_fixable.to_string().len();
+
+    let mut out = String::new();
+    for stat in stats {
+        let _ = writeln!(
+            out,
+            "{:>count_width$}  {:<rule_width$}  {:>fixable_width$} fixable  {}",
+            stat.count, stat.rule, stat.fixable, stat.summary,
+        );
+    }
+    out
 }
 
 #[derive(Debug, Serialize)]
@@ -66,7 +153,201 @@ pub fn format_diagnostics(summary: &CheckSummary, format: OutputFormat, styled: 
             &summary.io_errors,
             &summary.fix_warnings,
         ),
+        OutputFormat::Github => format_github(summary),
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum GithubEscapeMode {
+    Data,
+    Property,
+}
+
+struct GithubEscaper<'a> {
+    out: &'a mut String,
+    mode: GithubEscapeMode,
+}
+
+impl<'a> GithubEscaper<'a> {
+    fn data(out: &'a mut String) -> Self {
+        Self {
+            out,
+            mode: GithubEscapeMode::Data,
+        }
+    }
+
+    fn property(out: &'a mut String) -> Self {
+        Self {
+            out,
+            mode: GithubEscapeMode::Property,
+        }
+    }
+}
+
+impl fmt::Write for GithubEscaper<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for ch in s.chars() {
+            match ch {
+                '%' => self.out.push_str("%25"),
+                '\r' => self.out.push_str("%0D"),
+                '\n' => self.out.push_str("%0A"),
+                ':' if matches!(self.mode, GithubEscapeMode::Property) => {
+                    self.out.push_str("%3A");
+                }
+                ',' if matches!(self.mode, GithubEscapeMode::Property) => {
+                    self.out.push_str("%2C");
+                }
+                _ => self.out.push(ch),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn github_file_property(path: &Path) -> Cow<'_, Path> {
+    if path.as_os_str() == "-" || path.is_absolute() {
+        return Cow::Borrowed(path);
+    }
+    match std::path::absolute(path) {
+        Ok(abs) => Cow::Owned(abs),
+        Err(_) => Cow::Borrowed(path),
+    }
+}
+
+fn format_github(summary: &CheckSummary) -> String {
+    let mut out = String::new();
+    let mut line_indices: FxHashMap<&PathBuf, LineIndex> = FxHashMap::default();
+
+    for err in &summary.io_errors {
+        let prop_path = github_file_property(&err.path);
+        out.push_str("::error file=");
+        let _ = write!(GithubEscaper::property(&mut out), "{}", prop_path.display());
+        out.push_str(",title=xpx (io-error)::");
+        let _ = write!(
+            GithubEscaper::data(&mut out),
+            "{}: io error: {}",
+            err.path.display(),
+            err.message
+        );
+        out.push('\n');
+    }
+
+    for err in &summary.syntax_errors {
+        let prop_path = github_file_property(&err.path);
+        let line = err.location.line.get();
+        let col = err.location.column.get();
+        out.push_str("::error file=");
+        let _ = write!(GithubEscaper::property(&mut out), "{}", prop_path.display());
+        let _ = write!(out, ",line={line},col={col},title=xpx (syntax-error)::");
+        let _ = write!(
+            GithubEscaper::data(&mut out),
+            "{}:{line}:{col}: syntax error: {}",
+            err.path.display(),
+            err.message
+        );
+        out.push('\n');
+    }
+
+    for warning in &summary.fix_warnings {
+        let prop_path = github_file_property(&warning.path);
+        out.push_str("::warning file=");
+        let _ = write!(GithubEscaper::property(&mut out), "{}", prop_path.display());
+        if let Some(line) = warning.line {
+            let _ = write!(out, ",line={line}");
+        }
+        out.push_str(",title=xpx (");
+        let _ = write!(
+            GithubEscaper::property(&mut out),
+            "{}",
+            warning.rule.unwrap_or("fix-warning")
+        );
+        out.push_str(")::");
+        let _ = write!(GithubEscaper::data(&mut out), "{warning}");
+        out.push('\n');
+    }
+
+    for diag in &summary.diagnostics {
+        write_github_diagnostic(&mut out, diag, &summary.sources, &mut line_indices);
+    }
+
+    out
+}
+
+fn resolve_github_span<'a, S: BuildHasher>(
+    diag: &'a Diagnostic,
+    sources: &HashMap<PathBuf, String, S>,
+    line_indices: &mut FxHashMap<&'a PathBuf, LineIndex>,
+) -> Option<(LineColumn, LineColumn)> {
+    let source = sources.get(&diag.path)?;
+    let start = diag.range.start().to_usize();
+    let end = diag.range.end().to_usize();
+    if start > end
+        || end > source.len()
+        || !source.is_char_boundary(start)
+        || !source.is_char_boundary(end)
+    {
+        return None;
+    }
+    let index = line_indices
+        .entry(&diag.path)
+        .or_insert_with(|| LineIndex::from_source_text(source));
+    Some((
+        index.line_column(diag.range.start(), source),
+        index.line_column(diag.range.end(), source),
+    ))
+}
+
+fn write_github_diagnostic<'a, S: BuildHasher>(
+    out: &mut String,
+    diag: &'a Diagnostic,
+    sources: &HashMap<PathBuf, String, S>,
+    line_indices: &mut FxHashMap<&'a PathBuf, LineIndex>,
+) {
+    let level = match diag.severity {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+        Severity::Info | Severity::Hint => "notice",
+    };
+    let prop_path = github_file_property(&diag.path);
+    let _ = write!(out, "::{level} file=");
+    let _ = write!(GithubEscaper::property(out), "{}", prop_path.display());
+
+    let (start_loc, end_loc) = match resolve_github_span(diag, sources, line_indices) {
+        Some((start, end)) => (start, Some(end)),
+        None => (diag.location, None),
+    };
+    let start_line = start_loc.line.get();
+    let start_col = start_loc.column.get();
+
+    // GitHub Actions forbids `col` / `endColumn` on multi-line annotations (`line != endLine`).
+    match end_loc {
+        Some(end) if end.line == start_loc.line => {
+            let _ = write!(
+                out,
+                ",line={start_line},col={start_col},endLine={},endColumn={}",
+                end.line.get(),
+                end.column.get()
+            );
+        }
+        Some(end) => {
+            let _ = write!(out, ",line={start_line},endLine={}", end.line.get());
+        }
+        None => {
+            let _ = write!(out, ",line={start_line},col={start_col}");
+        }
+    }
+
+    out.push_str(",title=xpx (");
+    let _ = write!(GithubEscaper::property(out), "{}", diag.rule.id);
+    out.push_str(")::");
+    let _ = write!(
+        GithubEscaper::data(out),
+        "{}:{start_line}:{start_col}: [{}] {}",
+        diag.path.display(),
+        diag.rule.id,
+        diag.message
+    );
+    out.push('\n');
 }
 
 fn format_concise(diagnostics: &[Diagnostic]) -> String {
@@ -832,5 +1113,159 @@ mod tests {
         assert_eq!(items[0]["path"], "broken.py");
         assert_eq!(items[0]["line"], 4);
         assert_eq!(items[0]["fixable"], false);
+    }
+
+    #[test]
+    fn github_format_escapes_properties_messages_unicode_and_multiline_spans() {
+        use crate::rules::pandas::apply_pd_series::RULE as PANDAS_RULE;
+        use crate::rules::pymc::removed_sd_parameter::RULE as PYMC_RULE;
+        use crate::rules::python::import_alias::RULE as PYTHON_RULE;
+
+        let clean = CheckSummary::default();
+        assert_eq!(format_diagnostics(&clean, OutputFormat::Github, false), "");
+
+        let special_path = PathBuf::from("/proj/dir,1:2/café%0A.py");
+        let source = "x = \"café\" + foo(a)\nbar(\n    1,\n    2,\n)\n";
+        let foo_start = source.find("foo(a)").expect("foo");
+        let foo_end = foo_start + "foo(a)".len();
+        let bar_start = source.find("bar(").expect("bar");
+        let bar_end = source.rfind(")\n").expect("rparen") + 1;
+        let idx = LineIndex::from_source_text(source);
+
+        let mut summary = CheckSummary::default();
+        summary
+            .sources
+            .insert(special_path.clone(), source.to_string());
+        summary.io_errors.push(FileIoError {
+            path: PathBuf::from("/proj/a,b:c%d.py"),
+            message: "bad\r\nread 100%".to_string(),
+        });
+        summary.syntax_errors.push(SyntaxDiagnostic {
+            path: PathBuf::from("-"),
+            location: LineColumn {
+                line: OneIndexed::from_zero_indexed(1),
+                column: OneIndexed::from_zero_indexed(3),
+            },
+            message: "unexpected\ntoken".to_string(),
+        });
+        summary.fix_warnings.push(FixWarning {
+            path: PathBuf::from("/proj/warn.py"),
+            rule: Some(RULE.id),
+            line: Some(5),
+            message: "skipped 50%".to_string(),
+        });
+        // Single-line Unicode span (`x = "café" + ` is 13 Unicode chars, so `foo(a)` is cols 14..20).
+        summary.diagnostics.push(Diagnostic {
+            rule: &PYMC_RULE,
+            severity: Severity::Error,
+            path: special_path.clone(),
+            range: TextRange::new(
+                TextSize::try_from(foo_start).expect("u32"),
+                TextSize::try_from(foo_end).expect("u32"),
+            ),
+            location: idx.line_column(TextSize::try_from(foo_start).expect("u32"), source),
+            message: "100% bad\r\nline2".to_string(),
+            fix: None,
+        });
+        // Multi-line span (lines 2..5) must omit `col` and `endColumn` per GitHub Actions spec.
+        summary.diagnostics.push(Diagnostic {
+            rule: &PANDAS_RULE,
+            severity: Severity::Warning,
+            path: special_path,
+            range: TextRange::new(
+                TextSize::try_from(bar_start).expect("u32"),
+                TextSize::try_from(bar_end).expect("u32"),
+            ),
+            location: idx.line_column(TextSize::try_from(bar_start).expect("u32"), source),
+            message: "multiline span".to_string(),
+            fix: None,
+        });
+        // Relative path without captured source resolves `file=` to absolute path while keeping
+        // the short path in the message body and mapping Info to `notice`.
+        summary.diagnostics.push(Diagnostic {
+            rule: &PYTHON_RULE,
+            severity: Severity::Info,
+            path: PathBuf::from("./no_source.py"),
+            range: TextRange::new(TextSize::from(0), TextSize::from(5)),
+            location: LineColumn {
+                line: OneIndexed::MIN,
+                column: OneIndexed::from_zero_indexed(2),
+            },
+            message: "info notice".to_string(),
+            fix: None,
+        });
+
+        let expected_abs_rel = std::path::absolute("./no_source.py").expect("absolute path");
+        let rendered = format_diagnostics(&summary, OutputFormat::Github, false);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 6, "{rendered}");
+        assert_eq!(
+            lines[0],
+            "::error file=/proj/a%2Cb%3Ac%25d.py,title=xpx (io-error)::/proj/a,b:c%25d.py: io error: bad%0D%0Aread 100%25"
+        );
+        assert_eq!(
+            lines[1],
+            "::error file=-,line=2,col=4,title=xpx (syntax-error)::-:2:4: syntax error: unexpected%0Atoken"
+        );
+        assert_eq!(
+            lines[2],
+            "::warning file=/proj/warn.py,line=5,title=xpx (arch/reindex-is-default)::/proj/warn.py:5: [arch/reindex-is-default] skipped 50%25"
+        );
+        assert_eq!(
+            lines[3],
+            "::error file=/proj/dir%2C1%3A2/café%250A.py,line=1,col=14,endLine=1,endColumn=20,title=xpx (pymc/removed-sd-parameter)::/proj/dir,1:2/café%250A.py:1:14: [pymc/removed-sd-parameter] 100%25 bad%0D%0Aline2"
+        );
+        assert_eq!(
+            lines[4],
+            "::warning file=/proj/dir%2C1%3A2/café%250A.py,line=2,endLine=5,title=xpx (pandas/apply-pd-series)::/proj/dir,1:2/café%250A.py:2:1: [pandas/apply-pd-series] multiline span"
+        );
+        assert_eq!(
+            lines[5],
+            format!(
+                "::notice file={},line=1,col=3,title=xpx (python/import-alias)::./no_source.py:1:3: [python/import-alias] info notice",
+                expected_abs_rel.display()
+            )
+        );
+    }
+
+    #[test]
+    fn statistics_track_mixed_fixability_and_handle_empty_summary() {
+        use crate::rules::pandas::apply_pd_series::RULE as PANDAS_RULE;
+
+        let empty = CheckSummary::default();
+        assert_eq!(format_statistics(&empty, OutputFormat::Pretty), "");
+        assert_eq!(format_statistics(&empty, OutputFormat::Json).trim(), "[]");
+
+        let make = |rule: &'static RuleMeta, fixable: bool| Diagnostic {
+            rule,
+            severity: rule.severity,
+            path: PathBuf::from("a.py"),
+            range: TextRange::new(TextSize::from(0), TextSize::from(1)),
+            location: LineColumn {
+                line: OneIndexed::MIN,
+                column: OneIndexed::MIN,
+            },
+            message: String::new(),
+            fix: fixable
+                .then(|| Fix::safe_edit(Edit::insertion("x".to_string(), TextSize::from(0)))),
+        };
+
+        let summary = CheckSummary {
+            diagnostics: vec![
+                make(&PANDAS_RULE, true),
+                make(&PANDAS_RULE, false),
+                make(&RULE, false),
+            ],
+            ..CheckSummary::default()
+        };
+
+        let stats = compute_statistics(&summary.diagnostics);
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats[0].rule, "pandas/apply-pd-series");
+        assert_eq!(stats[0].count, 2);
+        assert_eq!(stats[0].fixable, 1);
+        assert_eq!(stats[1].rule, "arch/reindex-is-default");
+        assert_eq!(stats[1].count, 1);
+        assert_eq!(stats[1].fixable, 0);
     }
 }
