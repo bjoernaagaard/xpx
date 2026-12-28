@@ -24,6 +24,7 @@ pub mod module_private_name;
 pub mod monotone_product_filter;
 pub mod multi_line_call_argument;
 pub mod optional_numpy_scalar;
+pub mod orjson_loads_decoded;
 
 use std::fmt::Write;
 
@@ -62,8 +63,13 @@ pub const RULES: &[&RuleMeta] = &[
     &monotone_product_filter::RULE,
     &multi_line_call_argument::RULE,
     &optional_numpy_scalar::RULE,
+    &orjson_loads_decoded::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
+    (
+        "python/orjson-loads-decoded",
+        "The wildcard import in style.py prevents proving that orjson is unambiguous. Tests in tests/python.rs cover explicit imports.",
+    ),
     (
         "python/module-private-name",
         "Both golden files contain wildcard imports. Renaming a binding could capture a wildcard export. Explicit binding rewrites are tested in tests/python.rs.",
@@ -192,6 +198,9 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     match call.func.as_ref() {
         Expr::Attribute(a) if matches!(a.attr.as_str(), "load" | "loads") => {
+            if a.attr.as_str() == "loads" && checker.is_rule_enabled(&orjson_loads_decoded::RULE) {
+                orjson_loads_decoded::check(checker, call);
+            }
             if checker.is_rule_enabled(&json_without_type::RULE) {
                 json_without_type::check(checker, call);
             }

@@ -861,3 +861,30 @@ fn optional_numpy_scalar() {
         [""; 0]
     );
 }
+
+#[test]
+fn orjson_loads_decoded() {
+    let rule = "orjson-loads-decoded";
+    let before = "import orjson\n\n\ndef read_quote(body: bytes) -> dict[str, object]:\n    return orjson.loads(body.decode(\"utf-8\"))";
+    let after = "import orjson\n\n\ndef read_quote(body: bytes) -> dict[str, object]:\n    return orjson.loads(body)";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    assert_eq!(fixed(rule, before), after);
+    for encoding in ["", "'utf8'", "encoding='UTF_8'", "'Utf-8'"] {
+        let src = format!("import orjson as oj\noj.loads(data.decode({encoding}))");
+        assert_eq!(fixed(rule, &src), "import orjson as oj\noj.loads(data)");
+    }
+    for encoding in [
+        "'latin1'",
+        "errors='replace'",
+        "'utf8','ignore'",
+        "'utf8', errors='strict'",
+    ] {
+        let src = format!("import orjson\norjson.loads(data.decode({encoding}))");
+        assert_eq!(marked(rule, &src), [""; 0]);
+    }
+    assert_eq!(
+        marked(rule, "def f(orjson): return orjson.loads(raw.decode())"),
+        [""; 0]
+    );
+}
