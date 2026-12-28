@@ -405,3 +405,22 @@ import sklearn
         "{output}"
     );
 }
+
+#[test]
+fn fit_params_preserves_possible_conflicts() {
+    let source = r#"from sklearn import model_selection as ms
+scores = ms.cross_val_score(model, X, y, fit_params={"sample_weight": w})
+ms.cross_validate(m, X, y, fit_params=w, params=p)
+ms.validation_curve(m, X, y, fit_params=w, **opts)
+ms.permutation_test_score(m, X, y, fit_params=w)
+ms.HalvingRandomSearchCV(m, grid, fit_params=None)
+def run(ms):
+    ms.cross_validate(m, fit_params=w)
+"#;
+    assert_eq!(marked("fit-params-keyword", source).len(), 5);
+    let output = fixed("fit-params-keyword", source);
+    assert!(output.contains(r#"y, params={"sample_weight": w}"#));
+    assert!(output.contains("y, params=w)"));
+    assert!(output.contains("HalvingRandomSearchCV(m, grid)"));
+    assert_eq!(output.matches("fit_params=").count(), 3);
+}

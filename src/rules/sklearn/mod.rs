@@ -7,6 +7,7 @@ mod deprecated_in_sklearn;
 mod deprecated_metric_api;
 mod fit_before_split;
 mod fit_on_test;
+mod fit_params_keyword;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 
@@ -23,6 +24,7 @@ pub const RULES: &[&RuleMeta] = &[
     &deprecated_metric_api::RULE,
     &fit_before_split::RULE,
     &fit_on_test::RULE,
+    &fit_params_keyword::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -55,6 +57,10 @@ pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&fit_params_keyword::RULE) {
+        fit_params_keyword::check(checker, call);
+    }
+
     if checker.is_rule_enabled(&fit_on_test::RULE)
         && let Expr::Attribute(method) = &*call.func
         && matches!(
