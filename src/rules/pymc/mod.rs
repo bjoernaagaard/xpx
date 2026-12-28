@@ -1,11 +1,15 @@
 pub mod deprecated_nuts_sampler_kwargs;
+pub mod deprecated_return_inferencedata_false;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const RULES: &[&RuleMeta] = &[&deprecated_nuts_sampler_kwargs::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &deprecated_nuts_sampler_kwargs::RULE,
+    &deprecated_return_inferencedata_false::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
     "pymc/deprecated-nuts-sampler-kwargs",
@@ -23,21 +27,33 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if pymc_root_member(checker, &call.func) == Some("sample") {
-        deprecated_nuts_sampler_kwargs::check(checker, call);
+    if let Some(member) = pymc_member(checker, &call.func) {
+        match member {
+            "sample" => {
+                deprecated_nuts_sampler_kwargs::check(checker, call);
+                deprecated_return_inferencedata_false::check(checker, call);
+            }
+            "sample_prior_predictive"
+            | "sample_posterior_predictive"
+            | "sample_smc"
+            | "find_MAP" => {
+                deprecated_return_inferencedata_false::check(checker, call);
+            }
+            _ => {}
+        }
     }
 }
 
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
-pub(crate) fn pymc_root_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
+pub(crate) fn pymc_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
     if !checker.resolves_unambiguously_to_module(expr, "pymc") {
         return None;
     }
     let qname = checker.semantic().resolve_qualified_name(expr)?;
-    match qname.segments() {
-        ["pymc", member] => Some(*member),
-        _ => None,
-    }
+    let segments = qname.segments();
+    (segments.first() == Some(&"pymc"))
+        .then(|| segments.last().copied())
+        .flatten()
 }
