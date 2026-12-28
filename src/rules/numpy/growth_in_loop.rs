@@ -1,12 +1,10 @@
 use super::{numpy_attr, one_arg, same, suite, unsafe_replacement};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use ruff_python_ast::{
-    Expr, ExprCall, Stmt, StmtAssign,
-    helpers::{any_over_body, any_over_expr},
-};
-use ruff_text_size::Ranged;
-use ruff_text_size::TextRange;
+use ruff_python_ast::helpers::any_over_expr;
+use ruff_python_ast::visitor::{self, Visitor};
+use ruff_python_ast::{Expr, ExprCall, Stmt, StmtAssign};
+use ruff_text_size::{Ranged, TextRange};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "numpy/growth-in-loop",
@@ -18,18 +16,68 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 pub fn check<'a>(checker: &mut Checker<'a>, assign: &'a StmtAssign) {
-    let [out] = assign.targets.as_slice() else {
+    let Some((out, call, name)) = growth_call(checker, assign) else {
         return;
     };
-    if !matches!(out, Expr::Name(_) | Expr::Attribute(_) | Expr::Subscript(_)) {
+    if has_sibling_assignment(checker, assign, out) {
         return;
     }
+    let mut stmts = checker.semantic().current_statements();
+    let Some(stmt) = stmts.find(|s| matches!(s, Stmt::For(_) | Stmt::While(_))) else {
+        return;
+    };
+    let body = match stmt {
+        Stmt::For(f) if !any_over_expr(&f.target, |e| same(e, out)) => &f.body,
+        Stmt::While(w) => &w.body,
+        _ => return,
+    };
+    if has_disqualifying_use(checker, body, out) {
+        return;
+    }
+    let fix = collapse(checker, stmt, stmts.next(), out, call);
+    drop(stmts);
+    checker.report_full(
+        &RULE,
+        RULE.severity,
+        assign.range(),
+        format!("Each {name} copies the accumulated array. Collect the pieces and concatenate once after the loop."),
+        fix,
+    );
+}
+
+fn has_sibling_assignment(checker: &Checker<'_>, assign: &StmtAssign, out: &Expr) -> bool {
+    let semantic = checker.semantic();
+    suite(
+        checker,
+        semantic.current_statement(),
+        semantic.current_statement_parent(),
+    )
+    .is_some_and(|block| {
+        block.iter().any(|stmt| {
+            matches!(
+                stmt,
+                Stmt::Assign(other)
+                    if other.range() != assign.range()
+                        && other.targets.iter().any(|t| same(t, out))
+            )
+        })
+    })
+}
+
+fn growth_call<'a>(
+    checker: &Checker<'a>,
+    assign: &'a StmtAssign,
+) -> Option<(&'a Expr, &'a ExprCall, &'a str)> {
+    let [out] = assign.targets.as_slice() else {
+        return None;
+    };
+    if !matches!(out, Expr::Name(_) | Expr::Attribute(_) | Expr::Subscript(_)) {
+        return None;
+    }
     let Expr::Call(call) = &*assign.value else {
-        return;
+        return None;
     };
-    let Some(attr) = numpy_attr(checker, &call.func) else {
-        return;
-    };
+    let attr = numpy_attr(checker, &call.func)?;
     let name = attr.attr.as_str();
     if !matches!(
         name,
@@ -42,11 +90,9 @@ pub fn check<'a>(checker: &mut Checker<'a>, assign: &'a StmtAssign) {
             | "dstack"
             | "stack"
     ) {
-        return;
+        return None;
     }
-    let Some(first) = call.arguments.find_positional(0) else {
-        return;
-    };
+    let first = call.arguments.find_positional(0)?;
     let grows = match first {
         Expr::Tuple(t) => t.elts.iter().any(|e| same(e, out)),
         Expr::List(l) => l.elts.iter().any(|e| same(e, out)),
@@ -58,31 +104,51 @@ pub fn check<'a>(checker: &mut Checker<'a>, assign: &'a StmtAssign) {
             |e| matches!(e, Expr::Subscript(s) if same(&s.value, out)),
         )
     {
-        return;
+        return None;
     }
-    let mut stmts = checker.semantic().current_statements();
-    let Some(stmt) = stmts.find(|s| matches!(s, Stmt::For(_) | Stmt::While(_))) else {
-        return;
-    };
-    let body = match stmt {
-        Stmt::For(f) if !any_over_expr(&f.target, |e| same(e, out)) => &f.body,
-        Stmt::While(w) => &w.body,
-        _ => return,
-    };
-    if any_over_body(body, |e| {
-        !assign.range().contains_range(e.range()) && same(e, out)
-    }) {
-        return;
+    Some((out, call, name))
+}
+
+fn has_disqualifying_use<'a>(checker: &Checker<'a>, body: &'a [Stmt], out: &'a Expr) -> bool {
+    struct DisqualifyingUse<'a, 'b> {
+        checker: &'b Checker<'a>,
+        out: &'a Expr,
+        found: bool,
     }
-    let fix = collapse(checker, stmt, stmts.next(), out, call);
-    drop(stmts);
-    checker.report_full(
-        &RULE,
-        RULE.severity,
-        assign.range(),
-        format!("Each {name} copies the accumulated array. Collect the pieces and concatenate once after the loop."),
-        fix,
-    );
+
+    impl<'a> Visitor<'a> for DisqualifyingUse<'a, '_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if self.found {
+                return;
+            }
+            if let Stmt::Assign(other) = stmt
+                && growth_call(self.checker, other)
+                    .is_some_and(|(other_out, _, _)| same(other_out, self.out))
+            {
+                return;
+            }
+            visitor::walk_stmt(self, stmt);
+        }
+
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found {
+                return;
+            }
+            if same(expr, self.out) {
+                self.found = true;
+                return;
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+
+    let mut finder = DisqualifyingUse {
+        checker,
+        out,
+        found: false,
+    };
+    finder.visit_body(body);
+    finder.found
 }
 
 fn collapse<'a>(

@@ -165,21 +165,24 @@ fn member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
     }
 }
 
+fn is_fluent_update_method(name: &str) -> bool {
+    matches!(
+        name,
+        "fit"
+            | "conformalize"
+            | "fit_conformalize"
+            | "partial_fit"
+            | "update"
+            | "adapt_conformal_inference"
+    )
+}
+
 fn constructor(mut expr: &Expr) -> Option<&ExprCall> {
     loop {
         let call = expr.as_call_expr()?;
         if let Expr::Attribute(attr) = &*call.func
             && attr.value.is_call_expr()
-            && matches!(
-                attr.attr.as_str(),
-                "fit"
-                    | "conformalize"
-                    | "fit_conformalize"
-                    | "partial_fit"
-                    | "update"
-                    | "adapt_conformal_inference"
-                    | "set_params"
-            )
+            && (is_fluent_update_method(attr.attr.as_str()) || attr.attr.as_str() == "set_params")
         {
             expr = &attr.value;
         } else {
@@ -194,30 +197,6 @@ fn keyword<'a>(call: &'a ExprCall, name: &str) -> Option<&'a Expr> {
 
 fn has_unpacking(call: &ExprCall) -> bool {
     call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
-}
-
-fn methods<'a>(
-    checker: &Checker<'a>,
-    receiver: &Expr,
-) -> impl Iterator<Item = (&'a str, &'a ExprCall)> {
-    let semantic = checker.semantic();
-    receiver
-        .as_name_expr()
-        .and_then(|name| semantic.resolve_name(name))
-        .into_iter()
-        .flat_map(|id| semantic.binding(id).references())
-        .filter_map(move |id| {
-            let reference = semantic.reference(id);
-            if reference.scope_id() != semantic.scope_id {
-                return None;
-            }
-            let parent = semantic.parent_expression_id(reference.expression_id()?)?;
-            let attr = semantic.expression(parent)?.as_attribute_expr()?;
-            let call = semantic
-                .expression(semantic.parent_expression_id(parent)?)?
-                .as_call_expr()?;
-            std::ptr::eq(call.func.as_attribute_expr()?, attr).then_some((attr.attr.as_str(), call))
-        })
 }
 
 fn leaf(expr: &Expr) -> Option<&str> {
