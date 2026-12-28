@@ -23,6 +23,7 @@ pub mod module_getattr_shim;
 pub mod module_private_name;
 pub mod monotone_product_filter;
 pub mod multi_line_call_argument;
+pub mod optional_numpy_scalar;
 
 use std::fmt::Write;
 
@@ -60,6 +61,7 @@ pub const RULES: &[&RuleMeta] = &[
     &module_private_name::RULE,
     &monotone_product_filter::RULE,
     &multi_line_call_argument::RULE,
+    &optional_numpy_scalar::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -157,8 +159,15 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         {
             dual_key_fallback::check(checker, expr);
         }
-        Expr::If(_) | Expr::BoolOp(_) if checker.is_rule_enabled(&dual_key_fallback::RULE) => {
-            dual_key_fallback::check(checker, expr);
+        Expr::If(_) | Expr::BoolOp(_) => {
+            if let Expr::If(branch) = expr
+                && checker.is_rule_enabled(&optional_numpy_scalar::RULE)
+            {
+                optional_numpy_scalar::check(checker, branch);
+            }
+            if checker.is_rule_enabled(&dual_key_fallback::RULE) {
+                dual_key_fallback::check(checker, expr);
+            }
         }
         Expr::BinOp(sub)
             if sub.op == ruff_python_ast::Operator::Sub

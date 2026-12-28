@@ -835,3 +835,29 @@ fn multi_line_call_argument() {
     }
     assert_eq!(marked(rule, "outer(inner())\nfactory(\n  x)()"), [""; 0]);
 }
+
+#[test]
+fn optional_numpy_scalar() {
+    let rule = "optional-numpy-scalar";
+    let before = "value = res.fun.item() if isinstance(res.fun, np.floating) else res.fun";
+    let after = "value = float(res.fun)";
+    assert_eq!(marked(rule, before).len(), 1);
+    assert_eq!(marked(rule, after), [""; 0]);
+    assert_eq!(fixed(rule, before), after);
+    for fallback in ["-x", "float(-x)"] {
+        let src =
+            format!("import numpy\n(-x).item() if isinstance(x,numpy.floating) else {fallback}");
+        assert_eq!(fixed(rule, &src), "import numpy\nfloat(-x)");
+    }
+    assert_eq!(
+        marked(
+            rule,
+            "def f(np,x): return x.item() if isinstance(x,np.floating) else x"
+        ),
+        [""; 0]
+    );
+    assert_eq!(
+        marked(rule, "x.item() if isinstance(y,np.floating) else x"),
+        [""; 0]
+    );
+}
