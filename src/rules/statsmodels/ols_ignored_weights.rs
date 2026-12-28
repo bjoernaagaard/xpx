@@ -45,6 +45,13 @@ fn build_ols_to_wls_fix(
             rewrite_target_expr(checker, &from_formula.value, "statsmodels.api", "WLS")
         }
         StatsmodelsCallee::Function("OLS") => {
+            // `OLS(y, X, missing, ...)` vs `WLS(y, X, weights, ...)`: a 3rd positional arg or
+            // `*args` would bind `weights` twice after rewriting `OLS` to `WLS`.
+            if call.arguments.args.len() >= 3
+                || call.arguments.args.iter().any(Expr::is_starred_expr)
+            {
+                return None;
+            }
             rewrite_target_expr(checker, &call.func, "statsmodels.api", "WLS")
         }
         StatsmodelsCallee::Function("ols") => {

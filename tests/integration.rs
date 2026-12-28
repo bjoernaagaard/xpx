@@ -1313,6 +1313,7 @@ fn cli_exits_2_when_explicitly_selecting_deferred_typed_rule_or_pack() {
     for selector in [
         "statsforecast",
         "statsforecast/fitted-values-without-fitted",
+        "mlforecast/intervals-without-calibration",
         "compare-f-test-robust-covariance",
     ] {
         let out = Command::new(bin)
@@ -1335,7 +1336,7 @@ fn cli_exits_2_when_explicitly_selecting_deferred_typed_rule_or_pack() {
         } else {
             assert!(
                 stderr.contains(
-                    "requires the typed build (build with --features typed or install xpx[typed])"
+                    "requires the typed build (build with --features typed; queued for Phase 2)"
                 ),
                 "unexpected pure stderr for `{selector}`: {stderr}"
             );

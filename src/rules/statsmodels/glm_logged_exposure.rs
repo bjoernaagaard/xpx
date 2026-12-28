@@ -59,10 +59,9 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, callee: StatsmodelsCall
                 parenthesized_range(inner.into(), (&log_call.arguments).into(), checker.tokens())
             {
                 checker.slice(paren_range).to_string()
-            } else if matches!(
-                inner,
-                Expr::Generator(_) | Expr::Named(_) | Expr::Yield(_) | Expr::YieldFrom(_)
-            ) {
+            } else if matches!(inner, Expr::Named(_) | Expr::Yield(_) | Expr::YieldFrom(_))
+                || matches!(inner, Expr::Generator(gen_expr) if !gen_expr.parenthesized)
+            {
                 format!("({})", checker.slice(inner))
             } else {
                 checker.slice(inner).to_string()
@@ -73,8 +72,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, callee: StatsmodelsCall
         return;
     }
 
-    let positional_offset =
-        callee == StatsmodelsCallee::Function("GLM") && call.arguments.args.len() >= 4;
+    let positional_offset = match callee {
+        StatsmodelsCallee::Function("GLM") => call.arguments.args.len() >= 4,
+        StatsmodelsCallee::Function("glm") | StatsmodelsCallee::FromFormula("GLM") => {
+            call.arguments.args.len() >= 6
+        }
+        _ => false,
+    };
     if let Some(kw) = exposure_kw
         && let Some(arg_id) = &kw.arg
         && !positional_offset

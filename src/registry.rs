@@ -780,27 +780,15 @@ impl RuleSet {
         build_has_typed: bool,
         type_check: TypeCheckMode,
     ) -> Result<Self> {
-        let known = |selector: &str| {
-            Pack::ALL.iter().any(|p| p.as_str() == selector)
-                || catalog
-                    .iter()
-                    .any(|(rule, _)| rule.id == selector || rule.name == selector)
-                || META_RULES
-                    .iter()
-                    .any(|rule| rule.id == selector || rule.name == selector)
-                || deferred
-                    .iter()
-                    .any(|rule| rule.id == selector || rule.name == selector)
-        };
         if let Some(selected) = select {
             for selector in selected {
-                if !known(selector) {
+                if !is_known_in_catalog(selector, catalog, deferred) {
                     bail!("unknown rule or pack selector `{selector}`");
                 }
             }
         }
         for selector in ignore {
-            if !known(selector) {
+            if !is_known_in_catalog(selector, catalog, deferred) {
                 bail!("unknown rule or pack selector `{selector}`");
             }
         }
@@ -808,16 +796,15 @@ impl RuleSet {
         let typed_enabled = build_has_typed && type_check == TypeCheckMode::Auto;
 
         if let Some(selected) = select {
-            if typed_enabled {
-                validate_no_explicit_deferred_selection(catalog, deferred, selected, ignore)?;
-            } else {
-                validate_no_explicit_typed_selection(
-                    catalog,
-                    deferred,
-                    selected,
-                    ignore,
-                    build_has_typed,
-                )?;
+            validate_no_explicit_deferred_selection(
+                catalog,
+                deferred,
+                selected,
+                ignore,
+                build_has_typed,
+            )?;
+            if !typed_enabled {
+                validate_no_explicit_typed_selection(catalog, selected, ignore, build_has_typed)?;
             }
         }
 
@@ -975,7 +962,6 @@ fn matches_deferred(rule: DeferredTypedRule, selector: &str) -> bool {
 
 fn validate_no_explicit_typed_selection(
     catalog: &[(&'static RuleMeta, RuleTier)],
-    deferred: &[DeferredTypedRule],
     selected: &[String],
     ignore: &[String],
     build_has_typed: bool,
@@ -998,13 +984,6 @@ fn validate_no_explicit_typed_selection(
                 return fail_for(rule.id);
             }
         }
-        for &rule in deferred {
-            if (selector == rule.id || selector == rule.name)
-                && !ignore.iter().any(|ig| matches_deferred(rule, ig))
-            {
-                return fail_for(rule.id);
-            }
-        }
         if let Some(&pack) = Pack::ALL.iter().find(|p| p.as_str() == selector.as_str()) {
             let mut first_typed: Option<&'static str> = None;
             let mut has_pure = false;
@@ -1017,12 +996,6 @@ fn validate_no_explicit_typed_selection(
                 } else {
                     has_pure = true;
                 }
-            }
-            for &rule in deferred {
-                if rule.pack != pack || ignore.iter().any(|ig| matches_deferred(rule, ig)) {
-                    continue;
-                }
-                first_typed.get_or_insert(rule.id);
             }
             if !has_pure && let Some(rule_id) = first_typed {
                 return fail_for(rule_id);
@@ -1037,16 +1010,25 @@ fn validate_no_explicit_deferred_selection(
     deferred: &[DeferredTypedRule],
     selected: &[String],
     ignore: &[String],
+    build_has_typed: bool,
 ) -> Result<()> {
+    let fail_for = |rule_id: &str| {
+        if build_has_typed {
+            bail!(
+                "rule {rule_id} requires typed analysis and is queued for Phase 2 (not yet implemented)"
+            );
+        }
+        bail!(
+            "rule {rule_id} requires the typed build (build with --features typed; queued for Phase 2)"
+        );
+    };
+
     for selector in selected {
         for &rule in deferred {
             if (selector == rule.id || selector == rule.name)
                 && !ignore.iter().any(|ig| matches_deferred(rule, ig))
             {
-                bail!(
-                    "rule {} requires typed analysis and is queued for Phase 2 (not yet implemented)",
-                    rule.id
-                );
+                return fail_for(rule.id);
             }
         }
         if let Some(&pack) = Pack::ALL.iter().find(|p| p.as_str() == selector.as_str()) {
@@ -1058,28 +1040,33 @@ fn validate_no_explicit_deferred_selection(
                     rule.pack == pack && !ignore.iter().any(|ig| matches_deferred(rule, ig))
                 })
             {
-                bail!(
-                    "rule {} requires typed analysis and is queued for Phase 2 (not yet implemented)",
-                    rule.id
-                );
+                return fail_for(rule.id);
             }
         }
     }
     Ok(())
 }
 
-#[must_use]
-pub fn is_known_selector(selector: &str) -> bool {
+fn is_known_in_catalog(
+    selector: &str,
+    catalog: &[(&'static RuleMeta, RuleTier)],
+    deferred: &[DeferredTypedRule],
+) -> bool {
     Pack::ALL.iter().any(|p| p.as_str() == selector)
-        || all_rules()
+        || catalog
             .iter()
-            .any(|rule| rule.id == selector || rule.name == selector)
+            .any(|(rule, _)| rule.id == selector || rule.name == selector)
         || META_RULES
             .iter()
             .any(|rule| rule.id == selector || rule.name == selector)
-        || DEFERRED_TYPED_RULES
+        || deferred
             .iter()
             .any(|rule| rule.id == selector || rule.name == selector)
+}
+
+#[must_use]
+pub fn is_known_selector(selector: &str) -> bool {
+    is_known_in_catalog(selector, &ALL_CATALOG_ENTRIES, DEFERRED_TYPED_RULES)
 }
 
 #[must_use]
@@ -1256,25 +1243,6 @@ mod tests {
         )
         .expect_err("explicit typed rule with --type-check off must error");
         assert!(err_off.to_string().contains("--type-check off"));
-    }
-
-    #[test]
-    fn deferred_typed_selectors_fail_loudly_in_production_catalog() {
-        let prod_err = RuleSet::from_selectors(&["statsforecast".to_string()], &[])
-            .expect_err("selecting deferred typed-only pack must fail loudly");
-        assert!(
-            prod_err
-                .to_string()
-                .contains("statsforecast/fitted-values-without-fitted")
-        );
-        let prod_rule_err =
-            RuleSet::from_selectors(&["compare-f-test-robust-covariance".to_string()], &[])
-                .expect_err("selecting deferred typed rule must fail loudly");
-        assert!(
-            prod_rule_err
-                .to_string()
-                .contains("statsmodels/compare-f-test-robust-covariance")
-        );
     }
 
     #[test]

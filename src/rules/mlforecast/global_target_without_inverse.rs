@@ -98,17 +98,13 @@ fn build_known_inverse_fix(
     func_expr: &Expr,
 ) -> Option<Fix> {
     let (module, inv_name) = known_inverse(checker, func_expr)?;
-    let target = match func_expr {
-        Expr::Attribute(_) => ImportTarget::ModuleMember {
-            module,
-            alias: if module == "numpy" { "np" } else { "math" },
-            member: inv_name,
-        },
-        Expr::Name(_) => ImportTarget::Member {
-            module,
-            member: inv_name,
-        },
-        _ => return None,
+    if !matches!(func_expr, Expr::Attribute(_) | Expr::Name(_)) {
+        return None;
+    }
+    let target = ImportTarget::ModuleMember {
+        module,
+        alias: if module == "numpy" { "np" } else { "math" },
+        member: inv_name,
     };
     let (resolved, import_edit) = resolve_or_import(checker, target, ft_call.start())?;
     let inv_expr = resolved.into_owned();

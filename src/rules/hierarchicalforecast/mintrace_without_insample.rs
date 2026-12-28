@@ -37,7 +37,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
     }
 
     let is_shrinkage = is_shrinkage_reconciler(checker, receiver)
-        || is_adjacent_shrinkage_reconciler(checker, receiver);
+        || is_adjacent_shrinkage_reconciler(checker, call, receiver);
     if !is_shrinkage {
         return;
     }
@@ -49,15 +49,37 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
     );
 }
 
-fn is_adjacent_shrinkage_reconciler<'a>(checker: &Checker<'a>, receiver: &'a Expr) -> bool {
+fn is_direct_stmt_call(stmt: &Stmt, call: &ExprCall) -> bool {
+    let range = call.range();
+    match stmt {
+        Stmt::Expr(expr_stmt) => expr_stmt.value.range() == range,
+        Stmt::Return(ret_stmt) => ret_stmt
+            .value
+            .as_deref()
+            .is_some_and(|val| val.range() == range),
+        Stmt::Assign(assign) => assign.value.range() == range,
+        Stmt::AnnAssign(ann) => ann.value.as_deref().is_some_and(|val| val.range() == range),
+        _ => false,
+    }
+}
+
+fn is_adjacent_shrinkage_reconciler<'a>(
+    checker: &Checker<'a>,
+    call: &'a ExprCall,
+    receiver: &'a Expr,
+) -> bool {
     let Expr::Name(name) = receiver else {
         return false;
     };
     let semantic = checker.semantic();
-    if semantic.current_expressions().any(Expr::is_lambda_expr) {
+    let stmt = semantic.current_statement();
+    if !is_direct_stmt_call(stmt, call) {
         return false;
     }
-    let stmt = semantic.current_statement();
+    let Some(binding_id) = semantic.resolve_name(name) else {
+        return false;
+    };
+    let binding_range = semantic.binding(binding_id).range();
     let enclosing = match semantic.current_statement_parent() {
         Some(parent) => suite(stmt, parent),
         None => EnclosingSuite::new(checker.module_body(), stmt.into()),
@@ -68,11 +90,19 @@ fn is_adjacent_shrinkage_reconciler<'a>(checker: &Checker<'a>, receiver: &'a Exp
     match prev {
         Stmt::Assign(assign)
             if assign.targets.len() == 1
-                && matches!(&assign.targets[0], Expr::Name(target) if target.id == name.id) =>
+                && matches!(
+                    &assign.targets[0],
+                    Expr::Name(target) if target.id == name.id && target.range() == binding_range
+                ) =>
         {
             is_shrinkage_reconciler(checker, &assign.value)
         }
-        Stmt::AnnAssign(ann) if matches!(ann.target.as_ref(), Expr::Name(target) if target.id == name.id) => {
+        Stmt::AnnAssign(ann)
+            if matches!(
+                ann.target.as_ref(),
+                Expr::Name(target) if target.id == name.id && target.range() == binding_range
+            ) =>
+        {
             ann.value
                 .as_deref()
                 .is_some_and(|val| is_shrinkage_reconciler(checker, val))

@@ -259,7 +259,7 @@ pub fn resolve_or_import<'a>(
                 return Some((Cow::Borrowed(module), None));
             }
             let edit = insert_if_safe(checker, alias, offset, exec_scope, || {
-                ensure_import(checker, module, Some(alias))
+                ensure_import(checker, module, (alias != module).then_some(alias))
             })?;
             Some((Cow::Borrowed(alias), Some(edit)))
         }
@@ -344,7 +344,7 @@ fn resolve_module_member<'a>(
         }
     }
     let edit = insert_if_safe(checker, alias, offset, exec_scope, || {
-        ensure_import(checker, module, Some(alias))
+        ensure_import(checker, module, (alias != module).then_some(alias))
     })?;
     Some((Cow::Owned(format!("{alias}.{member}")), Some(edit)))
 }

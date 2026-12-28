@@ -41,23 +41,51 @@ def shadowed(GlobalSklearnTransformer):
 
     let (fixed, count) = apply_fixes(source, &res.diagnostics, true);
     assert_eq!(count, 3);
-    assert!(fixed.contains("from math import log1p, expm1"));
+    assert!(fixed.contains("import math\n"));
     assert!(!fixed.contains("import math as math"));
     assert!(fixed.contains(
         "a = GlobalSklearnTransformer(FunctionTransformer(np.log1p, inverse_func=np.expm1))"
     ));
     assert!(fixed.contains("b = GlobalSklearnTransformer(transformer=FunctionTransformer(func=np.log, inverse_func=np.exp))"));
-    assert!(
-        fixed.contains(
-            "c = GlobalSklearnTransformer(FunctionTransformer(log1p, inverse_func=expm1))"
-        )
-    );
+    assert!(fixed.contains(
+        "c = GlobalSklearnTransformer(FunctionTransformer(log1p, inverse_func=math.expm1))"
+    ));
     let remaining: Vec<usize> = check(&fixed)
         .diagnostics
         .iter()
         .map(|d| d.location.line.get())
         .collect();
-    assert_eq!(remaining, vec![9]);
+    // Adding `import math` shifts line 9 to line 10.
+    assert_eq!(remaining, vec![10]);
+}
+
+#[test]
+fn global_target_without_inverse_keeps_numpy_and_math_inverses_distinct() {
+    let source = "\
+from numpy import log1p as nlog
+from math import log1p as mlog
+from mlforecast.target_transforms import GlobalSklearnTransformer
+from sklearn.preprocessing import FunctionTransformer
+
+a = GlobalSklearnTransformer(FunctionTransformer(nlog))
+b = GlobalSklearnTransformer(FunctionTransformer(mlog))
+";
+    let res1 = check(source);
+    assert_eq!(res1.diagnostics.len(), 2);
+    let (after1, count1) = apply_fixes(source, &res1.diagnostics, true);
+    let res2 = check(&after1);
+    let (fixed, count2) = apply_fixes(&after1, &res2.diagnostics, true);
+    assert_eq!(count1 + count2, 2);
+    assert!(fixed.contains("import numpy as np\n"));
+    assert!(fixed.contains("import math\n"));
+    assert!(!fixed.contains("import math as math"));
+    assert!(fixed.contains(
+        "a = GlobalSklearnTransformer(FunctionTransformer(nlog, inverse_func=np.expm1))"
+    ));
+    assert!(fixed.contains(
+        "b = GlobalSklearnTransformer(FunctionTransformer(mlog, inverse_func=math.expm1))"
+    ));
+    assert!(check(&fixed).diagnostics.is_empty());
 }
 
 #[test]

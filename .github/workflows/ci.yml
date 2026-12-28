@@ -63,7 +63,7 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Run typed tests (--all-features)
-        run: cargo test --all-features --lib --bin xpx --test ty_phase0
+        run: cargo test --all-features --lib --bin xpx --test integration --test ty_phase0
 
   perf:
     name: Build Timings, Binary Size & Benchmarks
