@@ -96,9 +96,9 @@ def run(estimator, x, y):
 "#;
     assert_lines(rule, two_ctors, &[7]);
 
-    // Positive: `.set_params(random_state=7)` (chained, self-update, or standalone) preserves
-    // `method="aci"`, and an earlier `.set_params(method="enbpi")` chain does not suppress a
-    // later independent ACI chain.
+    // Positive: `.set_params(random_state=7)` preserves `method="aci"`, an earlier
+    // `.set_params(method="enbpi")` chain does not suppress a later independent ACI chain, and
+    // a later/post-loop/sibling-branch `set_params(method="enbpi")` does not suppress prior predicts.
     let safe_set_params = r#"from mapie.regression import TimeSeriesRegressor
 
 def keep_method(estimator, x, y):
@@ -113,23 +113,44 @@ def independent_after_enbpi(estimator, x, y):
     model = TimeSeriesRegressor(estimator, method="aci")
     model = model.adapt_conformal_inference(x, y, gamma=0.05)
     model.predict(x)
+
+def post_loop_and_sibling_branch(estimator, flag, xs, y):
+    model = TimeSeriesRegressor(estimator, method="aci").fit(xs, y)
+    for x in xs:
+        model.adapt_conformal_inference(x, y, gamma=0.05)
+        model.predict(x)
+    model.set_params(method="enbpi")
+    other = TimeSeriesRegressor(estimator, method="aci").fit(xs, y)
+    if flag:
+        other.set_params(method="enbpi")
+    else:
+        other.adapt_conformal_inference(xs, y, gamma=0.05)
+        other.predict(xs)
 "#;
-    assert_lines(rule, safe_set_params, &[7, 14]);
+    assert_lines(rule, safe_set_params, &[7, 14, 20, 27]);
 
     // Negative: mutually exclusive `if`/`else` branches must not associate an `else` prediction
-    // on a non-ACI model with an ACI constructor in the `if` branch.
-    let branched_non_aci = r#"from mapie.regression import TimeSeriesRegressor
+    // with an ACI constructor in the `if` branch (whether the outer model is non-ACI or ACI).
+    let branched_models = r#"from mapie.regression import TimeSeriesRegressor
 from sklearn.linear_model import LinearRegression
 
-def choose_model(flag, x, y):
+def choose_non_aci(flag, x, y):
     model = LinearRegression().fit(x, y)
     if flag:
         model = TimeSeriesRegressor(method="aci").fit(x, y)
         model.adapt_conformal_inference(x, y, gamma=0.05)
     else:
         return model.predict(x)
+
+def choose_two_aci(flag, x, y):
+    model = TimeSeriesRegressor(method="aci").fit(x, y)
+    if flag:
+        model = TimeSeriesRegressor(method="aci").fit(x, y)
+        model.adapt_conformal_inference(x, y, gamma=0.05)
+    else:
+        return model.predict(x)
 "#;
-    assert_lines(rule, branched_non_aci, &[]);
+    assert_lines(rule, branched_models, &[]);
 
     // Negative (intentional divergence vs xpd 12.4.0): chained outer adaptation must not leak
     // into a nested function scope.
@@ -144,7 +165,7 @@ def inner(x):
     assert_lines(rule, nested_scope, &[]);
 
     // Negative (intentional divergence vs xpd 12.4.0): `set_params(method=...)` (in constructor
-    // chain, self-update, or standalone in-place call) invalidates `method="aci"` for that chain.
+    // chain, self-update, standalone, or standalone fluent chain) invalidates `method="aci"`.
     let set_params_src = r#"from mapie.regression import TimeSeriesRegressor
 
 def via_update(estimator, x, y):
@@ -164,6 +185,12 @@ def via_standalone(estimator, x, y):
     model = model.fit(x, y)
     model.adapt_conformal_inference(x, y, gamma=0.05)
     model.set_params(method="enbpi")
+    model.predict(x)
+
+def via_standalone_chain(estimator, x, y):
+    model = TimeSeriesRegressor(estimator, method="aci")
+    model.adapt_conformal_inference(x, y, gamma=0.05)
+    model.fit(x, y).set_params(method="enbpi")
     model.predict(x)
 "#;
     assert_lines(rule, set_params_src, &[]);

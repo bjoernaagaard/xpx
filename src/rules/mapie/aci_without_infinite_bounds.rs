@@ -58,7 +58,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     for (method, method_call) in methods_on_bindings(checker, chain.into_iter()) {
         if method == "set_params"
             && changes_method_from_aci(method_call)
-            && (method_call.start() < call.start() || checker.in_loop())
+            && is_prior_reaching_call(checker, method_call.start(), call.start())
         {
             return;
         }
@@ -121,6 +121,7 @@ fn resolve_receiver_chain(
     let mut matched: Option<(Vec<BindingId>, BindingId, bool)> = None;
     let mut in_matched = false;
     let mut saw_non_aci = false;
+    let mut ctor_count = 0usize;
 
     for bid in bindings {
         let binding = semantic.binding(bid);
@@ -129,6 +130,7 @@ fn resolve_receiver_chain(
         }
         let rhs = find_binding_value(binding, semantic)?;
         if aci_ctors.contains(&rhs.start()) {
+            ctor_count += 1;
             if in_matched && let Some(ctor) = chain_ctor {
                 matched = Some((std::mem::take(&mut chain), ctor, chain_has_adapt));
                 in_matched = false;
@@ -164,13 +166,32 @@ fn resolve_receiver_chain(
         matched = Some((chain, ctor, chain_has_adapt));
     }
     let (chain, ctor_bid, chain_has_adapt) = matched?;
-    if saw_non_aci {
+    if saw_non_aci || ctor_count > 1 {
         let ctor_stmt = semantic.binding(ctor_bid).statement(semantic)?;
         if !same_scope || !stmt_dominates_call(checker, ctor_stmt, call_start) {
             return None;
         }
     }
     Some((chain, chain_has_adapt))
+}
+
+fn is_prior_reaching_call(checker: &Checker<'_>, offset: TextSize, call_start: TextSize) -> bool {
+    if offset >= call_start {
+        return false;
+    }
+    let semantic = checker.semantic();
+    let mut prev = semantic.current_statement();
+    for ancestor in semantic.current_statements().skip(1) {
+        if matches!(ancestor, Stmt::If(_) | Stmt::Match(_))
+            && ancestor.range().contains(offset)
+            && suite(prev, ancestor)
+                .is_some_and(|block| !block.iter().any(|s| s.range().contains(offset)))
+        {
+            return false;
+        }
+        prev = ancestor;
+    }
+    true
 }
 
 fn stmt_dominates_call(checker: &Checker<'_>, ctor_stmt: &Stmt, call_start: TextSize) -> bool {

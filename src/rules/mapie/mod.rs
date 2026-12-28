@@ -206,17 +206,46 @@ fn methods_on_bindings<'a>(
     let semantic = checker.semantic();
     binding_ids
         .flat_map(|id| semantic.binding(id).references())
-        .filter_map(move |id| {
+        .flat_map(move |id| {
+            let mut found = Vec::new();
             let reference = semantic.reference(id);
             if reference.scope_id() != semantic.scope_id {
-                return None;
+                return found;
             }
-            let parent = semantic.parent_expression_id(reference.expression_id()?)?;
-            let attr = semantic.expression(parent)?.as_attribute_expr()?;
-            let call = semantic
-                .expression(semantic.parent_expression_id(parent)?)?
-                .as_call_expr()?;
-            std::ptr::eq(call.func.as_attribute_expr()?, attr).then_some((attr.attr.as_str(), call))
+            let Some(mut expr_id) = reference.expression_id() else {
+                return found;
+            };
+            while let Some(parent) = semantic.parent_expression_id(expr_id) {
+                let Some(attr) = semantic
+                    .expression(parent)
+                    .and_then(Expr::as_attribute_expr)
+                else {
+                    break;
+                };
+                let Some(grandparent) = semantic.parent_expression_id(parent) else {
+                    break;
+                };
+                let Some(call) = semantic
+                    .expression(grandparent)
+                    .and_then(Expr::as_call_expr)
+                else {
+                    break;
+                };
+                if !call
+                    .func
+                    .as_attribute_expr()
+                    .is_some_and(|func_attr| std::ptr::eq(func_attr, attr))
+                {
+                    break;
+                }
+                let name = attr.attr.as_str();
+                found.push((name, call));
+                if !is_fluent_update_method(name) && name != "set_params" {
+                    break;
+                }
+                expr_id = grandparent;
+            }
+            found
         })
 }
 
