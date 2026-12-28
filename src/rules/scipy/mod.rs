@@ -43,14 +43,15 @@ mod special_complement;
 mod stats_in_column_loop;
 mod ttest_constant_sample;
 
+use std::borrow::Cow;
+
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{ExceptHandler, Expr, ExprAttribute, ExprBinOp, ExprCall, ModModule, Stmt};
-use ruff_python_semantic::Imported;
 use ruff_text_size::{Ranged, TextSize};
 
 use crate::checker::Checker;
-use crate::edits::ensure_import;
+use crate::edits::{ImportTarget, resolve_or_import};
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
@@ -336,28 +337,8 @@ fn has_comment(checker: &Checker<'_>, node: impl Ranged) -> bool {
 fn numpy_namespace(
     checker: &Checker<'_>,
     offset: TextSize,
-) -> Option<(&'static str, Option<Edit>)> {
+) -> Option<(Cow<'static, str>, Option<Edit>)> {
     module_namespace(checker, offset, "numpy", "np")
-}
-
-fn is_unconditional_in_scope(
-    checker: &Checker<'_>,
-    scope: ruff_python_semantic::ScopeId,
-    stmt: &Stmt,
-) -> bool {
-    match &checker.semantic().scopes[scope].kind {
-        ruff_python_semantic::ScopeKind::Module => checker
-            .module_body()
-            .iter()
-            .any(|s| s.range() == stmt.range()),
-        ruff_python_semantic::ScopeKind::Function(f) => {
-            f.body.iter().any(|s| s.range() == stmt.range())
-        }
-        ruff_python_semantic::ScopeKind::Class(c) => {
-            c.body.iter().any(|s| s.range() == stmt.range())
-        }
-        _ => false,
-    }
 }
 
 fn module_namespace(
@@ -365,43 +346,8 @@ fn module_namespace(
     offset: TextSize,
     module: &'static str,
     alias: &'static str,
-) -> Option<(&'static str, Option<Edit>)> {
-    let semantic = checker.semantic();
-    if semantic
-        .current_scopes()
-        .any(ruff_python_semantic::Scope::uses_star_imports)
-    {
-        return None;
-    }
-    let in_class_body = matches!(
-        semantic.current_scope().kind,
-        ruff_python_semantic::ScopeKind::Class(_)
-    );
-    let is_module = |name: &str| {
-        let Some(id) = semantic.lookup_symbol(name).binding_id() else {
-            return false;
-        };
-        let scope = semantic.binding(id).scope;
-        let runs_later =
-            |start: TextSize| (scope == semantic.scope_id || in_class_body) && start > offset;
-        semantic.scopes[scope].get_all(name).all(|id| {
-            let binding = semantic.binding(id);
-            semantic.rebinding_scopes(id).is_none()
-                && !runs_later(binding.start())
-                && binding
-                    .statement(semantic)
-                    .is_some_and(|stmt| is_unconditional_in_scope(checker, scope, stmt))
-                && binding
-                    .as_any_import()
-                    .is_some_and(|import| import.qualified_name().segments() == [module])
-        })
-    };
-    if let Some(name) = [alias, module].into_iter().find(|name| is_module(name)) {
-        return Some((name, None));
-    }
-    semantic
-        .is_available(alias)
-        .then(|| (alias, ensure_import(checker, module, Some(alias))))
+) -> Option<(Cow<'static, str>, Option<Edit>)> {
+    resolve_or_import(checker, ImportTarget::Module { module, alias }, offset)
 }
 
 // The spec matches only plain, single-token strings without prefixes or escapes.
@@ -424,54 +370,11 @@ fn same(a: &Expr, b: &Expr) -> bool {
 
 fn member_import<'m>(
     checker: &Checker<'_>,
-    module: &str,
+    module: &'m str,
     member: &'m str,
     at: TextSize,
-) -> Option<(&'m str, Option<Edit>)> {
-    let semantic = checker.semantic();
-    if semantic
-        .current_scopes()
-        .any(ruff_python_semantic::Scope::uses_star_imports)
-    {
-        return None;
-    }
-    let in_eager_scope = matches!(
-        semantic.current_scope().kind,
-        ruff_python_semantic::ScopeKind::Module | ruff_python_semantic::ScopeKind::Class(_)
-    );
-    if semantic.is_available(member) {
-        let edit = crate::edits::ensure_from_import(checker, module, member)?;
-        if in_eager_scope && edit.start() > at {
-            return None;
-        }
-        return Some((member, Some(edit)));
-    }
-    let binding = semantic.lookup_symbol(member).binding_id()?;
-    let scope = semantic.binding(binding).scope;
-    let in_class_body = matches!(
-        semantic.current_scope().kind,
-        ruff_python_semantic::ScopeKind::Class(_)
-    );
-    let runs_later = |start: TextSize| (scope == semantic.scope_id || in_class_body) && start > at;
-    semantic.scopes[scope]
-        .get_all(member)
-        .all(|id| {
-            let binding = semantic.binding(id);
-            semantic.rebinding_scopes(id).is_none()
-                && !runs_later(binding.start())
-                && binding
-                    .statement(semantic)
-                    .is_some_and(|stmt| is_unconditional_in_scope(checker, scope, stmt))
-                && binding.as_any_import().is_some_and(|import| {
-                    import
-                        .qualified_name()
-                        .segments()
-                        .iter()
-                        .copied()
-                        .eq(module.split('.').chain([member]))
-                })
-        })
-        .then_some((member, None))
+) -> Option<(Cow<'m, str>, Option<Edit>)> {
+    resolve_or_import(checker, ImportTarget::Member { module, member }, at)
 }
 
 fn replace_with_member(
@@ -621,7 +524,7 @@ fn replacement_name(
         return Some((format!("{}.{member}", checker.slice(range)), None));
     }
     let (name, import) = member_import(checker, module, member, call.start())?;
-    Some((name.into(), import))
+    Some((name.into_owned(), import))
 }
 
 fn call_arg_slice(checker: &Checker<'_>, expr: &Expr) -> String {

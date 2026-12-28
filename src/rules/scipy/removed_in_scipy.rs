@@ -4,8 +4,9 @@ use ruff_python_trivia::indentation_at_offset;
 use ruff_text_size::Ranged;
 
 use super::removed_members::{Change, removed_member};
-use super::{has_comment, in_compat_code, numpy_namespace};
+use super::{has_comment, in_compat_code};
 use crate::checker::Checker;
+use crate::edits::{ImportTarget, resolve_or_import};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -129,7 +130,14 @@ fn numpy_fix(
     if has_comment(checker, &*attr.value) {
         return None;
     }
-    let (numpy, import) = numpy_namespace(checker, attr.start())?;
+    let (numpy, import) = resolve_or_import(
+        checker,
+        ImportTarget::Module {
+            module: "numpy",
+            alias: "np",
+        },
+        attr.start(),
+    )?;
     let edit = Edit::range_replacement(format!("{numpy}{namespace}"), attr.value.range());
     Some(Fix::applicable_edits(edit, import, safety))
 }

@@ -62,13 +62,14 @@ pub mod weighted_quantile_method;
 pub mod where_tuple_length;
 pub mod write_to_copy;
 
-use ruff_python_ast::{
-    Expr, ExprAttribute, ExprCall, ModModule, Stmt, helpers::is_compound_statement,
-};
+use std::borrow::Cow;
+
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::{ImportTarget, has_only_dead_star_imports, resolve_or_import};
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
@@ -572,16 +573,7 @@ pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
 // The semantic model records even unreachable wildcard imports. Only relax the
 // star guard when every module-level star must be in an unconditional dead branch.
 fn dead_stars_only(checker: &Checker<'_>) -> bool {
-    checker.semantic().global_scope().uses_star_imports()
-        && checker.module_body().iter().all(|stmt| match stmt {
-            Stmt::ImportFrom(import) => !import.names.iter().any(|a| a.name.as_str() == "*"),
-            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => true,
-            Stmt::If(branch) => {
-                matches!(&*branch.test, Expr::BooleanLiteral(b) if !b.value)
-                    && branch.elif_else_clauses.is_empty()
-            }
-            _ => !is_compound_statement(stmt),
-        })
+    has_only_dead_star_imports(checker)
 }
 
 fn resolves_to(checker: &Checker<'_>, expr: &Expr, module: &str) -> bool {
@@ -688,20 +680,17 @@ fn numpy_fix(
     if has_comment(checker, range) {
         return None;
     }
-    let mut import = None;
-    let np = if let Some(np) = namespace {
-        np
-    } else if imported_as(checker, "np", &["numpy"]) {
-        "np"
-    } else if imported_as(checker, "numpy", &["numpy"]) {
-        "numpy"
-    } else if checker.semantic().is_available("np")
-        && !checker.semantic().global_scope().uses_star_imports()
-    {
-        import = crate::edits::ensure_import(checker, "numpy", Some("np"));
-        "np"
+    let (np, import) = if let Some(np) = namespace {
+        (Cow::Borrowed(np), None)
     } else {
-        return None;
+        resolve_or_import(
+            checker,
+            ImportTarget::Module {
+                module: "numpy",
+                alias: "np",
+            },
+            range.start(),
+        )?
     };
     Some(Fix::unsafe_edits(
         Edit::range_replacement(format!("{prefix}{np}.{suffix}"), range),

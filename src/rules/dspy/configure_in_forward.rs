@@ -151,12 +151,9 @@ fn is_standalone_line_stmt(checker: &Checker<'_>, stmt: &Stmt) -> bool {
 }
 
 fn has_unsafe_indent_tokens(checker: &Checker<'_>, range: TextRange) -> bool {
-    if checker
-        .indexer()
-        .continuation_line_starts()
-        .iter()
-        .any(|&pos| range.contains(pos))
-    {
+    let starts = checker.indexer().continuation_line_starts();
+    let idx = starts.partition_point(|&pos| pos < range.start());
+    if starts.get(idx).is_some_and(|&pos| range.contains(pos)) {
         return true;
     }
     checker.tokens().in_range(range).iter().any(|token| {
@@ -225,5 +222,62 @@ fn enclosing_block<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Option<&'a [Stm
             .find(|c| contains(&c.body))
             .map(|c| c.body.as_slice()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruff_python_parser::parse_module;
+    use ruff_text_size::{TextRange, TextSize};
+
+    use crate::checker::Checker;
+    use crate::registry::RuleSet;
+    use std::path::Path;
+
+    #[test]
+    fn continuation_partition_point_withholds_wrap_when_tail_starts_on_continuation() {
+        let src = "\
+import dspy
+
+class MyMod(dspy.Module):
+    def forward(self, x):
+        dspy.configure(lm=x)
+        y = x
+        return \\
+            y
+";
+        let rules = RuleSet::from_selectors(&["dspy/configure-in-forward".to_string()], &[])
+            .expect("valid selector");
+        let parsed = parse_module(src).expect("valid python");
+        let diags = Checker::check_module(
+            parsed.syntax(),
+            parsed.tokens(),
+            src,
+            Path::new("example.py"),
+            &rules,
+        );
+        assert_eq!(diags.len(), 1);
+        assert!(
+            diags[0].fix.is_none(),
+            "backslash continuation inside tail range must withhold block-wrapping fix"
+        );
+
+        // Exhaustively verify `partition_point` matches linear `range.contains(pos)` on all boundaries.
+        let indexer = ruff_python_index::Indexer::from_tokens(parsed.tokens(), src);
+        let starts = indexer.continuation_line_starts();
+        assert_eq!(starts.len(), 1);
+        let c = starts[0];
+        for s in [c - TextSize::from(1), c, c + TextSize::from(1)] {
+            for e in [s, s + TextSize::from(1), c + TextSize::from(2)] {
+                if e < s {
+                    continue;
+                }
+                let range = TextRange::new(s, e);
+                let idx = starts.partition_point(|&pos| pos < range.start());
+                let via_partition = starts.get(idx).is_some_and(|&pos| range.contains(pos));
+                let via_linear = starts.iter().any(|&pos| range.contains(pos));
+                assert_eq!(via_partition, via_linear, "mismatch for {range:?}");
+            }
+        }
     }
 }

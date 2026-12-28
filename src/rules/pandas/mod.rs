@@ -140,15 +140,13 @@ use ruff_python_ast::{
     StmtFunctionDef, UnaryOp,
 };
 use ruff_python_semantic::analyze::typing;
-use ruff_python_semantic::{
-    Binding, BindingKind, Imported, NodeId, ResolvedReferenceId, ScopeKind,
-};
+use ruff_python_semantic::{Binding, BindingKind, NodeId, ResolvedReferenceId};
 use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::checker::Checker;
-use crate::edits::ensure_import;
+use crate::edits::{ImportTarget, resolve_or_import};
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
@@ -1679,14 +1677,16 @@ pub fn has_comment(checker: &Checker<'_>, range: TextRange) -> bool {
 
 /// Returns `true` if a line that ends inside `range` ends in a backslash.
 pub fn has_line_continuation(checker: &Checker<'_>, range: TextRange) -> bool {
-    checker
-        .indexer()
-        .continuation_line_starts()
-        .iter()
-        .any(|start| {
-            let backslash = checker.source().line_end(*start) - TextSize::from(1);
-            range.contains(backslash)
-        })
+    let starts = checker.indexer().continuation_line_starts();
+    if starts.is_empty() {
+        return false;
+    }
+    let source = checker.source();
+    let idx =
+        starts.partition_point(|&start| source.line_end(start) - TextSize::from(1) < range.start());
+    starts
+        .get(idx)
+        .is_some_and(|&start| range.contains(source.line_end(start) - TextSize::from(1)))
 }
 
 /// Returns `true` if the last argument has a comma after it.
@@ -1888,22 +1888,6 @@ impl From<String> for Rewrite {
     }
 }
 
-fn is_unconditional_in_scope(
-    checker: &Checker<'_>,
-    scope: ruff_python_semantic::ScopeId,
-    stmt: &Stmt,
-) -> bool {
-    match &checker.semantic().scopes[scope].kind {
-        ScopeKind::Module => checker
-            .module_body()
-            .iter()
-            .any(|s| s.range() == stmt.range()),
-        ScopeKind::Function(f) => f.body.iter().any(|s| s.range() == stmt.range()),
-        ScopeKind::Class(c) => c.body.iter().any(|s| s.range() == stmt.range()),
-        _ => false,
-    }
-}
-
 /// Returns `true` when `expr` is proven to originate from a `pandas` constructor or reader call
 /// (directly, through a subscript like `df["col"]`, or via unambiguous local assignment).
 pub fn is_proven_pandas_receiver<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
@@ -1964,59 +1948,17 @@ pub fn module_member(
     alias: &str,
     member: &str,
 ) -> Option<(String, Option<Edit>)> {
-    let semantic = checker.semantic();
-    if semantic
-        .current_scopes()
-        .any(ruff_python_semantic::Scope::uses_star_imports)
-    {
-        return None;
-    }
-    let at = semantic.current_statement().start();
-    let in_eager_scope = matches!(
-        semantic.current_scope().kind,
-        ScopeKind::Module | ScopeKind::Class(_)
-    );
-    let in_class_body = matches!(semantic.current_scope().kind, ScopeKind::Class(_));
-    let is_valid_import = |name: &str, expected: &[&str]| -> bool {
-        let Some(id) = semantic.lookup_symbol(name).binding_id() else {
-            return false;
-        };
-        let scope = semantic.binding(id).scope;
-        let runs_later =
-            |start: TextSize| (scope == semantic.scope_id || in_class_body) && start > at;
-        semantic.scopes[scope].get_all(name).all(|id| {
-            let binding = semantic.binding(id);
-            semantic.rebinding_scopes(id).is_none()
-                && !runs_later(binding.start())
-                && binding
-                    .statement(semantic)
-                    .is_some_and(|stmt| is_unconditional_in_scope(checker, scope, stmt))
-                && binding
-                    .as_any_import()
-                    .is_some_and(|import| import.qualified_name().segments() == expected)
-        })
-    };
-    let module_parts: Vec<&str> = module.split('.').collect();
-    let mut member_parts = module_parts.clone();
-    member_parts.push(member);
-    if is_valid_import(member, &member_parts) {
-        return Some((member.to_string(), None));
-    }
-    if let Some(imported) = semantic.resolve_qualified_import_name(module, member) {
-        let imported_name = imported.into_name();
-        let head = imported_name.split('.').next().unwrap_or(&imported_name);
-        if is_valid_import(head, &module_parts) {
-            return Some((imported_name, None));
-        }
-    }
-    if !semantic.is_available(alias) {
-        return None;
-    }
-    let edit = ensure_import(checker, module, Some(alias));
-    if in_eager_scope && edit.as_ref().is_some_and(|e| e.start() > at) {
-        return None;
-    }
-    Some((format!("{alias}.{member}"), edit))
+    let at = checker.semantic().current_statement().start();
+    resolve_or_import(
+        checker,
+        ImportTarget::ModuleMember {
+            module,
+            alias,
+            member,
+        },
+        at,
+    )
+    .map(|(name, edit)| (name.into_owned(), edit))
 }
 
 /// Returns `true` for a name that `import` binds to a module, such as `requests`.
@@ -2254,5 +2196,47 @@ pub fn is_arithmetic(expr: &Expr, is_leaf: &dyn Fn(&Expr) -> bool) -> bool {
                 && is_arithmetic(&binary.right, is_leaf)
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruff_python_parser::parse_module;
+    use ruff_source_file::LineRanges;
+    use ruff_text_size::{TextRange, TextSize};
+
+    #[test]
+    fn continuation_partition_point_matches_linear_on_all_boundaries() {
+        let src = "\u{feff}x = 1 \\\n+ 2\ny = 3\nz = 4 \\\n+ 5\n";
+        let parsed = parse_module(src).expect("valid python");
+        let indexer = ruff_python_index::Indexer::from_tokens(parsed.tokens(), src);
+        let starts = indexer.continuation_line_starts();
+        assert_eq!(starts.len(), 2);
+
+        for s in 0..=src.len() {
+            if !src.is_char_boundary(s) {
+                continue;
+            }
+            for e in s..=src.len() {
+                if !src.is_char_boundary(e) {
+                    continue;
+                }
+                let range = TextRange::new(
+                    TextSize::try_from(s).expect("fits"),
+                    TextSize::try_from(e).expect("fits"),
+                );
+                let idx = starts.partition_point(|&start| {
+                    src.line_end(start) - TextSize::from(1) < range.start()
+                });
+                let via_partition = starts
+                    .get(idx)
+                    .is_some_and(|&start| range.contains(src.line_end(start) - TextSize::from(1)));
+                let via_linear = starts.iter().any(|&start| {
+                    let backslash = src.line_end(start) - TextSize::from(1);
+                    range.contains(backslash)
+                });
+                assert_eq!(via_partition, via_linear, "mismatch for range {s}..{e}");
+            }
+        }
     }
 }

@@ -1,8 +1,11 @@
+use std::borrow::Cow;
+
 use ruff_diagnostics::Edit;
-use ruff_python_ast::helpers::is_docstring_stmt;
+use ruff_python_ast::helpers::{is_compound_statement, is_docstring_stmt};
 use ruff_python_ast::token::{Token, TokenKind, Tokens};
-use ruff_python_ast::{Arguments, Keyword, Stmt};
+use ruff_python_ast::{Arguments, Expr, Keyword, Stmt};
 use ruff_python_importer::Insertion;
+use ruff_python_semantic::{Imported, ScopeId, ScopeKind};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::checker::Checker;
@@ -157,6 +160,183 @@ pub fn ensure_from_import(checker: &Checker<'_>, module: &str, member: &str) -> 
     Some(insert_import_statement(checker, &stmt))
 }
 
+/// Target for [`resolve_or_import`].
+#[derive(Clone, Copy)]
+pub enum ImportTarget<'a> {
+    /// Resolve an existing binding for `alias` or `module`, or insert `import <module> as <alias>`.
+    Module { module: &'a str, alias: &'a str },
+    /// Resolve an existing binding for `member` from `module`, or insert `from <module> import <member>`.
+    Member { module: &'a str, member: &'a str },
+    /// Resolve an existing `member` or qualified `module` alias, or insert `import <module> as <alias>`.
+    ModuleMember {
+        module: &'a str,
+        alias: &'a str,
+        member: &'a str,
+    },
+}
+
+/// Returns `true` when the module has star imports, but every top-level star import sits inside
+/// an unreachable `if False:` branch with no other compound statements at module scope.
+#[must_use]
+pub fn has_only_dead_star_imports(checker: &Checker<'_>) -> bool {
+    checker.semantic().global_scope().uses_star_imports()
+        && checker.module_body().iter().all(|stmt| match stmt {
+            Stmt::ImportFrom(import) => !import.names.iter().any(|a| a.name.as_str() == "*"),
+            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => true,
+            Stmt::If(branch) => {
+                matches!(&*branch.test, Expr::BooleanLiteral(b) if !b.value)
+                    && branch.elif_else_clauses.is_empty()
+            }
+            _ => !is_compound_statement(stmt),
+        })
+}
+
+/// Resolve an existing scope-safe import for `target` at `offset`, or build an insertion [`Edit`]
+/// when the bound name is available and safe to insert in the current scope.
+///
+/// Returns `None` when a reachable wildcard import is in scope, an existing binding is
+/// conditional, rebound, or executes after `offset` in the current/class scope, or an eager-scope
+/// (`Module` / `Class`) import edit would land after `offset`.
+#[must_use]
+pub fn resolve_or_import<'a>(
+    checker: &Checker<'_>,
+    target: ImportTarget<'a>,
+    offset: TextSize,
+) -> Option<(Cow<'a, str>, Option<Edit>)> {
+    let semantic = checker.semantic();
+    if has_live_star_import(checker) {
+        return None;
+    }
+    let in_eager_scope = matches!(
+        semantic.current_scope().kind,
+        ScopeKind::Module | ScopeKind::Class(_)
+    );
+    match target {
+        ImportTarget::Module { module, alias } => {
+            let matches_module = |segs: &[&str]| segs.iter().copied().eq(module.split('.'));
+            if is_valid_import_binding(checker, alias, offset, matches_module) {
+                return Some((Cow::Borrowed(alias), None));
+            }
+            if !module.contains('.')
+                && is_valid_import_binding(checker, module, offset, matches_module)
+            {
+                return Some((Cow::Borrowed(module), None));
+            }
+            if !semantic.is_available(alias) {
+                return None;
+            }
+            let edit = ensure_import(checker, module, Some(alias))?;
+            if in_eager_scope && edit.start() > offset {
+                return None;
+            }
+            Some((Cow::Borrowed(alias), Some(edit)))
+        }
+        ImportTarget::Member { module, member } => {
+            if is_valid_import_binding(checker, member, offset, |segs| {
+                segs.iter().copied().eq(module.split('.').chain([member]))
+            }) {
+                return Some((Cow::Borrowed(member), None));
+            }
+            if !semantic.is_available(member) {
+                return None;
+            }
+            let edit = ensure_from_import(checker, module, member)?;
+            if in_eager_scope && edit.start() > offset {
+                return None;
+            }
+            Some((Cow::Borrowed(member), Some(edit)))
+        }
+        ImportTarget::ModuleMember {
+            module,
+            alias,
+            member,
+        } => {
+            if is_valid_import_binding(checker, member, offset, |segs| {
+                segs.iter().copied().eq(module.split('.').chain([member]))
+            }) {
+                return Some((Cow::Borrowed(member), None));
+            }
+            if let Some(imported) = semantic.resolve_qualified_import_name(module, member) {
+                let imported_name = imported.into_name();
+                let head = imported_name.split('.').next().unwrap_or(&imported_name);
+                if is_valid_import_binding(checker, head, offset, |segs| {
+                    segs.iter().copied().eq(module.split('.'))
+                }) {
+                    return Some((Cow::Owned(imported_name), None));
+                }
+            }
+            if !semantic.is_available(alias) {
+                return None;
+            }
+            let edit = ensure_import(checker, module, Some(alias))?;
+            if in_eager_scope && edit.start() > offset {
+                return None;
+            }
+            Some((Cow::Owned(format!("{alias}.{member}")), Some(edit)))
+        }
+    }
+}
+
+fn has_live_star_import(checker: &Checker<'_>) -> bool {
+    checker.semantic().current_scopes().any(|scope| {
+        scope.uses_star_imports()
+            && !(matches!(scope.kind, ScopeKind::Module) && has_only_dead_star_imports(checker))
+    })
+}
+
+fn is_unconditional_in_scope(checker: &Checker<'_>, scope: ScopeId, stmt: &Stmt) -> bool {
+    match &checker.semantic().scopes[scope].kind {
+        ScopeKind::Module => checker
+            .module_body()
+            .iter()
+            .any(|s| s.range() == stmt.range()),
+        ScopeKind::Function(f) => f.body.iter().any(|s| s.range() == stmt.range()),
+        ScopeKind::Class(c) => c.body.iter().any(|s| s.range() == stmt.range()),
+        _ => false,
+    }
+}
+
+fn is_valid_import_binding(
+    checker: &Checker<'_>,
+    name: &str,
+    offset: TextSize,
+    matches_segments: impl Fn(&[&str]) -> bool,
+) -> bool {
+    let semantic = checker.semantic();
+    let Some(id) = semantic.lookup_symbol(name).binding_id() else {
+        return false;
+    };
+    let scope = semantic.binding(id).scope;
+    let in_class_body = matches!(semantic.current_scope().kind, ScopeKind::Class(_));
+    let runs_later =
+        |start: TextSize| (scope == semantic.scope_id || in_class_body) && start > offset;
+    semantic.scopes[scope].get_all(name).all(|id| {
+        let binding = semantic.binding(id);
+        semantic.rebinding_scopes(id).is_none()
+            && !runs_later(binding.start())
+            && binding
+                .statement(semantic)
+                .is_some_and(|stmt| is_unconditional_in_scope(checker, scope, stmt))
+            && binding
+                .as_any_import()
+                .is_some_and(|import| matches_segments(import.qualified_name().segments()))
+    })
+}
+
+/// Returns `true` if any backslash line continuation starts on or after the physical line of
+/// `range.start()` and before `range.end()`.
+#[must_use]
+pub fn has_continuation_on_range_lines(checker: &Checker<'_>, range: TextRange) -> bool {
+    let starts = checker.indexer().continuation_line_starts();
+    if starts.is_empty() {
+        return false;
+    }
+    let locator = checker.locator();
+    let start_line_offset = locator.line_start(locator.line_index(range.start()), checker.source());
+    let idx = starts.partition_point(|&start| start < start_line_offset);
+    starts.get(idx).is_some_and(|&start| start < range.end())
+}
+
 #[cfg(test)]
 mod tests {
     use ruff_python_ast::{Expr, Stmt};
@@ -287,5 +467,175 @@ mod tests {
             &RuleSet::default(),
         );
         assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn resolve_or_import_guards_eager_scope_insertions_after_offset() {
+        use crate::diagnostic::apply_fixes;
+        use crate::registry::RuleSet;
+        use std::path::Path;
+
+        // 1. Eager module scope: `import numpy as np` after `scipy.array` must be withheld
+        // (both when an existing binding runs later and when a `from` import edit lands later).
+        let later_import = "import scipy\nx = scipy.array([1, 2])\nimport numpy as np\n";
+        let rules = RuleSet::from_selectors(&["scipy/removed-in-scipy".to_string()], &[])
+            .expect("valid selector");
+        let parsed = parse_module(later_import).expect("valid");
+        let diags = Checker::check_module(
+            parsed.syntax(),
+            parsed.tokens(),
+            later_import,
+            Path::new("example.py"),
+            &rules,
+        );
+        assert_eq!(diags.len(), 1);
+        assert!(
+            diags[0].fix.is_none(),
+            "eager module-scope usage before later `import numpy as np` must withhold fix: {:?}",
+            diags[0].fix
+        );
+
+        // 2. Class body (eager scope): extending a later `from sklearn.metrics import ...`
+        // would place the import after class-body evaluation, causing NameError.
+        let eager_class_member = "\
+import numpy as np
+import sklearn
+
+class Eval:
+    acc = np.mean(y_true == y_pred)
+
+from sklearn.metrics import f1_score
+";
+        let acc_rules = RuleSet::from_selectors(&["sklearn/manual-accuracy".to_string()], &[])
+            .expect("valid selector");
+        let parsed_cls_mem = parse_module(eager_class_member).expect("valid");
+        let diags_cls_mem = Checker::check_module(
+            parsed_cls_mem.syntax(),
+            parsed_cls_mem.tokens(),
+            eager_class_member,
+            Path::new("example.py"),
+            &acc_rules,
+        );
+        assert_eq!(diags_cls_mem.len(), 1);
+        assert!(
+            diags_cls_mem[0].fix.is_none(),
+            "class body must not extend a `from sklearn.metrics` import declared after the class"
+        );
+
+        // 3. Eager module-scope `from` import before a later `from sklearn.metrics import f1_score`
+        // must also be withheld when the edit would extend the later import statement.
+        let eager_module_member = "\
+import numpy as np
+import sklearn
+
+acc = np.mean(y_true == y_pred)
+
+from sklearn.metrics import f1_score
+";
+        let parsed_mod_mem = parse_module(eager_module_member).expect("valid");
+        let diags_mod_mem = Checker::check_module(
+            parsed_mod_mem.syntax(),
+            parsed_mod_mem.tokens(),
+            eager_module_member,
+            Path::new("example.py"),
+            &acc_rules,
+        );
+        assert_eq!(diags_mod_mem.len(), 1);
+        assert!(
+            diags_mod_mem[0].fix.is_none(),
+            "module-level code must not extend a `from sklearn.metrics` import declared after it"
+        );
+
+        // 4. Function body (lazy scope): inserting `import numpy as np` after `import scipy`
+        // and extending a later `from sklearn.metrics` import are both allowed.
+        let lazy_fn = "import scipy\ndef f():\n    return scipy.array([1, 2])\n";
+        let parsed_fn = parse_module(lazy_fn).expect("valid");
+        let diags_fn = Checker::check_module(
+            parsed_fn.syntax(),
+            parsed_fn.tokens(),
+            lazy_fn,
+            Path::new("example.py"),
+            &rules,
+        );
+        assert_eq!(diags_fn.len(), 1);
+        let (fixed, applied) = apply_fixes(lazy_fn, &diags_fn, true);
+        assert_eq!(applied, 1);
+        assert!(fixed.contains("import numpy as np"), "{fixed}");
+        assert!(fixed.contains("return np.array([1, 2])"), "{fixed}");
+
+        let lazy_later_from = "\
+import numpy as np
+import sklearn
+
+def evaluate(y_true, y_pred):
+    return np.mean(y_true == y_pred)
+
+from sklearn.metrics import f1_score
+";
+        let parsed_lazy_from = parse_module(lazy_later_from).expect("valid");
+        let diags_lazy_from = Checker::check_module(
+            parsed_lazy_from.syntax(),
+            parsed_lazy_from.tokens(),
+            lazy_later_from,
+            Path::new("example.py"),
+            &acc_rules,
+        );
+        assert_eq!(diags_lazy_from.len(), 1);
+        let (fixed_lazy, applied_lazy) = apply_fixes(lazy_later_from, &diags_lazy_from, true);
+        assert_eq!(
+            applied_lazy, 1,
+            "lazy function scope may extend a later module-level from-import"
+        );
+        assert!(
+            fixed_lazy.contains("from sklearn.metrics import f1_score, accuracy_score"),
+            "{fixed_lazy}"
+        );
+    }
+
+    #[test]
+    fn continuation_partition_point_boundary_behavior() {
+        // Test exact boundary behavior of `has_continuation_on_range_lines` via
+        // `ruff_python_index::Indexer` + `ruff_source_file::LineIndex`:
+        let src = "\u{feff}a = 1 \\\n+ 2\nb = 3\nc = 4 \\\n+ 5\n";
+        let parsed = parse_module(src).expect("valid");
+        let indexer = ruff_python_index::Indexer::from_tokens(parsed.tokens(), src);
+        let locator = ruff_source_file::LineIndex::from_source_text(src);
+        let starts = indexer.continuation_line_starts();
+        assert_eq!(starts.len(), 2);
+
+        let check_partition = |range: TextRange| -> bool {
+            let start_line_offset = locator.line_start(locator.line_index(range.start()), src);
+            let idx = starts.partition_point(|&start| start < start_line_offset);
+            starts.get(idx).is_some_and(|&start| start < range.end())
+        };
+        let check_linear = |range: TextRange| -> bool {
+            starts.iter().any(|&start| {
+                start < range.end()
+                    && locator.line_index(start) >= locator.line_index(range.start())
+            })
+        };
+
+        // Sweep every single (start, end) pair across the entire UTF-8 BOM source, including
+        // offsets landing directly on continuation line starts and empty ranges.
+        let len = src.len();
+        for s in 0..=len {
+            if !src.is_char_boundary(s) {
+                continue;
+            }
+            for e in s..=len {
+                if !src.is_char_boundary(e) {
+                    continue;
+                }
+                let range = TextRange::new(
+                    TextSize::try_from(s).expect("fits"),
+                    TextSize::try_from(e).expect("fits"),
+                );
+                assert_eq!(
+                    check_partition(range),
+                    check_linear(range),
+                    "mismatch at range {s}..{e}"
+                );
+            }
+        }
     }
 }
