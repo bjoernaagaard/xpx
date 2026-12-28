@@ -1138,3 +1138,35 @@ np.percentile(x,1e-1)"
         .is_empty()
     );
 }
+
+#[test]
+fn positional_tolerance() {
+    let rule = "positional-tolerance";
+    rewrite(
+        rule,
+        "same = np.isclose(a, b, 1e-3)",
+        "same = np.isclose(a, b, rtol=1e-3)",
+    );
+    rewrite(
+        rule,
+        "np.allclose(a,b,(eps + 1), equal_nan=True)",
+        "np.allclose(a,b,rtol=(eps + 1), equal_nan=True)",
+    );
+    rewrite(
+        rule,
+        "np.isclose(a,b,t:=eps)",
+        "np.isclose(a,b,rtol=(t:=eps))",
+    );
+    let ds = check(
+        rule,
+        "import numpy as np
+np.isclose(*a,b,t)
+np.isclose(a,*b,t,equal_nan=True)
+np.isclose(a,b,myRTol)
+np.isclose(a,b,t,atol=0)
+np.isclose(a,b,t,**opts)
+np.isclose(a,b,t,1)",
+    );
+    assert_eq!(ds.len(), 2);
+    assert!(ds.iter().all(|d| d.fix.is_none()));
+}
