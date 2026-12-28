@@ -1421,3 +1421,19 @@ fn same_kind_real_check() {
     assert_eq!(diagnostics.len(), 3);
     assert!(diagnostics.iter().all(|d| d.fix.is_none()));
 }
+
+#[test]
+fn slice_fill_loop() {
+    let rule = "slice-fill-loop";
+    rewrite(
+        rule,
+        "offered = np.zeros_like(line)\nfor level, edge in zip(moved, edges, strict=True):\n    offered[level:] = line[edge]",
+        "step = np.searchsorted(moved, np.arange(line.size), side=\"right\") - 1\noffered = np.where(step >= 0, line[edges[np.maximum(step, 0)]], 0.0)",
+    );
+    let diagnostics = check(
+        rule,
+        "import numpy\nfor i in indices: out[i:] = 1\nfor i in indices: out[i:n] = 2\nfor i in indices: out[i::2] = 3",
+    );
+    assert_eq!(diagnostics.len(), 1);
+    assert!(diagnostics[0].fix.is_none());
+}
