@@ -82,6 +82,7 @@ pub mod numpy_round_trip;
 pub mod object_dates;
 pub mod object_dtype_check;
 pub mod pickle_or_hdf_storage;
+pub mod pivot_table_default_mean;
 
 use std::path::{Component, Path};
 
@@ -191,6 +192,7 @@ pub const RULES: &[&RuleMeta] = &[
     &object_dates::RULE,
     &object_dtype_check::RULE,
     &pickle_or_hdf_storage::RULE,
+    &pivot_table_default_mean::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -357,6 +359,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
         "pivot_table" => {
             groupby_lambda::check(checker, call);
+            pivot_table_default_mean::check(checker, call);
         }
         "from_tuples" => multiindex_from_tuples::check(checker, call),
         "where" => nested_np_where::check(checker, call),

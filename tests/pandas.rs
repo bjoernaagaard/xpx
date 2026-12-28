@@ -4809,3 +4809,35 @@ fn pickle_or_hdf_storage() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn pivot_table_default_mean() {
+    let rule = "pivot-table-default-mean";
+    for (before, after) in [
+        (
+            r#"table = df.pivot_table(index="city", columns="year", values="sold")"#,
+            r#"table = df.pivot_table(index="city", columns="year", values="sold", aggfunc="mean")"#,
+        ),
+        ("df.pivot_table()", r#"df.pivot_table(aggfunc="mean")"#),
+        (
+            "pd.pivot_table(\n    df,\n    index=\"city\",  # rows\n)",
+            "pd.pivot_table(\n    df,\n    index=\"city\", aggfunc=\"mean\",  # rows\n)",
+        ),
+    ] {
+        assert_fix(
+            rule,
+            before,
+            after,
+            "takes the mean of the rows that share a cell",
+        );
+    }
+    for line in [
+        r#"df.pivot_table(index="city", aggfunc="sum")"#,
+        r#"df.pivot_table("sold", "city", "year", "sum")"#,
+        "df.pivot_table(**options)",
+        "df.pivot_table(*options)",
+        r#"df.pivot(index="city", columns="year")"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
