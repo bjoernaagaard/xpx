@@ -112,6 +112,7 @@ pub mod str_replace_regex_default;
 pub mod strftime_date_part;
 pub mod strftime_round_trip;
 pub mod subtract_shift;
+pub mod text_time_key;
 
 use std::path::{Component, Path};
 
@@ -252,6 +253,7 @@ pub const RULES: &[&RuleMeta] = &[
     &strftime_date_part::RULE,
     &strftime_round_trip::RULE,
     &subtract_shift::RULE,
+    &text_time_key::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -524,7 +526,10 @@ fn check_date_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: 
             convert_then_drop_zone::check(checker, call);
             date_range_then_localize::check(checker, call);
         }
-        "strftime" => strftime_date_part::check(checker, call),
+        "strftime" => {
+            strftime_date_part::check(checker, call);
+            text_time_key::check(checker, call);
+        }
         "resample" => set_index_then_resample::check(checker, call),
         "rolling" => {
             integer_lag_on_datetime_index::check(checker, call);

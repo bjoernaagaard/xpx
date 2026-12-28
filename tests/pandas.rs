@@ -6379,3 +6379,44 @@ fn subtract_shift() {
         assert_clean(rule, line);
     }
 }
+
+#[test]
+fn text_time_key() {
+    let rule = "text-time-key";
+    for (format, rounded) in [
+        ("%Y", "to_period(\"Y\")"),
+        ("%Y-%m", "to_period(\"M\")"),
+        ("%Y-%m-%d", "floor(\"D\")"),
+        ("%Y-%m-%d %H", "floor(\"h\")"),
+        ("%Y-%m-%d %H:00", "floor(\"h\")"),
+        ("%Y-%m-%d %H:%M", "floor(\"min\")"),
+    ] {
+        assert_fix(
+            rule,
+            &format!("df.groupby(df[\"time\"].dt.strftime(\"{format}\"))[\"load\"].sum()"),
+            &format!("df.groupby(df[\"time\"].dt.{rounded})[\"load\"].sum()"),
+            "Grouping on formatted text is slow.",
+        );
+    }
+    assert_fix(
+        rule,
+        r#"df.groupby(by=["k", s.dt.strftime("%Y-%m").rename("month")]).size()"#,
+        r#"df.groupby(by=["k", s.dt.to_period("M").rename("month")]).size()"#,
+        "Grouping on formatted text is slow.",
+    );
+    for line in [
+        r#"df.groupby(s.dt.strftime("%A")).size()"#,
+        "df.groupby(s.dt.strftime(style)).size()",
+        "df.groupby(s.dt.strftime(  # month\n    \"%Y-%m\")).size()",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        r#"s.dt.strftime("%Y-%m")"#,
+        r#"df.assign(m=s.dt.strftime("%Y-%m")).groupby("m").size()"#,
+        r#"df.groupby("k").apply(s.dt.strftime("%Y-%m"))"#,
+        r#"df.groupby(stamp.strftime("%Y-%m")).size()"#,
+    ] {
+        assert_clean(rule, line);
+    }
+}
