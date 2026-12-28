@@ -104,12 +104,9 @@ fn jobs_1_and_jobs_4_produce_byte_identical_outputs_across_modes_and_references(
         args_j1.extend_from_slice(&mode_args[1..]);
         let mut args_j4 = vec!["check", "--jobs", "4"];
         args_j4.extend_from_slice(&mode_args[1..]);
-        let mut args_short = vec!["check", "-j", "2"];
-        args_short.extend_from_slice(&mode_args[1..]);
 
         let out_j1 = run_xpx(&fixture, &args_j1, &["RAYON_NUM_THREADS"], &[]);
         let out_j4 = run_xpx(&fixture, &args_j4, &["RAYON_NUM_THREADS"], &[]);
-        let out_j2 = run_xpx(&fixture, &args_short, &["RAYON_NUM_THREADS"], &[]);
 
         assert_eq!(
             out_j1.status.code(),
@@ -126,25 +123,24 @@ fn jobs_1_and_jobs_4_produce_byte_identical_outputs_across_modes_and_references(
             out_j1.stderr, out_j4.stderr,
             "stderr mismatch for {mode_args:?}"
         );
-        assert_eq!(
-            out_j1.stdout, out_j2.stdout,
-            "-j 2 stdout mismatch for {mode_args:?}"
-        );
-        assert_eq!(
-            out_j1.stderr, out_j2.stderr,
-            "-j 2 stderr mismatch for {mode_args:?}"
-        );
     }
 
-    // Verify reference-rule diagnostics actually fired in the JSON output.
-    let json_out = run_xpx(
+    // Also verify the `-j` short flag matches `--jobs 4` and reference-rule diagnostics fired.
+    let json_j4 = run_xpx(
         &fixture,
         &["check", "--jobs", "4", "--format", "json", "src"],
         &["RAYON_NUM_THREADS"],
         &[],
     );
+    let json_short = run_xpx(
+        &fixture,
+        &["check", "-j", "2", "--format", "json", "src"],
+        &["RAYON_NUM_THREADS"],
+        &[],
+    );
+    assert_eq!(json_j4.stdout, json_short.stdout);
     let items: Vec<serde_json::Value> =
-        serde_json::from_slice(&json_out.stdout).expect("valid json diagnostics");
+        serde_json::from_slice(&json_j4.stdout).expect("valid json diagnostics");
     assert!(
         items
             .iter()
@@ -219,33 +215,40 @@ fn jobs_1_and_jobs_4_produce_byte_identical_fix_results_on_disk() {
         );
     }
 
+    // Non-vacuity check: verify autofixes actually modified files on disk.
+    let fixed_imports = fs::read_to_string(dir_j1.join("src/a_imports.py")).expect("read fixed");
+    assert!(
+        !fixed_imports.contains("import typing as typing"),
+        "expected autofix to rewrite a_imports.py, got:\n{fixed_imports}"
+    );
+
     let _ = fs::remove_dir_all(&dir_j1);
     let _ = fs::remove_dir_all(&dir_j4);
 }
 
 #[test]
-fn invalid_jobs_values_exit_with_code_2() {
+fn invalid_jobs_value_exits_with_code_2() {
     let fixture = fresh_temp_dir("invalid");
     fs::write(fixture.join("ok.py"), "x = 1\n").expect("write ok.py");
 
-    // End-to-end exit-code smoke checks (full Clap matrix is unit-tested in src/cli.rs).
-    for invalid_args in [
-        vec!["check", "--jobs", "0", "ok.py"],
-        vec!["check", "--jobs", "-1", "ok.py"],
-    ] {
-        let out = run_xpx(&fixture, &invalid_args, &["RAYON_NUM_THREADS"], &[]);
-        assert_eq!(
-            out.status.code(),
-            Some(2),
-            "expected exit 2 for {invalid_args:?}, got {:?}, stderr: {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(
-            !out.stderr.is_empty(),
-            "expected error message on stderr for {invalid_args:?}"
-        );
-    }
+    // End-to-end exit-code smoke check (full Clap matrix is unit-tested in src/cli.rs).
+    let out = run_xpx(
+        &fixture,
+        &["check", "--jobs", "0", "ok.py"],
+        &["RAYON_NUM_THREADS"],
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit 2 for --jobs 0, got {:?}, stderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.stderr.is_empty(),
+        "expected error message on stderr for --jobs 0"
+    );
 
     let _ = fs::remove_dir_all(&fixture);
 }

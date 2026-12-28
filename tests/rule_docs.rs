@@ -251,6 +251,10 @@ fn rule_docs_contain_no_legacy_xpd_mcp_private_or_corpus_audit_artifacts() {
         "reads only the installed",
         "skipped on scipy older",
         "skipped on an older",
+        "table after the example",
+        "diff above",
+        "record it as a gap",
+        "```diff lang=",
     ];
 
     let mut violations = Vec::new();
