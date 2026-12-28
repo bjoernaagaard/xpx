@@ -455,3 +455,35 @@ fn tree_explainer_path_dependent_model_output() {
         ],
     );
 }
+
+#[test]
+fn audit9a_shap_regressions() {
+    let check_rule = |rule: &str, src: &str| {
+        let rules = RuleSet::from_selectors(&[format!("shap/{rule}")], &[]).unwrap();
+        let res = xpx::check_source(src, Path::new("explain.py"), &rules);
+        assert!(res.syntax_error.is_none(), "{:?}", res.syntax_error);
+        res.diagnostics
+    };
+
+    // P0: ambiguously imported masker does not count as an explicit masker.
+    let ambig = "from shap import LinearExplainer\nfrom shap.maskers import Independent\nIndependent = wrap\nLinearExplainer(model, Independent(X), feature_perturbation='interventional')\n";
+    let diags = check_rule("linear-explainer-deprecated-perturbation", ambig);
+    assert_eq!(diags.len(), 1);
+    let fixed_ambig = apply_fixes(ambig, &diags, true).0;
+    assert!(
+        fixed_ambig.contains("shap.maskers.Independent(Independent(X))"),
+        "{fixed_ambig}"
+    );
+
+    // P1: class-body LinearExplainer before late `import shap` withholds masker wrap fix.
+    let late_shap = "from shap import LinearExplainer\nclass C:\n    e = LinearExplainer(model, X, feature_perturbation='interventional')\nimport shap\n";
+    let diags = check_rule("linear-explainer-deprecated-perturbation", late_shap);
+    assert_eq!(diags.len(), 1);
+    assert!(diags[0].fix.is_none());
+
+    // P1: f-string suppresses hardcoded double-quoted replacement in replace_keyword_value.
+    let fstr = "import shap\nx = f\"{shap.TreeExplainer(model, model_output='probability')}\"\n";
+    let diags = check_rule("tree-explainer-path-dependent-model-output", fstr);
+    assert_eq!(diags.len(), 1);
+    assert!(diags[0].fix.is_none());
+}

@@ -179,10 +179,14 @@ fn translate_statsmodels_name(
     call: &ExprCall,
     keyword: &Keyword,
 ) -> Option<Fix> {
-    // `**options` can hold `debiased` too.
+    // `**options` can hold `debiased` too; avoid injecting double quotes into pre-3.12 f-strings.
     if call.arguments.find_keyword("debiased").is_some()
         || has_keyword_unpacking(&call.arguments)
         || has_comment(checker, keyword.range())
+        || checker
+            .semantic()
+            .current_expressions()
+            .any(Expr::is_f_string_expr)
     {
         return None;
     }

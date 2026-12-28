@@ -39,7 +39,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, callee: Callee<'_>) {
         .and_then(Expr::as_name_expr);
     let (advice, fix) = match data {
         Some(data) => {
-            let column = format!("{}[{name}]", data.id);
+            let column = format!("{}[{name}]", checker.slice(data));
             let advice = format!("Write weights={column}, the column itself.");
             let fix = Fix::unsafe_edit(Edit::range_replacement(column, weights.range()));
             (advice, Some(fix))

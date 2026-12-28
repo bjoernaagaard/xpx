@@ -23,8 +23,10 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         name => super::existing_replacement(checker, call, "scipy.spatial", "KDTree")
             .map(|_| name.range()),
     };
-    let fix =
-        old_name.map(|range| Fix::unsafe_edit(Edit::range_replacement("KDTree".into(), range)));
+    let fix = (!super::in_compat_code(checker))
+        .then_some(old_name)
+        .flatten()
+        .map(|range| Fix::unsafe_edit(Edit::range_replacement("KDTree".into(), range)));
     checker.report_full(
         &RULE,
         RULE.severity,

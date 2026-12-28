@@ -167,8 +167,10 @@ fn reaches_panel_model(checker: &Checker<'_>, set_index: &ExprCall) -> bool {
         _ => false,
     };
     is_assigned
-        || inplace_frame(set_index)
-            .is_some_and(|frame| is_read_by_panel_model(checker, frame, set_index))
+        || inplace_frame(set_index).is_some_and(|frame| {
+            !is_assigned_after(checker, frame, set_index)
+                && is_read_by_panel_model(checker, frame, set_index)
+        })
 }
 
 /// The name of the frame in `<frame>.<method>(..., inplace=True)`.
@@ -236,9 +238,10 @@ fn is_read_by_panel_model(checker: &Checker<'_>, name: &str, set_index: &ExprCal
             if sets_index {
                 return false;
             }
-            is_read |= semantic
-                .expressions(node)
-                .any(|expr| is_argument_of_panel_model(checker, reference.range(), expr));
+            is_read |= reference.start() > set_index.end()
+                && semantic
+                    .expressions(node)
+                    .any(|expr| is_argument_of_panel_model(checker, reference.range(), expr));
         }
     }
     is_read

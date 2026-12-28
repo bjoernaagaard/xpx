@@ -38,7 +38,11 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, model: &'a Expr)
         return;
     }
     let can_fix = first_keyword(call, COVARIANCE_OPTIONS).is_none()
-        && !has_comment_between_arguments(checker, arguments);
+        && !has_comment_between_arguments(checker, arguments)
+        && !checker
+            .semantic()
+            .current_expressions()
+            .any(Expr::is_f_string_expr);
     let fix = can_fix
         .then(|| {
             append_keyword(

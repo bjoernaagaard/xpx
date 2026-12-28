@@ -1231,3 +1231,45 @@ fn audit3_linearmodels_regressions() {
     assert!(final_r.diagnostics.is_empty(), "remaining:\n{cur}");
     assert!(cur.contains("pass"));
 }
+
+#[test]
+fn audit9a_linearmodels_regressions() {
+    let check_rule = |rule: &str, src: &str| {
+        let rules = RuleSet::from_selectors(&[format!("linearmodels/{rule}")], &[]).unwrap();
+        let res = xpx::check_source(src, Path::new("panel.py"), &rules);
+        assert!(res.syntax_error.is_none(), "{:?}", res.syntax_error);
+        res.diagnostics
+    };
+
+    // P0: inplace=True respects reassignment guard and ignores reads before set_index.
+    let reassigned_inplace = "from linearmodels.panel import PanelOLS\nd.set_index(['year', 'id'], inplace=True)\nd = other\nPanelOLS(d.y, d.x)\n";
+    assert!(check_rule("time-before-entity-index", reassigned_inplace).is_empty());
+    let read_before = "from linearmodels.panel import PanelOLS\nPanelOLS(d.y, d.x)\nd.set_index(['year', 'id'], inplace=True)\n";
+    assert!(check_rule("time-before-entity-index", read_before).is_empty());
+
+    // P0: removed-in-linearmodels requires load context on test_linear_constraint.
+    let store_attr = "from linearmodels.iv import IV2SLS\nres = IV2SLS(y, x, z, w).fit()\nres.test_linear_constraint = custom\n";
+    assert!(check_rule("removed-in-linearmodels", store_attr).is_empty());
+
+    // P1: f-string suppresses hardcoded double-quoted fixes in unknown-cov-type and panel-default-covariance.
+    let fstr_cov =
+        "from linearmodels.iv import IV2SLS\nx = f\"{IV2SLS(y, x, z, w).fit(cov_type='HC1')}\"\n";
+    let diags = check_rule("unknown-cov-type", fstr_cov);
+    assert_eq!(diags.len(), 1);
+    assert!(diags[0].fix.is_none());
+
+    let fstr_panel = "from linearmodels.panel import PanelOLS\nx = f\"{PanelOLS(y, x).fit()}\"\n";
+    let diags = check_rule("panel-default-covariance", fstr_panel);
+    assert_eq!(diags.len(), 1);
+    assert!(diags[0].fix.is_none());
+
+    // P1: weights-column-name preserves original identifier spelling for Unicode lookalikes.
+    let unicode_id = "from linearmodels.panel import PanelOLS\nPanelOLS.from_formula('y ~ x', \u{ff43}lass, weights='w')\n";
+    let diags = check_rule("weights-column-name", unicode_id);
+    assert_eq!(diags.len(), 1);
+    let fixed_src = apply_fixes(unicode_id, &diags, true).0;
+    assert!(
+        fixed_src.contains("weights=\u{ff43}lass['w']"),
+        "{fixed_src}"
+    );
+}

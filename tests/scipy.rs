@@ -2207,6 +2207,12 @@ fn audit7b_scipy_regressions() {
         fixed_glued.contains("return optimize.least_squares(f, x0).x"),
         "{fixed_glued}"
     );
+
+    // Audit #9a P1: ckdtree withholds fix inside explicit compat code.
+    let compat_ckdtree = "import scipy\nfrom scipy.spatial import cKDTree\nif scipy.__version__ < '1.6':\n    tree = cKDTree(pts)\n";
+    let hits = scipy_rule("ckdtree", compat_ckdtree);
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].fix.is_none());
 }
 
 #[test]

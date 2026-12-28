@@ -40,6 +40,7 @@ pub fn check_stmt(checker: &mut Checker<'_>, stmt: &Stmt) {
 /// Check `<result>.test_linear_constraint`.
 pub fn check_attribute<'a>(checker: &mut Checker<'a>, attribute: &'a ExprAttribute) {
     if attribute.attr.as_str() == "test_linear_constraint"
+        && attribute.ctx.is_load()
         && checker.is_rule_enabled(&RULE)
         && is_result(
             checker,

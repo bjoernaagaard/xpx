@@ -13,7 +13,7 @@ use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::token::parenthesized_range;
 use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt};
-use ruff_python_semantic::{BindingKind, Imported};
+use ruff_python_semantic::{BindingKind, Imported, Scope, ScopeId, ScopeKind};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -131,10 +131,15 @@ fn lacks_background(arguments: &Arguments) -> bool {
             .all(|keyword| keyword.arg.is_some())
 }
 
-/// Replace the value of `keyword`, unless that drops a comment.
+/// Replace the value of `keyword`, unless that drops a comment or injects quotes into an f-string.
 fn replace_keyword_value(checker: &Checker<'_>, keyword: &Keyword, value: &str) -> Option<Fix> {
     let range = keyword.value.range();
-    (!checker.indexer().comment_ranges().intersects(range))
+    let in_f_string = value.contains(['"', '\''])
+        && checker
+            .semantic()
+            .current_expressions()
+            .any(Expr::is_f_string_expr);
+    (!in_f_string && !checker.indexer().comment_ranges().intersects(range))
         .then(|| Fix::unsafe_edit(Edit::range_replacement(value.to_owned(), range)))
 }
 
@@ -191,11 +196,24 @@ fn mentions_masker(checker: &Checker<'_>, expr: &Expr) -> bool {
             _ => return false,
         };
         module.ends_with("maskers")
-            || checker
-                .semantic()
-                .resolve_qualified_name(part)
-                .is_some_and(|name| matches!(name.segments(), ["shap", "maskers", _, ..]))
+            || (checker.resolves_unambiguously_to_module(part, "shap")
+                && checker
+                    .semantic()
+                    .resolve_qualified_name(part)
+                    .is_some_and(|name| matches!(name.segments(), ["shap", "maskers", _, ..])))
     })
+}
+
+fn is_unconditional_in_scope(checker: &Checker<'_>, scope: ScopeId, stmt: &Stmt) -> bool {
+    match &checker.semantic().scopes[scope].kind {
+        ScopeKind::Module => checker
+            .module_body()
+            .iter()
+            .any(|s| s.range() == stmt.range()),
+        ScopeKind::Function(f) => f.body.iter().any(|s| s.range() == stmt.range()),
+        ScopeKind::Class(c) => c.body.iter().any(|s| s.range() == stmt.range()),
+        _ => false,
+    }
 }
 
 /// Name the `shap` module at `call`, with the edit that imports it if the file does not.
@@ -213,22 +231,28 @@ fn shap_namespace<'a>(
     {
         return Some((checker.slice(&*attr.value), None));
     }
+    if semantic.current_scopes().any(Scope::uses_star_imports) {
+        return None;
+    }
     let Some(id) = semantic.lookup_symbol("shap").binding_id() else {
         return Some(("shap", ensure_import(checker, "shap", None)));
     };
     let scope = semantic.binding(id).scope;
-    let mut bound_before_call = false;
-    for id in semantic.scopes[scope].get_all("shap") {
+    let in_class_body = matches!(semantic.current_scope().kind, ScopeKind::Class(_));
+    let runs_later = |start| (scope == semantic.scope_id || in_class_body) && start > call.start();
+    let valid = semantic.scopes[scope].get_all("shap").all(|id| {
         let binding = semantic.binding(id);
         let is_module = match &binding.kind {
             BindingKind::Import(import) => import.qualified_name().segments() == ["shap"],
             BindingKind::SubmoduleImport(_) => true,
             _ => false,
         };
-        if !is_module || semantic.rebinding_scopes(id).is_some() {
-            return None;
-        }
-        bound_before_call |= scope != semantic.scope_id || binding.start() < call.start();
-    }
-    bound_before_call.then_some(("shap", None))
+        is_module
+            && semantic.rebinding_scopes(id).is_none()
+            && !runs_later(binding.start())
+            && binding
+                .statement(semantic)
+                .is_some_and(|stmt| is_unconditional_in_scope(checker, scope, stmt))
+    });
+    valid.then_some(("shap", None))
 }
