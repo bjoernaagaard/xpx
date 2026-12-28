@@ -3,7 +3,7 @@ use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
-use super::{append_keyword, fit_receiver, imported_name};
+use super::{append_keyword, fit_receiver, has_unpacking, imported_name};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
@@ -42,8 +42,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 | "permutation_importance"
         )
     ) || args.find_keyword("scoring").is_some()
-        || args.args.iter().any(Expr::is_starred_expr)
-        || args.keywords.iter().any(|kw| kw.arg.is_none())
+        || has_unpacking(args)
         || !args
             .iter_source_order()
             .any(|arg| any_over_expr(arg.value(), |expr| is_thresholder(checker, expr)))

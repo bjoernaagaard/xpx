@@ -594,3 +594,44 @@ def shadow(wrapped):
     assert_eq!(after.matches(r#"scoring="accuracy""#).count(), 3);
     assert_eq!(marked(rule, &after).len(), 3);
 }
+
+#[test]
+fn unseeded_random_estimator() {
+    let rule = "unseeded-random-estimator";
+    let source = r#"from sklego.dummy import RandomRegressor
+from sklego.preprocessing import RandomAdder as Add
+baseline = RandomRegressor(strategy="normal")
+Add(1,)
+Add(*args)
+Add(**options)
+Add(1, seed)
+RandomRegressor(random_state=None)
+"#;
+    assert_eq!(
+        marked(rule, source),
+        [r#"RandomRegressor(strategy="normal")"#, "Add(1,)"]
+    );
+    assert_eq!(
+        fixed(rule, source),
+        source
+            .replace(
+                r#"strategy="normal""#,
+                r#"strategy="normal", random_state=0"#
+            )
+            .replace("Add(1,)", "Add(1, random_state=0)")
+    );
+    for file in [
+        "tests/example.py",
+        "pkg/tests/sub/model.py",
+        "test_model.py",
+        "pkg/model_test.py",
+        "conftest.py",
+    ] {
+        assert!(
+            xpx::check_source(source, Path::new(file), &rule_set(rule))
+                .diagnostics
+                .is_empty(),
+            "{file}"
+        );
+    }
+}

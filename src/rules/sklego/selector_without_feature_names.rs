@@ -5,7 +5,10 @@ use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
-use super::{argument_text, fit_receiver, imported_name, is_pipeline, model_name, needs_import};
+use super::{
+    argument_text, fit_receiver, has_unpacking, imported_name, is_pipeline, model_name,
+    needs_import,
+};
 use crate::checker::Checker;
 use crate::edits::insert_import_statement;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
@@ -66,10 +69,7 @@ fn selector(checker: &Checker<'_>, expr: &Expr) -> Option<(&'static str, Option<
 
 fn replace(checker: &Checker<'_>, step: &ExprCall, name: &str) -> Option<Fix> {
     let args = &step.arguments;
-    if checker.indexer().comment_ranges().intersects(step.range())
-        || args.args.iter().any(Expr::is_starred_expr)
-        || args.keywords.iter().any(|kw| kw.arg.is_none())
-    {
+    if checker.indexer().comment_ranges().intersects(step.range()) || has_unpacking(args) {
         return None;
     }
     let mut imports = Vec::new();

@@ -19,6 +19,7 @@ pub mod scorer_called_as_metric;
 pub mod selector_without_feature_names;
 pub mod superseded_estimator;
 pub mod thresholder_score;
+pub mod unseeded_random_estimator;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Arguments, token::TokenKind};
@@ -51,6 +52,7 @@ pub const RULES: &[&RuleMeta] = &[
     &selector_without_feature_names::RULE,
     &superseded_estimator::RULE,
     &thresholder_score::RULE,
+    &unseeded_random_estimator::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
@@ -182,6 +184,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         {
             superseded_estimator::check(checker, call, name);
         }
+        "RandomRegressor" | "RandomAdder"
+            if checker.is_rule_enabled(&unseeded_random_estimator::RULE) =>
+        {
+            unseeded_random_estimator::check(checker, call, name);
+        }
         _ => {}
     }
 }
@@ -300,4 +307,8 @@ fn argument_text<'a>(checker: &Checker<'a>, value: &Expr) -> std::borrow::Cow<'a
 fn fit_receiver(expr: &Expr) -> Option<&Expr> {
     let method = expr.as_call_expr()?.func.as_attribute_expr()?;
     (method.attr.as_str() == "fit").then_some(&method.value)
+}
+
+fn has_unpacking(args: &Arguments) -> bool {
+    args.args.iter().any(Expr::is_starred_expr) || args.keywords.iter().any(|kw| kw.arg.is_none())
 }
