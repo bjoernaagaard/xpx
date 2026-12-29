@@ -85,7 +85,36 @@ pub fn check_fixture_hermetic(
 
 pub(crate) type SharedDb = OnceLock<Result<Mutex<XpxDb>, String>>;
 type ScopedDbKey = (SystemPathBuf, Vec<SystemPathBuf>);
-const MAX_SCOPED_DBS: usize = 64;
+const MAX_SCOPED_DBS: usize = 8;
+
+#[derive(Default)]
+struct ScopedDbCache {
+    tick: u64,
+    entries: FxHashMap<ScopedDbKey, (u64, Arc<SharedDb>)>,
+}
+
+impl ScopedDbCache {
+    fn get_or_insert(&mut self, key: ScopedDbKey) -> Arc<SharedDb> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if let Some((last_used, existing)) = self.entries.get_mut(&key) {
+            *last_used = tick;
+            return Arc::clone(existing);
+        }
+        if self.entries.len() >= MAX_SCOPED_DBS
+            && let Some(evict) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (last_used, _))| *last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&evict);
+        }
+        let entry = Arc::new(OnceLock::new());
+        self.entries.insert(key, (tick, Arc::clone(&entry)));
+        entry
+    }
+}
 
 #[derive(Clone, Copy)]
 enum TargetRegistration {
@@ -150,7 +179,7 @@ pub(crate) struct Engine<'a> {
     files: &'a [PathBuf],
     history: Option<History<'a>>,
     shared: SharedDb,
-    scoped_dbs: Mutex<FxHashMap<ScopedDbKey, Arc<SharedDb>>>,
+    scoped_dbs: Mutex<ScopedDbCache>,
     cwd: OnceLock<Result<SystemPathBuf, String>>,
     canonical_files: OnceLock<Vec<SystemPathBuf>>,
     local_libraries: Mutex<FxHashMap<(SystemPathBuf, SystemPathBuf), Option<SystemPathBuf>>>,
@@ -168,7 +197,7 @@ impl<'a> Engine<'a> {
             files,
             history: None,
             shared: OnceLock::new(),
-            scoped_dbs: Mutex::new(FxHashMap::default()),
+            scoped_dbs: Mutex::new(ScopedDbCache::default()),
             cwd: OnceLock::new(),
             canonical_files: OnceLock::new(),
             local_libraries: Mutex::new(FxHashMap::default()),
@@ -523,17 +552,11 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    fn try_scoped_db(&self, key: ScopedDbKey) -> Option<Arc<SharedDb>> {
-        let mut dbs = self.scoped_dbs.lock().expect("scoped database map lock");
-        if let Some(existing) = dbs.get(&key) {
-            return Some(Arc::clone(existing));
-        }
-        if dbs.len() >= MAX_SCOPED_DBS {
-            return None;
-        }
-        let entry = Arc::new(OnceLock::new());
-        dbs.insert(key, Arc::clone(&entry));
-        Some(entry)
+    fn scoped_db(&self, key: ScopedDbKey) -> Arc<SharedDb> {
+        self.scoped_dbs
+            .lock()
+            .expect("scoped database cache lock")
+            .get_or_insert(key)
     }
 
     pub fn check(
@@ -605,14 +628,9 @@ impl<'a> Engine<'a> {
             &local
         } else {
             let key = (prepared.project.clone(), prepared.source_roots());
-            if let Some(entry) = self.try_scoped_db(key) {
-                registration = TargetRegistration::Scoped;
-                pooled = entry;
-                pooled.as_ref()
-            } else {
-                registration = TargetRegistration::Single;
-                &local
-            }
+            registration = TargetRegistration::Scoped;
+            pooled = self.scoped_db(key);
+            pooled.as_ref()
         };
         let db = scoped.get_or_init(|| {
             self.database(prepared, config, registration)
