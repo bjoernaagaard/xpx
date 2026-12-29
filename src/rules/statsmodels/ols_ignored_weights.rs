@@ -3,6 +3,7 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::edits::{ImportTarget, resolve_or_import};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::statsmodels::StatsmodelsCallee;
@@ -20,16 +21,22 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, callee: StatsmodelsCall
     if !checker.is_rule_enabled(&RULE) {
         return;
     }
-    if call.arguments.find_keyword("weights").is_none() {
+    let Some(weights) = call.arguments.find_keyword("weights") else {
         return;
-    }
+    };
 
     let message = "Statsmodels OLS ignores weights. Use WLS with inverse-variance weights for a weighted fit, or remove weights for an unweighted fit.";
-    if let Some(fix) = build_ols_to_wls_fix(checker, call, callee) {
-        checker.report_with_fix(&RULE, call.range(), message, fix);
-    } else {
-        checker.report(&RULE, call.range(), message);
-    }
+    let fix = build_ols_to_wls_fix(checker, call, callee);
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        message,
+        fix,
+        Evidence::note(
+            weights.range(),
+            "Explicit weights argument to statsmodels OLS",
+        ),
+    );
 }
 
 fn build_ols_to_wls_fix(

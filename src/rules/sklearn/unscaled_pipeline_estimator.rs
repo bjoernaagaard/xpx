@@ -1,5 +1,6 @@
 use super::{any_arg, called, import_member, member};
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::pandas::lists_every_argument;
 use ruff_diagnostics::{Edit, Fix};
@@ -60,8 +61,22 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
             .map(|step| (step, args.into()))
     };
     let Some((step, parent)) = step else {
-        if any_arg(call, |e| sensitive(checker, e)) {
-            checker.report(&RULE, call.range(), RULE.summary);
+        let mut origin = None;
+        any_arg(call, |expr| {
+            origin = sensitive(checker, expr).then(|| expr.range());
+            origin.is_some()
+        });
+        if let Some(origin) = origin {
+            checker.report_fact(
+                &RULE,
+                call.range(),
+                RULE.summary,
+                None,
+                Evidence::note(
+                    origin,
+                    "scikit-learn pipeline contains a scale-sensitive estimator",
+                ),
+            );
         }
         return;
     };
@@ -83,8 +98,17 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         import_member(checker, "sklearn.preprocessing", "StandardScaler", start)
             .map(|imports| Fix::unsafe_edits(Edit::insertion(insert.into(), start), imports))
     };
-    checker.report_full(&RULE, RULE.severity, step.range(),
-        "This estimator is sensitive to feature scale. Add a scaler such as StandardScaler or RobustScaler before it in the pipeline.", fix);
+    let message = "This estimator is sensitive to feature scale. Add a scaler such as StandardScaler or RobustScaler before it in the pipeline.";
+    checker.report_fact(
+        &RULE,
+        step.range(),
+        message,
+        fix,
+        Evidence::note(
+            step.range(),
+            "scikit-learn pipeline contains a scale-sensitive estimator",
+        ),
+    );
 }
 
 // A dynamic step can already scale the inputs.

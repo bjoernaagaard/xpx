@@ -3,6 +3,7 @@ use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
@@ -30,5 +31,14 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     }
     let fix = remove_keyword_argument(args, direction, checker.tokens(), checker.source())
         .map(Fix::unsafe_edit);
-    checker.report_full(&RULE, RULE.severity, call.range(), MESSAGE, fix);
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        MESSAGE,
+        fix,
+        Evidence::note(
+            args.range(),
+            "Both direction keywords are supplied; neither is a literal None",
+        ),
+    );
 }

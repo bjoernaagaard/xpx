@@ -4,6 +4,7 @@ use ruff_python_semantic::BindingKind;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -33,7 +34,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         }
         _ => return,
     };
-    checker.report_full(&RULE, RULE.severity, call.range(), MESSAGE, fix);
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        MESSAGE,
+        fix,
+        Evidence::note(call.func.range(), "Resolves to polars.sql"),
+    );
 }
 
 fn references_table(sql: &str) -> bool {

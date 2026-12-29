@@ -3,6 +3,7 @@ use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::hierarchicalforecast::hf_callable;
 use crate::rules::linearmodels::has_unpacking;
@@ -42,10 +43,16 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
         return;
     }
 
-    checker.report(
+    let message = "This MinTrace method needs in-sample residuals to estimate forecast error covariance. Pass Y_df with the observed targets and the fitted values of the base models.";
+    checker.report_fact(
         &RULE,
         call.range(),
-        "This MinTrace method needs in-sample residuals to estimate forecast error covariance. Pass Y_df with the observed targets and the fitted values of the base models.",
+        message,
+        None,
+        Evidence::note(
+            checker.receiver_origin(receiver),
+            "Reconciler includes MinTrace with mint_shrink",
+        ),
     );
 }
 

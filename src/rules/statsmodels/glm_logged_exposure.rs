@@ -4,6 +4,7 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::linearmodels::has_unpacking;
 use crate::rules::statsmodels::StatsmodelsCallee;
@@ -46,15 +47,17 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, callee: StatsmodelsCall
         && !log_call.arguments.args[0].is_starred_expr()
         && log_call.arguments.keywords.is_empty();
 
+    let evidence = Evidence::note(
+        log_call.func.range(),
+        "Exposure is passed through a logarithm",
+    );
     if is_simple_log {
         let inner = &log_call.arguments.args[0];
-        if checker
+        let fix = (!checker
             .indexer()
             .comment_ranges()
-            .intersects(log_call.range())
-        {
-            checker.report(&RULE, log_call.range(), message);
-        } else {
+            .intersects(log_call.range()))
+        .then(|| {
             let replacement = if let Some(paren_range) =
                 parenthesized_range(inner.into(), (&log_call.arguments).into(), checker.tokens())
             {
@@ -66,9 +69,9 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, callee: StatsmodelsCall
             } else {
                 checker.slice(inner).to_string()
             };
-            let fix = Fix::unsafe_edit(Edit::range_replacement(replacement, log_call.range()));
-            checker.report_with_fix(&RULE, log_call.range(), message, fix);
-        }
+            Fix::unsafe_edit(Edit::range_replacement(replacement, log_call.range()))
+        });
+        checker.report_fact(&RULE, log_call.range(), message, fix, evidence);
         return;
     }
 
@@ -79,20 +82,20 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, callee: StatsmodelsCall
         }
         _ => false,
     };
-    if let Some(kw) = exposure_kw
+    let fix = if let Some(kw) = exposure_kw
         && let Some(arg_id) = &kw.arg
         && !positional_offset
         && !has_unpacking(&call.arguments)
         && call.arguments.find_keyword("offset").is_none()
     {
-        let fix = Fix::unsafe_edit(Edit::range_replacement(
+        Some(Fix::unsafe_edit(Edit::range_replacement(
             "offset".to_string(),
             arg_id.range(),
-        ));
-        checker.report_with_fix(&RULE, call.range(), message, fix);
+        )))
     } else {
-        checker.report(&RULE, call.range(), message);
-    }
+        None
+    };
+    checker.report_fact(&RULE, call.range(), message, fix, evidence);
 }
 
 fn is_numpy_or_math_log(checker: &Checker<'_>, func: &Expr) -> bool {

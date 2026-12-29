@@ -3,6 +3,7 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::edits::{ImportTarget, resolve_or_import};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::{append_keyword, set_keyword};
@@ -47,11 +48,17 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     }
 
     let message = "GlobalSklearnTransformer wraps a FunctionTransformer with no inverse_func, so MLForecast.predict returns transformed target units without error. Pass inverse_func= to FunctionTransformer or use a reversible scaler.";
-    if let Some(fix) = build_known_inverse_fix(checker, ft_call, func_expr) {
-        checker.report_with_fix(&RULE, call.range(), message, fix);
-    } else {
-        checker.report(&RULE, call.range(), message);
-    }
+    let fix = build_known_inverse_fix(checker, ft_call, func_expr);
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        message,
+        fix,
+        Evidence::note(
+            ft_call.range(),
+            "A func argument is supplied without an explicit inverse function",
+        ),
+    );
 }
 
 fn is_sklearn_function_transformer(checker: &Checker<'_>, func: &Expr) -> bool {

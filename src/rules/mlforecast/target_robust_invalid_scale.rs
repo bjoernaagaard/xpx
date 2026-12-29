@@ -3,6 +3,7 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -30,17 +31,24 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     }
 
     let message = "mlforecast LocalRobustScaler accepts only \"iqr\" or \"mad\" for scale. Any other string silently falls back to \"mad\". Pass scale=\"iqr\" or scale=\"mad\".";
-    if checker
+    let fix = (!checker
         .indexer()
         .comment_ranges()
-        .intersects(scale_expr.range())
-    {
-        checker.report(&RULE, call.range(), message);
-    } else {
-        let fix = Fix::unsafe_edit(Edit::range_replacement(
+        .intersects(scale_expr.range()))
+    .then(|| {
+        Fix::unsafe_edit(Edit::range_replacement(
             "\"iqr\"".to_string(),
             scale_expr.range(),
-        ));
-        checker.report_with_fix(&RULE, call.range(), message, fix);
-    }
+        ))
+    });
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        message,
+        fix,
+        Evidence::note(
+            scale_expr.range(),
+            "Scale is a string other than iqr or mad",
+        ),
+    );
 }

@@ -3,6 +3,7 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -51,7 +52,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     if !super::expected_failure(checker, call, "XGBoostError")
         && !super::legacy_branch(checker, call, &["3.1", "3.1.0"])
     {
-        checker.report_full(&RULE, RULE.severity, call.range(), MESSAGE, fix);
+        checker.report_fact(
+            &RULE,
+            call.range(),
+            MESSAGE,
+            fix,
+            Evidence::note(args.range(), "Tree method is gpu_hist"),
+        );
     }
 }
 

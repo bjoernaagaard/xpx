@@ -3,6 +3,7 @@ use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::{append_keyword, set_keyword};
 use crate::rules::coreforecast::is_nonpositive_int_literal;
@@ -40,8 +41,12 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     };
 
     let message = "future_exog_to_historic defaults to h=0 and returns the frame unchanged with an empty future frame. Pass a positive forecast horizon h.";
-    match edit {
-        Some(edit) => checker.report_with_fix(&RULE, call.range(), message, Fix::unsafe_edit(edit)),
-        None => checker.report(&RULE, call.range(), message),
-    }
+    let fix = edit.map(Fix::unsafe_edit);
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        message,
+        fix,
+        Evidence::note(call.func.range(), "Resolves to future_exog_to_historic"),
+    );
 }

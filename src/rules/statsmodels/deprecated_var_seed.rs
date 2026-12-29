@@ -3,6 +3,7 @@ use ruff_python_ast::{Expr, ExprAttribute, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::linearmodels::has_unpacking;
 use crate::rules::statsmodels::{StatsmodelsCallee, statsmodels_callee};
@@ -49,7 +50,16 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, attr: &'a ExprAt
         return;
     };
     let fix = Fix::unsafe_edit(Edit::range_replacement("rng".to_string(), arg_id.range()));
-    checker.report_with_fix(&RULE, seed_kw.range(), message, fix);
+    checker.report_fact(
+        &RULE,
+        seed_kw.range(),
+        message,
+        Some(fix),
+        Evidence::note(
+            checker.receiver_origin(receiver),
+            "Receiver originates from a statsmodels VAR fit",
+        ),
+    );
 }
 
 fn is_var_fit_result<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {

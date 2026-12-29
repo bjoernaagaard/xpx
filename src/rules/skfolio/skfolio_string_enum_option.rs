@@ -3,6 +3,7 @@ use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -61,7 +62,16 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str, visible: &[
             .iter()
             .find(|m| m.eq_ignore_ascii_case(value.value.to_str()))
         else {
-            checker.report(&RULE, call.range(), message);
+            checker.report_fact(
+                &RULE,
+                call.range(),
+                message,
+                None,
+                Evidence::note(
+                    value.range(),
+                    "Option is a string literal, not an enum member",
+                ),
+            );
             continue;
         };
         let fix = (!checker.indexer().comment_ranges().intersects(value.range())
@@ -72,6 +82,15 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str, visible: &[
                 value.range(),
             ))
         });
-        checker.report_full(&RULE, RULE.severity, kw.range(), message, fix);
+        checker.report_fact(
+            &RULE,
+            kw.range(),
+            message,
+            fix,
+            Evidence::note(
+                value.range(),
+                "Option is a string literal, not an enum member",
+            ),
+        );
     }
 }

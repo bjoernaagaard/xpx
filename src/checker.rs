@@ -34,6 +34,8 @@ use crate::versions::LibraryVersions;
 #[derive(Clone, Copy)]
 pub(crate) struct ModuleInput<'a> {
     pub module: &'a ModModule,
+    /// Extra typed packs reached through project imports, never pure packs.
+    pub project_packs: PackSet,
     pub tokens: &'a Tokens,
     #[cfg(feature = "typed")]
     pub typed: Option<(
@@ -68,6 +70,8 @@ pub struct Checker<'a> {
     pub(crate) isolated_edits: RefCell<FxHashSet<Edit>>,
     eval_scope: Cell<Option<ScopeId>>,
     active_packs: PackSet,
+    #[cfg(feature = "typed")]
+    active_typed_packs: PackSet,
     rule_set: &'a RuleSet,
     config: &'a Config,
     policies: Option<Box<crate::policy::FilePolicies<'a>>>,
@@ -109,6 +113,7 @@ impl<'a> Checker<'a> {
         Self::check_input(
             ModuleInput {
                 module,
+                project_packs: PackSet::default(),
                 tokens,
                 #[cfg(feature = "typed")]
                 typed: None,
@@ -122,7 +127,7 @@ impl<'a> Checker<'a> {
 
     #[cfg(feature = "typed")]
     pub(crate) fn is_typed_pack_active(&self, pack: Pack) -> bool {
-        self.is_pack_active(pack) && self.rule_set.type_packs().contains(pack)
+        self.active_typed_packs.contains(pack)
     }
 
     #[cfg(feature = "typed")]
@@ -175,7 +180,7 @@ impl<'a> Checker<'a> {
         if policies.is_some() {
             active_packs.insert(Pack::Policy);
         }
-        if active_packs.is_empty() {
+        if active_packs.is_empty() && input.project_packs.is_empty() {
             if !source.contains("xpx:") {
                 return Vec::new();
             }
@@ -226,6 +231,10 @@ impl<'a> Checker<'a> {
             isolated_edits: RefCell::default(),
             eval_scope: Cell::new(None),
             active_packs,
+            #[cfg(feature = "typed")]
+            active_typed_packs: active_packs
+                .union(input.project_packs)
+                .intersection(rule_set.type_packs()),
             policies,
             rule_set,
             config,
@@ -244,18 +253,7 @@ impl<'a> Checker<'a> {
             rules::python::citation_outside_references::check(&mut checker);
             checker.path = path;
         }
-        // Historical modules already have a complete reference corpus. The
-        // live buffer overlay can otherwise replace a different file through
-        // a working-tree symlink, or add back a deleted, ignored module.
-        if config.has_source_reference_config()
-            && let Some(old) = history
-        {
-            checker.source_references = (old.check_names
-                && rule_set.is_enabled(&rules::python::source_derived_name::RULE))
-            .then(|| config.collected_references())
-            .filter(|refs| !refs.is_empty())
-            .map(Cow::Borrowed);
-        }
+        checker.use_historical_references();
         checker.visit_body(&module.body);
         #[cfg(feature = "typed")]
         rules::finish_typed_module(&mut checker);
@@ -264,6 +262,24 @@ impl<'a> Checker<'a> {
             crate::baseline::capture_scopes(module, tokens, Some(&checker.semantic));
         }
         checker.diagnostics
+    }
+
+    fn use_historical_references(&mut self) {
+        let config = self.config;
+        // Historical modules already have a complete reference corpus. The
+        // live buffer overlay can otherwise replace a different file through
+        // a working-tree symlink, or add back a deleted, ignored module.
+        if config.has_source_reference_config()
+            && let Some(old) = crate::baseline::historical()
+        {
+            self.source_references = (old.check_names
+                && self
+                    .rule_set
+                    .is_enabled(&rules::python::source_derived_name::RULE))
+            .then(|| config.collected_references())
+            .filter(|refs| !refs.is_empty())
+            .map(Cow::Borrowed);
+        }
     }
 
     fn finish_diagnostics(&mut self, suppression_path: &Path) {
@@ -565,7 +581,10 @@ impl<'a> Checker<'a> {
     #[inline]
     #[must_use]
     pub fn is_rule_enabled(&self, rule: &'static RuleMeta) -> bool {
-        self.active_packs.contains(rule.pack) && self.rule_set.is_enabled(rule)
+        let active = self.active_packs.contains(rule.pack);
+        #[cfg(feature = "typed")]
+        let active = active || (self.is_typed_pack_active(rule.pack) && rule.requires_types());
+        active && self.rule_set.is_enabled(rule)
     }
 
     /// Look up the [`ScopeId`] created by a scope-defining node (`FunctionDef`, `ClassDef`,
@@ -888,6 +907,34 @@ impl<'a> Checker<'a> {
         self.report_full(variant, variant.rule.severity, range, message, Some(fix));
     }
 
+    /// Cite a proven receiver's initializer when a single binding establishes
+    /// it. If several assignments match, cite the use rather than picking one.
+    pub fn receiver_origin(&self, receiver: &Expr) -> TextRange {
+        use ruff_python_semantic::analyze::typing::find_binding_value;
+
+        receiver
+            .as_name_expr()
+            .and_then(|name| self.semantic.only_binding(name))
+            .and_then(|id| find_binding_value(self.semantic.binding(id), &self.semantic))
+            .filter(|value| value.end() < receiver.start())
+            .map_or_else(|| receiver.range(), Ranged::range)
+    }
+
+    pub fn report_fact(
+        &mut self,
+        rule: impl Into<Variant>,
+        range: TextRange,
+        message: impl Into<String>,
+        fix: Option<Fix>,
+        evidence: crate::diagnostic::Evidence,
+    ) {
+        let variant = rule.into();
+        let mut diagnostic = self.diagnostic(variant.rule, range, message);
+        diagnostic.fix = fix;
+        diagnostic.evidence.push(evidence);
+        self.emit_variant(diagnostic, variant);
+    }
+
     pub fn report_full(
         &mut self,
         rule: impl Into<Variant>,
@@ -939,6 +986,8 @@ impl<'a> Checker<'a> {
                 .config
                 .effective_severity(diagnostic.rule, diagnostic.severity);
         }
+        #[cfg(feature = "typed")]
+        diagnostic.relativize_origins();
         self.diagnostics.push(diagnostic);
     }
 

@@ -3,6 +3,7 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -65,5 +66,11 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     } else {
         super::append_option(checker, args, "stratified=False")
     };
-    checker.report_with_fix(&RULE, call.range(), MESSAGE, Fix::unsafe_edit(edit));
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        MESSAGE,
+        Some(Fix::unsafe_edit(edit)),
+        Evidence::note(objective.range(), "Regression objective"),
+    );
 }

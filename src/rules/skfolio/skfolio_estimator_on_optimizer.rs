@@ -3,6 +3,7 @@ use ruff_python_ast::{ArgOrKeyword, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -24,7 +25,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, prior_available: bool) 
         return;
     };
     if (mu.is_some() && cov.is_some()) || args.find_keyword("prior_estimator").is_some() {
-        checker.report(&RULE, call.range(), MESSAGE);
+        checker.report_fact(
+            &RULE,
+            call.range(),
+            MESSAGE,
+            None,
+            Evidence::note(call.func.range(), "skfolio optimizer constructor"),
+        );
         return;
     }
     let fix =
@@ -34,5 +41,11 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, prior_available: bool) 
                 kw.range(),
             ))
         });
-    checker.report_full(&RULE, RULE.severity, kw.range(), MESSAGE, fix);
+    checker.report_fact(
+        &RULE,
+        kw.range(),
+        MESSAGE,
+        fix,
+        Evidence::note(call.func.range(), "skfolio optimizer constructor"),
+    );
 }

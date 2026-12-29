@@ -6,6 +6,7 @@ use ruff_python_ast::{
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -30,10 +31,15 @@ pub fn check<'a>(checker: &mut Checker<'a>, loop_stmt: &'a StmtFor) {
     };
     evidence.visit_body(&loop_stmt.body);
     if evidence.trained && evidence.indexed && !evidence.pruning {
-        checker.report(
+        checker.report_fact(
             &RULE,
             loop_stmt.range(),
             "Use lightgbm.cv(..., folds=splitter) instead of calling lightgbm.train() per fold.",
+            None,
+            Evidence::note(
+                index.range(),
+                "Training split index used in a subscript in the fold body",
+            ),
         );
     }
 }

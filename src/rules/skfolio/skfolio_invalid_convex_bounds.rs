@@ -3,6 +3,7 @@ use ruff_python_ast::ExprCall;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -24,7 +25,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     if let (Some(min), Some(max)) = (number("min_weights"), number("max_weights"))
         && min > max
     {
-        checker.report(&RULE, call.range(), BOUNDS);
+        checker.report_fact(
+            &RULE,
+            call.range(),
+            BOUNDS,
+            None,
+            Evidence::note(args.range(), "Minimum weight exceeds maximum weight"),
+        );
     }
     if name == "MeanRisk" {
         let mut edits = ["l1_coef", "l2_coef"].into_iter().filter_map(|key| {
@@ -33,11 +40,12 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
                 .then(|| Edit::range_deletion(TextRange::at(value.start(), TextSize::new(1))))
         });
         if let Some(first) = edits.next() {
-            checker.report_with_fix(
+            checker.report_fact(
                 &RULE,
                 call.range(),
                 PENALTY,
-                Fix::unsafe_edits(first, edits),
+                Some(Fix::unsafe_edits(first, edits)),
+                Evidence::note(args.range(), "Negative regularization coefficient"),
             );
         }
     }
@@ -63,12 +71,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         && super::number(&beta.value).is_some_and(|n| !(0.0..=1.0).contains(&n))
     {
         let edit = super::set_option(checker, call, Some(&beta.value), key, "0.95");
-        checker.report_full(
-            &RULE,
-            Severity::Warning,
-            call.range(),
-            CONFIDENCE,
-            edit.map(Fix::unsafe_edit),
-        );
+        let mut diagnostic = checker.diagnostic(&RULE, call.range(), CONFIDENCE);
+        diagnostic.severity = Severity::Warning;
+        diagnostic.fix = edit.map(Fix::unsafe_edit);
+        diagnostic.evidence.push(Evidence::note(
+            beta.value.range(),
+            "Confidence level is outside [0, 1]",
+        ));
+        checker.emit(diagnostic);
     }
 }

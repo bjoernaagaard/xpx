@@ -1,5 +1,6 @@
 use super::leaf;
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::edits::has_continuation_on_range_lines;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::append_keyword;
@@ -52,8 +53,18 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let fix = checker
         .can_insert_quoted_string()
         .then(|| Fix::safe_edit(edit));
-    checker.report_full(
-        RULE.since("1.6").replacement(&[1, 6]), RULE.severity, range, format!("Specify order for CVXPY {function}. Use order=\"F\" for column-major order or order=\"C\" for row-major order."), fix,
+    let message = format!(
+        "Specify order for CVXPY {function}. Use order=\"F\" for column-major order or order=\"C\" for row-major order."
+    );
+    checker.report_fact(
+        RULE.since("1.6").replacement(&[1, 6]),
+        range,
+        message,
+        fix,
+        Evidence::note(
+            call.func.range(),
+            "CVXPY operation with an implicit element order",
+        ),
     );
 }
 

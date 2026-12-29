@@ -70,6 +70,10 @@ pub enum Fact {
 }
 
 impl Evidence {
+    pub fn note(range: TextRange, note: &str) -> Self {
+        Self::new(range, Fact::Note(note.into()))
+    }
+
     pub fn new(range: TextRange, fact: Fact) -> Self {
         Self {
             range,
@@ -86,6 +90,25 @@ impl Evidence {
 }
 
 impl Diagnostic {
+    /// Capture the same path convention for the finding and its origins
+    /// before the working directory can change.
+    #[cfg(feature = "typed")]
+    pub(crate) fn relativize_origins(&mut self) {
+        if self.path.is_relative() {
+            for origin in self
+                .evidence
+                .iter_mut()
+                .filter_map(|item| item.origin.as_mut())
+            {
+                if origin.path.is_absolute()
+                    && let Ok(relative) = crate::baseline::git::relative_to_cwd(&origin.path)
+                {
+                    origin.path = relative;
+                }
+            }
+        }
+    }
+
     pub fn new(
         rule: &'static RuleMeta,
         path: &Path,

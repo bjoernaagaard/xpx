@@ -3,6 +3,7 @@ use ruff_python_ast::{Expr, ExprAttribute};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::statsmodels::{StatsmodelsCallee, statsmodels_callee};
 
@@ -42,15 +43,22 @@ pub fn check<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
 
     let args_range = fit_call.arguments.range();
     let message = "This statsmodels rolling fit only reads params. Pass params_only=True to skip computing inference statistics.";
-    if checker.indexer().comment_ranges().intersects(args_range) {
-        checker.report(&RULE, args_range, message);
-    } else {
-        let fix = Fix::unsafe_edit(Edit::range_replacement(
+    let fix = (!checker.indexer().comment_ranges().intersects(args_range)).then(|| {
+        Fix::unsafe_edit(Edit::range_replacement(
             "(params_only=True)".to_string(),
             args_range,
-        ));
-        checker.report_with_fix(&RULE, args_range, message, fix);
-    }
+        ))
+    });
+    checker.report_fact(
+        &RULE,
+        args_range,
+        message,
+        fix,
+        Evidence::note(
+            checker.receiver_origin(model),
+            "Receiver originates from RollingOLS or RollingWLS",
+        ),
+    );
 }
 
 fn is_rolling_model<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {

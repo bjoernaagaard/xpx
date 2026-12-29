@@ -2,6 +2,7 @@ use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -19,6 +20,12 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     if let Some(dtype) = call.arguments.find_keyword("dtype")
         && super::is_polars(checker, &dtype.value, "Categorical")
     {
-        checker.report(&RULE, call.range(), MESSAGE);
+        checker.report_fact(
+            &RULE,
+            call.range(),
+            MESSAGE,
+            None,
+            Evidence::note(dtype.value.range(), "Resolves to polars.Categorical"),
+        );
     }
 }

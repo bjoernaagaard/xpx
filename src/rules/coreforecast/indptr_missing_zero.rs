@@ -4,6 +4,7 @@ use ruff_python_ast::{Expr, ExprCall, Number};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::edits::has_continuation_on_range_lines;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::linearmodels::has_unpacking;
@@ -53,11 +54,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     let insert_at = parenthesized_range(first_elt.into(), first_arg.into(), checker.tokens())
         .map_or(first_elt.start(), ruff_text_size::TextRange::start);
     let fix = Fix::unsafe_edit(Edit::insertion("0, ".to_string(), insert_at));
-    checker.report_with_fix(
+    let message = "GroupedArray offsets must start at zero. A first offset above zero leaves those observations outside any series. Prepend 0 if these offsets are cumulative series lengths.";
+    checker.report_fact(
         &RULE,
         seq_range,
-        "GroupedArray offsets must start at zero. A first offset above zero leaves those observations outside any series. Prepend 0 if these offsets are cumulative series lengths.",
-        fix,
+        message,
+        Some(fix),
+        Evidence::note(first_elt.range(), "First offset is a positive integer"),
     );
 }
 

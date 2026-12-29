@@ -4,6 +4,7 @@ use ruff_python_semantic::Imported;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -21,7 +22,7 @@ const MESSAGE: &str = "xgboost.cv defaults to shuffle=True, mixing future rows i
 // imported after a cv call still supplies the same module-wide evidence.
 pub fn check(checker: &mut Checker<'_>) {
     let semantic = checker.semantic();
-    let mut time_series = false;
+    let mut time_series = None;
     let mut calls = Vec::new();
     for binding in semantic.bindings.iter() {
         let Some(import) = binding.as_any_import() else {
@@ -29,19 +30,20 @@ pub fn check(checker: &mut Checker<'_>) {
         };
         let path = import.qualified_name().segments();
         match path {
-            ["sklearn" | "sklego" | "skfolio" | "mlxtend", ..] if !time_series => {
-                time_series = path.last().is_some_and(|s| splitter(s))
-                    || binding.references().any(|id| {
-                        let reference = semantic.reference(id);
-                        let Some(node) = reference.expression_id() else {
-                            return false;
-                        };
+            ["sklearn" | "sklego" | "skfolio" | "mlxtend", ..] if time_series.is_none() => {
+                time_series = if path.last().is_some_and(|s| splitter(s)) {
+                    Some(binding.range())
+                } else {
+                    binding.references().find_map(|id| {
+                        let node = semantic.reference(id).expression_id()?;
                         semantic
                             .expressions(node)
                             .skip(1)
                             .map_while(Expr::as_attribute_expr)
-                            .any(|attr| splitter(attr.attr.as_str()))
-                    });
+                            .find(|attr| splitter(attr.attr.as_str()))
+                            .map(Ranged::range)
+                    })
+                };
             }
             ["xgboost", ..] => {
                 for id in binding.references() {
@@ -69,10 +71,10 @@ pub fn check(checker: &mut Checker<'_>) {
             _ => {}
         }
     }
-    if time_series {
+    if let Some(splitter_range) = time_series {
         calls.sort_unstable_by_key(Ranged::start);
         for call in calls {
-            check_cv(checker, call);
+            check_cv(checker, call, splitter_range);
         }
     }
 }
@@ -88,7 +90,7 @@ fn splitter(name: &str) -> bool {
     )
 }
 
-fn check_cv(checker: &mut Checker<'_>, call: &ExprCall) {
+fn check_cv(checker: &mut Checker<'_>, call: &ExprCall, splitter_range: ruff_text_size::TextRange) {
     let args = &call.arguments;
     if args.iter_source_order().any(ArgOrKeyword::is_variadic)
         || args.find_argument_value("folds", 5).is_some()
@@ -106,11 +108,14 @@ fn check_cv(checker: &mut Checker<'_>, call: &ExprCall) {
     } else {
         super::append_option(checker, call, "shuffle=False")
     };
-    checker.report_full(
+    checker.report_fact(
         &RULE,
-        RULE.severity,
         call.range(),
         MESSAGE,
         edit.map(Fix::unsafe_edit),
+        Evidence::note(
+            splitter_range,
+            "Time-series splitter imported or referenced in this module",
+        ),
     );
 }

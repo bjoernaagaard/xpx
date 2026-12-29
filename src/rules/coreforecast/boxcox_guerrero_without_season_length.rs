@@ -2,6 +2,7 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::coreforecast::is_nonpositive_int_literal;
 use crate::rules::linearmodels::has_unpacking;
@@ -36,9 +37,12 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     }
 
-    checker.report(
+    let message = "LocalBoxCoxScaler with method=\"guerrero\" requires a positive season_length and raises ValueError without it. Pass season_length=<period> or use method=\"loglik\" on strictly positive data.";
+    checker.report_fact(
         &RULE,
         call.range(),
-        "LocalBoxCoxScaler with method=\"guerrero\" requires a positive season_length and raises ValueError without it. Pass season_length=<period> or use method=\"loglik\" on strictly positive data.",
+        message,
+        None,
+        Evidence::note(method.range(), "Box-Cox method is Guerrero"),
     );
 }

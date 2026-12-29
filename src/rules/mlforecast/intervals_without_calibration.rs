@@ -1,5 +1,6 @@
 use super::mlforecast_callable;
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::edits::{ImportTarget, resolve_or_import};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::{int_value, set_keyword};
@@ -57,8 +58,17 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
         return;
     }
     let fix = calibrate(checker, fit, &call.arguments);
-    checker.report_full(&RULE, RULE.severity, call.range(),
-        "This MLForecast fit did not calibrate intervals. Pass prediction_intervals=PredictionIntervals(...) to fit or predict will return only point forecasts.", fix);
+    let message = "This MLForecast fit did not calibrate intervals. Pass prediction_intervals=PredictionIntervals(...) to fit or predict will return only point forecasts.";
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        message,
+        fix,
+        Evidence::note(
+            stmt.value.range(),
+            "Preceding fit omits interval calibration",
+        ),
+    );
 }
 
 fn calibrate(checker: &Checker<'_>, fit: &Arguments, predict: &Arguments) -> Option<Fix> {

@@ -1,5 +1,6 @@
 use super::is_problem;
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::own_line_indentation;
 use crate::rules::pandas::builtin_argument;
@@ -28,7 +29,16 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, problem: &'a Exp
         } else {
             None
         };
-        checker.report_full(&RULE, RULE.severity, call.range(), RULE.summary, fix);
+        checker.report_fact(
+            &RULE,
+            call.range(),
+            RULE.summary,
+            fix,
+            Evidence::note(
+                checker.receiver_origin(problem),
+                "Receiver originates from cvxpy.Problem",
+            ),
+        );
     }
 }
 

@@ -3,6 +3,7 @@ use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::diagnostic::IMPORT_ALIAS_ISOLATION_GROUP;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
@@ -52,7 +53,13 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 // A concurrent import rename cannot update the newly copied constructor.
                 .isolate(IsolationLevel::Group(IMPORT_ALIAS_ISOLATION_GROUP))
             });
-        checker.report_full(&RULE, RULE.severity, item.range(), MESSAGE, fix);
+        checker.report_fact(
+            &RULE,
+            item.range(),
+            MESSAGE,
+            fix,
+            Evidence::note(ctor.range(), "EarlyStopping constructed before the loop"),
+        );
     }
 }
 

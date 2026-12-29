@@ -469,6 +469,11 @@ impl PackSet {
     pub const fn intersection(self, other: Self) -> Self {
         Self(self.0 & other.0)
     }
+
+    #[cfg(feature = "typed")]
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, clap::ValueEnum)]
@@ -615,6 +620,7 @@ pub const PACK_TYPED_RULES: &[&[&RuleMeta]] = &[
     crate::rules::pandas::TYPED_RULES,
     crate::rules::plotly::TYPED_RULES,
     crate::rules::polars::TYPED_RULES,
+    crate::rules::scipy::TYPED_RULES,
     crate::rules::skfolio::TYPED_RULES,
     crate::rules::sklearn::TYPED_RULES,
     crate::rules::statsmodels::TYPED_RULES,

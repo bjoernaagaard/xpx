@@ -3,6 +3,7 @@ use ruff_python_ast::{ArgOrKeyword, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -29,11 +30,16 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     }
     let edit = super::set_option(checker, call, purge, "purged_size", "1");
-    checker.report_full(
+    checker.report_fact(
         &RULE,
-        RULE.severity,
         call.range(),
         MESSAGE,
         edit.map(Fix::unsafe_edit),
+        Evidence::note(
+            purge
+                .or(embargo)
+                .map_or_else(|| args.range(), Ranged::range),
+            "Combinatorial cross-validation with both gaps zero or omitted",
+        ),
     );
 }
