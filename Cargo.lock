@@ -2363,6 +2363,7 @@ dependencies = [
  "pep440_rs",
  "pep508_rs",
  "rayon",
+ "regex",
  "ruff_annotate_snippets",
  "ruff_db",
  "ruff_diagnostics",

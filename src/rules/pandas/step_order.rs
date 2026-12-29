@@ -7,7 +7,7 @@
 //! so a column that a step read or added is still there in each later known step.
 
 use ruff_python_ast::helpers::{any_over_body, is_compound_statement, is_docstring_stmt};
-use ruff_python_ast::{Expr, ExprCall, ExprSubscript, Stmt, StmtFunctionDef};
+use ruff_python_ast::{Expr, ExprCall, ExprSubscript, Stmt, StmtFunctionDef, UnaryOp};
 use ruff_python_semantic::ScopeId;
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashMap;
@@ -285,7 +285,8 @@ impl<'c, 'a> StepReader<'c, 'a> {
                 self.value(&binary.left, added)?;
                 self.value(&binary.right, added)
             }
-            Expr::UnaryOp(unary) => self.value(&unary.operand, added),
+            // `not` tests the truth of the expression object without evaluating the column.
+            Expr::UnaryOp(unary) if unary.op != UnaryOp::Not => self.value(&unary.operand, added),
             // `is` and `in` do not evaluate `pd.col` or compare the values of a column.
             Expr::Compare(compare) if matches!(compare.ops.as_ref(), [op] if is_value_comparison(*op)) => {
                 compare

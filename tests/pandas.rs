@@ -7274,6 +7274,9 @@ fn step_order_reads_only_known_steps() {
     for body in [
         "\"\"\"Doc.\"\"\"\nreturn frame.assign(m=frame[\"cost\"])",
         "return frame.assign(m=pd.col(\"cost\").round(2))",
+        "return frame.assign(m=+pd.col(\"cost\"))",
+        "return frame.assign(m=-pd.col(\"cost\"))",
+        "return frame.assign(m=~pd.col(\"cost\"))",
         "return frame.assign(m=frame.loc[:, \"cost\"])",
         "return frame.assign(m=frame.loc[frame[\"a\"] > 1, \"b\"].sum() + frame[\"cost\"])",
         "cost = frame[\"cost\"]\nframe[\"m\"] = -cost.fillna(0)\nout: pd.DataFrame = frame.copy()\nreturn out",
@@ -7293,6 +7296,7 @@ fn step_order_reads_only_known_steps() {
         "return frame.assign(m=frame.loc[\"Q1\", \"cost\"])",
         "return frame.assign(m=frame.loc[frame[\"a\"] is not None, \"cost\"])",
         "return frame.assign(m=pd.col(\"cost\") is not None)",
+        "return frame.assign(m=not pd.col(\"cost\"))",
         "frame[\"m\"] = frame[\"cost\"]\nreturn frame.assign(n=clean)",
         "frame[\"m\"] = frame[\"cost\"]\nn = clean\nreturn frame.assign(n=n)",
         // Reads that may not run.

@@ -1,7 +1,7 @@
 //! Repeated boolean masks in one straight-line block.
 //!
-//! The rule never tracks aliases. Any call, write through an attribute or subscript, conditional
-//! expression or compound statement drops every mask seen so far.
+//! The rule never tracks aliases. Calls other than reductions of masked rows, writes through an
+//! attribute or subscript, conditional expressions and compound statements drop all previous masks.
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
@@ -291,13 +291,14 @@ fn is_reduction_of_masked_rows(call: &ExprCall) -> bool {
         return false;
     }
     let mut receiver = method.value.as_ref();
+    let mut masked = false;
     loop {
         receiver = match receiver {
+            Expr::Name(_) => return masked,
             Expr::Attribute(attr) => &attr.value,
             Expr::Subscript(subscript) => {
-                if index_keys(&subscript.slice).iter().any(is_mask) {
-                    return true;
-                }
+                // Keep walking to rule out scalar lookups such as `(a, b)[n > 1]`.
+                masked |= index_keys(&subscript.slice).iter().any(is_mask);
                 &subscript.value
             }
             _ => return false,
