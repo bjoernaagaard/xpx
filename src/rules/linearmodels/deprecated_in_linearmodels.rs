@@ -43,7 +43,13 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
                 delete_ordering_import(checker, stmt, promotable)
             })
             .flatten();
-        checker.report_full(&RULE, RULE.severity, stmt.range(), message, fix);
+        checker.report_full(
+            RULE.since("5.0").replacement(&[5, 0]),
+            RULE.severity,
+            stmt.range(),
+            message,
+            fix,
+        );
     } else if let Stmt::ImportFrom(import) = stmt
         && import.level == 0
         && import.module.as_deref() == Some("linearmodels")
@@ -52,7 +58,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             .iter()
             .any(|alias| alias.name.as_str() == "DROP_MISSING")
     {
-        checker.report(&RULE, stmt.range(), DROP_MISSING_MESSAGE);
+        checker.report(RULE.since("7.1"), stmt.range(), DROP_MISSING_MESSAGE);
     }
 }
 
@@ -65,7 +71,7 @@ pub fn check_attribute<'a>(checker: &mut Checker<'a>, attribute: &'a ExprAttribu
             .semantic()
             .matches_qualified_name(&attribute.value, &["linearmodels"])
     {
-        checker.report(&RULE, attribute.range(), DROP_MISSING_MESSAGE);
+        checker.report(RULE.since("7.1"), attribute.range(), DROP_MISSING_MESSAGE);
     }
 }
 
@@ -93,7 +99,7 @@ pub fn check_fit<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, model: &'a E
         })
     };
     checker.report_full(
-        &RULE,
+        RULE.since("4.18"),
         RULE.severity,
         call.range(),
         LSMR_OPTIONS_MESSAGE,
@@ -244,7 +250,7 @@ fn delete_ordering_import<'a>(
         (Edit::range_deletion(line), true)
     };
     let fix = if promotable {
-        checker.version_gated_edit("linearmodels", &[5, 0], edit)
+        Fix::safe_edit(edit)
     } else {
         Fix::unsafe_edit(edit)
     };

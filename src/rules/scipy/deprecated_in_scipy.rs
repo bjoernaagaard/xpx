@@ -17,6 +17,7 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Replace private modules and functions that SciPy deprecated.",
 };
 
+const PRIVATE_SINCE: &str = "1.8";
 const ODR: &str = "scipy.odr is deprecated since SciPy 1.17.0, warns with DeprecationWarning when \
      imported, and goes away in 1.19.0. Use the odrpack package from PyPI, as SciPy says.";
 const WARNS_WHEN_CALLED: &str =
@@ -34,13 +35,13 @@ pub fn check(checker: &mut Checker<'_>, attr: &ExprAttribute) {
     let ["scipy", path @ ..] = module.segments() else {
         return;
     };
-    let Some((message, fix)) =
+    let Some((since, message, fix)) =
         private_member(checker, attr, path).or_else(|| deprecated_member(checker, attr, path))
     else {
         return;
     };
     if checker.resolves_unambiguously_to_module(&attr.value, "scipy") && !in_compat_code(checker) {
-        checker.report_full(&RULE, RULE.severity, attr.range(), message, fix);
+        checker.report_full(RULE.since(since), RULE.severity, attr.range(), message, fix);
     }
 }
 
@@ -48,7 +49,7 @@ fn private_member(
     checker: &Checker<'_>,
     attr: &ExprAttribute,
     path: &[&str],
-) -> Option<(String, Option<Fix>)> {
+) -> Option<(&'static str, String, Option<Fix>)> {
     // A module imported by name is reported at its import.
     let Expr::Attribute(module) = &*attr.value else {
         return None;
@@ -62,7 +63,7 @@ fn private_member(
              DeprecationWarning or raises AttributeError on SciPy 1.18.1. Import the public names \
              from scipy.{public}."
         );
-        return Some((message, None));
+        return Some((PRIVATE_SINCE, message, None));
     };
     let parent = checker.slice(&*module.value);
     let (replacement, edit) = if public == "stats.mstats" {
@@ -80,7 +81,7 @@ fn private_member(
          DeprecationWarning on SciPy 1.18.1. Write {replacement}, which is the same object."
     );
     let fix = edit.map(|edit| Fix::applicable_edit(edit, move_safety(public_name)));
-    Some((message, fix))
+    Some((PRIVATE_SINCE, message, fix))
 }
 
 fn move_safety(public_name: PublicName) -> Applicability {
@@ -94,11 +95,12 @@ fn deprecated_member(
     checker: &Checker<'_>,
     attr: &ExprAttribute,
     path: &[&str],
-) -> Option<(String, Option<Fix>)> {
+) -> Option<(&'static str, String, Option<Fix>)> {
     let (object, name) = (checker.slice(&*attr.value), attr.attr.as_str());
     match (path, name) {
-        ([], "odr") => Some((ODR.to_owned(), None)),
+        ([], "odr") => Some(("1.17", ODR.to_owned(), None)),
         (["cluster", "vq"], "py_vq") => Some((
+            "1.18",
             format!(
                 "{object}.py_vq {WARNS_WHEN_CALLED} Write {object}.vq, which takes the same \
                  arguments."
@@ -111,7 +113,11 @@ fn deprecated_member(
         )),
         _ => {
             let hint = manual_replacement(path, name)?;
-            Some((format!("{object}.{name} {WARNS_WHEN_CALLED} {hint}"), None))
+            Some((
+                "1.18",
+                format!("{object}.{name} {WARNS_WHEN_CALLED} {hint}"),
+                None,
+            ))
         }
     }
 }
@@ -176,13 +182,17 @@ pub fn check_tsearch(checker: &mut Checker<'_>, call: &ExprCall) {
                 replacement.clone()
             };
             checker.report_with_fix(
-                &RULE,
+                RULE.since("1.18"),
                 call.range(),
                 format!("{deprecated} Write {replacement}, which is what tsearch returns."),
                 Fix::safe_edit(Edit::range_replacement(edit_text, call.range())),
             );
         }
-        None => checker.report(&RULE, call.range(), format!("{deprecated} {FIND_SIMPLEX}")),
+        None => checker.report(
+            RULE.since("1.18"),
+            call.range(),
+            format!("{deprecated} {FIND_SIMPLEX}"),
+        ),
     }
 }
 
@@ -217,10 +227,16 @@ pub fn check_import(checker: &mut Checker<'_>, stmt: &Stmt) {
     match stmt {
         Stmt::Import(import) => {
             for alias in &import.names {
-                if let Some((message, fix)) = module_import(&alias.name)
+                if let Some((since, message, fix)) = module_import(&alias.name)
                     && !in_compat_code(checker)
                 {
-                    checker.report_full(&RULE, RULE.severity, alias.name.range(), message, fix);
+                    checker.report_full(
+                        RULE.since(since),
+                        RULE.severity,
+                        alias.name.range(),
+                        message,
+                        fix,
+                    );
                 }
             }
         }
@@ -229,10 +245,10 @@ pub fn check_import(checker: &mut Checker<'_>, stmt: &Stmt) {
     }
 }
 
-fn module_import(module: &Identifier) -> Option<(String, Option<Fix>)> {
+fn module_import(module: &Identifier) -> Option<(&'static str, String, Option<Fix>)> {
     let path = path_below_scipy(module)?;
     if path.first() == Some(&"odr") {
-        return Some((ODR.to_owned(), None));
+        return Some(("1.17", ODR.to_owned(), None));
     }
     let public = PrivateModule::find(&path)?.public_path();
     let message = format!(
@@ -241,7 +257,7 @@ fn module_import(module: &Identifier) -> Option<(String, Option<Fix>)> {
          scipy.{public}."
     );
     let edit = Edit::range_replacement(format!("scipy.{public}"), module.range());
-    Some((message, Some(Fix::unsafe_edit(edit))))
+    Some((PRIVATE_SINCE, message, Some(Fix::unsafe_edit(edit))))
 }
 
 fn path_below_scipy(module: &Identifier) -> Option<Vec<&str>> {
@@ -260,7 +276,7 @@ fn check_import_from(checker: &mut Checker<'_>, import: &StmtImportFrom) {
         return;
     }
     if path.first() == Some(&"odr") {
-        checker.report(&RULE, module.range(), ODR);
+        checker.report(RULE.since("1.17"), module.range(), ODR);
     } else if let Some((private, is_submodule)) = enclosing_private_module(&path) {
         let public_names = if is_submodule {
             None
@@ -271,7 +287,7 @@ fn check_import_from(checker: &mut Checker<'_>, import: &StmtImportFrom) {
         let deprecated = format!("{module} is a private module that SciPy deprecated, so this");
         match public_names {
             Some(public_name) => checker.report_with_fix(
-                &RULE,
+                RULE.since(PRIVATE_SINCE),
                 module.range(),
                 format!(
                     "{deprecated} import warns with DeprecationWarning on SciPy 1.18.1. Import \
@@ -283,7 +299,7 @@ fn check_import_from(checker: &mut Checker<'_>, import: &StmtImportFrom) {
                 ),
             ),
             None => checker.report(
-                &RULE,
+                RULE.since(PRIVATE_SINCE),
                 module.range(),
                 format!(
                     "{deprecated} import warns with DeprecationWarning or raises ImportError on \
@@ -293,8 +309,14 @@ fn check_import_from(checker: &mut Checker<'_>, import: &StmtImportFrom) {
         }
     } else {
         for alias in &import.names {
-            if let Some((message, fix)) = imported_member(module, &path, alias) {
-                checker.report_full(&RULE, RULE.severity, alias.name.range(), message, fix);
+            if let Some((since, message, fix)) = imported_member(module, &path, alias) {
+                checker.report_full(
+                    RULE.since(since),
+                    RULE.severity,
+                    alias.name.range(),
+                    message,
+                    fix,
+                );
             }
         }
     }
@@ -318,10 +340,10 @@ fn imported_member(
     module: &Identifier,
     path: &[&str],
     alias: &Alias,
-) -> Option<(String, Option<Fix>)> {
+) -> Option<(&'static str, String, Option<Fix>)> {
     let name = alias.name.as_str();
     let hint = match (path, name) {
-        ([], "odr") => return Some((ODR.to_owned(), None)),
+        ([], "odr") => return Some(("1.17", ODR.to_owned(), None)),
         (["cluster", "vq"], "py_vq") => {
             // The import keeps the name that the rest of the file uses.
             let new = if alias.asname.is_some() {
@@ -331,6 +353,7 @@ fn imported_member(
             };
             let edit = Edit::range_replacement(new.to_owned(), alias.name.range());
             return Some((
+                "1.18",
                 format!(
                     "{module}.py_vq {WARNS_WHEN_CALLED} Import vq, which takes the same arguments."
                 ),
@@ -343,19 +366,23 @@ fn imported_member(
             None => return imported_private_module(module, path, name),
         },
     };
-    Some((format!("{module}.{name} {WARNS_WHEN_CALLED} {hint}"), None))
+    Some((
+        "1.18",
+        format!("{module}.{name} {WARNS_WHEN_CALLED} {hint}"),
+        None,
+    ))
 }
 
 fn imported_private_module(
     module: &Identifier,
     path: &[&str],
     name: &str,
-) -> Option<(String, Option<Fix>)> {
+) -> Option<(&'static str, String, Option<Fix>)> {
     let public = PrivateModule::find(&[path, &[name]].concat())?.public_path();
     let message = format!(
         "{module}.{name} is a private module that SciPy deprecated, and every name read from it \
          warns with DeprecationWarning or raises AttributeError on SciPy 1.18.1. The public names \
          are in scipy.{public}."
     );
-    Some((message, None))
+    Some((PRIVATE_SINCE, message, None))
 }

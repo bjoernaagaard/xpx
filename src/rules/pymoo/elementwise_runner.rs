@@ -24,17 +24,20 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     };
     if matches!(&keyword.value, Expr::Attribute(starmap) if starmap.attr.as_str() == "starmap") {
-        // The release decides the home of the class, and xpx does not know which one is installed.
+        let (variant, home) = super::runner_variant(checker, &RULE);
         let message = format!(
             "elementwise_runner is called as runner(f, X), and a bare starmap raises TypeError, \
              \"ElementwiseEvaluationFunction.__call__() takes 2 positional arguments but 3 were \
              given\". Wrap it, as in elementwise_runner=StarmapParallelization({}), with \
-             StarmapParallelization from pymoo.parallelization, or from pymoo.core.problem before \
-             pymoo 0.6.1.6.",
+             StarmapParallelization from {home}.",
             checker.slice(&keyword.value)
         );
-        let fix = wrap_starmap(checker, &keyword.value);
-        checker.report_full(&RULE, RULE.severity, keyword.range(), message, fix);
+        let fix = if checker.config().targets.before("pymoo", "0.6.1.6") {
+            None
+        } else {
+            wrap_starmap(checker, &keyword.value)
+        };
+        checker.report_full(variant, RULE.severity, keyword.range(), message, fix);
     }
     if call.arguments.find_keyword("elementwise").is_none()
         && !has_unpacked_keywords(&call.arguments)

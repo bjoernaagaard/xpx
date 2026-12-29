@@ -53,7 +53,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
 fn risk(checker: &mut Checker<'_>, range: TextRange) {
     let edit = Edit::range_replacement("BinaryRisk".to_owned(), range);
     checker.report_with_fix(
-        &RULE,
+        RULE.since("1.4"),
         range,
         "BinaryClassificationRisk is deprecated since MAPIE 1.4. Use BinaryRisk.",
         Fix::unsafe_edit(edit),
@@ -81,7 +81,11 @@ fn keywords<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 "gamma" | "confidence_level" | "optimize_beta"
             ) && time_series(checker, &attr.value)
             {
-                checker.report(&RULE,kw.range(),format!("TimeSeriesRegressor.update ignores {name}. Call adapt_conformal_inference to adapt the level."));
+                checker.report(
+                    RULE.since("1.3"),
+                    kw.range(),
+                    format!("TimeSeriesRegressor.update ignores {name}. Call adapt_conformal_inference to adapt the level."),
+                );
             }
         } else if name.as_str() == "aggregate_predictions"
             || (name.as_str() == "ensemble"
@@ -112,13 +116,13 @@ fn keywords<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 let edit =
                     Edit::range_replacement("aggregate_point_predictions".to_owned(), name.range());
                 if !has_unpacking(call) && proven_receiver && positional_safe {
-                    checker.version_gated_edit("mapie", &[1, 4, 1], edit)
+                    Fix::safe_edit(edit)
                 } else {
                     Fix::unsafe_edit(edit)
                 }
             });
             checker.report_full(
-                &RULE,
+                RULE.since("1.4.1").replacement(&[1, 4, 1]),
                 RULE.severity,
                 name.range(),
                 format!("{name} is deprecated since MAPIE 1.4.1. Use aggregate_point_predictions."),

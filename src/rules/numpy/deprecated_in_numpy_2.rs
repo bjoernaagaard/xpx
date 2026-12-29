@@ -22,7 +22,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         Stmt::Import(i) => {
             for a in &i.names {
                 if core_path(a.name.as_str()) {
-                    checker.report(&RULE, a.name.range(), CORE);
+                    checker.report(RULE.since("2.0"), a.name.range(), CORE);
                 }
             }
         }
@@ -126,28 +126,33 @@ fn imports(checker: &mut Checker<'_>, i: &ruff_python_ast::StmtImportFrom) {
             || path.strip_prefix("numpy.core.").is_some_and(public_module))
             && i.names.iter().all(|a| public(a.name.as_str())))
         .then(|| Fix::unsafe_edit(Edit::range_replacement("numpy".into(), module.range())));
-        checker.report_full(&RULE, RULE.severity, module.range(), CORE, fix);
+        checker.report_full(RULE.since("2.0"), RULE.severity, module.range(), CORE, fix);
     } else {
         for a in &i.names {
-            if let Some(message) = deprecated_member(path, a.name.as_str()) {
-                checker.report(&RULE, a.name.range(), message);
+            if let Some((since, message)) = deprecated_member(path, a.name.as_str()) {
+                checker.report(RULE.since(since), a.name.range(), message);
             }
         }
     }
 }
 
-fn deprecated_member(module: &str, name: &str) -> Option<&'static str> {
+fn deprecated_member(module: &str, name: &str) -> Option<(&'static str, &'static str)> {
     match (module, name) {
-        ("numpy", "core") => Some(CORE),
-        ("numpy.char", "array" | "chararray" | "asarray") => Some(
+        ("numpy", "core") => Some(("2.0", CORE)),
+        // The curated bound says 2.0, but the constructors' deprecation starts
+        // in 2.5. The separate numpy.strings migration is available from 2.0.
+        ("numpy.char", "array" | "chararray" | "asarray") => Some((
+            "2.5",
             "NumPy 2.5 deprecates character array constructors. Use numpy.array or numpy.asarray with a str or bytes dtype.",
-        ),
-        ("numpy.testing", "assert_warns") => {
-            Some("NumPy 2.4 deprecates assert_warns. Use pytest.warns or warnings.catch_warnings.")
-        }
-        ("numpy.testing", "suppress_warnings") => Some(
+        )),
+        ("numpy.testing", "assert_warns") => Some((
+            "2.4",
+            "NumPy 2.4 deprecates assert_warns. Use pytest.warns or warnings.catch_warnings.",
+        )),
+        ("numpy.testing", "suppress_warnings") => Some((
+            "2.4",
             "NumPy 2.4 deprecates suppress_warnings. Use warnings.catch_warnings with warnings.filterwarnings.",
-        ),
+        )),
         _ => None,
     }
 }
@@ -167,8 +172,8 @@ pub(super) fn attribute(checker: &mut Checker<'_>, a: &ExprAttribute, parent: Op
                 } else {
                     "numpy.testing"
                 };
-                if let Some(message) = deprecated_member(path, name) {
-                    checker.report(&RULE, a.range(), message);
+                if let Some((since, message)) = deprecated_member(path, name) {
+                    checker.report(RULE.since(since), a.range(), message);
                 }
             }
             _ => {}
@@ -181,7 +186,7 @@ pub(super) fn attribute(checker: &mut Checker<'_>, a: &ExprAttribute, parent: Op
     {
         if name == "typename" {
             checker.report(
-                &RULE,
+                RULE.since("2.5"),
                 a.range(),
                 "NumPy 2.5 deprecates typename. Use numpy.dtype(code).name.",
             );
@@ -194,7 +199,7 @@ pub(super) fn attribute(checker: &mut Checker<'_>, a: &ExprAttribute, parent: Op
 
 fn rename(checker: &mut Checker<'_>, a: &ExprAttribute, new: &str) {
     checker.report_with_fix(
-        &RULE,
+        RULE.since("2.5"),
         a.range(),
         format!("NumPy 2.5 deprecates {}. Use {new}.", a.attr),
         Fix::safe_edit(Edit::range_replacement(new.to_owned(), a.attr.range())),
@@ -228,7 +233,7 @@ fn core_attribute(
             range,
         ))
     });
-    checker.report_full(&RULE, RULE.severity, range, CORE, fix);
+    checker.report_full(RULE.since("2.0"), RULE.severity, range, CORE, fix);
 }
 
 fn assignment<'a>(checker: &mut Checker<'a>, a: &'a ruff_python_ast::StmtAssign) {
@@ -283,7 +288,13 @@ fn assignment<'a>(checker: &mut Checker<'a>, a: &'a ruff_python_ast::StmtAssign)
             target.attr
         )
     };
-    checker.report_full(&RULE, RULE.severity, a.range(), message, fix);
+    checker.report_full(
+        RULE.since(if method.is_empty() { "2.4" } else { "2.5" }),
+        RULE.severity,
+        a.range(),
+        message,
+        fix,
+    );
 }
 
 pub(super) fn call(checker: &mut Checker<'_>, c: &ExprCall) {
@@ -304,7 +315,7 @@ pub(super) fn call(checker: &mut Checker<'_>, c: &ExprCall) {
             "m8" | "timedelta64"
         )
     }) {
-        checker.report(&RULE, dtype.range(), UNIT);
+        checker.report(RULE.since("2.5"), dtype.range(), UNIT);
     }
     match name {
         "maximum" | "minimum"
@@ -316,7 +327,7 @@ pub(super) fn call(checker: &mut Checker<'_>, c: &ExprCall) {
             let fix = (!out.is_named_expr() || range != out.range())
                 .then(|| Fix::safe_edit(Edit::insertion("out=".into(), range.start())));
             checker.report_full(
-                &RULE,
+                RULE.since("2.4"),
                 RULE.severity,
                 c.range(),
                 "NumPy 2.4 deprecates positional output arrays. Pass out= explicitly.",
@@ -326,7 +337,7 @@ pub(super) fn call(checker: &mut Checker<'_>, c: &ExprCall) {
         "random_integers" if let Some(a) = attr => {
             let fix = random_fix(checker, c, a);
             checker.report_full(
-                &RULE,
+                RULE.since("1.11"),
                 RULE.severity,
                 c.range(),
                 "random_integers is deprecated. Use randint with an exclusive upper bound.",
@@ -343,7 +354,7 @@ pub(super) fn call(checker: &mut Checker<'_>, c: &ExprCall) {
                                 || literal(v) == Some("NaT")
                         })) =>
         {
-            checker.report(&RULE, c.range(), UNIT);
+            checker.report(RULE.since("2.5"), c.range(), UNIT);
         }
         "datetime64" if numpy && let Some(v) = args.find_positional(0) => datetime(checker, v),
         "fftn" | "ifftn" | "rfftn" | "irfftn"
@@ -451,7 +462,7 @@ fn datetime(checker: &mut Checker<'_>, v: &Expr) {
             .all(|b| b.is_ascii_digit() || matches!(b, b':' | b'.'))
     {
         checker.report_full(
-            &RULE,
+            RULE.since("1.11"),
             RULE.severity,
             v.range(),
             "datetime64 stores no time zone. Convert to UTC and drop the offset.",
@@ -492,7 +503,7 @@ fn fft(checker: &mut Checker<'_>, c: &ExprCall) {
         })
     };
     checker.report_full(
-        &RULE,
+        RULE.since("2.0"),
         RULE.severity,
         c.range(),
         "NumPy 2.0 deprecates passing s without axes. Specify the last len(s) axes.",

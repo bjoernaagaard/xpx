@@ -3,11 +3,13 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::path::Path;
 use std::sync::Arc;
 
-use ruff_diagnostics::{Applicability, Edit, Fix, IsolationLevel};
+use ruff_diagnostics::{Edit, Fix, IsolationLevel};
 use ruff_python_ast::helpers::any_over_body;
 use ruff_python_ast::token::Tokens;
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{Comprehension, Expr, ModModule, Pattern, Stmt, TypeParam, TypeParams};
+use ruff_python_ast::{
+    Comprehension, Expr, ModModule, Pattern, PythonVersion, Stmt, TypeParam, TypeParams,
+};
 use ruff_python_codegen::Stylist;
 use ruff_python_index::Indexer;
 use ruff_python_semantic::{
@@ -26,6 +28,7 @@ use crate::semantic_driver::{build_semantic_model, collect_imported_modules};
 use crate::suppression::{
     MetaEmitContext, SuppressionContext, apply_suppressions, check_suppressions_only,
 };
+use crate::upgrade::Variant;
 use crate::versions::LibraryVersions;
 
 #[derive(Clone, Copy)]
@@ -417,53 +420,6 @@ impl<'a> Checker<'a> {
             .floor_satisfies(dist_or_pack, min_version)
     }
 
-    /// Return [`Applicability::Safe`] only when the declared floor for `dist_or_pack` provably
-    /// satisfies `>= min_release`; otherwise [`Applicability::Unsafe`].
-    #[inline]
-    #[must_use]
-    pub fn version_gated_applicability(
-        &self,
-        dist_or_pack: &str,
-        min_release: &[u64],
-    ) -> Applicability {
-        if self.library_versions.is_empty() {
-            return Applicability::Unsafe;
-        }
-        let min = pep440_rs::Version::new(min_release);
-        if self.library_floor_satisfies(dist_or_pack, &min) == Some(true) {
-            Applicability::Safe
-        } else {
-            Applicability::Unsafe
-        }
-    }
-
-    /// Construct a single-edit [`Fix`] promoted to `Safe` only when `dist_or_pack >= min_release`.
-    #[inline]
-    #[must_use]
-    pub fn version_gated_edit(&self, dist_or_pack: &str, min_release: &[u64], edit: Edit) -> Fix {
-        Fix::applicable_edit(
-            edit,
-            self.version_gated_applicability(dist_or_pack, min_release),
-        )
-    }
-
-    /// Construct a multi-edit [`Fix`] promoted to `Safe` only when `dist_or_pack >= min_release`.
-    #[inline]
-    #[must_use]
-    pub fn version_gated_edits<I: IntoIterator<Item = Edit>>(
-        &self,
-        dist_or_pack: &str,
-        min_release: &[u64],
-        first: Edit,
-        rest: I,
-    ) -> Fix {
-        Fix::applicable_edits(
-            first,
-            rest,
-            self.version_gated_applicability(dist_or_pack, min_release),
-        )
-    }
-
     #[must_use]
     pub fn semantic(&self) -> &SemanticModel<'a> {
         &self.semantic
@@ -543,6 +499,18 @@ impl<'a> Checker<'a> {
                         )
                 })
         })
+    }
+
+    /// Before PEP 701, a generated literal can close an enclosing f-string.
+    #[must_use]
+    pub fn can_insert_quoted_string(&self) -> bool {
+        self.config()
+            .python_version()
+            .is_some_and(PythonVersion::supports_pep_701)
+            || !self
+                .semantic()
+                .current_expressions()
+                .any(Expr::is_f_string_expr)
     }
 
     #[must_use]
@@ -897,38 +865,42 @@ impl<'a> Checker<'a> {
 
     pub fn report(
         &mut self,
-        rule: &'static RuleMeta,
+        rule: impl Into<Variant>,
         range: TextRange,
         message: impl Into<String>,
     ) {
-        self.report_full(rule, rule.severity, range, message, None);
+        let variant = rule.into();
+        self.report_full(variant, variant.rule.severity, range, message, None);
     }
 
     pub fn report_with_fix(
         &mut self,
-        rule: &'static RuleMeta,
+        rule: impl Into<Variant>,
         range: TextRange,
         message: impl Into<String>,
         fix: Fix,
     ) {
-        self.report_full(rule, rule.severity, range, message, Some(fix));
+        let variant = rule.into();
+        self.report_full(variant, variant.rule.severity, range, message, Some(fix));
     }
 
     pub fn report_full(
         &mut self,
-        rule: &'static RuleMeta,
+        rule: impl Into<Variant>,
         severity: Severity,
         range: TextRange,
         message: impl Into<String>,
         fix: Option<Fix>,
     ) {
+        let variant = rule.into();
+        let rule = variant.rule;
         if !self.is_rule_enabled(rule) {
             return;
         }
         let mut diagnostic = self.diagnostic(rule, range, message);
         diagnostic.severity = severity;
         diagnostic.fix = fix;
-        self.emit(diagnostic);
+        self.emit_variant(diagnostic, variant);
     }
 
     pub fn diagnostic(
@@ -942,10 +914,22 @@ impl<'a> Checker<'a> {
     }
 
     /// Apply the same selection and severity policy to pure and evidence-backed reports.
-    pub fn emit(&mut self, mut diagnostic: Diagnostic) {
+    pub fn emit(&mut self, diagnostic: Diagnostic) {
+        let variant = diagnostic.rule.into();
+        self.emit_variant(diagnostic, variant);
+    }
+
+    pub fn emit_variant(&mut self, mut diagnostic: Diagnostic, variant: Variant) {
         if !self.is_rule_enabled(diagnostic.rule) {
             return;
         }
+        // Upgrade categories reflect the intrinsic variant, even when the project
+        // changes its reporting severity for filtering and exit policy.
+        variant.evaluate(
+            &mut diagnostic,
+            &self.library_versions,
+            &self.config.targets,
+        );
         if !self.config.rules().is_empty() && !crate::baseline::recording_snapshot() {
             diagnostic.severity = self
                 .config

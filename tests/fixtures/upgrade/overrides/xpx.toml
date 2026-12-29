@@ -1,0 +1,3 @@
+[rules]
+numpy = "hint"
+"pandas/lambda-in-assign" = "error"

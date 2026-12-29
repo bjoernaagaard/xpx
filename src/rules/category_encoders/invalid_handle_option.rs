@@ -24,32 +24,42 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str) {
         return;
     }
     let second = invalid.next();
-    let (message, fix) = if name == "HashingEncoder" {
-        ("HashingEncoder accepts neither handle_unknown nor handle_missing. Remove these arguments to avoid TypeError.".to_owned(),
-            drop_options(checker,args,first,second))
-    } else {
-        let has_comment = checker
-            .indexer()
-            .comment_ranges()
-            .intersects(first.value.range())
-            || second.is_some_and(|kw| {
-                checker
-                    .indexer()
-                    .comment_ranges()
-                    .intersects(kw.value.range())
-            });
-        let fix = (!has_comment).then(|| {
-            let replace =
-                |kw: &Keyword| Edit::range_replacement("\"value\"".into(), kw.value.range());
-            Fix::unsafe_edits(replace(first), second.map(replace))
-        });
-        let message = format!(
-            "{name} rejects {} at fit in category_encoders 2.10 and later. Use the default \"value\".",
-            checker.slice(first)
+    if name == "HashingEncoder" {
+        // HashingEncoder never accepted either keyword.
+        checker.report_full(
+            &RULE,
+            RULE.severity,
+            call.range(),
+            "HashingEncoder accepts neither handle_unknown nor handle_missing. Remove these arguments to avoid TypeError.",
+            drop_options(checker, args, first, second),
         );
-        (message, fix)
-    };
-    checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
+        return;
+    }
+    let has_comment = checker
+        .indexer()
+        .comment_ranges()
+        .intersects(first.value.range())
+        || second.is_some_and(|kw| {
+            checker
+                .indexer()
+                .comment_ranges()
+                .intersects(kw.value.range())
+        });
+    let fix = (!has_comment).then(|| {
+        let replace = |kw: &Keyword| Edit::range_replacement("\"value\"".into(), kw.value.range());
+        Fix::unsafe_edits(replace(first), second.map(replace))
+    });
+    let message = format!(
+        "{name} rejects {} at fit in category_encoders 2.10 and later. Use the default \"value\".",
+        checker.slice(first)
+    );
+    checker.report_full(
+        RULE.since("2.10"),
+        RULE.severity,
+        call.range(),
+        message,
+        fix,
+    );
 }
 
 fn invalid_option(name: &str, kw: &Keyword) -> bool {

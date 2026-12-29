@@ -22,6 +22,56 @@ const MISC_MODULE: &str = "scipy.misc is empty on SciPy 1.18.1, and importing it
      DeprecationWarning. Import comb, factorial and logsumexp from scipy.special, and face, \
      ascent and electrocardiogram from scipy.datasets.";
 
+// The curated messages describe behavior observed on 1.18.1. Only attach
+// a bound when the removal or deprecation release is known.
+fn removed_since(path: &[&str], name: &str, change: Change) -> Option<&'static str> {
+    if let Change::Reexported { since, .. } | Change::Moved { since, .. } = change {
+        return since;
+    }
+    Some(match (path, name) {
+        (["sparse"], "speye") => "0.9",
+        (["optimize"], "anneal") | (["stats"], "fastsort") => "0.16",
+        (["linalg"], "expm2" | "expm3" | "calc_lwork")
+        | (["sparse"], "cs_graph_components")
+        | (
+            ["stats"],
+            "betai" | "chisqprob" | "histogram" | "histogram2" | "signaltonoise" | "square_of_sums"
+            | "ss" | "threshold",
+        ) => "1.0",
+        (["stats"], "itemfreq") => "1.1",
+        (["ndimage"], "imread") => "1.2",
+        ([] | ["misc"], _) if old_misc_alias(name) => "1.3",
+        (["spatial", "distance"], "wminkowski") => "1.6",
+        (["linalg"], "pinv2") | (["stats"], "median_absolute_deviation") => "1.9",
+        (["stats"], "NumericalInverseHermite" | "binom_test")
+        | (["misc"], _)
+        | ([], "derivative" | "face" | "ascent" | "electrocardiogram")
+        | (["interpolate"], "interp2d") => "1.10",
+        (["stats"], "gilbrat")
+        | (["linalg"], "tri" | "triu" | "tril")
+        | (["signal"], "impulse2" | "lsim2" | "step2" | "bspline" | "quadratic" | "cubic") => {
+            "1.11"
+        }
+        (["integrate"], "simps" | "trapz" | "cumtrapz" | "quadrature" | "romberg")
+        | (
+            ["signal"],
+            "cmplx_sort" | "cwt" | "daub" | "morlet" | "morlet2" | "qmf" | "ricker" | "cascade",
+        )
+        | (["special"], "btdtr" | "btdtri")
+        | (["stats"], "rvs_ratio_uniforms") => "1.12",
+        (["linalg"], "kron") | (["special"], "clpmn" | "lpn" | "lpmn" | "sph_harm") => "1.15",
+        _ => return None,
+    })
+}
+
+// These names disappeared in 1.3, before the remaining functions in 1.15.
+fn old_misc_alias(name: &str) -> bool {
+    matches!(
+        name,
+        "comb" | "factorial" | "factorial2" | "factorialk" | "logsumexp" | "pade" | "imread"
+    )
+}
+
 pub fn check(checker: &mut Checker<'_>, attr: &ExprAttribute) {
     // Assigning a name to the module still works. An augmented assignment reads it first.
     if attr.ctx.is_store() && !matches!(checker.semantic().current_statement(), Stmt::AugAssign(_))
@@ -43,7 +93,13 @@ pub fn check(checker: &mut Checker<'_>, attr: &ExprAttribute) {
     }
     let message = attribute_message(change, path, checker.slice(&*attr.value), name);
     let fix = attribute_fix(checker, attr, path, change);
-    checker.report_full(&RULE, RULE.severity, attr.range(), message, fix);
+    checker.report_full(
+        RULE.bounded(removed_since(path, name, change), None),
+        RULE.severity,
+        attr.range(),
+        message,
+        fix,
+    );
 }
 
 fn attribute_message(change: Change, path: &[&str], object: &str, name: &str) -> String {
@@ -72,7 +128,7 @@ fn attribute_message(change: Change, path: &[&str], object: &str, name: &str) ->
              Write {object}.{submodule}.{name}.",
             path.join(".")
         ),
-        Change::Reexported(_) => format!(
+        Change::Reexported { .. } => format!(
             "SciPy no longer re-exports NumPy, so {object}.{name} raises AttributeError on SciPy \
              1.18.1. Write np.{name}."
         ),
@@ -95,12 +151,16 @@ fn attribute_fix(
     let rename = |new: &str| Edit::range_replacement(new.to_owned(), attr.attr.range());
     match change {
         Change::Renamed { new, safety } => {
-            if path == ["integrate"] && has_incompatible_integrate_kwarg(checker, attr) {
-                return None;
-            }
+            let safety = if path == ["integrate"] {
+                integrate_rename_safety(checker, attr, safety)?
+            } else {
+                safety
+            };
             Some(Fix::applicable_edit(rename(new), safety))
         }
-        Change::Moved { submodule, safety } => Some(Fix::applicable_edit(
+        Change::Moved {
+            submodule, safety, ..
+        } => Some(Fix::applicable_edit(
             Edit::insertion(format!("{submodule}."), attr.attr.start()),
             safety,
         )),
@@ -116,7 +176,7 @@ fn attribute_fix(
         Change::Numpy { namespace, .. } => {
             numpy_fix(checker, attr, namespace, Applicability::Unsafe)
         }
-        Change::Reexported(safety) => numpy_fix(checker, attr, "", safety),
+        Change::Reexported { safety, .. } => numpy_fix(checker, attr, "", safety),
         Change::Manual(_) => None,
     }
 }
@@ -147,7 +207,7 @@ pub fn check_import(checker: &mut Checker<'_>, stmt: &Stmt) {
         Stmt::Import(import) => {
             for alias in &import.names {
                 if is_misc_module(alias.name.as_str()) && !in_compat_code(checker) {
-                    checker.report(&RULE, alias.name.range(), MISC_MODULE);
+                    checker.report(RULE.since("1.10"), alias.name.range(), MISC_MODULE);
                 }
             }
         }
@@ -169,7 +229,13 @@ fn check_import_from(checker: &mut Checker<'_>, stmt: &Stmt, import: &StmtImport
         return;
     }
     if is_misc_module(module.as_str()) {
-        checker.report(&RULE, module.range(), MISC_MODULE);
+        // This diagnostic covers the statement, so use the first affected release.
+        let since = if import.names.iter().any(|a| old_misc_alias(&a.name)) {
+            "1.3"
+        } else {
+            "1.10"
+        };
+        checker.report(RULE.since(since), module.range(), MISC_MODULE);
         return;
     }
     let path: Vec<&str> = segments.collect();
@@ -180,20 +246,29 @@ fn check_import_from(checker: &mut Checker<'_>, stmt: &Stmt, import: &StmtImport
         .collect();
     let mut move_fix = move_import(checker, stmt, import, &path, &changes);
     for (alias, change) in changes {
+        let variant = RULE.bounded(removed_since(&path, &alias.name, change), None);
         let fix = match change {
             Change::Renamed { new, safety } => Some(rename_import(alias, new, safety)),
             Change::Replaced { new, .. } if !new.contains('.') => {
                 Some(rename_import(alias, new, Applicability::Unsafe))
             }
-            Change::Moved { .. } | Change::Reexported(_) => move_fix.take(),
+            Change::Moved { .. } | Change::Reexported { .. }
+                if checker
+                    .config()
+                    .targets
+                    .get("scipy")
+                    .is_none_or(|v| variant.active_at(v)) =>
+            {
+                move_fix.take()
+            }
             _ => None,
         };
         let message = import_message(change, module.as_str(), alias.name.as_str());
-        checker.report_full(&RULE, RULE.severity, alias.name.range(), message, fix);
+        checker.report_full(variant, RULE.severity, alias.name.range(), message, fix);
     }
     if path.is_empty() {
         for alias in import.names.iter().filter(|a| a.name.as_str() == "misc") {
-            checker.report(&RULE, alias.name.range(), MISC_MODULE);
+            checker.report(RULE.since("1.10"), alias.name.range(), MISC_MODULE);
         }
     }
 }
@@ -219,7 +294,7 @@ fn import_message(change: Change, module: &str, name: &str) -> String {
             "{module}.{name} is no longer in {module}, so this import raises ImportError on SciPy \
              1.18.1. Import it from {module}.{submodule}."
         ),
-        Change::Reexported(_) => format!(
+        Change::Reexported { .. } => format!(
             "SciPy no longer re-exports NumPy, so importing {name} from scipy raises ImportError \
              on SciPy 1.18.1. Import it from numpy."
         ),
@@ -252,15 +327,24 @@ fn move_import(
     // The moved names of one module all have the same new module.
     let target = changes.iter().find_map(|(_, change)| match change {
         Change::Moved { submodule, .. } => Some(format!("{module}.{submodule}")),
-        Change::Reexported(_) => Some("numpy".to_owned()),
+        Change::Reexported { .. } => Some("numpy".to_owned()),
         _ => None,
     })?;
+    let version = checker.config().targets.get("scipy");
     let (moved, kept): (Vec<&Alias>, Vec<&Alias>) = import.names.iter().partition(|alias| {
-        matches!(
-            removed_member(path, alias.name.as_str()),
-            Some(Change::Moved { .. } | Change::Reexported(_))
-        )
+        let Some(change @ (Change::Moved { .. } | Change::Reexported { .. })) =
+            removed_member(path, &alias.name)
+        else {
+            return false;
+        };
+        version.is_none_or(|v| {
+            RULE.bounded(removed_since(path, &alias.name, change), None)
+                .active_at(v)
+        })
     });
+    if moved.is_empty() {
+        return None;
+    }
     if kept.is_empty() {
         return Some(Fix::unsafe_edit(Edit::range_replacement(
             target,
@@ -305,19 +389,31 @@ fn join_aliases(checker: &Checker<'_>, aliases: &[&Alias]) -> String {
     names.join(", ")
 }
 
-fn has_incompatible_integrate_kwarg(checker: &Checker<'_>, attr: &ExprAttribute) -> bool {
+fn integrate_rename_safety(
+    checker: &Checker<'_>,
+    attr: &ExprAttribute,
+    safety: Applicability,
+) -> Option<Applicability> {
     let Some(Expr::Call(call)) = checker.semantic().current_expression_parent() else {
-        return false;
+        return Some(safety);
     };
     if call.func.range() != attr.range() {
-        return false;
+        return Some(safety);
     }
+    let args = &call.arguments;
     match attr.attr.as_str() {
-        "simps" => call.arguments.find_keyword("even").is_some() || call.arguments.args.len() >= 3,
-        "cumtrapz" => call
-            .arguments
-            .find_keyword("initial")
-            .is_some_and(|kw| !kw.value.is_none_literal_expr() && checker.slice(&kw.value) != "0"),
-        _ => false,
+        "simps" => (args.args.len() <= 1
+            && !args.args.iter().any(Expr::is_starred_expr)
+            && !args.keywords.iter().any(|kw| kw.arg.is_none())
+            && args.find_keyword("even").is_none())
+        .then_some(Applicability::Safe),
+        "cumtrapz"
+            if args.find_keyword("initial").is_some_and(|kw| {
+                !kw.value.is_none_literal_expr() && checker.slice(&kw.value) != "0"
+            }) =>
+        {
+            None
+        }
+        _ => Some(safety),
     }
 }

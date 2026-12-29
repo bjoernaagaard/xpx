@@ -21,22 +21,25 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, path: &[&str]) {
                 && args.find_keyword("callback_type").is_none()
                 && !has_kwargs(args)
             {
-                checker.report_with_fix(
+                checker.report_full(
                     &RULE,
+                    RULE.severity,
                     callback.range(),
                     "gmres with callback= and no callback_type= warns DeprecationWarning, \
                     because the default will change. Write callback_type='legacy' to keep \
                     today's calls to the callback, or 'pr_norm' or 'x' for the new ones.",
-                    Fix::safe_edit(Edit::insertion(
-                        ", callback_type='legacy'".into(),
-                        callback.end(),
-                    )),
+                    checker.can_insert_quoted_string().then(|| {
+                        Fix::safe_edit(Edit::insertion(
+                            ", callback_type='legacy'".into(),
+                            callback.end(),
+                        ))
+                    }),
                 );
             }
         }
         ["stats", "anderson"] if args.find_keyword("method").is_none() => {
             checker.report(
-                &RULE,
+                RULE.since("1.17"),
                 call.range(),
                 "stats.anderson without method= warns FutureWarning. Pass \
                 method='interpolate' or method='monte_carlo', and read the p-value from the \
@@ -49,7 +52,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, path: &[&str]) {
                 && !has_positional(args, 2) =>
         {
             checker.report(
-                &RULE,
+                RULE.since("1.17"),
                 call.range(),
                 "anderson_ksamp without variant= warns UserWarning. Write variant='midrank', \
                 today's default, or variant='right' or 'continuous', and read the result by \
@@ -94,12 +97,13 @@ fn check_reader(checker: &mut Checker<'_>, args: &Arguments, reader: &str) {
         spmatrix=False for a sparse array."
     };
     // Both `hb_read` and `mmread` accept `spmatrix=` since SciPy 1.15.0.
-    let fix = checker.version_gated_edit(
-        "scipy",
-        &[1, 15],
-        Edit::insertion(", spmatrix=True".into(), range.end()),
+    let fix = Fix::safe_edit(Edit::insertion(", spmatrix=True".into(), range.end()));
+    checker.report_with_fix(
+        RULE.since("1.18").replacement(&[1, 15]),
+        range,
+        message,
+        fix,
     );
-    checker.report_with_fix(&RULE, range, message, fix);
 }
 
 fn check_zoom(checker: &mut Checker<'_>, args: &Arguments) {

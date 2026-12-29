@@ -20,11 +20,9 @@ const ELEMENTWISE_EVALUATION: &str = "elementwise_evaluation is not read since p
      where the code expects one solution. A method of x[0], x[1] and x[2] returned [0.66, 0.93, \
      1.26] for three solutions whose values are [0.14, 0.77, 1.94]. Inherit from \
      ElementwiseProblem and drop the keyword.";
-// The release decides the home of the class, and xpx does not know which one is installed.
 const PARALLELIZATION: &str = "parallelization is not read since pymoo 0.5.0, so the solutions are evaluated one after the \
      other. A starmap given this way was called 0 times in 3 generations. Pass \
-     elementwise_runner=StarmapParallelization(pool.starmap), with StarmapParallelization from \
-     pymoo.parallelization, or from pymoo.core.problem before pymoo 0.6.1.6.";
+     elementwise_runner=StarmapParallelization(pool.starmap), with StarmapParallelization from";
 const TYPE_VAR: &str = "type_var is not a parameter of Problem since pymoo 0.5.0, which only stores it in \
      problem.data. A problem built with type_var=int had vtype None. Write vtype, the name of the \
      argument since pymoo 0.6.0.";
@@ -41,7 +39,15 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
                 ELEMENTWISE_EVALUATION,
                 remove(checker, call, keyword),
             ),
-            "parallelization" => (Severity::Error, PARALLELIZATION, None),
+            "parallelization" => {
+                let (variant, home) = super::runner_variant(checker, &RULE);
+                checker.report(
+                    variant,
+                    keyword.range(),
+                    format!("{PARALLELIZATION} {home}."),
+                );
+                continue;
+            }
             "type_var" => {
                 let fix = if call.arguments.find_keyword("vtype").is_some() {
                     remove(checker, call, keyword)

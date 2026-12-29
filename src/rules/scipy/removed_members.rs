@@ -2,7 +2,7 @@
 
 use ruff_diagnostics::Applicability::{self, Safe, Unsafe};
 
-use super::numpy_reexports::{SAME_OBJECT, UNVERIFIED};
+use super::numpy_reexports::{NON_FUNCTIONS, NUMPY_FUNCTIONS, SCIMATH, UNVERIFIED};
 
 #[derive(Clone, Copy)]
 pub(super) enum Change {
@@ -15,6 +15,7 @@ pub(super) enum Change {
     Moved {
         submodule: &'static str,
         safety: Applicability,
+        since: Option<&'static str>,
     },
     /// `new` replaces the name below the same module. A dotted `new` cannot be imported by name.
     Replaced {
@@ -33,7 +34,10 @@ pub(super) enum Change {
         namespace: &'static str,
     },
     /// The `scipy` namespace held a `NumPy` name.
-    Reexported(Applicability),
+    Reexported {
+        safety: Applicability,
+        since: Option<&'static str>,
+    },
     /// No replacement takes the same arguments.
     Manual(&'static str),
 }
@@ -95,8 +99,23 @@ fn scipy_namespace(name: &str) -> Option<Change> {
         "derivative" => Manual(DERIVATIVE),
         "pade" => Manual(PADE),
         "lena" => Manual(NO_PUBLIC_FUNCTION),
-        _ if SAME_OBJECT.binary_search(&name).is_ok() => Reexported(Safe),
-        _ if UNVERIFIED.binary_search(&name).is_ok() => Reexported(Unsafe),
+        // SciPy 1.4 wrapped callable NumPy exports except classes in _deprecated.
+        _ if NUMPY_FUNCTIONS.binary_search(&name).is_ok() => Reexported {
+            safety: Safe,
+            since: Some("1.4"),
+        },
+        _ if NON_FUNCTIONS.binary_search(&name).is_ok() => Reexported {
+            safety: Safe,
+            since: Some("1.12"),
+        },
+        _ if SCIMATH.binary_search(&name).is_ok() => Reexported {
+            safety: Unsafe,
+            since: Some("1.4"),
+        },
+        _ if UNVERIFIED.binary_search(&name).is_ok() => Reexported {
+            safety: Unsafe,
+            since: None,
+        },
         _ => return None,
     })
 }
@@ -104,7 +123,13 @@ fn scipy_namespace(name: &str) -> Option<Change> {
 fn integrate(name: &str) -> Option<Change> {
     let new = match name {
         "cumtrapz" => "cumulative_trapezoid",
-        "simps" => "simpson",
+        // Only a direct call lets us verify SciPy 1.14's keyword-only x.
+        "simps" => {
+            return Some(Renamed {
+                new: "simpson",
+                safety: Unsafe,
+            });
+        }
         "trapz" => "trapezoid",
         "quadrature" => {
             return Some(Manual(
@@ -189,6 +214,8 @@ fn signal(name: &str) -> Option<Change> {
             return Some(Moved {
                 submodule: "windows",
                 safety: Safe,
+                // Documented since 1.1; runtime warnings started in 1.11.
+                since: Some("1.1"),
             });
         }
         "dpss"
@@ -200,6 +227,7 @@ fn signal(name: &str) -> Option<Change> {
             return Some(Moved {
                 submodule: "windows",
                 safety: Unsafe,
+                since: None,
             });
         }
         "bspline" | "cascade" | "cmplx_sort" | "cubic" | "cwt" | "daub" | "morlet" | "morlet2"
@@ -274,6 +302,7 @@ fn stats(name: &str) -> Option<Change> {
         "find_repeats" | "kendalltau_seasonal" => Moved {
             submodule: "mstats",
             safety: Unsafe,
+            since: (name == "find_repeats").then_some("1.15"),
         },
         "chisqprob" => Replaced {
             hint: "Write scipy.stats.chi2.sf.",

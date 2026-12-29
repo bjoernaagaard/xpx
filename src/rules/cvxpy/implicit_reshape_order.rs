@@ -4,7 +4,7 @@ use crate::edits::has_continuation_on_range_lines;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::append_keyword;
 use crate::rules::pandas::lists_every_argument;
-use ruff_diagnostics::Edit;
+use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
@@ -49,9 +49,12 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         };
         (call.range(), edit)
     };
-    let in_f_string = crate::edits::in_f_string(checker);
-    let fix = (!in_f_string).then(|| checker.version_gated_edit("cvxpy", &[1, 6], edit));
-    checker.report_full(&RULE, RULE.severity, range, format!("Specify order for CVXPY {function}. Use order=\"F\" for column-major order or order=\"C\" for row-major order."), fix);
+    let fix = checker
+        .can_insert_quoted_string()
+        .then(|| Fix::safe_edit(edit));
+    checker.report_full(
+        RULE.since("1.6").replacement(&[1, 6]), RULE.severity, range, format!("Specify order for CVXPY {function}. Use order=\"F\" for column-major order or order=\"C\" for row-major order."), fix,
+    );
 }
 
 fn signature<'a>(

@@ -232,5 +232,11 @@ fn scorer<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         r#"response_method=("decision_function", "predict_proba")"#,
     )
     .map(Fix::unsafe_edit);
-    checker.report_full(&RULE,Severity::Warning,call.range(),format!("make_scorer calls predict by default, so {metric} ranks labels. Set response_method on scikit-learn 1.4 or later."),fix);
+    checker.report_full(
+        RULE.since("1.4"),
+        Severity::Warning,
+        call.range(),
+        format!("make_scorer calls predict by default, so {metric} ranks labels. Set response_method on scikit-learn 1.4 or later."),
+        fix,
+    );
 }

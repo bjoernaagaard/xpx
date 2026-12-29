@@ -175,6 +175,10 @@ pub struct CheckArgs {
     /// Files or directories to check (defaults to `.`; pass `-` to read from stdin)
     pub paths: Vec<PathBuf>,
 
+    /// Report upgrade impact at a hypothetical library version (repeatable, read-only)
+    #[arg(long, value_name = "pkg=version", conflicts_with_all = ["fix", "diff", "unsafe_fixes", "statistics", "show_fixes"])]
+    pub target: Vec<String>,
+
     /// Virtual filename to associate with source read from stdin (`-`)
     #[arg(long, value_name = "PATH")]
     pub stdin_filename: Option<PathBuf>,
@@ -354,6 +358,9 @@ fn resolve_fail_on(
 ) -> Result<(Option<Severity>, Option<&'static str>)> {
     let raw = args.fail_on.as_deref();
     if let Some(id) = raw.filter(|id| id.starts_with("policy/")) {
+        if !args.target.is_empty() {
+            bail!("--target is incompatible with --fail-on policy/<id>");
+        }
         let rule = config
             .policy_rule(id)
             .ok_or_else(|| anyhow!("unknown policy `{id}` in --fail-on"))?;
@@ -520,11 +527,22 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
         fix_active && (args.fix.unsafe_fixes || config.unsafe_fixes().unwrap_or(false));
     let python = args.python.clone().or_else(|| config.resolved_python());
     let python_version = args.python_version.or_else(|| config.python_version());
-    let config = match args.python_version {
+    let mut config = match args.python_version {
         Some(version) => config.with_python_version(version),
         None => config,
     };
-    let capture_sources = if stdin_fix {
+    if !args.target.is_empty() {
+        if args.regression.active() {
+            bail!("--target is incompatible with --baseline, --write-baseline and --since");
+        }
+        if matches!(format, OutputFormat::Github | OutputFormat::Sarif) {
+            bail!("--target requires pretty, concise or json output");
+        }
+        config.targets = xpx::upgrade::Targets::parse(&args.target)?;
+    }
+    let capture_sources = if !args.target.is_empty() {
+        format == OutputFormat::Json
+    } else if stdin_fix {
         format.needs_sources()
     } else {
         !args.fix.diff && !args.statistics && format.needs_sources()
@@ -780,7 +798,7 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
             xpx::check_paths(paths, &resolved.options)
         }
     };
-    let (summary, stdin_fixed_source) = match input {
+    let (mut summary, stdin_fixed_source) = match input {
         InputMode::DefaultCwd => (check(&[PathBuf::from(".")])?, None),
         InputMode::Paths(paths) => (check(paths)?, None),
         InputMode::Stdin(virtual_path) => {
@@ -817,7 +835,13 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
             emit_stderr_errors(&summary);
         }
 
-        let rendered = if args.fix.diff {
+        let rendered = if !args.target.is_empty() {
+            resolved
+                .options
+                .config
+                .targets
+                .render(&mut summary, resolved.format)?
+        } else if args.fix.diff {
             format_diffs(&summary.diffs)
         } else if args.statistics {
             format_statistics(&summary, resolved.format)

@@ -132,7 +132,7 @@ xpx check --format concise path/to/project
 
 - `--min-severity <error|warning|info|hint>` sets the lowest finding severity to report and autofix (default: `hint`).
 - `--fail-on <error|warning|info|hint|never>` sets the lowest post-fix severity that triggers exit code `1` (default: `--min-severity`). Setting `--fail-on` below `--min-severity` or combining `--exit-zero` with `--fail-on` exits with code `2`.
-- `--format json` without `--baseline` or `--since` writes a JSON array (`[]` on clean runs). Each item sets `"kind"` to `"diagnostic"`, `"syntax-error"`, `"io-error"`, or `"fix-warning"`. Fixable items carry `"fix": { "applicability", "edits" }`, where `"applicability"` is `"safe"`, `"unsafe"`, or `"display-only"`, and each edit carries byte offsets (`start`, `end`), 1-based `location` / `end_location`, and replacement `content`.
+- `--format json` without `--baseline`, `--since`, or [`--target`](#library-upgrade-reports) writes a JSON array (`[]` on clean runs). Each item sets `"kind"` to `"diagnostic"`, `"syntax-error"`, `"io-error"`, or `"fix-warning"`. Fixable items carry `"fix": { "applicability", "edits" }`, where `"applicability"` is `"safe"`, `"unsafe"`, or `"display-only"`, and each edit carries byte offsets (`start`, `end`), 1-based `location` / `end_location`, and replacement `content`.
 - `--format sarif` writes an OASIS SARIF 2.1.0 log (`columnKind: "unicodeCodePoints"`) with deduplicated `tool.driver.rules`, sorted `results`, RFC 3986 artifact URIs, 1-based spans, and stable `primaryLocationLineHash` fingerprints. Execution errors and fix warnings appear under `runs[0].invocations[0].toolExecutionNotifications`.
 - `--format github` writes GitHub Actions workflow annotations.
 - `--statistics` prints per-rule finding counts and fixable counts (including unsafe fixes) in text or JSON.
@@ -307,6 +307,29 @@ numpy = ">=2.0"
 
 - Satisfiable lower bounds come from `>=`, `==`, `~=`, or `>`. Wildcards like `==3.0.*` allow prereleases and cannot establish a `3.0` floor. Dependencies with unproven environment markers are ignored.
 - Package names follow PEP 503 normalization and accept common aliases (e.g., `sklearn` for `scikit-learn`, `sklego` for `scikit-lego`).
+
+### Library upgrade reports
+
+Use `--target` once per library distribution to preview a new minimum version. Each target takes a single PEP 440 version. Pre-releases sort before the final release, so `3.0rc1` falls below a `3.0` minimum. Unknown packages, non-library packs, and duplicate targets, including aliases for the same package, exit with code 2. Use `--python-version` for Python itself. The report uses the declared minimum for each file as its starting point and leaves files and dependencies untouched.
+
+```bash
+xpx check --target pandas=3.0 --target numpy=2.0 src/
+xpx check --target arch=6.2 --format json model.py
+```
+
+The report groups findings by canonical distribution name and target version. It covers rules with explicit version metadata. A variant applies from `since` up to, but excluding, `until`.
+
+- **Will break / deprecated at target** lists active errors, deprecations, and behavior changes.
+- **Newly redundant / cleanup opportunities** includes active hints, informational findings, modernization suggestions, and redundant defaults such as `forecast(reindex=False)` in arch 6.2.
+- **Newly unlockable safe fixes** lists edits that pass all other safety checks and whose replacement requires a higher minimum than the project declares, or has no declared minimum. A fix can appear here alongside its diagnostic. For example, PyMC 6.0 deprecates `nuts_sampler_kwargs=`, but the safe rewrite requires 6.4.
+
+The terminal marks a finding `already flagged at the declared minimum` when the rule also applies at the project's current minimum. A deprecated API can still stop working at the target. For example, scikit-learn deprecated `OneHotEncoder(sparse=False)` in 1.2 and removed `sparse` in 1.4. The terminal also shows any unmet replacement requirement.
+
+Both formats list findings without version metadata separately, with the rule ID and source location. The JSON report puts them in the `unversioned_findings` array. They do not count toward the exit status. The report flags packages with no version-bounded rules. An empty report for such a package gives no assurance of compatibility.
+
+JSON returns a `targets` array with `library`, `target_version`, `has_versioned_rules`, `unversioned_findings`, `breaking`, `cleanup`, and `unlocked_fixes` per group, plus a separate `errors` array. Findings include `active_at_declared_floor` (`null` when unknown), the interval, and, when applicable, `replacement_package` and `replacement_minimum`. The replacement can come from another distribution. For example, migrating a MAPIE import to `numpy.typing.NDArray` requires NumPy 1.21.
+
+The usual rule selectors, suppressions, severity filters, and exit policy apply. Severity overrides affect filtering and exit status while each finding keeps its original upgrade category. A newly safe fix alone adds nothing to the issue count or exit status. Use pretty, concise, or JSON output. Fix, diff, statistics, regression modes, and `--fail-on policy/<id>` cannot be combined with `--target`.
 
 ### File selection, severity, and references
 

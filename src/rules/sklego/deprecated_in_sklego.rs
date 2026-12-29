@@ -92,10 +92,20 @@ fn renamed(checker: &mut Checker<'_>, name: &str, range: TextRange, promotable: 
     };
     let edit = Edit::range_replacement(replacement.into(), range);
     let fix = match (promotable, min_sklego) {
-        (true, Some(floor)) => checker.version_gated_edit("scikit-lego", floor, edit),
+        (true, Some(_)) => Fix::safe_edit(edit),
         _ => Fix::unsafe_edit(edit),
     };
-    checker.report_with_fix(&RULE, range, message, fix);
+    checker.report_with_fix(
+        RULE.since(if name == "KlusterFoldValidation" {
+            "0.8.2"
+        } else {
+            "0.9"
+        })
+        .optional_replacement(min_sklego),
+        range,
+        message,
+        fix,
+    );
 }
 
 fn keyword(checker: &mut Checker<'_>, call: &ExprCall) {
@@ -111,10 +121,15 @@ fn keyword(checker: &mut Checker<'_>, call: &ExprCall) {
         let fix = if has_unpacking || !args.args.is_empty() {
             Fix::unsafe_edit(edit)
         } else {
-            checker.version_gated_edit("scikit-lego", &[0, 9, 9], edit)
+            Fix::safe_edit(edit)
         };
         let message = "TimeGapSplit renamed date_serie= to date_series= in scikit-lego 0.9.9, and date_serie= warns. Pass date_series= instead.";
-        checker.report_with_fix(&RULE, date.range(), message, fix);
+        checker.report_with_fix(
+            RULE.since("0.9.9").replacement(&[0, 9, 9]),
+            date.range(),
+            message,
+            fix,
+        );
     }
     if let Some(penalty) = args.find_keyword("penalty")
         && matches!(checker.slice(&penalty.value), "'none'" | "\"none\"")
@@ -122,11 +137,16 @@ fn keyword(checker: &mut Checker<'_>, call: &ExprCall) {
             imported_name(checker, &call.func, "sklego")
     {
         let edit = Edit::range_replacement("None".into(), penalty.value.range());
-        let fix = checker.version_gated_edit("scikit-lego", &[0, 9, 1], edit);
+        let fix = Fix::safe_edit(edit);
         let message = format!(
             "{name} warns on penalty=\"none\" since scikit-lego 0.9.1. Pass penalty=None, which fits the same coefficients."
         );
-        checker.report_with_fix(&RULE, penalty.range(), message, fix);
+        checker.report_with_fix(
+            RULE.since("0.9.1").replacement(&[0, 9, 1]),
+            penalty.range(),
+            message,
+            fix,
+        );
     }
 }
 
@@ -151,7 +171,7 @@ fn attribute<'a>(checker: &mut Checker<'a>, a: &'a ExprAttribute) {
             let message = format!(
                 "{attr} warns since scikit-lego 0.7.0. The values it returns are fixed, so write them out where the code needs them."
             );
-            checker.report(&RULE, a.range(), message);
+            checker.report(RULE.since("0.7"), a.range(), message);
             return;
         }
         _ => return,
@@ -180,11 +200,16 @@ fn attribute<'a>(checker: &mut Checker<'a>, a: &'a ExprAttribute) {
     );
     let edit = Edit::range_replacement(replacement.into(), a.attr.range());
     let fix = if proven_receiver {
-        checker.version_gated_edit("scikit-lego", min_sklego, edit)
+        Fix::safe_edit(edit)
     } else {
         Fix::unsafe_edit(edit)
     };
-    checker.report_with_fix(&RULE, a.range(), message, fix);
+    checker.report_with_fix(
+        RULE.since(since).replacement(min_sklego),
+        a.range(),
+        message,
+        fix,
+    );
 }
 
 fn from_class_strict(checker: &Checker<'_>, mut expr: &Expr, classes: &[&str]) -> bool {
