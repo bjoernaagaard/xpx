@@ -358,16 +358,9 @@ impl<'a> AliasCollector<'a, '_> {
         }
     }
 
-    fn is_same_attr_rebind(target: &'a Expr, value: &'a Expr) -> bool {
-        if !matches!(target, Expr::Attribute(_)) || !is_shallow_attr_expr(target) {
-            return false;
-        }
-        let target_key = ComparableExpr::from(target);
+    fn extract_rebind_attr_base(value: &'a Expr) -> Option<ComparableExpr<'a>> {
         let mut cursor = value;
         loop {
-            if is_shallow_attr_expr(cursor) && ComparableExpr::from(cursor) == target_key {
-                return true;
-            }
             match cursor {
                 Expr::Call(c)
                     if matches!(c.func.as_ref(), Expr::Attribute(_))
@@ -386,9 +379,20 @@ impl<'a> AliasCollector<'a, '_> {
                 {
                     cursor = &s.value;
                 }
-                _ => return false,
+                Expr::Attribute(_) if is_shallow_attr_expr(cursor) => {
+                    return Some(ComparableExpr::from(cursor));
+                }
+                _ => return None,
             }
         }
+    }
+
+    fn expr_passes_through_attr(expr: &Expr) -> bool {
+        let mut cur = expr;
+        while let Expr::Subscript(sub) = cur {
+            cur = &sub.value;
+        }
+        matches!(cur, Expr::Attribute(_))
     }
 
     fn record_non_attr_edges(&mut self, targets: &[&'a str], sources: &[&'a str]) {
@@ -405,6 +409,7 @@ impl<'a> AliasCollector<'a, '_> {
     fn link_targets_to_value(
         &mut self,
         targets: &[&'a str],
+        non_attr_targets: &[&'a str],
         attr_roots: Vec<&'a str>,
         value: &'a Expr,
     ) {
@@ -428,35 +433,53 @@ impl<'a> AliasCollector<'a, '_> {
         if !sources.is_empty() {
             self.record_alias_edges(targets, &sources);
             self.uf.union_star(targets, &sources);
-            if attr_roots.is_empty() {
-                self.record_non_attr_edges(targets, &sources);
-            } else {
+            if !non_attr_targets.is_empty() {
+                self.record_non_attr_edges(non_attr_targets, &sources);
+            }
+            if !attr_roots.is_empty() {
                 self.attr_write_groups.push((attr_roots, sources));
             }
         }
     }
 
-    fn collect_attr_target_roots(target: &'a Expr, value: &'a Expr, out: &mut Vec<&'a str>) {
+    fn partition_target_roots(
+        target: &'a Expr,
+        rebind_base: Option<ComparableExpr<'a>>,
+        non_attr_out: &mut Vec<&'a str>,
+        attr_out: &mut Vec<&'a str>,
+    ) {
         match target {
             Expr::Attribute(_) => {
-                if !Self::is_same_attr_rebind(target, value)
-                    && let Some(root) = target_root_name(target)
-                {
-                    out.push(root);
+                let is_rebind = rebind_base.is_some_and(|b| {
+                    is_shallow_attr_expr(target) && ComparableExpr::from(target) == b
+                });
+                if !is_rebind && let Some(root) = target_root_name(target) {
+                    attr_out.push(root);
+                }
+            }
+            Expr::Subscript(_) => {
+                if let Some(root) = target_root_name(target) {
+                    if Self::expr_passes_through_attr(target) {
+                        attr_out.push(root);
+                    } else {
+                        non_attr_out.push(root);
+                    }
                 }
             }
             Expr::Tuple(t) => {
                 for elt in &t.elts {
-                    Self::collect_attr_target_roots(elt, value, out);
+                    Self::partition_target_roots(elt, rebind_base, non_attr_out, attr_out);
                 }
             }
             Expr::List(l) => {
                 for elt in &l.elts {
-                    Self::collect_attr_target_roots(elt, value, out);
+                    Self::partition_target_roots(elt, rebind_base, non_attr_out, attr_out);
                 }
             }
-            Expr::Starred(s) => Self::collect_attr_target_roots(&s.value, value, out),
-            _ => {}
+            Expr::Starred(s) => {
+                Self::partition_target_roots(&s.value, rebind_base, non_attr_out, attr_out);
+            }
+            _ => collect_target_names(target, &mut |name| non_attr_out.push(name)),
         }
     }
 
@@ -466,9 +489,11 @@ impl<'a> AliasCollector<'a, '_> {
         if is_container_expr(self.checker, self.func_scope, value, &self.containers) {
             self.containers.record_target(target);
         }
+        let rebind_base = Self::extract_rebind_attr_base(value);
+        let mut non_attr = Vec::new();
         let mut attr_roots = Vec::new();
-        Self::collect_attr_target_roots(target, value, &mut attr_roots);
-        self.link_targets_to_value(&targets, attr_roots, value);
+        Self::partition_target_roots(target, rebind_base, &mut non_attr, &mut attr_roots);
+        self.link_targets_to_value(&targets, &non_attr, attr_roots, value);
     }
 
     fn link_target(&mut self, target: &'a Expr, value: &'a Expr) {
@@ -546,7 +571,7 @@ impl<'a> AliasCollector<'a, '_> {
             if !sources.is_empty() {
                 self.record_alias_edges(&[root], &sources);
                 self.uf.union_star(&[root], &sources);
-                if matches!(attr.value.as_ref(), Expr::Attribute(_)) {
+                if Self::expr_passes_through_attr(&attr.value) {
                     self.attr_write_groups.push((vec![root], sources));
                 } else {
                     self.record_non_attr_edges(&[root], &sources);
@@ -558,7 +583,7 @@ impl<'a> AliasCollector<'a, '_> {
             && call.arguments.args.len() >= 3
             && let Some(root) = target_root_name(&call.arguments.args[0])
         {
-            self.link_targets_to_value(&[root], vec![root], &call.arguments.args[2]);
+            self.link_targets_to_value(&[root], &[], vec![root], &call.arguments.args[2]);
         }
     }
 
@@ -601,7 +626,7 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
                         if sub.slice.is_number_literal_expr() {
                             self.containers.record_target(&sub.value);
                         }
-                        self.link_targets_to_value(&[root], Vec::new(), &sub.slice);
+                        self.link_targets_to_value(&[root], &[root], Vec::new(), &sub.slice);
                     }
                 }
                 if let [only] = assign.targets.as_slice() {
@@ -615,16 +640,23 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
                         &assign.value,
                         &self.containers,
                     );
+                    let rebind_base = Self::extract_rebind_attr_base(&assign.value);
                     let mut targets = Vec::new();
+                    let mut non_attr = Vec::new();
                     let mut attr_roots = Vec::new();
                     for target in &assign.targets {
                         collect_alias_target_names(target, &mut targets);
                         if is_cont {
                             self.containers.record_target(target);
                         }
-                        Self::collect_attr_target_roots(target, &assign.value, &mut attr_roots);
+                        Self::partition_target_roots(
+                            target,
+                            rebind_base,
+                            &mut non_attr,
+                            &mut attr_roots,
+                        );
                     }
-                    self.link_targets_to_value(&targets, attr_roots, &assign.value);
+                    self.link_targets_to_value(&targets, &non_attr, attr_roots, &assign.value);
                 }
             }
             Stmt::AnnAssign(ann) => {
@@ -647,7 +679,7 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
                 for case in &match_stmt.cases {
                     collect_pattern_names(&case.pattern, &mut |name| targets.push(name));
                 }
-                self.link_targets_to_value(&targets, Vec::new(), &match_stmt.subject);
+                self.link_targets_to_value(&targets, &targets, Vec::new(), &match_stmt.subject);
             }
             _ => {}
         }
@@ -969,6 +1001,12 @@ fn scan_suite<'a>(
     }
 
     state.flush_active(findings);
+}
+
+#[derive(Clone, Copy)]
+enum ChainStart<'a> {
+    Call(&'a ExprCall, &'a ruff_python_ast::ExprAttribute),
+    Subscript(&'a ExprSubscript),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1610,6 +1648,17 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
     }
 
     fn scan_subscript(&mut self, sub: &'a ExprSubscript) {
+        if matches!(
+            sub.value.as_ref(),
+            Expr::Call(inner)
+                if matches!(inner.func.as_ref(), Expr::Attribute(_))
+                    && !is_mask_call(self.checker, inner)
+                    && !is_boolean_mask_expr(self.checker, &sub.value)
+                    && !is_mask_consuming_numpy_call(self.checker, inner)
+        ) {
+            self.scan_plain_chain(ChainStart::Subscript(sub));
+            return;
+        }
         self.scan_expr(&sub.value);
         self.scan_subscript_indices(sub);
     }
@@ -1934,16 +1983,20 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         }
 
         if let Expr::Attribute(attr) = call.func.as_ref()
-            && matches!(
+            && (matches!(
                 attr.value.as_ref(),
                 Expr::Call(inner)
                     if matches!(inner.func.as_ref(), Expr::Attribute(_))
                         && !is_mask_call(self.checker, inner)
                         && !is_boolean_mask_expr(self.checker, &attr.value)
                         && !is_mask_consuming_numpy_call(self.checker, inner)
-            )
+            ) || matches!(
+                attr.value.as_ref(),
+                Expr::Subscript(sub)
+                    if matches!(sub.value.as_ref(), Expr::Call(_) | Expr::Subscript(_))
+            ))
         {
-            self.scan_plain_method_chain(call, attr);
+            self.scan_plain_chain(ChainStart::Call(call, attr));
             return;
         }
 
@@ -2009,82 +2062,110 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         true
     }
 
-    fn scan_plain_method_chain(
-        &mut self,
-        outer_call: &'a ExprCall,
-        outer_attr: &'a ruff_python_ast::ExprAttribute,
-    ) {
-        let mut chain: Vec<(&'a ExprCall, &'a ruff_python_ast::ExprAttribute)> =
-            vec![(outer_call, outer_attr)];
-        let mut cursor: &'a Expr = &outer_attr.value;
-        while let Expr::Call(inner) = cursor
-            && let Expr::Attribute(inner_attr) = inner.func.as_ref()
-            && !is_mask_call(self.checker, inner)
-            && !is_boolean_mask_expr(self.checker, &inner_attr.value)
-            && !is_mask_consuming_numpy_call(self.checker, inner)
-        {
-            chain.push((inner, inner_attr));
-            cursor = &inner_attr.value;
+    fn scan_plain_chain(&mut self, start: ChainStart<'a>) {
+        let mut chain: Vec<ChainStart<'a>> = vec![start];
+        let mut cursor: &'a Expr = match start {
+            ChainStart::Call(_, attr) => &attr.value,
+            ChainStart::Subscript(sub) => &sub.value,
+        };
+        let mut innermost_call_recv: Option<&'a Expr> = match start {
+            ChainStart::Call(_, attr) => Some(&attr.value),
+            ChainStart::Subscript(_) => None,
+        };
+        loop {
+            match cursor {
+                Expr::Call(inner)
+                    if matches!(inner.func.as_ref(), Expr::Attribute(_))
+                        && !is_mask_call(self.checker, inner)
+                        && !is_boolean_mask_expr(self.checker, cursor)
+                        && !is_mask_consuming_numpy_call(self.checker, inner) =>
+                {
+                    let Expr::Attribute(inner_attr) = inner.func.as_ref() else {
+                        break;
+                    };
+                    if is_boolean_mask_expr(self.checker, &inner_attr.value) {
+                        break;
+                    }
+                    chain.push(ChainStart::Call(inner, inner_attr));
+                    cursor = &inner_attr.value;
+                    innermost_call_recv = Some(cursor);
+                }
+                Expr::Subscript(sub) => {
+                    chain.push(ChainStart::Subscript(sub));
+                    cursor = &sub.value;
+                }
+                _ => break,
+            }
         }
         self.scan_expr(cursor);
+        let recv_for_hits = innermost_call_recv.unwrap_or(cursor);
         let mut cached_base_hits: Option<(u64, bool)> = None;
-        for (idx, (link, link_attr)) in chain.into_iter().rev().enumerate() {
-            self.scan_call_args(&link.arguments);
-            if idx == 0
-                && let Some(container_name) =
-                    fresh_container_append_name(link, &self.state.fresh_containers)
-            {
-                self.stmt_had_effect = true;
-                self.invalidate_name(container_name);
-                for arg in &link.arguments.args {
-                    self.escape_containers_in(arg);
+        let mut saw_row_mask = false;
+        for (idx, step) in chain.into_iter().rev().enumerate() {
+            match step {
+                ChainStart::Subscript(sub) => {
+                    if subscript_is_row_mask(self.checker, self.aliases, sub) {
+                        saw_row_mask = true;
+                    }
+                    self.scan_subscript_indices(sub);
                 }
-                for kw in &link.arguments.keywords {
-                    self.escape_containers_in(&kw.value);
-                }
-                continue;
-            }
-            if !is_readonly_method_shallow(
-                self.checker,
-                self.func_scope,
-                Some(&self.state.mask_indexed_frames),
-                link,
-                link_attr,
-            ) {
-                self.reset_all();
-                continue;
-            }
-            if self.state.by_root.is_empty()
-                || is_module_name(self.checker, &link_attr.value)
-                || (link_attr.attr.as_str() == "join" && link_attr.value.is_string_literal_expr())
-            {
-                continue;
-            }
-            let base_hits = match cached_base_hits {
-                Some((ep, hits)) if ep == self.state.epoch => hits,
-                _ => {
-                    let hits = receiver_hits_attr_container(
-                        self.checker,
-                        cursor,
-                        self.state,
-                        self.aliases,
-                        None,
-                    ) || receiver_hits_wrapper(
+                ChainStart::Call(link, link_attr) => {
+                    self.scan_call_args(&link.arguments);
+                    if idx == 0
+                        && let Some(container_name) =
+                            fresh_container_append_name(link, &self.state.fresh_containers)
+                    {
+                        self.stmt_had_effect = true;
+                        self.invalidate_name(container_name);
+                        for arg in &link.arguments.args {
+                            self.escape_containers_in(arg);
+                        }
+                        for kw in &link.arguments.keywords {
+                            self.escape_containers_in(&kw.value);
+                        }
+                        continue;
+                    }
+                    if !is_readonly_method_shallow(
                         self.checker,
                         self.func_scope,
-                        cursor,
-                        self.state,
-                        self.aliases,
-                        None,
-                    );
-                    cached_base_hits = Some((self.state.epoch, hits));
-                    hits
+                        Some(&self.state.mask_indexed_frames),
+                        link,
+                        link_attr,
+                    ) {
+                        self.reset_all();
+                        continue;
+                    }
+                    if self.state.by_root.is_empty()
+                        || is_module_name(self.checker, &link_attr.value)
+                        || (link_attr.attr.as_str() == "join"
+                            && link_attr.value.is_string_literal_expr())
+                    {
+                        continue;
+                    }
+                    let base_hits = if saw_row_mask {
+                        false
+                    } else {
+                        match cached_base_hits {
+                            Some((ep, hits)) if ep == self.state.epoch => hits,
+                            _ => {
+                                let hits = self.base_hits_active_receiver(recv_for_hits);
+                                cached_base_hits = Some((self.state.epoch, hits));
+                                hits
+                            }
+                        }
+                    };
+                    if base_hits
+                        || call_args_take_active_root(
+                            link,
+                            link_attr,
+                            self.state,
+                            self.aliases,
+                            None,
+                        )
+                    {
+                        self.reset_all();
+                    }
                 }
-            };
-            if base_hits
-                || call_args_take_active_root(link, link_attr, self.state, self.aliases, None)
-            {
-                self.reset_all();
             }
         }
     }
@@ -2923,15 +3004,16 @@ fn receiver_hits_wrapper<'a>(
         aliases: &'b AliasGraph<'a>,
         exclude: Option<usize>,
         steps: usize,
+        capped: bool,
         found: bool,
     }
     impl<'a> Visitor<'a> for WrapperBaseScan<'a, '_> {
         fn visit_expr(&mut self, expr: &'a Expr) {
-            if self.found || matches!(expr, Expr::Lambda(_)) {
+            if self.found || self.capped || matches!(expr, Expr::Lambda(_)) {
                 return;
             }
             if self.steps >= MAX_BASE_SCAN_STEPS {
-                self.found = true;
+                self.capped = true;
                 return;
             }
             self.steps += 1;
@@ -2989,10 +3071,11 @@ fn receiver_hits_wrapper<'a>(
         aliases,
         exclude,
         steps: 0,
+        capped: false,
         found: false,
     };
     scan.visit_expr(base);
-    scan.found
+    scan.found || (scan.capped && expr_has_live_root_or_alias(base, state, aliases, exclude))
 }
 
 fn call_receiver_takes_active_root<'a>(
@@ -3214,6 +3297,7 @@ impl<'a, 'b> MutationCheck<'a, 'b> {
         }
         let mut chain: Vec<ChainStep<'a>> = vec![ChainStep::Call(outer_call, outer_attr)];
         let mut base: &'a Expr = &outer_attr.value;
+        let mut recv: &'a Expr = base;
         loop {
             match base {
                 Expr::Call(inner) => {
@@ -3222,6 +3306,7 @@ impl<'a, 'b> MutationCheck<'a, 'b> {
                     };
                     chain.push(ChainStep::Call(inner, inner_attr));
                     base = &inner_attr.value;
+                    recv = base;
                 }
                 Expr::Subscript(sub) => {
                     chain.push(ChainStep::Subscript(sub));
@@ -3232,11 +3317,11 @@ impl<'a, 'b> MutationCheck<'a, 'b> {
         }
         let base_hits = self.state.is_some_and(|(st, aliases, exclude)| {
             !st.by_root.is_empty()
-                && (receiver_hits_attr_container(self.checker, base, st, aliases, exclude)
+                && (receiver_hits_attr_container(self.checker, recv, st, aliases, exclude)
                     || receiver_hits_wrapper(
                         self.checker,
                         self.func_scope,
-                        base,
+                        recv,
                         st,
                         aliases,
                         exclude,
@@ -3629,14 +3714,27 @@ impl<'a> AliasSourceCollector<'a, '_> {
         }
         match c.func.as_ref() {
             Expr::Attribute(a)
-                if is_consuming_mask_reduction(a.attr.as_str())
-                    && (string_subscript_frame_root(&a.value).is_some()
-                        || is_boolean_mask_expr(self.checker, &a.value)
+                if (is_consuming_mask_reduction(a.attr.as_str())
+                    && (is_boolean_mask_expr(self.checker, &a.value)
                         || matches!(
                             a.value.as_ref(),
                             Expr::Call(inner)
                                 if matches!(inner.func.as_ref(), Expr::Attribute(gb) if gb.attr.as_str() == "groupby")
-                        )) =>
+                        )))
+                    || (matches!(
+                        a.attr.as_str(),
+                        "any"
+                            | "all"
+                            | "mean"
+                            | "std"
+                            | "var"
+                            | "median"
+                            | "count"
+                            | "nunique"
+                            | "quantile"
+                            | "idxmin"
+                            | "idxmax"
+                    ) && string_subscript_frame_root(&a.value).is_some()) =>
             {
                 return;
             }
@@ -3661,7 +3759,10 @@ impl<'a> AliasSourceCollector<'a, '_> {
             {
                 return;
             }
-            Expr::Attribute(a) if !is_module_name(self.checker, &a.value) => {
+            Expr::Attribute(a)
+                if !is_module_name(self.checker, &a.value)
+                    && !matches!(a.attr.as_str(), "shape" | "size" | "ndim") =>
+            {
                 self.collect(&a.value);
             }
             _ => {}
@@ -3684,7 +3785,10 @@ impl<'a> AliasSourceCollector<'a, '_> {
             {
                 self.out.push(n.id.as_str());
             }
-            Expr::Attribute(a) if !is_module_name(self.checker, &a.value) => {
+            Expr::Attribute(a)
+                if !is_module_name(self.checker, &a.value)
+                    && !matches!(a.attr.as_str(), "shape" | "size" | "ndim") =>
+            {
                 self.collect(&a.value);
             }
             Expr::Subscript(s)

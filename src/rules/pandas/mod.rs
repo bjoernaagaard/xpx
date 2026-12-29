@@ -5181,6 +5181,54 @@ impl<'a> Visitor<'a> for MutatingGenFinder<'a, '_> {
                 self.found = true;
                 return;
             }
+            Expr::Call(_) | Expr::Subscript(_) | Expr::Attribute(_) => {
+                // Peel chained attribute/method/subscript accesses iteratively so long `.copy()`
+                // chains stay O(1) stack depth in both debug and release builds.
+                let mut pending: Vec<&'a Expr> = Vec::new();
+                let mut cur = expr;
+                loop {
+                    match cur {
+                        Expr::Call(call)
+                            if !is_eager_iterable_consumer(self.checker, self.scope, call)
+                                && !is_lazy_mutating_map_or_filter(
+                                    self.checker,
+                                    self.scope,
+                                    call,
+                                ) =>
+                        {
+                            for kw in call.arguments.keywords.iter().rev() {
+                                pending.push(&kw.value);
+                            }
+                            for arg in call.arguments.args.iter().rev() {
+                                pending.push(arg);
+                            }
+                            if let Expr::Attribute(attr) = call.func.as_ref() {
+                                cur = &attr.value;
+                            } else {
+                                cur = &call.func;
+                            }
+                        }
+                        Expr::Subscript(sub) => {
+                            pending.push(&sub.slice);
+                            cur = &sub.value;
+                        }
+                        Expr::Attribute(attr) => {
+                            cur = &attr.value;
+                        }
+                        _ => break,
+                    }
+                }
+                if !std::ptr::eq(cur, expr) {
+                    self.visit_expr(cur);
+                    while let Some(child) = pending.pop() {
+                        if self.found {
+                            return;
+                        }
+                        self.visit_expr(child);
+                    }
+                    return;
+                }
+            }
             _ => {}
         }
         visitor::walk_expr(self, expr);
@@ -5752,6 +5800,80 @@ fn is_directly_non_callable_value(
     }
 }
 
+fn is_single_axis_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::NumberLiteral(n) => matches!(
+            &n.value,
+            ruff_python_ast::Number::Int(i) if i.as_u8().is_some_and(|v| v <= 1)
+        ),
+        Expr::StringLiteral(s) => matches!(s.value.to_str(), "index" | "columns" | "rows"),
+        _ => false,
+    }
+}
+
+fn has_single_axis_reduction_args(arguments: &Arguments) -> bool {
+    lists_every_argument(arguments)
+        && arguments.args.first().is_none_or(is_single_axis_literal)
+        && arguments
+            .find_keyword("axis")
+            .is_none_or(|kw| is_single_axis_literal(&kw.value))
+}
+
+fn is_tracked_2d_frame_expr(
+    checker: &Checker<'_>,
+    expr: &Expr,
+    frames: KnownFrames<'_, '_>,
+) -> bool {
+    let mut ctx = DfProvenanceCtx::default();
+    let mut cursor = expr;
+    loop {
+        match cursor {
+            Expr::Name(n) => return frames.contains(n.id.as_str()),
+            Expr::Subscript(s) => {
+                if matches!(
+                    s.slice.as_ref(),
+                    Expr::List(l) if l.elts.iter().all(Expr::is_string_literal_expr)
+                ) || is_row_filter_subscript_ctx(checker, s, frames, &mut ctx)
+                {
+                    cursor = &s.value;
+                } else {
+                    return false;
+                }
+            }
+            Expr::Call(c) => {
+                if let Expr::Attribute(attr) = c.func.as_ref()
+                    && matches!(
+                        attr.attr.as_str(),
+                        "copy"
+                            | "head"
+                            | "tail"
+                            | "dropna"
+                            | "fillna"
+                            | "ffill"
+                            | "bfill"
+                            | "astype"
+                            | "sort_values"
+                            | "sort_index"
+                            | "reset_index"
+                            | "set_index"
+                            | "rename"
+                            | "drop"
+                            | "assign"
+                            | "abs"
+                            | "round"
+                            | "clip"
+                    )
+                {
+                    cursor = &attr.value;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
 fn is_non_callable_outer_call(
     checker: &Checker<'_>,
     scope: Option<ScopeId>,
@@ -5787,15 +5909,14 @@ fn is_non_callable_outer_call(
                 "min" | "max" | "sum" => {
                     (is_module_name(checker, &attr.value)
                         && checker.resolves_unambiguously_to_module(&attr.value, "numpy")
-                        && call.arguments.args.first().is_some_and(|first| {
-                            is_scalar_literal_expr(first)
-                                || receiver_is_provably_dataframe(checker, first, frames)
-                                || pandas_chain_root(checker, first, frames)
-                                    .is_some_and(|r| frames.contains(r))
-                        }))
-                        || receiver_is_provably_dataframe(checker, &attr.value, frames)
-                        || pandas_chain_root(checker, &attr.value, frames)
-                            .is_some_and(|r| frames.contains(r))
+                        && call
+                            .arguments
+                            .args
+                            .first()
+                            .is_some_and(is_scalar_literal_expr))
+                        || (has_single_axis_reduction_args(&call.arguments)
+                            && (is_tracked_2d_frame_expr(checker, &attr.value, frames)
+                                || receiver_is_provably_dataframe(checker, &attr.value, frames)))
                 }
                 "assign" | "to_frame" | "join" | "copy" | "head" | "tail" | "fillna" | "dropna"
                 | "astype" | "sort_values" | "sort_index" | "reset_index" | "set_index"

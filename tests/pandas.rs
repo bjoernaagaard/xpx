@@ -8058,6 +8058,7 @@ def p_thread_join(df: pd.DataFrame, worker) -> pd.DataFrame:
     worker.join(timeout=5)
     return join_cost(df)
 
+# Conservative guard: a referenced mutating generator suppresses pipeline error reporting.
 def p_gen_pop_before(df: pd.DataFrame) -> pd.DataFrame:
     g = (df.pop(\"cost\") for _ in [1])
     df = add_cost_ip(df)
@@ -8113,6 +8114,7 @@ def p_known_step_kwargs(df: pd.DataFrame, opts: dict) -> pd.DataFrame:
     _ = add_cost(df.copy(), **opts)
     return join_cost(df)
 
+# Conservative guard: a referenced mutating generator suppresses pipeline error reporting.
 def p_gen_loc_cb(df: pd.DataFrame, cb) -> pd.DataFrame:
     g = (df.loc[cb] for _ in [1])
     df = add_cost_ip(df)
@@ -8166,6 +8168,11 @@ def p_assign_np_max_cb(df: pd.DataFrame, cb) -> pd.DataFrame:
     import numpy as np
     df = add_cost(df)
     _ = df.assign(x=np.max([cb]))
+    return join_cost(df)
+
+def p_assign_col_max_cb(df: pd.DataFrame) -> pd.DataFrame:
+    df = add_cost(df)
+    _ = df.assign(x=df[\"cb\"].max())
     return join_cost(df)
 
 def p_index_max_cb(df: pd.DataFrame) -> pd.DataFrame:
@@ -8676,4 +8683,35 @@ def p(frame: pd.DataFrame) -> pd.DataFrame:
     }
     fanout.push_str("    return v26.join(pd.DataFrame({\"x\": [1]}))\n");
     assert!(check("step-joins-existing-column", &fanout).is_empty());
+
+    // 2D DataFrame reductions with a single axis return a Series (non-callable) even after
+    // step reassignment, while 1D column reductions or `axis=None` may return a callable cell.
+    let assign_reductions = "\
+import pandas as pd
+
+def add_cost(df):
+    return df.assign(cost=1)
+
+def join_cost(df):
+    return df.join(pd.DataFrame({\"cost\": [1]}))
+
+def p_2d_axis1(df):
+    df = add_cost(df)
+    df = df.assign(v=df[[\"a\", \"b\"]].max(axis=1))
+    return join_cost(df)
+
+def p_2d_axis_none(df):
+    df = add_cost(df)
+    df = df.assign(v=df.max(axis=None))
+    return join_cost(df)
+
+def p_1d_series_max(df):
+    df = add_cost(df)
+    df = df.assign(v=df[\"cb\"].max())
+    return join_cost(df)
+";
+    assert_eq!(
+        check("step-joins-existing-column", assign_reductions).len(),
+        1
+    );
 }
