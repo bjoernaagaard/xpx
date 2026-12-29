@@ -323,7 +323,7 @@ pub fn check_open_document(
     source: &str,
     path: &Path,
     options: &CheckOptions,
-    open: &std::sync::Arc<types::overlay::OpenBuffers>,
+    open: &types::overlay::BufferSource<'_>,
     workspace: Option<&Path>,
 ) -> FileCheckResult {
     let mut session = Session::new(options, &[]);

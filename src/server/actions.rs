@@ -40,7 +40,7 @@ impl Actions {
         &mut self,
         doc: &Document,
         versioned: bool,
-        #[cfg(feature = "typed")] buffers: &std::sync::Arc<xpx::types::overlay::OpenBuffers>,
+        #[cfg(feature = "typed")] buffers: &xpx::types::overlay::BufferSource<'_>,
     ) -> Option<Vec<CodeAction>> {
         let Some(options) = &doc.options else {
             return Some(Vec::new());

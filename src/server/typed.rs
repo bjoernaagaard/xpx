@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use clap::ValueEnum as _;
 use lsp_types::Url;
@@ -13,12 +13,23 @@ use super::Document;
 pub(super) struct Typed {
     initial: TypeCheckMode,
     pub mode: TypeCheckMode,
-    buffers: Option<Arc<OpenBuffers>>,
+    buffers: OnceLock<Arc<OpenBuffers>>,
 }
 
 fn setting(settings: &Value) -> Option<TypeCheckMode> {
     let settings = settings.get("xpx").unwrap_or(settings);
-    TypeCheckMode::from_str(settings.get("typeCheck")?.as_str()?, false).ok()
+    let mode = settings
+        .get("typeCheck")
+        .or_else(|| settings.get("type-check"))?;
+    TypeCheckMode::from_str(mode.as_str()?, false).ok()
+}
+
+pub(super) fn is_dependency(uri: &Url) -> bool {
+    uri.to_file_path().is_ok_and(|path| {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("py") || ext.eq_ignore_ascii_case("pyi"))
+            && !path.iter().any(|part| part == ".venv")
+    })
 }
 
 impl Typed {
@@ -29,7 +40,7 @@ impl Typed {
         Self {
             initial,
             mode: initial,
-            buffers: None,
+            buffers: OnceLock::new(),
         }
     }
 
@@ -38,18 +49,15 @@ impl Typed {
     }
 
     pub fn invalidate(&mut self) {
-        self.buffers = None;
+        self.buffers.take();
     }
 
-    // Materialize only after a burst of edits has coalesced. The session owns
-    // the snapshot, so no completed job can keep an old generation alive.
-    pub fn buffers(&mut self, docs: &BTreeMap<Url, Document>) -> &Arc<OpenBuffers> {
-        self.buffers.get_or_insert_with(|| {
-            if self.mode == TypeCheckMode::Off {
-                return Arc::default();
-            }
-            Arc::new(docs.values().filter_map(Document::buffer).collect())
-        })
+    // Called by the engine only after its import gate admits a typed check.
+    pub fn buffers(&self, docs: &BTreeMap<Url, Document>) -> Arc<OpenBuffers> {
+        Arc::clone(
+            self.buffers
+                .get_or_init(|| Arc::new(docs.values().map(Document::buffer).collect())),
+        )
     }
 }
 
@@ -60,6 +68,10 @@ fn type_check_settings_reset_to_initial_mode() {
     let mut typed = Typed::new(&json!({"settings":{"xpx":{"typeCheck":"off"}}}));
     assert_eq!(typed.mode, TypeCheckMode::Off);
     typed.configure(&json!({"xpx":{"typeCheck":"auto"}}));
+    assert_eq!(typed.mode, TypeCheckMode::Auto);
+    typed.configure(&json!({"xpx":{"type-check":"off"}}));
+    assert_eq!(typed.mode, TypeCheckMode::Off);
+    typed.configure(&json!({"type-check":"auto"}));
     assert_eq!(typed.mode, TypeCheckMode::Auto);
     typed.configure(&json!({}));
     assert_eq!(typed.mode, TypeCheckMode::Off);
@@ -125,12 +137,52 @@ fn dependency_edit_replaces_pending_publication_and_cancels_stale_actions() {
         ErrorCode::ContentModified as i32
     );
     assert_eq!(session.jobs.len(), 2);
-    assert_eq!(session.jobs[0].uri, consumer);
-    assert_eq!(session.jobs[1].uri, helper);
+    assert_eq!(session.jobs[0].uri, helper);
+    assert_eq!(session.jobs[1].uri, consumer);
     assert!(
         session
             .jobs
             .iter()
             .all(|job| job.ready.is_none() && job.request.is_none())
     );
+}
+
+#[test]
+fn watched_dependencies_refresh_only_typed_consumers_once() {
+    use lsp_server::{Connection, Notification};
+    use serde_json::json;
+
+    let (server, _client) = Connection::memory();
+    let mut session = super::Session::default();
+    let root = std::env::temp_dir();
+    let uri = |name| Url::from_file_path(root.join(name)).expect("file URI");
+    for name in ["consumer.py", "other.py"] {
+        let mut doc = Document::new(root.join(name), 1, String::new()).expect("document");
+        doc.used_types = name == "consumer.py";
+        session.docs.insert(uri(name), doc);
+    }
+    for (file, jobs) in [
+        (".venv/lib/site.py", 0),
+        ("other.py", 0),
+        ("external.pyi", 1),
+        ("helper.py", 1),
+    ] {
+        let change = json!({"uri":uri(file),"type":2});
+        session
+            .notify(
+                &server,
+                Notification::new(
+                    "workspace/didChangeWatchedFiles".into(),
+                    json!({"changes":[change, change]}),
+                ),
+            )
+            .expect("watch");
+        assert_eq!(session.jobs.len(), jobs);
+        if jobs > 0 {
+            assert_eq!(
+                session.jobs.pop_front().expect("consumer").uri,
+                uri("consumer.py")
+            );
+        }
+    }
 }

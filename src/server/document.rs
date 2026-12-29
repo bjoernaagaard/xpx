@@ -1,9 +1,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 #[cfg(feature = "typed")]
-use std::sync::Arc;
-#[cfg(feature = "typed")]
-use xpx::types::overlay::OpenBuffers;
+use xpx::types::overlay::BufferSource;
 
 use anyhow::{Result, ensure};
 use lsp_types::{
@@ -167,8 +165,9 @@ impl Document {
     }
 
     #[cfg(feature = "typed")]
-    pub fn buffer(&self) -> Option<(&std::path::Path, &str)> {
-        self.synchronized.then_some((&self.path, &self.text))
+    pub fn buffer(&self) -> (&std::path::Path, &str) {
+        // A lost delta must mask both the stale disk module and fallback stubs.
+        (&self.path, if self.synchronized { &self.text } else { "" })
     }
 
     fn discover_options(
@@ -188,29 +187,25 @@ impl Document {
             // Only the editor may opt into unsafe on-save edits.
             unsafe_fixes,
             python_version: config.python_version(),
-            #[cfg(not(feature = "typed"))]
-            python: config.python().map(ToOwned::to_owned),
-            #[cfg(feature = "typed")]
             python: config.python().map(|path| config.project_root().join(path)),
             config,
             ..CheckOptions::default()
         })
     }
 
-    pub fn refresh(
+    pub fn prepare(
         &mut self,
         unsafe_fixes: bool,
         roots: &[PathBuf],
         #[cfg(feature = "typed")] mode: xpx::config::TypeCheckMode,
-        #[cfg(feature = "typed")] buffers: &Arc<OpenBuffers>,
-    ) -> Result<Vec<Diagnostic>> {
+    ) -> Result<Option<CheckOptions>> {
         self.findings.clear();
         #[cfg(feature = "typed")]
         {
             self.used_types = false;
         }
         if !self.synchronized {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let options = match self.options.take() {
             Some(options) => options,
@@ -233,17 +228,20 @@ impl Document {
             && config.is_excluded_entry(&self.path, root, false)
         {
             self.options = Some(options);
-            return Ok(Vec::new());
+            return Ok(None);
         }
         #[cfg(feature = "typed")]
         {
             self.workspace = (!root.as_os_str().is_empty()).then(|| root.to_path_buf());
         }
-        let result = self.check(
-            &options,
-            #[cfg(feature = "typed")]
-            buffers,
-        );
+        Ok(Some(options))
+    }
+
+    pub fn finish(
+        &mut self,
+        options: CheckOptions,
+        result: FileCheckResult,
+    ) -> Result<Vec<Diagnostic>> {
         #[cfg(feature = "typed")]
         {
             self.used_types = result.used_types;
@@ -286,7 +284,7 @@ impl Document {
     }
 
     #[cfg(feature = "typed")]
-    pub fn check(&self, options: &CheckOptions, buffers: &Arc<OpenBuffers>) -> FileCheckResult {
+    pub fn check(&self, options: &CheckOptions, buffers: &BufferSource<'_>) -> FileCheckResult {
         xpx::check_open_document(
             &self.text,
             &self.path,

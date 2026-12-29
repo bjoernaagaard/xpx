@@ -12,7 +12,7 @@ use ruff_python_parser::{Mode, lexer::lex};
 use unicode_normalization::UnicodeNormalization;
 
 use super::db::{canonical_or_absolute_path, nearest_non_package_parent, roots_for_system};
-use super::overlay::{Buffer, OpenBuffers, buffer_path};
+use super::overlay::{Buffer, BufferSource, buffer_path};
 use super::stubs::{BUNDLED_STUB_LIBRARIES, has_first_party_module};
 use super::{
     EnvironmentMode, OverlaySystem, TargetLoadError, TyConfig, XpxDb, build_ty_rayon_pool,
@@ -89,7 +89,7 @@ pub(crate) struct Engine<'a> {
     hermetic: bool,
     buffered: bool,
     pub(crate) repository: Option<&'a Path>,
-    pub(crate) open: Option<&'a Arc<OpenBuffers>>,
+    pub(crate) open: Option<&'a BufferSource<'a>>,
 }
 
 impl<'a> Engine<'a> {
@@ -211,7 +211,7 @@ impl<'a> Engine<'a> {
         } else {
             buffer_path(system.os(), &cwd.join(raw))
         };
-        system.open = self.open.map(Arc::clone);
+        system.open = self.open.map(|snapshot| snapshot());
         if let Some(input) = buffer {
             system.buffer = Some(Arc::new((target.clone(), input)));
         }
@@ -447,28 +447,29 @@ fn editor_rechecks_unchanged_consumer_against_open_imports() {
     let source = "import polars\nfrom helper import frame\nobserve_twice(frame)\n";
     let disk = "frame = 42\n";
     let lazy = "import polars as pl\nframe = pl.LazyFrame()\n";
-    std::fs::write(&helper, disk).expect("disk helper");
+    std::fs::write(&helper, lazy).expect("disk helper");
     let mut options = tests::options();
     install(1, || {
         let check = |text: Option<&str>, options: &CheckOptions| {
             let docs = std::iter::once((consumer.as_path(), source))
                 .chain(text.map(|text| (helper.as_path(), text)));
             let open = Arc::new(docs.collect());
-            let result = crate::check_open_document(source, &consumer, options, &open, Some(root));
+            let result = crate::check_open_document(
+                source,
+                &consumer,
+                options,
+                &|| Arc::clone(&open),
+                Some(root),
+            );
             assert!(result.io_error.is_none(), "{result:?}");
             result
         };
-        for (text, hits) in [
-            (None, 0),
-            (Some(lazy), 1),
-            (Some(disk), 0),
-            (Some(lazy), 1),
-            (None, 0),
-        ] {
+        for (text, hits) in [(Some(disk), 0), (Some(lazy), 1), (Some(""), 0), (None, 1)] {
             let result = check(text, &options);
             assert!(result.used_types, "{result:?}");
             assert_eq!(result.diagnostics.len(), hits, "{result:?}");
         }
+        std::fs::write(&helper, disk).expect("fix preview must use the unsaved import");
         options.fix = true;
         let result = check(Some(lazy), &options);
         assert_eq!(result.fixes_applied, 2, "{result:?}");
@@ -509,9 +510,107 @@ fn editor_discovers_new_package_and_unsaved_transitive_import() {
     );
     let (path, source) = &files[0];
     let result = install(1, || {
-        crate::check_open_document(source, path, &tests::options(), &open, Some(root))
+        crate::check_open_document(
+            source,
+            path,
+            &tests::options(),
+            &|| Arc::clone(&open),
+            Some(root),
+        )
     })
     .expect("editor pool");
     assert_eq!(result.diagnostics.len(), 1, "{result:?}");
     assert!(!root.join("pkg").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn editor_resolves_symlinked_modules_and_new_files_in_linked_packages() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let project = tests::Project::new();
+    let root = &project.0;
+    let real = root.join("real");
+    fs::create_dir(&real).expect("real package");
+    fs::write(real.join("__init__.py"), "").expect("init");
+    fs::write(real.join("impl.py"), "frame = 42\n").expect("disk helper");
+    symlink("real/impl.py", root.join("helper.py")).expect("link module");
+    symlink("real", root.join("pkg")).expect("link package");
+    let source = "import polars\nfrom helper import frame\nfrom pkg.new import other\nobserve(frame)\nobserve(other)\n";
+    let files = [
+        (root.join("consumer.py"), source),
+        (
+            real.join("impl.py"),
+            "import polars as pl\nframe = pl.LazyFrame()\n",
+        ),
+        (
+            root.join("pkg/new.py"),
+            "from .impl import frame as other\n",
+        ),
+    ];
+    let open = Arc::new(
+        files
+            .iter()
+            .map(|(path, text)| (path.as_path(), *text))
+            .collect(),
+    );
+    let result = install(1, || {
+        crate::check_open_document(
+            source,
+            &files[0].0,
+            &tests::options(),
+            &|| Arc::clone(&open),
+            Some(root),
+        )
+    })
+    .expect("pool");
+    assert_eq!(result.diagnostics.len(), 2, "{result:?}");
+
+    let cwd = SystemPath::from_std_path(root).expect("UTF-8");
+    let mut system = OverlaySystem::new(
+        OsSystem::new(cwd),
+        virtual_stub_root().to_path_buf(),
+        &BTreeSet::new(),
+        false,
+    );
+    system.open = Some(open);
+    let linked = cwd.join("pkg");
+    let mut entries = system
+        .read_directory(&linked)
+        .expect("listing")
+        .map(|entry| entry.expect("child").path().to_path_buf())
+        .collect::<Vec<_>>();
+    entries.sort();
+    assert_eq!(
+        entries,
+        ["__init__.py", "impl.py", "new.py"].map(|name| linked.join(name))
+    );
+    let real = system
+        .os()
+        .canonicalize_path(&cwd.join("real"))
+        .expect("real package");
+    assert_eq!(
+        system
+            .canonicalize_path(&linked.join("new.py"))
+            .expect("virtual leaf"),
+        real.join("new.py")
+    );
+    assert!(system.is_same_file(&linked, &real).expect("same package"));
+}
+
+#[test]
+fn editor_skips_snapshot_when_no_typed_import_is_active() {
+    let source = "x = 42\n";
+    let result = install(1, || {
+        crate::check_open_document(
+            source,
+            Path::new("source.py"),
+            &tests::options(),
+            &|| panic!("pure analysis should never need an overlay"),
+            None,
+        )
+    })
+    .expect("pool");
+    assert!(!result.used_types && result.io_error.is_none());
 }

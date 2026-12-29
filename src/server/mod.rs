@@ -81,10 +81,17 @@ pub fn run() -> Result<ExitCode> {
         == Some(&Value::Bool(true))
     {
         let options = DidChangeWatchedFilesRegistrationOptions {
-            watchers: vec![FileSystemWatcher {
-                glob_pattern: format!("**/{{{}}}", CONFIG_FILES.join(",")).into(),
-                kind: None,
-            }],
+            watchers: vec![
+                FileSystemWatcher {
+                    glob_pattern: format!("**/{{{}}}", CONFIG_FILES.join(",")).into(),
+                    kind: None,
+                },
+                #[cfg(feature = "typed")]
+                FileSystemWatcher {
+                    glob_pattern: "**/*.{py,pyi}".to_owned().into(),
+                    kind: None,
+                },
+            ],
         };
         let request = session.queue.outgoing.register(
             request::RegisterCapability::METHOD.into(),
@@ -243,10 +250,6 @@ impl Session {
         let Some(job) = self.jobs.front_mut() else {
             return Ok(());
         };
-        #[cfg(feature = "typed")]
-        let mode = self.typed.mode;
-        #[cfg(feature = "typed")]
-        let buffers = self.typed.buffers(&self.docs);
         if let Some(message) = job.ready.take() {
             if let Message::Response(response) = &message {
                 self.queue.incoming.complete(&response.id);
@@ -264,7 +267,7 @@ impl Session {
                         doc,
                         self.versioned,
                         #[cfg(feature = "typed")]
-                        buffers,
+                        &|| self.typed.buffers(&self.docs),
                     ) else {
                         return Ok(());
                     };
@@ -273,21 +276,35 @@ impl Session {
             };
             job.ready = Some(response.into());
         } else if let Some(doc) = self.docs.get_mut(&job.uri) {
-            let diagnostics = match doc.refresh(
+            let version = doc.version;
+            let prepared = doc.prepare(
                 self.unsafe_fixes,
                 &self.roots,
                 #[cfg(feature = "typed")]
-                mode,
-                #[cfg(feature = "typed")]
-                buffers,
-            ) {
+                self.typed.mode,
+            );
+            let diagnostics = prepared.and_then(|options| {
+                let Some(options) = options else {
+                    return Ok(Vec::new());
+                };
+                let result = self.docs[&job.uri].check(
+                    &options,
+                    #[cfg(feature = "typed")]
+                    &|| self.typed.buffers(&self.docs),
+                );
+                self.docs
+                    .get_mut(&job.uri)
+                    .expect("document stays open during synchronous analysis")
+                    .finish(options, result)
+            });
+            let diagnostics = match diagnostics {
                 Ok(list) => list,
                 Err(error) => {
                     log_error(connection, &error)?;
                     Vec::new()
                 }
             };
-            job.ready = Some(publish(job.uri.clone(), Some(doc.version), diagnostics));
+            job.ready = Some(publish(job.uri.clone(), Some(version), diagnostics));
         } else {
             self.jobs.pop_front();
         }
@@ -327,12 +344,20 @@ impl Session {
         for response in stale {
             connection.sender.send(response.into())?;
         }
-        self.jobs
-            .extend(self.docs.keys().filter(|key| affected(key)).map(|uri| Job {
-                uri: uri.clone(),
+        for key in self.docs.keys().filter(|key| affected(key)) {
+            let job = Job {
+                uri: key.clone(),
                 request: None,
                 ready: None,
-            }));
+            };
+            // Publish the active edit before rechecking its consumers. Otherwise
+            // each keystroke can cancel this refresh before it reaches the front.
+            if Some(key) == uri {
+                self.jobs.push_front(job);
+            } else {
+                self.jobs.push_back(job);
+            }
+        }
         Ok(())
     }
 
@@ -401,7 +426,6 @@ impl Session {
                 if refresh_references || is_config(&uri) {
                     return self.invalidate(connection, None);
                 }
-                #[cfg(feature = "typed")]
                 if !python {
                     return Ok(());
                 }
@@ -411,21 +435,25 @@ impl Session {
                 let uri = serde_json::from_value::<DidCloseTextDocumentParams>(note.params)?
                     .text_document
                     .uri;
-                #[cfg(feature = "typed")]
-                if !self.docs.contains_key(&uri) {
+                if self.docs.remove(&uri).is_none() {
                     return Ok(());
                 }
-                if self.docs.remove(&uri).is_some() {
-                    connection
-                        .sender
-                        .send(publish(uri.clone(), None, Vec::new()))?;
-                }
+                connection
+                    .sender
+                    .send(publish(uri.clone(), None, Vec::new()))?;
                 uri
             }
             notification::DidChangeWatchedFiles::METHOD => {
                 let params: DidChangeWatchedFilesParams = serde_json::from_value(note.params)?;
                 if params.changes.iter().any(|change| is_config(&change.uri)) {
-                    self.invalidate(connection, None)?;
+                    return self.invalidate(connection, None);
+                }
+                #[cfg(feature = "typed")]
+                if let Some(change) = params.changes.iter().find(|change| {
+                    !self.docs.contains_key(&change.uri) && typed::is_dependency(&change.uri)
+                }) {
+                    // One invalidation covers the entire batch of disk changes.
+                    return self.invalidate(connection, Some(&change.uri));
                 }
                 return Ok(());
             }

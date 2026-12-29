@@ -829,10 +829,10 @@ fn typed_server_handles_deep_actions_and_refreshes_open_imports() {
     let consumer = std::mem::replace(&mut client.uri, helper_uri);
     for (version, text, expected) in [(2, disk, &initial), (3, lazy, &active)] {
         client.change(version, &json!([{"text":text}]));
+        assert_eq!(client.diagnostics(Some(version)), json!([]));
         if has_collect {
             assert_eq!(client.diagnostics_for(&consumer, Some(1)), *expected);
         }
-        assert_eq!(client.diagnostics(Some(version)), json!([]));
     }
     assert_eq!(fs::read_to_string(&helper).expect("unchanged disk"), disk);
     fs::write(
@@ -850,6 +850,25 @@ fn typed_server_handles_deep_actions_and_refreshes_open_imports() {
         &active.as_array().expect("initial findings")[1..]
     );
     assert_eq!(client.diagnostics(Some(3)), json!([]));
+    // A malformed edit must hide stale evidence even when the file on disk
+    // would produce a finding. A full replacement restores synchronization.
+    fs::write(&helper, lazy).expect("stale disk version");
+    let invalid = json!({"line":99,"character":0});
+    client.change(
+        4,
+        &json!([{"range":{"start":invalid,"end":invalid},"text":"?"}]),
+    );
+    assert!(matches!(client.read(), Message::Notification(n) if n.method == "window/logMessage"));
+    assert_eq!(client.diagnostics(Some(4)), json!([]));
+    if has_collect {
+        assert_eq!(client.diagnostics_for(&consumer, Some(1)), json!([]));
+    }
+    client.change(5, &json!([{"text":lazy}]));
+    assert_eq!(client.diagnostics(Some(5)), json!([]));
+    if has_collect {
+        assert_eq!(client.diagnostics_for(&consumer, Some(1)), refreshed);
+    }
+    fs::write(&helper, disk).expect("revert disk version");
     client.notify(
         "textDocument/didClose",
         json!({"textDocument":{"uri":client.uri}}),
@@ -857,6 +876,14 @@ fn typed_server_handles_deep_actions_and_refreshes_open_imports() {
     assert_eq!(client.diagnostics(None), json!([]));
     if has_collect {
         assert_eq!(client.diagnostics_for(&consumer, Some(1)), json!([]));
+    }
+    fs::write(&helper, lazy).expect("external edit");
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes":[{"uri":client.uri,"type":2}]}),
+    );
+    if has_collect {
+        assert_eq!(client.diagnostics_for(&consumer, Some(1)), refreshed);
     }
     client.shutdown();
 }

@@ -115,12 +115,20 @@ pub(super) enum Buffer {
     Notebook(Box<Notebook>),
 }
 
-/// One immutable view of all synchronized editor documents. The checked
+enum OpenNode<'a> {
+    File(&'a Buffer),
+    Directory(&'a BTreeMap<String, FileType>),
+}
+
+/// Lazily supplies the same editor snapshot to the check and each fix pass.
+pub type BufferSource<'a> = dyn Fn() -> Arc<OpenBuffers> + Sync + 'a;
+
+/// One immutable view of all open editor documents. The checked
 /// file's private buffer takes precedence while previewing iterative fixes.
 #[derive(Debug, Default)]
 pub struct OpenBuffers {
     files: BTreeMap<SystemPathBuf, Buffer>,
-    children: BTreeMap<SystemPathBuf, BTreeMap<SystemPathBuf, FileType>>,
+    children: BTreeMap<SystemPathBuf, BTreeMap<String, FileType>>,
 }
 
 // LSP file URIs supply absolute paths. Anchor OsSystem at the first one
@@ -138,9 +146,11 @@ impl<'a> FromIterator<(&'a Path, &'a str)> for OpenBuffers {
             let path = buffer_path(os, path);
             let mut kind = FileType::File;
             for child in path.ancestors() {
-                let Some(parent) = child.parent() else { break };
+                let (Some(parent), Some(name)) = (child.parent(), child.file_name()) else {
+                    break;
+                };
                 let siblings = buffers.children.entry(parent.to_path_buf()).or_default();
-                if siblings.insert(child.to_path_buf(), kind).is_some() || os.is_directory(parent) {
+                if siblings.insert(name.to_owned(), kind).is_some() || os.is_directory(parent) {
                     break;
                 }
                 kind = FileType::Directory;
@@ -279,17 +289,40 @@ impl OverlaySystem {
         None
     }
 
-    fn input(&self, path: &SystemPath) -> Option<&Buffer> {
+    fn exact_node(&self, path: &SystemPath) -> Option<(&SystemPath, OpenNode<'_>)> {
         if let Some((target, buffer)) = self.buffer.as_deref()
             && target.as_path() == path
         {
-            return Some(buffer);
+            return Some((target, OpenNode::File(buffer)));
         }
-        self.open.as_ref()?.files.get(path)
+        let open = self.open.as_deref()?;
+        if let Some((key, file)) = open.files.get_key_value(path) {
+            return Some((key, OpenNode::File(file)));
+        }
+        let (key, children) = open.children.get_key_value(path)?;
+        Some((key, OpenNode::Directory(children)))
     }
 
-    fn children(&self, path: &SystemPath) -> Option<&BTreeMap<SystemPathBuf, FileType>> {
-        self.open.as_ref()?.children.get(path)
+    fn open_node(&self, path: &SystemPath) -> Option<(&SystemPath, OpenNode<'_>)> {
+        self.exact_node(path).or_else(|| {
+            // ty may use the import's spelling, including a symlinked parent
+            // above an unsaved leaf. Never follow live aliases in Git snapshots.
+            if self.open.as_ref()?.files.is_empty()
+                || self.snapshot.is_some()
+                || self.isolated.is_some()
+                || self.virtual_tree.is_under_root(path)
+            {
+                return None;
+            }
+            self.exact_node(&buffer_path(&self.os, path))
+        })
+    }
+
+    fn input(&self, path: &SystemPath) -> Option<&Buffer> {
+        let (_, OpenNode::File(buffer)) = self.open_node(path)? else {
+            return None;
+        };
+        Some(buffer)
     }
 
     pub fn os(&self) -> &OsSystem {
@@ -344,19 +377,12 @@ impl System for OverlaySystem {
     }
 
     fn path_metadata(&self, path: &SystemPath) -> Result<Metadata> {
-        if self.input(path).is_some() {
-            return Ok(Metadata::new(
-                FileRevision::new(1),
-                Some(0o444),
-                FileType::File,
-            ));
-        }
-        if self.children(path).is_some() {
-            return Ok(Metadata::new(
-                FileRevision::new(1),
-                Some(0o555),
-                FileType::Directory,
-            ));
+        if let Some((_, node)) = self.open_node(path) {
+            let (mode, kind) = match node {
+                OpenNode::File(_) => (0o444, FileType::File),
+                OpenNode::Directory(_) => (0o555, FileType::Directory),
+            };
+            return Ok(Metadata::new(FileRevision::new(1), Some(mode), kind));
         }
         if self.virtual_tree.is_under_root(path) {
             let Some((_, node)) = self.virtual_tree.lookup(path) else {
@@ -373,8 +399,8 @@ impl System for OverlaySystem {
     }
 
     fn canonicalize_path(&self, path: &SystemPath) -> Result<SystemPathBuf> {
-        if self.input(path).is_some() || self.children(path).is_some() {
-            return Ok(path.to_path_buf());
+        if let Some((canonical, _)) = self.open_node(path) {
+            return Ok(canonical.to_path_buf());
         }
         if self.virtual_tree.is_under_root(path) {
             let Some((normalized, _)) = self.virtual_tree.lookup(path) else {
@@ -387,7 +413,10 @@ impl System for OverlaySystem {
     }
 
     fn is_same_file(&self, first: &SystemPath, second: &SystemPath) -> Result<bool> {
-        if self.snapshot.is_some() || self.input(first).is_some() || self.input(second).is_some() {
+        if self.snapshot.is_some()
+            || self.open_node(first).is_some()
+            || self.open_node(second).is_some()
+        {
             return Ok(self.canonicalize_path(first)? == self.canonicalize_path(second)?);
         }
         let first_virtual = self.virtual_tree.is_under_root(first);
@@ -501,10 +530,13 @@ impl System for OverlaySystem {
             return Ok(Box::new(entries.into_iter()));
         }
         let (system, resolved) = self.filesystem(path);
+        let children = match self.open_node(path) {
+            Some((_, OpenNode::Directory(children))) => Some(children),
+            Some((_, OpenNode::File(_))) => return Err(not_a_directory(path)),
+            None => None,
+        };
         let entries: Box<dyn Iterator<Item = _>> = match system.read_directory(&resolved) {
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound && self.children(path).is_some() =>
-            {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && children.is_some() => {
                 Box::new(std::iter::empty())
             }
             entries => entries?,
@@ -522,12 +554,14 @@ impl System for OverlaySystem {
         }
         // A newly created module or package may exist only in the editor.
         // List each child once, even when it also exists on disk.
-        let entries: Box<dyn Iterator<Item = _>> = if let Some(children) = self.children(path) {
-            let disk = entries
-                .filter(move |entry| !matches!(entry, Ok(e) if children.contains_key(e.path())));
+        let entries: Box<dyn Iterator<Item = _>> = if let Some(children) = children {
+            let disk = entries.filter(move |entry| {
+                !matches!(entry, Ok(e) if e.path().file_name().is_some_and(|name| children.contains_key(name)))
+            });
+            let requested = path.to_path_buf();
             let open = children
                 .iter()
-                .map(|(path, &kind)| Ok(DirectoryEntry::new(path.clone(), kind)));
+                .map(move |(name, &kind)| Ok(DirectoryEntry::new(requested.join(name), kind)));
             Box::new(disk.chain(open))
         } else {
             entries
