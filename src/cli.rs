@@ -234,7 +234,7 @@ pub struct CheckArgs {
     pub type_check: TypeCheckMode,
 
     /// Maximum number of worker threads (defaults to `RAYON_NUM_THREADS` or available CPU count)
-    #[arg(short = 'j', long, value_name = "N")]
+    #[arg(short = 'j', long, value_name = "N", value_parser = parse_jobs)]
     pub jobs: Option<NonZeroUsize>,
 
     #[command(flatten)]
@@ -564,7 +564,7 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
             python_version,
             type_check: args.type_check,
             #[cfg(feature = "typed")]
-            jobs: args.jobs.map_or(0, NonZeroUsize::get),
+            jobs: effective_typed_jobs(args.jobs, input, args.regression.active()),
             config,
         },
         format,
@@ -769,6 +769,67 @@ fn warn_skipped_architecture(options: &CheckOptions) {
     }
 }
 
+const DEFAULT_MAX_JOBS: usize = 1024;
+
+fn max_supported_jobs() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    cpus.max(DEFAULT_MAX_JOBS).min(rayon::max_num_threads())
+}
+
+fn parse_jobs(raw: &str) -> Result<NonZeroUsize, String> {
+    let parsed: NonZeroUsize = raw
+        .parse()
+        .map_err(|_| format!("invalid value '{raw}' for '--jobs': expected a positive integer"))?;
+    let max = max_supported_jobs();
+    if parsed.get() > max {
+        return Err(format!(
+            "`{raw}` exceeds the maximum supported worker count ({max})"
+        ));
+    }
+    Ok(parsed)
+}
+
+fn explicit_file_job_cap(input: InputMode<'_>, regression_active: bool) -> Option<usize> {
+    match input {
+        InputMode::Paths(paths)
+            if !regression_active && !paths.is_empty() && paths.iter().all(|p| p.is_file()) =>
+        {
+            Some(paths.len())
+        }
+        InputMode::DefaultCwd | InputMode::Paths(_) | InputMode::Stdin(_) => None,
+    }
+}
+
+fn effective_pure_jobs(
+    jobs: Option<NonZeroUsize>,
+    input: InputMode<'_>,
+    regression_active: bool,
+) -> Option<NonZeroUsize> {
+    let requested = jobs?;
+    match explicit_file_job_cap(input, regression_active) {
+        Some(limit) => NonZeroUsize::new(requested.get().min(limit)),
+        None => Some(requested),
+    }
+}
+
+#[cfg(feature = "typed")]
+fn effective_typed_jobs(
+    jobs: Option<NonZeroUsize>,
+    input: InputMode<'_>,
+    regression_active: bool,
+) -> usize {
+    if matches!(input, InputMode::Stdin(_)) {
+        return 1;
+    }
+    let Some(requested) = jobs else {
+        return 0;
+    };
+    match explicit_file_job_cap(input, regression_active) {
+        Some(limit) => requested.get().min(limit),
+        None => requested.get(),
+    }
+}
+
 fn configure_rayon_jobs(jobs: Option<NonZeroUsize>) -> Result<()> {
     if let Some(num_threads) = jobs {
         rayon::ThreadPoolBuilder::new()
@@ -787,8 +848,12 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
     let config = load_config(args, input)?;
     let resolved = resolve_check(args, input, config)?;
     warn_skipped_architecture(&resolved.options);
-    if !resolved.options.needs_types() {
-        configure_rayon_jobs(args.jobs)?;
+    if !resolved.options.needs_types() && !matches!(input, InputMode::Stdin(_)) {
+        configure_rayon_jobs(effective_pure_jobs(
+            args.jobs,
+            input,
+            args.regression.active(),
+        ))?;
     }
     let stdin_fix = matches!(input, InputMode::Stdin(_)) && args.fix.fix;
     let check = |paths: &[PathBuf]| {
@@ -1337,5 +1402,38 @@ python-version = "3.11"
             let err = parse_check(&invalid).expect_err("invalid --jobs must fail");
             assert_eq!(err.exit_code(), i32::from(EXIT_ERROR), "{invalid:?}");
         }
+
+        let max = max_supported_jobs();
+        let at_max = max.to_string();
+        let parsed_max = parse_check(&["--jobs", &at_max]).expect("--jobs at max must parse");
+        assert_eq!(parsed_max.jobs, NonZeroUsize::new(max));
+
+        let above_max = (max + 1).to_string();
+        let err = parse_check(&["--jobs", &above_max]).expect_err("--jobs above max must fail");
+        assert_eq!(err.exit_code(), i32::from(EXIT_ERROR));
+        assert!(
+            err.to_string().contains("maximum supported worker count"),
+            "unexpected error: {err}"
+        );
+
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let single_file = [manifest];
+        assert_eq!(
+            effective_pure_jobs(NonZeroUsize::new(64), InputMode::Paths(&single_file), false),
+            NonZeroUsize::new(1)
+        );
+        assert_eq!(
+            effective_pure_jobs(NonZeroUsize::new(64), InputMode::Paths(&single_file), true),
+            NonZeroUsize::new(64)
+        );
+        #[cfg(feature = "typed")]
+        assert_eq!(
+            effective_typed_jobs(
+                NonZeroUsize::new(64),
+                InputMode::Stdin(Path::new("a.py")),
+                false
+            ),
+            1
+        );
     }
 }
