@@ -47,6 +47,8 @@ pub struct Checker<'a> {
     #[cfg(feature = "typed")]
     pub(crate) plotly_templates: rules::plotly::TemplateState,
     #[cfg(feature = "typed")]
+    pub(crate) skfolio: rules::skfolio::SkfolioState,
+    #[cfg(feature = "typed")]
     facts: Option<crate::types::FileFacts<'a, 'a, 'a>>,
     source: &'a str,
     tokens: &'a Tokens,
@@ -200,6 +202,8 @@ impl<'a> Checker<'a> {
         let mut checker = Checker {
             #[cfg(feature = "typed")]
             plotly_templates: rules::plotly::TemplateState::new(imported_roots.contains("plotly")),
+            #[cfg(feature = "typed")]
+            skfolio: rules::skfolio::SkfolioState::default(),
             #[cfg(feature = "typed")]
             facts: provider
                 .as_ref()

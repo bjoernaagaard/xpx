@@ -465,6 +465,23 @@ impl<'db> TyTypeProvider<'db> {
         expr.inferred_type(self.model())
     }
 
+    /// Describe a resolved class or function using the same ty snapshot that
+    /// confirmed its identity. Function literals have no nominal class FQN.
+    pub(crate) fn callable_evidence(
+        &self,
+        callable: &impl HasType,
+        note: Option<String>,
+    ) -> TypeEvidence {
+        let Some(ty) = callable.inferred_type(self.model()) else {
+            return TypeEvidence::unmatched(TypeUncertainty::Unresolved, vec![], None, note);
+        };
+        let env = self.db.program_environment();
+        let classes = nominal_class_fqn_of_type(self.db, &env, ty)
+            .into_iter()
+            .collect();
+        TypeEvidence::matched_with(classes, Some(ty.display(self.db, &env).to_string()), note)
+    }
+
     /// Require one concrete binding in the imported first-party module itself.
     pub(crate) fn workspace_symbol(&self, attr: &ast::ExprAttribute) -> Option<Evidence> {
         let db = self.db;

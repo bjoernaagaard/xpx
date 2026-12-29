@@ -5,3 +5,6 @@ class BootstrapCovarianceUncertaintySet:
 
 class BootstrapMuUncertaintySet:
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
+class UncertaintySet:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
