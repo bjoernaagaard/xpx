@@ -7291,6 +7291,8 @@ fn step_order_reads_only_known_steps() {
         "m = pd.col(\"cost\")\nreturn frame.assign(m=m)",
         // A row of a MultiIndex, and a function that `assign` calls.
         "return frame.assign(m=frame.loc[\"Q1\", \"cost\"])",
+        "return frame.assign(m=frame.loc[frame[\"a\"] is not None, \"cost\"])",
+        "return frame.assign(m=pd.col(\"cost\") is not None)",
         "frame[\"m\"] = frame[\"cost\"]\nreturn frame.assign(n=clean)",
         "frame[\"m\"] = frame[\"cost\"]\nn = clean\nreturn frame.assign(n=n)",
         // Reads that may not run.

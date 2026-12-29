@@ -14,7 +14,10 @@ use rustc_hash::FxHashMap;
 
 use crate::checker::Checker;
 
-use super::{is_pandas_function, method_call, step_joins_existing_column, step_reads_later_column};
+use super::{
+    has_only_literals, is_pandas_function, is_value_comparison, method_call,
+    step_joins_existing_column, step_reads_later_column,
+};
 
 pub fn check(checker: &mut Checker<'_>) {
     if !checker.is_rule_enabled(&step_reads_later_column::RULE)
@@ -283,10 +286,13 @@ impl<'c, 'a> StepReader<'c, 'a> {
                 self.value(&binary.right, added)
             }
             Expr::UnaryOp(unary) => self.value(&unary.operand, added),
-            Expr::Compare(compare) if compare.ops.len() == 1 => compare
-                .operands
-                .iter()
-                .try_for_each(|operand| self.value(operand, added)),
+            // `is` and `in` do not evaluate `pd.col` or compare the values of a column.
+            Expr::Compare(compare) if matches!(compare.ops.as_ref(), [op] if is_value_comparison(*op)) => {
+                compare
+                    .operands
+                    .iter()
+                    .try_for_each(|operand| self.value(operand, added))
+            }
             Expr::Attribute(attr) if attr.attr.as_str() == "index" => {
                 self.added_to(&attr.value).map(|_| ())
             }
@@ -357,11 +363,7 @@ impl<'c, 'a> StepReader<'c, 'a> {
                 | "shift"
                 | "std"
                 | "sum"
-        ) && arguments.args.iter().all(Expr::is_literal_expr)
-            && arguments
-                .keywords
-                .iter()
-                .all(|keyword| keyword.arg.is_some() && keyword.value.is_literal_expr());
+        ) && has_only_literals(arguments);
         if !is_known {
             return None;
         }

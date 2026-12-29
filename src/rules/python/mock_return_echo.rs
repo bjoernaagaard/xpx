@@ -219,10 +219,7 @@ fn is_literal_args_mock_call(expr: &Expr, mock_name: &str) -> bool {
     if callee.id.as_str() != mock_name {
         return false;
     }
-    call.arguments
-        .args
-        .iter()
-        .all(|arg| !arg.is_starred_expr() && is_pure_literal(arg))
+    call.arguments.args.iter().all(is_pure_literal)
         && call
             .arguments
             .keywords
@@ -232,18 +229,9 @@ fn is_literal_args_mock_call(expr: &Expr, mock_name: &str) -> bool {
 
 fn is_pure_literal(expr: &Expr) -> bool {
     match expr {
-        Expr::List(l) => l
-            .elts
-            .iter()
-            .all(|e| !e.is_starred_expr() && is_pure_literal(e)),
-        Expr::Tuple(t) => t
-            .elts
-            .iter()
-            .all(|e| !e.is_starred_expr() && is_pure_literal(e)),
-        Expr::Set(s) => s
-            .elts
-            .iter()
-            .all(|e| !e.is_starred_expr() && is_pure_literal(e)),
+        Expr::List(l) => l.elts.iter().all(is_pure_literal),
+        Expr::Tuple(t) => t.elts.iter().all(is_pure_literal),
+        Expr::Set(s) => s.elts.iter().all(is_pure_literal),
         Expr::Dict(d) => d.items.iter().all(|item| {
             item.key.as_ref().is_some_and(is_pure_literal) && is_pure_literal(&item.value)
         }),

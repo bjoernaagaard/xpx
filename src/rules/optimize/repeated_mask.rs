@@ -16,7 +16,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::pandas::is_value_comparison;
+use crate::rules::pandas::{has_only_literals, is_value_comparison};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "optimize/repeated-mask",
@@ -143,8 +143,10 @@ impl<'a> Blocks<'a> {
             Expr::Subscript(subscript) => {
                 self.scan(&subscript.value);
                 // `("no", "yes")[n > 1]` picks one value and scans nothing.
-                let selects_rows = !subscript.value.is_literal_expr()
-                    && !matches!(*subscript.value, Expr::List(_) | Expr::Tuple(_));
+                let selects_rows = matches!(
+                    *subscript.value,
+                    Expr::Name(_) | Expr::Attribute(_) | Expr::Subscript(_)
+                );
                 for key in index_keys(&subscript.slice) {
                     if selects_rows && is_mask(key) {
                         self.record(key);
@@ -190,6 +192,10 @@ impl<'a> Blocks<'a> {
         }
         for keyword in &call.arguments.keywords {
             self.scan(&keyword.value);
+            // `**names` runs the methods of a mapping.
+            if keyword.arg.is_none() {
+                self.forget();
+            }
         }
         self.forget();
     }
@@ -277,15 +283,10 @@ fn is_reduction_of_masked_rows(call: &ExprCall) -> bool {
     let Expr::Attribute(method) = call.func.as_ref() else {
         return false;
     };
-    let arguments = &call.arguments;
     if !matches!(
         method.attr.as_str(),
         "sum" | "mean" | "median" | "min" | "max" | "std" | "var" | "count" | "any" | "all"
-    ) || !arguments.args.iter().all(Expr::is_literal_expr)
-        || !arguments
-            .keywords
-            .iter()
-            .all(|keyword| keyword.arg.is_some() && keyword.value.is_literal_expr())
+    ) || !has_only_literals(&call.arguments)
     {
         return false;
     }

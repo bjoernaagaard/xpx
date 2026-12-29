@@ -1732,6 +1732,15 @@ pub fn is_test_path(path: &Path) -> bool {
             })
 }
 
+/// Returns `true` if each argument is a literal, without `*args` or `**kwargs`.
+pub fn has_only_literals(arguments: &Arguments) -> bool {
+    arguments.args.iter().all(Expr::is_literal_expr)
+        && arguments
+            .keywords
+            .iter()
+            .all(|keyword| keyword.arg.is_some() && keyword.value.is_literal_expr())
+}
+
 /// Returns `false` for a call with `*args` or `**kwargs`, which can hold any argument.
 pub fn lists_every_argument(arguments: &Arguments) -> bool {
     !arguments.args.iter().any(Expr::is_starred_expr)
