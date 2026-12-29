@@ -381,6 +381,7 @@ const CLEANUP_RULES: &[&str] = &[
     "pandas/concat-then-category",
     "pandas/filter-items",
     "pandas/merge-indicator-anti-join",
+    "pandas/sort-then-reset-index",
     "pymoo/hv-reference-point",
     "scipy/ckdtree",
     "scipy/legacy-interpolate",

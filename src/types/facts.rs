@@ -36,6 +36,7 @@ pub struct FileFacts<'a, 'db, 'ast> {
     layout: OnceCell<FileLayout<'ast>>,
     has_numpy_member_assignment: OnceCell<bool>,
     has_polars_api_write: OnceCell<bool>,
+    pandas_shadowed: OnceCell<bool>,
     disturbances: RefCell<FxHashMap<DisturbanceKey<'ast>, Rc<[Disturbance]>>>,
 }
 
@@ -71,6 +72,8 @@ struct FileLayout<'ast> {
     functions: Vec<&'ast ast::StmtFunctionDef>,
     suites: Vec<TextRange>,
     loops: Vec<TextRange>,
+    /// First point where a failed assignment or guard might not abort execution.
+    exception_paths: FxHashMap<TextRange, TextSize>,
     /// `assert` and `if` statements by the range of their function or module.
     guards: FxHashMap<TextRange, Vec<Guard<'ast>>>,
     scope: TextRange,
@@ -106,6 +109,11 @@ impl<'ast> Visitor<'ast> for FileLayout<'ast> {
                 return;
             }
             ast::Stmt::For(_) | ast::Stmt::While(_) => self.loops.push(stmt.range()),
+            ast::Stmt::With(_) | ast::Stmt::Try(_) => {
+                self.exception_paths
+                    .entry(self.scope)
+                    .or_insert(stmt.start());
+            }
             ast::Stmt::Assert(_) | ast::Stmt::If(_) => {
                 let suite = self.suite;
                 self.guards
@@ -134,8 +142,15 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
             layout: OnceCell::new(),
             has_numpy_member_assignment: OnceCell::new(),
             has_polars_api_write: OnceCell::new(),
+            pandas_shadowed: OnceCell::new(),
             disturbances: RefCell::new(FxHashMap::default()),
         }
+    }
+
+    pub(crate) fn pandas_shadowed(&self) -> bool {
+        *self
+            .pandas_shadowed
+            .get_or_init(|| self.provider.is_shadowed("pandas"))
     }
 
     pub fn provider(&self) -> &'a TyTypeProvider<'db> {
@@ -171,6 +186,13 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
             .flatten()
             .filter(move |guard| guard.stmt.end() <= at.start() && guard.suite.contains_range(at))
             .map(|guard| guard.stmt)
+    }
+
+    pub(crate) fn has_exception_path(&self, at: TextRange) -> bool {
+        self.layout()
+            .exception_paths
+            .get(&self.scope_range(at))
+            .is_some_and(|start| *start < at.start())
     }
 
     /// Range of the function body around `at`, or of the module.
@@ -1019,6 +1041,19 @@ impl<'ast> DisturbanceFinder<'_, '_, '_, 'ast> {
     fn count_read_arguments(&self, call: &ast::ExprCall) -> usize {
         let all_or_none = |reads: bool| if reads { usize::MAX } else { 0 };
         if let ast::Expr::Name(name) = call.func.as_ref() {
+            // A direct import (possibly aliased) reads its inputs just like pd.merge.
+            if self.library == ObjectLibrary::Pandas
+                && let Some(defs) = self.facts.provider.model().reaching_definitions(name)
+                && defs.identifies_all_bindings()
+                && let [def] = defs.definitions()
+                && let DefinitionKind::ImportFrom(import) = def.kind(self.facts.provider.db())
+                && import.alias(self.facts.parsed).name.as_str() == "merge"
+                && import.import(self.facts.parsed).level == 0
+                && import.import(self.facts.parsed).module.as_deref() == Some("pandas")
+                && !self.facts.pandas_shadowed()
+            {
+                return usize::MAX;
+            }
             return all_or_none(
                 READING_BUILTINS.contains(&name.id.as_str()) && self.facts.is_builtin(name),
             );

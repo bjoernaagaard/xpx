@@ -2,9 +2,11 @@ from collections.abc import Sequence
 from typing import Any, Literal, overload
 
 from pandas.core.frame import DataFrame
+from pandas.core.indexes.base import Index
+from pandas.core.indexes.datetimes import DatetimeIndex
 from pandas.core.series import Series
 
-__all__ = ["DataFrame", "Series", "concat", "merge", "options", "read_csv", "read_parquet", "reset_option", "set_option"]
+__all__ = ["DataFrame", "DatetimeIndex", "Index", "Series", "bdate_range", "concat", "date_range", "merge", "options", "read_csv", "read_parquet", "reset_option", "set_option"]
 
 class _PlottingOptions:
     backend: str
@@ -20,6 +22,8 @@ def concat(objs: Sequence[DataFrame], *args: Any, **kwargs: Any) -> DataFrame: .
 def concat(objs: Sequence[Series], *, axis: Literal[0, "index"] = ...) -> Series: ...
 @overload
 def concat(objs: Any, *args: Any, **kwargs: Any) -> Any: ...
+def bdate_range(*args: Any, **kwargs: Any) -> DatetimeIndex: ...
+def date_range(*args: Any, **kwargs: Any) -> DatetimeIndex: ...
 def merge(left: DataFrame, right: DataFrame, *args: Any, **kwargs: Any) -> DataFrame: ...
 @overload
 def read_csv(filepath_or_buffer: Any, *args: Any, chunksize: int, **kwargs: Any) -> Any: ...

@@ -74,6 +74,65 @@ pub fn prove_join_keys<'ast>(
     })
 }
 
+/// Suppression is narrower than the general provenance query. In particular,
+/// do not reason about exception handlers or arbitrary context managers.
+pub(crate) fn pandas_merge_keys_proven<'ast>(
+    facts: &FileFacts<'_, '_, 'ast>,
+    call: &'ast ast::ExprCall,
+    left: &'ast ast::Expr,
+    is_function: bool,
+) -> bool {
+    if facts.has_exception_path(call.range()) {
+        return false;
+    }
+    let proof = KeyProof {
+        facts,
+        library: ObjectLibrary::Pandas,
+        steps_left: Cell::new(MAX_PROOF_STEPS),
+    };
+    let Some(join) = proof.join_arguments(&call.arguments, left, is_function) else {
+        return false;
+    };
+    if join.kind == JoinKind::Dynamic {
+        return false;
+    }
+    let left = proof.eligible_pandas_input(join.left);
+    let right = proof.eligible_pandas_input(join.right);
+    let unique = |frame: &'ast ast::Expr, keys: &[&'ast str], input, peer| {
+        let query = Query::columns(keys, call.range());
+        // A projected, deduplicated peer with rows has complete string
+        // labels. pandas requires equal column depths in an inner merge.
+        // Without this witness a bracket mask could be a frame, replacing
+        // keys with NaN rather than selecting rows.
+        let eligible = match input {
+            Some(PandasInput::Plain | PandasInput::ProjectedDedup) => true,
+            Some(PandasInput::Masked) => {
+                join.kind == JoinKind::Inner && matches!(peer, Some(PandasInput::ProjectedDedup))
+            }
+            // A guard checks the current binding itself, independently of
+            // how it was produced. Never carry it through an unknown step.
+            None => {
+                return frame.as_name_expr().is_some_and(|name| {
+                    !facts.is_foreign_frame(frame, ObjectLibrary::Pandas)
+                        && facts.local_definitions(name).is_some_and(|defs| {
+                            defs.len() == 1 && proof.guard_proves(name, &defs, query)
+                        })
+                });
+            }
+        };
+        eligible && proof.is_unique(frame, query)
+    };
+    (join.kind == JoinKind::Left || unique(join.left, &join.left_keys, left, right))
+        && (join.kind == JoinKind::Right || unique(join.right, &join.right_keys, right, left))
+}
+
+#[derive(Clone, Copy)]
+enum PandasInput {
+    Plain,
+    ProjectedDedup,
+    Masked,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JoinKind {
     Inner,
@@ -289,6 +348,165 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
             }
             _ => false,
         }
+    }
+
+    /// Whitelist shapes, not method chains that merely lack a known invalidator.
+    /// The ordinary proof still checks the exact keys, mutations and guards.
+    fn eligible_pandas_input(&self, mut expr: &'ast ast::Expr) -> Option<PandasInput> {
+        let mut masked = false;
+        let mut restored_index = false;
+        let projected = expr
+            .as_subscript_expr()
+            .is_some_and(|s| s.slice.is_list_expr());
+        for _ in 0..MAX_PROOF_DEPTH {
+            match expr {
+                ast::Expr::Name(name) => {
+                    let defs = self.facts.local_definitions(name)?;
+                    let [def] = defs.as_slice() else {
+                        return None;
+                    };
+                    let Some(value) = self.facts.definition_value(*def) else {
+                        return (!masked
+                            && matches!(
+                                def.kind(self.facts.provider().db()),
+                                ty_python_core::definition::DefinitionKind::Parameter(_)
+                            ))
+                        .then_some(PandasInput::Plain);
+                    };
+                    expr = value;
+                }
+                ast::Expr::Subscript(s) if s.slice.is_list_expr() && !masked => expr = &s.value,
+                ast::Expr::Subscript(s) if !masked && s.slice.is_compare_expr() => {
+                    masked = true;
+                    expr = &s.value;
+                }
+                ast::Expr::Call(call) => {
+                    let (receiver, method, args) = method_parts(call)?;
+                    match method {
+                        "drop_duplicates" if !masked && !restored_index => {
+                            return self.pandas_source(receiver).then_some(if projected {
+                                PandasInput::ProjectedDedup
+                            } else {
+                                PandasInput::Plain
+                            });
+                        }
+                        "merge" if !masked => {
+                            let join = self.parse_join(call)?;
+                            return (join.validated_one_to_one && join.kind == JoinKind::Inner)
+                                .then_some(PandasInput::Plain);
+                        }
+                        "head" | "sort_values" | "copy" if !masked => expr = receiver,
+                        "reset_index"
+                            if !restored_index
+                                && (args.is_empty()
+                                    || (args.len() == 1
+                                        && args.find_keyword("name").is_some())) =>
+                        {
+                            restored_index = true;
+                            expr = receiver;
+                        }
+                        "sum" | "min" | "max" | "mean" | "count" | "size" if args.is_empty() => {
+                            return self.pandas_group_input(receiver, masked);
+                        }
+                        "agg" | "aggregate" if !masked => {
+                            return self.pandas_group_input(receiver, false);
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn pandas_group_input(&self, receiver: &'ast ast::Expr, masked: bool) -> Option<PandasInput> {
+        let group = match receiver {
+            ast::Expr::Subscript(selection)
+                if selection.slice.is_string_literal_expr() || !masked =>
+            {
+                &*selection.value
+            }
+            _ if masked => return None,
+            _ => receiver,
+        };
+        let (source, "groupby", _) = method_call(group)? else {
+            return None;
+        };
+        self.pandas_source(source).then_some(if masked {
+            PandasInput::Masked
+        } else {
+            PandasInput::Plain
+        })
+    }
+
+    fn pandas_source(&self, expr: &'ast ast::Expr) -> bool {
+        let expr = match expr {
+            ast::Expr::Subscript(s)
+                if s.slice.is_list_expr() && self.key_list(&s.slice).is_some() =>
+            {
+                &*s.value
+            }
+            _ => expr,
+        };
+        let expr = if let ast::Expr::Name(name) = expr {
+            let Some(defs) = self.facts.local_definitions(name) else {
+                return false;
+            };
+            let [def] = defs.as_slice() else {
+                return false;
+            };
+            let origin = def
+                .focus_range(self.facts.provider().db(), self.facts.parsed())
+                .range();
+            if !self.is_undisturbed(name, origin, name.range()) {
+                return false;
+            }
+            if matches!(
+                def.kind(self.facts.provider().db()),
+                ty_python_core::definition::DefinitionKind::Parameter(_)
+            ) {
+                return true;
+            }
+            let Some(value) = self.facts.definition_value(*def) else {
+                return false;
+            };
+            value
+        } else {
+            expr
+        };
+        let Some(call) = expr.as_call_expr() else {
+            return false;
+        };
+        let Some(member) = self.facts.provider().library_member(&call.func, "pandas") else {
+            return false;
+        };
+        if matches!(
+            member.as_str(),
+            "read_csv"
+                | "read_table"
+                | "read_parquet"
+                | "read_excel"
+                | "read_feather"
+                | "read_json"
+                | "read_sql"
+        ) {
+            return !has_star_or_kw_spread(&call.arguments)
+                && ["chunksize", "iterator", "squeeze"]
+                    .iter()
+                    .all(|key| call.arguments.find_keyword(key).is_none());
+        }
+        let Some(ast::Expr::Dict(dict)) = call.arguments.find_argument_value("data", 0) else {
+            return false;
+        };
+        member == "DataFrame"
+            && call.arguments.len() == 1
+            && !dict.items.is_empty()
+            && dict.items.iter().all(|item| {
+                item.key
+                    .as_ref()
+                    .is_some_and(ast::Expr::is_string_literal_expr)
+            })
     }
 
     fn name_is_unique(&self, name: &'ast ast::ExprName, query: Query<'_, 'ast>) -> bool {
@@ -983,7 +1201,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
             } else {
                 "join"
             };
-        if !is_method || has_star_or_kw_spread(arguments) {
+        if !is_method {
             return None;
         }
         let is_function = self
@@ -992,12 +1210,24 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
             .library_member(&call.func, self.library.root())
             .is_some();
         // `pd.merge(left, right, how, on)` takes the left frame first.
-        let offset = usize::from(is_function);
         let left = if is_function {
             arguments.find_argument_value("left", 0)?
         } else {
             receiver
         };
+        self.join_arguments(arguments, left, is_function)
+    }
+
+    fn join_arguments(
+        &self,
+        arguments: &'ast ast::Arguments,
+        left: &'ast ast::Expr,
+        is_function: bool,
+    ) -> Option<Join<'ast>> {
+        if has_star_or_kw_spread(arguments) {
+            return None;
+        }
+        let offset = usize::from(is_function);
         let (right_name, how_position, on_position) = match self.library {
             ObjectLibrary::Pandas => ("right", 1, 2),
             ObjectLibrary::Polars => ("other", 2, 1),

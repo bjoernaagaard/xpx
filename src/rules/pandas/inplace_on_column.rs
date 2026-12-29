@@ -48,7 +48,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, statement: &'a StmtExpr) {
 }
 
 /// Returns `true` for `df["a"]`, `df[["a", "b"]]`, `df[column]`, `df.loc[...]` and `df.iloc[...]`.
-fn is_selection(subscript: &ExprSubscript) -> bool {
+pub(super) fn is_selection(subscript: &ExprSubscript) -> bool {
     let is_label = |index: &Expr| {
         matches!(
             index,

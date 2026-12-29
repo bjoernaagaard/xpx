@@ -49,6 +49,8 @@ pub struct Checker<'a> {
     #[cfg(feature = "typed")]
     pub(crate) skfolio: rules::skfolio::SkfolioState,
     #[cfg(feature = "typed")]
+    pub(crate) pandas_plots: rules::pandas::plot_without_plotly_backend::PlotState,
+    #[cfg(feature = "typed")]
     facts: Option<crate::types::FileFacts<'a, 'a, 'a>>,
     source: &'a str,
     tokens: &'a Tokens,
@@ -190,7 +192,6 @@ impl<'a> Checker<'a> {
         if module_has_future_annotations(&module.body) {
             build.semantic.flags |= SemanticModelFlags::FUTURE_ANNOTATIONS;
         }
-        let library_versions = config.library_versions_for_path(path);
         #[cfg(feature = "typed")]
         let provider = input.typed.map(|(db, file, parsed)| {
             use ty_python_semantic::Db as _;
@@ -204,6 +205,8 @@ impl<'a> Checker<'a> {
             plotly_templates: rules::plotly::TemplateState::new(imported_roots.contains("plotly")),
             #[cfg(feature = "typed")]
             skfolio: rules::skfolio::SkfolioState::default(),
+            #[cfg(feature = "typed")]
+            pandas_plots: rules::pandas::plot_without_plotly_backend::PlotState::default(),
             #[cfg(feature = "typed")]
             facts: provider
                 .as_ref()
@@ -233,7 +236,7 @@ impl<'a> Checker<'a> {
             first_declaration_cache: FxHashMap::default(),
             active_type_params: Vec::new(),
             function_signature_tp_start: None,
-            library_versions,
+            library_versions: config.library_versions_for_path(path),
             loop_depth: 0,
             diagnostics: Vec::new(),
         };
@@ -389,10 +392,13 @@ impl<'a> Checker<'a> {
     /// No declared range (or a contradictory one) provides no exclusion.
     #[cfg(feature = "typed")]
     pub(crate) fn targets_since(&self, library: &str, release: &[u64]) -> bool {
+        let since = pep440_rs::Version::new(release);
+        if let Some(target) = self.config.targets.get(library) {
+            return target >= &since;
+        }
         let Some(range) = self.library_versions.range_for(library) else {
             return true;
         };
-        let since = pep440_rs::Version::new(release);
         range.is_empty() || !range.is_disjoint(&version_ranges::Ranges::higher_than(since))
     }
 

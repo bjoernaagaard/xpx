@@ -179,7 +179,7 @@ fn returns_frame(method: &str) -> bool {
 }
 
 /// Returns `true` for a comment that starts a cell: `# %%`, `# <codecell>` or `# In[1]:`.
-fn has_cell_marker(checker: &Checker<'_>, range: TextRange) -> bool {
+pub(super) fn has_cell_marker(checker: &Checker<'_>, range: TextRange) -> bool {
     checker
         .tokens()
         .in_range(range)

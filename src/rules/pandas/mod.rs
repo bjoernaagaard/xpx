@@ -155,10 +155,313 @@ use crate::edits::{
 };
 use crate::registry::{FixSafety, RuleMeta};
 
-#[cfg(feature = "typed")]
-pub(super) fn check_typed_call<'a>(_checker: &mut Checker<'a>, _call: &'a ExprCall) {}
+pub mod builtin_on_column;
+pub mod filter_ladder;
+pub mod frame_append;
+pub mod frame_column_write;
+pub mod merge_without_validate;
+pub mod nested_step_calls;
+pub mod no_inplace;
+pub mod plot_without_plotly_backend;
+pub mod removed_in_pandas_3;
+pub mod sort_then_reset_index;
 
-pub const TYPED_RULES: &[&RuleMeta] = &[];
+pub const TYPED_RULES: &[&RuleMeta] = &[
+    &builtin_on_column::RULE,
+    &filter_ladder::RULE,
+    &frame_append::RULE,
+    &frame_column_write::RULE,
+    &merge_without_validate::RULE,
+    &nested_step_calls::RULE,
+    &no_inplace::RULE,
+    &plot_without_plotly_backend::RULE,
+    &removed_in_pandas_3::RULE,
+    &sort_then_reset_index::RULE,
+];
+
+#[cfg(feature = "typed")]
+use crate::diagnostic::{Evidence, Fact};
+#[cfg(feature = "typed")]
+use crate::types::{TypeEvidence, TypeProvider, TypeUncertainty};
+
+#[cfg(feature = "typed")]
+fn typed_enabled(checker: &Checker<'_>, rule: &'static RuleMeta) -> bool {
+    checker.is_rule_enabled(rule)
+        && checker
+            .facts()
+            .is_some_and(|facts| !facts.pandas_shadowed())
+}
+
+#[cfg(feature = "typed")]
+fn check_pandas_3_removals(checker: &Checker<'_>) -> bool {
+    // An explicit upgrade can unlock a replacement before the removal.
+    typed_enabled(checker, &removed_in_pandas_3::RULE)
+        && (checker.config().targets.get("pandas").is_some()
+            || checker.targets_since("pandas", &[3, 0]))
+}
+
+#[cfg(feature = "typed")]
+pub(super) fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    let name = match call.func.as_ref() {
+        Expr::Attribute(attr) => attr.attr.as_str(),
+        Expr::Name(name) => name.id.as_str(),
+        _ => "",
+    };
+    if (name == "merge" || call.func.is_name_expr())
+        && typed_enabled(checker, &merge_without_validate::RULE)
+    {
+        let function = is_pandas_function(checker, &call.func, "merge");
+        if function || (name == "merge" && call.func.is_attribute_expr()) {
+            merge_without_validate::check(checker, call, function);
+        }
+    }
+    match name {
+        "append" if typed_enabled(checker, &frame_append::RULE) => {
+            frame_append::check(checker, call);
+        }
+        "reset_index" if typed_enabled(checker, &sort_then_reset_index::RULE) => {
+            sort_then_reset_index::check(checker, call);
+        }
+        _ => {}
+    }
+    if call.arguments.find_keyword("inplace").is_some() && typed_enabled(checker, &no_inplace::RULE)
+    {
+        no_inplace::check(checker, call);
+    }
+    if call.arguments.len() == 1 {
+        if typed_enabled(checker, &builtin_on_column::RULE) {
+            builtin_on_column::check(checker, call);
+        }
+        if call.func.is_name_expr() && typed_enabled(checker, &nested_step_calls::RULE) {
+            nested_step_calls::check(checker, call);
+        }
+    }
+    if typed_enabled(checker, &plot_without_plotly_backend::RULE) {
+        plot_without_plotly_backend::check(checker, call);
+    }
+    if check_pandas_3_removals(checker) {
+        removed_in_pandas_3::check(checker, call, name);
+    }
+}
+
+#[cfg(feature = "typed")]
+pub(super) fn check_typed_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if stmt.is_assign_stmt() {
+        if typed_enabled(checker, &frame_column_write::RULE) {
+            frame_column_write::check(checker, stmt);
+        }
+        if typed_enabled(checker, &filter_ladder::RULE) {
+            filter_ladder::check(checker, stmt);
+        }
+    }
+    if typed_enabled(checker, &plot_without_plotly_backend::RULE) {
+        plot_without_plotly_backend::check_stmt(checker, stmt);
+    }
+    if check_pandas_3_removals(checker) {
+        removed_in_pandas_3::check_stmt(checker, stmt);
+    }
+}
+
+#[cfg(feature = "typed")]
+pub(super) fn check_typed_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if let Expr::Attribute(attr) = expr
+        && typed_enabled(checker, &plot_without_plotly_backend::RULE)
+    {
+        plot_without_plotly_backend::check_attribute(checker, attr);
+    }
+    if matches!(
+        expr,
+        Expr::Attribute(_) | Expr::Compare(_) | Expr::Subscript(_)
+    ) && check_pandas_3_removals(checker)
+    {
+        removed_in_pandas_3::check_expr(checker, expr);
+    }
+}
+
+#[cfg(feature = "typed")]
+pub(super) fn finish_typed_module(checker: &mut Checker<'_>) {
+    if typed_enabled(checker, &plot_without_plotly_backend::RULE) {
+        plot_without_plotly_backend::finish(checker);
+    }
+}
+
+/// A syntax-only variant may still report an unresolved receiver. Never use
+/// that evidence for a positive type predicate or a safe fix.
+#[cfg(feature = "typed")]
+struct Receiver {
+    evidence: Evidence,
+}
+
+#[cfg(feature = "typed")]
+impl Receiver {
+    fn infer(checker: &Checker<'_>, expr: &Expr) -> Option<Self> {
+        let provider = checker.facts()?.provider();
+        let (classes, uncertainty) = provider.nominal_fqns(expr);
+        let matched = match (classes.as_slice(), uncertainty) {
+            ([_, ..], TypeUncertainty::None)
+                if classes.iter().all(|class| {
+                    class.module.starts_with("pandas.") || class.module == "pandas"
+                }) =>
+            {
+                true
+            }
+            ([], TypeUncertainty::Dynamic | TypeUncertainty::Unresolved) => {
+                if checker
+                    .semantic()
+                    .resolve_qualified_name(expr)
+                    .is_some_and(|name| name.segments().first() != Some(&"pandas"))
+                {
+                    return None;
+                }
+                false
+            }
+            _ => return None,
+        };
+        let display = provider.display_type(expr);
+        let evidence = if matched {
+            TypeEvidence::matched_with(classes, display, None)
+        } else {
+            TypeEvidence::unmatched(
+                uncertainty,
+                classes,
+                display,
+                Some("The call matches a pandas API, but the receiver type is unproven.".into()),
+            )
+        };
+        Some(Self {
+            evidence: Evidence::new(expr.range(), Fact::Type(evidence)),
+        })
+    }
+
+    fn known(&self) -> bool {
+        matches!(&self.evidence.fact, Fact::Type(ty) if ty.matched)
+    }
+
+    fn all_kinds(&self, matches: fn(&str) -> bool) -> bool {
+        matches!(&self.evidence.fact, Fact::Type(ty) if ty.matched
+            && ty.matched_fqns.iter().all(|class| matches(&class.name)))
+    }
+
+    fn frame(&self) -> bool {
+        self.all_kinds(|kind| kind == "DataFrame")
+    }
+
+    fn frame_or_series(&self) -> bool {
+        self.all_kinds(|kind| matches!(kind, "DataFrame" | "Series"))
+    }
+
+    fn series_or_index(&self) -> bool {
+        self.all_kinds(|kind| kind == "Series" || kind.ends_with("Index"))
+    }
+}
+
+#[cfg(feature = "typed")]
+fn emit_typed(
+    checker: &mut Checker<'_>,
+    variant: impl Into<crate::upgrade::Variant>,
+    range: TextRange,
+    message: impl Into<String>,
+    evidence: Evidence,
+    fix: Option<Fix>,
+) {
+    let variant = variant.into();
+    let mut diagnostic = checker.diagnostic(variant.rule, range, message);
+    diagnostic.evidence.push(evidence);
+    let semantic = checker.semantic();
+    if !(crate::edits::in_debug_field(checker, range)
+        || (semantic.in_annotation() && semantic.future_annotations_or_stub()))
+    {
+        diagnostic.fix = fix;
+    }
+    checker.emit_variant(diagnostic, variant);
+}
+
+#[cfg(feature = "typed")]
+fn single_argument(call: &ExprCall) -> Option<&Expr> {
+    let [arg] = call.arguments.args.as_ref() else {
+        return None;
+    };
+    (call.arguments.keywords.is_empty() && !arg.is_starred_expr()).then_some(arg)
+}
+
+#[cfg(feature = "typed")]
+fn literal(expr: &Expr) -> Option<&str> {
+    Some(expr.as_string_literal_expr()?.value.to_str())
+}
+
+#[cfg(feature = "typed")]
+fn is_true(expr: &Expr) -> bool {
+    expr.as_boolean_literal_expr().is_some_and(|b| b.value)
+}
+
+/// The step and filter rules require a visible pandas constructor or an
+/// annotated parameter, not just an inferred return type of a user function.
+#[cfg(feature = "typed")]
+fn direct_frame<'a>(checker: &Checker<'a>, frame: &'a Expr) -> bool {
+    let Some(facts) = checker.facts() else {
+        return false;
+    };
+    let value = if let Expr::Name(name) = frame {
+        let Some(defs) = facts.local_definitions(name) else {
+            return false;
+        };
+        let [def] = defs.as_slice() else {
+            return false;
+        };
+        let Some(value) = facts.definition_value(*def) else {
+            return matches!(
+                def.kind(facts.provider().db()),
+                ty_python_core::definition::DefinitionKind::Parameter(_)
+            );
+        };
+        value
+    } else {
+        frame
+    };
+    value.as_call_expr().is_some_and(|call| {
+        facts
+            .provider()
+            .library_member(&call.func, "pandas")
+            .is_some_and(|name| {
+                name.starts_with("read_")
+                    || matches!(
+                        name.as_str(),
+                        "DataFrame" | "concat" | "merge" | "json_normalize"
+                    )
+            })
+    })
+}
+
+/// Return the full run only at its first assignment. A cell marker breaks
+/// adjacency even when the Python AST contains no intervening statement.
+#[cfg(feature = "typed")]
+fn assignment_run<'a>(
+    checker: &Checker<'a>,
+    stmt: &'a Stmt,
+    matches: impl Fn(&'a Stmt) -> bool,
+) -> Option<&'a [Stmt]> {
+    let suite = enclosing_suite(checker, stmt, checker.semantic().current_statement_id()?)?;
+    let adjacent = |a: &Stmt, b: &Stmt| {
+        !reassign_ladder::has_cell_marker(checker, TextRange::new(a.end(), b.start()))
+    };
+    if suite
+        .previous_sibling()
+        .is_some_and(|prev| matches(prev) && adjacent(prev, stmt))
+    {
+        return None;
+    }
+    let mut previous = stmt;
+    let following = suite.next_siblings();
+    let count = following
+        .iter()
+        .take_while(|&next| {
+            let keep = matches(next) && adjacent(previous, next);
+            previous = next;
+            keep
+        })
+        .count();
+    Some(&following[..count])
+}
 
 pub const RULES: &[&RuleMeta] = &[
     &aggregate_then_merge_back::RULE,
@@ -1722,7 +2025,7 @@ pub fn last_argument_end(checker: &Checker<'_>, arguments: &Arguments) -> Option
 }
 
 /// Source of `call`'s receiver, including its parentheses.
-pub fn receiver_source<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> &'a str {
+pub fn receiver_source<'a>(checker: &Checker<'a>, call: &ExprCall) -> &'a str {
     checker.slice(receiver_range(checker, call))
 }
 
