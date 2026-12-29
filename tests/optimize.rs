@@ -861,6 +861,14 @@ fn repeated_mask_alias_and_nested_iteration_barriers() {
         "def f(h):\n    h[0] = h.b\n    a = (h.b.val > 0).sum()\n    h[0].shift(1)\n    return a, (h.b.val > 0).sum()\n",
         "def f(x, Box):\n    box = Box(x)\n    other = box[\"k\"].size()\n    a = (x > 0).sum()\n    other.copy()\n    return a, (x > 0).sum()\n",
         "def f(buf):\n    def current(b=buf):\n        return b\n    alias = current()\n    a = (buf.data > 0).sum()\n    alias.shift(1)\n    return a, (buf.data > 0).sum()\n",
+    ] {
+        assert!(check(clean).is_empty(), "expected clean for:\n{clean}");
+    }
+}
+
+#[test]
+fn repeated_mask_closure_and_postfix_barriers() {
+    for clean in [
         "def f(buf):\n    fns = [lambda: buf]\n    alias = fns[0]()\n    a = (buf.data > 0).sum()\n    alias.shift(1)\n    return a, (buf.data > 0).sum()\n",
         "def f(h):\n    h[\"k\"] = h.b\n    a = (h.b.val > 0).sum()\n    h[\"k\"].shift(1)\n    return a, (h.b.val > 0).sum()\n",
         "def f(h):\n    h[\"k\"] = h.b[0]\n    a = (h.b.val > 0).sum()\n    h[\"k\"].shift(1)\n    return a, (h.b.val > 0).sum()\n",
@@ -886,6 +894,16 @@ fn repeated_mask_alias_and_nested_iteration_barriers() {
         "def f(h):\n    g = h\n    g[\"k\"] = h.b\n    a = (h.b.data > 0).sum()\n    h[\"k\"].shift(1)\n    return a, (h.b.data > 0).sum()\n",
         "def f(h):\n    h[\"x\"][\"k\"] = h.b\n    a = (h.b.data > 0).sum()\n    h[\"x\"][\"k\"].shift(1)\n    return a, (h.b.data > 0).sum()\n",
         "def f(h):\n    h[\"k\"] = h.b\n    a = (h.b.data > 0).sum()\n    h[\"k\"][\"j\"].shift(1)\n    return a, (h.b.data > 0).sum()\n",
+        "def f(h):\n    a = (h.b.data > 0).sum()\n    h.c.copy().b.shift(1)\n    return a, (h.b.data > 0).sum()\n",
+        "import numpy as np\ndef f(h):\n    a = (h.b.data > 0).sum()\n    np.asarray(h.b).shift(1)\n    return a, (h.b.data > 0).sum()\n",
+        "import numpy as np\ndef f(x, make_box):\n    box = make_box(x)\n    a = (x > 0).sum()\n    np.asarray(box).shift(1)\n    return a, (x > 0).sum()\n",
+        "def f(buf):\n    items = []\n    def give(b): items.append(b)\n    def register(): give(buf)\n    register()\n    alias = items[0]\n    a = (buf.data > 0).sum()\n    alias.shift(1)\n    return a, (buf.data > 0).sum()\n",
+        "def f(buf):\n    items = []\n    def reg():\n        b = buf\n        items.append(b)\n    reg()\n    alias = items[0]\n    a = (buf.data > 0).sum()\n    alias.shift(1)\n    return a, (buf.data > 0).sum()\n",
+        "def f(buf):\n    items = []\n    def give(out):\n        o = out\n        o.append(buf)\n    give(items)\n    alias = items[0]\n    a = (buf.data > 0).sum()\n    alias.shift(1)\n    return a, (buf.data > 0).sum()\n",
+        "def f(h):\n    def wire(a, b): a.x = b\n    wire(h, h.b)\n    a = (h.b.data > 0).sum()\n    h.x.shift(1)\n    return a, (h.b.data > 0).sum()\n",
+        "def f(h):\n    def wire(a, b): a.x = b\n    alias = h.b\n    wire(h, alias)\n    a = (h.b.data > 0).sum()\n    h.x.shift(1)\n    return a, (h.b.data > 0).sum()\n",
+        "def f(h):\n    wire = lambda: setattr(h, \"x\", h.b)\n    wire()\n    a = (h.b.data > 0).sum()\n    h.x.shift(1)\n    return a, (h.b.data > 0).sum()\n",
+        "def f(buf):\n    items = []\n    give = lambda b: items.append(b)\n    give(buf)\n    alias = items[0]\n    a = (buf.data > 0).sum()\n    alias.shift(1)\n    return a, (buf.data > 0).sum()\n",
         "def f(x: int, y: int):\n    return (x > 0) & (y > 0), (x > 0) & (y > 0)\n",
     ] {
         assert!(check(clean).is_empty(), "expected clean for:\n{clean}");
@@ -900,6 +918,8 @@ fn repeated_mask_alias_and_nested_iteration_barriers() {
         "def f(x):\n    return x[:, x[0, :] > 0], x[:, x[0, :] > 0]\n",
         "from numpy import isfinite\ndef f(x):\n    return isfinite(x).sum(), isfinite(x).mean()\n",
         "def f(df, other):\n    def helper(x): return x[\"a\"].sum()\n    u = helper(df)\n    v = helper(other)\n    lo = df[df.a > 0][\"b\"].sum()\n    _ = other[\"v\"].nunique()\n    hi = df[df.a > 0][\"c\"].sum()\n    return lo, hi, u, v\n",
+        "def f(df):\n    res = {}\n    def rec(s): res[\"p\"] = s.mean()\n    rec(df[\"p\"])\n    a = df[df.a > 0][\"b\"].sum()\n    m = df[\"v\"].mean()\n    return a, m, df[df.a > 0][\"c\"].sum(), res\n",
+        "def f(df, other):\n    df[\"k\"] = other\n    lo = (df.a > 0).sum()\n    _ = df[\"k\"].shift(1)\n    hi = (df.a > 0).sum()\n    return lo, hi\n",
     ] {
         assert_eq!(check(hit).len(), 1, "expected 1 hit for:\n{hit}");
     }

@@ -6275,7 +6275,9 @@ fn is_arithmetic_mod_lhs<'a>(checker: &Checker<'a>, expr: &'a Expr, frame_name: 
     let semantic = checker.semantic();
     if let Some(id) = semantic.resolve_name(name) {
         let binding = semantic.binding(id);
-        if is_sole_scope_binding(semantic, id, name.id.as_str())
+        if (binding.scope != ScopeId::global()
+            || !semantic.scopes[ScopeId::global()].uses_star_imports())
+            && is_sole_scope_binding(semantic, id, name.id.as_str())
             && !checker.externally_rebound(binding.scope, name.id.as_str())
             && semantic.rebinding_scopes(id).is_none()
         {
@@ -6290,18 +6292,23 @@ fn is_arithmetic_mod_lhs<'a>(checker: &Checker<'a>, expr: &'a Expr, frame_name: 
                 }
                 _ => None,
             };
-            if ann
-                .and_then(|a| semantic.resolve_qualified_name(a))
-                .is_some_and(|qn| {
-                    matches!(
-                        qn.segments(),
-                        ["", "int" | "float" | "complex"]
-                            | ["pandas", "Series"]
-                            | ["numpy", "ndarray"]
-                    )
-                })
-            {
-                return true;
+            if let Some(a) = ann {
+                let base = map_subscript(a);
+                if semantic
+                    .resolve_qualified_name(base)
+                    .is_some_and(|qn| match qn.segments() {
+                        ["", "int" | "float" | "complex"] => true,
+                        ["pandas", "Series"] => {
+                            checker.resolves_unambiguously_to_module(base, "pandas")
+                        }
+                        ["numpy", "ndarray"] => {
+                            checker.resolves_unambiguously_to_module(base, "numpy")
+                        }
+                        _ => false,
+                    })
+                {
+                    return true;
+                }
             }
         }
     }
@@ -6937,6 +6944,7 @@ fn is_safe_pipeline_chain_link<'a>(
                 .is_none_or(|kw| kw.value.is_none_literal_expr())
                 && base.kind.is_safe_recv()
         }
+        "query" => is_safe_query_arguments(&call.arguments) && base.kind.is_safe_recv(),
         "copy" | "drop" | "reset_index" | "set_index" | "head" | "tail" | "fillna" | "dropna"
         | "astype" | "to_numpy" | "to_dict" | "to_list" | "tolist" | "to_records" | "to_frame"
         | "sum" | "mean" | "std" | "var" | "min" | "max" | "median" | "abs" | "round" | "isna"
@@ -7180,6 +7188,16 @@ fn is_safe_pipeline_attr_call<'a>(
             call.arguments
                 .find_keyword("key")
                 .is_none_or(|kw| kw.value.is_none_literal_expr())
+                && (is_safe_pandas_method_receiver(
+                    ctx.checker,
+                    &attr.value,
+                    &|r| tracked.contains(r),
+                    known,
+                ) || pipeline_expr_root_name(ctx, &attr.value)
+                    .is_some_and(|r| tracked.contains(r)))
+        }
+        "query" => {
+            is_safe_query_arguments(&call.arguments)
                 && (is_safe_pandas_method_receiver(
                     ctx.checker,
                     &attr.value,

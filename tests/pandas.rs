@@ -8770,7 +8770,7 @@ def run_mod(df):
         .collect();
     assert_eq!(mod_lines, vec![3, 6]);
 
-    for method in [".head()", ".dropna()", ".fillna(0)"] {
+    for method in [".head()", ".dropna()", ".fillna(0)", ".query(\"x > 0\")"] {
         let src = format!(
             "import pandas as pd\ndef add_cost(df): return df.assign(cost=1)\ndef join_cost(df): return df.join(pd.DataFrame({{\"cost\": [1]}}))\ndef p(df): return df.pipe(add_cost){method}.pipe(join_cost)\n"
         );

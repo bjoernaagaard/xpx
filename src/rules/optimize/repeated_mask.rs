@@ -436,16 +436,63 @@ impl<'a> ScalarContainers<'a> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct ClosureParamLink {
+    has_coupled: bool,
+    param_write_is_attr: bool,
+    param_to_param: bool,
+}
+
+impl ClosureParamLink {
+    fn is_active(self) -> bool {
+        self.has_coupled || self.param_to_param
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.has_coupled |= other.has_coupled;
+        self.param_write_is_attr |= other.param_write_is_attr;
+        self.param_to_param |= other.param_to_param;
+    }
+}
+
+type StrKeyWriteGroup<'a> = (Vec<(&'a str, &'a str)>, Vec<&'a str>);
+
 #[derive(Default)]
 struct ClosureEffects<'a> {
     return_sources: Vec<&'a str>,
     side_effects: Vec<(Vec<&'a str>, bool, Vec<&'a str>)>,
-    str_key_writes: Vec<(&'a str, &'a str, Vec<&'a str>)>,
+    str_key_writes: Vec<StrKeyWriteGroup<'a>>,
     called_closures: Vec<&'a str>,
+    called_closure_args: Vec<(&'a str, Vec<&'a str>)>,
     param_write_sources: Vec<&'a str>,
     param_write_is_attr: bool,
     param_sinks: Vec<(&'a str, bool)>,
     param_to_param: bool,
+}
+
+impl ClosureEffects<'_> {
+    fn is_empty(&self) -> bool {
+        self.return_sources.is_empty()
+            && self.side_effects.is_empty()
+            && self.str_key_writes.is_empty()
+            && self.called_closures.is_empty()
+            && self.called_closure_args.is_empty()
+            && self.param_write_sources.is_empty()
+            && self.param_sinks.is_empty()
+            && !self.param_to_param
+    }
+
+    fn extend_from(&mut self, other: Self) {
+        self.return_sources.extend(other.return_sources);
+        self.side_effects.extend(other.side_effects);
+        self.str_key_writes.extend(other.str_key_writes);
+        self.called_closures.extend(other.called_closures);
+        self.called_closure_args.extend(other.called_closure_args);
+        self.param_write_sources.extend(other.param_write_sources);
+        self.param_write_is_attr |= other.param_write_is_attr;
+        self.param_sinks.extend(other.param_sinks);
+        self.param_to_param |= other.param_to_param;
+    }
 }
 
 #[derive(Default)]
@@ -469,7 +516,7 @@ struct AliasCollector<'a, 'b> {
     called_closure_args: Vec<(&'a str, Vec<&'a str>)>,
     non_attr_edges: Vec<(&'a str, &'a str)>,
     attr_write_groups: Vec<(Vec<&'a str>, Vec<&'a str>)>,
-    str_key_attr_writes: Vec<(&'a str, &'a str, Vec<&'a str>)>,
+    str_key_attr_writes: Vec<StrKeyWriteGroup<'a>>,
     unknown_call_names: FxHashSet<&'a str>,
     alias_edges: FxHashMap<&'a str, Vec<&'a str>>,
 }
@@ -484,6 +531,7 @@ struct ClosureReturnFinder<'a, 'b> {
     closure_effects: &'b FxHashMap<&'a str, ClosureEffects<'a>>,
     param_names: &'b FxHashSet<&'a str>,
     nonlocals: FxHashSet<&'a str>,
+    local_aliases: FxHashMap<&'a str, (Vec<&'a str>, bool)>,
     effects: &'b mut ClosureEffects<'a>,
 }
 
@@ -516,7 +564,7 @@ fn collect_nonlocal_global_names(body: &[Stmt]) -> FxHashSet<&str> {
 
 impl<'a> ClosureReturnFinder<'a, '_> {
     fn collect_split(&mut self, expr: &'a Expr) -> (Vec<&'a str>, bool) {
-        let mut out = Vec::new();
+        let mut raw = Vec::new();
         let mut collector = AliasSourceCollector {
             checker: self.checker,
             func_scope: self.func_scope,
@@ -525,29 +573,51 @@ impl<'a> ClosureReturnFinder<'a, '_> {
             local_closures: self.local_closures,
             visited_closures: self.visited_closures,
             closure_effects: self.closure_effects,
-            out: &mut out,
+            out: &mut raw,
         };
         collector.collect(expr);
+        let mut out = Vec::with_capacity(raw.len());
+        let mut has_param = false;
+        for name in raw {
+            if self.param_names.contains(name) {
+                has_param = true;
+            } else if let Some((srcs, hp)) = self.local_aliases.get(name) {
+                has_param |= *hp;
+                out.extend(srcs.iter().copied());
+            } else {
+                out.push(name);
+            }
+        }
         if out.len() > 1 {
             out.sort_unstable();
             out.dedup();
-        }
-        let mut has_param = false;
-        if !self.param_names.is_empty() {
-            out.retain(|name| {
-                if self.param_names.contains(name) {
-                    has_param = true;
-                    false
-                } else {
-                    true
-                }
-            });
         }
         (out, has_param)
     }
 
     fn collect_filtered(&mut self, expr: &'a Expr) -> Vec<&'a str> {
         self.collect_split(expr).0
+    }
+
+    fn record_local_alias(&mut self, name: &'a str, sources: &[&'a str], has_param: bool) {
+        if self.nonlocals.contains(name)
+            || self.param_names.contains(name)
+            || sources.len() > 8
+            || (!self.local_aliases.contains_key(name) && self.local_aliases.len() >= 128)
+        {
+            return;
+        }
+        let entry = self.local_aliases.entry(name).or_default();
+        entry.1 |= has_param;
+        for &src in sources {
+            if entry.0.len() < 8 && !entry.0.contains(&src) {
+                entry.0.push(src);
+            }
+        }
+    }
+
+    fn is_param_or_local_param(&self, root: &str) -> bool {
+        self.param_names.contains(root) || self.local_aliases.get(root).is_some_and(|(_, hp)| *hp)
     }
 
     fn record_writes(&mut self, targets: &'a [Expr], value: &'a Expr) {
@@ -566,9 +636,12 @@ impl<'a> ClosureReturnFinder<'a, '_> {
             match t {
                 Expr::Attribute(_) => {
                     if let Some(root) = target_root_name(t) {
-                        if self.param_names.contains(root) {
+                        if self.is_param_or_local_param(root) {
                             writes_param = true;
                             param_attr = true;
+                        } else if let Some((srcs, _)) = self.local_aliases.get(root) {
+                            outer_targets.extend(srcs.iter().copied());
+                            is_attr = true;
                         } else {
                             outer_targets.push(root);
                             is_attr = true;
@@ -577,23 +650,30 @@ impl<'a> ClosureReturnFinder<'a, '_> {
                 }
                 Expr::Subscript(sub) => {
                     if let Some(root) = target_root_name(t) {
-                        if self.param_names.contains(root) {
+                        if self.is_param_or_local_param(root) {
                             writes_param = true;
                             param_attr |= AliasCollector::expr_passes_through_attr(t);
+                        } else if let Some((srcs, _)) = self.local_aliases.get(root) {
+                            outer_targets.extend(srcs.iter().copied());
+                            is_attr |= AliasCollector::expr_passes_through_attr(t)
+                                || !sub.slice.is_string_literal_expr();
                         } else if sub.value.is_name_expr()
                             && !AliasCollector::expr_passes_through_attr(t)
                             && let Expr::StringLiteral(key) = sub.slice.as_ref()
                         {
                             str_key_targets.push((root, key.value.to_str()));
-                            outer_targets.push(root);
                         } else {
                             outer_targets.push(root);
                             is_attr = true;
                         }
                     }
                 }
-                Expr::Name(n) if self.nonlocals.contains(n.id.as_str()) => {
-                    outer_targets.push(n.id.as_str());
+                Expr::Name(n) => {
+                    if self.nonlocals.contains(n.id.as_str()) {
+                        outer_targets.push(n.id.as_str());
+                    } else {
+                        self.record_local_alias(n.id.as_str(), &sources, has_param);
+                    }
                 }
                 Expr::Tuple(tp) => stack.extend(tp.elts.iter()),
                 Expr::List(ls) => stack.extend(ls.elts.iter()),
@@ -617,12 +697,18 @@ impl<'a> ClosureReturnFinder<'a, '_> {
             }
         }
         if !sources.is_empty() {
-            for (root, key) in str_key_targets {
-                self.effects
-                    .str_key_writes
-                    .push((root, key, sources.clone()));
-            }
-            if !outer_targets.is_empty() {
+            if !str_key_targets.is_empty() {
+                let s = if outer_targets.is_empty() {
+                    sources
+                } else {
+                    let cloned = sources.clone();
+                    self.effects
+                        .side_effects
+                        .push((outer_targets, is_attr, sources));
+                    cloned
+                };
+                self.effects.str_key_writes.push((str_key_targets, s));
+            } else if !outer_targets.is_empty() {
                 self.effects
                     .side_effects
                     .push((outer_targets, is_attr, sources));
@@ -636,7 +722,7 @@ impl<'a> ClosureReturnFinder<'a, '_> {
         is_attr: bool,
         (sources, has_param): (Vec<&'a str>, bool),
     ) {
-        if self.param_names.contains(root) {
+        if self.is_param_or_local_param(root) {
             self.effects
                 .param_write_sources
                 .extend(sources.iter().copied());
@@ -644,13 +730,18 @@ impl<'a> ClosureReturnFinder<'a, '_> {
             self.effects.param_to_param |= has_param;
             return;
         }
+        let targets: Vec<&'a str> = if let Some((srcs, _)) = self.local_aliases.get(root) {
+            srcs.clone()
+        } else {
+            vec![root]
+        };
         if has_param {
-            self.effects.param_sinks.push((root, is_attr));
+            for &t in &targets {
+                self.effects.param_sinks.push((t, is_attr));
+            }
         }
-        if !sources.is_empty() {
-            self.effects
-                .side_effects
-                .push((vec![root], is_attr, sources));
+        if !sources.is_empty() && !targets.is_empty() {
+            self.effects.side_effects.push((targets, is_attr, sources));
         }
     }
 
@@ -671,6 +762,10 @@ impl<'a> ClosureReturnFinder<'a, '_> {
                 sources.extend(s);
                 has_param |= hp;
             }
+            if sources.len() > 1 {
+                sources.sort_unstable();
+                sources.dedup();
+            }
             let is_attr = AliasCollector::expr_passes_through_attr(&attr.value);
             self.record_call_mutation(root, is_attr, (sources, has_param));
         } else if let Expr::Name(n) = call.func.as_ref()
@@ -678,6 +773,25 @@ impl<'a> ClosureReturnFinder<'a, '_> {
             && !self.param_names.contains(n.id.as_str())
         {
             self.effects.called_closures.push(n.id.as_str());
+            if !call.arguments.is_empty() {
+                let mut arg_sources = Vec::new();
+                for arg in call
+                    .arguments
+                    .args
+                    .iter()
+                    .chain(call.arguments.keywords.iter().map(|kw| &kw.value))
+                {
+                    let (s, _) = self.collect_split(arg);
+                    arg_sources.extend(s);
+                }
+                if !arg_sources.is_empty() {
+                    arg_sources.sort_unstable();
+                    arg_sources.dedup();
+                    self.effects
+                        .called_closure_args
+                        .push((n.id.as_str(), arg_sources));
+                }
+            }
         } else if let Some(root) = setattr_target_root(self.checker, self.func_scope, call) {
             let split = self.collect_split(&call.arguments.args[2]);
             self.record_call_mutation(root, true, split);
@@ -697,28 +811,39 @@ impl<'a> Visitor<'a> for ClosureReturnFinder<'a, '_> {
             }
             Stmt::Assign(assign) => {
                 self.record_writes(&assign.targets, &assign.value);
+                for target in &assign.targets {
+                    self.visit_expr(target);
+                }
                 self.visit_expr(&assign.value);
             }
             Stmt::AnnAssign(ann) => {
                 if let Some(val) = ann.value.as_deref() {
                     self.record_writes(std::slice::from_ref(&ann.target), val);
+                    self.visit_expr(&ann.target);
                     self.visit_expr(val);
                 }
             }
             Stmt::AugAssign(aug) => {
                 self.record_writes(std::slice::from_ref(&aug.target), &aug.value);
+                self.visit_expr(&aug.target);
                 self.visit_expr(&aug.value);
             }
             Stmt::For(for_stmt) => {
-                let sources = self.collect_filtered(&for_stmt.iter);
-                self.effects.return_sources.extend(sources);
+                let (sources, has_param) = self.collect_split(&for_stmt.iter);
+                self.effects.return_sources.extend(sources.iter().copied());
+                collect_target_names(&for_stmt.target, &mut |name| {
+                    self.record_local_alias(name, &sources, has_param);
+                });
                 visitor::walk_stmt(self, stmt);
             }
             Stmt::With(with_stmt) => {
                 for item in &with_stmt.items {
-                    if item.optional_vars.is_some() {
-                        let sources = self.collect_filtered(&item.context_expr);
-                        self.effects.return_sources.extend(sources);
+                    if let Some(vars) = item.optional_vars.as_deref() {
+                        let (sources, has_param) = self.collect_split(&item.context_expr);
+                        self.effects.return_sources.extend(sources.iter().copied());
+                        collect_target_names(vars, &mut |name| {
+                            self.record_local_alias(name, &sources, has_param);
+                        });
                     }
                 }
                 visitor::walk_stmt(self, stmt);
@@ -906,10 +1031,16 @@ impl<'a> AliasCollector<'a, '_> {
             if !part.non_attr.is_empty() {
                 self.record_non_attr_edges(&part.non_attr, &sources);
             }
-            for (root, key) in part.str_key_targets {
-                self.str_key_attr_writes.push((root, key, sources.clone()));
-            }
-            if !part.attr_roots.is_empty() {
+            if !part.str_key_targets.is_empty() {
+                let s = if part.attr_roots.is_empty() {
+                    sources
+                } else {
+                    let cloned = sources.clone();
+                    self.attr_write_groups.push((part.attr_roots, sources));
+                    cloned
+                };
+                self.str_key_attr_writes.push((part.str_key_targets, s));
+            } else if !part.attr_roots.is_empty() {
                 self.attr_write_groups.push((part.attr_roots, sources));
             }
         }
@@ -952,7 +1083,6 @@ impl<'a> AliasCollector<'a, '_> {
                         out.attr_roots.push(root);
                     } else if let Expr::StringLiteral(key) = sub.slice.as_ref() {
                         out.str_key_targets.push((root, key.value.to_str()));
-                        out.non_attr.push(root);
                     }
                 }
             }
@@ -974,15 +1104,18 @@ impl<'a> AliasCollector<'a, '_> {
     }
 
     fn link_star(&mut self, target: &'a Expr, value: &'a Expr) {
-        if let (Expr::Name(n), Expr::Lambda(_)) = (target, value) {
-            let mut sources = Vec::new();
-            self.collect_sources(value, &mut sources);
-            self.local_closures.insert(n.id.as_str());
-            self.closure_effects
-                .entry(n.id.as_str())
-                .or_default()
-                .return_sources
-                .extend(sources);
+        if let (Expr::Name(n), Expr::Lambda(lambda)) = (target, value) {
+            let fname = n.id.as_str();
+            let mut effects = ClosureEffects::default();
+            self.collect_lambda_closure_sources(lambda, &mut effects);
+            self.local_closures.insert(fname);
+            self.visited_closures.insert(fname);
+            if !effects.is_empty() {
+                self.closure_effects
+                    .entry(fname)
+                    .or_default()
+                    .extend_from(effects);
+            }
             return;
         }
         let mut targets = Vec::new();
@@ -1123,9 +1256,44 @@ impl<'a> AliasCollector<'a, '_> {
             closure_effects: &self.closure_effects,
             param_names: &param_names,
             nonlocals,
+            local_aliases: FxHashMap::default(),
             effects,
         };
         finder.visit_body(&func_def.body);
+    }
+
+    fn collect_lambda_closure_sources(
+        &mut self,
+        lambda: &'a ruff_python_ast::ExprLambda,
+        effects: &mut ClosureEffects<'a>,
+    ) {
+        let mut param_names: FxHashSet<&'a str> = FxHashSet::default();
+        if let Some(params) = &lambda.parameters {
+            for param in params.iter_non_variadic_params() {
+                if let Some(default) = param.default() {
+                    self.collect_sources(default, &mut effects.return_sources);
+                }
+            }
+            for param in params {
+                param_names.insert(param.name().as_str());
+            }
+        }
+        let mut finder = ClosureReturnFinder {
+            checker: self.checker,
+            func_scope: self.func_scope,
+            literal_tables: &mut self.literal_tables,
+            containers: &self.containers,
+            local_closures: &self.local_closures,
+            visited_closures: &self.visited_closures,
+            closure_effects: &self.closure_effects,
+            param_names: &param_names,
+            nonlocals: FxHashSet::default(),
+            local_aliases: FxHashMap::default(),
+            effects,
+        };
+        let ret = finder.collect_filtered(&lambda.body);
+        finder.effects.return_sources.extend(ret);
+        finder.visit_expr(&lambda.body);
     }
 
     fn enqueue_closure_sources(
@@ -1147,8 +1315,12 @@ impl<'a> AliasCollector<'a, '_> {
         effects: &ClosureEffects<'a>,
         effects_map: &FxHashMap<&'a str, ClosureEffects<'a>>,
         work: &mut Vec<&'a str>,
-    ) -> Option<(bool, bool, bool)> {
+    ) -> ClosureParamLink {
         work.extend(effects.called_closures.iter().copied());
+        if !effects.called_closure_args.is_empty() {
+            self.called_closure_args
+                .extend(effects.called_closure_args.iter().cloned());
+        }
         if !effects.return_sources.is_empty() {
             self.record_alias_edges(&[cname], &effects.return_sources);
             self.uf.union_star(&[cname], &effects.return_sources);
@@ -1174,13 +1346,15 @@ impl<'a> AliasCollector<'a, '_> {
                 self.record_non_attr_edges(targets, sources);
             }
         }
-        for (root, key, sources) in &effects.str_key_writes {
+        for (targets, sources) in &effects.str_key_writes {
             Self::enqueue_closure_sources(sources, effects_map, &self.closure_aliases, work);
+            let roots: Vec<&'a str> = targets.iter().map(|&(r, _)| r).collect();
+            self.record_alias_edges(&roots, sources);
+            self.uf.union_star(&roots, sources);
             self.str_key_attr_writes
-                .push((*root, *key, sources.clone()));
+                .push((targets.clone(), sources.clone()));
         }
         let mut has_coupled = false;
-        let mut coupled_attr = effects.param_write_is_attr;
         if !effects.param_write_sources.is_empty() {
             has_coupled = true;
             self.record_alias_edges(&[cname], &effects.param_write_sources);
@@ -1189,7 +1363,6 @@ impl<'a> AliasCollector<'a, '_> {
         }
         for &(sink, is_attr) in &effects.param_sinks {
             has_coupled = true;
-            coupled_attr |= is_attr;
             self.record_alias_edges(&[sink], &[cname]);
             self.uf.union_star(&[sink], &[cname]);
             if is_attr {
@@ -1198,46 +1371,121 @@ impl<'a> AliasCollector<'a, '_> {
                 self.record_non_attr_edges(&[sink], &[cname]);
             }
         }
-        (has_coupled || effects.param_to_param).then_some((
+        ClosureParamLink {
             has_coupled,
-            coupled_attr,
-            effects.param_to_param,
-        ))
+            param_write_is_attr: effects.param_write_is_attr,
+            param_to_param: effects.param_to_param,
+        }
+    }
+
+    fn resolve_closure_link(
+        &mut self,
+        start: &'a str,
+        effects_map: &FxHashMap<&'a str, ClosureEffects<'a>>,
+        direct: &FxHashMap<&'a str, ClosureParamLink>,
+        memo: &mut FxHashMap<&'a str, ClosureParamLink>,
+    ) -> ClosureParamLink {
+        if let Some(&cached) = memo.get(start) {
+            return cached;
+        }
+        let mut stack: Vec<(&'a str, bool)> = vec![(start, false)];
+        let mut in_visit: FxHashSet<&'a str> = FxHashSet::default();
+        let mut order: Vec<&'a str> = Vec::new();
+        let mut saw_cycle = false;
+        while let Some((node, expanded)) = stack.pop() {
+            if memo.contains_key(node) {
+                continue;
+            }
+            if expanded {
+                let mut link = direct.get(node).copied().unwrap_or_default();
+                for child in self.closure_children(node, effects_map) {
+                    if let Some(&child_link) = memo.get(child) {
+                        if child_link.has_coupled {
+                            self.record_alias_edges(&[node], &[child]);
+                            self.uf.union_star(&[node], &[child]);
+                            self.record_non_attr_edges(&[node], &[child]);
+                        }
+                        link.merge(child_link);
+                    }
+                }
+                memo.insert(node, link);
+                order.push(node);
+                continue;
+            }
+            if !in_visit.insert(node) {
+                continue;
+            }
+            stack.push((node, true));
+            for child in self.closure_children(node, effects_map) {
+                if memo.contains_key(child) {
+                    continue;
+                }
+                if in_visit.contains(child) {
+                    saw_cycle = true;
+                } else {
+                    stack.push((child, false));
+                }
+            }
+        }
+        if saw_cycle {
+            for &node in order.iter().rev() {
+                let mut link = memo.get(node).copied().unwrap_or_default();
+                for child in self.closure_children(node, effects_map) {
+                    if let Some(&child_link) = memo.get(child) {
+                        if child_link.has_coupled {
+                            self.record_alias_edges(&[node], &[child]);
+                            self.uf.union_star(&[node], &[child]);
+                            self.record_non_attr_edges(&[node], &[child]);
+                        }
+                        link.merge(child_link);
+                    }
+                }
+                memo.insert(node, link);
+            }
+        }
+        memo.get(start).copied().unwrap_or_default()
+    }
+
+    fn closure_children(
+        &self,
+        node: &'a str,
+        effects_map: &FxHashMap<&'a str, ClosureEffects<'a>>,
+    ) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        if let Some(aliases) = self.closure_aliases.get(node) {
+            out.extend(aliases.iter().copied());
+        }
+        if let Some(effects) = effects_map.get(node) {
+            out.extend(effects.called_closures.iter().copied());
+        }
+        out
     }
 
     fn apply_called_closure_args(
         &mut self,
         effects_map: &FxHashMap<&'a str, ClosureEffects<'a>>,
-        param_link: &FxHashMap<&'a str, (bool, bool, bool)>,
+        direct: &FxHashMap<&'a str, ClosureParamLink>,
     ) {
+        let mut memo: FxHashMap<&'a str, ClosureParamLink> = FxHashMap::default();
         for (cname, arg_sources) in std::mem::take(&mut self.called_closure_args) {
-            let mut stack = vec![cname];
-            let mut seen: FxHashSet<&'a str> = FxHashSet::default();
-            while let Some(cur) = stack.pop() {
-                if !seen.insert(cur) {
-                    continue;
+            let link = self.resolve_closure_link(cname, effects_map, direct, &mut memo);
+            if link.has_coupled {
+                self.record_alias_edges(&arg_sources, &[cname]);
+                self.uf.union_star(&arg_sources, &[cname]);
+                if link.param_write_is_attr {
+                    self.attr_write_groups.push((arg_sources, vec![cname]));
+                } else {
+                    self.record_non_attr_edges(&arg_sources, &[cname]);
                 }
-                if let Some(aliases) = self.closure_aliases.get(cur) {
-                    stack.extend(aliases.iter().copied());
-                }
-                if let Some(effects) = effects_map.get(cur) {
-                    stack.extend(effects.called_closures.iter().copied());
-                }
-                let Some(&(has_coupled, coupled_attr, p2p)) = param_link.get(cur) else {
-                    continue;
-                };
-                if has_coupled {
-                    self.record_alias_edges(&arg_sources, &[cur]);
-                    self.uf.union_star(&arg_sources, &[cur]);
-                    if coupled_attr {
-                        self.attr_write_groups
-                            .push((arg_sources.clone(), vec![cur]));
-                    } else {
-                        self.record_non_attr_edges(&arg_sources, &[cur]);
-                    }
-                } else if p2p && arg_sources.len() >= 2 {
+            } else if link.param_to_param {
+                if arg_sources.len() >= 2 {
                     self.record_alias_edges(&arg_sources, &[]);
                     self.uf.union_star(&arg_sources, &[]);
+                }
+                if link.param_write_is_attr {
+                    self.attr_write_groups
+                        .push((arg_sources.clone(), arg_sources));
+                } else if arg_sources.len() >= 2 {
                     self.record_non_attr_edges(&arg_sources, &[]);
                 }
             }
@@ -1251,7 +1499,7 @@ impl<'a> AliasCollector<'a, '_> {
         let effects_map = std::mem::take(&mut self.closure_effects);
         let mut work = std::mem::take(&mut self.called_closures);
         let mut visited: FxHashSet<&'a str> = FxHashSet::default();
-        let mut param_link: FxHashMap<&'a str, (bool, bool, bool)> = FxHashMap::default();
+        let mut direct: FxHashMap<&'a str, ClosureParamLink> = FxHashMap::default();
         while let Some(cname) = work.pop() {
             if !visited.insert(cname) {
                 continue;
@@ -1259,15 +1507,15 @@ impl<'a> AliasCollector<'a, '_> {
             if let Some(aliases) = self.closure_aliases.get(cname) {
                 work.extend(aliases.iter().copied());
             }
-            if let Some(effects) = effects_map.get(cname)
-                && let Some(flags) =
-                    self.apply_closure_effect(cname, effects, &effects_map, &mut work)
-            {
-                param_link.insert(cname, flags);
+            if let Some(effects) = effects_map.get(cname) {
+                let link = self.apply_closure_effect(cname, effects, &effects_map, &mut work);
+                if link.is_active() {
+                    direct.insert(cname, link);
+                }
             }
         }
-        if !param_link.is_empty() {
-            self.apply_called_closure_args(&effects_map, &param_link);
+        if !direct.is_empty() && !self.called_closure_args.is_empty() {
+            self.apply_called_closure_args(&effects_map, &direct);
         }
     }
 }
@@ -1315,25 +1563,11 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
             let mut effects = ClosureEffects::default();
             self.collect_closure_body_sources(func_def, &mut effects);
             self.visited_closures.insert(fname);
-            if !effects.return_sources.is_empty()
-                || !effects.side_effects.is_empty()
-                || !effects.str_key_writes.is_empty()
-                || !effects.called_closures.is_empty()
-                || !effects.param_write_sources.is_empty()
-                || !effects.param_sinks.is_empty()
-                || effects.param_to_param
-            {
-                let entry = self.closure_effects.entry(fname).or_default();
-                entry.return_sources.extend(effects.return_sources);
-                entry.side_effects.extend(effects.side_effects);
-                entry.str_key_writes.extend(effects.str_key_writes);
-                entry.called_closures.extend(effects.called_closures);
-                entry
-                    .param_write_sources
-                    .extend(effects.param_write_sources);
-                entry.param_write_is_attr |= effects.param_write_is_attr;
-                entry.param_sinks.extend(effects.param_sinks);
-                entry.param_to_param |= effects.param_to_param;
+            if !effects.is_empty() {
+                self.closure_effects
+                    .entry(fname)
+                    .or_default()
+                    .extend_from(effects);
             }
             return;
         }
@@ -1476,7 +1710,7 @@ impl<'a> AliasGraph<'a> {
     fn compute_same_root_attr_aliases(
         non_attr_edges: &[(&'a str, &'a str)],
         attr_write_groups: &[(Vec<&'a str>, Vec<&'a str>)],
-        str_key_attr_writes: &[(&'a str, &'a str, Vec<&'a str>)],
+        str_key_attr_writes: &[StrKeyWriteGroup<'a>],
     ) -> SameRootAliasSummary<'a> {
         if attr_write_groups.is_empty() && str_key_attr_writes.is_empty() {
             return (
@@ -1490,14 +1724,18 @@ impl<'a> AliasGraph<'a> {
             uf.union(a, b);
         }
         let mut str_key_aliases: FxHashMap<usize, FxHashSet<&'a str>> = FxHashMap::default();
-        for (root, key, sources) in str_key_attr_writes {
-            let root_id = uf.intern(root);
-            let rc = uf.find(root_id);
-            if sources.iter().any(|src| {
+        for (targets, sources) in str_key_attr_writes {
+            let mut src_comps: FxHashSet<usize> = FxHashSet::default();
+            for &src in sources {
                 let sid = uf.intern(src);
-                uf.find(sid) == rc
-            }) {
-                str_key_aliases.entry(rc).or_default().insert(key);
+                src_comps.insert(uf.find(sid));
+            }
+            for &(root, key) in targets {
+                let root_id = uf.intern(root);
+                let rc = uf.find(root_id);
+                if src_comps.contains(&rc) {
+                    str_key_aliases.entry(rc).or_default().insert(key);
+                }
             }
         }
         let non_attr_component_of = if str_key_aliases.is_empty() {
@@ -2987,13 +3225,22 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             ChainStep::Call(_, attr) => Some(&attr.value),
             ChainStep::DirectCall(_) | ChainStep::Subscript(_) => None,
         };
+        let mut crossed_attr = false;
         loop {
             match cursor {
-                Expr::Call(inner) if self.is_plain_chain_call(inner, cursor) => {
+                Expr::Call(inner)
+                    if self.is_plain_chain_call(inner, cursor)
+                        && !matches!(
+                            inner.func.as_ref(),
+                            Expr::Attribute(a) if is_module_name(self.checker, &a.value)
+                        ) =>
+                {
                     if let Expr::Attribute(inner_attr) = inner.func.as_ref() {
                         chain.push(ChainStep::Call(inner, inner_attr));
                         cursor = &inner_attr.value;
-                        innermost_call_recv = Some(cursor);
+                        if !crossed_attr {
+                            innermost_call_recv = Some(cursor);
+                        }
                     } else {
                         chain.push(ChainStep::DirectCall(inner));
                         cursor = &inner.func;
@@ -3004,6 +3251,9 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                     cursor = &sub.value;
                 }
                 Expr::Attribute(attr) => {
+                    if innermost_call_recv.is_some() {
+                        crossed_attr = true;
+                    }
                     cursor = &attr.value;
                 }
                 _ => break,
@@ -3203,6 +3453,42 @@ fn exceeds_mask_depth(expr: &Expr, max_depth: usize) -> bool {
             Expr::Slice(s) => {
                 for bound in [&s.lower, &s.upper, &s.step].into_iter().flatten() {
                     stack.push((bound, next));
+                }
+            }
+            Expr::FString(fstr) => {
+                let mut elts: Vec<(&ruff_python_ast::InterpolatedStringElements, usize)> = fstr
+                    .value
+                    .f_strings()
+                    .map(|part| (&part.elements, next))
+                    .collect();
+                while let Some((elements, d)) = elts.pop() {
+                    if d > max_depth {
+                        return true;
+                    }
+                    for interp in elements.interpolations() {
+                        stack.push((&interp.expression, d));
+                        if let Some(spec) = &interp.format_spec {
+                            elts.push((&spec.elements, d + 1));
+                        }
+                    }
+                }
+            }
+            Expr::TString(tstr) => {
+                let mut elts: Vec<(&ruff_python_ast::InterpolatedStringElements, usize)> = tstr
+                    .value
+                    .iter()
+                    .map(|part| (&part.elements, next))
+                    .collect();
+                while let Some((elements, d)) = elts.pop() {
+                    if d > max_depth {
+                        return true;
+                    }
+                    for interp in elements.interpolations() {
+                        stack.push((&interp.expression, d));
+                        if let Some(spec) = &interp.format_spec {
+                            elts.push((&spec.elements, d + 1));
+                        }
+                    }
                 }
             }
             _ => {}
@@ -3737,11 +4023,16 @@ fn has_live_distinct_alias(
     in_comp.len() > own.map_or(0, FxHashSet::len) + usize::from(excluded)
 }
 
-fn peel_method_chain_base(expr: &Expr) -> &Expr {
+fn peel_method_chain_base<'a>(checker: &Checker<'a>, expr: &'a Expr) -> &'a Expr {
     let mut cursor = expr;
     loop {
         match cursor {
-            Expr::Call(call) if matches!(call.func.as_ref(), Expr::Attribute(_)) => {
+            Expr::Call(call)
+                if matches!(
+                    call.func.as_ref(),
+                    Expr::Attribute(attr) if !is_module_name(checker, &attr.value)
+                ) =>
+            {
                 if let Expr::Attribute(attr) = call.func.as_ref() {
                     cursor = &attr.value;
                 }
@@ -3863,7 +4154,12 @@ fn peel_method_chain_base_with_mask_flag<'a>(
     let mut has_row_mask = false;
     loop {
         match cursor {
-            Expr::Call(call) if matches!(call.func.as_ref(), Expr::Attribute(_)) => {
+            Expr::Call(call)
+                if matches!(
+                    call.func.as_ref(),
+                    Expr::Attribute(attr) if !is_module_name(checker, &attr.value)
+                ) =>
+            {
                 if let Expr::Attribute(attr) = call.func.as_ref() {
                     cursor = &attr.value;
                 }
@@ -4162,7 +4458,7 @@ fn receiver_hits_wrapper<'a>(
             visitor::walk_expr(self, expr);
         }
     }
-    let base = peel_method_chain_base(recv);
+    let base = peel_method_chain_base(checker, recv);
     if let Some(recv_name) = target_root_name(base) {
         if aliases.unknown_call_components.is_empty() {
             return false;
@@ -4425,6 +4721,46 @@ impl<'a, 'b> MutationCheck<'a, 'b> {
         }
     }
 
+    fn visit_postfix_call_step(
+        &mut self,
+        link: &'a ExprCall,
+        link_attr: Option<&'a ruff_python_ast::ExprAttribute>,
+        base_hits: bool,
+    ) {
+        if let Some(cache) = self.cache.as_deref()
+            && cache.get(&link.range()) == Some(&true)
+        {
+            self.found = true;
+            return;
+        }
+        let known_frames = self.state.map(|(st, _, _)| &st.mask_indexed_frames);
+        let (mutates, check_attr) = if let Some(attr) = link_attr {
+            let non_module = !(is_module_name(self.checker, &attr.value)
+                || (attr.attr.as_str() == "join" && attr.value.is_string_literal_expr()));
+            let m = !is_readonly_method_shallow(
+                self.checker,
+                self.func_scope,
+                known_frames,
+                link,
+                attr,
+            ) || (non_module && base_hits);
+            (m, non_module.then_some(attr))
+        } else {
+            (
+                !is_readonly_call_shallow(self.checker, self.func_scope, known_frames, link),
+                None,
+            )
+        };
+        if mutates {
+            self.found = true;
+            if let Some(cache) = self.cache.as_deref_mut() {
+                cache.insert(link.range(), true);
+            }
+            return;
+        }
+        self.visit_call_args_checked(link, check_attr);
+    }
+
     fn visit_postfix_chain(&mut self, start: ChainStep<'a>) {
         let mut chain: Vec<ChainStep<'a>> = vec![start];
         let mut base: &'a Expr = match start {
@@ -4436,13 +4772,21 @@ impl<'a, 'b> MutationCheck<'a, 'b> {
             ChainStep::Call(_, attr) => Some(&attr.value),
             ChainStep::DirectCall(_) | ChainStep::Subscript(_) => None,
         };
+        let mut crossed_attr = false;
         loop {
             match base {
-                Expr::Call(inner) => {
+                Expr::Call(inner)
+                    if !matches!(
+                        inner.func.as_ref(),
+                        Expr::Attribute(a) if is_module_name(self.checker, &a.value)
+                    ) =>
+                {
                     if let Expr::Attribute(inner_attr) = inner.func.as_ref() {
                         chain.push(ChainStep::Call(inner, inner_attr));
                         base = &inner_attr.value;
-                        recv = Some(base);
+                        if !crossed_attr {
+                            recv = Some(base);
+                        }
                     } else {
                         chain.push(ChainStep::DirectCall(inner));
                         base = &inner.func;
@@ -4453,6 +4797,9 @@ impl<'a, 'b> MutationCheck<'a, 'b> {
                     base = &sub.value;
                 }
                 Expr::Attribute(attr) => {
+                    if recv.is_some() {
+                        crossed_attr = true;
+                    }
                     base = &attr.value;
                 }
                 _ => break,
@@ -4476,7 +4823,6 @@ impl<'a, 'b> MutationCheck<'a, 'b> {
         if self.found {
             return;
         }
-        let known_frames = self.state.map(|(st, _, _)| &st.mask_indexed_frames);
         for step in chain.into_iter().rev() {
             match step {
                 ChainStep::Subscript(sub) => {
@@ -4485,59 +4831,14 @@ impl<'a, 'b> MutationCheck<'a, 'b> {
                         return;
                     }
                     self.visit_expr(&sub.slice);
-                    if self.found {
-                        return;
-                    }
                 }
-                ChainStep::DirectCall(link) => {
-                    if let Some(cache) = self.cache.as_deref()
-                        && cache.get(&link.range()) == Some(&true)
-                    {
-                        self.found = true;
-                        return;
-                    }
-                    if !is_readonly_call_shallow(self.checker, self.func_scope, known_frames, link)
-                    {
-                        self.found = true;
-                        if let Some(cache) = self.cache.as_deref_mut() {
-                            cache.insert(link.range(), true);
-                        }
-                        return;
-                    }
-                    self.visit_call_args_checked(link, None);
-                    if self.found {
-                        return;
-                    }
+                ChainStep::DirectCall(link) => self.visit_postfix_call_step(link, None, false),
+                ChainStep::Call(link, attr) => {
+                    self.visit_postfix_call_step(link, Some(attr), base_hits);
                 }
-                ChainStep::Call(link, link_attr) => {
-                    if let Some(cache) = self.cache.as_deref()
-                        && cache.get(&link.range()) == Some(&true)
-                    {
-                        self.found = true;
-                        return;
-                    }
-                    let non_module_attr = !(is_module_name(self.checker, &link_attr.value)
-                        || (link_attr.attr.as_str() == "join"
-                            && link_attr.value.is_string_literal_expr()));
-                    if !is_readonly_method_shallow(
-                        self.checker,
-                        self.func_scope,
-                        known_frames,
-                        link,
-                        link_attr,
-                    ) || (non_module_attr && base_hits)
-                    {
-                        self.found = true;
-                        if let Some(cache) = self.cache.as_deref_mut() {
-                            cache.insert(link.range(), true);
-                        }
-                        return;
-                    }
-                    self.visit_call_args_checked(link, non_module_attr.then_some(link_attr));
-                    if self.found {
-                        return;
-                    }
-                }
+            }
+            if self.found {
+                return;
             }
         }
     }
