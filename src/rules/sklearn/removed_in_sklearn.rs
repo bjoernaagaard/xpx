@@ -9,6 +9,7 @@ use ruff_text_size::{Ranged, TextRange};
 use super::{compatibility, has_unpacking, import_member, no_penalty, remove, string};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::upgrade::Variant;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "sklearn/removed-in-sklearn",
@@ -359,7 +360,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
             })
         {
             checker.report_with_fix(
-                &RULE,
+                RULE.since("1.0"),
                 call.range(),
                 "Use get_feature_names_out(), which returns an array since 1.0.",
                 replace(
@@ -480,14 +481,13 @@ fn check_renamed_keyword(
         let positional_collision = info.max_positional.is_some_and(|max| {
             args.args.len() > max || args.args.iter().any(Expr::is_starred_expr)
         });
-        let safety = match info.min_sklearn {
-            Some(floor) if !has_unpacking(call) && !positional_collision => {
-                checker.version_gated_applicability("scikit-learn", floor)
-            }
-            _ => Applicability::Unsafe,
+        let safety = if info.variant.is_some() && !has_unpacking(call) && !positional_collision {
+            Applicability::Safe
+        } else {
+            Applicability::Unsafe
         };
         checker.report_with_fix(
-            &RULE,
+            info.variant.unwrap_or_else(|| (&RULE).into()),
             key.range(),
             format!("{name} no longer takes {key}=. Write {}=.", info.new),
             replace(key.range(), info.new, safety),
@@ -509,19 +509,15 @@ fn check_keyword(
     }
     let value = string(kw);
     if let Some(old) = value
-        && let Some((new, min_sklearn)) = replacement(name, key, old)
+        && let Some((new, variant)) = replacement(name, key, old)
     {
-        let safety = match min_sklearn {
-            None => Applicability::Safe,
-            Some(floor) => checker.version_gated_applicability("scikit-learn", floor),
-        };
         let fix = (!checker
             .indexer()
             .comment_ranges()
             .intersects(kw.value.range()))
-        .then(|| replace(kw.value.range(), new, safety));
+        .then(|| replace(kw.value.range(), new, Applicability::Safe));
         checker.report_full(
-            &RULE,
+            variant,
             RULE.severity,
             kw.range(),
             format!("{name} no longer accepts {key}=\"{old}\". Write {key}={new}."),
@@ -544,7 +540,7 @@ fn check_keyword(
                 no_penalty(checker, kw)
             };
             checker.report_full(
-                &RULE,
+                RULE.since("1.8").replacement(&[1, 8]),
                 RULE.severity,
                 kw.range(),
                 "Replace penalty=\"none\" with C=np.inf for no penalty.",
@@ -603,6 +599,7 @@ fn check_keyword(
 fn dropped(checker: &mut Checker<'_>, call: &ExprCall, name: &str, key: &str, kw: &Keyword) {
     let is_false = matches!(&kw.value, Expr::BooleanLiteral(b) if !b.value);
     let mut range = call.range();
+    let mut variant = Variant::from(&RULE);
     let (safe, hint) = match (name, key) {
         ("KMeans" | "MiniBatchKMeans", "n_jobs") => (
             name == "KMeans"
@@ -612,15 +609,15 @@ fn dropped(checker: &mut Checker<'_>, call: &ExprCall, name: &str, key: &str, kw
         ("IsolationForest", "behaviour") => {
             (matches!(string(kw), Some("new" | "deprecated")), "Drop it.")
         }
-        ("AdaBoostClassifier", "algorithm") => (
-            // Before scikit-learn 1.6 the default was "SAMME.R", so dropping `algorithm="SAMME"`
-            // changes behavior on older releases.
-            string(kw) == Some("SAMME")
-                && !has_unpacking(call)
-                && checker.version_gated_applicability("scikit-learn", &[1, 6])
-                    == Applicability::Safe,
-            "Drop it. Only discrete SAMME is supported.",
-        ),
+        ("AdaBoostClassifier", "algorithm") => {
+            variant = RULE.since("1.6").replacement(&[1, 6]);
+            (
+                // Before scikit-learn 1.6 the default was "SAMME.R", so dropping `algorithm="SAMME"`
+                // changes behavior on older releases.
+                string(kw) == Some("SAMME") && !has_unpacking(call),
+                "Drop it. Only discrete SAMME is supported.",
+            )
+        }
         ("GridSearchCV" | "RandomizedSearchCV", "iid") => (is_false, "Drop it."),
         (_, "min_impurity_split") if tree(name) => {
             (true, "Drop min_impurity_split=None, the old default.")
@@ -652,7 +649,7 @@ fn dropped(checker: &mut Checker<'_>, call: &ExprCall, name: &str, key: &str, kw
         }
     });
     checker.report_full(
-        &RULE,
+        variant,
         RULE.severity,
         range,
         format!("{name} no longer takes {key}=. {hint}"),
@@ -698,9 +695,7 @@ fn paired_alphas(
     {
         // Passing a count as alphas requires sklearn 1.7, just like the unpaired rename.
         let fix = remove(checker, call, alphas).map(|drop| {
-            checker.version_gated_edits(
-                "scikit-learn",
-                &[1, 7],
+            Fix::safe_edits(
                 Edit::range_replacement("alphas".into(), key.range()),
                 [drop],
             )
@@ -713,7 +708,7 @@ fn paired_alphas(
         )
     };
     checker.report_full(
-        &RULE,
+        RULE.since("1.7").replacement(&[1, 7]),
         RULE.severity,
         range,
         "n_alphas was removed. Pass the count or the sequence of values as alphas alone.",
@@ -776,7 +771,7 @@ fn prefit(checker: &mut Checker<'_>, call: &ExprCall, kw: &Keyword) {
         (kw.range(), None)
     };
     checker.report_full(
-        &RULE,
+        RULE.since("1.6"),
         RULE.severity,
         range,
         "Replace cv=\"prefit\" by wrapping the fitted model in sklearn.frozen.FrozenEstimator.",
@@ -803,13 +798,17 @@ fn wrap(
 
 struct RenamedKeyword {
     new: &'static str,
-    min_sklearn: Option<&'static [u64]>,
+    variant: Option<Variant>,
     max_positional: Option<usize>,
 }
 
 fn renamed(name: &str, key: &str) -> Option<RenamedKeyword> {
-    let (new, min_sklearn, max_positional) = match (name, key) {
-        ("OneHotEncoder", "sparse") => ("sparse_output", Some(&[1, 2][..]), None),
+    let (new, variant, max_positional) = match (name, key) {
+        ("OneHotEncoder", "sparse") => (
+            "sparse_output",
+            Some(RULE.since("1.2").replacement(&[1, 2])),
+            None,
+        ),
         (
             "BaggingClassifier"
             | "BaggingRegressor"
@@ -817,19 +816,31 @@ fn renamed(name: &str, key: &str) -> Option<RenamedKeyword> {
             | "AdaBoostRegressor"
             | "CalibratedClassifierCV",
             "base_estimator",
-        ) => ("estimator", Some(&[1, 2][..]), Some(0)),
-        ("TSNE", "n_iter") => ("max_iter", Some(&[1, 5][..]), None),
-        ("RidgeCV" | "RidgeClassifierCV", "store_cv_values") => {
-            ("store_cv_results", Some(&[1, 5][..]), None)
-        }
-        ("check_array" | "check_X_y", "force_all_finite") => {
-            ("ensure_all_finite", Some(&[1, 6][..]), None)
-        }
+        ) => (
+            "estimator",
+            Some(RULE.since("1.2").replacement(&[1, 2])),
+            Some(0),
+        ),
+        ("TSNE", "n_iter") => (
+            "max_iter",
+            Some(RULE.since("1.5").replacement(&[1, 5])),
+            None,
+        ),
+        ("RidgeCV" | "RidgeClassifierCV", "store_cv_values") => (
+            "store_cv_results",
+            Some(RULE.since("1.5").replacement(&[1, 5])),
+            None,
+        ),
+        ("check_array" | "check_X_y", "force_all_finite") => (
+            "ensure_all_finite",
+            Some(RULE.since("1.6").replacement(&[1, 6])),
+            None,
+        ),
         ("AgglomerativeClustering" | "FeatureAgglomeration", "affinity") => {
-            ("metric", Some(&[1, 2][..]), None)
+            ("metric", Some(RULE.since("1.2").replacement(&[1, 2])), None)
         }
         ("LassoCV" | "ElasticNetCV" | "MultiTaskLassoCV" | "MultiTaskElasticNetCV", "n_alphas") => {
-            ("alphas", Some(&[1, 7][..]), None)
+            ("alphas", Some(RULE.since("1.7").replacement(&[1, 7])), None)
         }
         ("KFold" | "StratifiedKFold" | "GroupKFold", "n_folds") => ("n_splits", None, None),
         ("ShuffleSplit" | "StratifiedShuffleSplit" | "GroupShuffleSplit", "n_iter") => {
@@ -839,29 +850,27 @@ fn renamed(name: &str, key: &str) -> Option<RenamedKeyword> {
     };
     Some(RenamedKeyword {
         new,
-        min_sklearn,
+        variant,
         max_positional,
     })
 }
 
-fn replacement(
-    name: &str,
-    key: &str,
-    value: &str,
-) -> Option<(&'static str, Option<&'static [u64]>)> {
+fn replacement(name: &str, key: &str, value: &str) -> Option<(&'static str, Variant)> {
     match (name, key, value) {
         (
             "RandomForestClassifier" | "ExtraTreesClassifier" | "ExtraTreeClassifier",
             "max_features",
             "auto",
-        ) => Some(("\"sqrt\"", None)),
+        ) => Some(("\"sqrt\"", RULE.since("1.1"))),
         (
             "RandomForestRegressor" | "ExtraTreesRegressor" | "ExtraTreeRegressor",
             "max_features",
             "auto",
-        ) => Some(("1.0", None)),
+        ) => Some(("1.0", RULE.since("1.1"))),
         // `loss="log_loss"` was added in scikit-learn 1.1.
-        ("SGDClassifier", "loss", "log") => Some(("\"log_loss\"", Some(&[1, 1]))),
+        ("SGDClassifier", "loss", "log") => {
+            Some(("\"log_loss\"", RULE.since("1.1").replacement(&[1, 1])))
+        }
         // `"squared_error"` and `"absolute_error"` were added in scikit-learn 1.0.
         (
             "DecisionTreeRegressor"
@@ -870,7 +879,7 @@ fn replacement(
             | "ExtraTreesRegressor",
             "criterion",
             "mse",
-        ) => Some(("\"squared_error\"", Some(&[1, 0]))),
+        ) => Some(("\"squared_error\"", RULE.since("1.0").replacement(&[1, 0]))),
         (
             "DecisionTreeRegressor"
             | "ExtraTreeRegressor"
@@ -878,9 +887,13 @@ fn replacement(
             | "ExtraTreesRegressor",
             "criterion",
             "mae",
-        ) => Some(("\"absolute_error\"", Some(&[1, 0]))),
-        ("GradientBoostingRegressor", "loss", "ls") => Some(("\"squared_error\"", Some(&[1, 0]))),
-        ("GradientBoostingClassifier", "loss", "deviance") => Some(("\"log_loss\"", Some(&[1, 1]))),
+        ) => Some(("\"absolute_error\"", RULE.since("1.0").replacement(&[1, 0]))),
+        ("GradientBoostingRegressor", "loss", "ls") => {
+            Some(("\"squared_error\"", RULE.since("1.0").replacement(&[1, 0])))
+        }
+        ("GradientBoostingClassifier", "loss", "deviance") => {
+            Some(("\"log_loss\"", RULE.since("1.1").replacement(&[1, 1])))
+        }
         _ => None,
     }
 }

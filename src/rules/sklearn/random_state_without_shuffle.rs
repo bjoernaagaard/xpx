@@ -43,6 +43,11 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     } else {
         None
     };
-    checker.report_full(&RULE,RULE.severity,call.range(),
-        format!("{name} raises ValueError when random_state is set without shuffling. Pass shuffle=True or drop random_state."),fix);
+    checker.report_full(
+        RULE.bounded((name == "GroupKFold").then_some("1.6"), None),
+        RULE.severity,
+        call.range(),
+        format!("{name} raises ValueError when random_state is set without shuffling. Pass shuffle=True or drop random_state."),
+        fix,
+    );
 }

@@ -61,7 +61,9 @@ pub fn check(checker: &mut Checker<'_>, bin: &ExprBinOp) {
     });
     let op = bin.op.as_str();
     checker.report_full(
-        &RULE,RULE.severity,bin.range(),
+        RULE.bounded((*member == "betainc").then_some("1.11"), None),
+        RULE.severity,
+        bin.range(),
         format!("Computing 1 {op} {member} can lose all precision for small results. Use scipy.special.{target}{args}."),
         fix,
     );

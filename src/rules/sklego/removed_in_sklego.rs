@@ -216,13 +216,19 @@ fn keyword(checker: &mut Checker<'_>, call: &ExprCall) {
                     if collision_risk {
                         Fix::unsafe_edit(edit)
                     } else {
-                        checker.version_gated_edit("scikit-lego", &[0, 5, 1], edit)
+                        Fix::safe_edit(edit)
                     }
                 });
             let message = format!(
                 "{name} no longer takes give_pandas= and raises TypeError since scikit-lego 0.6.6. Pass as_frame= instead."
             );
-            checker.report_full(&RULE, RULE.severity, kw.range(), message, fix);
+            checker.report_full(
+                RULE.since("0.6.6").replacement(&[0, 5, 1]),
+                RULE.severity,
+                kw.range(),
+                message,
+                fix,
+            );
         }
         Some("DecayEstimator") => {
             let Some(kw) = args.find_keyword("decay") else {
@@ -231,7 +237,9 @@ fn keyword(checker: &mut Checker<'_>, call: &ExprCall) {
             if args.find_keyword("decay_func").is_some()
                 || args.find_keyword("decay_kwargs").is_some()
             {
-                checker.report(&RULE, kw.range(), "DecayEstimator no longer takes decay= and raises TypeError since scikit-lego 0.7.0. Pass the settings of the decay function in decay_kwargs.");
+                checker.report(
+                    RULE.since("0.7"), kw.range(), "DecayEstimator no longer takes decay= and raises TypeError since scikit-lego 0.7.0. Pass the settings of the decay function in decay_kwargs.",
+                );
                 return;
             }
             let value = argument_text(checker, &kw.value);
@@ -241,7 +249,7 @@ fn keyword(checker: &mut Checker<'_>, call: &ExprCall) {
             );
             let fix = (!checker.indexer().comment_ranges().intersects(kw.range()))
                 .then(|| Fix::unsafe_edit(Edit::range_replacement(replacement, kw.range())));
-            checker.report_full(&RULE, RULE.severity, kw.range(), message, fix);
+            checker.report_full(RULE.since("0.7"), RULE.severity, kw.range(), message, fix);
         }
         _ => {}
     }

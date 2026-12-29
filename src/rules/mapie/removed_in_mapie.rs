@@ -131,7 +131,11 @@ fn imports(checker: &mut Checker<'_>, import: &StmtImportFrom) {
             _ => continue,
         };
         checker.report(
-            &RULE,
+            RULE.since(if name == "PrecisionRecallController" {
+                "1.3"
+            } else {
+                "1.0"
+            }),
             import.range(),
             format!("{name} has been removed from MAPIE. {advice}"),
         );
@@ -148,13 +152,12 @@ fn imports(checker: &mut Checker<'_>, import: &StmtImportFrom) {
         } else {
             &[1, 20]
         };
-        let fix = checker.version_gated_edit(
-            "numpy",
-            min_numpy,
-            Edit::range_replacement("numpy.typing".into(), module.range()),
-        );
+        let fix = Fix::safe_edit(Edit::range_replacement(
+            "numpy.typing".into(),
+            module.range(),
+        ));
         checker.report_with_fix(
-            &RULE,
+            RULE.since("1.0").replacement_in("numpy", min_numpy),
             module.range(),
             "Import ArrayLike and NDArray from numpy.typing.",
             fix,
@@ -305,7 +308,7 @@ fn calls<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             }
             "partial_fit" if time_series(checker, receiver) => {
                 checker.report_with_fix(
-                    &RULE,
+                    RULE.since("1.2"),
                     method.range(),
                     "TimeSeriesRegressor.update replaces partial_fit in MAPIE 1.2.",
                     Fix::unsafe_edit(Edit::range_replacement(
@@ -462,7 +465,13 @@ fn weights<'a>(
         )))
     };
     checker.report_full(
-        &RULE,
+        RULE.since(
+            if method.attr.as_str() == "fit" && time_series(checker, &method.value) {
+                "1.4.1"
+            } else {
+                "1.0"
+            },
+        ),
         RULE.severity,
         kw.range(),
         "Pass sample_weight inside the fit_params dictionary.",

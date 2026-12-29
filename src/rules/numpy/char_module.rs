@@ -40,11 +40,11 @@ pub fn check(checker: &mut Checker<'_>, attr: &ExprAttribute) {
     };
     let edit = Edit::range_replacement("strings".to_owned(), char_module.attr.range());
     let fix = match min_numpy {
-        Some(floor) if attr.ctx.is_load() => checker.version_gated_edit("numpy", floor, edit),
+        Some(_) if attr.ctx.is_load() => Fix::safe_edit(edit),
         _ => Fix::unsafe_edit(edit),
     };
     checker.report_with_fix(
-        &RULE,
+        RULE.since("2.0").optional_replacement(min_numpy),
         attr.range(),
         format!(
             "numpy.char is legacy. Use numpy.strings.{} on NumPy 2.0 or later.{note}",

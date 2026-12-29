@@ -44,13 +44,13 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         let fix = kw.arg.as_ref().map(|arg| {
             let edit = Edit::range_replacement("nuts".to_string(), arg.range());
             if safe_value {
-                checker.version_gated_edit("pymc", &[6, 4], edit)
+                Fix::safe_edit(edit)
             } else {
                 Fix::unsafe_edit(edit)
             }
         });
         checker.report_full(
-            &RULE,
+            RULE.since("6.0").replacement(&[6, 4]),
             Severity::Warning,
             kw.range(),
             format!(

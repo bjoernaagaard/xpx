@@ -1,0 +1,336 @@
+use std::io::Write as _;
+use std::process::{Command, Output, Stdio};
+
+use serde_json::{Value, json};
+
+fn check(args: &[&str], stdin: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xpx"))
+        .current_dir("tests/fixtures/upgrade")
+        .arg("check")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("launch xpx");
+    if !stdin.is_empty() {
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(stdin.as_bytes())
+            .expect("write fixture");
+    }
+    child.wait_with_output().expect("read check output")
+}
+
+fn report(args: &[&str], source: &str) -> Value {
+    let mut options = vec!["--format", "json", "--exit-zero"];
+    options.extend_from_slice(args);
+    let output = check(&options, source);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    serde_json::from_slice(&output.stdout).expect("valid JSON")
+}
+
+fn lines(bucket: &Value) -> Vec<u64> {
+    bucket
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|d| d["line"].as_u64().expect("line"))
+        .collect()
+}
+
+#[test]
+fn pinned_upgrade_separates_active_advice_and_newly_safe_edits() {
+    let args = [
+        "analysis.py",
+        "--target",
+        "PANDAS=3.0",
+        "--target",
+        "numpy=2.0",
+        "--target",
+        "arch=6.2",
+    ];
+    let result = report(&args, "");
+    assert_eq!(result["errors"], json!([]));
+    let groups = result["targets"].as_array().expect("groups");
+    assert_eq!(groups.len(), 3);
+    let (arch, numpy, pandas) = (&groups[0], &groups[1], &groups[2]);
+    assert_eq!(arch["library"], "arch");
+    assert_eq!(arch["breaking"], json!([]));
+    assert_eq!(lines(&arch["cleanup"]), [16, 17]);
+    assert_eq!(lines(&arch["unlocked_fixes"]), [16]);
+    assert_eq!(arch["cleanup"][1]["fix"]["applicability"], "unsafe");
+    assert_eq!(numpy["library"], "numpy");
+    assert_eq!(lines(&numpy["breaking"]), [12, 13, 14]);
+    assert_eq!(lines(&numpy["unlocked_fixes"]), [12]);
+    assert_eq!(numpy["breaking"][1]["active_at_declared_floor"], true);
+    assert_eq!(numpy["breaking"][2]["replacement_minimum"], "2.3");
+    assert_eq!(pandas["library"], "pandas");
+    assert_eq!(pandas["target_version"], "3.0");
+    assert_eq!(lines(&pandas["breaking"]), [6]);
+    assert_eq!(lines(&pandas["cleanup"]), [7, 8, 9, 10]);
+    assert_eq!(lines(&pandas["unlocked_fixes"]), [7]);
+    let fix = &pandas["unlocked_fixes"][0];
+    assert_eq!(fix["rule"], "pandas/lambda-in-assign");
+    assert_eq!(fix["active_at_declared_floor"], false);
+    assert_eq!(fix["replacement_minimum"], "3.0");
+    assert_eq!(fix["fix"]["applicability"], "safe");
+    assert!(
+        fix["fix"]["edits"][0]["content"]
+            .as_str()
+            .expect("text")
+            .contains("pd.col")
+    );
+    let terminal = check(&args, "");
+    assert_eq!(terminal.status.code(), Some(1));
+    let text = String::from_utf8(terminal.stdout).expect("terminal");
+    assert!(text.starts_with("arch=6.2\n  Will break / deprecated at target (0)"));
+    assert!(text.contains("pandas=3.0\n  Will break / deprecated at target (1)"));
+    assert!(text.contains("Newly redundant / cleanup opportunities (4)"));
+    assert!(text.contains("Newly unlockable safe fixes (1)"));
+    assert!(text.contains("analysis.py:7:"));
+    assert!(!text.contains("apply-pd-series"));
+}
+
+#[test]
+fn ordinary_output_retains_ungated_diagnostics_and_declared_fix_safety() {
+    let plain = report(&["analysis.py"], "");
+    let items = plain.as_array().expect("ordinary array");
+    assert!(items.iter().any(|d| d["rule"] == "pandas/apply-pd-series"));
+    let lambda = items.iter().find(|d| d["line"] == 7).expect("lambda");
+    assert_eq!(lambda["fix"]["applicability"], "unsafe");
+    assert!(lambda.get("since").is_none());
+    let before = check(&["analysis.py", "--target", "pandas=3.0rc1"], "");
+    assert!(before.status.success());
+    assert!(!String::from_utf8_lossy(&before.stdout).contains("lambda-in-assign"));
+}
+
+#[test]
+fn output_is_stable_across_argument_order_and_workers_and_respects_nested_floors() {
+    let first = check(
+        &[
+            "analysis.py",
+            "nested",
+            "--target",
+            "numpy=2",
+            "--target",
+            "pandas=3.0.2",
+            "--format",
+            "json",
+            "-j",
+            "1",
+        ],
+        "",
+    );
+    let second = check(
+        &[
+            "nested",
+            "analysis.py",
+            "--target",
+            "pandas=3.0.2",
+            "--target",
+            "numpy=2",
+            "--format",
+            "json",
+            "-j",
+            "4",
+        ],
+        "",
+    );
+    assert_eq!(first.stdout, second.stdout);
+    let result: Value = serde_json::from_slice(&first.stdout).expect("report");
+    let pandas = &result["targets"][1];
+    assert_eq!(lines(&pandas["cleanup"]), [7, 8, 9, 10, 3]);
+    assert_eq!(lines(&pandas["unlocked_fixes"]), [7, 8, 9]);
+    assert_eq!(pandas["cleanup"][4]["active_at_declared_floor"], true);
+}
+
+#[test]
+fn pymoo_changes_replacement_exactly_at_exclusive_upper_bounds() {
+    let at =
+        |target| report(&["intervals.py", "--target", target], "")["targets"][0]["breaking"].take();
+    let old = at("pymoo=0.5");
+    assert_eq!(lines(&old), [1]);
+    assert_eq!(old[0]["until"], "0.6");
+    assert_eq!(
+        old[0]["fix"]["edits"][0]["content"],
+        "pymoo.algorithms.soo.nonconvex.nelder_mead"
+    );
+    let mid = at("pymoo=0.6");
+    assert_eq!(lines(&mid), [1, 2, 3]);
+    assert_eq!(
+        mid[0]["fix"]["edits"][0]["content"],
+        "pymoo.algorithms.soo.nonconvex.nelder"
+    );
+    assert!(mid[0]["until"].is_null());
+    assert_eq!(mid[1]["until"], "0.6.1.6");
+    assert!(
+        mid[1]["message"]
+            .as_str()
+            .expect("advice")
+            .ends_with("from pymoo.core.problem.")
+    );
+    assert_eq!(mid[2]["fixable"], false);
+    let new = at("pymoo=0.6.1.6");
+    assert_eq!(lines(&new), [1, 2, 3]);
+    assert!(
+        new[1]["message"]
+            .as_str()
+            .expect("advice")
+            .ends_with("from pymoo.parallelization.")
+    );
+    assert_eq!(new[1]["since"], "0.6.1.6");
+    assert!(new[1]["until"].is_null());
+    assert_eq!(at("pymoo=0.6.2")[2]["fixable"], true);
+}
+
+#[test]
+fn fixes_can_unlock_before_or_after_the_warning_and_in_a_different_package() {
+    let source = "from scipy import io\nio.mmread('m.mtx')\nimport pymc as pm\npm.sample(nuts_sampler_kwargs={})\nfrom mapie._typing import NDArray\n";
+    let args = [
+        "-",
+        "--no-config",
+        "--target",
+        "scipy=1.15",
+        "--target",
+        "pymc=6.0",
+        "--target",
+        "numpy=2.0",
+    ];
+    let result = report(&args, source);
+    let groups = &result["targets"];
+    assert_eq!(
+        groups[0]["unlocked_fixes"][0]["rule"],
+        "mapie/removed-in-mapie"
+    );
+    assert_eq!(groups[0]["breaking"], json!([]));
+    assert_eq!(lines(&groups[1]["breaking"]), [4]);
+    assert_eq!(groups[1]["breaking"][0]["replacement_minimum"], "6.4");
+    assert_eq!(groups[1]["unlocked_fixes"], json!([]));
+    assert_eq!(groups[2]["breaking"], json!([]));
+    assert_eq!(lines(&groups[2]["unlocked_fixes"]), [2]);
+    let later = report(
+        &["-", "--target", "pymc=6.4", "--target", "scipy=1.18"],
+        source,
+    );
+    assert_eq!(lines(&later["targets"][0]["unlocked_fixes"]), [4]);
+    assert_eq!(lines(&later["targets"][1]["breaking"]), [2]);
+}
+
+#[test]
+fn filters_and_syntax_errors_still_apply() {
+    let result = report(
+        &[
+            "analysis.py",
+            "--min-severity",
+            "warning",
+            "--target",
+            "pandas=3.0",
+        ],
+        "",
+    );
+    assert_eq!(result["targets"][0]["cleanup"], json!([]));
+    let ignored = check(
+        &[
+            "analysis.py",
+            "--ignore",
+            "pandas",
+            "--target",
+            "pandas=3.0",
+        ],
+        "",
+    );
+    assert!(ignored.status.success());
+    let output = check(
+        &["-", "--target", "pandas=3", "--format", "json"],
+        "def bad(:",
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let invalid: Value = serde_json::from_slice(&output.stdout).expect("report");
+    assert_eq!(invalid["errors"][0]["kind"], "syntax-error");
+}
+
+#[test]
+fn rejects_bad_targets_and_conflicting_modes() {
+    for invalid in [
+        "pandas",
+        "=3",
+        "bad name=3",
+        "pandas=",
+        "pandas=invalid",
+        "pandas==3",
+        "pandas=>=3",
+        "numpy=2.*",
+    ] {
+        let output = check(&["-", "--target", invalid], "");
+        assert_eq!(output.status.code(), Some(2), "{invalid}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--target"));
+    }
+    for flags in [
+        &["--target", "SCIKIT_learn=1.7"][..],
+        &["--fix"],
+        &["--diff"],
+        &["--statistics"],
+        &["--format", "github"],
+        &["--format", "sarif"],
+        &["--since", "HEAD"],
+        &["--baseline", "unused.json"],
+    ] {
+        let mut args = vec!["analysis.py", "--target", "sklearn=1.6"];
+        args.extend_from_slice(flags);
+        let output = check(&args, "");
+        assert_eq!(output.status.code(), Some(2), "{flags:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--target"));
+    }
+}
+
+#[test]
+fn targets_do_not_activate_later_variants_of_the_same_rule() {
+    let source =
+        "import numpy as np\nnp.trapz(x)\nnp.in1d(x,y)\nnp.maximum(a,b,out)\nnp.typename(t)\n";
+    for (target, expected) in [
+        ("numpy=2.0", &[2][..]),
+        ("numpy=2.4", &[2, 3, 4][..]),
+        ("numpy=2.5", &[2, 3, 4, 5][..]),
+    ] {
+        let result = report(&["-", "--target", target], source);
+        assert_eq!(lines(&result["targets"][0]["breaking"]), expected);
+    }
+}
+
+#[test]
+fn notebook_does_not_unlock_an_import_edit_in_another_cell() {
+    let code = |source: &str| {
+        json!({
+            "cell_type": "code", "execution_count": 1, "metadata": {}, "outputs": [], "source": source
+        })
+    };
+    let notebook = json!({
+        "nbformat": 4, "nbformat_minor": 5, "metadata": {},
+        "cells": [
+            code("from pandas import DataFrame\ndf = DataFrame()"),
+            code("df.assign(b=lambda d: d[\"a\"] * 2)")
+        ],
+    });
+    let result = report(
+        &[
+            "-",
+            "--stdin-filename",
+            "demo.ipynb",
+            "--target",
+            "pandas=3",
+        ],
+        &notebook.to_string(),
+    );
+    let pandas = &result["targets"][0];
+    assert_eq!(pandas["cleanup"][0]["cell"], 2);
+    assert_eq!(pandas["cleanup"][0]["fixable"], false);
+    assert_eq!(pandas["unlocked_fixes"], json!([]));
+}

@@ -39,12 +39,12 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             || checker.all_assignments_match(&attr.value, |expr| is_strict_encoder(checker, expr));
         let edit = Edit::range_replacement("get_feature_names_out".into(), attr.attr.range());
         let fix = if strict_encoder {
-            checker.version_gated_edit("category-encoders", &[2, 6], edit)
+            Fix::safe_edit(edit)
         } else {
             Fix::unsafe_edit(edit)
         };
         checker.report_with_fix(
-            &RULE,
+            RULE.since("2.6").replacement(&[2, 6]),
             call.range(),
             "get_feature_names() is deprecated. Use get_feature_names_out() on category_encoders 2.6 or later.",
             fix,
@@ -58,13 +58,13 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         let fix = remove_keyword_argument(&call.arguments, kw, checker.tokens(), checker.source())
             .map(|edit| {
                 if pure {
-                    checker.version_gated_edit("category-encoders", &[2, 6, 4], edit)
+                    Fix::safe_edit(edit)
                 } else {
                     Fix::unsafe_edit(edit)
                 }
             });
         checker.report_full(
-            &RULE,
+            RULE.since("2.6.4").replacement(&[2, 6, 4]),
             RULE.severity,
             call.range(),
             "HashingEncoder ignores max_sample since category_encoders 2.6.4. Drop this argument.",

@@ -13,6 +13,7 @@ mod semantic_driver;
 pub mod suppression;
 #[cfg(feature = "typed")]
 pub mod types;
+pub mod upgrade;
 pub mod versions;
 
 use std::borrow::Cow;
@@ -1542,6 +1543,7 @@ mod tests {
             Edit::range_replacement(replacement.to_string(), range)
         };
         Diagnostic {
+            impact: None,
             evidence: Vec::new(),
             rule,
             severity: rule.severity,

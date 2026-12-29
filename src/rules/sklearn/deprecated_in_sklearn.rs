@@ -28,14 +28,14 @@ pub fn check_import(checker: &mut Checker<'_>, import: &StmtImportFrom) {
             .iter()
             .any(|a| a.name.as_str() == "stable_cumsum")
     {
-        checker.report(&RULE, import.range(), CUMSUM);
+        checker.report(RULE.since("1.8"), import.range(), CUMSUM);
     }
 }
 
 pub fn check_attribute(checker: &mut Checker<'_>, a: &ExprAttribute) {
     if a.ctx == ExprContext::Load && matches!(a.attr.as_str(), "probA_" | "probB_") {
         checker.report(
-            &RULE,
+            RULE.since("1.9"),
             a.range(),
             "SVM probability attributes are deprecated since 1.9 and removed in 1.11. Read the calibrators of CalibratedClassifierCV instead.",
         );
@@ -74,14 +74,13 @@ pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
                     .comment_ranges()
                     .intersects(kw.value.range()))
                 .then(|| {
-                    checker.version_gated_edit(
-                        "scikit-learn",
-                        &[1, 9],
-                        Edit::range_replacement("\"squared_error\"".into(), kw.value.range()),
-                    )
+                    Fix::safe_edit(Edit::range_replacement(
+                        "\"squared_error\"".into(),
+                        kw.value.range(),
+                    ))
                 });
                 checker.report_full(
-                    &RULE,
+                    RULE.since("1.9").replacement(&[1, 9]),
                     RULE.severity,
                     kw.value.range(),
                     "friedman_mse is deprecated since 1.9 and removed in 1.11. Use squared_error.",
@@ -98,13 +97,13 @@ pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
                 let pure = !has_unpacking(call) && is_scalar_literal(&kw.value);
                 let fix = remove(checker, call, kw).map(|edit| {
                     if pure {
-                        checker.version_gated_edit("scikit-learn", &[1, 9], edit)
+                        Fix::safe_edit(edit)
                     } else {
                         Fix::unsafe_edit(edit)
                     }
                 });
                 checker.report_full(
-                    &RULE,
+                    RULE.since("1.9").replacement(&[1, 9]),
                     RULE.severity,
                     call.range(),
                     "GradientBoosting ignores criterion since 1.9 and removes it in 1.11. Drop it.",
@@ -121,7 +120,11 @@ pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
             if args.find_keyword("shuffle").is_some()
                 || args.find_keyword("random_state").is_some() =>
         {
-            checker.report(&RULE,call.range(),"TargetEncoder removes shuffle and random_state in 1.11. Since 1.9, pass a splitter such as KFold(5, shuffle=True, random_state=0) as cv.");
+            checker.report(
+                RULE.since("1.9"),
+                call.range(),
+                "TargetEncoder removes shuffle and random_state in 1.11. Since 1.9, pass a splitter such as KFold(5, shuffle=True, random_state=0) as cv.",
+            );
         }
         ["sklearn", "manifold", "MDS"] => mds(checker, call),
         ["sklearn", "cluster", "HDBSCAN"]
@@ -139,11 +142,15 @@ pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
             if let Some(kw) = args.find_keyword("power_t")
                 && matches!(&kw.value,Expr::UnaryOp(u) if u.op==UnaryOp::USub)
             {
-                checker.report(&RULE,kw.range(),"Negative power_t is deprecated since 1.8 and raises in 1.10. Use a nonnegative value.");
+                checker.report(
+                    RULE.since("1.8"),
+                    kw.range(),
+                    "Negative power_t is deprecated since 1.8 and raises in 1.10. Use a nonnegative value.",
+                );
             }
         }
         ["sklearn", "utils", "extmath", "stable_cumsum"] if call.func.is_attribute_expr() => {
-            checker.report(&RULE, call.range(), CUMSUM);
+            checker.report(RULE.since("1.8"), call.range(), CUMSUM);
         }
         _ => {}
     }
@@ -176,7 +183,7 @@ fn svm(checker: &mut Checker<'_>, call: &ExprCall) {
         }
     };
     checker.report_full(
-        &RULE,
+        RULE.since("1.9"),
         RULE.severity,
         call.range(),
         format!("SVM probability is deprecated since 1.9 and removed in 1.11. {message}"),
@@ -222,7 +229,7 @@ fn logistic(checker: &mut Checker<'_>, call: &ExprCall) {
         && !has_unpacking(call)
     {
         checker.report_with_fix(
-            &RULE,
+            RULE.since("1.8"),
             kw.range(),
             "l1_ratio=None is deprecated since 1.8 and raises in 1.10. Write l1_ratio=0.",
             Fix::unsafe_edit(Edit::range_replacement("0".into(), kw.value.range())),
@@ -234,13 +241,13 @@ fn logistic(checker: &mut Checker<'_>, call: &ExprCall) {
         let pure = !has_unpacking(call) && is_scalar_literal(&kw.value);
         let fix = remove(checker, call, kw).map(|edit| {
             if pure {
-                checker.version_gated_edit("scikit-learn", &[1, 8], edit)
+                Fix::safe_edit(edit)
             } else {
                 Fix::unsafe_edit(edit)
             }
         });
         checker.report_full(
-            &RULE,
+            RULE.since("1.8").replacement(&[1, 8]),
             RULE.severity,
             call.range(),
             "LogisticRegression ignores n_jobs since 1.8 and removes it in 1.10. Drop it.",
@@ -271,8 +278,7 @@ fn penalty(checker: &mut Checker<'_>, call: &ExprCall, kw: &Keyword, ratio: Opti
         ))),
         Some("elasticnet") if !has_unpacking(call) && fraction => {
             range = call.range();
-            remove(checker, call, kw)
-                .map(|edit| checker.version_gated_edit("scikit-learn", &[1, 8], edit))
+            remove(checker, call, kw).map(Fix::safe_edit)
         }
         None if kw.value.is_none_literal_expr()
             && direct
@@ -282,7 +288,13 @@ fn penalty(checker: &mut Checker<'_>, call: &ExprCall, kw: &Keyword, ratio: Opti
         }
         _ => None,
     };
-    checker.report_full(&RULE,RULE.severity,range,"LogisticRegression removes penalty in 1.10. Since 1.8, set l1_ratio to 0 for L2, 1 for L1 or a fraction for elasticnet. Use C=np.inf for no penalty.",fix);
+    checker.report_full(
+        RULE.since("1.8").replacement(&[1, 8]),
+        RULE.severity,
+        range,
+        "LogisticRegression removes penalty in 1.10. Since 1.8, set l1_ratio to 0 for L2, 1 for L1 or a fraction for elasticnet. Use C=np.inf for no penalty.",
+        fix,
+    );
 }
 
 fn logistic_cv(checker: &mut Checker<'_>, call: &ExprCall) {
@@ -300,7 +312,13 @@ fn logistic_cv(checker: &mut Checker<'_>, call: &ExprCall) {
         } else {
             None
         };
-        checker.report_full(&RULE,RULE.severity,kw.range(),"LogisticRegressionCV removes penalty in 1.10. Since 1.8 use l1_ratios=(0,) for L2 or (1,) for L1.",fix);
+        checker.report_full(
+            RULE.since("1.8"),
+            RULE.severity,
+            kw.range(),
+            "LogisticRegressionCV removes penalty in 1.10. Since 1.8 use l1_ratios=(0,) for L2 or (1,) for L1.",
+            fix,
+        );
     }
     if has_unpacking(call) || keys.iter().all(|k| args.find_keyword(k).is_some()) {
         return;
@@ -315,7 +333,13 @@ fn logistic_cv(checker: &mut Checker<'_>, call: &ExprCall) {
     } else {
         None
     };
-    checker.report_full(&RULE,RULE.severity,call.range(),"From 1.9, set l1_ratios, scoring and use_legacy_attributes explicitly. Their defaults change in 1.10 and 1.11.",fix);
+    checker.report_full(
+        RULE.since("1.9"),
+        RULE.severity,
+        call.range(),
+        "From 1.9, set l1_ratios, scoring and use_legacy_attributes explicitly. Their defaults change in 1.10 and 1.11.",
+        fix,
+    );
 }
 
 fn passive(checker: &mut Checker<'_>, call: &ExprCall, kind: &str) {
@@ -327,7 +351,7 @@ fn passive(checker: &mut Checker<'_>, call: &ExprCall, kind: &str) {
     let params = format!(r#"loss="{loss}", penalty=None, learning_rate="pa1", eta0=1.0"#);
     let fix = passive_fix(checker, call, new, &params);
     checker.report_full(
-        &RULE,
+        RULE.since("1.8"),
         RULE.severity,
         call.range(),
         format!("{kind} is deprecated since 1.8 and removed in 1.10. Use {new}({params})."),
@@ -369,10 +393,10 @@ fn mds(checker: &mut Checker<'_>, call: &ExprCall) {
         let fix = if has_unpacking(call) {
             Fix::unsafe_edit(edit)
         } else {
-            checker.version_gated_edit("scikit-learn", &[1, 8], edit)
+            Fix::safe_edit(edit)
         };
         checker.report_with_fix(
-            &RULE,
+            RULE.since("1.8").replacement(&[1, 8]),
             name.range(),
             "MDS renamed dissimilarity to metric in 1.8 and removes the old name in 1.10.",
             fix,
@@ -387,10 +411,10 @@ fn mds(checker: &mut Checker<'_>, call: &ExprCall) {
         let fix = if has_unpacking(call) {
             Fix::unsafe_edit(edit)
         } else {
-            checker.version_gated_edit("scikit-learn", &[1, 8], edit)
+            Fix::safe_edit(edit)
         };
         checker.report_with_fix(
-            &RULE,
+            RULE.since("1.8").replacement(&[1, 8]),
             name.range(),
             "MDS renamed the boolean metric to metric_mds in 1.8 and removes the old form in 1.10.",
             fix,
@@ -401,7 +425,13 @@ fn mds(checker: &mut Checker<'_>, call: &ExprCall) {
         // 1.10, so inserting `init="random"` changes behavior on 1.10+ unless `<1.10` is also
         // guaranteed; keep this insertion conservatively `Unsafe`.
         let fix = append_keyword(checker, args, "init=\"random\"").map(Fix::unsafe_edit);
-        checker.report_full(&RULE,RULE.severity,call.range(),"MDS changes its default initialization in 1.10. On 1.8 and later specify init=\"random\" to retain current behavior.",fix);
+        checker.report_full(
+            RULE.since("1.8"),
+            RULE.severity,
+            call.range(),
+            "MDS changes its default initialization in 1.10. On 1.8 and later specify init=\"random\" to retain current behavior.",
+            fix,
+        );
     }
 }
 
@@ -414,13 +444,9 @@ fn alphas(checker: &mut Checker<'_>, call: &ExprCall) {
             && !has_unpacking(call)
         {
             // Unlike `LassoCV` (1.7), `lasso_path`/`enet_path` only accept integer `alphas=` in 1.9+.
-            let fix = checker.version_gated_edit(
-                "scikit-learn",
-                &[1, 9],
-                Edit::range_replacement("100".into(), kw.value.range()),
-            );
+            let fix = Fix::safe_edit(Edit::range_replacement("100".into(), kw.value.range()));
             checker.report_with_fix(
-                &RULE,
+                RULE.since("1.9").replacement(&[1, 9]),
                 kw.range(),
                 "alphas=None is deprecated since 1.9 and removed in 1.11. Use alphas=100.",
                 fix,
@@ -436,7 +462,7 @@ fn alphas(checker: &mut Checker<'_>, call: &ExprCall) {
             let fix = if has_unpacking(call) {
                 Fix::unsafe_edit(rename)
             } else {
-                checker.version_gated_edit("scikit-learn", &[1, 9], rename)
+                Fix::safe_edit(rename)
             };
             (
                 "Use alphas for the count on scikit-learn 1.9 and later.",
@@ -449,9 +475,7 @@ fn alphas(checker: &mut Checker<'_>, call: &ExprCall) {
                 None
             } else {
                 range = call.range();
-                remove(checker, call, kw).map(|drop| {
-                    checker.version_gated_edits("scikit-learn", &[1, 9], rename, [drop])
-                })
+                remove(checker, call, kw).map(|drop| Fix::safe_edits(rename, [drop]))
             };
             ("Drop alphas=None and rename n_alphas to alphas.", fix)
         }
@@ -464,7 +488,7 @@ fn alphas(checker: &mut Checker<'_>, call: &ExprCall) {
         }
     };
     checker.report_full(
-        &RULE,
+        RULE.since("1.9").replacement(&[1, 9]),
         RULE.severity,
         range,
         format!("n_alphas is deprecated since 1.9 and removed in 1.11. {advice}"),

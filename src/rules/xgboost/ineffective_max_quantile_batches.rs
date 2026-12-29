@@ -3,6 +3,7 @@ use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::pandas::{is_integer_literal, lists_every_argument};
+use ruff_diagnostics::Fix;
 use ruff_python_ast::{ExprCall, Keyword};
 use ruff_text_size::Ranged;
 
@@ -33,10 +34,15 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, limit: &Keyword) {
             .next()
             .is_some_and(|first| first.start() < limit.start())
     {
-        remove_keyword_argument(args, limit, checker.tokens(), checker.source())
-            .map(|edit| checker.version_gated_edit("xgboost", &[3, 3], edit))
+        remove_keyword_argument(args, limit, checker.tokens(), checker.source()).map(Fix::safe_edit)
     } else {
         None
     };
-    checker.report_full(&RULE, RULE.severity, limit.range(), RULE.summary, fix);
+    checker.report_full(
+        RULE.since("3.3.0").replacement(&[3, 3]),
+        RULE.severity,
+        limit.range(),
+        RULE.summary,
+        fix,
+    );
 }

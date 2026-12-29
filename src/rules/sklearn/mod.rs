@@ -798,9 +798,7 @@ fn no_penalty(checker: &Checker<'_>, kw: &Keyword) -> Option<Fix> {
         },
         kw.start(),
     )?;
-    Some(checker.version_gated_edits(
-        "scikit-learn",
-        &[1, 8],
+    Some(Fix::safe_edits(
         Edit::range_replacement("C=np.inf".into(), kw.range()),
         import,
     ))
@@ -822,14 +820,7 @@ fn is_pure_reorder_value(expr: &Expr) -> bool {
     }
 }
 
-fn rename(
-    checker: &Checker<'_>,
-    call: &ExprCall,
-    kw: &Keyword,
-    name: &str,
-    min_sklearn: &[u64],
-    max_positional: Option<usize>,
-) -> Option<Fix> {
+fn rename(call: &ExprCall, kw: &Keyword, name: &str, max_positional: Option<usize>) -> Option<Fix> {
     if call.arguments.find_keyword(name).is_some() {
         return None;
     }
@@ -840,7 +831,7 @@ fn rename(
     Some(if has_unpacking(call) || positional_collision {
         Fix::unsafe_edit(edit)
     } else {
-        checker.version_gated_edit("scikit-learn", min_sklearn, edit)
+        Fix::safe_edit(edit)
     })
 }
 
@@ -872,7 +863,7 @@ fn curve_kwargs(
     checker: &Checker<'_>,
     call: &ExprCall,
     plot_arg: fn(&Keyword) -> bool,
-    min_sklearn: Option<&[u64]>,
+    supported: bool,
 ) -> Option<Fix> {
     let args = &call.arguments;
     if has_unpacking(call)
@@ -908,10 +899,9 @@ fn curve_kwargs(
     }
     write!(kept, "curve_kwargs={{{moved}}}").ok()?;
     let edit = Edit::range_replacement(kept, TextRange::new(first.start(), last.end()));
-    Some(match min_sklearn {
-        Some(floor) if !(reordered && tail_has_effect) => {
-            checker.version_gated_edit("scikit-learn", floor, edit)
-        }
-        _ => Fix::unsafe_edit(edit),
+    Some(if supported && !(reordered && tail_has_effect) {
+        Fix::safe_edit(edit)
+    } else {
+        Fix::unsafe_edit(edit)
     })
 }

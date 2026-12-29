@@ -34,11 +34,13 @@ pub fn check<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
         "{obj}.{name} moved out of the pymc root namespace in PyMC 6 and will be removed in 2027. Use {obj}.{submodule}.{name} instead."
     );
     let edit = Edit::range_replacement(format!("{submodule}.{name}"), attr.attr.range());
-    let fix = match min_pymc {
-        None => Fix::safe_edit(edit),
-        Some(floor) => checker.version_gated_edit("pymc", floor, edit),
-    };
-    checker.report_with_fix(&RULE, attr.range(), message, fix);
+    let fix = Fix::safe_edit(edit);
+    checker.report_with_fix(
+        RULE.since("6.0").optional_replacement(min_pymc),
+        attr.range(),
+        message,
+        fix,
+    );
 }
 
 fn relocated_submodule(name: &str) -> Option<(&'static str, Option<&'static [u64]>)> {

@@ -154,7 +154,7 @@ fn renamed<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         _ => return,
     };
     checker.report_with_fix(
-        &RULE,
+        RULE.since(version),
         range,
         format!("category_encoders {version} removed utils.{old}. Use utils.{new}."),
         Fix::unsafe_edit(Edit::range_replacement(replacement, range)),
@@ -209,8 +209,13 @@ fn removed_method(checker: &mut Checker<'_>, call: &ExprCall, method: &ExprAttri
                 receiver.range(),
             ))
         });
-    checker.report_full(&RULE,RULE.severity,call.range(),
-        format!("Output feature names are a NumPy array since category_encoders {version}. Convert to a list before calling {name}()."),fix);
+    checker.report_full(
+        RULE.since(version),
+        RULE.severity,
+        call.range(),
+        format!("Output feature names are a NumPy array since category_encoders {version}. Convert to a list before calling {name}()."),
+        fix,
+    );
 }
 
 fn intercept(expr: &Expr) -> bool {
@@ -250,6 +255,10 @@ fn check_intercept(checker: &mut Checker<'_>, frame: &Expr, range: TextRange) {
         _ => false,
     });
     if !own_column {
-        checker.report(&RULE,range,"Contrast encoders stopped adding the intercept column in category_encoders 2.7. Remove this drop to avoid KeyError.");
+        checker.report(
+            RULE.since("2.7"),
+            range,
+            "Contrast encoders stopped adding the intercept column in category_encoders 2.7. Remove this drop to avoid KeyError.",
+        );
     }
 }

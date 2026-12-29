@@ -84,12 +84,18 @@ fn check_value<'a>(checker: &mut Checker<'a>, value: &'a Expr, proven_receiver: 
         .map(|(_, import)| {
             let edit = Edit::range_replacement(text, lambda.range());
             match min_pandas {
-                Some(floor) => checker.version_gated_edits("pandas", floor, edit, import.edit),
+                Some(_) => Fix::safe_edits(edit, import.edit),
                 None => Fix::unsafe_edits(edit, import.edit),
             }
             .isolate(import.isolation)
         });
-    checker.report_full(&RULE, RULE.severity, lambda.range(), message, fix);
+    checker.report_full(
+        RULE.since("3.0").optional_replacement(min_pandas),
+        RULE.severity,
+        lambda.range(),
+        message,
+        fix,
+    );
 }
 
 /// Returns `true` when the current expression is inside a `try` or `with` statement, where

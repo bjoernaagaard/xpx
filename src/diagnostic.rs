@@ -36,6 +36,7 @@ pub struct Diagnostic {
     pub location: LineColumn,
     pub message: String,
     pub fix: Option<Fix>,
+    pub(crate) impact: Option<Box<crate::upgrade::Impact>>,
     pub evidence: Vec<Evidence>,
 }
 
@@ -100,6 +101,7 @@ impl Diagnostic {
             location,
             message: message.into(),
             fix: None,
+            impact: None,
             evidence: Vec::new(),
         }
     }
@@ -338,7 +340,7 @@ struct JsonEvidence<'a> {
 }
 
 #[derive(Debug, Serialize)]
-struct JsonItem<'a> {
+pub(crate) struct JsonItem<'a> {
     kind: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     rule: Option<&'a str>,
@@ -1719,12 +1721,7 @@ fn build_json_fix<'a>(
     }
 }
 
-fn format_json(summary: &CheckSummary) -> String {
-    #[derive(Serialize)]
-    struct Report<'a> {
-        summary: &'a Comparison,
-        diagnostics: Vec<JsonItem<'a>>,
-    }
+pub(crate) fn json_items(summary: &CheckSummary) -> (Vec<JsonItem<'_>>, usize) {
     let CheckSummary {
         diagnostics,
         syntax_errors,
@@ -1802,6 +1799,7 @@ fn format_json(summary: &CheckSummary) -> String {
         });
     }
 
+    let first_diagnostic = items.len();
     for d in diagnostics {
         let shown = report_location(notebooks, &d.path, d.location);
         let base = notebooks
@@ -1835,6 +1833,16 @@ fn format_json(summary: &CheckSummary) -> String {
         });
     }
 
+    (items, first_diagnostic)
+}
+
+fn format_json(summary: &CheckSummary) -> String {
+    #[derive(Serialize)]
+    struct Report<'a> {
+        summary: &'a Comparison,
+        diagnostics: Vec<JsonItem<'a>>,
+    }
+    let (items, _) = json_items(summary);
     let mut json = match &summary.comparison {
         Some(summary) => serde_json::to_string_pretty(&Report {
             summary,
@@ -2534,6 +2542,7 @@ mod tests {
 
     fn make_diag(fix: Fix) -> Diagnostic {
         Diagnostic {
+            impact: None,
             evidence: Vec::new(),
             rule: &RULE,
             severity: RULE.severity,
@@ -2970,6 +2979,7 @@ mod tests {
         });
         // Single-line Unicode span (`x = "café" + ` is 13 Unicode chars, so `foo(a)` is cols 14..20).
         summary.diagnostics.push(Diagnostic {
+            impact: None,
             evidence: Vec::new(),
             rule: &PYMC_RULE,
             severity: Severity::Error,
@@ -2984,6 +2994,7 @@ mod tests {
         });
         // Multi-line span (lines 2..5) must omit `col` and `endColumn` per GitHub Actions spec.
         summary.diagnostics.push(Diagnostic {
+            impact: None,
             evidence: Vec::new(),
             rule: &PANDAS_RULE,
             severity: Severity::Warning,
@@ -2999,6 +3010,7 @@ mod tests {
         // Relative path without captured source resolves `file=` to absolute path while keeping
         // the short path in the message body and mapping Info to `notice`.
         summary.diagnostics.push(Diagnostic {
+            impact: None,
             evidence: Vec::new(),
             rule: &PYTHON_RULE,
             severity: Severity::Info,
@@ -3054,6 +3066,7 @@ mod tests {
         assert_eq!(format_statistics(&empty, OutputFormat::Json).trim(), "[]");
 
         let make = |rule: &'static RuleMeta, fixable: bool| Diagnostic {
+            impact: None,
             evidence: Vec::new(),
             rule,
             severity: rule.severity,
@@ -3092,6 +3105,7 @@ mod tests {
         let mut summary = CheckSummary::default();
         let edit = Edit::range_deletion(TextRange::new(TextSize::from(0), TextSize::from(4)));
         summary.diagnostics.push(Diagnostic {
+            impact: None,
             evidence: Vec::new(),
             rule: &RULE,
             severity: RULE.severity,
@@ -3127,6 +3141,7 @@ mod tests {
             TextRange::new(TextSize::from(0), TextSize::from(6)),
         );
         summary.diagnostics.push(Diagnostic {
+            impact: None,
             evidence: Vec::new(),
             rule: &RULE,
             severity: RULE.severity,
@@ -3141,6 +3156,7 @@ mod tests {
         });
         // Multi-edit fix mixing an insertion on line 1 with a whole-line deletion on line 2.
         summary.diagnostics.push(Diagnostic {
+            impact: None,
             evidence: Vec::new(),
             rule: &RULE,
             severity: RULE.severity,

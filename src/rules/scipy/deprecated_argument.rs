@@ -56,7 +56,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, module: &str, member: &
         ("stats", "anderson_ksamp") => {
             if positional >= 2 {
                 checker.report(
-                    &RULE,
+                    RULE.since("1.17"),
                     call.range(),
                     "The second positional argument of anderson_ksamp is deprecated. Pass \
                  variant='midrank' or variant='right' by keyword.",
@@ -99,5 +99,11 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, module: &str, member: &
     } else {
         (message, None)
     };
-    checker.report_full(&RULE, RULE.severity, kw.range(), message, fix);
+    checker.report_full(
+        RULE.bounded((key == "midrank").then_some("1.17"), None),
+        RULE.severity,
+        kw.range(),
+        message,
+        fix,
+    );
 }

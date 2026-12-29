@@ -1,0 +1,3 @@
+[project]
+name = "already-migrated"
+dependencies = ["pandas>=3.0.2"]

@@ -49,7 +49,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         .filter(|_| !has_unpacking(call) && call.arguments.find_keyword("params").is_none())
         .map(|arg| Fix::unsafe_edit(Edit::range_replacement("params".into(), arg.range())));
     checker.report_full(
-        &RULE,
+        RULE.since(version),
         RULE.severity,
         call.range(),
         format!("{name} rejects fit_params on scikit-learn 1.9. Use params on {version} or later."),

@@ -38,9 +38,14 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
         let fix = if has_keyword_unpacking(&call.arguments) {
             Fix::unsafe_edit(edit)
         } else {
-            checker.version_gated_edit("arch", &[6, 2], edit)
+            Fix::safe_edit(edit)
         };
-        checker.report_with_fix(&RULE, kw.range(), MESSAGE, fix);
+        checker.report_with_fix(
+            RULE.since("6.2").replacement(&[6, 2]),
+            kw.range(),
+            MESSAGE,
+            fix,
+        );
     } else {
         checker.report(&RULE, kw.range(), MESSAGE);
     }

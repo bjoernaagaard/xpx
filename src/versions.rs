@@ -83,13 +83,18 @@ impl LibraryVersions {
     /// is known (unknown package, marker-gated only, upper-bound only, URL-only, or unsatisfiable).
     #[must_use]
     pub fn floor_satisfies(&self, dist_or_pack: &str, min_version: &Version) -> Option<bool> {
+        self.floor(dist_or_pack).map(|v| v >= min_version)
+    }
+
+    /// The lower endpoint used for conservative floor comparisons, if known.
+    pub(crate) fn floor(&self, dist_or_pack: &str) -> Option<&Version> {
         let range = self.range_for(dist_or_pack)?;
         if range.is_empty() {
             return None;
         }
         let (lower, _upper) = range.bounding_range()?;
         match lower {
-            Bound::Included(v) | Bound::Excluded(v) => Some(v >= min_version),
+            Bound::Included(v) | Bound::Excluded(v) => Some(v),
             Bound::Unbounded => None,
         }
     }
