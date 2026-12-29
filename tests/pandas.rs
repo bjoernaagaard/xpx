@@ -8752,32 +8752,34 @@ import pandas as pd
 def sum_cost(df):
     return df.assign(total=pd.col(\"cost\").sum())
 
-def mod_cost(df):
-    return df.assign(
-        r1=100 % pd.col(\"cost\"),
-        r2=df[\"price\"] % pd.col(\"cost\"),
-        high=pd.col(\"cost\").gt(0),
-        cmp=pd.col(\"cost\").gt(df[\"a\"]),
-        filled=pd.col(\"cost\").fillna(pd.col(\"a\")),
-        avg=pd.col(\"cost\").mean().round(1),
-        band=pd.col(\"cost\").between(0, 100),
-        lag=pd.col(\"cost\").shift(1),
-    )
-
 def join_cost(df):
     return df.join(pd.DataFrame({\"cost\": [1]}))
 
 def run(df):
     return df.pipe(sum_cost).pipe(join_cost)
-
-def run_mod(df):
-    return df.pipe(mod_cost).pipe(join_cost)
 ";
-    let mod_lines: Vec<usize> = check("step-reads-later-column", col_sum_read)
-        .into_iter()
-        .map(|d| d.location.line.get())
-        .collect();
-    assert_eq!(mod_lines, vec![3, 6]);
+    assert_eq!(check("step-reads-later-column", col_sum_read).len(), 1);
+
+    for read_body in [
+        "return df.assign(r=100 % pd.col(\"cost\"))",
+        "return df.assign(r=df[\"price\"] % pd.col(\"cost\"))",
+        "return df.assign(r=pd.col(\"cost\").gt(0))",
+        "return df.assign(r=pd.col(\"cost\").gt(df[\"a\"]))",
+        "return df.assign(r=pd.col(\"cost\").fillna(pd.col(\"a\")))",
+        "return df.assign(r=pd.col(\"cost\").mean().round(1))",
+        "return df.assign(r=pd.col(\"cost\").between(0, 100))",
+        "return df.assign(r=pd.col(\"cost\").shift(1))",
+        "return df.loc[pd.col(\"cost\").gt(0)]",
+    ] {
+        let src = format!(
+            "import pandas as pd\ndef read(df):\n    {read_body}\ndef join_cost(df):\n    return df.join(pd.DataFrame(index=df.index).assign(cost=1))\ndef run(df):\n    return df.pipe(read).pipe(join_cost)\n"
+        );
+        assert_eq!(
+            check("step-reads-later-column", &src).len(),
+            1,
+            "expected hit for {read_body}"
+        );
+    }
 
     for method in [
         ".head()",

@@ -2363,6 +2363,8 @@ fn is_non_callable_slice_call(
                         | "isfinite"
                         | "isinf"
                 )
+                || (matches!(attr.attr.as_str(), "gt" | "ge" | "lt" | "le" | "eq" | "ne")
+                    && is_pd_col_chain(checker, &attr.value))
         }
         Expr::Name(n) => {
             matches!(n.id.as_str(), "len" | "int" | "str" | "bool" | "slice")
@@ -3145,19 +3147,24 @@ fn is_strict_boolean_mask_ctx(
                     Expr::Attribute(attr) => match attr.attr.as_str() {
                         "isin" | "isna" | "isnull" | "notna" | "notnull" | "between"
                         | "duplicated" => {
-                            is_vector_operand_expr(
-                                checker,
-                                &attr.value,
-                                frame_root,
-                                known_frames,
-                                ctx,
-                            ) || is_direct_frame_expr(
-                                checker,
-                                &attr.value,
-                                frame_root,
-                                known_frames,
-                                ctx,
-                            )
+                            is_pd_col_chain(checker, &attr.value)
+                                || is_vector_operand_expr(
+                                    checker,
+                                    &attr.value,
+                                    frame_root,
+                                    known_frames,
+                                    ctx,
+                                )
+                                || is_direct_frame_expr(
+                                    checker,
+                                    &attr.value,
+                                    frame_root,
+                                    known_frames,
+                                    ctx,
+                                )
+                        }
+                        "gt" | "ge" | "lt" | "le" | "eq" | "ne" => {
+                            is_pd_col_chain(checker, &attr.value)
                         }
                         "contains" | "startswith" | "endswith" | "match" | "fullmatch" => matches!(
                             attr.value.as_ref(),
@@ -4047,7 +4054,8 @@ pub(crate) fn is_safe_builtin_call<'a>(
     }
     match name.id.as_str() {
         "len" | "abs" | "round" | "int" | "float" | "bool" | "str" | "range" | "isinstance"
-        | "issubclass" | "type" | "hasattr" => true,
+        | "issubclass" => true,
+        "type" => arguments.args.len() == 1 && arguments.keywords.is_empty(),
         "min" | "max" => {
             if arguments
                 .find_keyword("key")
