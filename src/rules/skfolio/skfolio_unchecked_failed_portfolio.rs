@@ -16,7 +16,10 @@ use crate::{checker::Checker, rules::arch::own_line_indentation};
 #[cfg(feature = "typed")]
 use ruff_diagnostics::{Edit, Fix};
 #[cfg(feature = "typed")]
-use ruff_python_ast::{Expr, ExprAttribute, Stmt, helpers::any_over_body};
+use ruff_python_ast::{
+    Expr, ExprAttribute, Stmt,
+    helpers::{any_over_body, any_over_expr, any_over_stmt},
+};
 #[cfg(feature = "typed")]
 use ruff_text_size::Ranged;
 
@@ -47,8 +50,11 @@ pub fn check<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
     if boolean(constructor, "raise_on_failure") != Some(false)
         || !skfolio(checker, &constructor.func)
             .is_some_and(|name| super::SKFOLIO_OPTIMIZERS.contains(&name))
-        || checks_failure(checker)
     {
+        return;
+    }
+    let checks = failure_checks(checker);
+    if checks.guarded {
         return;
     }
     let mut report = diagnostic(
@@ -58,32 +64,71 @@ pub fn check<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
         "skfolio can return FailedPortfolio after optimization fails. The measured failed portfolio had 3 NaN weights. Check for failure before using portfolio values.",
         &constructor.func,
     );
-    report.fix = guard(checker, attr);
+    // A single inserted check suppresses diagnostics throughout this scope.
+    // Do not hide a second prediction or read a walrus target before it exists.
+    if checks.predictions == 1 && prediction.end() <= checker.semantic().current_statement().start()
+    {
+        report.fix = guard(checker, attr);
+    }
     checker.emit(report);
 }
 
 #[cfg(feature = "typed")]
-fn checks_failure(checker: &Checker<'_>) -> bool {
-    if let Some(function) = checker.enclosing_function() {
-        return any_over_body(&function.body, |expr| {
-            skfolio(checker, expr) == Some("FailedPortfolio")
-        });
+#[derive(Clone, Copy, Default)]
+pub(super) struct FailureChecks {
+    guarded: bool,
+    predictions: usize,
+}
+
+#[cfg(feature = "typed")]
+fn failure_checks(checker: &mut Checker<'_>) -> FailureChecks {
+    let function = checker.enclosing_function();
+    let scope = function.map(Ranged::range);
+    if let Some(checks) = checker.skfolio.failures.get(&scope) {
+        return *checks;
     }
-    checker
-        .module_body()
-        .iter()
-        .filter_map(Stmt::as_if_stmt)
-        .any(|branch| {
-            branch.test.as_call_expr().is_some_and(|call| {
+    let mut checks = FailureChecks::default();
+    let mut inspect = |expr: &Expr| {
+        if let Expr::Call(call) = expr
+            && call
+                .func
+                .as_attribute_expr()
+                .is_some_and(|method| method.attr.as_str() == "predict")
+        {
+            checks.predictions += 1;
+        }
+        function.is_some()
+            && (expr.is_name_expr() || expr.is_attribute_expr())
+            && skfolio(checker, expr) == Some("FailedPortfolio")
+    };
+    checks.guarded = if let Some(function) = function {
+        any_over_body(&function.body, &mut inspect)
+    } else {
+        checker.module_body().iter().any(|stmt| {
+            if matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+                return false;
+            }
+            any_over_stmt(stmt, &mut inspect);
+            let Stmt::If(branch) = stmt else {
+                return false;
+            };
+            any_over_expr(&branch.test, |expr| {
+                let Expr::Call(call) = expr else {
+                    return false;
+                };
                 checker
                     .semantic()
                     .match_builtin_expr(&call.func, "isinstance")
-                    && call
-                        .arguments
-                        .find_positional(1)
-                        .is_some_and(|base| skfolio(checker, base) == Some("FailedPortfolio"))
+                    && call.arguments.find_positional(1).is_some_and(|base| {
+                        any_over_expr(base, |item| {
+                            skfolio(checker, item) == Some("FailedPortfolio")
+                        })
+                    })
             })
         })
+    };
+    checker.skfolio.failures.insert(scope, checks);
+    checks
 }
 
 #[cfg(feature = "typed")]

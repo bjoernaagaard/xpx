@@ -109,6 +109,7 @@ pub const BUNDLED_STUBS: &[BundledStubFile] = &[
     stub_file!("skfolio", "skfolio-stubs/py.typed"),
     stub_file!("skfolio", "skfolio-stubs/__init__.pyi"),
     stub_file!("skfolio", "skfolio-stubs/optimization/__init__.pyi"),
+    stub_file!("skfolio", "skfolio-stubs/optimization/convex/__init__.pyi"),
     stub_file!("skfolio", "skfolio-stubs/prior/__init__.pyi"),
     stub_file!("skfolio", "skfolio-stubs/moments/__init__.pyi"),
     stub_file!("skfolio", "skfolio-stubs/containers/__init__.pyi"),

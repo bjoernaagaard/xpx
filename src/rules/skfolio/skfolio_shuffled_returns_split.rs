@@ -111,6 +111,10 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, index: usize) {
         &conversion.func,
     );
     report.evidence.push(evidence(checker, &call.func));
-    report.fix = edit.map(Fix::unsafe_edit);
+    if keyword(call, "stratify").is_none_or(Expr::is_none_literal_expr)
+        && args.keywords.iter().all(|kw| kw.arg.is_some())
+    {
+        report.fix = edit.map(Fix::unsafe_edit);
+    }
     checker.emit(report);
 }

@@ -59,6 +59,10 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         }
         "UncertaintySet" if keyword(call, "k").is_some() || keyword(call, "sigma").is_some() => {
             let fix = if has_layout(checker, args.range())
+                || args.iter_source_order().any(ArgOrKeyword::is_variadic)
+                || (args.find_positional(0).is_some() && keyword(call, "k").is_some())
+                || (args.find_positional(1).is_some() && keyword(call, "sigma").is_some())
+                || keyword(call, "norm").is_none()
                 || keyword(call, "radius").is_some()
                 || keyword(call, "geometry").is_some()
             {

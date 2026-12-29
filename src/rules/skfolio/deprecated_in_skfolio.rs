@@ -20,7 +20,7 @@ use crate::{
 #[cfg(feature = "typed")]
 use ruff_diagnostics::{Edit, Fix};
 #[cfg(feature = "typed")]
-use ruff_python_ast::{ArgOrKeyword, Expr, ExprAttribute, ExprCall, StmtImportFrom};
+use ruff_python_ast::{ArgOrKeyword, ExprAttribute, ExprCall, StmtImportFrom};
 #[cfg(feature = "typed")]
 use ruff_text_size::Ranged;
 #[cfg(feature = "typed")]
@@ -43,45 +43,53 @@ pub fn check_import(checker: &mut Checker<'_>, import: &StmtImportFrom) {
     let Some(facts) = checker.facts() else {
         return;
     };
-    let Some(alias) = import
-        .names
-        .iter()
-        .find(|alias| super::skfolio_base_hierarchical_check::hierarchical(alias.name.as_str()))
-    else {
-        return;
-    };
-    if facts.provider().is_shadowed("skfolio")
-        || !matches!(
-            alias.inferred_type(facts.provider().model()),
-            Some(Type::ClassLiteral(_))
-        )
-    {
+    if facts.provider().is_shadowed("skfolio") {
         return;
     }
     let mut report = checker.diagnostic(&RULE, import.range(), "The old hierarchical skfolio export raises FutureWarning. Import the optimizer from skfolio.optimization.hierarchical.");
-    report.evidence.push(Evidence::new(
-        alias.name.range(),
-        Fact::Type(
-            facts
-                .provider()
-                .callable_evidence(alias, Some(format!("Imported from {module}"))),
-        ),
-    ));
+    // The two legacy modules export different subsets. Never move a name
+    // just because a sibling in the same import resolved.
+    let mut can_move = true;
+    for alias in &import.names {
+        if alias.name.as_str() == "BaseHierarchicalOptimization" {
+            continue;
+        }
+        if !super::skfolio_base_hierarchical_check::hierarchical(alias.name.as_str())
+            || (module.as_str() == "skfolio.optimization.cluster.hierarchical"
+                && alias.name.as_str() == "NestedClustersOptimization")
+            || !matches!(
+                alias.inferred_type(facts.provider().model()),
+                Some(Type::ClassLiteral(_))
+            )
+        {
+            can_move = false;
+            continue;
+        }
+        let proof = facts
+            .provider()
+            .callable_evidence(alias, Some(format!("Imported from {module}")));
+        if !matches!(proof.matched_fqns.as_slice(), [class]
+            if class.name == alias.name.as_str()
+                && (class.module == "skfolio.optimization.hierarchical"
+                    || class.module.starts_with("skfolio.optimization.hierarchical.")))
+        {
+            can_move = false;
+            continue;
+        }
+        report
+            .evidence
+            .push(Evidence::new(alias.name.range(), Fact::Type(proof)));
+    }
+    if report.evidence.is_empty() {
+        return;
+    }
     let target = "skfolio.optimization.hierarchical";
-    if import
-        .names
-        .iter()
-        .all(|a| super::skfolio_base_hierarchical_check::hierarchical(a.name.as_str()))
-    {
+    if report.evidence.len() == import.names.len() {
         report.fix = Some(migration(
             checker,
             Edit::range_replacement(target.into(), module.range()),
         ));
-    } else if import.names.iter().all(|a| {
-        a.name.as_str() == "BaseHierarchicalOptimization"
-            || super::skfolio_base_hierarchical_check::hierarchical(a.name.as_str())
-    }) && !super::typed::has_layout(checker, import.range())
-    {
+    } else if can_move && !super::typed::has_layout(checker, import.range()) {
         // The base still lives in the deprecated module. Preserve aliases and
         // suite boundaries, including one-line if statements.
         let (old, new): (Vec<_>, Vec<_>) = import
@@ -140,8 +148,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         _ => 1,
     };
     let report = if let Some(new) = keyword(call, "annualization_factor") {
-        let numeric = |expr: &Expr| matches!(expr, Expr::NumberLiteral(_) | Expr::UnaryOp(_));
-        if !numeric(&old.value) || !numeric(new) {
+        if super::number(&old.value).is_none() || super::number(new).is_none() {
             return;
         }
         let mut report = diagnostic(

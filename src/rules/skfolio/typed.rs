@@ -20,7 +20,6 @@ use crate::edits::{
     ImportTarget, has_continuation_on_range_lines, in_debug_field, resolve_or_import,
 };
 use crate::registry::RuleMeta;
-use crate::types::{TypeEvidence, TypeProvider, TypeUncertainty, unique_reaching_call};
 
 pub(super) const CURRENT: &[u64] = &[1, 14, 4];
 
@@ -29,7 +28,8 @@ pub(crate) struct SkfolioState {
     writes: std::cell::RefCell<
         rustc_hash::FxHashMap<ruff_python_semantic::BindingId, Vec<ruff_text_size::TextSize>>,
     >,
-    pub(super) routing_enabled: std::cell::OnceCell<bool>,
+    pub(super) routing: rustc_hash::FxHashMap<ruff_python_semantic::ScopeId, (TextRange, bool)>,
+    pub(super) failures: rustc_hash::FxHashMap<Option<TextRange>, failed::FailureChecks>,
 }
 
 fn enabled(checker: &Checker<'_>, rule: &'static RuleMeta) -> bool {
@@ -46,6 +46,7 @@ fn enabled(checker: &Checker<'_>, rule: &'static RuleMeta) -> bool {
 
 pub(crate) fn check_typed_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     match stmt {
+        Stmt::Expr(_) if enabled(checker, &routing::RULE) => routing::record_setting(checker, stmt),
         Stmt::ImportFrom(import) if enabled(checker, &deprecated::RULE) => {
             deprecated::check_import(checker, import);
         }
@@ -251,7 +252,10 @@ fn changed(checker: &Checker<'_>, name: &ruff_python_ast::ExprName) -> bool {
     if writes.is_empty() {
         return false;
     }
-    let runs_between = facts.runs_between(binding.range(), name.range());
+    let at = semantic
+        .current_expression()
+        .map_or_else(|| name.range(), Ranged::range);
+    let runs_between = facts.runs_between(binding.range(), at);
     writes
         .iter()
         .copied()
@@ -268,10 +272,15 @@ fn may_change(
         return true;
     };
     // A second name can now write into the original estimator.
-    if !imported
-        && matches!(semantic.statements(node).next(), Some(Stmt::Assign(a)) if a.value.range() == reference.range())
-    {
-        return true;
+    if !imported {
+        let value = match semantic.statements(node).next() {
+            Some(Stmt::Assign(a)) => Some(a.value.as_ref()),
+            Some(Stmt::AnnAssign(a)) => a.value.as_deref(),
+            _ => None,
+        };
+        if value.is_some_and(|rhs| rhs.range() == reference.range()) {
+            return true;
+        }
     }
     // Stop at the call: writes to Portfolio().weights are not writes
     // to the imported class itself.
@@ -290,9 +299,33 @@ fn may_change(
             Expr::Subscript(sub) if sub.ctx.is_load() => {}
             Expr::Subscript(_) => return true,
             Expr::Call(call) => {
-                return semantic.match_builtin_expr(&call.func, "setattr")
-                    || semantic.match_builtin_expr(&call.func, "delattr")
-                    || call.arguments.find_keyword("inplace").is_some();
+                if imported
+                    || !call
+                        .arguments
+                        .iter_source_order()
+                        .any(|arg| arg.value().range() == reference.range())
+                {
+                    return semantic.match_builtin_expr(&call.func, "setattr")
+                        || semantic.match_builtin_expr(&call.func, "delattr")
+                        || call.arguments.find_keyword("inplace").is_some();
+                }
+                // A helper can reconfigure an estimator through an argument.
+                // Keep recognized consumers such as CV and splits as reads.
+                return !matches!(
+                    semantic
+                        .resolve_qualified_name(&call.func)
+                        .as_ref()
+                        .map(ruff_python_ast::name::QualifiedName::segments),
+                    Some(
+                        ["sklearn" | "skfolio", ..]
+                            | ["" | "builtins", "isinstance" | "issubclass"]
+                    )
+                ) && !call.func.as_attribute_expr().is_some_and(|method| {
+                    matches!(
+                        method.attr.as_str(),
+                        "fit" | "partial_fit" | "predict" | "split" | "fit_transform"
+                    )
+                });
             }
             _ => break,
         }
@@ -302,7 +335,12 @@ fn may_change(
 }
 
 pub(super) fn origin<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a ExprCall> {
-    let call = unique_reaching_call(checker.facts()?, expr)?;
+    // A prior captured by a saved optimizer may have changed after construction.
+    let at = checker
+        .semantic()
+        .current_expression()
+        .map_or_else(|| expr.range(), Ranged::range);
+    let call = checker.facts()?.unchanged_call(expr, at, |_| true)?;
     if let Expr::Name(name) = expr
         && (call.end() > name.start() || changed(checker, name))
     {
@@ -372,26 +410,11 @@ pub(super) fn optimizer(checker: &Checker<'_>, model: &Expr) -> Option<Evidence>
     {
         return None;
     }
-    let provider = checker.facts()?.provider();
-    let (classes, uncertainty) = provider.nominal_fqns(model);
-    let [class] = classes.as_slice() else {
-        return None;
-    };
-    if uncertainty != TypeUncertainty::None
-        || provider.is_shadowed("skfolio")
-        || !class.module.starts_with("skfolio.optimization")
-        || !SKFOLIO_OPTIMIZERS.contains(&class.name.as_str())
-    {
-        return None;
-    }
-    Some(Evidence::new(
-        model.range(),
-        Fact::Type(TypeEvidence::matched_with(
-            classes,
-            provider.display_type(model),
-            None,
-        )),
-    ))
+    checker
+        .facts()?
+        .instance_evidence(model, "skfolio", |module, name| {
+            module.starts_with("skfolio.optimization") && SKFOLIO_OPTIMIZERS.contains(&name)
+        })
 }
 
 /// Debug fields and template strings expose the edited text at runtime.

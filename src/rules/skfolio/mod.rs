@@ -63,10 +63,16 @@ pub const RULES: &[&RuleMeta] = &[
     &skfolio_cost_periodicity::RULE,
     &skfolio_fit_on_holdout::RULE,
 ];
-pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[(
-    skfolio_log_returns_in_optimizer::RULE.id,
-    "The sample uses a saved conversion; changing it would affect other consumers.",
-)];
+pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
+    (
+        skfolio_grid_search_vs_online::RULE.id,
+        "The sample uses a batch-only default prior and an estimator fallback, both incompatible with partial_fit.",
+    ),
+    (
+        skfolio_log_returns_in_optimizer::RULE.id,
+        "The sample uses a saved conversion; changing it would affect other consumers.",
+    ),
+];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
 const SKFOLIO_OPTIMIZERS: &[&str] = &[

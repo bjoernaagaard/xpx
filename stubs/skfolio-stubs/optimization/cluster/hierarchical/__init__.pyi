@@ -3,5 +3,4 @@ from skfolio.optimization.cluster import (
     HierarchicalRiskParity as HierarchicalRiskParity,
     SchurComplementary as SchurComplementary,
     HierarchicalEqualRiskContribution as HierarchicalEqualRiskContribution,
-    NestedClustersOptimization as NestedClustersOptimization,
 )

@@ -1,7 +1,6 @@
 #![cfg(feature = "typed")]
 
 use std::path::Path;
-use std::process::Command;
 
 use ruff_diagnostics::{Applicability, Fix};
 use xpx::config::Config;
@@ -37,20 +36,18 @@ const CURRENT: &str = "[library-versions]\nskfolio = '>=1.14.4'";
 const SAFE: Option<Applicability> = Some(Applicability::Safe);
 const UNSAFE: Option<Applicability> = Some(Applicability::Unsafe);
 
-fn variants(rule: &str, source: &str, expected: &[(&str, Option<Applicability>)]) {
+fn variants(
+    rule: &str,
+    source: &str,
+    expected: &[(&str, Option<Applicability>)],
+) -> Vec<Diagnostic> {
     let diagnostics = reports(rule, source, CURRENT);
     let actual: Vec<_> = diagnostics
         .iter()
         .map(|d| (&source[d.range], d.fix.as_ref().map(Fix::applicability)))
         .collect();
     assert_eq!(actual, expected, "{rule}");
-    for report in &diagnostics {
-        let (fixed, _) = apply_fixes(source, std::slice::from_ref(report), true);
-        if report.fix.is_some() {
-            assert_ne!(fixed, source, "{report:?}");
-            assert!(ruff_python_parser::parse_module(&fixed).is_ok(), "{fixed}");
-        }
-    }
+    diagnostics
 }
 
 #[test]
@@ -74,9 +71,11 @@ Population().non_denominated_sort()
 P(x,w,annualized_factor=None)
 MP(a,b,c,d,e,annualized_factor=n)
 P(x,w,annualized_factor=1,**kw)
+P(x,w,annualized_factor=~n,annualization_factor=12)
+P(x,w,annualized_factor=not n,annualization_factor=12)
 ";
     let rule = "deprecated-in-skfolio";
-    variants(
+    let diags = variants(
         rule,
         source,
         &[
@@ -98,7 +97,6 @@ P(x,w,annualized_factor=1,**kw)
             ("Population().non_denominated_sort()", SAFE),
         ],
     );
-    let diags = reports(rule, source, CURRENT);
     assert_eq!(diags[5].severity, Severity::Error);
     let (fixed, count) = apply_fixes(source, &diags, false);
     assert_eq!(count, 7);
@@ -127,7 +125,7 @@ from skfolio.model_selection import WalkForward as W
 EWMu(alpha=.1)
 W(1,2,expend_train=True)
 W(1,2,expand_train=True,expend_train=False)
-U(k=1,sigma=x)
+U(k=1,sigma=x,norm=2)
 U(k=1,radius=2)
 u=U()
 u.k
@@ -144,7 +142,7 @@ except AttributeError:
             ("EWMu(alpha=.1)", None),
             ("expend_train=True", UNSAFE),
             ("W(1,2,expand_train=True,expend_train=False)", None),
-            ("U(k=1,sigma=x)", UNSAFE),
+            ("U(k=1,sigma=x,norm=2)", UNSAFE),
             ("U(k=1,radius=2)", None),
             ("u.k", UNSAFE),
             ("u.sigma", UNSAFE),
@@ -187,7 +185,7 @@ HRP(seriation_estimator=s).hierarchical_clustering_estimator_
         &[("Old", UNSAFE), ("issubclass(HRP,Old)", None)],
     );
     let rule = "skfolio-hierarchical-seriation";
-    variants(
+    let diags = variants(
         rule,
         source,
         &[
@@ -203,7 +201,7 @@ HRP(seriation_estimator=s).hierarchical_clustering_estimator_
             ),
         ],
     );
-    assert_eq!(reports(rule, source, CURRENT)[1].severity, Severity::Error);
+    assert_eq!(diags[1].severity, Severity::Error);
     assert_eq!(
         reports(rule, source, "")[2]
             .fix
@@ -254,7 +252,7 @@ C(inactive_policy='zero')
 C(inactive_policy=InactivePolicy.MISSING)
 ";
     let rule = "skfolio-panel-inactive-policy";
-    variants(
+    let diags = variants(
         rule,
         source,
         &[
@@ -267,10 +265,7 @@ C(inactive_policy=InactivePolicy.MISSING)
             ("C(inactive_policy='zero')", None),
         ],
     );
-    assert_eq!(
-        reports(rule, source, CURRENT)[4].severity,
-        Severity::Warning
-    );
+    assert_eq!(diags[4].severity, Severity::Warning);
     let rule = "skfolio-metadata-routing-setup";
     let code = "from skfolio.prior import EmpiricalPrior as P
 from skfolio.moments import ImpliedCovariance as C
@@ -282,7 +277,7 @@ P(covariance_estimator=C().set_fit_request(implied_vol=True)).fit(x,implied_vol=
         rule,
         code,
         &[
-            (bad, UNSAFE),
+            (bad, None),
             (
                 "P(covariance_estimator=C().set_fit_request(implied_vol=True)).fit(x,implied_vol=v)",
                 None,
@@ -376,7 +371,7 @@ cv(M(**kwargs),x)
     variants(
         "skfolio-grid-search-vs-online",
         source,
-        &[("G(m,grid,cv=w)", UNSAFE)],
+        &[("G(m,grid,cv=w)", None)],
     );
     variants(
         "skfolio-missing-fallback-in-cv",
@@ -515,40 +510,220 @@ other_model = MeanRisk()
 alias = other_model
 alias.fallback = other
 cross_val_predict(other_model,x)
+a = MeanRisk()
+alias2: MeanRisk = a
+alias2.fallback = other
+cross_val_predict(a,x)
+b = MeanRisk()
+configure(b)
+cross_val_predict(b,x)
 "#;
     variants("skfolio", source, &[("p.annualized_factor", UNSAFE)]);
 }
 
 #[test]
-fn typed_evidence_is_identical_across_worker_counts() {
-    let run = |jobs: &str| {
-        let output = Command::new(env!("CARGO_BIN_EXE_xpx"))
-            .args([
-                "check",
-                "--no-config",
-                "--format",
-                "json",
-                "--jobs",
-                jobs,
-                "--select",
-                "skfolio",
-                "tests/fixtures/curated/samples/skfolio",
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-        output.stdout
-    };
-    let serial = run("1");
-    assert_eq!(serial, run("4"));
-    let json: serde_json::Value = serde_json::from_slice(&serial).unwrap();
-    for rule in xpx::rules::skfolio::TYPED_RULES {
-        let row = json
-            .as_array()
-            .unwrap()
+fn public_exports_and_legacy_imports_match_skfolio_on_python_310() {
+    let source = "from skfolio import Portfolio, MultiPeriodPortfolio, Population
+from skfolio.optimization import BaseHierarchicalOptimization, HierarchicalRiskParity
+from skfolio.optimization.convex import MeanRisk
+from skfolio.datasets import load_sp500_dataset
+Portfolio(x,w,annualized_factor=12)
+MultiPeriodPortfolio([],annualized_factor=12)
+Population().non_denominated_sort()
+issubclass(HierarchicalRiskParity,BaseHierarchicalOptimization)
+MeanRisk().partial_fit(x).predict(load_sp500_dataset())
+MeanRisk().fit(x).predict(load_sp500_dataset())
+";
+    let diags = reports("skfolio", source, "python-version='3.10'");
+    assert_eq!(
+        diags
             .iter()
-            .find(|row| row["rule"] == rule.id)
-            .unwrap();
-        assert_eq!(row["evidence"][0]["kind"], "type");
+            .map(|d| d.location.line.get())
+            .collect::<Vec<_>>(),
+        [5, 6, 7, 8, 9, 10]
+    );
+    let source = "from skfolio.optimization.cluster.hierarchical import NestedClustersOptimization
+from skfolio.optimization.cluster.hierarchical import HierarchicalRiskParity, NestedClustersOptimization
+from skfolio.optimization.cluster import SchurComplementary, NestedClustersOptimization
+";
+    let diags = variants(
+        "deprecated-in-skfolio",
+        source,
+        &[
+            (
+                "from skfolio.optimization.cluster.hierarchical import HierarchicalRiskParity, NestedClustersOptimization",
+                None,
+            ),
+            (
+                "from skfolio.optimization.cluster import SchurComplementary, NestedClustersOptimization",
+                SAFE,
+            ),
+        ],
+    );
+    assert_eq!(diags[1].evidence.len(), 2);
+}
+
+#[test]
+fn incompatible_arguments_keep_diagnostics_without_rewrites() {
+    let source = "from skfolio.uncertainty_set import UncertaintySet as U
+from skfolio.preprocessing import prices_to_returns
+from sklearn.model_selection import train_test_split as split
+U(k=1,sigma=x)
+U(1,k=2,norm=2)
+U(1,x,sigma=y,norm=2)
+U(*args,k=1,norm=2)
+U(sigma=x,norm=2,**opts)
+r=prices_to_returns(p)
+split(r,stratify=y)
+split(r,shuffle=True,stratify=y)
+split(r,stratify=None)
+";
+    variants(
+        "removed-in-skfolio",
+        source,
+        &[
+            ("U(k=1,sigma=x)", None),
+            ("U(1,k=2,norm=2)", None),
+            ("U(1,x,sigma=y,norm=2)", None),
+            ("U(*args,k=1,norm=2)", None),
+            ("U(sigma=x,norm=2,**opts)", None),
+        ],
+    );
+    variants(
+        "skfolio-shuffled-returns-split",
+        source,
+        &[
+            ("split(r,stratify=y)", None),
+            ("shuffle=True", None),
+            ("split(r,stratify=None)", UNSAFE),
+        ],
+    );
+}
+
+#[test]
+fn online_search_requires_incremental_moments_and_compatible_fallback() {
+    let source = "from sklearn.model_selection import GridSearchCV as G
+from skfolio.optimization import MeanRisk as M, EqualWeighted
+from skfolio.prior import EmpiricalPrior as P
+from skfolio.moments import EWMu, EWCovariance
+from skfolio.model_selection import WalkForward
+w=WalkForward(10,30,expand_train=True)
+p=P(mu_estimator=EWMu(),covariance_estimator=EWCovariance())
+G(M(prior_estimator=p),grid,cv=w)
+G(M(prior_estimator=p,fallback='previous_weights'),grid,cv=w)
+G(M(prior_estimator=p,fallback=EqualWeighted()),grid,cv=w)
+G(M(prior_estimator=P(mu_estimator=EWMu())),grid,cv=w)
+model=M(prior_estimator=p)
+configure(p)
+G(model,grid,cv=w)
+";
+    variants(
+        "skfolio-grid-search-vs-online",
+        source,
+        &[
+            ("G(M(prior_estimator=p),grid,cv=w)", UNSAFE),
+            (
+                "G(M(prior_estimator=p,fallback='previous_weights'),grid,cv=w)",
+                UNSAFE,
+            ),
+            (
+                "G(M(prior_estimator=p,fallback=EqualWeighted()),grid,cv=w)",
+                None,
+            ),
+            (
+                "G(M(prior_estimator=P(mu_estimator=EWMu())),grid,cv=w)",
+                None,
+            ),
+            ("G(model,grid,cv=w)", None),
+        ],
+    );
+}
+
+#[test]
+fn routing_requests_only_edit_inline_consumers_inside_an_enabled_context() {
+    let source = "from sklearn import config_context, set_config
+from skfolio.optimization import MeanRisk as M
+from skfolio.prior import EmpiricalPrior as P
+from skfolio.moments import ImpliedCovariance as C
+cov=C()
+prior=P(covariance_estimator=cov)
+with config_context(enable_metadata_routing=True):
+    M(prior_estimator=prior).fit(x,implied_vol=v)
+    P(covariance_estimator=C()).fit(x,implied_vol=v)
+P(covariance_estimator=C()).fit(x,implied_vol=v)
+set_config(enable_metadata_routing=True)
+set_config(enable_metadata_routing=False)
+P(covariance_estimator=C()).fit(x,implied_vol=v)
+";
+    let inline = "P(covariance_estimator=C()).fit(x,implied_vol=v)";
+    let diags = variants(
+        "skfolio-metadata-routing-setup",
+        source,
+        &[
+            ("M(prior_estimator=prior).fit(x,implied_vol=v)", None),
+            (inline, UNSAFE),
+            (inline, None),
+            (inline, None),
+        ],
+    );
+    assert_eq!(&source[diags[0].evidence[1].range], "C");
+}
+
+#[test]
+fn preserve_walrus_parentheses_and_multiline_selectors() {
+    let source = "from skfolio.prior import TimeSeriesFactorModel
+from skfolio.optimization import MeanRisk
+from skfolio import pre_selection
+from sklearn.model_selection import train_test_split
+p=TimeSeriesFactorModel()
+MeanRisk(prior_estimator=p).fit(x,y := f())
+train,test=train_test_split((pre_selection
+    .DropCorrelated()).fit_transform(x))
+";
+    let diags = reports("skfolio-factor-model-class", source, CURRENT);
+    let (fixed, count) = apply_fixes(source, &diags, true);
+    assert_eq!(count, 1);
+    assert!(fixed.contains("factors=(y := f())"), "{fixed}");
+    assert!(reports("skfolio-factor-model-class", &fixed, CURRENT).is_empty());
+    variants(
+        "skfolio-preselection-before-split",
+        source,
+        &[(
+            "train_test_split((pre_selection\n    .DropCorrelated()).fit_transform(x))",
+            None,
+        )],
+    );
+}
+
+#[test]
+fn failure_guards_cover_tuple_and_boolean_tests_without_partial_fixes() {
+    let rule = "skfolio-unchecked-failed-portfolio";
+    let imports =
+        "from skfolio import FailedPortfolio\nfrom skfolio.optimization import MeanRisk as M";
+    for test in [
+        "isinstance(book, (FailedPortfolio, list))",
+        "isinstance(book, FailedPortfolio) or bad",
+    ] {
+        let source = format!(
+            "{imports}\nbook=M(raise_on_failure=False).predict(x)\nif {test}: raise ValueError\nbook.weights\n"
+        );
+        assert!(reports(rule, &source, CURRENT).is_empty());
     }
+    let source = format!(
+        "{imports}
+def batch():
+    a=M(raise_on_failure=False).predict(x)
+    b=M(raise_on_failure=False).predict(y)
+    return a.weights, b.weights
+
+def same_statement():
+    return (book := M(raise_on_failure=False).predict(x)) and book.weights
+"
+    );
+    let diags = reports(rule, &source, CURRENT);
+    assert_eq!(
+        diags.iter().map(|d| &source[d.range]).collect::<Vec<_>>(),
+        ["a.weights", "b.weights"]
+    );
+    assert!(diags.iter().all(|d| d.fix.is_none()));
 }

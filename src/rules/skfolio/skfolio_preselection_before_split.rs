@@ -86,6 +86,10 @@ fn after_split(
         return None;
     }
     let mut selector = checker.slice(&*transform.func.as_attribute_expr()?.value);
+    if selector.contains(['\n', '\r']) {
+        // A multiline attribute chain may rely on parentheses outside its AST range.
+        return None;
+    }
     let mut edits = Vec::new();
     let stmt = checker.semantic().current_statement();
     if let Expr::Name(name) = data {

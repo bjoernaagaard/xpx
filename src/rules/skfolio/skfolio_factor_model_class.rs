@@ -81,7 +81,8 @@ pub fn check_fit<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, model: &'a E
         Some(name)
             if super::SKFOLIO_OPTIMIZERS.contains(&name) && !factors.is_none_literal_expr() =>
         {
-            let Some(prior) = keyword(constructor, "prior_estimator").and_then(Expr::as_call_expr)
+            let Some(prior) =
+                keyword(constructor, "prior_estimator").and_then(|value| origin(checker, value))
             else {
                 return;
             };
@@ -103,10 +104,12 @@ pub fn check_fit<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, model: &'a E
     if args.len() == 2 && !has_layout(checker, args.range()) {
         let range = parenthesized_range(factors.into(), args.into(), checker.tokens())
             .unwrap_or(factors.range());
-        report.fix = Some(Fix::unsafe_edit(Edit::insertion(
-            "factors=".into(),
-            range.start(),
-        )));
+        let edit = if factors.is_named_expr() && range == factors.range() {
+            Edit::range_replacement(format!("factors=({})", checker.slice(factors)), range)
+        } else {
+            Edit::insertion("factors=".into(), range.start())
+        };
+        report.fix = Some(Fix::unsafe_edit(edit));
     }
     checker.emit(report);
 }

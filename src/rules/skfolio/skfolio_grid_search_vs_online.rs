@@ -19,7 +19,7 @@ use crate::{
 #[cfg(feature = "typed")]
 use ruff_diagnostics::{Edit, Fix};
 #[cfg(feature = "typed")]
-use ruff_python_ast::ExprCall;
+use ruff_python_ast::{ArgOrKeyword, Expr, ExprCall};
 #[cfg(feature = "typed")]
 use ruff_text_size::Ranged;
 
@@ -37,7 +37,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let Some(model) = call.arguments.find_argument_value("estimator", 0) else {
         return;
     };
-    let func = origin(checker, model).map_or(model, |c| &c.func);
+    let constructor = origin(checker, model);
+    let func = constructor.map_or(model, |c| &c.func);
     if !matches!(
         skfolio(checker, func),
         Some(
@@ -58,8 +59,50 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         func,
     );
     report.evidence.push(evidence(checker, &cv.func));
-    report.fix = online_search(checker, call, cv);
+    if let Some(model) = constructor
+        && let Some(prior) = online_prior(checker, model)
+    {
+        report.evidence.push(evidence(checker, &prior.func));
+        report.fix = online_search(checker, call, cv);
+    }
     checker.emit(report);
+}
+
+#[cfg(feature = "typed")]
+fn online_prior<'a>(checker: &Checker<'a>, model: &'a ExprCall) -> Option<&'a ExprCall> {
+    // Default EmpiricalMu and EmpiricalCovariance do not implement partial_fit.
+    // An optimizer fallback is also invalid for incremental updates.
+    if !model.arguments.args.is_empty()
+        || model.arguments.iter_source_order().any(ArgOrKeyword::is_variadic)
+        || keyword(model, "fallback").is_some_and(|value| {
+            !value.is_none_literal_expr()
+                && !matches!(value, Expr::StringLiteral(s) if s.value.to_str() == "previous_weights")
+        })
+    {
+        return None;
+    }
+    let prior = origin(checker, keyword(model, "prior_estimator")?)?;
+    if skfolio(checker, &prior.func) != Some("EmpiricalPrior")
+        || prior
+            .arguments
+            .iter_source_order()
+            .any(ArgOrKeyword::is_variadic)
+    {
+        return None;
+    }
+    let mu = origin(
+        checker,
+        prior.arguments.find_argument_value("mu_estimator", 0)?,
+    )?;
+    let covariance = origin(
+        checker,
+        prior
+            .arguments
+            .find_argument_value("covariance_estimator", 1)?,
+    )?;
+    (skfolio(checker, &mu.func) == Some("EWMu")
+        && skfolio(checker, &covariance.func) == Some("EWCovariance"))
+    .then_some(prior)
 }
 
 #[cfg(feature = "typed")]
