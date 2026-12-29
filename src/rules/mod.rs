@@ -71,6 +71,27 @@ fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
 }
 
+#[cfg(feature = "typed")]
+fn check_typed_attribute(checker: &mut Checker<'_>, attr: &ExprAttribute) {
+    if checker.is_typed_pack_active(Pack::Plotly) && checker.facts().is_some() {
+        plotly::check_typed_attribute(checker, attr);
+    }
+}
+
+#[cfg(feature = "typed")]
+fn check_typed_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if checker.is_typed_pack_active(Pack::Plotly) && checker.facts().is_some() {
+        plotly::check_typed_stmt(checker, stmt);
+    }
+}
+
+#[cfg(feature = "typed")]
+pub(crate) fn finish_typed_module(checker: &mut Checker<'_>) {
+    if checker.is_typed_pack_active(Pack::Plotly) && checker.facts().is_some() {
+        plotly::finish(checker);
+    }
+}
+
 macro_rules! define_hook_dispatch {
     ($hook:ident, $node_ty:ty, $g1:ident, $g2:ident, $g3:ident, $g4:ident, $g5:ident $(, $typed:ident)?) => {
         pub fn $hook<'a>(checker: &mut Checker<'a>, node: &'a $node_ty) {
@@ -250,7 +271,8 @@ define_hook_dispatch!(
     check_stmt_g2,
     check_stmt_g3,
     check_stmt_g4,
-    check_stmt_g5
+    check_stmt_g5,
+    check_typed_stmt
 );
 define_hook_dispatch!(
     check_expr,
@@ -278,5 +300,6 @@ define_hook_dispatch!(
     check_attribute_g2,
     check_attribute_g3,
     check_attribute_g4,
-    check_attribute_g5
+    check_attribute_g5,
+    check_typed_attribute
 );

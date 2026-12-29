@@ -1,5 +1,6 @@
 mod axis_title_column_name;
 mod box_plot_ink;
+mod default_template;
 mod gauge_indicator;
 mod marker_size_diameter;
 mod mercator_choropleth;
@@ -22,9 +23,37 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 #[cfg(feature = "typed")]
-pub(super) fn check_typed_call<'a>(_checker: &mut Checker<'a>, _call: &'a ExprCall) {}
+pub(crate) use default_template::TemplateState;
 
-pub const TYPED_RULES: &[&RuleMeta] = &[];
+#[cfg(feature = "typed")]
+pub(super) fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&default_template::RULE) {
+        default_template::check(checker, call);
+    }
+}
+
+#[cfg(feature = "typed")]
+pub(super) fn check_typed_attribute(checker: &mut Checker<'_>, attr: &ExprAttribute) {
+    if checker.is_rule_enabled(&default_template::RULE) {
+        default_template::check_attribute(checker, attr);
+    }
+}
+
+#[cfg(feature = "typed")]
+pub(super) fn check_typed_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if checker.is_rule_enabled(&default_template::RULE) {
+        default_template::check_stmt(checker, stmt);
+    }
+}
+
+#[cfg(feature = "typed")]
+pub(super) fn finish(checker: &mut Checker<'_>) {
+    if checker.is_rule_enabled(&default_template::RULE) {
+        default_template::finish(checker);
+    }
+}
+
+pub const TYPED_RULES: &[&RuleMeta] = &[&default_template::RULE];
 
 pub const RULES: &[&RuleMeta] = &[
     &axis_title_column_name::RULE,

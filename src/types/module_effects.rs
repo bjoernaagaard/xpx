@@ -897,7 +897,10 @@ fn is_regex(pattern: &str) -> bool {
 /// Returns the backend that `pd.set_option(...)` or `pd.reset_option(...)` selects, or `None` when
 /// the call names only other options. pandas matches option names case-insensitively, accepts a
 /// unique part of a name, several name/value pairs, and a dict.
-fn option_call_backend(call: &ast::ExprCall, is_reset: bool) -> Option<PandasPlottingBackend> {
+pub(crate) fn option_call_backend(
+    call: &ast::ExprCall,
+    is_reset: bool,
+) -> Option<PandasPlottingBackend> {
     let arguments = &call.arguments;
     let names_backend = |pattern: &ast::Expr| match pattern {
         ast::Expr::StringLiteral(literal) => {

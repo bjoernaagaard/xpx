@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 
 use ruff_diagnostics::{Edit, IsolationLevel, SourceMap};
-use ruff_python_ast::helpers::{is_compound_statement, is_docstring_stmt};
-use ruff_python_ast::token::{Token, TokenKind, Tokens};
-use ruff_python_ast::{Arguments, Expr, Keyword, Stmt, UnaryOp};
+use ruff_python_ast::helpers::{any_over_expr, is_compound_statement, is_docstring_stmt};
+use ruff_python_ast::token::{Token, TokenKind, Tokens, parenthesized_range};
+use ruff_python_ast::{AnyNodeRef, Arguments, Expr, Keyword, Stmt, StmtFor, UnaryOp};
 use ruff_python_importer::Insertion;
 use ruff_python_semantic::{BindingId, BindingKind, Imported, ScopeId, ScopeKind, SemanticModel};
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -12,6 +12,153 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::checker::Checker;
 use crate::diagnostic::IMPORT_ALIAS_ISOLATION_GROUP;
 use crate::rules::{numpy::numpy_import_alias, python::import_alias};
+
+/// Before Python 3.12 a nested string cannot reuse the f-string delimiter.
+/// Template strings expose the spelling of every interpolation at runtime.
+pub(crate) fn in_f_string(checker: &Checker<'_>) -> bool {
+    checker
+        .semantic()
+        .current_expressions()
+        .any(|expr| matches!(expr, Expr::FString(_) | Expr::TString(_)))
+}
+
+/// Debug fields and template string interpolations expose their source spelling.
+#[cfg(feature = "typed")]
+pub(crate) fn in_debug_field(checker: &Checker<'_>, range: TextRange) -> bool {
+    fn contains_debug(
+        elements: &ruff_python_ast::InterpolatedStringElements,
+        range: TextRange,
+    ) -> bool {
+        elements.interpolations().any(|field| {
+            field.range().contains_range(range)
+                && ((field.debug_text.is_some() && field.expression.range().contains_range(range))
+                    || field
+                        .format_spec
+                        .as_ref()
+                        .is_some_and(|spec| contains_debug(&spec.elements, range)))
+        })
+    }
+    checker.semantic().current_expressions().any(|expr| {
+        expr.is_t_string_expr() || matches!(expr, Expr::FString(f) if f.value.f_strings().any(|part| contains_debug(&part.elements, range)))
+    })
+}
+
+/// Preserve token boundaries in `return[...]` and `f()if ...`, and restore
+/// implicit line joining when the replacement drops enclosing delimiters.
+pub(crate) fn expression_edit(
+    checker: &Checker<'_>,
+    range: TextRange,
+    mut replacement: String,
+) -> Edit {
+    if replacement.contains(['\n', '\r'])
+        || checker
+            .tokens()
+            .after(range.end())
+            .first()
+            .is_some_and(|t| t.start() == range.end() && t.kind().is_keyword())
+    {
+        replacement.insert(0, '(');
+        replacement.push(')');
+    }
+    if !replacement.starts_with('(')
+        && checker
+            .tokens()
+            .before(range.start())
+            .last()
+            .is_some_and(|t| t.end() == range.start() && t.kind().is_keyword())
+    {
+        replacement.insert(0, ' ');
+    }
+    Edit::range_replacement(replacement, range)
+}
+
+/// `for target in iterable`, ready for a comprehension, when `statement` can become one.
+///
+/// An `async for` or an `else` cannot. Neither can a loop whose target is read after the loop, or
+/// one in a class body, where a comprehension does not see the names of the class.
+pub(crate) fn comprehension_clause(checker: &Checker<'_>, statement: &StmtFor) -> Option<String> {
+    if statement.is_async
+        || !statement.orelse.is_empty()
+        || checker.semantic().current_scope().kind.is_class()
+        || is_target_read_after(checker, statement)
+        || binds_or_suspends(&statement.iter)
+    {
+        return None;
+    }
+    Some(format!(
+        "for {} in {}",
+        checker.slice(range_in_parent(
+            checker,
+            &statement.target,
+            statement.into()
+        )),
+        iterable_source(checker, &statement.iter, statement.into())
+    ))
+}
+
+/// Returns `true` if a variable that the loop binds is read outside the loop.
+pub(crate) fn is_target_read_after(checker: &Checker<'_>, statement: &StmtFor) -> bool {
+    any_over_expr(
+        &statement.target,
+        |expr| matches!(expr, Expr::Name(name) if is_read_outside(checker, name.id.as_str(), statement.range())),
+    )
+}
+
+/// Source of the iterable of a loop, with parentheses where only a `for` statement can omit them.
+pub(crate) fn iterable_source(
+    checker: &Checker<'_>,
+    iterable: &Expr,
+    parent: AnyNodeRef<'_>,
+) -> String {
+    let range = range_in_parent(checker, iterable, parent);
+    let source = checker.slice(range);
+    let needs_parentheses = range == iterable.range()
+        && match iterable {
+            Expr::Tuple(tuple) => !tuple.parenthesized,
+            Expr::If(_) | Expr::Lambda(_) => true,
+            _ => false,
+        };
+    if needs_parentheses {
+        format!("({source})")
+    } else {
+        source.to_string()
+    }
+}
+
+/// Returns `true` for an expression that a comprehension cannot hold or would scope differently:
+/// a walrus, `yield` or `await`.
+pub(crate) fn binds_or_suspends(expr: &Expr) -> bool {
+    any_over_expr(expr, |inner| {
+        matches!(
+            inner,
+            Expr::Named(_) | Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Await(_)
+        )
+    })
+}
+
+/// Returns `true` if a read of `name`, as bound in the current scope, sits outside `range`.
+fn is_read_outside(checker: &Checker<'_>, name: &str, range: TextRange) -> bool {
+    let semantic = checker.semantic();
+    checker.externally_rebound(semantic.scope_id, name)
+        || semantic.current_scope().get_all(name).any(|id| {
+            let binding = semantic.binding(id);
+            matches!(
+                binding.kind,
+                BindingKind::Global(_) | BindingKind::Nonlocal(_, _)
+            ) || binding
+                .references()
+                .any(|id| !range.contains_range(semantic.reference(id).range()))
+        })
+}
+
+/// Range of `expr`, including the parentheses that it has inside `parent`.
+pub(crate) fn range_in_parent(
+    checker: &Checker<'_>,
+    expr: &Expr,
+    parent: AnyNodeRef<'_>,
+) -> TextRange {
+    parenthesized_range(expr.into(), parent, checker.tokens()).unwrap_or_else(|| expr.range())
+}
 
 /// Map a completed pass, after conflict resolution and import deduplication. Keep both
 /// markers for insertions so Ruff can distinguish the end of one cell from the next start.

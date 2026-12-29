@@ -12,7 +12,7 @@ use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashMap;
 
 use crate::types::facts::{DisturbanceKind, FileFacts, ObjectLibrary};
-use crate::types::provider::{ProbeId, TypeProvider, TypeUncertainty};
+use crate::types::provider::{ProbeId, TypeProvider};
 
 const MAX_EXPRESSION_DEPTH: usize = 24;
 
@@ -107,6 +107,13 @@ impl ValueRange {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    RowMajor,
+    #[default]
+    Unknown,
+}
+
 /// What is known about the value of one expression. Every unknown property stays `None` or
 /// `Unknown`, and nothing here is a guess.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -119,6 +126,7 @@ pub struct ArrayFacts {
     pub shape: Option<Vec<Option<u64>>>,
     /// Evaluating the expression has no side effects, so it can be repeated or reordered.
     pub pure: bool,
+    layout: Layout,
     range: Option<ValueRange>,
 }
 
@@ -137,6 +145,7 @@ impl ArrayFacts {
             ndim: Some(0),
             shape: Some(Vec::new()),
             pure: true,
+            layout: Layout::RowMajor,
             range,
         }
     }
@@ -148,6 +157,7 @@ impl ArrayFacts {
             ndim: shape.as_ref().map(Vec::len),
             shape,
             pure: true,
+            layout: Layout::Unknown,
             range: None,
         }
     }
@@ -200,6 +210,9 @@ pub struct DiagonalRewriteEvidence {
     /// do not: any such reference ends `finite`.
     pub operands_match: bool,
     pub shape: ShapeCompatibility,
+    // Matmul returns a C-order result. Elementwise multiplication can preserve
+    // a transposed input's layout, observable via strides or ravel("K").
+    matrix_layout: Layout,
     /// Every element of both operands is finite.
     pub finite: bool,
     /// No element of either operand is negative or a negative zero.
@@ -215,6 +228,7 @@ impl DiagonalRewriteEvidence {
     pub fn is_value_preserving(self) -> bool {
         self.operands_match
             && self.shape == ShapeCompatibility::Compatible
+            && self.matrix_layout == Layout::RowMajor
             && self.finite
             && self.sign_positive
     }
@@ -244,6 +258,7 @@ pub fn diagonal_product_evidence<'ast>(
             (Some(_), Some(_)) => ShapeCompatibility::Incompatible,
             _ => ShapeCompatibility::Unknown,
         },
+        matrix_layout: matrix.layout,
         finite: matrix.is_finite() && vector.is_finite(),
         sign_positive: [&matrix, &vector]
             .iter()
@@ -396,6 +411,8 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
             name.range(),
         ) {
             None => facts,
+            Some(DisturbanceKind::SequenceAlias) if facts.kind != ValueKind::Sequence => facts,
+            Some(DisturbanceKind::DiagonalView) if facts.ndim == Some(1) => facts,
             Some(DisturbanceKind::Reshaped) => unknown,
             // Writes into an array change its values, but not its dtype or shape.
             Some(_) if facts.kind == ValueKind::Array => {
@@ -555,6 +572,7 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
         }
         match attr.attr.as_str() {
             "T" => ArrayFacts {
+                layout: Layout::Unknown,
                 shape: base.shape.map(|mut shape| {
                     shape.reverse();
                     shape
@@ -685,11 +703,17 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
                 facts
             }
             Family::Identity => {
+                let columns = argument("M")
+                    .filter(|m| !m.is_none_literal_expr())
+                    .unwrap_or(first);
+                if !self.is_integer(first, depth)
+                    || !self.is_integer(columns, depth)
+                    || argument("k").is_some_and(|k| !self.is_integer(k, depth))
+                {
+                    return ArrayFacts::unknown(false);
+                }
                 let rows = self.length(first, depth);
-                let columns = match argument("M") {
-                    None | Some(ast::Expr::NoneLiteral(_)) => rows,
-                    Some(columns) => self.length(columns, depth),
-                };
+                let columns = self.length(columns, depth);
                 ArrayFacts::array(
                     declared.unwrap_or(ArrayDtype::RealFloat),
                     Some(vec![rows, columns]),
@@ -701,6 +725,13 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
             Family::Elementwise => elementwise(&self.evaluate(first, depth), &function),
             Family::Reduction => reduction(&self.evaluate(first, depth), &function),
         };
+        if matches!(
+            signature.family,
+            Family::Filled(..) | Family::Identity | Family::Full
+        ) || (matches!(signature.family, Family::Diagonal) && facts.ndim == Some(2))
+        {
+            facts.layout = Layout::RowMajor;
+        }
         facts.pure &= arguments
             .args
             .iter()
@@ -744,6 +775,11 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
         let source = self.evaluate(source, depth);
         let facts = ArrayFacts {
             ndim: source.ndim,
+            layout: if source.kind == ValueKind::Sequence {
+                Layout::RowMajor
+            } else {
+                source.layout
+            },
             ..ArrayFacts::array(declared.unwrap_or(source.dtype), source.shape)
         };
         facts.with_range(source.range)
@@ -751,15 +787,18 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
 
     /// Reads a shape argument. An unknown value may be an integer or a tuple.
     fn shape(&self, expr: &'ast ast::Expr, depth: usize) -> Option<Vec<Option<u64>>> {
-        match expr {
+        let dimensions = match expr {
             ast::Expr::Tuple(ast::ExprTuple { elts, .. })
-            | ast::Expr::List(ast::ExprList { elts, .. }) => {
-                (!elts.iter().any(ast::Expr::is_starred_expr))
-                    .then(|| elts.iter().map(|e| self.length(e, depth)).collect())
-            }
-            _ if self.is_integer(expr, depth) => Some(vec![self.length(expr, depth)]),
-            _ => None,
-        }
+            | ast::Expr::List(ast::ExprList { elts, .. }) => elts.as_slice(),
+            single => std::slice::from_ref(single),
+        };
+        dimensions
+            .iter()
+            .map(|dimension| {
+                self.is_integer(dimension, depth)
+                    .then(|| self.length(dimension, depth))
+            })
+            .collect()
     }
 
     fn length(&self, expr: &'ast ast::Expr, depth: usize) -> Option<u64> {
@@ -777,18 +816,14 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
     }
 
     fn is_integer(&self, expr: &'ast ast::Expr, depth: usize) -> bool {
-        let (classes, uncertainty) = self.facts.provider().nominal_fqns(expr);
-        let is_int_type = uncertainty == TypeUncertainty::None
-            && !classes.is_empty()
-            && classes.iter().all(|class| class.matches("builtins", "int"));
-        is_int_type || {
-            let facts = match expr {
-                ast::Expr::NumberLiteral(_) | ast::Expr::Attribute(_) | ast::Expr::UnaryOp(_) => {
-                    self.evaluate(expr, depth)
-                }
-                _ => return false,
-            };
-            facts.kind == ValueKind::Scalar && facts.dtype == ArrayDtype::Int
+        // A Python `int` annotation admits bool, which NumPy treats as a mask.
+        match expr {
+            ast::Expr::Name(_) => self.length(expr, depth).is_some(),
+            ast::Expr::NumberLiteral(_) | ast::Expr::Attribute(_) | ast::Expr::UnaryOp(_) => {
+                let facts = self.evaluate(expr, depth);
+                facts.kind == ValueKind::Scalar && facts.dtype == ArrayDtype::Int
+            }
+            _ => false,
         }
     }
 
@@ -934,6 +969,11 @@ fn broadcast(dtype: ArrayDtype, left: &ArrayFacts, right: &ArrayFacts) -> ArrayF
         kind,
         dtype,
         ndim: rank,
+        layout: if left.layout == right.layout {
+            left.layout
+        } else {
+            Layout::Unknown
+        },
         shape,
         pure: left.pure && right.pure,
         range: None,

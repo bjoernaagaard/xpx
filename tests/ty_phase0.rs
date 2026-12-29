@@ -19,6 +19,8 @@ use xpx::types::{
 
 #[path = "ty_phase0/phase2_helpers.rs"]
 mod phase2_helpers;
+#[path = "ty_phase0/typed_rules.rs"]
+mod typed_rules;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 

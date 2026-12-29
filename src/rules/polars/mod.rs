@@ -1,4 +1,5 @@
 pub mod polars_categorical_vs_enum;
+pub mod polars_collect_in_loop;
 pub mod polars_dataframe_orient;
 pub mod polars_row_lag_on_time_series;
 pub mod polars_silent_dtype_coercion;
@@ -11,9 +12,17 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 #[cfg(feature = "typed")]
-pub(super) fn check_typed_call<'a>(_checker: &mut Checker<'a>, _call: &'a ExprCall) {}
+pub(super) fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.in_loop()
+        && let Expr::Attribute(attr) = &*call.func
+        && attr.attr.as_str() == "collect"
+        && checker.is_rule_enabled(&polars_collect_in_loop::RULE)
+    {
+        polars_collect_in_loop::check(checker, call, &attr.value);
+    }
+}
 
-pub const TYPED_RULES: &[&RuleMeta] = &[];
+pub const TYPED_RULES: &[&RuleMeta] = &[&polars_collect_in_loop::RULE];
 
 pub const RULES: &[&RuleMeta] = &[
     &polars_when_without_otherwise::RULE,

@@ -864,7 +864,13 @@ impl RuleSet {
 
     #[cfg(all(test, feature = "typed"))]
     pub(crate) fn with_test_probe() -> Self {
-        let mut rules = Self::from_selectors(&["polars".into()], &[]).expect("known pack");
+        // Keep the test probe as the only typed rule alongside the pure Polars checks.
+        let mut rules = Self::from_optional_selectors_with_mode(
+            Some(&["polars".into()]),
+            &[],
+            TypeCheckMode::Off,
+        )
+        .expect("known pack");
         rules
             .enabled_ids
             .insert(crate::types::engine::tests::RULE.id);

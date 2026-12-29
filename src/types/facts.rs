@@ -34,6 +34,7 @@ pub struct FileFacts<'a, 'db, 'ast> {
     parsed: &'ast ParsedModuleRef,
     call_index: OnceCell<ModuleCallIndex<'ast>>,
     layout: OnceCell<FileLayout<'ast>>,
+    has_numpy_member_assignment: OnceCell<bool>,
     disturbances: RefCell<FxHashMap<DisturbanceKey<'ast>, Rc<[Disturbance]>>>,
 }
 
@@ -43,6 +44,10 @@ type DisturbanceKey<'ast> = (TextRange, &'ast str, ObjectLibrary);
 /// How a use may invalidate a fact about an object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum DisturbanceKind {
+    /// A shallow copy shares nested elements of a Python sequence, but not array data.
+    SequenceAlias,
+    /// A diagonal can expose its input matrix via the returned view's base.
+    DiagonalView,
     /// Another name, container or view may now refer to the object.
     Aliased,
     /// The contents may have changed, directly or in a call that receives the object.
@@ -126,6 +131,7 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
             parsed,
             call_index: OnceCell::new(),
             layout: OnceCell::new(),
+            has_numpy_member_assignment: OnceCell::new(),
             disturbances: RefCell::new(FxHashMap::default()),
         }
     }
@@ -383,11 +389,37 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
                 .any(|&probe| self.provider.matches_probe(expr, probe).matched)
     }
 
+    /// Direct `NumPy` assignments invalidate the API assumed by broadcast fixes.
+    /// Use ty's indexed definitions; reflective changes at runtime are out of scope.
+    pub(crate) fn has_numpy_member_assignment(&self) -> bool {
+        *self.has_numpy_member_assignment.get_or_init(|| {
+            let db = self.provider.db();
+            let index = ty_python_core::semantic_index(db, self.provider.program_file());
+            index.scope_ids().any(|scope| {
+                index
+                    .use_def_map(db, scope.file_scope_id(db))
+                    .definitions_with_usage()
+                    .any(|(_, def, _)| {
+                        let target = match def.kind(db) {
+                            DefinitionKind::Assignment(a) => a.target(self.parsed),
+                            DefinitionKind::AnnotatedAssignment(a) if a.has_value() => {
+                                a.target(self.parsed)
+                            }
+                            _ => return false,
+                        };
+                        target.is_attribute_expr()
+                            && self.provider.library_member(target, "numpy").is_some()
+                    })
+            })
+        })
+    }
+
     /// Whether `name` can only be the builtin of that name.
     pub(crate) fn is_builtin(&self, name: &ast::ExprName) -> bool {
         self.provider
-            .raw_reaching_definitions(name)
-            .is_some_and(|(definitions, _, _)| definitions.is_empty())
+            .model()
+            .reaching_definitions(name)
+            .is_some_and(|defs| defs.definitions().is_empty())
     }
 }
 
@@ -545,7 +577,6 @@ const NUMPY_READING_FUNCTIONS: &[&str] = &[
     "concatenate",
     "cov",
     "cumsum",
-    "diag",
     "dot",
     "exp",
     "full_like",
@@ -654,7 +685,7 @@ impl ObjectLibrary {
             && arguments.args.len() <= 4
             && !arguments.args.iter().any(ast::Expr::is_starred_expr);
         if reads.contains(&method) && is_plain {
-            None
+            (self == Self::Numpy && method == "copy").then_some(DisturbanceKind::SequenceAlias)
         } else if self == Self::Numpy && method == "resize" {
             Some(DisturbanceKind::Reshaped)
         } else {
@@ -758,6 +789,20 @@ impl<'ast> DisturbanceFinder<'_, '_, '_, 'ast> {
             }
     }
 
+    /// A view can hide a binding in any index, as in `a[0 if (box := [a]) else 1].T`.
+    fn visit_indices(&mut self, mut expr: &'ast ast::Expr) -> &'ast ast::Expr {
+        loop {
+            expr = match expr {
+                ast::Expr::Attribute(attr) => &attr.value,
+                ast::Expr::Subscript(subscript) => {
+                    self.visit_in(&subscript.slice, None);
+                    &subscript.value
+                }
+                _ => return expr,
+            };
+        }
+    }
+
     /// Visits an assignment or deletion target. Writing through the tracked name disturbs it, and
     /// rebinding the bare name does not, because `ty` reports that as a new definition. `at` is the
     /// moment of the write, which for an assignment comes after its value is evaluated.
@@ -772,17 +817,7 @@ impl<'ast> DisturbanceFinder<'_, '_, '_, 'ast> {
             }
             ast::Expr::Starred(starred) => self.visit_target(&starred.value, at),
             _ => {
-                let mut base = target;
-                loop {
-                    base = match base {
-                        ast::Expr::Attribute(attr) => &attr.value,
-                        ast::Expr::Subscript(subscript) => {
-                            self.visit_in(&subscript.slice, None);
-                            &subscript.value
-                        }
-                        _ => break,
-                    };
-                }
+                let base = self.visit_indices(target);
                 if matches!(base, ast::Expr::Name(name) if name.id.as_str() == self.name) {
                     let kind = if self.library == ObjectLibrary::Numpy && target.is_attribute_expr()
                     {
@@ -806,7 +841,63 @@ impl<'ast> DisturbanceFinder<'_, '_, '_, 'ast> {
         self.deferred = outer;
     }
 
+    fn visit_binary_operands(
+        &mut self,
+        left: &'ast ast::Expr,
+        right: &'ast ast::Expr,
+        read_effect: Option<DisturbanceKind>,
+    ) {
+        for (operand, other) in [(left, right), (right, left)] {
+            // An unknown operator (including the reflected one) can mutate its input.
+            let effect = if self.library != ObjectLibrary::Numpy || !self.is_tracked(operand) {
+                None
+            } else if self.known_numeric_operand(other) {
+                read_effect
+            } else {
+                Some(DisturbanceKind::Mutated)
+            };
+            self.visit_in(operand, effect);
+        }
+    }
+
+    fn known_numeric_operand(&self, expr: &ast::Expr) -> bool {
+        if expr.is_number_literal_expr() || expr.is_boolean_literal_expr() {
+            return true;
+        }
+        let (classes, uncertainty) = self.facts.provider.nominal_fqns(expr);
+        uncertainty == TypeUncertainty::None
+            && !classes.is_empty()
+            && classes.iter().all(|class| {
+                matches!(
+                    (class.module.as_str(), class.name.as_str()),
+                    ("builtins", "int" | "float" | "complex" | "bool") | ("numpy", "ndarray")
+                )
+            })
+    }
+
     fn visit_call(&mut self, call: &'ast ast::ExprCall) {
+        if self.library == ObjectLibrary::Numpy
+            && let [arg] = &*call.arguments.args
+            && call.arguments.keywords.is_empty()
+            && self.is_tracked(arg)
+            && self
+                .facts
+                .provider
+                .library_member(&call.func, "numpy")
+                .as_deref()
+                == Some("diag")
+        {
+            // A bare vector produces a copy. Slicing can change the rank, so
+            // conservatively invalidate the base after the call returns.
+            let effect = if arg.is_name_expr() {
+                DisturbanceKind::DiagonalView
+            } else {
+                DisturbanceKind::Aliased
+            };
+            self.visit_in(arg, None);
+            self.record(effect, call.end());
+            return;
+        }
         let inputs = self.count_read_arguments(call);
         let context_of = |is_input: bool| (!is_input).then_some(DisturbanceKind::Mutated);
         match call.func.as_ref() {
@@ -926,7 +1017,16 @@ impl<'ast> Visitor<'ast> for DisturbanceFinder<'_, '_, '_, 'ast> {
                     self.visit_target(target, target.start());
                 }
             }
-            ast::Stmt::Expr(statement) => self.visit_in(&statement.value, None),
+            ast::Stmt::Expr(statement) => match statement.value.as_ref() {
+                // A discarded sequence cannot retain its elements for a later write.
+                ast::Expr::List(ast::ExprList { elts, .. })
+                | ast::Expr::Tuple(ast::ExprTuple { elts, .. }) => {
+                    for element in elts {
+                        self.visit_in(element, None);
+                    }
+                }
+                expr => self.visit_in(expr, None),
+            },
             ast::Stmt::Return(ast::StmtReturn {
                 value: Some(value), ..
             }) => {
@@ -950,19 +1050,11 @@ impl<'ast> Visitor<'ast> for DisturbanceFinder<'_, '_, '_, 'ast> {
             self.visit_target(expr, expr.end());
             return;
         }
-        if self.is_tracked(expr) {
+        if self.is_tracked(expr) || self.is_column_array(expr) {
             if let Some(kind) = context {
                 self.record(kind, expr.start());
             }
-            if let ast::Expr::Subscript(subscript) = expr {
-                self.visit_in(&subscript.slice, None);
-            }
-            return;
-        }
-        if self.is_column_array(expr) {
-            if let Some(kind) = context {
-                self.record(kind, expr.start());
-            }
+            self.visit_indices(expr);
             return;
         }
         match expr {
@@ -987,23 +1079,32 @@ impl<'ast> Visitor<'ast> for DisturbanceFinder<'_, '_, '_, 'ast> {
                 self.visit_in(&subscript.value, context);
                 self.visit_in(&subscript.slice, None);
             }
+            ast::Expr::If(branch) => {
+                // The condition runs before the true branch despite appearing after it.
+                let start = self.events.len();
+                self.visit_expr(&branch.test);
+                for event in &mut self.events[start..] {
+                    event.at = branch.start();
+                }
+                self.visit_expr(&branch.body);
+                self.visit_expr(&branch.orelse);
+            }
             ast::Expr::BinOp(binary) => {
-                self.visit_in(&binary.left, None);
-                self.visit_in(&binary.right, None);
+                // Sequence concatenation and repetition share nested rows.
+                let effect = matches!(binary.op, ast::Operator::Add | ast::Operator::Mult)
+                    .then_some(DisturbanceKind::SequenceAlias);
+                self.visit_binary_operands(&binary.left, &binary.right, effect);
             }
             ast::Expr::UnaryOp(unary) => self.visit_in(&unary.operand, None),
-            ast::Expr::Compare(compare) => {
-                for operand in &compare.operands {
-                    self.visit_in(operand, None);
+            ast::Expr::Compare(compare) => match (&*compare.ops, &*compare.operands) {
+                ([ast::CmpOp::Is | ast::CmpOp::IsNot], [left, right]) => {
+                    self.visit_in(left, None);
+                    self.visit_in(right, None);
                 }
-            }
-            ast::Expr::List(ast::ExprList { elts, .. })
-            | ast::Expr::Tuple(ast::ExprTuple { elts, .. }) => {
-                for element in elts {
-                    self.visit_in(element, context);
-                }
-            }
-            ast::Expr::Starred(starred) => self.visit_in(&starred.value, context),
+                ([_], [left, right]) => self.visit_binary_operands(left, right, None),
+                // Both neighbours of a chained comparison can overload their operator.
+                _ => walk_expr(self, expr),
+            },
             ast::Expr::Lambda(lambda) => {
                 // Defaults run here, outside the scope of the parameters.
                 let parameters = lambda.parameters.as_deref();
@@ -1020,6 +1121,8 @@ impl<'ast> Visitor<'ast> for DisturbanceFinder<'_, '_, '_, 'ast> {
                     });
                 }
             }
+            // Containers retain their elements even in read-only operands like `[a] * 2`.
+            // Walk their children with the default Aliased context.
             _ => walk_expr(self, expr),
         }
     }

@@ -42,6 +42,8 @@ pub(crate) struct ModuleInput<'a> {
 
 pub struct Checker<'a> {
     #[cfg(feature = "typed")]
+    pub(crate) plotly_templates: rules::plotly::TemplateState,
+    #[cfg(feature = "typed")]
     facts: Option<crate::types::FileFacts<'a, 'a, 'a>>,
     source: &'a str,
     tokens: &'a Tokens,
@@ -194,6 +196,8 @@ impl<'a> Checker<'a> {
         });
         let mut checker = Checker {
             #[cfg(feature = "typed")]
+            plotly_templates: rules::plotly::TemplateState::new(imported_roots.contains("plotly")),
+            #[cfg(feature = "typed")]
             facts: provider
                 .as_ref()
                 .map(|(provider, parsed)| crate::types::FileFacts::new(provider, parsed)),
@@ -246,6 +250,8 @@ impl<'a> Checker<'a> {
             .map(Cow::Borrowed);
         }
         checker.visit_body(&module.body);
+        #[cfg(feature = "typed")]
+        rules::finish_typed_module(&mut checker);
         checker.finish_diagnostics(citation_path.as_deref().unwrap_or(path));
         if !checker.diagnostics.is_empty() {
             crate::baseline::capture_scopes(module, tokens, Some(&checker.semantic));
@@ -517,6 +523,40 @@ impl<'a> Checker<'a> {
     #[must_use]
     pub fn in_loop(&self) -> bool {
         self.loop_depth > 0
+    }
+
+    /// A generator expression is lazy. Count only surrounding eager loops and
+    /// comprehensions in the current execution scope.
+    #[cfg(feature = "typed")]
+    pub(crate) fn in_eager_loop(&self) -> bool {
+        let lazy = self
+            .semantic
+            .current_scopes()
+            .take_while(|scope| scope.kind.is_generator())
+            .filter(|scope| {
+                matches!(
+                    scope.kind,
+                    ScopeKind::Generator {
+                        kind: ruff_python_semantic::GeneratorKind::Generator,
+                        ..
+                    }
+                )
+            })
+            .count();
+        self.loop_depth as usize > lazy
+    }
+
+    #[cfg(feature = "typed")]
+    pub(crate) fn enclosing_function(&self) -> Option<&'a ruff_python_ast::StmtFunctionDef> {
+        match self
+            .semantic
+            .current_scopes()
+            .find(|scope| !scope.kind.is_generator())?
+            .kind
+        {
+            ScopeKind::Function(function) => Some(function),
+            _ => None,
+        }
     }
 
     #[inline]

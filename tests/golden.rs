@@ -149,7 +149,12 @@ fn check_sample(
     config: &Config,
 ) -> xpx::FileCheckResult {
     #[cfg(feature = "typed")]
-    let result = xpx::types::check_source_hermetic(source, path, rules, config);
+    let result = {
+        // Nested fixture directories model projects with sibling imports and package
+        // initializers. Top-level samples in each pack are independent snippets.
+        let fixture = (path.components().count() > 3).then(|| curated_rules_root().join(path));
+        xpx::types::check_fixture_hermetic(source, path, rules, config, fixture.as_deref())
+    };
     #[cfg(not(feature = "typed"))]
     let result = xpx::check_source_with_config(source, path, rules, config);
     assert!(
@@ -158,6 +163,24 @@ fn check_sample(
         path.display(),
         result.io_error
     );
+    for diag in &result.diagnostics {
+        if diag.rule.requires_types() {
+            assert!(
+                !diag.evidence.is_empty(),
+                "{}:{}: typed rule {} has no evidence",
+                path.display(),
+                diag.location.line,
+                diag.rule.id
+            );
+            for evidence in &diag.evidence {
+                if evidence.origin.is_none() {
+                    assert_ne!(&source[evidence.range], "");
+                } else {
+                    assert!(!evidence.range.is_empty());
+                }
+            }
+        }
+    }
     result
 }
 
