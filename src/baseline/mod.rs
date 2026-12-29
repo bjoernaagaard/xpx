@@ -785,6 +785,60 @@ mod typed_tests {
         assert_eq!(counts(), (0, 0, 1));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn since_resolves_committed_links_inside_external_directories() {
+        use std::os::unix::fs::symlink;
+        let project = Project::new();
+        let root = &project.0.join("repo");
+        fs::create_dir(root).expect("repo");
+        git(root, &["init", "-q"]);
+        fs::write(root.join(".gitignore"), "/generated/\n").expect("ignore directory");
+        for name in ["generated", "vendor", "../shared"] {
+            let dir = root.join(name);
+            fs::create_dir(&dir).expect("external directory");
+            fs::write(
+                dir.join("factory.py"),
+                "import polars as pl\nframe = pl.LazyFrame()\n",
+            )
+            .expect("module");
+        }
+        let vendor = &root.join("vendor");
+        git(vendor, &["init", "-q"]);
+        git(vendor, &["add", "."]);
+        git(vendor, &["commit", "-qm", "vendor"]);
+        symlink("generated/factory.py", root.join("factory.py")).expect("ignored module");
+        symlink("vendor/factory.py", root.join("vendored.py")).expect("submodule file");
+        symlink("../shared", root.join("shared")).expect("outside directory");
+        let consumer = root.join("consumer.py");
+        fs::write(
+            &consumer,
+            concat!(
+                "import polars, factory, vendored, shared.factory\n",
+                "observe(factory.frame)\nobserve(vendored.frame)\nobserve(shared.factory.frame)\n",
+            ),
+        )
+        .expect("consumer");
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        let mut opts = options();
+        opts.config = Config::default_with_root(root);
+        let result = comparison().check(&[consumer], &opts).expect("compare");
+        assert!(result.io_errors.is_empty(), "{:?}", result.io_errors);
+        let report = result.comparison.expect("counts");
+        assert_eq!((report.new, report.unchanged, report.resolved), (0, 3, 0));
+
+        // If a cycle exhausts resolution, an unresolved link is never Python source.
+        let revision = git::Revision::load(root, "HEAD").expect("revision");
+        let snapshot = revision.snapshot(root).expect("snapshot");
+        let link = root.join("factory.py");
+        let path = ruff_db::system::SystemPath::from_std_path(&link).expect("UTF-8");
+        assert_eq!(
+            snapshot.read(path).expect_err("raw symlink text").kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
     #[test]
     fn since_uses_an_unchanged_submodule_as_an_external_dependency() {
         let project = Project::new();

@@ -388,6 +388,27 @@ fn symlinked_project_shares_database_and_cross_directory_imports() {
 }
 
 #[test]
+fn unsaved_local_library_shadows_the_same_stub_as_a_saved_file() {
+    let project = Project::new();
+    let scripts = project.0.join("scripts");
+    fs::create_dir(&scripts).expect("scripts");
+    let path = scripts.join("polars.py");
+    let source = "class LazyFrame: pass\nimport polars as pl\nobserve(pl.LazyFrame())\n";
+    let mut opts = options();
+    opts.config = crate::Config::default_with_root(&project.0);
+    for saved in [false, true] {
+        if saved {
+            fs::write(&path, source).expect("save local library");
+        }
+        let result = check_source_with_options(source, &path, &opts);
+        assert!(
+            result.used_types && result.io_error.is_none() && result.diagnostics.is_empty(),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
 fn sibling_library_shadows_stubs_only_for_its_own_script() {
     let project = Project::new();
     let root = &project.0;

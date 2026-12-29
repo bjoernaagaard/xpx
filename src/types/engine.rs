@@ -185,7 +185,7 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn target(&self, path: &Path, config: &Config) -> Result<Target> {
+    fn target(&self, path: &Path, config: &Config, buffer: Option<Buffer>) -> Result<Target> {
         let cwd = SystemPathBuf::from_path_buf(std::env::current_dir()?)
             .map_err(|_| anyhow!("non-UTF-8 current directory"))?;
         let mut system = OverlaySystem::new(
@@ -208,6 +208,9 @@ impl<'a> Engine<'a> {
         } else {
             buffer_path(system.os(), &cwd.join(raw))
         };
+        if let Some(input) = buffer {
+            system.buffer = Some(Arc::new((target.clone(), input)));
+        }
         // A bundled site-packages stub wins over ty's ancestor fallback. Only a
         // script with a local library needs its own first-party search path.
         let local_library = target.parent().and_then(|parent| {
@@ -230,17 +233,14 @@ impl<'a> Engine<'a> {
         })
     }
 
-    fn database(&self, buffer: Option<Buffer>, target: Target, config: &Config) -> Result<XpxDb> {
+    fn database(&self, target: Target, config: &Config) -> Result<XpxDb> {
         let shared = target.shared();
         let Target {
-            mut system,
+            system,
             project,
             path,
             local_library,
         } = target;
-        if let Some(input) = buffer {
-            system.buffer = Some(Arc::new((path.clone(), input)));
-        }
         let target = [path.into_std_path_buf()];
         let python = self
             .options
@@ -322,7 +322,12 @@ impl<'a> Engine<'a> {
             } else {
                 target.is_symlink()
             };
-        let prepared = match self.target(target, config) {
+        let buffer =
+            (alias || (self.buffered && self.shared.get().is_none())).then(|| match notebook {
+                Some(nb) => Buffer::Notebook(Box::new(nb.clone())),
+                None => Buffer::Python(source.to_owned()),
+            });
+        let prepared = match self.target(target, config, buffer) {
             Ok(prepared) => prepared,
             Err(error) => return io_failure(path, error.to_string()),
         };
@@ -335,11 +340,7 @@ impl<'a> Engine<'a> {
             shared
         };
         let db = scoped.get_or_init(|| {
-            let buffer = (alias || self.buffered).then(|| match notebook {
-                Some(nb) => Buffer::Notebook(Box::new(nb.clone())),
-                None => Buffer::Python(source.to_owned()),
-            });
-            self.database(buffer, prepared, config)
+            self.database(prepared, config)
                 .map(Mutex::new)
                 .map_err(|err| err.to_string())
         });

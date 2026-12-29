@@ -994,18 +994,21 @@ impl Snapshot {
             let link = SystemPath::from_std_path(path)
                 .context("non-UTF-8 Git link")?
                 .simplified();
-            let Some(dest) = SystemPath::from_std_path(&destination)
-                .map(SystemPath::simplified)
-                .filter(|p| p.starts_with(base))
+            let Some(dest) = SystemPath::from_std_path(&destination).map(SystemPath::simplified)
             else {
                 continue;
             };
-            if index.fs().is_file(dest) {
+            // Only the roots of ignored trees and submodules appear in the index.
+            let outside = !dest.starts_with(base) || dest.ancestors().any(|p| external.contains(p));
+            if index.fs().is_file(dest) || (outside && dest.as_std_path().is_file()) {
                 index.fs().write_file_all(link, "")?;
-                links.insert(link.to_path_buf(), dest.to_path_buf());
+            } else if outside && dest.as_std_path().is_dir() {
+                index.fs().create_directory_all(link)?;
             } else {
                 directories.push((link.to_path_buf(), dest.to_path_buf()));
+                continue;
             }
+            links.insert(link.to_path_buf(), dest.to_path_buf());
         }
         // File aliases may be the only entries creating a directory in the index.
         while !directories.is_empty() {
@@ -1117,6 +1120,10 @@ impl Snapshot {
 
     pub fn read(&self, path: &ruff_db::system::SystemPath) -> std::io::Result<String> {
         let path = self.index.fs().canonicalize(path)?;
+        // A cycle through an external alias can exhaust the resolver's hop limit.
+        if self.links.contains_key(&path) {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
         let key = relative(&self.root, path.as_std_path()).map_err(std::io::Error::other)?;
         let bytes =
             read_blob(&self.root, &self.commit, &self.converted, &key).map_err(|error| {
