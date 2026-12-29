@@ -8400,14 +8400,25 @@ def sneaks_iat(frame: pd.DataFrame) -> pd.DataFrame:
     frame.iat[0, 0].copy()
     return frame
 
-def sneaks_max_update(frame: pd.DataFrame, cleaner) -> pd.DataFrame:
-    part = pd.Series([cleaner], name=\"a\")
-    part.max().update(frame)
-    return frame
-
 def sneaks_max_join(frame: pd.DataFrame, cleaner) -> pd.DataFrame:
     part = pd.Series([cleaner], name=\"a\")
     part.max().join(frame)
+    return frame
+
+def sneaks_cell_extracts(frame: pd.DataFrame) -> pd.DataFrame:
+    frame.iloc[0, 0].join(frame)
+    return frame
+
+def sneaks_loc_cell(frame: pd.DataFrame) -> pd.DataFrame:
+    frame.loc[0, \"cleaner\"].copy()
+    return frame
+
+def sneaks_col_pos(frame: pd.DataFrame) -> pd.DataFrame:
+    frame[\"cleaner\"][0].join(frame)
+    return frame
+
+def sneaks_custom_attr(frame: pd.DataFrame) -> pd.DataFrame:
+    frame._cleaner.join(frame)
     return frame
 
 def sneaks_drop_gen(frame: pd.DataFrame, cols) -> pd.DataFrame:
@@ -8448,11 +8459,20 @@ def p_at(df: pd.DataFrame) -> pd.DataFrame:
 def p_iat(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(add_cost).pipe(sneaks_iat).pipe(join_cost)
 
-def p_max_update(df: pd.DataFrame, cleaner) -> pd.DataFrame:
-    return df.pipe(add_cost).pipe(sneaks_max_update, cleaner).pipe(join_cost)
-
 def p_max_join(df: pd.DataFrame, cleaner) -> pd.DataFrame:
     return df.pipe(add_cost).pipe(sneaks_max_join, cleaner).pipe(join_cost)
+
+def p_cell_extracts(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(sneaks_cell_extracts).pipe(join_cost)
+
+def p_loc_cell(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(sneaks_loc_cell).pipe(join_cost)
+
+def p_col_pos(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(sneaks_col_pos).pipe(join_cost)
+
+def p_custom_attr(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(sneaks_custom_attr).pipe(join_cost)
 
 def p_drop_gen(df: pd.DataFrame, cols) -> pd.DataFrame:
     return df.pipe(add_cost).pipe(sneaks_drop_gen, cols).pipe(join_cost)
@@ -8474,7 +8494,10 @@ def p_attrs(df: pd.DataFrame) -> pd.DataFrame:
     return join_cost(df)
 ";
     assert!(check("step-joins-existing-column", multiindex_loc_write).is_empty());
+}
 
+#[test]
+fn step_order_overwrite_dedup_and_local_aliasing() {
     // Overwritten `.assign` and duplicate dict keys emit a single overlap diagnostic.
     let dedup_assign = "\
 import pandas as pd

@@ -2398,6 +2398,7 @@ fn is_provably_non_callable_slice<'a>(
             .all(|e| is_provably_non_callable_slice(checker, scope, e)),
         Expr::Name(_) => {
             !is_ambiguous_global_star_binding(checker, expr)
+                && !has_excessive_bindings(checker, expr)
                 && checker.all_assignments_match(expr, is_non_callable_index_rhs)
         }
         Expr::If(if_e) => {
@@ -2453,6 +2454,20 @@ pub(crate) fn is_ambiguous_global_star_binding(checker: &Checker<'_>, expr: &Exp
         .resolve_name(name)
         .is_some_and(|id| semantic.binding(id).scope == ScopeId::global())
         && semantic.scopes[ScopeId::global()].uses_star_imports()
+}
+
+fn has_excessive_bindings(checker: &Checker<'_>, expr: &Expr) -> bool {
+    let Expr::Name(name) = expr else {
+        return false;
+    };
+    let semantic = checker.semantic();
+    let Some(bid) = semantic.resolve_name(name) else {
+        return false;
+    };
+    semantic.scopes[semantic.binding(bid).scope]
+        .get_all(name.id.as_str())
+        .nth(64)
+        .is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -2567,6 +2582,7 @@ fn is_non_generator_iterable_with_frames<'a>(
         },
         Expr::Name(_) => {
             !is_ambiguous_global_star_binding(checker, expr)
+                && !has_excessive_bindings(checker, expr)
                 && checker.all_assignments_match(expr, |rhs| {
                     is_non_generator_iterable_rhs(checker, scope, rhs)
                 })
@@ -2757,10 +2773,23 @@ pub(crate) fn is_sole_scope_binding(
     scope.get(name) == Some(id) && scope.shadowed_binding(id).is_none()
 }
 
+const MAX_PROVENANCE_STEPS: usize = 2_048;
+
 #[derive(Default)]
 struct DfProvenanceCtx {
     in_progress: FxHashSet<BindingId>,
     memo: FxHashMap<BindingId, bool>,
+    steps: usize,
+}
+
+impl DfProvenanceCtx {
+    fn tick(&mut self) -> bool {
+        if self.steps >= MAX_PROVENANCE_STEPS {
+            return false;
+        }
+        self.steps += 1;
+        true
+    }
 }
 
 fn expr_references_frame_column(expr: &Expr, frame_name: &str) -> bool {
@@ -2776,7 +2805,7 @@ fn expr_references_frame_column(expr: &Expr, frame_name: &str) -> bool {
             match expr {
                 Expr::Subscript(sub)
                     if sub.slice.is_string_literal_expr()
-                        && chain_root_name(&sub.value) == Some(self.frame_name) =>
+                        && loose_chain_root_name(&sub.value) == Some(self.frame_name) =>
                 {
                     self.found = true;
                     return;
@@ -2867,85 +2896,84 @@ fn is_vector_operand_expr(
     known_frames: KnownFrames<'_, '_>,
     ctx: &mut DfProvenanceCtx,
 ) -> bool {
-    match expr {
-        Expr::Subscript(sub) => {
-            sub.slice.is_string_literal_expr()
-                && is_direct_frame_expr(checker, &sub.value, frame_root, known_frames, ctx)
+    let mut stack: Vec<&Expr> = vec![expr];
+    while let Some(cur) = stack.pop() {
+        if !ctx.tick() {
+            return false;
         }
-        Expr::Attribute(attr) => {
-            let name = attr.attr.as_str();
-            if name == "index"
-                && is_direct_frame_expr(checker, &attr.value, frame_root, known_frames, ctx)
-            {
-                return true;
+        match cur {
+            Expr::Subscript(sub) => {
+                if sub.slice.is_string_literal_expr()
+                    && is_direct_frame_expr(checker, &sub.value, frame_root, known_frames, ctx)
+                {
+                    return true;
+                }
             }
-            if matches!(name, "values" | "array") {
-                return is_vector_operand_expr(checker, &attr.value, frame_root, known_frames, ctx);
-            }
-            if name == "codes"
-                && let Expr::Attribute(inner) = attr.value.as_ref()
-                && inner.attr.as_str() == "cat"
-            {
-                return is_vector_operand_expr(
-                    checker,
-                    &inner.value,
-                    frame_root,
-                    known_frames,
-                    ctx,
-                );
-            }
-            if is_pandas_dt_vector_attr(name)
-                && let Expr::Attribute(inner) = attr.value.as_ref()
-            {
-                return (inner.attr.as_str() == "index"
-                    && is_direct_frame_expr(checker, &inner.value, frame_root, known_frames, ctx))
-                    || (inner.attr.as_str() == "dt"
-                        && is_vector_operand_expr(
+            Expr::Attribute(attr) => {
+                let name = attr.attr.as_str();
+                if name == "index"
+                    && is_direct_frame_expr(checker, &attr.value, frame_root, known_frames, ctx)
+                {
+                    return true;
+                }
+                if matches!(name, "values" | "array") {
+                    stack.push(&attr.value);
+                } else if name == "codes"
+                    && let Expr::Attribute(inner) = attr.value.as_ref()
+                    && inner.attr.as_str() == "cat"
+                {
+                    stack.push(&inner.value);
+                } else if is_pandas_dt_vector_attr(name)
+                    && let Expr::Attribute(inner) = attr.value.as_ref()
+                {
+                    if inner.attr.as_str() == "index"
+                        && is_direct_frame_expr(
                             checker,
                             &inner.value,
                             frame_root,
                             known_frames,
                             ctx,
-                        ));
-            }
-            false
-        }
-        Expr::BinOp(b) if b.op != Operator::MatMult => {
-            is_vector_operand_expr(checker, &b.left, frame_root, known_frames, ctx)
-                || is_vector_operand_expr(checker, &b.right, frame_root, known_frames, ctx)
-        }
-        Expr::UnaryOp(u) if u.op != UnaryOp::Not => {
-            is_vector_operand_expr(checker, &u.operand, frame_root, known_frames, ctx)
-        }
-        Expr::Call(call) => {
-            if is_pandas_function(checker, &call.func, "col") {
-                return true;
-            }
-            let Expr::Attribute(attr) = call.func.as_ref() else {
-                return false;
-            };
-            match attr.attr.as_str() {
-                "abs" | "round" | "clip" | "fillna" | "astype" | "shift" | "diff"
-                | "pct_change" | "cumsum" | "cumprod" | "cummin" | "cummax" => {
-                    is_vector_operand_expr(checker, &attr.value, frame_root, known_frames, ctx)
+                        )
+                    {
+                        return true;
+                    }
+                    if inner.attr.as_str() == "dt" {
+                        stack.push(&inner.value);
+                    }
                 }
-                "len" | "lower" | "upper" | "strip" | "lstrip" | "rstrip" => matches!(
-                    attr.value.as_ref(),
-                    Expr::Attribute(inner)
-                        if inner.attr.as_str() == "str"
-                            && is_vector_operand_expr(
-                                checker,
-                                &inner.value,
-                                frame_root,
-                                known_frames,
-                                ctx,
-                            )
-                ),
-                _ => false,
             }
+            Expr::BinOp(b) if b.op != Operator::MatMult => {
+                stack.push(&b.right);
+                stack.push(&b.left);
+            }
+            Expr::UnaryOp(u) if u.op != UnaryOp::Not => {
+                stack.push(&u.operand);
+            }
+            Expr::Call(call) => {
+                if is_pandas_function(checker, &call.func, "col") {
+                    return true;
+                }
+                if let Expr::Attribute(attr) = call.func.as_ref() {
+                    match attr.attr.as_str() {
+                        "abs" | "round" | "clip" | "fillna" | "astype" | "shift" | "diff"
+                        | "pct_change" | "cumsum" | "cumprod" | "cummin" | "cummax" => {
+                            stack.push(&attr.value);
+                        }
+                        "len" | "lower" | "upper" | "strip" | "lstrip" | "rstrip" => {
+                            if let Expr::Attribute(inner) = attr.value.as_ref()
+                                && inner.attr.as_str() == "str"
+                            {
+                                stack.push(&inner.value);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
-        _ => false,
     }
+    false
 }
 
 /// Strict boolean-mask check requiring positive vector provenance (rejecting scalar comparisons
@@ -2969,54 +2997,80 @@ fn is_strict_boolean_mask_ctx(
     known_frames: KnownFrames<'_, '_>,
     ctx: &mut DfProvenanceCtx,
 ) -> bool {
-    match expr {
-        Expr::Compare(cmp) => {
-            cmp.ops.len() == 1
-                && matches!(
-                    cmp.ops[0],
-                    CmpOp::Eq | CmpOp::NotEq | CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE
-                )
-                && cmp
-                    .operands
-                    .iter()
-                    .any(|op| is_vector_operand_expr(checker, op, frame_root, known_frames, ctx))
+    let mut stack: Vec<&Expr> = vec![expr];
+    while let Some(cur) = stack.pop() {
+        if !ctx.tick() {
+            return false;
         }
-        Expr::Call(call) => match call.func.as_ref() {
-            Expr::Attribute(attr) => match attr.attr.as_str() {
-                "isin" | "isna" | "isnull" | "notna" | "notnull" | "between" | "duplicated" => {
-                    is_vector_operand_expr(checker, &attr.value, frame_root, known_frames, ctx)
-                        || is_direct_frame_expr(checker, &attr.value, frame_root, known_frames, ctx)
+        match cur {
+            Expr::BinOp(binary)
+                if matches!(
+                    binary.op,
+                    Operator::BitAnd | Operator::BitOr | Operator::BitXor
+                ) =>
+            {
+                stack.push(&binary.right);
+                stack.push(&binary.left);
+            }
+            Expr::UnaryOp(unary) if unary.op == UnaryOp::Invert => {
+                stack.push(&unary.operand);
+            }
+            Expr::Compare(cmp) => {
+                let ok = cmp.ops.len() == 1
+                    && matches!(
+                        cmp.ops[0],
+                        CmpOp::Eq | CmpOp::NotEq | CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE
+                    )
+                    && cmp.operands.iter().any(|op| {
+                        is_vector_operand_expr(checker, op, frame_root, known_frames, ctx)
+                    });
+                if !ok {
+                    return false;
                 }
-                "contains" | "startswith" | "endswith" | "match" | "fullmatch" => matches!(
-                    attr.value.as_ref(),
-                    Expr::Attribute(inner)
-                        if inner.attr.as_str() == "str"
-                            && is_vector_operand_expr(
+            }
+            Expr::Call(call) => {
+                let ok = match call.func.as_ref() {
+                    Expr::Attribute(attr) => match attr.attr.as_str() {
+                        "isin" | "isna" | "isnull" | "notna" | "notnull" | "between"
+                        | "duplicated" => {
+                            is_vector_operand_expr(
                                 checker,
-                                &inner.value,
+                                &attr.value,
+                                frame_root,
+                                known_frames,
+                                ctx,
+                            ) || is_direct_frame_expr(
+                                checker,
+                                &attr.value,
                                 frame_root,
                                 known_frames,
                                 ctx,
                             )
-                ),
-                _ => false,
-            },
-            _ => false,
-        },
-        Expr::BinOp(binary)
-            if matches!(
-                binary.op,
-                Operator::BitAnd | Operator::BitOr | Operator::BitXor
-            ) =>
-        {
-            is_strict_boolean_mask_ctx(checker, &binary.left, frame_root, known_frames, ctx)
-                && is_strict_boolean_mask_ctx(checker, &binary.right, frame_root, known_frames, ctx)
+                        }
+                        "contains" | "startswith" | "endswith" | "match" | "fullmatch" => matches!(
+                            attr.value.as_ref(),
+                            Expr::Attribute(inner)
+                                if inner.attr.as_str() == "str"
+                                    && is_vector_operand_expr(
+                                        checker,
+                                        &inner.value,
+                                        frame_root,
+                                        known_frames,
+                                        ctx,
+                                    )
+                        ),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            _ => return false,
         }
-        Expr::UnaryOp(unary) if unary.op == UnaryOp::Invert => {
-            is_strict_boolean_mask_ctx(checker, &unary.operand, frame_root, known_frames, ctx)
-        }
-        _ => false,
     }
+    true
 }
 
 fn is_row_filter_subscript(
@@ -3035,8 +3089,8 @@ fn is_row_filter_subscript_ctx(
     ctx: &mut DfProvenanceCtx,
 ) -> bool {
     let frame_root = match sub.value.as_ref() {
-        Expr::Attribute(attr) if attr.attr.as_str() == "loc" => chain_root_name(&attr.value),
-        other => chain_root_name(other),
+        Expr::Attribute(attr) if attr.attr.as_str() == "loc" => loose_chain_root_name(&attr.value),
+        other => loose_chain_root_name(other),
     };
     is_strict_boolean_mask_ctx(checker, &sub.slice, frame_root, known_frames, ctx)
         || sub.slice.is_slice_expr()
@@ -3097,7 +3151,12 @@ fn is_column_loc_subscript(
     };
     matches!(attr.attr.as_str(), "loc" | "iloc")
         && receiver_is_provably_dataframe(checker, &attr.value, known_frames)
-        && is_column_loc_slice(checker, sub, chain_root_name(&attr.value), known_frames)
+        && is_column_loc_slice(
+            checker,
+            sub,
+            loose_chain_root_name(&attr.value),
+            known_frames,
+        )
 }
 
 fn is_non_dict_binop(expr: &Expr) -> bool {
@@ -3558,7 +3617,10 @@ fn is_non_generator_data_arg<'a>(
     {
         return true;
     }
-    if expr.is_name_expr() && !is_ambiguous_global_star_binding(checker, expr) {
+    if expr.is_name_expr()
+        && !is_ambiguous_global_star_binding(checker, expr)
+        && !has_excessive_bindings(checker, expr)
+    {
         return checker.all_assignments_match(expr, |rhs| {
             is_scalar_literal_expr(rhs)
                 || is_non_dict_binop(rhs)
@@ -5592,13 +5654,14 @@ fn helper_method_takes_tracked_arg(
     checker: &Checker<'_>,
     attr: &ruff_python_ast::ExprAttribute,
     arguments: &Arguments,
+    known: KnownFrames<'_, '_>,
     is_tracked: impl Fn(&str) -> bool,
 ) -> bool {
     if arguments.is_empty()
         || is_module_name(checker, &attr.value)
         || attr.attr.as_str() == "pipe"
         || (attr.attr.as_str() == "join" && attr.value.is_string_literal_expr())
-        || chain_root_name(&attr.value).is_some_and(&is_tracked)
+        || pandas_chain_root(checker, &attr.value, known).is_some_and(&is_tracked)
         || (attr.attr.as_str() == "assign"
             && chain_roots_at_pandas_constructor(checker, &attr.value))
     {
@@ -5616,53 +5679,112 @@ fn helper_method_takes_tracked_arg(
         })
 }
 
-fn chain_root_name(expr: &Expr) -> Option<&str> {
+/// Loose syntactic root lookup used only for identifying the candidate frame root inside boolean
+/// mask checks (never trusted on its own as a safe pandas receiver).
+fn loose_chain_root_name(expr: &Expr) -> Option<&str> {
     let mut cursor = expr;
     loop {
         match cursor {
             Expr::Name(n) => return Some(n.id.as_str()),
-            Expr::Attribute(a)
-                if !matches!(a.attr.as_str(), "attrs" | "at" | "iat" | "style" | "plot") =>
-            {
-                cursor = &a.value;
-            }
+            Expr::Attribute(a) => cursor = &a.value,
             Expr::Subscript(s) => cursor = &s.value,
             Expr::Call(c) => {
                 let Expr::Attribute(a) = c.func.as_ref() else {
                     return None;
                 };
-                let attr = a.attr.as_str();
-                if matches!(
-                    attr,
-                    "attrs"
-                        | "at"
-                        | "iat"
-                        | "style"
-                        | "plot"
-                        | "item"
-                        | "to_numpy"
-                        | "to_dict"
-                        | "to_list"
-                        | "tolist"
-                        | "to_records"
-                ) {
-                    return None;
-                }
-                if matches!(
-                    attr,
-                    "sum" | "mean" | "std" | "var" | "min" | "max" | "median"
-                ) && !matches!(
-                    a.value.as_ref(),
-                    Expr::Call(inner)
-                        if matches!(inner.func.as_ref(), Expr::Attribute(gb) if gb.attr.as_str() == "groupby")
-                ) {
-                    return None;
-                }
                 cursor = &a.value;
             }
             _ => return None,
         }
     }
+}
+
+/// Strict frame/Series-preserving chain root lookup (allowlist): only steps through known pandas
+/// accessors (`str`/`dt`/`cat`/`T`), column/row-filter subscripts (never `.iloc`, scalar
+/// `.loc[row, col]`, positional `[0]`, `.values[0]`, `.index[0]`, or arbitrary attributes), and
+/// known frame/Series-preserving methods.
+fn pandas_chain_root<'a>(
+    checker: &Checker<'_>,
+    expr: &'a Expr,
+    known_frames: KnownFrames<'_, '_>,
+) -> Option<&'a str> {
+    let mut cursor = expr;
+    let mut saw_column_extract = false;
+    loop {
+        match cursor {
+            Expr::Name(n) => return Some(n.id.as_str()),
+            Expr::Attribute(a) => match a.attr.as_str() {
+                "str" | "dt" | "cat" | "T" => cursor = &a.value,
+                _ => return None,
+            },
+            Expr::Subscript(s) => {
+                if let Expr::Attribute(attr) = s.value.as_ref() {
+                    if attr.attr.as_str() != "loc" {
+                        return None;
+                    }
+                    let root = loose_chain_root_name(&attr.value);
+                    if is_row_filter_subscript(checker, s, known_frames) {
+                        cursor = &attr.value;
+                    } else if !saw_column_extract
+                        && is_column_loc_slice(checker, s, root, known_frames)
+                    {
+                        saw_column_extract = true;
+                        cursor = &attr.value;
+                    } else {
+                        return None;
+                    }
+                } else if is_row_filter_subscript(checker, s, known_frames)
+                    || matches!(
+                        s.slice.as_ref(),
+                        Expr::List(l) if l.elts.iter().all(Expr::is_string_literal_expr)
+                    )
+                {
+                    cursor = &s.value;
+                } else if !saw_column_extract && s.slice.is_string_literal_expr() {
+                    saw_column_extract = true;
+                    cursor = &s.value;
+                } else {
+                    return None;
+                }
+            }
+            Expr::Call(c) => {
+                let Expr::Attribute(a) = c.func.as_ref() else {
+                    return None;
+                };
+                match a.attr.as_str() {
+                    "copy" | "head" | "tail" | "assign" | "dropna" | "fillna" | "ffill"
+                    | "bfill" | "astype" | "sort_values" | "sort_index" | "reset_index"
+                    | "set_index" | "drop" | "drop_duplicates" | "rename" | "reindex"
+                    | "replace" | "clip" | "abs" | "round" | "shift" | "diff" | "pct_change"
+                    | "to_frame" | "join" | "merge" | "query" | "pipe" => {
+                        if a.attr.as_str() == "to_frame" {
+                            saw_column_extract = false;
+                        }
+                        cursor = &a.value;
+                    }
+                    "sum" | "mean" | "std" | "var" | "min" | "max" | "median" | "first"
+                    | "last" | "count" => {
+                        let Expr::Call(inner) = a.value.as_ref() else {
+                            return None;
+                        };
+                        let Expr::Attribute(gb) = inner.func.as_ref() else {
+                            return None;
+                        };
+                        if gb.attr.as_str() != "groupby" {
+                            return None;
+                        }
+                        cursor = &gb.value;
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+pub(crate) fn receiver_is_provably_dataframe_bare(checker: &Checker<'_>, expr: &Expr) -> bool {
+    receiver_is_provably_dataframe(checker, expr, KnownFrames::None)
 }
 
 fn receiver_is_provably_dataframe(
@@ -5697,7 +5819,12 @@ fn is_safe_untracked_assign_arguments<'a>(
     known_frames: KnownFrames<'_, '_>,
 ) -> bool {
     receiver_is_provably_dataframe(checker, attr_value, known_frames)
-        && is_safe_untracked_assign_keywords(checker, scope, chain_root_name(attr_value), arguments)
+        && is_safe_untracked_assign_keywords(
+            checker,
+            scope,
+            pandas_chain_root(checker, attr_value, known_frames),
+            arguments,
+        )
 }
 
 fn is_direct_safe_pandas_value(
@@ -5707,7 +5834,7 @@ fn is_direct_safe_pandas_value(
     known_frames: KnownFrames<'_, '_>,
 ) -> bool {
     is_module_name(checker, expr)
-        || chain_root_name(expr).is_some_and(is_tracked)
+        || pandas_chain_root(checker, expr, known_frames).is_some_and(is_tracked)
         || chain_roots_at_pandas_constructor(checker, expr)
         || receiver_is_provably_dataframe(checker, expr, known_frames)
         || expr_is_safe_pandas_arithmetic(checker, expr, is_tracked, known_frames)
@@ -5742,7 +5869,7 @@ fn expr_is_safe_pandas_arithmetic(
                 .iter()
                 .all(|op| is_safe_operand(checker, op, is_tracked, known_frames, saw_pandas)),
             _ => {
-                if chain_root_name(expr).is_some_and(is_tracked)
+                if pandas_chain_root(checker, expr, known_frames).is_some_and(is_tracked)
                     || chain_roots_at_pandas_constructor(checker, expr)
                     || receiver_is_provably_dataframe(checker, expr, known_frames)
                 {
@@ -5772,6 +5899,7 @@ fn is_safe_pandas_method_receiver<'a>(
     }
     expr.is_name_expr()
         && !is_ambiguous_global_star_binding(checker, expr)
+        && !has_excessive_bindings(checker, expr)
         && checker.all_assignments_match(expr, |rhs| {
             is_direct_safe_pandas_value(checker, rhs, is_tracked, known_frames)
         })
@@ -5835,7 +5963,7 @@ impl<'a> ChainBaseInfo<'a> {
         is_tracked_fn: &dyn Fn(&str) -> bool,
         known: KnownFrames<'_, '_>,
     ) -> Self {
-        let root = chain_root_name(base);
+        let root = pandas_chain_root(checker, base, known);
         let kind = if is_tracked_base {
             ChainBaseKind::Tracked
         } else if chain_roots_at_pandas_constructor(checker, base) {
@@ -5857,14 +5985,16 @@ impl<'a> ChainBaseInfo<'a> {
         base: &'a Expr,
         tracked: TrackedNames<'a, '_>,
     ) -> Self {
-        let is_tracked_base = chain_root_name(base).is_some_and(|r| tracked.contains(r))
+        let known = KnownFrames::Tracked(tracked);
+        let is_tracked_base = pandas_chain_root(ctx.checker, base, known)
+            .is_some_and(|r| tracked.contains(r))
             || pipeline_expr_root_name(ctx, base).is_some_and(|r| tracked.contains(r));
         Self::classify(
             ctx.checker,
             base,
             is_tracked_base,
             &|r| tracked.contains(r),
-            KnownFrames::Tracked(tracked),
+            known,
         )
     }
 
@@ -5874,7 +6004,7 @@ impl<'a> ChainBaseInfo<'a> {
         is_tracked_fn: &dyn Fn(&str) -> bool,
         known: KnownFrames<'_, '_>,
     ) -> Self {
-        let is_tracked_base = chain_root_name(base).is_some_and(is_tracked_fn);
+        let is_tracked_base = pandas_chain_root(checker, base, known).is_some_and(is_tracked_fn);
         Self::classify(checker, base, is_tracked_base, is_tracked_fn, known)
     }
 
@@ -6152,97 +6282,100 @@ fn is_safe_pipeline_call<'a>(
             }
             is_safe_builtin_call(ctx.checker, ctx.func_scope, n, &call.arguments)
         }
-        Expr::Attribute(attr) => {
-            if is_non_pandas_numpy_module(ctx.checker, &attr.value)
-                || has_inplace_or_variadic_kwargs(&call.arguments)
-                || helper_object_call_suspicious(ctx.checker, attr, &call.arguments)
-                || call_consumes_unproven_iterable_known(ctx.checker, ctx.func_scope, call, known)
-                || helper_method_takes_tracked_arg(ctx.checker, attr, &call.arguments, |name| {
-                    tracked.contains(name)
-                })
+        Expr::Attribute(attr) => is_safe_pipeline_attr_call(ctx, call, attr, tracked, known),
+        _ => false,
+    }
+}
+
+fn is_safe_pipeline_attr_call<'a>(
+    ctx: &PipelineCtx<'a, '_>,
+    call: &'a ExprCall,
+    attr: &'a ruff_python_ast::ExprAttribute,
+    tracked: TrackedNames<'a, '_>,
+    known: KnownFrames<'a, '_>,
+) -> bool {
+    if is_non_pandas_numpy_module(ctx.checker, &attr.value)
+        || has_inplace_or_variadic_kwargs(&call.arguments)
+        || helper_object_call_suspicious(ctx.checker, attr, &call.arguments)
+        || call_consumes_unproven_iterable_known(ctx.checker, ctx.func_scope, call, known)
+        || helper_method_takes_tracked_arg(ctx.checker, attr, &call.arguments, known, |name| {
+            tracked.contains(name)
+        })
+    {
+        return false;
+    }
+    match attr.attr.as_str() {
+        "pipe" => {
+            lists_every_argument(&call.arguments)
+                && matches!(
+                    call.arguments.args.first(),
+                    Some(Expr::Name(fn_name))
+                        if !is_step_shadowed(ctx.checker, ctx.func_scope, fn_name)
+                            && ctx
+                                .steps
+                                .get(fn_name.id.as_str())
+                                .is_some_and(|summary| !summary.unknown_columns)
+                )
+        }
+        "assign" => {
+            if pandas_chain_root(ctx.checker, &attr.value, known)
+                .is_some_and(|r| tracked.contains(r))
+                || chain_roots_at_pandas_constructor(ctx.checker, &attr.value)
             {
-                return false;
+                is_safe_assign_arguments(ctx.checker, ctx.func_scope, &call.arguments, known)
+            } else {
+                is_safe_untracked_assign_arguments(
+                    ctx.checker,
+                    ctx.func_scope,
+                    &attr.value,
+                    &call.arguments,
+                    known,
+                )
             }
-            match attr.attr.as_str() {
-                "pipe" => {
-                    lists_every_argument(&call.arguments)
-                        && matches!(
-                            call.arguments.args.first(),
-                            Some(Expr::Name(fn_name))
-                                if !is_step_shadowed(ctx.checker, ctx.func_scope, fn_name)
-                                    && ctx
-                                        .steps
-                                        .get(fn_name.id.as_str())
-                                        .is_some_and(|summary| !summary.unknown_columns)
-                        )
-                }
-                "assign" => {
-                    if chain_root_name(&attr.value).is_some_and(|r| tracked.contains(r))
-                        || chain_roots_at_pandas_constructor(ctx.checker, &attr.value)
-                    {
-                        is_safe_assign_arguments(
-                            ctx.checker,
-                            ctx.func_scope,
-                            &call.arguments,
-                            known,
-                        )
-                    } else {
-                        is_safe_untracked_assign_arguments(
-                            ctx.checker,
-                            ctx.func_scope,
-                            &attr.value,
-                            &call.arguments,
-                            known,
-                        )
-                    }
-                }
-                "isin" => is_safe_pandas_method_receiver(
+        }
+        "isin" => is_safe_pandas_method_receiver(
+            ctx.checker,
+            &attr.value,
+            &|r| tracked.contains(r),
+            known,
+        ),
+        "join" if attr.value.is_string_literal_expr() => true,
+        "join" => {
+            pandas_chain_root(ctx.checker, &attr.value, known).is_some_and(|r| tracked.contains(r))
+                && call.arguments.find_argument_value("other", 0).is_some()
+        }
+        "merge" => {
+            pandas_chain_root(ctx.checker, &attr.value, known).is_some_and(|r| tracked.contains(r))
+                && call.arguments.find_argument_value("right", 0).is_some()
+        }
+        "DataFrame" | "Series" | "col" => {
+            is_module_name(ctx.checker, &attr.value)
+                && ctx
+                    .checker
+                    .resolves_unambiguously_to_module(&attr.value, "pandas")
+        }
+        "sort_values" | "sort_index" => {
+            call.arguments
+                .find_keyword("key")
+                .is_none_or(|kw| kw.value.is_none_literal_expr())
+                && (is_safe_pandas_method_receiver(
                     ctx.checker,
                     &attr.value,
                     &|r| tracked.contains(r),
                     known,
-                ),
-                "join" if attr.value.is_string_literal_expr() => true,
-                "join" => {
-                    chain_root_name(&attr.value).is_some_and(|r| tracked.contains(r))
-                        && call.arguments.find_argument_value("other", 0).is_some()
-                }
-                "merge" => {
-                    chain_root_name(&attr.value).is_some_and(|r| tracked.contains(r))
-                        && call.arguments.find_argument_value("right", 0).is_some()
-                }
-                "DataFrame" | "Series" | "col" => {
-                    is_module_name(ctx.checker, &attr.value)
-                        && ctx
-                            .checker
-                            .resolves_unambiguously_to_module(&attr.value, "pandas")
-                }
-                "sort_values" | "sort_index" => {
-                    call.arguments
-                        .find_keyword("key")
-                        .is_none_or(|kw| kw.value.is_none_literal_expr())
-                        && (is_safe_pandas_method_receiver(
-                            ctx.checker,
-                            &attr.value,
-                            &|r| tracked.contains(r),
-                            known,
-                        ) || pipeline_expr_root_name(ctx, &attr.value)
-                            .is_some_and(|r| tracked.contains(r)))
-                }
-                "copy" | "drop" | "reset_index" | "set_index" | "head" | "tail" | "fillna"
-                | "dropna" | "astype" | "to_numpy" | "to_dict" | "to_list" | "tolist"
-                | "to_records" | "to_frame" | "sum" | "mean" | "std" | "var" | "min" | "max"
-                | "median" | "abs" | "round" | "isna" | "notna" => {
-                    is_safe_pandas_method_receiver(
-                        ctx.checker,
-                        &attr.value,
-                        &|r| tracked.contains(r),
-                        known,
-                    ) || pipeline_expr_root_name(ctx, &attr.value)
-                        .is_some_and(|r| tracked.contains(r))
-                }
-                _ => false,
-            }
+                ) || pipeline_expr_root_name(ctx, &attr.value)
+                    .is_some_and(|r| tracked.contains(r)))
+        }
+        "copy" | "drop" | "reset_index" | "set_index" | "head" | "tail" | "fillna" | "dropna"
+        | "astype" | "to_numpy" | "to_dict" | "to_list" | "tolist" | "to_records" | "to_frame"
+        | "sum" | "mean" | "std" | "var" | "min" | "max" | "median" | "abs" | "round" | "isna"
+        | "notna" => {
+            is_safe_pandas_method_receiver(
+                ctx.checker,
+                &attr.value,
+                &|r| tracked.contains(r),
+                known,
+            ) || pipeline_expr_root_name(ctx, &attr.value).is_some_and(|r| tracked.contains(r))
         }
         _ => false,
     }
@@ -8058,13 +8191,19 @@ fn is_safe_step_helper_call<'a>(
                 || has_inplace_or_variadic_kwargs(&call.arguments)
                 || helper_object_call_suspicious(checker, attr, &call.arguments)
                 || call_consumes_unproven_iterable_known(checker, scope, call, known)
-                || helper_method_takes_tracked_arg(checker, attr, &call.arguments, is_tracked)
+                || helper_method_takes_tracked_arg(
+                    checker,
+                    attr,
+                    &call.arguments,
+                    known,
+                    is_tracked,
+                )
             {
                 return false;
             }
             match attr.attr.as_str() {
                 "assign" => {
-                    if chain_root_name(&attr.value).is_some_and(is_tracked)
+                    if pandas_chain_root(checker, &attr.value, known).is_some_and(is_tracked)
                         || chain_roots_at_pandas_constructor(checker, &attr.value)
                     {
                         is_safe_assign_arguments(checker, scope, &call.arguments, known)
@@ -8081,7 +8220,8 @@ fn is_safe_step_helper_call<'a>(
                 "isin" => is_safe_pandas_method_receiver(checker, &attr.value, is_tracked, known),
                 "join" if attr.value.is_string_literal_expr() => true,
                 "join" => {
-                    chain_root_name(&attr.value).is_some_and(|r| known.contains(r) || is_tracked(r))
+                    pandas_chain_root(checker, &attr.value, known)
+                        .is_some_and(|r| known.contains(r) || is_tracked(r))
                         && call.arguments.find_argument_value("other", 0).is_some()
                 }
                 "DataFrame" | "Series" | "col" => {
