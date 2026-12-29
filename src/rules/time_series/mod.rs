@@ -10,7 +10,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 use super::arch::{int_value, keyword_value};
-use super::feature_engineering::{fresh_binding, fresh_value, local_binding, resolved};
+use super::feature_engineering::{fresh_binding, fresh_value, local_binding, prior_use, resolved};
 use super::pandas::{lists_every_argument, method_call};
 use super::polars::polars_row_lag_on_time_series::{is_lag_method, is_rolling_method};
 use ruff_text_size::Ranged;
@@ -71,7 +71,10 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     let args = &call.arguments;
     if keyword_value(call, "axis").is_some()
-        || (name == "transform" && args.find_argument_value("axis", 1).is_some())
+        || (name == "transform"
+            && (args.find_argument_value("axis", 1).is_some()
+                || keyword_value(call, "periods")
+                    .is_some_and(|p| int_value(p).is_none_or(|n| n == 0))))
         || (name == "rolling"
             && args
                 .find_argument_value("window", 0)
@@ -252,11 +255,7 @@ fn frame<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<Frame<'a>> {
         }
         for id in binding.references() {
             let r = sem.reference(id);
-            // The assignment target is written after its right-hand side.
-            if r.start() >= expr.start()
-                || matches!(sem.current_statement(), Stmt::Assign(a)
-                if a.value.range().contains_range(expr.range()) && a.targets.iter().any(|t| t.range().contains_range(r.range())))
-            {
+            if !prior_use(checker, expr, r) {
                 continue;
             }
             let parent = sem.expressions(r.expression_id()?).nth(1)?;

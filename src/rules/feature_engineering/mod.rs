@@ -11,7 +11,7 @@ use crate::rules::{
     cvxpy::unique_local_rhs,
     pandas::{lists_every_argument, method_call},
 };
-use ruff_python_semantic::{Binding, BindingKind, ScopeId, ScopeKind};
+use ruff_python_semantic::{Binding, BindingKind, ResolvedReference, ScopeId, ScopeKind};
 use ruff_text_size::Ranged;
 
 pub const RULES: &[&RuleMeta] = &[
@@ -67,6 +67,14 @@ pub(super) fn fresh_value<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&
     unique_local_rhs(checker, expr).filter(|rhs| rhs.end() < expr.start())
 }
 
+// Python evaluates the right-hand side of a plain assignment before any target.
+pub(super) fn prior_use(checker: &Checker<'_>, expr: &Expr, reference: &ResolvedReference) -> bool {
+    reference.start() < expr.start()
+        && !matches!(checker.semantic().current_statement(), Stmt::Assign(a)
+            if a.value.range().contains_range(expr.range())
+                && a.targets.iter().any(|target| target.range().contains_range(reference.range())))
+}
+
 pub(super) fn fresh_binding<'a, 'b>(
     checker: &'b Checker<'a>,
     expr: &Expr,
@@ -75,9 +83,9 @@ pub(super) fn fresh_binding<'a, 'b>(
     let sem = checker.semantic();
     let parent = sem.parent_statement(binding.source?);
     (matches!(parent, None | Some(Stmt::FunctionDef(_)))
-        && binding
+        && !binding
             .references()
-            .all(|id| sem.reference(id).start() >= expr.start()))
+            .any(|id| prior_use(checker, expr, sem.reference(id))))
     .then_some(binding)
 }
 
@@ -236,7 +244,7 @@ fn declaration(checker: &Checker<'_>, receiver: &Expr) -> Option<Window> {
     if !matches!(binding.kind, BindingKind::Argument)
         || binding
             .references()
-            .any(|id| sem.reference(id).start() < frame.start())
+            .any(|id| prior_use(checker, frame, sem.reference(id)))
     {
         return None;
     }

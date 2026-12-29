@@ -1078,3 +1078,60 @@ fn transform_axis_must_be_unambiguous() {
         ["ungrouped-lag"]
     );
 }
+
+#[test]
+fn rolling_assignment_reads_the_frame_before_writing_the_target() {
+    let code = "def f(frame):\n    frame['history'] = frame['price'].rolling(3).mean()";
+    assert_eq!(
+        check(code, "feature-engineering", ROLL),
+        ["rolling-crosses-groups", "rolling-includes-current"]
+    );
+    for earlier in ["alias = frame", "frame['price'] = other", "mutate(frame)"] {
+        let changed = code.replace(
+            "frame['history']",
+            &format!("{earlier}\n    frame['history']"),
+        );
+        assert_eq!(
+            check(&changed, "feature-engineering", ROLL),
+            [] as [&str; 0],
+            "{changed}"
+        );
+    }
+    let augmented = code.replace(" = ", " += ");
+    assert_eq!(
+        check(&augmented, "feature-engineering", ROLL),
+        [] as [&str; 0]
+    );
+}
+
+#[test]
+fn lag_assignment_reads_the_partition_before_writing_the_target() {
+    let code = format!(
+        "{FRAME}from sklearn.model_selection import train_test_split\ntrain,test=train_test_split(df, shuffle=False, test_size=1)\ntrain['lag'] = train['y'].shift(1)"
+    );
+    assert_eq!(check(&code, "time-series", ""), ["gap-unsafe-lag"]);
+    let panel = code.replace("'a','a','b'", "'a','b','b'");
+    assert_eq!(check(&panel, "time-series", ""), ["ungrouped-lag"]);
+    for earlier in ["alias = train", "train['y'] = other", "mutate(train)"] {
+        let changed = code.replace("train['lag']", &format!("{earlier}\ntrain['lag']"));
+        assert_eq!(
+            check(&changed, "time-series", ""),
+            [] as [&str; 0],
+            "{changed}"
+        );
+    }
+}
+
+#[test]
+fn transform_requires_a_known_nonzero_lag() {
+    for call in [
+        "transform('shift', periods=0)",
+        "transform('shift', periods=n)",
+        "shift(periods=0)",
+    ] {
+        let code = format!("{FRAME}df.{call}");
+        assert_eq!(check(&code, "time-series", ""), [] as [&str; 0], "{code}");
+    }
+    let code = format!("{FRAME}df.transform('shift', periods=1)");
+    assert_eq!(check(&code, "time-series", ""), ["ungrouped-lag"]);
+}
