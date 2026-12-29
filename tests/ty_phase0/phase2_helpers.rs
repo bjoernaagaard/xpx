@@ -155,11 +155,15 @@ fn join_is_proven(library: ObjectLibrary, body: &str) -> bool {
 
 fn assert_joins(library: ObjectLibrary, expected: bool, cases: &[&str]) {
     let ws = TempWorkspace::new("phase2_joins");
+    let paths: Vec<PathBuf> = cases
+        .iter()
+        .enumerate()
+        .map(|(idx, body)| ws.write(&format!("case_{idx}.py"), &join_case_source(body)))
+        .collect();
     let db = offline_db(ws.path());
-    for (idx, body) in cases.iter().enumerate() {
-        let path = ws.write(&format!("case_{idx}.py"), &join_case_source(body));
+    for (path, body) in paths.iter().zip(cases) {
         assert_eq!(
-            join_is_proven_in_db(&db, &path, library),
+            join_is_proven_in_db(&db, path, library),
             expected,
             "{library:?}:\n{body}"
         );

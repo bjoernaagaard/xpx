@@ -429,7 +429,7 @@ fn apply_fixes_to_fixpoint_from_initial(
     rule_set: &RuleSet,
     config: &Config,
     include_unsafe: bool,
-) -> (String, usize, Option<xpx::FileCheckResult>) {
+) -> Option<xpx::FileCheckResult> {
     assert!(
         initial_result.syntax_error.is_none(),
         "autofix input has invalid Python in {}: {:?}",
@@ -438,10 +438,9 @@ fn apply_fixes_to_fixpoint_from_initial(
     );
     let (updated, applied) = apply_fixes(initial, &initial_result.diagnostics, include_unsafe);
     if applied == 0 || updated == initial {
-        return (initial.to_string(), 0, None);
+        return None;
     }
     let mut current = updated;
-    let mut total = applied;
     for _ in 1..10 {
         let res = check_sample(&current, path, rule_set, config);
         assert!(
@@ -452,10 +451,9 @@ fn apply_fixes_to_fixpoint_from_initial(
         );
         let (next, next_applied) = apply_fixes(&current, &res.diagnostics, include_unsafe);
         if next_applied == 0 || next == current {
-            return (current, total, Some(res));
+            return Some(res);
         }
         current = next;
-        total += next_applied;
     }
     let final_res = check_sample(&current, path, rule_set, config);
     assert!(
@@ -464,7 +462,7 @@ fn apply_fixes_to_fixpoint_from_initial(
         path.display(),
         final_res.syntax_error
     );
-    (current, total, Some(final_res))
+    Some(final_res)
 }
 
 fn golden_sample_config(samples_root: &Path) -> Config {
@@ -764,16 +762,14 @@ fn verify_sample_autofixes(
         }
     }
 
-    let (_, safe_applied, safe_after) = apply_fixes_to_fixpoint_from_initial(
+    if let Some(after) = apply_fixes_to_fixpoint_from_initial(
         &source,
         &initial,
         &virtual_path,
         rule_set,
         sample_config,
         false,
-    );
-    if safe_applied > 0 {
-        let after = safe_after.expect("applied safe fixes must produce a checked final result");
+    ) {
         let remaining_safe: Vec<_> = after
             .diagnostics
             .iter()
@@ -838,7 +834,7 @@ fn autofixes_produce_valid_python_and_safe_fixes_clear_diagnostics() {
 }
 
 #[test]
-fn registered_rules_match_pure_spec_metadata_and_exercise_fixes() {
+fn registered_rules_match_spec_metadata() {
     let root = curated_rules_root();
     let Some(spec) = load_spec_index(&root) else {
         return;
