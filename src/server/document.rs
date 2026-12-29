@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use anyhow::{Result, ensure};
@@ -7,6 +8,7 @@ use lsp_types::{
 };
 use ruff_source_file::{LineIndex, OneIndexed, PositionEncoding, SourceCode, SourceLocation};
 use ruff_text_size::{TextRange, TextSize};
+use rustc_hash::FxHashSet;
 use xpx::config::Config;
 use xpx::diagnostic::Diagnostic as Finding;
 use xpx::registry::Severity;
@@ -117,17 +119,38 @@ impl Document {
     }
 
     pub fn hover(&self, position: Position) -> Option<Hover> {
-        let finding = self.findings.iter().find(|finding| {
+        let mut seen = FxHashSet::default();
+        let mut value = String::new();
+        let mut overlap: Option<Range> = None;
+        for finding in &self.findings {
             let range = self.range(finding.range);
-            range.start <= position
-                && (position < range.end || range.start == range.end && position == range.start)
-        })?;
+            if position < range.start || (position >= range.end && position != range.start) {
+                continue;
+            }
+            // Only the intersection is covered by all of the displayed rules.
+            let shared = overlap.get_or_insert(range);
+            shared.start = shared.start.max(range.start);
+            shared.end = shared.end.min(range.end);
+
+            let rule = finding.rule;
+            if seen.insert(rule.id) {
+                if !value.is_empty() {
+                    value.push_str("\n---\n\n");
+                }
+                let _ = writeln!(value, "# `{}`\n\n{}", rule.id, rule.summary);
+                rule_docs::append_terminal_sections(
+                    &mut value,
+                    rule.fix_safety,
+                    rule_docs::lookup(rule.id),
+                );
+            }
+        }
         Some(Hover {
+            range: Some(overlap?),
             contents: HoverContents::Markup(MarkupContent {
                 kind: MarkupKind::Markdown,
-                value: markdown(finding),
+                value,
             }),
-            range: Some(self.range(finding.range)),
         })
     }
 
@@ -162,7 +185,11 @@ impl Document {
         {
             root = workspace;
         }
-        if config.is_excluded_entry(&self.path, root, false) {
+        // Standalone files have no project-relative ancestors to exclude.
+        if !root.as_os_str().is_empty()
+            && root.parent().is_some()
+            && config.is_excluded_entry(&self.path, root, false)
+        {
             self.options = Some(options);
             return Ok(Vec::new());
         }
@@ -221,13 +248,6 @@ fn explanation_link(id: &str) -> Option<CodeDescription> {
         .ok()
     });
     href.clone().map(|href| CodeDescription { href })
-}
-
-fn markdown(finding: &Finding) -> String {
-    let rule = finding.rule;
-    let mut text = format!("# `{}`\n\n{}\n", rule.id, rule.summary);
-    rule_docs::append_terminal_sections(&mut text, rule.fix_safety, rule_docs::lookup(rule.id));
-    text
 }
 
 fn offset(index: &LineIndex, text: &str, position: Position) -> Result<usize> {

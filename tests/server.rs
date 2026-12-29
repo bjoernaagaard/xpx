@@ -244,6 +244,34 @@ fn overlay_utf16_quickfix_hover_change_and_close() {
 }
 
 #[test]
+fn hover_includes_each_overlapping_rule_once() {
+    let mut client = Client::new("overlap", json!({"capabilities":{}}));
+    let diagnostics = client.open(
+        "import pandas as pd\nimport pymc as pm\npm.Normal('x', sd=pm.Normal('y', sd=df['pair'].apply(pd.Series)))\n",
+    );
+    let inner = &diagnostics[2];
+    assert_eq!(inner["code"], "pandas/apply-pd-series");
+    let hover = client.request(
+        2,
+        "textDocument/hover",
+        json!({
+            "textDocument":{"uri":client.uri}, "position":inner["range"]["start"]
+        }),
+    );
+    assert_eq!(hover["range"], inner["range"]);
+    let docs = hover["contents"]["value"].as_str().expect("markdown");
+    let headings: Vec<_> = docs.lines().filter(|line| line.starts_with("# ")).collect();
+    assert_eq!(
+        headings,
+        [
+            "# `pymc/removed-sd-parameter`",
+            "# `pandas/apply-pd-series`"
+        ]
+    );
+    client.shutdown();
+}
+
+#[test]
 fn fix_all_matches_cli_and_unsafe_is_opt_in() {
     let mut client = Client::new(
         "fixes",
@@ -269,7 +297,7 @@ fn fix_all_matches_cli_and_unsafe_is_opt_in() {
     );
     client.notify(
         "workspace/didChangeConfiguration",
-        json!({"settings":{"xpx":{"unsafeFixes":false}}}),
+        json!({"settings":{"xpx":{"unsafeFixes":false},"settings":{}}}),
     );
     assert_eq!(client.diagnostics(Some(1)), diagnostics);
     let safe = client.actions(unsafe_diag, "source.fixAll.xpx");
@@ -594,6 +622,22 @@ fn removing_unsafe_setting_restores_safe_default() {
     }
     client.notify("exit", Value::Null);
     assert_eq!(client.child.wait().expect("server exit").code(), Some(1));
+}
+
+#[test]
+fn standalone_files_do_not_inherit_exclusions_from_system_ancestors() {
+    let temp = std::env::temp_dir();
+    let root = temp.ancestors().last().expect("filesystem root");
+    let unrelated = temp.join("unrelated-workspace");
+    for workspace in [root, &unrelated] {
+        let uri = Url::from_directory_path(workspace).expect("workspace URI");
+        let mut client = Client::new("standalone", json!({"capabilities":{}, "rootUri":uri}));
+        let dir = client.root.join("build");
+        fs::create_dir_all(&dir).expect("standalone dir");
+        client.uri = Url::from_file_path(dir.join("scratch.py")).expect("file URI");
+        assert_eq!(client.open(TEXT)[0]["code"], RULE);
+        client.shutdown();
+    }
 }
 
 #[test]

@@ -61,7 +61,10 @@ pub fn run() -> Result<ExitCode> {
         ..ServerCapabilities::default()
     };
     let init = connection.initialize(serde_json::to_value(capabilities)?)?;
-    let initial_unsafe_fixes = unsafe_setting(&init["initializationOptions"]).unwrap_or_default();
+    let options = &init["initializationOptions"];
+    let initial_unsafe_fixes = unsafe_setting(options)
+        .or_else(|| unsafe_setting(&options["settings"]))
+        .unwrap_or_default();
     let mut session = Session {
         roots: workspace_roots(&init),
         versioned: init.pointer("/capabilities/workspace/workspaceEdit/documentChanges")
@@ -107,15 +110,17 @@ fn workspace_roots(init: &Value) -> Vec<PathBuf> {
         .chain([&init["rootUri"]])
         .filter_map(|value| Url::deserialize(value).ok()?.to_file_path().ok())
         .collect();
-    if roots.is_empty() {
-        roots.extend(std::env::current_dir());
+    if roots.is_empty()
+        && let Ok(cwd) = std::env::current_dir()
+        && cwd.parent().is_some()
+    {
+        roots.push(cwd);
     }
     roots.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
     roots
 }
 
 fn unsafe_setting(settings: &Value) -> Option<bool> {
-    let settings = settings.get("settings").unwrap_or(settings);
     let settings = settings.get("xpx").unwrap_or(settings);
     settings
         .get("unsafeFixes")
