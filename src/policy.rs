@@ -123,8 +123,8 @@ fn globs(patterns: &[String], paths: bool) -> Result<GlobSet> {
         let pattern = if paths {
             let (path, anchored) = normalize_glob_pattern(raw, "paths", "policy", true)?;
             ensure!(
-                !path.split('/').any(|part| matches!(part, "." | "..")),
-                "relative component in policy glob `{raw}`"
+                !path.split('/').any(|part| matches!(part, "" | "." | "..")),
+                "empty or relative component in policy glob `{raw}`"
             );
             normalized = if !anchored && !path.contains('/') {
                 format!("**/{path}")
@@ -543,6 +543,7 @@ impl<'a> FilePolicies<'a> {
                 && !allow.is_match(symbol)
                 && !module.is_some_and(|m| allow.is_match(m))
             {
+                crate::baseline::capture_policy_target(policy.rule.id, range, symbol);
                 self.pending.push((policy, range, Vec::new()));
             }
         }
@@ -707,6 +708,9 @@ impl<'a> FilePolicies<'a> {
         };
         for (policy, range, origins) in self.pending {
             if origins.is_empty() || origins.iter().any(|name| stable(name)) {
+                if let (Kind::Keyword { .. }, [callee]) = (&policy.kind, origins.as_slice()) {
+                    crate::baseline::capture_policy_target(policy.rule.id, range, callee);
+                }
                 checker.report(policy.rule, range, policy.message.as_str());
             }
         }

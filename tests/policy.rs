@@ -305,6 +305,7 @@ fn invalid_configurations_are_rejected() {
         IMPORTS.replace("src/billing/**/*.py", "/absolute/**"),
         IMPORTS.replace("src/billing/**/*.py", "."),
         IMPORTS.replace("src/billing/**/*.py", "src/./billing/**"),
+        IMPORTS.replace("src/billing/**/*.py", "src//billing/**"),
         IMPORTS.replace("src/billing/legacy/**", "./"),
         IMPORTS.replace("billing.private\",", "[broken\","),
         IMPORTS.replace("src/billing/**/*.py", "src/../other/**"),
@@ -832,4 +833,93 @@ fn boolean_tests_do_not_expose_modules_but_boolean_values_can() {
         let src = format!("import math as m\n{stmt}\nm.erf(1)");
         assert!(run(&config, "billing/use.py", &src).is_empty(), "{src}");
     }
+}
+
+#[test]
+fn policy_comparisons_distinguish_resolved_targets_with_identical_spans() {
+    let root = std::env::temp_dir().join(format!("xpx-policy-targets-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let config = r#"
+[[policy]]
+id = "internal"
+kind = "ban-imports"
+imports = ["a.private.*", "b.private.*"]
+message = "Use public entry points."
+"#;
+    fs::write(
+        root.join("xpx.toml"),
+        format!(
+            "{config}{}",
+            KEYWORD.replace("billing.solver.run", "*.solver.run")
+        ),
+    )
+    .unwrap();
+    let cases = [
+        ("client.py", "from a.private import Client\n", 0),
+        ("star.py", "from a.private import *\n", 0),
+        (
+            "keyword.py",
+            "import a.solver as s\ns.run(verify=False)\n",
+            0,
+        ),
+        (
+            "multiple.py",
+            "from a.private import Client\nfrom a.private import Other\n",
+            1,
+        ),
+    ];
+    for (path, source, _) in cases {
+        fs::write(root.join(path), source).unwrap();
+    }
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &["commit", "-qm", "base"],
+    ] {
+        let output = Command::new("git")
+            .current_dir(&root)
+            .args([
+                "-c",
+                "user.name=xpx",
+                "-c",
+                "user.email=xpx@example.org",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    cli(
+        &root,
+        &[
+            "check",
+            "--write-baseline",
+            "base.json",
+            "--select",
+            "policy",
+        ],
+        0,
+    );
+    for (path, source, unchanged) in cases {
+        fs::write(root.join(path), source.replacen("a.", "b.", 1)).unwrap();
+        for [flag, base] in [["--baseline", "base.json"], ["--since", "HEAD"]] {
+            let out = cli(
+                &root,
+                &[
+                    "check", flag, base, "--select", "policy", "--format", "json", path,
+                ],
+                1,
+            );
+            let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(
+                report["summary"],
+                serde_json::json!({"new":1,"unchanged":unchanged,"resolved":1}),
+                "{flag} {path}"
+            );
+            assert_eq!(report["diagnostics"].as_array().unwrap().len(), 1);
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
 }
