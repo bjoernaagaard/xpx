@@ -58,6 +58,8 @@ pub const BUNDLED_STUBS: &[BundledStubFile] = &[
     // Polars
     stub_file!("polars", "polars-stubs/py.typed"),
     stub_file!("polars", "polars-stubs/__init__.pyi"),
+    stub_file!("polars", "polars-stubs/datatypes/__init__.pyi"),
+    stub_file!("polars", "polars-stubs/datatypes/classes.pyi"),
     stub_file!("polars", "polars-stubs/lazyframe/__init__.pyi"),
     stub_file!("polars", "polars-stubs/lazyframe/frame.pyi"),
     stub_file!("polars", "polars-stubs/lazyframe/group_by.pyi"),
@@ -66,8 +68,11 @@ pub const BUNDLED_STUBS: &[BundledStubFile] = &[
     stub_file!("polars", "polars-stubs/dataframe/group_by.pyi"),
     stub_file!("polars", "polars-stubs/expr/__init__.pyi"),
     stub_file!("polars", "polars-stubs/expr/expr.pyi"),
+    stub_file!("polars", "polars-stubs/expr/string.pyi"),
+    stub_file!("polars", "polars-stubs/expr/whenthen.pyi"),
     stub_file!("polars", "polars-stubs/series/__init__.pyi"),
     stub_file!("polars", "polars-stubs/series/series.pyi"),
+    stub_file!("polars", "polars-stubs/series/string.pyi"),
     // NumPy
     stub_file!("numpy", "numpy-stubs/py.typed"),
     stub_file!("numpy", "numpy-stubs/__init__.pyi"),

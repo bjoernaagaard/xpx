@@ -109,7 +109,23 @@ fn check_typed_attribute(checker: &mut Checker<'_>, attr: &ExprAttribute) {
 }
 
 #[cfg(feature = "typed")]
+fn check_typed_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if checker.is_typed_pack_active(Pack::Polars)
+        && checker.is_rule_enabled(&polars::removed_in_polars::RULE)
+        && checker.facts().is_some()
+    {
+        polars::removed_in_polars::check(checker, expr);
+    }
+}
+
+#[cfg(feature = "typed")]
 fn check_typed_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if checker.is_typed_pack_active(Pack::Polars)
+        && checker.is_rule_enabled(&polars::removed_in_polars::RULE)
+        && checker.facts().is_some()
+    {
+        polars::removed_in_polars::check_stmt(checker, stmt);
+    }
     if checker.is_typed_pack_active(Pack::Plotly) && checker.facts().is_some() {
         plotly::check_typed_stmt(checker, stmt);
     }
@@ -317,7 +333,8 @@ define_hook_dispatch!(
     check_expr_g2,
     check_expr_g3,
     check_expr_g4,
-    check_expr_g5
+    check_expr_g5,
+    check_typed_expr
 );
 define_hook_dispatch!(
     check_call,

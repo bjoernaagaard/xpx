@@ -407,9 +407,27 @@ fn configured_severity_controls_filters_and_exit_but_not_impact() {
     assert_eq!(check(&filtered, source).status.code(), Some(1));
 }
 
+#[cfg(feature = "typed")]
+#[test]
+fn polars_target_separates_removal_from_replacement_floors() {
+    let source = "import polars as pl\npl.threadpool_size()\npl.count()\n";
+    let args = [
+        "-",
+        "--target",
+        "polars=2.0.0rc1",
+        "--select",
+        "polars/removed-in-polars",
+    ];
+    let result = report(&args, source);
+    let group = &result["targets"][0];
+    assert_eq!(group["has_versioned_rules"], true);
+    assert_eq!(lines(&group["breaking"]), [2, 3]);
+    assert_eq!(lines(&group["unlocked_fixes"]), [2]);
+}
+
 #[test]
 fn known_pack_without_coverage_is_distinct_from_a_clean_report() {
-    let args = ["-", "--target", "polars=1.0"];
+    let args = ["-", "--target", "plotly=6.0"];
     let result = report(&args, "");
     assert_eq!(result["targets"][0]["has_versioned_rules"], false);
     assert_eq!(result["targets"][0]["unversioned_findings"], json!([]));

@@ -35,6 +35,8 @@ pub struct FileFacts<'a, 'db, 'ast> {
     call_index: OnceCell<ModuleCallIndex<'ast>>,
     layout: OnceCell<FileLayout<'ast>>,
     has_numpy_member_assignment: OnceCell<bool>,
+    polars_array_write: OnceCell<bool>,
+    polars_thread_pool_write: OnceCell<bool>,
     disturbances: RefCell<FxHashMap<DisturbanceKey<'ast>, Rc<[Disturbance]>>>,
 }
 
@@ -132,6 +134,8 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
             call_index: OnceCell::new(),
             layout: OnceCell::new(),
             has_numpy_member_assignment: OnceCell::new(),
+            polars_array_write: OnceCell::new(),
+            polars_thread_pool_write: OnceCell::new(),
             disturbances: RefCell::new(FxHashMap::default()),
         }
     }
@@ -475,6 +479,33 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
                         target.is_attribute_expr()
                             && self.provider.library_member(target, "numpy").is_some()
                     })
+            })
+        })
+    }
+
+    /// A write through an alias can change either side of a Polars rename.
+    pub(crate) fn has_polars_rename_conflict(&self, replacement: &str) -> bool {
+        let cache = match replacement {
+            "size" => &self.polars_array_write,
+            "thread_pool_size" => &self.polars_thread_pool_write,
+            _ => return true,
+        };
+        *cache.get_or_init(|| {
+            ast::helpers::any_over_body(&self.parsed.syntax().body, |expr| {
+                let ast::Expr::Attribute(attr) = expr else {
+                    return false;
+                };
+                if attr.ctx.is_load() {
+                    return false;
+                }
+                match (replacement, attr.attr.as_str()) {
+                    ("thread_pool_size", "threadpool_size" | "thread_pool_size")
+                    | ("size", "Array") => self.provider.library_member(expr, "polars").is_some(),
+                    ("size", "width" | "size") => {
+                        self.provider.may_be_polars_array_or_class(&attr.value)
+                    }
+                    _ => false,
+                }
             })
         })
     }

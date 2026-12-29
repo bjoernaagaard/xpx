@@ -5,6 +5,7 @@ pub mod polars_row_lag_on_time_series;
 pub mod polars_silent_dtype_coercion;
 pub mod polars_sql_frame_globals;
 pub mod polars_when_without_otherwise;
+pub mod removed_in_polars;
 
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
@@ -13,6 +14,12 @@ use crate::registry::{FixSafety, RuleMeta};
 
 #[cfg(feature = "typed")]
 pub(super) fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if let Expr::Attribute(attr) = &*call.func
+        && attr.attr.as_str() == "putenv"
+        && checker.is_rule_enabled(&removed_in_polars::RULE)
+    {
+        removed_in_polars::check_putenv(checker, call);
+    }
     if checker.in_loop()
         && let Expr::Attribute(attr) = &*call.func
         && attr.attr.as_str() == "collect"
@@ -22,7 +29,7 @@ pub(super) fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall
     }
 }
 
-pub const TYPED_RULES: &[&RuleMeta] = &[&polars_collect_in_loop::RULE];
+pub const TYPED_RULES: &[&RuleMeta] = &[&polars_collect_in_loop::RULE, &removed_in_polars::RULE];
 
 pub const RULES: &[&RuleMeta] = &[
     &polars_when_without_otherwise::RULE,

@@ -27,6 +27,9 @@ struct Target {
 // Includes packs whose bounds are only set at individual match sites. All
 // replacement distributions currently correspond to registered packs too.
 fn has_versioned_rules(pack: Pack) -> bool {
+    if pack == Pack::Polars {
+        return cfg!(feature = "typed");
+    }
     matches!(
         pack,
         Pack::Arch

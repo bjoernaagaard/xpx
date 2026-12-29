@@ -388,7 +388,8 @@ impl<'a> Checker<'a> {
         let Some(range) = self.library_versions.range_for(library) else {
             return true;
         };
-        let since = pep440_rs::Version::new(release);
+        // Include prereleases of the cutoff (PEP 440 still excludes them for `<X`).
+        let since = pep440_rs::Version::new(release).with_dev(Some(0));
         range.is_empty() || !range.is_disjoint(&version_ranges::Ranges::higher_than(since))
     }
 

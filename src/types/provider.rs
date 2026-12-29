@@ -141,6 +141,10 @@ pub enum ProbeId {
     PolarsLazyFrame,
     PolarsDataFrame,
     PolarsExpr,
+    PolarsFrame,
+    PolarsElement,
+    PolarsArray,
+    PolarsEnum,
     NumpyNdarrayFloat64,
     NumpyNdarrayFloat32,
     NumpyNdarrayFloat16,
@@ -184,6 +188,10 @@ impl ProbeId {
             Self::PolarsLazyFrame => "_probe_pl_lazyframe",
             Self::PolarsDataFrame => "_probe_pl_dataframe",
             Self::PolarsExpr => "_probe_pl_expr",
+            Self::PolarsFrame => "_probe_pl_frame",
+            Self::PolarsElement => "_probe_pl_element",
+            Self::PolarsArray => "_probe_pl_array",
+            Self::PolarsEnum => "_probe_pl_enum",
             Self::NumpyNdarrayFloat64 => "_probe_np_ndarray_float64",
             Self::NumpyNdarrayFloat32 => "_probe_np_ndarray_float32",
             Self::NumpyNdarrayFloat16 => "_probe_np_ndarray_float16",
@@ -224,7 +232,13 @@ impl ProbeId {
     const fn library_root(self) -> Option<&'static str> {
         match self {
             Self::Sentinel => None,
-            Self::PolarsLazyFrame | Self::PolarsDataFrame | Self::PolarsExpr => Some("polars"),
+            Self::PolarsLazyFrame
+            | Self::PolarsDataFrame
+            | Self::PolarsExpr
+            | Self::PolarsFrame
+            | Self::PolarsElement
+            | Self::PolarsArray
+            | Self::PolarsEnum => Some("polars"),
             Self::NumpyNdarrayFloat64
             | Self::NumpyNdarrayFloat32
             | Self::NumpyNdarrayFloat16
@@ -543,6 +557,54 @@ impl<'db> TyTypeProvider<'db> {
         Some(path.join("."))
     }
 
+    /// Class attributes as well as instance attributes can replace a dtype property.
+    pub(crate) fn may_be_polars_array_or_class(&self, expr: &ast::Expr) -> bool {
+        let Some(ty) = self.inferred_type(expr) else {
+            return true;
+        };
+        let env = self.db.program_environment();
+        let Some(array) = self.resolve_probe_type(ProbeId::PolarsArray) else {
+            return true;
+        };
+        let members = match ty {
+            Type::Union(union) => union.elements(self.db),
+            _ => std::slice::from_ref(&ty),
+        };
+        members.iter().any(|&member| {
+            member.is_assignable_to(self.db, &env, array)
+                || (is_class_object_type(member)
+                    && nominal_class_fqn_of_type(self.db, &env, member)
+                        .is_none_or(|class| class.matches("polars.datatypes.classes", "Array")))
+        })
+    }
+
+    /// A removed member may be absent, or still present in an older library.
+    /// A concrete definition elsewhere is a different API, even on a subclass.
+    pub(crate) fn has_foreign_member(&self, attr: &ast::ExprAttribute, root: &str) -> bool {
+        let definitions = ty_python_semantic::definitions_for_attribute(self.model(), attr);
+        self.has_foreign_definition(&definitions, root)
+    }
+
+    pub(crate) fn has_foreign_operator(&self, bin: &ast::ExprBinOp, root: &str) -> bool {
+        ty_python_semantic::definitions_for_bin_op(self.model(), bin)
+            .is_some_and(|(definitions, _)| self.has_foreign_definition(&definitions, root))
+    }
+
+    fn has_foreign_definition(
+        &self,
+        definitions: &[ty_python_semantic::ResolvedDefinition<'db>],
+        root: &str,
+    ) -> bool {
+        definitions.iter().any(|resolved| {
+            resolved
+                .definition()
+                .and_then(|def| {
+                    file_to_module(self.db, def.program_file(self.db).resolver_file(self.db))
+                })
+                .is_none_or(|module| module.name(self.db).components().next() != Some(root))
+        })
+    }
+
     /// Whether a first-party module replaces the library `root`.
     pub(crate) fn is_shadowed(&self, root: &str) -> bool {
         is_shadowed_library_module(self.db, root)
@@ -590,15 +652,17 @@ impl<'db> TyTypeProvider<'db> {
                 &env,
                 param.parameter.inferred_type(&probes_model)?,
             )?;
-            if is_dynamic_or_unresolved(ty) {
-                return None;
-            }
-            if is_internal_extension_type(self.db, &env, ty) {
-                return None;
-            }
-            // Reject non-sentinel probes whose resolved class definition originates from first-party
-            // code or a non-stub runtime file in `extra_paths`.
-            if probe != ProbeId::Sentinel && is_shadowed_defined_type(self.db, &env, ty) {
+            // An unknown or shadowed arm makes the entire target unreliable.
+            let members = match ty {
+                Type::Union(union) => union.elements(self.db),
+                _ => std::slice::from_ref(&ty),
+            };
+            if members.iter().any(|&member| {
+                is_dynamic_or_unresolved(member)
+                    || is_internal_extension_type(self.db, &env, member)
+                    || (probe != ProbeId::Sentinel
+                        && is_shadowed_defined_type(self.db, &env, member))
+            }) {
                 return None;
             }
             return Some(ty);
