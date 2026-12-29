@@ -88,12 +88,16 @@ impl Client {
     }
 
     fn diagnostics(&self, version: Option<i32>) -> Value {
+        self.diagnostics_for(&self.uri, version)
+    }
+
+    fn diagnostics_for(&self, uri: &Url, version: Option<i32>) -> Value {
         let message = self.read();
         let Message::Notification(note) = message else {
             panic!("expected diagnostics, got {message:?}")
         };
         assert_eq!(note.method, "textDocument/publishDiagnostics", "{note:?}");
-        assert_eq!(note.params["uri"], self.uri.as_str());
+        assert_eq!(note.params["uri"], uri.as_str());
         assert_eq!(note.params["version"], json!(version));
         note.params["diagnostics"].clone()
     }
@@ -769,5 +773,90 @@ fn cancelling_a_large_selection_leaves_cursor_actions_responsive() {
         client.actions_with_context(&range, &json!({"diagnostics":[],"only":["quickfix"]}));
     assert_eq!(actions[0]["title"], format!("Fix {RULE}"));
     assert_eq!(actions.as_array().expect("actions").len(), 2);
+    client.shutdown();
+}
+
+#[cfg(feature = "typed")]
+#[test]
+fn typed_server_handles_deep_actions_and_refreshes_open_imports() {
+    let mut client = Client::new(
+        "typed",
+        json!({"capabilities":{}, "initializationOptions":{"typeCheck":"off"}}),
+    );
+    let config = client.root.join("xpx.toml");
+    let select = format!("select = ['polars', '{RULE}']");
+    fs::write(&config, format!("{select}\npython-version = '3.11'\n")).expect("initial config");
+    let helper = client.root.join("helper.py");
+    let disk = "frame = 42\n";
+    fs::write(&helper, disk).expect("on-disk helper");
+    client.uri = Url::from_file_path(&helper).expect("helper URI");
+    let lazy = "import polars as pl\nframe = pl.LazyFrame()\n";
+    assert_eq!(client.open(lazy), json!([]));
+    let consumer = Url::from_file_path(client.root.join("consumer.py")).expect("consumer URI");
+    let helper_uri = std::mem::replace(&mut client.uri, consumer);
+    let source = format!(
+        "{TEXT}import polars as pl\nfrom helper import frame\nfor _ in range(3):\n    frame.collect()\nx = 0{}\n",
+        " + 1".repeat(2000)
+    );
+    let initial = client.open(&source);
+    assert_eq!(initial[0]["code"], RULE);
+    let actions = client.actions(&initial[0], "quickfix");
+    assert_eq!(actions[0]["title"], format!("Fix {RULE}"));
+    client.notify(
+        "workspace/didChangeConfiguration",
+        json!({"settings":{"xpx":{"typeCheck":"auto","unsafeFixes":true}}}),
+    );
+    let active = client.diagnostics(Some(1));
+    assert_eq!(client.diagnostics_for(&helper_uri, Some(1)), json!([]));
+
+    // The test probe lives only in the library test build. Once the production
+    // rule is registered, exercise its actual published findings over stdio too.
+    let collect = "polars/polars-collect-in-loop";
+    let has_collect = xpx::registry::ALL_RULES
+        .iter()
+        .any(|rule| rule.id == collect);
+    if has_collect {
+        assert_eq!(active[1]["code"], collect);
+        let actions = client.actions(&active[1], "quickfix");
+        assert_eq!(actions[0]["title"], format!("Fix (unsafe) {collect}"));
+        let all = client.actions(&active[1], "source.fixAll");
+        let fixed = all[0]["edit"]["changes"][client.uri.as_str()][0]["newText"]
+            .as_str()
+            .expect("fixed source");
+        assert!(fixed.contains("pl.collect_all("));
+        assert!(fixed.contains("sigma=1"));
+    }
+    let consumer = std::mem::replace(&mut client.uri, helper_uri);
+    for (version, text, expected) in [(2, disk, &initial), (3, lazy, &active)] {
+        client.change(version, &json!([{"text":text}]));
+        if has_collect {
+            assert_eq!(client.diagnostics_for(&consumer, Some(1)), *expected);
+        }
+        assert_eq!(client.diagnostics(Some(version)), json!([]));
+    }
+    assert_eq!(fs::read_to_string(&helper).expect("unchanged disk"), disk);
+    fs::write(
+        &config,
+        format!("{select}\npython-version = '3.12'\nignore = ['{RULE}']\n"),
+    )
+    .expect("reload config");
+    client.notify(
+        "textDocument/didSave",
+        json!({"textDocument":{"uri": Url::from_file_path(&config).expect("config URI")}}),
+    );
+    let refreshed = client.diagnostics_for(&consumer, Some(1));
+    assert_eq!(
+        refreshed.as_array().expect("after reload"),
+        &active.as_array().expect("initial findings")[1..]
+    );
+    assert_eq!(client.diagnostics(Some(3)), json!([]));
+    client.notify(
+        "textDocument/didClose",
+        json!({"textDocument":{"uri":client.uri}}),
+    );
+    assert_eq!(client.diagnostics(None), json!([]));
+    if has_collect {
+        assert_eq!(client.diagnostics_for(&consumer, Some(1)), json!([]));
+    }
     client.shutdown();
 }

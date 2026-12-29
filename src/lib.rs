@@ -183,7 +183,7 @@ pub struct FileCheckResult {
     pub notebook: Option<NotebookMap>,
     pub(crate) import_from_ranges: Option<Vec<TextRange>>,
     // Even a clean typed consumer can gain or lose a finding when only its imports change.
-    pub(crate) used_types: bool,
+    pub used_types: bool,
 }
 
 pub fn collect_python_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
@@ -314,6 +314,30 @@ pub fn check_source_with_options(
             &Session::new(options, &[]),
         )
     })
+}
+
+/// Check one editor buffer against the same snapshot used for its imports
+/// and fix previews. The server runs this on its large-stack ty worker.
+#[cfg(feature = "typed")]
+pub fn check_open_document(
+    source: &str,
+    path: &Path,
+    options: &CheckOptions,
+    open: &std::sync::Arc<types::overlay::OpenBuffers>,
+    workspace: Option<&Path>,
+) -> FileCheckResult {
+    let mut session = Session::new(options, &[]);
+    session.engine.open = Some(open);
+    if options.config.project_root().as_os_str().is_empty() {
+        session.engine.repository = workspace;
+    }
+    check_cached_source(
+        path,
+        Cow::Borrowed(source),
+        options,
+        FixExecution::InMemory,
+        &session,
+    )
 }
 
 pub(crate) fn io_failure(path: &Path, message: String) -> FileCheckResult {

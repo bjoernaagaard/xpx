@@ -3,6 +3,8 @@
 //! arrived during analysis, so stale edits and diagnostics never get sent.
 mod actions;
 mod document;
+#[cfg(feature = "typed")]
+mod typed;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -66,6 +68,8 @@ pub fn run() -> Result<ExitCode> {
         .or_else(|| unsafe_setting(&options["settings"]))
         .unwrap_or_default();
     let mut session = Session {
+        #[cfg(feature = "typed")]
+        typed: typed::Typed::new(options),
         roots: workspace_roots(&init),
         versioned: init.pointer("/capabilities/workspace/workspaceEdit/documentChanges")
             == Some(&Value::Bool(true)),
@@ -95,6 +99,10 @@ pub fn run() -> Result<ExitCode> {
         );
         connection.sender.send(request.into())?;
     }
+    // Include quick-fix parsing and pure fallbacks in the stack guarantee.
+    #[cfg(feature = "typed")]
+    let status = xpx::types::build_ty_rayon_pool(1)?.install(|| session.serve(&connection))?;
+    #[cfg(not(feature = "typed"))]
     let status = session.serve(&connection)?;
     drop(connection);
     threads.join()?;
@@ -130,6 +138,8 @@ fn unsafe_setting(settings: &Value) -> Option<bool> {
 
 #[derive(Default)]
 struct Session {
+    #[cfg(feature = "typed")]
+    typed: typed::Typed,
     roots: Vec<PathBuf>,
     docs: BTreeMap<Url, Document>,
     jobs: VecDeque<Job>,
@@ -233,6 +243,10 @@ impl Session {
         let Some(job) = self.jobs.front_mut() else {
             return Ok(());
         };
+        #[cfg(feature = "typed")]
+        let mode = self.typed.mode;
+        #[cfg(feature = "typed")]
+        let buffers = self.typed.buffers(&self.docs);
         if let Some(message) = job.ready.take() {
             if let Message::Response(response) = &message {
                 self.queue.incoming.complete(&response.id);
@@ -246,7 +260,12 @@ impl Session {
                     Response::new_ok(id.clone(), doc.hover(*position))
                 }
                 (Query::Actions(actions), Some(doc)) => {
-                    let Some(result) = actions.advance(doc, self.versioned) else {
+                    let Some(result) = actions.advance(
+                        doc,
+                        self.versioned,
+                        #[cfg(feature = "typed")]
+                        buffers,
+                    ) else {
                         return Ok(());
                     };
                     Response::new_ok(id.clone(), result)
@@ -254,7 +273,14 @@ impl Session {
             };
             job.ready = Some(response.into());
         } else if let Some(doc) = self.docs.get_mut(&job.uri) {
-            let diagnostics = match doc.refresh(self.unsafe_fixes, &self.roots) {
+            let diagnostics = match doc.refresh(
+                self.unsafe_fixes,
+                &self.roots,
+                #[cfg(feature = "typed")]
+                mode,
+                #[cfg(feature = "typed")]
+                buffers,
+            ) {
                 Ok(list) => list,
                 Err(error) => {
                     log_error(connection, &error)?;
@@ -274,9 +300,18 @@ impl Session {
                 doc.options = None;
             }
         }
+        #[cfg(feature = "typed")]
+        self.typed.invalidate();
+        let affected = |key: &Url| {
+            #[cfg(feature = "typed")]
+            if self.docs.get(key).is_some_and(|doc| doc.used_types) {
+                return true;
+            }
+            uri.is_none_or(|uri| uri == key)
+        };
         let mut stale = Vec::new();
         self.jobs.retain(|job| {
-            if uri.is_some_and(|uri| *uri != job.uri) {
+            if !affected(&job.uri) {
                 return true;
             }
             if let Some((id, _)) = &job.request {
@@ -292,16 +327,12 @@ impl Session {
         for response in stale {
             connection.sender.send(response.into())?;
         }
-        self.jobs.extend(
-            self.docs
-                .keys()
-                .filter(|key| uri.is_none_or(|uri| uri == *key))
-                .map(|uri| Job {
-                    uri: uri.clone(),
-                    request: None,
-                    ready: None,
-                }),
-        );
+        self.jobs
+            .extend(self.docs.keys().filter(|key| affected(key)).map(|uri| Job {
+                uri: uri.clone(),
+                request: None,
+                ready: None,
+            }));
         Ok(())
     }
 
@@ -370,12 +401,20 @@ impl Session {
                 if refresh_references || is_config(&uri) {
                     return self.invalidate(connection, None);
                 }
+                #[cfg(feature = "typed")]
+                if !python {
+                    return Ok(());
+                }
                 uri
             }
             notification::DidCloseTextDocument::METHOD => {
                 let uri = serde_json::from_value::<DidCloseTextDocumentParams>(note.params)?
                     .text_document
                     .uri;
+                #[cfg(feature = "typed")]
+                if !self.docs.contains_key(&uri) {
+                    return Ok(());
+                }
                 if self.docs.remove(&uri).is_some() {
                     connection
                         .sender
@@ -395,6 +434,8 @@ impl Session {
                 if params.settings.is_null() {
                     return Ok(());
                 }
+                #[cfg(feature = "typed")]
+                self.typed.configure(&params.settings);
                 self.unsafe_fixes =
                     unsafe_setting(&params.settings).unwrap_or(self.initial_unsafe_fixes);
                 return self.invalidate(connection, None);

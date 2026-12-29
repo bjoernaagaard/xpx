@@ -2,6 +2,7 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
 use ruff_db::file_revision::FileRevision;
@@ -114,6 +115,42 @@ pub(super) enum Buffer {
     Notebook(Box<Notebook>),
 }
 
+/// One immutable view of all synchronized editor documents. The checked
+/// file's private buffer takes precedence while previewing iterative fixes.
+#[derive(Debug, Default)]
+pub struct OpenBuffers {
+    files: BTreeMap<SystemPathBuf, Buffer>,
+    children: BTreeMap<SystemPathBuf, BTreeMap<SystemPathBuf, FileType>>,
+}
+
+// LSP file URIs supply absolute paths. Anchor OsSystem at the first one
+// so creating a snapshot does not depend on the server's working directory.
+impl<'a> FromIterator<(&'a Path, &'a str)> for OpenBuffers {
+    fn from_iter<T: IntoIterator<Item = (&'a Path, &'a str)>>(documents: T) -> Self {
+        let mut system = None;
+        let mut buffers = Self::default();
+        for (path, text) in documents {
+            let Some(path) = SystemPath::from_std_path(path).filter(|path| path.is_absolute())
+            else {
+                continue;
+            };
+            let os = system.get_or_insert_with(|| OsSystem::new(path.parent().unwrap_or(path)));
+            let path = buffer_path(os, path);
+            let mut kind = FileType::File;
+            for child in path.ancestors() {
+                let Some(parent) = child.parent() else { break };
+                let siblings = buffers.children.entry(parent.to_path_buf()).or_default();
+                if siblings.insert(child.to_path_buf(), kind).is_some() || os.is_directory(parent) {
+                    break;
+                }
+                kind = FileType::Directory;
+            }
+            buffers.files.insert(path, Buffer::Python(text.to_owned()));
+        }
+        buffers
+    }
+}
+
 /// Cross-platform [`System`] overlaying an immutable virtual stub directory on top of [`OsSystem`].
 ///
 /// Implements [`System`] directly without delegating Windows paths to `MemoryFileSystem`.
@@ -124,6 +161,7 @@ pub struct OverlaySystem {
     virtual_tree: Arc<VirtualStubTree>,
     pub(super) environment_roots: Arc<[SystemPathBuf]>,
     pub(super) snapshot: Option<Arc<Snapshot>>,
+    pub(super) open: Option<Arc<OpenBuffers>>,
     pub(super) buffer: Option<Arc<(SystemPathBuf, Buffer)>>,
 }
 
@@ -145,6 +183,7 @@ impl OverlaySystem {
             virtual_tree,
             environment_roots: Arc::default(),
             snapshot: None,
+            open: None,
             buffer: None,
         }
     }
@@ -241,8 +280,16 @@ impl OverlaySystem {
     }
 
     fn input(&self, path: &SystemPath) -> Option<&Buffer> {
-        let (target, buffer) = self.buffer.as_deref()?;
-        (target.as_path() == path).then_some(buffer)
+        if let Some((target, buffer)) = self.buffer.as_deref()
+            && target.as_path() == path
+        {
+            return Some(buffer);
+        }
+        self.open.as_ref()?.files.get(path)
+    }
+
+    fn children(&self, path: &SystemPath) -> Option<&BTreeMap<SystemPathBuf, FileType>> {
+        self.open.as_ref()?.children.get(path)
     }
 
     pub fn os(&self) -> &OsSystem {
@@ -304,6 +351,13 @@ impl System for OverlaySystem {
                 FileType::File,
             ));
         }
+        if self.children(path).is_some() {
+            return Ok(Metadata::new(
+                FileRevision::new(1),
+                Some(0o555),
+                FileType::Directory,
+            ));
+        }
         if self.virtual_tree.is_under_root(path) {
             let Some((_, node)) = self.virtual_tree.lookup(path) else {
                 return Err(not_found(path));
@@ -319,7 +373,7 @@ impl System for OverlaySystem {
     }
 
     fn canonicalize_path(&self, path: &SystemPath) -> Result<SystemPathBuf> {
-        if self.input(path).is_some() {
+        if self.input(path).is_some() || self.children(path).is_some() {
             return Ok(path.to_path_buf());
         }
         if self.virtual_tree.is_under_root(path) {
@@ -447,7 +501,14 @@ impl System for OverlaySystem {
             return Ok(Box::new(entries.into_iter()));
         }
         let (system, resolved) = self.filesystem(path);
-        let entries = system.read_directory(&resolved)?;
+        let entries: Box<dyn Iterator<Item = _>> = match system.read_directory(&resolved) {
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound && self.children(path).is_some() =>
+            {
+                Box::new(std::iter::empty())
+            }
+            entries => entries?,
+        };
         if resolved.as_ref() != path {
             let parent = path.to_path_buf();
             return Ok(Box::new(entries.map(move |entry| {
@@ -459,15 +520,27 @@ impl System for OverlaySystem {
                 Ok(DirectoryEntry::new(parent.join(name), entry.file_type()))
             })));
         }
-        let Some((target, _)) = self
-            .buffer
-            .as_deref()
-            .filter(|(target, _)| target.parent() == Some(path))
-        else {
+        // A newly created module or package may exist only in the editor.
+        // List each child once, even when it also exists on disk.
+        let entries: Box<dyn Iterator<Item = _>> = if let Some(children) = self.children(path) {
+            let disk = entries
+                .filter(move |entry| !matches!(entry, Ok(e) if children.contains_key(e.path())));
+            let open = children
+                .iter()
+                .map(|(path, &kind)| Ok(DirectoryEntry::new(path.clone(), kind)));
+            Box::new(disk.chain(open))
+        } else {
+            entries
+        };
+        let Some((target, _)) = self.buffer.as_deref().filter(|(target, _)| {
+            target.parent() == Some(path)
+                && self
+                    .open
+                    .as_ref()
+                    .is_none_or(|open| !open.files.contains_key(target))
+        }) else {
             return Ok(entries);
         };
-        // ty discovers package modules through directory listings, including
-        // unsaved buffers. Replace any disk entry with the same virtual leaf.
         let leaf = DirectoryEntry::new(target.to_path_buf(), FileType::File);
         Ok(Box::new(
             entries

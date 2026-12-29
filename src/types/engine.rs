@@ -12,7 +12,7 @@ use ruff_python_parser::{Mode, lexer::lex};
 use unicode_normalization::UnicodeNormalization;
 
 use super::db::{canonical_or_absolute_path, nearest_non_package_parent, roots_for_system};
-use super::overlay::{Buffer, buffer_path};
+use super::overlay::{Buffer, OpenBuffers, buffer_path};
 use super::stubs::{BUNDLED_STUB_LIBRARIES, has_first_party_module};
 use super::{
     EnvironmentMode, OverlaySystem, TargetLoadError, TyConfig, XpxDb, build_ty_rayon_pool,
@@ -89,6 +89,7 @@ pub(crate) struct Engine<'a> {
     hermetic: bool,
     buffered: bool,
     pub(crate) repository: Option<&'a Path>,
+    pub(crate) open: Option<&'a Arc<OpenBuffers>>,
 }
 
 impl<'a> Engine<'a> {
@@ -101,6 +102,7 @@ impl<'a> Engine<'a> {
             hermetic: false,
             buffered: files.is_empty(),
             repository: None,
+            open: None,
         }
     }
 
@@ -126,6 +128,7 @@ impl<'a> Engine<'a> {
         Self {
             buffered: true,
             repository: self.repository,
+            open: self.open,
             history: self.history,
             hermetic: self.hermetic,
             ..Self::new(self.options, self.files)
@@ -208,6 +211,7 @@ impl<'a> Engine<'a> {
         } else {
             buffer_path(system.os(), &cwd.join(raw))
         };
+        system.open = self.open.map(Arc::clone);
         if let Some(input) = buffer {
             system.buffer = Some(Arc::new((target.clone(), input)));
         }
@@ -433,3 +437,81 @@ fn imports(source: &str, mode: Mode, packs: PackSet) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[test]
+fn editor_rechecks_unchanged_consumer_against_open_imports() {
+    let project = tests::Project::new();
+    let root = &project.0;
+    let consumer = root.join("consumer.py");
+    let helper = root.join("helper.py");
+    let source = "import polars\nfrom helper import frame\nobserve_twice(frame)\n";
+    let disk = "frame = 42\n";
+    let lazy = "import polars as pl\nframe = pl.LazyFrame()\n";
+    std::fs::write(&helper, disk).expect("disk helper");
+    let mut options = tests::options();
+    install(1, || {
+        let check = |text: Option<&str>, options: &CheckOptions| {
+            let docs = std::iter::once((consumer.as_path(), source))
+                .chain(text.map(|text| (helper.as_path(), text)));
+            let open = Arc::new(docs.collect());
+            let result = crate::check_open_document(source, &consumer, options, &open, Some(root));
+            assert!(result.io_error.is_none(), "{result:?}");
+            result
+        };
+        for (text, hits) in [
+            (None, 0),
+            (Some(lazy), 1),
+            (Some(disk), 0),
+            (Some(lazy), 1),
+            (None, 0),
+        ] {
+            let result = check(text, &options);
+            assert!(result.used_types, "{result:?}");
+            assert_eq!(result.diagnostics.len(), hits, "{result:?}");
+        }
+        options.fix = true;
+        let result = check(Some(lazy), &options);
+        assert_eq!(result.fixes_applied, 2, "{result:?}");
+        assert_eq!(
+            result.diff.expect("fix-all").fixed,
+            source.replace("observe_twice", "observed")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&helper).expect("unchanged helper"),
+            disk
+        );
+        assert!(!consumer.exists());
+    })
+    .expect("editor pool");
+}
+
+#[test]
+fn editor_discovers_new_package_and_unsaved_transitive_import() {
+    let project = tests::Project::new();
+    let root = &project.0;
+    let files = [
+        (
+            "consumer.py",
+            "import polars\nfrom pkg import frame\nobserve(frame)\n",
+        ),
+        ("pkg/__init__.py", "from .helper import frame\n"),
+        (
+            "pkg/helper.py",
+            "import polars as pl\nframe = pl.LazyFrame()\n",
+        ),
+    ]
+    .map(|(name, text)| (root.join(name), text));
+    let open = Arc::new(
+        files
+            .iter()
+            .map(|(path, text)| (path.as_path(), *text))
+            .collect(),
+    );
+    let (path, source) = &files[0];
+    let result = install(1, || {
+        crate::check_open_document(source, path, &tests::options(), &open, Some(root))
+    })
+    .expect("editor pool");
+    assert_eq!(result.diagnostics.len(), 1, "{result:?}");
+    assert!(!root.join("pkg").exists());
+}
