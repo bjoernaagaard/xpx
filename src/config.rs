@@ -22,7 +22,9 @@ use crate::references::{
     CollectionMode, ReferenceExtractFlags, collect_references_with_sources,
     collect_references_with_sources_map, normalize_banned_word, reference_python_files_map,
 };
-use crate::registry::{RuleMeta, RuleSet, Severity, is_known_selector};
+use crate::registry::{
+    Pack, PackSet, RuleMeta, RuleSet, Severity, is_known_selector, matches_selector,
+};
 use crate::versions::{LibraryVersions, has_project_boundary};
 
 /// Default directory and artifact patterns excluded during directory traversal when `exclude` is
@@ -176,11 +178,135 @@ struct RawReferencesConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Workflow {
+    #[serde(alias = "feature-engineering")]
+    feature_engineering: Option<bool>,
+    #[serde(alias = "time-series")]
+    time_series: Option<bool>,
+    target: Option<String>,
+    #[serde(alias = "prediction-cutoff")]
+    prediction_cutoff: Option<String>,
+    features: Vec<Feature>,
+    source: Option<String>,
+    #[serde(alias = "group-keys")]
+    group_keys: Option<Vec<String>>,
+    #[serde(alias = "prior-only")]
+    prior_only: Option<bool>,
+    pub(crate) gaps: bool,
+    pub(crate) intermittent: bool,
+    #[serde(skip)]
+    root: PathBuf,
+    #[serde(skip)]
+    canonical_root: Option<PathBuf>,
+}
+
+struct ManifestSearch<'a> {
+    start: &'a Path,
+    select: &'a [String],
+    ignore: &'a [String],
+}
+
+#[derive(Debug, Deserialize)]
+struct Manifest {
+    target: String,
+    prediction_cutoff: String,
+    features: Vec<Feature>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Feature {
+    // Descriptive fields from the published manifest do not affect matching.
+    #[serde(rename = "id")]
+    _id: Option<de::IgnoredAny>,
+    #[serde(rename = "name")]
+    _name: Option<de::IgnoredAny>,
+    #[serde(rename = "kind")]
+    _kind: Option<de::IgnoredAny>,
+    #[serde(rename = "column")]
+    _column: Option<de::IgnoredAny>,
+    owner: PathBuf,
+    node: String,
+    rolling: Option<Rolling>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rolling {
+    source: String,
+    #[serde(default, alias = "group-keys")]
+    group_keys: Vec<String>,
+    #[serde(default, alias = "prior-only")]
+    prior_only: bool,
+}
+
+impl Workflow {
+    fn set_root(&mut self, root: &Path) {
+        self.root = root.to_path_buf();
+        self.canonical_root = canonicalize_if_nonempty(&self.root);
+        for f in &mut self.features {
+            f.owner = normalize_lexical(&f.owner);
+        }
+    }
+
+    fn declared(&self) -> bool {
+        !self.features.is_empty()
+            || self.source.is_some()
+            || self.target.is_some()
+            || self.group_keys.is_some()
+            || self.prior_only.is_some()
+            || self.prediction_cutoff.is_some()
+    }
+
+    fn packs(&self) -> PackSet {
+        let mut packs = PackSet::default();
+        if self.feature_engineering.unwrap_or_else(|| self.declared()) {
+            packs.insert(Pack::FeatureEngineering);
+        }
+        if self.time_series.unwrap_or(self.gaps || self.intermittent) {
+            packs.insert(Pack::TimeSeries);
+        }
+        packs
+    }
+
+    pub(crate) fn rolling(
+        &self,
+        path: &Path,
+        node: &str,
+        source: &str,
+    ) -> Option<(&[String], bool)> {
+        if self.features.is_empty() {
+            return (self.source.as_ref().or(self.target.as_ref())? == source).then_some((
+                self.group_keys.as_deref().unwrap_or_default(),
+                self.prior_only.unwrap_or_default(),
+            ));
+        }
+        let owner = project_relative_path(&self.root, self.canonical_root.as_deref(), path)?;
+        let physical = self.canonical_root.as_ref().and_then(|root| {
+            fs::canonicalize(path)
+                .ok()?
+                .strip_prefix(root)
+                .ok()
+                .map(Path::to_path_buf)
+        });
+        let mut entries = self.features.iter().filter(|f| {
+            f.node == node && (f.owner == owner || physical.as_ref() == Some(&f.owner))
+        });
+        let rolling = entries.next()?.rolling.as_ref()?;
+        (entries.next().is_none() && rolling.source == source)
+            .then_some((&rolling.group_keys, rolling.prior_only))
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 struct RawConfig {
     policy: Vec<RawPolicy>,
     #[serde(deserialize_with = "deserialize_table_only")]
     canonical_apis: BTreeMap<String, toml::Value>,
+    #[serde(deserialize_with = "deserialize_opt_table_only")]
+    workflow: Option<Workflow>,
     select: Option<Vec<String>>,
     ignore: Option<Vec<String>>,
     per_file_ignores: BTreeMap<String, Vec<String>>,
@@ -252,6 +378,7 @@ struct CompiledMatchers {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub(crate) policies: Option<Arc<Policies>>,
+    pub(crate) workflow: Option<Arc<Workflow>>,
     project_root: PathBuf,
     source_file: Option<PathBuf>,
     select: Option<Vec<String>>,
@@ -299,6 +426,7 @@ impl Config {
             project_root,
             source_file: None,
             policies: None,
+            workflow: None,
             select: None,
             ignore: None,
             per_file_ignores: BTreeMap::new(),
@@ -396,16 +524,26 @@ impl Config {
     /// `[tool.poetry]`, or `[build-system]`, malformed `pyproject.toml`, `setup.cfg`, or
     /// `setup.py`).
     pub fn discover(paths: &[PathBuf]) -> Result<Self> {
+        Self::discover_for(paths, &[], &[])
+    }
+
+    pub fn discover_for(paths: &[PathBuf], select: &[String], ignore: &[String]) -> Result<Self> {
         let cwd =
             std::env::current_dir().context("failed to determine current working directory")?;
         let start_dir = discovery_start_dir(paths, &cwd);
+        let search = ManifestSearch {
+            start: &start_dir,
+            select,
+            ignore,
+        };
         let mut nearest_project: Option<(PathBuf, toml::Value)> = None;
         let mut boundary_dir: Option<PathBuf> = None;
 
         for dir in start_dir.ancestors() {
             let xpx_toml = dir.join("xpx.toml");
             if probe_config_file(&xpx_toml)? {
-                let mut config = Self::load_xpx_file(&xpx_toml, dir, boundary_dir.is_none())?;
+                let mut config =
+                    Self::load_xpx_file(&xpx_toml, dir, boundary_dir.is_none(), &search)?;
                 config.auto_discover_pyproject_deps = true;
                 if let Some((dep_dir, dep_doc)) = &nearest_project {
                     config.apply_pyproject_doc(dep_doc, dep_dir);
@@ -424,9 +562,10 @@ impl Config {
                         pyproject.display()
                     )
                 })?;
-                let doc: toml::Value = toml::from_str(&raw)
-                    .map_err(|err| format_parse_error(Some(&pyproject), &err))?;
-                if let Some(mut config) = Self::parse_pyproject_value(&doc, dir, Some(pyproject))? {
+                let doc = parse_toml(&raw, Some(&pyproject))?;
+                if let Some(mut config) =
+                    Self::parse_pyproject_value(&doc, dir, Some(pyproject), Some(&search))?
+                {
                     config.auto_discover_pyproject_deps = true;
                     if let Some((dep_dir, dep_doc)) = &nearest_project {
                         config.apply_pyproject_doc(dep_doc, dep_dir);
@@ -466,11 +605,73 @@ impl Config {
             },
         };
         config.auto_discover_pyproject_deps = true;
-        Ok(config)
+        config.with_manifest(&search)
+    }
+
+    pub fn selectors<'a>(
+        &'a self,
+        select: &'a [String],
+        ignore: &'a [String],
+    ) -> (Option<&'a [String]>, &'a [String]) {
+        let select = if select.is_empty() {
+            self.select()
+        } else {
+            Some(select)
+        };
+        let ignore = if ignore.is_empty() {
+            self.ignore().unwrap_or_default()
+        } else {
+            ignore
+        };
+        (select, ignore)
+    }
+
+    fn with_manifest(mut self, search: &ManifestSearch<'_>) -> Result<Self> {
+        let (select, ignore) = self.selectors(search.select, search.ignore);
+        if self
+            .workflow
+            .as_ref()
+            .is_some_and(|w| w.feature_engineering == Some(false) || w.declared())
+            || !crate::rules::feature_engineering::RULES.iter().any(|r| {
+                select.is_none_or(|s| s.iter().any(|v| matches_selector(r, v)))
+                    && !ignore.iter().any(|v| matches_selector(r, v))
+            })
+        {
+            return Ok(self);
+        }
+        for dir in search.start.ancestors() {
+            if self.source_file.is_some() && !dir.starts_with(&self.project_root) {
+                break;
+            }
+            let path = dir.join("feature-engineering.json");
+            if !probe_config_file(&path)? {
+                continue;
+            }
+            let manifest: Manifest = serde_json::from_slice(
+                &fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?,
+            )
+            .with_context(|| format!("invalid workflow manifest {}", path.display()))?;
+            if manifest.target.trim().is_empty() || manifest.prediction_cutoff.trim().is_empty() {
+                bail!("empty target or prediction_cutoff in {}", path.display());
+            }
+            let workflow = Arc::get_mut(self.workflow.get_or_insert_with(Arc::default))
+                .expect("configuration is private during discovery");
+            workflow.target = Some(manifest.target);
+            workflow.prediction_cutoff = Some(manifest.prediction_cutoff);
+            workflow.features = manifest.features;
+            workflow.set_root(dir);
+            workflow.feature_engineering = Some(true);
+            break;
+        }
+        Ok(self)
     }
 
     /// Load configuration explicitly from `path` (`xpx.toml` or `pyproject.toml`).
     pub fn load_file(path: &Path) -> Result<Self> {
+        Self::load_file_for(path, &[], &[])
+    }
+
+    pub fn load_file_for(path: &Path, select: &[String], ignore: &[String]) -> Result<Self> {
         let meta = fs::metadata(path)
             .with_context(|| format!("failed to read configuration file `{}`", path.display()))?;
         if !meta.is_file() {
@@ -489,6 +690,11 @@ impl Config {
             .parent()
             .map_or_else(|| cwd.clone(), Path::to_path_buf);
 
+        let search = ManifestSearch {
+            start: &project_root,
+            select,
+            ignore,
+        };
         let mut config = if path
             .file_name()
             .is_some_and(|name| name == "pyproject.toml")
@@ -496,27 +702,37 @@ impl Config {
             let content = fs::read_to_string(path).with_context(|| {
                 format!("failed to read configuration file `{}`", path.display())
             })?;
-            Self::parse_pyproject_toml(&content, &project_root, Some(path.to_path_buf()))?
-                .ok_or_else(|| {
+            let file = Some(path.to_path_buf());
+            let doc = parse_toml(&content, Some(path))?;
+            Self::parse_pyproject_value(&doc, &project_root, file, Some(&search))?.ok_or_else(
+                || {
                     anyhow::anyhow!(
                         "configuration file `{}` does not contain a `[tool.xpx]` table",
                         path.display()
                     )
-                })?
+                },
+            )?
         } else {
-            Self::load_xpx_file(path, &project_root, true)?
+            Self::load_xpx_file(path, &project_root, true, &search)?
         };
         config.auto_discover_pyproject_deps = true;
         Ok(config)
     }
 
-    fn load_xpx_file(path: &Path, project_root: &Path, check_sibling: bool) -> Result<Self> {
+    fn load_xpx_file(
+        path: &Path,
+        project_root: &Path,
+        check_sibling: bool,
+        search: &ManifestSearch<'_>,
+    ) -> Result<Self> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("failed to read configuration file `{}`", path.display()))?;
-        // A failed probe must not leave policy IDs interned by parse_xpx_toml.
+        // A failed probe must not leave policy IDs interned.
         let sibling = project_root.join("pyproject.toml");
         let has_sibling = check_sibling && probe_config_file(&sibling)?;
-        let mut config = Self::parse_xpx_toml(&content, project_root, Some(path.to_path_buf()))?;
+        let raw = parse_toml(&content, Some(path))?;
+        let file = Some(path.to_path_buf());
+        let mut config = Self::from_raw(raw, None, project_root, file, Some(search))?;
         if has_sibling
             && let Ok(raw) = fs::read_to_string(&sibling)
             && let Ok(doc) = toml::from_str::<toml::Value>(&raw)
@@ -533,9 +749,8 @@ impl Config {
         project_root: &Path,
         source_file: Option<PathBuf>,
     ) -> Result<Self> {
-        let raw: RawConfig = toml::from_str(content)
-            .map_err(|err| format_parse_error(source_file.as_deref(), &err))?;
-        Self::from_raw(raw, None, project_root, source_file)
+        let raw = parse_toml(content, source_file.as_deref())?;
+        Self::from_raw(raw, None, project_root, source_file, None)
     }
 
     /// Parse `pyproject.toml` contents, returning `Ok(None)` when no `[tool.xpx]` table is present.
@@ -544,15 +759,15 @@ impl Config {
         project_root: &Path,
         source_file: Option<PathBuf>,
     ) -> Result<Option<Self>> {
-        let doc: toml::Value = toml::from_str(content)
-            .map_err(|err| format_parse_error(source_file.as_deref(), &err))?;
-        Self::parse_pyproject_value(&doc, project_root, source_file)
+        let doc = parse_toml(content, source_file.as_deref())?;
+        Self::parse_pyproject_value(&doc, project_root, source_file, None)
     }
 
     fn parse_pyproject_value(
         doc: &toml::Value,
         project_root: &Path,
         source_file: Option<PathBuf>,
+        search: Option<&ManifestSearch<'_>>,
     ) -> Result<Option<Self>> {
         let pyproject: PyProject = doc
             .clone()
@@ -562,7 +777,7 @@ impl Config {
             return Ok(None);
         };
         let project_table = pyproject.project.as_ref().and_then(toml::Value::as_table);
-        Self::from_raw(raw, project_table, project_root, source_file).map(Some)
+        Self::from_raw(raw, project_table, project_root, source_file, search).map(Some)
     }
 
     fn apply_pyproject_doc(&mut self, doc: &toml::Value, dep_root: &Path) {
@@ -579,6 +794,7 @@ impl Config {
         project_table: Option<&toml::Table>,
         project_root: &Path,
         source_file: Option<PathBuf>,
+        search: Option<&ManifestSearch<'_>>,
     ) -> Result<Self> {
         let label = config_label(source_file.as_deref());
         validate_raw_config(&raw, &label)?;
@@ -634,14 +850,14 @@ impl Config {
         let rules: BTreeMap<String, Severity> =
             raw.rules.into_iter().map(|(k, v)| (k, v.0)).collect();
 
-        // Intern policy metadata only after every fallible config check has passed.
-        let policies = Policies::compile(raw.policy, raw.canonical_apis)
-            .with_context(|| format!("invalid {label}"))?;
-
-        Ok(Self {
+        let mut config = Self {
+            workflow: raw.workflow.map(|mut workflow| {
+                workflow.set_root(&project_root);
+                Arc::new(workflow)
+            }),
             project_root,
             source_file,
-            policies,
+            policies: None,
             select: raw.select,
             ignore: raw.ignore,
             per_file_ignores: raw.per_file_ignores,
@@ -670,7 +886,14 @@ impl Config {
                 collected_references: OnceLock::new(),
                 pyproject_deps_cache: Mutex::new(FxHashMap::default()),
             }),
-        })
+        };
+        if let Some(search) = search {
+            config = config.with_manifest(search)?;
+        }
+        // Intern policy metadata only after every fallible config check has passed.
+        config.policies = Policies::compile(raw.policy, raw.canonical_apis)
+            .with_context(|| format!("invalid {label}"))?;
+        Ok(config)
     }
 
     #[must_use]
@@ -924,11 +1147,16 @@ impl Config {
     }
 
     /// Return the effective [`RuleSet`] for `path`, applying any matching `per-file-ignores`.
-    /// Borrows `base` without allocation when no `per-file-ignores` pattern matches `path`.
+    /// Borrows `base` when neither workflow settings nor per-file ignores change it.
     #[must_use]
     pub fn rule_set_for_path<'a>(&self, base: &'a RuleSet, path: &Path) -> Cow<'a, RuleSet> {
+        let base = self
+            .workflow
+            .as_ref()
+            .and_then(|w| base.with_workflow(w.packs()))
+            .map_or(Cow::Borrowed(base), Cow::Owned);
         if self.compiled.per_file_ignores.is_empty() {
-            return Cow::Borrowed(base);
+            return base;
         }
 
         let rel = self.relative_path(path);
@@ -953,7 +1181,7 @@ impl Config {
         }
 
         if ignored.is_empty() {
-            Cow::Borrowed(base)
+            base
         } else {
             Cow::Owned(base.without_selectors_and_policies(
                 &ignored,
@@ -1224,6 +1452,10 @@ fn config_label(source_file: Option<&Path>) -> String {
         || "configuration".to_string(),
         |path| format!("configuration file `{}`", path.display()),
     )
+}
+
+fn parse_toml<T: de::DeserializeOwned>(content: &str, path: Option<&Path>) -> Result<T> {
+    toml::from_str(content).map_err(|err| format_parse_error(path, &err))
 }
 
 fn format_parse_error(source_file: Option<&Path>, err: &toml::de::Error) -> anyhow::Error {

@@ -258,6 +258,7 @@ struct RuleInfo {
     severity: Severity,
     fix_safety: FixSafety,
     fixable: bool,
+    opt_in: bool,
     tier: RuleTier,
     requires_types: bool,
     summary: &'static str,
@@ -274,6 +275,7 @@ impl RuleInfo {
         Self {
             id: rule.id,
             pack: rule.pack,
+            opt_in: rule.pack.meta().opt_in,
             name: rule.name,
             severity: rule.severity,
             fix_safety: rule.fix_safety,
@@ -451,12 +453,13 @@ fn load_config(args: &CheckArgs, input: InputMode<'_>) -> Result<Config> {
     if args.config.no_config {
         Ok(Config::default())
     } else if let Some(path) = &args.config.config {
-        Config::load_file(path)
+        Config::load_file_for(path, &args.select, &args.ignore)
     } else {
+        let discover = |paths: &[PathBuf]| Config::discover_for(paths, &args.select, &args.ignore);
         match input {
-            InputMode::DefaultCwd => Config::discover(&[PathBuf::from(".")]),
-            InputMode::Paths(paths) => Config::discover(paths),
-            InputMode::Stdin(virtual_path) => Config::discover(&[virtual_path.to_path_buf()]),
+            InputMode::DefaultCwd => discover(&[PathBuf::from(".")]),
+            InputMode::Paths(paths) => discover(paths),
+            InputMode::Stdin(virtual_path) => discover(&[virtual_path.to_path_buf()]),
         }
     }
 }
@@ -508,16 +511,7 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
         bail!("`--python` cannot be empty");
     }
 
-    let select = if args.select.is_empty() {
-        config.select()
-    } else {
-        Some(&args.select[..])
-    };
-    let ignore = if args.ignore.is_empty() {
-        config.ignore().unwrap_or(&[])
-    } else {
-        &args.ignore[..]
-    };
+    let (select, ignore) = config.selectors(&args.select, &args.ignore);
     let rule_set = config.rule_set(select, ignore, args.type_check)?;
     let (fail_on, fail_policy) = resolve_fail_on(min_severity, args, &config, &rule_set)?;
     let unsafe_fixes =
@@ -680,9 +674,10 @@ pub fn run(cli: &Cli) -> Result<ExitCode> {
 }
 
 fn run_policy_test(args: &PolicyTest) -> Result<ExitCode> {
+    let select = ["policy".to_owned(), "python/canonical-api".to_owned()];
     let config = match &args.config {
-        Some(path) => Config::load_file(path)?,
-        None => Config::discover(&[])?,
+        Some(path) => Config::load_file_for(path, &select, &[])?,
+        None => Config::discover_for(&[], &select, &[])?,
     };
     let mut expected = Vec::new();
     if args.expect != ["none"] {
@@ -699,7 +694,6 @@ fn run_policy_test(args: &PolicyTest) -> Result<ExitCode> {
     expected.sort_unstable();
     expected.dedup();
     let path = config.policy_test_path(&args.path)?;
-    let select = ["policy".to_owned(), "python/canonical-api".to_owned()];
     let options = CheckOptions {
         rule_set: config.rule_set(
             Some(&select),
@@ -881,10 +875,15 @@ fn run_rules(args: &RulesArgs) -> Result<ExitCode> {
             for rule in filtered {
                 let _ = writeln!(
                     buf,
-                    "{:<40} {:<7} {:<6} {}",
+                    "{:<40} {:<7} {:<6} {}{}",
                     rule.id,
                     rule.severity.as_str(),
                     fix_safety_str(rule.fix_safety),
+                    if rule.pack.meta().opt_in {
+                        "[opt-in] "
+                    } else {
+                        ""
+                    },
                     rule.summary
                 );
             }
@@ -929,6 +928,7 @@ fn run_rule(args: &RuleArgs) -> Result<ExitCode> {
             let mut buf = String::new();
             let _ = writeln!(buf, "id:             {}", info.id);
             let _ = writeln!(buf, "pack:           {}", info.pack.as_str());
+            let _ = writeln!(buf, "opt-in:         {}", info.opt_in);
             let _ = writeln!(buf, "name:           {}", info.name);
             let _ = writeln!(buf, "severity:       {}", info.severity.as_str());
             let _ = writeln!(buf, "fix-safety:     {}", fix_safety_str(info.fix_safety));

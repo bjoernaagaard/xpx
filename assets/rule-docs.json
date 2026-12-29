@@ -530,6 +530,33 @@
       }
     ]
   },
+  "feature-engineering/rolling-crosses-groups": {
+    "explanation": "A window that crosses a panel boundary mixes observations from different series. Group by the declared keys before computing the window. A discovered `feature-engineering.json` activates this pack. Its `target` and `prediction_cutoff` describe the prediction task. Each entry in `features` links an `owner` path and function `node` to a `rolling` table with `source`, `group_keys` and `prior_only`. The same entries work in `[[tool.xpx.workflow.features]]`.\n\nOpt in with `--select feature-engineering`, the rule ID, or `feature-engineering = true` under `[tool.xpx.workflow]`. Explicit selections limit the rules that run. Ignores still apply.",
+    "examples": [
+      {
+        "before": "def history(frame):\n    return frame[\"price\"].rolling(24).mean()",
+        "after": "def history(frame):\n    return frame.groupby(\"zone\")[\"price\"].transform(lambda s: s.rolling(24).mean())"
+      }
+    ]
+  },
+  "feature-engineering/rolling-includes-current": {
+    "explanation": "The current observation is unavailable at the prediction cutoff. Shift before reducing the window or exclude the right endpoint. Declare a shared `source = \"price\"` and `prior_only = true` in the workflow table, or set these on a feature’s `rolling` entry in `feature-engineering.json`. Selection alone supplies no rolling metadata. Review the shift against your grouping and forecast horizon.\n\nOpt in with `--select feature-engineering`, the rule ID, or `feature-engineering = true` under `[tool.xpx.workflow]`. Explicit selections limit the rules that run. Ignores still apply.",
+    "examples": [
+      {
+        "before": "def history(frame):\n    return frame[\"price\"].rolling(24).mean()",
+        "after": "def history(frame):\n    return frame[\"price\"].shift(1).rolling(24).mean()"
+      }
+    ]
+  },
+  "feature-engineering/target-encoder-before-outer-cv": {
+    "explanation": "Fitting the encoder on all rows lets validation labels influence training features. Put the encoder in the pipeline so each outer fold fits a fresh encoder. The check follows direct scikit-learn calls and unambiguous same-scope assignments. A feature manifest also enables the pack.\n\nOpt in with `--select feature-engineering`, the rule ID, or `feature-engineering = true` under `[tool.xpx.workflow]`. Explicit selections limit the rules that run. Ignores still apply.",
+    "examples": [
+      {
+        "before": "cross_val_score(model, TargetEncoder().fit_transform(X, y), y)",
+        "after": "cross_val_score(make_pipeline(TargetEncoder(), model), X, y)"
+      }
+    ]
+  },
   "feature_engine/arbitrary-outlier-capper-empty": {
     "explanation": "`ArbitraryOutlierCapper` raises `ValueError(\"Please provide at least 1 dictionary with the capping values.\")` when both `max_capping_dict` and `min_capping_dict` are omitted, `None`, or empty.\n\n## What the rule reports\n\nCalls to `ArbitraryOutlierCapper` that do not supply a non-empty `max_capping_dict` or `min_capping_dict`.\n\n## How to fix it\n\nProvide a column-to-bound mapping in `max_capping_dict`, `min_capping_dict`, or both.",
     "examples": [
@@ -6071,6 +6098,51 @@
       {
         "before": "smf.ols(\"y ~ x + x**2\", data)",
         "after": "smf.ols(\"y ~ x + I(x**2)\", data)"
+      }
+    ]
+  },
+  "time-series/gap-unsafe-lag": {
+    "explanation": "A row lag can reach across missing timestamps. Use a calendar frequency or regularize each series first. The check looks for gaps in integer time steps within each series. Set `gaps = true` in the workflow table for known gaps on other calendars.\n\nOpt in with `--select time-series`, the rule ID, or `time-series = true` under `[tool.xpx.workflow]`. Explicit selections limit the rules that run. Ignores still apply.",
+    "examples": [
+      {
+        "before": "frame[\"y\"].shift(1)",
+        "after": "frame[\"y\"].shift(1, freq=\"D\")"
+      }
+    ]
+  },
+  "time-series/mape-on-intermittent": {
+    "explanation": "Percentage errors divide by actual demand. Zero demand makes that ratio undefined. The check looks for zero actuals in the forecasting data or an explicit `intermittent = true` in the workflow table. Choose a metric that works at zero.\n\nOpt in with `--select time-series`, the rule ID, or `time-series = true` under `[tool.xpx.workflow]`. Explicit selections limit the rules that run. Ignores still apply.",
+    "examples": [
+      {
+        "before": "score = mape(holdout, models=[\"prediction\"])",
+        "after": "score = mae(holdout, models=[\"prediction\"])"
+      }
+    ]
+  },
+  "time-series/missing-future-exog": {
+    "explanation": "Training used time-varying inputs beyond the series ID, timestamp and target. Supply their future values for every series and forecast date. Check coverage with `get_missing_future` before predicting.\n\nOpt in with `--select time-series`, the rule ID, or `time-series = true` under `[tool.xpx.workflow]`. Explicit selections limit the rules that run. Ignores still apply.",
+    "examples": [
+      {
+        "before": "model.fit(train, static_features=[])\nmodel.predict(h=2)",
+        "after": "model.fit(train, static_features=[])\nmodel.predict(h=2, X_df=future)"
+      }
+    ]
+  },
+  "time-series/random-time-split": {
+    "explanation": "A random split can put future observations into training. Use a chronological cutoff or a forward splitter. The check requires a time column in a known frame. The unsafe edit disables shuffling for eligible train/test splits. Check the sort order before accepting it.\n\nOpt in with `--select time-series`, the rule ID, or `time-series = true` under `[tool.xpx.workflow]`. Explicit selections limit the rules that run. Ignores still apply.",
+    "examples": [
+      {
+        "before": "train, test = train_test_split(frame.sort_values(\"ds\"))",
+        "after": "train, test = train_test_split(frame.sort_values(\"ds\"), shuffle=False)"
+      }
+    ]
+  },
+  "time-series/ungrouped-lag": {
+    "explanation": "A row shift can use the last observation of a different series. Sort the panel by series and time, then lag within each group. The check requires multiple distinct series IDs in the input.\n\nOpt in with `--select time-series`, the rule ID, or `time-series = true` under `[tool.xpx.workflow]`. Explicit selections limit the rules that run. Ignores still apply.",
+    "examples": [
+      {
+        "before": "lag = frame[\"y\"].shift(1)",
+        "after": "lag = frame.sort_values([\"unique_id\", \"ds\"]).groupby(\"unique_id\")[\"y\"].shift(1)"
       }
     ]
   },
