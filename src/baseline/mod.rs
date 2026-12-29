@@ -687,6 +687,88 @@ mod typed_tests {
     }
 
     #[test]
+    fn since_finds_repository_src_outside_a_configured_subproject() {
+        let project = Project::new();
+        let root = &project.0;
+        git(root, &["init", "-q"]);
+        for name in ["scripts", "src", "subproject"] {
+            fs::create_dir(root.join(name)).expect("project layout");
+        }
+        let consumer = root.join("scripts/run.py");
+        fs::write(
+            &consumer,
+            "import polars\nfrom factory import frame\nobserve(frame)\n",
+        )
+        .expect("consumer");
+        fs::write(
+            root.join("src/factory.py"),
+            "import polars as pl\nframe = pl.LazyFrame()\n",
+        )
+        .expect("factory");
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        let mut opts = options();
+        opts.config = Config::default_with_root(&root.join("subproject"));
+        let summary = comparison().check(&[consumer], &opts).expect("comparison");
+        assert!(summary.io_errors.is_empty(), "{:?}", summary.io_errors);
+        let report = summary.comparison.expect("counts");
+        assert_eq!((report.new, report.unchanged, report.resolved), (0, 1, 0));
+    }
+
+    #[test]
+    fn since_includes_ignored_modules_but_excludes_ordinary_untracked_modules() {
+        let project = Project::new();
+        let root = &project.0;
+        git(root, &["init", "-q"]);
+        let consumer = root.join("consumer.py");
+        fs::write(root.join(".gitignore"), "/generated.py\n").expect("ignore file");
+        fs::write(&consumer, "import polars\nimport generated, today\nobserve(generated.frame)\nobserve(today.frame)\n").expect("consumer");
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        for (name, new) in [("generated.py", 0), ("today.py", 1)] {
+            fs::write(
+                root.join(name),
+                "import polars as pl\nframe = pl.LazyFrame()\n",
+            )
+            .expect("module");
+            let summary = comparison()
+                .check(std::slice::from_ref(&consumer), &options())
+                .expect("comparison");
+            assert!(summary.io_errors.is_empty(), "{:?}", summary.io_errors);
+            let report = summary.comparison.expect("counts");
+            assert_eq!((report.new, report.unchanged, report.resolved), (new, 1, 0));
+        }
+    }
+
+    #[test]
+    fn since_uses_an_unchanged_submodule_as_an_external_dependency() {
+        let project = Project::new();
+        let root = &project.0;
+        git(root, &["init", "-q"]);
+        let dependency = root.join("vendor");
+        fs::create_dir(&dependency).expect("submodule");
+        git(&dependency, &["init", "-q"]);
+        let module = dependency.join("__init__.py");
+        fs::write(&module, "import polars as pl\nframe = pl.LazyFrame()\n").expect("package");
+        git(&dependency, &["add", "."]);
+        git(&dependency, &["commit", "-qm", "dependency"]);
+        let consumer = root.join("consumer.py");
+        fs::write(
+            &consumer,
+            "import polars\nfrom vendor import frame\nobserve(frame)\n",
+        )
+        .expect("consumer");
+        git(root, &["add", "vendor", "consumer.py"]);
+        git(root, &["commit", "-qm", "base"]);
+        let summary = comparison()
+            .check(&[consumer], &options())
+            .expect("comparison");
+        assert!(summary.io_errors.is_empty(), "{:?}", summary.io_errors);
+        let report = summary.comparison.expect("counts");
+        assert_eq!((report.new, report.unchanged, report.resolved), (0, 1, 0));
+    }
+
+    #[test]
     fn since_uses_selected_environment_and_deleted_script_siblings() {
         let project = Project::new();
         let root = &project.0;
@@ -707,6 +789,12 @@ mod typed_tests {
         let stub = "import polars as pl\nframe: pl.LazyFrame\n";
         let project_stub = root.join("project_stub.pyi");
         fs::write(&project_stub, stub).expect("committed stub");
+        #[cfg(unix)]
+        {
+            fs::write(root.join("other.pyi"), "frame: int\n").expect("other stub");
+            std::os::unix::fs::symlink("project_stub.pyi", root.join("current.pyi"))
+                .expect("committed link");
+        }
         git(root, &["add", "."]);
         git(root, &["commit", "-qm", "base"]);
         // This interpreter is deliberately inside the repo and absent from the commit.
@@ -752,6 +840,16 @@ mod typed_tests {
             fs::remove_file(&project_stub).expect("dangling editable install");
             assert_eq!(counts(), (0, 0, 1));
             fs::write(&project_stub, stub).expect("restore working tree");
+
+            // Follow the external chain only as far as the checkout. The next
+            // link was retargeted after the commit and differs on each side.
+            fs::remove_file(&installed).expect("replace link");
+            std::os::unix::fs::symlink("external.pyi", &installed).expect("first hop");
+            std::os::unix::fs::symlink(root.join("current.pyi"), site.join("external.pyi"))
+                .expect("second hop");
+            fs::remove_file(root.join("current.pyi")).expect("replace committed link");
+            std::os::unix::fs::symlink("other.pyi", root.join("current.pyi")).expect("retarget");
+            assert_eq!(counts(), (0, 0, 1));
         }
         fs::remove_dir_all(&scripts).expect("delete scripts");
         assert_eq!(counts(), (0, 0, 1));
@@ -770,13 +868,15 @@ mod typed_tests {
             "import polars as pl\nframe = pl.LazyFrame()\n",
         )
         .expect("factory");
-        symlink("../factory.py", root.join("zzz/__init__.py")).expect("file alias");
+        fs::create_dir(root.join("real")).expect("real directory");
+        symlink("../factory.py", root.join("real/__init__.py")).expect("file alias");
+        symlink("../real", root.join("zzz/sub")).expect("nested directory alias");
         symlink("zzz", root.join("alias")).expect("directory alias");
         symlink(std::ffi::OsStr::from_bytes(b"\xff"), root.join("broken")).expect("non-UTF-8 link");
         let consumer = root.join("consumer.py");
         fs::write(
             &consumer,
-            "import polars\nfrom alias import frame\nobserve(frame)\n",
+            "import polars\nfrom alias.sub import frame\nobserve(frame)\n",
         )
         .expect("consumer");
         git(root, &["add", "."]);

@@ -198,7 +198,7 @@ fn find_project_marker_ancestor(system: &dyn System, start: &SystemPath) -> Opti
     None
 }
 
-fn nearest_non_package_parent(system: &dyn System, start: &SystemPath) -> SystemPathBuf {
+pub(super) fn nearest_non_package_parent(system: &dyn System, start: &SystemPath) -> SystemPathBuf {
     let mut current = start;
     while system.is_file(&current.join("__init__.py"))
         || system.is_file(&current.join("__init__.pyi"))

@@ -109,6 +109,8 @@ pub(crate) struct Revision {
     snapshot: OnceLock<Result<std::sync::Arc<Snapshot>, String>>,
     #[cfg(feature = "typed")]
     pub(crate) targets: Vec<PathBuf>,
+    #[cfg(feature = "typed")]
+    submodules: BTreeSet<String>,
     commit: String,
     tracked: BTreeSet<String>,
     links: BTreeMap<PathBuf, OnceLock<PathBuf>>,
@@ -123,7 +125,7 @@ pub(crate) struct Revision {
 }
 
 impl Revision {
-    pub(super) fn load(root: &Path, reference: &str) -> Result<Self> {
+    fn resolve_commit(root: &Path, reference: &str) -> Result<String> {
         ensure!(!reference.trim().is_empty(), "empty Git ref for --since");
         let commit = git(
             root,
@@ -140,10 +142,17 @@ impl Revision {
             matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid Git ref {reference:?} for --since"
         );
+        Ok(commit)
+    }
+
+    pub(super) fn load(root: &Path, reference: &str) -> Result<Self> {
+        let commit = Self::resolve_commit(root, reference)?;
         let tree = git(root, &["ls-tree", "-rz", &commit, "--"])?;
         // Decode paths individually. Unrelated non-UTF-8 names must not
         // invalidate the inventory or desynchronize rename fields.
         let mut tracked = BTreeSet::new();
+        #[cfg(feature = "typed")]
+        let mut submodules = BTreeSet::new();
         let mut links = BTreeMap::new();
         for entry in tree.split(|&b| b == 0) {
             let Some((mode, path)) = std::str::from_utf8(entry)
@@ -152,6 +161,10 @@ impl Revision {
             else {
                 continue;
             };
+            #[cfg(feature = "typed")]
+            if mode.starts_with("160000") {
+                submodules.insert(path.to_owned());
+            }
             if mode.starts_with("100") {
                 tracked.insert(path.to_owned());
             } else if mode.starts_with("120000") {
@@ -229,6 +242,8 @@ impl Revision {
             snapshot: OnceLock::new(),
             #[cfg(feature = "typed")]
             targets: Vec::new(),
+            #[cfg(feature = "typed")]
+            submodules,
             commit,
             tracked,
             links,
@@ -940,6 +955,7 @@ fn read_blob(
 #[derive(Debug)]
 pub(crate) struct Snapshot {
     pub index: ruff_db::system::InMemorySystem,
+    external: BTreeSet<ruff_db::system::SystemPathBuf>,
     links: BTreeMap<ruff_db::system::SystemPathBuf, ruff_db::system::SystemPathBuf>,
     root: PathBuf,
     commit: String,
@@ -955,6 +971,9 @@ impl Snapshot {
         let base = SystemPath::from_std_path(root)
             .context("non-UTF-8 Git root")?
             .simplified();
+        // Git does not track its own marker, but ty needs it to locate src/ for
+        // scripts outside an explicitly configured subproject.
+        index.fs().create_directory_all(base.join(".git"))?;
         for name in &revision.tracked {
             index.fs().write_file_all(base.join(name), "")?;
         }
@@ -988,14 +1007,26 @@ impl Snapshot {
             }
         }
         // File aliases may be the only entries creating a directory in the index.
-        for (link, dest) in directories {
-            if index.fs().is_directory(&dest) {
-                index.fs().create_directory_all(&link)?;
-                links.insert(link, dest);
+        while !directories.is_empty() {
+            let count = directories.len();
+            let mut pending = Vec::new();
+            for (link, dest) in directories {
+                if index.fs().is_directory(&dest) {
+                    index.fs().create_directory_all(&link)?;
+                    links.insert(link, dest);
+                } else {
+                    pending.push((link, dest));
+                }
             }
+            if pending.len() == count {
+                break;
+            }
+            directories = pending;
         }
+        let external = Self::index_external(revision, base, &index)?;
         Ok(Self {
             index,
+            external,
             links,
             root: base.as_std_path().to_owned(),
             commit: revision.commit.clone(),
@@ -1004,8 +1035,59 @@ impl Snapshot {
         })
     }
 
+    // Make external entries visible in the parent's historical directory listing.
+    // Ask Git only for ignored names, collapsing ignored trees such as .venv/.
+    fn index_external(
+        revision: &Revision,
+        root: &ruff_db::system::SystemPath,
+        index: &ruff_db::system::InMemorySystem,
+    ) -> Result<BTreeSet<ruff_db::system::SystemPathBuf>> {
+        let ignored = git(
+            root.as_std_path(),
+            &[
+                "ls-files",
+                "-z",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+                "--",
+            ],
+        )?;
+        let names = ignored
+            .split(|&byte| byte == 0)
+            .filter_map(|name| std::str::from_utf8(name).ok())
+            .map(|name| name.trim_end_matches('/'))
+            .filter(|name| !name.is_empty());
+        let mut external = BTreeSet::new();
+        for name in names.chain(revision.submodules.iter().map(String::as_str)) {
+            let path = root.join(name);
+            // Do not overlay a historical file or link with a newly ignored tree.
+            if revision.changed.contains(name)
+                || revision.renamed.contains_key(name)
+                || revision.tracks(name)
+                || revision.has_links_under(path.as_std_path())
+                || path
+                    .ancestors()
+                    .any(|entry| index.fs().is_file(entry) || external.contains(entry))
+            {
+                continue;
+            }
+            if path.as_std_path().is_dir() {
+                index.fs().create_directory_all(&path)?;
+            } else if path.as_std_path().is_file() {
+                index.fs().write_file_all(&path, "")?;
+            } else {
+                continue;
+            }
+            external.insert(path);
+        }
+        Ok(external)
+    }
+
     pub fn contains(&self, path: &ruff_db::system::SystemPath) -> bool {
         path.as_std_path().starts_with(&self.root)
+            && !path.ancestors().any(|p| self.external.contains(p))
     }
 
     pub fn resolve<'a>(

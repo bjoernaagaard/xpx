@@ -11,7 +11,7 @@ use ruff_python_ast::token::TokenKind;
 use ruff_python_parser::{Mode, lexer::lex};
 use unicode_normalization::UnicodeNormalization;
 
-use super::db::{canonical_or_absolute_path, roots_for_system};
+use super::db::{canonical_or_absolute_path, nearest_non_package_parent, roots_for_system};
 use super::overlay::{Buffer, buffer_path};
 use super::stubs::{BUNDLED_STUB_LIBRARIES, has_first_party_module};
 use super::{
@@ -146,6 +146,11 @@ impl<'a> Engine<'a> {
     }
 
     fn project_root(&self, config: &Config, os: &OsSystem) -> Result<SystemPathBuf> {
+        if let Some(repo) = self.repository
+            && config.project_root().as_os_str().is_empty()
+        {
+            return canonical_or_absolute_path(repo, os);
+        }
         let root = canonical_or_absolute_path(config.project_root(), os)?;
         if let Some(repo) = self.repository {
             let repo = canonical_or_absolute_path(repo, os)?;
@@ -205,16 +210,21 @@ impl<'a> Engine<'a> {
         };
         // A bundled site-packages stub wins over ty's ancestor fallback. Only a
         // script with a local library needs its own first-party search path.
-        let local_library = target
-            .parent()
-            .filter(|&parent| {
-                parent != project.as_path()
-                    && parent != project.join("src").as_path()
+        let local_library = target.parent().and_then(|parent| {
+            let shadows = |dir: &SystemPath| {
+                dir != project.as_path()
+                    && dir != project.join("src").as_path()
                     && BUNDLED_STUB_LIBRARIES
                         .iter()
-                        .any(|name| has_first_party_module(&system, parent, name))
-            })
-            .map(SystemPath::to_path_buf);
+                        .any(|name| has_first_party_module(&system, dir, name))
+            };
+            if shadows(parent) {
+                return Some(parent.to_path_buf());
+            }
+            let base = nearest_non_package_parent(&system, parent);
+            (base.as_path() != parent && base.starts_with(&project) && shadows(&base))
+                .then_some(base)
+        });
         Ok(Target {
             system,
             project,
@@ -277,6 +287,22 @@ impl<'a> Engine<'a> {
     }
 
     pub fn check(
+        &self,
+        source: &str,
+        notebook: Option<&Notebook>,
+        path: &Path,
+        config: &Config,
+        check: impl FnOnce(ModuleInput<'_>) -> FileCheckResult,
+    ) -> FileCheckResult {
+        // A Salsa cycle can unwind through the checker. All per-file borrows and
+        // the worker's database handle are dropped before returning the error.
+        ruff_db::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.check_inner(source, notebook, path, config, check)
+        }))
+        .unwrap_or_else(|error| io_failure(path, error.to_diagnostic_message(Some(path.display()))))
+    }
+
+    fn check_inner(
         &self,
         source: &str,
         notebook: Option<&Notebook>,

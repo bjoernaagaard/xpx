@@ -411,6 +411,15 @@ fn sibling_library_shadows_stubs_only_for_its_own_script() {
         assert!(result.io_errors.is_empty(), "{:?}", result.io_errors);
         assert_eq!(result.diagnostics.len(), 1, "{result:?}");
         assert_eq!(result.diagnostics[0].path, other);
+        if package {
+            let nested = root.join("scripts/polars/sub.py");
+            fs::write(&nested, source).expect("package submodule");
+            let result = crate::check_file(&nested, &opts);
+            assert!(
+                result.io_error.is_none() && result.diagnostics.is_empty(),
+                "{result:?}"
+            );
+        }
         let result = check_source_with_options(source, &script, &opts);
         assert!(
             result.io_error.is_none() && result.diagnostics.is_empty(),
@@ -452,4 +461,53 @@ fn stale_virtual_environment_preserves_pure_checks_but_explicit_python_is_strict
     opts.python = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from);
     let result = check_source_with_options(source, path, &opts);
     assert!(result.io_error.is_some(), "{result:?}");
+}
+
+#[test]
+fn empty_project_root_uses_repository_even_from_a_subdirectory() {
+    use ruff_db::system::{OsSystem, System, SystemPath};
+    let project = Project::new();
+    let subdir = project.0.join("scripts");
+    fs::create_dir(&subdir).expect("scripts");
+    let os = OsSystem::new(SystemPath::from_std_path(&subdir).expect("UTF-8 cwd"));
+    let mut engine = super::Engine::new(None, &[]);
+    engine.repository = Some(&project.0);
+    let root = engine
+        .project_root(&crate::Config::default(), &os)
+        .expect("root");
+    assert_eq!(
+        root,
+        os.canonicalize_path(SystemPath::from_std_path(&project.0).expect("UTF-8 root"))
+            .expect("physical root")
+    );
+}
+
+#[test]
+fn typed_worker_panic_is_local_to_the_failing_file() {
+    let project = Project::new();
+    let files = [project.0.join("bad.py"), project.0.join("good.py")];
+    let source = "import polars as pl\nobserve(pl.LazyFrame())\n";
+    for path in &files {
+        fs::write(path, source).expect("consumer");
+    }
+    let mut opts = options();
+    opts.config = crate::Config::default_with_root(&project.0);
+    super::install(2, || {
+        let session = crate::Session::new(&opts, &files);
+        let (bad, good) = rayon::join(
+            || {
+                session
+                    .engine
+                    .check(source, None, &files[0], &opts.config, |_| {
+                        panic!("synthetic query cycle")
+                    })
+            },
+            || crate::check_file_once(&files[1], &opts, &session),
+        );
+        let error = bad.io_error.expect("isolated failure");
+        assert_eq!(error.path, files[0]);
+        assert!(error.message.contains("synthetic query cycle"));
+        assert_eq!(good.diagnostics.len(), 1, "{good:?}");
+    })
+    .expect("typed pool");
 }

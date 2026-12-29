@@ -191,33 +191,31 @@ impl OverlaySystem {
         if project_file(path) {
             return Some((snapshot, snapshot.resolve(path)));
         }
-        let physical = self.external_destination(path)?;
-        project_file(&physical).then(|| {
-            (
-                snapshot,
-                Cow::Owned(snapshot.resolve(&physical).into_owned()),
-            )
-        })
+        let mut destination = Self::external_destination(path)?;
+        for _ in 0..40 {
+            if project_file(&destination) {
+                return Some((
+                    snapshot,
+                    Cow::Owned(snapshot.resolve(&destination).into_owned()),
+                ));
+            }
+            destination = Self::external_destination(&destination)?;
+        }
+        None
     }
 
-    // An editable install can link to a file or directory deleted since the
-    // selected commit. Follow the link even when canonicalizing its leaf fails.
-    fn external_destination(&self, path: &SystemPath) -> Option<SystemPathBuf> {
-        if let Ok(physical) = self.os.canonicalize_path(path) {
-            return Some(physical);
-        }
-        for ancestor in path.ancestors() {
-            if let Ok(dest) = ancestor.as_std_path().read_link() {
-                let parent = self.os.canonicalize_path(ancestor.parent()?).ok()?;
-                let target = parent.join(SystemPath::from_std_path(&dest)?);
-                let full = target.join(path.strip_prefix(ancestor).ok()?);
-                return Some(buffer_path(&self.os, &full));
-            }
-            if let Ok(base) = self.os.canonicalize_path(ancestor) {
-                return Some(SystemPath::absolute(
-                    path.strip_prefix(ancestor).ok()?,
-                    base,
-                ));
+    // Expand only the first external link. Its destination may itself be a
+    // committed link that was deleted or retargeted in the working tree.
+    fn external_destination(path: &SystemPath) -> Option<SystemPathBuf> {
+        let mut prefix = std::path::PathBuf::new();
+        let mut parts = path.as_std_path().components();
+        while let Some(part) = parts.next() {
+            prefix.push(part);
+            if let Ok(target) = prefix.read_link() {
+                let parent = SystemPath::from_std_path(prefix.parent()?)?;
+                let target = SystemPath::from_std_path(&target)?.simplified();
+                let suffix = SystemPath::from_std_path(parts.as_path())?;
+                return Some(SystemPath::absolute(target, parent).join(suffix));
             }
         }
         None
