@@ -2460,6 +2460,7 @@ enum KnownFrames<'a, 'b> {
     None,
     Set(&'b FxHashSet<&'a str>),
     Single(&'b str),
+    Step(&'b str, &'b FxHashMap<&'a str, Rc<FrameCols<'a>>>),
     Tracked(TrackedNames<'a, 'b>),
 }
 
@@ -2469,6 +2470,7 @@ impl KnownFrames<'_, '_> {
             Self::None => false,
             Self::Set(set) => set.contains(name),
             Self::Single(only) => only == name,
+            Self::Step(only, derived) => only == name || derived.contains_key(name),
             Self::Tracked(tracked) => tracked.contains(name),
         }
     }
@@ -2746,13 +2748,52 @@ struct DfProvenanceCtx {
     memo: FxHashMap<BindingId, bool>,
 }
 
+fn expr_references_frame_column(expr: &Expr, frame_name: &str) -> bool {
+    struct FrameColFinder<'a> {
+        frame_name: &'a str,
+        found: bool,
+    }
+    impl<'a> Visitor<'a> for FrameColFinder<'_> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found {
+                return;
+            }
+            match expr {
+                Expr::Subscript(sub)
+                    if sub.slice.is_string_literal_expr()
+                        && chain_root_name(&sub.value) == Some(self.frame_name) =>
+                {
+                    self.found = true;
+                    return;
+                }
+                Expr::Attribute(attr)
+                    if is_name(&attr.value, self.frame_name)
+                        && is_frame_column_or_index_attr(attr.attr.as_str()) =>
+                {
+                    self.found = true;
+                    return;
+                }
+                _ => {}
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+    let mut finder = FrameColFinder {
+        frame_name,
+        found: false,
+    };
+    finder.visit_expr(expr);
+    finder.found
+}
+
 pub(crate) fn is_strict_boolean_mask_for_frame(
     checker: &Checker<'_>,
     expr: &Expr,
     frame_name: &str,
 ) -> bool {
     let mut ctx = DfProvenanceCtx::default();
-    is_strict_boolean_mask_ctx(checker, expr, Some(frame_name), KnownFrames::None, &mut ctx)
+    expr_references_frame_column(expr, frame_name)
+        && is_strict_boolean_mask_ctx(checker, expr, Some(frame_name), KnownFrames::None, &mut ctx)
 }
 
 fn is_direct_frame_expr(
@@ -2762,8 +2803,146 @@ fn is_direct_frame_expr(
     known_frames: KnownFrames<'_, '_>,
     ctx: &mut DfProvenanceCtx,
 ) -> bool {
-    frame_root.is_some_and(|r| is_name(expr, r))
+    if frame_root.is_some_and(|r| is_name(expr, r))
         || receiver_is_provably_dataframe_ctx(checker, expr, known_frames, ctx)
+    {
+        return true;
+    }
+    frame_root.is_some_and(|root| {
+        matches!(
+            classify_dataframe_chain_ctx(checker, expr, Some(root), known_frames, ctx),
+            ChainProvenance::SelfRef
+        )
+    })
+}
+
+fn is_frame_column_or_index_attr(name: &str) -> bool {
+    !name.starts_with('_')
+        && !matches!(
+            name,
+            "shape"
+                | "size"
+                | "ndim"
+                | "empty"
+                | "dtype"
+                | "dtypes"
+                | "nbytes"
+                | "T"
+                | "attrs"
+                | "axes"
+                | "flags"
+                | "values"
+                | "style"
+                | "loc"
+                | "iloc"
+                | "at"
+                | "iat"
+                | "columns"
+                | "plot"
+                | "is_copy"
+                | "copy"
+                | "head"
+                | "tail"
+                | "sum"
+                | "mean"
+                | "std"
+                | "var"
+                | "min"
+                | "max"
+                | "median"
+                | "count"
+                | "dropna"
+                | "fillna"
+                | "assign"
+                | "join"
+                | "merge"
+                | "query"
+                | "sort_values"
+                | "sort_index"
+                | "reset_index"
+                | "set_index"
+                | "drop"
+                | "drop_duplicates"
+                | "groupby"
+                | "pipe"
+                | "apply"
+                | "map"
+                | "agg"
+                | "aggregate"
+                | "transform"
+                | "astype"
+                | "isin"
+                | "isna"
+                | "isnull"
+                | "notna"
+                | "notnull"
+                | "between"
+                | "duplicated"
+                | "abs"
+                | "round"
+                | "clip"
+                | "shift"
+                | "diff"
+                | "pct_change"
+                | "cumsum"
+                | "cumprod"
+                | "cummin"
+                | "cummax"
+                | "to_numpy"
+                | "to_dict"
+                | "to_list"
+                | "tolist"
+                | "to_records"
+                | "to_frame"
+                | "to_csv"
+                | "to_parquet"
+                | "info"
+                | "describe"
+                | "memory_usage"
+                | "rename"
+                | "reindex"
+                | "replace"
+                | "pop"
+                | "insert"
+                | "update"
+                | "eval"
+                | "items"
+                | "iterrows"
+                | "itertuples"
+                | "keys"
+                | "get"
+                | "equals"
+        )
+}
+
+fn is_pandas_dt_vector_attr(name: &str) -> bool {
+    matches!(
+        name,
+        "year"
+            | "month"
+            | "day"
+            | "hour"
+            | "minute"
+            | "second"
+            | "microsecond"
+            | "nanosecond"
+            | "date"
+            | "time"
+            | "dayofweek"
+            | "day_of_week"
+            | "weekday"
+            | "dayofyear"
+            | "day_of_year"
+            | "quarter"
+            | "days"
+            | "is_month_start"
+            | "is_month_end"
+            | "is_quarter_start"
+            | "is_quarter_end"
+            | "is_year_start"
+            | "is_year_end"
+            | "is_leap_year"
+    )
 }
 
 fn is_vector_operand_expr(
@@ -2781,42 +2960,25 @@ fn is_vector_operand_expr(
         Expr::Attribute(attr) => {
             let name = attr.attr.as_str();
             if is_direct_frame_expr(checker, &attr.value, frame_root, known_frames, ctx) {
-                return !matches!(
-                    name,
-                    "shape"
-                        | "size"
-                        | "ndim"
-                        | "empty"
-                        | "dtype"
-                        | "dtypes"
-                        | "nbytes"
-                        | "T"
-                        | "attrs"
-                        | "axes"
-                        | "flags"
-                        | "values"
-                        | "style"
-                        | "loc"
-                        | "iloc"
-                        | "at"
-                        | "iat"
-                        | "columns"
+                return is_frame_column_or_index_attr(name);
+            }
+            if matches!(name, "values" | "array") {
+                return is_vector_operand_expr(checker, &attr.value, frame_root, known_frames, ctx);
+            }
+            if name == "codes"
+                && let Expr::Attribute(inner) = attr.value.as_ref()
+                && inner.attr.as_str() == "cat"
+            {
+                return is_vector_operand_expr(
+                    checker,
+                    &inner.value,
+                    frame_root,
+                    known_frames,
+                    ctx,
                 );
             }
-            if matches!(
-                name,
-                "year"
-                    | "month"
-                    | "day"
-                    | "hour"
-                    | "minute"
-                    | "second"
-                    | "date"
-                    | "time"
-                    | "dayofweek"
-                    | "weekday"
-                    | "quarter"
-            ) && let Expr::Attribute(inner) = attr.value.as_ref()
+            if is_pandas_dt_vector_attr(name)
+                && let Expr::Attribute(inner) = attr.value.as_ref()
             {
                 return (inner.attr.as_str() == "index"
                     && is_direct_frame_expr(checker, &inner.value, frame_root, known_frames, ctx))
@@ -3867,21 +4029,135 @@ struct StepSummary<'a> {
     mutates_frame_inplace: bool,
 }
 
-/// Incremental per-variable pipeline state with O(1) column lookup and move-on-reassign semantics.
+const MAX_SNAPSHOT_DEPTH: u8 = 64;
+
+/// Persistent layered pipeline state: mutates in place when uniquely owned, and forks a tiny
+/// parent-linked delta layer when shared across branches (flattening at `MAX_SNAPSHOT_DEPTH`),
+/// keeping both lookup time and retained memory O(1) amortized across branching pipelines.
 #[derive(Clone, Default)]
 struct PipelineState<'a> {
+    parent: Option<Rc<Self>>,
+    depth: u8,
     known_added: FxHashSet<&'a str>,
     pending_reads: FxHashMap<&'a str, Vec<&'a StmtFunctionDef>>,
 }
 
 impl<'a> PipelineState<'a> {
     fn is_empty(&self) -> bool {
-        self.known_added.is_empty() && self.pending_reads.is_empty()
+        self.parent.is_none() && self.known_added.is_empty() && self.pending_reads.is_empty()
+    }
+
+    fn has_added(&self, col: &str) -> bool {
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            if node.known_added.contains(col) {
+                return true;
+            }
+            cur = node.parent.as_deref();
+        }
+        false
+    }
+
+    fn has_pending_read_for(&self, col: &str, func_range: TextRange) -> bool {
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            if node.known_added.contains(col) {
+                return false;
+            }
+            if node
+                .pending_reads
+                .get(col)
+                .is_some_and(|v| v.iter().any(|f| f.range() == func_range))
+            {
+                return true;
+            }
+            cur = node.parent.as_deref();
+        }
+        false
+    }
+
+    fn has_any_pending_read(&self, col: &str) -> bool {
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            if node.known_added.contains(col) {
+                return false;
+            }
+            if node.pending_reads.contains_key(col) {
+                return true;
+            }
+            cur = node.parent.as_deref();
+        }
+        false
+    }
+
+    fn for_each_pending_reader(&self, col: &str, mut f: impl FnMut(&'a StmtFunctionDef)) {
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            if node.known_added.contains(col) {
+                return;
+            }
+            if let Some(readers) = node.pending_reads.get(col) {
+                for &reader in readers {
+                    f(reader);
+                }
+            }
+            cur = node.parent.as_deref();
+        }
     }
 
     fn mark_added(&mut self, col: &'a str) {
         self.known_added.insert(col);
         self.pending_reads.remove(col);
+    }
+
+    fn flatten(&self) -> Self {
+        let mut chain = Vec::new();
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            chain.push(node);
+            cur = node.parent.as_deref();
+        }
+        let mut flat = Self::default();
+        for node in chain.into_iter().rev() {
+            for (&col, readers) in &node.pending_reads {
+                if !flat.known_added.contains(col) {
+                    let entry = flat.pending_reads.entry(col).or_default();
+                    for &r in readers {
+                        if !entry.iter().any(|f| f.range() == r.range()) {
+                            entry.push(r);
+                        }
+                    }
+                }
+            }
+            for &col in &node.known_added {
+                flat.mark_added(col);
+            }
+        }
+        flat
+    }
+
+    fn compact_if_deep(rc: &mut Rc<Self>) {
+        if rc.depth >= MAX_SNAPSHOT_DEPTH {
+            *rc = Rc::new(rc.flatten());
+        }
+    }
+
+    fn fork_for_mutation(rc: &mut Rc<Self>) -> &mut Self {
+        if Rc::strong_count(rc) > 1 {
+            if rc.depth >= MAX_SNAPSHOT_DEPTH {
+                *rc = Rc::new(rc.flatten());
+            } else {
+                let parent = Rc::clone(rc);
+                let depth = parent.depth + 1;
+                *rc = Rc::new(Self {
+                    parent: Some(parent),
+                    depth,
+                    known_added: FxHashSet::default(),
+                    pending_reads: FxHashMap::default(),
+                });
+            }
+        }
+        Rc::make_mut(rc)
     }
 }
 
@@ -3986,38 +4262,38 @@ impl<'a> PipelineAnalysis<'a> {
             return;
         }
         for &(col, site) in &summary.added_join {
-            if state.known_added.contains(col) {
+            if state.has_added(col) {
                 self.record_joins_existing(site);
             }
-            if let Some(readers) = state.pending_reads.get(col) {
-                for &read_func in readers {
-                    self.record_reads_later(read_func);
-                }
-            }
+            state.for_each_pending_reader(col, |read_func| {
+                self.record_reads_later(read_func);
+            });
         }
         let needs_read_update = summary.reads.iter().any(|&col| {
-            !state.known_added.contains(col)
-                && !state
-                    .pending_reads
-                    .get(col)
-                    .is_some_and(|v| v.iter().any(|f| f.range() == summary.func.range()))
+            !state.has_added(col) && !state.has_pending_read_for(col, summary.func.range())
         });
         let needs_add_update = summary
             .added_assign
             .iter()
             .copied()
             .chain(summary.added_join.iter().map(|&(col, _)| col))
-            .any(|col| !state.known_added.contains(col) || state.pending_reads.contains_key(col));
+            .any(|col| !state.has_added(col) || state.has_any_pending_read(col));
         if !needs_read_update && !needs_add_update {
             return;
         }
-        let mutable = Rc::make_mut(state);
-        for &col in &summary.reads {
-            if !mutable.known_added.contains(col) {
-                let entry = mutable.pending_reads.entry(col).or_default();
-                if !entry.iter().any(|f| f.range() == summary.func.range()) {
-                    entry.push(summary.func);
-                }
+        let to_read: Vec<&'a str> = summary
+            .reads
+            .iter()
+            .copied()
+            .filter(|&col| {
+                !state.has_added(col) && !state.has_pending_read_for(col, summary.func.range())
+            })
+            .collect();
+        let mutable = PipelineState::fork_for_mutation(state);
+        for col in to_read {
+            let entry = mutable.pending_reads.entry(col).or_default();
+            if !entry.iter().any(|f| f.range() == summary.func.range()) {
+                entry.push(summary.func);
             }
         }
         for &col in &summary.added_assign {
@@ -4196,11 +4472,12 @@ impl<'a> PipelineAnalysis<'a> {
             [Expr::Subscript(sub)] => {
                 if let Some(root) = target_root_name(&sub.value) {
                     if let Some(col) = frame_write_literal_column(ctx.checker, sub, root) {
-                        let needs_update = states.get(root).is_none_or(|st| {
-                            !st.known_added.contains(col) || st.pending_reads.contains_key(col)
-                        });
+                        let needs_update = states
+                            .get(root)
+                            .is_none_or(|st| !st.has_added(col) || st.has_any_pending_read(col));
                         if needs_update {
-                            Rc::make_mut(states.entry(root).or_default()).mark_added(col);
+                            PipelineState::fork_for_mutation(states.entry(root).or_default())
+                                .mark_added(col);
                         }
                     } else {
                         states.clear();
@@ -4272,8 +4549,11 @@ impl<'a> PipelineAnalysis<'a> {
                 let id = name.id.as_str();
                 if move_hint.can_move(id) {
                     states.remove(id).unwrap_or_default()
+                } else if let Some(existing) = states.get_mut(id) {
+                    PipelineState::compact_if_deep(existing);
+                    Rc::clone(existing)
                 } else {
-                    states.get(id).map_or_default(Rc::clone)
+                    Rc::default()
                 }
             }
             _ => Rc::default(),
@@ -4304,12 +4584,11 @@ impl<'a> PipelineAnalysis<'a> {
                         "assign" if lists_every_argument(&call.arguments) => {
                             let needs_update = call.arguments.keywords.iter().any(|kw| {
                                 kw.arg.as_deref().is_some_and(|col| {
-                                    !state.known_added.contains(col)
-                                        || state.pending_reads.contains_key(col)
+                                    !state.has_added(col) || state.has_any_pending_read(col)
                                 })
                             });
                             if needs_update {
-                                let mutable = Rc::make_mut(&mut state);
+                                let mutable = PipelineState::fork_for_mutation(&mut state);
                                 for kw in &call.arguments.keywords {
                                     if let Some(col) = kw.arg.as_deref() {
                                         mutable.mark_added(col);
@@ -4805,7 +5084,13 @@ fn generator_expr_body_is_pure<'a>(
                 return;
             }
             if let Expr::Call(call) = expr
-                && !is_safe_step_helper_call(self.checker, self.scope, call, None, &|_| false)
+                && !is_safe_step_helper_call(
+                    self.checker,
+                    self.scope,
+                    call,
+                    KnownFrames::None,
+                    &|_| false,
+                )
             {
                 self.impure = true;
                 return;
@@ -4884,16 +5169,28 @@ fn link_has_pipeline_effects<'a>(
     ctx: &PipelineCtx<'a, '_>,
     link: &'a Expr,
     tracked: TrackedNames<'a, '_>,
+    base_info: &mut ChainBaseInfo<'a>,
 ) -> bool {
     match link {
-        Expr::Attribute(_) => false,
+        Expr::Attribute(attr) => {
+            if matches!(
+                attr.attr.as_str(),
+                "attrs" | "at" | "iat" | "style" | "plot"
+            ) {
+                base_info.kind = ChainBaseKind::Unsafe;
+            }
+            false
+        }
         Expr::Subscript(sub) => {
             slice_may_invoke_callable(ctx.checker, ctx.func_scope, &sub.slice)
                 || expr_has_pipeline_effects(ctx, &sub.slice, tracked)
         }
         Expr::Call(call) => {
-            inplace_mutated_name(link).is_some()
-                || !is_safe_pipeline_call(ctx, call, tracked)
+            let Expr::Attribute(attr) = call.func.as_ref() else {
+                return true;
+            };
+            is_inplace_method_call(call, attr)
+                || !is_safe_pipeline_chain_link(ctx, call, attr, tracked, base_info)
                 || call
                     .arguments
                     .args
@@ -4909,8 +5206,8 @@ fn link_has_pipeline_effects<'a>(
     }
 }
 
-/// O(N) iterative prefix finder: peels chain links once and validates from base outward without
-/// rescanning inner receivers.
+/// O(N) iterative prefix finder: peels chain links once and carries `ChainBaseInfo` forward
+/// from base outward without rescanning inner receivers.
 fn find_safe_pipeline_prefix<'a>(
     ctx: &PipelineCtx<'a, '_>,
     expr: &'a Expr,
@@ -4920,7 +5217,12 @@ fn find_safe_pipeline_prefix<'a>(
     let mut cursor = expr;
     loop {
         match cursor {
-            Expr::Call(call) if matches!(call.func.as_ref(), Expr::Attribute(_)) => {
+            Expr::Call(call)
+                if matches!(
+                    call.func.as_ref(),
+                    Expr::Attribute(attr) if !is_module_name(ctx.checker, &attr.value)
+                ) =>
+            {
                 let Expr::Attribute(attr) = call.func.as_ref() else {
                     break;
                 };
@@ -4941,9 +5243,10 @@ fn find_safe_pipeline_prefix<'a>(
     if expr_has_pipeline_effects(ctx, cursor, tracked) {
         return None;
     }
+    let mut base_info = ChainBaseInfo::for_pipeline(ctx, cursor, tracked);
     let mut last_safe = cursor;
     for link in links.into_iter().rev() {
-        if link_has_pipeline_effects(ctx, link, tracked) {
+        if link_has_pipeline_effects(ctx, link, tracked, &mut base_info) {
             break;
         }
         last_safe = link;
@@ -5218,14 +5521,22 @@ fn is_step_shadowed(checker: &Checker<'_>, func_scope: Option<ScopeId>, name: &E
 fn is_direct_frame_subscript(
     checker: &Checker<'_>,
     sub: &ExprSubscript,
-    frame_name: Option<&str>,
+    frames: KnownFrames<'_, '_>,
 ) -> bool {
-    let Some(root) = frame_name else {
-        return false;
-    };
-    (is_name(&sub.value, root) && sub.slice.is_string_literal_expr())
-        || (matches!(sub.value.as_ref(), Expr::Attribute(attr) if matches!(attr.attr.as_str(), "loc" | "iloc") && is_name(&attr.value, root))
-            && is_column_loc_slice(checker, sub, Some(root), KnownFrames::None))
+    if let Expr::Name(n) = sub.value.as_ref()
+        && frames.contains(n.id.as_str())
+        && sub.slice.is_string_literal_expr()
+    {
+        return true;
+    }
+    if let Expr::Attribute(attr) = sub.value.as_ref()
+        && matches!(attr.attr.as_str(), "loc" | "iloc")
+        && let Expr::Name(n) = attr.value.as_ref()
+        && frames.contains(n.id.as_str())
+    {
+        return is_column_loc_slice(checker, sub, Some(n.id.as_str()), frames);
+    }
+    false
 }
 
 /// Non-recursive check that `expr` evaluates to a non-callable value (`DataFrame`, `Series`, or
@@ -5235,7 +5546,7 @@ fn is_directly_non_callable_value(
     checker: &Checker<'_>,
     scope: Option<ScopeId>,
     expr: &Expr,
-    frame_name: Option<&str>,
+    frames: KnownFrames<'_, '_>,
 ) -> bool {
     match expr {
         Expr::NumberLiteral(_)
@@ -5251,8 +5562,8 @@ fn is_directly_non_callable_value(
         | Expr::BinOp(_)
         | Expr::UnaryOp(_)
         | Expr::Compare(_) => true,
-        Expr::Subscript(sub) => is_direct_frame_subscript(checker, sub, frame_name),
-        Expr::Named(n) => is_directly_non_callable_value(checker, scope, &n.value, frame_name),
+        Expr::Subscript(sub) => is_direct_frame_subscript(checker, sub, frames),
+        Expr::Named(n) => is_directly_non_callable_value(checker, scope, &n.value, frames),
         Expr::Call(call) => is_non_callable_outer_call(checker, scope, call),
         _ => false,
     }
@@ -5314,15 +5625,15 @@ fn is_provably_non_callable_assign_value<'a>(
     checker: &Checker<'a>,
     scope: Option<ScopeId>,
     expr: &'a Expr,
-    frame_name: Option<&str>,
+    frames: KnownFrames<'_, '_>,
 ) -> bool {
-    if is_directly_non_callable_value(checker, scope, expr, frame_name) {
+    if is_directly_non_callable_value(checker, scope, expr, frames) {
         return true;
     }
     expr.is_name_expr()
         && !is_ambiguous_global_star_binding(checker, expr)
         && checker.all_assignments_match(expr, |rhs| {
-            is_directly_non_callable_value(checker, scope, rhs, frame_name)
+            is_directly_non_callable_value(checker, scope, rhs, frames)
         })
 }
 
@@ -5330,13 +5641,13 @@ fn is_safe_assign_arguments<'a>(
     checker: &Checker<'a>,
     scope: Option<ScopeId>,
     arguments: &'a Arguments,
-    frame_name: Option<&str>,
+    frames: KnownFrames<'_, '_>,
 ) -> bool {
     lists_every_argument(arguments)
         && arguments
             .keywords
             .iter()
-            .all(|kw| is_provably_non_callable_assign_value(checker, scope, &kw.value, frame_name))
+            .all(|kw| is_provably_non_callable_assign_value(checker, scope, &kw.value, frames))
 }
 
 fn chain_roots_at_pandas_constructor(checker: &Checker<'_>, expr: &Expr) -> bool {
@@ -5392,13 +5703,17 @@ fn chain_root_name(expr: &Expr) -> Option<&str> {
     loop {
         match cursor {
             Expr::Name(n) => return Some(n.id.as_str()),
-            Expr::Attribute(a) if a.attr.as_str() != "attrs" => cursor = &a.value,
+            Expr::Attribute(a)
+                if !matches!(a.attr.as_str(), "attrs" | "at" | "iat" | "style" | "plot") =>
+            {
+                cursor = &a.value;
+            }
             Expr::Subscript(s) => cursor = &s.value,
             Expr::Call(c) => {
                 let Expr::Attribute(a) = c.func.as_ref() else {
                     return None;
                 };
-                if a.attr.as_str() == "attrs" {
+                if matches!(a.attr.as_str(), "attrs" | "at" | "iat" | "style" | "plot") {
                     return None;
                 }
                 cursor = &a.value;
@@ -5702,7 +6017,7 @@ fn is_safe_pipeline_chain_link<'a>(
                 base.kind,
                 ChainBaseKind::Tracked | ChainBaseKind::PandasCtor
             ) {
-                is_safe_assign_arguments(ctx.checker, ctx.func_scope, &call.arguments, base.root)
+                is_safe_assign_arguments(ctx.checker, ctx.func_scope, &call.arguments, known)
             } else {
                 base.kind == ChainBaseKind::ProvablyDf
                     && is_safe_untracked_assign_keywords(
@@ -5778,7 +6093,12 @@ fn is_safe_untracked_assign_keywords<'a>(
             visitor::walk_expr(self, expr);
         }
     }
-    if !is_safe_assign_arguments(checker, scope, arguments, receiver_root) {
+    if !is_safe_assign_arguments(
+        checker,
+        scope,
+        arguments,
+        receiver_root.map_or(KnownFrames::None, KnownFrames::Single),
+    ) {
         return false;
     }
     arguments.keywords.iter().all(|kw| {
@@ -5826,7 +6146,7 @@ fn is_safe_step_chain_link<'a>(
                 base.kind,
                 ChainBaseKind::Tracked | ChainBaseKind::PandasCtor
             ) {
-                is_safe_assign_arguments(ctx.checker, ctx.scope, &call.arguments, ctx.frame_name)
+                is_safe_assign_arguments(ctx.checker, ctx.scope, &call.arguments, ctx.known)
             } else {
                 base.kind == ChainBaseKind::ProvablyDf
                     && is_safe_untracked_assign_keywords(
@@ -5923,7 +6243,7 @@ fn is_safe_pipeline_call<'a>(
                             ctx.checker,
                             ctx.func_scope,
                             &call.arguments,
-                            target_root_name(&attr.value),
+                            known,
                         )
                     } else {
                         is_safe_untracked_assign_arguments(
@@ -6097,6 +6417,8 @@ struct LocalFrame<'a> {
 
 #[derive(Clone, Default)]
 struct FrameCols<'a> {
+    parent: Option<Rc<Self>>,
+    depth: u8,
     local_added: FxHashSet<&'a str>,
     frame_joined_unknown: bool,
     added_assign: Vec<&'a str>,
@@ -6107,6 +6429,61 @@ struct FrameCols<'a> {
 }
 
 impl<'a> FrameCols<'a> {
+    fn has_local_added(&self, col: &str) -> bool {
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            if node.local_added.contains(col) {
+                return true;
+            }
+            cur = node.parent.as_deref();
+        }
+        false
+    }
+
+    fn has_assign_col(&self, col: &str) -> bool {
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            if node.added_assign_set.contains(col) {
+                return true;
+            }
+            cur = node.parent.as_deref();
+        }
+        false
+    }
+
+    fn has_join_col(&self, col: &str) -> bool {
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            if node.added_join_set.contains(col) {
+                return true;
+            }
+            cur = node.parent.as_deref();
+        }
+        false
+    }
+
+    fn is_joined_unknown(&self) -> bool {
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            if node.frame_joined_unknown {
+                return true;
+            }
+            cur = node.parent.as_deref();
+        }
+        false
+    }
+
+    fn is_unknown_columns(&self) -> bool {
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            if node.unknown_columns {
+                return true;
+            }
+            cur = node.parent.as_deref();
+        }
+        false
+    }
+
     fn record_assign_col(&mut self, col: &'a str) {
         self.local_added.insert(col);
         if self.added_assign_set.insert(col) {
@@ -6120,65 +6497,73 @@ impl<'a> FrameCols<'a> {
             self.added_join.push((col, site));
         }
     }
-}
 
-#[derive(Clone, Default)]
-struct DerivedFrame<'a> {
-    base: Rc<FrameCols<'a>>,
-    delta: FrameCols<'a>,
-}
+    fn flatten(&self) -> Self {
+        let mut chain = Vec::new();
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            chain.push(node);
+            cur = node.parent.as_deref();
+        }
+        let mut flat = Self::default();
+        for node in chain.into_iter().rev() {
+            flat.unknown_columns |= node.unknown_columns;
+            flat.frame_joined_unknown |= node.frame_joined_unknown;
+            for &col in &node.added_assign {
+                flat.record_assign_col(col);
+            }
+            for &(col, site) in &node.added_join {
+                flat.record_join_col(col, site);
+            }
+        }
+        flat
+    }
 
-impl<'a> DerivedFrame<'a> {
-    fn from_base(base: Rc<FrameCols<'a>>) -> Self {
-        Self {
-            base,
-            delta: FrameCols::default(),
+    fn compact_if_deep(rc: &mut Rc<Self>) {
+        if rc.depth >= MAX_SNAPSHOT_DEPTH {
+            *rc = Rc::new(rc.flatten());
         }
     }
 
-    fn has_local_added(&self, col: &str) -> bool {
-        self.delta.local_added.contains(col) || self.base.local_added.contains(col)
+    fn fork_for_mutation(rc: &mut Rc<Self>) -> &mut Self {
+        if Rc::strong_count(rc) > 1 {
+            if rc.depth >= MAX_SNAPSHOT_DEPTH {
+                *rc = Rc::new(rc.flatten());
+            } else {
+                let parent = Rc::clone(rc);
+                let depth = parent.depth + 1;
+                *rc = Rc::new(Self {
+                    parent: Some(parent),
+                    depth,
+                    ..Self::default()
+                });
+            }
+        }
+        Rc::make_mut(rc)
     }
 
-    fn has_assign_col(&self, col: &str) -> bool {
-        self.delta.added_assign_set.contains(col) || self.base.added_assign_set.contains(col)
-    }
-
-    fn has_join_col(&self, col: &str) -> bool {
-        self.delta.added_join_set.contains(col) || self.base.added_join_set.contains(col)
-    }
-
-    fn is_joined_unknown(&self) -> bool {
-        self.delta.frame_joined_unknown || self.base.frame_joined_unknown
-    }
-
-    fn is_unknown_columns(&self) -> bool {
-        self.delta.unknown_columns || self.base.unknown_columns
-    }
-
-    fn record_assign_col(&mut self, col: &'a str) {
-        if !self.has_assign_col(col) || !self.has_local_added(col) {
-            self.delta.record_assign_col(col);
+    fn mark_unknown(rc: &mut Rc<Self>) {
+        if !rc.is_unknown_columns() {
+            Self::fork_for_mutation(rc).unknown_columns = true;
         }
     }
 
-    fn record_join_col(&mut self, col: &'a str, site: TextRange) {
-        if !self.has_join_col(col) || !self.has_local_added(col) {
-            self.delta.record_join_col(col, site);
+    fn mark_joined_unknown(rc: &mut Rc<Self>) {
+        if !rc.is_joined_unknown() {
+            Self::fork_for_mutation(rc).frame_joined_unknown = true;
         }
     }
 
-    fn into_frame_cols(self) -> FrameCols<'a> {
-        let mut cols = Rc::unwrap_or_clone(self.base);
-        cols.unknown_columns |= self.delta.unknown_columns;
-        cols.frame_joined_unknown |= self.delta.frame_joined_unknown;
-        for col in self.delta.added_assign {
-            cols.record_assign_col(col);
+    fn add_assign_col(rc: &mut Rc<Self>, col: &'a str) {
+        if !rc.has_assign_col(col) || !rc.has_local_added(col) {
+            Self::fork_for_mutation(rc).record_assign_col(col);
         }
-        for (col, site) in self.delta.added_join {
-            cols.record_join_col(col, site);
+    }
+
+    fn add_join_col(rc: &mut Rc<Self>, col: &'a str, site: TextRange) {
+        if !rc.has_join_col(col) || !rc.has_local_added(col) {
+            Self::fork_for_mutation(rc).record_join_col(col, site);
         }
-        cols
     }
 }
 
@@ -6197,7 +6582,7 @@ struct StepSummaryBuilder<'a> {
     temp_chain: TempChainState<'a>,
     frame_cols: Rc<FrameCols<'a>>,
     local_frames: FxHashMap<&'a str, LocalFrame<'a>>,
-    derived_frames: FxHashMap<&'a str, DerivedFrame<'a>>,
+    derived_frames: FxHashMap<&'a str, Rc<FrameCols<'a>>>,
     mutates_frame_inplace: bool,
 }
 
@@ -6217,9 +6602,7 @@ impl<'a> StepSummaryBuilder<'a> {
     }
 
     fn mark_unknown_columns(&mut self) {
-        if !self.frame_cols.unknown_columns {
-            Rc::make_mut(&mut self.frame_cols).unknown_columns = true;
-        }
+        FrameCols::mark_unknown(&mut self.frame_cols);
     }
 
     fn invalidate_all(&mut self) {
@@ -6279,7 +6662,7 @@ impl<'a> StepSummaryBuilder<'a> {
 
     fn root_has_local_or_unknown(&self, root: &str, col: &str) -> bool {
         if root == self.frame_name {
-            self.frame_cols.frame_joined_unknown || self.frame_cols.local_added.contains(col)
+            self.frame_cols.is_joined_unknown() || self.frame_cols.has_local_added(col)
         } else if let Some(derived) = self.derived_frames.get(root) {
             derived.is_joined_unknown() || derived.has_local_added(col)
         } else {
@@ -6730,7 +7113,24 @@ impl<'a> StepSummaryBuilder<'a> {
                 self.temp_chain.added.insert(arg.as_str());
             }
         }
-        if matches!(attr.attr.as_str(), "join" | "merge") {
+        if attr.attr.as_str() == "join" {
+            if let Some(other) = extract_unconditional_overlap_join_target(&call.arguments)
+                && let Some(local) = extract_constructed_frame(
+                    checker,
+                    other,
+                    &mut self.local_frames,
+                    self.step_scope,
+                    KnownFrames::Step(self.frame_name, &self.derived_frames),
+                    None,
+                )
+            {
+                for &(col, _) in &local.data.cols {
+                    self.temp_chain.added.insert(col);
+                }
+            } else {
+                self.temp_chain.joined = true;
+            }
+        } else if attr.attr.as_str() == "merge" {
             self.temp_chain.joined = true;
         }
         match attr.attr.as_str() {
@@ -6772,103 +7172,98 @@ impl<'a> StepSummaryBuilder<'a> {
         }
     }
 
-    fn apply_links_to_derived(
+    fn apply_links_to_cols(
         checker: &Checker<'a>,
         step_scope: Option<ScopeId>,
-        frame_name: &'a str,
+        known: KnownFrames<'a, '_>,
         local_frames: &mut FxHashMap<&'a str, LocalFrame<'a>>,
-        derived: &mut DerivedFrame<'a>,
+        cols: &mut Rc<FrameCols<'a>>,
         links: Vec<&'a Expr>,
     ) {
         for link in links.into_iter().rev() {
             match link {
                 Expr::Call(call) => {
-                    Self::apply_method_to_derived(
+                    Self::apply_method_to_cols(
                         checker,
                         step_scope,
-                        frame_name,
+                        known,
                         local_frames,
-                        derived,
+                        cols,
                         call,
                     );
                 }
                 Expr::Subscript(sub) => {
-                    if !is_row_filter_subscript(checker, sub, KnownFrames::Single(frame_name)) {
-                        derived.delta.unknown_columns = true;
+                    if !is_row_filter_subscript(checker, sub, known) {
+                        FrameCols::mark_unknown(cols);
                     }
                 }
-                _ => derived.delta.unknown_columns = true,
+                _ => FrameCols::mark_unknown(cols),
             }
         }
     }
 
-    fn apply_method_to_derived(
+    fn apply_method_to_cols(
         checker: &Checker<'a>,
         step_scope: Option<ScopeId>,
-        frame_name: &'a str,
+        known: KnownFrames<'a, '_>,
         local_frames: &mut FxHashMap<&'a str, LocalFrame<'a>>,
-        derived: &mut DerivedFrame<'a>,
+        cols: &mut Rc<FrameCols<'a>>,
         call: &'a ExprCall,
     ) {
         let Expr::Attribute(attr) = call.func.as_ref() else {
-            derived.delta.unknown_columns = true;
+            FrameCols::mark_unknown(cols);
             return;
         };
         let arguments = &call.arguments;
         match attr.attr.as_str() {
             "assign" => {
-                if !is_safe_assign_arguments(checker, step_scope, arguments, Some(frame_name)) {
-                    derived.delta.unknown_columns = true;
+                if !is_safe_assign_arguments(checker, step_scope, arguments, known) {
+                    FrameCols::mark_unknown(cols);
                     return;
                 }
                 for kw in &arguments.keywords {
                     if let Some(arg) = &kw.arg {
-                        derived.record_assign_col(arg.as_str());
+                        FrameCols::add_assign_col(cols, arg.as_str());
                     }
                 }
             }
             "join" => {
                 let Some(other) = extract_unconditional_overlap_join_target(arguments) else {
-                    derived.delta.unknown_columns = true;
+                    FrameCols::mark_unknown(cols);
                     return;
                 };
-                if let Some(local) = extract_constructed_frame(
-                    checker,
-                    other,
-                    local_frames,
-                    step_scope,
-                    frame_name,
-                    None,
-                ) {
+                if let Some(local) =
+                    extract_constructed_frame(checker, other, local_frames, step_scope, known, None)
+                {
                     for &(col, site) in &local.data.cols {
-                        derived.record_join_col(col, site);
+                        FrameCols::add_join_col(cols, col, site);
                     }
                 } else {
-                    derived.delta.frame_joined_unknown = true;
+                    FrameCols::mark_joined_unknown(cols);
                 }
             }
             "dropna" => {
                 if !is_row_only_dropna(arguments) {
-                    derived.delta.unknown_columns = true;
+                    FrameCols::mark_unknown(cols);
                 }
             }
             "sort_index" => {
                 if !is_column_preserving_sort(arguments, 0) {
-                    derived.delta.unknown_columns = true;
+                    FrameCols::mark_unknown(cols);
                 }
             }
             "sort_values" => {
                 if !is_column_preserving_sort(arguments, 1) {
-                    derived.delta.unknown_columns = true;
+                    FrameCols::mark_unknown(cols);
                 }
             }
             "copy" | "head" | "tail" | "fillna" | "astype" | "query" => {
                 if has_inplace_or_variadic_kwargs(arguments) {
-                    derived.delta.unknown_columns = true;
+                    FrameCols::mark_unknown(cols);
                 }
             }
             _ => {
-                derived.delta.unknown_columns = true;
+                FrameCols::mark_unknown(cols);
             }
         }
     }
@@ -6886,54 +7281,44 @@ impl<'a> StepSummaryBuilder<'a> {
         if root != self.frame_name {
             let derived = if move_hint.is_some_and(|h| h.can_move(root)) {
                 self.derived_frames.remove(root)
+            } else if let Some(existing) = self.derived_frames.get_mut(root) {
+                FrameCols::compact_if_deep(existing);
+                Some(Rc::clone(existing))
             } else {
-                self.derived_frames.get(root).cloned()
+                None
             };
-            let Some(mut derived) = derived else {
+            let Some(mut target_cols) = derived else {
                 self.mark_unknown_columns();
                 return;
             };
-            let prev_unknown = self.frame_cols.unknown_columns;
-            Self::apply_links_to_derived(
+            let prev_unknown = self.frame_cols.is_unknown_columns();
+            let known = KnownFrames::Step(self.frame_name, &self.derived_frames);
+            Self::apply_links_to_cols(
                 checker,
                 self.step_scope,
-                self.frame_name,
+                known,
                 &mut self.local_frames,
-                &mut derived,
+                &mut target_cols,
                 links,
             );
-            let mut cols = derived.into_frame_cols();
-            cols.unknown_columns |= prev_unknown;
-            self.frame_cols = Rc::new(cols);
+            if prev_unknown {
+                FrameCols::mark_unknown(&mut target_cols);
+            }
+            self.frame_cols = target_cols;
             return;
         }
         if links.is_empty() {
             return;
         }
-        let mut derived = DerivedFrame::from_base(Rc::clone(&self.frame_cols));
-        Self::apply_links_to_derived(
+        let known = KnownFrames::Step(self.frame_name, &self.derived_frames);
+        Self::apply_links_to_cols(
             checker,
             self.step_scope,
-            self.frame_name,
+            known,
             &mut self.local_frames,
-            &mut derived,
+            &mut self.frame_cols,
             links,
         );
-        if derived.delta.unknown_columns
-            || derived.delta.frame_joined_unknown
-            || !derived.delta.added_assign.is_empty()
-            || !derived.delta.added_join.is_empty()
-        {
-            let cols = Rc::make_mut(&mut self.frame_cols);
-            cols.unknown_columns |= derived.delta.unknown_columns;
-            cols.frame_joined_unknown |= derived.delta.frame_joined_unknown;
-            for col in derived.delta.added_assign {
-                cols.record_assign_col(col);
-            }
-            for (col, site) in derived.delta.added_join {
-                cols.record_join_col(col, site);
-            }
-        }
     }
 
     fn extract_derived_frame(
@@ -6941,31 +7326,35 @@ impl<'a> StepSummaryBuilder<'a> {
         checker: &Checker<'a>,
         expr: &'a Expr,
         move_hint: Option<MoveHint<'_, 'a>>,
-    ) -> Option<DerivedFrame<'a>> {
+    ) -> Option<Rc<FrameCols<'a>>> {
         let (root, links) = self.peel_step_frame_expr(expr)?;
         // Never snapshot a live plain alias (`out = frame`) as an independent copy, because
         // mutations through `out` also mutate `frame`.
         if links.is_empty() && !move_hint.is_some_and(|h| h.can_move(root)) {
             return None;
         }
-        let mut derived = if root == self.frame_name {
-            DerivedFrame::from_base(Rc::clone(&self.frame_cols))
+        let mut cols = if root == self.frame_name {
+            FrameCols::compact_if_deep(&mut self.frame_cols);
+            Rc::clone(&self.frame_cols)
         } else if move_hint.is_some_and(|h| h.can_move(root)) {
             self.derived_frames.remove(root)?
         } else {
-            self.derived_frames.get(root).cloned()?
+            let existing = self.derived_frames.get_mut(root)?;
+            FrameCols::compact_if_deep(existing);
+            Rc::clone(existing)
         };
         if !links.is_empty() {
-            Self::apply_links_to_derived(
+            let known = KnownFrames::Step(self.frame_name, &self.derived_frames);
+            Self::apply_links_to_cols(
                 checker,
                 self.step_scope,
-                self.frame_name,
+                known,
                 &mut self.local_frames,
-                &mut derived,
+                &mut cols,
                 links,
             );
         }
-        (!derived.is_unknown_columns()).then_some(derived)
+        (!cols.is_unknown_columns()).then_some(cols)
     }
 
     fn handle_assign(
@@ -6989,12 +7378,13 @@ impl<'a> StepSummaryBuilder<'a> {
                 } else {
                     let hint =
                         move_hint.map(|h| MoveHint::new(h.stmt_idx, h.last_uses, Some(name)));
+                    let known = KnownFrames::Step(self.frame_name, &self.derived_frames);
                     if let Some(local) = extract_constructed_frame(
                         checker,
                         value,
                         &mut self.local_frames,
                         self.step_scope,
-                        self.frame_name,
+                        known,
                         hint,
                     ) {
                         self.derived_frames.remove(name);
@@ -7011,17 +7401,13 @@ impl<'a> StepSummaryBuilder<'a> {
             [Expr::Subscript(sub)] => {
                 if let Some(col) = frame_write_literal_column(checker, sub, self.frame_name) {
                     self.mutates_frame_inplace = true;
-                    if !self.frame_cols.added_assign_set.contains(col)
-                        || !self.frame_cols.local_added.contains(col)
-                    {
-                        Rc::make_mut(&mut self.frame_cols).record_assign_col(col);
-                    }
+                    FrameCols::add_assign_col(&mut self.frame_cols, col);
                 } else if let Some(root) = target_root_name(&sub.value)
                     && let Some(col) = frame_write_literal_column(checker, sub, root)
                     && let Some(derived) = self.derived_frames.get_mut(root)
                 {
                     self.mutates_frame_inplace = true;
-                    derived.record_assign_col(col);
+                    FrameCols::add_assign_col(derived, col);
                 } else if let Expr::Name(target) = sub.value.as_ref()
                     && let Some(local) = self.local_frames.get_mut(target.id.as_str())
                 {
@@ -7136,7 +7522,7 @@ struct StepMutationScan<'a, 'b> {
 
 impl<'a> StepMutationScan<'a, '_> {
     fn is_fully_invalidated(&self) -> bool {
-        self.builder.frame_cols.unknown_columns
+        self.builder.frame_cols.is_unknown_columns()
             && self.builder.local_frames.is_empty()
             && self.builder.derived_frames.is_empty()
     }
@@ -7151,18 +7537,22 @@ impl<'a> StepMutationScan<'a, '_> {
         if self.is_fully_invalidated() {
             return;
         }
-        let known = KnownFrames::Single(self.builder.frame_name);
-        let mut base_info = ChainBaseInfo::for_step(
-            self.checker,
-            base,
-            &|name| self.builder.is_tracked_step_name(name),
-            known,
-        );
+        let mut base_info = {
+            let known = KnownFrames::Step(self.builder.frame_name, &self.builder.derived_frames);
+            ChainBaseInfo::for_step(
+                self.checker,
+                base,
+                &|name| self.builder.is_tracked_step_name(name),
+                known,
+            )
+        };
         for (link_call, link_attr) in chain.into_iter().rev() {
             if is_inplace_method_call(link_call, link_attr) {
-                if base_info.root.is_none_or(|r| {
-                    r == self.builder.frame_name || !self.builder.local_frames.contains_key(r)
-                }) {
+                if !base.is_name_expr()
+                    || base_info.root.is_none_or(|r| {
+                        r == self.builder.frame_name || !self.builder.local_frames.contains_key(r)
+                    })
+                {
                     self.builder.invalidate_all();
                     return;
                 }
@@ -7186,6 +7576,8 @@ impl<'a> StepMutationScan<'a, '_> {
             }
             let link_ok = {
                 let is_tracked = |name: &str| self.builder.is_tracked_step_name(name);
+                let known =
+                    KnownFrames::Step(self.builder.frame_name, &self.builder.derived_frames);
                 let link_ctx = StepLinkCtx {
                     checker: self.checker,
                     scope: self.builder.step_scope,
@@ -7245,9 +7637,16 @@ impl<'a> Visitor<'a> for StepMutationScan<'a, '_> {
             return;
         }
         if let Some(mutated) = inplace_mutated_name(inner) {
-            if mutated == self.builder.frame_name
-                || !self.builder.local_frames.contains_key(mutated)
-            {
+            let direct_local_receiver = matches!(
+                inner,
+                Expr::Call(c)
+                    if matches!(
+                        c.func.as_ref(),
+                        Expr::Attribute(a)
+                            if matches!(a.value.as_ref(), Expr::Name(n) if self.builder.local_frames.contains_key(n.id.as_str()))
+                    )
+            );
+            if mutated == self.builder.frame_name || !direct_local_receiver {
                 self.builder.mark_unknown_columns();
             }
             self.builder.local_frames.clear();
@@ -7257,7 +7656,7 @@ impl<'a> Visitor<'a> for StepMutationScan<'a, '_> {
                 self.checker,
                 self.builder.step_scope,
                 call,
-                Some(self.builder.frame_name),
+                KnownFrames::Step(self.builder.frame_name, &self.builder.derived_frames),
                 &|name| self.builder.is_tracked_step_name(name),
             )
         {
@@ -7372,7 +7771,11 @@ fn summarize_step_function<'a>(
         builder.mark_unknown_columns();
     }
 
-    let frame_cols = Rc::unwrap_or_clone(builder.frame_cols);
+    let frame_cols = if builder.frame_cols.parent.is_some() {
+        builder.frame_cols.flatten()
+    } else {
+        Rc::unwrap_or_clone(builder.frame_cols)
+    };
     StepSummary {
         func,
         reads: builder.reads,
@@ -7387,10 +7790,9 @@ fn is_safe_step_helper_call<'a>(
     checker: &Checker<'a>,
     scope: Option<ScopeId>,
     call: &'a ExprCall,
-    frame_name: Option<&str>,
+    known: KnownFrames<'a, '_>,
     is_tracked: &dyn Fn(&str) -> bool,
 ) -> bool {
-    let known = frame_name.map_or(KnownFrames::None, KnownFrames::Single);
     match call.func.as_ref() {
         Expr::Attribute(attr) => {
             if is_non_pandas_numpy_module(checker, &attr.value)
@@ -7406,7 +7808,7 @@ fn is_safe_step_helper_call<'a>(
                     if chain_root_name(&attr.value).is_some_and(is_tracked)
                         || chain_roots_at_pandas_constructor(checker, &attr.value)
                     {
-                        is_safe_assign_arguments(checker, scope, &call.arguments, frame_name)
+                        is_safe_assign_arguments(checker, scope, &call.arguments, known)
                     } else {
                         is_safe_untracked_assign_arguments(
                             checker,
@@ -7420,8 +7822,7 @@ fn is_safe_step_helper_call<'a>(
                 "isin" => is_safe_pandas_method_receiver(checker, &attr.value, is_tracked, known),
                 "join" if attr.value.is_string_literal_expr() => true,
                 "join" => {
-                    (frame_name.is_some_and(|f| chain_root_name(&attr.value) == Some(f))
-                        || chain_root_name(&attr.value).is_some_and(is_tracked))
+                    chain_root_name(&attr.value).is_some_and(|r| known.contains(r) || is_tracked(r))
                         && call.arguments.find_argument_value("other", 0).is_some()
                 }
                 "DataFrame" | "Series" | "col" => {
@@ -7524,7 +7925,7 @@ fn extract_constructed_frame<'a>(
     expr: &'a Expr,
     local_frames: &mut FxHashMap<&'a str, LocalFrame<'a>>,
     scope: Option<ScopeId>,
-    frame_name: &str,
+    known: KnownFrames<'a, '_>,
     move_hint: Option<MoveHint<'_, 'a>>,
 ) -> Option<LocalFrame<'a>> {
     let mut links: Vec<(&'a str, &'a Arguments)> = Vec::new();
@@ -7579,9 +7980,7 @@ fn extract_constructed_frame<'a>(
     };
     for (method, arguments) in links.into_iter().rev() {
         if method == "assign" {
-            if local.is_series
-                || !is_safe_assign_arguments(checker, scope, arguments, Some(frame_name))
-            {
+            if local.is_series || !is_safe_assign_arguments(checker, scope, arguments, known) {
                 return None;
             }
             if !arguments.keywords.is_empty() {
@@ -7962,7 +8361,13 @@ impl<'a> Visitor<'a> for EffectVisitor<'a, '_> {
             self.mutated_names.insert(name);
         }
         if let Expr::Call(call) = expr
-            && !is_safe_step_helper_call(self.checker, self.scope, call, None, self.is_tracked)
+            && !is_safe_step_helper_call(
+                self.checker,
+                self.scope,
+                call,
+                KnownFrames::None,
+                self.is_tracked,
+            )
         {
             self.has_alias_mutation = true;
         }

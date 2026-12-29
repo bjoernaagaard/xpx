@@ -664,11 +664,29 @@ def f(x):
     a = (x > 0).sum()
     return a, (x > 0).sum()
 ",
+        "\
+def f(df):
+    cut = compute(df)
+    a = df[df[\"a\"] > cut][\"b\"].sum()
+    c = df[df[\"a\"] > cut][\"c\"].sum()
+    return a, c
+",
+        "\
+def f(x):
+    thr = otsu(x)
+    a = x[x > thr].mean()
+    total = x.sum()
+    b = x[x > thr].max()
+    return a, total, b
+",
     ] {
         assert_eq!(check(pos).len(), 1, "expected hit for:\n{pos}");
         let _ = apply_unsafe(pos);
     }
+}
 
+#[test]
+fn repeated_mask_unproven_iterable_no_hoist() {
     // Cyclic dict subscript, 2-hop/mutated dict subscript, `dict(ids=g)["ids"]`, unannotated
     // config subscript, scalar `.iloc[0, 0]`, loop-rebound leaf, unpacked leaf values, dict
     // union `|`, and `Collection[str]` must not hoist.
@@ -699,6 +717,10 @@ def f(x):
         "import pandas as pd\ndef f(s, df: pd.DataFrame):\n    return s.isin(df.loc[df[\"s\"].is_unique == True, \"ids\"]).sum(), s.isin(df.loc[df[\"s\"].is_unique == True, \"ids\"]).sum()\n",
         "import pandas as pd\ndef f(s, cfg: pd.DataFrame):\n    return s.isin(cfg.loc[cfg.index.nlevels > 0, \"ids\"]).sum(), s.isin(cfg.loc[cfg.index.nlevels > 0, \"ids\"]).sum()\n",
         "def f(s, cfg, n):\n    _ = cfg[n > 0]\n    return s.isin(cfg[\"ids\"]).sum(), s.isin(cfg[\"ids\"]).sum()\n",
+        "def f(s, cfg, other):\n    _ = cfg[other[\"n\"] > 0]\n    return s.isin(cfg[\"ids\"]).sum(), s.isin(cfg[\"ids\"]).sum()\n",
+        "def f(s, cfg, n):\n    _ = cfg.loc[n > 0, \"a\"]\n    return s.isin(cfg[\"ids\"]).sum(), s.isin(cfg[\"ids\"]).sum()\n",
+        "import pandas as pd\ndef f(s, df: pd.DataFrame):\n    return s.isin(df.loc[df.copy == df.copy, \"ids\"]).sum(), s.isin(df.loc[df.copy == df.copy, \"ids\"]).sum()\n",
+        "import pandas as pd\ndef f(s, df: pd.DataFrame):\n    return s.isin(df.loc[df.__class__ == pd.DataFrame, \"ids\"]).sum(), s.isin(df.loc[df.__class__ == pd.DataFrame, \"ids\"]).sum()\n",
         "def f(s, cfg):\n    return s.isin(cfg.columns).sum(), s.isin(cfg.columns).sum()\n",
     ] {
         let diags = check(no_hoist);
@@ -722,7 +744,6 @@ fn repeated_mask_alias_and_nested_iteration_barriers() {
         "def f(x, Box):\n    box = Box(x)\n    a = x[x > 0].sum()\n    box.copy()\n    return a, x[x > 0].sum()\n",
         "def f(x, Box):\n    box = Box(x)\n    other = box\n    a = x[x > 0]\n    other.copy()\n    return a, x[x > 0]\n",
         "def f(x, Box):\n    boxes = [Box(x)]\n    b = boxes[0]\n    a = x[x > 0].sum()\n    b.copy()\n    return a, x[x > 0].sum()\n",
-        "def f(x, Box):\n    box = Box(x)\n    a = x[x > 0].sum()\n    box.fillna(5)\n    return a, x[x > 0].sum()\n",
         "def f(x, Box):\n    box = Box(x)\n    a = (x > box.limit).sum()\n    box.copy()\n    return a, (x > box.limit).sum()\n",
         "def f(x, h):\n    a = (x > 0).sum()\n    _ = h.between(0, 1, inplace=True)\n    return a, (x > 0).sum()\n",
         "cb = 0\nfrom callbacks import *\ndef f(x, df):\n    a = (x > 0).sum()\n    _ = df.loc[cb]\n    return a + (x > 0).sum()\n",

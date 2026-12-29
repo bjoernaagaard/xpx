@@ -8371,6 +8371,24 @@ def sneaks_pop(frame: pd.DataFrame) -> pd.DataFrame:
     part.copy().fillna(frame.pop(\"cost\"), inplace=True)
     return frame
 
+def sneaks_subobj_attrs(frame: pd.DataFrame) -> pd.DataFrame:
+    part = pd.DataFrame({\"a\": [1]}, index=frame.index)
+    part.attrs[\"cleaner\"].update(frame)
+    return frame
+
+def sneaks_subobj_col(frame: pd.DataFrame) -> pd.DataFrame:
+    part = pd.DataFrame({\"a\": [1]}, index=frame.index)
+    part[\"cleaner\"].head().update(frame)
+    return frame
+
+def sneaks_at(frame: pd.DataFrame) -> pd.DataFrame:
+    frame.at[0, \"cleaner\"].drop(\"cost\")
+    return frame
+
+def sneaks_iat(frame: pd.DataFrame) -> pd.DataFrame:
+    frame.iat[0, 0].drop(\"cost\")
+    return frame
+
 def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.join(pd.DataFrame({\"cost\": [1]}, index=frame.index))
 
@@ -8379,6 +8397,18 @@ def p(df: pd.DataFrame) -> pd.DataFrame:
 
 def p_pop(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(add_cost).pipe(sneaks_pop).pipe(join_cost)
+
+def p_subobj_attrs(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(sneaks_subobj_attrs).pipe(join_cost)
+
+def p_subobj_col(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(sneaks_subobj_col).pipe(join_cost)
+
+def p_at(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(sneaks_at).pipe(join_cost)
+
+def p_iat(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(sneaks_iat).pipe(join_cost)
 
 def p_attrs(df: pd.DataFrame) -> pd.DataFrame:
     df = add_cost(df)
@@ -8431,6 +8461,22 @@ def read_copy_temp(frame: pd.DataFrame) -> pd.DataFrame:
     out[\"x\"] = out[\"cost\"] * 2
     return out
 
+def read_copy_assign(frame: pd.DataFrame) -> pd.DataFrame:
+    out = frame.copy()
+    return out.assign(x=out[\"cost\"])
+
+def read_known_join_unrelated(frame: pd.DataFrame) -> pd.DataFrame:
+    frame[\"x\"] = frame.join(pd.DataFrame({\"other\": [1]}, index=frame.index))[\"cost\"]
+    return frame
+
+def read_values_and_head_mask(frame: pd.DataFrame) -> pd.DataFrame:
+    _ = frame[frame[\"a\"].values > 0][\"cost\"]
+    return frame
+
+def read_head_mask(frame: pd.DataFrame) -> pd.DataFrame:
+    _ = frame[frame.head(3)[\"a\"] > 0][\"cost\"]
+    return frame
+
 def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.join(pd.DataFrame({\"cost\": [1]}, index=frame.index))
 
@@ -8448,8 +8494,20 @@ def p4(df: pd.DataFrame) -> pd.DataFrame:
 
 def p5(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(read_copy_temp).pipe(add_cost)
+
+def p6(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(read_copy_assign).pipe(add_cost)
+
+def p7(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(read_known_join_unrelated).pipe(add_cost)
+
+def p8(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(read_values_and_head_mask).pipe(add_cost)
+
+def p9(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(read_head_mask).pipe(add_cost)
 ";
-    assert_eq!(check("step-reads-later-column", recall_shapes).len(), 5);
+    assert_eq!(check("step-reads-later-column", recall_shapes).len(), 9);
 }
 
 #[test]

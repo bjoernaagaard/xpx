@@ -229,7 +229,9 @@ impl<'a> AliasCollector<'a, '_> {
         if targets.is_empty() {
             return;
         }
-        if expr_contains_unknown_call(self.checker, self.func_scope, value) {
+        let value_is_unknown = expr_contains_unknown_call(self.checker, self.func_scope, value)
+            || matches!(value, Expr::Name(n) if self.unknown_call_names.contains(n.id.as_str()));
+        if value_is_unknown {
             for &name in targets {
                 self.unknown_call_names.insert(name);
             }
@@ -393,6 +395,7 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
 struct AliasGraph<'a> {
     component_of: FxHashMap<&'a str, usize>,
     literal_tables: RefCell<FxHashMap<&'a str, bool>>,
+    unknown_call_names: FxHashSet<&'a str>,
     unknown_call_components: FxHashSet<usize>,
 }
 
@@ -409,12 +412,13 @@ impl<'a> AliasGraph<'a> {
         let component_of = collector.uf.into_components();
         let unknown_call_components = collector
             .unknown_call_names
-            .into_iter()
+            .iter()
             .filter_map(|name| component_of.get(name).copied())
             .collect();
         Self {
             component_of,
             literal_tables: RefCell::new(collector.literal_tables),
+            unknown_call_names: collector.unknown_call_names,
             unknown_call_components,
         }
     }
@@ -953,36 +957,13 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                     self.scan_non_mask_bitwise(b);
                 }
             }
-            Expr::UnaryOp(u)
-                if u.op == UnaryOp::Invert && contains_mask_leaf(self.checker, &u.operand) =>
-            {
-                if self.expr_mutates_mask(expr) {
-                    self.scan_mutating_bitwise_leaves(&u.operand);
-                } else {
-                    self.record_mask(expr, MaskUse::Escaping);
-                }
-            }
+            Expr::UnaryOp(u) if u.op == UnaryOp::Invert => self.scan_invert(expr, u),
             Expr::BinOp(b) => {
                 self.scan_expr(&b.left);
                 self.scan_expr(&b.right);
             }
             Expr::UnaryOp(u) => self.scan_expr(&u.operand),
-            Expr::Compare(c) => {
-                for operand in c.operands.iter().take(2) {
-                    self.scan_expr(operand);
-                }
-                let consumes_iter = c
-                    .ops
-                    .iter()
-                    .zip(c.operands.iter().skip(1))
-                    .any(|(op, rhs)| {
-                        matches!(op, CmpOp::In | CmpOp::NotIn)
-                            && !is_non_generator_iterable(self.checker, self.func_scope, rhs)
-                    });
-                if consumes_iter || c.operands.iter().skip(2).any(|op| self.expr_mutates(op)) {
-                    self.reset_all();
-                }
-            }
+            Expr::Compare(c) => self.scan_compare(c),
             Expr::Attribute(a) => self.scan_expr(&a.value),
             Expr::List(l) => self.scan_exprs(&l.elts),
             Expr::Tuple(t) => self.scan_exprs(&t.elts),
@@ -1050,6 +1031,48 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 self.reset_all();
             }
             _ => {}
+        }
+    }
+
+    fn scan_invert(&mut self, expr: &'a Expr, unary: &'a ruff_python_ast::ExprUnaryOp) {
+        if contains_mask_leaf(self.checker, &unary.operand) {
+            if self.expr_mutates_mask(expr) {
+                self.scan_mutating_bitwise_leaves(&unary.operand);
+            } else {
+                self.record_mask(expr, MaskUse::Escaping);
+            }
+            return;
+        }
+        let mut cursor: &'a Expr = &unary.operand;
+        while let Expr::UnaryOp(inner) = cursor
+            && inner.op == UnaryOp::Invert
+        {
+            cursor = &inner.operand;
+        }
+        self.scan_expr(cursor);
+    }
+
+    fn scan_compare(&mut self, compare: &'a ruff_python_ast::ExprCompare) {
+        for operand in compare.operands.iter().take(2) {
+            self.scan_expr(operand);
+        }
+        let consumes_iter =
+            compare
+                .ops
+                .iter()
+                .zip(compare.operands.iter().skip(1))
+                .any(|(op, rhs)| {
+                    matches!(op, CmpOp::In | CmpOp::NotIn)
+                        && !is_non_generator_iterable(self.checker, self.func_scope, rhs)
+                });
+        if consumes_iter
+            || compare
+                .operands
+                .iter()
+                .skip(2)
+                .any(|op| self.expr_mutates(op))
+        {
+            self.reset_all();
         }
     }
 
@@ -1127,6 +1150,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             if is_boolean_mask_expr(self.checker, row_sel) && !self.expr_mutates_mask(row_sel) {
                 if let Expr::Attribute(attr) = sub.value.as_ref()
                     && let Expr::Name(n) = attr.value.as_ref()
+                    && is_strict_boolean_mask_for_frame(self.checker, row_sel, n.id.as_str())
                 {
                     self.state.mask_indexed_frames.insert(n.id.as_str());
                 }
@@ -1223,6 +1247,12 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                                     )
                                 });
                             if args_mut
+                                || !is_readonly_call_shallow(
+                                    self.checker,
+                                    self.func_scope,
+                                    Some(&self.state.mask_indexed_frames),
+                                    link,
+                                )
                                 || call_takes_active_root(
                                     self.checker,
                                     link,
@@ -1900,13 +1930,18 @@ fn shares_live_subscript_frame(state: &BlockState<'_>, frame_root: &str, arg_nam
 
 fn has_live_distinct_alias(
     state: &BlockState<'_>,
+    aliases: &AliasGraph<'_>,
     comp: usize,
     recv_name: &str,
     exclude: Option<usize>,
 ) -> bool {
-    // O(1) check: trigger whenever any live mask in `comp` (other than `exclude`) has >= 2
-    // distinct roots in `comp` (e.g. `x > box.limit`), or does not contain `recv_name` at all.
-    if let Some(multi) = state.by_multi_comp.get(&comp) {
+    // O(1) check: trigger when a wrapper receiver (`unknown_call_names` and not itself a
+    // mask-indexed frame) shares a component with a multi-root live mask (e.g. `x > box.limit`),
+    // OR when any live mask in `comp` (other than `exclude`) does not contain `recv_name` at all.
+    if aliases.unknown_call_names.contains(recv_name)
+        && !state.mask_indexed_frames.contains(recv_name)
+        && let Some(multi) = state.by_multi_comp.get(&comp)
+    {
         let excluded = exclude.is_some_and(|i| multi.contains(&i));
         if multi.len() > usize::from(excluded) {
             return true;
@@ -1951,7 +1986,7 @@ fn call_takes_active_root(
         && let Some(recv_name) = target_root_name(&attr.value)
         && let Some(comp) = aliases.component(recv_name)
         && aliases.unknown_call_components.contains(&comp)
-        && has_live_distinct_alias(state, comp, recv_name, exclude)
+        && has_live_distinct_alias(state, aliases, comp, recv_name, exclude)
     {
         return true;
     }
