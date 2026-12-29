@@ -18,7 +18,7 @@ flowchart LR
 
 ### Verdicts by pack
 
-| Pack | Rules | Port (pure) | Port (config -> #33) | Port (graph/typed -> #34/#35) | Drop | Defer |
+| Pack | Rules | Port (pure) | Port (config -> #33) | Port (module resolution -> #12/#35) | Drop | Defer |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `untangle` | 20 | 0 | 0 | 1 | 8 | 11 |
 | `optimize` | 5 | 1 | 0 | 0 | 1 | 3 |
@@ -72,7 +72,7 @@ The **Dependency** column uses four scope labels:
 | 1 | `untangle/bypassed-package-facade` | Import reaching past a package whose `__init__.py` defines a static `__all__` | warning | unsafe, plan | Cross-file | Drop (owned by `import-linter`) |
 | 2 | `untangle/colliding-export` | Same public top-level name exported in two or more modules | info | plan | Cross-file | Defer (needs real-repo precision evidence) |
 | 3 | `untangle/default-argument` | Literal keyword argument equal to the callee's default | warning | safe | Cross-file | Defer (needs real-repo precision evidence) |
-| 4 | `untangle/dotted-symbol-alias` | Module-level `name = mod.attr` where `mod` is a project module | warning | plan | Cross-file | Port (graph/typed -> #35) |
+| 4 | `untangle/dotted-symbol-alias` | Module-level `name = mod.attr` where `mod` is a project module | warning | plan | Cross-file | Port (module resolution -> #12/#35) |
 | 5 | `untangle/dual-surface-forwarder` | Exported method or function forwarding directly to another export of the module | warning | plan | Single-module | Defer (needs real-repo precision evidence) |
 | 6 | `untangle/duplicate-definition` | Functions or classes sharing 80% or more of their normalized code | warning | plan | Cross-file | Drop (owned by `jscpd`) |
 | 7 | `untangle/import-cycle` | Strongly connected modules in the import graph | warning | unsafe | Cross-file | Drop (owned by Pyright) |
@@ -113,11 +113,11 @@ Site counts come from a throwaway Python prototype run across 26 installed packa
 
 | Rule | Tool overlap | Precision risk and required scope |
 | --- | --- | --- |
-| `pandas/step-reads-later-column` | None found. | **Low.** Guaranteed failure when every read and `join` executes unconditionally and the later `join` omits suffix arguments: the early read raises `KeyError`, or the `join` raises `ValueError` if the input already holds the column. Both marked fixtures raised `KeyError`, and passing the column upfront raised `ValueError`. Count only unconditional reads, joins, and step calls; skip branches, loops, `try` blocks (such as `if "cost" in frame`), joins with `suffixes`/`lsuffix`/`rsuffix`/extra positional args/`*args`/`**kwargs`, and computed column names. Treat renames, drops, and unknown steps as unknown columns. Scope summaries to functions in the same module. |
+| `pandas/step-reads-later-column` | None found. | **Low.** Every unconditional read and suffix-free later `join` guarantees a runtime error: the early read raises `KeyError`, or the `join` raises `ValueError` when the column already exists. Both marked fixtures raised `KeyError`, and passing the column upfront raised `ValueError`. Exclusions: skip branches (such as `if "cost" in frame`), loops, `try` blocks, computed column names, and joins passing `suffixes`, `lsuffix`, `rsuffix`, extra positional args, `*args`, or `**kwargs`. Treat renames, drops, and unknown steps as unknown columns. Summaries stay within one module. |
 | `pandas/step-joins-existing-column` | None found. | **Low.** Guaranteed `ValueError` within the same scope; both marked fixtures raised it. Apply identical exclusions and share the step summary with `pandas/step-reads-later-column`. |
 | `optimize/repeated-mask` | None found. | **Low** within one straight-line block (48 sites across 7 packages, all real repeats); **high** across branches because masks in opposite `if` arms run once. Invalidate matches on writes to any operand, aliased writes to the same array, or mutating calls. Compare expressions via `ComparableExpr`. |
-| `python/mock-return-echo` | None found. Ruff `PGH005` flags uncalled or nonexistent mock assertions (such as `m.assert_called`), a separate defect. | **Low.** Exact structural shape with 0 hits across 3,781 test-side modules; expect findings mainly in generated tests. |
-| `python/canonical-api` | Partial. Ruff `TID251` resolves aliases such as `st.norm.ppf`, yet flags the owning module too, and `per-file-ignores` can only disable `TID251` globally per file. | **Low.** Project config declares the exact mapping without inference. |
+| `python/mock-return-echo` | None found. Ruff `PGH005` flags uncalled or nonexistent mock assertions (such as `m.assert_called`), a separate defect. | **Low.** Exact structural shape with 0 sites across 3,781 test-side modules; expect findings mainly in generated tests. |
+| `python/canonical-api` | Partial. Ruff `TID251` resolves aliases such as `st.norm.ppf`, yet flags the owning module too, and `per-file-ignores` can only disable `TID251` for a whole file. | **Low.** Project config declares the exact mapping without inference. |
 | `untangle/dotted-symbol-alias` | None found for used aliases. Shipped `python/symbol-alias` skips `name = mod.attr`. | **Low** with modest volume (13 sites in 4 packages). Shipped `python/symbol-alias` enforces the same single-module policy; shipping a separate rule keeps `python/symbol-alias` free of resolver dependencies. |
 
 ### Drop
@@ -131,7 +131,7 @@ Site counts come from a throwaway Python prototype run across 26 installed packa
 | `untangle/package-cycle` | `acyclic_siblings` models each package child as one node, matching method-level and `TYPE_CHECKING` cycles from the spec. | Also flags cycles between flat modules (covered by `import-cycle` in the spec). |
 | `untangle/import-cycle` | Pyright `reportImportCycles` flags `samples/untangle/cycle_a.py` plus `__init__.py`, function-level, and `TYPE_CHECKING` cycles, naming every file in the chain. | Disabled by default. `import-linter` misses `__init__.py` cycles and Pylint `R0401` can blame an unrelated module. Import-time cycle checks belong in #35 (9 of 12 tested packages contain one). |
 | `untangle/bypassed-package-facade` | `import-linter` `protected` contracts catch `from pkg.curves.steps import Steps`. | Facades must be declared explicitly; automatic `__all__` discovery is noisy (8,651 sites across 15 packages). |
-| `optimize/materialized-for-one` | Ruff `FURB192` flags `sorted(x)[0]` (the sole golden marker) and `sorted(x)[-1]`; `RUF015` flags `list(x)[0]`. Shipped `pandas/sort-then-head` covers `sort_values(...)` with `.head(n)`, `.tail(n)`, `.iloc[0]`, or `.iloc[-1]`; `numpy/reduce-last` covers `np.cumsum(x)[-1]`. | Leaves out `argsort()[0]`, `x.cumsum()[-1]`, `diff(...)[0]`, bare `.head()`/`.tail()`, and select multi-column sort combinations (3 sites across 2 packages for the first two). Spec also lists `arr.sort()[0]`, which raises `TypeError` in NumPy. |
+| `optimize/materialized-for-one` | Ruff `FURB192` flags `sorted(x)[0]` (the sole golden marker) and `sorted(x)[-1]`; `RUF015` flags `list(x)[0]`. Shipped `pandas/sort-then-head` covers `sort_values(...)` with `.head(n)`, `.tail(n)`, `.iloc[0]`, or `.iloc[-1]`; `numpy/reduce-last` covers `np.cumsum(x)[-1]`. | Leaves out `argsort()[0]`, `x.cumsum()[-1]`, `diff(...)[0]`, bare `.head()`/`.tail()`, and some sort keys and orders, such as `by=`, an explicit `ascending=True`, a descending `.tail(n)`, or several columns (3 sites across 2 packages for the first two). Spec also lists `arr.sort()[0]`, which raises `TypeError` in NumPy. |
 | `untangle/intra-package-private-import` | Pyright `reportPrivateUsage` catches `from pkg.capital import _check_limits`; Ruff `PLC2701` (preview) flags cross-package private imports. | Pyright also flags private imports from `_private` modules, imports in `__init__.py` and tests, and private attribute access, staying off in `basic`/`standard` modes. The pattern hit 2,728 sites in 24 packages; #33 `ban-imports` allows narrower bans. |
 | `harden/disabled-test` | Biome `noSkippedTests` catches `test.skip` in `disabled.test.js` and `noFocusedTests` catches `test.only`. Shipped `python/test-skip` handles Python. | Biome skips `test.todo`, Go, and Rust; `xpx` analyzes Python only. |
 

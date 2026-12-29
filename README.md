@@ -5,13 +5,18 @@
 ```mermaid
 flowchart LR
     Input["Python files, .ipynb, or stdin"] --> Gate["Import-gated PackSet"]
-    Gate --> Check["Single-pass AST + semantic check"]
+    Gate --> Sem["Build semantic model"]
+    Sem --> Check["Single-pass AST rule walk"]
     Check -->|"default"| Out["pretty, concise, json, sarif, github"]
-    Check -->|"--fix or --diff"| Fix["Validated autofix pipeline"]
     Check -->|"--since or --baseline"| DiffGate["Git or baseline filter"]
-    Fix --> Out
     DiffGate --> Out
+    Check -->|"--fix on disk"| FixDisk["Validated in-place autofix"]
+    FixDisk --> Out
+    Check -->|"--diff"| DiffOut["Unified diff on stdout"]
+    Check -->|"stdin --fix"| StdinOut["Fixed source on stdout"]
     Out --> Exit["Exit 0, 1, or 2"]
+    DiffOut --> Exit
+    StdinOut --> Exit
 ```
 
 ## Installation
@@ -159,7 +164,7 @@ xpx check --baseline xpx-baseline.json --prune-baseline
 - **Renames and copies:** Git rename detection tracks moves from eligible source paths and marks findings in deleted files as resolved. Stage moved files or run `git mv` so Git detects the rename. Moves paired with heavy edits that Git reports as delete + add count the destination as new; extra copies count as new files.
 - **Whole-file scope:** `xpx` analyzes whole files on both sides, so changing an import can flag a call on an untouched line. Invalid historical Python or notebook content supplies no matches. Files that fail to parse today still fail the check and never resolve prior findings.
 - **Symlinks:** Explicit symlink paths filter by the spelling passed on the CLI. A new link can match findings in its target if a repository walk included the target at `<GIT_REF>`. Checking only a retargeted link marks files leaving the selection as resolved and files entering it as new; pass both directories to compare across revisions.
-- **Checkout filters and external paths:** Git applies checkout filters when reading historical blobs (a Git version supporting `GIT_ATTR_SOURCE` applies the commit's `.gitattributes`, and Git LFS may fetch missing objects). Tracked reference docstrings load from `<GIT_REF>`. Both sides share current `references` paths, current `surname-directory` entries, and current contents for explicitly configured ignored files or paths outside the repo. Check Git submodules in their own repositories.
+- **Checkout filters and external paths:** Git applies checkout filters when reading historical blobs (a Git version supporting `GIT_ATTR_SOURCE` applies the commit's `.gitattributes`, and Git LFS may fetch missing objects). Tracked reference docstrings load from `<GIT_REF>`. Both sides share current `references` paths, current `surname-directory` entries, and current contents for explicitly configured ignored files or paths outside the repo. Moving a reference directory together with its config can flag existing names, and catching findings caused solely by adding a `surname-directory` entry requires a saved baseline. Check Git submodules in their own repositories.
 
 ### Comparing against a baseline (`--baseline`)
 
@@ -167,17 +172,17 @@ xpx check --baseline xpx-baseline.json --prune-baseline
 
 - **Path normalization:** Stored paths use forward slashes relative to the Git root, falling back to the config root (if it contains all targets), the working directory (if it contains all targets), or the targets' common directory. Use the same root and rule selection when comparing against the baseline.
 - **Matching:** Each finding matches once by normalized path, rule ID, enclosing class and function names, effective severity, and a hash of the finding snippet. Counting separately per effective severity stops an existing warning from hiding a new error; stored entries keep the base rule severity and apply current overrides during comparison.
-- **Edit stability:** Whole-definition findings hash the declaration header so unrelated body edits preserve matches, while body-sensitive findings (such as repeated blocks and element-wise loops) hash the body. Moving a function or adding a comment inside a call preserves matches; adding a second identical finding in the same function counts as new. Notebook code cells share one module.
-- **Pruning:** `--prune-baseline` requires `--baseline` and warns about unmatched entries in the checked scope without editing the file. Review new findings first, then rerun `--write-baseline` on the full project to refresh the snapshot.
+- **Edit stability:** Whole-definition findings hash the declaration header so unrelated body edits preserve matches, while body-sensitive findings (such as repeated blocks and element-wise loops) hash the body. Moving a function within a file or adding a comment inside a call preserves matches. Moving a function to another file or adding a second identical finding in the same function counts as new. Notebook code cells share one module.
+- **Pruning:** `--prune-baseline` requires `--baseline` and warns about unmatched entries in the checked scope without editing the file. Review new findings first, then rerun `--write-baseline` on the full project to refresh the snapshot. Rerunning `--write-baseline` replaces the whole file and accepts all current findings.
 - **Mode rules and output:** Run `--since`, `--baseline`, or `--write-baseline` one at a time on disk files without `--fix` or `--diff`. Standard severity and exit flags apply, and syntax or IO errors always surface. Text output prints `new`, `unchanged`, and `resolved` counts. JSON output returns `{"summary":{"new":1,"unchanged":2,"resolved":0},"diagnostics":[...]}` (or `"statistics"` with `--statistics`), placing stale baseline warnings in `summary.warning`. SARIF records counts under `runs[0].properties`; GitHub Actions emits a notice and any warning.
 
-External SARIF tools such as `reviewdog` handle PR annotations and SARIF Multitool handles log processing. Run `xpx --since` or `xpx --baseline` first when you need rename tracking, function-scoped duplicate counts, and findings on unchanged lines.
+External SARIF tools such as `reviewdog` handle PR annotations and SARIF Multitool handles log processing. Run `xpx check --since` first when you need whole-file Git comparison with rename tracking and function-scoped duplicate counts, or `xpx check --baseline` for non-Git environments.
 
 ## Jupyter notebooks
 
 `xpx check` analyzes nbformat 4 `.ipynb` files passed directly, discovered in directories, or piped through stdin with `--stdin-filename <NAME>.ipynb`.
 
-- **Shared module scope:** All Python code cells parse into one module, so `import pandas as pd` in cell 1 resolves in cell 8. IPython magics and shell escapes parse cleanly. Non-Python cells and non-Python cell magics (such as `%%bash` or `%%memit`) are skipped. Notebooks whose metadata names another language, or whose `kernelspec` lacks `language` without `language_info`, are skipped.
+- **Shared module scope:** All Python code cells parse into one module, so `import pandas as pd` in cell 1 resolves in cell 8. IPython magics and shell escapes parse cleanly. `xpx` skips non-Python cells and non-Python cell magics (such as `%%bash` or `%%memit`). `xpx` also skips a notebook when metadata names another language, or when `kernelspec` omits `language` and `language_info` is absent.
 - **Read-only checks:** `--fix` and `--diff` never edit notebooks. Each notebook emits an `io-error` and causes exit code `2`, while `.py` files in the same run still process normally. Add `extend-exclude = ["*.ipynb"]` to run `--fix` or `--diff` across directories holding notebooks (exclude patterns are case-sensitive, so `.IPYNB` needs its own pattern). Notebook findings omit suggested fixes.
 - **Excluded module rules:** `python/import-side-effect` and `python/vague-module-name` skip notebooks because notebooks are unimported scripts.
 
@@ -192,7 +197,9 @@ Notebook locations use `cell N:line:column`. `N` counts all cells from 1 (includ
 
 ## Configuration
 
-`xpx check` resolves tool settings once per run by walking upward from the common ancestor of all target paths (or `.`), preferring `xpx.toml` over `pyproject.toml` in each directory. A `pyproject.toml` without `[tool.xpx]` is skipped for tool settings so discovery keeps walking upward. Separate from tool config, `[project].dependencies` version floors resolve per file from each file's nearest Python project boundary (`pyproject.toml` with `[project]`, `[tool.poetry]`, or `[build-system]`, stopping at malformed `pyproject.toml`, `setup.cfg`, or `setup.py`) so a parent workspace never leaks higher library floors into a nested subpackage.
+`xpx check` resolves tool settings once per run by walking upward from the common ancestor of all target paths (or `.`). `xpx.toml` takes precedence over `pyproject.toml` in each directory. `xpx check` skips any `pyproject.toml` lacking `[tool.xpx]` so discovery keeps walking upward.
+
+`xpx check` resolves `[project].dependencies` version floors per file from each file's nearest Python project boundary (`pyproject.toml` with `[project]`, `[tool.poetry]`, or `[build-system]`, stopping at malformed `pyproject.toml`, `setup.cfg`, or `setup.py`). Nested subpackages keep their own floors without inheriting higher minimums from a parent workspace.
 
 ```text
 monorepo/
@@ -262,7 +269,7 @@ allowed-names = ["distortion"]
 
 Some autofixes adopt APIs missing from older library releases, such as replacing `np.trapz` with `np.trapezoid` (NumPy 2.0). A version-gated fix stays `unsafe` unless the declared minimum supports the replacement and all other safety checks pass.
 
-`xpx` reads `[project].dependencies` from each file's nearest Python project boundary. `xpx` never infers minimums from `requirements.txt`, lockfiles, or installed packages.
+`xpx` reads `[project].dependencies` from each file's nearest Python project boundary. `xpx` never infers minimums from installed packages or non-PEP-621 files (such as lockfiles or `requirements.txt`).
 
 Declare overrides or non-PEP-621 floors under `[tool.xpx.library-versions]` in `pyproject.toml`, or under `[library-versions]` in `xpx.toml`:
 
@@ -277,8 +284,8 @@ numpy = ">=2.0"
 ### File selection, severity, and references
 
 - `per-file-ignores` matches project-relative globs. Anchor a single-segment filename at the project root with `./name.py`; bare filenames without `/` match at any depth.
-- `[tool.xpx.rules]` overrides severities with `<pack>/<rule>` > `<rule>` > `<pack>` precedence, feeding into `--min-severity`, `--fail-on`, and `--fix`.
-- `exclude` replaces default directory exclusions (`build`, `dist`, `venv`, `.venv`, `__pycache__`, `node_modules`, `site-packages`, `.tox`, `.nox`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `_build`, `buck-out`, `.eggs`, `.git`, `.hg`, `.svn`, and similar caches); `extend-exclude` appends to them during directory walks. Hidden paths and `.gitignore` rules filter separately; explicitly passed files and target directories always run.
+- `[tool.xpx.rules]` overrides severities with `<pack>/<rule>` > `<rule>` > `<pack>` precedence for filtering, exit gating, autofixes, and comparisons.
+- `exclude` replaces default directory exclusions (`build`, `dist`, `venv`, `.venv`, `__pycache__`, `node_modules`, `site-packages`, `.tox`, `.nox`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `_build`, `buck-out`, `.eggs`, `.git`, `.hg`, `.svn`, and similar caches); `extend-exclude` appends to them during directory walks. Hidden directories and `.gitignore` rules filter separately; explicitly passed files and target directories always run.
 - `python/citation-outside-references` stays off until `[tool.xpx.references].citation-paths` lists project-relative files or directories.
 - `python/source-derived-name` stays off until at least one source word comes from `banned-words`, immediate `<surname><4-digit-year>...` subdirectories of `surname-directory`, quoted title acronyms in numpydoc `References` sections under `title-acronym-paths`, or NFKD ASCII-folded first-author surnames under `surname-reference-paths`. Reference sources load project-wide from the config root even when checking one file. Omitting `name-paths` checks the whole project; case-insensitive `allowed-names` exempts exact identifiers, `Literal[...]` strings, and derived source words.
 
@@ -287,11 +294,13 @@ numpy = ">=2.0"
 Silence a single finding inline with `# xpx: ignore[<pack>/<rule>]`. The dedicated prefix avoids Ruff `# noqa` / `RUF105` collisions and coexists with `# type: ignore[...]` and `# noqa: ...`.
 
 ```python
+import pandas as pd
+
 df["pair"].apply(pd.Series)  # xpx: ignore[pandas/apply-pd-series] -- legacy caller
 import typing as typing  # noqa: PLC0414  # xpx: ignore[python/import-alias]
 ```
 
-- Separate multiple rule IDs with commas inside `[...]`. Full `<pack>/<rule>` IDs are recommended; unambiguous bare rule names also work. Ambiguous bare names, pack names, meta-rules, unknown rule IDs, and malformed `# xpx:` directives emit `xpx/invalid-suppression` (warning).
+- Separate multiple rule IDs with commas inside `[...]`. Full `<pack>/<rule>` IDs are recommended; unambiguous bare rule names also work. Ambiguous bare names, pack names, `xpx/*` suppression rules, unknown rule IDs, and malformed `# xpx:` directives emit `xpx/invalid-suppression` (warning).
 - Unused or duplicate suppressions for active, enabled rules emit `xpx/unused-suppression` (warning). Suppressions for rules disabled via `--select`, `--ignore`, `per-file-ignores`, or inactive reference config remain quiet.
 - Suppressions match on a finding's start or end line (including backslash continuations and closing lines of enclosing multiline strings) and prevent both reporting and `--fix` rewrites.
 - Configure `xpx/unused-suppression` and `xpx/invalid-suppression` with `ignore`, `per-file-ignores`, or `[tool.xpx.rules]`.
@@ -300,7 +309,7 @@ import typing as typing  # noqa: PLC0414  # xpx: ignore[python/import-alias]
 
 | Code | Meaning |
 |---:|---|
-| `0` | Clean run: no syntax errors, no IO errors, and no remaining findings (or previewed `--diff` fixes) at or above `--fail-on` |
+| `0` | Clean run: no syntax errors, no IO errors, and no remaining findings (or previewed `--diff` fixes) at or above `--fail-on`. Successful `--write-baseline` runs also exit `0` even when recorded findings meet `--fail-on`. |
 | `1` | Python syntax errors, remaining findings meeting `--fail-on`, or previewed `--diff` fixes meeting `--fail-on` |
 | `2` | CLI usage, configuration, Git, or IO error (including malformed notebooks, or `--fix`/`--diff` on a notebook) |
 
@@ -337,7 +346,7 @@ repos:
       - id: xpx-check
 ```
 
-Pointing pre-commit directly at `https://github.com/bjoernaagaard/xpx` builds from source via `maturin` and requires a Rust toolchain.
+Pointing pre-commit directly at `https://github.com/bjoernaagaard/xpx` builds from source via `maturin` and requires a Rust toolchain. Pre-commit hooks filter by `types_or: [python, pyi]`, so `.ipynb` notebooks run only via `xpx check` directly.
 
 ## Development
 

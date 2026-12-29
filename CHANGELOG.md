@@ -8,16 +8,16 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ### Added
 
-- Gate new findings in CI with `xpx check --since <GIT_REF>` or portable JSON baselines via `--write-baseline <PATH>`, `--baseline <PATH>`, and `--prune-baseline`. Git comparison follows renames and checks whole files per effective severity (#22, #62).
+- Gate new findings in CI with `xpx check --since <GIT_REF>` or portable JSON baselines via `--write-baseline <PATH>` and `--baseline <PATH>`. `--prune-baseline` warns about stale entries without editing the file. Git comparison follows renames, checks whole files, and counts each effective severity separately (#22, #62).
 - Analyze nbformat 4 Jupyter notebooks (`.ipynb`) read-only across files, directory scans, and stdin (`--stdin-filename <NAME>.ipynb`). Imports and names resolve across all Python cells, and every output format reports cell-relative locations (#23, #60).
-- Embedded offline rule explanations in `xpx rule <id>` (text and JSON), adding full explanations, fix advice, and before/after examples (#19, #58).
-- Worker thread concurrency control via `-j` / `--jobs <N>` on `xpx check`, defaulting to `RAYON_NUM_THREADS` or available CPU count (#29, #58).
-- Phase 2A type-analysis helpers (`key_provenance`, `numpy_facts`, `module_effects`) and expanded stubs behind the experimental `--features typed` Cargo feature (#12, #51).
+- Explain rules offline via `xpx rule <id>` (text and JSON), embedding full explanations, fix advice, and before/after examples (#19, #58).
+- Limit worker threads via `-j` / `--jobs <N>` on `xpx check`, defaulting to `RAYON_NUM_THREADS` or available CPU count (#29, #58).
+- Add Phase 2A type-analysis helpers (`key_provenance`, `numpy_facts`, `module_effects`) and expanded stubs behind the experimental `--features typed` Cargo feature (#12, #51).
 
 ### Changed
 
 - Directory scans now include `.ipynb` files. `--fix` and `--diff` report an `io-error` and exit with code `2` when a run encounters a notebook; add `extend-exclude = ["*.ipynb"]` to skip notebooks while fixing (#23, #60).
-- Rewrote `README.md` and `docs/behavioral-roadmap.md` in plain language with Mermaid diagrams and diff examples.
+- Rewrote `README.md` and `docs/behavioral-roadmap.md` in plain language with Mermaid diagrams, plus a diff example in `README.md` (#63).
 
 ## [0.2.0] - 2026-12-28
 
