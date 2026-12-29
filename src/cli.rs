@@ -5,14 +5,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Result, anyhow, bail};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
 use crate::rule_docs::{self, RuleExample};
 
 use xpx::baseline::BaselineArgs;
 pub use xpx::config::FailOn;
-use xpx::config::{Config, TypeCheckMode, parse_python_version};
+use xpx::config::{Config, parse_python_version};
 use xpx::diagnostic::{
     FormatOptions, OutputFormat, format_diagnostics_with_options, format_diffs, format_fix_summary,
     format_statistics,
@@ -43,69 +43,6 @@ pub enum Command {
     Rules(RulesArgs),
     /// Show detailed metadata for a single rule
     Rule(RuleArgs),
-    /// Verify configured project policies
-    #[command(subcommand)]
-    Policy(PolicyCommand),
-}
-
-#[derive(Debug, Subcommand)]
-pub enum PolicyCommand {
-    /// Check a Python snippet against project policies and canonical APIs
-    #[command(after_long_help = r#"Examples in pyproject.toml
-
-[[tool.xpx.policy]]
-id = "internal"
-kind = "ban-imports"
-files = ["src/**"]
-exclude = ["src/vendor/**"]
-imports = ["pkg.internal", "pkg.internal.*"]
-allow = ["pkg.internal.public"]
-message = "Use public entry points."
-
-[[tool.xpx.policy]]
-id = "solver"
-kind = "ban-keyword"
-callee = "pkg.solve"
-keyword = "verify"
-value = false
-severity = "error"
-message = "Verify solver inputs."
-
-[[tool.xpx.policy]]
-id = "models"
-kind = "forbid-definitions"
-name = "*Model"
-base = "pkg.Base"
-owner = "src/pkg/models/**"
-message = "Keep models together."
-
-[tool.xpx.canonical-apis]
-"math.erf" = "pkg.stats.erf"
-
-Paths are project-relative globs. A keyword value matches an exact boolean, integer
-or string. Use regex instead of value for string patterns. Omit callee to check
-all calls. When both name and base are given, both must match.
-
-xpx policy test --path src/pkg/use.py --snippet 'import pkg.internal' --expect policy/internal
-xpx policy test --path src/pkg/stats.py --snippet 'from math import erf' --expect none"#)]
-    Test(PolicyTest),
-}
-
-#[derive(Debug, Args)]
-pub struct PolicyTest {
-    /// Virtual Python filename, relative to the project root
-    #[arg(long, visible_alias = "virtual-path")]
-    path: PathBuf,
-    /// Python code (defaults to stdin)
-    #[arg(long, visible_alias = "code")]
-    snippet: Option<String>,
-    /// Assert the exact set of reported IDs, or `none` for a clean snippet
-    #[arg(long, value_delimiter = ',')]
-    expect: Vec<String>,
-    #[arg(long)]
-    config: Option<PathBuf>,
-    #[arg(long, value_enum, default_value_t=OutputFormat::Concise)]
-    format: OutputFormat,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -213,25 +150,17 @@ pub struct CheckArgs {
     #[arg(long, value_enum)]
     pub min_severity: Option<Severity>,
 
-    /// Fail on a minimum severity, never, or a specific configured policy/<id>
-    #[arg(long, value_name = "error|warning|info|hint|never|policy/<id>")]
-    pub fail_on: Option<String>,
+    /// Fail on a minimum severity or never
+    #[arg(long, value_enum)]
+    pub fail_on: Option<FailOn>,
 
     /// Exit with code 0 even when diagnostics remain (equivalent to `--fail-on never`)
     #[arg(long, conflicts_with = "fail_on")]
     pub exit_zero: bool,
 
-    /// Path to a Python interpreter or environment (reserved for type-aware rules; defaults to configured `python`)
-    #[arg(long, value_name = "PATH")]
-    pub python: Option<PathBuf>,
-
-    /// Target Python version as `major.minor` (e.g. `3.12`; used for PEP 508 dependency marker evaluation and type-aware rules; defaults to configured `python-version`)
+    /// Target Python version as `major.minor` (e.g. `3.12`; used for PEP 508 dependency marker evaluation; defaults to configured `python-version`)
     #[arg(long, value_name = "VER", value_parser = parse_python_version)]
     pub python_version: Option<PythonVersion>,
-
-    /// Control type-aware rule execution (`auto` or `off`)
-    #[arg(long, value_enum, default_value_t = TypeCheckMode::Auto)]
-    pub type_check: TypeCheckMode,
 
     /// Maximum number of worker threads (defaults to `RAYON_NUM_THREADS` or available CPU count)
     #[arg(short = 'j', long, value_name = "N", value_parser = parse_jobs)]
@@ -253,7 +182,6 @@ struct ResolvedCheck {
     options: CheckOptions,
     format: OutputFormat,
     fail_on: Option<Severity>,
-    fail_policy: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -272,12 +200,6 @@ struct RuleInfo {
 
 impl RuleInfo {
     fn from_meta(rule: &'static RuleMeta) -> Self {
-        let requires_types = rule.requires_types();
-        let tier = if requires_types {
-            RuleTier::Typed
-        } else {
-            RuleTier::Pure
-        };
         Self {
             id: rule.id,
             pack: rule.pack,
@@ -286,8 +208,8 @@ impl RuleInfo {
             severity: rule.severity,
             fix_safety: rule.fix_safety,
             fixable: !matches!(rule.fix_safety, FixSafety::None),
-            tier,
-            requires_types,
+            tier: RuleTier::Pure,
+            requires_types: false,
             summary: rule.summary,
         }
     }
@@ -314,7 +236,6 @@ const fn fix_safety_str(safety: FixSafety) -> &'static str {
 const fn rule_tier_str(tier: RuleTier) -> &'static str {
     match tier {
         RuleTier::Pure => "pure",
-        RuleTier::Typed => "typed",
     }
 }
 
@@ -348,41 +269,6 @@ fn should_style_stdout() -> bool {
 
 fn should_style_stderr() -> bool {
     io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
-}
-
-fn resolve_fail_on(
-    min_severity: Severity,
-    args: &CheckArgs,
-    config: &Config,
-    rules: &xpx::registry::RuleSet,
-) -> Result<(Option<Severity>, Option<&'static str>)> {
-    let raw = args.fail_on.as_deref();
-    if let Some(id) = raw.filter(|id| id.starts_with("policy/")) {
-        if !args.target.is_empty() {
-            bail!("--target is incompatible with --fail-on policy/<id>");
-        }
-        let rule = config
-            .policy_rule(id)
-            .ok_or_else(|| anyhow!("unknown policy `{id}` in --fail-on"))?;
-        if !rules.is_enabled(rule) {
-            bail!("--fail-on targets disabled policy `{id}`");
-        }
-        if !config
-            .effective_severity(rule, rule.severity)
-            .meets(min_severity)
-        {
-            bail!("--fail-on policy `{id}` is below --min-severity");
-        }
-        return Ok((None, Some(rule.id)));
-    }
-    let threshold = raw
-        .map(|s| FailOn::from_str(s, false))
-        .transpose()
-        .map_err(|e| anyhow!("invalid --fail-on: {e}"))?;
-    Ok((
-        resolve_threshold(min_severity, threshold, config.fail_on(), args.exit_zero)?,
-        None,
-    ))
 }
 
 fn resolve_threshold(
@@ -512,20 +398,12 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
         .min_severity
         .or_else(|| config.min_severity())
         .unwrap_or(Severity::Hint);
-    if let Some(ref python_path) = args.python
-        && python_path
-            .to_str()
-            .is_some_and(|raw| raw.trim().is_empty())
-    {
-        bail!("`--python` cannot be empty");
-    }
 
     let (select, ignore) = config.selectors(&args.select, &args.ignore);
-    let rule_set = config.rule_set(select, ignore, args.type_check)?;
-    let (fail_on, fail_policy) = resolve_fail_on(min_severity, args, &config, &rule_set)?;
+    let rule_set = config.rule_set(select, ignore)?;
+    let fail_on = resolve_threshold(min_severity, args.fail_on, config.fail_on(), args.exit_zero)?;
     let unsafe_fixes =
         fix_active && (args.fix.unsafe_fixes || config.unsafe_fixes().unwrap_or(false));
-    let python = args.python.clone().or_else(|| config.resolved_python());
     let python_version = args.python_version.or_else(|| config.python_version());
     let mut config = match args.python_version {
         Some(version) => config.with_python_version(version),
@@ -533,7 +411,7 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
     };
     if !args.target.is_empty() {
         if args.regression.active() {
-            bail!("--target is incompatible with --baseline, --write-baseline and --since");
+            bail!("--target is incompatible with --baseline and --write-baseline");
         }
         if matches!(format, OutputFormat::Github | OutputFormat::Sarif) {
             bail!("--target requires pretty, concise or json output");
@@ -560,16 +438,11 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
             },
             unsafe_fixes,
             capture_sources,
-            python,
             python_version,
-            type_check: args.type_check,
-            #[cfg(feature = "typed")]
-            jobs: effective_typed_jobs(args.jobs, input, args.regression.active()),
             config,
         },
         format,
         fail_on,
-        fail_policy,
     })
 }
 
@@ -687,85 +560,8 @@ pub fn run(cli: &Cli) -> Result<ExitCode> {
     match &cli.command {
         Command::Server => crate::server::run(),
         Command::Check(args) => run_check(args),
-        Command::Policy(PolicyCommand::Test(args)) => run_policy_test(args),
         Command::Rules(args) => run_rules(args),
         Command::Rule(args) => run_rule(args),
-    }
-}
-
-fn run_policy_test(args: &PolicyTest) -> Result<ExitCode> {
-    let select = ["policy".to_owned(), "python/canonical-api".to_owned()];
-    let config = match &args.config {
-        Some(path) => Config::load_file_for(path, &select, &[])?,
-        None => Config::discover_for(&[], &select, &[])?,
-    };
-    let mut expected = Vec::new();
-    if args.expect != ["none"] {
-        for id in &args.expect {
-            if id != "python/canonical-api"
-                && !META_RULES.iter().any(|r| r.id == id)
-                && config.policy_rule(id).is_none()
-            {
-                bail!("unknown expected policy `{id}`");
-            }
-            expected.push(id.as_str());
-        }
-    }
-    expected.sort_unstable();
-    expected.dedup();
-    let path = config.policy_test_path(&args.path)?;
-    let options = CheckOptions {
-        rule_set: config.rule_set(
-            Some(&select),
-            config.ignore().unwrap_or_default(),
-            TypeCheckMode::Auto,
-        )?,
-        capture_sources: args.format.needs_sources(),
-        config,
-        ..CheckOptions::default()
-    };
-    warn_skipped_architecture(&options);
-    let stdin = io::stdin();
-    let mut input = stdin.lock();
-    let mut code = args.snippet.as_deref().unwrap_or_default().as_bytes();
-    let reader: &mut dyn io::Read = if args.snippet.is_some() {
-        &mut code
-    } else {
-        &mut input
-    };
-    let (summary, _) = check_stdin_reader(reader, &path, &options);
-    if !args.format.is_structured() {
-        emit_stderr_errors(&summary);
-    }
-    write_stdout(&format_diagnostics_with_options(
-        &summary,
-        args.format,
-        FormatOptions {
-            styled: should_style_stdout(),
-            show_fixes: false,
-        },
-    ))?;
-    if !summary.io_errors.is_empty() || !summary.syntax_errors.is_empty() {
-        return Ok(ExitCode::from(EXIT_ERROR));
-    }
-    let mut found: Vec<_> = summary.diagnostics.iter().map(|d| d.rule.id).collect();
-    found.sort_unstable();
-    found.dedup();
-    if found != expected {
-        if !args.expect.is_empty() {
-            write_stderr(&format!("expected {expected:?}, found {found:?}\n"));
-        }
-        return Ok(ExitCode::from(EXIT_FINDINGS));
-    }
-    Ok(ExitCode::from(EXIT_OK))
-}
-
-fn warn_skipped_architecture(options: &CheckOptions) {
-    if let Some(warning) = options
-        .config
-        .architecture_warning(&options.rule_set, options.type_check)
-    {
-        write_stderr(&format!("warning: {warning}\n"));
     }
 }
 
@@ -812,24 +608,6 @@ fn effective_pure_jobs(
     }
 }
 
-#[cfg(feature = "typed")]
-fn effective_typed_jobs(
-    jobs: Option<NonZeroUsize>,
-    input: InputMode<'_>,
-    regression_active: bool,
-) -> usize {
-    if matches!(input, InputMode::Stdin(_)) {
-        return 1;
-    }
-    let Some(requested) = jobs else {
-        return 0;
-    };
-    match explicit_file_job_cap(input, regression_active) {
-        Some(limit) => requested.get().min(limit),
-        None => requested.get(),
-    }
-}
-
 fn configure_rayon_jobs(jobs: Option<NonZeroUsize>) -> Result<()> {
     if let Some(num_threads) = jobs {
         rayon::ThreadPoolBuilder::new()
@@ -843,12 +621,11 @@ fn configure_rayon_jobs(jobs: Option<NonZeroUsize>) -> Result<()> {
 pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
     let input = resolve_input_mode(args)?;
     if matches!(input, InputMode::Stdin(_)) && args.regression.active() {
-        bail!("--baseline, --write-baseline and --since require files on disk, not stdin");
+        bail!("--baseline and --write-baseline require files on disk, not stdin");
     }
     let config = load_config(args, input)?;
     let resolved = resolve_check(args, input, config)?;
-    warn_skipped_architecture(&resolved.options);
-    if !resolved.options.needs_types() && !matches!(input, InputMode::Stdin(_)) {
+    if !matches!(input, InputMode::Stdin(_)) {
         configure_rayon_jobs(effective_pure_jobs(
             args.jobs,
             input,
@@ -933,10 +710,9 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
 
     let has_failing_diagnostic = args.regression.write_baseline.is_none()
         && summary.diagnostics.iter().any(|diag| {
-            resolved.fail_policy == Some(diag.rule.id)
-                || resolved
-                    .fail_on
-                    .is_some_and(|threshold| diag.severity.meets(threshold))
+            resolved
+                .fail_on
+                .is_some_and(|threshold| diag.severity.meets(threshold))
         });
     let has_failing_preview = args.fix.diff
         && !summary.diffs.is_empty()
@@ -1069,7 +845,7 @@ mod tests {
         let cli = Cli::try_parse_from(argv)?;
         match cli.command {
             Command::Check(check) => Ok(*check),
-            Command::Server | Command::Rules(_) | Command::Rule(_) | Command::Policy(_) => {
+            Command::Server | Command::Rules(_) | Command::Rule(_) => {
                 unreachable!("parsed check subcommand")
             }
         }
@@ -1202,29 +978,9 @@ unsafe-fixes = true
     }
 
     #[test]
-    fn configured_interpreter_is_project_relative_but_cli_override_is_cwd_relative() {
-        let root = std::env::temp_dir();
-        let config =
-            Config::parse_xpx_toml("python = '.venv/bin/python'", &root, None).expect("config");
-        let bare = parse_check(&[]).expect("check");
-        let inherited = resolve_for_test(&bare, config.clone()).expect("resolve project settings");
-        assert_eq!(
-            inherited.options.python,
-            Some(config.project_root().join(".venv/bin/python"))
-        );
-        let explicit = parse_check(&["--python", ".other/bin/python"]).expect("check");
-        let overridden = resolve_for_test(&explicit, config).expect("resolve CLI settings");
-        assert_eq!(
-            overridden.options.python.as_deref(),
-            Some(Path::new(".other/bin/python"))
-        );
-    }
-
-    #[test]
-    fn python_and_type_check_cli_flags_override_config_and_validate() {
+    fn python_version_cli_flag_overrides_config_and_validates() {
         let cfg = Config::parse_xpx_toml(
             r#"
-python = "/env/bin/python"
 python-version = "3.11"
 "#,
             Path::new("/proj"),
@@ -1234,39 +990,18 @@ python-version = "3.11"
 
         let bare = parse_check(&[]).expect("parses");
         let inherited = resolve_for_test(&bare, cfg.clone()).expect("ok");
-        assert_eq!(
-            inherited.options.python.as_deref(),
-            Some(Path::new("/env/bin/python"))
-        );
         assert_eq!(inherited.options.python_version, Some(PythonVersion::PY311));
-        assert_eq!(inherited.options.type_check, TypeCheckMode::Auto);
 
-        let cli_args = parse_check(&[
-            "--python",
-            "/override/bin/python",
-            "--python-version",
-            "3.12",
-            "--type-check",
-            "off",
-        ])
-        .expect("parses");
+        let cli_args = parse_check(&["--python-version", "3.12"]).expect("parses");
         let overridden = resolve_for_test(&cli_args, cfg).expect("ok");
-        assert_eq!(
-            overridden.options.python.as_deref(),
-            Some(Path::new("/override/bin/python"))
-        );
         assert_eq!(
             overridden.options.python_version,
             Some(PythonVersion::PY312)
         );
-        assert_eq!(overridden.options.type_check, TypeCheckMode::Off);
 
-        // Invalid `--python-version` and empty/whitespace `--python` fail cleanly.
+        // Invalid `--python-version` fails cleanly.
         assert!(parse_check(&["--python-version", "3.12.1"]).is_err());
         assert!(parse_check(&["--python-version", "not-a-version"]).is_err());
-        assert!(parse_check(&["--python", ""]).is_err());
-        let blank_python = parse_check(&["--python", "   "]).expect("clap parses whitespace path");
-        assert!(resolve_for_test(&blank_python, Config::default()).is_err());
     }
 
     #[test]
@@ -1425,15 +1160,6 @@ python-version = "3.11"
         assert_eq!(
             effective_pure_jobs(NonZeroUsize::new(64), InputMode::Paths(&single_file), true),
             NonZeroUsize::new(64)
-        );
-        #[cfg(feature = "typed")]
-        assert_eq!(
-            effective_typed_jobs(
-                NonZeroUsize::new(64),
-                InputMode::Stdin(Path::new("a.py")),
-                false
-            ),
-            1
         );
     }
 }

@@ -11,7 +11,6 @@ use rustc_hash::FxHashMap;
 use crate::config::Config;
 use crate::diagnostic::Diagnostic;
 use crate::registry::{FixSafety, META_RULES, Pack, RuleMeta, RuleSet, Severity, all_rules};
-use crate::rules::python::canonical_api;
 
 pub static UNUSED_SUPPRESSION_RULE: RuleMeta = RuleMeta {
     id: "xpx/unused-suppression",
@@ -57,12 +56,7 @@ enum ResolvedRule {
     Unknown,
 }
 
-fn resolve_rule_id(raw: &str, config: &Config) -> ResolvedRule {
-    if raw.starts_with("policy/")
-        && let Some(rule) = config.policy_rule(raw)
-    {
-        return ResolvedRule::Exact(rule);
-    }
+fn resolve_rule_id(raw: &str, _config: &Config) -> ResolvedRule {
     let lookup = &*RULE_LOOKUP;
     if let Some(&rule) = lookup.by_id.get(raw) {
         return ResolvedRule::Exact(rule);
@@ -459,13 +453,6 @@ impl<'a> ParsedSuppressions<'a> {
 }
 
 fn is_rule_active_for_config(rule: &RuleMeta, ctx: &MetaEmitContext<'_>) -> bool {
-    if rule.pack == Pack::Policy || rule.id == "python/canonical-api" {
-        return ctx
-            .config
-            .policies
-            .as_ref()
-            .is_some_and(|p| p.active_for_path(ctx.config, ctx.path, rule, ctx.rule_set));
-    }
     match rule.id {
         "python/citation-outside-references" => ctx.config.matches_citation_path(ctx.path),
         "python/source-derived-name" => ctx.source_derived_name_active,
@@ -490,11 +477,7 @@ pub(crate) struct SuppressionContext<'a> {
 
 /// Filter suppressed diagnostics in place and append any `xpx/invalid-suppression` or
 /// `xpx/unused-suppression` diagnostics.
-pub(crate) fn apply_suppressions(
-    ctx: &SuppressionContext<'_>,
-    diagnostics: &mut Vec<Diagnostic>,
-    canonical: &mut Vec<canonical_api::Hit<'_>>,
-) {
+pub(crate) fn apply_suppressions(ctx: &SuppressionContext<'_>, diagnostics: &mut Vec<Diagnostic>) {
     let mut parsed = ParsedSuppressions::from_tokens(
         ctx.meta.source,
         ctx.tokens,
@@ -513,7 +496,6 @@ pub(crate) fn apply_suppressions(
         !parsed.suppress_diagnostic(&candidates, rule)
     };
     diagnostics.retain(|diag| visible(diag.range, diag.rule.id));
-    canonical.retain(|hit| visible(hit.range(), canonical_api::RULE.id));
 
     parsed.emit_meta_diagnostics(&ctx.meta, diagnostics);
 }

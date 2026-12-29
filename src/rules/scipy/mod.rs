@@ -42,7 +42,6 @@ mod sparse_matrix_api;
 mod special_complement;
 mod stats_in_column_loop;
 mod ttest_constant_sample;
-pub(crate) mod unchecked_solver_convergence;
 
 use std::borrow::Cow;
 
@@ -55,8 +54,6 @@ use ruff_text_size::{Ranged, TextSize};
 use crate::checker::Checker;
 use crate::edits::{ImportTarget, resolve_or_import};
 use crate::registry::{FixSafety, RuleMeta};
-
-pub const TYPED_RULES: &[&RuleMeta] = &[&unchecked_solver_convergence::RULE];
 
 pub const RULES: &[&RuleMeta] = &[
     &bracket_doubling_loop::RULE,

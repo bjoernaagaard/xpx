@@ -3,10 +3,8 @@
 //! arrived during analysis, so stale edits and diagnostics never get sent.
 mod actions;
 mod document;
-#[cfg(feature = "typed")]
-mod typed;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -68,8 +66,6 @@ pub fn run() -> Result<ExitCode> {
         .or_else(|| unsafe_setting(&options["settings"]))
         .unwrap_or_default();
     let mut session = Session {
-        #[cfg(feature = "typed")]
-        typed: typed::Typed::new(options),
         roots: workspace_roots(&init),
         versioned: init.pointer("/capabilities/workspace/workspaceEdit/documentChanges")
             == Some(&Value::Bool(true)),
@@ -81,17 +77,10 @@ pub fn run() -> Result<ExitCode> {
         == Some(&Value::Bool(true))
     {
         let options = DidChangeWatchedFilesRegistrationOptions {
-            watchers: vec![
-                FileSystemWatcher {
-                    glob_pattern: format!("**/{{{}}}", CONFIG_FILES.join(",")).into(),
-                    kind: None,
-                },
-                #[cfg(feature = "typed")]
-                FileSystemWatcher {
-                    glob_pattern: "**/*.{py,pyi}".to_owned().into(),
-                    kind: None,
-                },
-            ],
+            watchers: vec![FileSystemWatcher {
+                glob_pattern: format!("**/{{{}}}", CONFIG_FILES.join(",")).into(),
+                kind: None,
+            }],
         };
         let request = session.queue.outgoing.register(
             request::RegisterCapability::METHOD.into(),
@@ -106,10 +95,6 @@ pub fn run() -> Result<ExitCode> {
         );
         connection.sender.send(request.into())?;
     }
-    // Include quick-fix parsing and pure fallbacks in the stack guarantee.
-    #[cfg(feature = "typed")]
-    let status = xpx::types::build_ty_rayon_pool(1)?.install(|| session.serve(&connection))?;
-    #[cfg(not(feature = "typed"))]
     let status = session.serve(&connection)?;
     drop(connection);
     threads.join()?;
@@ -145,14 +130,11 @@ fn unsafe_setting(settings: &Value) -> Option<bool> {
 
 #[derive(Default)]
 struct Session {
-    #[cfg(feature = "typed")]
-    typed: typed::Typed,
     roots: Vec<PathBuf>,
     docs: BTreeMap<Url, Document>,
     jobs: VecDeque<Job>,
     queue: ReqQueue<(), ()>,
     versioned: bool,
-    architecture_warned: BTreeSet<PathBuf>,
     initial_unsafe_fixes: bool,
     unsafe_fixes: bool,
 }
@@ -233,22 +215,11 @@ impl Session {
         match query {
             Ok((uri, query)) => {
                 self.queue.incoming.register(req.id.clone(), ());
-                // Wait for this document and earlier requests, but don't
-                // queue an interactive query behind unrelated consumers.
-                #[cfg(feature = "typed")]
-                let at = self
-                    .jobs
-                    .iter()
-                    .rposition(|job| job.request.is_some() || job.uri == uri)
-                    .map_or(0, |last| last + 1);
                 let job = Job {
                     uri,
                     request: Some((req.id, query)),
                     ready: None,
                 };
-                #[cfg(feature = "typed")]
-                self.jobs.insert(at, job);
-                #[cfg(not(feature = "typed"))]
                 self.jobs.push_back(job);
             }
             Err(error) => connection.sender.send(
@@ -276,12 +247,7 @@ impl Session {
                     Response::new_ok(id.clone(), doc.hover(*position))
                 }
                 (Query::Actions(actions), Some(doc)) => {
-                    let Some(result) = actions.advance(
-                        doc,
-                        self.versioned,
-                        #[cfg(feature = "typed")]
-                        &|| self.typed.buffers(&self.docs),
-                    ) else {
+                    let Some(result) = actions.advance(doc, self.versioned) else {
                         return Ok(());
                     };
                     Response::new_ok(id.clone(), result)
@@ -290,36 +256,12 @@ impl Session {
             job.ready = Some(response.into());
         } else if let Some(doc) = self.docs.get_mut(&job.uri) {
             let version = doc.version;
-            let prepared = doc.prepare(
-                self.unsafe_fixes,
-                &self.roots,
-                #[cfg(feature = "typed")]
-                self.typed.mode,
-            );
+            let prepared = doc.prepare(self.unsafe_fixes, &self.roots);
             let diagnostics = prepared.and_then(|options| {
                 let Some(options) = options else {
                     return Ok(Vec::new());
                 };
-                if let Some(message) = options
-                    .config
-                    .architecture_warning(&options.rule_set, options.type_check)
-                    && self
-                        .architecture_warned
-                        .insert(options.config.project_root().to_path_buf())
-                {
-                    let params = LogMessageParams {
-                        typ: MessageType::WARNING,
-                        message: message.into(),
-                    };
-                    connection.sender.send(
-                        Notification::new(notification::LogMessage::METHOD.into(), params).into(),
-                    )?;
-                }
-                let result = self.docs[&job.uri].check(
-                    &options,
-                    #[cfg(feature = "typed")]
-                    &|| self.typed.buffers(&self.docs),
-                );
+                let result = self.docs[&job.uri].check(&options);
                 self.docs
                     .get_mut(&job.uri)
                     .expect("document stays open during synchronous analysis")
@@ -341,33 +283,11 @@ impl Session {
 
     fn invalidate(&mut self, connection: &Connection, uri: Option<&Url>) -> Result<()> {
         if uri.is_none() {
-            self.architecture_warned.clear();
             for doc in self.docs.values_mut() {
                 doc.options = None;
             }
         }
-        #[cfg(feature = "typed")]
-        self.typed.invalidate();
-        let affected = |key: &Url| {
-            #[cfg(feature = "typed")]
-            if self.docs.get(key).is_some_and(|doc| doc.used_types) {
-                return true;
-            }
-            uri.is_none_or(|uri| uri == key)
-        };
-        // A disk change can supersede an edit's analysis while it is still
-        // queued. Keep its place when rebuilding the consumer jobs.
-        #[cfg(feature = "typed")]
-        let priority = match uri {
-            Some(key) if !self.docs.contains_key(key) => self
-                .jobs
-                .front()
-                .filter(|job| job.request.is_none())
-                .and_then(|job| self.docs.get_key_value(&job.uri))
-                .map(|(key, _)| key),
-            _ => uri,
-        };
-        #[cfg(not(feature = "typed"))]
+        let affected = |key: &Url| uri.is_none_or(|uri| uri == key);
         let priority = uri;
         let mut stale = Vec::new();
         self.jobs.retain(|job| {
@@ -456,17 +376,10 @@ impl Session {
                     || path.extension().is_some_and(|ext| {
                         ext.eq_ignore_ascii_case("py") || ext.eq_ignore_ascii_case("pyi")
                     });
-                let refresh_references = python
-                    && self.docs.values().any(|doc| {
-                        doc.options.as_ref().is_some_and(|options| {
-                            options.config.has_filesystem_reference_config()
-                                && path.starts_with(options.config.project_root())
-                        })
-                    });
                 if let Some(doc) = self.docs.get_mut(&uri) {
                     doc.save(params.text)?;
                 }
-                if refresh_references || is_config(&uri) {
+                if is_config(&uri) {
                     return self.invalidate(connection, None);
                 }
                 if !python {
@@ -491,13 +404,6 @@ impl Session {
                 if params.changes.iter().any(|change| is_config(&change.uri)) {
                     return self.invalidate(connection, None);
                 }
-                #[cfg(feature = "typed")]
-                if let Some(change) = params.changes.iter().find(|change| {
-                    !self.docs.contains_key(&change.uri) && typed::is_dependency(&change.uri)
-                }) {
-                    // One invalidation covers the entire batch of disk changes.
-                    return self.invalidate(connection, Some(&change.uri));
-                }
                 return Ok(());
             }
             notification::DidChangeConfiguration::METHOD => {
@@ -505,8 +411,6 @@ impl Session {
                 if params.settings.is_null() {
                     return Ok(());
                 }
-                #[cfg(feature = "typed")]
-                self.typed.configure(&params.settings);
                 self.unsafe_fixes =
                     unsafe_setting(&params.settings).unwrap_or(self.initial_unsafe_fixes);
                 return self.invalidate(connection, None);

@@ -1,18 +1,14 @@
-mod architecture;
 pub mod baseline;
 pub mod checker;
 pub mod config;
 pub mod diagnostic;
 pub mod edits;
 pub mod notebook;
-mod policy;
 mod references;
 pub mod registry;
 pub mod rules;
 mod semantic_driver;
 pub mod suppression;
-#[cfg(feature = "typed")]
-pub mod types;
 pub mod upgrade;
 pub mod versions;
 
@@ -45,7 +41,7 @@ pub use ruff_source_file as source_file;
 pub use ruff_text_size as text_size;
 
 use crate::checker::{Checker, ModuleInput};
-use crate::config::{Config, TypeCheckMode};
+use crate::config::Config;
 use crate::diagnostic::{
     AppliedFixRecord, Diagnostic, apply_fixes_refs_with_edits, apply_fixes_with_edits,
     collect_import_from_ranges_from_body,
@@ -128,11 +124,7 @@ pub struct CheckOptions {
     pub fix_output: FixOutput,
     pub unsafe_fixes: bool,
     pub capture_sources: bool,
-    pub python: Option<PathBuf>,
     pub python_version: Option<PythonVersion>,
-    pub type_check: TypeCheckMode,
-    #[cfg(feature = "typed")]
-    pub jobs: usize,
     pub config: Config,
 }
 
@@ -145,11 +137,7 @@ impl Default for CheckOptions {
             fix_output: FixOutput::InPlace,
             unsafe_fixes: false,
             capture_sources: false,
-            python: None,
             python_version: None,
-            type_check: TypeCheckMode::Auto,
-            #[cfg(feature = "typed")]
-            jobs: 0,
             config: Config::default(),
         }
     }
@@ -184,8 +172,6 @@ pub struct FileCheckResult {
     pub source: Option<String>,
     pub notebook: Option<NotebookMap>,
     pub(crate) import_from_ranges: Option<Vec<TextRange>>,
-    pub used_types: bool,
-    checked_imports: bool,
 }
 
 pub fn collect_python_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
@@ -307,38 +293,12 @@ pub fn check_source_with_options(
     path: &Path,
     options: &CheckOptions,
 ) -> FileCheckResult {
-    check_one(path, options, || {
-        check_cached_source(
-            path,
-            Cow::Borrowed(source),
-            options,
-            FixExecution::InMemory,
-            &Session::new(options, &[]),
-        )
-    })
-}
-
-/// Check one editor buffer against the same snapshot used for its imports
-/// and fix previews. The server runs this on its large-stack ty worker.
-#[cfg(feature = "typed")]
-pub fn check_open_document(
-    source: &str,
-    path: &Path,
-    options: &CheckOptions,
-    open: &types::overlay::BufferSource<'_>,
-    workspace: Option<&Path>,
-) -> FileCheckResult {
-    let mut session = Session::new(options, &[]);
-    session.engine.open = Some(open);
-    if options.config.project_root().as_os_str().is_empty() {
-        session.engine.repository = workspace;
-    }
     check_cached_source(
         path,
         Cow::Borrowed(source),
         options,
         FixExecution::InMemory,
-        &session,
+        &Session::new(options),
     )
 }
 
@@ -361,71 +321,26 @@ pub(crate) fn oversized_source(source: &str, path: &Path) -> Option<FileCheckRes
     })
 }
 
-/// Shared by all files in one check. Pure builds carry only the configuration.
+/// Shared by all files in one check.
 struct Session<'a> {
     config: &'a Config,
-    #[cfg(feature = "typed")]
-    engine: types::engine::Engine<'a>,
 }
 
 impl<'a> Session<'a> {
-    fn new(options: &'a CheckOptions, files: &'a [PathBuf]) -> Self {
-        #[cfg(not(feature = "typed"))]
-        let _ = files;
+    fn new(options: &'a CheckOptions) -> Self {
         Self {
             config: &options.config,
-            #[cfg(feature = "typed")]
-            engine: types::engine::Engine::new(Some(options), files),
         }
-    }
-
-    #[cfg(feature = "typed")]
-    fn prepare_workspace(mut self, repository: Option<&'a Path>) -> Result<Self> {
-        self.engine.repository = repository;
-        self.engine.validate_architecture()?;
-        Ok(self)
     }
 
     fn for_edits(&self) -> Self {
         Self {
             config: self.config,
-            #[cfg(feature = "typed")]
-            engine: self.engine.for_edits(),
         }
     }
 
     fn source(config: &'a Config) -> Self {
-        Self {
-            config,
-            #[cfg(feature = "typed")]
-            engine: types::engine::Engine::new(None, &[]),
-        }
-    }
-}
-
-fn check_one(
-    path: &Path,
-    options: &CheckOptions,
-    check: impl FnOnce() -> FileCheckResult + Send,
-) -> FileCheckResult {
-    in_pool(options, || Ok(check())).unwrap_or_else(|err| io_failure(path, err.to_string()))
-}
-
-fn in_pool<T: Send>(options: &CheckOptions, check: impl FnOnce() -> Result<T> + Send) -> Result<T> {
-    #[cfg(not(feature = "typed"))]
-    let _ = options;
-    #[cfg(feature = "typed")]
-    if options.needs_types() {
-        return types::engine::install(options.jobs, check)?;
-    }
-    check()
-}
-
-impl CheckOptions {
-    pub fn needs_types(&self) -> bool {
-        cfg!(feature = "typed")
-            && self.type_check != TypeCheckMode::Off
-            && !self.rule_set.type_packs().is_empty()
+        Self { config }
     }
 }
 
@@ -435,13 +350,7 @@ fn check_source_with_resolved_rules(
     rule_set: &RuleSet,
     config: &Config,
 ) -> FileCheckResult {
-    let check = || check_buffer(source, path, rule_set, &Session::source(config));
-    #[cfg(feature = "typed")]
-    if !rule_set.type_packs().is_empty() {
-        return types::engine::install(0, check)
-            .unwrap_or_else(|err| io_failure(path, err.to_string()));
-    }
-    check()
+    check_buffer(source, path, rule_set, &Session::source(config))
 }
 
 fn check_buffer(
@@ -465,21 +374,6 @@ fn check_python_source(
     if let Some(failure) = oversized_source(source, path) {
         return failure;
     }
-    #[cfg(feature = "typed")]
-    let activation = session
-        .engine
-        .active(source, None, rule_set, path, session.config);
-    #[cfg(feature = "typed")]
-    if let Some(project_packs) = activation.typed {
-        let mut result = session
-            .engine
-            .check(source, None, path, session.config, |mut input| {
-                input.project_packs = project_packs;
-                check_parsed_with_resolved_rules(input, source, path, rule_set, session.config)
-            });
-        result.used_types = true;
-        return result;
-    }
     #[cfg(test)]
     count_parse();
     let parsed = match parse_module(source) {
@@ -498,25 +392,16 @@ fn check_python_source(
         }
     };
 
-    let result = check_parsed_with_resolved_rules(
+    check_parsed_with_resolved_rules(
         ModuleInput {
             module: parsed.syntax(),
-            project_packs: crate::registry::PackSet::default(),
             tokens: parsed.tokens(),
-            #[cfg(feature = "typed")]
-            typed: None,
         },
         source,
         path,
         rule_set,
         session.config,
-    );
-    #[cfg(feature = "typed")]
-    let result = FileCheckResult {
-        checked_imports: activation.checked_imports,
-        ..result
-    };
-    result
+    )
 }
 
 fn check_parsed_with_resolved_rules<'a>(
@@ -572,72 +457,8 @@ fn check_file_once(path: &Path, options: &CheckOptions, session: &Session<'_>) -
     )
 }
 
-fn options_with_fresh_references(options: &CheckOptions) -> Cow<'_, CheckOptions> {
-    if options
-        .rule_set
-        .is_enabled(&crate::rules::python::source_derived_name::RULE)
-        && options.config.has_filesystem_reference_config()
-    {
-        let mut fresh = options.clone();
-        fresh.config = options.config.with_fresh_references();
-        Cow::Owned(fresh)
-    } else {
-        Cow::Borrowed(options)
-    }
-}
-
 pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
-    check_one(path, options, || check_file_inner(path, options))
-}
-
-fn check_file_inner(path: &Path, options: &CheckOptions) -> FileCheckResult {
-    // Scope filesystem-derived references to this standalone `check_file` call so repeated calls
-    // sharing one `CheckOptions` never observe stale references after fixes or directory changes.
-    let run_options = options_with_fresh_references(options);
-
-    let mut res = check_file_once(path, run_options.as_ref(), &Session::new(&run_options, &[]));
-    // If `--fix` or `--diff` modified this file and it contributes to project references, re-check
-    // with a fresh reference snapshot (overlaid from the in-memory diff in preview mode) so
-    // diagnostics immediately reflect newly added `References`.
-    let run_fixes = options.fix || options.fix_output == FixOutput::Diff;
-    if run_fixes
-        && res.fixes_applied > 0
-        && res.io_error.is_none()
-        && res.syntax_error.is_none()
-        && options
-            .rule_set
-            .is_enabled(&crate::rules::python::source_derived_name::RULE)
-        && options.config.has_docstring_reference_paths()
-        && options.config.matches_name_path(path)
-    {
-        let ref_files = options.config.reference_python_files_map();
-        let canon_key = references::canonical_or_lexical(path);
-        if ref_files.contains_key(&canon_key) {
-            let mut refreshed = options.clone();
-            refreshed.fix = false;
-            refreshed.fix_output = FixOutput::InPlace;
-            refreshed.config = options.config.with_fresh_references();
-            let mut next = if let Some(diff) = &res.diff {
-                let mut overrides = FxHashMap::default();
-                overrides.insert(canon_key, diff.fixed.as_str());
-                refreshed
-                    .config
-                    .init_references_with_sources_map(&ref_files, &overrides);
-                check_cached_source(
-                    path,
-                    Cow::Borrowed(&diff.fixed),
-                    &refreshed,
-                    FixExecution::InMemory,
-                    &Session::new(&refreshed, &[]),
-                )
-            } else {
-                check_file_once(path, &refreshed, &Session::new(&refreshed, &[]))
-            };
-            next.retain_fix_outcome(res);
-            res = next;
-        }
-    }
-    res
+    check_file_once(path, options, &Session::new(options))
 }
 
 fn merge_severity(current: &mut Option<Severity>, candidate: Severity) {
@@ -915,216 +736,13 @@ fn isolate_valid_fixes(
     }
 }
 
-impl FileCheckResult {
-    /// Import changes can enable a typed check even when this file stayed cold.
-    #[must_use]
-    pub fn depends_on_imports(&self) -> bool {
-        self.used_types || self.checked_imports
-    }
-
-    /// A reference refresh rechecks the same final text without running autofix. Do not
-    /// re-advertise notebook edits that validation rejected on that text.
-    fn retain_fix_outcome(&mut self, previous: Self) {
-        self.fixes_applied = previous.fixes_applied;
-        self.fix_counts = previous.fix_counts;
-        self.max_fixed_severity = previous.max_fixed_severity;
-        self.fix_warnings = previous.fix_warnings;
-        self.diff = previous.diff;
-        if previous.notebook.is_some() && !self.fix_warnings.is_empty() {
-            self.notebook = self.notebook.take().or(previous.notebook);
-            // Match repeated identical aliases in report order, even when only one
-            // occurrence has a comment that prevents its fix.
-            let mut withheld = FxHashMap::<_, Vec<bool>>::default();
-            for d in previous.diagnostics.iter().rev() {
-                withheld
-                    .entry((d.rule.id, d.range, d.message.as_str()))
-                    .or_default()
-                    .push(d.fix.is_none());
-            }
-            for diagnostic in &mut self.diagnostics {
-                let key = (
-                    diagnostic.rule.id,
-                    diagnostic.range,
-                    diagnostic.message.as_str(),
-                );
-                if withheld.get_mut(&key).and_then(Vec::pop) == Some(true) {
-                    diagnostic.fix = None;
-                }
-            }
-        }
-    }
-}
-
-fn refresh_reference_diagnostics(
-    results: Vec<(PathBuf, FileCheckResult)>,
-    options: &CheckOptions,
-    ref_files: Option<BTreeMap<PathBuf, references::ReferenceExtractFlags>>,
-    pre_read: &FxHashMap<PathBuf, String>,
-) -> Vec<(PathBuf, FileCheckResult)> {
-    let run_fixes = options.fix || options.fix_output == FixOutput::Diff;
-    if !run_fixes
-        || !results.iter().any(|(_, res)| res.fixes_applied > 0)
-        || !options
-            .rule_set
-            .is_enabled(&crate::rules::python::source_derived_name::RULE)
-        || !options.config.has_docstring_reference_paths()
-    {
-        return results;
-    }
-
-    let ref_files = ref_files.unwrap_or_else(|| options.config.reference_python_files_map());
-    let ref_file_modified = results.iter().any(|(path, res)| {
-        res.fixes_applied > 0 && ref_files.contains_key(&references::canonical_or_lexical(path))
-    });
-    if !ref_file_modified {
-        return results;
-    }
-
-    let mut refreshed = options.clone();
-    refreshed.fix = false;
-    refreshed.fix_output = FixOutput::InPlace;
-    refreshed.config = options.config.with_fresh_references();
-
-    let is_diff = options.fix_output == FixOutput::Diff;
-    let refreshed_paths: Vec<PathBuf> = results
-        .iter()
-        .filter(|(path, prev)| {
-            prev.io_error.is_none()
-                && prev.syntax_error.is_none()
-                && refreshed.config.matches_name_path(path)
-        })
-        .map(|(path, _)| path.clone())
-        .collect();
-    if refreshed_paths.is_empty() {
-        return results;
-    }
-    let refreshed_cache = if is_diff {
-        let mut overrides: FxHashMap<PathBuf, &str> = pre_read
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_str()))
-            .collect();
-        for (path, res) in &results {
-            if let Some(ref diff) = res.diff {
-                overrides.insert(references::canonical_or_lexical(path), diff.fixed.as_str());
-            }
-        }
-        refreshed
-            .config
-            .init_references_with_sources_map(&ref_files, &overrides);
-        FxHashMap::default()
-    } else {
-        let (_, cache) = precollect_overlapping_references(&refreshed_paths, &refreshed);
-        cache
-    };
-
-    let session = Session::new(&refreshed, &refreshed_paths);
-    results
-        .into_par_iter()
-        .map(|(path, prev)| {
-            if prev.io_error.is_some()
-                || prev.syntax_error.is_some()
-                || !refreshed.config.matches_name_path(&path)
-            {
-                return (path, prev);
-            }
-            let mut next = if let Some(diff) = &prev.diff {
-                check_cached_source(
-                    &path,
-                    Cow::Borrowed(&diff.fixed),
-                    &refreshed,
-                    FixExecution::InMemory,
-                    &Session::new(&refreshed, &[]),
-                )
-            } else {
-                let cache = if is_diff { pre_read } else { &refreshed_cache };
-                check_path_with_cache(&path, &refreshed, cache, &session)
-            };
-            next.retain_fix_outcome(prev);
-            (path, next)
-        })
-        .collect()
-}
-
-// Keep the input spelling for diagnostics and config, but bind a staged edit
-// to the physical file that supplied its bytes. Public previews keep their spelling.
-fn stage_file(
-    path: &Path,
-    options: &CheckOptions,
-    pre_read: &FxHashMap<PathBuf, String>,
-    session: &Session<'_>,
-) -> FileCheckResult {
-    let target = match fs::canonicalize(path) {
-        Ok(target) => target,
-        Err(err) => return io_failure(path, err.to_string()),
-    };
-    let source = match pre_read.get(&target) {
-        Some(text) => Cow::Borrowed(text.as_str()),
-        None => match fs::read_to_string(&target) {
-            Ok(text) => Cow::Owned(text),
-            Err(err) => return io_failure(path, err.to_string()),
-        },
-    };
-    let mut result = check_cached_source(path, source, options, FixExecution::InMemory, session);
-    if let Some(diff) = &mut result.diff {
-        diff.path = target;
-    }
-    result
-}
-
 pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
-    in_pool(options, || check_paths_inner(paths, options))
-}
-
-fn check_paths_inner(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
     let (files, io_errors) = collect_python_files_with_config(paths, &options.config)?;
-    // Scope reference collection to this run when filesystem-derived references (docstring paths
-    // or `surname-directory`) are configured so consecutive `check_paths` calls sharing one
-    // `CheckOptions` never observe stale references.
-    let mut run_options = options_with_fresh_references(options);
-    // Finish all reads against the same project before a worker can change
-    // another target's imported module. Preview and commit use the same bytes.
-    let stage_writes =
-        options.needs_types() && options.fix && options.fix_output == FixOutput::InPlace;
-    if stage_writes {
-        run_options.to_mut().fix_output = FixOutput::Diff;
-    }
-    let (ref_files, pre_read) = precollect_overlapping_references(&files, run_options.as_ref());
-    let session = Session::new(&run_options, &files);
-    #[cfg(feature = "typed")]
-    let session = session.prepare_workspace(None)?;
-    let mut results: Vec<(PathBuf, FileCheckResult)> = files
+    let session = Session::new(options);
+    let results: Vec<(PathBuf, FileCheckResult)> = files
         .par_iter()
-        .map(|path| {
-            let result = if stage_writes {
-                stage_file(path, &run_options, &pre_read, &session)
-            } else {
-                check_path_with_cache(path, &run_options, &pre_read, &session)
-            };
-            (path.clone(), result)
-        })
+        .map(|path| (path.clone(), check_file_once(path, options, &session)))
         .collect();
-
-    if stage_writes {
-        for (path, result) in &mut results {
-            if let Some(diff) = result.diff.take()
-                && let Err(err) = write_file_if_unchanged(
-                    path,
-                    &diff.fixed,
-                    Some(&diff.original),
-                    Some(&diff.path),
-                )
-            {
-                *result = io_failure(path, format!("failed to write fixed file: {err}"));
-            }
-        }
-    }
-
-    // If `--fix` or `--diff` modified a file under `title-acronym-paths` or
-    // `surname-reference-paths` (for example `python/citation-outside-references` adding a
-    // `References` section), refresh the cached project references and re-check `name-paths`
-    // files so the reported diagnostics reflect the post-fix workspace.
-    let results = refresh_reference_diagnostics(results, options, ref_files, &pre_read);
-
     Ok(summarize(results, io_errors))
 }
 
@@ -1326,25 +944,17 @@ fn check_cached_source(
     }
 
     let preview_only = is_diff || execution == FixExecution::InMemory;
-    let original_for_diff =
-        (preview_only || options.needs_types()).then(|| source.as_ref().to_owned());
+    let original_for_diff = preview_only.then(|| source.as_ref().to_owned());
 
-    let edits = &mut session.for_edits();
+    let edits = session.for_edits();
     let (final_source, mut res) = run_fix_loop_with_initial(
         source.into_owned(),
         initial,
         path,
         options.unsafe_fixes,
         |src| {
-            #[cfg(feature = "typed")]
-            if let Err(err) = edits
-                .engine
-                .update(src, &ruff_diagnostics::SourceMap::default())
-            {
-                return io_failure(path, err.message);
-            }
             filter_min_severity(
-                check_python_source(src, path, effective_rules.as_ref(), edits),
+                check_python_source(src, path, effective_rules.as_ref(), &edits),
                 options.min_severity,
             )
         },
@@ -1384,86 +994,6 @@ fn check_cached_source(
         }
     }
     res
-}
-
-fn check_path_with_cache(
-    path: &Path,
-    options: &CheckOptions,
-    pre_read: &FxHashMap<PathBuf, String>,
-    session: &Session<'_>,
-) -> FileCheckResult {
-    let cached = (!pre_read.is_empty())
-        .then(|| references::canonical_or_lexical(path))
-        .and_then(|key| pre_read.get(&key));
-
-    match cached {
-        Some(source) => check_cached_source(
-            path,
-            Cow::Borrowed(source),
-            options,
-            FixExecution::AllowDiskWrite,
-            session,
-        ),
-        None => check_file_once(path, options, session),
-    }
-}
-
-/// Read overlapping files that appear in both `files` and `[references]` docstring paths once,
-/// seeding project-wide reference extraction via Ruff's streaming lexer (without retaining full
-/// ASTs or reparsing overlapping files).
-fn precollect_overlapping_references(
-    files: &[PathBuf],
-    options: &CheckOptions,
-) -> (
-    Option<BTreeMap<PathBuf, references::ReferenceExtractFlags>>,
-    FxHashMap<PathBuf, String>,
-) {
-    if !options
-        .rule_set
-        .is_enabled(&crate::rules::python::source_derived_name::RULE)
-        || !options.config.has_docstring_reference_paths()
-        || options.config.is_references_initialized()
-        || !files.iter().any(|p| options.config.matches_name_path(p))
-    {
-        return (None, FxHashMap::default());
-    }
-
-    let ref_files = options.config.reference_python_files_map();
-    let overlapping: Vec<PathBuf> = files
-        .iter()
-        .filter_map(|path| {
-            let key = fs::canonicalize(path).ok()?;
-            ref_files.contains_key(&key).then_some(key)
-        })
-        .collect();
-
-    let read_file = |path: PathBuf| -> Option<(PathBuf, String)> {
-        let meta = fs::metadata(&path).ok()?;
-        if meta.len() > u64::from(u32::MAX) {
-            return None;
-        }
-        let source = fs::read_to_string(&path).ok()?;
-        u32::try_from(source.len())
-            .is_ok()
-            .then_some((path, source))
-    };
-
-    let entries: Vec<(PathBuf, String)> =
-        if overlapping.len() > 1 && rayon::current_thread_index().is_none() {
-            overlapping.into_par_iter().filter_map(read_file).collect()
-        } else {
-            overlapping.into_iter().filter_map(read_file).collect()
-        };
-
-    let cached: FxHashMap<PathBuf, String> = entries.into_iter().collect();
-    let borrowed: FxHashMap<PathBuf, &str> = cached
-        .iter()
-        .map(|(path, src)| (path.clone(), src.as_str()))
-        .collect();
-    options
-        .config
-        .init_references_with_sources_map(&ref_files, &borrowed);
-    (Some(ref_files), cached)
 }
 
 #[cfg(test)]

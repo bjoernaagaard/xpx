@@ -61,27 +61,6 @@ use crate::edits::{
 };
 use crate::registry::{FixSafety, RuleMeta};
 
-mod class_weight_balanced_uncalibrated;
-mod transformed_target_pipeline_weight;
-
-pub const TYPED_RULES: &[&RuleMeta] = &[
-    &class_weight_balanced_uncalibrated::RULE,
-    &transformed_target_pipeline_weight::RULE,
-];
-
-#[cfg(feature = "typed")]
-pub fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if checker.is_rule_enabled(&transformed_target_pipeline_weight::RULE)
-        && let Expr::Attribute(method) = &*call.func
-        && method.attr.as_str() == "fit"
-    {
-        transformed_target_pipeline_weight::check(checker, call, &method.value);
-    }
-    if checker.is_rule_enabled(&class_weight_balanced_uncalibrated::RULE) {
-        class_weight_balanced_uncalibrated::check(checker, call);
-    }
-}
-
 pub const RULES: &[&RuleMeta] = &[
     &array_split_rolling_origin::RULE,
     &auc_from_labels::RULE,

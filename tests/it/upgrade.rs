@@ -339,9 +339,7 @@ fn rejects_bad_targets_and_conflicting_modes() {
         &["--statistics"],
         &["--format", "github"],
         &["--format", "sarif"],
-        &["--since", "HEAD"],
         &["--baseline", "unused.json"],
-        &["--fail-on", "policy/internal"],
     ] {
         let mut args = vec!["analysis.py", "--target", "sklearn=1.6"];
         args.extend_from_slice(flags);
@@ -415,18 +413,6 @@ fn known_pack_without_coverage_is_distinct_from_a_clean_report() {
     assert_eq!(result["targets"][0]["unversioned_findings"], json!([]));
     let output = check(&args, "");
     assert!(String::from_utf8_lossy(&output.stdout).contains("No version-bounded rules"));
-}
-
-#[cfg(feature = "typed")]
-#[test]
-fn polars_target_reports_only_active_migrations_and_preserves_intrinsic_safety() {
-    let source = "import polars as pl\npl.Categorical(ordering='lexical')\npl.Categorical(ordering='physical')\npl.Series(['1']) + 2\n";
-    let result = report(&["-", "--target", "polars=2.0"], source);
-    let polars = &result["targets"][0];
-    assert_eq!(polars["has_versioned_rules"], true);
-    assert_eq!(lines(&polars["breaking"]), [2, 3]);
-    assert_eq!(lines(&polars["unlocked_fixes"]), [2]);
-    assert_eq!(polars["breaking"][1]["fix"]["applicability"], "unsafe");
 }
 
 #[test]

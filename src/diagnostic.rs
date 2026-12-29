@@ -21,8 +21,6 @@ use similar::TextDiff;
 use crate::baseline::Comparison;
 use crate::notebook::{NotebookMaps, ReportLocation, report_location};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-#[cfg(feature = "typed")]
-use crate::types::{NominalClassFqn, TypeEvidence, TypeUncertainty};
 use crate::{CheckSummary, FileDiff, FixWarning};
 
 #[derive(Debug, Clone)]
@@ -65,8 +63,6 @@ pub struct EvidenceOrigin {
 pub enum Fact {
     /// Source provenance that does not require the type engine.
     Note(String),
-    #[cfg(feature = "typed")]
-    Type(TypeEvidence),
 }
 
 impl Evidence {
@@ -90,25 +86,6 @@ impl Evidence {
 }
 
 impl Diagnostic {
-    /// Capture the same path convention for the finding and its origins
-    /// before the working directory can change.
-    #[cfg(feature = "typed")]
-    pub(crate) fn relativize_origins(&mut self) {
-        if self.path.is_relative() {
-            for origin in self
-                .evidence
-                .iter_mut()
-                .filter_map(|item| item.origin.as_mut())
-            {
-                if origin.path.is_absolute()
-                    && let Ok(relative) = crate::baseline::git::relative_to_cwd(&origin.path)
-                {
-                    origin.path = relative;
-                }
-            }
-        }
-    }
-
     pub fn new(
         rule: &'static RuleMeta,
         path: &Path,
@@ -297,47 +274,16 @@ struct JsonFix<'a> {
     edits: Vec<JsonEdit<'a>>,
 }
 
-#[cfg(feature = "typed")]
-fn sorted_fqns(evidence: &TypeEvidence) -> Vec<&NominalClassFqn> {
-    let mut names: Vec<_> = evidence.matched_fqns.iter().collect();
-    names.sort_unstable();
-    names.dedup();
-    names
-}
-
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum JsonFact<'a> {
-    Note {
-        note: &'a str,
-    },
-    #[cfg(feature = "typed")]
-    Type {
-        matched: bool,
-        uncertainty: TypeUncertainty,
-        matched_fqns: Vec<&'a NominalClassFqn>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        display_summary: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        note: Option<&'a str>,
-    },
+    Note { note: &'a str },
 }
 
 impl<'a> From<&'a Fact> for JsonFact<'a> {
     fn from(fact: &'a Fact) -> Self {
         match fact {
             Fact::Note(note) => Self::Note { note },
-            #[cfg(feature = "typed")]
-            Fact::Type(evidence) => Self::Type {
-                matched: evidence.matched,
-                uncertainty: evidence.uncertainty,
-                matched_fqns: sorted_fqns(evidence),
-                display_summary: evidence
-                    .display_summary
-                    .as_deref()
-                    .filter(|s| !s.is_empty()),
-                note: evidence.note.as_deref().filter(|s| !s.is_empty()),
-            },
         }
     }
 }
@@ -2030,41 +1976,6 @@ impl fmt::Display for Fact {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Note(note) => f.write_str(note),
-            #[cfg(feature = "typed")]
-            Self::Type(evidence) => {
-                f.write_str(match evidence.uncertainty {
-                    TypeUncertainty::None if evidence.matched => "inferred type",
-                    TypeUncertainty::None => "type did not match",
-                    TypeUncertainty::Dynamic => "uncertain type (dynamic)",
-                    TypeUncertainty::Unresolved => "uncertain type (unresolved)",
-                    TypeUncertainty::PartialUnion => "uncertain type (partial union)",
-                    TypeUncertainty::MixedUnion => "uncertain type (mixed union)",
-                    TypeUncertainty::MissingProbe => "uncertain type (missing probe)",
-                    TypeUncertainty::ClassObjectNotInstance => {
-                        "class object instead of an instance"
-                    }
-                })?;
-                if let Some(summary) = evidence
-                    .display_summary
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                {
-                    write!(f, " `{summary}`")?;
-                } else if !evidence.matched_fqns.is_empty() {
-                    f.write_str(" `")?;
-                    for (i, fqn) in sorted_fqns(evidence).iter().enumerate() {
-                        if i > 0 {
-                            f.write_str(" | ")?;
-                        }
-                        write!(f, "{}.{}", fqn.module, fqn.name)?;
-                    }
-                    f.write_char('`')?;
-                }
-                if let Some(note) = evidence.note.as_deref().filter(|s| !s.is_empty()) {
-                    write!(f, " — {note}")?;
-                }
-                Ok(())
-            }
         }
     }
 }
@@ -2693,42 +2604,6 @@ mod tests {
         );
         let pretty = format_pretty(&summary, FormatOptions::default());
         assert!(pretty.contains("input.ipynb:cell 3:1:1: a b c"), "{pretty}");
-    }
-
-    #[cfg(feature = "typed")]
-    #[test]
-    fn typed_evidence_keeps_uncertainty_and_orders_qualified_names() {
-        use serde_json::json;
-
-        let mut summary = evidence_summary();
-        let diag = &mut summary.diagnostics[0];
-        let fqns = ["polars", "pandas", "polars"].map(|module| NominalClassFqn {
-            module: module.into(),
-            name: "DataFrame".into(),
-        });
-        let evidence = TypeEvidence::unmatched(
-            TypeUncertainty::PartialUnion,
-            fqns.into(),
-            Some(String::new()),
-            Some(String::new()),
-        );
-        let fact = Fact::Type(evidence);
-        assert_eq!(
-            fact.to_string(),
-            "uncertain type (partial union) `pandas.DataFrame | polars.DataFrame`"
-        );
-        diag.evidence.push(Evidence::new(diag.range, fact));
-        let items: serde_json::Value = serde_json::from_str(&format_json(&summary)).expect("JSON");
-        assert_eq!(
-            items[0]["evidence"][0],
-            json!({
-                "kind": "type", "matched": false, "uncertainty": "partial_union",
-                "start": 0, "end": 1, "location": {"line": 1, "column": 1},
-                "end_location": {"line": 1, "column": 2},
-                "matched_fqns": [{"module": "pandas", "name": "DataFrame"},
-                                 {"module": "polars", "name": "DataFrame"}]
-            })
-        );
     }
 
     #[test]

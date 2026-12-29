@@ -9,7 +9,7 @@ description = "Fast native Python analyzer written in Rust on Astral's parser an
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
-license-files = ["LICENSE", "LICENSE-TYPESHED"]
+license-files = ["LICENSE"]
 keywords = ["linter", "python", "static-analysis", "rust", "data-science"]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -21,9 +21,6 @@ classifiers = [
     "Topic :: Software Development :: Quality Assurance",
 ]
 
-[project.optional-dependencies]
-typed = ["xpx-typed==0.3.1"]
-
 [project.urls]
 Repository = "https://github.com/bjoernaagaard/xpx"
 
@@ -34,6 +31,5 @@ manifest-path = "Cargo.toml"
 strip = true
 exclude = [
     ".github/**/*",
-    "pyproject-typed.toml",
     "tests/**/*",
 ]

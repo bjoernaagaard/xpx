@@ -24,29 +24,6 @@ impl Project {
         fs::write(path, content).expect("write fixture");
     }
 
-    fn git(&self, args: &[&str]) {
-        let result = Command::new("git")
-            .current_dir(&self.0)
-            .args([
-                "-c",
-                "user.name=xpx",
-                "-c",
-                "user.email=xpx@example.org",
-                "-c",
-                "commit.gpgSign=false",
-            ])
-            .args(args)
-            .output()
-            .expect("git");
-        assert!(result.status.success(), "{result:?}");
-    }
-
-    fn commit(&self) {
-        self.git(&["init", "-q"]);
-        self.git(&["add", "."]);
-        self.git(&["commit", "-qm", "base"]);
-    }
-
     fn run(&self, args: &[&str], code: i32) -> Output {
         let output = Command::new(env!("CARGO_BIN_EXE_xpx"))
             .current_dir(&self.0)
@@ -69,21 +46,6 @@ impl Project {
         );
         assert!(output.stderr.is_empty(), "{output:?}");
         serde_json::from_slice(&output.stdout).expect("JSON")
-    }
-
-    fn since(&self, paths: &[&str], new: usize, unchanged: usize, resolved: usize) {
-        let report = self.json(
-            &[&["--since", "HEAD"][..], paths].concat(),
-            i32::from(new > 0),
-        );
-        assert_eq!(
-            report["summary"],
-            json!({"new":new,"unchanged":unchanged,"resolved":resolved})
-        );
-        assert_eq!(
-            report["diagnostics"].as_array().expect("diagnostics").len(),
-            new
-        );
     }
 }
 
@@ -137,10 +99,8 @@ fn duplicates_do_not_cancel_a_fix_in_another_scope() {
         let p = Project::new(&format!("dup-{old}"));
         let function = |n| format!("{IMPORT}def f():\n{}", format!("    {BAD}").repeat(n));
         p.write("a.py", &format!("{}def g():\n    {BAD}", function(old)));
-        p.commit();
         p.json(&["--write-baseline", "base.json"], 0);
         p.write("a.py", &function(old + 1));
-        p.since(&[], 1, old, 1);
         let report = p.json(&["--baseline", "base.json"], 1);
         assert_eq!(
             report["summary"],
@@ -163,7 +123,6 @@ fn duplicates_do_not_cancel_a_fix_in_another_scope() {
             )["statistics"][0]["count"],
             1
         );
-        p.json(&["--since", "HEAD", "--exit-zero"], 0);
         assert_eq!(
             p.json(&["--baseline", "base.json", "--min-severity", "error"], 0)["summary"]["resolved"],
             0
@@ -178,36 +137,33 @@ fn an_existing_warning_cannot_hide_a_new_error_at_the_same_snippet() {
     let warning = "pred = clf.predict(X)\nroc_auc_score(y, pred)\n";
     let error = "pred = clf.predict(X)\nlog_loss(y, pred)\n";
     p.write("a.py", &format!("{imports}{warning}"));
-    p.commit();
     p.write("xpx.toml", "[rules]\n'sklearn/auc-from-labels' = 'hint'\n");
     let saved = p.run(&["--write-baseline", "base.json", "--format", "json"], 0);
     let output: Value = serde_json::from_slice(&saved.stdout).expect("JSON");
     assert_eq!(output[0]["severity"], "hint");
     fs::remove_file(p.0.join("xpx.toml")).expect("remove override");
     p.write("a.py", &format!("{imports}{error}{warning}"));
-    for [flag, value] in [["--baseline", "base.json"], ["--since", "HEAD"]] {
-        for threshold in ["--fail-on", "--min-severity"] {
-            let out = p.run(
-                &[
-                    flag,
-                    value,
-                    "--select",
-                    "sklearn/auc-from-labels",
-                    "--format",
-                    "json",
-                    threshold,
-                    "error",
-                ],
-                1,
-            );
-            let report: Value = serde_json::from_slice(&out.stdout).expect("JSON");
-            assert_eq!(report["diagnostics"][0]["severity"], "error");
-            let unchanged = usize::from(threshold == "--fail-on");
-            assert_eq!(
-                report["summary"],
-                json!({"new":1,"unchanged":unchanged,"resolved":0})
-            );
-        }
+    for threshold in ["--fail-on", "--min-severity"] {
+        let out = p.run(
+            &[
+                "--baseline",
+                "base.json",
+                "--select",
+                "sklearn/auc-from-labels",
+                "--format",
+                "json",
+                threshold,
+                "error",
+            ],
+            1,
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).expect("JSON");
+        assert_eq!(report["diagnostics"][0]["severity"], "error");
+        let unchanged = usize::from(threshold == "--fail-on");
+        assert_eq!(
+            report["summary"],
+            json!({"new":1,"unchanged":unchanged,"resolved":0})
+        );
     }
 }
 
@@ -253,8 +209,6 @@ fn errors_never_replace_a_snapshot_or_disable_the_gate() {
     let p = Project::new("errors");
     for args in [
         &["--write-baseline", "out", "--fix"][..],
-        &["--baseline", "out", "--since", "HEAD"],
-        &["--since", "HEAD", "--diff"],
         &["--write-baseline", "out", "--baseline", "out"],
     ] {
         assert!(String::from_utf8_lossy(&p.run(args, 2).stderr).contains("cannot be used with"));
@@ -265,10 +219,6 @@ fn errors_never_replace_a_snapshot_or_disable_the_gate() {
         (
             &["--baseline", "out", "--stdin-filename", "stdin.py"],
             "require files on disk",
-        ),
-        (
-            &["--since", "HEAD", "--exit-zero"],
-            "requires a Git repository",
         ),
     ] {
         assert!(String::from_utf8_lossy(&p.run(args, 2).stderr).contains(reason));
@@ -288,154 +238,21 @@ fn errors_never_replace_a_snapshot_or_disable_the_gate() {
         fs::read_to_string(p.0.join("data.py")).expect("source"),
         "x = 1\n"
     );
-    p.commit();
-    for reference in ["--since=--help", "--since=missing-ref"] {
-        let out = p.run(&[reference], 2);
-        assert!(String::from_utf8_lossy(&out.stderr).contains("Git ref"));
-    }
     p.write("data.py", "x = (");
     p.run(&["--write-baseline", "debt.json"], 1);
     assert!(!p.0.join("debt.json").exists());
 }
 
 #[test]
-fn tracked_renames_deletions_and_untracked_files_are_scoped() {
-    let p = Project::new("git");
-    let source = format!("{IMPORT}def f():\n    {BAD}");
-    p.write("a.py", &source);
-    p.write("other/b.py", &source);
-    p.write(
-        "xpx.toml",
-        "extend-exclude = ['vendor']\n[per-file-ignores]\n'ignored.py' = ['pandas']\n",
-    );
-    p.write("vendor/skip.py", &source);
-    p.commit();
-    let dest = "-renamed \tfile.py";
-    p.git(&["mv", "--", "a.py", dest]);
-    p.since(&[], 0, 2, 0);
-    // The unstaged edit is large enough to hide the staged rename from Git's combined diff.
-    p.write(
-        dest,
-        &format!("{source}    {BAD}{}", "# change\n".repeat(30)),
-    );
-    p.since(&[], 1, 2, 0);
-    p.git(&["rm", "-q", "other/b.py", "vendor/skip.py"]);
-    p.since(&["other/b.py"], 0, 0, 1);
-    p.since(&["other"], 0, 0, 1);
-    p.write("ignored.py", &source);
-    p.write("a.py", &source);
-    // The old finding left this scope. It cannot mask its replacement.
-    p.since(&["a.py"], 1, 0, 1);
-    p.since(&[], 2, 1, 1);
-}
-
-#[test]
-fn edited_import_and_sibling_reference_activate_unchanged_lines() {
-    let p = Project::new("imports");
-    p.write("a.py", &format!("import other as pd\n{BAD}"));
-    p.write(
-        "xpx.toml",
-        "[references]\nsurname-reference-paths = ['refs.py', 'vendor']\nname-paths = ['names.py']\n",
-    );
-    p.write("refs.py", "\"\"\"No citations.\"\"\"\n");
-    let citation = "\"\"\"Doc.\n\nReferences\n----------\nSmith, J. (2020).\n\"\"\"\n";
-    p.write("other.py", citation);
-    p.write(".gitignore", "/vendor/\n");
-    p.write("vendor/refs.py", &citation.replace("Smith", "Miller"));
-    p.write("names.py", "smith_rate = 1\nmiller_rate = 2\n");
-    p.commit();
-    p.write("a.py", &format!("{IMPORT}{BAD}"));
-    p.git(&["add", "a.py"]);
-    p.since(&["a.py"], 1, 0, 0);
-    let check_names = || {
-        let out = p.run(
-            &[
-                "--since",
-                "HEAD",
-                "--select",
-                "python/source-derived-name",
-                "names.py",
-            ],
-            1,
-        );
-        assert!(String::from_utf8_lossy(&out.stderr).contains("1 new, 1 unchanged, 0 resolved"));
-    };
-    p.write("refs.py", citation);
-    check_names();
-    #[cfg(unix)]
-    {
-        fs::remove_file(p.0.join("refs.py")).expect("remove original");
-        std::os::unix::fs::symlink("other.py", p.0.join("refs.py")).expect("link citation");
-        check_names();
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn explicit_links_preserve_walk_filters_and_prior_scope() {
-    use std::os::unix::fs::symlink;
-
-    let p = Project::new("link-scope");
-    p.write("xpx.toml", "extend-exclude = ['link/skip.py']\n");
-    for name in ["src/skip.py", "src/keep.py", "other/keep.py"] {
-        p.write(name, &format!("{IMPORT}{BAD}"));
-    }
-    let link = p.0.join("link");
-    symlink("src", &link).expect("old directory");
-    p.commit();
-    symlink("other/keep.py", p.0.join("added.py")).expect("new alias");
-    p.since(&["added.py"], 0, 1, 0);
-    p.git(&["mv", "src/skip.py", "src/visible.py"]);
-    p.since(&["link"], 1, 1, 0);
-    fs::remove_file(&link).expect("unlink");
-    p.since(&["link/keep.py"], 0, 0, 1);
-    p.json(&["--since", "HEAD", "link/never.py"], 2);
-    symlink("typo", &link).expect("broken target");
-    let broken = p.json(&["--since", "HEAD", "link"], 2);
-    assert_eq!(broken["summary"]["resolved"], 0);
-    fs::remove_file(&link).expect("unlink");
-    symlink("other", link).expect("retarget");
-    p.since(&["link"], 1, 0, 1);
-    p.since(&["link", "other"], 0, 1, 1);
-}
-
-#[cfg(unix)]
-#[test]
-fn citation_link_selects_the_rule_and_its_suppressions_at_each_revision() {
-    let p = Project::new("citation-link");
-    p.write(
-        "xpx.toml",
-        "[references]\ncitation-paths = ['selected.py']\n",
-    );
-    for name in ["a.py", "b.py"] {
-        p.write(
-            name,
-            "# Smith (2020)\npass  # xpx: ignore[python/citation-outside-references]\n",
-        );
-    }
-    p.write(".gitignore", "/local.py\n");
-    std::os::unix::fs::symlink("a.py", p.0.join("local.py")).expect("ignored link");
-    let link = p.0.join("selected.py");
-    std::os::unix::fs::symlink("local.py", &link).expect("old link");
-    p.commit();
-    fs::remove_file(&link).expect("remove link");
-    std::os::unix::fs::symlink("b.py", link).expect("new link");
-    let out = p.run(&["--since", "HEAD", "a.py", "b.py"], 1);
-    assert!(String::from_utf8_lossy(&out.stderr).contains("2 new, 0 unchanged, 2 resolved"));
-}
-
-#[test]
 fn notebooks_compare_cell_source_and_keep_cell_locations() {
     let p = Project::new("cells");
     let notebook = |source: &str| {
-        let cells = [IMPORT,source].map(|s| json!({"cell_type":"code","execution_count":null,"metadata":{},"outputs":[],"source":s}));
+        let cells = [IMPORT, source].map(|s| json!({"cell_type":"code","execution_count":null,"metadata":{},"outputs":[],"source":s}));
         json!({"nbformat":4,"nbformat_minor":4,"metadata":{},"cells":cells}).to_string()
     };
     p.write("analysis.ipynb", &notebook(BAD));
-    p.commit();
     p.json(&["--write-baseline", "base.json"], 0);
     p.write("analysis.ipynb", &notebook(&format!("\n{BAD}{BAD}")));
-    p.since(&[], 1, 1, 0);
     let report = p.json(&["--baseline", "base.json"], 1);
     assert_eq!(report["diagnostics"][0]["cell"], 2);
     assert_eq!(report["diagnostics"][0]["line"], 3);
@@ -460,36 +277,24 @@ fn narrow_checks_do_not_match_a_different_file_with_the_same_name() {
 }
 
 #[test]
-fn only_previously_checkable_sources_can_supply_matches() {
-    let p = Project::new("eligibility");
-    p.write("xpx.toml", "extend-exclude = ['vendor']\n");
-    p.write("vendor/old.py", &format!("{IMPORT}{BAD}"));
-    p.write("notes.txt", &format!("{IMPORT}\n{BAD}"));
-    p.write("broken.ipynb", "invalid JSON");
-    p.write("d/legacy.py", &format!("{IMPORT}# old\n{BAD}"));
-    p.commit();
-    p.write(".ignore", "legacy.py\n");
-    p.write("d/.gitignore", "!legacy.py\n");
-    p.git(&["mv", "d/legacy.py", "visible.py"]);
-    p.git(&["mv", "vendor/old.py", "new.py"]);
-    p.git(&["mv", "notes.txt", "notes.py"]);
-    fs::remove_file(p.0.join("broken.ipynb")).expect("delete");
-    p.since(&[], 3, 0, 0);
-    p.git(&["mv", "notes.py", "vendor/notes.py"]);
-    p.since(&["vendor"], 1, 0, 1);
-}
-
-#[test]
 fn module_and_definition_findings_survive_unrelated_edits() {
     let p = Project::new("header");
     let signature = "def f(user_id: int, order_id: int):";
     p.write("utils.py", &format!("{signature}\n    return 1\n"));
-    p.commit();
+    p.run(
+        &[
+            "--write-baseline",
+            "base.json",
+            "--select",
+            "python/id-without-newtype,python/vague-module-name",
+        ],
+        0,
+    );
     p.write("utils.py", &format!("\n{signature}\n    return 2\n"));
     let out = p.run(
         &[
-            "--since",
-            "HEAD",
+            "--baseline",
+            "base.json",
             "--select",
             "python/id-without-newtype,python/vague-module-name",
         ],
@@ -507,9 +312,20 @@ fn matching_loop_headers_cannot_mask_new_element_computations() {
         )
     };
     p.write("a.py", &code("a[i] = x[i] + 1"));
-    p.commit();
+    p.run(
+        &[
+            "--write-baseline",
+            "base.json",
+            "--select",
+            "numpy/element-loop",
+        ],
+        0,
+    );
     p.write("a.py", &code("b[i] = y[i] * 5"));
-    let out = p.run(&["--since", "HEAD", "--select", "numpy/element-loop"], 1);
+    let out = p.run(
+        &["--baseline", "base.json", "--select", "numpy/element-loop"],
+        1,
+    );
     assert!(String::from_utf8_lossy(&out.stderr).contains("1 new, 0 unchanged, 1 resolved"));
 }
 
@@ -520,75 +336,33 @@ fn comment_and_logging_edits_preserve_findings_but_changed_draws_do_not() {
         "{IMPORT}df['pair'].apply(\n    pd.Series\n)\nimport numpy as np\nasync def f(rng):\n    async for _ in range(3):\n        rng.normal()\n"
     );
     p.write("a.py", &source);
-    p.commit();
+    p.json(&["--write-baseline", "pandas.json"], 0);
+    p.run(
+        &[
+            "--write-baseline",
+            "numpy.json",
+            "--select",
+            "numpy/random-draw-loop",
+        ],
+        0,
+    );
     let edited = source
         .replace("pd.Series", "pd.Series  # expand")
         .replace("rng.normal()", "logger.info(a.shape)\n        rng.normal()");
     p.write("a.py", &edited);
-    p.since(&[], 0, 1, 0);
-    let args = ["--since", "HEAD", "--select", "numpy/random-draw-loop"];
+    assert_eq!(
+        p.json(&["--baseline", "pandas.json"], 0)["summary"],
+        json!({"new":0,"unchanged":1,"resolved":0})
+    );
+    let args = [
+        "--baseline",
+        "numpy.json",
+        "--select",
+        "numpy/random-draw-loop",
+    ];
     assert!(String::from_utf8_lossy(&p.run(&args, 0).stderr).contains("1 unchanged"));
     p.write("a.py", &edited.replace("normal", "uniform"));
     assert!(
         String::from_utf8_lossy(&p.run(&args, 1).stderr).contains("1 new, 0 unchanged, 1 resolved")
     );
-}
-
-#[cfg(feature = "typed")]
-#[test]
-fn unchanged_consumer_loses_solver_warning_when_helper_drops_scipy() {
-    let p = Project::new("solver-import");
-    p.write("consumer.py", "from helper import run\nx = run(f).x\n");
-    p.write(
-        "helper.py",
-        "from scipy.optimize import minimize\ndef run(f): return minimize(f, [1.])\n",
-    );
-    p.commit();
-    p.write("helper.py", "def run(f): return point(f)\n");
-    let report = p.json_for(
-        "scipy/unchecked-solver-convergence",
-        &["--since", "HEAD", "consumer.py"],
-        0,
-    );
-    assert_eq!(
-        report["summary"],
-        json!({"new":0,"unchanged":0,"resolved":1})
-    );
-}
-
-#[cfg(feature = "typed")]
-#[test]
-fn unchanged_consumer_tracks_imported_return_type_in_both_directions() {
-    const COLLECT: &str = "polars/polars-collect-in-loop";
-    const EAGER: &str = "import polars as pl\ndef frame(): return pl.DataFrame()\n";
-    const LAZY: &str = "import polars as pl\ndef frame(): return pl.LazyFrame()\n";
-    let p = Project::new("typed-import");
-    p.write(
-        "consumer.py",
-        "import polars\nfrom helper import frame\nfor i in range(2):\n    frame().collect()\n",
-    );
-    p.write("helper.py", EAGER);
-    p.commit();
-    p.write("helper.py", LAZY);
-    let since = ["--since", "HEAD", "consumer.py"];
-    let added = p.json_for(COLLECT, &since, 1);
-    assert_eq!(
-        added["summary"],
-        json!({"new":1,"unchanged":0,"resolved":0})
-    );
-    assert_eq!(added["diagnostics"][0]["rule"], COLLECT);
-    p.commit();
-    let stored = p.json_for(COLLECT, &["--write-baseline", "debt.json"], 0);
-    assert_eq!(stored[0]["rule"], COLLECT);
-    let baseline = ["--baseline", "debt.json"];
-    assert_eq!(p.json_for(COLLECT, &baseline, 0)["summary"]["unchanged"], 1);
-    p.write("helper.py", EAGER);
-    for args in [&since[..], &baseline[..]] {
-        let resolved = p.json_for(COLLECT, args, 0);
-        assert_eq!(
-            resolved["summary"],
-            json!({"new":0,"unchanged":0,"resolved":1})
-        );
-        assert_eq!(resolved["diagnostics"], json!([]));
-    }
 }

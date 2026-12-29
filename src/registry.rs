@@ -1,13 +1,8 @@
-#[cfg(all(feature = "typed", panic = "abort"))]
-compile_error!("typed analysis requires panic=unwind for Salsa cancellation");
-
 use std::sync::LazyLock;
 
 use anyhow::{Result, bail};
 use rustc_hash::FxHashSet;
 use serde::{Serialize, Serializer};
-
-use crate::config::TypeCheckMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
@@ -57,8 +52,6 @@ pub enum Pack {
     Statsmodels = 42,
     Utilsforecast = 43,
     Optimize = 44,
-    Policy = 45,
-    Untangle = 46,
 }
 
 impl Serialize for Pack {
@@ -75,7 +68,7 @@ pub struct PackMeta {
     pub import_roots: &'static [&'static str],
 }
 
-const PACK_META: [PackMeta; 47] = [
+const PACK_META: [PackMeta; 45] = [
     PackMeta {
         name: "arch",
         opt_in: false,
@@ -353,18 +346,6 @@ const PACK_META: [PackMeta; 47] = [
         every_file: true,
         import_roots: &[],
     },
-    PackMeta {
-        name: "policy",
-        opt_in: false,
-        every_file: false,
-        import_roots: &[],
-    },
-    PackMeta {
-        name: "untangle",
-        opt_in: false,
-        every_file: true,
-        import_roots: &[],
-    },
 ];
 
 impl Pack {
@@ -414,8 +395,6 @@ impl Pack {
         Self::Statsmodels,
         Self::Utilsforecast,
         Self::Optimize,
-        Self::Policy,
-        Self::Untangle,
     ];
 
     #[must_use]
@@ -442,11 +421,6 @@ const _: () = assert!(Pack::ALL.len() <= 64);
 const _: () = assert!(Pack::ALL.len() == PACK_META.len());
 
 impl PackSet {
-    #[cfg(feature = "typed")]
-    pub(crate) fn remove(&mut self, pack: Pack) {
-        self.0 &= !pack.bit();
-    }
-
     #[inline]
     pub fn insert(&mut self, pack: Pack) {
         self.0 |= pack.bit();
@@ -468,11 +442,6 @@ impl PackSet {
     #[must_use]
     pub const fn intersection(self, other: Self) -> Self {
         Self(self.0 & other.0)
-    }
-
-    #[cfg(feature = "typed")]
-    pub(crate) const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
     }
 }
 
@@ -534,15 +503,6 @@ pub enum FixSafety {
 #[serde(rename_all = "lowercase")]
 pub enum RuleTier {
     Pure,
-    Typed,
-}
-
-impl RuleTier {
-    #[inline]
-    #[must_use]
-    pub const fn requires_types(self) -> bool {
-        matches!(self, Self::Typed)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -553,15 +513,6 @@ pub struct RuleMeta {
     pub severity: Severity,
     pub fix_safety: FixSafety,
     pub summary: &'static str,
-}
-
-impl RuleMeta {
-    /// Returns `true` when this rule requires the opt-in `typed` (`ty_python_semantic`) build.
-    #[inline]
-    #[must_use]
-    pub fn requires_types(&self) -> bool {
-        TYPED_RULE_IDS.contains(self.id)
-    }
 }
 
 pub const PACK_RULES: &[&[&RuleMeta]] = &[
@@ -609,23 +560,6 @@ pub const PACK_RULES: &[&[&RuleMeta]] = &[
     crate::rules::statsmodels::RULES,
     crate::rules::utilsforecast::RULES,
     crate::rules::optimize::RULES,
-    &[], // Project policies are registered by configuration.
-    &[], // Untangle is typed only.
-];
-
-/// Rules that require the opt-in `typed` (`ty_python_semantic`) build.
-pub const PACK_TYPED_RULES: &[&[&RuleMeta]] = &[
-    crate::rules::lightgbm::TYPED_RULES,
-    crate::rules::numpy::TYPED_RULES,
-    crate::rules::pandas::TYPED_RULES,
-    crate::rules::plotly::TYPED_RULES,
-    crate::rules::polars::TYPED_RULES,
-    crate::rules::scipy::TYPED_RULES,
-    crate::rules::skfolio::TYPED_RULES,
-    crate::rules::sklearn::TYPED_RULES,
-    crate::rules::statsmodels::TYPED_RULES,
-    crate::rules::untangle::TYPED_RULES,
-    crate::rules::xgboost::TYPED_RULES,
 ];
 
 const _: () = assert!(PACK_RULES.len() + 1 == Pack::ALL.len());
@@ -675,8 +609,6 @@ pub const PACK_UNEXERCISED_FIX_REASONS: &[&[(&str, &str)]] = &[
     crate::rules::statsmodels::UNEXERCISED_FIX_REASONS,
     crate::rules::utilsforecast::UNEXERCISED_FIX_REASONS,
     crate::rules::optimize::UNEXERCISED_FIX_REASONS,
-    &[], // Project policies are registered by configuration.
-    &[], // Untangle is typed only.
 ];
 
 const _: () = assert!(PACK_UNEXERCISED_FIX_REASONS.len() + 1 == Pack::ALL.len());
@@ -726,8 +658,6 @@ pub const PACK_FIX_SAFETY_OVERRIDES: &[&[(&str, FixSafety, &str)]] = &[
     crate::rules::statsmodels::FIX_SAFETY_OVERRIDES,
     crate::rules::utilsforecast::FIX_SAFETY_OVERRIDES,
     crate::rules::optimize::FIX_SAFETY_OVERRIDES,
-    &[], // Project policies are registered by configuration.
-    &[], // Untangle is typed only.
 ];
 
 pub const META_RULES: &[&RuleMeta] = &[
@@ -737,40 +667,10 @@ pub const META_RULES: &[&RuleMeta] = &[
 
 const _: () = assert!(PACK_FIX_SAFETY_OVERRIDES.len() + 1 == Pack::ALL.len());
 
-static TYPED_RULE_IDS: LazyLock<FxHashSet<&'static str>> = LazyLock::new(|| {
-    PACK_TYPED_RULES
-        .iter()
-        .flat_map(|rules| rules.iter().map(|rule| rule.id))
-        .collect()
-});
-
-static PACKS_WITH_TYPED_RULES: LazyLock<PackSet> = LazyLock::new(|| {
-    let mut set = PackSet::default();
-    for rules in PACK_TYPED_RULES {
-        for rule in *rules {
-            set.insert(rule.pack);
-        }
-    }
-    set
-});
-
 pub static ALL_RULES: LazyLock<Vec<&'static RuleMeta>> = LazyLock::new(|| {
     PACK_RULES
         .iter()
-        .chain(PACK_TYPED_RULES.iter())
         .flat_map(|rules| rules.iter().copied())
-        .collect()
-});
-
-static ALL_CATALOG_ENTRIES: LazyLock<Vec<(&'static RuleMeta, RuleTier)>> = LazyLock::new(|| {
-    PACK_RULES
-        .iter()
-        .flat_map(|rules| rules.iter().copied().map(|r| (r, RuleTier::Pure)))
-        .chain(
-            PACK_TYPED_RULES
-                .iter()
-                .flat_map(|rules| rules.iter().copied().map(|r| (r, RuleTier::Typed))),
-        )
         .collect()
 });
 
@@ -783,40 +683,29 @@ pub fn all_rules() -> &'static [&'static RuleMeta] {
 #[derive(Debug, Clone)]
 pub struct RuleSet {
     all_enabled: bool,
-    typed_enabled: bool,
     enabled_ids: FxHashSet<&'static str>,
     enabled_packs: PackSet,
     workflow_candidates: PackSet,
-    type_packs: PackSet,
     meta_enabled: bool,
     ignored_meta_ids: FxHashSet<&'static str>,
 }
 
 impl Default for RuleSet {
     fn default() -> Self {
-        let typed_enabled = cfg!(feature = "typed");
         let mut enabled_packs = PackSet::default();
         let mut workflow_candidates = PackSet::default();
-        let mut type_packs = PackSet::default();
-        for &(rule, tier) in ALL_CATALOG_ENTRIES.iter() {
+        for &rule in ALL_RULES.iter() {
             if rule.pack.meta().opt_in {
                 workflow_candidates.insert(rule.pack);
-            } else if tier.requires_types() {
-                if typed_enabled {
-                    enabled_packs.insert(rule.pack);
-                    type_packs.insert(rule.pack);
-                }
             } else {
                 enabled_packs.insert(rule.pack);
             }
         }
         Self {
             all_enabled: true,
-            typed_enabled,
             enabled_ids: FxHashSet::default(),
             enabled_packs,
             workflow_candidates,
-            type_packs,
             meta_enabled: true,
             ignored_meta_ids: FxHashSet::default(),
         }
@@ -837,90 +726,25 @@ impl RuleSet {
     ///
     /// `select = None` selects default rules; `select = Some(&[])` selects zero rules.
     pub fn from_optional_selectors(select: Option<&[String]>, ignore: &[String]) -> Result<Self> {
-        Self::from_optional_selectors_with_mode(select, ignore, TypeCheckMode::Auto)
-    }
-
-    /// Compile optional `select` and `ignore` selectors with an explicit [`TypeCheckMode`].
-    ///
-    /// In pure builds (`#[cfg(not(feature = "typed"))]`), explicitly selecting a `requires_types`
-    /// rule fails loudly with an actionable error, while omitting `select` runs default pure rules.
-    pub fn from_optional_selectors_with_mode(
-        select: Option<&[String]>,
-        ignore: &[String],
-        type_check: TypeCheckMode,
-    ) -> Result<Self> {
-        Self::from_catalog(
-            &ALL_CATALOG_ENTRIES,
-            select,
-            ignore,
-            cfg!(feature = "typed"),
-            type_check,
-        )
-    }
-
-    pub(crate) fn with_policies(
-        select: Option<&[String]>,
-        ignore: &[String],
-        mode: TypeCheckMode,
-        policies: impl Iterator<Item = &'static RuleMeta>,
-    ) -> Result<Self> {
-        let mut catalog = ALL_CATALOG_ENTRIES.to_vec();
-        catalog.extend(policies.map(|rule| (rule, RuleTier::Pure)));
-        Self::from_catalog(&catalog, select, ignore, cfg!(feature = "typed"), mode)
-    }
-
-    #[cfg(all(test, feature = "typed"))]
-    pub(crate) fn with_test_probe() -> Self {
-        // Keep the test probe as the only typed rule alongside the pure Polars checks.
-        let mut rules = Self::from_optional_selectors_with_mode(
-            Some(&["polars".into()]),
-            &[],
-            TypeCheckMode::Off,
-        )
-        .expect("known pack");
-        rules
-            .enabled_ids
-            .insert(crate::types::engine::tests::RULE.id);
-        rules.type_packs.insert(Pack::Polars);
-        rules
-    }
-
-    fn from_catalog(
-        catalog: &[(&'static RuleMeta, RuleTier)],
-        select: Option<&[String]>,
-        ignore: &[String],
-        build_has_typed: bool,
-        type_check: TypeCheckMode,
-    ) -> Result<Self> {
         if let Some(selected) = select {
             for selector in selected {
-                if !is_known_in_catalog(selector, catalog) {
+                if !is_known_selector(selector) {
                     bail!("unknown rule or pack selector `{selector}`");
                 }
             }
         }
         for selector in ignore {
-            if !is_known_in_catalog(selector, catalog) {
+            if !is_known_selector(selector) {
                 bail!("unknown rule or pack selector `{selector}`");
             }
-        }
-
-        let typed_enabled = build_has_typed && type_check == TypeCheckMode::Auto;
-
-        if let Some(selected) = select
-            && !typed_enabled
-        {
-            validate_no_explicit_typed_selection(catalog, selected, ignore, build_has_typed)?;
         }
 
         if let Some([]) = select {
             return Ok(Self {
                 all_enabled: false,
-                typed_enabled,
                 enabled_ids: FxHashSet::default(),
                 enabled_packs: PackSet::default(),
                 workflow_candidates: PackSet::default(),
-                type_packs: PackSet::default(),
                 meta_enabled: false,
                 ignored_meta_ids: FxHashSet::default(),
             });
@@ -929,18 +753,14 @@ impl RuleSet {
         let mut enabled_ids = FxHashSet::default();
         let mut enabled_packs = PackSet::default();
         let mut workflow_candidates = PackSet::default();
-        let mut type_packs = PackSet::default();
         let all_enabled = select.is_none() && ignore.is_empty();
 
-        for &(rule, tier) in catalog {
-            if tier.requires_types() && !typed_enabled {
-                continue;
-            }
+        for &rule in ALL_RULES.iter() {
             let selected =
                 select.is_none_or(|selectors| selectors.iter().any(|s| matches_selector(rule, s)));
             let ignored = ignore.iter().any(|s| matches_selector(rule, s));
             if selected && !ignored {
-                if !all_enabled || rule.pack == Pack::Policy {
+                if !all_enabled {
                     enabled_ids.insert(rule.id);
                 }
                 if select.is_none() && rule.pack.meta().opt_in {
@@ -948,9 +768,6 @@ impl RuleSet {
                     continue;
                 }
                 enabled_packs.insert(rule.pack);
-                if tier.requires_types() {
-                    type_packs.insert(rule.pack);
-                }
             }
         }
 
@@ -973,20 +790,12 @@ impl RuleSet {
 
         Ok(Self {
             all_enabled,
-            typed_enabled,
             enabled_ids,
             enabled_packs,
             workflow_candidates,
-            type_packs,
             meta_enabled: true,
             ignored_meta_ids,
         })
-    }
-
-    pub(crate) fn enable_architecture(&mut self) {
-        if self.typed_enabled {
-            self.type_packs.insert(Pack::Policy);
-        }
     }
 
     pub(crate) fn with_workflow(&self, packs: PackSet) -> Option<Self> {
@@ -1002,63 +811,16 @@ impl RuleSet {
     /// Return a copy of this [`RuleSet`] with additional already-validated selectors ignored.
     #[must_use]
     pub fn without_selectors(&self, ignore: &[&str]) -> Self {
-        self.without_selectors_and_policies(ignore, std::iter::empty())
-    }
-
-    pub(crate) fn without_selectors_and_policies(
-        &self,
-        ignore: &[&str],
-        policies: impl Iterator<Item = &'static RuleMeta>,
-    ) -> Self {
         if ignore.is_empty() {
             return self.clone();
         }
         let mut enabled_ids = FxHashSet::default();
         let mut enabled_packs = PackSet::default();
-        let mut type_packs = PackSet::default();
-        for &(rule, tier) in ALL_CATALOG_ENTRIES.iter() {
+        for &rule in ALL_RULES.iter() {
             if self.is_enabled(rule) && !ignore.iter().any(|s| matches_selector(rule, s)) {
                 enabled_ids.insert(rule.id);
                 enabled_packs.insert(rule.pack);
-                if tier.requires_types() {
-                    type_packs.insert(rule.pack);
-                }
             }
-        }
-        #[cfg(all(test, feature = "typed"))]
-        {
-            let rule = &crate::types::engine::tests::RULE;
-            if self.enabled_ids.contains(rule.id)
-                && !ignore.iter().any(|s| matches_selector(rule, s))
-            {
-                enabled_ids.insert(rule.id);
-                enabled_packs.insert(rule.pack);
-                type_packs.insert(rule.pack);
-            }
-        }
-        if !ignore.contains(&"policy") {
-            let ids = self
-                .enabled_ids
-                .iter()
-                .copied()
-                .filter(|id| id.starts_with("policy/"));
-            let configured = policies
-                .filter(|rule| self.is_enabled(rule))
-                .map(|rule| rule.id);
-            for id in ids.chain(configured).filter(|id| !ignore.contains(id)) {
-                enabled_ids.insert(id);
-                enabled_packs.insert(Pack::Policy);
-            }
-        }
-        if self.type_packs.contains(Pack::Policy)
-            && [
-                crate::architecture::LAYERS.id,
-                crate::architecture::FORBIDDEN.id,
-            ]
-            .iter()
-            .any(|id| enabled_ids.contains(id))
-        {
-            type_packs.insert(Pack::Policy);
         }
         let mut ignored_meta_ids = self.ignored_meta_ids.clone();
         for &rule in META_RULES {
@@ -1068,11 +830,9 @@ impl RuleSet {
         }
         Self {
             all_enabled: false,
-            typed_enabled: self.typed_enabled,
             workflow_candidates: PackSet::default(),
             enabled_ids,
             enabled_packs,
-            type_packs,
             meta_enabled: self.meta_enabled,
             ignored_meta_ids,
         }
@@ -1087,7 +847,7 @@ impl RuleSet {
         if !self.all_enabled {
             return self.enabled_ids.contains(rule.id);
         }
-        self.typed_enabled || !PACKS_WITH_TYPED_RULES.contains(rule.pack) || !rule.requires_types()
+        true
     }
 
     #[inline]
@@ -1100,13 +860,6 @@ impl RuleSet {
     #[must_use]
     pub const fn enabled_packs(&self) -> PackSet {
         self.enabled_packs
-    }
-
-    /// Precomputed set of packs that have at least one enabled `requires_types` rule.
-    #[inline]
-    #[must_use]
-    pub const fn type_packs(&self) -> PackSet {
-        self.type_packs
     }
 
     /// Compute the active packs for a file given its non-relative top-level imported roots.
@@ -1131,64 +884,15 @@ impl RuleSet {
     }
 }
 
-fn validate_no_explicit_typed_selection(
-    catalog: &[(&'static RuleMeta, RuleTier)],
-    selected: &[String],
-    ignore: &[String],
-    build_has_typed: bool,
-) -> Result<()> {
-    let fail_for = |rule_id: &str| {
-        if build_has_typed {
-            bail!("rule {rule_id} requires type checking (remove `--type-check off`)");
-        }
-        bail!(
-            "rule {rule_id} requires the typed build. Run `xpx-typed` (install with `uv tool install xpx-typed` or `pip install \"xpx[typed]\"`)"
-        );
-    };
-
-    for selector in selected {
-        for &(rule, tier) in catalog {
-            if tier.requires_types()
-                && (selector == rule.id || selector == rule.name)
-                && !ignore.iter().any(|ig| matches_selector(rule, ig))
-            {
-                return fail_for(rule.id);
-            }
-        }
-        if let Some(&pack) = Pack::ALL.iter().find(|p| p.as_str() == selector.as_str()) {
-            let mut first_typed: Option<&'static str> = None;
-            let mut has_pure = false;
-            for &(rule, tier) in catalog {
-                if rule.pack != pack || ignore.iter().any(|ig| matches_selector(rule, ig)) {
-                    continue;
-                }
-                if tier.requires_types() {
-                    first_typed.get_or_insert(rule.id);
-                } else {
-                    has_pure = true;
-                }
-            }
-            if !has_pure && let Some(rule_id) = first_typed {
-                return fail_for(rule_id);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn is_known_in_catalog(selector: &str, catalog: &[(&'static RuleMeta, RuleTier)]) -> bool {
+#[must_use]
+pub fn is_known_selector(selector: &str) -> bool {
     Pack::ALL.iter().any(|p| p.as_str() == selector)
-        || catalog
+        || ALL_RULES
             .iter()
-            .any(|(rule, _)| rule.id == selector || rule.name == selector)
+            .any(|rule| rule.id == selector || rule.name == selector)
         || META_RULES
             .iter()
             .any(|rule| rule.id == selector || rule.name == selector)
-}
-
-#[must_use]
-pub fn is_known_selector(selector: &str) -> bool {
-    is_known_in_catalog(selector, &ALL_CATALOG_ENTRIES)
 }
 
 #[must_use]
@@ -1225,7 +929,7 @@ mod tests {
                 .import_roots
                 .contains(&"optuna")
         );
-        assert_eq!(Pack::ALL.len(), 47);
+        assert_eq!(Pack::ALL.len(), 45);
         assert_eq!(Pack::Xpx as u8, 37);
         assert_eq!(Pack::Coreforecast as u8, 38);
         assert_eq!(Pack::Hierarchicalforecast as u8, 39);
@@ -1234,134 +938,6 @@ mod tests {
         assert_eq!(Pack::Statsmodels as u8, 42);
         assert_eq!(Pack::Utilsforecast as u8, 43);
         assert_eq!(Pack::Optimize as u8, 44);
-    }
-
-    #[test]
-    fn typed_rule_selection_fails_loudly_in_pure_builds_and_tracks_type_packs() {
-        static PURE_RULE: RuleMeta = RuleMeta {
-            id: "statsmodels/ols-ignored-weights",
-            name: "ols-ignored-weights",
-            pack: Pack::Statsmodels,
-            severity: Severity::Error,
-            fix_safety: FixSafety::Unsafe,
-            summary: "test pure rule",
-        };
-        static MIXED_TYPED_RULE: RuleMeta = RuleMeta {
-            id: "statsmodels/compare-f-test-robust-covariance",
-            name: "compare-f-test-robust-covariance",
-            pack: Pack::Statsmodels,
-            severity: Severity::Warning,
-            fix_safety: FixSafety::None,
-            summary: "test typed rule in mixed pack",
-        };
-        static ONLY_TYPED_RULE: RuleMeta = RuleMeta {
-            id: "statsforecast/fitted-values-without-fitted",
-            name: "fitted-values-without-fitted",
-            pack: Pack::Statsforecast,
-            severity: Severity::Error,
-            fix_safety: FixSafety::Unsafe,
-            summary: "test typed rule in typed-only pack",
-        };
-        let catalog = [
-            (&PURE_RULE, RuleTier::Pure),
-            (&MIXED_TYPED_RULE, RuleTier::Typed),
-            (&ONLY_TYPED_RULE, RuleTier::Typed),
-        ];
-
-        // Default run in a pure build succeeds cleanly and skips typed rules.
-        let pure_default =
-            RuleSet::from_catalog(&catalog, None, &[], false, TypeCheckMode::Auto).expect("ok");
-        assert!(pure_default.enabled_packs().contains(Pack::Statsmodels));
-        assert!(!pure_default.enabled_packs().contains(Pack::Statsforecast));
-        assert!(pure_default.type_packs().is_empty());
-
-        // Explicit rule selection by full ID or short name fails loudly in a pure build.
-        let err_full = RuleSet::from_catalog(
-            &catalog,
-            Some(&["statsmodels/compare-f-test-robust-covariance".to_string()]),
-            &[],
-            false,
-            TypeCheckMode::Auto,
-        )
-        .expect_err("explicit typed rule must error in pure build");
-        assert_eq!(
-            err_full.to_string(),
-            "rule statsmodels/compare-f-test-robust-covariance requires the typed build. Run `xpx-typed` (install with `uv tool install xpx-typed` or `pip install \"xpx[typed]\"`)"
-        );
-
-        let err_short = RuleSet::from_catalog(
-            &catalog,
-            Some(&["fitted-values-without-fitted".to_string()]),
-            &[],
-            false,
-            TypeCheckMode::Auto,
-        )
-        .expect_err("explicit typed short name must error in pure build");
-        assert!(
-            err_short
-                .to_string()
-                .contains("requires the typed build. Run `xpx-typed`")
-        );
-
-        // Selecting a typed-only pack fails loudly in a pure build.
-        let err_pack = RuleSet::from_catalog(
-            &catalog,
-            Some(&["statsforecast".to_string()]),
-            &[],
-            false,
-            TypeCheckMode::Auto,
-        )
-        .expect_err("typed-only pack must error in pure build");
-        assert!(
-            err_pack
-                .to_string()
-                .contains("statsforecast/fitted-values-without-fitted")
-        );
-
-        // Selecting a mixed pack in a pure build succeeds and enables only its pure rules.
-        let mixed_pure = RuleSet::from_catalog(
-            &catalog,
-            Some(&["statsmodels".to_string()]),
-            &[],
-            false,
-            TypeCheckMode::Auto,
-        )
-        .expect("mixed pack should run pure rules cleanly");
-        assert!(mixed_pure.enabled_packs().contains(Pack::Statsmodels));
-        assert!(mixed_pure.type_packs().is_empty());
-
-        // Ignoring the explicitly selected typed rule suppresses the error.
-        let ignored_typed = RuleSet::from_catalog(
-            &catalog,
-            Some(&["statsforecast/fitted-values-without-fitted".to_string()]),
-            &["statsforecast/fitted-values-without-fitted".to_string()],
-            false,
-            TypeCheckMode::Auto,
-        )
-        .expect("ignored typed rule should not error");
-        assert!(ignored_typed.enabled_packs().is_empty());
-
-        // Typed build with TypeCheckMode::Auto populates type_packs.
-        let typed_auto =
-            RuleSet::from_catalog(&catalog, None, &[], true, TypeCheckMode::Auto).expect("ok");
-        assert!(typed_auto.type_packs().contains(Pack::Statsmodels));
-        assert!(typed_auto.type_packs().contains(Pack::Statsforecast));
-        assert!(!typed_auto.type_packs().contains(Pack::Arch));
-
-        // Typed build with TypeCheckMode::Off disables typed packs on default run, errors on explicit selection.
-        let typed_off =
-            RuleSet::from_catalog(&catalog, None, &[], true, TypeCheckMode::Off).expect("ok");
-        assert!(typed_off.type_packs().is_empty());
-        assert!(!typed_off.enabled_packs().contains(Pack::Statsforecast));
-        let err_off = RuleSet::from_catalog(
-            &catalog,
-            Some(&["statsforecast/fitted-values-without-fitted".to_string()]),
-            &[],
-            true,
-            TypeCheckMode::Off,
-        )
-        .expect_err("explicit typed rule with --type-check off must error");
-        assert!(err_off.to_string().contains("--type-check off"));
     }
 
     #[test]
