@@ -391,6 +391,22 @@ fn pandas_filters_keep_flat_columns_through_row_operations() {
 }
 
 #[test]
+fn frame_duplicated_masks_need_independent_column_evidence() {
+    assert!(!join_is_proven(
+        ObjectLibrary::Pandas,
+        "b = pd.DataFrame(index=pd.Index([1, 1], name='k'))\nr = b.drop_duplicates('k')\na.merge(r[~r.duplicated('k')], on='k', how='left')"
+    ));
+    assert_joins(
+        ObjectLibrary::Pandas,
+        true,
+        &[
+            "r = b.drop_duplicates('k')[['k']]\na.merge(r[~r.duplicated('k')], on='k', how='left')",
+            "r = b.drop_duplicates('k')\na.merge(r[~r['k'].duplicated()], on='k', how='left')",
+        ],
+    );
+}
+
+#[test]
 fn pandas_masks_distinguish_column_accessors_and_index_resets() {
     assert_joins(
         ObjectLibrary::Pandas,
@@ -488,6 +504,8 @@ fn handlers_can_observe_bindings_before_an_untracked_exception() {
         &[
             "r = c\ntry:\n    _ = {flag: 1}\n    r = b.drop_duplicates('k')\nexcept TypeError:\n    return a.merge(r, on='k', how='left')",
             "r = c\nwhile True:\n    try:\n        _ = {flag: 1}\n        r = b.drop_duplicates('k')\n    except TypeError:\n        if f(): break\n        raise\n    break\na.merge(r, on='k', how='left')",
+            "try:\n    _ = {flag: 1}\nexcept f():\n    raise\na.merge(b.drop_duplicates('k'), on='k', how='left')",
+            "try:\n    _ = {flag: 1}\nexcept (TypeError, f()):\n    raise\na.merge(b.drop_duplicates('k'), on='k', how='left')",
             "try:\n    _ = {flag: 1}\nexcept TypeError:\n    raise ValueError\nexcept Exception:\n    raise\na.merge(b.drop_duplicates('k'), on='k', how='left')",
         ],
     );
@@ -496,6 +514,7 @@ fn handlers_can_observe_bindings_before_an_untracked_exception() {
         true,
         &[
             "try:\n    _ = {flag: 1}\nexcept TypeError:\n    raise\na.merge(b.drop_duplicates('k'), on='k', how='left')",
+            "try:\n    _ = {flag: 1}\nexcept (TypeError, ValueError):\n    raise\nexcept:\n    raise\na.merge(b.drop_duplicates('k'), on='k', how='left')",
             "try:\n    _ = {1, 'v', None}\n    r = b.groupby('k', as_index=False).agg({'v': 'sum'})\nexcept KeyError:\n    return\na.merge(r, on='k', how='left')",
         ],
     );
@@ -507,12 +526,21 @@ fn cleanup_can_change_bindings_on_abnormal_exits() {
         ObjectLibrary::Pandas,
         false,
         &[
-            "try:\n    f()\nfinally:\n    def cleanup():\n        a.merge(b.drop_duplicates('k'), on='k', how='left')\n    cleanup()",
+            "try:\n    f()\nfinally:\n    a.merge(b.drop_duplicates('k'), on='k', how='left')",
+            "limit = 1\nwhile True:\n    try:\n        break\n    finally:\n        match c:\n            case {'limit': limit}: pass\nr = b.drop_duplicates('k')\na.merge(r[r['v'] > limit], on='k', how='left')",
+            "r = b.drop_duplicates('k')\nwhile True:\n    try:\n        break\n    finally:\n        from data import r\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nwhile True:\n    try:\n        break\n    finally:\n        r = c\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nwhile True:\n    try:\n        break\n    finally:\n        if not flag: r = c\na.merge(r, on='k', how='left')",
         ],
     );
     for cleanup in [
+        "match c:\n            case [*r]: pass",
+        "match c:\n            case {**r}: pass",
+        "try: f()\n        except Exception as r: pass",
+        "def r(): pass",
+        "class r: pass",
+        "import data as r",
+        "type r = int",
         "r += c",
         "r: object = c",
         "del r",
@@ -527,7 +555,7 @@ fn cleanup_can_change_bindings_on_abnormal_exits() {
     }
     assert!(join_is_proven(
         ObjectLibrary::Pandas,
-        "try:\n    r = b.drop_duplicates('k')\nfinally:\n    print(flag)\na.merge(r, on='k', how='left')"
+        "try:\n    r = b.drop_duplicates('k')\nfinally:\n    match c:\n        case {'limit': _}: print(flag)\na.merge(r, on='k', how='left')"
     ));
 }
 

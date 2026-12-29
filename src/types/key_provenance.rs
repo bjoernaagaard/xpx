@@ -9,7 +9,7 @@ use std::cell::Cell;
 
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast as ast;
-use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_pattern, walk_stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 use ty_python_core::definition::{Definition, DefinitionKind};
@@ -61,6 +61,9 @@ impl JoinKeyEvidence {
 /// `None`, `NaN` and `pd.NA` passes them although `merge` matches these values with each other.
 /// Integer keys above 2**53 pass them too, and can still collide when `merge` compares them with a
 /// float column. `validate=` does not detect that either.
+///
+/// A plain `drop_duplicates("k")` proof assumes the frame has columns. With only a named
+/// index, pandas skips subset validation and a merge can still repeat rows on that index.
 ///
 /// A pandas boolean frame replaces keys with `NaN` instead of dropping rows. Only carry a key
 /// proof through a column mask when the columns must be flat for rows that can match.
@@ -137,20 +140,12 @@ impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
                 // Only the try suite is covered by these handlers. An outer handler
                 // can still catch exceptions from the rest of the statement.
                 let outer = self.caught;
-                self.caught |=
-                    block
-                        .handlers
-                        .iter()
-                        .any(|ast::ExceptHandler::ExceptHandler(handler)| {
-                            // Even a return expression can read a stale binding.
-                            !matches!(
-                                handler.body.as_slice(),
-                                [ast::Stmt::Raise(r)] if r.exc.is_none() && r.cause.is_none()
-                            )
-                        });
+                self.caught |= !block.handlers.iter().all(simply_reraises);
                 self.visit_body(&block.body);
                 self.caught = outer;
                 for handler in &block.handlers {
+                    let ast::ExceptHandler::ExceptHandler(except) = handler;
+                    self.exits.unreliable_bindings |= self.in_finally && except.name.is_some();
                     self.visit_except_handler(handler);
                 }
                 self.visit_body(&block.orelse);
@@ -166,13 +161,25 @@ impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
             {
                 self.exits.unreliable_bindings = true;
             }
-            ast::Stmt::Break(_) | ast::Stmt::Continue(_) | ast::Stmt::Return(_)
+            ast::Stmt::Break(_)
+            | ast::Stmt::Continue(_)
+            | ast::Stmt::Return(_)
+            | ast::Stmt::FunctionDef(_)
+            | ast::Stmt::ClassDef(_)
+            | ast::Stmt::Import(_)
+            | ast::Stmt::ImportFrom(_)
+            | ast::Stmt::TypeAlias(_)
                 if self.in_finally =>
             {
                 self.exits.unreliable_bindings = true;
             }
             _ => walk_stmt(self, stmt),
         }
+    }
+
+    fn visit_pattern(&mut self, pattern: &'ast ast::Pattern) {
+        self.exits.unreliable_bindings |= self.in_finally && pattern.capture_name().is_some();
+        walk_pattern(self, pattern);
     }
 
     fn visit_expr_context(&mut self, context: &'ast ast::ExprContext) {
@@ -203,6 +210,21 @@ impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
         }
         walk_expr(self, expr);
     }
+}
+
+/// A computed exception type or a return expression can itself read a stale binding.
+fn simply_reraises(handler: &ast::ExceptHandler) -> bool {
+    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+    let plain_type = match handler.type_.as_deref() {
+        None | Some(ast::Expr::Name(_)) => true,
+        Some(ast::Expr::Tuple(tuple)) => tuple.elts.iter().all(ast::Expr::is_name_expr),
+        _ => false,
+    };
+    plain_type
+        && matches!(
+            handler.body.as_slice(),
+            [ast::Stmt::Raise(r)] if r.exc.is_none() && r.cause.is_none()
+        )
 }
 
 /// Require a concrete exit method with an explicit, unambiguously false return type.
@@ -302,7 +324,7 @@ enum KeyPlace {
 enum ColumnCheck<'ast> {
     Mask(Option<(&'ast ast::Expr, TextRange)>),
     Projection,
-    BeforeAssign,
+    RequireColumns,
     BeforeReset { named: bool },
 }
 
@@ -1104,7 +1126,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                     value => value,
                 };
                 if slice.is_list_expr() && self.key_list(slice).is_some() {
-                    if matches!(check, ColumnCheck::BeforeAssign)
+                    if matches!(check, ColumnCheck::RequireColumns)
                         && !subscript.value.is_attribute_expr()
                     {
                         return next(frame, at, ColumnCheck::Projection);
@@ -1114,7 +1136,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 (slice.is_slice_expr()
                     || frame
                         .as_name_expr()
-                        .is_some_and(|name| self.is_row_mask(slice, name, 0)))
+                        .is_some_and(|name| self.is_row_mask(slice, name, depth + 1)))
                     && next(frame, at, check)
             }
             ast::Expr::Call(call) => {
@@ -1172,9 +1194,9 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                     // The assignment can create the first column after a no-op
                     // drop_duplicates on a frame with only a named index.
                     "assign" => {
-                        return matches!(check, ColumnCheck::Mask(_) | ColumnCheck::BeforeAssign)
+                        return matches!(check, ColumnCheck::Mask(_) | ColumnCheck::RequireColumns)
                             && self.assign_adds_no_rows(args)
-                            && next(receiver, at, ColumnCheck::BeforeAssign);
+                            && next(receiver, at, ColumnCheck::RequireColumns);
                     }
                     "drop" | "dropna" => true,
                     _ => PANDAS_ROW_METHODS.contains(&method),
@@ -1298,10 +1320,17 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                             })
                         });
                 }
+                // DataFrame.duplicated skips its subset check on zero-column frames.
                 (method == "duplicated"
                     && receiver
                         .as_name_expr()
-                        .is_some_and(|source| self.same_frame(source, frame)))
+                        .is_some_and(|source| self.same_frame(source, frame))
+                    && self.flat_when_nonempty(
+                        receiver,
+                        expr.range(),
+                        depth + 1,
+                        ColumnCheck::RequireColumns,
+                    ))
                     || (matches!(
                         method,
                         "duplicated" | "isin" | "isna" | "isnull" | "notna" | "notnull"
