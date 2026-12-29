@@ -1249,3 +1249,41 @@ fn suppressions_name_cell_lines_and_import_side_effects_are_exempt() {
             .is_some_and(|message| message.ends_with("suppression on line 2."))
     );
 }
+
+#[cfg(feature = "typed")]
+#[test]
+fn typed_diagonal_preview_and_safe_fix_use_only_the_product_cell() {
+    let dir = temp_dir("diagonal");
+    let path = dir.join("nb.ipynb");
+    let input = notebook(
+        vec![
+            code_with_id("setup", "import numpy as np\na = np.eye(3)\nv = np.ones(3)"),
+            json!({"id":"note", "cell_type":"markdown", "metadata":{}, "source":"a @ np.diag(v)"}),
+            code_with_id("product", "result = a @ np.diag(v)"),
+        ],
+        json!({"language_info": {"name": "python"}}),
+    );
+    fs::write(&path, &input).expect("write fixture");
+    let run = |extra: &[&str]| {
+        xpx(
+            &dir,
+            &[&["--select", "numpy/matmul-diagonal", "nb.ipynb"], extra].concat(),
+        )
+    };
+    let report = stdout_json(&run(&["--format", "json"]));
+    assert_eq!(report[0]["rule"], "numpy/matmul-diagonal");
+    assert_eq!(report[0]["cell"], 3);
+    assert_eq!(report[0]["cell_id"], "product");
+    let diff = run(&["--diff"]);
+    assert_eq!(diff.status.code(), Some(1), "{diff:?}");
+    assert!(stdout_text(&diff).contains("result = a * v"), "{diff:?}");
+    assert_eq!(fs::read_to_string(&path).expect("unchanged"), input);
+    let fix = run(&["--fix"]);
+    assert_eq!(fix.status.code(), Some(0), "{fix:?}");
+    let mut expected: Value = serde_json::from_str(&input).expect("input");
+    expected["cells"][2]["source"] = json!(["result = a * v"]);
+    let fixed: Value = serde_json::from_slice(&fs::read(&path).expect("fixed")).expect("JSON");
+    assert_eq!(fixed, expected);
+    assert_eq!(run(&["--diff"]).status.code(), Some(0));
+    fs::remove_dir_all(dir).expect("cleanup");
+}

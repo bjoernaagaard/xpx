@@ -32,6 +32,7 @@ pub mod logaddexp;
 pub mod manual_covariance;
 pub mod mask_operator_precedence;
 pub mod mask_per_label;
+pub mod matmul_diagonal;
 pub mod mergesort_kind;
 pub mod nan_to_int;
 pub mod needless_copy;
@@ -75,9 +76,16 @@ use crate::edits::{
 use crate::registry::{FixSafety, RuleMeta};
 
 #[cfg(feature = "typed")]
-pub(super) fn check_typed_call<'a>(_checker: &mut Checker<'a>, _call: &'a ExprCall) {}
+pub(super) fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if let Expr::Attribute(attr) = &*call.func
+        && matches!(attr.attr.as_str(), "diag" | "diagonal" | "trace")
+        && checker.is_rule_enabled(&matmul_diagonal::RULE)
+    {
+        matmul_diagonal::check(checker, call, attr);
+    }
+}
 
-pub const TYPED_RULES: &[&RuleMeta] = &[];
+pub const TYPED_RULES: &[&RuleMeta] = &[&matmul_diagonal::RULE];
 
 pub const RULES: &[&RuleMeta] = &[
     &almost_equal_assert::RULE,

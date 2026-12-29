@@ -94,3 +94,93 @@ fn disk_and_unsaved_stdin_use_the_same_imported_type() {
     }
     assert_eq!(run(&["--jobs", "1", "."]), run(&["--jobs", "4", "."]));
 }
+
+const DIAGONAL: &str = "numpy/matmul-diagonal";
+
+#[test]
+fn broadcast_is_safe_only_for_proven_values_and_compatible_shapes() {
+    let source = r"
+import numpy as np
+a = np.eye(2)
+v = np.ones(2)
+a @ np.diag(v)
+np.diag(v**2) @ (a + a)
+np.ones((2, 1)) @ np.diag(v)
+np.array([[-0.0, 1.0]]) @ np.diag(v)
+np.empty((2, 2)) @ np.diag(v)
+a @ np.diag(np.ones(2, dtype=int))
+a @ np.diag(unknown)
+a @ np.diag(a)
+def shadow(np):
+    return np.eye(2) @ np.diag(np.ones(2))
+";
+    let diagnostics = findings(DIAGONAL, source);
+    assert_eq!(diagnostics.len(), 5, "{diagnostics:?}");
+    assert!(diagnostics[2..].iter().all(|d| d.fix.is_none()));
+    let (fixed, count) = apply_fixes(source, &diagnostics, false);
+    assert_eq!(count, 2, "{fixed}");
+    assert!(fixed.contains("a * v\n(v**2)[:, None] * (a + a)"));
+    assert_eq!(findings(DIAGONAL, &fixed).len(), 3);
+}
+
+#[test]
+fn diagonal_contractions_are_unsafe_and_preserve_operands() {
+    let source = r"
+import numpy as n
+n.diagonal(a @ b.T)
+n.trace(n.dot(a, b.T))
+n.diag(a @ b)
+n.diagonal(n.dot(a, b))
+n.diag(a @ b, 1)
+n.trace(n.dot(a, b, out))
+def shadow(n):
+    return n.diag(a @ b)
+";
+    let diagnostics = findings(DIAGONAL, source);
+    assert_eq!(diagnostics.len(), 3);
+    assert_eq!(apply_fixes(source, &diagnostics, false).1, 0);
+    let (fixed, count) = apply_fixes(source, &diagnostics, true);
+    assert_eq!(count, 3);
+    assert!(fixed.contains(
+        r#"n.einsum("ij,ij->i", a, b)
+n.einsum("ij,ji->", a, b.T)
+n.einsum("ij,ji->i", a, b)"#
+    ));
+    assert!(findings(DIAGONAL, &fixed).is_empty());
+}
+
+#[test]
+fn real_venv_rule_parity_when_configured() {
+    let Some(venv) = std::env::var_os("XPX_PHASE0_REAL_VENV") else {
+        return;
+    };
+    for (rule, sample, count) in [
+        (COLLECT, "polars/lazy.py", 1),
+        (DIAGONAL, "numpy/reductions-and-linalg.py", 8),
+    ] {
+        let Some(path) = super::curated_sample(sample) else {
+            continue;
+        };
+        let source = std::fs::read_to_string(&path).expect("sample");
+        let expected = findings(rule, &source);
+        assert_eq!(expected.len(), count, "{sample}");
+        let options = xpx::CheckOptions {
+            rule_set: RuleSet::from_selectors(&[rule.into()], &[]).expect("selector"),
+            python: Some((&venv).into()),
+            config: Config::default_with_root(path.parent().expect("project")),
+            ..xpx::CheckOptions::default()
+        };
+        let result = xpx::check_source_with_options(&source, &path, &options);
+        assert!(
+            result.io_error.is_none() && result.syntax_error.is_none(),
+            "{result:?}"
+        );
+        let edits = |diagnostics: Vec<Diagnostic>| {
+            diagnostics
+                .into_iter()
+                .map(|d| (d.range, d.fix))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(edits(result.diagnostics), edits(expected), "{sample}");
+    }
+}
