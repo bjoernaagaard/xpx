@@ -223,18 +223,26 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     {
         assert_on_arrays::check(checker, assertion);
     }
-    let in_compat = checker
-        .semantic()
-        .current_statements()
-        .any(deprecated_in_numpy_2::compat_statement);
-    let deprecated = checker.is_rule_enabled(&deprecated_in_numpy_2::RULE) && !in_compat;
-    let removed = checker.is_rule_enabled(&removed_in_numpy_2::RULE) && !in_compat;
-    let random = checker.is_rule_enabled(&legacy_random::RULE);
-    if deprecated {
-        deprecated_in_numpy_2::check(checker, stmt);
-    }
-    if removed {
-        removed_in_numpy_2::check(checker, stmt);
+    if matches!(
+        stmt,
+        Stmt::Import(_) | Stmt::ImportFrom(_) | Stmt::Assign(_)
+    ) {
+        let check_deprecated = checker.is_rule_enabled(&deprecated_in_numpy_2::RULE);
+        let check_removed =
+            !matches!(stmt, Stmt::Assign(_)) && checker.is_rule_enabled(&removed_in_numpy_2::RULE);
+        if (check_deprecated || check_removed)
+            && !checker
+                .semantic()
+                .current_statements()
+                .any(deprecated_in_numpy_2::compat_statement)
+        {
+            if check_deprecated {
+                deprecated_in_numpy_2::check(checker, stmt);
+            }
+            if check_removed {
+                removed_in_numpy_2::check(checker, stmt);
+            }
+        }
     }
     if matches!(stmt, Stmt::For(_) | Stmt::While(_)) && checker.is_rule_enabled(&element_loop::RULE)
     {
@@ -246,7 +254,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     {
         growth_in_loop::check(checker, assign);
     }
-    if random {
+    if matches!(stmt, Stmt::ImportFrom(_)) && checker.is_rule_enabled(&legacy_random::RULE) {
         legacy_random::check(checker, stmt);
     }
     if matches!(stmt, Stmt::Import(_) | Stmt::ImportFrom(_))
@@ -341,14 +349,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 }
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if !in_numpy_compat_context(checker) {
-        if checker.is_rule_enabled(&deprecated_in_numpy_2::RULE) {
-            deprecated_in_numpy_2::call(checker, call);
-        }
-        if checker.is_rule_enabled(&removed_in_numpy_2::RULE) {
-            removed_in_numpy_2::call(checker, call);
-        }
-    }
+    check_numpy2_call(checker, call);
     if checker.is_rule_enabled(&legacy_random::RULE) {
         legacy_random::call(checker, call);
     }
@@ -357,6 +358,72 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         Expr::Attribute(a) => a.attr.as_str(),
         _ => return,
     };
+    check_core_calls(checker, call, name);
+    check_array_calls(checker, call, name);
+    check_numeric_calls(checker, call, name);
+}
+
+fn check_numpy2_call(checker: &mut Checker<'_>, call: &ExprCall) {
+    let attr_name = call.func.as_attribute_expr().map(|a| a.attr.as_str());
+    let has_dtype_kw = call.arguments.find_keyword("dtype").is_some();
+    let check_deprecated = checker.is_rule_enabled(&deprecated_in_numpy_2::RULE)
+        && (has_dtype_kw
+            || matches!(
+                attr_name,
+                Some(
+                    "astype"
+                        | "dtype"
+                        | "maximum"
+                        | "minimum"
+                        | "datetime64"
+                        | "timedelta64"
+                        | "random_integers"
+                        | "fftn"
+                        | "ifftn"
+                        | "rfftn"
+                        | "irfftn"
+                )
+            ));
+    let check_removed = checker.is_rule_enabled(&removed_in_numpy_2::RULE)
+        && (has_dtype_kw
+            || matches!(
+                attr_name,
+                Some(
+                    "astype"
+                        | "dtype"
+                        | "ptp"
+                        | "tostring"
+                        | "itemset"
+                        | "corrcoef"
+                        | "msort"
+                        | "asscalar"
+                        | "in1d"
+                        | "reshape"
+                        | "quantile"
+                        | "nanquantile"
+                        | "percentile"
+                        | "nanpercentile"
+                        | "save"
+                        | "array2string"
+                        | "histogram"
+                        | "histogram2d"
+                        | "histogramdd"
+                        | "bincount"
+                        | "array"
+                        | "fromstring"
+                )
+            ));
+    if (check_deprecated || check_removed) && !in_numpy_compat_context(checker) {
+        if check_deprecated {
+            deprecated_in_numpy_2::call(checker, call);
+        }
+        if check_removed {
+            removed_in_numpy_2::call(checker, call);
+        }
+    }
+}
+
+fn check_core_calls<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str) {
     if matches!(
         name,
         "assert_almost_equal" | "assert_array_almost_equal" | "assert_approx_equal"
@@ -415,8 +482,6 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if matches!(name, "sum" | "len") && checker.is_rule_enabled(&count_nonzero::RULE) {
         count_nonzero::check(checker, call, name);
     }
-    check_array_calls(checker, call, name);
-    check_numeric_calls(checker, call, name);
 }
 
 fn check_numeric_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
@@ -556,13 +621,25 @@ fn check_array_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
 
 #[inline]
 pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
-    if !in_numpy_compat_context(checker) {
-        let parent = checker.semantic().current_expression_parent();
-        if checker.is_rule_enabled(&deprecated_in_numpy_2::RULE) {
-            deprecated_in_numpy_2::attribute(checker, attr, parent);
-        }
-        if checker.is_rule_enabled(&removed_in_numpy_2::RULE) {
-            removed_in_numpy_2::attribute(checker, attr, parent);
+    if matches!(attr.value.as_ref(), Expr::Name(_) | Expr::Attribute(_)) {
+        let check_deprecated = checker.is_rule_enabled(&deprecated_in_numpy_2::RULE);
+        let check_removed = checker.is_rule_enabled(&removed_in_numpy_2::RULE);
+        if (check_deprecated || check_removed)
+            && attr.ctx == ruff_python_ast::ExprContext::Load
+            && (numpy_attr(checker, &attr.value).is_some()
+                || (resolves_to(checker, &attr.value, "numpy")
+                    && checker
+                        .semantic()
+                        .matches_qualified_name(&attr.value, &["numpy"])))
+            && !in_numpy_compat_context(checker)
+        {
+            let parent = checker.semantic().current_expression_parent();
+            if check_deprecated {
+                deprecated_in_numpy_2::attribute(checker, attr, parent);
+            }
+            if check_removed {
+                removed_in_numpy_2::attribute(checker, attr, parent);
+            }
         }
     }
     if matches!(&*attr.value,Expr::Attribute(a) if a.attr.as_str()=="char")
@@ -575,6 +652,9 @@ pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
 fn resolves_to(checker: &Checker<'_>, expr: &Expr, module: &str) -> bool {
     if checker.resolves_unambiguously_to_module(expr, module) {
         return true;
+    }
+    if !checker.semantic().global_scope().uses_star_imports() {
+        return false;
     }
     let semantic = checker.semantic();
     let mut head = expr;

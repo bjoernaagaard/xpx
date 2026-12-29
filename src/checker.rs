@@ -538,14 +538,21 @@ impl<'a> Checker<'a> {
         {
             return Some(false);
         }
-        let Some(binding_tail) =
+        let Some((is_submodule, import)) =
             self.scope_bindings_tail_for_any_module(owning_scope, head.id.as_str(), root_modules)
         else {
             return Some(false);
         };
-        let mut full_tail = binding_tail;
-        full_tail.extend(attr_segments);
-        Some(full_tail.as_slice() == [member])
+        let binding_tail: &[&str] = if is_submodule {
+            &[]
+        } else {
+            &import.qualified_name().segments()[1..]
+        };
+        let matches = match (binding_tail, attr_segments.as_slice()) {
+            ([], [only]) | ([only], []) => *only == member,
+            _ => false,
+        };
+        Some(matches)
     }
 
     /// Returns the owning scope of `expr`'s eagerly resolved head binding, if bound.
@@ -561,13 +568,13 @@ impl<'a> Checker<'a> {
         owning_scope: ScopeId,
         name: &str,
         root_modules: &[&str],
-    ) -> Option<Vec<&'b str>> {
+    ) -> Option<(bool, ruff_python_semantic::AnyImport<'b, 'a>)> {
         if self.semantic.scopes[owning_scope].uses_star_imports()
             || self.externally_rebound(owning_scope, name)
         {
             return None;
         }
-        let mut expected_tail: Option<Vec<&'b str>> = None;
+        let mut expected: Option<(bool, ruff_python_semantic::AnyImport<'b, 'a>)> = None;
         for candidate_id in self.semantic.scopes[owning_scope].get_all(name) {
             let b = self.semantic.binding(candidate_id);
             if matches!(b.kind, BindingKind::Annotation) {
@@ -577,8 +584,7 @@ impl<'a> Checker<'a> {
                 return None;
             }
             let import = b.as_any_import()?;
-            let qname = import.qualified_name();
-            let segments = qname.segments();
+            let segments = import.qualified_name().segments();
             if !segments
                 .first()
                 .is_some_and(|root| root_modules.contains(root))
@@ -586,20 +592,22 @@ impl<'a> Checker<'a> {
                 return None;
             }
             // `import a.b` binds `a` to the top-level package `a`, matching `import a` or `import a.c`.
-            let tail: &[&'b str] = if matches!(b.kind, BindingKind::SubmoduleImport(_)) {
-                &[]
-            } else {
-                &segments[1..]
-            };
-            if let Some(ref prev) = expected_tail {
-                if prev.as_slice() != tail {
+            let is_submodule = matches!(b.kind, BindingKind::SubmoduleImport(_));
+            let tail: &[&str] = if is_submodule { &[] } else { &segments[1..] };
+            if let Some((prev_sub, ref prev_import)) = expected {
+                let prev_tail: &[&str] = if prev_sub {
+                    &[]
+                } else {
+                    &prev_import.qualified_name().segments()[1..]
+                };
+                if prev_tail != tail {
                     return None;
                 }
             } else {
-                expected_tail = Some(tail.to_vec());
+                expected = Some((is_submodule, import));
             }
         }
-        expected_tail
+        expected
     }
 
     /// Returns `true` if `expr` is a variable whose resolved binding scope binds it solely via

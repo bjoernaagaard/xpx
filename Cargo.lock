@@ -1228,7 +1228,6 @@ dependencies = [
  "globset",
  "ignore",
  "rayon",
- "regex",
  "ruff_annotate_snippets",
  "ruff_diagnostics",
  "ruff_python_ast",
