@@ -71,7 +71,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         }
         report
     };
-    checker.emit(report);
+    checker.emit_variant(report, RULE.since("1.14.4"));
 }
 
 #[cfg(feature = "typed")]
@@ -122,5 +122,8 @@ pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
             Fix::unsafe_edit(edit)
         },
     );
-    checker.emit(report);
+    checker.emit_variant(
+        report,
+        RULE.since("1.14.4").replacement(super::typed::CURRENT),
+    );
 }

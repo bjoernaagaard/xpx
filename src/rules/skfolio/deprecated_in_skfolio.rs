@@ -113,7 +113,10 @@ pub fn check_import(checker: &mut Checker<'_>, import: &StmtImportFrom) {
             import.range(),
         )));
     }
-    checker.emit(report);
+    checker.emit_variant(
+        report,
+        RULE.since("1.14.4").replacement(super::typed::CURRENT),
+    );
 }
 
 #[cfg(feature = "typed")]
@@ -123,13 +126,16 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
             && skfolio(checker, &call.func).is_some()
             && !guarded(checker, call)
         {
-            checker.emit(diagnostic(
-                checker,
-                &RULE,
-                call.range(),
-                "skfolio's non_denominated_sort raises FutureWarning. Call non_dominated_sort.",
-                &call.func,
-            ));
+            checker.emit_variant(
+                diagnostic(
+                    checker,
+                    &RULE,
+                    call.range(),
+                    "skfolio's non_denominated_sort raises FutureWarning. Call non_dominated_sort.",
+                    &call.func,
+                ),
+                RULE.since("1.14.4"),
+            );
         }
         return;
     }
@@ -188,7 +194,10 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         ));
         report
     };
-    checker.emit(report);
+    checker.emit_variant(
+        report,
+        RULE.since("1.14.4").replacement(super::typed::CURRENT),
+    );
 }
 
 #[cfg(feature = "typed")]
@@ -215,7 +224,10 @@ pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
         checker,
         Edit::range_replacement("annualization_factor".into(), attr.attr.range()),
     ));
-    checker.emit(report);
+    checker.emit_variant(
+        report,
+        RULE.since("1.14.4").replacement(super::typed::CURRENT),
+    );
 }
 
 #[cfg(feature = "typed")]
@@ -247,5 +259,8 @@ pub fn check_sort<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &'a
         checker,
         Edit::range_replacement("non_dominated_sort".into(), method.attr.range()),
     ));
-    checker.emit(report);
+    checker.emit_variant(
+        report,
+        RULE.since("1.14.4").replacement(super::typed::CURRENT),
+    );
 }

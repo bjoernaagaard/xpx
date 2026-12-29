@@ -33,15 +33,16 @@ pub(crate) struct SkfolioState {
 }
 
 fn enabled(checker: &Checker<'_>, rule: &'static RuleMeta) -> bool {
-    checker.is_rule_enabled(rule)
-        && checker.targets_since(
-            "skfolio",
-            if rule.id == removed::RULE.id {
-                &[1, 0]
-            } else {
-                CURRENT
-            },
-        )
+    if !checker.is_rule_enabled(rule) {
+        return false;
+    }
+    let removed = rule.id == removed::RULE.id;
+    if let Some(target) = checker.config().targets.get("skfolio") {
+        return rule
+            .since(if removed { "1.0" } else { "1.14.4" })
+            .active_at(target);
+    }
+    checker.targets_since("skfolio", if removed { &[1, 0] } else { CURRENT })
 }
 
 pub(crate) fn check_typed_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
@@ -422,7 +423,7 @@ pub(super) fn migration(checker: &Checker<'_>, edit: Edit) -> Fix {
     if in_debug_field(checker, edit.range()) {
         Fix::unsafe_edit(edit)
     } else {
-        checker.version_gated_edit("skfolio", CURRENT, edit)
+        Fix::safe_edit(edit)
     }
 }
 
