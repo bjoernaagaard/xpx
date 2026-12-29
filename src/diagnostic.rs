@@ -412,10 +412,15 @@ impl FixWarning {
 
     pub fn display<'a>(&'a self, notebooks: &'a NotebookMaps) -> impl fmt::Display + 'a {
         fmt::from_fn(move |f| {
-            let Some(shown) = self.cell_location(notebooks) else {
+            let Some(ReportLocation {
+                cell: Some(cell),
+                location,
+                ..
+            }) = self.cell_location(notebooks)
+            else {
                 return write!(f, "{self}");
             };
-            write!(f, "{}:{shown}: ", self.path.display())?;
+            write!(f, "{}:cell {cell}:{}: ", self.path.display(), location.line)?;
             if let Some(rule) = self.rule {
                 write!(f, "[{rule}] ")?;
             }
@@ -748,6 +753,7 @@ impl SarifLocation {
         uri: String,
         region: Option<SarifRegion>,
         start: ReportLocation<'_>,
+        start_column: Option<usize>,
         end: Option<LineColumn>,
     ) -> Self {
         let mut location = Self::in_file(uri, region);
@@ -759,7 +765,7 @@ impl SarifLocation {
                 cell: cell.get(),
                 cell_id: start.cell_id.map(str::to_string),
                 start_line: start.location.line.get(),
-                start_column: start.location.column.get(),
+                start_column,
                 end_line: end.map(|end| end.line.get()),
                 end_column: end.map(|end| end.column.get()),
             });
@@ -780,7 +786,8 @@ struct SarifCellProperties {
     #[serde(skip_serializing_if = "Option::is_none")]
     cell_id: Option<String>,
     start_line: usize,
-    start_column: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_column: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     end_line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1183,7 +1190,7 @@ fn build_sarif_notifications<'a>(
                 .copied()
                 .unwrap_or_default();
             let location = match item.cell {
-                Some(cell) => SarifLocation::in_cell(item.uri, None, cell, None),
+                Some(cell) => SarifLocation::in_cell(item.uri, None, cell, item.column, None),
                 None => SarifLocation::in_file(
                     item.uri,
                     item.line.map(|start_line| SarifRegion {
@@ -1240,7 +1247,13 @@ fn sarif_result_position<'a>(
     let end = end.map(|end| report_location(notebooks, &diag.path, end).location);
     (
         sarif_owned_message(format!("{shown}: {}", diag.message)),
-        SarifLocation::in_cell(uri, Some(region), shown, end),
+        SarifLocation::in_cell(
+            uri,
+            Some(region),
+            shown,
+            Some(shown.location.column.get()),
+            end,
+        ),
     )
 }
 

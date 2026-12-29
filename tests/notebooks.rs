@@ -433,7 +433,10 @@ fn cross_cell_alias_edits_are_rejected_as_a_unit() {
     let out = xpx_stdin(&[&args[..], &["--fix"]].concat(), &input);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(stdout_text(&out), input);
-    assert!(String::from_utf8_lossy(&out.stderr).contains("warning: in.ipynb:cell 3:2:"));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("warning: in.ipynb:cell 3:2: [python/import-alias]")
+    );
     let diff = xpx_stdin(&[&args[..], &["--diff"]].concat(), &input);
     assert_eq!(diff.status.code(), Some(1));
     assert_eq!(diff.stdout, b"");
@@ -505,6 +508,121 @@ fn insertion_at_cell_start_belongs_to_the_following_cell() {
 }
 
 #[test]
+fn import_insertions_cannot_displace_leading_cell_magics() {
+    for cells in [
+        vec![code("%%time\nimport scipy as sp\nx = sp.array([1])")],
+        vec![
+            code("import scipy as sp"),
+            code("%%time\nx = sp.array([1])"),
+        ],
+        vec![
+            code("import scipy as sp"),
+            code("\r\n%%capture result\r\nx = sp.array([1])"),
+        ],
+    ] {
+        let input = notebook(cells, json!({}));
+        let select = ["--select", "scipy/removed-in-scipy"];
+        let check = xpx_stdin(&[&select[..], &["--format", "json"]].concat(), &input);
+        let items = stdout_json(&check);
+        assert_eq!(items[0]["fixable"], false, "{items}");
+        assert!(items[0].get("fix").is_none());
+        for flag in ["--fix", "--diff"] {
+            let out = xpx_stdin(&[&select[..], &[flag]].concat(), &input);
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert_eq!(stdout_text(&out), if flag == "--fix" { &input } else { "" });
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("leading cell magic"),
+                "{out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn metadata_loss_rolls_back_before_disk_stdin_or_diff_output() {
+    let dir = temp_dir("metadata");
+    let path = dir.join("nb.ipynb");
+    let mut cell = code_with_id("keep", "x = 1");
+    cell["metadata"] = json!({"vscode":{"languageId":"python", "custom":42}});
+    // Ruff drops the custom property even when it only edits a different cell.
+    let input = notebook(vec![cell, code("import typing as typing")], json!({}));
+    fs::write(&path, &input).expect("write fixture");
+    let flags = ["--select", "python/import-alias"];
+    let result = xpx(
+        &dir,
+        &[
+            &flags[..],
+            &["--no-config", "--fix", "--format", "json", "nb.ipynb"],
+        ]
+        .concat(),
+    );
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert_eq!(fs::read_to_string(&path).expect("read"), input);
+    let items = stdout_json(&result);
+    assert_eq!(items[0]["kind"], "fix-warning");
+    assert!(
+        items[0]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("metadata"))
+    );
+    assert_eq!(items[1]["fixable"], false);
+    for flag in ["--fix", "--diff"] {
+        let out = xpx_stdin(&[&flags[..], &[flag]].concat(), &input);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(stdout_text(&out), if flag == "--fix" { &input } else { "" });
+        assert!(String::from_utf8_lossy(&out.stderr).contains("metadata"));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rollback_clears_only_eligible_fixes_in_the_failing_cell() {
+    let dir = temp_dir("eligibility");
+    let input = notebook(
+        vec![
+            code("import numpy as np"),
+            code("from pkg import Alpha as a\nmatch x:\n    case np.PZERO(): pass\nz = a()"),
+        ],
+        json!({}),
+    );
+    fs::write(dir.join("nb.ipynb"), &input).expect("write fixture");
+    let run = |extra: &[&str]| {
+        let args = [
+            "--no-config",
+            "--select",
+            "numpy/removed-in-numpy-2,python/import-alias",
+            "--format",
+            "json",
+            "--fix",
+            "nb.ipynb",
+        ];
+        let out = xpx(&dir, &[&args[..], extra].concat());
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        stdout_json(&out)
+    };
+    let safe = run(&[]);
+    assert_eq!(safe[0]["rule"], "numpy/removed-in-numpy-2");
+    assert_eq!(safe[0]["line"], 3);
+    assert_eq!(safe[1]["fix"]["applicability"], "unsafe");
+    assert_eq!(safe[2]["fixable"], false);
+    assert!(safe[2].get("fix").is_none());
+
+    let both = run(&["--unsafe-fixes"]);
+    assert_eq!(both[0]["kind"], "fix-warning");
+    assert_eq!(both[0]["cell"], 2);
+    assert!(both[0].get("rule").is_none(), "{both}");
+    for diagnostic in [&both[1], &both[2]] {
+        assert_eq!(diagnostic["fixable"], false);
+        assert!(diagnostic.get("fix").is_none());
+    }
+    assert_eq!(
+        fs::read_to_string(dir.join("nb.ipynb")).expect("read"),
+        input
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn invalid_ipython_after_edit_rolls_back_the_whole_notebook() {
     let dir = temp_dir("rollback");
     let path = dir.join("nb.ipynb");
@@ -545,12 +663,16 @@ fn invalid_ipython_after_edit_rolls_back_the_whole_notebook() {
         github.starts_with("::warning file=") && github.contains("nb.ipynb,title="),
         "{github}"
     );
-    assert!(github.contains("::nb.ipynb:cell 3:3:"), "{github}");
+    assert!(
+        github.contains("::nb.ipynb:cell 3:3: [numpy/removed-in-numpy-2]"),
+        "{github}"
+    );
     let sarif = stdout_json(&run("sarif"));
     let props = &sarif["runs"][0]["invocations"][0]["toolExecutionNotifications"][0]["locations"]
         [0]["properties"];
     assert_eq!(props["cell"], 3);
     assert_eq!(props["startLine"], 3);
+    assert!(props.get("startColumn").is_none(), "{props}");
     assert_eq!(fs::read_to_string(&path).expect("read"), input);
     for flag in ["--fix", "--diff"] {
         let out = xpx_stdin(&[flag, "--select", "numpy/removed-in-numpy-2"], &input);

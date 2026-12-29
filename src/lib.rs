@@ -834,6 +834,9 @@ fn refresh_reference_diagnostics(
             next.fix_counts = prev.fix_counts;
             next.max_fixed_severity = prev.max_fixed_severity;
             next.fix_warnings = prev.fix_warnings;
+            if !next.fix_warnings.is_empty() {
+                next.notebook = next.notebook.or(prev.notebook);
+            }
             next.diff = prev_diff;
             (path, next)
         })

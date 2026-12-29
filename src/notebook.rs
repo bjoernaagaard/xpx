@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 
 use ruff_notebook::{Cell, CellOffsets, Notebook, NotebookError, NotebookIndex, RawNotebook};
 use ruff_python_parser::{Mode, ParseOptions, parse_cells_unchecked};
-use ruff_source_file::{LineColumn, LineIndex, OneIndexed};
+use ruff_source_file::{LineColumn, LineIndex, OneIndexed, UniversalNewlineIterator};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::FxHashMap;
+use serde_json::Value;
 
 use crate::config::Config;
 use crate::diagnostic::{Diagnostic, apply_fixes_with_edits};
@@ -164,24 +165,44 @@ fn use_cell_line_in_message(diagnostic: &mut Diagnostic, map: &NotebookMap) {
 
 /// Keep fixes atomic. An alias rename or import insertion may affect another cell even
 /// when no individual edit spans the synthetic separator.
-fn restrict_to_cell(result: &mut FileCheckResult, map: &NotebookMap, fixing: Option<bool>) {
+fn rejected_fix_reason(
+    diagnostic: &Diagnostic,
+    map: &NotebookMap,
+    code: &str,
+) -> Option<&'static str> {
+    let fix = diagnostic.fix.as_ref()?;
+    let Some(cell) = map.cell_range(diagnostic.range.start()).filter(|range| {
+        range.contains_range(diagnostic.range)
+            && fix
+                .edits()
+                .iter()
+                .all(|edit| range.contains_range(edit.range()))
+    }) else {
+        return Some("skipped autofix outside a single code cell");
+    };
+    // IPython requires a cell magic to lead the cell, even though its parser accepts
+    // an import inserted before it. Protect the header and any preceding blank lines.
+    let first = UniversalNewlineIterator::with_offset(&code[cell], cell.start())
+        .find(|line| !line.as_str().trim().is_empty())?;
+    (first.as_str().trim_start().starts_with("%%")
+        && fix.edits().iter().any(|edit| edit.start() <= first.end()))
+    .then_some("skipped autofix that would change or displace a leading cell magic")
+}
+
+fn restrict_to_cell(
+    result: &mut FileCheckResult,
+    map: &NotebookMap,
+    code: &str,
+    fixing: Option<bool>,
+) {
     for diagnostic in &mut result.diagnostics {
-        let cell = map.cell_range(diagnostic.range.start());
-        if let Some(fix) = &diagnostic.fix
-            && !cell.is_some_and(|range| {
-                range.contains_range(diagnostic.range)
-                    && fix
-                        .edits()
-                        .iter()
-                        .all(|edit| range.contains_range(edit.range()))
-            })
-        {
+        if let Some(reason) = rejected_fix_reason(diagnostic, map, code) {
             if fixing.is_some_and(|unsafe_fixes| is_fix_eligible(diagnostic, unsafe_fixes)) {
                 result.fix_warnings.push(FixWarning {
                     path: diagnostic.path.clone(),
                     rule: Some(diagnostic.rule.id),
                     line: Some(diagnostic.location.line.get()),
-                    message: "skipped autofix outside a single code cell".to_string(),
+                    message: reason.to_string(),
                 });
             }
             diagnostic.fix = None;
@@ -224,36 +245,45 @@ fn check_cells(
         result = filter_min_severity(result, options.min_severity);
     }
     let fixing = options.filter(|o| o.fix || o.fix_output == FixOutput::Diff);
-    restrict_to_cell(&mut result, &map, fixing.map(|o| o.unsafe_fixes));
+    restrict_to_cell(&mut result, &map, code, fixing.map(|o| o.unsafe_fixes));
     result.notebook = Some(map);
     result
 }
 
 /// Report a rejected pass against the original cell, even if earlier passes shifted its rows.
-fn rollback(initial: &mut FileCheckResult, notebook: &Notebook, error: SyntaxDiagnostic) {
+fn rollback(
+    initial: &mut FileCheckResult,
+    notebook: &Notebook,
+    error: SyntaxDiagnostic,
+    unsafe_fixes: bool,
+) {
     let cell = notebook.index().cell(error.location.line);
     let Some(map) = initial.notebook.as_ref() else {
         return;
     };
     // Do not suggest a rejected edit again in the residual diagnostic or JSON.
-    let mut findings = initial
+    let mut candidates = initial
         .diagnostics
         .iter_mut()
-        .filter(|d| d.fix.is_some() && map.index.cell(d.location.line) == cell);
-    let first = findings.next();
-    let only = first.filter(|_| findings.next().is_none());
-    let rule = only.as_ref().map(|d| d.rule.id);
-    let line = only
-        .map(|d| {
-            d.fix = None;
-            d.location.line
-        })
-        .or_else(|| {
-            map.index
-                .iter()
-                .find(|start| Some(start.cell_index()) == cell)
-                .map(|start| start.start_row())
-        });
+        .filter(|d| is_fix_eligible(d, unsafe_fixes) && map.index.cell(d.location.line) == cell);
+    let mut only = candidates.next().map(|d| {
+        d.fix = None;
+        (d.rule.id, d.location.line)
+    });
+    for other in candidates {
+        other.fix = None;
+        only = None;
+    }
+    let (rule, line) = if let Some((rule, line)) = only {
+        (Some(rule), Some(line))
+    } else {
+        let start = map
+            .index
+            .iter()
+            .find(|start| Some(start.cell_index()) == cell)
+            .map(|start| start.start_row());
+        (None, start)
+    };
     initial.fix_warnings.push(FixWarning {
         path: error.path,
         rule,
@@ -263,6 +293,40 @@ fn rollback(initial: &mut FileCheckResult, notebook: &Notebook, error: SyntaxDia
             error.message
         ),
     });
+}
+
+/// Ruff's typed schema can discard unknown metadata (e.g. siblings of vscode.languageId).
+/// Compare the JSON values before accepting a write, allowing only code source changes and
+/// Ruff's synthesis of missing cell IDs in nbformat 4.5+.
+fn preserves_notebook_data(source: &str, fixed: &str) -> bool {
+    let (Ok(mut before), Ok(mut after)) = (
+        serde_json::from_str::<Value>(source),
+        serde_json::from_str::<Value>(fixed),
+    ) else {
+        return false;
+    };
+    let generates_ids = before["nbformat_minor"]
+        .as_i64()
+        .is_some_and(|minor| minor >= 5);
+    let (Some(original), Some(updated)) = (
+        before["cells"].as_array_mut(),
+        after["cells"].as_array_mut(),
+    ) else {
+        return false;
+    };
+    for (old, new) in original.iter_mut().zip(updated) {
+        let (Some(old), Some(new)) = (old.as_object_mut(), new.as_object_mut()) else {
+            return false;
+        };
+        if old.get("cell_type").and_then(Value::as_str) == Some("code") {
+            old.remove("source");
+            new.remove("source");
+        }
+        if generates_ids && !old.contains_key("id") && new.get("id").is_some_and(Value::is_string) {
+            new.remove("id");
+        }
+    }
+    before == after
 }
 
 fn fix_notebook(
@@ -296,7 +360,7 @@ fn fix_notebook(
         }
         let mut next = check_cells(notebook, path, rules, &options.config, Some(options));
         if let Some(error) = next.syntax_error {
-            rollback(&mut initial, notebook, error);
+            rollback(&mut initial, notebook, error, options.unsafe_fixes);
             initial.source = Some(original_code);
             return initial;
         }
@@ -323,6 +387,21 @@ fn fix_notebook(
         Ok(fixed) => fixed,
         Err(err) => return io_failure(path, err.to_string()),
     };
+    if !preserves_notebook_data(source, &fixed) {
+        for diagnostic in &mut initial.diagnostics {
+            if is_fix_eligible(diagnostic, options.unsafe_fixes) {
+                diagnostic.fix = None;
+            }
+        }
+        initial.fix_warnings.push(FixWarning {
+            path: path.to_path_buf(),
+            rule: None,
+            line: None,
+            message: "skipped notebook autofixes because serialization would change metadata, outputs, or other notebook data".to_string(),
+        });
+        initial.source = Some(original_code);
+        return initial;
+    }
     result.diff = Some(FileDiff {
         path: path.to_path_buf(),
         original: source.to_owned(),
