@@ -266,6 +266,35 @@ fn assert_valid_sarif_2_1_0(doc: &Value) {
 }
 
 #[test]
+fn evidence_preserves_sarif_and_single_line_formats() {
+    use xpx::diagnostic::{Evidence, Fact, OutputFormat, format_diagnostics};
+    use xpx::registry::RuleSet;
+
+    let path = PathBuf::from("example.py");
+    let source = "import pandas as pd\ndf['x'].apply(pd.Series)\n";
+    let rules = RuleSet::from_selectors(&["pandas/apply-pd-series".into()], &[]).expect("rule");
+    let mut summary = xpx::CheckSummary {
+        diagnostics: xpx::check_source(source, &path, &rules).diagnostics,
+        ..xpx::CheckSummary::default()
+    };
+    summary.sources.insert(path, source.into());
+    let formats = [
+        OutputFormat::Sarif,
+        OutputFormat::Concise,
+        OutputFormat::Github,
+    ];
+    let before = formats.map(|format| format_diagnostics(&summary, format, false));
+    let diag = &mut summary.diagnostics[0];
+    diag.evidence.push(Evidence {
+        range: diag.range,
+        fact: Fact::Note("first line\n::warning::second line".into()),
+    });
+    let after = formats.map(|format| format_diagnostics(&summary, format, false));
+    assert_eq!(after, before);
+    assert_valid_sarif_2_1_0(&serde_json::from_str(&after[0]).expect("SARIF"));
+}
+
+#[test]
 fn sarif_empty_run_emits_valid_document_with_zero_chatter() {
     let bin = env!("CARGO_BIN_EXE_xpx");
     let out = run_stdin(

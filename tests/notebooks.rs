@@ -102,6 +102,56 @@ fn check_format(dir: &Path, format: &str) -> Output {
 }
 
 #[test]
+fn evidence_uses_its_own_cell_and_rejects_spans_across_cells() {
+    use xpx::diagnostic::{Evidence, Fact, OutputFormat, format_diagnostics};
+    use xpx::registry::RuleSet;
+    use xpx::text_size::{TextRange, TextSize};
+
+    let path = PathBuf::from("facts.ipynb");
+    let rules = RuleSet::from_selectors(&["pandas/apply-pd-series".into()], &[]).expect("rule");
+    let result = xpx::check_source(&cross_cell_notebook(), &path, &rules);
+    let source = result.source.expect("notebook source");
+    let start = TextSize::try_from(source.find("pd.DataFrame").expect("constructor")).expect("u32");
+    let mut summary = xpx::CheckSummary {
+        diagnostics: result.diagnostics,
+        ..xpx::CheckSummary::default()
+    };
+    summary.sources.insert(path.clone(), source);
+    summary
+        .notebooks
+        .insert(path, result.notebook.expect("map"));
+    let diag = &mut summary.diagnostics[0];
+    diag.evidence.push(Evidence {
+        range: TextRange::at(start, 12.into()),
+        fact: Fact::Note("constructor".into()),
+    });
+    diag.evidence.push(Evidence {
+        range: TextRange::new(start, diag.range.end()),
+        fact: Fact::Note("crosses cells".into()),
+    });
+    let rendered = format_diagnostics(&summary, OutputFormat::Json, false);
+    let items: Value = serde_json::from_str(&rendered).expect("JSON");
+    assert_eq!(items[0]["cell"], 4);
+    assert_eq!(
+        items[0]["evidence"],
+        json!([
+            {
+                "kind": "note", "note": "constructor", "cell": 3, "cell_id": "frame",
+                "start": 12, "end": 24, "location": {"line": 2, "column": 6},
+                "end_location": {"line": 2, "column": 18}
+            },
+            {"kind": "note", "note": "crosses cells"}
+        ])
+    );
+    for styled in [false, true] {
+        let pretty = format_diagnostics(&summary, OutputFormat::Pretty, styled);
+        assert!(pretty.contains("cell 3:2:6: constructor"), "{pretty}");
+        assert!(pretty.contains("crosses cells"), "{pretty}");
+        assert!(!pretty.contains("%%time"), "{pretty}");
+    }
+}
+
+#[test]
 fn imports_resolve_across_cells_with_cell_coordinates_in_every_format() {
     let dir = temp_dir("formats");
     fs::write(dir.join("nb.ipynb"), cross_cell_notebook()).expect("write notebook");
