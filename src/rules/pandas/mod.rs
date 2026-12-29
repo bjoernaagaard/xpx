@@ -2341,12 +2341,9 @@ fn is_non_callable_slice_call(
             !is_non_pandas_numpy_module(checker, &attr.value)
                 && matches!(
                     attr.attr.as_str(),
-                    "sum"
-                        | "mean"
+                    "mean"
                         | "any"
                         | "all"
-                        | "min"
-                        | "max"
                         | "count"
                         | "isna"
                         | "isnull"
@@ -3082,12 +3079,14 @@ fn is_row_filter_subscript_ctx(
     known_frames: KnownFrames<'_, '_>,
     ctx: &mut DfProvenanceCtx,
 ) -> bool {
+    if sub.slice.is_slice_expr() {
+        return true;
+    }
     let frame_root = match sub.value.as_ref() {
         Expr::Attribute(attr) if attr.attr.as_str() == "loc" => loose_chain_root_name(&attr.value),
         other => loose_chain_root_name(other),
     };
     is_strict_boolean_mask_ctx(checker, &sub.slice, frame_root, known_frames, ctx)
-        || sub.slice.is_slice_expr()
         || matches!(
             sub.slice.as_ref(),
             Expr::Tuple(t)
@@ -3992,6 +3991,8 @@ pub struct PipelineAnalysis<'a> {
     pub joins_existing_hits: Vec<TextRange>,
     seen_reads_later: FxHashSet<TextRange>,
     seen_joins_existing: FxHashSet<TextRange>,
+    next_state_id: u64,
+    checked_join_pairs: FxHashSet<(u64, TextRange)>,
 }
 
 struct StepSummary<'a> {
@@ -4042,10 +4043,11 @@ const MAX_SNAPSHOT_DEPTH: u8 = 64;
 
 /// Persistent layered pipeline state: mutates in place when uniquely owned on small steps, and
 /// shares immutable `StepSummary` column sets via `Rc` when branching or applying wide steps
-/// (flattening at `MAX_SNAPSHOT_DEPTH`), keeping time and retained memory O(N) across both
-/// wide fanouts and long straight-line pipelines.
+/// (flattening at `MAX_SNAPSHOT_DEPTH`), bounding snapshot depth and retained memory across
+/// branching and straight-line pipelines.
 #[derive(Clone, Default)]
 struct PipelineState<'a> {
+    id: u64,
     parent: Option<Rc<Self>>,
     depth: u8,
     last_step: Option<TextRange>,
@@ -4081,11 +4083,11 @@ impl<'a> PipelineState<'a> {
     }
 
     fn has_pending_read_for(&self, col: &str, func_range: TextRange) -> bool {
+        if self.has_added(col) {
+            return false;
+        }
         let mut cur = Some(self);
         while let Some(node) = cur {
-            if node.node_adds(col) {
-                return false;
-            }
             if node
                 .pending_reads
                 .get(col)
@@ -4094,14 +4096,10 @@ impl<'a> PipelineState<'a> {
                 return true;
             }
             if let Some((func, reads)) = &node.step_reads
+                && func.range() == func_range
                 && reads.contains(col)
             {
-                if node.parent.as_deref().is_some_and(|p| p.has_added(col)) {
-                    return false;
-                }
-                if func.range() == func_range {
-                    return true;
-                }
+                return true;
             }
             cur = node.parent.as_deref();
         }
@@ -4109,18 +4107,18 @@ impl<'a> PipelineState<'a> {
     }
 
     fn has_any_pending_read(&self, col: &str) -> bool {
+        if self.has_added(col) {
+            return false;
+        }
         let mut cur = Some(self);
         while let Some(node) = cur {
-            if node.node_adds(col) {
-                return false;
-            }
-            if node.pending_reads.contains_key(col) {
-                return true;
-            }
-            if let Some((_, reads)) = &node.step_reads
-                && reads.contains(col)
+            if node.pending_reads.contains_key(col)
+                || node
+                    .step_reads
+                    .as_ref()
+                    .is_some_and(|(_, reads)| reads.contains(col))
             {
-                return !node.parent.as_deref().is_some_and(|p| p.has_added(col));
+                return true;
             }
             cur = node.parent.as_deref();
         }
@@ -4128,11 +4126,11 @@ impl<'a> PipelineState<'a> {
     }
 
     fn for_each_pending_reader(&self, col: &str, mut f: impl FnMut(&'a StmtFunctionDef)) {
+        if self.has_added(col) {
+            return;
+        }
         let mut cur = Some(self);
         while let Some(node) = cur {
-            if node.node_adds(col) {
-                return;
-            }
             if let Some(readers) = node.pending_reads.get(col) {
                 for &reader in readers {
                     f(reader);
@@ -4141,9 +4139,6 @@ impl<'a> PipelineState<'a> {
             if let Some((func, reads)) = &node.step_reads
                 && reads.contains(col)
             {
-                if node.parent.as_deref().is_some_and(|p| p.has_added(col)) {
-                    return;
-                }
                 f(func);
             }
             cur = node.parent.as_deref();
@@ -4162,7 +4157,10 @@ impl<'a> PipelineState<'a> {
             chain.push(node);
             cur = node.parent.as_deref();
         }
-        let mut flat = Self::default();
+        let mut flat = Self {
+            id: self.id,
+            ..Self::default()
+        };
         let mut seen: FxHashSet<(&'a str, TextRange)> = FxHashSet::default();
         for node in chain.into_iter().rev() {
             for (&col, readers) in &node.pending_reads {
@@ -4200,14 +4198,17 @@ impl<'a> PipelineState<'a> {
         }
     }
 
-    fn fork_for_mutation(rc: &mut Rc<Self>) -> &mut Self {
+    fn fork_for_mutation(rc: &mut Rc<Self>, new_id: u64) -> &mut Self {
         if Rc::strong_count(rc) > 1 {
             if rc.depth >= MAX_SNAPSHOT_DEPTH {
-                *rc = Rc::new(rc.flatten());
+                let mut flat = rc.flatten();
+                flat.id = new_id;
+                *rc = Rc::new(flat);
             } else {
                 let parent = Rc::clone(rc);
                 let depth = parent.depth + 1;
                 *rc = Rc::new(Self {
+                    id: new_id,
                     parent: Some(parent),
                     depth,
                     ..Self::default()
@@ -4215,16 +4216,18 @@ impl<'a> PipelineState<'a> {
             }
         }
         let mutable = Rc::make_mut(rc);
+        mutable.id = new_id;
         mutable.last_step = None;
         mutable
     }
 
-    fn push_step_delta(rc: &mut Rc<Self>, summary: &StepSummary<'a>) {
+    fn push_step_delta(rc: &mut Rc<Self>, summary: &StepSummary<'a>, new_id: u64) {
         let step_added = (!summary.added_set.is_empty()).then(|| Rc::clone(&summary.added_set));
         let step_reads = (!summary.pure_reads_set.is_empty())
             .then(|| (summary.func, Rc::clone(&summary.pure_reads_set)));
         if rc.is_empty() {
             *rc = Rc::new(Self {
+                id: new_id,
                 last_step: Some(summary.func.range()),
                 step_added,
                 step_reads,
@@ -4239,6 +4242,7 @@ impl<'a> PipelineState<'a> {
         };
         let depth = parent.depth + 1;
         *rc = Rc::new(Self {
+            id: new_id,
             parent: Some(parent),
             depth,
             last_step: Some(summary.func.range()),
@@ -4346,6 +4350,11 @@ impl<'a> PipelineAnalysis<'a> {
         }
     }
 
+    fn alloc_state_id(&mut self) -> u64 {
+        self.next_state_id += 1;
+        self.next_state_id
+    }
+
     fn apply_known_step(
         &mut self,
         state: &mut Rc<PipelineState<'a>>,
@@ -4364,14 +4373,20 @@ impl<'a> PipelineAnalysis<'a> {
             }
             return;
         }
-        if !state.is_empty() {
-            for &(col, site) in &summary.added_join {
-                if state.has_added(col) {
-                    self.record_joins_existing(site);
+        if !state.is_empty() && !summary.added_join.is_empty() {
+            let already_checked = Rc::strong_count(state) > 1
+                && !self
+                    .checked_join_pairs
+                    .insert((state.id, summary.func.range()));
+            if !already_checked {
+                for &(col, site) in &summary.added_join {
+                    if state.has_added(col) {
+                        self.record_joins_existing(site);
+                    }
+                    state.for_each_pending_reader(col, |read_func| {
+                        self.record_reads_later(read_func);
+                    });
                 }
-                state.for_each_pending_reader(col, |read_func| {
-                    self.record_reads_later(read_func);
-                });
             }
         }
         if state.last_step == Some(summary.func.range())
@@ -4381,10 +4396,10 @@ impl<'a> PipelineAnalysis<'a> {
         }
         let use_shared_delta = state.is_empty()
             || Rc::strong_count(state) > 1
-            || (state.depth < MAX_SNAPSHOT_DEPTH
-                && summary.added_set.len() + summary.pure_reads_set.len() > 64);
+            || summary.added_set.len() + summary.pure_reads_set.len() > 64;
         if use_shared_delta {
-            PipelineState::push_step_delta(state, summary);
+            let new_id = self.alloc_state_id();
+            PipelineState::push_step_delta(state, summary, new_id);
             return;
         }
         let needs_read_update = summary.reads.iter().any(|&col| {
@@ -4407,7 +4422,8 @@ impl<'a> PipelineAnalysis<'a> {
                 !state.has_added(col) && !state.has_pending_read_for(col, summary.func.range())
             })
             .collect();
-        let mutable = PipelineState::fork_for_mutation(state);
+        let new_id = self.alloc_state_id();
+        let mutable = PipelineState::fork_for_mutation(state, new_id);
         for col in to_read {
             let entry = mutable.pending_reads.entry(col).or_default();
             if !entry.iter().any(|f| f.range() == summary.func.range()) {
@@ -4595,8 +4611,12 @@ impl<'a> PipelineAnalysis<'a> {
                             .get(root)
                             .is_none_or(|st| !st.has_added(col) || st.has_any_pending_read(col));
                         if needs_update {
-                            PipelineState::fork_for_mutation(states.entry(root).or_default())
-                                .mark_added(col);
+                            let new_id = self.alloc_state_id();
+                            PipelineState::fork_for_mutation(
+                                states.entry(root).or_default(),
+                                new_id,
+                            )
+                            .mark_added(col);
                         }
                     } else {
                         states.clear();
@@ -4707,7 +4727,8 @@ impl<'a> PipelineAnalysis<'a> {
                                 })
                             });
                             if needs_update {
-                                let mutable = PipelineState::fork_for_mutation(&mut state);
+                                let new_id = self.alloc_state_id();
+                                let mutable = PipelineState::fork_for_mutation(&mut state, new_id);
                                 for kw in &call.arguments.keywords {
                                     if let Some(col) = kw.arg.as_deref() {
                                         mutable.mark_added(col);
@@ -5724,7 +5745,7 @@ fn is_directly_non_callable_value(
         | Expr::Compare(_) => true,
         Expr::Subscript(sub) => is_direct_frame_subscript(checker, sub, frames),
         Expr::Named(n) => is_directly_non_callable_value(checker, scope, &n.value, frames),
-        Expr::Call(call) => is_non_callable_outer_call(checker, scope, call),
+        Expr::Call(call) => is_non_callable_outer_call(checker, scope, call, frames),
         _ => false,
     }
 }
@@ -5733,45 +5754,47 @@ fn is_non_callable_outer_call(
     checker: &Checker<'_>,
     scope: Option<ScopeId>,
     call: &ExprCall,
+    frames: KnownFrames<'_, '_>,
 ) -> bool {
     match call.func.as_ref() {
         Expr::Name(n) => {
             is_direct_pandas_constructor_or_col(checker, &call.func)
-                || (matches!(n.id.as_str(), "len" | "sum" | "abs" | "round")
-                    && is_unshadowed_builtin(checker, n, scope))
+                || (is_unshadowed_builtin(checker, n, scope)
+                    && match n.id.as_str() {
+                        "len" | "abs" | "round" => true,
+                        "sum" => {
+                            call.arguments.args.len() <= 1
+                                && call.arguments.find_keyword("start").is_none()
+                        }
+                        "min" | "max" => {
+                            !call.arguments.args.is_empty()
+                                && call.arguments.args.iter().all(is_scalar_literal_expr)
+                                && call.arguments.keywords.iter().all(|kw| {
+                                    kw.arg.as_deref() == Some("default")
+                                        && is_scalar_literal_expr(&kw.value)
+                                })
+                        }
+                        _ => false,
+                    })
         }
         Expr::Attribute(attr) => {
-            !is_non_pandas_numpy_module(checker, &attr.value)
-                && matches!(
-                    attr.attr.as_str(),
-                    "assign"
-                        | "to_frame"
-                        | "join"
-                        | "copy"
-                        | "head"
-                        | "tail"
-                        | "fillna"
-                        | "dropna"
-                        | "astype"
-                        | "sort_values"
-                        | "sort_index"
-                        | "reset_index"
-                        | "set_index"
-                        | "DataFrame"
-                        | "Series"
-                        | "col"
-                        | "sum"
-                        | "mean"
-                        | "std"
-                        | "var"
-                        | "median"
-                        | "abs"
-                        | "round"
-                        | "clip"
-                        | "isna"
-                        | "notna"
-                        | "isin"
-                )
+            if is_non_pandas_numpy_module(checker, &attr.value) {
+                return false;
+            }
+            match attr.attr.as_str() {
+                "min" | "max" | "sum" => {
+                    (is_module_name(checker, &attr.value)
+                        && checker.resolves_unambiguously_to_module(&attr.value, "numpy"))
+                        || receiver_is_provably_dataframe(checker, &attr.value, frames)
+                        || pandas_chain_root(checker, &attr.value, frames)
+                            .is_some_and(|r| frames.contains(r))
+                }
+                "assign" | "to_frame" | "join" | "copy" | "head" | "tail" | "fillna" | "dropna"
+                | "astype" | "sort_values" | "sort_index" | "reset_index" | "set_index"
+                | "DataFrame" | "Series" | "col" | "mean" | "std" | "var" | "median" | "abs"
+                | "round" | "clip" | "isna" | "notna" | "isin" => true,
+                _ => false,
+            }
         }
         _ => false,
     }
