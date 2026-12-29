@@ -589,7 +589,7 @@ fn check_keyword(
             "max_features",
         ) if value == Some("auto") => {
             checker.report(
-                &RULE,
+                RULE.since("1.1"),
                 kw.range(),
                 "Use \"sqrt\", \"log2\", a count, a fraction or None for max_features.",
             );

@@ -358,6 +358,9 @@ fn resolve_fail_on(
 ) -> Result<(Option<Severity>, Option<&'static str>)> {
     let raw = args.fail_on.as_deref();
     if let Some(id) = raw.filter(|id| id.starts_with("policy/")) {
+        if !args.target.is_empty() {
+            bail!("--target is incompatible with --fail-on policy/<id>");
+        }
         let rule = config
             .policy_rule(id)
             .ok_or_else(|| anyhow!("unknown policy `{id}` in --fail-on"))?;

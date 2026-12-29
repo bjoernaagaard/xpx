@@ -311,26 +311,13 @@ fn rejects_bad_targets_and_conflicting_modes() {
         &["--format", "sarif"],
         &["--since", "HEAD"],
         &["--baseline", "unused.json"],
+        &["--fail-on", "policy/internal"],
     ] {
         let mut args = vec!["analysis.py", "--target", "sklearn=1.6"];
         args.extend_from_slice(flags);
         let output = check(&args, "");
         assert_eq!(output.status.code(), Some(2), "{flags:?}");
         assert!(String::from_utf8_lossy(&output.stderr).contains("--target"));
-    }
-}
-
-#[test]
-fn targets_do_not_activate_later_variants_of_the_same_rule() {
-    let source =
-        "import numpy as np\nnp.trapz(x)\nnp.in1d(x,y)\nnp.maximum(a,b,out)\nnp.typename(t)\n";
-    for (target, expected) in [
-        ("numpy=2.0", &[2, 3][..]),
-        ("numpy=2.4", &[2, 3, 4][..]),
-        ("numpy=2.5", &[2, 3, 4, 5][..]),
-    ] {
-        let result = report(&["-", "--target", target], source);
-        assert_eq!(lines(&result["targets"][0]["breaking"]), expected);
     }
 }
 
@@ -428,6 +415,8 @@ np.log(sp.special.expit(x))
 1 - sp.special.betainc(a, b, x)
 sp.optimize.differential_evolution(f, bounds, seed=2)
 MeanRisk(management_fees=0.1)
+import pandas as pd
+df.filter(items=['a', 'b'])
 ";
     let result = report(
         &[
@@ -438,6 +427,8 @@ MeanRisk(management_fees=0.1)
             "scipy=1.18",
             "--target",
             "skfolio=1.14.4",
+            "--target",
+            "pandas=3.1",
         ],
         source,
     );
@@ -446,34 +437,46 @@ MeanRisk(management_fees=0.1)
         assert_eq!(group["breaking"], json!([]));
     }
     assert_eq!(lines(&groups[0]["cleanup"]), [4]);
-    assert_eq!(lines(&groups[1]["cleanup"]), [5, 6, 7, 8, 9, 10, 11]);
-    assert_eq!(lines(&groups[2]["cleanup"]), [12]);
+    assert_eq!(lines(&groups[1]["cleanup"]), [14]);
+    assert_eq!(lines(&groups[2]["cleanup"]), [5, 6, 7, 8, 9, 10, 11]);
+    assert_eq!(lines(&groups[3]["cleanup"]), [12]);
 }
+
+const NUMPY_VARIANTS: &str = "import numpy as np
+np.char.array(xs)
+np.random.random_integers(10)
+np.datetime64('2016-01-01T10:00+01:00')
+np.array2string(a, style=str)
+np.float_
+np.dtype('a')
+np.trapz(x)
+np.in1d(x,y)
+np.maximum(a,b,out)
+np.typename(t)";
+
+const PANDAS_VARIANTS: &str = "import pandas as pd
+df['x'].str.replace(r'\\d+', '')
+df['x'].sum(level='k')
+pd.to_timedelta(x, unit='H')
+df['x'][0] = 1
+df.dtypes[0]
+pd.Timestamp.utcnow()
+df.groupby('k').apply(lambda g: g['k'].iloc[0])";
 
 #[test]
 fn release_specific_variants_start_at_their_own_boundaries() {
     let cases: &[(&str, &str, &[&str])] = &[
         (
             "numpy=2.5",
-            "import numpy as np
-np.char.array(xs)
-np.random.random_integers(10)
-np.datetime64('2016-01-01T10:00+01:00')
-np.array2string(a, style=str)
-np.float_
-np.dtype('a')",
-            &["2.5", "1.11", "1.11", "1.14", "2.0", "2.0"],
+            NUMPY_VARIANTS,
+            &[
+                "2.5", "1.11", "1.11", "1.14", "2.0", "2.0", "2.0", "2.0", "2.4", "2.5",
+            ],
         ),
         (
             "pandas=3",
-            "import pandas as pd
-df['x'].str.replace(r'\\d+', '')
-df['x'].sum(level='k')
-pd.to_timedelta(x, unit='H')
-df['x'][0] = 1
-df.dtypes[0]
-pd.Timestamp.utcnow()",
-            &["2.0", "2.0", "2.2", "2.2", "2.1", "3.0"],
+            PANDAS_VARIANTS,
+            &["2.0", "1.3", "2.2", "2.2", "2.1", "3.0", "2.2"],
         ),
         (
             "scipy=1.18",
@@ -499,8 +502,16 @@ Ridge(normalize=True)
 LogisticRegression(multi_class='ovr')
 from sklearn.cluster import HDBSCAN
 HDBSCAN()
-from sklearn.metrics.cluster import entropy",
-            &["1.0", "0.23", "1.0", "1.5", "1.8", "1.8"],
+from sklearn.metrics.cluster import entropy
+from sklearn.compose import ColumnTransformer
+ColumnTransformer([], force_int_remainder_cols=False)
+from sklearn.tree import DecisionTreeRegressor
+from sklearn.ensemble import GradientBoostingClassifier
+DecisionTreeRegressor(max_features='auto')
+GradientBoostingClassifier(max_features='auto')",
+            &[
+                "1.0", "0.23", "1.0", "1.5", "1.8", "1.8", "1.7", "1.1", "1.1",
+            ],
         ),
         (
             "numpy=1.25",
@@ -515,8 +526,8 @@ np.bincount(x, minlength=None)
 np.fromstring(data, dtype=np.float64)
 np.dtype('a')",
             &[
-                "1.21", "1.24", "1.24", "1.25", "1.21", "1.24", "1.24", "1.25", "1.22", "1.22",
-                "1.22",
+                "1.21", "1.24", "1.24", "1.25", "1.21", "1.24", "1.24", "1.25", "1.19", "1.19",
+                "1.14",
             ],
         ),
         (
@@ -543,47 +554,72 @@ sp.special.sph_harm(m,n,x,y)",
     ];
     for &(target, source, expected) in cases {
         let result = report(&["-", "--target", target], source);
-        let findings = result["targets"][0]["breaking"]
-            .as_array()
-            .expect("breaking");
-        let starts: Vec<_> = findings
-            .iter()
-            .map(|d| d["since"].as_str().expect("since"))
-            .collect();
-        assert_eq!(starts, expected, "{target}");
+        assert_eq!(
+            starts(&result["targets"][0]["breaking"]),
+            expected,
+            "{target}"
+        );
     }
-    let old = report(&["-", "--target", "numpy=2.4"], cases[0].1);
-    assert_eq!(lines(&old["targets"][0]["breaking"]), [3, 4, 5, 6, 7]);
-    let old = report(&["-", "--target", "pandas=2.0"], cases[1].1);
+    for (target, expected) in [
+        ("numpy=2.0", &[3, 4, 5, 6, 7, 8, 9][..]),
+        ("numpy=2.4", &[3, 4, 5, 6, 7, 8, 9, 10][..]),
+    ] {
+        let old = report(&["-", "--target", target], NUMPY_VARIANTS);
+        assert_eq!(lines(&old["targets"][0]["breaking"]), expected);
+    }
+    let old = report(&["-", "--target", "pandas=2.0"], PANDAS_VARIANTS);
     assert_eq!(lines(&old["targets"][0]["breaking"]), [2, 3]);
+}
+
+fn starts(bucket: &Value) -> Vec<&str> {
+    bucket
+        .as_array()
+        .expect("breaking")
+        .iter()
+        .map(|d| d["since"].as_str().expect("since"))
+        .collect()
 }
 
 #[test]
 fn scipy_known_removals_and_unknown_dates_are_disjoint() {
+    // Each release adds a contiguous group of lines. The final name is undated.
     let source = "import scipy as sp
+sp.misc.comb(n, k)
+from scipy.misc import comb
+sp.comb(n,k)
+from scipy.stats.stats import pearsonr
 sp.linalg.pinv2(x)
 sp.stats.binom_test(x)
+sp.misc.derivative(f, x)
+sp.derivative(f,x)
+sp.signal.impulse2(system)
+sp.linalg.tril(x)
 sp.special.btdtr(x, y, z)
 sp.special.btdtri(x, y, z)
 sp.signal.cmplx_sort(x)
 sp.stats.rvs_ratio_uniforms(f)
-sp.misc.derivative(f, x)
-sp.misc.comb(n, k)
-from scipy.misc import comb
-from scipy.stats.stats import pearsonr
+sp.integrate.romberg(f,a,b)
+sp.linalg.kron(x,y)
+sp.special.lpmn(m,n,x)
 sp.linalg.slogdet(x)
 ";
-    for (target, expected) in [
-        ("scipy=1.8", &[9, 10, 11][..]),
-        ("scipy=1.9", &[2, 9, 10, 11][..]),
-        ("scipy=1.10", &[2, 8, 9, 10, 11][..]),
-        ("scipy=1.12", &[2, 3, 8, 9, 10, 11][..]),
-        ("scipy=1.18", &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11][..]),
-        ("scipy=1.18.1", &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11][..]),
+    for (target, last) in [
+        ("scipy=1.3", 4),
+        ("scipy=1.8", 5),
+        ("scipy=1.9", 6),
+        ("scipy=1.10", 9),
+        ("scipy=1.11", 11),
+        ("scipy=1.12", 16),
+        ("scipy=1.15", 18),
+        ("scipy=1.18", 18),
     ] {
         let result = report(&["-", "--target", target], source);
         let group = &result["targets"][0];
-        assert_eq!(lines(&group["breaking"]), expected, "{target}");
+        assert_eq!(
+            lines(&group["breaking"]),
+            (2..=last).collect::<Vec<_>>(),
+            "{target}"
+        );
         assert_eq!(group["unversioned_findings"], 1, "{target}");
     }
 }
@@ -710,29 +746,37 @@ fn newly_safe_edits_do_not_repeat_active_finding_labels() {
 }
 
 #[test]
-fn group_key_and_column_transformer_break_while_filter_items_is_cleanup() {
-    let source = "import pandas as pd
-df.groupby('k').apply(lambda g: g['k'].iloc[0])
-df.filter(items=['a', 'b'])
-from sklearn.compose import ColumnTransformer
-ColumnTransformer([], force_int_remainder_cols=False)
+fn numpy_names_and_modules_keep_unknown_dates_out_of_active_findings() {
+    let source = "import numpy as np
+np.histogram(a, normed=True)
+np.asscalar(a)
+np.rank(a)
+np.alen(a)
+from numpy import float, int
+np.complex
+np.loads(data)
+np.MachAr
+import numpy.dual
+np.dual
+np.os
+np.fastCopyAndTranspose(a)
+from numpy.testing import Tester, run_module_suite
+np.testing.Tester
+np.lib.math
+import numpy.lib.math
+np.ERR_UNKNOWN
+np.Uint64
+np.ERR_WARN
+np.MAXDIMS
 ";
-    let result = report(
-        &[
-            "-",
-            "--target",
-            "pandas=3.1",
-            "--target",
-            "sklearn=1.9",
-            "--select",
-            "pandas/groupby-apply-reads-key,pandas/filter-items,sklearn/column-transformer-removed",
-        ],
-        source,
+    let result = report(&["-", "--target", "numpy=2.0"], source);
+    let group = &result["targets"][0];
+    assert_eq!(group["unversioned_findings"], 2);
+    assert_eq!(
+        starts(&group["breaking"]),
+        [
+            "1.15", "1.16", "1.18", "1.19", "1.20", "1.20", "1.20", "1.22", "1.22", "1.23", "1.23",
+            "1.24", "1.24", "1.25", "1.25", "1.25", "1.25", "1.25", "2.0", "2.0"
+        ]
     );
-    let groups = &result["targets"];
-    assert_eq!(lines(&groups[0]["breaking"]), [2]);
-    assert_eq!(groups[0]["breaking"][0]["since"], "2.2");
-    assert_eq!(lines(&groups[0]["cleanup"]), [3]);
-    assert_eq!(lines(&groups[1]["breaking"]), [5]);
-    assert_eq!(groups[1]["breaking"][0]["since"], "1.9");
 }

@@ -37,30 +37,29 @@ fn removed_since(path: &[&str], name: &str, change: Change) -> Option<&'static s
         ) => "1.0",
         (["stats"], "itemfreq") => "1.1",
         (["ndimage"], "imread") => "1.2",
-        (["misc"], _) if old_misc_alias(name) => "1.3",
+        ([] | ["misc"], _) if old_misc_alias(name) => "1.3",
         (["spatial", "distance"], "wminkowski") => "1.8",
         (["linalg"], "pinv2") | (["stats"], "median_absolute_deviation") => "1.9",
-        (["stats"], "NumericalInverseHermite")
-        | (["misc"], "derivative" | "face" | "ascent" | "electrocardiogram")
+        (["stats"], "NumericalInverseHermite" | "binom_test")
+        | ([] | ["misc"], "derivative" | "face" | "ascent" | "electrocardiogram")
         | (["interpolate"], "interp2d") => "1.10",
-        (["stats"], "gilbrat") => "1.11",
-        ([], _) if matches!(change, Change::Reexported(_)) => "1.12",
-        (["stats"], "binom_test") | (["integrate"], "simps" | "trapz" | "cumtrapz") => "1.12",
-        (["linalg"], "tri" | "triu" | "tril")
+        (["stats"], "gilbrat")
+        | (["linalg"], "tri" | "triu" | "tril")
         | (["signal"], "impulse2" | "lsim2" | "step2" | "bspline" | "quadratic" | "cubic") => {
-            "1.13"
+            "1.11"
         }
-        (["signal"], _) if matches!(change, Change::Moved { .. }) => "1.13",
-        (["integrate"], "quadrature" | "romberg")
+        ([], _) if matches!(change, Change::Reexported(_)) => "1.12",
+        (["integrate"], "simps" | "trapz" | "cumtrapz" | "quadrature" | "romberg")
         | (
             ["signal"],
             "cmplx_sort" | "cwt" | "daub" | "morlet" | "morlet2" | "qmf" | "ricker" | "cascade",
         )
-        | (["special"], "btdtr" | "btdtri" | "sph_harm")
-        | (["stats"], "rvs_ratio_uniforms") => "1.15",
+        | (["special"], "btdtr" | "btdtri")
+        | (["stats"], "rvs_ratio_uniforms") => "1.12",
+        (["signal"], _) if matches!(change, Change::Moved { .. }) => "1.13",
         (["linalg"], "kron")
-        | (["special"], "clpmn" | "lpn" | "lpmn")
-        | (["stats"], "find_repeats") => "1.17",
+        | (["special"], "clpmn" | "lpn" | "lpmn" | "sph_harm")
+        | (["stats"], "find_repeats") => "1.15",
         _ => return None,
     })
 }

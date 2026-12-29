@@ -327,7 +327,7 @@ The first two groups include findings that already apply at the declared floor. 
 
 JSON returns a `targets` array with `library`, `target_version`, `has_versioned_rules`, `unversioned_findings`, `breaking`, `cleanup`, and `unlocked_fixes` per group, plus a separate `errors` array. Findings include `active_at_declared_floor` (`null` when unknown), the interval, and, when applicable, `replacement_package` and `replacement_minimum`. The replacement can come from another distribution. For example, migrating a MAPIE import to `numpy.typing.NDArray` requires NumPy 1.21.
 
-The usual rule selectors, suppressions, severity filters, and exit policy apply. Severity overrides affect filtering and exit status while each finding keeps its original upgrade category. A newly safe fix alone adds nothing to the issue count or exit status. Use pretty, concise, or JSON output. Fix, diff, statistics, and regression modes cannot be combined with `--target`.
+The usual rule selectors, suppressions, severity filters, and exit policy apply. Severity overrides affect filtering and exit status while each finding keeps its original upgrade category. A newly safe fix alone adds nothing to the issue count or exit status. Use pretty, concise, or JSON output. Fix, diff, statistics, regression modes, and `--fail-on policy/<id>` cannot be combined with `--target`.
 
 ### File selection, severity, and references
 
