@@ -2423,6 +2423,14 @@ def test_price_discount() -> None:
     // intermediate result variable, and docstring.
     for src in [
         "\
+from unittest.mock import Mock
+
+class TestPosOnly:
+    def test_ok(self, /) -> None:
+        price = Mock(return_value=80)
+        assert price(100) == 80
+",
+        "\
 from unittest.mock import MagicMock
 
 def test_magic() -> None:

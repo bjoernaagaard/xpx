@@ -155,27 +155,79 @@ impl<'a> AliasUnionFind<'a> {
     }
 }
 
+fn expr_contains_unknown_call<'a>(
+    checker: &Checker<'a>,
+    func_scope: Option<ScopeId>,
+    expr: &'a Expr,
+) -> bool {
+    struct UnknownCallFinder<'a, 'b> {
+        checker: &'b Checker<'a>,
+        func_scope: Option<ScopeId>,
+        found: bool,
+    }
+    impl<'a> Visitor<'a> for UnknownCallFinder<'a, '_> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found || matches!(expr, Expr::Lambda(_)) {
+                return;
+            }
+            if let Expr::Call(call) = expr
+                && !is_readonly_call_shallow(self.checker, self.func_scope, None, call)
+            {
+                self.found = true;
+                return;
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+    let mut finder = UnknownCallFinder {
+        checker,
+        func_scope,
+        found: false,
+    };
+    finder.visit_expr(expr);
+    finder.found
+}
+
+fn collect_alias_target_names<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+    match expr {
+        Expr::Subscript(_) | Expr::Attribute(_) => {
+            if let Some(root) = target_root_name(expr) {
+                out.push(root);
+            }
+        }
+        Expr::Tuple(t) => {
+            for elt in &t.elts {
+                collect_alias_target_names(elt, out);
+            }
+        }
+        Expr::List(l) => {
+            for elt in &l.elts {
+                collect_alias_target_names(elt, out);
+            }
+        }
+        Expr::Starred(s) => collect_alias_target_names(&s.value, out),
+        _ => collect_target_names(expr, &mut |name| out.push(name)),
+    }
+}
+
 struct AliasCollector<'a, 'b> {
     checker: &'b Checker<'a>,
     func_scope: Option<ScopeId>,
     uf: AliasUnionFind<'a>,
     literal_tables: FxHashMap<&'a str, bool>,
-    unknown_call_bound: FxHashSet<&'a str>,
+    unknown_call_names: FxHashSet<&'a str>,
 }
 
 impl<'a> AliasCollector<'a, '_> {
-    fn record_unknown_call_targets(&mut self, target: &'a Expr, value: &'a Expr) {
-        if let Expr::Call(call) = value
-            && !is_readonly_call_shallow(self.checker, self.func_scope, None, call)
-        {
-            collect_target_names(target, &mut |name| {
-                self.unknown_call_bound.insert(name);
-            });
+    fn link_targets_to_value(&mut self, targets: &[&'a str], value: &'a Expr) {
+        if targets.is_empty() {
+            return;
         }
-    }
-
-    fn link_star(&mut self, target: &'a Expr, value: &'a Expr) {
-        self.record_unknown_call_targets(target, value);
+        if expr_contains_unknown_call(self.checker, self.func_scope, value) {
+            for &name in targets {
+                self.unknown_call_names.insert(name);
+            }
+        }
         let mut sources = Vec::new();
         collect_alias_source_names(
             self.checker,
@@ -184,15 +236,15 @@ impl<'a> AliasCollector<'a, '_> {
             &mut self.literal_tables,
             &mut sources,
         );
-        if sources.is_empty() {
-            return;
+        if !sources.is_empty() {
+            self.uf.union_star(targets, &sources);
         }
+    }
+
+    fn link_star(&mut self, target: &'a Expr, value: &'a Expr) {
         let mut targets = Vec::new();
-        collect_target_names(target, &mut |name| targets.push(name));
-        if targets.is_empty() {
-            return;
-        }
-        self.uf.union_star(&targets, &sources);
+        collect_alias_target_names(target, &mut targets);
+        self.link_targets_to_value(&targets, value);
     }
 
     fn link_target(&mut self, target: &'a Expr, value: &'a Expr) {
@@ -229,8 +281,16 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
         }
         match stmt {
             Stmt::Assign(assign) => {
-                for target in &assign.targets {
-                    self.link_target(target, &assign.value);
+                if let [only] = assign.targets.as_slice() {
+                    self.link_target(only, &assign.value);
+                } else {
+                    // Collect shared RHS sources once for chained assignments (`a = b = ... = rhs`)
+                    // so N targets sharing an N-name RHS stay O(N).
+                    let mut targets = Vec::new();
+                    for target in &assign.targets {
+                        collect_alias_target_names(target, &mut targets);
+                    }
+                    self.link_targets_to_value(&targets, &assign.value);
                 }
             }
             Stmt::AnnAssign(ann) => {
@@ -249,23 +309,11 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
                 }
             }
             Stmt::Match(match_stmt) => {
-                let mut sources = Vec::new();
-                collect_alias_source_names(
-                    self.checker,
-                    self.func_scope,
-                    &match_stmt.subject,
-                    &mut self.literal_tables,
-                    &mut sources,
-                );
-                if !sources.is_empty() {
-                    let mut targets = Vec::new();
-                    for case in &match_stmt.cases {
-                        collect_pattern_names(&case.pattern, &mut |name| targets.push(name));
-                    }
-                    if !targets.is_empty() {
-                        self.uf.union_star(&targets, &sources);
-                    }
+                let mut targets = Vec::new();
+                for case in &match_stmt.cases {
+                    collect_pattern_names(&case.pattern, &mut |name| targets.push(name));
                 }
+                self.link_targets_to_value(&targets, &match_stmt.subject);
             }
             _ => {}
         }
@@ -292,12 +340,18 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
                     && let Some(root) = target_root_name(&attr.value)
                 {
                     let mut sources = Vec::new();
+                    let mut has_unknown = false;
                     for arg in call
                         .arguments
                         .args
                         .iter()
                         .chain(call.arguments.keywords.iter().map(|kw| &kw.value))
                     {
+                        if !has_unknown
+                            && expr_contains_unknown_call(self.checker, self.func_scope, arg)
+                        {
+                            has_unknown = true;
+                        }
                         collect_alias_source_names(
                             self.checker,
                             self.func_scope,
@@ -306,9 +360,19 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
                             &mut sources,
                         );
                     }
+                    if has_unknown {
+                        self.unknown_call_names.insert(root);
+                    }
                     if !sources.is_empty() {
                         self.uf.union_star(&[root], &sources);
                     }
+                } else if let Expr::Name(n) = call.func.as_ref()
+                    && n.id.as_str() == "setattr"
+                    && is_unshadowed_builtin(self.checker, n, self.func_scope)
+                    && call.arguments.args.len() >= 3
+                    && let Some(root) = target_root_name(&call.arguments.args[0])
+                {
+                    self.link_targets_to_value(&[root], &call.arguments.args[2]);
                 }
             }
             _ => {}
@@ -323,7 +387,7 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
 struct AliasGraph<'a> {
     component_of: FxHashMap<&'a str, usize>,
     literal_tables: RefCell<FxHashMap<&'a str, bool>>,
-    unknown_call_bound: FxHashSet<&'a str>,
+    unknown_call_components: FxHashSet<usize>,
 }
 
 impl<'a> AliasGraph<'a> {
@@ -333,13 +397,19 @@ impl<'a> AliasGraph<'a> {
             func_scope,
             uf: AliasUnionFind::default(),
             literal_tables: FxHashMap::default(),
-            unknown_call_bound: FxHashSet::default(),
+            unknown_call_names: FxHashSet::default(),
         };
         collector.visit_body(body);
+        let component_of = collector.uf.into_components();
+        let unknown_call_components = collector
+            .unknown_call_names
+            .into_iter()
+            .filter_map(|name| component_of.get(name).copied())
+            .collect();
         Self {
-            component_of: collector.uf.into_components(),
+            component_of,
             literal_tables: RefCell::new(collector.literal_tables),
-            unknown_call_bound: collector.unknown_call_bound,
+            unknown_call_components,
         }
     }
 
@@ -1079,6 +1149,100 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         }
     }
 
+    fn scan_mutating_mask_call_chain(&mut self, call: &'a ExprCall) {
+        let mut links: Vec<(&'a Expr, &'a ExprCall)> = Vec::new();
+        let mut cursor_expr: Option<&'a Expr> = None;
+        let mut cur_call = call;
+        while let Expr::Attribute(attr) = cur_call.func.as_ref() {
+            if let Some(expr) = cursor_expr {
+                links.push((expr, cur_call));
+            }
+            match attr.value.as_ref() {
+                Expr::Call(inner)
+                    if is_mask_call(self.checker, inner)
+                        && matches!(inner.func.as_ref(), Expr::Attribute(_)) =>
+                {
+                    cursor_expr = Some(attr.value.as_ref());
+                    cur_call = inner;
+                }
+                base => {
+                    links.reverse();
+                    let check_state = Some((&*self.state, self.aliases, None));
+                    let mut prefix_len = 0usize;
+                    if !expr_may_mutate_with_state(self.checker, self.func_scope, check_state, base)
+                    {
+                        while prefix_len < links.len() {
+                            let (_, link) = links[prefix_len];
+                            let args_mut = link
+                                .arguments
+                                .args
+                                .iter()
+                                .chain(link.arguments.keywords.iter().map(|kw| &kw.value))
+                                .any(|a| {
+                                    expr_may_mutate_with_state(
+                                        self.checker,
+                                        self.func_scope,
+                                        check_state,
+                                        a,
+                                    )
+                                });
+                            if args_mut
+                                || call_takes_active_root(
+                                    self.checker,
+                                    link,
+                                    self.state,
+                                    self.aliases,
+                                    None,
+                                )
+                            {
+                                break;
+                            }
+                            prefix_len += 1;
+                        }
+                    }
+                    if prefix_len > 0 {
+                        self.scan_expr(links[prefix_len - 1].0);
+                    } else {
+                        self.scan_expr(base);
+                    }
+                    for &(_, link) in &links[prefix_len..] {
+                        self.scan_call_args(&link.arguments);
+                        if !is_readonly_call_shallow(
+                            self.checker,
+                            self.func_scope,
+                            Some(&self.state.mask_indexed_frames),
+                            link,
+                        ) || call_takes_active_root(
+                            self.checker,
+                            link,
+                            self.state,
+                            self.aliases,
+                            None,
+                        ) {
+                            self.reset_all();
+                        }
+                    }
+                    self.scan_call_args(&call.arguments);
+                    if !is_readonly_call_shallow(
+                        self.checker,
+                        self.func_scope,
+                        Some(&self.state.mask_indexed_frames),
+                        call,
+                    ) || call_takes_active_root(
+                        self.checker,
+                        call,
+                        self.state,
+                        self.aliases,
+                        None,
+                    ) {
+                        self.reset_all();
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
     fn scan_call(&mut self, expr: &'a Expr, call: &'a ExprCall) {
         if is_mask_call(self.checker, call) {
             let exclude = live_mask_idx(self.state, expr);
@@ -1104,6 +1268,18 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 && !call_takes_active_root(self.checker, call, self.state, self.aliases, exclude)
             {
                 self.record_mask(expr, MaskUse::Escaping);
+                return;
+            }
+            if receiver_mutates
+                && let Expr::Attribute(attr) = call.func.as_ref()
+                && matches!(
+                    attr.value.as_ref(),
+                    Expr::Call(inner)
+                        if is_mask_call(self.checker, inner)
+                            && matches!(inner.func.as_ref(), Expr::Attribute(_))
+                )
+            {
+                self.scan_mutating_mask_call_chain(call);
                 return;
             }
         }
@@ -1682,6 +1858,22 @@ fn shares_live_subscript_frame(state: &BlockState<'_>, frame_root: &str, arg_nam
     })
 }
 
+fn has_live_distinct_alias(
+    state: &BlockState<'_>,
+    comp: usize,
+    recv_name: &str,
+    exclude: Option<usize>,
+) -> bool {
+    state.by_component.get(&comp).is_some_and(|indices| {
+        indices.iter().any(|&idx| {
+            Some(idx) != exclude
+                && state.active[idx]
+                    .as_ref()
+                    .is_some_and(|m| !m.roots.contains(recv_name))
+        })
+    })
+}
+
 /// Returns `true` when a non-module method call receives any argument containing a live mask
 /// operand or a local alias of one (blocking `h.between(x, 0, 1)`, `h.between(alias, 0, 1)`,
 /// `h.between([x], 0, 1)`, `h["k"].quantile([x])`, and `df["h"].quantile(x)`), while still
@@ -1705,12 +1897,14 @@ fn call_takes_active_root(
     {
         return false;
     }
-    // Wrapper objects returned by unknown calls (e.g. `box = Box(x); box.copy()`) may mutate the
-    // aliased operand through any method, even with empty or literal arguments.
-    if !aliases.unknown_call_bound.is_empty()
+    // Wrapper objects returned by unknown calls (e.g. `box = Box(x); b = box; b.copy()`) may
+    // mutate an aliased mask operand through any method, even with empty or literal arguments.
+    // Exempt the mask's own operand so `df = pd.read_csv(path); df[df["a"] > 1].sum()` still fires.
+    if !aliases.unknown_call_components.is_empty()
         && let Some(recv_name) = target_root_name(&attr.value)
-        && aliases.unknown_call_bound.contains(recv_name)
-        && has_live_root_or_alias(state, aliases, recv_name, exclude)
+        && let Some(comp) = aliases.component(recv_name)
+        && aliases.unknown_call_components.contains(&comp)
+        && has_live_distinct_alias(state, comp, recv_name, exclude)
     {
         return true;
     }

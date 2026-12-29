@@ -8305,6 +8305,7 @@ def step_reset_index_col(df: pd.DataFrame) -> pd.DataFrame:
 
 def step_scalar_cmp_and_dyn_join(df: pd.DataFrame, col_name: str) -> pd.DataFrame:
     _ = df[1 == 1][\"cost\"]
+    _ = df[len(df) > 0][\"cost\"]
     df = df.join(pd.DataFrame({col_name: [1]}, index=df.index))
     return df.assign(k=df[\"cost\"])
 
@@ -8361,16 +8362,50 @@ def p(df: pd.DataFrame) -> pd.DataFrame:
 import pandas as pd
 
 def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
-    return frame.assign(cost=1)
+    out = frame.assign(cost=1)
+    return out
 
 def join_overwrite(frame: pd.DataFrame) -> pd.DataFrame:
-    part = pd.DataFrame({\"cost\": [1], \"cost\": [2]}, index=frame.index).assign(cost=3)
+    s = pd.Series(frame[\"unit_cost\"], name=\"cost\")
+    _ = s.fillna(0)
+    part = pd.DataFrame({\"cost\": [1], \"cost\": [2]}, index=frame.index).assign(cost=(frame[\"unit_cost\"] * frame[\"qty\"]).round(2))
     return frame.join(part)
 
 def p(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(add_cost).pipe(join_overwrite)
 ";
     assert_eq!(check("step-joins-existing-column", dedup_assign).len(), 1);
+
+    // Arithmetic receivers, chained `pd.col`, local arithmetic variables, returned temporaries,
+    // and LHS subscript conditions still report `step-reads-later-column`.
+    let recall_shapes = "\
+import pandas as pd
+
+def read_arith(frame: pd.DataFrame) -> pd.DataFrame:
+    margin = frame[\"price\"] - frame[\"cost\"]
+    out = frame.assign(margin=margin.round(2), abs_m=(frame[\"price\"] - frame[\"cost\"]).abs())
+    return out
+
+def read_col_chain(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(m=pd.col(\"cost\").abs().round(2), d=(pd.col(\"price\") - pd.col(\"cost\")).abs())
+
+def read_lhs_loc(frame: pd.DataFrame) -> pd.DataFrame:
+    frame.loc[frame[\"cost\"] > 10, \"expensive\"] = True
+    return frame
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.join(pd.DataFrame({\"cost\": [1]}, index=frame.index))
+
+def p1(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(read_arith).pipe(add_cost)
+
+def p2(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(read_col_chain).pipe(add_cost)
+
+def p3(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(read_lhs_loc).pipe(add_cost)
+";
+    assert_eq!(check("step-reads-later-column", recall_shapes).len(), 3);
 }
 
 #[test]

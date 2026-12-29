@@ -58,7 +58,11 @@ fn is_undecorated_fixture_free_test(checker: &Checker<'_>, func: &StmtFunctionDe
                 return true;
             }
             if func.parameters.len() == 1
-                && let [first] = func.parameters.args.as_slice()
+                && let Some(first) = func
+                    .parameters
+                    .posonlyargs
+                    .first()
+                    .or_else(|| func.parameters.args.first())
                 && first.default.is_none()
                 && first.parameter.name.as_str() == "self"
             {

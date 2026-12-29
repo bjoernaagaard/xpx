@@ -466,6 +466,17 @@ def f(x):
         assert!(check(clean).is_empty(), "expected clean for:\n{clean}");
     }
 
+    // Positive: DataFrame/array loaded from calls (`pd.read_csv`, `np.arange`) are not blocked
+    // by the wrapper-receiver guard when the mask's own operand is used.
+    for loaded in [
+        "import pandas as pd\ndef f(path):\n    df = pd.read_csv(path)\n    lo = df.loc[df[\"a\"] > 1, \"b\"].mean()\n    hi = df.loc[df[\"a\"] > 1, \"c\"].mean()\n    return lo, hi\n",
+        "import numpy as np\ndef f(n):\n    x = np.arange(n)\n    return x[x > 0].sum() + x[x > 0].mean()\n",
+    ] {
+        let diags = check(loaded);
+        assert_eq!(diags.len(), 1, "{loaded}");
+        assert!(diags[0].fix.is_some(), "{loaded}");
+    }
+
     // Reserve enclosing module bindings so hoisting does not shadow `@mask` in `.query(...)`.
     let global_mask = "\
 mask = 3
@@ -682,19 +693,20 @@ def f(x):
         "from collections.abc import Collection\ndef f(df, cols: Collection[str]):\n    return df.isin(cols).sum(), df.isin(cols).sum()\n",
         "def f(s):\n    data = {\"ids\": [1]}\n    data[\"ids\"] = iter([1])\n    return s.isin(data[\"ids\"]).sum(), s.isin(data[\"ids\"]).sum()\n",
         "def f(s, g):\n    return s.isin(dict(ids=g)[\"ids\"]).sum(), s.isin(dict(ids=g)[\"ids\"]).sum()\n",
+        "import pandas as pd\ndef f(s, cfg: pd.DataFrame):\n    return s.isin(cfg.loc[len(cfg) > 0, \"ids\"]).sum(), s.isin(cfg.loc[len(cfg) > 0, \"ids\"]).sum()\n",
+        "def f(s, cfg):\n    return s.isin(cfg.columns).sum(), s.isin(cfg.columns).sum()\n",
     ] {
         let diags = check(no_hoist);
         assert_eq!(diags.len(), 1, "{no_hoist}");
         assert!(diags[0].fix.is_none(), "expected no fix for:\n{no_hoist}");
     }
-
-    // Helper `.isin([x]).sum()`, multi-target/post-reset/nested-block/for/match/comp/table-index
-    // aliases, nested iteration, DataFrame nested-data fallthrough, loop-rebound dicts, and
-    // scalar-index receivers (`str`, `tuple[str, str]`).
 }
 
 #[test]
 fn repeated_mask_alias_and_nested_iteration_barriers() {
+    // Helper `.isin([x]).sum()`, wrapper aliases, multi-target/for/match/comp/table-index
+    // aliases, nested iteration, DataFrame nested-data fallthrough, loop-rebound dicts, and
+    // scalar-index receivers (`str`, `tuple[str, str]`).
     for clean in [
         "def f(x, h):\n    a = (x > 0).sum()\n    _ = h.isin([x]).sum()\n    return a, (x > 0).sum()\n",
         "def f(x, h):\n    a = (x > 0).sum()\n    _ = [h.between(y, 0, 1) for y in [x]]\n    return a, (x > 0).sum()\n",
@@ -703,6 +715,8 @@ fn repeated_mask_alias_and_nested_iteration_barriers() {
         "def f(x, m, flag):\n    a = (x > 0).sum()\n    _ = flag and {**m}\n    return a, (x > 0).sum()\n",
         "def f(x, m, sink):\n    a = (x > 0).sum()\n    return sink(**m, b=(x > 0).sum()), a\n",
         "def f(x, Box):\n    box = Box(x)\n    a = x[x > 0].sum()\n    box.copy()\n    return a, x[x > 0].sum()\n",
+        "def f(x, Box):\n    box = Box(x)\n    other = box\n    a = x[x > 0]\n    other.copy()\n    return a, x[x > 0]\n",
+        "def f(x, Box):\n    boxes = [Box(x)]\n    b = boxes[0]\n    a = x[x > 0].sum()\n    b.copy()\n    return a, x[x > 0].sum()\n",
         "def f(x, Box):\n    box = Box(x)\n    a = x[x > 0].sum()\n    box.fillna(5)\n    return a, x[x > 0].sum()\n",
         "cb = 0\nfrom callbacks import *\ndef f(x, df):\n    a = (x > 0).sum()\n    _ = df.loc[cb]\n    return a + (x > 0).sum()\n",
         "def f(x, make_dict, n):\n    s = make_dict()\n    _ = s[n > 0]\n    a = (x > 0).sum()\n    _ = x.isin(s[\"ids\"])\n    return a, (x > 0).sum()\n",
@@ -734,18 +748,4 @@ fn repeated_mask_alias_and_nested_iteration_barriers() {
     ] {
         assert!(check(clean).is_empty(), "expected clean for:\n{clean}");
     }
-
-    // Reserve enclosing module bindings so hoisting does not shadow `@mask` in `.query(...)`.
-    let global_mask = "\
-mask = 3
-def f(df):
-    a = (df[\"x\"] > 0).sum()
-    b = (df[\"x\"] > 0).mean()
-    return a, b, df.query(\"x > @mask\")
-";
-    let fixed_global = apply_unsafe(global_mask);
-    assert!(
-        fixed_global.contains("mask_2 = df[\"x\"] > 0"),
-        "{fixed_global}"
-    );
 }
