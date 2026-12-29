@@ -88,6 +88,24 @@ struct Target {
 }
 
 impl Target {
+    fn source_roots(&self) -> Vec<SystemPathBuf> {
+        let project = self
+            .path
+            .starts_with(&self.project)
+            .then_some(self.project.as_std_path());
+        let mut roots = roots_for_system(
+            &self.system,
+            project,
+            &[self.path.as_std_path().to_path_buf()],
+        );
+        if let Some(parent) = &self.local_library
+            && !roots.contains(parent)
+        {
+            roots.insert(0, parent.to_path_buf());
+        }
+        roots
+    }
+
     fn shared(&self) -> bool {
         self.path.starts_with(&self.project) && self.local_library.is_none()
     }
@@ -104,7 +122,6 @@ pub(crate) struct Engine<'a> {
     files: &'a [PathBuf],
     history: Option<History<'a>>,
     shared: SharedDb,
-    scipy_imported: OnceLock<bool>,
     hermetic: Option<Hermetic<'a>>,
     buffered: bool,
     pub(crate) repository: Option<&'a Path>,
@@ -118,7 +135,6 @@ impl<'a> Engine<'a> {
             files,
             history: None,
             shared: OnceLock::new(),
-            scipy_imported: OnceLock::new(),
             hermetic: None,
             buffered: files.is_empty(),
             repository: None,
@@ -229,39 +245,35 @@ impl<'a> Engine<'a> {
             None => imports(source, Mode::Module, packs, &mut solver),
         };
         let mut project = PackSet::default();
-        if solver.has_import
-            && solver.usage == SolverUse::Solution
+        if solver.usage == SolverUse::Solution
             && !solver.direct
-            && self.project_may_use_scipy()
+            && !solver.imports.is_empty()
+            && self.project_may_use_scipy(&solver, path, config)
         {
             project.insert(Pack::Scipy);
         }
         (always || direct || !project.is_empty()).then_some(project)
     }
 
-    // A single target, edited buffer or historical snapshot may import a helper
-    // outside the live target list. Don't consult the working tree for these.
-    // In a bulk scan, share a lazy, lexer-only import check across all workers.
-    fn project_may_use_scipy(&self) -> bool {
-        if self.hermetic.is_some() {
+    // The target list is not the import graph: pre-commit often supplies only
+    // consumers. Follow import hints in the same source roots as inference.
+    fn project_may_use_scipy(
+        &self,
+        solver: &SolverCandidate<'_>,
+        path: &Path,
+        config: &Config,
+    ) -> bool {
+        if matches!(self.hermetic, Some(Hermetic::Isolated)) {
             return false;
         }
-        if self.buffered || self.history.is_some() || self.files.len() <= 1 {
+        // Only ty should consult a historical snapshot or unsaved editor overlay.
+        if self.history.is_some() || self.open.is_some() {
             return true;
         }
-        *self.scipy_imported.get_or_init(|| {
-            let mut scipy = PackSet::default();
-            scipy.insert(Pack::Scipy);
-            self.files.iter().any(|path| {
-                if crate::notebook::has_notebook_extension(path) || !path.is_file() {
-                    return false;
-                }
-                std::fs::read_to_string(path).is_ok_and(|text| {
-                    (text.contains("scipy") || !text.is_ascii())
-                        && imports(&text, Mode::Module, scipy, &mut SolverCandidate::default())
-                })
-            })
-        })
+        let Ok(target) = self.target(path, config, None) else {
+            return true;
+        };
+        solver_imports::may_reach_scipy(&target, solver)
     }
 
     fn target(&self, path: &Path, config: &Config, buffer: Option<Buffer>) -> Result<Target> {
@@ -321,11 +333,12 @@ impl<'a> Engine<'a> {
 
     fn database(&self, target: Target, config: &Config) -> Result<XpxDb> {
         let shared = target.shared();
+        let roots = target.source_roots();
         let Target {
             system,
             project,
             path,
-            local_library,
+            ..
         } = target;
         let target = [path.into_std_path_buf()];
         let python = self
@@ -339,14 +352,6 @@ impl<'a> Engine<'a> {
         } else {
             EnvironmentMode::AutoDiscover
         };
-        let root = project.as_std_path();
-        let in_project = target[0].starts_with(root);
-        let mut roots = roots_for_system(&system, in_project.then_some(root), &target);
-        if let Some(parent) = local_library
-            && !roots.contains(&parent)
-        {
-            roots.insert(0, parent);
-        }
         let settings = TyConfig {
             environment,
             project_root: Some(project.into_std_path_buf()),
@@ -500,9 +505,11 @@ impl<'a> Engine<'a> {
     }
 }
 
+mod solver_imports;
+
 #[derive(Default)]
-struct SolverCandidate {
-    has_import: bool,
+struct SolverCandidate<'a> {
+    imports: Vec<(TokenKind, &'a str)>,
     usage: SolverUse,
     direct: bool,
 }
@@ -519,11 +526,16 @@ enum SolverUse {
 
 // Inspect only root positions. A from-import's member list, aliases and relative
 // imports cannot activate a library pack. The AST gate remains authoritative.
-fn imports(source: &str, mode: Mode, packs: PackSet, solver: &mut SolverCandidate) -> bool {
+fn imports<'a>(
+    source: &'a str,
+    mode: Mode,
+    packs: PackSet,
+    solver: &mut SolverCandidate<'a>,
+) -> bool {
     enum Position {
         Other,
         FromRoot,
-        FromModule(bool),
+        FromModule { matched: bool, scipy: bool },
         ImportRoot,
         ImportList,
     }
@@ -574,12 +586,11 @@ fn imports(source: &str, mode: Mode, packs: PackSet, solver: &mut SolverCandidat
         }
         if check_solver {
             match kind {
-                TokenKind::From => in_import = true,
-                TokenKind::Import => {
-                    solver.has_import = true;
-                    in_import = true;
+                TokenKind::From | TokenKind::Import => in_import = true,
+                TokenKind::Newline | TokenKind::Semi | TokenKind::EndOfFile if in_import => {
+                    solver.imports.push((TokenKind::Newline, ""));
+                    in_import = false;
                 }
-                TokenKind::Newline | TokenKind::Semi => in_import = false,
                 TokenKind::Rpar if !in_import && solver.usage == SolverUse::None => {
                     solver.usage = SolverUse::Call;
                 }
@@ -594,6 +605,9 @@ fn imports(source: &str, mode: Mode, packs: PackSet, solver: &mut SolverCandidat
                 }
                 _ => {}
             }
+            if in_import {
+                solver.imports.push((kind, &source[lexer.current_range()]));
+            }
             after_dot = kind == TokenKind::Dot;
         }
         position = match (kind, position) {
@@ -601,8 +615,9 @@ fn imports(source: &str, mode: Mode, packs: PackSet, solver: &mut SolverCandidat
             (TokenKind::Newline | TokenKind::Semi, _) => Position::Other,
             // Wait for "import" so "yield from polars" and exception chaining stay cold.
             (TokenKind::From, _) => Position::FromRoot,
-            (TokenKind::Import, Position::FromModule(matched)) => {
+            (TokenKind::Import, Position::FromModule { matched, scipy }) => {
                 active |= matched;
+                solver.direct |= scipy;
                 Position::Other
             }
             (TokenKind::Import, _) | (TokenKind::Comma, Position::ImportList) => {
@@ -610,8 +625,10 @@ fn imports(source: &str, mode: Mode, packs: PackSet, solver: &mut SolverCandidat
             }
             (_, Position::FromRoot) => {
                 let name = &source[lexer.current_range()];
-                solver.direct |= check_solver && name == "scipy";
-                Position::FromModule(matches(name))
+                Position::FromModule {
+                    matched: matches(name),
+                    scipy: check_solver && name == "scipy",
+                }
             }
             (_, Position::ImportRoot) => {
                 let name = &source[lexer.current_range()];
@@ -825,8 +842,11 @@ fn scipy_project_gate_ignores_dotted_imports_and_cold_projects() {
         );
     }
     std::fs::write(&files[0], "from scipy.optimize import minimize\n").unwrap();
+    std::fs::write(root.0.join("points.py"), "class Point: pass\n").unwrap();
     let warm = Engine::new(None, &files);
     for input in [
+        "from points import Point\np = Point()\nprint(p.x)\n",
+        "import os\np = point()\nprint(p.x)\n",
         "setup()\nimport foo.x\n",
         "setup()\nfrom foo.y import solve\n",
         "obj.x\n",

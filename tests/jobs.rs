@@ -86,6 +86,43 @@ fn run_xpx(cwd: &Path, args: &[&str], env_remove: &[&str], env_set: &[(&str, &st
 
 #[cfg(feature = "typed")]
 #[test]
+fn scipy_helper_outside_partial_scan_still_supplies_evidence() {
+    let root = fresh_temp_dir("solver-targets");
+    fs::write(
+        root.join("consumer.py"),
+        "from helper import solve\ndef use(f): return solve(f).x\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("helper.py"),
+        "from scipy.optimize import minimize\ndef solve(f): return minimize(f, 1)\n",
+    )
+    .unwrap();
+    fs::write(root.join("other.py"), "answer = 42\n").unwrap();
+    let run = |paths: &[&str]| {
+        let mut args = vec![
+            "check",
+            "--select",
+            "scipy/unchecked-solver-convergence",
+            "--format",
+            "json",
+        ];
+        args.extend_from_slice(paths);
+        let out = run_xpx(&root, &args, &[], &[]);
+        assert_eq!(out.status.code(), Some(1), "{paths:?}: {out:?}");
+        let findings: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["evidence"][0]["path"], "helper.py");
+        findings
+    };
+    let expected = run(&["consumer.py"]);
+    assert_eq!(run(&["consumer.py", "other.py"]), expected);
+    assert_eq!(run(&["consumer.py", "helper.py"]), expected);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "typed")]
+#[test]
 fn scipy_solver_evidence_follows_the_import_and_is_stable_across_workers() {
     let root = fresh_temp_dir("solver");
     let helper = r"from scipy.optimize import minimize, OptimizeResult
