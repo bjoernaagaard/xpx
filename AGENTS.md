@@ -38,9 +38,9 @@ Source specs and golden samples live in `/home/bsa/Code/curated-rules`.
    - Create `src/rules/<pack>/mod.rs` and wire it in `src/rules/mod.rs`.
 3. Create `src/rules/<pack>/<rule_snake_case>.rs` with `pub static RULE: RuleMeta` (`id: "<pack>/<rule>"`, `name: "<rule>"`) and `pub fn check(...)`.
 4. Register `&<rule_snake_case>::RULE` in the pack’s `RULES` slice (included in `ALL_RULES` by `src/registry.rs`) and dispatch it from `src/rules/<pack>/mod.rs`.
-5. Run the verification gate before moving to the next rule:
+5. While iterating on a rule, run focused pack/rule tests and `tests/golden.rs`; run the full pure verification gate before committing or moving to a separate task:
    ```bash
-   XPX_REQUIRE_GOLDEN=1 cargo fmt --check && cargo clippy --all-targets -- -D warnings && XPX_REQUIRE_GOLDEN=1 cargo test
+   XPX_REQUIRE_GOLDEN=1 cargo fmt --check && cargo clippy --all-targets -- -D warnings && XPX_REQUIRE_GOLDEN=1 cargo test --lib --bins --tests
    ```
    `tests/golden.rs` validates every rule available in the current build against all `# xpd: <rule>` markers in its pack's golden sample files (zero false negatives, zero false positives, ≥1 positive hit per rule unless listed in `RULES_WITHOUT_POSITIVE_MARKERS`, `fix_safety` matches emitted `Fix::applicability()` — use `FixSafety::Mixed` for rules with both safe and unsafe variants, and `Checker::report_full` for per-variant severity overrides) and verifies both `Safe` and `Unsafe` autofixes parse cleanly (with `Safe` fixes clearing diagnostics).
 
@@ -51,13 +51,13 @@ Source specs and golden samples live in `/home/bsa/Code/curated-rules`.
 3. Dispatch from the pack’s `check_typed_call` or the appropriate existing visitor hook. Wire new typed hooks in `src/rules/mod.rs` with the active typed pack guard. Check the method name and `checker.is_rule_enabled(&RULE)` before querying `checker.facts()`. Reuse its `TyTypeProvider`, indexed module and shared domain helpers. Fail closed on unknown or ambiguous evidence. Never parse a second tree or build a database inside a rule.
 4. Create an owned report with `checker.diagnostic(&RULE, range, message)`. Add `Evidence::new(range, Fact::Type(evidence))` or the relevant domain fact to `diagnostic.evidence`. Preserve uncertainty, set any variant severity and eligible fix, then call `checker.emit(diagnostic)`. Same-file ranges use the checked source, including concatenated notebook cells. For cross-file evidence, use `.with_origin(origin)` with coordinates captured at inference time and cell-relative notebook ranges. For pure `fact_gated` rules pass `Evidence::note` to `checker.report_fact` with the AST range that established the fact. Describe only what the match proves. Other pure reports default to empty evidence.
 5. Exercise the rule in the hermetic golden harness and focused tests, including shadowed imports, uncertain inputs, fixes and negative cases. Use `build_ty_rayon_pool` with `ruff_db::STACK_SIZE` for typed work, including stdin and historical checks. Passing zero workers honors `RAYON_NUM_THREADS`. Keep notebook edits in the cell-safe pipeline in `src/notebook.rs`. Use the historical filesystem for all Git revision imports.
-6. Run the pure gate above and the full typed gate before moving to the next rule.
+6. While iterating on a typed rule, run focused tests and typed `golden`; run the pure gate above and the full typed gate once before committing or pushing.
 
    ```bash
    export XPX_REQUIRE_GOLDEN=1
    cargo fmt --all -- --check
    cargo clippy --all-targets --all-features -- -D warnings
-   cargo nextest run --lib --bins --tests --all-features
+   cargo nextest run --lib --bins --tests --bench ty_phase0 --all-features
    cargo test --doc --all-features
    ```
 
@@ -65,7 +65,7 @@ Typed builds require unwinding for Salsa cancellation. Only pure release and whe
 
 ## Local compute & multi-agent build hygiene
 
-- **Avoid duplicate Rust gates:** Iterate on focused rule/pack tests while developing, and run the full pure and typed gates once per finished revision. Run `cargo nextest run --lib --bins --tests` (or `cargo test --lib --tests`) so Criterion benchmarks are not executed in debug mode; keep `cargo clippy --all-targets` so benchmarks stay compile- and lint-checked. After passing identical Rust gates, run non-Rust pre-commit checks with `SKIP=cargo-fmt,cargo-clippy,cargo-test uvx prek run --all-files`. Preflight `command -v cargo-nextest` before starting a long gate (install with `cargo install cargo-nextest --locked`, or use `cargo test --lib --tests --all-features`).
+- **Avoid duplicate Rust gates:** Iterate on focused rule/pack tests while developing, and run the full pure and typed gates once per finished revision. Run `cargo nextest run --lib --bins --tests` (plus `--bench ty_phase0` for typed) or `cargo test --lib --bins --tests` so Criterion benchmarks are not executed in debug mode; keep `cargo clippy --all-targets` so benchmarks stay compile- and lint-checked. After passing identical Rust gates, run non-Rust pre-commit checks with `SKIP=cargo-fmt,cargo-clippy,cargo-test uvx prek run --all-files`. Preflight `command -v cargo-nextest` before starting a long gate (install a prebuilt binary from GitHub releases or via `cargo binstall cargo-nextest`, or fall back to `cargo test --lib --bins --tests --all-features`).
 - **Fast local binaries:** Use `--profile fast-release --bin xpx` or `--profile fast-release --features typed --bin xpx-typed` for local smoke runs and probes. Always pass `--bin` on typed builds so Cargo does not link both `xpx` and `xpx-typed`. Reserve `--release` (fat LTO) for the 12 MiB pure binary-size gate and final release benchmarks.
 - **Review & council reuse:** Read-only reviewers should reuse passing CI results and uploaded artifacts for the exact revision rather than rebuilding full suites or fat-LTO binaries in throwaway `CARGO_TARGET_DIR`s, and remove scratch target directories when done.
 - **Shared-host concurrency:** Disk write pressure (`/proc/pressure/io`) bottlenecks parallel Rust builds before CPU saturation. Budget `CARGO_BUILD_JOBS` per host (not per agent), coordinate heavy typed/release builds when I/O or memory PSI is elevated, and set `RAYON_NUM_THREADS`, `RUST_TEST_THREADS`, or nextest `--test-threads` independently when needed.
