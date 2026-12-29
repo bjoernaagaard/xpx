@@ -31,7 +31,7 @@ flowchart LR
 
 | Phase | Rules | Depends on | Exit condition |
 | --- | --- | --- | --- |
-| 1. Pure | `pandas/step-reads-later-column`, `pandas/step-joins-existing-column`, `optimize/repeated-mask`, `python/mock-return-echo` | Behavioral specs in the vendored golden catalog (`tests/fixtures/curated/rules-behavioral.json`) | Implemented for the release after 0.3.0. Golden gate passes; `python/mock-return-echo` ships with its own unit tests because the corpus carries no marker for it |
+| 1. Pure | `pandas/step-reads-later-column`, `pandas/step-joins-existing-column`, `optimize/repeated-mask`, `python/mock-return-echo` | Behavioral specs in the vendored golden catalog (`tests/fixtures/curated/rules-behavioral.json`) | Implemented in 0.3.1. Golden gate passes; `python/mock-return-echo` ships with its own unit tests because the corpus carries no marker for it |
 | 2. Config | `python/canonical-api` | #33 | `[tool.xpx.canonical-apis]` exempts the owning module and tests per entry |
 | 3. Module resolution | `untangle/dotted-symbol-alias` | Module resolver from #12, shared with #35 | Aliases of third-party modules produce no finding |
 | 4. Re-measure | The 17 deferred rules, starting with `untangle/unread-init-param` once #12 provides types | Phases 1 to 3 | Each rule clears the [bar for deferred rules](#bar-for-deferred-rules) or closes as not planned |

@@ -29,9 +29,9 @@ uv tool install xpx
 pip install xpx
 ```
 
-The 0.3.0 PyPI wheels ship the pure analyzer, which uses syntax and name resolution without a type checker. CI caps the stripped Linux release binary at 12 MiB. `xpx` defines no `xpx[typed]` extra.
+The 0.3.1 PyPI wheels ship the pure analyzer, which uses syntax and name resolution without a type checker. CI caps the stripped Linux release binary at 12 MiB. `xpx` defines no `xpx[typed]` extra.
 
-You can build a local wheel or compile the experimental `typed` feature from a source checkout with Rust `1.101`. The `typed` feature bundles Astral's `ty` crates and Phase 2A type helpers; no shipping rule requires it in 0.3.0.
+You can build a local wheel or compile the experimental `typed` feature from a source checkout with Rust `1.101`. The `typed` feature bundles Astral's `ty` crates and Phase 2A type helpers; no shipping rule requires it in 0.3.1.
 
 ```bash
 uv build --wheel
@@ -342,7 +342,7 @@ Use the wheel-only mirror ([`bjoernaagaard/xpx-pre-commit`](https://github.com/b
 ```yaml
 repos:
   - repo: https://github.com/bjoernaagaard/xpx-pre-commit
-    rev: v0.3.0
+    rev: v0.3.1
     hooks:
       - id: xpx-check
 ```
