@@ -344,9 +344,11 @@ fn pandas_masks_need_evidence_about_the_source_columns() {
             "assert b['k'].is_unique\nr = b[b['v'] > 0]\na.merge(r, on='k', how='left')",
             "from pandas import pivot_table\nr = pivot_table(b, index='k', columns='d', values=['v']).reset_index()\nassert r['k'].is_unique\na.merge(r[r['v'] > 0], on='k', how='left')",
             "r = b.drop_duplicates('k')\nr.columns = pd.MultiIndex.from_tuples([('k', ''), ('v', 'x')])\nassert r['k'].is_unique\na.merge(r[r['v'] > 0], on='k', how='left')",
-            "r = b.copy()\nassert r['k'].is_unique\nr = r[(r['v'] > 0) & ~r['w'].isna()]\na.merge(r, on='k', how='left')",
             "assert b['k'].is_unique\nmask = b['v'] > 0\na.merge(b.loc[mask], on='k', how='left')",
-            "assert b['k'].is_unique\nr = b[(b['v'] > b['v'].mean()) | (b.w == 3)]\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nr = r[r['v'] > r['v'].shift([1, 2])]\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nr = r[r._values > 0]\na.merge(r, on='k', how='left')",
+            "class Fake:\n    def drop_duplicates(self, k) -> pd.DataFrame: return c\nr = Fake().drop_duplicates('k')\nassert r['k'].is_unique\na.merge(r[r['v'] > 0], on='k', how='left')",
+            "class Fake:\n    def groupby(self, k): return self\n    def agg(self, **kw) -> pd.DataFrame: return c\nr = Fake().groupby('k').agg(v=('v', 'sum'))\nassert r['k'].is_unique\na.merge(r[r['v'] > 0], on='k', how='left')",
             // The spelling of the variable survives a rebinding. Its columns need not.
             "r = b.groupby('k').ohlc().reset_index()\nmask = r['v'] > 0\nr = c.drop_duplicates('k')\na.merge(r[mask], on='k', how='left')",
             "r = b.drop_duplicates('k')\nmask = c['v'] > 0\nwith f():\n    mask = r['v'] > 0\na.merge(r[mask], on='k', how='left')",
@@ -363,6 +365,44 @@ fn pandas_masks_need_evidence_about_the_source_columns() {
             "from pandas import pivot_table\nr = pivot_table(b, index='k', columns='d', values=['v']).reset_index()\nassert r['k'].is_unique\na.merge(r[:5], on='k', how='left')",
             "r = b.drop_duplicates('k')\nr.columns = pd.MultiIndex.from_tuples([('k', ''), ('v', 'x')])\nassert r['k'].is_unique\na.merge(r, on='k', how='left')",
             "r = b.groupby('k').ohlc().reset_index()\nr = c.drop_duplicates('k')\nmask = r['v'] > 0\na.merge(r[mask], on='k', how='left')",
+        ],
+    );
+}
+
+#[test]
+fn pandas_filters_keep_flat_columns_through_row_operations() {
+    assert_joins(
+        ObjectLibrary::Pandas,
+        true,
+        &[
+            "r = b.drop_duplicates('k')\nr = r[r['v'] > 0]\nr = r[r['w'] > 0]\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')[:9].reset_index(drop=True).dropna().assign(v=1)\na.merge(r[r['v'] > 0], on='k', how='left')",
+            "r = b.groupby('k').agg(t=('v', 'sum')).reset_index()\na.merge(r[r['t'] > 0], on='k', how='left')",
+            "r = b.groupby('k').agg(t=pd.NamedAgg(column='v', aggfunc='sum')).reset_index()\na.merge(r[r['t'] > 0], on='k', how='left')",
+            "r = b.drop_duplicates('k') if flag else c.drop_duplicates('k')\na.merge(r[r['v'] > 0], on='k', how='left')",
+        ],
+    );
+}
+
+#[test]
+fn suppressed_exceptions_can_change_guards_masks_and_scalars() {
+    assert_joins(
+        ObjectLibrary::Pandas,
+        false,
+        &[
+            "assert b['k'].is_unique\nif flag:\n    b = c\n    with f():\n        raise ValueError\na.merge(b, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nmask = r['v'] > 0\nif flag:\n    mask = c\n    with f():\n        raise ValueError\na.merge(r[mask], on='k', how='left')",
+            "r = b.drop_duplicates('k')\nthreshold = c\nwith f():\n    threshold = int('bad')\na.merge(r[r['v'] > threshold], on='k', how='left')",
+            "r = b.drop_duplicates('k')\nthreshold = c\nwith f():\n    threshold = int('bad')\nlimit = threshold + 1\na.merge(r[r['v'] > limit], on='k', how='left')",
+            "r = b.drop_duplicates('k')\nvalue = c\nwith f():\n    value = int('bad')\na.merge(r.assign(v=value), on='k', how='left')",
+        ],
+    );
+    assert_joins(
+        ObjectLibrary::Pandas,
+        true,
+        &[
+            "r = b.drop_duplicates('k')\nthreshold = int('1')\nlimit = threshold + 1\na.merge(r[r['v'] > limit], on='k', how='left')",
+            "with open(f) as fh:\n    r = pd.read_csv(fh)\nassert r['k'].is_unique\na.merge(r, on='k', how='left')",
         ],
     );
 }
@@ -387,6 +427,18 @@ fn join_keys_do_not_depend_on_a_context_manager_propagating_exceptions() {
             false,
             &[
                 &format!("{manager}\nr = c\nwith Swallow():\n    f()\n    r = {unique}\n{join}"),
+                &format!(
+                    "r = {unique}\nif flag:\n    r = c\n    with f():\n        raise ValueError\n{join}"
+                ),
+                &format!(
+                    "if flag:\n    with f():\n        r = c\n        raise ValueError\nelse:\n    r = {unique}\n{join}"
+                ),
+                &format!(
+                    "r = {unique}\nif flag:\n    r = c\n    with f():\n        items()\n        return None\n{join}"
+                ),
+                &format!(
+                    "r = {unique}\nfor x in items:\n    {join}\n    if flag:\n        r = c\n        with f():\n            raise ValueError"
+                ),
                 &format!("r = c\nwith f():\n    r = {unique}\n{join}"),
                 &format!(
                     "r = {unique}\nwith f():\n    if flag:\n        r = c\n        raise ValueError\n{join}"

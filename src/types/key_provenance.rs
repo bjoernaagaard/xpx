@@ -9,7 +9,11 @@ use std::cell::Cell;
 
 use ruff_python_ast as ast;
 use ruff_text_size::{Ranged, TextRange};
-use ty_python_core::definition::Definition;
+use rustc_hash::FxHashSet;
+use ty_python_core::definition::{Definition, DefinitionKind};
+use ty_python_core::predicate::PredicateNode;
+use ty_python_core::reachability_constraints::ScopedReachabilityConstraintId as Constraint;
+use ty_python_core::{UseDefMap, semantic_index};
 
 use crate::types::facts::{FileFacts, ObjectLibrary};
 use crate::types::provenance::has_star_or_kw_spread;
@@ -22,7 +26,10 @@ const MAX_PROOF_DEPTH: usize = 16;
 /// Which rows of a join its key proof covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JoinKeyEvidence {
+    /// At most one left row can match each right key in this join. For an inner merge
+    /// this can hold vacuously when the right input is empty.
     pub left_unique: bool,
+    /// At most one right row can match each left key, likewise allowing an empty left input.
     pub right_unique: bool,
     kind: JoinKind,
 }
@@ -295,48 +302,108 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         }
     }
 
-    /// `ty` can miss a suppressed exception when the exit method has an unknown return type.
-    /// Check all bindings of this local, including ones on paths `ty` considers exceptional.
-    /// A use inside the same `with` still sees the assignment before the manager exits.
     fn local_definitions(&self, name: &ast::ExprName) -> Option<Vec<Definition<'db>>> {
         let definitions = self.facts.local_definitions(name)?;
-        let db = self.facts.provider().db();
-        let parsed = self.facts.parsed();
-        let first = definitions
-            .iter()
-            .min_by_key(|def| def.focus_range(db, parsed).range().start())?;
-        let anchor = first.focus_range(db, parsed).range();
-        let bindings = ty_python_core::use_def_map(db, first.scope(db));
-        for binding in bindings.reachable_bindings(first.place(db)) {
-            let Some(definition) = binding.binding.definition() else {
+        (!self.has_suppressed_binding(name, &definitions, None)).then_some(definitions)
+    }
+
+    /// An unknown `__exit__` can suppress an exception even when `ty` assumes it propagates.
+    /// Inspect the unfiltered bindings at this read, including paths through a loop back edge.
+    /// An explicit guard can establish uniqueness afresh after a context manager exits.
+    fn has_suppressed_binding(
+        &self,
+        name: &ast::ExprName,
+        reported: &[Definition<'db>],
+        guard: Option<TextRange>,
+    ) -> bool {
+        let provider = self.facts.provider();
+        let db = provider.db();
+        let index = semantic_index(db, provider.program_file());
+        let Some(use_id) = index.try_expression_use_id(name.into()) else {
+            return true;
+        };
+        let Some(scope) = provider.model().scope(name.into()) else {
+            return true;
+        };
+        let map = index.use_def_map(db, scope);
+        let mut pending: Vec<_> = map
+            .bindings_at_use(use_id)
+            .filter_map(|row| {
+                Some((
+                    row.binding.definition()?,
+                    row.reachability_constraint,
+                    false,
+                ))
+            })
+            .collect();
+        let mut visited = FxHashSet::default();
+        while let Some((definition, constraint, inherited)) = pending.pop() {
+            if reported.contains(&definition) {
                 continue;
-            };
-            let reaches_use = definitions.contains(&definition);
-            if !reaches_use
-                && !self
-                    .facts
-                    .rebinds_between(&[definition], anchor, name.range())
+            }
+            let suppressed = inherited || self.depends_on_suppression(map, constraint);
+            if let DefinitionKind::LoopHeader(header) = definition.kind(db) {
+                if visited.insert((definition, suppressed)) {
+                    let sources = map
+                        .loop_header(header.loop_header_id())
+                        .bindings_for_place(header.place());
+                    pending.extend(sources.filter_map(|row| {
+                        let source = map.definition(row.binding()).definition()?;
+                        Some((source, row.reachability_constraint(), suppressed))
+                    }));
+                }
+                continue;
+            }
+            if suppressed
+                && guard.is_none_or(|checked| {
+                    self.facts
+                        .rebinds_between(&[definition], checked, name.range())
+                        || self.facts.binds_shared_object(definition)
+                })
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Check all three branches of each `ty` reachability constraint without evaluating predicates.
+    fn depends_on_suppression(&self, map: &UseDefMap<'db>, root: Constraint) -> bool {
+        let mut pending = vec![root];
+        let mut seen = FxHashSet::default();
+        while let Some(id) = pending.pop() {
+            if matches!(
+                id,
+                Constraint::ALWAYS_TRUE | Constraint::ALWAYS_FALSE | Constraint::AMBIGUOUS
+            ) || !seen.insert(id)
             {
                 continue;
             }
-            let target = definition.focus_range(db, parsed).range();
-            let node = ast::find_node::covering_node(parsed.syntax().into(), target);
-            if node.ancestors().any(|ancestor| {
-                matches!(ancestor, ast::AnyNodeRef::StmtWith(stmt)
-                    if !reaches_use || !stmt.range().contains_range(name.range()))
-            }) {
-                return None;
+            if !self.take_step() {
+                return true;
             }
+            let node = map.reachability_constraints().get_interior_node(id);
+            match map.predicates()[node.atom()].node {
+                PredicateNode::ContextManagerSuppresses { .. } => return true,
+                PredicateNode::FinallyNormalPathImpossible { continuation, .. } => {
+                    pending.push(continuation);
+                }
+                _ => {}
+            }
+            pending.extend([node.if_true(), node.if_false(), node.if_ambiguous()]);
         }
-        Some(definitions)
+        false
     }
 
     fn name_is_unique(&self, name: &'ast ast::ExprName, query: Query<'_, 'ast>) -> bool {
-        let Some(definitions) = self.local_definitions(name) else {
+        let Some(definitions) = self.facts.local_definitions(name) else {
             return false;
         };
         if query.place == KeyPlace::Columns && self.guard_proves(name, &definitions, query) {
             return true;
+        }
+        if self.has_suppressed_binding(name, &definitions, None) {
+            return false;
         }
         definitions.iter().all(|&definition| {
             let Some(value) = self.facts.definition_value(definition) else {
@@ -377,6 +444,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 self.facts
                     .local_definitions(frame)
                     .is_some_and(|seen| seen == definitions)
+                    && !self.has_suppressed_binding(name, definitions, Some(checked_at))
                     && self.is_undisturbed(name, checked_at, query.at)
                     && !self
                         .facts
@@ -468,10 +536,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 // A `Series` from another frame adds rows without a key to an empty frame.
                 "assign" => {
                     writes_no_key(arguments, query)
-                        && arguments
-                            .keywords
-                            .iter()
-                            .all(|keyword| self.adds_no_rows(&keyword.value))
+                        && self.assign_adds_no_rows(arguments)
                         && self.is_unique(receiver, query)
                 }
                 "reset_index" => self.reset_index_is_unique(receiver, arguments, query),
@@ -614,7 +679,9 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         match expr {
             ast::Expr::StringLiteral(name) => PANDAS_AGGREGATIONS.contains(&name.value.to_str()),
             ast::Expr::Lambda(_) => true,
-            ast::Expr::Name(_) | ast::Expr::Attribute(_) => self.facts.is_known_callable(expr),
+            ast::Expr::Name(_) | ast::Expr::Attribute(_) => {
+                self.facts.is_known_callable(expr) && self.has_stable_inputs(expr, 0)
+            }
             _ => false,
         }
     }
@@ -756,10 +823,42 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         keeps_keys && self.is_unique(&subscript.value, query)
     }
 
+    fn is_scalar(&self, expr: &ast::Expr) -> bool {
+        self.facts.is_scalar(expr) && self.has_stable_inputs(expr, 0)
+    }
+
+    /// A scalar or callable inferred on the normal path can hide another value on a
+    /// suppressed path, even when the value is copied to a new name before use.
+    fn has_stable_inputs(&self, expr: &ast::Expr, depth: usize) -> bool {
+        if depth >= MAX_PROOF_DEPTH || !self.take_step() {
+            return false;
+        }
+        !ast::helpers::any_over_expr(expr, |operand| {
+            let Some(name) = operand.as_name_expr() else {
+                return false;
+            };
+            let Some(definitions) = self.local_definitions(name) else {
+                return !self.facts.is_builtin(name);
+            };
+            definitions.into_iter().any(|definition| {
+                self.facts
+                    .definition_value(definition)
+                    .is_some_and(|value| !self.has_stable_inputs(value, depth + 1))
+            })
+        })
+    }
+
+    fn assign_adds_no_rows(&self, arguments: &ast::Arguments) -> bool {
+        arguments
+            .keywords
+            .iter()
+            .all(|keyword| self.adds_no_rows(&keyword.value))
+    }
+
     /// Whether an `assign` value is a plain Python value, or a lambda that computes one value per
     /// row from the columns of its frame.
     fn adds_no_rows(&self, value: &ast::Expr) -> bool {
-        self.facts.is_scalar(value)
+        self.is_scalar(value)
             || value.as_lambda_expr().is_some_and(|lambda| {
                 lambda
                     .parameters
@@ -781,10 +880,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 .operands
                 .iter()
                 .all(|operand| self.is_row_aligned(operand, frame)),
-            _ => {
-                column_frame(expr).is_some_and(|name| name.id == frame)
-                    || self.facts.is_scalar(expr)
-            }
+            _ => column_frame(expr).is_some_and(|name| name.id == frame) || self.is_scalar(expr),
         }
     }
 
@@ -880,7 +976,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 };
                 is_row_method && self.fits_rows(receiver)
             }
-            _ => self.facts.is_scalar(expr),
+            _ => self.is_scalar(expr),
         }
     }
 
@@ -916,9 +1012,29 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                         })
                 })
             }),
-            ast::Expr::Subscript(subscript) if subscript.slice.is_list_expr() => {
-                self.key_list(&subscript.slice).is_some()
-                    && self.flat_when_nonempty(&subscript.value, at, depth + 1)
+            ast::Expr::If(branch) => {
+                self.flat_when_nonempty(&branch.body, at, depth + 1)
+                    && self.flat_when_nonempty(&branch.orelse, at, depth + 1)
+            }
+            ast::Expr::Subscript(subscript) => {
+                let slice = subscript.slice.as_ref();
+                let frame = match subscript.value.as_ref() {
+                    ast::Expr::Attribute(attr) if attr.attr.as_str() == "loc" => {
+                        attr.value.as_ref()
+                    }
+                    ast::Expr::Attribute(attr)
+                        if attr.attr.as_str() == "iloc" && slice.is_slice_expr() =>
+                    {
+                        attr.value.as_ref()
+                    }
+                    value => value,
+                };
+                (slice.is_slice_expr()
+                    || (slice.is_list_expr() && self.key_list(slice).is_some())
+                    || frame
+                        .as_name_expr()
+                        .is_some_and(|name| self.is_row_mask(slice, name, 0)))
+                    && self.flat_when_nonempty(frame, at, depth + 1)
             }
             ast::Expr::Call(call) => {
                 let Some((receiver, method, args)) = method_parts(call) else {
@@ -927,21 +1043,25 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 if has_star_or_kw_spread(args) || args.find_keyword("inplace").is_some() {
                     return false;
                 }
-                match method {
+                let preserves = match method {
                     // On nonempty frames pandas checks membership against complete labels.
                     // A string cannot be a tuple label, even if it names a first level.
-                    "drop_duplicates" => args
-                        .find_argument_value("subset", 0)
-                        .is_some_and(|subset| self.key_list(subset).is_some()),
+                    "drop_duplicates" => {
+                        return !self.facts.is_foreign_frame(receiver, self.library)
+                            && args
+                                .find_argument_value("subset", 0)
+                                .is_some_and(|subset| self.key_list(subset).is_some());
+                    }
                     "agg" | "aggregate" => {
-                        matches!(method_call(receiver), Some((_, "groupby", _)))
-                            && self.flat_aggregation(args)
+                        return matches!(method_call(receiver), Some((frame, "groupby", _))
+                            if !self.facts.is_foreign_frame(frame, self.library))
+                            && self.flat_aggregation(args);
                     }
-                    _ if PANDAS_ROW_METHODS.contains(&method) => {
-                        self.flat_when_nonempty(receiver, at, depth + 1)
-                    }
-                    _ => false,
-                }
+                    "assign" => self.assign_adds_no_rows(args),
+                    "reset_index" | "drop" | "dropna" => true,
+                    _ => PANDAS_ROW_METHODS.contains(&method),
+                };
+                preserves && self.flat_when_nonempty(receiver, at, depth + 1)
             }
             _ => false,
         }
@@ -953,7 +1073,17 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
             [] => {
                 !args.keywords.is_empty()
                     && args.find_keyword("func").is_none()
-                    && args.keywords.iter().all(|kw| kw.value.is_tuple_expr())
+                    && args.keywords.iter().all(|kw| match &kw.value {
+                        ast::Expr::Tuple(tuple) => tuple.elts.len() == 2,
+                        ast::Expr::Call(call) => {
+                            self.facts
+                                .provider()
+                                .library_member(&call.func, "pandas")
+                                .as_deref()
+                                == Some("NamedAgg")
+                        }
+                        _ => false,
+                    })
             }
             [ast::Expr::Dict(dict)] => {
                 !dict.items.is_empty()
@@ -1000,14 +1130,13 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 let has_one_dimension = |operand: &'ast ast::Expr| {
                     let base = match method_call(operand) {
                         Some((column, method, _))
-                            if PANDAS_AGGREGATIONS.contains(&method)
-                                || matches!(method, "quantile" | "shift") =>
+                            if PANDAS_AGGREGATIONS.contains(&method) || method == "quantile" =>
                         {
                             column
                         }
                         _ => operand,
                     };
-                    is_column(base) || self.facts.is_scalar(operand)
+                    is_column(base) || self.is_scalar(operand)
                 };
                 compare.operands.iter().any(is_column)
                     && compare.operands.iter().all(has_one_dimension)
@@ -1214,14 +1343,17 @@ fn column_frame(expr: &ast::Expr) -> Option<&ast::ExprName> {
             subscript.value.as_name_expr()
         }
         ast::Expr::Attribute(attr) if attr.value.is_name_expr() => {
-            if matches!(attr.attr.as_str(), "T" | "values" | "iloc" | "loc") {
+            if attr.attr.starts_with('_')
+                || matches!(attr.attr.as_str(), "T" | "values" | "iloc" | "loc")
+            {
                 return None;
             }
             attr.value.as_name_expr()
         }
         // An array broadcasts against a two-dimensional array. `dt.components` is a frame.
         ast::Expr::Attribute(attr)
-            if !matches!(attr.attr.as_str(), "array" | "components" | "values") =>
+            if !attr.attr.starts_with('_')
+                && !matches!(attr.attr.as_str(), "array" | "components" | "values") =>
         {
             column_frame(&attr.value)
         }
