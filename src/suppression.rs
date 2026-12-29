@@ -1,9 +1,10 @@
 use std::path::Path;
 use std::sync::LazyLock;
 
+use ruff_diagnostics::Edit;
 use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_index::Indexer;
-use ruff_source_file::LineIndex;
+use ruff_source_file::{LineIndex, OneIndexed, SourceCode};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::FxHashMap;
 
@@ -104,18 +105,76 @@ struct ParsedSuppressions<'a> {
     entries: Vec<SuppressionEntry>,
     by_line: FxHashMap<usize, Vec<usize>>,
     invalid: Vec<InvalidSuppression>,
-    multiline_string_lines: Vec<(usize, usize)>,
+}
+
+enum Insertion {
+    Extend(TextSize),
+    Append(TextSize),
+}
+
+/// Syntax shared by all ignore actions for one version of a document.
+pub struct IgnoreEdits {
+    index: Indexer,
+    jumps: Vec<(usize, usize)>,
+}
+
+impl IgnoreEdits {
+    pub fn new(source: &str, tokens: &Tokens, locator: &LineIndex) -> Self {
+        let index = Indexer::from_tokens(tokens, source);
+        let jumps = build_line_jump_intervals(tokens, &index, locator);
+        Self { index, jumps }
+    }
+
+    /// Follow the same physical lines as suppression matching. A leading BOM
+    /// does not change the line number of a backslash continuation.
+    pub fn edit(
+        &self,
+        source: &SourceCode<'_, '_>,
+        config: &Config,
+        finding: &Diagnostic,
+    ) -> Option<Edit> {
+        let start = source.line_index(finding.range.start()).get();
+        let target = OneIndexed::new(resolve_line(start, &self.jumps))?;
+        if target.get() > source.line_count() {
+            return None;
+        }
+        let line = TextRange::new(source.line_start(target), source.line_end_exclusive(target));
+        let rule_id = finding.rule.id;
+        let insertion = self
+            .index
+            .comment_ranges()
+            .comments_in_range(line)
+            .last()
+            .and_then(|comment| {
+                let text = source.slice(*comment);
+                if !text.contains("xpx:") {
+                    return None;
+                }
+                ParsedSuppressions::new(config).parse_comment_token(
+                    text,
+                    comment.start(),
+                    target.get(),
+                )
+            });
+        Some(match insertion.unwrap_or(Insertion::Append(line.end())) {
+            Insertion::Extend(at) => Edit::insertion(format!(", {rule_id}"), at),
+            Insertion::Append(at) => Edit::insertion(format!("  # xpx: ignore[{rule_id}]"), at),
+        })
+    }
 }
 
 impl<'a> ParsedSuppressions<'a> {
-    fn from_tokens(source: &str, tokens: &Tokens, locator: &LineIndex, config: &'a Config) -> Self {
-        let mut parsed = Self {
+    fn new(config: &'a Config) -> Self {
+        Self {
             config,
             entries: Vec::new(),
             by_line: FxHashMap::default(),
             invalid: Vec::new(),
-            multiline_string_lines: Vec::new(),
-        };
+        }
+    }
+
+    fn from_tokens(source: &str, tokens: &Tokens, locator: &LineIndex, config: &'a Config) -> Self {
+        let mut parsed = Self::new(config);
         for token in tokens {
             if token.kind().is_comment() {
                 let text = &source[token.range()];
@@ -124,19 +183,18 @@ impl<'a> ParsedSuppressions<'a> {
                 }
                 let line = locator.line_index(token.start()).get();
                 parsed.parse_comment_token(text, token.start(), line);
-            } else if token.kind() == TokenKind::String {
-                let start_line = locator.line_index(token.start()).get();
-                let end_offset = (token.end() - TextSize::from(1)).max(token.start());
-                let end_line = locator.line_index(end_offset).get();
-                if end_line > start_line {
-                    parsed.multiline_string_lines.push((start_line, end_line));
-                }
             }
         }
         parsed
     }
 
-    fn parse_comment_token(&mut self, text: &str, token_start: TextSize, line: usize) {
+    fn parse_comment_token(
+        &mut self,
+        text: &str,
+        token_start: TextSize,
+        line: usize,
+    ) -> Option<Insertion> {
+        let mut insertion = None;
         let bytes = text.as_bytes();
         let mut cursor = 0usize;
         while cursor < bytes.len() {
@@ -221,16 +279,30 @@ impl<'a> ParsedSuppressions<'a> {
                 continue;
             }
 
+            let errors = self.invalid.len();
             self.parse_rule_list(text, token_start, inner_start, close_pos, line);
+            if self.invalid.len() == errors {
+                insertion = self
+                    .entries
+                    .last()
+                    .map(|entry| Insertion::Extend(entry.range.end()));
+            }
 
             let trailing_start = skip_hspaces(text, after_close);
             if text[trailing_start..].starts_with('#') {
                 cursor = trailing_start;
             } else {
-                // Trailing explanation (e.g. `-- reason` or prose) owns the rest of the comment.
+                // A trailing explanation owns the rest of the comment. Insert
+                // before it even when the preceding list was malformed.
+                if insertion.is_none() && trailing_start < text.len() {
+                    insertion = Some(Insertion::Append(
+                        sub_range(token_start, close_pos, after_close).end(),
+                    ));
+                }
                 break;
             }
         }
+        insertion
     }
 
     fn parse_rule_list(
@@ -433,11 +505,7 @@ pub(crate) fn apply_suppressions(
         return;
     }
 
-    let jump_intervals = build_line_jump_intervals(
-        &parsed.multiline_string_lines,
-        ctx.indexer,
-        ctx.meta.locator,
-    );
+    let jump_intervals = build_line_jump_intervals(ctx.tokens, ctx.indexer, ctx.meta.locator);
     let mut candidates = Vec::with_capacity(4);
 
     let mut visible = |range, rule| {
@@ -479,12 +547,16 @@ pub(crate) fn check_suppressions_only(
 }
 
 fn build_line_jump_intervals(
-    string_lines: &[(usize, usize)],
+    tokens: &Tokens,
     indexer: &Indexer,
     locator: &LineIndex,
 ) -> Vec<(usize, usize)> {
-    let mut intervals: Vec<(usize, usize)> = string_lines.to_vec();
-    for range in indexer.interpolated_string_ranges().values() {
+    let mut intervals = Vec::new();
+    let strings = tokens
+        .iter()
+        .filter(|token| token.kind() == TokenKind::String)
+        .map(Ranged::range);
+    for range in strings.chain(indexer.interpolated_string_ranges().values().copied()) {
         let start_line = locator.line_index(range.start()).get();
         let end_offset = if range.is_empty() {
             range.start()

@@ -35,6 +35,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Run the language server over standard input and output
+    Server,
     /// Parse and check Python files
     Check(Box<CheckArgs>),
     /// List registered rules
@@ -666,6 +668,7 @@ fn emit_stderr_footer(summary: &CheckSummary, args: &CheckArgs) {
 
 pub fn run(cli: &Cli) -> Result<ExitCode> {
     match &cli.command {
+        Command::Server => crate::server::run(),
         Command::Check(args) => run_check(args),
         Command::Policy(PolicyCommand::Test(args)) => run_policy_test(args),
         Command::Rules(args) => run_rules(args),
@@ -965,7 +968,7 @@ mod tests {
         let cli = Cli::try_parse_from(argv)?;
         match cli.command {
             Command::Check(check) => Ok(*check),
-            Command::Rules(_) | Command::Rule(_) | Command::Policy(_) => {
+            Command::Server | Command::Rules(_) | Command::Rule(_) | Command::Policy(_) => {
                 unreachable!("parsed check subcommand")
             }
         }

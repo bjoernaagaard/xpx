@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use xpx::registry::FixSafety;
@@ -17,6 +17,8 @@ pub struct RuleExample {
 pub struct RuleDoc {
     pub explanation: String,
     pub examples: Vec<RuleExample>,
+    #[serde(skip)]
+    pub explanation_uri: OnceLock<Option<lsp_types::Url>>,
 }
 
 static RULE_DOCS: LazyLock<BTreeMap<String, RuleDoc>> = LazyLock::new(|| {
