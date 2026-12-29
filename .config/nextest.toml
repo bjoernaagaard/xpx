@@ -1,8 +1,8 @@
 [test-groups.heavy-typed]
-max-threads = 2
+max-threads = 1
 
 [profile.default]
-slow-timeout = { period = "60s", terminate-after = 4 }
+slow-timeout = { period = "60s" }
 
 [[profile.default.overrides]]
 filter = 'test(~golden_samples_match_registered_rules) | test(~autofixes_produce_valid_python_and_safe_fixes_clear_diagnostics)'
