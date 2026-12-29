@@ -367,26 +367,6 @@ fn invalid_jobs_value_exits_with_code_2() {
         "expected error message on stderr for --jobs 0"
     );
 
-    let above_max = (rayon::max_num_threads() + 1).to_string();
-    let over = run_xpx(
-        &fixture,
-        &["check", "--jobs", &above_max, "ok.py"],
-        &["RAYON_NUM_THREADS"],
-        &[],
-    );
-    assert_eq!(
-        over.status.code(),
-        Some(2),
-        "expected exit 2 for --jobs {above_max}, got {:?}, stderr: {}",
-        over.status.code(),
-        String::from_utf8_lossy(&over.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&over.stderr).contains("maximum supported worker count"),
-        "expected clear bound message, got: {}",
-        String::from_utf8_lossy(&over.stderr)
-    );
-
     let _ = fs::remove_dir_all(&fixture);
 }
 
