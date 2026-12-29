@@ -83,8 +83,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
-        with:
-          key: perf
 
       # Only pure binaries can abort on panic. Typed builds need unwinding for Salsa cancellation.
       - name: Release build with compile timings
@@ -117,7 +115,7 @@ jobs:
         if: ${{ inputs.check_only != true }}
         uses: actions/upload-artifact@v7
         with:
-          name: xpx-release-linux-x86_64-${{ github.event.pull_request.head.sha || github.sha }}
+          name: xpx-release-linux-x86_64-${{ github.event_name == 'pull_request' && format('{0}-merge-{1}', github.event.pull_request.head.sha, github.sha) || github.sha }}
           path: target/release/xpx
           retention-days: 3
 
