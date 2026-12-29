@@ -76,6 +76,9 @@ jobs:
     name: Build wheel (${{ matrix.target }})
     needs: [validate-tag]
     runs-on: ${{ matrix.os }}
+    env:
+      # maturin-action v1.51.0 inherits this on native hosts and passes CARGO_* to Docker with -e.
+      CARGO_PROFILE_RELEASE_PANIC: abort
     strategy:
       fail-fast: false
       matrix:

@@ -80,6 +80,7 @@ fn withholds_a_fix_that_could_move_or_observe_the_mask() {
     for body in [
         // `g()` runs before the mask.
         "return g(g(), x[x > 0], y[x > 0])",
+        "return f\"{z}\", x[x > 0], y[x > 0]",
         "a = 1; b = x[x > 0] + y[x > 0]",
         "a = 1; \\\n    b = x[x > 0] + y[x > 0]",
         "if z: return x[x > 0] + y[x > 0]",
@@ -103,6 +104,11 @@ fn forgets_masks_at_anything_that_could_write() {
         "x.sum(out=y)",
         "n = z.sum()",
         "n = x[y > 0].fill(0)",
+        "(a, b)[n > 1].sum()",
+        "[a, b][0].values[n > 1].mean()",
+        "'ab'[n > 1].sum()",
+        "g()[n > 1].sum()",
+        "y[n > 1].sum(out=z)",
         "x[0] = 1",
         "x.a = 1",
         "v = x\nv[0] = 1",
