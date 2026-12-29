@@ -49,6 +49,7 @@ pub struct Checker<'a> {
     active_packs: PackSet,
     rule_set: &'a RuleSet,
     config: &'a Config,
+    policies: Option<Box<crate::policy::FilePolicies<'a>>>,
     source_references: Option<Cow<'a, CollectedReferences>>,
     first_declaration_cache: FxHashMap<(ScopeId, &'a str), Option<TextRange>>,
     active_type_params: Vec<(ScopeId, &'a str)>,
@@ -112,7 +113,14 @@ impl<'a> Checker<'a> {
             }
         }
         let imported_roots = collect_imported_modules(&module.body);
-        let active_packs = rule_set.active_packs(&imported_roots);
+        let mut active_packs = rule_set.active_packs(&imported_roots);
+        let policies = config
+            .policies
+            .as_ref()
+            .and_then(|p| p.for_file(config, path, rule_set));
+        if policies.is_some() {
+            active_packs.insert(Pack::Policy);
+        }
         if active_packs.is_empty() {
             if !source.contains("xpx:") {
                 return Vec::new();
@@ -148,6 +156,7 @@ impl<'a> Checker<'a> {
             isolated_edits: RefCell::default(),
             eval_scope: Cell::new(None),
             active_packs,
+            policies,
             rule_set,
             config,
             source_references: None,
@@ -178,6 +187,9 @@ impl<'a> Checker<'a> {
             .map(Cow::Borrowed);
         }
         checker.visit_body(&module.body);
+        if let Some(policies) = checker.policies.take() {
+            policies.finish(&mut checker);
+        }
         checker.isolate_import_fixes();
         if source.contains("xpx:") {
             let mut diagnostics = std::mem::take(&mut checker.diagnostics);
@@ -869,7 +881,7 @@ fn module_has_future_annotations(body: &[Stmt]) -> bool {
     false
 }
 
-fn expr_head_name(mut expr: &Expr) -> Option<&ruff_python_ast::ExprName> {
+pub(crate) fn expr_head_name(mut expr: &Expr) -> Option<&ruff_python_ast::ExprName> {
     while let Expr::Attribute(attr) = expr {
         expr = &attr.value;
     }
@@ -879,7 +891,9 @@ fn expr_head_name(mut expr: &Expr) -> Option<&ruff_python_ast::ExprName> {
     }
 }
 
-fn expr_head_and_attrs(mut expr: &Expr) -> Option<(&ruff_python_ast::ExprName, Vec<&str>)> {
+pub(crate) fn expr_head_and_attrs(
+    mut expr: &Expr,
+) -> Option<(&ruff_python_ast::ExprName, Vec<&str>)> {
     let mut attrs = Vec::new();
     while let Expr::Attribute(attr) = expr {
         attrs.push(attr.attr.as_str());
@@ -911,6 +925,10 @@ impl<'a> Visitor<'a> for Checker<'a> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         self.semantic.push_node(stmt);
         rules::check_stmt(self, stmt);
+        if let Some(mut policies) = self.policies.take() {
+            policies.check_stmt(self, stmt);
+            self.policies = Some(policies);
+        }
 
         match stmt {
             Stmt::FunctionDef(func) => {
@@ -1039,6 +1057,10 @@ impl<'a> Visitor<'a> for Checker<'a> {
     fn visit_expr(&mut self, expr: &'a Expr) {
         self.semantic.push_node(expr);
         rules::check_expr(self, expr);
+        if let Some(mut policies) = self.policies.take() {
+            policies.check_expr(self, expr);
+            self.policies = Some(policies);
+        }
 
         match expr {
             Expr::Call(call) => {

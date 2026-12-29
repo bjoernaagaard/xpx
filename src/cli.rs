@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Result, anyhow, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
 use crate::rule_docs::{self, RuleExample};
@@ -19,9 +19,7 @@ use xpx::diagnostic::{
 };
 use xpx::notebook::report_location;
 use xpx::python_ast::PythonVersion;
-use xpx::registry::{
-    FixSafety, META_RULES, Pack, RuleMeta, RuleSet, RuleTier, Severity, all_rules,
-};
+use xpx::registry::{FixSafety, META_RULES, Pack, RuleMeta, RuleTier, Severity, all_rules};
 use xpx::{CheckOptions, CheckSummary, FileIoError, FixOutput};
 
 pub const EXIT_OK: u8 = 0;
@@ -43,6 +41,69 @@ pub enum Command {
     Rules(RulesArgs),
     /// Show detailed metadata for a single rule
     Rule(RuleArgs),
+    /// Verify configured project policies
+    #[command(subcommand)]
+    Policy(PolicyCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PolicyCommand {
+    /// Check a Python snippet against project policies and canonical APIs
+    #[command(after_long_help = r#"Examples in pyproject.toml
+
+[[tool.xpx.policy]]
+id = "internal"
+kind = "ban-imports"
+files = ["src/**"]
+exclude = ["src/vendor/**"]
+imports = ["pkg.internal", "pkg.internal.*"]
+allow = ["pkg.internal.public"]
+message = "Use public entry points."
+
+[[tool.xpx.policy]]
+id = "solver"
+kind = "ban-keyword"
+callee = "pkg.solve"
+keyword = "verify"
+value = false
+severity = "error"
+message = "Verify solver inputs."
+
+[[tool.xpx.policy]]
+id = "models"
+kind = "forbid-definitions"
+name = "*Model"
+base = "pkg.Base"
+owner = "src/pkg/models/**"
+message = "Keep models together."
+
+[tool.xpx.canonical-apis]
+"math.erf" = "pkg.stats.erf"
+
+Paths are project-relative globs. A keyword value matches an exact boolean, integer
+or string. Use regex instead of value for string patterns. Omit callee to check
+all calls. When both name and base are given, both must match.
+
+xpx policy test --path src/pkg/use.py --snippet 'import pkg.internal' --expect policy/internal
+xpx policy test --path src/pkg/stats.py --snippet 'from math import erf' --expect none"#)]
+    Test(PolicyTest),
+}
+
+#[derive(Debug, Args)]
+pub struct PolicyTest {
+    /// Virtual Python filename, relative to the project root
+    #[arg(long, visible_alias = "virtual-path")]
+    path: PathBuf,
+    /// Python code (defaults to stdin)
+    #[arg(long, visible_alias = "code")]
+    snippet: Option<String>,
+    /// Assert the exact set of reported IDs, or `none` for a clean snippet
+    #[arg(long, value_delimiter = ',')]
+    expect: Vec<String>,
+    #[arg(long)]
+    config: Option<PathBuf>,
+    #[arg(long, value_enum, default_value_t=OutputFormat::Concise)]
+    format: OutputFormat,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -146,9 +207,9 @@ pub struct CheckArgs {
     #[arg(long, value_enum)]
     pub min_severity: Option<Severity>,
 
-    /// Minimum remaining diagnostic or previewed `--diff` fix severity that causes exit code 1 (defaults to configured `fail-on` or `--min-severity`)
-    #[arg(long, value_enum)]
-    pub fail_on: Option<FailOn>,
+    /// Fail on a minimum severity, never, or a specific configured policy/<id>
+    #[arg(long, value_name = "error|warning|info|hint|never|policy/<id>")]
+    pub fail_on: Option<String>,
 
     /// Exit with code 0 even when diagnostics remain (equivalent to `--fail-on never`)
     #[arg(long, conflicts_with = "fail_on")]
@@ -186,6 +247,7 @@ struct ResolvedCheck {
     options: CheckOptions,
     format: OutputFormat,
     fail_on: Option<Severity>,
+    fail_policy: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -406,7 +468,24 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
         .min_severity
         .or_else(|| config.min_severity())
         .unwrap_or(Severity::Hint);
-    let fail_on = resolve_fail_on(min_severity, args.fail_on, config.fail_on(), args.exit_zero)?;
+    let (fail_on, fail_policy) = match args.fail_on.as_deref() {
+        Some(id) if id.starts_with("policy/") => {
+            let rule = config
+                .policy_rule(id)
+                .ok_or_else(|| anyhow!("unknown policy `{id}` in --fail-on"))?;
+            (None, Some(rule.id))
+        }
+        raw => {
+            let threshold = raw
+                .map(|s| FailOn::from_str(s, false))
+                .transpose()
+                .map_err(|e| anyhow!("invalid --fail-on: {e}"))?;
+            (
+                resolve_fail_on(min_severity, threshold, config.fail_on(), args.exit_zero)?,
+                None,
+            )
+        }
+    };
 
     if let Some(ref python_path) = args.python
         && python_path
@@ -426,7 +505,7 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
     } else {
         &args.ignore[..]
     };
-    let rule_set = RuleSet::from_optional_selectors_with_mode(select, ignore, args.type_check)?;
+    let rule_set = config.rule_set(select, ignore, args.type_check)?;
     let unsafe_fixes =
         fix_active && (args.fix.unsafe_fixes || config.unsafe_fixes().unwrap_or(false));
     let python = args
@@ -463,6 +542,7 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
         },
         format,
         fail_on,
+        fail_policy,
     })
 }
 
@@ -579,9 +659,73 @@ fn emit_stderr_footer(summary: &CheckSummary, args: &CheckArgs) {
 pub fn run(cli: &Cli) -> Result<ExitCode> {
     match &cli.command {
         Command::Check(args) => run_check(args),
+        Command::Policy(PolicyCommand::Test(args)) => run_policy_test(args),
         Command::Rules(args) => run_rules(args),
         Command::Rule(args) => run_rule(args),
     }
+}
+
+fn run_policy_test(args: &PolicyTest) -> Result<ExitCode> {
+    let config = match &args.config {
+        Some(path) => Config::load_file(path)?,
+        None => Config::discover(std::slice::from_ref(&args.path))?,
+    };
+    let path = config.project_root().join(&args.path);
+    let select = ["policy".to_owned(), "python/canonical-api".to_owned()];
+    let options = CheckOptions {
+        rule_set: config.rule_set(
+            Some(&select),
+            config.ignore().unwrap_or_default(),
+            TypeCheckMode::Off,
+        )?,
+        capture_sources: args.format.needs_sources(),
+        config,
+        ..CheckOptions::default()
+    };
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    let mut code = args.snippet.as_deref().unwrap_or_default().as_bytes();
+    let reader: &mut dyn io::Read = if args.snippet.is_some() {
+        &mut code
+    } else {
+        &mut input
+    };
+    let (summary, _) = check_stdin_reader(reader, &path, &options);
+    if !args.format.is_structured() {
+        emit_stderr_errors(&summary);
+    }
+    write_stdout(&format_diagnostics_with_options(
+        &summary,
+        args.format,
+        FormatOptions {
+            styled: should_style_stdout(),
+            show_fixes: false,
+        },
+    ))?;
+    if !summary.io_errors.is_empty() || !summary.syntax_errors.is_empty() {
+        return Ok(ExitCode::from(EXIT_ERROR));
+    }
+    let mut found: Vec<_> = summary.diagnostics.iter().map(|d| d.rule.id).collect();
+    found.sort_unstable();
+    found.dedup();
+    let mut expected = Vec::new();
+    if args.expect != ["none"] {
+        for id in &args.expect {
+            if id != "python/canonical-api" && options.config.policy_rule(id).is_none() {
+                bail!("unknown expected policy `{id}`");
+            }
+            expected.push(id.as_str());
+        }
+    }
+    expected.sort_unstable();
+    expected.dedup();
+    if found != expected {
+        if !args.expect.is_empty() {
+            write_stderr(&format!("expected {expected:?}, found {found:?}\n"));
+        }
+        return Ok(ExitCode::from(EXIT_FINDINGS));
+    }
+    Ok(ExitCode::from(EXIT_OK))
 }
 
 fn configure_rayon_jobs(jobs: Option<NonZeroUsize>) -> Result<()> {
@@ -673,11 +817,11 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
     }
 
     let has_failing_diagnostic = args.regression.write_baseline.is_none()
-        && resolved.fail_on.is_some_and(|threshold| {
-            summary
-                .diagnostics
-                .iter()
-                .any(|diag| diag.severity.meets(threshold))
+        && summary.diagnostics.iter().any(|diag| {
+            resolved.fail_policy == Some(diag.rule.id)
+                || resolved
+                    .fail_on
+                    .is_some_and(|threshold| diag.severity.meets(threshold))
         });
     let has_failing_preview = args.fix.diff
         && !summary.diffs.is_empty()
@@ -804,7 +948,9 @@ mod tests {
         let cli = Cli::try_parse_from(argv)?;
         match cli.command {
             Command::Check(check) => Ok(*check),
-            Command::Rules(_) | Command::Rule(_) => unreachable!("parsed check subcommand"),
+            Command::Rules(_) | Command::Rule(_) | Command::Policy(_) => {
+                unreachable!("parsed check subcommand")
+            }
         }
     }
 

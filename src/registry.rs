@@ -54,6 +54,7 @@ pub enum Pack {
     Statsmodels = 42,
     Utilsforecast = 43,
     Optimize = 44,
+    Policy = 45,
 }
 
 impl Serialize for Pack {
@@ -69,7 +70,7 @@ pub struct PackMeta {
     pub import_roots: &'static [&'static str],
 }
 
-const PACK_META: [PackMeta; 45] = [
+const PACK_META: [PackMeta; 46] = [
     PackMeta {
         name: "arch",
         every_file: false,
@@ -295,6 +296,11 @@ const PACK_META: [PackMeta; 45] = [
         every_file: true,
         import_roots: &[],
     },
+    PackMeta {
+        name: "policy",
+        every_file: true,
+        import_roots: &[],
+    },
 ];
 
 impl Pack {
@@ -344,6 +350,7 @@ impl Pack {
         Self::Statsmodels,
         Self::Utilsforecast,
         Self::Optimize,
+        Self::Policy,
     ];
 
     #[must_use]
@@ -527,6 +534,7 @@ pub const PACK_RULES: &[&[&RuleMeta]] = &[
     crate::rules::statsmodels::RULES,
     crate::rules::utilsforecast::RULES,
     crate::rules::optimize::RULES,
+    &[], // Project policies are registered by configuration.
 ];
 
 /// Rules that require the opt-in `typed` (`ty_python_semantic`) build.
@@ -595,6 +603,7 @@ pub const PACK_UNEXERCISED_FIX_REASONS: &[&[(&str, &str)]] = &[
     crate::rules::statsmodels::UNEXERCISED_FIX_REASONS,
     crate::rules::utilsforecast::UNEXERCISED_FIX_REASONS,
     crate::rules::optimize::UNEXERCISED_FIX_REASONS,
+    &[], // Project policies are registered by configuration.
 ];
 
 const _: () = assert!(PACK_UNEXERCISED_FIX_REASONS.len() + 1 == Pack::ALL.len());
@@ -644,6 +653,7 @@ pub const PACK_FIX_SAFETY_OVERRIDES: &[&[(&str, FixSafety, &str)]] = &[
     crate::rules::statsmodels::FIX_SAFETY_OVERRIDES,
     crate::rules::utilsforecast::FIX_SAFETY_OVERRIDES,
     crate::rules::optimize::FIX_SAFETY_OVERRIDES,
+    &[], // Project policies are registered by configuration.
 ];
 
 pub const META_RULES: &[&RuleMeta] = &[
@@ -770,6 +780,24 @@ impl RuleSet {
         )
     }
 
+    pub(crate) fn with_policies(
+        select: Option<&[String]>,
+        ignore: &[String],
+        mode: TypeCheckMode,
+        policies: impl Iterator<Item = &'static RuleMeta>,
+    ) -> Result<Self> {
+        let mut catalog = ALL_CATALOG_ENTRIES.to_vec();
+        catalog.extend(policies.map(|rule| (rule, RuleTier::Pure)));
+        Self::from_catalog(
+            &catalog,
+            DEFERRED_TYPED_RULES,
+            select,
+            ignore,
+            cfg!(feature = "typed"),
+            mode,
+        )
+    }
+
     fn from_catalog(
         catalog: &[(&'static RuleMeta, RuleTier)],
         deferred: &[DeferredTypedRule],
@@ -831,7 +859,7 @@ impl RuleSet {
                 select.is_none_or(|selectors| selectors.iter().any(|s| matches_selector(rule, s)));
             let ignored = ignore.iter().any(|s| matches_selector(rule, s));
             if selected && !ignored {
-                if !all_enabled {
+                if !all_enabled || rule.pack == Pack::Policy {
                     enabled_ids.insert(rule.id);
                 }
                 enabled_packs.insert(rule.pack);
@@ -872,6 +900,14 @@ impl RuleSet {
     /// Return a copy of this [`RuleSet`] with additional already-validated selectors ignored.
     #[must_use]
     pub fn without_selectors(&self, ignore: &[&str]) -> Self {
+        self.without_selectors_and_policies(ignore, std::iter::empty())
+    }
+
+    pub(crate) fn without_selectors_and_policies(
+        &self,
+        ignore: &[&str],
+        policies: impl Iterator<Item = &'static RuleMeta>,
+    ) -> Self {
         if ignore.is_empty() {
             return self.clone();
         }
@@ -885,6 +921,20 @@ impl RuleSet {
                 if tier.requires_types() {
                     type_packs.insert(rule.pack);
                 }
+            }
+        }
+        if !ignore.contains(&"policy") {
+            let ids = self
+                .enabled_ids
+                .iter()
+                .copied()
+                .filter(|id| id.starts_with("policy/"));
+            let configured = policies
+                .filter(|rule| self.is_enabled(rule))
+                .map(|rule| rule.id);
+            for id in ids.chain(configured).filter(|id| !ignore.contains(id)) {
+                enabled_ids.insert(id);
+                enabled_packs.insert(Pack::Policy);
             }
         }
         let mut ignored_meta_ids = self.ignored_meta_ids.clone();
@@ -1101,7 +1151,7 @@ mod tests {
                 .import_roots
                 .contains(&"optuna")
         );
-        assert_eq!(Pack::ALL.len(), 45);
+        assert_eq!(Pack::ALL.len(), 46);
         assert_eq!(Pack::Xpx as u8, 37);
         assert_eq!(Pack::Coreforecast as u8, 38);
         assert_eq!(Pack::Hierarchicalforecast as u8, 39);

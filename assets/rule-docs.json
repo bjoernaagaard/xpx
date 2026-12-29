@@ -4130,6 +4130,15 @@
       }
     ]
   },
+  "python/canonical-api": {
+    "explanation": "Route each external symbol through the project's public implementation. This keeps validation and numerical conventions consistent.\n\n```toml\n[tool.xpx.canonical-apis]\n\"math.erf\" = \"billing.distributions.erf\"\n\"scipy.stats.norm\" = { replacement = \"billing.distributions.Normal\", exclude = [\"src/billing/legacy/**\"] }\n```\n\nThe rule reports each symbol once per file in the replacement package. It checks explicit imports and qualified references, including import aliases. The implementation module, its descendants and tests are exempt. Use optional `files` and `exclude` globs to narrow an entry. Paths are relative to the project root. With no entries the rule is off.\n\nCheck a snippet with `xpx policy test --path src/billing/report.py --snippet 'from math import erf' --expect python/canonical-api`. Use `--expect none` for an exemption. Check the wrapper's signature before changing callers.",
+    "examples": [
+      {
+        "before": "from math import erf\n\ny = erf(x)",
+        "after": "from billing.distributions import erf\n\ny = erf(x)"
+      }
+    ]
+  },
   "python/citation-outside-references": {
     "explanation": "Move each author and year citation or `et al.` in a Python comment or docstring to a numpydoc `References` section. Give the section a dashed underline of at least three characters. Its scope ends with the docstring. A year alone can stay in the prose.\n\n```toml\n[tool.xpx.references]\ncitation-paths = [\"src\"]\n```\n\nList files or directories relative to the project file. The default empty list disables this check. Each match points to the citation. Choose the appropriate docstring for a citation in a comment.",
     "examples": [

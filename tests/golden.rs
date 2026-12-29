@@ -16,8 +16,11 @@ use xpx::registry::{
 
 /// Explicit allowlist for curated rules that genuinely have no `# xpd:` marker anywhere in
 /// `curated-rules/samples`. Pre-populated in Wave 0 by scanning all 566 rules.
-const RULES_WITHOUT_POSITIVE_MARKERS: &[&str] =
-    &["python/mock-return-echo", "python/module-getattr-shim"];
+const RULES_WITHOUT_POSITIVE_MARKERS: &[&str] = &[
+    "python/canonical-api",
+    "python/mock-return-echo",
+    "python/module-getattr-shim",
+];
 
 /// Packs exercised together in the shared `samples/nixtla/` fixture directory.
 const NIXTLA_PACKS: &[Pack] = &[
