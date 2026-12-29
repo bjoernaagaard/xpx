@@ -174,7 +174,8 @@ fn pandas_key_proofs_accept_sound_producers_and_preservers() {
             // A key that is unique alone is unique together with more columns.
             "r = b.drop_duplicates('k')\na.merge(r, on=['k', 'd'], how='left')",
             "r = b.drop_duplicates('k')\na.merge(r, left_on='x', right_on='k', how='left')",
-            // Preservers.
+            // On nonempty frames drop_duplicates checks string keys against complete column
+            // labels. It raises on MultiIndex columns even if the top level includes "k".
             "r = b.drop_duplicates('k').copy()\nr = r[(r['v'] > 0) & ~r['w'].isna()]\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nmask = r['v'] > 0\nr = r.loc[mask]\na.merge(r[:5], on='k', how='left')",
             "r = b.drop_duplicates('k').assign(v=1)\na.merge(r, on='k', how='left')",
@@ -331,6 +332,77 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "r = b.drop_duplicates('k')\na.merge(r, on=('k', 'd'), how='left')",
         ],
     );
+}
+
+#[test]
+fn pandas_masks_need_evidence_about_the_source_columns() {
+    assert_joins(
+        ObjectLibrary::Pandas,
+        false,
+        &[
+            // A unique key can coexist with several columns under "v".
+            "assert b['k'].is_unique\nr = b[b['v'] > 0]\na.merge(r, on='k', how='left')",
+            "from pandas import pivot_table\nr = pivot_table(b, index='k', columns='d', values=['v']).reset_index()\nassert r['k'].is_unique\na.merge(r[r['v'] > 0], on='k', how='left')",
+            "r = b.drop_duplicates('k')\nr.columns = pd.MultiIndex.from_tuples([('k', ''), ('v', 'x')])\nassert r['k'].is_unique\na.merge(r[r['v'] > 0], on='k', how='left')",
+            "r = b.copy()\nassert r['k'].is_unique\nr = r[(r['v'] > 0) & ~r['w'].isna()]\na.merge(r, on='k', how='left')",
+            "assert b['k'].is_unique\nmask = b['v'] > 0\na.merge(b.loc[mask], on='k', how='left')",
+            "assert b['k'].is_unique\nr = b[(b['v'] > b['v'].mean()) | (b.w == 3)]\na.merge(r, on='k', how='left')",
+            // The spelling of the variable survives a rebinding. Its columns need not.
+            "r = b.groupby('k').ohlc().reset_index()\nmask = r['v'] > 0\nr = c.drop_duplicates('k')\na.merge(r[mask], on='k', how='left')",
+            "r = b.drop_duplicates('k')\nmask = c['v'] > 0\nwith f():\n    mask = r['v'] > 0\na.merge(r[mask], on='k', how='left')",
+            // The selected group may still contain several subcolumns.
+            "r = b.groupby('k')['v'].sum().reset_index()\na.merge(r[r['v'] > 0], on='k', how='left')",
+            "r = b.groupby('k')['v'].sum().reset_index()\nassert a['k'].is_unique\na.merge(r[r['v'] > 0], on='k')",
+        ],
+    );
+    assert_joins(
+        ObjectLibrary::Pandas,
+        true,
+        &[
+            "assert b['k'].is_unique\na.merge(b, on='k', how='left')",
+            "from pandas import pivot_table\nr = pivot_table(b, index='k', columns='d', values=['v']).reset_index()\nassert r['k'].is_unique\na.merge(r[:5], on='k', how='left')",
+            "r = b.drop_duplicates('k')\nr.columns = pd.MultiIndex.from_tuples([('k', ''), ('v', 'x')])\nassert r['k'].is_unique\na.merge(r, on='k', how='left')",
+            "r = b.groupby('k').ohlc().reset_index()\nr = c.drop_duplicates('k')\nmask = r['v'] > 0\na.merge(r[mask], on='k', how='left')",
+        ],
+    );
+}
+
+#[test]
+fn join_keys_do_not_depend_on_a_context_manager_propagating_exceptions() {
+    for (library, unique, join) in [
+        (
+            ObjectLibrary::Pandas,
+            "b.drop_duplicates('k')",
+            "a.merge(r, on='k', how='left')",
+        ),
+        (
+            ObjectLibrary::Polars,
+            "b.unique('k')",
+            "a.join(r, on='k', how='left')",
+        ),
+    ] {
+        let manager = "class Swallow:\n    def __enter__(self): pass\n    def __exit__(self, *exc): return True";
+        assert_joins(
+            library,
+            false,
+            &[
+                &format!("{manager}\nr = c\nwith Swallow():\n    f()\n    r = {unique}\n{join}"),
+                &format!("r = c\nwith f():\n    r = {unique}\n{join}"),
+                &format!(
+                    "r = {unique}\nwith f():\n    if flag:\n        r = c\n        raise ValueError\n{join}"
+                ),
+            ],
+        );
+        assert_joins(
+            library,
+            true,
+            &[
+                &format!("{manager}\nr = c\nwith Swallow():\n    r = {unique}\n    {join}"),
+                &format!("r = {unique}\nwith f():\n    other = c\n{join}"),
+                &format!("with f():\n    r = c\nr = {unique}\n{join}"),
+            ],
+        );
+    }
 }
 
 #[test]

@@ -50,8 +50,8 @@ impl JoinKeyEvidence {
 /// Integer keys above 2**53 pass them too, and can still collide when `merge` compares them with a
 /// float column. `validate=` does not detect that either.
 ///
-/// A frame that arrives with several column levels, for example as a parameter, is not recognized.
-/// `df[df["v"] > 0]` then replaces keys with `NaN` instead of dropping rows.
+/// A pandas boolean frame replaces keys with `NaN` instead of dropping rows. Only carry a key
+/// proof through a column mask when the columns must be flat for rows that can match.
 ///
 /// A column saved in a variable is not followed. `s = df["k"]; s[0] = 1` leaves `df` alone in pandas
 /// 3, but `s.array[0] = 1` writes into it.
@@ -67,9 +67,17 @@ pub fn prove_join_keys<'ast>(
     };
     let join = proof.parse_join(call)?;
     let at = call.range();
+    let query = |keys, other| Query {
+        keys,
+        place: KeyPlace::Columns,
+        at,
+        depth: 0,
+        inner_peer: (library == ObjectLibrary::Pandas && join.kind == JoinKind::Inner)
+            .then_some((other, at)),
+    };
     Some(JoinKeyEvidence {
-        left_unique: proof.is_unique(join.left, Query::columns(&join.left_keys, at)),
-        right_unique: proof.is_unique(join.right, Query::columns(&join.right_keys, at)),
+        left_unique: proof.is_unique(join.left, query(&join.left_keys, join.right)),
+        right_unique: proof.is_unique(join.right, query(&join.right_keys, join.left)),
         kind: join.kind,
     })
 }
@@ -113,18 +121,11 @@ struct Query<'q, 'ast> {
     place: KeyPlace,
     at: TextRange,
     depth: usize,
+    /// The other input of the immediate inner merge, at the merge site.
+    inner_peer: Option<(&'ast ast::Expr, TextRange)>,
 }
 
-impl<'q, 'ast> Query<'q, 'ast> {
-    fn columns(keys: &'q [&'ast str], at: TextRange) -> Self {
-        Self {
-            keys,
-            place: KeyPlace::Columns,
-            at,
-            depth: 0,
-        }
-    }
-
+impl Query<'_, '_> {
     fn contains(&self, key: &str) -> bool {
         self.keys.contains(&key)
     }
@@ -281,7 +282,10 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         }
         match expr {
             ast::Expr::Name(name) => self.name_is_unique(name, query),
-            ast::Expr::Call(call) => self.call_is_unique(call, query),
+            ast::Expr::Call(call) => {
+                query.inner_peer = None;
+                self.call_is_unique(call, query)
+            }
             ast::Expr::Subscript(subscript) => self.subscript_is_unique(subscript, query),
             ast::Expr::If(conditional) => {
                 self.is_unique(&conditional.body, query)
@@ -291,8 +295,44 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         }
     }
 
+    /// `ty` can miss a suppressed exception when the exit method has an unknown return type.
+    /// Check all bindings of this local, including ones on paths `ty` considers exceptional.
+    /// A use inside the same `with` still sees the assignment before the manager exits.
+    fn local_definitions(&self, name: &ast::ExprName) -> Option<Vec<Definition<'db>>> {
+        let definitions = self.facts.local_definitions(name)?;
+        let db = self.facts.provider().db();
+        let parsed = self.facts.parsed();
+        let first = definitions
+            .iter()
+            .min_by_key(|def| def.focus_range(db, parsed).range().start())?;
+        let anchor = first.focus_range(db, parsed).range();
+        let bindings = ty_python_core::use_def_map(db, first.scope(db));
+        for binding in bindings.reachable_bindings(first.place(db)) {
+            let Some(definition) = binding.binding.definition() else {
+                continue;
+            };
+            let reaches_use = definitions.contains(&definition);
+            if !reaches_use
+                && !self
+                    .facts
+                    .rebinds_between(&[definition], anchor, name.range())
+            {
+                continue;
+            }
+            let target = definition.focus_range(db, parsed).range();
+            let node = ast::find_node::covering_node(parsed.syntax().into(), target);
+            if node.ancestors().any(|ancestor| {
+                matches!(ancestor, ast::AnyNodeRef::StmtWith(stmt)
+                    if !reaches_use || !stmt.range().contains_range(name.range()))
+            }) {
+                return None;
+            }
+        }
+        Some(definitions)
+    }
+
     fn name_is_unique(&self, name: &'ast ast::ExprName, query: Query<'_, 'ast>) -> bool {
-        let Some(definitions) = self.facts.local_definitions(name) else {
+        let Some(definitions) = self.local_definitions(name) else {
             return false;
         };
         if query.place == KeyPlace::Columns && self.guard_proves(name, &definitions, query) {
@@ -680,12 +720,13 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
     fn subscript_is_unique(
         &self,
         subscript: &'ast ast::ExprSubscript,
-        query: Query<'_, 'ast>,
+        mut query: Query<'_, 'ast>,
     ) -> bool {
         let slice = subscript.slice.as_ref();
+        let peer = query.inner_peer.take();
         if let ast::Expr::Attribute(indexer) = subscript.value.as_ref() {
             let selects_rows = match indexer.attr.as_str() {
-                "loc" => slice.is_slice_expr() || self.filters_rows(slice, &indexer.value),
+                "loc" => slice.is_slice_expr() || self.filters_rows(slice, &indexer.value, peer),
                 "iloc" => slice.is_slice_expr(),
                 _ => false,
             };
@@ -708,7 +749,8 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
             // One column of an aggregated frame keeps its group keys in the index.
             ast::Expr::StringLiteral(_) => query.place == KeyPlace::Index,
             _ => {
-                self.library == ObjectLibrary::Pandas && self.filters_rows(slice, &subscript.value)
+                self.library == ObjectLibrary::Pandas
+                    && self.filters_rows(slice, &subscript.value, peer)
             }
         };
         keeps_keys && self.is_unique(&subscript.value, query)
@@ -739,7 +781,10 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 .operands
                 .iter()
                 .all(|operand| self.is_row_aligned(operand, frame)),
-            _ => is_column(expr, frame) || self.facts.is_scalar(expr),
+            _ => {
+                column_frame(expr).is_some_and(|name| name.id == frame)
+                    || self.facts.is_scalar(expr)
+            }
         }
     }
 
@@ -839,91 +884,120 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         }
     }
 
-    fn filters_rows(&self, mask: &'ast ast::Expr, frame: &'ast ast::Expr) -> bool {
-        self.is_row_mask(mask, frame, 0) && !self.may_have_column_levels(frame, &mut Vec::new())
+    fn filters_rows(
+        &self,
+        mask: &'ast ast::Expr,
+        frame: &'ast ast::Expr,
+        peer: Option<(&'ast ast::Expr, TextRange)>,
+    ) -> bool {
+        // pandas requires equal column depths at merge. If either input of an inner merge
+        // is empty there are no matches. Do not carry this fact through intervening calls.
+        frame
+            .as_name_expr()
+            .is_some_and(|name| self.is_row_mask(mask, name, 0))
+            && (self.flat_when_nonempty(frame, mask.range(), 0)
+                || peer.is_some_and(|(other, at)| self.flat_when_nonempty(other, at, 0)))
     }
 
-    /// Whether `expr` derives from a call that can give a pandas frame several column levels. Then
-    /// `df["v"]` is a frame, and no guard on the keys makes `df["v"] > 0` a row filter.
-    fn may_have_column_levels(
-        &self,
-        expr: &'ast ast::Expr,
-        visited: &mut Vec<Definition<'db>>,
-    ) -> bool {
-        if expr.is_literal_expr() {
+    /// Positive evidence for a single column level. A uniqueness guard says nothing about
+    /// column depth, and a write to `columns` invalidates even a known producer.
+    fn flat_when_nonempty(&self, expr: &'ast ast::Expr, at: TextRange, depth: usize) -> bool {
+        if depth >= MAX_PROOF_DEPTH || !self.take_step() {
             return false;
         }
-        if !self.take_step() {
-            return true;
-        }
         match expr {
-            ast::Expr::Name(name) => {
-                let definitions = self.facts.local_definitions(name).unwrap_or_default();
-                definitions.into_iter().any(|definition| {
-                    if visited.contains(&definition) {
-                        return false;
-                    }
-                    visited.push(definition);
+            ast::Expr::Name(name) => self.local_definitions(name).is_some_and(|definitions| {
+                definitions.into_iter().all(|definition| {
                     self.facts
                         .definition_value(definition)
-                        .is_some_and(|value| self.may_have_column_levels(value, visited))
+                        .is_some_and(|value| {
+                            self.is_undisturbed(name, value.range(), at)
+                                && self.flat_when_nonempty(value, value.range(), depth + 1)
+                        })
                 })
+            }),
+            ast::Expr::Subscript(subscript) if subscript.slice.is_list_expr() => {
+                self.key_list(&subscript.slice).is_some()
+                    && self.flat_when_nonempty(&subscript.value, at, depth + 1)
             }
             ast::Expr::Call(call) => {
-                let arguments = &call.arguments;
-                let adds_levels = method_parts(call).is_some_and(|(receiver, method, _)| {
-                    let has_levels = match method {
-                        "agg" | "aggregate" => match arguments.find_argument_value("func", 0) {
-                            Some(ast::Expr::Dict(dict)) => !dict
-                                .items
-                                .iter()
-                                .all(|item| self.reduces_groups(&item.value)),
-                            function => function.is_some_and(|f| !self.reduces_groups(f)),
-                        },
-                        "concat" => arguments.find_keyword("axis").is_some(),
-                        _ => matches!(
-                            method,
-                            "crosstab" | "describe" | "ohlc" | "pivot" | "pivot_table" | "unstack"
-                        ),
-                    };
-                    has_levels || self.may_have_column_levels(receiver, visited)
-                });
-                let keywords = arguments.keywords.iter().map(|keyword| &keyword.value);
-                adds_levels
-                    || arguments
-                        .args
-                        .iter()
-                        .chain(keywords)
-                        .any(|value| self.may_have_column_levels(value, visited))
+                let Some((receiver, method, args)) = method_parts(call) else {
+                    return false;
+                };
+                if has_star_or_kw_spread(args) || args.find_keyword("inplace").is_some() {
+                    return false;
+                }
+                match method {
+                    // On nonempty frames pandas checks membership against complete labels.
+                    // A string cannot be a tuple label, even if it names a first level.
+                    "drop_duplicates" => args
+                        .find_argument_value("subset", 0)
+                        .is_some_and(|subset| self.key_list(subset).is_some()),
+                    "agg" | "aggregate" => {
+                        matches!(method_call(receiver), Some((_, "groupby", _)))
+                            && self.flat_aggregation(args)
+                    }
+                    _ if PANDAS_ROW_METHODS.contains(&method) => {
+                        self.flat_when_nonempty(receiver, at, depth + 1)
+                    }
+                    _ => false,
+                }
             }
-            ast::Expr::Subscript(subscript) => {
-                self.may_have_column_levels(&subscript.value, visited)
-            }
-            ast::Expr::Attribute(attr) => self.may_have_column_levels(&attr.value, visited),
-            ast::Expr::If(branches) => [&branches.body, &branches.orelse]
-                .into_iter()
-                .any(|branch| self.may_have_column_levels(branch, visited)),
-            ast::Expr::List(list) => list
-                .elts
-                .iter()
-                .any(|element| self.may_have_column_levels(element, visited)),
             _ => false,
         }
     }
 
-    /// Whether `expr` is a boolean column computed from `frame`. A boolean frame is not a row
-    /// filter: `df[df > 1]` keeps every row and replaces values, keys included, with NaN.
-    fn is_row_mask(&self, expr: &'ast ast::Expr, frame: &ast::Expr, depth: usize) -> bool {
-        let Some(frame_name) = frame.as_name_expr().map(|name| name.id.as_str()) else {
+    /// Named outputs or one reduction per string label, never a list of reductions.
+    fn flat_aggregation(&self, args: &ast::Arguments) -> bool {
+        match &*args.args {
+            [] => {
+                !args.keywords.is_empty()
+                    && args.find_keyword("func").is_none()
+                    && args.keywords.iter().all(|kw| kw.value.is_tuple_expr())
+            }
+            [ast::Expr::Dict(dict)] => {
+                !dict.items.is_empty()
+                    && dict.items.iter().all(|item| {
+                        item.key
+                            .as_ref()
+                            .is_some_and(ast::Expr::is_string_literal_expr)
+                            && self.reduces_groups(&item.value)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// The frame read by a saved mask may have been rebound or changed before filtering.
+    fn same_frame(&self, source: &'ast ast::ExprName, frame: &'ast ast::ExprName) -> bool {
+        if source.id != frame.id {
+            return false;
+        }
+        let Some(seen) = self.local_definitions(source) else {
             return false;
         };
+        let (start, end) = if source.start() < frame.start() {
+            (source.range(), frame.range())
+        } else {
+            (frame.range(), source.range())
+        };
+        self.local_definitions(frame).as_ref() == Some(&seen)
+            && !self.facts.rebinds_between(&seen, start, end)
+            && self.is_undisturbed(frame, start, end)
+    }
+
+    /// Whether `expr` is a boolean column computed from `frame`. A boolean frame is not a row
+    /// filter: `df[df > 1]` keeps every row and replaces values, keys included, with NaN.
+    fn is_row_mask(&self, expr: &'ast ast::Expr, frame: &'ast ast::ExprName, depth: usize) -> bool {
+        let is_column =
+            |operand| column_frame(operand).is_some_and(|source| self.same_frame(source, frame));
         if depth >= MAX_PROOF_DEPTH || !self.take_step() {
             return false;
         }
         match expr {
             ast::Expr::Compare(compare) => {
                 // A comparison with a frame or a two-dimensional array is not a row filter.
-                let has_one_dimension = |operand: &ast::Expr| {
+                let has_one_dimension = |operand: &'ast ast::Expr| {
                     let base = match method_call(operand) {
                         Some((column, method, _))
                             if PANDAS_AGGREGATIONS.contains(&method)
@@ -933,9 +1007,9 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                         }
                         _ => operand,
                     };
-                    is_column(base, frame_name) || self.facts.is_scalar(operand)
+                    is_column(base) || self.facts.is_scalar(operand)
                 };
-                compare.operands.iter().any(|e| is_column(e, frame_name))
+                compare.operands.iter().any(is_column)
                     && compare.operands.iter().all(has_one_dimension)
             }
             ast::Expr::BinOp(binary)
@@ -951,26 +1025,26 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 self.is_row_mask(&unary.operand, frame, depth + 1)
             }
             ast::Expr::Call(_) => method_call(expr).is_some_and(|(receiver, method, _)| {
-                method == "duplicated"
+                (method == "duplicated"
+                    && receiver
+                        .as_name_expr()
+                        .is_some_and(|source| self.same_frame(source, frame)))
                     || (matches!(
                         method,
-                        "between" | "isin" | "isna" | "isnull" | "notna" | "notnull"
-                    ) && is_column(receiver, frame_name))
+                        "between" | "duplicated" | "isin" | "isna" | "isnull" | "notna" | "notnull"
+                    ) && is_column(receiver))
             }),
-            ast::Expr::Name(name) => {
-                self.facts
-                    .local_definitions(name)
-                    .is_some_and(|definitions| {
-                        definitions.iter().all(|&definition| {
-                            self.facts
-                                .definition_value(definition)
-                                .is_some_and(|value| {
-                                    self.is_undisturbed(name, value.range(), name.range())
-                                        && self.is_row_mask(value, frame, depth + 1)
-                                })
+            ast::Expr::Name(name) => self.local_definitions(name).is_some_and(|definitions| {
+                definitions.iter().all(|&definition| {
+                    self.facts
+                        .definition_value(definition)
+                        .is_some_and(|value| {
+                            value.end() <= frame.start()
+                                && self.is_undisturbed(name, value.range(), name.range())
+                                && self.is_row_mask(value, frame, depth + 1)
                         })
-                    })
-            }
+                })
+            }),
             _ => false,
         }
     }
@@ -1133,31 +1207,32 @@ fn column_of(expr: &ast::Expr) -> Option<(&ast::Expr, Vec<&str>)> {
     Some((&subscript.value, vec![key]))
 }
 
-fn is_name(expr: &ast::Expr, expected: &str) -> bool {
-    matches!(expr, ast::Expr::Name(name) if name.id.as_str() == expected)
-}
-
-/// Whether `expr` reads one column of the variable `frame`, such as `df["v"]`, `df.v` or
-/// `df["v"].str.len()`.
-fn is_column(expr: &ast::Expr, frame: &str) -> bool {
-    let is_frame = |base: &ast::Expr| is_name(base, frame);
+/// Frame read by a column expression such as `df["v"]`, `df.v` or `df["v"].str.len()`.
+fn column_frame(expr: &ast::Expr) -> Option<&ast::ExprName> {
     match expr {
-        ast::Expr::Subscript(subscript) => {
-            subscript.slice.is_string_literal_expr() && is_frame(&subscript.value)
+        ast::Expr::Subscript(subscript) if subscript.slice.is_string_literal_expr() => {
+            subscript.value.as_name_expr()
         }
-        ast::Expr::Attribute(attr) if is_frame(&attr.value) => {
-            !matches!(attr.attr.as_str(), "T" | "values" | "iloc" | "loc")
+        ast::Expr::Attribute(attr) if attr.value.is_name_expr() => {
+            if matches!(attr.attr.as_str(), "T" | "values" | "iloc" | "loc") {
+                return None;
+            }
+            attr.value.as_name_expr()
         }
-        // An array, unlike a `Series`, broadcasts against a two-dimensional array.
-        // `dt.components` is a frame.
-        ast::Expr::Attribute(attr) => {
-            !matches!(attr.attr.as_str(), "array" | "components" | "values")
-                && is_column(&attr.value, frame)
+        // An array broadcasts against a two-dimensional array. `dt.components` is a frame.
+        ast::Expr::Attribute(attr)
+            if !matches!(attr.attr.as_str(), "array" | "components" | "values") =>
+        {
+            column_frame(&attr.value)
         }
-        ast::Expr::Call(_) => method_call(expr).is_some_and(|(receiver, method, _)| {
-            COLUMN_METHODS.contains(&method) && is_column(receiver, frame)
-        }),
-        _ => false,
+        ast::Expr::Call(_) => {
+            let (receiver, method, _) = method_call(expr)?;
+            COLUMN_METHODS
+                .contains(&method)
+                .then(|| column_frame(receiver))
+                .flatten()
+        }
+        _ => None,
     }
 }
 
