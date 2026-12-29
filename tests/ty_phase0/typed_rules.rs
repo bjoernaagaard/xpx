@@ -564,6 +564,11 @@ np.diag(v) @ np.ones((1, 2))
 #[test]
 fn broadcast_needs_stable_values_and_row_major_layout() {
     for setup in [
+        "a = np.eye(2)\nbox = [a] * 2\nbox[0][0, 0] = np.inf",
+        "a = np.eye(2)\nbox = 2 * (a,)\nbox[0][0, 0] = np.inf",
+        "a = np.eye(2)\nbox = [] + [a]\nbox[0][0, 0] = np.inf",
+        "a = np.eye(2)\nbox = ([a] * 2) or []\nbox[0][0, 0] = np.inf",
+        "a = np.eye(2)\na[0 if (box := [a]) else 1].T + 1\nbox[0][0, 0] = np.inf",
         "a = np.eye(2)\nnp.diag(a).base[0, 0] = np.inf",
         "a = np.eye(2)\nx = np.diag(a)\nx.base[0, 0] = np.inf",
         "a = np.array([[1., 2.], [3., 4.]]).T",
@@ -584,6 +589,48 @@ np.eye(2).transpose() @ np.diag(v)
 np.eye(2).swapaxes(0, 1) @ np.diag(v)
 ";
     assert_eq!(apply_fixes(source, &findings(DIAGONAL, source), false).1, 0);
+}
+
+#[test]
+fn broadcast_rejects_shared_rows_converted_to_arrays() {
+    for copy in ["rows * 2", "rows + []", "rows.copy()"] {
+        let source = format!(
+            "import numpy as np\nrows = [[1., 1.]]\nbox = {copy}\nbox[0][0] = np.inf\nnp.array(rows) @ np.diag(np.ones(2))\n"
+        );
+        assert_eq!(
+            apply_fixes(&source, &findings(DIAGONAL, &source), false).1,
+            0,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn broadcast_requires_non_boolean_indices_and_dimensions() {
+    for product in [
+        "a @ np.diag(a[i])",
+        "np.diag(a[:, i]) @ np.eye(2)",
+        "np.ones((i, 2)) @ np.diag(v)",
+        "np.eye(i, 2) @ np.diag(v)",
+    ] {
+        let source = format!(
+            "import numpy as np\ndef f(i: int):\n    a = np.eye(2)\n    v = np.ones(2)\n    return {product}\nf(True)\n"
+        );
+        assert_eq!(
+            apply_fixes(&source, &findings(DIAGONAL, &source), false).1,
+            0,
+            "{source}"
+        );
+    }
+
+    let source = r"
+import numpy as np
+i = 0
+a = np.eye(2)
+mask = a * 2 > a + 1
+a @ np.diag(a[i])
+";
+    assert_eq!(apply_fixes(source, &findings(DIAGONAL, source), false).1, 1);
 }
 
 #[test]

@@ -272,6 +272,7 @@ fn pandas_key_proofs_reject_every_invalidator() {
             "r = b.drop_duplicates('k')\nr.pipe(f)\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nwrite = r.insert\nwrite(0, 'k', 1)\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nalias = r\nalias['k'] = 1\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nbox = [r] * 2\nbox[0]['k'] = 1\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nitems.append(r)\nf()\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\nf(frame=[r])\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\ndef later():\n    r['k'] = 1\nlater()\na.merge(r, on='k', how='left')",

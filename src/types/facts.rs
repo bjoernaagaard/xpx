@@ -43,6 +43,8 @@ type DisturbanceKey<'ast> = (TextRange, &'ast str, ObjectLibrary);
 /// How a use may invalidate a fact about an object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum DisturbanceKind {
+    /// A shallow copy shares nested elements of a Python sequence, but not array data.
+    SequenceAlias,
     /// A diagonal can expose its input matrix via the returned view's base.
     DiagonalView,
     /// Another name, container or view may now refer to the object.
@@ -653,7 +655,7 @@ impl ObjectLibrary {
             && arguments.args.len() <= 4
             && !arguments.args.iter().any(ast::Expr::is_starred_expr);
         if reads.contains(&method) && is_plain {
-            None
+            (self == Self::Numpy && method == "copy").then_some(DisturbanceKind::SequenceAlias)
         } else if self == Self::Numpy && method == "resize" {
             Some(DisturbanceKind::Reshaped)
         } else {
@@ -757,6 +759,20 @@ impl<'ast> DisturbanceFinder<'_, '_, '_, 'ast> {
             }
     }
 
+    /// A view can hide a binding in any index, as in `a[0 if (box := [a]) else 1].T`.
+    fn visit_indices(&mut self, mut expr: &'ast ast::Expr) -> &'ast ast::Expr {
+        loop {
+            expr = match expr {
+                ast::Expr::Attribute(attr) => &attr.value,
+                ast::Expr::Subscript(subscript) => {
+                    self.visit_in(&subscript.slice, None);
+                    &subscript.value
+                }
+                _ => return expr,
+            };
+        }
+    }
+
     /// Visits an assignment or deletion target. Writing through the tracked name disturbs it, and
     /// rebinding the bare name does not, because `ty` reports that as a new definition. `at` is the
     /// moment of the write, which for an assignment comes after its value is evaluated.
@@ -771,17 +787,7 @@ impl<'ast> DisturbanceFinder<'_, '_, '_, 'ast> {
             }
             ast::Expr::Starred(starred) => self.visit_target(&starred.value, at),
             _ => {
-                let mut base = target;
-                loop {
-                    base = match base {
-                        ast::Expr::Attribute(attr) => &attr.value,
-                        ast::Expr::Subscript(subscript) => {
-                            self.visit_in(&subscript.slice, None);
-                            &subscript.value
-                        }
-                        _ => break,
-                    };
-                }
+                let base = self.visit_indices(target);
                 if matches!(base, ast::Expr::Name(name) if name.id.as_str() == self.name) {
                     let kind = if self.library == ObjectLibrary::Numpy && target.is_attribute_expr()
                     {
@@ -947,7 +953,16 @@ impl<'ast> Visitor<'ast> for DisturbanceFinder<'_, '_, '_, 'ast> {
                     self.visit_target(target, target.start());
                 }
             }
-            ast::Stmt::Expr(statement) => self.visit_in(&statement.value, None),
+            ast::Stmt::Expr(statement) => match statement.value.as_ref() {
+                // A discarded sequence cannot retain its elements for a later write.
+                ast::Expr::List(ast::ExprList { elts, .. })
+                | ast::Expr::Tuple(ast::ExprTuple { elts, .. }) => {
+                    for element in elts {
+                        self.visit_in(element, None);
+                    }
+                }
+                expr => self.visit_in(expr, None),
+            },
             ast::Stmt::Return(ast::StmtReturn {
                 value: Some(value), ..
             }) => {
@@ -971,19 +986,11 @@ impl<'ast> Visitor<'ast> for DisturbanceFinder<'_, '_, '_, 'ast> {
             self.visit_target(expr, expr.end());
             return;
         }
-        if self.is_tracked(expr) {
+        if self.is_tracked(expr) || self.is_column_array(expr) {
             if let Some(kind) = context {
                 self.record(kind, expr.start());
             }
-            if let ast::Expr::Subscript(subscript) = expr {
-                self.visit_in(&subscript.slice, None);
-            }
-            return;
-        }
-        if self.is_column_array(expr) {
-            if let Some(kind) = context {
-                self.record(kind, expr.start());
-            }
+            self.visit_indices(expr);
             return;
         }
         match expr {
@@ -1009,8 +1016,13 @@ impl<'ast> Visitor<'ast> for DisturbanceFinder<'_, '_, '_, 'ast> {
                 self.visit_in(&subscript.slice, None);
             }
             ast::Expr::BinOp(binary) => {
-                self.visit_in(&binary.left, None);
-                self.visit_in(&binary.right, None);
+                // Array arithmetic reads its inputs, but `rows * 2` and `rows + more`
+                // can expose a row before `np.array(rows)` converts it.
+                let context = (self.library == ObjectLibrary::Numpy
+                    && matches!(binary.op, ast::Operator::Add | ast::Operator::Mult))
+                .then_some(DisturbanceKind::SequenceAlias);
+                self.visit_in(&binary.left, context);
+                self.visit_in(&binary.right, context);
             }
             ast::Expr::UnaryOp(unary) => self.visit_in(&unary.operand, None),
             ast::Expr::Compare(compare) => {
@@ -1018,13 +1030,6 @@ impl<'ast> Visitor<'ast> for DisturbanceFinder<'_, '_, '_, 'ast> {
                     self.visit_in(operand, None);
                 }
             }
-            ast::Expr::List(ast::ExprList { elts, .. })
-            | ast::Expr::Tuple(ast::ExprTuple { elts, .. }) => {
-                for element in elts {
-                    self.visit_in(element, context);
-                }
-            }
-            ast::Expr::Starred(starred) => self.visit_in(&starred.value, context),
             ast::Expr::Lambda(lambda) => {
                 // Defaults run here, outside the scope of the parameters.
                 let parameters = lambda.parameters.as_deref();
@@ -1041,6 +1046,8 @@ impl<'ast> Visitor<'ast> for DisturbanceFinder<'_, '_, '_, 'ast> {
                     });
                 }
             }
+            // Containers retain their elements even in read-only operands like `[a] * 2`.
+            // Walk their children with the default Aliased context.
             _ => walk_expr(self, expr),
         }
     }

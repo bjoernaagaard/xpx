@@ -12,7 +12,7 @@ use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashMap;
 
 use crate::types::facts::{DisturbanceKind, FileFacts, ObjectLibrary};
-use crate::types::provider::{ProbeId, TypeProvider, TypeUncertainty};
+use crate::types::provider::{ProbeId, TypeProvider};
 
 const MAX_EXPRESSION_DEPTH: usize = 24;
 
@@ -411,6 +411,7 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
             name.range(),
         ) {
             None => facts,
+            Some(DisturbanceKind::SequenceAlias) if facts.kind != ValueKind::Sequence => facts,
             Some(DisturbanceKind::DiagonalView) if facts.ndim == Some(1) => facts,
             Some(DisturbanceKind::Reshaped) => unknown,
             // Writes into an array change its values, but not its dtype or shape.
@@ -702,11 +703,17 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
                 facts
             }
             Family::Identity => {
+                let columns = argument("M")
+                    .filter(|m| !m.is_none_literal_expr())
+                    .unwrap_or(first);
+                if !self.is_integer(first, depth)
+                    || !self.is_integer(columns, depth)
+                    || argument("k").is_some_and(|k| !self.is_integer(k, depth))
+                {
+                    return ArrayFacts::unknown(false);
+                }
                 let rows = self.length(first, depth);
-                let columns = match argument("M") {
-                    None | Some(ast::Expr::NoneLiteral(_)) => rows,
-                    Some(columns) => self.length(columns, depth),
-                };
+                let columns = self.length(columns, depth);
                 ArrayFacts::array(
                     declared.unwrap_or(ArrayDtype::RealFloat),
                     Some(vec![rows, columns]),
@@ -780,15 +787,18 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
 
     /// Reads a shape argument. An unknown value may be an integer or a tuple.
     fn shape(&self, expr: &'ast ast::Expr, depth: usize) -> Option<Vec<Option<u64>>> {
-        match expr {
+        let dimensions = match expr {
             ast::Expr::Tuple(ast::ExprTuple { elts, .. })
-            | ast::Expr::List(ast::ExprList { elts, .. }) => {
-                (!elts.iter().any(ast::Expr::is_starred_expr))
-                    .then(|| elts.iter().map(|e| self.length(e, depth)).collect())
-            }
-            _ if self.is_integer(expr, depth) => Some(vec![self.length(expr, depth)]),
-            _ => None,
-        }
+            | ast::Expr::List(ast::ExprList { elts, .. }) => elts.as_slice(),
+            single => std::slice::from_ref(single),
+        };
+        dimensions
+            .iter()
+            .map(|dimension| {
+                self.is_integer(dimension, depth)
+                    .then(|| self.length(dimension, depth))
+            })
+            .collect()
     }
 
     fn length(&self, expr: &'ast ast::Expr, depth: usize) -> Option<u64> {
@@ -806,18 +816,14 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
     }
 
     fn is_integer(&self, expr: &'ast ast::Expr, depth: usize) -> bool {
-        let (classes, uncertainty) = self.facts.provider().nominal_fqns(expr);
-        let is_int_type = uncertainty == TypeUncertainty::None
-            && !classes.is_empty()
-            && classes.iter().all(|class| class.matches("builtins", "int"));
-        is_int_type || {
-            let facts = match expr {
-                ast::Expr::NumberLiteral(_) | ast::Expr::Attribute(_) | ast::Expr::UnaryOp(_) => {
-                    self.evaluate(expr, depth)
-                }
-                _ => return false,
-            };
-            facts.kind == ValueKind::Scalar && facts.dtype == ArrayDtype::Int
+        // A Python `int` annotation admits bool, which NumPy treats as a mask.
+        match expr {
+            ast::Expr::Name(_) => self.length(expr, depth).is_some(),
+            ast::Expr::NumberLiteral(_) | ast::Expr::Attribute(_) | ast::Expr::UnaryOp(_) => {
+                let facts = self.evaluate(expr, depth);
+                facts.kind == ValueKind::Scalar && facts.dtype == ArrayDtype::Int
+            }
+            _ => false,
         }
     }
 
