@@ -518,10 +518,7 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
     let (fail_on, fail_policy) = resolve_fail_on(min_severity, args, &config, &rule_set)?;
     let unsafe_fixes =
         fix_active && (args.fix.unsafe_fixes || config.unsafe_fixes().unwrap_or(false));
-    let python = args
-        .python
-        .clone()
-        .or_else(|| config.python().map(Path::to_path_buf));
+    let python = args.python.clone().or_else(|| config.resolved_python());
     let python_version = args.python_version.or_else(|| config.python_version());
     let config = match args.python_version {
         Some(version) => config.with_python_version(version),
@@ -1102,6 +1099,25 @@ unsafe-fixes = true
 
         // `--config` and `--no-config` conflict.
         assert!(parse_check(&["--config", "xpx.toml", "--no-config"]).is_err());
+    }
+
+    #[test]
+    fn configured_interpreter_is_project_relative_but_cli_override_is_cwd_relative() {
+        let root = std::env::temp_dir();
+        let config =
+            Config::parse_xpx_toml("python = '.venv/bin/python'", &root, None).expect("config");
+        let bare = parse_check(&[]).expect("check");
+        let inherited = resolve_for_test(&bare, config.clone()).expect("resolve project settings");
+        assert_eq!(
+            inherited.options.python,
+            Some(config.project_root().join(".venv/bin/python"))
+        );
+        let explicit = parse_check(&["--python", ".other/bin/python"]).expect("check");
+        let overridden = resolve_for_test(&explicit, config).expect("resolve CLI settings");
+        assert_eq!(
+            overridden.options.python.as_deref(),
+            Some(Path::new(".other/bin/python"))
+        );
     }
 
     #[test]

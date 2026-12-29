@@ -1,5 +1,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
+#[cfg(feature = "typed")]
+use xpx::types::overlay::BufferSource;
 
 use anyhow::{Result, ensure};
 use lsp_types::{
@@ -24,6 +26,10 @@ pub(super) struct Document {
     pub index: LineIndex,
     pub findings: Vec<Finding>,
     pub options: Option<CheckOptions>,
+    #[cfg(feature = "typed")]
+    pub used_types: bool,
+    #[cfg(feature = "typed")]
+    workspace: Option<PathBuf>,
 }
 
 impl Document {
@@ -37,6 +43,10 @@ impl Document {
             text,
             findings: Vec::new(),
             options: None,
+            #[cfg(feature = "typed")]
+            used_types: false,
+            #[cfg(feature = "typed")]
+            workspace: None,
         })
     }
 
@@ -154,29 +164,56 @@ impl Document {
         })
     }
 
-    fn discover_options(&self, unsafe_fixes: bool) -> Result<CheckOptions> {
+    #[cfg(feature = "typed")]
+    pub fn buffer(&self) -> (&std::path::Path, &str) {
+        // A lost delta must mask both the stale disk module and fallback stubs.
+        (&self.path, if self.synchronized { &self.text } else { "" })
+    }
+
+    fn discover_options(
+        &self,
+        unsafe_fixes: bool,
+        #[cfg(feature = "typed")] mode: xpx::config::TypeCheckMode,
+    ) -> Result<CheckOptions> {
+        #[cfg(not(feature = "typed"))]
+        let mode = xpx::config::TypeCheckMode::Auto;
         let config = Config::discover(std::slice::from_ref(&self.path))?;
         let (select, ignore) = config.selectors(&[], &[]);
         Ok(CheckOptions {
-            rule_set: config.rule_set(select, ignore, xpx::config::TypeCheckMode::Auto)?,
+            rule_set: config.rule_set(select, ignore, mode)?,
+            #[cfg(feature = "typed")]
+            type_check: mode,
             min_severity: config.min_severity().unwrap_or(Severity::Hint),
             // Only the editor may opt into unsafe on-save edits.
             unsafe_fixes,
             python_version: config.python_version(),
-            python: config.python().map(ToOwned::to_owned),
+            python: config.resolved_python(),
             config,
             ..CheckOptions::default()
         })
     }
 
-    pub fn refresh(&mut self, unsafe_fixes: bool, roots: &[PathBuf]) -> Result<Vec<Diagnostic>> {
+    pub fn prepare(
+        &mut self,
+        unsafe_fixes: bool,
+        roots: &[PathBuf],
+        #[cfg(feature = "typed")] mode: xpx::config::TypeCheckMode,
+    ) -> Result<Option<CheckOptions>> {
         self.findings.clear();
+        #[cfg(feature = "typed")]
+        {
+            self.used_types = false;
+        }
         if !self.synchronized {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let options = match self.options.take() {
             Some(options) => options,
-            None => self.discover_options(unsafe_fixes)?,
+            None => self.discover_options(
+                unsafe_fixes,
+                #[cfg(feature = "typed")]
+                mode,
+            )?,
         };
         let config = &options.config;
         let mut root = config.project_root();
@@ -191,9 +228,24 @@ impl Document {
             && config.is_excluded_entry(&self.path, root, false)
         {
             self.options = Some(options);
-            return Ok(Vec::new());
+            return Ok(None);
         }
-        let result = self.check(&options);
+        #[cfg(feature = "typed")]
+        {
+            self.workspace = (!root.as_os_str().is_empty()).then(|| root.to_path_buf());
+        }
+        Ok(Some(options))
+    }
+
+    pub fn finish(
+        &mut self,
+        options: CheckOptions,
+        result: FileCheckResult,
+    ) -> Result<Vec<Diagnostic>> {
+        #[cfg(feature = "typed")]
+        {
+            self.used_types = result.used_types;
+        }
         self.options = Some(options);
         if let Some(error) = result.io_error {
             anyhow::bail!("{}", error.message);
@@ -226,10 +278,20 @@ impl Document {
         Ok(self.findings.iter().map(|d| self.diagnostic(d)).collect())
     }
 
-    // Both publishing and fix-all analyze the same in-memory buffer. The typed
-    // overlay can enter here without changing the LSP transport or edits.
+    #[cfg(not(feature = "typed"))]
     pub fn check(&self, options: &CheckOptions) -> FileCheckResult {
         xpx::check_source_with_options(&self.text, &self.path, options)
+    }
+
+    #[cfg(feature = "typed")]
+    pub fn check(&self, options: &CheckOptions, buffers: &BufferSource<'_>) -> FileCheckResult {
+        xpx::check_open_document(
+            &self.text,
+            &self.path,
+            options,
+            buffers,
+            self.workspace.as_deref(),
+        )
     }
 }
 

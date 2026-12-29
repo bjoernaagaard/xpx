@@ -2,6 +2,7 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
 use ruff_db::file_revision::FileRevision;
@@ -114,6 +115,64 @@ pub(super) enum Buffer {
     Notebook(Box<Notebook>),
 }
 
+enum OpenNode<'a> {
+    File(&'a Buffer),
+    Directory(&'a BTreeMap<String, FileType>),
+}
+
+/// Lazily supplies the same editor snapshot to the check and each fix pass.
+pub type BufferSource<'a> = dyn Fn() -> Arc<OpenBuffers> + Sync + 'a;
+
+/// One immutable view of all open editor documents. The checked
+/// file's private buffer takes precedence while previewing iterative fixes.
+#[derive(Debug, Default)]
+pub struct OpenBuffers {
+    files: BTreeMap<SystemPathBuf, Buffer>,
+    children: BTreeMap<SystemPathBuf, BTreeMap<String, FileType>>,
+}
+
+// LSP file URIs supply absolute paths. Anchor OsSystem at the first one
+// so creating a snapshot does not depend on the server's working directory.
+impl<'a> FromIterator<(&'a Path, &'a str)> for OpenBuffers {
+    fn from_iter<T: IntoIterator<Item = (&'a Path, &'a str)>>(documents: T) -> Self {
+        let mut system = None;
+        let mut buffers = Self::default();
+        for (path, text) in documents {
+            let Some(path) = SystemPath::from_std_path(path).filter(|path| path.is_absolute())
+            else {
+                continue;
+            };
+            let os = system.get_or_insert_with(|| OsSystem::new(path.parent().unwrap_or(path)));
+            let path = buffer_path(os, path);
+            let mut kind = FileType::File;
+            for child in path.ancestors() {
+                let (Some(parent), Some(name)) = (child.parent(), child.file_name()) else {
+                    break;
+                };
+                let siblings = buffers.children.entry(parent.to_path_buf()).or_default();
+                if siblings.insert(name.to_owned(), kind).is_some() || os.is_directory(parent) {
+                    break;
+                }
+                kind = FileType::Directory;
+            }
+            // Different URIs may name the same file. Until the aliases agree,
+            // consumers must see neither version nor the underlying disk text.
+            buffers
+                .files
+                .entry(path)
+                .and_modify(|buffer| {
+                    if let Buffer::Python(previous) = buffer
+                        && previous != text
+                    {
+                        previous.clear();
+                    }
+                })
+                .or_insert_with(|| Buffer::Python(text.to_owned()));
+        }
+        buffers
+    }
+}
+
 /// Cross-platform [`System`] overlaying an immutable virtual stub directory on top of [`OsSystem`].
 ///
 /// Implements [`System`] directly without delegating Windows paths to `MemoryFileSystem`.
@@ -124,6 +183,7 @@ pub struct OverlaySystem {
     virtual_tree: Arc<VirtualStubTree>,
     pub(super) environment_roots: Arc<[SystemPathBuf]>,
     pub(super) snapshot: Option<Arc<Snapshot>>,
+    pub(super) open: Option<Arc<OpenBuffers>>,
     pub(super) buffer: Option<Arc<(SystemPathBuf, Buffer)>>,
 }
 
@@ -145,6 +205,7 @@ impl OverlaySystem {
             virtual_tree,
             environment_roots: Arc::default(),
             snapshot: None,
+            open: None,
             buffer: None,
         }
     }
@@ -240,9 +301,40 @@ impl OverlaySystem {
         None
     }
 
+    fn exact_node(&self, path: &SystemPath) -> Option<(&SystemPath, OpenNode<'_>)> {
+        if let Some((target, buffer)) = self.buffer.as_deref()
+            && target.as_path() == path
+        {
+            return Some((target, OpenNode::File(buffer)));
+        }
+        let open = self.open.as_deref()?;
+        if let Some((key, file)) = open.files.get_key_value(path) {
+            return Some((key, OpenNode::File(file)));
+        }
+        let (key, children) = open.children.get_key_value(path)?;
+        Some((key, OpenNode::Directory(children)))
+    }
+
+    fn open_node(&self, path: &SystemPath) -> Option<(&SystemPath, OpenNode<'_>)> {
+        self.exact_node(path).or_else(|| {
+            // ty may use the import's spelling, including a symlinked parent
+            // above an unsaved leaf. Never follow live aliases in Git snapshots.
+            if self.open.as_ref()?.files.is_empty()
+                || self.snapshot.is_some()
+                || self.isolated.is_some()
+                || self.virtual_tree.is_under_root(path)
+            {
+                return None;
+            }
+            self.exact_node(&buffer_path(&self.os, path))
+        })
+    }
+
     fn input(&self, path: &SystemPath) -> Option<&Buffer> {
-        let (target, buffer) = self.buffer.as_deref()?;
-        (target.as_path() == path).then_some(buffer)
+        let (_, OpenNode::File(buffer)) = self.open_node(path)? else {
+            return None;
+        };
+        Some(buffer)
     }
 
     pub fn os(&self) -> &OsSystem {
@@ -290,19 +382,24 @@ impl System for OverlaySystem {
         if crate::notebook::has_notebook_extension(path.as_std_path()) {
             return Some(ruff_python_ast::PySourceType::Ipynb);
         }
-        match self.input(path)? {
+        // Imported editor buffers use Ruff's normal extension-based fallback.
+        let (target, buffer) = self.buffer.as_deref()?;
+        if target.as_path() != path {
+            return None;
+        }
+        match buffer {
             Buffer::Notebook(_) => Some(ruff_python_ast::PySourceType::Ipynb),
             Buffer::Python(_) => Some(ruff_python_ast::PySourceType::from(path.as_std_path())),
         }
     }
 
     fn path_metadata(&self, path: &SystemPath) -> Result<Metadata> {
-        if self.input(path).is_some() {
-            return Ok(Metadata::new(
-                FileRevision::new(1),
-                Some(0o444),
-                FileType::File,
-            ));
+        if let Some((_, node)) = self.open_node(path) {
+            let (mode, kind) = match node {
+                OpenNode::File(_) => (0o444, FileType::File),
+                OpenNode::Directory(_) => (0o555, FileType::Directory),
+            };
+            return Ok(Metadata::new(FileRevision::new(1), Some(mode), kind));
         }
         if self.virtual_tree.is_under_root(path) {
             let Some((_, node)) = self.virtual_tree.lookup(path) else {
@@ -319,8 +416,8 @@ impl System for OverlaySystem {
     }
 
     fn canonicalize_path(&self, path: &SystemPath) -> Result<SystemPathBuf> {
-        if self.input(path).is_some() {
-            return Ok(path.to_path_buf());
+        if let Some((canonical, _)) = self.open_node(path) {
+            return Ok(canonical.to_path_buf());
         }
         if self.virtual_tree.is_under_root(path) {
             let Some((normalized, _)) = self.virtual_tree.lookup(path) else {
@@ -333,7 +430,10 @@ impl System for OverlaySystem {
     }
 
     fn is_same_file(&self, first: &SystemPath, second: &SystemPath) -> Result<bool> {
-        if self.snapshot.is_some() || self.input(first).is_some() || self.input(second).is_some() {
+        if self.snapshot.is_some()
+            || self.open_node(first).is_some()
+            || self.open_node(second).is_some()
+        {
             return Ok(self.canonicalize_path(first)? == self.canonicalize_path(second)?);
         }
         let first_virtual = self.virtual_tree.is_under_root(first);
@@ -447,7 +547,17 @@ impl System for OverlaySystem {
             return Ok(Box::new(entries.into_iter()));
         }
         let (system, resolved) = self.filesystem(path);
-        let entries = system.read_directory(&resolved)?;
+        let children = match self.open_node(path) {
+            Some((_, OpenNode::Directory(children))) => Some(children),
+            Some((_, OpenNode::File(_))) => return Err(not_a_directory(path)),
+            None => None,
+        };
+        let entries: Box<dyn Iterator<Item = _>> = match system.read_directory(&resolved) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && children.is_some() => {
+                Box::new(std::iter::empty())
+            }
+            entries => entries?,
+        };
         if resolved.as_ref() != path {
             let parent = path.to_path_buf();
             return Ok(Box::new(entries.map(move |entry| {
@@ -459,15 +569,29 @@ impl System for OverlaySystem {
                 Ok(DirectoryEntry::new(parent.join(name), entry.file_type()))
             })));
         }
-        let Some((target, _)) = self
-            .buffer
-            .as_deref()
-            .filter(|(target, _)| target.parent() == Some(path))
-        else {
+        // A newly created module or package may exist only in the editor.
+        // List each child once, even when it also exists on disk.
+        let entries: Box<dyn Iterator<Item = _>> = if let Some(children) = children {
+            let disk = entries.filter(move |entry| {
+                !matches!(entry, Ok(e) if e.path().file_name().is_some_and(|name| children.contains_key(name)))
+            });
+            let requested = path.to_path_buf();
+            let open = children
+                .iter()
+                .map(move |(name, &kind)| Ok(DirectoryEntry::new(requested.join(name), kind)));
+            Box::new(disk.chain(open))
+        } else {
+            entries
+        };
+        let Some((target, _)) = self.buffer.as_deref().filter(|(target, _)| {
+            target.parent() == Some(path)
+                && self
+                    .open
+                    .as_ref()
+                    .is_none_or(|open| !open.files.contains_key(target))
+        }) else {
             return Ok(entries);
         };
-        // ty discovers package modules through directory listings, including
-        // unsaved buffers. Replace any disk entry with the same virtual leaf.
         let leaf = DirectoryEntry::new(target.to_path_buf(), FileType::File);
         Ok(Box::new(
             entries
@@ -500,4 +624,50 @@ impl System for OverlaySystem {
     fn dyn_clone(&self) -> Box<dyn System> {
         Box::new(self.clone())
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn conflicting_open_aliases_mask_imports_but_keep_the_checked_buffer() {
+    use crate::types::{engine::tests::Project, virtual_stub_root};
+    use std::os::unix::fs::symlink;
+
+    let project = Project::new();
+    let real = project.0.join("real.py");
+    let alias = project.0.join("alias.py");
+    std::fs::write(&real, "disk").expect("disk module");
+    symlink(&real, &alias).expect("alias");
+    let cwd = SystemPath::from_std_path(&project.0).expect("UTF-8");
+    let mut system = OverlaySystem::new(
+        OsSystem::new(cwd),
+        virtual_stub_root().to_path_buf(),
+        &BTreeSet::new(),
+        false,
+    );
+    let path = cwd.join("alias.py");
+    let first = (real.as_path(), "first");
+    let second = (alias.as_path(), "second");
+    for (documents, expected) in [
+        (vec![first, (alias.as_path(), "first")], "first"),
+        (vec![first, second], ""),
+        (vec![second, first], ""),
+        (vec![first, second, first], ""),
+        (vec![second], "second"),
+    ] {
+        system.open = Some(Arc::new(documents.into_iter().collect()));
+        assert_eq!(system.read_to_string(&path).expect("import"), expected);
+        assert_eq!(
+            system
+                .read_to_string(&cwd.join("real.py"))
+                .expect("direct import"),
+            expected
+        );
+    }
+    system.open = Some(Arc::new([first, second].into_iter().collect()));
+    let canonical = system.canonicalize_path(&path).expect("canonical path");
+    system.buffer = Some(Arc::new((canonical, Buffer::Python("private".into()))));
+    assert_eq!(
+        system.read_to_string(&path).expect("checked buffer"),
+        "private"
+    );
 }
