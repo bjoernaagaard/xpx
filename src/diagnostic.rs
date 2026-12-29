@@ -17,6 +17,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use similar::TextDiff;
 
+use crate::baseline::Comparison;
 use crate::notebook::{NotebookMaps, ReportLocation, report_location};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::{CheckSummary, FileDiff};
@@ -115,7 +116,7 @@ pub fn compute_statistics(diagnostics: &[Diagnostic]) -> Vec<RuleStatistic> {
 pub fn format_statistics(summary: &CheckSummary, format: OutputFormat) -> String {
     let stats = compute_statistics(&summary.diagnostics);
     match format {
-        OutputFormat::Json => format_statistics_json(&stats),
+        OutputFormat::Json => format_statistics_json(&stats, summary.comparison.as_ref()),
         OutputFormat::Pretty
         | OutputFormat::Concise
         | OutputFormat::Github
@@ -123,8 +124,20 @@ pub fn format_statistics(summary: &CheckSummary, format: OutputFormat) -> String
     }
 }
 
-fn format_statistics_json(stats: &[RuleStatistic]) -> String {
-    let mut json = serde_json::to_string_pretty(stats).unwrap_or_else(|_| "[]".to_string());
+fn format_statistics_json(stats: &[RuleStatistic], comparison: Option<&Comparison>) -> String {
+    #[derive(Serialize)]
+    struct Report<'a> {
+        summary: &'a Comparison,
+        statistics: &'a [RuleStatistic],
+    }
+    let mut json = match comparison {
+        Some(summary) => serde_json::to_string_pretty(&Report {
+            summary,
+            statistics: stats,
+        }),
+        None => serde_json::to_string_pretty(stats),
+    }
+    .unwrap_or_else(|_| "[]".to_string());
     json.push('\n');
     json
 }
@@ -450,6 +463,12 @@ fn format_github(summary: &CheckSummary) -> String {
         write_github_diagnostic(&mut out, diag, summary, &mut line_indices);
     }
 
+    if let Some(report) = &summary.comparison {
+        let _ = writeln!(out, "::notice title=xpx::{report}");
+        if let Some(warning) = &report.warning {
+            let _ = writeln!(out, "::warning title=xpx::{warning}");
+        }
+    }
     out
 }
 
@@ -569,6 +588,8 @@ struct SarifLog<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SarifRun<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    properties: Option<&'a Comparison>,
     tool: SarifTool,
     column_kind: &'static str,
     newline_sequences: [&'static str; 3],
@@ -826,7 +847,7 @@ fn push_percent_encoded_os_str(segment: &std::ffi::OsStr, out: &mut String) {
     }
 }
 
-fn canonicalize_existing_ancestor(path: &Path) -> Option<PathBuf> {
+pub(crate) fn canonicalize_existing_ancestor(path: &Path) -> Option<PathBuf> {
     let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
     let mut cursor = path;
     loop {
@@ -965,7 +986,7 @@ fn cached_sarif_uri<'a>(
         .clone()
 }
 
-fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     for &byte in bytes {
         hash ^= u64::from(byte);
@@ -1349,6 +1370,7 @@ fn format_sarif(summary: &CheckSummary) -> String {
         schema: SARIF_SCHEMA_URI,
         version: SARIF_VERSION,
         runs: [SarifRun {
+            properties: summary.comparison.as_ref(),
             tool: SarifTool {
                 driver: SarifDriver {
                     name: "xpx",
@@ -1422,6 +1444,11 @@ fn build_json_fix<'a, S: BuildHasher>(
 }
 
 fn format_json(summary: &CheckSummary) -> String {
+    #[derive(Serialize)]
+    struct Report<'a> {
+        summary: &'a Comparison,
+        diagnostics: Vec<JsonItem<'a>>,
+    }
     let CheckSummary {
         diagnostics,
         syntax_errors,
@@ -1524,7 +1551,14 @@ fn format_json(summary: &CheckSummary) -> String {
         });
     }
 
-    let mut json = serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_string());
+    let mut json = match &summary.comparison {
+        Some(summary) => serde_json::to_string_pretty(&Report {
+            summary,
+            diagnostics: items,
+        }),
+        None => serde_json::to_string_pretty(&items),
+    }
+    .unwrap_or_else(|_| "[]".to_string());
     json.push('\n');
     json
 }

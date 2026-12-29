@@ -99,9 +99,38 @@ Use `--format github` for GitHub Actions annotations. For a count by rule, use `
 
 `xpx check - --stdin-filename <PATH> --fix` (with optional `--unsafe-fixes`) runs the in-memory autofix pipeline without writing to disk and writes only the fixed (or unchanged, including on syntax errors) Python source to `stdout`, sending any remaining diagnostics, fix summaries, syntax errors, and IO errors to `stderr`. Explicit `--format json|sarif|github` and `--statistics` fail with exit code `2` alongside stdin `--fix`, while a structured `format` inherited from config falls back to concise diagnostics on `stderr`.
 
-`--format json` writes a JSON array (`[]` on clean runs) whose elements carry a `"kind"` of `"diagnostic"`, `"syntax-error"`, `"io-error"`, or `"fix-warning"`. Fixable diagnostics include a `"fix"` object with `"applicability"` (`"safe"`, `"unsafe"`, or `"display-only"`) and `"edits"` (`[{ "start", "end", "location": { "line", "column" }, "end_location": { "line", "column" }, "content" }]`).
+Without `--baseline` or `--since`, `--format json` writes a JSON array (`[]` on clean runs) whose elements carry a `"kind"` of `"diagnostic"`, `"syntax-error"`, `"io-error"`, or `"fix-warning"`. Fixable diagnostics include a `"fix"` object with `"applicability"` (`"safe"`, `"unsafe"`, or `"display-only"`) and `"edits"` (`[{ "start", "end", "location": { "line", "column" }, "end_location": { "line", "column" }, "content" }]`).
 
 `--format sarif` writes an OASIS SARIF 2.1.0 JSON log (`columnKind: "unicodeCodePoints"`) with deduplicated `tool.driver.rules`, deterministically sorted `results` carrying RFC 3986 artifact URIs, 1-based line/column spans, and stable `primaryLocationLineHash` fingerprints, plus syntax, IO, and autofix notifications under `runs[0].invocations[0].toolExecutionNotifications`.
+
+### Gate new findings in CI
+
+Use a Git commit available in your checkout, or save a baseline for use without Git.
+
+```bash
+# Compare the working tree with the merge base of the PR
+xpx check --since "$(git merge-base origin/main HEAD)" --fail-on warning
+
+# Record existing findings once, then check against the committed file
+xpx check --write-baseline xpx-baseline.json
+xpx check --baseline xpx-baseline.json --prune-baseline
+```
+
+`--since <GIT_REF>` uses the installed Git executable. It compares current files, including staged, unstaged and untracked code, with the specified commit. It follows Git renames from eligible source paths and counts findings in deleted files as resolved. Use `git mv` or stage the destination so Git can detect a rename. If Git reports a deletion and addition, such as after staging a large edit alongside a move, the destination counts as new. Additional copies count as new files. Invalid historical Python or notebook content supplies no matches. Files that fail to parse today still fail the check and cannot resolve previous findings. It checks whole files, so changing an import can flag a call on an untouched line. Both sides use the current rule settings and path filters. A missing commit or repository exits with code `2`.
+
+When you check a symbolic link explicitly, path filters use the spelling you passed. A newly added link can match findings in its target if a repository walk would have included that file at the commit. Retargeting an existing link compares the old and new selections. If you check just that link, findings in files that left the selection count as resolved and findings in files that entered it count as new. Include both directories to compare both sets of files across revisions.
+
+Git applies configured checkout filters when reading historical content. If `.gitattributes` changed, use a Git version that supports `GIT_ATTR_SOURCE` to apply the commit’s attributes. Git LFS may download missing objects. Tracked reference docstrings come from the corresponding revision. Both sides use current reference paths, so moving a reference directory and updating its config together can flag existing names. For explicitly configured ignored files, submodule references and paths outside the repository, both sides use the current files when the configured target stays the same. Both sides use today's `surname-directory` inventory. To catch findings caused solely by adding a directory there, compare against a saved baseline. Check Git submodules separately in their own repositories.
+
+`--write-baseline <PATH>` saves the visible findings as sorted, versioned JSON and exits with code `0` even when it records findings. Syntax or I/O errors prevent the write. Paths use forward slashes relative to the Git root, then the config root if it contains all targets. Otherwise they use the working directory if it contains all targets, or their common directory. Use the same root and rule selection when comparing. Each occurrence matches once by path, rule, enclosing class and function names, and a hash of the diagnostic snippet. Counts are separate for each effective severity, so an existing warning cannot hide a new error. Saved entries retain the original rule severity and use current severity overrides when compared. Whole-definition findings use the declaration header so unrelated body edits preserve matches. Body-sensitive findings such as repeated blocks and element-wise loops include the code inside. Moving a function within a file or adding a comment inside a call preserves matches. Adding another identical finding in that function counts as new. Notebook code cells share one module.
+
+`--baseline <PATH>` and `--since` report only new diagnostics. The usual `--min-severity`, `--fail-on` and `--exit-zero` settings apply. Syntax and I/O errors always surface. Use one of these modes or `--write-baseline` at a time, with files on disk and without `--fix` or `--diff`.
+
+`--prune-baseline` requires `--baseline` and **only warns** about unmatched entries in the checked scope. To remove them, review new findings first, then rerun `--write-baseline` on the full project. This replaces the entire baseline and accepts any new findings.
+
+Text summaries report new, unchanged and resolved counts. With either comparison, JSON returns `{"summary":{"new":1,"unchanged":2,"resolved":0},"diagnostics":[...]}`. Add `--statistics` to replace `diagnostics` with `statistics`. A stale baseline warning appears in `summary.warning`. SARIF puts these fields in `runs[0].properties` and GitHub Actions emits a notice and any warning.
+
+For optional SARIF workflows, use reviewdog for PR annotations or SARIF Multitool for log processing. Run the native comparison first for rename tracking, duplicate counts by function and findings on unchanged lines.
 
 ### Jupyter notebooks
 

@@ -6,6 +6,8 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ### Added
 
+- Gate new findings with `xpx check --since <GIT_REF>` or a portable JSON snapshot from `--write-baseline <PATH>`. Use `--baseline <PATH> --prune-baseline` to warn about resolved findings without editing the snapshot (#22).
+
 - `xpx check` analyzes Jupyter notebooks (`.ipynb`) read-only, with imports and names resolved across cells. Every output format reports the cell, and JSON adds `cell` and `cell_id` (#23).
 
 ### Changed
