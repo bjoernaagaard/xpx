@@ -654,3 +654,68 @@ fn unsaved_package_module_is_listed_once_and_resolves_relative_imports() {
     })
     .expect("typed pool");
 }
+
+#[test]
+fn external_directory_shares_one_database_and_isolates_local_shadowing() {
+    let external = Project::new();
+    let root = &external.0;
+    for (dir, helper, body) in [
+        (
+            "a",
+            "frame = 42\n",
+            "import polars\nfrom utils import frame\nobserve(frame)\n",
+        ),
+        (
+            "b",
+            "import polars as pl\nframe = pl.LazyFrame()\n",
+            "import polars\nfrom utils import frame\nobserve(frame)\n",
+        ),
+        (
+            "c",
+            "import polars as pl\nframe = pl.LazyFrame()\n",
+            "import polars\nfrom utils import frame\nobserve(frame)\n",
+        ),
+    ] {
+        let sub = root.join(dir);
+        fs::create_dir(&sub).expect("subdir");
+        fs::write(sub.join("utils.py"), helper).expect("helper");
+        fs::write(sub.join("run.py"), body).expect("script");
+    }
+    // A local shadowing module in `shadow/polars.py` must stay isolated from the shared external DB.
+    let shadow = root.join("shadow");
+    fs::create_dir(&shadow).expect("shadow dir");
+    fs::write(shadow.join("polars.py"), "class LazyFrame: pass\n").expect("shadow polars");
+    fs::write(
+        shadow.join("run.py"),
+        "import polars as pl\nobserve(pl.LazyFrame())\n",
+    )
+    .expect("shadow script");
+
+    let opts = options();
+    let files = crate::collect_python_files(std::slice::from_ref(root)).expect("collect files");
+    super::install(1, || {
+        let mut session = crate::Session::new(&opts, &files);
+        session.engine.explicit_roots = std::slice::from_ref(root);
+        let before = super::DBS.get();
+        let mut hit_paths = Vec::new();
+        for path in &files {
+            let result = crate::check_file_once(path, &opts, &session);
+            assert!(result.io_error.is_none(), "{result:?}");
+            for diag in result.diagnostics {
+                hit_paths.push(diag.path);
+            }
+        }
+        assert_eq!(
+            hit_paths,
+            vec![root.join("b/run.py"), root.join("c/run.py")],
+            "unexpected diagnostics"
+        );
+        // 1 shared DB for a/b/c + 1 isolated DB for shadow/polars.py (not 4+ per-file DBs).
+        assert_eq!(
+            super::DBS.get() - before,
+            2,
+            "expected 1 shared external DB + 1 shadow DB"
+        );
+    })
+    .expect("typed pool");
+}

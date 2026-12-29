@@ -187,7 +187,10 @@ pub(super) fn canonical_or_absolute_path(
     }
 }
 
-fn find_project_marker_ancestor(system: &dyn System, start: &SystemPath) -> Option<SystemPathBuf> {
+pub(super) fn find_project_marker_ancestor(
+    system: &dyn System,
+    start: &SystemPath,
+) -> Option<SystemPathBuf> {
     for ancestor in start.ancestors() {
         if system.is_file(&ancestor.join("pyproject.toml"))
             || system.path_exists(&ancestor.join(".git"))
@@ -211,14 +214,17 @@ pub(super) fn nearest_non_package_parent(system: &dyn System, start: &SystemPath
     current.to_path_buf()
 }
 
-/// Internal Salsa trait allowing `Program::from_settings` to be cached in a tracked query.
+/// Internal Salsa trait allowing `Program::from_settings`, probe resolution, and shadowed-library
+/// checks to be cached in tracked queries.
 #[salsa::db]
-trait XpxProgramDb: SemanticDb {
+pub(super) trait XpxProgramDb: SemanticDb {
     fn xpx_program_settings(&self) -> &ProgramSettings;
+    fn xpx_probes_file(&self) -> Option<File>;
+    fn xpx_extra_paths(&self) -> &[SystemPathBuf];
 }
 
 #[salsa::tracked(returns(copy))]
-fn cached_program(db: &dyn XpxProgramDb) -> Program<'_> {
+pub(super) fn cached_program(db: &dyn XpxProgramDb) -> Program<'_> {
     Program::from_settings(db, db.xpx_program_settings())
 }
 
@@ -814,6 +820,14 @@ impl SemanticDb for XpxDb {
 impl XpxProgramDb for XpxDb {
     fn xpx_program_settings(&self) -> &ProgramSettings {
         &self.program_settings
+    }
+
+    fn xpx_probes_file(&self) -> Option<File> {
+        self.probes_file()
+    }
+
+    fn xpx_extra_paths(&self) -> &[SystemPathBuf] {
+        &self.extra_paths
     }
 }
 

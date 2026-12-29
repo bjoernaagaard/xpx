@@ -9,9 +9,13 @@ use ruff_db::system::{OsSystem, System, SystemPath, SystemPathBuf};
 use ruff_notebook::Notebook;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_parser::{Mode, lexer::lex};
+use rustc_hash::FxHashMap;
 use unicode_normalization::UnicodeNormalization;
 
-use super::db::{canonical_or_absolute_path, nearest_non_package_parent, roots_for_system};
+use super::db::{
+    canonical_or_absolute_path, find_project_marker_ancestor, nearest_non_package_parent,
+    roots_for_system,
+};
 use super::overlay::{Buffer, BufferSource, buffer_path};
 use super::stubs::{BUNDLED_STUB_LIBRARIES, has_first_party_module};
 use super::{
@@ -36,6 +40,14 @@ pub(crate) fn install<T: Send>(jobs: usize, check: impl FnOnce() -> T + Send) ->
         return Ok(build_ty_rayon_pool(jobs)?.install(check));
     }
     let pool = DEFAULT.get_or_init(|| build_ty_rayon_pool(0).map_err(|e| e.to_string()));
+    Ok(pool.as_ref().map_err(|e| anyhow!("{e}"))?.install(check))
+}
+
+/// Runs a single-file typed check on a dedicated 1-thread pool with `ruff_db::STACK_SIZE`
+/// instead of spinning up a full CPU-count worker pool for serial work.
+pub(crate) fn install_single<T: Send>(check: impl FnOnce() -> T + Send) -> Result<T> {
+    static SINGLE: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
+    let pool = SINGLE.get_or_init(|| build_ty_rayon_pool(1).map_err(|e| e.to_string()));
     Ok(pool.as_ref().map_err(|e| anyhow!("{e}"))?.install(check))
 }
 
@@ -72,6 +84,7 @@ pub fn check_fixture_hermetic(
 }
 
 pub(crate) type SharedDb = OnceLock<Result<Mutex<XpxDb>, String>>;
+type ScopedDbKey = (SystemPathBuf, Vec<SystemPathBuf>);
 
 #[derive(Clone, Copy)]
 struct History<'a> {
@@ -85,6 +98,7 @@ struct Target {
     project: SystemPathBuf,
     path: SystemPathBuf,
     local_library: Option<SystemPathBuf>,
+    external_project: bool,
 }
 
 impl Target {
@@ -107,7 +121,9 @@ impl Target {
     }
 
     fn shared(&self) -> bool {
-        self.path.starts_with(&self.project) && self.local_library.is_none()
+        !self.external_project
+            && self.path.starts_with(&self.project)
+            && self.local_library.is_none()
     }
 }
 
@@ -129,9 +145,14 @@ pub(crate) struct Engine<'a> {
     files: &'a [PathBuf],
     history: Option<History<'a>>,
     shared: SharedDb,
+    scoped_dbs: Mutex<FxHashMap<ScopedDbKey, Arc<SharedDb>>>,
+    cwd: OnceLock<Result<SystemPathBuf, String>>,
+    explicit_dirs: OnceLock<Vec<SystemPathBuf>>,
+    local_libraries: Mutex<FxHashMap<(SystemPathBuf, SystemPathBuf), Option<SystemPathBuf>>>,
     solver_imports: SolverImports,
     hermetic: Option<Hermetic<'a>>,
     buffered: bool,
+    pub(crate) explicit_roots: &'a [PathBuf],
     pub(crate) repository: Option<&'a Path>,
     pub(crate) open: Option<&'a BufferSource<'a>>,
 }
@@ -143,9 +164,14 @@ impl<'a> Engine<'a> {
             files,
             history: None,
             shared: OnceLock::new(),
+            scoped_dbs: Mutex::new(FxHashMap::default()),
+            cwd: OnceLock::new(),
+            explicit_dirs: OnceLock::new(),
+            local_libraries: Mutex::new(FxHashMap::default()),
             solver_imports: SolverImports::default(),
             hermetic: None,
             buffered: files.is_empty(),
+            explicit_roots: &[],
             repository: None,
             open: None,
         }
@@ -172,6 +198,7 @@ impl<'a> Engine<'a> {
     pub fn for_edits(&self) -> Self {
         Self {
             buffered: true,
+            explicit_roots: self.explicit_roots,
             repository: self.repository,
             open: self.open,
             history: self.history,
@@ -289,9 +316,73 @@ impl<'a> Engine<'a> {
         cache.may_reach_scipy(&target, solver)
     }
 
+    fn cached_cwd(&self) -> Result<SystemPathBuf> {
+        let cwd = self.cwd.get_or_init(|| {
+            std::env::current_dir()
+                .map_err(|err| err.to_string())
+                .and_then(|dir| {
+                    SystemPathBuf::from_path_buf(dir)
+                        .map_err(|_| "non-UTF-8 current directory".to_string())
+                })
+        });
+        cwd.clone().map_err(|err| anyhow!("{err}"))
+    }
+
+    fn canonical_explicit_dirs(&self, system: &OsSystem) -> &[SystemPathBuf] {
+        self.explicit_dirs.get_or_init(|| {
+            let mut dirs: Vec<SystemPathBuf> = self
+                .explicit_roots
+                .iter()
+                .filter_map(|root| canonical_or_absolute_path(root, system).ok())
+                .filter(|dir| system.is_directory(dir))
+                .collect();
+            dirs.sort_by_key(|dir| std::cmp::Reverse(dir.as_str().len()));
+            dirs.dedup();
+            dirs
+        })
+    }
+
+    fn local_library_for(
+        &self,
+        system: &OverlaySystem,
+        project: &SystemPath,
+        parent: &SystemPath,
+    ) -> Option<SystemPathBuf> {
+        let cacheable = self.hermetic.is_none() && self.history.is_none() && self.open.is_none();
+        if cacheable
+            && let Some(cached) = self
+                .local_libraries
+                .lock()
+                .expect("local library cache lock")
+                .get(&(project.to_path_buf(), parent.to_path_buf()))
+        {
+            return cached.clone();
+        }
+        let shadows = |dir: &SystemPath| {
+            dir != project
+                && dir != project.join("src").as_path()
+                && BUNDLED_STUB_LIBRARIES
+                    .iter()
+                    .any(|name| has_first_party_module(system, dir, name))
+        };
+        // A package adapter such as pkg/polars.py is not a top-level module.
+        let base = nearest_non_package_parent(system, parent);
+        let result = (base.starts_with(project) && system.is_directory(&base) && shadows(&base))
+            .then_some(base);
+        if cacheable {
+            self.local_libraries
+                .lock()
+                .expect("local library cache lock")
+                .insert(
+                    (project.to_path_buf(), parent.to_path_buf()),
+                    result.clone(),
+                );
+        }
+        result
+    }
+
     fn target(&self, path: &Path, config: &Config, buffer: Option<Buffer>) -> Result<Target> {
-        let cwd = SystemPathBuf::from_path_buf(std::env::current_dir()?)
-            .map_err(|_| anyhow!("non-UTF-8 current directory"))?;
+        let cwd = self.cached_cwd()?;
         let mut system = OverlaySystem::new(
             OsSystem::new(&cwd),
             virtual_stub_root().to_path_buf(),
@@ -317,35 +408,44 @@ impl<'a> Engine<'a> {
         } else {
             buffer_path(system.os(), &cwd.join(raw))
         };
+        let mut external_project = false;
+        if !target.starts_with(&project)
+            && self.hermetic.is_none()
+            && self.history.is_none()
+            && self.open.is_none()
+            && let Some(dir) = target.parent()
+        {
+            if let Some(marker) = find_project_marker_ancestor(&system, dir) {
+                project = marker;
+                external_project = true;
+            } else if let Some(explicit) = self
+                .canonical_explicit_dirs(system.os())
+                .iter()
+                .find(|dir| target.starts_with(dir))
+            {
+                project = explicit.clone();
+                external_project = true;
+            }
+        }
         system.open = self.open.map(|snapshot| snapshot());
         if let Some(input) = buffer {
             system.buffer = Some(Arc::new((target.clone(), input)));
         }
         // A bundled site-packages stub wins over ty's ancestor fallback. Only a
         // script with a local library needs its own first-party search path.
-        let local_library = target.parent().and_then(|parent| {
-            let shadows = |dir: &SystemPath| {
-                dir != project.as_path()
-                    && dir != project.join("src").as_path()
-                    && BUNDLED_STUB_LIBRARIES
-                        .iter()
-                        .any(|name| has_first_party_module(&system, dir, name))
-            };
-            // A package adapter such as pkg/polars.py is not a top-level module.
-            let base = nearest_non_package_parent(&system, parent);
-            (base.starts_with(&project) && system.is_directory(&base) && shadows(&base))
-                .then_some(base)
-        });
+        let local_library = target
+            .parent()
+            .and_then(|parent| self.local_library_for(&system, &project, parent));
         Ok(Target {
             system,
             project,
             path: target,
             local_library,
+            external_project,
         })
     }
 
-    fn database(&self, target: Target, config: &Config) -> Result<XpxDb> {
-        let shared = target.shared();
+    fn database(&self, target: Target, config: &Config, register_all_files: bool) -> Result<XpxDb> {
         let roots = target.source_roots();
         let Target {
             system,
@@ -388,7 +488,7 @@ impl<'a> Engine<'a> {
         {
             super::architecture::validate_modules(&db, options)?;
         }
-        if !self.buffered && shared {
+        if !self.buffered && register_all_files {
             db.register_explicit_targets(self.files);
         } else {
             db.register_explicit_targets(&target);
@@ -413,10 +513,16 @@ impl<'a> Engine<'a> {
             return Ok(());
         }
         let target = self.target(config.project_root(), config, None)?;
-        let db = self.database(target, config)?;
+        let shared = target.shared();
+        let db = self.database(target, config, shared)?;
         super::architecture::validate_modules(&db, options)?;
         self.shared.get_or_init(|| Ok(Mutex::new(db)));
         Ok(())
+    }
+
+    fn scoped_db(&self, key: ScopedDbKey) -> Arc<SharedDb> {
+        let mut dbs = self.scoped_dbs.lock().expect("scoped database map lock");
+        Arc::clone(dbs.entry(key).or_insert_with(|| Arc::new(OnceLock::new())))
     }
 
     pub fn check(
@@ -468,15 +574,25 @@ impl<'a> Engine<'a> {
             Err(error) => return io_failure(path, error.to_string()),
         };
         let local = SharedDb::new();
-        let scoped = if self.buffered {
+        let pooled;
+        let register_all;
+        let scoped: &SharedDb = if self.buffered {
+            register_all = false;
             &self.shared
-        } else if alias || !prepared.shared() {
+        } else if alias || ((self.history.is_some() || self.open.is_some()) && !prepared.shared()) {
+            register_all = false;
             &local
-        } else {
+        } else if prepared.shared() {
+            register_all = true;
             shared
+        } else {
+            register_all = true;
+            let key = (prepared.project.clone(), prepared.source_roots());
+            pooled = self.scoped_db(key);
+            pooled.as_ref()
         };
         let db = scoped.get_or_init(|| {
-            self.database(prepared, config)
+            self.database(prepared, config, register_all)
                 .map(Mutex::new)
                 .map_err(|err| err.to_string())
         });

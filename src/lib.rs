@@ -408,6 +408,11 @@ fn check_one(
     options: &CheckOptions,
     check: impl FnOnce() -> FileCheckResult + Send,
 ) -> FileCheckResult {
+    #[cfg(feature = "typed")]
+    if options.needs_types() && options.jobs == 0 {
+        return types::engine::install_single(check)
+            .unwrap_or_else(|err| io_failure(path, err.to_string()));
+    }
     in_pool(options, || Ok(check())).unwrap_or_else(|err| io_failure(path, err.to_string()))
 }
 
@@ -438,7 +443,7 @@ fn check_source_with_resolved_rules(
     let check = || check_buffer(source, path, rule_set, &Session::source(config));
     #[cfg(feature = "typed")]
     if !rule_set.type_packs().is_empty() {
-        return types::engine::install(0, check)
+        return types::engine::install_single(check)
             .unwrap_or_else(|err| io_failure(path, err.to_string()));
     }
     check()
@@ -1072,11 +1077,33 @@ fn stage_file(
 }
 
 pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
-    in_pool(options, || check_paths_inner(paths, options))
+    let (files, io_errors) = collect_python_files_with_config(paths, &options.config)?;
+    #[cfg(feature = "typed")]
+    if options.needs_types() && options.jobs == 0 && files.len() <= 1 {
+        return types::engine::install_single(|| {
+            check_collected_paths(paths, &files, io_errors, options)
+        })?;
+    }
+    in_pool(options, || {
+        check_collected_paths(paths, &files, io_errors, options)
+    })
 }
 
-fn check_paths_inner(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
-    let (files, io_errors) = collect_python_files_with_config(paths, &options.config)?;
+#[cfg_attr(
+    not(feature = "typed"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "typed builds validate workspace architecture inside the pool"
+    )
+)]
+fn check_collected_paths(
+    paths: &[PathBuf],
+    files: &[PathBuf],
+    io_errors: Vec<FileIoError>,
+    options: &CheckOptions,
+) -> Result<CheckSummary> {
+    #[cfg(not(feature = "typed"))]
+    let _ = paths;
     // Scope reference collection to this run when filesystem-derived references (docstring paths
     // or `surname-directory`) are configured so consecutive `check_paths` calls sharing one
     // `CheckOptions` never observe stale references.
@@ -1088,10 +1115,15 @@ fn check_paths_inner(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckS
     if stage_writes {
         run_options.to_mut().fix_output = FixOutput::Diff;
     }
-    let (ref_files, pre_read) = precollect_overlapping_references(&files, run_options.as_ref());
-    let session = Session::new(&run_options, &files);
+    let (ref_files, pre_read) = precollect_overlapping_references(files, run_options.as_ref());
     #[cfg(feature = "typed")]
-    let session = session.prepare_workspace(None)?;
+    let session = {
+        let mut session = Session::new(&run_options, files);
+        session.engine.explicit_roots = paths;
+        session.prepare_workspace(None)?
+    };
+    #[cfg(not(feature = "typed"))]
+    let session = Session::new(&run_options, files);
     let mut results: Vec<(PathBuf, FileCheckResult)> = files
         .par_iter()
         .map(|path| {

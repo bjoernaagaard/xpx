@@ -13,7 +13,7 @@ use ty_python_semantic::types::{ProgramEnvironment, Type, TypeDefinition, TypeDe
 use ty_python_semantic::{Db as SemanticDb, HasType, SemanticModel};
 
 use crate::diagnostic::{Evidence, EvidenceOrigin, Fact};
-use crate::types::db::XpxDb;
+use crate::types::db::{XpxDb, XpxProgramDb, cached_program};
 
 /// Preserve unbound paths but not constraints on whether the module itself
 /// finishes importing (e.g. a call can raise before reaching the end).
@@ -576,58 +576,9 @@ impl<'db> TyTypeProvider<'db> {
         if let Some(cached) = self.probe_cache.borrow().get(&probe).copied() {
             return cached;
         }
-        let resolved = self.compute_probe_type(probe);
+        let resolved = cached_probe_type(self.db, ProbeKey::new(self.db, probe));
         self.probe_cache.borrow_mut().insert(probe, resolved);
         resolved
-    }
-
-    fn compute_probe_type(&self, probe: ProbeId) -> Option<Type<'db>> {
-        let env = self.db.program_environment();
-        // Verify the probe's root library itself is not shadowed by first-party code or a
-        // non-stub runtime module in `extra_paths` (catches `polars.py` re-exporting `LazyFrame = int`
-        // as well as `extra_paths/polars.py`, while allowing `extra_paths/polars-stubs/`).
-        if let Some(lib_root) = probe.library_root()
-            && is_shadowed_library_module(self.db, lib_root)
-        {
-            return None;
-        }
-
-        let probes_file = self.db.probes_file()?;
-        let probes_program_file = self.db.program_file(probes_file);
-        let parsed = parsed_module(self.db, probes_program_file.python_file(self.db)).load(self.db);
-        let probes_model = SemanticModel::new(self.db, probes_program_file);
-        let fn_name = probe.probe_fn_name();
-
-        for stmt in &parsed.syntax().body {
-            let ast::Stmt::FunctionDef(func) = stmt else {
-                continue;
-            };
-            if func.name.as_str() != fn_name {
-                continue;
-            }
-            let param = func.parameters.args.first()?;
-            let ty = unwrap_alias_and_recursive(
-                self.db,
-                &env,
-                param.parameter.inferred_type(&probes_model)?,
-            )?;
-            // Check each target: a missing arm of a union probe could otherwise
-            // make any class assignable, or hide a first-party definition.
-            let targets = match ty {
-                Type::Union(union) => union.elements(self.db),
-                _ => std::slice::from_ref(&ty),
-            };
-            if targets.iter().any(|&target| {
-                is_dynamic_or_unresolved(target)
-                    || is_internal_extension_type(self.db, &env, target)
-                    || (probe != ProbeId::Sentinel
-                        && is_shadowed_defined_type(self.db, &env, target))
-            }) {
-                return None;
-            }
-            return Some(ty);
-        }
-        None
     }
 
     /// Evaluates a type (unwrapping `TypeAlias`/`Recursive`, decomposing `Union` and
@@ -1142,7 +1093,80 @@ fn is_internal_extension_type<'db>(
     is_internal_extension_module(module.name(db).as_str())
 }
 
-fn is_shadowed_module_origin(db: &XpxDb, module: ty_module_resolver::Module<'_>) -> bool {
+#[salsa::interned(debug)]
+struct LibraryRootKey<'db> {
+    #[returns(ref)]
+    root: String,
+}
+
+#[salsa::interned(debug)]
+struct ProbeKey<'db> {
+    probe: ProbeId,
+}
+
+#[salsa::tracked(returns(copy))]
+fn cached_is_shadowed_library<'db>(db: &'db dyn XpxProgramDb, key: LibraryRootKey<'db>) -> bool {
+    let Some(mod_name) = ModuleName::new(key.root(db)) else {
+        return false;
+    };
+    let resolver_env = cached_program(db).resolver_environment(db);
+    let Some(module) = resolve_module_confident(db, resolver_env, &mod_name) else {
+        return false;
+    };
+    is_shadowed_module_origin(db, module)
+}
+
+#[salsa::tracked(returns(copy))]
+fn cached_probe_type<'db>(db: &'db dyn XpxProgramDb, key: ProbeKey<'db>) -> Option<Type<'db>> {
+    let probe = *key.probe(db);
+    let env = ProgramEnvironment::from_program(cached_program(db));
+    // Verify the probe's root library itself is not shadowed by first-party code or a
+    // non-stub runtime module in `extra_paths` (catches `polars.py` re-exporting `LazyFrame = int`
+    // as well as `extra_paths/polars.py`, while allowing `extra_paths/polars-stubs/`).
+    if let Some(lib_root) = probe.library_root()
+        && cached_is_shadowed_library(db, LibraryRootKey::new(db, lib_root.to_owned()))
+    {
+        return None;
+    }
+
+    let probes_file = db.xpx_probes_file()?;
+    let probes_program_file = db.program_file(probes_file);
+    let parsed = parsed_module(db, probes_program_file.python_file(db)).load(db);
+    let probes_model = SemanticModel::new(db, probes_program_file);
+    let fn_name = probe.probe_fn_name();
+
+    for stmt in &parsed.syntax().body {
+        let ast::Stmt::FunctionDef(func) = stmt else {
+            continue;
+        };
+        if func.name.as_str() != fn_name {
+            continue;
+        }
+        let param = func.parameters.args.first()?;
+        let ty =
+            unwrap_alias_and_recursive(db, &env, param.parameter.inferred_type(&probes_model)?)?;
+        // Check each target: a missing arm of a union probe could otherwise
+        // make any class assignable, or hide a first-party definition.
+        let targets = match ty {
+            Type::Union(union) => union.elements(db),
+            _ => std::slice::from_ref(&ty),
+        };
+        if targets.iter().any(|&target| {
+            is_dynamic_or_unresolved(target)
+                || is_internal_extension_type(db, &env, target)
+                || (probe != ProbeId::Sentinel && is_shadowed_defined_type(db, &env, target))
+        }) {
+            return None;
+        }
+        return Some(ty);
+    }
+    None
+}
+
+fn is_shadowed_module_origin(
+    db: &dyn XpxProgramDb,
+    module: ty_module_resolver::Module<'_>,
+) -> bool {
     let Some(sp) = module.search_path(db) else {
         return false;
     };
@@ -1151,25 +1175,20 @@ fn is_shadowed_module_origin(db: &XpxDb, module: ty_module_resolver::Module<'_>)
     }
     // Reject non-stub runtime `.py` files loaded from `extra_paths`, while still allowing
     // legitimate stub directories (`.pyi` / `*-stubs`) mounted via `extra_paths`.
-    let is_extra_root = sp
-        .as_system_path()
-        .is_some_and(|sys| db.extra_paths().iter().any(|extra| extra.as_path() == sys));
+    let is_extra_root = sp.as_system_path().is_some_and(|sys| {
+        db.xpx_extra_paths()
+            .iter()
+            .any(|extra| extra.as_path() == sys)
+    });
     is_extra_root && module.file(db).is_some_and(|f| !f.is_stub(db))
 }
 
 fn is_shadowed_library_module(db: &XpxDb, lib_root: &str) -> bool {
-    let Some(mod_name) = ModuleName::new(lib_root) else {
-        return false;
-    };
-    let resolver_env = db.program().resolver_environment(db);
-    let Some(module) = resolve_module_confident(db, resolver_env, &mod_name) else {
-        return false;
-    };
-    is_shadowed_module_origin(db, module)
+    cached_is_shadowed_library(db, LibraryRootKey::new(db, lib_root.to_owned()))
 }
 
 fn is_shadowed_defined_type<'db>(
-    db: &'db XpxDb,
+    db: &'db dyn XpxProgramDb,
     env: &ProgramEnvironment<'db>,
     ty: Type<'db>,
 ) -> bool {
