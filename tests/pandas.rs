@@ -8421,6 +8421,15 @@ def sneaks_custom_attr(frame: pd.DataFrame) -> pd.DataFrame:
     frame._cleaner.join(frame)
     return frame
 
+def sneaks_ctor_iloc(frame: pd.DataFrame, cleaner) -> pd.DataFrame:
+    pd.DataFrame({\"a\": [cleaner]}).iloc[0, 0].copy()
+    return frame
+
+def sneaks_series_cell(frame: pd.DataFrame, cleaner) -> pd.DataFrame:
+    part = pd.Series([cleaner], index=[\"k\"], name=\"a\")
+    part[\"k\"].copy()
+    return frame
+
 def sneaks_drop_gen(frame: pd.DataFrame, cols) -> pd.DataFrame:
     part = pd.DataFrame({\"x\": [1]}, index=frame.index)
     part.drop(columns=cols, inplace=True)
@@ -8473,6 +8482,12 @@ def p_col_pos(df: pd.DataFrame) -> pd.DataFrame:
 
 def p_custom_attr(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(add_cost).pipe(sneaks_custom_attr).pipe(join_cost)
+
+def p_ctor_iloc(df: pd.DataFrame, cleaner) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(sneaks_ctor_iloc, cleaner).pipe(join_cost)
+
+def p_series_cell(df: pd.DataFrame, cleaner) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(sneaks_series_cell, cleaner).pipe(join_cost)
 
 def p_drop_gen(df: pd.DataFrame, cols) -> pd.DataFrame:
     return df.pipe(add_cost).pipe(sneaks_drop_gen, cols).pipe(join_cost)

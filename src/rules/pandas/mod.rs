@@ -3696,7 +3696,8 @@ fn is_non_generator_nested_data_arg<'a>(
         if has_non_generator_param_annotation(checker, n, mode) {
             return true;
         }
-        if is_ambiguous_global_star_binding(checker, expr) {
+        if is_ambiguous_global_star_binding(checker, expr) || has_excessive_bindings(checker, expr)
+        {
             return false;
         }
         return checker.all_assignments_match(expr, |rhs| match rhs {
@@ -3997,6 +3998,7 @@ pub struct PipelineAnalysis<'a> {
     pub joins_existing_hits: Vec<TextRange>,
     seen_reads_later: FxHashSet<TextRange>,
     seen_joins_existing: FxHashSet<TextRange>,
+    empty_step_states: FxHashMap<&'a str, Rc<PipelineState<'a>>>,
 }
 
 struct StepSummary<'a> {
@@ -4157,6 +4159,21 @@ impl<'a> PipelineAnalysis<'a> {
                 if self.found {
                     return;
                 }
+                if let Expr::BinOp(binop) = expr {
+                    let mut stack = vec![binop.right.as_ref(), binop.left.as_ref()];
+                    while let Some(cur) = stack.pop() {
+                        if self.found {
+                            return;
+                        }
+                        if let Expr::BinOp(inner) = cur {
+                            stack.push(&inner.right);
+                            stack.push(&inner.left);
+                        } else {
+                            self.visit_expr(cur);
+                        }
+                    }
+                    return;
+                }
                 if let Expr::Call(call) = expr
                     && matches!(call.func.as_ref(), Expr::Attribute(attr) if attr.attr.as_str() == "join")
                 {
@@ -4229,7 +4246,7 @@ impl<'a> PipelineAnalysis<'a> {
         name: &str,
         steps: &FxHashMap<&'a str, StepSummary<'a>>,
     ) {
-        let Some(summary) = steps.get(name) else {
+        let Some((&step_key, summary)) = steps.get_key_value(name) else {
             if !state.is_empty() {
                 *state = Rc::default();
             }
@@ -4239,6 +4256,30 @@ impl<'a> PipelineAnalysis<'a> {
             if !state.is_empty() {
                 *state = Rc::default();
             }
+            return;
+        }
+        if state.is_empty() {
+            if let Some(cached) = self.empty_step_states.get(step_key) {
+                *state = Rc::clone(cached);
+                return;
+            }
+            let mut fresh = PipelineState::default();
+            for &col in &summary.reads {
+                fresh
+                    .pending_reads
+                    .entry(col)
+                    .or_default()
+                    .push(summary.func);
+            }
+            for &col in &summary.added_assign {
+                fresh.mark_added(col);
+            }
+            for &(col, _) in &summary.added_join {
+                fresh.mark_added(col);
+            }
+            let rc = Rc::new(fresh);
+            self.empty_step_states.insert(step_key, Rc::clone(&rc));
+            *state = rc;
             return;
         }
         for &(col, site) in &summary.added_join {
@@ -4971,6 +5012,21 @@ impl<'a> Visitor<'a> for MutatingGenFinder<'a, '_> {
         if self.found || matches!(expr, Expr::Lambda(_)) {
             return;
         }
+        if let Expr::BinOp(binop) = expr {
+            let mut stack = vec![binop.right.as_ref(), binop.left.as_ref()];
+            while let Some(cur) = stack.pop() {
+                if self.found {
+                    return;
+                }
+                if let Expr::BinOp(inner) = cur {
+                    stack.push(&inner.right);
+                    stack.push(&inner.left);
+                } else {
+                    self.visit_expr(cur);
+                }
+            }
+            return;
+        }
         match expr {
             Expr::Generator(gen_expr) => {
                 if !generator_expr_body_is_pure(self.checker, self.scope, gen_expr) {
@@ -5612,6 +5668,7 @@ fn is_provably_non_callable_assign_value<'a>(
     }
     expr.is_name_expr()
         && !is_ambiguous_global_star_binding(checker, expr)
+        && !has_excessive_bindings(checker, expr)
         && checker.all_assignments_match(expr, |rhs| {
             is_directly_non_callable_value(checker, scope, rhs, frames)
         })
@@ -5630,21 +5687,122 @@ fn is_safe_assign_arguments<'a>(
             .all(|kw| is_provably_non_callable_assign_value(checker, scope, &kw.value, frames))
 }
 
+fn is_frame_or_series_preserving_method(method: &str) -> bool {
+    matches!(
+        method,
+        "copy"
+            | "head"
+            | "tail"
+            | "assign"
+            | "dropna"
+            | "fillna"
+            | "ffill"
+            | "bfill"
+            | "astype"
+            | "sort_values"
+            | "sort_index"
+            | "reset_index"
+            | "set_index"
+            | "drop"
+            | "drop_duplicates"
+            | "rename"
+            | "reindex"
+            | "replace"
+            | "clip"
+            | "abs"
+            | "round"
+            | "shift"
+            | "diff"
+            | "pct_change"
+            | "to_frame"
+            | "join"
+            | "merge"
+            | "query"
+            | "pipe"
+    )
+}
+
+fn is_groupby_reduction_call(attr: &ruff_python_ast::ExprAttribute) -> bool {
+    matches!(
+        attr.attr.as_str(),
+        "sum" | "mean" | "std" | "var" | "min" | "max" | "median" | "first" | "last" | "count"
+    ) && matches!(
+        attr.value.as_ref(),
+        Expr::Call(inner)
+            if matches!(inner.func.as_ref(), Expr::Attribute(gb) if gb.attr.as_str() == "groupby")
+    )
+}
+
 fn chain_roots_at_pandas_constructor(checker: &Checker<'_>, expr: &Expr) -> bool {
     let mut cursor = expr;
+    let mut saw_column_extract = false;
     loop {
         match cursor {
             Expr::Call(call) => {
-                if is_direct_pandas_constructor_or_col(checker, &call.func) {
+                if is_pandas_function(checker, &call.func, "DataFrame")
+                    || is_pandas_function(checker, &call.func, "col")
+                {
                     return true;
+                }
+                if is_pandas_function(checker, &call.func, "Series") {
+                    return !saw_column_extract;
                 }
                 let Expr::Attribute(attr) = call.func.as_ref() else {
                     return false;
                 };
-                cursor = &attr.value;
+                if is_frame_or_series_preserving_method(attr.attr.as_str()) {
+                    if attr.attr.as_str() == "to_frame" {
+                        saw_column_extract = false;
+                    }
+                    cursor = &attr.value;
+                } else if is_groupby_reduction_call(attr)
+                    && let Expr::Call(inner) = attr.value.as_ref()
+                    && let Expr::Attribute(gb) = inner.func.as_ref()
+                {
+                    cursor = &gb.value;
+                } else {
+                    return false;
+                }
             }
-            Expr::Attribute(a) => cursor = &a.value,
-            Expr::Subscript(s) => cursor = &s.value,
+            Expr::Attribute(a) => match a.attr.as_str() {
+                "str" | "dt" | "cat" | "T" => cursor = &a.value,
+                _ => return false,
+            },
+            Expr::Subscript(s) => {
+                if let Expr::Attribute(attr) = s.value.as_ref() {
+                    if (attr.attr.as_str() == "iloc" && s.slice.is_slice_expr())
+                        || (attr.attr.as_str() == "loc"
+                            && is_row_filter_subscript(checker, s, KnownFrames::None))
+                    {
+                        cursor = &attr.value;
+                    } else if attr.attr.as_str() == "loc"
+                        && !saw_column_extract
+                        && is_column_loc_slice(
+                            checker,
+                            s,
+                            loose_chain_root_name(&attr.value),
+                            KnownFrames::None,
+                        )
+                    {
+                        saw_column_extract = true;
+                        cursor = &attr.value;
+                    } else {
+                        return false;
+                    }
+                } else if is_row_filter_subscript(checker, s, KnownFrames::None)
+                    || matches!(
+                        s.slice.as_ref(),
+                        Expr::List(l) if l.elts.iter().all(Expr::is_string_literal_expr)
+                    )
+                {
+                    cursor = &s.value;
+                } else if !saw_column_extract && s.slice.is_string_literal_expr() {
+                    saw_column_extract = true;
+                    cursor = &s.value;
+                } else {
+                    return false;
+                }
+            }
             _ => return false,
         }
     }
@@ -5712,26 +5870,40 @@ fn pandas_chain_root<'a>(
     let mut saw_column_extract = false;
     loop {
         match cursor {
-            Expr::Name(n) => return Some(n.id.as_str()),
+            Expr::Name(n) => {
+                let id = n.id.as_str();
+                if saw_column_extract
+                    && matches!(
+                        known_frames,
+                        KnownFrames::Step { locals, .. } if locals.is_series(id)
+                    )
+                {
+                    return None;
+                }
+                return Some(id);
+            }
             Expr::Attribute(a) => match a.attr.as_str() {
                 "str" | "dt" | "cat" | "T" => cursor = &a.value,
                 _ => return None,
             },
             Expr::Subscript(s) => {
                 if let Expr::Attribute(attr) = s.value.as_ref() {
-                    if attr.attr.as_str() != "loc" {
+                    if attr.attr.as_str() == "iloc" && s.slice.is_slice_expr() {
+                        cursor = &attr.value;
+                    } else if attr.attr.as_str() != "loc" {
                         return None;
-                    }
-                    let root = loose_chain_root_name(&attr.value);
-                    if is_row_filter_subscript(checker, s, known_frames) {
-                        cursor = &attr.value;
-                    } else if !saw_column_extract
-                        && is_column_loc_slice(checker, s, root, known_frames)
-                    {
-                        saw_column_extract = true;
-                        cursor = &attr.value;
                     } else {
-                        return None;
+                        let root = loose_chain_root_name(&attr.value);
+                        if is_row_filter_subscript(checker, s, known_frames) {
+                            cursor = &attr.value;
+                        } else if !saw_column_extract
+                            && is_column_loc_slice(checker, s, root, known_frames)
+                        {
+                            saw_column_extract = true;
+                            cursor = &attr.value;
+                        } else {
+                            return None;
+                        }
                     }
                 } else if is_row_filter_subscript(checker, s, known_frames)
                     || matches!(
@@ -5751,31 +5923,18 @@ fn pandas_chain_root<'a>(
                 let Expr::Attribute(a) = c.func.as_ref() else {
                     return None;
                 };
-                match a.attr.as_str() {
-                    "copy" | "head" | "tail" | "assign" | "dropna" | "fillna" | "ffill"
-                    | "bfill" | "astype" | "sort_values" | "sort_index" | "reset_index"
-                    | "set_index" | "drop" | "drop_duplicates" | "rename" | "reindex"
-                    | "replace" | "clip" | "abs" | "round" | "shift" | "diff" | "pct_change"
-                    | "to_frame" | "join" | "merge" | "query" | "pipe" => {
-                        if a.attr.as_str() == "to_frame" {
-                            saw_column_extract = false;
-                        }
-                        cursor = &a.value;
+                if is_frame_or_series_preserving_method(a.attr.as_str()) {
+                    if a.attr.as_str() == "to_frame" {
+                        saw_column_extract = false;
                     }
-                    "sum" | "mean" | "std" | "var" | "min" | "max" | "median" | "first"
-                    | "last" | "count" => {
-                        let Expr::Call(inner) = a.value.as_ref() else {
-                            return None;
-                        };
-                        let Expr::Attribute(gb) = inner.func.as_ref() else {
-                            return None;
-                        };
-                        if gb.attr.as_str() != "groupby" {
-                            return None;
-                        }
-                        cursor = &gb.value;
-                    }
-                    _ => return None,
+                    cursor = &a.value;
+                } else if is_groupby_reduction_call(a)
+                    && let Expr::Call(inner) = a.value.as_ref()
+                    && let Expr::Attribute(gb) = inner.func.as_ref()
+                {
+                    cursor = &gb.value;
+                } else {
+                    return None;
                 }
             }
             _ => return None,
@@ -6581,6 +6740,10 @@ impl<'a> LocalFrameStore<'a> {
         self.get(name).is_some_and(|frame| !frame.is_series)
     }
 
+    fn is_series(&self, name: &str) -> bool {
+        self.get(name).is_some_and(|frame| frame.is_series)
+    }
+
     fn get(&self, name: &str) -> Option<&LocalFrame<'a>> {
         let &slot = self.by_name.get(name)?;
         self.slots.get(slot)?.as_ref().map(|s| &s.frame)
@@ -6825,6 +6988,8 @@ struct TempChainState<'a> {
     joined: bool,
 }
 
+const MAX_STEP_SCAN_DEPTH: u16 = 512;
+
 struct StepSummaryBuilder<'a> {
     frame_name: &'a str,
     step_scope: Option<ScopeId>,
@@ -6835,6 +7000,7 @@ struct StepSummaryBuilder<'a> {
     local_frames: LocalFrameStore<'a>,
     derived_frames: FxHashMap<&'a str, Rc<FrameCols<'a>>>,
     mutates_frame_inplace: bool,
+    scan_depth: u16,
 }
 
 impl<'a> StepSummaryBuilder<'a> {
@@ -6849,6 +7015,7 @@ impl<'a> StepSummaryBuilder<'a> {
             local_frames: LocalFrameStore::default(),
             derived_frames: FxHashMap::default(),
             mutates_frame_inplace: false,
+            scan_depth: 0,
         }
     }
 
@@ -6958,6 +7125,7 @@ impl<'a> StepSummaryBuilder<'a> {
         let mut scan = StepMutationScan {
             builder: self,
             checker,
+            depth: 0,
         };
         scan.visit_expr(expr);
     }
@@ -7041,6 +7209,22 @@ impl<'a> StepSummaryBuilder<'a> {
         expr: &'a Expr,
         in_frame_context: bool,
     ) -> bool {
+        if self.scan_depth >= MAX_STEP_SCAN_DEPTH {
+            self.mark_unknown_columns();
+            return false;
+        }
+        self.scan_depth += 1;
+        let result = self.scan_unconditional_reads_inner(checker, expr, in_frame_context);
+        self.scan_depth -= 1;
+        result
+    }
+
+    fn scan_unconditional_reads_inner(
+        &mut self,
+        checker: &Checker<'a>,
+        expr: &'a Expr,
+        in_frame_context: bool,
+    ) -> bool {
         match expr {
             Expr::Lambda(_)
             | Expr::ListComp(_)
@@ -7056,12 +7240,24 @@ impl<'a> StepSummaryBuilder<'a> {
             Expr::Subscript(sub) => self.scan_subscript_read(checker, sub, in_frame_context),
             Expr::Call(call) => self.scan_call_read(checker, call, in_frame_context),
             Expr::BinOp(b) => {
-                let left = self.scan_unconditional_reads(checker, &b.left, in_frame_context);
-                let right = self.scan_unconditional_reads(checker, &b.right, in_frame_context);
-                left | right
+                let mut stack: Vec<&'a Expr> = vec![&b.right, &b.left];
+                let mut saw_col = false;
+                while let Some(cur) = stack.pop() {
+                    if let Expr::BinOp(inner) = cur {
+                        stack.push(&inner.right);
+                        stack.push(&inner.left);
+                    } else {
+                        saw_col |= self.scan_unconditional_reads(checker, cur, in_frame_context);
+                    }
+                }
+                saw_col
             }
             Expr::UnaryOp(u) => {
-                self.scan_unconditional_reads(checker, &u.operand, in_frame_context)
+                let mut cur: &'a Expr = &u.operand;
+                while let Expr::UnaryOp(inner) = cur {
+                    cur = &inner.operand;
+                }
+                self.scan_unconditional_reads(checker, cur, in_frame_context)
             }
             Expr::Compare(c) => {
                 // Identity/membership comparisons (`pd.col("cost") is None`, `pd.col("cost") in ()`)
@@ -7896,6 +8092,7 @@ fn is_local_only_inplace_call<'a>(
 struct StepMutationScan<'a, 'b> {
     builder: &'b mut StepSummaryBuilder<'a>,
     checker: &'b Checker<'a>,
+    depth: u16,
 }
 
 impl<'a> StepMutationScan<'a, '_> {
@@ -7997,6 +8194,33 @@ impl<'a> Visitor<'a> for StepMutationScan<'a, '_> {
         if self.is_fully_invalidated() {
             return;
         }
+        if self.depth >= MAX_STEP_SCAN_DEPTH {
+            self.builder.invalidate_all();
+            return;
+        }
+        if let Expr::BinOp(binop) = inner {
+            let mut stack: Vec<&'a Expr> = vec![&binop.right, &binop.left];
+            while let Some(cur) = stack.pop() {
+                if self.is_fully_invalidated() {
+                    return;
+                }
+                if let Expr::BinOp(nested) = cur {
+                    stack.push(&nested.right);
+                    stack.push(&nested.left);
+                } else {
+                    self.visit_expr(cur);
+                }
+            }
+            return;
+        }
+        self.depth += 1;
+        self.visit_expr_inner(inner);
+        self.depth -= 1;
+    }
+}
+
+impl<'a> StepMutationScan<'a, '_> {
+    fn visit_expr_inner(&mut self, inner: &'a Expr) {
         if expr_has_implicit_iter_or_control_effect(self.checker, self.builder.step_scope, inner) {
             self.builder.invalidate_all();
             return;

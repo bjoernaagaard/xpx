@@ -295,7 +295,7 @@ impl<'a> AliasCollector<'a, '_> {
                     if matches!(n.id.as_str(), "list" | "tuple" | "set" | "dict")
                         && is_unshadowed_builtin(self.checker, n, self.func_scope)
             ),
-            Expr::BinOp(b) if matches!(b.op, Operator::Add | Operator::BitOr) => {
+            Expr::BinOp(b) if matches!(b.op, Operator::Add | Operator::BitOr | Operator::Mult) => {
                 self.is_container_expr(&b.left) || self.is_container_expr(&b.right)
             }
             _ => false,
@@ -597,16 +597,14 @@ struct BlockState<'a> {
     fresh_containers: FxHashSet<&'a str>,
     fresh_scalars: FxHashSet<&'a str>,
     mask_indexed_frames: FxHashSet<&'a str>,
-    subscript_indexed_frames: FxHashSet<&'a str>,
 }
 
 impl<'a> BlockState<'a> {
     fn is_exempt_frame_receiver(&self, checker: &Checker<'_>, expr: &Expr) -> bool {
-        if let Expr::Name(n) = expr {
-            let id = n.id.as_str();
-            if self.mask_indexed_frames.contains(id) || self.subscript_indexed_frames.contains(id) {
-                return true;
-            }
+        if let Expr::Name(n) = expr
+            && self.mask_indexed_frames.contains(n.id.as_str())
+        {
+            return true;
         }
         receiver_is_provably_dataframe_bare(checker, expr)
     }
@@ -661,7 +659,6 @@ impl<'a> BlockState<'a> {
         self.fresh_containers.clear();
         self.fresh_scalars.clear();
         self.mask_indexed_frames.clear();
-        self.subscript_indexed_frames.clear();
     }
 }
 
@@ -793,7 +790,6 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
     fn invalidate_name(&mut self, name: &str) {
         self.call_mutates_cache.clear();
         self.state.mask_indexed_frames.remove(name);
-        self.state.subscript_indexed_frames.remove(name);
         let Some(indices) = self.state.by_root.remove(name) else {
             return;
         };
@@ -1364,11 +1360,9 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             if is_boolean_mask_expr(self.checker, row_sel) && !self.expr_mutates_mask(row_sel) {
                 if let Expr::Attribute(attr) = sub.value.as_ref()
                     && let Expr::Name(n) = attr.value.as_ref()
+                    && is_strict_boolean_mask_for_frame(self.checker, row_sel, n.id.as_str())
                 {
-                    self.state.subscript_indexed_frames.insert(n.id.as_str());
-                    if is_strict_boolean_mask_for_frame(self.checker, row_sel, n.id.as_str()) {
-                        self.state.mask_indexed_frames.insert(n.id.as_str());
-                    }
+                    self.state.mask_indexed_frames.insert(n.id.as_str());
                 }
                 self.record_mask(row_sel, MaskUse::Consumed);
             } else if slice_may_invoke_callable(self.checker, self.func_scope, row_sel) {
@@ -1385,11 +1379,10 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             return;
         }
         if is_boolean_mask_expr(self.checker, &sub.slice) && !self.expr_mutates_mask(&sub.slice) {
-            if let Expr::Name(n) = sub.value.as_ref() {
-                self.state.subscript_indexed_frames.insert(n.id.as_str());
-                if is_strict_boolean_mask_for_frame(self.checker, &sub.slice, n.id.as_str()) {
-                    self.state.mask_indexed_frames.insert(n.id.as_str());
-                }
+            if let Expr::Name(n) = sub.value.as_ref()
+                && is_strict_boolean_mask_for_frame(self.checker, &sub.slice, n.id.as_str())
+            {
+                self.state.mask_indexed_frames.insert(n.id.as_str());
             }
             self.record_mask(&sub.slice, MaskUse::Consumed);
         } else if slice_may_invoke_callable(self.checker, self.func_scope, &sub.slice) {
@@ -1581,6 +1574,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         // Direct method call on a boolean mask: only scalar/copying reductions consume the mask
         // without exposing its identity or returning a mutable view (`to_numpy` / `astype` escape).
         if let Expr::Attribute(attr) = call.func.as_ref()
+            && is_boolean_mask_expr(self.checker, &attr.value)
             && is_readonly_method_shallow(
                 self.checker,
                 self.func_scope,
@@ -1588,8 +1582,13 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 call,
                 attr,
             )
-            && !call_takes_active_root(self.checker, call, self.state, self.aliases, None)
-            && is_boolean_mask_expr(self.checker, &attr.value)
+            && !call_takes_active_root(
+                self.checker,
+                call,
+                self.state,
+                self.aliases,
+                live_mask_idx(self.state, &attr.value),
+            )
         {
             if !self.expr_mutates_mask(&attr.value) {
                 let mask_use = if is_consuming_mask_reduction(attr.attr.as_str()) {
@@ -2190,12 +2189,32 @@ fn has_live_distinct_alias(
 
 fn peel_method_chain_base(expr: &Expr) -> &Expr {
     let mut cursor = expr;
-    while let Expr::Call(call) = cursor
-        && let Expr::Attribute(attr) = call.func.as_ref()
-    {
-        cursor = &attr.value;
+    loop {
+        match cursor {
+            Expr::Call(call) if matches!(call.func.as_ref(), Expr::Attribute(_)) => {
+                if let Expr::Attribute(attr) = call.func.as_ref() {
+                    cursor = &attr.value;
+                }
+            }
+            Expr::Subscript(sub) => cursor = &sub.value,
+            _ => return cursor,
+        }
     }
-    cursor
+}
+
+fn is_shallow_attr_expr(expr: &Expr) -> bool {
+    let mut depth = 0u8;
+    let mut cursor = expr;
+    loop {
+        match cursor {
+            Expr::Name(_) => return true,
+            Expr::Attribute(a) if depth < 4 => {
+                depth += 1;
+                cursor = &a.value;
+            }
+            _ => return false,
+        }
+    }
 }
 
 fn receiver_hits_attr_container<'a>(
@@ -2205,11 +2224,13 @@ fn receiver_hits_attr_container<'a>(
     aliases: &AliasGraph<'a>,
     exclude: Option<usize>,
 ) -> bool {
+    const MAX_BASE_SCAN_STEPS: usize = 64;
     struct ContainerBaseScan<'a, 'b> {
         checker: &'b Checker<'a>,
         state: &'b BlockState<'a>,
         aliases: &'b AliasGraph<'a>,
         exclude: Option<usize>,
+        steps: usize,
         found: bool,
     }
     impl<'a> Visitor<'a> for ContainerBaseScan<'a, '_> {
@@ -2217,14 +2238,20 @@ fn receiver_hits_attr_container<'a>(
             if self.found || matches!(expr, Expr::Lambda(_)) {
                 return;
             }
+            if self.steps >= MAX_BASE_SCAN_STEPS {
+                self.found = true;
+                return;
+            }
+            self.steps += 1;
             if !self.state.is_exempt_frame_receiver(self.checker, expr) {
                 let has_other = |set: &FxHashSet<usize>| {
                     set.len() > usize::from(self.exclude.is_some_and(|i| set.contains(&i)))
                 };
-                if let Some(masks) = self
-                    .state
-                    .by_attr_container
-                    .get(&ComparableExpr::from(expr))
+                if is_shallow_attr_expr(expr)
+                    && let Some(masks) = self
+                        .state
+                        .by_attr_container
+                        .get(&ComparableExpr::from(expr))
                     && has_other(masks)
                 {
                     self.found = true;
@@ -2247,35 +2274,57 @@ fn receiver_hits_attr_container<'a>(
     if state.by_attr_container.is_empty() && state.by_attr_container_comp.is_empty() {
         return false;
     }
-    if state.is_exempt_frame_receiver(checker, recv) {
+    if is_boolean_mask_expr(checker, recv) || state.is_exempt_frame_receiver(checker, recv) {
         return false;
     }
     let has_other =
         |set: &FxHashSet<usize>| set.len() > usize::from(exclude.is_some_and(|i| set.contains(&i)));
-    if let Some(masks) = state.by_attr_container.get(&ComparableExpr::from(recv))
+    if is_shallow_attr_expr(recv)
+        && let Some(masks) = state.by_attr_container.get(&ComparableExpr::from(recv))
         && has_other(masks)
     {
         return true;
     }
-    if let Expr::Name(n) = recv {
-        return aliases.component(n.id.as_str()).is_some_and(|comp| {
+    if let Some(root) = target_root_name(recv) {
+        let check_comp = match recv {
+            Expr::Name(_) => true,
+            Expr::Subscript(sub) => {
+                let mut base = sub.value.as_ref();
+                while let Expr::Subscript(inner) = base {
+                    base = inner.value.as_ref();
+                }
+                !(sub.slice.is_string_literal_expr()
+                    && state.is_exempt_frame_receiver(checker, base))
+            }
+            Expr::Attribute(_) => !state.by_root.contains_key(root),
+            _ => false,
+        };
+        return check_comp
+            && aliases.component(root).is_some_and(|comp| {
+                state
+                    .by_attr_container_comp
+                    .get(&comp)
+                    .is_some_and(has_other)
+            });
+    }
+    let base = peel_method_chain_base(recv);
+    if is_boolean_mask_expr(checker, base) || state.is_exempt_frame_receiver(checker, base) {
+        return false;
+    }
+    if let Some(root) = target_root_name(base) {
+        return aliases.component(root).is_some_and(|comp| {
             state
                 .by_attr_container_comp
                 .get(&comp)
                 .is_some_and(has_other)
         });
     }
-    if target_root_name(recv).is_some() {
-        return false;
-    }
-    // Compound receiver (e.g. `[buf][0].shift(1)` or `(buf or other).shift(1)`): peel any
-    // trailing method chain first and scan the base once with a Visitor (no nested closures).
-    let base = peel_method_chain_base(recv);
     let mut scan = ContainerBaseScan {
         checker,
         state,
         aliases,
         exclude,
+        steps: 0,
         found: false,
     };
     scan.visit_expr(base);
@@ -2288,10 +2337,12 @@ fn receiver_hits_wrapper<'a>(
     aliases: &AliasGraph<'a>,
     exclude: Option<usize>,
 ) -> bool {
+    const MAX_BASE_SCAN_STEPS: usize = 64;
     struct WrapperBaseScan<'a, 'b> {
         state: &'b BlockState<'a>,
         aliases: &'b AliasGraph<'a>,
         exclude: Option<usize>,
+        steps: usize,
         found: bool,
     }
     impl<'a> Visitor<'a> for WrapperBaseScan<'a, '_> {
@@ -2299,6 +2350,11 @@ fn receiver_hits_wrapper<'a>(
             if self.found || matches!(expr, Expr::Lambda(_)) {
                 return;
             }
+            if self.steps >= MAX_BASE_SCAN_STEPS {
+                self.found = true;
+                return;
+            }
+            self.steps += 1;
             if let Expr::Name(n) = expr
                 && self.aliases.unknown_call_names.contains(n.id.as_str())
                 && self.aliases.component(n.id.as_str()).is_some_and(|comp| {
@@ -2332,6 +2388,7 @@ fn receiver_hits_wrapper<'a>(
         state,
         aliases,
         exclude,
+        steps: 0,
         found: false,
     };
     scan.visit_expr(base);
@@ -2923,7 +2980,7 @@ impl<'a> AliasSourceCollector<'a, '_> {
             Expr::Generator(c) => self.collect_comp(&c.elt, &c.generators),
             Expr::BinOp(b)
                 if (b.op == Operator::BitOr && !is_bitwise_mask_expr(self.checker, expr))
-                    || (b.op == Operator::Add
+                    || (matches!(b.op, Operator::Add | Operator::Mult)
                         && (is_container_operand(&b.left, self.container_names)
                             || is_container_operand(&b.right, self.container_names))) =>
             {

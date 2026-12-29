@@ -38,7 +38,7 @@ def repeated_filter(frame):
     assert_eq!(diags.len(), 1);
     assert_eq!(diags[0].location.line.get(), 2);
 
-    let after = apply_unsafe(before);
+    let after = apply_unsafe_diags(before, &diags);
     assert_eq!(
         after,
         "\
@@ -73,8 +73,9 @@ def f(frame):
     b = frame[(frame[\"a\"] > 1) & (frame[\"b\"] < 5)][\"y\"].sum()
     return a + b
 ";
-    assert_eq!(check(bitwise).len(), 1);
-    let fixed_bitwise = apply_unsafe(bitwise);
+    let diags = check(bitwise);
+    assert_eq!(diags.len(), 1);
+    let fixed_bitwise = apply_unsafe_diags(bitwise, &diags);
     assert!(fixed_bitwise.contains("mask = (frame[\"a\"] > 1) & (frame[\"b\"] < 5)"));
 
     let loc_src = "\
@@ -174,8 +175,9 @@ def f(x, fmt, xs):
     return a, b, \" \".join(map(fmt, xs))
 ",
     ] {
-        assert_eq!(check(src).len(), 1, "expected hit for:\n{src}");
-        let _ = apply_unsafe(src);
+        let diags = check(src);
+        assert_eq!(diags.len(), 1, "expected hit for:\n{src}");
+        let _ = apply_unsafe_diags(src, &diags);
     }
 }
 
@@ -688,6 +690,12 @@ def f(path):
     n = df.dropna()
     return a, n, df[df.price > 1][\"tax\"].sum()
 ",
+        "\
+def f(df):
+    a = (df.price > 1).sum()
+    b = (df.price > 1).mean()
+    return a, b
+",
     ] {
         let diags = check(pos);
         assert_eq!(diags.len(), 1, "expected hit for:\n{pos}");
@@ -770,6 +778,9 @@ fn repeated_mask_alias_and_nested_iteration_barriers() {
         "def f(buf):\n    a = buf.data[buf.data > 1].sum()\n    buf.shift(1)\n    return a, buf.data[buf.data > 1].sum()\n",
         "def f(buf):\n    alias = buf\n    a = (buf.data > 1).sum()\n    alias.shift(1)\n    return a, (buf.data > 1).sum()\n",
         "def f(buf):\n    a = (buf.data > 1).sum()\n    [buf][0].shift(1)\n    return a, (buf.data > 1).sum()\n",
+        "def f(buf):\n    a = buf[buf.data > 0].sum()\n    buf.shift(1)\n    return a, buf[buf.data > 0].sum()\n",
+        "def f(x, box):\n    ys = [box]\n    a = x[x > box.limit].sum()\n    ys[0].shift(1)\n    return a, x[x > box.limit].sum()\n",
+        "def f(x, h):\n    aliases = [x] * 2\n    a = (x > 0).sum()\n    h.between(aliases[0], 0, 1)\n    return a, (x > 0).sum()\n",
         "def f(x, Box):\n    box = Box(x)\n    a = (x > 0).sum()\n    [box][0].copy()\n    return a, (x > 0).sum()\n",
         "def f(x, Box):\n    box = Box(x)\n    other = box.sum()\n    a = (x > 0).sum()\n    other.copy()\n    return a, (x > 0).sum()\n",
         "def f(x, Box):\n    box = Box(x)\n    d = {}\n    d[box] = 1\n    b, = d\n    a = (x > 0).sum()\n    b.copy()\n    return a, (x > 0).sum()\n",
