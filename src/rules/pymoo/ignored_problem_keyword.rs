@@ -40,11 +40,12 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
                 remove(checker, call, keyword),
             ),
             "parallelization" => {
-                let (variant, home) = super::runner_variant(checker, &RULE);
                 checker.report(
-                    variant,
+                    &RULE,
                     keyword.range(),
-                    format!("{PARALLELIZATION} {home}."),
+                    format!(
+                        "{PARALLELIZATION} pymoo.parallelization, or from pymoo.core.problem before pymoo 0.6.1.6."
+                    ),
                 );
                 continue;
             }

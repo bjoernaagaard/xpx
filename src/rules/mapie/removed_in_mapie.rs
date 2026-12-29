@@ -131,11 +131,7 @@ fn imports(checker: &mut Checker<'_>, import: &StmtImportFrom) {
             _ => continue,
         };
         checker.report(
-            RULE.since(if name == "PrecisionRecallController" {
-                "1.3"
-            } else {
-                "1.0"
-            }),
+            &RULE,
             import.range(),
             format!("{name} has been removed from MAPIE. {advice}"),
         );
@@ -145,19 +141,12 @@ fn imports(checker: &mut Checker<'_>, import: &StmtImportFrom) {
     {
         checker.report(&RULE,module.range(),format!("{path} was removed in MAPIE 1.0. Use mapie.regression, mapie.risk_control or mapie.conformity_scores."));
     } else if path == "mapie._typing" && names().all(|n| matches!(n, "ArrayLike" | "NDArray")) {
-        // `numpy.typing.ArrayLike` requires NumPy 1.20+ and `NDArray` requires NumPy 1.21+;
-        // `mapie._typing` was a compatibility shim for older NumPy.
-        let min_numpy: &[u64] = if names().any(|n| n == "NDArray") {
-            &[1, 21]
-        } else {
-            &[1, 20]
-        };
-        let fix = Fix::safe_edit(Edit::range_replacement(
+        let fix = Fix::unsafe_edit(Edit::range_replacement(
             "numpy.typing".into(),
             module.range(),
         ));
         checker.report_with_fix(
-            RULE.since("1.0").replacement_in("numpy", min_numpy),
+            &RULE,
             module.range(),
             "Import ArrayLike and NDArray from numpy.typing.",
             fix,
@@ -308,7 +297,7 @@ fn calls<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             }
             "partial_fit" if time_series(checker, receiver) => {
                 checker.report_with_fix(
-                    RULE.since("1.2"),
+                    &RULE,
                     method.range(),
                     "TimeSeriesRegressor.update replaces partial_fit in MAPIE 1.2.",
                     Fix::unsafe_edit(Edit::range_replacement(
@@ -465,13 +454,7 @@ fn weights<'a>(
         )))
     };
     checker.report_full(
-        RULE.since(
-            if method.attr.as_str() == "fit" && time_series(checker, &method.value) {
-                "1.4.1"
-            } else {
-                "1.0"
-            },
-        ),
+        &RULE,
         RULE.severity,
         kw.range(),
         "Pass sample_weight inside the fit_params dictionary.",

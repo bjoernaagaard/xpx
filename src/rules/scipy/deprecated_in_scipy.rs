@@ -35,13 +35,13 @@ pub fn check(checker: &mut Checker<'_>, attr: &ExprAttribute) {
     let ["scipy", path @ ..] = module.segments() else {
         return;
     };
-    let Some((since, message, fix)) =
+    let Some((_, message, fix)) =
         private_member(checker, attr, path).or_else(|| deprecated_member(checker, attr, path))
     else {
         return;
     };
     if checker.resolves_unambiguously_to_module(&attr.value, "scipy") && !in_compat_code(checker) {
-        checker.report_full(RULE.since(since), RULE.severity, attr.range(), message, fix);
+        checker.report_full(&RULE, RULE.severity, attr.range(), message, fix);
     }
 }
 
@@ -182,17 +182,13 @@ pub fn check_tsearch(checker: &mut Checker<'_>, call: &ExprCall) {
                 replacement.clone()
             };
             checker.report_with_fix(
-                RULE.since("1.18"),
+                &RULE,
                 call.range(),
                 format!("{deprecated} Write {replacement}, which is what tsearch returns."),
                 Fix::safe_edit(Edit::range_replacement(edit_text, call.range())),
             );
         }
-        None => checker.report(
-            RULE.since("1.18"),
-            call.range(),
-            format!("{deprecated} {FIND_SIMPLEX}"),
-        ),
+        None => checker.report(&RULE, call.range(), format!("{deprecated} {FIND_SIMPLEX}")),
     }
 }
 
@@ -227,16 +223,10 @@ pub fn check_import(checker: &mut Checker<'_>, stmt: &Stmt) {
     match stmt {
         Stmt::Import(import) => {
             for alias in &import.names {
-                if let Some((since, message, fix)) = module_import(&alias.name)
+                if let Some((_, message, fix)) = module_import(&alias.name)
                     && !in_compat_code(checker)
                 {
-                    checker.report_full(
-                        RULE.since(since),
-                        RULE.severity,
-                        alias.name.range(),
-                        message,
-                        fix,
-                    );
+                    checker.report_full(&RULE, RULE.severity, alias.name.range(), message, fix);
                 }
             }
         }
@@ -276,7 +266,7 @@ fn check_import_from(checker: &mut Checker<'_>, import: &StmtImportFrom) {
         return;
     }
     if path.first() == Some(&"odr") {
-        checker.report(RULE.since("1.17"), module.range(), ODR);
+        checker.report(&RULE, module.range(), ODR);
     } else if let Some((private, is_submodule)) = enclosing_private_module(&path) {
         let public_names = if is_submodule {
             None
@@ -287,7 +277,7 @@ fn check_import_from(checker: &mut Checker<'_>, import: &StmtImportFrom) {
         let deprecated = format!("{module} is a private module that SciPy deprecated, so this");
         match public_names {
             Some(public_name) => checker.report_with_fix(
-                RULE.since(PRIVATE_SINCE),
+                &RULE,
                 module.range(),
                 format!(
                     "{deprecated} import warns with DeprecationWarning on SciPy 1.18.1. Import \
@@ -299,7 +289,7 @@ fn check_import_from(checker: &mut Checker<'_>, import: &StmtImportFrom) {
                 ),
             ),
             None => checker.report(
-                RULE.since(PRIVATE_SINCE),
+                &RULE,
                 module.range(),
                 format!(
                     "{deprecated} import warns with DeprecationWarning or raises ImportError on \
@@ -309,14 +299,8 @@ fn check_import_from(checker: &mut Checker<'_>, import: &StmtImportFrom) {
         }
     } else {
         for alias in &import.names {
-            if let Some((since, message, fix)) = imported_member(module, &path, alias) {
-                checker.report_full(
-                    RULE.since(since),
-                    RULE.severity,
-                    alias.name.range(),
-                    message,
-                    fix,
-                );
+            if let Some((_, message, fix)) = imported_member(module, &path, alias) {
+                checker.report_full(&RULE, RULE.severity, alias.name.range(), message, fix);
             }
         }
     }

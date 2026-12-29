@@ -135,7 +135,7 @@ fn report_row(checker: &mut Checker<'_>, input: &str, row: &ExprSubscript) {
             )))
         })
         .flatten();
-    checker.report_full(RULE.since("0.6"), RULE.severity, row.range(), message, fix);
+    checker.report_full(&RULE, RULE.severity, row.range(), message, fix);
 }
 
 /// Returns `true` if `name` still holds the argument, and not a value assigned in the method.

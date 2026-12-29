@@ -16,19 +16,8 @@ use xpx::registry::{
 
 /// Explicit allowlist for curated rules that genuinely have no `# xpd:` marker anywhere in
 /// `curated-rules/samples`. Pre-populated in Wave 0 by scanning all 566 rules.
-const RULES_WITHOUT_POSITIVE_MARKERS: &[&str] = &[
-    "python/mock-return-echo",
-    "python/module-getattr-shim",
-    // Workflow fixtures have no markers. Their fixes are exercised explicitly below.
-    "feature-engineering/rolling-crosses-groups",
-    "feature-engineering/rolling-includes-current",
-    "feature-engineering/target-encoder-before-outer-cv",
-    "time-series/gap-unsafe-lag",
-    "time-series/mape-on-intermittent",
-    "time-series/missing-future-exog",
-    "time-series/random-time-split",
-    "time-series/ungrouped-lag",
-];
+const RULES_WITHOUT_POSITIVE_MARKERS: &[&str] =
+    &["python/mock-return-echo", "python/module-getattr-shim"];
 
 /// Packs exercised together in the shared `samples/nixtla/` fixture directory.
 const NIXTLA_PACKS: &[Pack] = &[
@@ -419,9 +408,6 @@ fn golden_sample_config() -> Config {
         Path::new("samples"),
         ReferencesConfig {
             citation_paths: vec![PathBuf::from(".")],
-            name_paths: vec![PathBuf::from(".")],
-            banned_words: vec!["webel".to_string(), "mstl".to_string()],
-            ..ReferencesConfig::default()
         },
     )
 }
@@ -823,85 +809,4 @@ fn citation_outside_references_stays_silent_without_citation_paths_on_golden_sam
         "citation-outside-references must stay silent when citation-paths is unconfigured, got: {:?}",
         unconfigured.diagnostics
     );
-}
-
-#[test]
-fn source_derived_name_stays_silent_when_unconfigured_on_golden_sample() {
-    let root = curated_rules_root();
-    let sample = root.join("samples/python/source_names.py");
-    if !sample.is_file() {
-        assert!(
-            std::env::var_os("XPX_REQUIRE_GOLDEN").is_none(),
-            "golden sample not found at {}",
-            sample.display()
-        );
-        return;
-    }
-    let source = fs::read_to_string(&sample).expect("read source_names.py");
-    let rule_set = RuleSet::from_selectors(&["python/source-derived-name".to_string()], &[])
-        .expect("valid selector");
-    let unconfigured = xpx::check_source(&source, &sample, &rule_set);
-    assert!(
-        unconfigured.diagnostics.is_empty(),
-        "source-derived-name must stay silent when no source words are configured, got: {:?}",
-        unconfigured.diagnostics
-    );
-}
-
-#[test]
-fn workflow_fixes_require_unsafe_and_clear_their_markerless_samples() {
-    let root = curated_rules_root().join("samples");
-    let config = Config::parse_xpx_toml(
-        r#"
-        [[workflow.features]]
-        node = "historical_price"
-        owner = "features.py"
-        rolling = { source = "price", prior_only = true, group_keys = ["zone"] }
-        "#,
-        &root.join("feature-engineering"),
-        None,
-    )
-    .expect("workflow metadata");
-    for (id, sample) in [
-        (
-            "feature-engineering/rolling-includes-current",
-            "features.py",
-        ),
-        (
-            "feature-engineering/target-encoder-before-outer-cv",
-            "train.py",
-        ),
-        ("time-series/random-time-split", "faults.py"),
-    ] {
-        let path = root
-            .join(id.split_once('/').expect("pack/rule").0)
-            .join(sample);
-        if !path.is_file() && std::env::var_os("XPX_REQUIRE_GOLDEN").is_none() {
-            continue;
-        }
-        let source = fs::read_to_string(&path).expect("workflow fixture");
-        let rules = RuleSet::from_selectors(&[id.to_owned()], &[]).expect("workflow rule");
-        let check = |text| check_sample(text, &path, &rules, &config);
-        let before = check(&source);
-        assert_eq!(before.diagnostics.len(), 1, "{id}");
-        let diagnostic = &before.diagnostics[0];
-        assert_eq!(diagnostic.rule.id, id);
-        assert_eq!(diagnostic.rule.fix_safety, FixSafety::Unsafe);
-        assert_eq!(
-            diagnostic
-                .fix
-                .as_ref()
-                .expect("workflow fix")
-                .applicability(),
-            Applicability::Unsafe
-        );
-        assert_eq!(apply_fixes(&source, &before.diagnostics, false).1, 0);
-        let (fixed, count) = apply_fixes(&source, &before.diagnostics, true);
-        assert_eq!(count, 1, "{id}");
-        let after = check(&fixed);
-        assert!(
-            after.syntax_error.is_none() && after.diagnostics.is_empty(),
-            "{id} got {fixed}"
-        );
-    }
 }

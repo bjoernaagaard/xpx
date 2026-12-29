@@ -51,7 +51,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
             "{name} no longer takes {key}= as a keyword and raises TypeError since scikit-lego 0.9.2. Pass shrinkage_kwargs={{\"{key}\": {value}}}."
         );
         let fix = wrap(checker, call, kw);
-        checker.report_full(RULE.since("0.9.2"), RULE.severity, kw.range(), message, fix);
+        checker.report_full(&RULE, RULE.severity, kw.range(), message, fix);
     }
 }
 

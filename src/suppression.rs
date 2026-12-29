@@ -455,7 +455,6 @@ impl<'a> ParsedSuppressions<'a> {
 fn is_rule_active_for_config(rule: &RuleMeta, ctx: &MetaEmitContext<'_>) -> bool {
     match rule.id {
         "python/citation-outside-references" => ctx.config.matches_citation_path(ctx.path),
-        "python/source-derived-name" => ctx.source_derived_name_active,
         _ => true,
     }
 }
@@ -466,7 +465,6 @@ pub(crate) struct MetaEmitContext<'a> {
     pub locator: &'a LineIndex,
     pub rule_set: &'a RuleSet,
     pub config: &'a Config,
-    pub source_derived_name_active: bool,
 }
 
 pub(crate) struct SuppressionContext<'a> {
@@ -522,7 +520,6 @@ pub(crate) fn check_suppressions_only(
         locator: &locator,
         rule_set,
         config,
-        source_derived_name_active: false,
     };
     parsed.emit_meta_diagnostics(&meta, &mut diagnostics);
     diagnostics
@@ -803,7 +800,7 @@ f = 10  # xpx: ignore[xpx/unused-suppression]
         assert_eq!(res2.diagnostics[0].rule.id, "xpx/unused-suppression");
 
         // Config-gated rules stay silent on `--no-config`, so suppressions for them are not unused.
-        let src3 = "\"\"\"Smith (2020).\"\"\"  # xpx: ignore[python/citation-outside-references]\ndef webel():  # xpx: ignore[python/source-derived-name]\n    pass\n";
+        let src3 = "\"\"\"Smith (2020).\"\"\"  # xpx: ignore[python/citation-outside-references]\n";
         let res3 = crate::check_source(src3, Path::new("unconfigured.py"), &RuleSet::default());
         assert!(
             !res3

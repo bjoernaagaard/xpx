@@ -30,13 +30,11 @@ pub fn check<'a>(checker: &mut Checker<'a>, compare: &'a ExprCompare) {
     };
     let is_equal = *op == CmpOp::Eq;
     let left_range = range_in_parent(checker, left, compare.into());
-    let mut variant = crate::upgrade::Variant::from(&RULE);
     let Some(finding) = (if is_missing(checker, right) {
         Some(missing_value(checker, left, left_range, is_equal))
     } else if right.is_none_literal_expr() {
         none_in_mask(checker, compare, left, is_equal)
     } else {
-        variant = RULE.since("3.0");
         missing_text(checker, left, right, is_equal)
     }) else {
         return;
@@ -52,7 +50,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, compare: &'a ExprCompare) {
         )
         .isolate(rewrite.import.isolation)
     });
-    checker.report_full(variant, RULE.severity, compare.range(), message, fix);
+    checker.report_full(&RULE, RULE.severity, compare.range(), message, fix);
 }
 
 /// The range of the tested value, which the fix keeps, the message and the replacement.

@@ -17,15 +17,10 @@ anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
 globset = "0.4"
 ignore = "0.4"
-lsp-server = "0.10"
-lsp-types = "0.95.1"
-pep440_rs = { version = "0.7", features = ["version-ranges"] }
-pep508_rs = "0.9"
 rayon = "1.12"
 regex = "1.13"
 ruff_annotate_snippets = "=0.0.25"
 ruff_diagnostics = "=0.0.25"
-ruff_notebook = "=0.0.25"
 ruff_python_ast = "=0.0.25"
 ruff_python_codegen = "=0.0.25"
 ruff_python_edits = "=0.0.25"
@@ -39,16 +34,7 @@ ruff_text_size = "=0.0.25"
 rustc-hash = "2.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip", "arbitrary_precision"] }
-similar = "3.3"
 toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
-version-ranges = "0.1"
-
-[dev-dependencies]
-criterion = { version = "0.8", default-features = false }
-
-[[bench]]
-name = "analyzer"
-harness = false
 
 [profile.dev]
 debug = "line-tables-only"
@@ -60,11 +46,6 @@ debug = false
 lto = "fat"
 codegen-units = 1
 strip = true
-
-[profile.fast-release]
-inherits = "release"
-lto = "off"
-codegen-units = 16
 
 [lints.rust]
 unsafe_code = "forbid"

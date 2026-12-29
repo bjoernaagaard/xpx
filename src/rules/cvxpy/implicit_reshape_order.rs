@@ -52,12 +52,12 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     };
     let fix = checker
         .can_insert_quoted_string()
-        .then(|| Fix::safe_edit(edit));
+        .then(|| Fix::unsafe_edit(edit));
     let message = format!(
         "Specify order for CVXPY {function}. Use order=\"F\" for column-major order or order=\"C\" for row-major order."
     );
     checker.report_fact(
-        RULE.since("1.6").replacement(&[1, 6]),
+        &RULE,
         range,
         message,
         fix,

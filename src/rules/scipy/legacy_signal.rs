@@ -21,10 +21,10 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, member: &str) {
         ),
         "sosfreqz" => {
             let Expr::Attribute(attr) = &*call.func else { return };
-            let fix = Fix::safe_edit(Edit::range_replacement("freqz_sos".into(), attr.attr.range()),
+            let fix = Fix::unsafe_edit(Edit::range_replacement("freqz_sos".into(), attr.attr.range()),
             );
             checker.report_with_fix(
-                RULE.since("1.15").replacement(&[1, 15]),
+                &RULE,
                 attr.range(),
                 "Use signal.freqz_sos in place of its legacy alias signal.sosfreqz on SciPy 1.15 or later.",
                 fix,

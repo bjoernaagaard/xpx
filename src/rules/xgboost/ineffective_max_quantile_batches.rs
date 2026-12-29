@@ -35,12 +35,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, limit: &Keyword) {
             .next()
             .is_some_and(|first| first.start() < limit.start())
     {
-        remove_keyword_argument(args, limit, checker.tokens(), checker.source()).map(Fix::safe_edit)
+        remove_keyword_argument(args, limit, checker.tokens(), checker.source())
+            .map(Fix::unsafe_edit)
     } else {
         None
     };
     checker.report_fact(
-        RULE.since("3.3.0").replacement(&[3, 3]),
+        &RULE,
         limit.range(),
         RULE.summary,
         fix,

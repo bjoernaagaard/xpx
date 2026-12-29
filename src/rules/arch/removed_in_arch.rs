@@ -14,8 +14,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::{
     BLOCK_BOOTSTRAPS, BOOTSTRAPS, COMPARISONS, Callee, DISTRIBUTIONS, callee, expected_to_raise,
-    has_keyword_unpacking, is_arch_result, is_instance_of, keyword_value, last_identifier,
-    own_line_indentation,
+    has_keyword_unpacking, is_instance_of, keyword_value, last_identifier, own_line_indentation,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -104,13 +103,7 @@ fn report_future_import<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         return;
     }
     let fix = is_future_import(stmt).then(|| Fix::unsafe_edit(delete_import(checker, stmt)));
-    checker.report_full(
-        RULE.since("9.0"),
-        RULE.severity,
-        stmt.range(),
-        FUTURE_MESSAGE,
-        fix,
-    );
+    checker.report_full(&RULE, RULE.severity, stmt.range(), FUTURE_MESSAGE, fix);
 }
 
 fn delete_import<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Edit {
@@ -223,7 +216,7 @@ fn check_read_only<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt, target: &'a Ex
         "{} of this object is read only since arch 9.0, and the assignment raises AttributeError. Create a new object with the value you want.",
         attribute.attr,
     );
-    checker.report(RULE.since("9.0"), stmt.range(), message);
+    checker.report(&RULE, stmt.range(), message);
     true
 }
 
@@ -265,22 +258,9 @@ fn check_random_state_keyword(
         "arch 8.0 removed the random_state keyword of {}, {effect} TypeError. Write seed, which takes the same RandomState, a Generator or an integer.",
         checker.slice(&*call.func),
     );
-    let collision_risk = has_keyword_unpacking(&call.arguments)
-        || (reject_positional && !call.arguments.args.is_empty());
-    let fix = rename_keyword(call, keyword, "seed").map(|edit| {
-        if collision_risk {
-            Fix::unsafe_edit(edit)
-        } else {
-            Fix::safe_edit(edit)
-        }
-    });
-    report_keyword_name(
-        checker,
-        RULE.since("8.0").replacement(&[5, 0]),
-        keyword,
-        message,
-        fix,
-    );
+    let _ = reject_positional;
+    let fix = rename_keyword(call, keyword, "seed").map(Fix::unsafe_edit);
+    report_keyword_name(checker, keyword, message, fix);
 }
 
 fn rename_keyword(call: &ExprCall, keyword: &Keyword, name: &str) -> Option<Edit> {
@@ -293,13 +273,12 @@ fn rename_keyword(call: &ExprCall, keyword: &Keyword, name: &str) -> Option<Edit
 
 fn report_keyword_name(
     checker: &mut Checker<'_>,
-    variant: crate::upgrade::Variant,
     keyword: &Keyword,
     message: impl Into<String>,
     fix: Option<Fix>,
 ) {
     let range = keyword.arg.as_ref().map_or(keyword.range(), Ranged::range);
-    checker.report_full(variant, RULE.severity, range, message, fix);
+    checker.report_full(&RULE, RULE.severity, range, message, fix);
 }
 
 fn check_distribution_positional(checker: &mut Checker<'_>, call: &ExprCall) {
@@ -325,14 +304,8 @@ fn check_distribution_positional(checker: &mut Checker<'_>, call: &ExprCall) {
     // An argument in parentheses keeps them: `Normal((rs))` becomes `Normal(seed=(rs))`.
     let after_paren = call.arguments.start() + TextSize::from(1);
     let fix = (!first.is_generator_expr() && !first.is_named_expr())
-        .then(|| Fix::safe_edit(Edit::insertion("seed=".to_string(), after_paren)));
-    checker.report_full(
-        RULE.since("8.0").replacement(&[5, 0]),
-        RULE.severity,
-        call.range(),
-        message,
-        fix,
-    );
+        .then(|| Fix::unsafe_edit(Edit::insertion("seed=".to_string(), after_paren)));
+    checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
 }
 
 fn check_nested_pair(checker: &mut Checker<'_>, call: &ExprCall) {
@@ -350,7 +323,7 @@ fn check_nested_pair(checker: &mut Checker<'_>, call: &ExprCall) {
         "{} takes nested=True only with studentize=True since arch 9.0, and this call raises ValueError. Drop nested, or drop studentize=False.",
         checker.slice(&*call.func),
     );
-    checker.report(RULE.since("9.0"), nested.range(), message);
+    checker.report(&RULE, nested.range(), message);
 }
 
 fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str, receiver: &'a Expr) {
@@ -362,29 +335,14 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str, r
             if is_compat_code(checker) {
                 return;
             }
-            // `plot_type` was added in arch 4.12; promote only on proven arch results when
-            // `arch >= 4.12` is declared.
             let can_rename = !has_keyword_unpacking(&call.arguments)
                 && !call.arguments.args.iter().any(Expr::is_starred_expr)
                 && call.arguments.args.len() < 7;
-            let proven_receiver = is_arch_result(checker, receiver);
             let fix = can_rename
                 .then(|| rename_keyword(call, keyword, "plot_type"))
                 .flatten()
-                .map(|edit| {
-                    if proven_receiver {
-                        Fix::safe_edit(edit)
-                    } else {
-                        Fix::unsafe_edit(edit)
-                    }
-                });
-            report_keyword_name(
-                checker,
-                RULE.since("9.0").replacement(&[4, 12]),
-                keyword,
-                PLOT_TYPE_MESSAGE,
-                fix,
-            );
+                .map(Fix::unsafe_edit);
+            report_keyword_name(checker, keyword, PLOT_TYPE_MESSAGE, fix);
         }
         "seed" | "get_state" | "set_state" => {
             let is_bootstrap = is_bound_instance(checker, receiver, BOOTSTRAPS);
@@ -412,13 +370,7 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str, r
                     (message, Some(fix))
                 },
             );
-            checker.report_full(
-                RULE.since("8.0").replacement(&[5, 0]),
-                RULE.severity,
-                call.range(),
-                message,
-                fix,
-            );
+            checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
         }
         _ => {}
     }
@@ -510,12 +462,7 @@ fn check_random_state_property<'a>(checker: &mut Checker<'a>, attribute: &'a Exp
     } else {
         Fix::unsafe_edit(edit)
     };
-    checker.report_with_fix(
-        RULE.since("8.0").replacement(&[5, 0]),
-        attribute.range(),
-        message,
-        fix,
-    );
+    checker.report_with_fix(&RULE, attribute.range(), message, fix);
 }
 
 /// Returns `true` inside a `try` that catches the error of a removed form, behind a version check,

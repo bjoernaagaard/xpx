@@ -21,7 +21,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
     }
 
     let name = attr.attr.as_str();
-    let Some((submodule, min_pymc)) = relocated_submodule(name) else {
+    let Some((submodule, version_gated)) = relocated_submodule(name) else {
         return;
     };
 
@@ -34,13 +34,12 @@ pub fn check<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
         "{obj}.{name} moved out of the pymc root namespace in PyMC 6 and will be removed in 2027. Use {obj}.{submodule}.{name} instead."
     );
     let edit = Edit::range_replacement(format!("{submodule}.{name}"), attr.attr.range());
-    let fix = Fix::safe_edit(edit);
-    checker.report_with_fix(
-        RULE.since("6.0").optional_replacement(min_pymc),
-        attr.range(),
-        message,
-        fix,
-    );
+    let fix = if version_gated.is_some() {
+        Fix::unsafe_edit(edit)
+    } else {
+        Fix::safe_edit(edit)
+    };
+    checker.report_with_fix(&RULE, attr.range(), message, fix);
 }
 
 fn relocated_submodule(name: &str) -> Option<(&'static str, Option<&'static [u64]>)> {

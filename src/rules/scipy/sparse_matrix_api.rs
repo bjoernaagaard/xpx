@@ -38,7 +38,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, member: &str) {
     }
     if !member.ends_with("_matrix") {
         checker.report(
-            RULE.since("1.12"),
+            &RULE,
             call.range(),
             format!("{member} returns a sparse matrix. Use {replacement} for a sparse array and check its different arguments."),
         );
@@ -56,7 +56,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, member: &str) {
         (call.range(), None)
     };
     checker.report_full(
-        RULE.since("1.8"),
+        &RULE,
         RULE.severity,
         span,
         format!("{member} builds a sparse matrix. Use {replacement} in new code. On sparse arrays, * and ** are elementwise and a row slice is one-dimensional."),

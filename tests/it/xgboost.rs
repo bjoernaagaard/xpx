@@ -223,7 +223,6 @@ for p in grid:
 
 #[test]
 fn quantile_batch_limit_requires_a_declared_floor_for_safe_removal() {
-    use ruff_diagnostics::Applicability;
     use xpx::config::Config;
 
     let source = "import xgboost as x
@@ -249,44 +248,20 @@ class Conditional:
 ";
     let rules = xgboost_rules("xgboost/ineffective-max-quantile-batches");
     let path = Path::new("batch.py");
-    for (spec, safety) in [
-        ("", Applicability::Unsafe),
-        (">=3.2", Applicability::Unsafe),
-        (">=3.3", Applicability::Safe),
-    ] {
-        let config = if spec.is_empty() {
-            Config::default()
-        } else {
-            Config::parse_pyproject_toml(
-                &format!("[tool.xpx.library-versions]\nxgboost = '{spec}'"),
-                Path::new("."),
-                None,
-            )
-            .unwrap()
-            .unwrap()
-        };
-        let res = xpx::check_source_with_config(source, path, &rules, &config);
-        assert_eq!(
-            res.diagnostics
-                .iter()
-                .map(|d| d.location.line.get())
-                .collect::<Vec<_>>(),
-            [3, 4, 5, 6, 8, 13]
-        );
-        assert_eq!(
-            res.diagnostics
-                .iter()
-                .filter_map(|d| d.fix.as_ref().map(ruff_diagnostics::Fix::applicability))
-                .collect::<Vec<_>>(),
-            [safety; 2]
-        );
-        let (fixed, count) = apply_fixes(source, &res.diagnostics, true);
-        assert_eq!(count, 2);
-        assert!(fixed.contains("Matrix(X, label=y)"));
-        assert!(
-            xpx::check_source(&fixed, path, &rules)
-                .syntax_error
-                .is_none()
-        );
-    }
+    let res = xpx::check_source_with_config(source, path, &rules, &Config::default());
+    assert_eq!(
+        res.diagnostics
+            .iter()
+            .map(|d| d.location.line.get())
+            .collect::<Vec<_>>(),
+        [3, 4, 5, 6, 8, 13]
+    );
+    let (fixed, count) = apply_fixes(source, &res.diagnostics, true);
+    assert_eq!(count, 2);
+    assert!(fixed.contains("Matrix(X, label=y)"));
+    assert!(
+        xpx::check_source(&fixed, path, &rules)
+            .syntax_error
+            .is_none()
+    );
 }

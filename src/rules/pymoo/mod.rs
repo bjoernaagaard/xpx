@@ -40,28 +40,6 @@ use rustc_hash::FxHashSet;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-// These variants advise different imports on either side of the runner move.
-// Ordinary checks have no target and retain their original combined advice.
-fn runner_variant(
-    checker: &Checker<'_>,
-    rule: &'static RuleMeta,
-) -> (crate::upgrade::Variant, &'static str) {
-    let targets = &checker.config().targets;
-    if targets.before("pymoo", "0.6.1.6") {
-        (
-            rule.bounded(Some("0.6"), Some("0.6.1.6")),
-            "pymoo.core.problem",
-        )
-    } else if targets.get("pymoo").is_some() {
-        (rule.since("0.6.1.6"), "pymoo.parallelization")
-    } else {
-        (
-            rule.into(),
-            "pymoo.parallelization, or from pymoo.core.problem before pymoo 0.6.1.6",
-        )
-    }
-}
-
 pub const RULES: &[&RuleMeta] = &[
     &algorithm_read_after_minimize::RULE,
     &constraint_not_declared::RULE,

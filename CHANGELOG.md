@@ -4,22 +4,15 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ## [Unreleased]
 
-### Added
-
-- Opt-in `feature-engineering` (3 rules) and `time-series` (5 rules) workflow packs, bringing the pure catalog to 616 domain rules across 44 active packs plus 2 inline suppression checks.
-- Cell-safe `--fix` and `--diff` support for Jupyter notebooks (`.ipynb`).
-- Library upgrade reports via `xpx check --target <pkg>=<version>`.
-- Stdio Language Server Protocol server via `xpx server` for live diagnostics, hover explanations, quick fixes, and `source.fixAll`.
-
 ### Changed
 
 - Consolidated integration tests into a single `tests/it` harness and trimmed default dev/test debug info, shrinking local `target/` builds by ~10x (#89).
-- Simplified `python/source-derived-name` to match explicit `[tool.xpx.references].banned-words` and `allowed-names` lists instead of scanning project docstrings and directories.
 - Sped up `python/repeated-block` matching (#94) and bounded `--jobs` worker pools (#96).
 
 ### Removed
 
 - Shelved the experimental `typed` feature (`xpx-typed`, `ty`/`Salsa` integration, bundled stubs, and 60 typed rules), custom `[tool.xpx.policy]`/`[tool.xpx.architecture]`/`[tool.xpx.canonical-apis]` rules, and `--since <GIT_REF>` in-memory Git comparison. The full pre-cut history is preserved at the `archive/typed` Git tag.
+- Stripped bespoke non-core subsystems and dependencies (`xpx server` LSP, `--baseline`/`--write-baseline`, `--target` library upgrade reports, PEP 440/508 version resolver, `.ipynb` notebook parser, `python/source-derived-name`, `xpx rule` embedded JSON docs, `feature-engineering`/`time-series` packs, SARIF/GitHub formatters, `--diff`, Criterion benchmarks, and GitHub Actions workflows). Core `xpx` is now a pure Astral-backed CLI with 607 domain rules across 42 packs plus 2 inline suppression checks.
 
 ## [0.3.1] - 2026-12-29
 

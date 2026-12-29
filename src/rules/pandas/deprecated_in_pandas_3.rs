@@ -174,7 +174,7 @@ fn old_unit(checker: &mut Checker<'_>, text: &ExprStringLiteral, subject: &str, 
         checker.slice(TextRange::new(end, text.end()))
     );
     let fix = Fix::safe_edit(Edit::range_replacement(unit.to_string(), letter));
-    checker.report_with_fix(RULE.since("2.2"), text.range(), message, fix);
+    checker.report_with_fix(&RULE, text.range(), message, fix);
 }
 
 /// Drop `copy=` from a call.

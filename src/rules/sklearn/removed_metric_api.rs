@@ -52,7 +52,7 @@ pub fn check_import(checker: &mut Checker<'_>, import: &StmtImportFrom) {
     }
     if let Some(class) = import.names.iter().find_map(|a| display(&a.name)) {
         checker.report(
-            RULE.since("1.0"),
+            &RULE,
             import.range(),
             format!("This plotting function was removed. Use {class}.from_estimator(model, X, y)."),
         );
@@ -68,7 +68,7 @@ pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
                 if let Some(class) = display(name) {
                     let replacement = format!("{class}.from_estimator");
                     checker.report_with_fix(
-                        RULE.since("1.0"),
+                        &RULE,
                         expr.range(),
                         format!("{name} was removed. Use {replacement}."),
                         Fix::unsafe_edit(Edit::range_replacement(replacement, attr.attr.range())),
@@ -83,7 +83,7 @@ pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
                     if let Some(kw) = call.arguments.find_keyword("squared") {
                         let fix = squared(checker, call, kw, name);
                         checker.report_full(
-                            RULE.since("1.4"),
+                            &RULE,
                             RULE.severity,
                             call.range(),
                             format!("{name} no longer takes squared=. Use root_{name} for the root or drop squared=True."),
@@ -110,7 +110,7 @@ pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
                     }
                 }
                 Some("make_scorer") => scorer(checker, call),
-                Some("RocCurveDisplay") => renamed(checker, call, "estimator_name", "name", None),
+                Some("RocCurveDisplay") => renamed(checker, call, "estimator_name", "name"),
                 _ => roc(checker, call),
             }
         }
@@ -161,7 +161,7 @@ fn scorer(checker: &mut Checker<'_>, call: &ExprCall) {
         })
     {
         checker.report(
-            RULE.since("1.4"),
+            &RULE,
             call.range(),
             "make_scorer passes squared= to a metric that no longer accepts it. Use a root error scorer instead.",
         );
@@ -187,27 +187,16 @@ fn scorer(checker: &mut Checker<'_>, call: &ExprCall) {
                 Expr::BooleanLiteral(_)
                     if args.find_keyword(other).is_none() && checker.can_insert_quoted_string() =>
                 {
-                    let edit =
-                        Edit::range_replacement(format!("response_method={method}"), kw.range());
-                    Some(
-                        if checker.indexer().comment_ranges().intersects(kw.range()) {
-                            Fix::unsafe_edit(edit)
-                        } else {
-                            Fix::safe_edit(edit)
-                        },
-                    )
+                    Some(Fix::unsafe_edit(Edit::range_replacement(
+                        format!("response_method={method}"),
+                        kw.range(),
+                    )))
                 }
                 _ => None,
             }
         };
-        let variant = RULE.since("1.4");
-        let variant = if matches!(&kw.value, Expr::BooleanLiteral(b) if b.value) {
-            variant.replacement(&[1, 4])
-        } else {
-            variant
-        };
         checker.report_full(
-            variant,
+            &RULE,
             RULE.severity,
             call.range(),
             format!("make_scorer passes {name}= to the metric. Drop it or use response_method={method} when true."),
@@ -216,17 +205,11 @@ fn scorer(checker: &mut Checker<'_>, call: &ExprCall) {
     }
 }
 
-fn renamed(
-    checker: &mut Checker<'_>,
-    call: &ExprCall,
-    old: &str,
-    new: &str,
-    max_positional: Option<usize>,
-) {
+fn renamed(checker: &mut Checker<'_>, call: &ExprCall, old: &str, new: &str) {
     if let Some(kw) = call.arguments.find_keyword(old) {
-        let fix = rename(call, kw, new, max_positional);
+        let fix = rename(call, kw, new);
         checker.report_full(
-            RULE.since("1.7").replacement(&[1, 7]),
+            &RULE,
             RULE.severity,
             call.range(),
             format!("RocCurveDisplay no longer takes {old}=. Pass {new}= instead."),
@@ -256,22 +239,16 @@ fn roc(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     }
     if m.attr.as_str() == "from_predictions" {
-        renamed(checker, call, "y_pred", "y_score", Some(1));
+        renamed(checker, call, "y_pred", "y_score");
     }
     if call.arguments.keywords.iter().any(roc_plot_arg) {
         let fix = if call.arguments.find_keyword("label").is_some() {
             None
         } else {
-            // `from_cv_results` never accepted forwarded matplotlib kwargs and stays Unsafe.
-            curve_kwargs(
-                checker,
-                call,
-                roc_plot_arg,
-                m.attr.as_str() != "from_cv_results",
-            )
+            curve_kwargs(checker, call, roc_plot_arg)
         };
         checker.report_full(
-            RULE.since("1.7").replacement(&[1, 7]),
+            &RULE,
             RULE.severity,
             call.range(),
             "RocCurveDisplay no longer forwards matplotlib arguments. Use name= for the legend label and curve_kwargs= for style.",

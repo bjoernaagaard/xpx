@@ -33,7 +33,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         }
         _ => return,
     };
-    checker.report(RULE.since("0.9.8"), call.range(), message);
+    checker.report(&RULE, call.range(), message);
 }
 
 fn replace_identity(checker: &Checker<'_>, call: &ExprCall) -> Option<Fix> {

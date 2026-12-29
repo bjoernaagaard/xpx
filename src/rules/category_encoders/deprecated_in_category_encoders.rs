@@ -1,6 +1,6 @@
 use super::{category_member, function_name};
 use crate::checker::Checker;
-use crate::edits::{is_scalar_literal, remove_keyword_argument};
+use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall};
@@ -35,58 +35,27 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }) {
             return;
         }
-        let strict_encoder = is_strict_encoder(checker, &attr.value)
-            || checker.all_assignments_match(&attr.value, |expr| is_strict_encoder(checker, expr));
         let edit = Edit::range_replacement("get_feature_names_out".into(), attr.attr.range());
-        let fix = if strict_encoder {
-            Fix::safe_edit(edit)
-        } else {
-            Fix::unsafe_edit(edit)
-        };
         checker.report_with_fix(
-            RULE.since("2.6").replacement(&[2, 6]),
+            &RULE,
             call.range(),
             "get_feature_names() is deprecated. Use get_feature_names_out() on category_encoders 2.6 or later.",
-            fix,
+            Fix::unsafe_edit(edit),
         );
     } else if let Some(kw) = call.arguments.find_keyword("max_sample")
         && !call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
         && category_member(checker, &call.func) == Some("HashingEncoder")
     {
-        // `max_sample=` controlled multiprocessing batch sizes before category_encoders 2.6.4.
-        let pure = is_scalar_literal(&kw.value);
         let fix = remove_keyword_argument(&call.arguments, kw, checker.tokens(), checker.source())
-            .map(|edit| {
-                if pure {
-                    Fix::safe_edit(edit)
-                } else {
-                    Fix::unsafe_edit(edit)
-                }
-            });
+            .map(Fix::unsafe_edit);
         checker.report_full(
-            RULE.since("2.6.4").replacement(&[2, 6, 4]),
+            &RULE,
             RULE.severity,
             call.range(),
             "HashingEncoder ignores max_sample since category_encoders 2.6.4. Drop this argument.",
             fix,
         );
     }
-}
-
-fn is_strict_encoder<'a>(checker: &Checker<'a>, mut expr: &'a Expr) -> bool {
-    while let Expr::Call(call) = expr {
-        if let Some(member) = category_member(checker, &call.func) {
-            return member.ends_with("Encoder") || member.ends_with("Wrapper");
-        }
-        let Expr::Attribute(attr) = &*call.func else {
-            break;
-        };
-        if !matches!(attr.attr.as_str(), "fit" | "set_params" | "set_output") {
-            return false;
-        }
-        expr = &attr.value;
-    }
-    false
 }
 
 fn is_encoder<'a>(checker: &Checker<'a>, mut expr: &'a Expr) -> bool {

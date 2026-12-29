@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use ruff_diagnostics::{Edit, IsolationLevel, SourceMap};
+use ruff_diagnostics::{Edit, IsolationLevel};
 use ruff_python_ast::helpers::{any_over_expr, is_compound_statement, is_docstring_stmt};
 use ruff_python_ast::token::{Token, TokenKind, Tokens, parenthesized_range};
 use ruff_python_ast::{AnyNodeRef, Arguments, Expr, Keyword, Stmt, StmtFor, UnaryOp};
@@ -137,22 +137,6 @@ pub(crate) fn range_in_parent(
     parent: AnyNodeRef<'_>,
 ) -> TextRange {
     parenthesized_range(expr.into(), parent, checker.tokens()).unwrap_or_else(|| expr.range())
-}
-
-/// Map a completed pass, after conflict resolution and import deduplication. Keep both
-/// markers for insertions so Ruff can distinguish the end of one cell from the next start.
-pub(crate) fn source_map(edits: &[Edit]) -> SourceMap {
-    let mut map = SourceMap::default();
-    let mut cursor = TextSize::default();
-    let mut output = TextSize::default();
-    for edit in edits {
-        output += edit.start() - cursor;
-        map.push_start_marker(edit, output);
-        output += TextSize::of(edit.content().unwrap_or_default());
-        map.push_end_marker(edit, output);
-        cursor = edit.end();
-    }
-    map
 }
 
 /// Returns `true` if the last argument has a comma after it.
@@ -1951,7 +1935,7 @@ chart = plt.scatter(df[\"a\"], df[\"b\"])
     #[test]
     fn concurrent_renames_respect_filtering_and_use_one_namespace() {
         use crate::registry::{RuleSet, Severity};
-        use crate::{CheckOptions, FixOutput, check_source_with_options};
+        use crate::{CheckOptions, check_source_with_options};
         use std::path::Path;
 
         for (src, selectors, expected) in [
@@ -1980,45 +1964,36 @@ chart = plt.scatter(df[\"a\"], df[\"b\"])
                 rule_set: RuleSet::from_selectors(&selectors.map(str::to_owned), &[])
                     .expect("valid rules"),
                 min_severity: Severity::Warning,
-                fix_output: FixOutput::Diff,
+                fix: true,
                 unsafe_fixes: true,
                 ..CheckOptions::default()
             };
             let result = check_source_with_options(src, Path::new("example.py"), &options);
-            assert_eq!(result.diff.expect("expected a fix").fixed, expected);
+            assert_eq!(result.fixed_source.expect("expected a fix"), expected);
         }
     }
 
     #[test]
     fn safe_numpy_insertion_survives_an_unsafe_alias_rename() {
-        use crate::config::Config;
-        use crate::{CheckOptions, FixOutput, check_source_with_options};
+        use crate::{CheckOptions, check_source_with_options};
         use std::path::Path;
 
         let src = "import numpy as onp\nfrom sklearn.linear_model import LogisticRegression\nm = LogisticRegression(penalty=None)\n";
-        let mut options = CheckOptions {
-            config: Config::parse_xpx_toml(
-                "[library-versions]\nscikit-learn = '>=1.8'",
-                Path::new("."),
-                None,
-            )
-            .expect("valid version floor"),
+        let options = CheckOptions {
             rule_set: crate::registry::RuleSet::from_selectors(
                 &["sklearn".to_owned(), "numpy/numpy-import-alias".to_owned()],
                 &[],
             )
             .expect("valid selectors"),
-            fix_output: FixOutput::Diff,
+            fix: true,
+            unsafe_fixes: true,
             ..CheckOptions::default()
         };
-        for unsafe_fixes in [false, true] {
-            options.unsafe_fixes = unsafe_fixes;
-            let result = check_source_with_options(src, Path::new("example.py"), &options);
-            let fixed = result.diff.expect("expected a fix").fixed;
-            assert_eq!(fixed.matches("import numpy as np").count(), 1, "{fixed}");
-            assert!(fixed.contains("LogisticRegression(C=np.inf)"), "{fixed}");
-            assert_eq!(fixed.contains("import numpy as onp"), !unsafe_fixes);
-        }
+        let result = check_source_with_options(src, Path::new("example.py"), &options);
+        let fixed = result.fixed_source.expect("expected a fix");
+        assert_eq!(fixed.matches("import numpy as np").count(), 1, "{fixed}");
+        assert!(fixed.contains("LogisticRegression(C=np.inf)"), "{fixed}");
+        assert!(!fixed.contains("import numpy as onp"));
     }
 
     #[test]

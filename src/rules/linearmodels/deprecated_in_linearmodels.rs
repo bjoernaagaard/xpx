@@ -1,8 +1,6 @@
 use ruff_diagnostics::{Edit, Fix, IsolationLevel};
-use ruff_python_ast::helpers::any_over_body;
 use ruff_python_ast::traversal::suite;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Stmt};
-use ruff_python_semantic::ScopeKind;
 use ruff_source_file::LineRanges;
 use ruff_text_size::Ranged;
 
@@ -38,18 +36,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             NESTED_ORDERING_MESSAGE
         };
         let fix = is_binding_needless(checker, stmt, bound_name)
-            .then(|| {
-                let promotable = is_strictly_unused_unexported(checker, stmt, bound_name);
-                delete_ordering_import(checker, stmt, promotable)
-            })
+            .then(|| delete_ordering_import(checker, stmt))
             .flatten();
-        checker.report_full(
-            RULE.since("5.0").replacement(&[5, 0]),
-            RULE.severity,
-            stmt.range(),
-            message,
-            fix,
-        );
+        checker.report_full(&RULE, RULE.severity, stmt.range(), message, fix);
     } else if let Stmt::ImportFrom(import) = stmt
         && import.level == 0
         && import.module.as_deref() == Some("linearmodels")
@@ -58,7 +47,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             .iter()
             .any(|alias| alias.name.as_str() == "DROP_MISSING")
     {
-        checker.report(RULE.since("7.1"), stmt.range(), DROP_MISSING_MESSAGE);
+        checker.report(&RULE, stmt.range(), DROP_MISSING_MESSAGE);
     }
 }
 
@@ -71,7 +60,7 @@ pub fn check_attribute<'a>(checker: &mut Checker<'a>, attribute: &'a ExprAttribu
             .semantic()
             .matches_qualified_name(&attribute.value, &["linearmodels"])
     {
-        checker.report(RULE.since("7.1"), attribute.range(), DROP_MISSING_MESSAGE);
+        checker.report(&RULE, attribute.range(), DROP_MISSING_MESSAGE);
     }
 }
 
@@ -99,7 +88,7 @@ pub fn check_fit<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, model: &'a E
         })
     };
     checker.report_full(
-        RULE.since("4.18"),
+        &RULE,
         RULE.severity,
         call.range(),
         LSMR_OPTIONS_MESSAGE,
@@ -191,38 +180,7 @@ fn is_unconditional_linearmodels_import(stmt: &Stmt) -> bool {
     ordering_import(stmt).is_none() && is_any_linearmodels_import(stmt)
 }
 
-/// Returns `true` only when `stmt` is `from linearmodels.__future__ import ordering`, it is the
-/// unique binding of `name` in the owning scope with zero resolved references (preventing
-/// conditional-rebinding `NameError`), `__all__` is not referenced anywhere in the module, and
-/// `.__future__` is not accessed anywhere in the module.
-fn is_strictly_unused_unexported(checker: &Checker<'_>, stmt: &Stmt, name: &str) -> bool {
-    if !matches!(stmt, Stmt::ImportFrom(_)) {
-        return false;
-    }
-    let semantic = checker.semantic();
-    let scope = semantic.current_scope();
-    if matches!(scope.kind, ScopeKind::Class(_)) {
-        return false;
-    }
-    let mut bindings = scope.get_all(name);
-    let (Some(only_id), None) = (bindings.next(), bindings.next()) else {
-        return false;
-    };
-    let this_binding = semantic.binding(only_id);
-    stmt.range().contains_range(this_binding.range())
-        && this_binding.is_unused()
-        && !any_over_body(checker.module_body(), |expr| match expr {
-            Expr::Name(n) => n.id.as_str() == "__all__",
-            Expr::Attribute(a) => a.attr.as_str() == "__future__",
-            _ => false,
-        })
-}
-
-fn delete_ordering_import<'a>(
-    checker: &Checker<'a>,
-    stmt: &'a Stmt,
-    promotable: bool,
-) -> Option<Fix> {
+fn delete_ordering_import<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Option<Fix> {
     if has_comment(checker, stmt.range()) {
         return None;
     }
@@ -249,11 +207,7 @@ fn delete_ordering_import<'a>(
         }
         (Edit::range_deletion(line), true)
     };
-    let fix = if promotable {
-        Fix::safe_edit(edit)
-    } else {
-        Fix::unsafe_edit(edit)
-    };
+    let fix = Fix::unsafe_edit(edit);
     Some(match (is_deletion, parent) {
         (true, Some(parent)) => fix.isolate(IsolationLevel::Group(u32::from(parent.start()))),
         _ => fix,

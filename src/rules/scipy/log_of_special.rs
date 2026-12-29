@@ -54,13 +54,8 @@ pub fn check(checker: &mut Checker<'_>, log: &ExprCall, inner: &ExprCall) {
     } else {
         target
     };
-    let since = match *member {
-        "expit" => Some("1.8"),
-        "softmax" => Some("1.5"),
-        _ => None,
-    };
     checker.report_full(
-        RULE.bounded(since, None),
+        &RULE,
         RULE.severity, log.range(),
         format!("Taking the log of scipy.special.{member} can lose precision. Use scipy.special.{suggestion} directly."),
         fix,

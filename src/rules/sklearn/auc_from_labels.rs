@@ -233,7 +233,7 @@ fn scorer<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     )
     .map(Fix::unsafe_edit);
     checker.report_full(
-        RULE.since("1.4"),
+        &RULE,
         Severity::Warning,
         call.range(),
         format!("make_scorer calls predict by default, so {metric} ranks labels. Set response_method on scikit-learn 1.4 or later."),

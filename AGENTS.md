@@ -1,6 +1,6 @@
 # `xpx` Architecture & Rule-Porting Contract
 
-`xpx` is a standalone, single-binary Rust Python analyzer built on Astral's pinned `0.0.25` crates (`ruff_python_parser`, `ruff_python_ast`, `ruff_python_semantic`, `ruff_python_index`, `ruff_python_trivia`, `ruff_python_importer`, `ruff_python_codegen`, `ruff_python_edits`, `ruff_diagnostics`, `ruff_annotate_snippets`, `ruff_source_file`, `ruff_text_size`, `ruff_notebook`).
+`xpx` is a standalone, single-binary Rust Python analyzer built on Astral's pinned `0.0.25` crates (`ruff_python_parser`, `ruff_python_ast`, `ruff_python_semantic`, `ruff_python_index`, `ruff_python_trivia`, `ruff_python_importer`, `ruff_python_codegen`, `ruff_python_edits`, `ruff_diagnostics`, `ruff_annotate_snippets`, `ruff_source_file`, `ruff_text_size`).
 
 Source specs and golden samples live in `/home/bsa/Code/curated-rules`.
 
@@ -16,19 +16,17 @@ Source specs and golden samples live in `/home/bsa/Code/curated-rules`.
    - Loop context: `checker.in_loop()` (reset across `def`/`class`/`lambda`; excludes comprehension's outermost iterable; includes `while` conditions).
    - Edits & fixes: `ruff_diagnostics::{Edit, Fix}` (`Fix::safe_edit`, `Fix::unsafe_edit`), `src/edits.rs` (`remove_keyword_argument` using `checker.tokens()`), `ruff_python_importer::Insertion`, `ruff_python_codegen::Generator`. Never scan raw source strings for commas/delimiters.
    - Diagnostics rendering: `ruff_annotate_snippets` (already wired in `src/diagnostic.rs`).
-5. **Size, complexity, and build-footprint ceilings.** `clippy.toml` caps functions at 120 lines, cognitive complexity at 25, arguments at 6, and bool parameters at 1. `unsafe` is forbidden, `clippy::all` is denied, and `clippy::pedantic` plus the guardrail lints in `Cargo.toml` must pass under `-D warnings`. Keep integration tests consolidated under `tests/it/` (CI enforces `<= 2` top-level `tests/*.rs` binaries) and keep the stripped Linux release binary (`CARGO_PROFILE_RELEASE_PANIC=abort`) at or below `12,582,912` bytes. Do not add bespoke type checkers, in-memory Git VFS layers, or custom policy DSLs.
+5. **Size, complexity, and build-footprint ceilings.** `clippy.toml` caps functions at 120 lines, cognitive complexity at 25, arguments at 6, and bool parameters at 1. `unsafe` is forbidden, `clippy::all` is denied, and `clippy::pedantic` plus the guardrail lints in `Cargo.toml` must pass under `-D warnings`. Keep integration tests consolidated in `tests/it/` (one `tests/it/main.rs` binary) and keep the stripped Linux release binary (`CARGO_PROFILE_RELEASE_PANIC=abort`) well under 12 MiB. Do not add bespoke type checkers, LSP servers, baseline/Git VFS layers, version/upgrade engines, custom policy DSLs, or GitHub Actions workflows.
 
 ## Rust craft & review rules
 
 - **Application-crate posture:** Treat `xpx` as an application crate, not a published library—concrete types, `anyhow::Result`, undocumented internal `pub` items, pack helpers in `src/rules/<pack>/mod.rs`, and mandatory `=0.0.25` Astral pins are intentional. Avoid speculative traits, generics, or builders.
 - **Ownership, panics, and determinism:** Never `.clone()` just to appease the borrow checker (prefer borrows, `std::mem::take`/`Option::take`, or splitting expressions); accept `&str`/`&[T]` over `&String`/`&Vec<T>`. Never `.unwrap()` outside tests; use pattern matching / `let ... else` / `?` instead of check-then-unwrap, and in non-test code state the violated invariant in every `expect()`/`assert!()` message (do not rewrite existing test assertions). Never let `HashMap`/`FxHashSet` iteration order leak into diagnostics, edits, or output. Avoid per-item `format!` allocations in loops (`writeln!` into buffers).
 - **No lint dodging:** Never weaken `[lints]` or add `#[expect(...)]` to get a rule past size or complexity ceilings—split the function or extract a pack helper. Any genuinely justified suppression must use `#[expect(clippy::..., reason = "...")]` on the narrowest item (the CLI binary's stderr expectation in `src/main.rs` is intentional).
-- For version-bounded variants, use `RULE.since(...)` or `RULE.bounded(since, until)` with an independent `.replacement(&[...])` floor for gated edits. Pass the variant to `checker.report*` or `checker.emit_variant(diagnostic, variant)` for evidence-backed diagnostics.
 - **Behavioral rule porting:**
   1. Port the rule spec's observable behavior (positive/negative cases, span, fix applicability), not its Tree-sitter/`ast-grep` matcher structure.
   2. If a spec or golden sample looks ambiguous or quirky, preserve its tested behavior and flag it in a note—never edit samples or `# xpd:` markers to pass.
   3. Keep each rule proportionate; extract repeated AST/origin logic into `src/rules/<pack>/mod.rs` or `Checker` instead of duplicating it, and add no helper that no rule uses yet.
-- **Pack/batch audit order:** When reviewing a finished pack or batch, check in priority order—(1) correctness, reachable panics on untrusted ASTs, and nondeterminism; (2) error handling and fix safety; (3) idiom and clarity—citing `file:line`, grouping repeats, and showing minimal fixes while respecting the application-crate rules above.
 
 ## Procedure to port a rule from `/home/bsa/Code/curated-rules`
 

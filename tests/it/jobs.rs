@@ -22,8 +22,6 @@ fn populate_multi_file_fixture(root: &Path) {
         root.join("xpx.toml"),
         r#"[references]
 citation-paths = ["src"]
-name-paths = ["src"]
-banned-words = ["webel", "mstl"]
 "#,
     )
     .expect("write xpx.toml");
@@ -91,10 +89,8 @@ fn jobs_1_and_jobs_4_produce_byte_identical_outputs_across_modes_and_references(
         &["check", "src"],
         &["check", "--format", "concise", "src"],
         &["check", "--format", "json", "src"],
-        &["check", "--format", "sarif", "src"],
         &["check", "--statistics", "src"],
         &["check", "--statistics", "--format", "json", "src"],
-        &["check", "--diff", "--unsafe-fixes", "src"],
     ];
 
     for mode_args in modes {
@@ -139,12 +135,6 @@ fn jobs_1_and_jobs_4_produce_byte_identical_outputs_across_modes_and_references(
     assert_eq!(json_j4.stdout, json_short.stdout);
     let items: Vec<serde_json::Value> =
         serde_json::from_slice(&json_j4.stdout).expect("valid json diagnostics");
-    assert!(
-        items
-            .iter()
-            .any(|item| item["rule"] == "python/source-derived-name"),
-        "expected reference rule python/source-derived-name in output: {items:?}"
-    );
     assert!(
         items
             .iter()

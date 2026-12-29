@@ -12,46 +12,44 @@ pub enum Pack {
     Cvxpy = 2,
     Dspy = 3,
     Effector = 4,
-    FeatureEngineering = 5,
-    FeatureEngine = 6,
-    Fippy = 7,
-    Glum = 8,
-    Hamilton = 9,
-    Interpret = 10,
-    Lightgbm = 11,
-    Linearmodels = 12,
-    Mapie = 13,
-    ModelDiagnostics = 14,
-    Numpy = 15,
-    Optbinning = 16,
-    Optuna = 17,
-    OptunaIntegration = 18,
-    Pandas = 19,
-    Plotly = 20,
-    Polars = 21,
-    Pymc = 22,
-    Pymoo = 23,
-    Python = 24,
-    QuantileForest = 25,
-    Scipy = 26,
-    Shap = 27,
-    Skfolio = 28,
-    Sklearn = 29,
-    Sklego = 30,
-    Skore = 31,
-    Skrub = 32,
-    TimeSeries = 33,
-    Tslearn = 34,
-    VennAbers = 35,
-    Xgboost = 36,
-    Xpx = 37,
-    Coreforecast = 38,
-    Hierarchicalforecast = 39,
-    Mlforecast = 40,
-    Statsforecast = 41,
-    Statsmodels = 42,
-    Utilsforecast = 43,
-    Optimize = 44,
+    FeatureEngine = 5,
+    Fippy = 6,
+    Glum = 7,
+    Hamilton = 8,
+    Interpret = 9,
+    Lightgbm = 10,
+    Linearmodels = 11,
+    Mapie = 12,
+    ModelDiagnostics = 13,
+    Numpy = 14,
+    Optbinning = 15,
+    Optuna = 16,
+    OptunaIntegration = 17,
+    Pandas = 18,
+    Plotly = 19,
+    Polars = 20,
+    Pymc = 21,
+    Pymoo = 22,
+    Python = 23,
+    QuantileForest = 24,
+    Scipy = 25,
+    Shap = 26,
+    Skfolio = 27,
+    Sklearn = 28,
+    Sklego = 29,
+    Skore = 30,
+    Skrub = 31,
+    Tslearn = 32,
+    VennAbers = 33,
+    Xgboost = 34,
+    Xpx = 35,
+    Coreforecast = 36,
+    Hierarchicalforecast = 37,
+    Mlforecast = 38,
+    Statsforecast = 39,
+    Statsmodels = 40,
+    Utilsforecast = 41,
+    Optimize = 42,
 }
 
 impl Serialize for Pack {
@@ -68,7 +66,7 @@ pub struct PackMeta {
     pub import_roots: &'static [&'static str],
 }
 
-const PACK_META: [PackMeta; 45] = [
+const PACK_META: [PackMeta; 43] = [
     PackMeta {
         name: "arch",
         opt_in: false,
@@ -98,12 +96,6 @@ const PACK_META: [PackMeta; 45] = [
         opt_in: false,
         every_file: false,
         import_roots: &["effector"],
-    },
-    PackMeta {
-        name: "feature-engineering",
-        opt_in: true,
-        every_file: true,
-        import_roots: &[],
     },
     PackMeta {
         name: "feature_engine",
@@ -268,19 +260,6 @@ const PACK_META: [PackMeta; 45] = [
         import_roots: &["skrub"],
     },
     PackMeta {
-        name: "time-series",
-        opt_in: true,
-        every_file: false,
-        import_roots: &[
-            "pandas",
-            "polars",
-            "sklearn",
-            "mlforecast",
-            "statsforecast",
-            "utilsforecast",
-        ],
-    },
-    PackMeta {
         name: "tslearn",
         opt_in: false,
         every_file: false,
@@ -355,7 +334,6 @@ impl Pack {
         Self::Cvxpy,
         Self::Dspy,
         Self::Effector,
-        Self::FeatureEngineering,
         Self::FeatureEngine,
         Self::Fippy,
         Self::Glum,
@@ -383,7 +361,6 @@ impl Pack {
         Self::Sklego,
         Self::Skore,
         Self::Skrub,
-        Self::TimeSeries,
         Self::Tslearn,
         Self::VennAbers,
         Self::Xgboost,
@@ -521,7 +498,6 @@ pub const PACK_RULES: &[&[&RuleMeta]] = &[
     crate::rules::cvxpy::RULES,
     crate::rules::dspy::RULES,
     crate::rules::effector::RULES,
-    crate::rules::feature_engineering::RULES,
     crate::rules::feature_engine::RULES,
     crate::rules::fippy::RULES,
     crate::rules::glum::RULES,
@@ -549,7 +525,6 @@ pub const PACK_RULES: &[&[&RuleMeta]] = &[
     crate::rules::sklego::RULES,
     crate::rules::skore::RULES,
     crate::rules::skrub::RULES,
-    crate::rules::time_series::RULES,
     crate::rules::tslearn::RULES,
     crate::rules::venn_abers::RULES,
     crate::rules::xgboost::RULES,
@@ -570,7 +545,6 @@ pub const PACK_UNEXERCISED_FIX_REASONS: &[&[(&str, &str)]] = &[
     crate::rules::cvxpy::UNEXERCISED_FIX_REASONS,
     crate::rules::dspy::UNEXERCISED_FIX_REASONS,
     crate::rules::effector::UNEXERCISED_FIX_REASONS,
-    crate::rules::feature_engineering::UNEXERCISED_FIX_REASONS,
     crate::rules::feature_engine::UNEXERCISED_FIX_REASONS,
     crate::rules::fippy::UNEXERCISED_FIX_REASONS,
     crate::rules::glum::UNEXERCISED_FIX_REASONS,
@@ -598,7 +572,6 @@ pub const PACK_UNEXERCISED_FIX_REASONS: &[&[(&str, &str)]] = &[
     crate::rules::sklego::UNEXERCISED_FIX_REASONS,
     crate::rules::skore::UNEXERCISED_FIX_REASONS,
     crate::rules::skrub::UNEXERCISED_FIX_REASONS,
-    crate::rules::time_series::UNEXERCISED_FIX_REASONS,
     crate::rules::tslearn::UNEXERCISED_FIX_REASONS,
     crate::rules::venn_abers::UNEXERCISED_FIX_REASONS,
     crate::rules::xgboost::UNEXERCISED_FIX_REASONS,
@@ -619,7 +592,6 @@ pub const PACK_FIX_SAFETY_OVERRIDES: &[&[(&str, FixSafety, &str)]] = &[
     crate::rules::cvxpy::FIX_SAFETY_OVERRIDES,
     crate::rules::dspy::FIX_SAFETY_OVERRIDES,
     crate::rules::effector::FIX_SAFETY_OVERRIDES,
-    crate::rules::feature_engineering::FIX_SAFETY_OVERRIDES,
     crate::rules::feature_engine::FIX_SAFETY_OVERRIDES,
     crate::rules::fippy::FIX_SAFETY_OVERRIDES,
     crate::rules::glum::FIX_SAFETY_OVERRIDES,
@@ -647,7 +619,6 @@ pub const PACK_FIX_SAFETY_OVERRIDES: &[&[(&str, FixSafety, &str)]] = &[
     crate::rules::sklego::FIX_SAFETY_OVERRIDES,
     crate::rules::skore::FIX_SAFETY_OVERRIDES,
     crate::rules::skrub::FIX_SAFETY_OVERRIDES,
-    crate::rules::time_series::FIX_SAFETY_OVERRIDES,
     crate::rules::tslearn::FIX_SAFETY_OVERRIDES,
     crate::rules::venn_abers::FIX_SAFETY_OVERRIDES,
     crate::rules::xgboost::FIX_SAFETY_OVERRIDES,
@@ -685,7 +656,6 @@ pub struct RuleSet {
     all_enabled: bool,
     enabled_ids: FxHashSet<&'static str>,
     enabled_packs: PackSet,
-    workflow_candidates: PackSet,
     meta_enabled: bool,
     ignored_meta_ids: FxHashSet<&'static str>,
 }
@@ -693,19 +663,13 @@ pub struct RuleSet {
 impl Default for RuleSet {
     fn default() -> Self {
         let mut enabled_packs = PackSet::default();
-        let mut workflow_candidates = PackSet::default();
         for &rule in ALL_RULES.iter() {
-            if rule.pack.meta().opt_in {
-                workflow_candidates.insert(rule.pack);
-            } else {
-                enabled_packs.insert(rule.pack);
-            }
+            enabled_packs.insert(rule.pack);
         }
         Self {
             all_enabled: true,
             enabled_ids: FxHashSet::default(),
             enabled_packs,
-            workflow_candidates,
             meta_enabled: true,
             ignored_meta_ids: FxHashSet::default(),
         }
@@ -744,7 +708,6 @@ impl RuleSet {
                 all_enabled: false,
                 enabled_ids: FxHashSet::default(),
                 enabled_packs: PackSet::default(),
-                workflow_candidates: PackSet::default(),
                 meta_enabled: false,
                 ignored_meta_ids: FxHashSet::default(),
             });
@@ -752,7 +715,6 @@ impl RuleSet {
 
         let mut enabled_ids = FxHashSet::default();
         let mut enabled_packs = PackSet::default();
-        let mut workflow_candidates = PackSet::default();
         let all_enabled = select.is_none() && ignore.is_empty();
 
         for &rule in ALL_RULES.iter() {
@@ -762,10 +724,6 @@ impl RuleSet {
             if selected && !ignored {
                 if !all_enabled {
                     enabled_ids.insert(rule.id);
-                }
-                if select.is_none() && rule.pack.meta().opt_in {
-                    workflow_candidates.insert(rule.pack);
-                    continue;
                 }
                 enabled_packs.insert(rule.pack);
             }
@@ -792,20 +750,9 @@ impl RuleSet {
             all_enabled,
             enabled_ids,
             enabled_packs,
-            workflow_candidates,
             meta_enabled: true,
             ignored_meta_ids,
         })
-    }
-
-    pub(crate) fn with_workflow(&self, packs: PackSet) -> Option<Self> {
-        let activate = packs.intersection(self.workflow_candidates);
-        if activate.is_empty() {
-            return None;
-        }
-        let mut rules = self.clone();
-        rules.enabled_packs.0 |= activate.0;
-        Some(rules)
     }
 
     /// Return a copy of this [`RuleSet`] with additional already-validated selectors ignored.
@@ -830,7 +777,6 @@ impl RuleSet {
         }
         Self {
             all_enabled: false,
-            workflow_candidates: PackSet::default(),
             enabled_ids,
             enabled_packs,
             meta_enabled: self.meta_enabled,
@@ -841,9 +787,6 @@ impl RuleSet {
     #[inline]
     #[must_use]
     pub fn is_enabled(&self, rule: &RuleMeta) -> bool {
-        if rule.pack.meta().opt_in && !self.enabled_packs.contains(rule.pack) {
-            return false;
-        }
         if !self.all_enabled {
             return self.enabled_ids.contains(rule.id);
         }
@@ -918,8 +861,6 @@ mod tests {
             );
         }
         assert_eq!(Pack::CategoryEncoders.as_str(), "category_encoders");
-        assert_eq!(Pack::FeatureEngineering.as_str(), "feature-engineering");
-        assert_eq!(Pack::TimeSeries.as_str(), "time-series");
         assert!(Pack::Python.meta().every_file);
         assert!(Pack::Optimize.meta().every_file);
         assert!(Pack::Sklearn.meta().import_roots.contains(&"xgboost"));
@@ -929,15 +870,15 @@ mod tests {
                 .import_roots
                 .contains(&"optuna")
         );
-        assert_eq!(Pack::ALL.len(), 45);
-        assert_eq!(Pack::Xpx as u8, 37);
-        assert_eq!(Pack::Coreforecast as u8, 38);
-        assert_eq!(Pack::Hierarchicalforecast as u8, 39);
-        assert_eq!(Pack::Mlforecast as u8, 40);
-        assert_eq!(Pack::Statsforecast as u8, 41);
-        assert_eq!(Pack::Statsmodels as u8, 42);
-        assert_eq!(Pack::Utilsforecast as u8, 43);
-        assert_eq!(Pack::Optimize as u8, 44);
+        assert_eq!(Pack::ALL.len(), 43);
+        assert_eq!(Pack::Xpx as u8, 35);
+        assert_eq!(Pack::Coreforecast as u8, 36);
+        assert_eq!(Pack::Hierarchicalforecast as u8, 37);
+        assert_eq!(Pack::Mlforecast as u8, 38);
+        assert_eq!(Pack::Statsforecast as u8, 39);
+        assert_eq!(Pack::Statsmodels as u8, 40);
+        assert_eq!(Pack::Utilsforecast as u8, 41);
+        assert_eq!(Pack::Optimize as u8, 42);
     }
 
     #[test]

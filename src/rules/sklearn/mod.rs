@@ -56,8 +56,7 @@ use std::fmt::Write;
 
 use crate::checker::Checker;
 use crate::edits::{
-    ImportTarget, has_continuation_on_range_lines, is_scalar_literal, remove_keyword_argument,
-    resolve_or_import,
+    ImportTarget, has_continuation_on_range_lines, remove_keyword_argument, resolve_or_import,
 };
 use crate::registry::{FixSafety, RuleMeta};
 
@@ -777,41 +776,20 @@ fn no_penalty(checker: &Checker<'_>, kw: &Keyword) -> Option<Fix> {
         },
         kw.start(),
     )?;
-    Some(Fix::safe_edits(
+    Some(Fix::unsafe_edits(
         Edit::range_replacement("C=np.inf".into(), kw.range()),
         import,
     ))
 }
 
-/// Returns `true` when `expr` is a pure constant literal safe to reorder (scalar literal,
-/// tuple/list of pure values, or dict with provably hashable scalar-literal keys).
-fn is_pure_reorder_value(expr: &Expr) -> bool {
-    if is_scalar_literal(expr) {
-        return true;
-    }
-    match expr {
-        Expr::Tuple(tuple) => tuple.elts.iter().all(is_pure_reorder_value),
-        Expr::List(list) => list.elts.iter().all(is_pure_reorder_value),
-        Expr::Dict(dict) => dict.items.iter().all(|item| {
-            item.key.as_ref().is_some_and(is_scalar_literal) && is_pure_reorder_value(&item.value)
-        }),
-        _ => false,
-    }
-}
-
-fn rename(call: &ExprCall, kw: &Keyword, name: &str, max_positional: Option<usize>) -> Option<Fix> {
+fn rename(call: &ExprCall, kw: &Keyword, name: &str) -> Option<Fix> {
     if call.arguments.find_keyword(name).is_some() {
         return None;
     }
-    let positional_collision = max_positional.is_some_and(|max| {
-        call.arguments.args.len() > max || call.arguments.args.iter().any(Expr::is_starred_expr)
-    });
-    let edit = Edit::range_replacement(name.into(), kw.arg.as_ref()?.range());
-    Some(if has_unpacking(call) || positional_collision {
-        Fix::unsafe_edit(edit)
-    } else {
-        Fix::safe_edit(edit)
-    })
+    Some(Fix::unsafe_edit(Edit::range_replacement(
+        name.into(),
+        kw.arg.as_ref()?.range(),
+    )))
 }
 
 fn plot_arg(kw: &Keyword) -> bool {
@@ -842,7 +820,6 @@ fn curve_kwargs(
     checker: &Checker<'_>,
     call: &ExprCall,
     plot_arg: fn(&Keyword) -> bool,
-    supported: bool,
 ) -> Option<Fix> {
     let args = &call.arguments;
     if !checker.can_insert_quoted_string()
@@ -859,12 +836,7 @@ fn curve_kwargs(
     }
     let mut kept = String::new();
     let mut moved = String::new();
-    let mut reordered = false;
-    let mut tail_has_effect = false;
     for kw in args.keywords.iter().filter(|k| k.start() >= first.start()) {
-        if !is_pure_reorder_value(&kw.value) {
-            tail_has_effect = true;
-        }
         if plot_arg(kw) {
             if !moved.is_empty() {
                 moved.push_str(", ");
@@ -873,15 +845,12 @@ fn curve_kwargs(
                 .unwrap_or_else(|| kw.value.range());
             write!(moved, "\"{}\": {}", kw.arg.as_ref()?, checker.slice(range)).ok()?;
         } else {
-            reordered = true;
             write!(kept, "{}, ", checker.slice(kw)).ok()?;
         }
     }
     write!(kept, "curve_kwargs={{{moved}}}").ok()?;
-    let edit = Edit::range_replacement(kept, TextRange::new(first.start(), last.end()));
-    Some(if supported && !(reordered && tail_has_effect) {
-        Fix::safe_edit(edit)
-    } else {
-        Fix::unsafe_edit(edit)
-    })
+    Some(Fix::unsafe_edit(Edit::range_replacement(
+        kept,
+        TextRange::new(first.start(), last.end()),
+    )))
 }

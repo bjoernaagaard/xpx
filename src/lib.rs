@@ -1,20 +1,14 @@
-pub mod baseline;
 pub mod checker;
 pub mod config;
 pub mod diagnostic;
 pub mod edits;
-pub mod notebook;
-mod references;
 pub mod registry;
 pub mod rules;
 mod semantic_driver;
 pub mod suppression;
-pub mod upgrade;
-pub mod versions;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::collections::hash_map::Entry;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -46,7 +40,6 @@ use crate::diagnostic::{
     AppliedFixRecord, Diagnostic, apply_fixes_refs_with_edits, apply_fixes_with_edits,
     collect_import_from_ranges_from_body,
 };
-use crate::notebook::{NotebookMap, NotebookMaps};
 use crate::registry::{RuleSet, Severity};
 use ruff_diagnostics::Edit;
 use ruff_python_ast::PythonVersion;
@@ -67,7 +60,6 @@ fn count_parse() {
 #[derive(Debug, Clone)]
 pub struct SyntaxDiagnostic {
     pub path: PathBuf,
-    /// Position in the parsed source. See [`notebook::report_location`] for notebooks.
     pub location: LineColumn,
     pub message: String,
 }
@@ -100,28 +92,11 @@ impl std::fmt::Display for FixWarning {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileDiff {
-    pub path: PathBuf,
-    pub original: String,
-    pub fixed: String,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum FixOutput {
-    /// Write applied fixes to disk when `fix` is enabled.
-    #[default]
-    InPlace,
-    /// Preview fixes in memory and collect `FileDiff` entries without writing to disk.
-    Diff,
-}
-
 #[derive(Debug, Clone)]
 pub struct CheckOptions {
     pub rule_set: RuleSet,
     pub min_severity: Severity,
     pub fix: bool,
-    pub fix_output: FixOutput,
     pub unsafe_fixes: bool,
     pub capture_sources: bool,
     pub python_version: Option<PythonVersion>,
@@ -134,7 +109,6 @@ impl Default for CheckOptions {
             rule_set: RuleSet::default(),
             min_severity: Severity::Hint,
             fix: false,
-            fix_output: FixOutput::InPlace,
             unsafe_fixes: false,
             capture_sources: false,
             python_version: None,
@@ -145,18 +119,15 @@ impl Default for CheckOptions {
 
 #[derive(Debug, Default)]
 pub struct CheckSummary {
-    pub comparison: Option<baseline::Comparison>,
     pub files_checked: usize,
     pub fixes_applied: usize,
     pub fix_counts: BTreeMap<&'static str, usize>,
     pub max_fixed_severity: Option<Severity>,
-    pub diffs: Vec<FileDiff>,
     pub io_errors: Vec<FileIoError>,
     pub syntax_errors: Vec<SyntaxDiagnostic>,
     pub fix_warnings: Vec<FixWarning>,
     pub diagnostics: Vec<Diagnostic>,
     pub sources: FxHashMap<PathBuf, String>,
-    pub notebooks: NotebookMaps,
 }
 
 #[derive(Debug, Default)]
@@ -168,9 +139,8 @@ pub struct FileCheckResult {
     pub fixes_applied: usize,
     pub fix_counts: BTreeMap<&'static str, usize>,
     pub max_fixed_severity: Option<Severity>,
-    pub diff: Option<FileDiff>,
+    pub fixed_source: Option<String>,
     pub source: Option<String>,
-    pub notebook: Option<NotebookMap>,
     pub(crate) import_from_ranges: Option<Vec<TextRange>>,
 }
 
@@ -191,11 +161,7 @@ pub fn collect_python_files_with_errors(
 fn python_file_types() -> Result<ignore::types::Types> {
     let mut types = TypesBuilder::new();
     types.add_defaults();
-    types
-        .add("ipynb", "*.[iI][pP][yY][nN][bB]")
-        .context("failed to register the notebook file type")?;
     types.select("py");
-    types.select("ipynb");
     types.build().context("failed to build Python file matcher")
 }
 
@@ -206,26 +172,6 @@ pub fn collect_python_files_with_config(
     let matcher = python_file_types()?;
     let mut files: Vec<PathBuf> = Vec::new();
     let mut io_errors = Vec::new();
-    let mut seen_canonical: FxHashMap<PathBuf, usize> = FxHashMap::default();
-
-    let mut push_unique = |path: PathBuf| {
-        let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        match seen_canonical.entry(key) {
-            Entry::Vacant(entry) => {
-                entry.insert(files.len());
-                files.push(path);
-            }
-            // Prefer the notebook spelling so per-file ignores apply in either argument order.
-            Entry::Occupied(entry) => {
-                let kept = &mut files[*entry.get()];
-                if notebook::has_notebook_extension(&path)
-                    && !notebook::has_notebook_extension(kept)
-                {
-                    *kept = path;
-                }
-            }
-        }
-    };
 
     for root in paths {
         if !root.exists() {
@@ -236,7 +182,7 @@ pub fn collect_python_files_with_config(
             continue;
         }
         if root.is_file() {
-            push_unique(root.clone());
+            files.push(root.clone());
             continue;
         }
         let walk_config = config.clone();
@@ -251,12 +197,11 @@ pub fn collect_python_files_with_config(
                     entry.file_type().is_some_and(|ft| ft.is_dir()),
                 )
         });
-        let walker = builder.build();
-        for entry in walker {
+        for entry in builder.build() {
             match entry {
                 Ok(entry) => {
                     if entry.file_type().is_some_and(|ft| ft.is_file()) {
-                        push_unique(entry.into_path());
+                        files.push(entry.into_path());
                     }
                 }
                 Err(err) => {
@@ -269,6 +214,13 @@ pub fn collect_python_files_with_config(
         }
     }
     files.sort();
+    if paths.len() > 1 {
+        let mut seen_canonical: FxHashSet<PathBuf> = FxHashSet::default();
+        files.retain(|path| {
+            let key = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            seen_canonical.insert(key)
+        });
+    }
     Ok((files, io_errors))
 }
 
@@ -350,19 +302,7 @@ fn check_source_with_resolved_rules(
     rule_set: &RuleSet,
     config: &Config,
 ) -> FileCheckResult {
-    check_buffer(source, path, rule_set, &Session::source(config))
-}
-
-fn check_buffer(
-    source: &str,
-    path: &Path,
-    rules: &RuleSet,
-    session: &Session<'_>,
-) -> FileCheckResult {
-    if notebook::is_notebook_path(path) {
-        return notebook::check_notebook_source(source, path, rules, session, None);
-    }
-    check_python_source(source, path, rules, session)
+    check_python_source(source, path, rule_set, &Session::source(config))
 }
 
 fn check_python_source(
@@ -763,9 +703,6 @@ fn summarize(
         if let Some(sev) = result.max_fixed_severity {
             merge_severity(&mut summary.max_fixed_severity, sev);
         }
-        if let Some(diff) = result.diff {
-            summary.diffs.push(diff);
-        }
         if let Some(err) = result.io_error {
             io_errors.push(err);
         }
@@ -773,16 +710,12 @@ fn summarize(
             summary.syntax_errors.push(err);
         }
         summary.fix_warnings.extend(result.fix_warnings);
-        if let Some(map) = result.notebook {
-            summary.notebooks.insert(path.clone(), map);
-        }
         if let Some(src) = result.source {
             summary.sources.insert(path, src);
         }
         summary.diagnostics.extend(result.diagnostics);
     }
 
-    summary.diffs.sort_by(|a, b| a.path.cmp(&b.path));
     io_errors.sort_by(|a, b| a.path.cmp(&b.path).then(a.message.cmp(&b.message)));
     summary.io_errors = io_errors;
     summary
@@ -909,33 +842,19 @@ fn check_cached_source(
     execution: FixExecution,
     session: &Session<'_>,
 ) -> FileCheckResult {
-    if notebook::is_notebook_path(path) {
-        let mut result = notebook::check_notebook_with_options(&source, path, options, session);
-        if execution == FixExecution::AllowDiskWrite
-            && options.fix_output == FixOutput::InPlace
-            && let Some(diff) = result.diff.take()
-            && let Err(err) = write_file_if_unchanged(path, &diff.fixed, Some(&diff.original), None)
-        {
-            return io_failure(path, format!("failed to write fixed notebook: {err}"));
-        }
-        return result;
-    }
-
     let effective_rules = options.config.rule_set_for_path(&options.rule_set, path);
     let initial = filter_min_severity(
         check_python_source(&source, path, effective_rules.as_ref(), session),
         options.min_severity,
     );
 
-    let is_diff = options.fix_output == FixOutput::Diff;
-    let run_fixes = options.fix || is_diff;
     let has_eligible = initial.syntax_error.is_none()
         && initial
             .diagnostics
             .iter()
             .any(|diag| is_fix_eligible(diag, options.unsafe_fixes));
 
-    if !run_fixes || !has_eligible {
+    if !options.fix || !has_eligible {
         let mut res = initial;
         if options.capture_sources && !res.diagnostics.is_empty() {
             res.source = Some(source.into_owned());
@@ -943,8 +862,8 @@ fn check_cached_source(
         return res;
     }
 
-    let preview_only = is_diff || execution == FixExecution::InMemory;
-    let original_for_diff = preview_only.then(|| source.as_ref().to_owned());
+    let in_memory = execution == FixExecution::InMemory;
+    let original = source.as_ref().to_owned();
 
     let edits = session.for_edits();
     let (final_source, mut res) = run_fix_loop_with_initial(
@@ -963,29 +882,20 @@ fn check_cached_source(
     if res.io_error.is_some() {
         return res;
     }
-    if preview_only {
+    if in_memory {
         if options.capture_sources && !res.diagnostics.is_empty() {
             res.source = Some(final_source.clone());
         }
-        if let Some(original) = original_for_diff
-            && res.fixes_applied > 0
-            && final_source != original
-        {
-            res.diff = Some(FileDiff {
-                path: path.to_path_buf(),
-                original,
-                fixed: final_source,
-            });
+        if res.fixes_applied > 0 && final_source != original {
+            res.fixed_source = Some(final_source);
         } else if res.fixes_applied > 0 {
-            // Fixes converged back to the original bytes; no diff would be written.
             res.fixes_applied = 0;
             res.fix_counts.clear();
             res.max_fixed_severity = None;
         }
     } else {
         if res.fixes_applied > 0
-            && let Err(err) =
-                write_file_if_unchanged(path, &final_source, original_for_diff.as_deref(), None)
+            && let Err(err) = write_file_if_unchanged(path, &final_source, Some(&original), None)
         {
             return io_failure(path, format!("failed to write fixed file: {err}"));
         }
@@ -1121,7 +1031,6 @@ mod tests {
             Edit::range_replacement(replacement.to_string(), range)
         };
         Diagnostic {
-            impact: None,
             evidence: Vec::new(),
             rule,
             severity: rule.severity,

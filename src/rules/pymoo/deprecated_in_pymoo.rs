@@ -38,12 +38,10 @@ pub fn check_import(checker: &mut Checker<'_>, import: &StmtImportFrom) {
         .intersects(import.range());
     let mut fix = if import.names.iter().all(is_runner) {
         import.module.as_ref().map(|module| {
-            let edit = Edit::range_replacement(RUNNER_HOME.to_owned(), module.range());
-            if !has_comment && matches!(&*import.names, [alias] if alias.asname.is_none()) {
-                Fix::safe_edit(edit)
-            } else {
-                Fix::unsafe_edit(edit)
-            }
+            Fix::unsafe_edit(Edit::range_replacement(
+                RUNNER_HOME.to_owned(),
+                module.range(),
+            ))
         })
     } else {
         split_import(checker, import, |alias| {
@@ -54,19 +52,13 @@ pub fn check_import(checker: &mut Checker<'_>, import: &StmtImportFrom) {
         && alias.asname.is_none()
         && !has_comment
     {
-        checker.report_full(
-            RULE.since("0.6.1.6").replacement(&[0, 6, 1, 6]),
-            RULE.severity,
-            import.range(),
-            RUNNER_MOVED,
-            fix,
-        );
+        checker.report_full(&RULE, RULE.severity, import.range(), RUNNER_MOVED, fix);
         return;
     }
     for alias in import.names.iter().filter(|alias| is_runner(alias)) {
         // One replacement serves every import of the class, so only the first of them carries it.
         checker.report_full(
-            RULE.since("0.6.1.6").replacement(&[0, 6, 1, 6]),
+            &RULE,
             RULE.severity,
             alias.name.range(),
             RUNNER_MOVED,
@@ -105,13 +97,7 @@ pub fn check_key<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     };
     for key in arguments.args.iter().filter(|key| is_feasible_key(key)) {
         let fix = if on_a_result { rename_key(key) } else { None };
-        checker.report_full(
-            RULE.since("0.6.1.2").replacement(&[0, 6, 0]),
-            RULE.severity,
-            key.range(),
-            message,
-            fix,
-        );
+        checker.report_full(&RULE, RULE.severity, key.range(), message, fix);
     }
 }
 
@@ -122,7 +108,7 @@ fn is_feasible_key(key: &Expr) -> bool {
 /// Replace the text and keep the quotes, which can matter inside an f-string.
 fn rename_key(key: &Expr) -> Option<Fix> {
     let literal = key.as_string_literal_expr()?.as_single_part_string()?;
-    Some(Fix::safe_edit(Edit::range_replacement(
+    Some(Fix::unsafe_edit(Edit::range_replacement(
         "FEAS".to_owned(),
         literal.content_range(),
     )))

@@ -1,7 +1,7 @@
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{expected_to_raise, has_unpacking, instance, leaf, member, time_series};
+use super::{expected_to_raise, instance, leaf, member, time_series};
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{AnyNodeRef, ExprCall};
 use ruff_text_size::{Ranged, TextRange};
@@ -53,7 +53,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
 fn risk(checker: &mut Checker<'_>, range: TextRange) {
     let edit = Edit::range_replacement("BinaryRisk".to_owned(), range);
     checker.report_with_fix(
-        RULE.since("1.4"),
+        &RULE,
         range,
         "BinaryClassificationRisk is deprecated since MAPIE 1.4. Use BinaryRisk.",
         Fix::unsafe_edit(edit),
@@ -82,7 +82,7 @@ fn keywords<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             ) && time_series(checker, &attr.value)
             {
                 checker.report(
-                    RULE.since("1.3"),
+                    &RULE,
                     kw.range(),
                     format!("TimeSeriesRegressor.update ignores {name}. Call adapt_conformal_inference to adapt the level."),
                 );
@@ -96,33 +96,19 @@ fn keywords<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                     .arguments
                     .find_keyword("aggregate_predictions")
                     .is_some();
-            let proven_receiver = if name.as_str() == "ensemble" {
-                true
-            } else {
-                instance(checker, &attr.value, &["CrossConformalRegressor"])
-            };
-            let positional_safe = !call
-                .arguments
-                .args
-                .iter()
-                .any(ruff_python_ast::Expr::is_starred_expr)
-                && call.arguments.args.len() <= 1;
             let fix = (!both_legacy
                 && call
                     .arguments
                     .find_keyword("aggregate_point_predictions")
                     .is_none())
             .then(|| {
-                let edit =
-                    Edit::range_replacement("aggregate_point_predictions".to_owned(), name.range());
-                if !has_unpacking(call) && proven_receiver && positional_safe {
-                    Fix::safe_edit(edit)
-                } else {
-                    Fix::unsafe_edit(edit)
-                }
+                Fix::unsafe_edit(Edit::range_replacement(
+                    "aggregate_point_predictions".to_owned(),
+                    name.range(),
+                ))
             });
             checker.report_full(
-                RULE.since("1.4.1").replacement(&[1, 4, 1]),
+                &RULE,
                 RULE.severity,
                 name.range(),
                 format!("{name} is deprecated since MAPIE 1.4.1. Use aggregate_point_predictions."),

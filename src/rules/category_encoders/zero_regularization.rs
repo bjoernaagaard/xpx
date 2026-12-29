@@ -38,13 +38,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     }
     let fix = (!checker.indexer().comment_ranges().intersects(kw.range()))
         .then(|| Fix::unsafe_edit(Edit::range_replacement("1.0".to_owned(), kw.value.range())));
-    checker.report_full(
-        RULE.bounded((name == "CountTargetEncoder").then_some("2.11"), None),
-        RULE.severity,
-        call.range(),
-        message,
-        fix,
-    );
+    checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
 }
 
 fn is_zero_literal(expr: &Expr) -> bool {

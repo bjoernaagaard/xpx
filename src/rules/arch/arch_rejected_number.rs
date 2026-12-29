@@ -134,13 +134,7 @@ fn report_float(checker: &mut Checker<'_>, keyword: &Keyword, name: &str, count:
             keyword.value.range(),
         ))
     });
-    checker.report_full(
-        RULE.bounded(matches!(count, Count::Order).then_some("9.0"), None),
-        RULE.severity,
-        keyword.range(),
-        message,
-        fix,
-    );
+    checker.report_full(&RULE, RULE.severity, keyword.range(), message, fix);
 }
 
 /// The integer literal in a float literal such as `5.0` or `5.`.
@@ -212,12 +206,6 @@ fn check_ngarch(checker: &mut Checker<'_>, call: &ExprCall) {
         Some(_) => return,
     };
     if !expected_to_raise(checker) {
-        checker.report_full(
-            RULE.since("9.0"),
-            RULE.severity,
-            vol.value.range(),
-            message,
-            fix,
-        );
+        checker.report_full(&RULE, RULE.severity, vol.value.range(), message, fix);
     }
 }

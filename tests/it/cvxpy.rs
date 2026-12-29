@@ -161,31 +161,19 @@ def reassigned():
 ";
     let rules = cvxpy_rules("cvxpy/implicit-reshape-order");
     let path = Path::new("order.py");
-    let config = Config::parse_pyproject_toml(
-        "[project]\ndependencies = ['cvxpy>=1.6']\n[tool.xpx]",
-        Path::new("."),
-        None,
-    )
-    .unwrap()
-    .unwrap();
-    for (cfg, safety) in [
-        (Config::default(), Applicability::Unsafe),
-        (config, Applicability::Safe),
-    ] {
-        let result = xpx::check_source_with_config(src, path, &rules, &cfg);
-        assert_eq!(result.diagnostics.len(), 3);
-        assert!(
-            result
-                .diagnostics
-                .iter()
-                .all(|d| d.fix.as_ref().unwrap().applicability() == safety)
-        );
-        let (fixed, count) = apply_fixes(src, &result.diagnostics, true);
-        assert_eq!(count, 3);
-        assert!(fixed.contains(r#"vector(order=("F"), X=x)"#));
-        let after = xpx::check_source(&fixed, path, &rules);
-        assert!(after.syntax_error.is_none() && after.diagnostics.is_empty());
-    }
+    let result = xpx::check_source_with_config(src, path, &rules, &Config::default());
+    assert_eq!(result.diagnostics.len(), 3);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.fix.as_ref().unwrap().applicability() == Applicability::Unsafe)
+    );
+    let (fixed, count) = apply_fixes(src, &result.diagnostics, true);
+    assert_eq!(count, 3);
+    assert!(fixed.contains(r#"vector(order=("F"), X=x)"#));
+    let after = xpx::check_source(&fixed, path, &rules);
+    assert!(after.syntax_error.is_none() && after.diagnostics.is_empty());
 }
 
 #[test]

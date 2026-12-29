@@ -53,13 +53,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str) {
         "{name} rejects {} at fit in category_encoders 2.10 and later. Use the default \"value\".",
         checker.slice(first)
     );
-    checker.report_full(
-        RULE.since("2.10"),
-        RULE.severity,
-        call.range(),
-        message,
-        fix,
-    );
+    checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
 }
 
 fn invalid_option(name: &str, kw: &Keyword) -> bool {

@@ -33,7 +33,7 @@ pub fn check_stmt(checker: &mut Checker<'_>, stmt: &Stmt) {
         _ => false,
     };
     if imports_utility && checker.is_rule_enabled(&RULE) && !expected_to_raise(checker) {
-        checker.report(RULE.since("4.18"), stmt.range(), UTILITY_MESSAGE);
+        checker.report(&RULE, stmt.range(), UTILITY_MESSAGE);
     }
 }
 
@@ -51,7 +51,7 @@ pub fn check_attribute<'a>(checker: &mut Checker<'a>, attribute: &'a ExprAttribu
     {
         let rename = Edit::range_replacement("wald_test".to_string(), attribute.attr.range());
         checker.report_with_fix(
-            RULE.since("4.15"),
+            &RULE,
             attribute.range(),
             LINEAR_CONSTRAINT_MESSAGE,
             Fix::unsafe_edit(rename),

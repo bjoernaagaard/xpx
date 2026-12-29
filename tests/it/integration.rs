@@ -415,41 +415,6 @@ fn cli_checks_notebooks_and_analyzes_explicit_scripts_and_stubs() {
         (out.status.code(), parsed)
     };
 
-    let nb_bytes = br#"{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}"#;
-    let nb_lower = tmp.join("sample.ipynb");
-    let nb_upper = tmp.join("REPORT.IPYNB");
-    fs::write(&nb_lower, nb_bytes).expect("write lowercase ipynb");
-    fs::write(&nb_upper, nb_bytes).expect("write uppercase ipynb");
-
-    // Valid notebooks are checked, and `.IPYNB` matches case-insensitively.
-    for nb in [&nb_lower, &nb_upper] {
-        let (code, items) = run_json(&[], &[nb.as_path()]);
-        assert_eq!(code, Some(0));
-        assert_eq!(items.as_array().map(Vec::len), Some(0));
-    }
-
-    // A malformed notebook exits 2, and `valid.py` next to it is still checked.
-    let nb_bad = tmp.join("bad.ipynb");
-    fs::write(&nb_bad, b"def broken(:\n").expect("write bad.ipynb");
-    let valid_py = tmp.join("valid.py");
-    fs::write(
-        &valid_py,
-        "from arch import arch_model\narch_model(y).fit().forecast(horizon=3, reindex=False)\n",
-    )
-    .expect("write valid.py");
-    let (mixed_code, mixed_items) = run_json(
-        &["--select", "arch/reindex-is-default"],
-        &[nb_bad.as_path(), valid_py.as_path()],
-    );
-    assert_eq!(mixed_code, Some(2));
-    let mixed_arr = mixed_items.as_array().expect("json array");
-    assert!(mixed_arr.iter().any(|item| item["kind"] == "io-error"));
-    assert!(
-        mixed_arr
-            .iter()
-            .any(|item| item["kind"] == "diagnostic" && item["rule"] == "arch/reindex-is-default")
-    );
-
     // Extensionless scripts and `.pyi` stubs passed explicitly are actually analyzed, not skipped.
     let script = tmp.join("myscript");
     let stub = tmp.join("types.pyi");
@@ -1158,101 +1123,6 @@ fn cli_inline_suppressions_respect_fix_min_severity_and_fail_on() {
 }
 
 #[test]
-fn cli_source_derived_name_collects_project_references_for_single_file_check() {
-    let bin = env!("CARGO_BIN_EXE_xpx");
-    let tmp = std::env::temp_dir().join(format!("xpx-refs-project-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(tmp.join("src")).expect("create src");
-    fs::create_dir_all(tmp.join("other")).expect("create other");
-    fs::create_dir_all(tmp.join("papers/webel2025study")).expect("create webel2025study");
-    fs::create_dir_all(tmp.join("papers/kim2025short")).expect("create kim2025short");
-    fs::create_dir_all(tmp.join("papers/Webel2025Upper")).expect("create upper");
-    fs::write(tmp.join("papers/smith2025file.txt"), "not a dir").expect("write file");
-
-    fs::write(
-        tmp.join("pyproject.toml"),
-        r#"[tool.xpx]
-select = ["python/source-derived-name"]
-format = "json"
-
-[tool.xpx.references]
-name-paths = ["src"]
-banned-words = ["webel", "mstl", "muller", "distortion"]
-allowed-names = ["distortion"]
-"#,
-    )
-    .expect("write pyproject.toml");
-
-    // Target file `src/model.py` uses configured banned words while `distortion` is allowed.
-    let target = tmp.join("src/model.py");
-    fs::write(
-        &target,
-        r#"from typing import Literal
-
-def webel_step(mstl_window: int, muller_alpha: float) -> Literal["webbing", "distortion"]:
-    kim_ok = 1
-    journal_ok = 2
-    forecasting_ok = 3
-    distortion_ok = 4
-    return "distortion"
-"#,
-    )
-    .expect("write src/model.py");
-
-    // File outside `name-paths` should stay silent even when checked directly.
-    let outside = tmp.join("other/scratch.py");
-    fs::write(&outside, "def webel_step():\n    pass\n").expect("write outside");
-
-    // Check ONLY the single file `src/model.py`: project-wide collection still discovers `webel`,
-    // `mstl`, and `muller` from `papers/` and `src/refs.py`!
-    let single = Command::new(bin)
-        .args(["check"])
-        .arg(&target)
-        .output()
-        .expect("run single-file check");
-    assert_eq!(single.status.code(), Some(1));
-    let items: serde_json::Value = serde_json::from_slice(&single.stdout).expect("valid json");
-    let arr = items.as_array().expect("json array");
-    assert_eq!(
-        arr.len(),
-        3,
-        "expected webel_step, mstl_window, muller_alpha: {items}"
-    );
-    assert!(
-        arr.iter()
-            .all(|v| v["rule"] == "python/source-derived-name")
-    );
-    assert!(arr.iter().all(|v| v["line"] == 3));
-
-    // Outside `name-paths` stays silent.
-    let outside_out = Command::new(bin)
-        .args(["check"])
-        .arg(&outside)
-        .output()
-        .expect("run outside check");
-    assert_eq!(outside_out.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&outside_out.stdout).trim(), "[]");
-
-    // `--no-config` keeps `python/source-derived-name` silent.
-    let no_cfg = Command::new(bin)
-        .args([
-            "check",
-            "--no-config",
-            "--select",
-            "python/source-derived-name",
-            "--format",
-            "json",
-        ])
-        .arg(&target)
-        .output()
-        .expect("run unconfigured check");
-    assert_eq!(no_cfg.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&no_cfg.stdout).trim(), "[]");
-
-    let _ = fs::remove_dir_all(&tmp);
-}
-
-#[test]
 fn cli_selects_forecast_rules_and_rejects_unknown_selectors() {
     let bin = env!("CARGO_BIN_EXE_xpx");
     let tmp = std::env::temp_dir().join(format!("xpx_select_test_{}", std::process::id()));
@@ -1371,67 +1241,6 @@ fn cli_rules_discovery_filters_determinism_and_single_rule_lookup() {
         .expect("run unknown pack");
     assert_eq!(bad_pack.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad_pack.stderr).contains("no-such-pack"));
-
-    // `xpx rule <full-id>` renders structured text and JSON details.
-    let rule_text = Command::new(bin)
-        .args(["rule", "arch/reindex-is-default"])
-        .output()
-        .expect("run xpx rule text");
-    assert_eq!(rule_text.status.code(), Some(0));
-    let text = String::from_utf8_lossy(&rule_text.stdout);
-    assert!(
-        text.contains("id:             arch/reindex-is-default"),
-        "{text}"
-    );
-    assert!(text.contains("pack:           arch"), "{text}");
-    assert!(text.contains("severity:       warning"), "{text}");
-    assert!(text.contains("fix-safety:     unsafe"), "{text}");
-    assert!(text.contains("tier:           pure"), "{text}");
-    assert!(text.contains("requires-types: false"), "{text}");
-
-    let rule_json = Command::new(bin)
-        .args(["rule", "arch/reindex-is-default", "--format", "json"])
-        .output()
-        .expect("run xpx rule json");
-    assert_eq!(rule_json.status.code(), Some(0));
-    let detail: serde_json::Value =
-        serde_json::from_slice(&rule_json.stdout).expect("valid rule json");
-    assert_eq!(detail["id"], "arch/reindex-is-default");
-    assert_eq!(detail["pack"], "arch");
-    assert_eq!(detail["name"], "reindex-is-default");
-    assert_eq!(detail["severity"], "warning");
-    assert_eq!(detail["fix_safety"], "unsafe");
-    assert_eq!(detail["fixable"], true);
-    assert_eq!(detail["tier"], "pure");
-    assert_eq!(detail["requires_types"], false);
-
-    // Meta-rules are also discoverable by full ID.
-    let meta_json = Command::new(bin)
-        .args(["rule", "xpx/unused-suppression", "--format", "json"])
-        .output()
-        .expect("run xpx rule meta");
-    assert_eq!(meta_json.status.code(), Some(0));
-    let meta: serde_json::Value =
-        serde_json::from_slice(&meta_json.stdout).expect("valid meta json");
-    assert_eq!(meta["pack"], "xpx");
-
-    // Unknown rule ID and short-name-only lookups exit 2 with actionable error messages.
-    let missing = Command::new(bin)
-        .args(["rule", "does/not-exist"])
-        .output()
-        .expect("run unknown rule");
-    assert_eq!(missing.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("does/not-exist"));
-
-    let short_name = Command::new(bin)
-        .args(["rule", "reindex-is-default"])
-        .output()
-        .expect("run short rule name");
-    assert_eq!(short_name.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&short_name.stderr).contains("arch/reindex-is-default"),
-        "expected full-ID hint in stderr"
-    );
 }
 
 #[test]
@@ -1558,145 +1367,6 @@ def run(y, df):
     assert_eq!(String::from_utf8_lossy(&missing_json.stdout).trim(), "[]");
     assert_ne!(String::from_utf8_lossy(&missing_json.stderr), "");
 
-    // `--statistics --format github` is rejected with exit 2.
-    let gh_stats = Command::new(bin)
-        .args(["check", "--no-config", "--statistics", "--format", "github"])
-        .arg(&clean)
-        .output()
-        .expect("run github stats");
-    assert_eq!(gh_stats.status.code(), Some(2));
-
-    let _ = fs::remove_dir_all(&tmp);
-}
-
-#[test]
-fn cli_github_format_escaping_multiline_unicode_and_severity_mapping() {
-    let bin = env!("CARGO_BIN_EXE_xpx");
-    let tmp = std::env::temp_dir().join(format!("xpx-github-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).expect("create temp dir");
-
-    let run_gh =
-        |cwd: Option<&Path>, extra: &[&str], target: Option<&Path>| -> (Option<i32>, String) {
-            let mut cmd = Command::new(bin);
-            cmd.args(["check", "--no-config", "--format", "github"])
-                .args(extra);
-            if let Some(dir) = cwd {
-                cmd.current_dir(dir);
-            }
-            if let Some(path) = target {
-                cmd.arg(path);
-            }
-            let out = cmd.output().expect("run github format");
-            assert_eq!(String::from_utf8_lossy(&out.stderr), "");
-            (
-                out.status.code(),
-                String::from_utf8_lossy(&out.stdout).into_owned(),
-            )
-        };
-
-    // Filename with `,` and `%` verifies property escaping cross-platform.
-    let target = tmp.join("mod,100%.py");
-    fs::write(
-        &target,
-        "\
-import typing as typing
-import pymc as pm
-from arch import arch_model
-
-def run(y):
-    label = \"café\"; _ = pm.Normal(\"x\", mu=0, sd=1)
-    return arch_model(y).fit().forecast(
-        horizon=3,
-        reindex=False,
-    )
-",
-    )
-    .expect("write target");
-
-    let (code, stdout) = run_gh(
-        None,
-        &[
-            "--select",
-            "python/import-alias,pymc/removed-sd-parameter,arch/reindex-is-default",
-        ],
-        Some(&target),
-    );
-    assert_eq!(code, Some(1));
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 3, "{stdout}");
-
-    // Line 1: Info -> `::notice`, escaped filename in properties.
-    assert!(lines[0].starts_with("::notice file="), "{}", lines[0]);
-    assert!(lines[0].contains("mod%2C100%25.py"), "{}", lines[0]);
-    assert!(
-        lines[0].contains(",line=1,col=") && lines[0].contains(",endLine=1,endColumn="),
-        "{}",
-        lines[0]
-    );
-    assert!(
-        lines[0].contains(",title=xpx (python/import-alias)::"),
-        "{}",
-        lines[0]
-    );
-
-    // Line 6: Error -> `::error`, Unicode `café` before `sd=1` gives 1-based Unicode character columns (46..50).
-    assert!(lines[1].starts_with("::error file="), "{}", lines[1]);
-    assert!(
-        lines[1].contains(
-            ",line=6,col=46,endLine=6,endColumn=50,title=xpx (pymc/removed-sd-parameter)::"
-        ),
-        "{}",
-        lines[1]
-    );
-
-    // Line 9: Warning -> `::warning`.
-    assert!(lines[2].starts_with("::warning file="), "{}", lines[2]);
-    assert!(
-        lines[2].contains(",title=xpx (arch/reindex-is-default)::"),
-        "{}",
-        lines[2]
-    );
-
-    // Multi-line span omits `col`/`endColumn`; running from `tmp` with default `.` verifies
-    // `file=` resolves to an absolute path (no `./` prefix) for GitHub Actions workspace matching.
-    let multiline = tmp.join("multi.py");
-    fs::write(
-        &multiline,
-        "import pandas as pd\ndef f(df):\n    return df[\"a\"].apply(\n        pd.Series\n    )\n",
-    )
-    .expect("write multi.py");
-    let (ml_code, ml_stdout) = run_gh(Some(&tmp), &["--select", "pandas/apply-pd-series"], None);
-    assert_eq!(ml_code, Some(1));
-    let expected_ml_abs = std::path::absolute(&multiline).expect("abs multiline path");
-    assert!(
-        ml_stdout.starts_with(&format!(
-            "::warning file={},line=3,endLine=5,title=xpx (pandas/apply-pd-series)::",
-            expected_ml_abs.display()
-        )),
-        "{ml_stdout}"
-    );
-    assert!(
-        !ml_stdout.contains("file=./")
-            && !ml_stdout.contains(",col=")
-            && !ml_stdout.contains(",endColumn="),
-        "{ml_stdout}"
-    );
-
-    // Syntax error and IO error emit distinct `::error` annotations and keep stderr silent.
-    let broken = tmp.join("broken.py");
-    fs::write(&broken, "def broken(:\n    pass\n").expect("write broken.py");
-    let (syn_code, syn_stdout) = run_gh(None, &[], Some(&broken));
-    assert_eq!(syn_code, Some(1));
-    assert!(
-        syn_stdout.contains(",title=xpx (syntax-error)::"),
-        "{syn_stdout}"
-    );
-
-    let (io_code, io_stdout) = run_gh(None, &[], Some(&tmp.join("missing.py")));
-    assert_eq!(io_code, Some(2));
-    assert!(io_stdout.contains(",title=xpx (io-error)::"), "{io_stdout}");
-
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -1773,29 +1443,28 @@ select = ["python/import-alias", "arch/reindex-is-default"]
     assert_eq!(arr[0]["severity"], "error");
     assert_eq!(arr[0]["path"], virtual_test_str);
 
-    // `--stdin-filename` without `-` also reads stdin and respects `--format github` + `--min-severity`.
+    // `--stdin-filename` without `-` also reads stdin and respects `--min-severity`.
     let virtual_src = tmp.join("src/virtual_app.py");
     let virtual_src_str = virtual_src.to_str().expect("utf8 path");
-    let gh_out = run_stdin(
+    let concise_out = run_stdin(
         &[
             "check",
             "--stdin-filename",
             virtual_src_str,
             "--format",
-            "github",
+            "concise",
             "--min-severity",
             "error",
         ],
         sample,
     );
-    assert_eq!(gh_out.status.code(), Some(1));
-    assert_eq!(String::from_utf8_lossy(&gh_out.stderr), "");
-    let gh_stdout = String::from_utf8_lossy(&gh_out.stdout);
-    assert_eq!(gh_stdout.lines().count(), 1, "{gh_stdout}");
-    assert!(gh_stdout.contains(virtual_src_str), "{gh_stdout}");
+    assert_eq!(concise_out.status.code(), Some(1));
+    let concise_stdout = String::from_utf8_lossy(&concise_out.stdout);
+    assert_eq!(concise_stdout.lines().count(), 1, "{concise_stdout}");
+    assert!(concise_stdout.contains(virtual_src_str), "{concise_stdout}");
     assert!(
-        gh_stdout.contains("title=xpx (arch/reindex-is-default)::"),
-        "{gh_stdout}"
+        concise_stdout.contains("[arch/reindex-is-default]"),
+        "{concise_stdout}"
     );
 
     // Bare `-` without `--stdin-filename` reports path `-`.
@@ -1825,24 +1494,6 @@ select = ["python/import-alias", "arch/reindex-is-default"]
     let bad_items: serde_json::Value =
         serde_json::from_slice(&bad_utf8.stdout).expect("valid io-error json");
     assert_eq!(bad_items[0]["kind"], "io-error");
-
-    // `.ipynb` virtual filenames (any case) are checked as notebooks.
-    let nb_json = br#"{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}"#;
-    for nb_name in ["demo.ipynb", "REPORT.IPYNB"] {
-        let nb_out = run_stdin(
-            &[
-                "check",
-                "--no-config",
-                "--stdin-filename",
-                nb_name,
-                "--format",
-                "json",
-            ],
-            nb_json,
-        );
-        assert_eq!(nb_out.status.code(), Some(0), "{nb_name}");
-        assert_eq!(nb_out.stdout, b"[]\n", "{nb_name}");
-    }
 
     // `--fix` with `--stdin-filename` writes fixed source to stdout without touching disk.
     let fix_res = run_stdin(

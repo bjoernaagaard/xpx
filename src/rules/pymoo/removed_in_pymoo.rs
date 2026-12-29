@@ -26,7 +26,6 @@ const FACTORY_REMOVED: &str =
 /// An imported name that is no longer in the module it is imported from.
 struct Finding<'a> {
     alias: &'a Alias,
-    variant: crate::upgrade::Variant,
     message: String,
     /// The module that holds the name now.
     target: Option<&'static str>,
@@ -41,10 +40,10 @@ pub fn check_import(checker: &mut Checker<'_>, stmt: &Stmt) {
     match stmt {
         Stmt::Import(import) => {
             for alias in &import.names {
-                if let Some((since, message)) = module_message(alias.name.as_str())
+                if let Some(message) = module_message(alias.name.as_str())
                     && !in_compat_code(checker)
                 {
-                    checker.report(RULE.since(since), alias.name.range(), message);
+                    checker.report(&RULE, alias.name.range(), message);
                 }
             }
         }
@@ -53,21 +52,17 @@ pub fn check_import(checker: &mut Checker<'_>, stmt: &Stmt) {
     }
 }
 
-fn module_message(module: &str) -> Option<(&'static str, String)> {
+fn module_message(module: &str) -> Option<String> {
     if module == FACTORY {
-        return Some((
-            "0.6.1",
-            format!("{FACTORY_REMOVED} Build each object from its class."),
+        return Some(format!(
+            "{FACTORY_REMOVED} Build each object from its class."
         ));
     }
     let (release, _) = removed_module(module)?;
-    Some((
-        release.version,
-        format!(
-            "{} {}",
-            module_removed(module, release.version),
-            release.hint
-        ),
+    Some(format!(
+        "{} {}",
+        module_removed(module, release.version),
+        release.hint
     ))
 }
 
@@ -85,29 +80,6 @@ fn check_import_from(checker: &mut Checker<'_>, import: &StmtImportFrom) {
         }
         let removed = module_removed(module.as_str(), release.version);
         let new_home = moved.filter(|entry| import.names.iter().all(|a| entry.has(&a.name)));
-        let mut variant = RULE.since(release.version);
-        let old_home = match module.as_str() {
-            "pymoo.algorithms.so_nelder_mead" => Some("pymoo.algorithms.soo.nonconvex.nelder_mead"),
-            "pymoo.algorithms.so_pattern_search" => {
-                Some("pymoo.algorithms.soo.nonconvex.pattern_search")
-            }
-            _ => None,
-        };
-        if let Some(old) = old_home
-            && new_home.is_some()
-        {
-            if checker.config().targets.before("pymoo", "0.6") {
-                checker.report_full(
-                    RULE.bounded(Some("0.5"), Some("0.6")),
-                    RULE.severity,
-                    module.range(),
-                    format!("{removed} Import from {old}."),
-                    replace_import_module(import, old),
-                );
-                return;
-            }
-            variant = RULE.since("0.6");
-        }
         let message = match new_home {
             Some(Move {
                 new,
@@ -118,22 +90,18 @@ fn check_import_from(checker: &mut Checker<'_>, import: &StmtImportFrom) {
             None => format!("{removed} {}", release.hint),
         };
         let fix = new_home.and_then(|entry| replace_import_module(import, entry.new));
-        checker.report_full(variant, RULE.severity, module.range(), message, fix);
+        checker.report_full(&RULE, RULE.severity, module.range(), message, fix);
         return;
     }
-    let mut findings: Vec<Finding<'_>> = if module.as_str() == FACTORY {
+    let findings: Vec<Finding<'_>> = if module.as_str() == FACTORY {
         import.names.iter().map(factory_finding).collect()
     } else {
         import
             .names
             .iter()
-            .filter_map(|alias| name_finding(checker, module.as_str(), alias))
+            .filter_map(|alias| name_finding(module.as_str(), alias))
             .collect()
     };
-    // Build the shared edit only from names that move at this target.
-    if let Some(target) = checker.config().targets.get("pymoo") {
-        findings.retain(|finding| finding.variant.active_at(target));
-    }
     if !findings.is_empty() && !in_compat_code(checker) {
         report_names(checker, import, findings);
     }
@@ -142,80 +110,36 @@ fn check_import_from(checker: &mut Checker<'_>, import: &StmtImportFrom) {
 fn factory_finding(alias: &Alias) -> Finding<'_> {
     let name = alias.name.as_str();
     let target = factory_home(name);
-    let mut variant = RULE.since("0.6.1");
     let message = if target.is_some() {
         format!(
             "{FACTORY_REMOVED} Import get_problem from pymoo.problems, get_termination from \
              pymoo.termination and get_reference_directions from pymoo.util.ref_dirs."
         )
     } else if let Some(replacement) = factory_replacement(name) {
-        variant = RULE.since("0.6");
         replacement.to_owned()
     } else {
         format!("{FACTORY_REMOVED} Build each object from its class.")
     };
     Finding {
         alias,
-        variant,
         message,
         target,
     }
 }
 
-fn name_finding<'a>(checker: &Checker<'_>, module: &str, alias: &'a Alias) -> Option<Finding<'a>> {
+fn name_finding<'a>(module: &str, alias: &'a Alias) -> Option<Finding<'a>> {
     let removed = removed_name(module, alias.name.as_str())?;
     let gone = format!(
         "{} is not in {module} since pymoo {}, and the import raises ImportError.",
         alias.name, removed.since
     );
-    let mut variant = RULE.since(removed.since);
-    let targets = &checker.config().targets;
     let (message, target) = match removed.change {
-        Change::Moved(target) => {
-            let mut destination = Some(target);
-            if module == "pymoo.algorithms.soo.nonconvex.de" && alias.name.as_str() == "DES" {
-                if targets.before("pymoo", "0.6.2") {
-                    variant = RULE.bounded(Some("0.6"), Some("0.6.2"));
-                    destination = None;
-                } else {
-                    variant = RULE.since("0.6.2");
-                }
-            }
-            let message = if destination.is_some() {
-                format!("{gone} Import it from {target}.")
-            } else {
-                format!("{gone} Importing it from {target} requires pymoo 0.6.2 or later.")
-            };
-            (message, destination)
-        }
-        Change::Gone(_)
-            if module == "pymoo.core.problem"
-                && matches!(
-                    alias.name.as_str(),
-                    "dask_parallelized_eval" | "starmap_parallelized_eval"
-                )
-                && targets.get("pymoo").is_some() =>
-        {
-            let (selected, home) = super::runner_variant(checker, &RULE);
-            variant = selected;
-            let (class, arg) = if alias.name.as_str() == "dask_parallelized_eval" {
-                ("DaskParallelization", "client")
-            } else {
-                ("StarmapParallelization", "pool.starmap")
-            };
-            (
-                format!(
-                    "{gone} Give the problem elementwise_runner={class}({arg}), with {class} from {home}."
-                ),
-                None,
-            )
-        }
+        Change::Moved(target) => (format!("{gone} Import it from {target}."), Some(target)),
         Change::Gone(Some(hint)) => (format!("{gone} {hint}"), None),
         Change::Gone(None) => (gone, None),
     };
     Some(Finding {
         alias,
-        variant,
         message,
         target,
     })
@@ -252,20 +176,14 @@ fn report_names(checker: &mut Checker<'_>, import: &StmtImportFrom, findings: Ve
             is_one_plain_line(checker, import).then(|| findings[0].message.clone())
         };
         if let Some(message) = whole_statement {
-            checker.report_full(
-                findings[0].variant,
-                RULE.severity,
-                import.range(),
-                message,
-                fix,
-            );
+            checker.report_full(&RULE, RULE.severity, import.range(), message, fix);
             return;
         }
     }
     for finding in findings {
         let fix = finding.target.and_then(|_| fix.take());
         checker.report_full(
-            finding.variant,
+            &RULE,
             RULE.severity,
             finding.alias.name.range(),
             finding.message,
@@ -314,7 +232,7 @@ fn check_termination_name(checker: &mut Checker<'_>, call: &ExprCall) {
          ftol, period, n_max_gen and n_max_evals.",
         checker.slice(name)
     );
-    checker.report(RULE.since("0.6"), name.range(), message);
+    checker.report(&RULE, name.range(), message);
 }
 
 fn is_removed_termination(name: &Expr) -> bool {
@@ -357,7 +275,7 @@ fn check_indicator_calc<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "do".to_owned(),
         method.attr.range(),
     ));
-    checker.report_with_fix(RULE.since("0.5"), call.range(), message, fix);
+    checker.report_with_fix(&RULE, call.range(), message, fix);
 }
 
 fn builds_indicator(checker: &Checker<'_>, expr: &Expr) -> bool {

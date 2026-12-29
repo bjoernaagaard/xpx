@@ -39,7 +39,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, path: &[&str]) {
         }
         ["stats", "anderson"] if args.find_keyword("method").is_none() => {
             checker.report(
-                RULE.since("1.17"),
+                &RULE,
                 call.range(),
                 "stats.anderson without method= warns FutureWarning. Pass \
                 method='interpolate' or method='monte_carlo', and read the p-value from the \
@@ -52,7 +52,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, path: &[&str]) {
                 && !has_positional(args, 2) =>
         {
             checker.report(
-                RULE.since("1.17"),
+                &RULE,
                 call.range(),
                 "anderson_ksamp without variant= warns UserWarning. Write variant='midrank', \
                 today's default, or variant='right' or 'continuous', and read the result by \
@@ -96,14 +96,8 @@ fn check_reader(checker: &mut Checker<'_>, args: &Arguments, reader: &str) {
         1.20 will return a sparse array. Write spmatrix=True to keep the sparse matrix, or \
         spmatrix=False for a sparse array."
     };
-    // Both `hb_read` and `mmread` accept `spmatrix=` since SciPy 1.15.0.
-    let fix = Fix::safe_edit(Edit::insertion(", spmatrix=True".into(), range.end()));
-    checker.report_with_fix(
-        RULE.since("1.18").replacement(&[1, 15]),
-        range,
-        message,
-        fix,
-    );
+    let fix = Fix::unsafe_edit(Edit::insertion(", spmatrix=True".into(), range.end()));
+    checker.report_with_fix(&RULE, range, message, fix);
 }
 
 fn check_zoom(checker: &mut Checker<'_>, args: &Arguments) {

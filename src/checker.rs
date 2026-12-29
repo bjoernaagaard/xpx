@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::Path;
-use std::sync::Arc;
 
 use ruff_diagnostics::{Edit, Fix, IsolationLevel};
 use ruff_python_ast::helpers::any_over_body;
@@ -19,7 +18,7 @@ use ruff_source_file::LineIndex;
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::config::{CollectedReferences, Config};
+use crate::config::Config;
 use crate::diagnostic::{Diagnostic, IMPORT_ALIAS_ISOLATION_GROUP};
 use crate::edits::{AliasRenames, TokenRenameIndex};
 use crate::registry::{Pack, PackSet, RuleMeta, RuleSet, Severity};
@@ -28,8 +27,6 @@ use crate::semantic_driver::{build_semantic_model, collect_imported_modules};
 use crate::suppression::{
     MetaEmitContext, SuppressionContext, apply_suppressions, check_suppressions_only,
 };
-use crate::upgrade::Variant;
-use crate::versions::LibraryVersions;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ModuleInput<'a> {
@@ -58,11 +55,9 @@ pub struct Checker<'a> {
     active_packs: PackSet,
     rule_set: &'a RuleSet,
     config: &'a Config,
-    source_references: Option<&'a CollectedReferences>,
     first_declaration_cache: FxHashMap<(ScopeId, &'a str), Option<TextRange>>,
     active_type_params: Vec<(ScopeId, &'a str)>,
     function_signature_tp_start: Option<usize>,
-    library_versions: Arc<LibraryVersions>,
     loop_depth: u32,
     diagnostics: Vec<Diagnostic>,
 }
@@ -117,18 +112,13 @@ impl<'a> Checker<'a> {
             if !source.contains("xpx:") {
                 return Vec::new();
             }
-            let diagnostics = check_suppressions_only(source, tokens, path, rule_set, config);
-            if !diagnostics.is_empty() {
-                crate::baseline::capture_scopes(module, tokens, None);
-            }
-            return diagnostics;
+            return check_suppressions_only(source, tokens, path, rule_set, config);
         }
 
         let mut build = build_semantic_model(module, path);
         if module_has_future_annotations(&module.body) {
             build.semantic.flags |= SemanticModelFlags::FUTURE_ANNOTATIONS;
         }
-        let library_versions = config.library_versions_for_path(path);
         let mut checker = Checker {
             source,
             tokens,
@@ -150,11 +140,9 @@ impl<'a> Checker<'a> {
             active_packs,
             rule_set,
             config,
-            source_references: None,
             first_declaration_cache: FxHashMap::default(),
             active_type_params: Vec::new(),
             function_signature_tp_start: None,
-            library_versions,
             loop_depth: 0,
             diagnostics: Vec::new(),
         };
@@ -162,9 +150,6 @@ impl<'a> Checker<'a> {
         rules::check_module(&mut checker, module);
         checker.visit_body(&module.body);
         checker.finish_diagnostics(path);
-        if !checker.diagnostics.is_empty() {
-            crate::baseline::capture_scopes(module, tokens, Some(&checker.semantic));
-        }
         checker.diagnostics
     }
 
@@ -172,7 +157,6 @@ impl<'a> Checker<'a> {
         self.isolate_import_fixes();
         if self.source.contains("xpx:") {
             let mut diagnostics = std::mem::take(&mut self.diagnostics);
-            let source_derived_name_active = self.source_references.is_some();
             let ctx = SuppressionContext {
                 meta: MetaEmitContext {
                     source: self.source,
@@ -180,7 +164,6 @@ impl<'a> Checker<'a> {
                     locator: self.locator(),
                     rule_set: self.rule_set,
                     config: self.config,
-                    source_derived_name_active,
                 },
                 tokens: self.tokens,
                 indexer: self.indexer(),
@@ -213,17 +196,6 @@ impl<'a> Checker<'a> {
     #[must_use]
     pub const fn config(&self) -> &'a Config {
         self.config
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn source_references(&self) -> Option<&'a CollectedReferences> {
-        self.source_references
-    }
-
-    #[inline]
-    pub fn set_source_references(&mut self, refs: &'a CollectedReferences) {
-        self.source_references = Some(refs);
     }
 
     #[inline]
@@ -292,20 +264,6 @@ impl<'a> Checker<'a> {
                 _ => false,
             })
             .unwrap_or_else(ScopeId::global)
-    }
-
-    /// Returns `Some(true)` if the project's declared minimum version floor for `dist_or_pack`
-    /// provably satisfies `>= min_version`, `Some(false)` if a declared floor is below
-    /// `min_version`, or `None` when unknown (so unknown floors stay conservatively `Unsafe`).
-    #[inline]
-    #[must_use]
-    pub fn library_floor_satisfies(
-        &self,
-        dist_or_pack: &str,
-        min_version: &pep440_rs::Version,
-    ) -> Option<bool> {
-        self.library_versions
-            .floor_satisfies(dist_or_pack, min_version)
     }
 
     #[must_use]
@@ -719,23 +677,21 @@ impl<'a> Checker<'a> {
 
     pub fn report(
         &mut self,
-        rule: impl Into<Variant>,
+        rule: &'static RuleMeta,
         range: TextRange,
         message: impl Into<String>,
     ) {
-        let variant = rule.into();
-        self.report_full(variant, variant.rule.severity, range, message, None);
+        self.report_full(rule, rule.severity, range, message, None);
     }
 
     pub fn report_with_fix(
         &mut self,
-        rule: impl Into<Variant>,
+        rule: &'static RuleMeta,
         range: TextRange,
         message: impl Into<String>,
         fix: Fix,
     ) {
-        let variant = rule.into();
-        self.report_full(variant, variant.rule.severity, range, message, Some(fix));
+        self.report_full(rule, rule.severity, range, message, Some(fix));
     }
 
     /// Cite a proven receiver's initializer when a single binding establishes
@@ -753,36 +709,33 @@ impl<'a> Checker<'a> {
 
     pub fn report_fact(
         &mut self,
-        rule: impl Into<Variant>,
+        rule: &'static RuleMeta,
         range: TextRange,
         message: impl Into<String>,
         fix: Option<Fix>,
         evidence: crate::diagnostic::Evidence,
     ) {
-        let variant = rule.into();
-        let mut diagnostic = self.diagnostic(variant.rule, range, message);
+        let mut diagnostic = self.diagnostic(rule, range, message);
         diagnostic.fix = fix;
         diagnostic.evidence.push(evidence);
-        self.emit_variant(diagnostic, variant);
+        self.emit(diagnostic);
     }
 
     pub fn report_full(
         &mut self,
-        rule: impl Into<Variant>,
+        rule: &'static RuleMeta,
         severity: Severity,
         range: TextRange,
         message: impl Into<String>,
         fix: Option<Fix>,
     ) {
-        let variant = rule.into();
-        let rule = variant.rule;
         if !self.is_rule_enabled(rule) {
             return;
         }
         let mut diagnostic = self.diagnostic(rule, range, message);
         diagnostic.severity = severity;
         diagnostic.fix = fix;
-        self.emit_variant(diagnostic, variant);
+        self.emit(diagnostic);
     }
 
     pub fn diagnostic(
@@ -795,24 +748,12 @@ impl<'a> Checker<'a> {
         Diagnostic::new(rule, self.path, range, location, message)
     }
 
-    /// Apply the same selection and severity policy to pure and evidence-backed reports.
-    pub fn emit(&mut self, diagnostic: Diagnostic) {
-        let variant = diagnostic.rule.into();
-        self.emit_variant(diagnostic, variant);
-    }
-
-    pub fn emit_variant(&mut self, mut diagnostic: Diagnostic, variant: Variant) {
+    /// Apply selection and severity overrides before recording a diagnostic.
+    pub fn emit(&mut self, mut diagnostic: Diagnostic) {
         if !self.is_rule_enabled(diagnostic.rule) {
             return;
         }
-        // Upgrade categories reflect the intrinsic variant, even when the project
-        // changes its reporting severity for filtering and exit policy.
-        variant.evaluate(
-            &mut diagnostic,
-            &self.library_versions,
-            &self.config.targets,
-        );
-        if !self.config.rules().is_empty() && !crate::baseline::recording_snapshot() {
+        if !self.config.rules().is_empty() {
             diagnostic.severity = self
                 .config
                 .effective_severity(diagnostic.rule, diagnostic.severity);
@@ -1052,9 +993,6 @@ impl<'a> Visitor<'a> for Checker<'a> {
     }
 
     fn visit_pattern(&mut self, pattern: &'a Pattern) {
-        if self.source_references.is_some() {
-            rules::python::source_derived_name::check_pattern(self, pattern);
-        }
         visitor::walk_pattern(self, pattern);
     }
 

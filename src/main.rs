@@ -4,8 +4,6 @@
 )]
 
 mod cli;
-mod rule_docs;
-mod server;
 
 use std::process::ExitCode;
 

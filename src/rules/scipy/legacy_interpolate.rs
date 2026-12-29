@@ -49,14 +49,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, member: &str) {
         None
     };
     checker.report_full(
-        RULE.bounded(
-            match member {
-                "Rbf" => Some("1.7"),
-                "UnivariateSpline" | "splrep" | "splprep" => Some("1.15"),
-                _ => None,
-            },
-            None,
-        ),
+        &RULE,
         RULE.severity,
         call.range(),
         format!("SciPy marks interpolate.{member} as legacy. {advice}"),

@@ -64,7 +64,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                     .is_some_and(|kw| plain_string(&kw.value, "wminkowski"))
             {
                 checker.report(
-                    RULE.since("1.6"),
+                    &RULE,
                     call.range(),
                     format!(
                         "{func} no longer knows the metric 'wminkowski' and raises ValueError. \
@@ -88,7 +88,7 @@ fn iterative_solver(checker: &mut Checker<'_>, call: &ExprCall, solver: &str) {
     let args = &call.arguments;
     if args.args.len() >= 4 && !args.args.iter().any(Expr::is_starred_expr) {
         checker.report(
-            RULE.since("1.12"),
+            &RULE,
             call.range(),
             format!(
                 "{solver} takes only A, b and x0 by position, and a fourth positional \
@@ -103,7 +103,7 @@ fn iterative_solver(checker: &mut Checker<'_>, call: &ExprCall, solver: &str) {
             None
         };
         checker.report_full(
-            RULE.since("1.12"),
+            &RULE,
             RULE.severity,
             kw.range(),
             format!(
@@ -118,7 +118,7 @@ fn iterative_solver(checker: &mut Checker<'_>, call: &ExprCall, solver: &str) {
         && plain_string(&kw.value, "legacy")
     {
         checker.report(
-            RULE.since("1.12"),
+            &RULE,
             kw.range(),
             format!(
                 "{solver} rejects atol='legacy' and raises ValueError. Write a number for \
@@ -131,7 +131,7 @@ fn iterative_solver(checker: &mut Checker<'_>, call: &ExprCall, solver: &str) {
     {
         let fix = rename_or_drop(checker, args, kw, "restart");
         checker.report_full(
-            RULE.since("0.11"),
+            &RULE,
             RULE.severity,
             kw.range(),
             "gmres no longer takes restrt= and raises TypeError. Write restart=.",
@@ -149,7 +149,7 @@ fn check_keyword(
 ) {
     let Some(key) = kw.arg.as_deref() else { return };
     // Use the first documented deprecation, even when removal came later.
-    let (since, message, fix) = match (module, func, key) {
+    let (_, message, fix) = match (module, func, key) {
         ("linalg", "solve", "sym_pos") if matches!(&kw.value, Expr::BooleanLiteral(b) if b.value) =>
         {
             let fix = if checker.can_insert_quoted_string()
@@ -261,7 +261,7 @@ fn check_keyword(
         }
         _ => return,
     };
-    checker.report_full(RULE.since(since), RULE.severity, kw.range(), message, fix);
+    checker.report_full(&RULE, RULE.severity, kw.range(), message, fix);
 }
 
 fn tree_query<'a>(
@@ -286,8 +286,6 @@ fn tree_query<'a>(
         return;
     }
     let supports_workers = matches!(method, "query" | "query_ball_point");
-    // Only these two cKDTree methods used to support n_jobs.
-    let variant = RULE.bounded((is_ckdtree && supports_workers).then_some("1.6"), None);
     if supports_workers
         && positional_slot_free(args, "workers", 5)
         && let Some(edit) = rename(kw, "workers")
@@ -298,7 +296,7 @@ fn tree_query<'a>(
             Fix::unsafe_edit(edit)
         };
         checker.report_with_fix(
-            variant,
+            &RULE,
             kw.range(),
             format!(
                 "{method} no longer takes n_jobs= and raises TypeError. SciPy renamed it \
@@ -308,7 +306,7 @@ fn tree_query<'a>(
         );
     } else {
         checker.report(
-            variant,
+            &RULE,
             kw.range(),
             format!(
                 "{method} no longer takes n_jobs= and raises TypeError. Delete it, or pass \

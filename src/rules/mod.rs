@@ -5,7 +5,6 @@ pub mod cvxpy;
 pub mod dspy;
 pub mod effector;
 pub mod feature_engine;
-pub mod feature_engineering;
 pub mod fippy;
 pub mod glum;
 pub mod hamilton;
@@ -37,7 +36,6 @@ pub mod skore;
 pub mod skrub;
 pub mod statsforecast;
 pub mod statsmodels;
-pub mod time_series;
 pub mod tslearn;
 pub mod utilsforecast;
 pub mod venn_abers;
@@ -73,9 +71,6 @@ macro_rules! define_hook_dispatch {
             }
             if checker.is_pack_active(Pack::Effector) {
                 effector::$hook(checker, node);
-            }
-            if checker.is_pack_active(Pack::FeatureEngineering) {
-                feature_engineering::$hook(checker, node);
             }
             if checker.is_pack_active(Pack::FeatureEngine) {
                 feature_engine::$hook(checker, node);
@@ -166,9 +161,6 @@ macro_rules! define_hook_dispatch {
             }
             if checker.is_pack_active(Pack::Skrub) {
                 skrub::$hook(checker, node);
-            }
-            if checker.is_pack_active(Pack::TimeSeries) {
-                time_series::$hook(checker, node);
             }
             if checker.is_pack_active(Pack::Tslearn) {
                 tslearn::$hook(checker, node);
