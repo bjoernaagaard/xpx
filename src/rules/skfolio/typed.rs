@@ -29,6 +29,7 @@ pub(crate) struct SkfolioState {
         rustc_hash::FxHashMap<ruff_python_semantic::BindingId, Vec<ruff_text_size::TextSize>>,
     >,
     pub(super) routing: rustc_hash::FxHashMap<ruff_python_semantic::ScopeId, (TextRange, bool)>,
+    pub(super) routing_anywhere: Option<bool>,
     pub(super) failures: rustc_hash::FxHashMap<Option<TextRange>, failed::FailureChecks>,
 }
 

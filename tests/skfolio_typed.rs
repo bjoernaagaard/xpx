@@ -667,6 +667,45 @@ P(covariance_estimator=C()).fit(x,implied_vol=v)
         ],
     );
     assert_eq!(&source[diags[0].evidence[1].range], "C");
+    let valid_cases = [
+        "from sklearn import set_config
+from skfolio.optimization import MeanRisk
+from skfolio.prior import EmpiricalPrior
+from skfolio.moments import ImpliedCovariance
+set_config(enable_metadata_routing=True)
+def fit(X, v):
+    model = MeanRisk(prior_estimator=EmpiricalPrior(
+        covariance_estimator=ImpliedCovariance().set_fit_request(implied_vol=True)))
+    return model.fit(X, implied_vol=v)
+",
+        "from sklearn import set_config
+from skfolio.optimization import MeanRisk
+from skfolio.prior import EmpiricalPrior
+from skfolio.moments import ImpliedCovariance
+if __name__ == '__main__':
+    set_config(enable_metadata_routing=True)
+    model = MeanRisk(prior_estimator=EmpiricalPrior(
+        covariance_estimator=ImpliedCovariance().set_fit_request(implied_vol=True)))
+    model.fit(X, implied_vol=v)
+",
+        "from sklearn import config_context
+from skfolio.optimization import MeanRisk
+from skfolio.prior import EmpiricalPrior
+from skfolio.moments import ImpliedCovariance
+def fit(X, v):
+    model = MeanRisk(prior_estimator=EmpiricalPrior(
+        covariance_estimator=ImpliedCovariance().set_fit_request(implied_vol=True)))
+    return model.fit(X, implied_vol=v)
+with config_context(enable_metadata_routing=True):
+    fit(X, v)
+",
+    ];
+    for valid in valid_cases {
+        assert!(
+            reports("skfolio-metadata-routing-setup", valid, CURRENT).is_empty(),
+            "{valid}"
+        );
+    }
 }
 
 #[test]
