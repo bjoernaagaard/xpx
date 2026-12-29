@@ -1,4 +1,4 @@
-//! Read-only Jupyter notebook (`.ipynb`) analysis built on `ruff_notebook`.
+//! Jupyter notebook (`.ipynb`) analysis built on `ruff_notebook`.
 //!
 //! All Python code cells are checked as one module, so imports in an early cell activate packs and
 //! resolve aliases in later cells. Diagnostics keep offsets into that concatenated source, and
@@ -8,28 +8,24 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use ruff_notebook::{Cell, CellOffsets, Notebook, NotebookError, NotebookIndex, RawNotebook};
-use ruff_python_ast::PySourceType;
-use ruff_python_parser::{ParseOptions, parse_cells_unchecked};
+use ruff_python_parser::{Mode, ParseOptions, parse_cells_unchecked};
 use ruff_source_file::{LineColumn, LineIndex, OneIndexed};
-use ruff_text_size::{TextRange, TextSize};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::FxHashMap;
 
-use crate::checker::Checker;
 use crate::config::Config;
-use crate::diagnostic::Diagnostic;
+use crate::diagnostic::{Diagnostic, apply_fixes_with_edits};
+use crate::edits::source_map;
 use crate::registry::RuleSet;
 use crate::suppression::UNUSED_SUPPRESSION_RULE;
 use crate::{
-    CheckOptions, FileCheckResult, FixOutput, SyntaxDiagnostic, filter_min_severity, io_failure,
-    oversized_source,
+    CheckOptions, FileCheckResult, FileDiff, FixOutput, FixWarning, MAX_FIX_ITERATIONS,
+    SyntaxDiagnostic, check_parsed_with_resolved_rules, filter_min_severity, io_failure,
+    is_fix_eligible, oversized_source, record_applied_fixes,
 };
 
 /// Notebook coordinate maps for every checked notebook with something to report.
 pub type NotebookMaps = FxHashMap<PathBuf, NotebookMap>;
-
-const FIX_UNSUPPORTED: &str = "autofix is not supported for Jupyter notebooks (.ipynb), which are \
-    analyzed read-only; run without `--fix`/`--diff`, or skip notebooks in directory scans with \
-    `extend-exclude = [\"*.ipynb\"]`";
 
 /// Rules that assume the file can be imported. `python/import-side-effect` already exempts scripts
 /// exported from notebooks, which it recognizes by their `# %%` and `# In[1]:` markers.
@@ -60,11 +56,11 @@ pub struct NotebookMap {
 }
 
 impl NotebookMap {
-    fn new(notebook: &Notebook, cell_ids: Vec<Option<String>>) -> Self {
+    fn new(notebook: &Notebook) -> Self {
         Self {
             index: notebook.index().clone(),
             cell_offsets: notebook.cell_offsets().clone(),
-            cell_ids,
+            cell_ids: Vec::new(),
         }
     }
 
@@ -166,33 +162,49 @@ fn use_cell_line_in_message(diagnostic: &mut Diagnostic, map: &NotebookMap) {
     }
 }
 
-/// Check notebook JSON without fixes. Notebooks for other languages and notebooks without Python
-/// cells produce an empty result.
-///
-/// The returned `source` is the concatenated Python source that diagnostic ranges refer to.
-pub(crate) fn check_notebook_source(
-    source: &str,
-    path: &Path,
-    rule_set: &RuleSet,
-    config: &Config,
-) -> FileCheckResult {
-    if let Some(failure) = oversized_source(source, path) {
-        return failure;
+/// Keep fixes atomic. An alias rename or import insertion may affect another cell even
+/// when no individual edit spans the synthetic separator.
+fn restrict_to_cell(result: &mut FileCheckResult, map: &NotebookMap, fixing: Option<bool>) {
+    for diagnostic in &mut result.diagnostics {
+        let cell = map.cell_range(diagnostic.range.start());
+        if let Some(fix) = &diagnostic.fix
+            && !cell.is_some_and(|range| {
+                range.contains_range(diagnostic.range)
+                    && fix
+                        .edits()
+                        .iter()
+                        .all(|edit| range.contains_range(edit.range()))
+            })
+        {
+            if fixing.is_some_and(|unsafe_fixes| is_fix_eligible(diagnostic, unsafe_fixes)) {
+                result.fix_warnings.push(FixWarning {
+                    path: diagnostic.path.clone(),
+                    rule: Some(diagnostic.rule.id),
+                    line: Some(diagnostic.location.line.get()),
+                    message: "skipped autofix outside a single code cell".to_string(),
+                });
+            }
+            diagnostic.fix = None;
+        }
+        diagnostic.range = map.clamp_to_cell(diagnostic.range);
+        use_cell_line_in_message(diagnostic, map);
     }
-    let (notebook, cell_ids) = match parse_notebook(source) {
-        Ok(parsed) => parsed,
-        Err(err) => return io_failure(path, err.to_string()),
-    };
-    if !notebook.is_python_notebook() || notebook.index().iter().next().is_none() {
-        return FileCheckResult::default();
-    }
+}
 
+fn check_cells(
+    notebook: &Notebook,
+    path: &Path,
+    rules: &RuleSet,
+    config: &Config,
+    options: Option<&CheckOptions>,
+) -> FileCheckResult {
     let code = notebook.source_code();
-    let map = NotebookMap::new(&notebook, cell_ids);
+    let map = NotebookMap::new(notebook);
+    // Ruff parses each cell independently and combines the results for cross-cell resolution.
     let parsed = parse_cells_unchecked(
         code,
         notebook.cell_offsets().content_ranges(),
-        &ParseOptions::from(PySourceType::Ipynb),
+        &ParseOptions::from(Mode::Ipython),
     );
     if let Some(err) = parsed.errors().first() {
         let offset = map.clamp_to_cell(err.location).start();
@@ -207,48 +219,169 @@ pub(crate) fn check_notebook_source(
         };
     }
 
-    let rule_set = &rule_set.without_selectors(IMPORTABLE_MODULE_RULES);
-    let mut diagnostics = Checker::check_module_with_config(
-        parsed.syntax(),
-        parsed.tokens(),
-        code,
-        path,
-        rule_set,
-        config,
-    );
-    for diagnostic in &mut diagnostics {
-        diagnostic.fix = None;
-        diagnostic.range = map.clamp_to_cell(diagnostic.range);
-        use_cell_line_in_message(diagnostic, &map);
+    let mut result = check_parsed_with_resolved_rules(&parsed, code, path, rules, config);
+    if let Some(options) = options {
+        result = filter_min_severity(result, options.min_severity);
     }
-
-    FileCheckResult {
-        diagnostics,
-        source: Some(code.to_string()),
-        notebook: Some(map),
-        ..FileCheckResult::default()
-    }
+    let fixing = options.filter(|o| o.fix || o.fix_output == FixOutput::Diff);
+    restrict_to_cell(&mut result, &map, fixing.map(|o| o.unsafe_fixes));
+    result.notebook = Some(map);
+    result
 }
 
-/// Check a notebook under `options`, refusing `--fix` and `--diff` before any analysis.
+/// Report a rejected pass against the original cell, even if earlier passes shifted its rows.
+fn rollback(initial: &mut FileCheckResult, notebook: &Notebook, error: SyntaxDiagnostic) {
+    let cell = notebook.index().cell(error.location.line);
+    let Some(map) = initial.notebook.as_ref() else {
+        return;
+    };
+    // Do not suggest a rejected edit again in the residual diagnostic or JSON.
+    let mut findings = initial
+        .diagnostics
+        .iter_mut()
+        .filter(|d| d.fix.is_some() && map.index.cell(d.location.line) == cell);
+    let first = findings.next();
+    let only = first.filter(|_| findings.next().is_none());
+    let rule = only.as_ref().map(|d| d.rule.id);
+    let line = only
+        .map(|d| {
+            d.fix = None;
+            d.location.line
+        })
+        .or_else(|| {
+            map.index
+                .iter()
+                .find(|start| Some(start.cell_index()) == cell)
+                .map(|start| start.start_row())
+        });
+    initial.fix_warnings.push(FixWarning {
+        path: error.path,
+        rule,
+        line: line.map(OneIndexed::get),
+        message: format!(
+            "skipped notebook autofixes (produced invalid IPython: {})",
+            error.message
+        ),
+    });
+}
+
+fn fix_notebook(
+    notebook: &mut Notebook,
+    source: &str,
+    path: &Path,
+    rules: &RuleSet,
+    options: &CheckOptions,
+    mut initial: FileCheckResult,
+) -> FileCheckResult {
+    // Keep the original diagnostics and Python text for rollback, without copying cell outputs.
+    let original_code = notebook.source_code().to_owned();
+    let mut latest = None;
+    for _ in 0..MAX_FIX_ITERATIONS {
+        let current = latest.as_ref().unwrap_or(&initial);
+        let pass = apply_fixes_with_edits(
+            notebook.source_code(),
+            &current.diagnostics,
+            options.unsafe_fixes,
+            current.import_from_ranges.as_deref(),
+        );
+        if pass.applied == 0 || pass.source == notebook.source_code() {
+            break;
+        }
+        if let Some(failure) = oversized_source(&pass.source, path) {
+            return failure;
+        }
+        notebook.update(&source_map(&pass.edits), pass.source);
+        if notebook.source_code() == original_code {
+            return initial;
+        }
+        let mut next = check_cells(notebook, path, rules, &options.config, Some(options));
+        if let Some(error) = next.syntax_error {
+            rollback(&mut initial, notebook, error);
+            initial.source = Some(original_code);
+            return initial;
+        }
+        next.fixes_applied = current.fixes_applied + pass.applied;
+        next.max_fixed_severity = current.max_fixed_severity;
+        if let Some(previous) = latest {
+            next.fix_counts = previous.fix_counts;
+        }
+        record_applied_fixes(
+            &mut next.fix_counts,
+            &mut next.max_fixed_severity,
+            &pass.records,
+        );
+        latest = Some(next);
+    }
+    let Some(mut result) = latest else {
+        return initial;
+    };
+    let mut bytes = Vec::new();
+    if let Err(err) = notebook.write(&mut bytes) {
+        return io_failure(path, err.to_string());
+    }
+    let fixed = match String::from_utf8(bytes) {
+        Ok(fixed) => fixed,
+        Err(err) => return io_failure(path, err.to_string()),
+    };
+    result.diff = Some(FileDiff {
+        path: path.to_path_buf(),
+        original: source.to_owned(),
+        fixed,
+    });
+    result
+}
+
+/// Check notebook JSON. Diagnostic offsets refer to concatenated Python, while diffs always
+/// contain notebook JSON so stdin and disk previews describe the exact bytes that would be written.
+pub(crate) fn check_notebook_source(
+    source: &str,
+    path: &Path,
+    rule_set: &RuleSet,
+    config: &Config,
+    options: Option<&CheckOptions>,
+) -> FileCheckResult {
+    if let Some(failure) = oversized_source(source, path) {
+        return failure;
+    }
+    let (mut notebook, cell_ids) = match parse_notebook(source) {
+        Ok(parsed) => parsed,
+        Err(err) => return io_failure(path, err.to_string()),
+    };
+    if !notebook.is_python_notebook() || notebook.index().iter().next().is_none() {
+        return FileCheckResult::default();
+    }
+    let rules = rule_set.without_selectors(IMPORTABLE_MODULE_RULES);
+    let mut result = check_cells(&notebook, path, &rules, config, options);
+    if let Some(options) = options
+        && (options.fix || options.fix_output == FixOutput::Diff)
+        && result
+            .diagnostics
+            .iter()
+            .any(|d| is_fix_eligible(d, options.unsafe_fixes))
+    {
+        result = fix_notebook(&mut notebook, source, path, &rules, options, result);
+    }
+    if options.is_some_and(|o| !o.capture_sources || result.diagnostics.is_empty()) {
+        result.source = None;
+    } else if result.syntax_error.is_none() && result.source.is_none() {
+        result.source = Some(notebook.source_code().to_owned());
+    }
+    if result.syntax_error.is_none()
+        && result.diagnostics.is_empty()
+        && result.fix_warnings.is_empty()
+    {
+        result.notebook = None;
+    } else if let Some(map) = &mut result.notebook {
+        map.cell_ids = cell_ids;
+    }
+    result
+}
+
 pub(crate) fn check_notebook_with_options(
     source: &str,
     path: &Path,
     options: &CheckOptions,
 ) -> FileCheckResult {
-    if options.fix || options.fix_output == FixOutput::Diff {
-        return io_failure(path, FIX_UNSUPPORTED.to_string());
-    }
-    let effective_rules = options.config.rule_set_for_path(&options.rule_set, path);
-    let mut result = filter_min_severity(
-        check_notebook_source(source, path, effective_rules.as_ref(), &options.config),
-        options.min_severity,
-    );
-    if !options.capture_sources || result.diagnostics.is_empty() {
-        result.source = None;
-    }
-    if result.syntax_error.is_none() && result.diagnostics.is_empty() {
-        result.notebook = None;
-    }
-    result
+    let rules = options.config.rule_set_for_path(&options.rule_set, path);
+    check_notebook_source(source, path, &rules, &options.config, Some(options))
 }

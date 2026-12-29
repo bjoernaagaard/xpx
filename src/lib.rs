@@ -315,7 +315,7 @@ fn check_source_with_resolved_rules(
     config: &Config,
 ) -> FileCheckResult {
     if notebook::is_notebook_path(path) {
-        return notebook::check_notebook_source(source, path, rule_set, config);
+        return notebook::check_notebook_source(source, path, rule_set, config, None);
     }
     check_python_source(source, path, rule_set, config)
 }
@@ -932,7 +932,15 @@ fn check_cached_source(
     execution: FixExecution,
 ) -> FileCheckResult {
     if notebook::is_notebook_path(path) {
-        return notebook::check_notebook_with_options(&source, path, options);
+        let mut result = notebook::check_notebook_with_options(&source, path, options);
+        if execution == FixExecution::AllowDiskWrite
+            && options.fix_output == FixOutput::InPlace
+            && let Some(diff) = result.diff.take()
+            && let Err(err) = fs::write(path, diff.fixed)
+        {
+            return io_failure(path, format!("failed to write fixed notebook: {err}"));
+        }
+        return result;
     }
 
     let effective_rules = options.config.rule_set_for_path(&options.rule_set, path);

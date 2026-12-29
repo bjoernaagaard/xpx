@@ -619,7 +619,7 @@ fn check_stdin_reader(
 fn emit_stderr_errors(summary: &CheckSummary) {
     let mut buf = String::new();
     for warning in &summary.fix_warnings {
-        let _ = writeln!(buf, "warning: {warning}");
+        let _ = writeln!(buf, "warning: {}", warning.display(&summary.notebooks));
     }
     for err in &summary.io_errors {
         let _ = writeln!(buf, "{}: io error: {}", err.path.display(), err.message);
