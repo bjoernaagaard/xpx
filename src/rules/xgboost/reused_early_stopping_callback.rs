@@ -52,7 +52,13 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 // A concurrent import rename cannot update the newly copied constructor.
                 .isolate(IsolationLevel::Group(IMPORT_ALIAS_ISOLATION_GROUP))
             });
-        checker.report_full(&RULE, RULE.severity, item.range(), MESSAGE, fix);
+        checker.report_fact(
+            &RULE,
+            item.range(),
+            MESSAGE,
+            fix,
+            (ctor.range(), "EarlyStopping constructed before the loop"),
+        );
     }
 }
 

@@ -28,7 +28,16 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, problem: &'a Exp
         } else {
             None
         };
-        checker.report_full(&RULE, RULE.severity, call.range(), RULE.summary, fix);
+        checker.report_fact(
+            &RULE,
+            call.range(),
+            RULE.summary,
+            fix,
+            (
+                checker.receiver_origin(problem),
+                "Receiver originates from cvxpy.Problem",
+            ),
+        );
     }
 }
 

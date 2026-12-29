@@ -34,11 +34,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     };
 
     let fix = Fix::unsafe_edit(Edit::range_replacement(rewritten, content_range));
-    checker.report_with_fix(
+    let message = "In a statsmodels OLS formula, x**2 expands interactions and does not square x. Write I(x**2) for a quadratic term.";
+    checker.report_fact(
         &RULE,
         formula_lit.range(),
-        "In a statsmodels OLS formula, x**2 expands interactions and does not square x. Write I(x**2) for a quadratic term.",
-        fix,
+        message,
+        Some(fix),
+        (call.func.range(), "statsmodels OLS formula API"),
     );
 }
 

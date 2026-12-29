@@ -84,6 +84,84 @@ fn run_xpx(cwd: &Path, args: &[&str], env_remove: &[&str], env_set: &[(&str, &st
     cmd.output().expect("execute xpx")
 }
 
+#[cfg(feature = "typed")]
+#[test]
+fn scipy_solver_evidence_follows_the_import_and_is_stable_across_workers() {
+    let root = fresh_temp_dir("solver");
+    let helper = r"from scipy.optimize import minimize, OptimizeResult
+
+def solve(f):
+    return minimize(f, 1)
+
+def check_convergence(result):
+    if not result.success:
+        raise ValueError()
+
+def checked(f) -> OptimizeResult:
+    result = minimize(f, 1)
+    check_convergence(result)
+    return result
+
+def unknown():
+    return mystery()
+";
+    fs::write(root.join("helper.py"), helper).unwrap();
+    fs::write(
+        root.join("consumer.py"),
+        r"from helper import solve as run, check_convergence, checked, unknown
+def bad(f):
+    result = run(f)
+    alias = result
+    return alias.x
+
+def good(f):
+    result = run(f)
+    check_convergence(result)
+    return result.fun
+
+def others(f):
+    return checked(f).x, unknown().fun
+",
+    )
+    .unwrap();
+    let run = |jobs, format| {
+        let out = run_xpx(
+            &root,
+            &[
+                "check",
+                "--select",
+                "scipy/unchecked-solver-convergence",
+                "--jobs",
+                jobs,
+                "--format",
+                format,
+                ".",
+            ],
+            &[],
+            &[],
+        );
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json = run("1", "json");
+    assert_eq!(json, run("4", "json"));
+    let items: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+    assert_eq!(items.len(), 1, "{json}");
+    assert_eq!(items[0]["line"], 5);
+    let origin = &items[0]["evidence"][0];
+    assert_eq!(origin["kind"], "type");
+    assert_eq!(origin["matched_fqns"][0]["name"], "OptimizeResult");
+    assert!(origin["path"].as_str().unwrap().ends_with("helper.py"));
+    assert_eq!(origin["location"]["line"], 4);
+    let pretty = run("1", "pretty");
+    assert_eq!(pretty, run("4", "pretty"));
+    assert!(
+        pretty.contains("helper.py:4:12: inferred type `scipy.optimize.OptimizeResult`"),
+        "{pretty}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn jobs_1_and_jobs_4_produce_byte_identical_outputs_across_modes_and_references() {
     let fixture = fresh_temp_dir("determinism");

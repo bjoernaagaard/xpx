@@ -185,11 +185,18 @@ fn check_sample(
     result
 }
 
-fn exercised_rules() -> impl Iterator<Item = &'static RuleMeta> {
+// No external specification or sample markers. These contracts have their own CLI fixtures.
+const NATIVE_RULES: &[&str] = &["scipy/unchecked-solver-convergence"];
+
+fn curated_rules() -> impl Iterator<Item = &'static RuleMeta> {
     all_rules()
         .iter()
         .copied()
-        .filter(|rule| cfg!(feature = "typed") || !rule.requires_types())
+        .filter(|rule| !NATIVE_RULES.contains(&rule.id))
+}
+
+fn exercised_rules() -> impl Iterator<Item = &'static RuleMeta> {
+    curated_rules().filter(|rule| cfg!(feature = "typed") || !rule.requires_types())
 }
 
 fn virtual_sample_path(samples_root: &Path, path: &Path) -> PathBuf {
@@ -457,6 +464,61 @@ fn golden_sample_config(samples_root: &Path) -> Config {
 }
 
 #[test]
+fn pure_fact_gated_evidence_points_into_the_sample_in_both_formats() {
+    use xpx::diagnostic::{OutputFormat, format_diagnostics};
+
+    let catalog: SpecCatalog =
+        serde_json::from_str(include_str!("fixtures/curated/rules-fact-gated.json")).unwrap();
+    let ids: Vec<_> = catalog
+        .rules
+        .into_iter()
+        .filter(|spec| {
+            all_rules()
+                .iter()
+                .any(|r| r.id == spec.full_id && !r.requires_types())
+        })
+        .map(|spec| spec.full_id)
+        .collect();
+    assert_eq!(ids.len(), 46);
+    let rules = RuleSet::from_selectors(&ids, &[]).unwrap();
+    let root = Path::new("tests/fixtures/curated/samples");
+    let mut seen = BTreeSet::new();
+    for path in collect_all_sample_files(root) {
+        let source = fs::read_to_string(&path).unwrap();
+        let path = virtual_sample_path(root, &path);
+        let result = xpx::check_source(&source, &path, &rules);
+        if result.diagnostics.is_empty() {
+            continue;
+        }
+        let mut summary = xpx::CheckSummary {
+            diagnostics: result.diagnostics,
+            ..Default::default()
+        };
+        summary.sources.insert(path.clone(), source);
+        let pretty = format_diagnostics(&summary, OutputFormat::Pretty, false);
+        let json: Vec<serde_json::Value> =
+            serde_json::from_str(&format_diagnostics(&summary, OutputFormat::Json, false)).unwrap();
+        assert_eq!(json.len(), summary.diagnostics.len());
+        for (diag, rendered) in summary.diagnostics.iter().zip(json) {
+            let item = &rendered["evidence"][0];
+            assert_eq!(item["kind"], "note", "{diag:?}");
+            let note = item["note"].as_str().unwrap();
+            assert_ne!(note.trim(), "");
+            let start = usize::try_from(item["start"].as_u64().unwrap()).unwrap();
+            let end = usize::try_from(item["end"].as_u64().unwrap()).unwrap();
+            assert_ne!(summary.sources[&path][start..end].trim(), "");
+            let pos = &item["location"];
+            assert!(
+                pretty.contains(&format!("{}:{}: {note}", pos["line"], pos["column"])),
+                "{pretty}"
+            );
+            seen.insert(diag.rule.id);
+        }
+    }
+    assert_eq!(seen, ids.iter().map(String::as_str).collect());
+}
+
+#[test]
 fn golden_samples_match_registered_rules() {
     let root = curated_rules_root();
     let samples_root = root.join("samples");
@@ -478,7 +540,7 @@ fn golden_samples_match_registered_rules() {
 
     let registered_by_id: BTreeMap<&str, &'static RuleMeta> =
         exercised_rules().map(|r| (r.id, r)).collect();
-    let rule_set = RuleSet::default();
+    let rule_set = RuleSet::default().without_selectors(NATIVE_RULES);
     let sample_config = golden_sample_config(&samples_root);
     let mut hits_per_rule: BTreeMap<&str, usize> = exercised_rules().map(|r| (r.id, 0)).collect();
     let mut failures = Vec::new();
@@ -702,7 +764,7 @@ fn registered_rules_match_pure_spec_metadata_and_exercise_fixes() {
         }
     }
 
-    for rule in all_rules() {
+    for rule in curated_rules() {
         let Some(spec_rule) = spec.by_full_id.get(rule.id) else {
             failures.push(format!(
                 "registered rule `{}` not found in rules-pure.json, rules-fact-gated.json, or rules-behavioral.json",

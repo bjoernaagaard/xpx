@@ -25,11 +25,14 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, callee: StatsmodelsCall
     }
 
     let message = "Statsmodels OLS ignores weights. Use WLS with inverse-variance weights for a weighted fit, or remove weights for an unweighted fit.";
-    if let Some(fix) = build_ols_to_wls_fix(checker, call, callee) {
-        checker.report_with_fix(&RULE, call.range(), message, fix);
-    } else {
-        checker.report(&RULE, call.range(), message);
-    }
+    let fix = build_ols_to_wls_fix(checker, call, callee);
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        message,
+        fix,
+        (call.func.range(), "statsmodels ordinary least squares"),
+    );
 }
 
 fn build_ols_to_wls_fix(

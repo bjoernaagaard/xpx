@@ -1471,16 +1471,49 @@ mod tests {
     #[test]
     fn pure_selection_parses_once_without_evidence() {
         let before = PARSES.get();
-        let rules = RuleSet::from_selectors(&["polars/polars-dataframe-orient".into()], &[])
-            .expect("pure rule");
+        let rules = RuleSet::from_selectors(&["scipy/ckdtree".into()], &[]).expect("pure rule");
         let result = check_source(
-            "import polars as pl\npl.DataFrame([[1, 2]], schema=['x', 'y'])\n",
+            "import scipy.spatial\nscipy.spatial.cKDTree(points)\n",
             Path::new("one.py"),
             &rules,
         );
         assert_eq!(PARSES.get() - before, 1);
         assert_eq!(result.diagnostics.len(), 1);
         assert!(result.diagnostics[0].evidence.is_empty());
+    }
+
+    #[test]
+    fn pure_fact_uses_the_matched_argument_without_another_parse() {
+        let source = "import polars as pl\npl.DataFrame([[1, 2]], schema=['x', 'y'])\n";
+        let rules = RuleSet::from_selectors(&["polars/polars-dataframe-orient".into()], &[])
+            .expect("pure rule");
+        let before = PARSES.get();
+        let result = check_source(source, Path::new("one.py"), &rules);
+        assert_eq!(PARSES.get() - before, 1);
+        let [diagnostic] = result.diagnostics.as_slice() else {
+            panic!("{result:?}")
+        };
+        let [evidence] = diagnostic.evidence.as_slice() else {
+            panic!("{diagnostic:?}")
+        };
+        assert_eq!(&source[evidence.range], "[[1, 2]]");
+        assert_eq!(
+            evidence.fact.to_string(),
+            "Data is a nonempty list of lists"
+        );
+    }
+
+    #[test]
+    fn pure_fact_cites_the_receiver_constructor() {
+        let source = "import cvxpy as cp\np = cp.Problem(objective)\nif p.solve(): pass\n";
+        let rules = RuleSet::from_selectors(&["cvxpy/solve-result-as-status".into()], &[]).unwrap();
+        let result = check_source(source, Path::new("one.py"), &rules);
+        let diagnostic = &result.diagnostics[0];
+        assert_eq!(&source[diagnostic.range], "p.solve()");
+        assert_eq!(
+            &source[diagnostic.evidence[0].range],
+            "cp.Problem(objective)"
+        );
     }
 
     #[test]

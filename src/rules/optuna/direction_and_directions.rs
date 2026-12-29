@@ -30,5 +30,14 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     }
     let fix = remove_keyword_argument(args, direction, checker.tokens(), checker.source())
         .map(Fix::unsafe_edit);
-    checker.report_full(&RULE, RULE.severity, call.range(), MESSAGE, fix);
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        MESSAGE,
+        fix,
+        (
+            args.range(),
+            "Both direction options have non-None arguments",
+        ),
+    );
 }

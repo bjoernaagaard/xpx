@@ -40,8 +40,12 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     };
 
     let message = "future_exog_to_historic defaults to h=0 and returns the frame unchanged with an empty future frame. Pass a positive forecast horizon h.";
-    match edit {
-        Some(edit) => checker.report_with_fix(&RULE, call.range(), message, Fix::unsafe_edit(edit)),
-        None => checker.report(&RULE, call.range(), message),
-    }
+    let fix = edit.map(Fix::unsafe_edit);
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        message,
+        fix,
+        (call.func.range(), "Resolves to future_exog_to_historic"),
+    );
 }

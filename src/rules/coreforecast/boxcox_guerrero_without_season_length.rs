@@ -36,9 +36,12 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     }
 
-    checker.report(
+    let message = "LocalBoxCoxScaler with method=\"guerrero\" requires a positive season_length and raises ValueError without it. Pass season_length=<period> or use method=\"loglik\" on strictly positive data.";
+    checker.report_fact(
         &RULE,
         call.range(),
-        "LocalBoxCoxScaler with method=\"guerrero\" requires a positive season_length and raises ValueError without it. Pass season_length=<period> or use method=\"loglik\" on strictly positive data.",
+        message,
+        None,
+        (method.range(), "Box-Cox method is Guerrero"),
     );
 }

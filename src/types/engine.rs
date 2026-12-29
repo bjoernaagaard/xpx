@@ -218,12 +218,13 @@ impl<'a> Engine<'a> {
         {
             return true;
         }
+        let mut imported = false;
         match notebook {
             Some(nb) => nb
                 .cell_offsets()
                 .content_ranges()
-                .any(|range| imports(&source[range], Mode::Ipython, packs)),
-            None => imports(source, Mode::Module, packs),
+                .any(|range| imports(&source[range], Mode::Ipython, packs, &mut imported)),
+            None => imports(source, Mode::Module, packs, &mut imported),
         }
     }
 
@@ -464,7 +465,7 @@ impl<'a> Engine<'a> {
 
 // Inspect only root positions. A from-import's member list, aliases and relative
 // imports cannot activate a library pack. The AST gate remains authoritative.
-fn imports(source: &str, mode: Mode, packs: PackSet) -> bool {
+fn imports(source: &str, mode: Mode, packs: PackSet, imported: &mut bool) -> bool {
     enum Position {
         Other,
         FromRoot,
@@ -482,10 +483,11 @@ fn imports(source: &str, mode: Mode, packs: PackSet) -> bool {
     };
     let mut lexer = lex(source, mode);
     let mut position = Position::Other;
-    let mut imported = false;
+    let mut untangle_imported = false;
     let mut after_equal = false;
     let mut indent = 0u32;
     let mut nesting = 0u32;
+    let mut after_dot = false;
     loop {
         let kind = lexer.next_token();
         if kind.is_trivia() {
@@ -497,18 +499,32 @@ fn imports(source: &str, mode: Mode, packs: PackSet) -> bool {
         }
         if packs.contains(Pack::Untangle) {
             match kind {
-                TokenKind::Import => imported = true,
+                TokenKind::Import => untangle_imported = true,
                 TokenKind::Indent => indent += 1,
                 TokenKind::Dedent => indent = indent.saturating_sub(1),
                 TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => nesting += 1,
                 TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace => {
                     nesting = nesting.saturating_sub(1);
                 }
-                TokenKind::Equal => after_equal = imported && indent == 0 && nesting == 0,
+                TokenKind::Equal => after_equal = untangle_imported && indent == 0 && nesting == 0,
                 TokenKind::Newline | TokenKind::Semi => after_equal = false,
                 TokenKind::Dot if after_equal => return true,
                 _ => {}
             }
+        }
+        // A project helper can return a SciPy result without importing scipy
+        // at the read site. Keep unrelated imports cold unless a field matches.
+        if packs.contains(Pack::Scipy) {
+            *imported |= kind == TokenKind::Import;
+            if *imported
+                && after_dot
+                && crate::rules::scipy::unchecked_solver_convergence::is_solution_field(
+                    &source[lexer.current_range()],
+                )
+            {
+                return true;
+            }
+            after_dot = kind == TokenKind::Dot;
         }
         position = match (kind, position) {
             (TokenKind::EndOfFile, _) => return false,

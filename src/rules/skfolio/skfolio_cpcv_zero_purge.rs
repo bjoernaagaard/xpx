@@ -29,11 +29,14 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     }
     let edit = super::set_option(checker, call, purge, "purged_size", "1");
-    checker.report_full(
+    checker.report_fact(
         &RULE,
-        RULE.severity,
         call.range(),
         MESSAGE,
         edit.map(Fix::unsafe_edit),
+        (
+            call.func.range(),
+            "Combinatorial cross-validation with both gaps zero or omitted",
+        ),
     );
 }

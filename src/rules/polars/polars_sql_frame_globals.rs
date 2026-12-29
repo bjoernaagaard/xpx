@@ -33,7 +33,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         }
         _ => return,
     };
-    checker.report_full(&RULE, RULE.severity, call.range(), MESSAGE, fix);
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        MESSAGE,
+        fix,
+        (call.func.range(), "Resolves to polars.sql"),
+    );
 }
 
 fn references_table(sql: &str) -> bool {

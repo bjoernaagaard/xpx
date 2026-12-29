@@ -38,8 +38,14 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         .or_else(|| last_identifier(score));
     if name.is_some_and(is_loss) {
         let fix = append_keyword(checker, args, "greater_is_better=False").map(Fix::unsafe_edit);
-        checker.report_full(&RULE, RULE.severity, call.range(),
-            "make_scorer maximizes this loss by default. Pass greater_is_better=False to minimize it during cross-validation.", fix);
+        let message = "make_scorer maximizes this loss by default. Pass greater_is_better=False to minimize it during cross-validation.";
+        checker.report_fact(
+            &RULE,
+            call.range(),
+            message,
+            fix,
+            (score.range(), "Scoring function name matches a loss"),
+        );
     }
 }
 

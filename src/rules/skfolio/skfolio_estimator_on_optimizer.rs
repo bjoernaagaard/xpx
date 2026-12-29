@@ -24,7 +24,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, prior_available: bool) 
         return;
     };
     if (mu.is_some() && cov.is_some()) || args.find_keyword("prior_estimator").is_some() {
-        checker.report(&RULE, call.range(), MESSAGE);
+        checker.report_fact(
+            &RULE,
+            call.range(),
+            MESSAGE,
+            None,
+            (call.func.range(), "skfolio optimizer constructor"),
+        );
         return;
     }
     let fix =
@@ -34,5 +40,11 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, prior_available: bool) 
                 kw.range(),
             ))
         });
-    checker.report_full(&RULE, RULE.severity, kw.range(), MESSAGE, fix);
+    checker.report_fact(
+        &RULE,
+        kw.range(),
+        MESSAGE,
+        fix,
+        (call.func.range(), "skfolio optimizer constructor"),
+    );
 }

@@ -29,7 +29,16 @@ pub fn check<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             ) && let Some(problem) = problem_for_constraints(checker, &method.value)
             {
                 let fix = rebuild(checker, stmt, problem, name, args);
-                checker.report_full(&RULE, RULE.severity, s.value.range(), RULE.summary, fix);
+                checker.report_fact(
+                    &RULE,
+                    s.value.range(),
+                    RULE.summary,
+                    fix,
+                    (
+                        checker.receiver_origin(problem),
+                        "Receiver originates from cvxpy.Problem",
+                    ),
+                );
             }
             return;
         }
@@ -39,11 +48,20 @@ pub fn check<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         Stmt::Delete(s) => s.targets.as_slice(),
         _ => return,
     };
-    if targets.iter().any(|target| {
+    if let Some(target) = targets.iter().find(|&target| {
         matches!(target, Expr::Subscript(sub)
         if problem_for_constraints(checker, &sub.value).is_some())
     }) {
-        checker.report(&RULE, stmt.range(), RULE.summary);
+        checker.report_fact(
+            &RULE,
+            stmt.range(),
+            RULE.summary,
+            None,
+            (
+                target.range(),
+                "Subscript targets a CVXPY problem’s constraints",
+            ),
+        );
     }
 }
 

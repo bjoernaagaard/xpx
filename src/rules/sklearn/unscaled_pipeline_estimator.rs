@@ -61,7 +61,16 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     };
     let Some((step, parent)) = step else {
         if any_arg(call, |e| sensitive(checker, e)) {
-            checker.report(&RULE, call.range(), RULE.summary);
+            checker.report_fact(
+                &RULE,
+                call.range(),
+                RULE.summary,
+                None,
+                (
+                    call.func.range(),
+                    "scikit-learn pipeline contains a scale-sensitive estimator",
+                ),
+            );
         }
         return;
     };
@@ -83,8 +92,17 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         import_member(checker, "sklearn.preprocessing", "StandardScaler", start)
             .map(|imports| Fix::unsafe_edits(Edit::insertion(insert.into(), start), imports))
     };
-    checker.report_full(&RULE, RULE.severity, step.range(),
-        "This estimator is sensitive to feature scale. Add a scaler such as StandardScaler or RobustScaler before it in the pipeline.", fix);
+    let message = "This estimator is sensitive to feature scale. Add a scaler such as StandardScaler or RobustScaler before it in the pipeline.";
+    checker.report_fact(
+        &RULE,
+        step.range(),
+        message,
+        fix,
+        (
+            call.func.range(),
+            "scikit-learn pipeline contains a scale-sensitive estimator",
+        ),
+    );
 }
 
 // A dynamic step can already scale the inputs.

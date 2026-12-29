@@ -52,7 +52,16 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, member: &str) {
     } else {
         return;
     };
-    checker.report_with_fix(&RULE, call.range(), message, Fix::unsafe_edit(edit));
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        message,
+        Some(Fix::unsafe_edit(edit)),
+        (
+            call.arguments.range(),
+            "Bagging fraction is below one with no positive frequency",
+        ),
+    );
 }
 
 fn enable_frequency(value: &Expr) -> Edit {

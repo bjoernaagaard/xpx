@@ -54,7 +54,16 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &ExprCall, receiver: &'a Expr)
         return;
     }
     let fix = set_keyword(checker, args, "fitted", "True").map(Fix::unsafe_edit);
-    checker.report_full(&RULE, RULE.severity, call.range(), RULE.summary, fix);
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        RULE.summary,
+        fix,
+        (
+            forecast.range(),
+            "Preceding forecast does not request fitted values",
+        ),
+    );
 }
 
 fn is_statsforecast(checker: &Checker<'_>, rhs: &Expr) -> bool {

@@ -49,7 +49,16 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, attr: &'a ExprAt
         return;
     };
     let fix = Fix::unsafe_edit(Edit::range_replacement("rng".to_string(), arg_id.range()));
-    checker.report_with_fix(&RULE, seed_kw.range(), message, fix);
+    checker.report_fact(
+        &RULE,
+        seed_kw.range(),
+        message,
+        Some(fix),
+        (
+            checker.receiver_origin(receiver),
+            "Receiver originates from a statsmodels VAR fit",
+        ),
+    );
 }
 
 fn is_var_fit_result<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {

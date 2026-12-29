@@ -33,5 +33,11 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     }
     let edit = Edit::insertion(r#", orient="row""#.into(), schema.end());
-    checker.report_with_fix(&RULE, call.range(), MESSAGE, Fix::unsafe_edit(edit));
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        MESSAGE,
+        Some(Fix::unsafe_edit(edit)),
+        (rows.range(), "Data is a nonempty list of lists"),
+    );
 }

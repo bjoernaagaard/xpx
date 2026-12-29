@@ -23,7 +23,13 @@ const GLOBAL: &str = "skfolio Random uses NumPy's global random state. For repro
 
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str, vine_available: bool) {
     if name == "Random" {
-        checker.report(&RULE, call.range(), GLOBAL);
+        checker.report_fact(
+            &RULE,
+            call.range(),
+            GLOBAL,
+            None,
+            (call.func.range(), "skfolio Random uses global randomness"),
+        );
         return;
     }
     let (key, position, message) = match name {
@@ -56,12 +62,15 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str, vine_availa
     } else {
         super::set_option(checker, call, existing, key, "0")
     };
-    checker.report_full(
+    checker.report_fact(
         &RULE,
-        RULE.severity,
         call.range(),
         message,
         edit.map(Fix::unsafe_edit),
+        (
+            call.func.range(),
+            "Randomized skfolio constructor with default randomness",
+        ),
     );
 }
 

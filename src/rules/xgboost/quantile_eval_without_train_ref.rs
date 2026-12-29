@@ -57,12 +57,12 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             continue;
         }
         let edit = reference_edit(checker, train, ctor);
-        checker.report_full(
+        checker.report_fact(
             &RULE,
-            RULE.severity,
             entry.range(),
             MESSAGE,
             edit.map(Fix::unsafe_edit),
+            (ctor.range(), "Evaluation quantile matrix constructed here"),
         );
     }
 }

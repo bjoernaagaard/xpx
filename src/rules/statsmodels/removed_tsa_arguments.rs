@@ -46,10 +46,15 @@ fn report_removed_keyword(
     kw: &ruff_python_ast::Keyword,
     message: &str,
 ) {
-    match remove_keyword_argument(&call.arguments, kw, checker.tokens(), checker.source()) {
-        Some(edit) => checker.report_with_fix(&RULE, call.range(), message, Fix::unsafe_edit(edit)),
-        None => checker.report(&RULE, call.range(), message),
-    }
+    let fix = remove_keyword_argument(&call.arguments, kw, checker.tokens(), checker.source())
+        .map(Fix::unsafe_edit);
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        message,
+        fix,
+        (kw.range(), "Removed keyword passed explicitly"),
+    );
 }
 
 fn check_kpss_nlags(checker: &mut Checker<'_>, call: &ExprCall) {
@@ -72,5 +77,11 @@ fn check_kpss_nlags(checker: &mut Checker<'_>, call: &ExprCall) {
         "\"auto\"".to_string(),
         expr.range(),
     ));
-    checker.report_with_fix(&RULE, expr.range(), message, fix);
+    checker.report_fact(
+        &RULE,
+        expr.range(),
+        message,
+        Some(fix),
+        (call.func.range(), "Resolves to statsmodels kpss"),
+    );
 }

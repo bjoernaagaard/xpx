@@ -28,6 +28,15 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     }
     let fix = set_keyword(checker, args, "refit", "False").map(Fix::unsafe_edit);
-    checker.report_full(&RULE, RULE.severity, call.range(),
-        "TunedThresholdClassifierCV with cv=\"prefit\" raises ValueError when refit is true. Set refit=False and tune on held-out calibration rows.", fix);
+    let message = "TunedThresholdClassifierCV with cv=\"prefit\" raises ValueError when refit is true. Set refit=False and tune on held-out calibration rows.";
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        message,
+        fix,
+        (
+            call.func.range(),
+            "TunedThresholdClassifierCV uses prefit mode",
+        ),
+    );
 }

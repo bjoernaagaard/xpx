@@ -42,7 +42,11 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     };
     let fix = remove_span(checker, args, span).map(Fix::unsafe_edit);
-    checker.report_full(&RULE, severity, call.range(), message, fix);
+    let mut diagnostic = checker.diagnostic(&RULE, call.range(), message);
+    diagnostic.severity = severity;
+    diagnostic.fix = fix;
+    diagnostic.add_note(span.value().range(), "Explicit IntervalEncoder span");
+    checker.emit(diagnostic);
 }
 
 fn invalid(span: &Expr) -> bool {

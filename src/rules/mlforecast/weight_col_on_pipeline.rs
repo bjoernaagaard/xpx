@@ -32,10 +32,16 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
         return;
     }
 
-    checker.report(
+    let message = "MLForecast passes weight_col as fit(..., sample_weight=...), which raises ValueError on a scikit-learn Pipeline unless metadata routing is enabled and each step declares set_fit_request(sample_weight=...).";
+    checker.report_fact(
         &RULE,
         call.range(),
-        "MLForecast passes weight_col as fit(..., sample_weight=...), which raises ValueError on a scikit-learn Pipeline unless metadata routing is enabled and each step declares set_fit_request(sample_weight=...).",
+        message,
+        None,
+        (
+            checker.receiver_origin(receiver),
+            "MLForecast models include a scikit-learn pipeline",
+        ),
     );
 }
 

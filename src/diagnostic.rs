@@ -86,6 +86,11 @@ impl Evidence {
 }
 
 impl Diagnostic {
+    pub fn add_note(&mut self, range: TextRange, note: &str) {
+        self.evidence
+            .push(Evidence::new(range, Fact::Note(note.into())));
+    }
+
     pub fn new(
         rule: &'static RuleMeta,
         path: &Path,

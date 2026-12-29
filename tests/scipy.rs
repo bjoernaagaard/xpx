@@ -4,6 +4,187 @@ use xpx::diagnostic::{Diagnostic, apply_fixes};
 use xpx::diagnostics::Applicability::{Safe, Unsafe};
 use xpx::registry::{RuleSet, Severity};
 
+#[cfg(feature = "typed")]
+fn solver_findings(source: &str) -> Vec<Diagnostic> {
+    let rules = RuleSet::from_selectors(
+        &[
+            "scipy/unchecked-solver-convergence".into(),
+            "cvxpy/unchecked-solver-status".into(),
+        ],
+        &[],
+    )
+    .unwrap();
+    let result = xpx::types::check_source_hermetic(
+        source,
+        Path::new("solver.py"),
+        &rules,
+        &xpx::config::Config::default(),
+    );
+    assert!(
+        result.io_error.is_none() && result.syntax_error.is_none(),
+        "{result:?}"
+    );
+    result.diagnostics
+}
+
+#[cfg(feature = "typed")]
+#[test]
+fn unchecked_solutions_point_to_the_solver_call() {
+    let source = r"from scipy import integrate
+from scipy.optimize import minimize as fit, root_scalar, root
+def estimate(loss, initial):
+    result = fit(loss, initial)
+    alias = result
+    return alias.x
+
+def residual(f, initial):
+    return root(f, initial).fun
+
+def zero(f):
+    r = root_scalar(f, bracket=(1, 2))
+    return r.root
+
+def area(f):
+    return integrate.tanhsinh(f, 0, 1).integral
+
+def trajectory(f):
+    solution = integrate.solve_ivp(f, (0, 1), [1])
+    return solution.y
+
+def multiple(f):
+    result = fit(f, 0)
+    print(result.message)
+    return result.x, result.fun
+";
+    let diagnostics = solver_findings(source);
+    let reads: Vec<_> = diagnostics
+        .iter()
+        .map(|d| {
+            assert_eq!(d.rule.id, "scipy/unchecked-solver-convergence");
+            let [evidence] = d.evidence.as_slice() else {
+                panic!("{d:?}")
+            };
+            let xpx::diagnostic::Fact::Type(fact) = &evidence.fact else {
+                panic!("{d:?}")
+            };
+            assert!(fact.matched);
+            assert_eq!(fact.uncertainty, xpx::types::TypeUncertainty::None);
+            (&source[d.range], &source[evidence.range])
+        })
+        .collect();
+    assert_eq!(
+        reads,
+        [
+            ("alias.x", "fit(loss, initial)"),
+            ("root(f, initial).fun", "root(f, initial)"),
+            ("r.root", "root_scalar(f, bracket=(1, 2))"),
+            (
+                "integrate.tanhsinh(f, 0, 1).integral",
+                "integrate.tanhsinh(f, 0, 1)"
+            ),
+            ("solution.y", "integrate.solve_ivp(f, (0, 1), [1])"),
+            ("result.x", "fit(f, 0)"),
+            ("result.fun", "fit(f, 0)"),
+        ]
+    );
+    assert!(diagnostics[2].message.contains(".converged"));
+}
+
+#[cfg(feature = "typed")]
+#[test]
+fn skip_guarded_ambiguous_and_unknown_results() {
+    let source = r"from scipy.optimize import minimize as fit, root_scalar
+from typing import Any
+
+def guard(result):
+    if not result.success:
+        raise RuntimeError()
+
+def guarded(f):
+    result = fit(f, 1)
+    alias = result
+    guard(alias)
+    return result.x
+
+def exited(f):
+    result = fit(f, 1)
+    if not result.success:
+        return None
+    return result.x
+
+def raises(f):
+    result = root_scalar(f, bracket=(1, 2))
+    if not result.converged:
+        raise ValueError()
+    return result.root
+
+def asserted(f):
+    result = fit(f, 1)
+    assert result.success
+    return result.fun
+
+def branch(f):
+    result = fit(f, 1)
+    if result.success:
+        return result.x
+    return result.message
+
+def conditional(f):
+    result = fit(f, 1)
+    return result.x if result.success else None
+
+def mixed(flag, f):
+    result = fit(f, 1)
+    if flag:
+        result = fit(f, 2)
+    return result.x
+
+def exception(f):
+    try:
+        result = fit(f, 1)
+    except ValueError:
+        return
+    return result.x
+
+def unknown(result, other: Any):
+    return result.x, other.fun, mystery().root
+
+def other_fields(f):
+    result = fit(f, 1)
+    return result.message, result.nit, result.root
+
+def shadowed(fit, f):
+    return fit(f, 1).x
+
+def chained(f):
+    result = other = fit(f, 1)
+    guard(other)
+    return result.x
+
+def ambiguous(flag, f):
+    result = fit(f, 1) if flag else mystery()
+    return result.fun
+";
+    assert_eq!(solver_findings(source).len(), 0);
+}
+
+#[cfg(feature = "typed")]
+#[test]
+fn cvxpy_owns_problem_value_reads() {
+    let diagnostics = solver_findings(
+        r"import cvxpy as cp
+import scipy.optimize
+def unchecked():
+    x = cp.Variable()
+    problem = cp.Problem(cp.Minimize(cp.abs(x)))
+    problem.solve()
+    return problem.value
+",
+    );
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].rule.id, "cvxpy/unchecked-solver-status");
+}
+
 fn removed_keywords(source: &str) -> Vec<Diagnostic> {
     let rules = RuleSet::from_selectors(&["scipy/removed-keyword".into()], &[])
         .expect("removed-keyword must be registered");

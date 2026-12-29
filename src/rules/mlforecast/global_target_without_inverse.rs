@@ -47,11 +47,17 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     }
 
     let message = "GlobalSklearnTransformer wraps a FunctionTransformer with no inverse_func, so MLForecast.predict returns transformed target units without error. Pass inverse_func= to FunctionTransformer or use a reversible scaler.";
-    if let Some(fix) = build_known_inverse_fix(checker, ft_call, func_expr) {
-        checker.report_with_fix(&RULE, call.range(), message, fix);
-    } else {
-        checker.report(&RULE, call.range(), message);
-    }
+    let fix = build_known_inverse_fix(checker, ft_call, func_expr);
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        message,
+        fix,
+        (
+            ft_call.range(),
+            "FunctionTransformer has a forward function but no inverse",
+        ),
+    );
 }
 
 fn is_sklearn_function_transformer(checker: &Checker<'_>, func: &Expr) -> bool {

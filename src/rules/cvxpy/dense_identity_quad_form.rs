@@ -54,7 +54,16 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     }
     let fix = replacement(checker, call, vector, path.segments().len() == 4);
-    checker.report_full(&RULE, RULE.severity, call.range(), RULE.summary, fix);
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        RULE.summary,
+        fix,
+        (
+            identity.range(),
+            "NumPy identity matrix matches the CVXPY variable length",
+        ),
+    );
 }
 
 fn replacement(

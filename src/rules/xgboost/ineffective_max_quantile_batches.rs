@@ -38,11 +38,11 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, limit: &Keyword) {
     } else {
         None
     };
-    checker.report_full(
+    checker.report_fact(
         RULE.since("3.3.0").replacement(&[3, 3]),
-        RULE.severity,
         limit.range(),
         RULE.summary,
         fix,
+        (call.func.range(), "XGBoost quantile matrix constructor"),
     );
 }

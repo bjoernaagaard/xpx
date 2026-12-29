@@ -65,5 +65,11 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     } else {
         super::append_option(checker, args, "stratified=False")
     };
-    checker.report_with_fix(&RULE, call.range(), MESSAGE, Fix::unsafe_edit(edit));
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        MESSAGE,
+        Some(Fix::unsafe_edit(edit)),
+        (objective.range(), "Regression objective"),
+    );
 }

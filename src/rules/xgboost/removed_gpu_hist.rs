@@ -51,7 +51,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     if !super::expected_failure(checker, call, "XGBoostError")
         && !super::legacy_branch(checker, call, &["3.1", "3.1.0"])
     {
-        checker.report_full(&RULE, RULE.severity, call.range(), MESSAGE, fix);
+        checker.report_fact(
+            &RULE,
+            call.range(),
+            MESSAGE,
+            fix,
+            (args.range(), "Tree method is gpu_hist"),
+        );
     }
 }
 

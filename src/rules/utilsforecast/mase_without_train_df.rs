@@ -41,10 +41,13 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     }
 
-    checker.report(
+    let message = "UtilsForecast needs training history to compute the seasonal scale for MASE. Pass the pre-forecast observations as train_df and bind the metric's seasonality if needed.";
+    checker.report_fact(
         &RULE,
         call.range(),
-        "UtilsForecast needs training history to compute the seasonal scale for MASE. Pass the pre-forecast observations as train_df and bind the metric's seasonality if needed.",
+        message,
+        None,
+        (metrics.range(), "Metric sequence references MASE"),
     );
 }
 

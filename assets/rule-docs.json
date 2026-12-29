@@ -4985,6 +4985,15 @@
       }
     ]
   },
+  "scipy/unchecked-solver-convergence": {
+    "explanation": "SciPy can return a candidate solution even when a solver fails. Check `.success` before using an optimization or integration result. For `root_scalar`, check `.converged` before reading `.root`. The typed rule follows local aliases and simple solver wrappers across files. It skips uncertain types, branches and results passed to a possible guard helper. CVXPY solves belong to `cvxpy/unchecked-solver-status`.",
+    "examples": [
+      {
+        "before": "result = minimize(loss, x0)\nreturn result.x",
+        "after": "result = minimize(loss, x0)\nif not result.success:\n    raise RuntimeError(result.message)\nreturn result.x"
+      }
+    ]
+  },
   "shap/beeswarm-ax-with-plot-size": {
     "explanation": "`shap.plots.beeswarm(..., ax=ax)` raises `ValueError` unless `plot_size=None` is also passed, because `plot_size` defaults to `\"auto\"` and SHAP refuses to resize an externally supplied axes.\n\n## What the rule reports\n\nCalls to `beeswarm(...)` that pass a non-`None` `ax=` without `plot_size=None`.\n\n## How to fix it\n\nPass `plot_size=None` whenever supplying `ax=`, and configure the figure dimensions via `plt.subplots(figsize=...)`.",
     "examples": [

@@ -25,7 +25,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         )
         && super::number(&fees.value) != Some(0.0)
     {
-        checker.report(&RULE, call.range(), FEES);
+        checker.report_fact(
+            &RULE,
+            call.range(),
+            FEES,
+            None,
+            (fees.range(), "Explicit management fee argument"),
+        );
     }
     if let Some(costs) = args.find_keyword("transaction_costs")
         && !costs.value.is_none_literal_expr()
@@ -34,6 +40,15 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         && !(name == "Portfolio" && args.find_positional(2).is_some())
         && !args.iter_source_order().any(ArgOrKeyword::is_variadic)
     {
-        checker.report(&RULE, call.range(), COSTS);
+        checker.report_fact(
+            &RULE,
+            call.range(),
+            COSTS,
+            None,
+            (
+                costs.range(),
+                "Transaction costs supplied without previous weights",
+            ),
+        );
     }
 }

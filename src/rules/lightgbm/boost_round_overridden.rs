@@ -49,12 +49,15 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     let message = format!(
         "LightGBM uses {rounds} from params instead of the num_boost_round argument {count}. {advice}"
     );
-    checker.report_full(
+    checker.report_fact(
         &RULE,
-        RULE.severity,
         limit.range(),
         message,
         edit.map(Fix::safe_edit),
+        (
+            params.range(),
+            "These parameters specify a different round count",
+        ),
     );
 }
 

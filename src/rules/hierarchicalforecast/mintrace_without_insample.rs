@@ -42,10 +42,16 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
         return;
     }
 
-    checker.report(
+    let message = "This MinTrace method needs in-sample residuals to estimate forecast error covariance. Pass Y_df with the observed targets and the fitted values of the base models.";
+    checker.report_fact(
         &RULE,
         call.range(),
-        "This MinTrace method needs in-sample residuals to estimate forecast error covariance. Pass Y_df with the observed targets and the fitted values of the base models.",
+        message,
+        None,
+        (
+            checker.receiver_origin(receiver),
+            "Reconciler includes MinTrace with mint_shrink",
+        ),
     );
 }
 

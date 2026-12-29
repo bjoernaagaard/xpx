@@ -109,6 +109,11 @@ fn check_typed_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute)
     if checker.is_typed_pack_active(Pack::Skfolio) && checker.facts().is_some() {
         skfolio::typed::check_typed_attribute(checker, attr);
     }
+    if checker.is_typed_pack_active(Pack::Scipy)
+        && checker.is_rule_enabled(&scipy::unchecked_solver_convergence::RULE)
+    {
+        scipy::unchecked_solver_convergence::check(checker, attr);
+    }
     if checker.is_typed_pack_active(Pack::Plotly) && checker.facts().is_some() {
         plotly::check_typed_attribute(checker, attr);
     }

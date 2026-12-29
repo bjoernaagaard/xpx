@@ -37,5 +37,11 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, receiver: &Expr) {
         return;
     }
     let edit = Edit::insertion(".otherwise(None)".into(), call.end());
-    checker.report_with_fix(&RULE, call.range(), MESSAGE, Fix::unsafe_edit(edit));
+    checker.report_fact(
+        &RULE,
+        call.range(),
+        MESSAGE,
+        Some(Fix::unsafe_edit(edit)),
+        (when.func.range(), "Resolves to polars.when"),
+    );
 }

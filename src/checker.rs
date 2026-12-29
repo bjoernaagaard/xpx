@@ -43,6 +43,19 @@ pub(crate) struct ModuleInput<'a> {
     )>,
 }
 
+#[cfg(feature = "typed")]
+impl ModuleInput<'_> {
+    // A solver may arrive through a project import. Only widen the typed
+    // gate: pure SciPy rules still require a direct SciPy import.
+    fn active_typed_packs(self, active: PackSet, rules: &RuleSet) -> PackSet {
+        let mut packs = active.intersection(rules.type_packs());
+        if self.typed.is_some() && rules.type_packs().contains(Pack::Scipy) {
+            packs.insert(Pack::Scipy);
+        }
+        packs
+    }
+}
+
 pub struct Checker<'a> {
     #[cfg(feature = "typed")]
     pub(crate) plotly_templates: rules::plotly::TemplateState,
@@ -68,6 +81,8 @@ pub struct Checker<'a> {
     pub(crate) isolated_edits: RefCell<FxHashSet<Edit>>,
     eval_scope: Cell<Option<ScopeId>>,
     active_packs: PackSet,
+    #[cfg(feature = "typed")]
+    active_typed_packs: PackSet,
     rule_set: &'a RuleSet,
     config: &'a Config,
     policies: Option<Box<crate::policy::FilePolicies<'a>>>,
@@ -122,7 +137,7 @@ impl<'a> Checker<'a> {
 
     #[cfg(feature = "typed")]
     pub(crate) fn is_typed_pack_active(&self, pack: Pack) -> bool {
-        self.is_pack_active(pack) && self.rule_set.type_packs().contains(pack)
+        self.active_typed_packs.contains(pack)
     }
 
     #[cfg(feature = "typed")]
@@ -175,7 +190,11 @@ impl<'a> Checker<'a> {
         if policies.is_some() {
             active_packs.insert(Pack::Policy);
         }
-        if active_packs.is_empty() {
+        #[cfg(feature = "typed")]
+        let active_typed_packs = input.active_typed_packs(active_packs, rule_set);
+        #[cfg(not(feature = "typed"))]
+        let active_typed_packs = PackSet::default();
+        if active_packs.is_empty() && active_typed_packs.is_empty() {
             if !source.contains("xpx:") {
                 return Vec::new();
             }
@@ -226,6 +245,8 @@ impl<'a> Checker<'a> {
             isolated_edits: RefCell::default(),
             eval_scope: Cell::new(None),
             active_packs,
+            #[cfg(feature = "typed")]
+            active_typed_packs,
             policies,
             rule_set,
             config,
@@ -565,7 +586,10 @@ impl<'a> Checker<'a> {
     #[inline]
     #[must_use]
     pub fn is_rule_enabled(&self, rule: &'static RuleMeta) -> bool {
-        self.active_packs.contains(rule.pack) && self.rule_set.is_enabled(rule)
+        let active = self.active_packs.contains(rule.pack);
+        #[cfg(feature = "typed")]
+        let active = active || (self.is_typed_pack_active(rule.pack) && rule.requires_types());
+        active && self.rule_set.is_enabled(rule)
     }
 
     /// Look up the [`ScopeId`] created by a scope-defining node (`FunctionDef`, `ClassDef`,
@@ -886,6 +910,34 @@ impl<'a> Checker<'a> {
     ) {
         let variant = rule.into();
         self.report_full(variant, variant.rule.severity, range, message, Some(fix));
+    }
+
+    /// Cite a proven receiver's initializer when a single binding establishes
+    /// it. If several assignments match, cite the use rather than picking one.
+    pub fn receiver_origin(&self, receiver: &Expr) -> TextRange {
+        use ruff_python_semantic::analyze::typing::find_binding_value;
+
+        receiver
+            .as_name_expr()
+            .and_then(|name| self.semantic.only_binding(name))
+            .and_then(|id| find_binding_value(self.semantic.binding(id), &self.semantic))
+            .filter(|value| value.end() < receiver.start())
+            .map_or_else(|| receiver.range(), Ranged::range)
+    }
+
+    pub fn report_fact(
+        &mut self,
+        rule: impl Into<Variant>,
+        range: TextRange,
+        message: impl Into<String>,
+        fix: Option<Fix>,
+        (origin, note): (TextRange, &str),
+    ) {
+        let variant = rule.into();
+        let mut diagnostic = self.diagnostic(variant.rule, range, message);
+        diagnostic.fix = fix;
+        diagnostic.add_note(origin, note);
+        self.emit_variant(diagnostic, variant);
     }
 
     pub fn report_full(
