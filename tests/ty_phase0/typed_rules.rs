@@ -291,3 +291,144 @@ fn two_diagonal_operands_report_one_product() {
     assert_eq!(count, 1, "{fixed}");
     assert!(findings(DIAGONAL, &fixed).is_empty());
 }
+
+#[test]
+fn diagonal_edits_preserve_token_boundaries_and_multiline_grouping() {
+    for (before, after) in [
+        ("return(np.diag(v)) @ a", "return v[:, None] * a"),
+        ("return(a) @ np.diag(v)", "return a * v"),
+        (
+            "return a @ np.diag(v)if ok else a",
+            "return (a * v)if ok else a",
+        ),
+        ("return a @ np.diag(v\n .T)", "return (a * v\n .T)"),
+        (
+            "return np.diag(v\n .T) @ a",
+            "return ((v\n .T)[:, None] * a)",
+        ),
+        ("return (a\n .T) @ np.diag(v)", "return (a\n .T * v)"),
+        ("return a @ np.diag(a\n [0])", "return (a * a\n [0])"),
+    ] {
+        let source = format!(
+            "import numpy as np\ndef f(ok):\n    a = np.eye(2)\n    v = np.ones(2)\n    {before}\n"
+        );
+        let (fixed, count) = apply_fixes(&source, &findings(DIAGONAL, &source), false);
+        assert_eq!(count, 1, "{source}");
+        assert_eq!(fixed, source.replace(before, after));
+        assert!(findings(DIAGONAL, &fixed).is_empty());
+    }
+    let source = "import numpy as np\ndef f(a, b): return(np).diag(a @ b)\n";
+    let (fixed, count) = apply_fixes(source, &findings(DIAGONAL, source), true);
+    assert_eq!(count, 1);
+    assert!(fixed.contains("return np.einsum("), "{fixed}");
+    assert!(findings(DIAGONAL, &fixed).is_empty());
+}
+
+#[test]
+fn diagonal_rejects_replaced_module_members_and_vector_contractions() {
+    for target in ["np.diag", "other.eye", "np.ones"] {
+        let source = format!(
+            "import numpy as np\nimport numpy as other\n{target} = lambda v: np.zeros((2, 2))\nnp.eye(2) @ np.diag(np.ones(2))\n"
+        );
+        assert!(findings(DIAGONAL, &source).is_empty(), "{target}");
+    }
+    let source =
+        "import numpy as np\na = np.eye(2)\nw = np.ones(2)\nnp.diag(a @ w) @ a\nnp.diag(a @ w)\n";
+    let diagnostics = findings(DIAGONAL, source);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(&source[diagnostics[0].range], "np.diag(a @ w) @ a");
+}
+
+#[test]
+fn batching_keeps_live_targets_and_only_counts_eager_enclosing_loops() {
+    let source = r"
+import polars as pl
+lf = pl.LazyFrame()
+for i in range(3):
+    lf.collect()
+print(i)
+for j in range(3):
+    sum(q.collect().height for q in [lf])
+    def nested():
+        return sum(lf.collect().height for k in range(2))
+def batch(frame):
+    return[frame.collect() for i in range(2)]
+batch(lf)
+class Example:
+    for index in range(2):
+        lf.collect()
+[sum(lf.collect().height for q in [lf]) for j in range(2)]
+";
+    let diagnostics = findings(COLLECT, source);
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|d| d.location.line.get())
+            .collect::<Vec<_>>(),
+        [5, 8, 12, 16, 17],
+        "{diagnostics:?}"
+    );
+    assert!(diagnostics[0].fix.is_none());
+    let (fixed, count) = apply_fixes(source, &diagnostics, true);
+    assert_eq!(count, 1, "{fixed}");
+    assert!(fixed.contains("return pl.collect_all("), "{fixed}");
+    assert_eq!(findings(COLLECT, &fixed).len(), 4);
+}
+
+#[test]
+fn pandas_backend_requires_a_consistent_file_wide_choice() {
+    let source = r"
+import pandas as pd
+from pandas import set_option
+def draw():
+    return pd.DataFrame().plot.line()
+set_option('plotting.backend', 'plotly')
+pd.options.plotting.backend = 'plotly'
+";
+    let diagnostics = findings(TEMPLATE, source);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(
+        &source[diagnostics[0].range],
+        "set_option('plotting.backend', 'plotly')"
+    );
+    let source = source.replace("pd.options.plotting.backend = 'plotly'", "");
+    assert_eq!(findings(TEMPLATE, &source).len(), 1);
+    for draw in ["line()", "line(template='seaborn')"] {
+        let input = source.replace("line()", draw);
+        assert_eq!(findings(TEMPLATE, &input).len(), 1);
+        for conflict in [
+            "pd.options.plotting.backend = 'matplotlib'",
+            "set_option('plotting.backend', unknown)",
+            "set_option(key, 'matplotlib')",
+            "other(backend='matplotlib')",
+        ] {
+            let input = input.replace("def draw", &format!("{conflict}\ndef draw"));
+            assert!(findings(TEMPLATE, &input).is_empty(), "{input}");
+        }
+        assert!(findings(TEMPLATE, &format!("{input}other(backend=backend)\n")).is_empty());
+    }
+}
+
+#[test]
+fn express_must_construct_a_figure_and_graph_uses_its_own_import() {
+    let source = r"
+import plotly.express as px
+import plotly.graph_objects as go
+px.unknown(template='plotly')
+px.scatter = lambda **kw: go.Figure()
+px.scatter(template='plotly')
+def style(fig):
+    return [fig.update_layout(template='seaborn') for _ in range(2)]
+style(go.Figure())
+";
+    let diagnostics = findings(TEMPLATE, source);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(&source[diagnostics[0].range], "'seaborn'");
+    let source = "import plotly.express as px\nimport plotly.graph_objects as go\ngo.Figure()\n";
+    let diagnostics = findings(TEMPLATE, source);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(
+        &source[diagnostics[0].range],
+        "import plotly.graph_objects as go"
+    );
+}

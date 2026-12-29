@@ -18,14 +18,14 @@ mod typed {
 
     use regex::Regex;
     use ruff_diagnostics::{Edit, Fix};
-    use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Stmt};
-    use ruff_python_semantic::ScopeKind;
+    use ruff_python_ast::{Expr, ExprCall, Stmt};
     use ruff_text_size::{Ranged, TextRange};
 
     use super::RULE;
     use crate::checker::Checker;
     use crate::diagnostic::{Evidence, Fact};
     use crate::rules::plotly::{is_string, plotly_path};
+    use crate::types::module_effects::option_call_backend;
     use crate::types::{
         ImportWalkStatus, ProbeId, TypeEvidence, TypeProvider, collect_imported_side_effects,
         expr_matches_probe_with_caller_propagation,
@@ -38,13 +38,30 @@ mod typed {
         customized: std::cell::OnceCell<bool>,
         express_import: Option<TextRange>,
         graph_import: Option<TextRange>,
-        backend: Option<TextRange>,
+        backend: Backend,
+        pandas_tints: Vec<(TextRange, Evidence)>,
         express: Option<Evidence>,
         graph: Option<Evidence>,
         pandas: Option<Evidence>,
         imports_plotly: bool,
         area_trace: bool,
         other_trace: bool,
+    }
+
+    #[derive(Default)]
+    struct Backend {
+        first: Option<TextRange>,
+        conflict: bool,
+    }
+
+    impl Backend {
+        fn record(&mut self, range: TextRange, plotly: bool) {
+            if plotly {
+                self.first.get_or_insert(range);
+            } else {
+                self.conflict = true;
+            }
+        }
     }
 
     impl TemplateState {
@@ -99,15 +116,15 @@ mod typed {
             }
             Stmt::Assign(assign) => {
                 for target in &assign.targets {
-                    if is_string(&assign.value, "plotly")
-                        && checker.semantic().at_top_level()
-                        && checker.semantic().matches_qualified_name(
-                            target,
-                            &["pandas", "options", "plotting", "backend"],
-                        )
-                        && checker.resolves_unambiguously_to_module(target, "pandas")
+                    if checker.semantic().matches_qualified_name(
+                        target,
+                        &["pandas", "options", "plotting", "backend"],
+                    ) && checker.resolves_unambiguously_to_module(target, "pandas")
                     {
-                        checker.plotly_templates.backend = Some(stmt.range());
+                        checker
+                            .plotly_templates
+                            .backend
+                            .record(stmt.range(), is_string(&assign.value, "plotly"));
                     }
                     if tinted(&assign.value)
                         && plotly_path(checker, target).is_some_and(|path| {
@@ -115,7 +132,7 @@ mod typed {
                         })
                         && let Some(proof) = member(checker, target)
                     {
-                        report_tint(checker, &assign.value, proof);
+                        report_tint(checker, assign.value.range(), proof);
                         break;
                     }
                 }
@@ -124,25 +141,38 @@ mod typed {
         }
     }
 
-    pub(crate) fn check<'a>(
-        checker: &mut Checker<'a>,
-        call: &'a ExprCall,
-        attr: &'a ExprAttribute,
-    ) {
-        let name = attr.attr.as_str();
-        if name == "set_option"
-            && checker.semantic().at_top_level()
-            && let [key, value] = &*call.arguments.args
-            && call.arguments.keywords.is_empty()
-            && is_string(key, "plotting.backend")
-            && is_string(value, "plotly")
-            && checker
-                .semantic()
-                .matches_qualified_name(&call.func, &["pandas", "set_option"])
-            && checker.resolves_unambiguously_to_module(&call.func, "pandas")
+    fn check_backend(checker: &mut Checker<'_>, call: &ExprCall) {
+        if call
+            .arguments
+            .find_keyword("backend")
+            .is_some_and(|kw| !is_string(&kw.value, "plotly"))
         {
-            checker.plotly_templates.backend = Some(call.range());
+            checker.plotly_templates.backend.conflict = true;
         }
+        let semantic = checker.semantic();
+        let reset = semantic.matches_qualified_name(&call.func, &["pandas", "reset_option"]);
+        if (reset || semantic.matches_qualified_name(&call.func, &["pandas", "set_option"]))
+            && checker.resolves_unambiguously_to_module(&call.func, "pandas")
+            && let Some(backend) = option_call_backend(call, reset)
+        {
+            // Only the exact two-argument selection is a curated positive.
+            // Ambiguous patterns, resets and competing choices veto it.
+            let plotly = backend.is_plotly()
+                && call.arguments.keywords.is_empty()
+                && matches!(&*call.arguments.args, [key, _] if is_string(key, "plotting.backend"));
+            checker
+                .plotly_templates
+                .backend
+                .record(call.range(), plotly);
+        }
+    }
+
+    pub(crate) fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+        check_backend(checker, call);
+        let Expr::Attribute(attr) = &*call.func else {
+            return;
+        };
+        let name = attr.attr.as_str();
         let template = ["template", "layout_template"]
             .into_iter()
             .filter_map(|key| call.arguments.find_keyword(key))
@@ -152,12 +182,11 @@ mod typed {
             if let Some(value) = template
                 && let Some(proof) = figure(checker, &attr.value)
             {
-                report_tint(checker, value, proof);
+                report_tint(checker, value.range(), proof);
             }
             return;
         }
-        if checker.plotly_templates.graph_import.is_some()
-            && name.starts_with("add_")
+        if name.starts_with("add_")
             && !matches!(
                 name,
                 "add_annotation"
@@ -186,31 +215,51 @@ mod typed {
         let Some(path) = plotly_path(checker, &attr.value) else {
             return;
         };
-        match path.segments() {
-            ["plotly", "express"] => {
-                if has_plot_area(name)
-                    && checker.plotly_templates.express.is_none()
-                    && !customized(checker)
-                {
-                    checker.plotly_templates.express = figure(checker, expr);
-                }
-            }
-            ["plotly", "graph_objects" | "graph_objs"] => {
-                if matches!(name, "Figure" | "FigureWidget") {
-                    if checker.plotly_templates.graph.is_none() && !customized(checker) {
-                        checker.plotly_templates.graph = figure(checker, expr);
+        let express = match path.segments() {
+            ["plotly", "express"] => true,
+            ["plotly", "graph_objects" | "graph_objs"] => match name {
+                "Figure" | "FigureWidget" => false,
+                "Layout" => {
+                    if let Some(value) = template
+                        && let Some(proof) = member(checker, &call.func)
+                    {
+                        report_tint(checker, value.range(), proof);
                     }
-                } else if name != "Layout" {
+                    return;
+                }
+                _ => {
                     checker.plotly_templates.trace(name);
                     return;
                 }
-            }
+            },
             _ => return,
+        };
+        // A structural px.* match alone cannot establish that an unknown or
+        // reassigned member constructs a figure.
+        let needs_figure = if express {
+            has_plot_area(name) && checker.plotly_templates.express.is_none()
+        } else {
+            checker.plotly_templates.graph.is_none()
+        };
+        if template.is_none() && (!needs_figure || customized(checker)) {
+            return;
         }
-        if let Some(value) = template
-            && let Some(proof) = member(checker, &call.func)
+        if checker
+            .facts()
+            .and_then(|facts| facts.provider().library_member(&call.func, "plotly"))
+            .is_none()
         {
-            report_tint(checker, value, proof);
+            return;
+        }
+        let Some(proof) = figure(checker, expr) else {
+            return;
+        };
+        if let Some(value) = template {
+            report_tint(checker, value.range(), proof);
+        } else if express {
+            checker.plotly_templates.express = Some(proof);
+        } else {
+            checker.plotly_templates.graph = Some(proof);
         }
     }
 
@@ -240,19 +289,17 @@ mod typed {
         if !matches!(
             name,
             "line" | "bar" | "barh" | "area" | "scatter" | "box" | "hist"
-        ) || (template.is_none() && checker.plotly_templates.backend.is_none())
-            || call
-                .arguments
-                .find_keyword("backend")
-                .is_some_and(|kw| !is_string(&kw.value, "plotly"))
-        {
+        ) {
             return;
         }
         if let Some(value) = template {
             if call.arguments.args.is_empty()
                 && let Some(proof) = pandas_receiver(checker, receiver)
             {
-                report_tint(checker, value, proof);
+                checker
+                    .plotly_templates
+                    .pandas_tints
+                    .push((value.range(), proof));
             }
         } else if checker.plotly_templates.pandas.is_none() && !customized(checker) {
             checker.plotly_templates.pandas = pandas_receiver(checker, receiver);
@@ -261,12 +308,6 @@ mod typed {
 
     fn pandas_receiver(checker: &Checker<'_>, receiver: &Expr) -> Option<Evidence> {
         let provider = checker.facts()?.provider();
-        let effects = collect_imported_side_effects(provider.db(), provider.program_file());
-        if effects.status != ImportWalkStatus::Complete
-            || !effects.pandas_plotting_backend.is_plotly()
-        {
-            return None;
-        }
         let proof = [ProbeId::PandasDataFrame, ProbeId::PandasSeries]
             .into_iter()
             .map(|id| provider.matches_probe(receiver, id))
@@ -294,10 +335,7 @@ mod typed {
 
     fn figure<'a>(checker: &Checker<'a>, receiver: &'a Expr) -> Option<Evidence> {
         let facts = checker.facts()?;
-        let function = match checker.semantic().current_scope().kind {
-            ScopeKind::Function(function) => Some(function),
-            _ => None,
-        };
+        let function = checker.enclosing_function();
         let proof = [ProbeId::PlotlyFigure, ProbeId::PlotlyFigureWidget]
             .into_iter()
             .map(|probe| {
@@ -314,14 +352,14 @@ mod typed {
         matches!(value, Expr::StringLiteral(s) if matches!(s.value.to_str(), "plotly" | "ggplot2" | "seaborn"))
     }
 
-    fn report_tint(checker: &mut Checker<'_>, value: &Expr, proof: Evidence) {
-        let mut diagnostic = checker.diagnostic(&RULE, value.range(),
+    fn report_tint(checker: &mut Checker<'_>, value: TextRange, proof: Evidence) {
+        let mut diagnostic = checker.diagnostic(&RULE, value,
             format!("The template {} tints the plot area and draws a grid. Choose a non-tinted template such as simple_white.", checker.slice(value)));
         diagnostic.evidence.push(proof);
-        if !checker.indexer().comment_ranges().intersects(value.range()) {
+        if !checker.indexer().comment_ranges().intersects(value) {
             diagnostic.fix = Some(Fix::unsafe_edit(Edit::range_replacement(
                 "\"simple_white\"".into(),
-                value.range(),
+                value,
             )));
         }
         checker.emit(diagnostic);
@@ -349,22 +387,37 @@ mod typed {
         let candidate = if state.imports_plotly {
             state
                 .express_import
+                .filter(|_| state.express.is_some())
                 .or(state.graph_import)
                 .zip(go.or(state.express))
         } else {
-            state.backend.zip(state.pandas)
+            state.backend.first.zip(state.pandas)
         };
-        let Some((range, mut proof)) = candidate else {
+        if candidate.is_none() && state.pandas_tints.is_empty() {
             return;
-        };
+        }
         let Some(facts) = checker.facts() else { return };
         let provider = facts.provider();
         if provider.is_shadowed("plotly") {
             return;
         }
         let effects = collect_imported_side_effects(provider.db(), provider.program_file());
-        if effects.status != ImportWalkStatus::Complete
-            || effects.plotly_global_template.may_be_set()
+        if effects.status != ImportWalkStatus::Complete {
+            return;
+        }
+        // Require both a consistent file-wide choice and a definite runtime
+        // backend. Imports or conditional settings can leave the latter unknown.
+        if !state.backend.conflict && effects.pandas_plotting_backend.is_plotly() {
+            for (range, proof) in state.pandas_tints {
+                report_tint(checker, range, proof);
+            }
+        } else if !state.imports_plotly {
+            return;
+        }
+        let Some((range, mut proof)) = candidate else {
+            return;
+        };
+        if effects.plotly_global_template.may_be_set()
             || (express_only && effects.plotly_express_template.may_be_set())
         {
             return;

@@ -14,17 +14,16 @@ pub use typed::check;
 
 #[cfg(feature = "typed")]
 mod typed {
-    use ruff_diagnostics::{Edit, Fix};
+    use ruff_diagnostics::Fix;
     use ruff_python_ast::{Expr, ExprAttribute, ExprBinOp, ExprCall, Operator};
     use ruff_text_size::Ranged;
 
     use super::RULE;
     use crate::checker::Checker;
     use crate::diagnostic::{Evidence, Fact};
-    use crate::rules::numpy::{
-        grouped_operand, has_comment, numpy_attr, one_arg, same, unsafe_replacement,
-    };
-    use crate::types::{DiagonalSide, TypeEvidence, diagonal_product_evidence};
+    use crate::edits::expression_edit;
+    use crate::rules::numpy::{grouped_operand, has_comment, numpy_attr, one_arg, same};
+    use crate::types::{DiagonalSide, TypeEvidence, array_facts, diagonal_product_evidence};
 
     pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, attr: &'a ExprAttribute) {
         let Some(arg) = one_arg(call) else { return };
@@ -47,10 +46,15 @@ mod typed {
         {
             return;
         }
-        if let Some(product) = product {
-            broadcast(checker, product, call, arg);
+        if let Some(product) = product
+            && broadcast(checker, product, call, arg)
+        {
+            return;
         }
-        if let Some((left, right)) = operands(checker, attr, arg) {
+        if let Some((left, right)) = operands(checker, attr, arg)
+            && let Some(facts) = checker.facts()
+            && array_facts(facts, arg).ndim != Some(1)
+        {
             contract(checker, call, attr, left, right);
         }
     }
@@ -71,6 +75,12 @@ mod typed {
                 };
                 (func.attr.as_str() == "dot"
                     && same(&func.value, &attr.value)
+                    && checker
+                        .facts()?
+                        .provider()
+                        .library_member(&dot.func, "numpy")
+                        .as_deref()
+                        == Some("dot")
                     && !left.is_starred_expr()
                     && !right.is_starred_expr())
                 .then_some((left, right))
@@ -106,7 +116,13 @@ mod typed {
             fact: Fact::Type(TypeEvidence::matched_with(vec![], Some(format!("numpy.{}", attr.attr)),
                 Some("Resolved NumPy call on a matrix product. Operand shapes and rounding are unchecked.".into()))),
         });
-        diagnostic.fix = unsafe_replacement(checker, call, text);
+        if !has_comment(checker, call) {
+            diagnostic.fix = Some(Fix::unsafe_edit(expression_edit(
+                checker,
+                call.range(),
+                text,
+            )));
+        }
         checker.emit(diagnostic);
     }
 
@@ -115,8 +131,10 @@ mod typed {
         product: &'a ExprBinOp,
         call: &ExprCall,
         vector: &'a Expr,
-    ) {
-        let Some(facts) = checker.facts() else { return };
+    ) -> bool {
+        let Some(facts) = checker.facts() else {
+            return false;
+        };
         let (matrix, side) = if product.left.range() == call.range() {
             (&*product.right, DiagonalSide::Left)
         } else {
@@ -131,15 +149,16 @@ mod typed {
             && diagonal_product_evidence(facts, &product.left, other, DiagonalSide::Right)
                 .operands_match
         {
-            return;
+            return false;
         }
         let proof = diagonal_product_evidence(facts, matrix, vector, side);
         if !proof.operands_match {
-            return;
+            return false;
         }
         let a = grouped_operand(checker, matrix, matrix.range());
         let v = grouped_operand(checker, vector, vector.range());
         let replacement = match side {
+            DiagonalSide::Left if v.contains(['\n', '\r']) => format!("({v})[:, None] * {a}"),
             DiagonalSide::Left => format!("{v}[:, None] * {a}"),
             DiagonalSide::Right => format!("{a} * {v}"),
         };
@@ -156,21 +175,13 @@ mod typed {
             });
         }
         if proof.is_value_preserving() && !has_comment(checker, product) {
-            let touches_keyword = checker
-                .tokens()
-                .after(product.end())
-                .first()
-                .is_some_and(|t| t.start() == product.end() && t.kind().is_keyword());
-            let text = if touches_keyword {
-                format!("({replacement})")
-            } else {
-                replacement
-            };
-            diagnostic.fix = Some(Fix::safe_edit(Edit::range_replacement(
-                text,
+            diagnostic.fix = Some(Fix::safe_edit(expression_edit(
+                checker,
                 product.range(),
+                replacement,
             )));
         }
         checker.emit(diagnostic);
+        true
     }
 }

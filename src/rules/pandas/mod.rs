@@ -149,7 +149,10 @@ use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::checker::Checker;
-use crate::edits::{ImportEdit, ImportTarget, resolve_import};
+use crate::edits::{
+    ImportEdit, ImportTarget, binds_or_suspends, comprehension_clause, is_target_read_after,
+    iterable_source, range_in_parent, resolve_import,
+};
 use crate::registry::{FixSafety, RuleMeta};
 
 #[cfg(feature = "typed")]
@@ -1220,38 +1223,6 @@ fn is_mapping(checker: &Checker<'_>, binding: &Binding<'_>) -> bool {
     }
 }
 
-/// `for target in iterable`, ready for a comprehension, when `statement` can become one.
-///
-/// An `async for` or an `else` cannot. Neither can a loop whose target is read after the loop, or
-/// one in a class body, where a comprehension does not see the names of the class.
-pub fn comprehension_clause(checker: &Checker<'_>, statement: &StmtFor) -> Option<String> {
-    if statement.is_async
-        || !statement.orelse.is_empty()
-        || checker.semantic().current_scope().kind.is_class()
-        || is_target_read_after(checker, statement)
-        || binds_or_suspends(&statement.iter)
-    {
-        return None;
-    }
-    Some(format!(
-        "for {} in {}",
-        checker.slice(range_in_parent(
-            checker,
-            &statement.target,
-            statement.into()
-        )),
-        iterable_source(checker, &statement.iter, statement.into())
-    ))
-}
-
-/// Returns `true` if a variable that the loop binds is read outside the loop.
-fn is_target_read_after(checker: &Checker<'_>, statement: &StmtFor) -> bool {
-    any_over_expr(
-        &statement.target,
-        |expr| matches!(expr, Expr::Name(name) if is_read_outside(checker, name.id.as_str(), statement.range())),
-    )
-}
-
 /// `rows = []` and a loop right after it that only runs `rows.append(value)`.
 pub struct CollectingLoop<'a> {
     /// The statement `rows = []`.
@@ -1311,23 +1282,6 @@ pub fn collecting_loop<'a>(
         value,
         next: suite.next_sibling(),
     })
-}
-
-/// Source of the iterable of a loop, with parentheses where only a `for` statement can omit them.
-pub fn iterable_source(checker: &Checker<'_>, iterable: &Expr, parent: AnyNodeRef<'_>) -> String {
-    let range = range_in_parent(checker, iterable, parent);
-    let source = checker.slice(range);
-    let needs_parentheses = range == iterable.range()
-        && match iterable {
-            Expr::Tuple(tuple) => !tuple.parenthesized,
-            Expr::If(_) | Expr::Lambda(_) => true,
-            _ => false,
-        };
-    if needs_parentheses {
-        format!("({source})")
-    } else {
-        source.to_string()
-    }
 }
 
 /// Every call of the pandas function `reader`, such as `read_csv`, with the same path.
@@ -1570,27 +1524,6 @@ pub fn enclosing_suite<'a>(
         Some(parent) => traversal::suite(statement, parent),
         None => EnclosingSuite::new(checker.module_body(), statement.into()),
     }
-}
-
-/// Returns `true` for an expression that a comprehension cannot hold or would scope differently:
-/// a walrus, `yield` or `await`.
-pub fn binds_or_suspends(expr: &Expr) -> bool {
-    any_over_expr(expr, |inner| {
-        matches!(
-            inner,
-            Expr::Named(_) | Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Await(_)
-        )
-    })
-}
-
-/// Returns `true` if a read of `name`, as bound in the current scope, sits outside `range`.
-pub fn is_read_outside(checker: &Checker<'_>, name: &str, range: TextRange) -> bool {
-    let semantic = checker.semantic();
-    semantic
-        .current_scope()
-        .get_all(name)
-        .flat_map(|id| semantic.binding(id).references())
-        .any(|id| !range.contains_range(semantic.reference(id).range()))
 }
 
 /// An unsafe fix that writes `text` in place of `range`, unless that would drop a comment.
@@ -1875,11 +1808,6 @@ pub fn range_without_decorators(checker: &Checker<'_>, function: &StmtFunctionDe
         .find(|token| matches!(token.kind(), TokenKind::Def | TokenKind::Async))
         .map_or(function.start(), Ranged::start);
     TextRange::new(start, function.end())
-}
-
-/// Range of `expr`, including the parentheses that it has inside `parent`.
-pub fn range_in_parent(checker: &Checker<'_>, expr: &Expr, parent: AnyNodeRef<'_>) -> TextRange {
-    parenthesized_range(expr.into(), parent, checker.tokens()).unwrap_or_else(|| expr.range())
 }
 
 /// Report `call` with an unsafe fix that replaces it.

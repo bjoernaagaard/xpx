@@ -45,6 +45,7 @@ mod ttest_constant_sample;
 
 use std::borrow::Cow;
 
+use crate::edits::expression_edit as call_edit;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{ExceptHandler, Expr, ExprAttribute, ExprBinOp, ExprCall, ModModule, Stmt};
@@ -626,29 +627,6 @@ fn array_comprehension<'a>(
         && matches!(&*attr.value, Expr::Name(n) if matches!(n.id.as_str(),"np"|"numpy"))
         && module_member(checker, &array.func, "numpy", "array"))
     .then_some((array, &attr.value, &generator.iter))
-}
-
-// A keyword can touch an opening delimiter, as in return[...] or return(x).
-// A new identifier-prefixed expression in its place needs a token boundary.
-fn call_edit(
-    checker: &Checker<'_>,
-    range: ruff_text_size::TextRange,
-    mut replacement: String,
-) -> Edit {
-    if replacement.contains(['\n', '\r']) {
-        replacement.insert(0, '(');
-        replacement.push(')');
-    }
-    if !replacement.starts_with('(')
-        && checker
-            .tokens()
-            .before(range.start())
-            .last()
-            .is_some_and(|t| t.end() == range.start() && t.kind().is_keyword())
-    {
-        replacement.insert(0, ' ');
-    }
-    Edit::range_replacement(replacement, range)
 }
 
 // A call that replaces an operand does not need the parentheses that grouped the operand.

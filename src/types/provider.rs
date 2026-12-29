@@ -3,6 +3,7 @@ use std::cell::{OnceCell, RefCell};
 use ruff_db::files::File;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_python_ast as ast;
+use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
@@ -375,7 +376,25 @@ pub struct TyTypeProvider<'db> {
     db: &'db XpxDb,
     program_file: ProgramFile<'db>,
     model: OnceCell<SemanticModel<'db>>,
+    module_writes: OnceCell<FxHashSet<String>>,
     probe_cache: RefCell<FxHashMap<ProbeId, Option<Type<'db>>>>,
+}
+
+struct ModuleWrites<'a, 'db> {
+    provider: &'a TyTypeProvider<'db>,
+    paths: FxHashSet<String>,
+}
+
+impl<'ast> Visitor<'ast> for ModuleWrites<'_, '_> {
+    fn visit_expr(&mut self, expr: &'ast ast::Expr) {
+        if let ast::Expr::Attribute(attr) = expr
+            && !attr.ctx.is_load()
+            && let Some(path) = self.provider.module_path(expr)
+        {
+            self.paths.insert(path);
+        }
+        walk_expr(self, expr);
+    }
 }
 
 struct ProbeContext<'a, 'db> {
@@ -400,6 +419,7 @@ impl<'db> TyTypeProvider<'db> {
             db,
             program_file,
             model: OnceCell::new(),
+            module_writes: OnceCell::new(),
             probe_cache: RefCell::new(FxHashMap::default()),
         }
     }
@@ -436,10 +456,39 @@ impl<'db> TyTypeProvider<'db> {
         ))
     }
 
-    /// Returns the attribute path of `expr` below the library module `root`, such as `linalg.norm`
-    /// for `np.linalg.norm`. The base must be inferred as that exact module, so rebound aliases,
-    /// ambiguous imports and first-party modules that shadow the library return `None`.
+    /// Returns the attribute path below the exact library module, such as `linalg.norm`.
+    /// A module type alone cannot prove its members are intact. Reject visible writes
+    /// through any alias, including writes to a parent of the requested member.
     pub fn library_member(&self, expr: &ast::Expr, root: &str) -> Option<String> {
+        let path = self.module_path(expr)?;
+        let member = path.strip_prefix(root)?.strip_prefix('.')?;
+        if self.is_shadowed(root) {
+            return None;
+        }
+        let writes = self.module_writes.get_or_init(|| {
+            let parsed =
+                parsed_module(self.db, self.program_file.python_file(self.db)).load(self.db);
+            let mut index = ModuleWrites {
+                provider: self,
+                paths: FxHashSet::default(),
+            };
+            index.visit_body(&parsed.syntax().body);
+            index.paths
+        });
+        // A store names the member being written. Only a load relies on its
+        // previous value. Both need the path to its parent to be intact.
+        if (matches!(expr, ast::Expr::Attribute(a) if a.ctx.is_load()) && writes.contains(&path))
+            || !writes.is_empty()
+                && path
+                    .match_indices('.')
+                    .any(|(end, _)| writes.contains(&path[..end]))
+        {
+            return None;
+        }
+        Some(member.to_owned())
+    }
+
+    fn module_path(&self, expr: &ast::Expr) -> Option<String> {
         let mut path = Vec::new();
         let mut base = expr;
         while let ast::Expr::Attribute(attr) = base {
@@ -454,15 +503,8 @@ impl<'db> TyTypeProvider<'db> {
         else {
             return None;
         };
-        let submodule = module.name(self.db).as_str().strip_prefix(root)?;
-        if is_shadowed_library_module(self.db, root) {
-            return None;
-        }
-        if let Some(submodule) = submodule.strip_prefix('.') {
-            path.push(submodule);
-        } else if !submodule.is_empty() {
-            return None;
-        }
+        let name = module.name(self.db);
+        path.push(name.as_str());
         path.reverse();
         Some(path.join("."))
     }

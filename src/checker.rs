@@ -525,6 +525,40 @@ impl<'a> Checker<'a> {
         self.loop_depth > 0
     }
 
+    /// A generator expression is lazy. Count only surrounding eager loops and
+    /// comprehensions in the current execution scope.
+    #[cfg(feature = "typed")]
+    pub(crate) fn in_eager_loop(&self) -> bool {
+        let lazy = self
+            .semantic
+            .current_scopes()
+            .take_while(|scope| scope.kind.is_generator())
+            .filter(|scope| {
+                matches!(
+                    scope.kind,
+                    ScopeKind::Generator {
+                        kind: ruff_python_semantic::GeneratorKind::Generator,
+                        ..
+                    }
+                )
+            })
+            .count();
+        self.loop_depth as usize > lazy
+    }
+
+    #[cfg(feature = "typed")]
+    pub(crate) fn enclosing_function(&self) -> Option<&'a ruff_python_ast::StmtFunctionDef> {
+        match self
+            .semantic
+            .current_scopes()
+            .find(|scope| !scope.kind.is_generator())?
+            .kind
+        {
+            ScopeKind::Function(function) => Some(function),
+            _ => None,
+        }
+    }
+
     #[inline]
     #[must_use]
     pub const fn is_pack_active(&self, pack: Pack) -> bool {

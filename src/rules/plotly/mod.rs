@@ -27,10 +27,8 @@ pub(crate) use default_template::TemplateState;
 
 #[cfg(feature = "typed")]
 pub(super) fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if let Expr::Attribute(attr) = &*call.func
-        && checker.is_rule_enabled(&default_template::RULE)
-    {
-        default_template::check(checker, call, attr);
+    if checker.is_rule_enabled(&default_template::RULE) {
+        default_template::check(checker, call);
     }
 }
 

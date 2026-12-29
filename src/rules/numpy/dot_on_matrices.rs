@@ -1,6 +1,8 @@
-use super::{argument_range, grouped_operand, numpy_attr, unsafe_replacement};
+use super::{argument_range, grouped_operand, has_comment, numpy_attr};
 use crate::checker::Checker;
+use crate::edits::expression_edit;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall, Operator};
 use ruff_text_size::Ranged;
 
@@ -49,12 +51,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         }
         _ => false,
     };
-    let touches_keyword = checker
-        .tokens()
-        .after(call.end())
-        .first()
-        .is_some_and(|t| t.start() == call.end() && t.kind().is_keyword());
-    let text = if wrap || touches_keyword || product.contains(['\n', '\r']) {
+    let text = if wrap {
         format!("({product})")
     } else {
         product
@@ -64,6 +61,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         RULE.severity,
         call.range(),
         "For 2-D arrays, use @ for matrix multiplication.",
-        unsafe_replacement(checker, call, text),
+        (!has_comment(checker, call))
+            .then(|| Fix::unsafe_edit(expression_edit(checker, call.range(), text))),
     );
 }

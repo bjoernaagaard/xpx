@@ -14,32 +14,29 @@ pub use typed::check;
 
 #[cfg(feature = "typed")]
 mod typed {
-    use ruff_diagnostics::{Edit, Fix};
-    use ruff_python_ast::helpers::any_over_expr;
+    use ruff_diagnostics::Fix;
     use ruff_python_ast::{Expr, ExprCall, Stmt};
-    use ruff_python_semantic::{GeneratorKind, ScopeKind};
     use ruff_text_size::Ranged;
 
     use super::RULE;
     use crate::checker::Checker;
     use crate::diagnostic::{Evidence, Fact};
-    use crate::edits::{ImportTarget, resolve_import};
-    use crate::types::{ProbeId, TypeProvider};
+    use crate::edits::{
+        ImportTarget, binds_or_suspends, comprehension_clause, expression_edit, resolve_import,
+    };
+    use crate::types::{ProbeId, expr_matches_probe_with_caller_propagation};
 
-    pub fn check(checker: &mut Checker<'_>, call: &ExprCall, receiver: &Expr) {
-        if matches!(
-            checker.semantic().current_scope().kind,
-            ScopeKind::Generator {
-                kind: GeneratorKind::Generator,
-                ..
-            }
-        ) {
+    pub fn check<'a>(checker: &mut Checker<'a>, call: &ExprCall, receiver: &'a Expr) {
+        if !checker.in_eager_loop() {
             return;
         }
         let Some(facts) = checker.facts() else { return };
-        let evidence = facts
-            .provider()
-            .matches_probe(receiver, ProbeId::PolarsLazyFrame);
+        let evidence = expr_matches_probe_with_caller_propagation(
+            facts,
+            checker.enclosing_function(),
+            receiver,
+            ProbeId::PolarsLazyFrame,
+        );
         if !evidence.matched {
             return;
         }
@@ -76,26 +73,16 @@ mod typed {
             let [Stmt::Expr(body)] = &*stmt.body else {
                 return None;
             };
-            if stmt.is_async
-                || !stmt.orelse.is_empty()
-                || body.value.range() != call.range()
+            if body.value.range() != call.range()
                 || !stmt.target.is_name_expr()
-                || [&*stmt.iter, receiver].iter().any(|expr| {
-                    any_over_expr(expr, |e| {
-                        matches!(e, Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Named(_))
-                    })
-                })
+                || binds_or_suspends(receiver)
             {
                 return None;
             }
+            let clause = comprehension_clause(checker, stmt)?;
             (
                 stmt.range(),
-                format!(
-                    "[({}) for {} in ({})]",
-                    checker.slice(receiver),
-                    checker.slice(&*stmt.target),
-                    checker.slice(&*stmt.iter)
-                ),
+                format!("[({}) {clause}]", checker.slice(receiver)),
             )
         };
         if checker.indexer().comment_ranges().intersects(range) {
@@ -109,7 +96,7 @@ mod typed {
             },
             range.start(),
         )?;
-        let edit = Edit::range_replacement(format!("{module}.collect_all({queries})"), range);
+        let edit = expression_edit(checker, range, format!("{module}.collect_all({queries})"));
         Some(Fix::unsafe_edits(edit, import.edit).isolate(import.isolation))
     }
 }
