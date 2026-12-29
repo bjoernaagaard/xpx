@@ -152,6 +152,11 @@ use crate::checker::Checker;
 use crate::edits::{ImportEdit, ImportTarget, resolve_import};
 use crate::registry::{FixSafety, RuleMeta};
 
+#[cfg(feature = "typed")]
+pub(super) fn check_typed_call<'a>(_checker: &mut Checker<'a>, _call: &'a ExprCall) {}
+
+pub const TYPED_RULES: &[&RuleMeta] = &[];
+
 pub const RULES: &[&RuleMeta] = &[
     &aggregate_then_merge_back::RULE,
     &apply_arithmetic::RULE,

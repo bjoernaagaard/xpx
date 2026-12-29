@@ -10,6 +10,11 @@ use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
+#[cfg(feature = "typed")]
+pub(super) fn check_typed_call<'a>(_checker: &mut Checker<'a>, _call: &'a ExprCall) {}
+
+pub const TYPED_RULES: &[&RuleMeta] = &[];
+
 pub const RULES: &[&RuleMeta] = &[
     &polars_when_without_otherwise::RULE,
     &polars_sql_frame_globals::RULE,

@@ -1,5 +1,5 @@
 //! Compare counted structural fingerprints before rendering and exit gating.
-mod git;
+pub(crate) mod git;
 mod scopes;
 
 use std::collections::BTreeMap;
@@ -484,6 +484,10 @@ impl BaselineArgs {
     }
 
     pub fn check(&self, paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
+        crate::in_pool(options, || self.check_inner(paths, options))
+    }
+
+    fn check_inner(&self, paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
         ensure!(
             !paths.is_empty() && !options.fix && options.fix_output != crate::FixOutput::Diff,
             "baseline checks require read-only disk inputs"
@@ -524,12 +528,13 @@ impl BaselineArgs {
             options.min_severity = Severity::Hint;
         }
         let (_, cache) = crate::precollect_overlapping_references(&files, &options);
+        let session = crate::Session::new(&options, &files);
         let mut checked = files
             .par_iter()
             .map(|path| {
                 let rel = relative(&targets.root, &absolute(path)?)?;
                 let (mut result, scopes) = scopes::with_scopes(mode, || {
-                    crate::check_path_with_cache(path, &options, &cache)
+                    crate::check_path_with_cache(path, &options, &cache, &session)
                 });
                 if recording {
                     result.diagnostics.retain_mut(|d| {
@@ -604,5 +609,74 @@ impl BaselineArgs {
         let mut summary = crate::summarize(results, errors);
         summary.comparison = comparison;
         Ok(summary)
+    }
+}
+
+#[cfg(all(test, feature = "typed"))]
+mod typed_tests {
+    use std::process::Command;
+
+    use super::*;
+    use crate::types::engine::tests::options;
+
+    #[test]
+    fn unchanged_consumer_uses_dependencies_from_each_revision() {
+        let root = std::env::temp_dir().join(format!("xpx-typed-since-{}", std::process::id()));
+        fs::create_dir(&root).expect("create project");
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(&root)
+                .args([
+                    "-c",
+                    "user.name=xpx",
+                    "-c",
+                    "user.email=xpx@example.org",
+                    "-c",
+                    "commit.gpgSign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(output.status.success(), "{output:?}");
+        };
+        git(&["init", "-q"]);
+        let consumer = root.join("consumer.py");
+        let dependency = root.join("factory.py");
+        let deep = " + 1".repeat(2000);
+        fs::write(
+            &consumer,
+            format!("import polars\nfrom factory import frame\nobserve(frame)\nx = 0{deep}\n"),
+        )
+        .expect("consumer");
+        let since = BaselineArgs {
+            since: Some("HEAD".into()),
+            baseline: None,
+            prune_baseline: false,
+            write_baseline: None,
+        };
+        let mut options = options();
+        options.config = Config::default_with_root(&root);
+        let hit = "import polars as pl\nframe = pl.LazyFrame()\n";
+        let miss = "frame = 42\n";
+        for (old, new, introduced, resolved) in [(miss, hit, 1, 0), (hit, miss, 0, 1)] {
+            fs::write(&dependency, old).expect("old dependency");
+            git(&["add", "."]);
+            git(&["commit", "-qm", "base"]);
+            fs::write(&dependency, new).expect("change only the unselected dependency");
+            for jobs in [1, 3] {
+                options.jobs = jobs;
+                let summary = since
+                    .check(std::slice::from_ref(&consumer), &options)
+                    .expect("compare");
+                assert!(summary.io_errors.is_empty(), "{:?}", summary.io_errors);
+                let report = summary.comparison.expect("comparison");
+                assert_eq!(
+                    (report.new, report.unchanged, report.resolved),
+                    (introduced, 0, resolved)
+                );
+                assert_eq!(summary.diagnostics.len(), introduced);
+            }
+        }
+        fs::remove_dir_all(root).expect("clean up project");
     }
 }

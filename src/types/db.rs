@@ -83,6 +83,14 @@ pub fn derive_src_roots(project_root: Option<&Path>, targets: &[PathBuf]) -> Vec
     }
     let os = OsSystem::new(&cwd_sys);
 
+    roots_for_system(&os, project_root, targets)
+}
+
+pub(super) fn roots_for_system(
+    os: &dyn System,
+    project_root: Option<&Path>,
+    targets: &[PathBuf],
+) -> Vec<SystemPathBuf> {
     let mut seen: FxHashSet<SystemPathBuf> = FxHashSet::default();
     let mut roots: Vec<SystemPathBuf> = Vec::new();
     let mut push_unique = |sys: SystemPathBuf| {
@@ -92,7 +100,7 @@ pub fn derive_src_roots(project_root: Option<&Path>, targets: &[PathBuf]) -> Vec
     };
 
     if let Some(root) = project_root
-        && let Ok(sys) = canonical_existing_system_path(root, &os)
+        && let Ok(sys) = canonical_existing_system_path(root, os)
     {
         let src_dir = sys.join("src");
         if os.is_directory(&src_dir) {
@@ -102,7 +110,7 @@ pub fn derive_src_roots(project_root: Option<&Path>, targets: &[PathBuf]) -> Vec
     }
 
     for target in targets {
-        let Ok(abs_sys) = canonical_existing_system_path(target, &os) else {
+        let Ok(abs_sys) = canonical_existing_system_path(target, os) else {
             continue;
         };
         let dir = if os.is_file(&abs_sys) {
@@ -111,10 +119,10 @@ pub fn derive_src_roots(project_root: Option<&Path>, targets: &[PathBuf]) -> Vec
             abs_sys
         };
 
-        let non_pkg_root = nearest_non_package_parent(&os, &dir);
+        let non_pkg_root = nearest_non_package_parent(os, &dir);
         push_unique(non_pkg_root);
 
-        if let Some(marker_root) = find_project_marker_ancestor(&os, &dir) {
+        if let Some(marker_root) = find_project_marker_ancestor(os, &dir) {
             let src_dir = marker_root.join("src");
             if os.is_directory(&src_dir) {
                 push_unique(src_dir);
@@ -124,6 +132,7 @@ pub fn derive_src_roots(project_root: Option<&Path>, targets: &[PathBuf]) -> Vec
     }
 
     if roots.is_empty() {
+        let cwd_sys = os.current_directory().to_path_buf();
         let canon_cwd = os.canonicalize_path(&cwd_sys).unwrap_or(cwd_sys);
         if os.is_directory(&canon_cwd) {
             roots.push(canon_cwd);
@@ -231,25 +240,41 @@ impl XpxDb {
             .map_err(|p| anyhow!("non-UTF-8 current directory: {}", p.display()))?;
         let os = OsSystem::new(&cwd_sys);
 
+        Self::with_system(
+            config,
+            OverlaySystem::new(
+                os,
+                virtual_stub_root().to_path_buf(),
+                &BTreeSet::new(),
+                false,
+            ),
+        )
+    }
+
+    pub(super) fn with_system(config: &TyConfig, mut system: OverlaySystem) -> Result<Self> {
+        #[cfg(test)]
+        super::engine::DBS.set(super::engine::DBS.get() + 1);
+        let os = &system;
+        let cwd_sys = os.current_directory().to_path_buf();
         let project_root = match &config.project_root {
-            Some(root) => canonical_or_absolute_path(root, &os)?,
+            Some(root) => canonical_or_absolute_path(root, os)?,
             None => os.canonicalize_path(&cwd_sys).unwrap_or(cwd_sys),
         };
 
-        let src_roots = resolve_system_paths(&config.src_roots, &os, &project_root)?;
-        let extra_paths = resolve_optional_paths(&config.extra_paths, &os)?;
+        let src_roots = resolve_system_paths(&config.src_roots, os, &project_root)?;
+        let extra_paths = resolve_optional_paths(&config.extra_paths, os)?;
 
         let (python_environment, env_site_packages, real_stdlib_path, discovered_version) =
-            resolve_environment(&config.environment, &project_root, &os)?;
+            resolve_environment(&config.environment, &project_root, os)?;
 
         let mounted_stub_libraries = if config.enable_bundled_stubs {
-            select_conditional_stub_libraries(&os, &src_roots, &extra_paths, &env_site_packages)
+            select_conditional_stub_libraries(os, &src_roots, &extra_paths, &env_site_packages)
         } else {
             BTreeSet::new()
         };
 
         let virtual_root = virtual_stub_root().to_path_buf();
-        let system = OverlaySystem::new(os, virtual_root.clone(), &mounted_stub_libraries, true);
+        system.mount_stubs(&mounted_stub_libraries);
 
         let mut site_packages_paths = env_site_packages;
         // Virtual fallback root ALWAYS goes last in site_packages_paths.
@@ -282,7 +307,10 @@ impl XpxDb {
         let rule_selection = RuleSelection::from_registry(default_lint_registry());
 
         let mut db = Self {
+            #[cfg(not(test))]
             storage: salsa::Storage::default(),
+            #[cfg(test)]
+            storage: super::engine::tests::storage(),
             files: Arc::default(),
             system,
             vendored,
@@ -306,6 +334,10 @@ impl XpxDb {
         // Prime cached Program before cloning across workers.
         let _ = db.program();
         Ok(db)
+    }
+
+    pub(super) fn snapshot_error(&self) -> Option<&String> {
+        self.system.snapshot.as_ref()?.error.get()
     }
 
     /// Returns the Salsa-cached [`Program`].
@@ -427,7 +459,10 @@ impl XpxDb {
 
         if let Some(first_err) = parsed.as_ref().errors().first() {
             let locator = LineIndex::from_source_text(source.as_str());
-            let location = locator.line_column(first_err.location.start(), source.as_str());
+            let range = source.as_notebook().map_or(first_err.location, |nb| {
+                crate::notebook::NotebookMap::new(nb).clamp_to_cell(first_err.location)
+            });
+            let location = locator.line_column(range.start(), source.as_str());
             return Err(TargetLoadError::Syntax(SyntaxDiagnostic {
                 path: display_path.to_path_buf(),
                 location,

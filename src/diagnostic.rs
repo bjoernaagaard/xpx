@@ -33,6 +33,50 @@ pub struct Diagnostic {
     pub location: LineColumn,
     pub message: String,
     pub fix: Option<Fix>,
+    pub evidence: Vec<Evidence>,
+}
+
+/// Owned facts with source offsets in the same coordinate system as the diagnostic.
+/// Keep uncertainty intact, without retaining Salsa handles past the check.
+#[derive(Debug, Clone)]
+pub struct Evidence {
+    pub range: TextRange,
+    pub fact: Fact,
+}
+
+#[derive(Debug, Clone)]
+pub enum Fact {
+    #[cfg(feature = "typed")]
+    Type(crate::types::TypeEvidence),
+    #[cfg(feature = "typed")]
+    Callers(crate::types::CallerArgProvenance),
+    #[cfg(feature = "typed")]
+    JoinKeys(crate::types::JoinKeyEvidence),
+    #[cfg(feature = "typed")]
+    Diagonal(crate::types::DiagonalRewriteEvidence),
+    #[cfg(feature = "typed")]
+    Imports(crate::types::ImportedSideEffects),
+}
+
+impl Diagnostic {
+    pub fn new(
+        rule: &'static RuleMeta,
+        path: &Path,
+        range: TextRange,
+        location: LineColumn,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            rule,
+            severity: rule.severity,
+            path: path.to_path_buf(),
+            range,
+            location,
+            message: message.into(),
+            fix: None,
+            evidence: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -2212,6 +2256,7 @@ mod tests {
 
     fn make_diag(fix: Fix) -> Diagnostic {
         Diagnostic {
+            evidence: Vec::new(),
             rule: &RULE,
             severity: RULE.severity,
             path: PathBuf::from("test.py"),
@@ -2496,6 +2541,7 @@ mod tests {
         });
         // Single-line Unicode span (`x = "café" + ` is 13 Unicode chars, so `foo(a)` is cols 14..20).
         summary.diagnostics.push(Diagnostic {
+            evidence: Vec::new(),
             rule: &PYMC_RULE,
             severity: Severity::Error,
             path: special_path.clone(),
@@ -2509,6 +2555,7 @@ mod tests {
         });
         // Multi-line span (lines 2..5) must omit `col` and `endColumn` per GitHub Actions spec.
         summary.diagnostics.push(Diagnostic {
+            evidence: Vec::new(),
             rule: &PANDAS_RULE,
             severity: Severity::Warning,
             path: special_path,
@@ -2523,6 +2570,7 @@ mod tests {
         // Relative path without captured source resolves `file=` to absolute path while keeping
         // the short path in the message body and mapping Info to `notice`.
         summary.diagnostics.push(Diagnostic {
+            evidence: Vec::new(),
             rule: &PYTHON_RULE,
             severity: Severity::Info,
             path: PathBuf::from("./no_source.py"),
@@ -2577,6 +2625,7 @@ mod tests {
         assert_eq!(format_statistics(&empty, OutputFormat::Json).trim(), "[]");
 
         let make = |rule: &'static RuleMeta, fixable: bool| Diagnostic {
+            evidence: Vec::new(),
             rule,
             severity: rule.severity,
             path: PathBuf::from("a.py"),
@@ -2614,6 +2663,7 @@ mod tests {
         let mut summary = CheckSummary::default();
         let edit = Edit::range_deletion(TextRange::new(TextSize::from(0), TextSize::from(4)));
         summary.diagnostics.push(Diagnostic {
+            evidence: Vec::new(),
             rule: &RULE,
             severity: RULE.severity,
             path: PathBuf::from("virtual.py"),
@@ -2648,6 +2698,7 @@ mod tests {
             TextRange::new(TextSize::from(0), TextSize::from(6)),
         );
         summary.diagnostics.push(Diagnostic {
+            evidence: Vec::new(),
             rule: &RULE,
             severity: RULE.severity,
             path: path.clone(),
@@ -2661,6 +2712,7 @@ mod tests {
         });
         // Multi-edit fix mixing an insertion on line 1 with a whole-line deletion on line 2.
         summary.diagnostics.push(Diagnostic {
+            evidence: Vec::new(),
             rule: &RULE,
             severity: RULE.severity,
             path,

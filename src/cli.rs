@@ -548,6 +548,8 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
             python,
             python_version,
             type_check: args.type_check,
+            #[cfg(feature = "typed")]
+            jobs: args.jobs.map_or(0, NonZeroUsize::get),
             config,
         },
         format,
@@ -759,7 +761,9 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
     }
     let config = load_config(args, input)?;
     let resolved = resolve_check(args, input, config)?;
-    configure_rayon_jobs(args.jobs)?;
+    if !resolved.options.needs_types() {
+        configure_rayon_jobs(args.jobs)?;
+    }
     let stdin_fix = matches!(input, InputMode::Stdin(_)) && args.fix.fix;
     let check = |paths: &[PathBuf]| {
         if args.regression.active() {

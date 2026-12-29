@@ -21,6 +21,11 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
+#[cfg(feature = "typed")]
+pub(super) fn check_typed_call<'a>(_checker: &mut Checker<'a>, _call: &'a ExprCall) {}
+
+pub const TYPED_RULES: &[&RuleMeta] = &[];
+
 pub const RULES: &[&RuleMeta] = &[
     &axis_title_column_name::RULE,
     &box_plot_ink::RULE,

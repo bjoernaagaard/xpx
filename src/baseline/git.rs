@@ -1,9 +1,9 @@
 //! Read a commit without checking it out. Git supplies rename pairs and the
 //! tracked inventory, while normal xpx discovery supplies working-tree targets.
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, ensure};
 use rustc_hash::FxHashMap;
@@ -101,14 +101,18 @@ struct InputChanges {
     added: Vec<PathBuf>,
 }
 
-pub(super) struct Revision {
+pub(crate) struct Revision {
+    #[cfg(feature = "typed")]
+    pub(crate) db: crate::types::engine::SharedDb,
+    #[cfg(feature = "typed")]
+    pub(crate) targets: Vec<PathBuf>,
     commit: String,
     tracked: BTreeSet<String>,
-    links: BTreeMap<PathBuf, OnceCell<PathBuf>>,
+    links: BTreeMap<PathBuf, OnceLock<PathBuf>>,
     name_roots: Vec<Selection>,
     citations: Vec<Selection>,
     added: BTreeSet<PathBuf>,
-    untracked: OnceCell<BTreeSet<PathBuf>>,
+    untracked: OnceLock<BTreeSet<PathBuf>>,
     changed: BTreeSet<String>,
     converted: BTreeSet<String>,
     renamed: BTreeMap<String, String>,
@@ -148,7 +152,7 @@ impl Revision {
             if mode.starts_with("100") {
                 tracked.insert(path.to_owned());
             } else if mode.starts_with("120000") {
-                links.insert(root.join(path), OnceCell::new());
+                links.insert(root.join(path), OnceLock::new());
             }
         }
         let diff = git(
@@ -216,13 +220,17 @@ impl Revision {
             }
         }
         let mut revision = Self {
+            #[cfg(feature = "typed")]
+            db: OnceLock::new(),
+            #[cfg(feature = "typed")]
+            targets: Vec::new(),
             commit,
             tracked,
             links,
             name_roots: Vec::new(),
             citations: Vec::new(),
             added,
-            untracked: OnceCell::new(),
+            untracked: OnceLock::new(),
             changed,
             converted,
             renamed,
@@ -269,19 +277,7 @@ impl Revision {
     }
 
     fn show(&self, root: &Path, path: &str) -> Result<Option<String>> {
-        let object = format!("{}:{path}", self.commit);
-        // Compare checkout content on both sides, including LFS notebooks
-        // whose raw blobs are only pointers. Git applies configured filters.
-        let bytes = if self.converted.contains(path) {
-            git_with_attrs(
-                root,
-                &["cat-file", "--filters", &object],
-                Some(&self.commit),
-            )
-        } else {
-            git(root, &["show", "--no-textconv", &object, "--"])
-        }
-        .with_context(|| format!("cannot read {path:?} at {}", self.commit))?;
+        let bytes = read_blob(root, &self.commit, &self.converted, path)?;
         // Invalid historical input has no comparable diagnostics. A Git
         // failure above is still fatal, as are errors in the current file.
         Ok(String::from_utf8(bytes).ok())
@@ -367,6 +363,17 @@ impl Revision {
         checked: &[Checked<'_>],
     ) -> Result<(Counts, usize)> {
         let changes = self.restore_inputs(targets)?;
+        #[cfg(feature = "typed")]
+        if options.needs_types() {
+            self.targets = checked
+                .iter()
+                .map(|file| {
+                    targets
+                        .root
+                        .join(self.renamed.get(&file.relative).unwrap_or(&file.relative))
+                })
+                .collect();
+        }
         let mut prior = options.clone();
         let cross_file = options.config.has_source_reference_config()
             && options
@@ -423,9 +430,10 @@ impl Revision {
             } else {
                 file.path
             };
-            // A clean tracked file under identical settings has exactly the same
-            // multiset. No subprocess or second check is needed for that file.
-            if old == path
+            // Reuse only file-local results. A clean typed target still depends
+            // on its imported modules, including those outside the selected paths.
+            if !file.result.used_types
+                && old == path
                 && input == file.path
                 && !self.changed.contains(path)
                 && !self.context_changed(targets, file, config, cross_file)?
@@ -482,15 +490,16 @@ impl Revision {
         let root = &targets.root;
         // An unchanged name target may need re-evaluation under the old
         // reference corpus. Its bytes are already available locally.
-        let source = if self.changed.contains(old) || !root.join(old).is_file() {
-            let Some(text) = self.show(root, old)? else {
-                return Ok(Vec::new());
+        let source =
+            if options.needs_types() || self.changed.contains(old) || !root.join(old).is_file() {
+                let Some(text) = self.show(root, old)? else {
+                    return Ok(Vec::new());
+                };
+                text
+            } else {
+                std::fs::read_to_string(root.join(old))
+                    .with_context(|| format!("cannot read {old:?}"))?
             };
-            text
-        } else {
-            std::fs::read_to_string(root.join(old))
-                .with_context(|| format!("cannot read {old:?}"))?
-        };
         // Path-sensitive rules must see the same spelling on both sides.
         let original = root.join(old);
         let mode = scopes::Mode::Historical(scopes::Historical {
@@ -500,18 +509,29 @@ impl Revision {
             citation: self.selected(root, &original, check_path, &self.citations)?,
         });
         let notebook = self.was_notebook(root, &original, check_path)?;
+        let session = crate::Session {
+            config: &options.config,
+            #[cfg(feature = "typed")]
+            engine: crate::types::engine::Engine::historical(options, self, root, old),
+        };
         let (mut result, scopes) = scopes::with_scopes(mode, || {
             if notebook {
-                return crate::notebook::check_notebook_with_options(&source, check_path, options);
+                return crate::notebook::check_notebook_with_options(
+                    &source, check_path, options, &session,
+                );
             }
             let rules = options
                 .config
                 .rule_set_for_path(&options.rule_set, check_path);
-            let mut result =
-                crate::check_python_source(&source, check_path, &rules, &options.config);
+            let mut result = crate::check_python_source(&source, check_path, &rules, &session);
             result.source = Some(source);
             crate::filter_min_severity(result, options.min_severity)
         });
+        if result.used_types
+            && let Some(error) = result.io_error.as_ref()
+        {
+            anyhow::bail!("cannot check {old:?} at {}: {}", self.commit, error.message);
+        }
         // As with historical Python syntax errors, malformed notebooks
         // contribute no findings and can be fixed or deleted.
         Ok(fingerprints(path, &mut result, &scopes))
@@ -844,5 +864,65 @@ impl Revision {
             .collect();
         config.init_references_with_sources_map(&files, &borrowed);
         Ok(())
+    }
+}
+
+fn read_blob(
+    root: &Path,
+    commit: &str,
+    converted: &BTreeSet<String>,
+    path: &str,
+) -> Result<Vec<u8>> {
+    let object = format!("{commit}:{path}");
+    // Compare checkout content on both sides, including LFS notebooks
+    // whose raw blobs are only pointers. Git applies configured filters.
+    let bytes = if converted.contains(path) {
+        git_with_attrs(root, &["cat-file", "--filters", &object], Some(commit))
+    } else {
+        git(root, &["show", "--no-textconv", &object, "--"])
+    }
+    .with_context(|| format!("cannot read {path:?} at {commit}"))?;
+    Ok(bytes)
+}
+
+/// Ruff owns metadata, directory lookup and canonicalization in a closed filesystem.
+/// Only blobs actually requested by ty are decoded, using the same Git filters as targets.
+#[cfg(feature = "typed")]
+#[derive(Debug)]
+pub(crate) struct Snapshot {
+    pub index: ruff_db::system::InMemorySystem,
+    root: PathBuf,
+    commit: String,
+    converted: BTreeSet<String>,
+    pub error: OnceLock<String>,
+}
+
+#[cfg(feature = "typed")]
+impl Snapshot {
+    pub fn new(revision: &Revision, root: &Path) -> Result<Self> {
+        use ruff_db::system::{InMemorySystem, SystemPath};
+        let index = InMemorySystem::default();
+        let base = SystemPath::from_std_path(root).context("non-UTF-8 Git root")?;
+        for name in &revision.tracked {
+            index.fs().write_file_all(base.join(name), "")?;
+        }
+        Ok(Self {
+            index,
+            root: root.to_owned(),
+            commit: revision.commit.clone(),
+            converted: revision.converted.clone(),
+            error: OnceLock::new(),
+        })
+    }
+
+    pub fn read(&self, path: &ruff_db::system::SystemPath) -> std::io::Result<String> {
+        let path = self.index.fs().canonicalize(path)?;
+        let key = relative(&self.root, path.as_std_path()).map_err(std::io::Error::other)?;
+        let bytes =
+            read_blob(&self.root, &self.commit, &self.converted, &key).map_err(|error| {
+                self.error.get_or_init(|| error.to_string());
+                std::io::Error::other(error)
+            })?;
+        String::from_utf8(bytes).map_err(std::io::Error::other)
     }
 }
