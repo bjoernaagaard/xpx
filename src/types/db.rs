@@ -166,7 +166,10 @@ fn canonical_existing_system_path(path: &Path, system: &dyn System) -> Result<Sy
         .with_context(|| format!("failed to canonicalize path `{}`", path.display()))
 }
 
-fn canonical_or_absolute_path(path: &Path, system: &dyn System) -> Result<SystemPathBuf> {
+pub(super) fn canonical_or_absolute_path(
+    path: &Path,
+    system: &dyn System,
+) -> Result<SystemPathBuf> {
     let raw = SystemPathBuf::from_path_buf(path.to_path_buf())
         .map_err(|p| anyhow!("non-UTF-8 path: {}", p.display()))?;
     let os_path = if raw.is_absolute() {
@@ -174,9 +177,14 @@ fn canonical_or_absolute_path(path: &Path, system: &dyn System) -> Result<System
     } else {
         system.current_directory().join(&raw)
     };
-    Ok(system
-        .canonicalize_path(&os_path)
-        .unwrap_or_else(|_| SystemPath::absolute(&os_path, system.current_directory())))
+    match system.canonicalize_path(&os_path) {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SystemPath::absolute(
+            os_path.simplified(),
+            system.current_directory(),
+        )),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn find_project_marker_ancestor(system: &dyn System, start: &SystemPath) -> Option<SystemPathBuf> {
@@ -267,7 +275,15 @@ impl XpxDb {
         let extra_paths = resolve_optional_paths(&config.extra_paths, os)?;
 
         let (python_environment, env_site_packages, real_stdlib_path, discovered_version) =
-            resolve_environment(&config.environment, &project_root, system.os())?;
+            match resolve_environment(&config.environment, &project_root, system.os()) {
+                Ok(resolved) => resolved,
+                // Treat a stale ambient virtualenv like an absent interpreter. Project
+                // modules, vendored typeshed and conditional stubs are still available.
+                Err(_) if config.environment == EnvironmentMode::AutoDiscover => {
+                    (None, Vec::new(), None, None)
+                }
+                Err(error) => return Err(error),
+            };
         if system.snapshot.is_some() {
             system.environment_roots = env_site_packages
                 .iter()

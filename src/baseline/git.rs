@@ -106,6 +106,8 @@ pub(crate) struct Revision {
     #[cfg(feature = "typed")]
     pub(crate) db: crate::types::engine::SharedDb,
     #[cfg(feature = "typed")]
+    snapshot: OnceLock<Result<std::sync::Arc<Snapshot>, String>>,
+    #[cfg(feature = "typed")]
     pub(crate) targets: Vec<PathBuf>,
     commit: String,
     tracked: BTreeSet<String>,
@@ -223,6 +225,8 @@ impl Revision {
         let mut revision = Self {
             #[cfg(feature = "typed")]
             db: OnceLock::new(),
+            #[cfg(feature = "typed")]
+            snapshot: OnceLock::new(),
             #[cfg(feature = "typed")]
             targets: Vec::new(),
             commit,
@@ -355,6 +359,19 @@ impl Revision {
             }
         }
         Ok(changes)
+    }
+
+    #[cfg(feature = "typed")]
+    pub(crate) fn snapshot(&self, root: &Path) -> Result<std::sync::Arc<Snapshot>> {
+        self.snapshot
+            .get_or_init(|| {
+                Snapshot::new(self, root)
+                    .map(std::sync::Arc::new)
+                    .map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .map(std::sync::Arc::clone)
+            .map_err(|error| anyhow::anyhow!("{error}"))
     }
 
     #[cfg(feature = "typed")]
@@ -696,7 +713,12 @@ impl Revision {
                 } else {
                     let object = format!("{}:{}", self.commit, relative(root, &resolved)?);
                     let bytes = git(root, &["show", "--no-textconv", &object, "--"])?;
-                    let target = std::str::from_utf8(&bytes)?;
+                    let target = match std::str::from_utf8(&bytes) {
+                        Ok(target) => target,
+                        // An unrelated non-UTF-8 destination cannot name a module in the index.
+                        Err(_) if lookup.committed_only => return Ok(None),
+                        Err(error) => return Err(error.into()),
+                    };
                     slot.get_or_init(|| PathBuf::from(target))
                 }
             } else if !lookup.committed_only
@@ -930,13 +952,16 @@ impl Snapshot {
     pub fn new(revision: &Revision, root: &Path) -> Result<Self> {
         use ruff_db::system::{InMemorySystem, SystemPath};
         let index = InMemorySystem::default();
-        let base = SystemPath::from_std_path(root).context("non-UTF-8 Git root")?;
+        let base = SystemPath::from_std_path(root)
+            .context("non-UTF-8 Git root")?
+            .simplified();
         for name in &revision.tracked {
             index.fs().write_file_all(base.join(name), "")?;
         }
         // MemoryFileSystem has no symlink nodes. Index each valid link for directory
         // listings, and route its contents through the same committed-link resolver.
         let mut links = BTreeMap::new();
+        let mut directories = Vec::new();
         for path in revision.links.keys() {
             let mut lookup = LinkLookup {
                 committed_only: true,
@@ -946,25 +971,33 @@ impl Snapshot {
             else {
                 continue;
             };
-            let link = SystemPath::from_std_path(path).context("non-UTF-8 Git link")?;
-            let Some(dest) =
-                SystemPath::from_std_path(&destination).filter(|p| p.starts_with(base))
+            let link = SystemPath::from_std_path(path)
+                .context("non-UTF-8 Git link")?
+                .simplified();
+            let Some(dest) = SystemPath::from_std_path(&destination)
+                .map(SystemPath::simplified)
+                .filter(|p| p.starts_with(base))
             else {
                 continue;
             };
             if index.fs().is_file(dest) {
                 index.fs().write_file_all(link, "")?;
-            } else if index.fs().is_directory(dest) {
-                index.fs().create_directory_all(link)?;
+                links.insert(link.to_path_buf(), dest.to_path_buf());
             } else {
-                continue;
+                directories.push((link.to_path_buf(), dest.to_path_buf()));
             }
-            links.insert(link.to_path_buf(), dest.to_path_buf());
+        }
+        // File aliases may be the only entries creating a directory in the index.
+        for (link, dest) in directories {
+            if index.fs().is_directory(&dest) {
+                index.fs().create_directory_all(&link)?;
+                links.insert(link, dest);
+            }
         }
         Ok(Self {
             index,
             links,
-            root: root.to_owned(),
+            root: base.as_std_path().to_owned(),
             commit: revision.commit.clone(),
             converted: revision.converted.clone(),
             error: OnceLock::new(),

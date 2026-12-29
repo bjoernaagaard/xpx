@@ -350,3 +350,106 @@ fn probe_respects_pack_and_rule_ignores() {
         assert!(selected.type_packs().is_empty());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_project_shares_database_and_cross_directory_imports() {
+    let project = Project::new();
+    let real = project.0.join("real");
+    let alias = project.0.join("alias");
+    fs::create_dir_all(real.join("src")).expect("src directory");
+    std::os::unix::fs::symlink(&real, &alias).expect("project alias");
+    fs::write(
+        real.join("src/factory.py"),
+        "import polars as pl\nframe = pl.LazyFrame()\n",
+    )
+    .expect("factory");
+    let files = [alias.join("one/run.py"), real.join("two/run.py")];
+    for path in &files {
+        fs::create_dir_all(path.parent().expect("directory")).expect("scripts");
+        fs::write(
+            path,
+            "import polars\nfrom factory import frame\nobserve(frame)\n",
+        )
+        .expect("consumer");
+    }
+    let mut opts = options();
+    opts.config = crate::Config::default_with_root(&alias);
+    super::install(1, || {
+        let session = crate::Session::new(&opts, &files);
+        let before = super::DBS.get();
+        for path in &files {
+            let result = crate::check_file_once(path, &opts, &session);
+            assert_eq!(result.diagnostics.len(), 1, "{result:?}");
+        }
+        assert_eq!(super::DBS.get() - before, 1);
+    })
+    .expect("typed pool");
+}
+
+#[test]
+fn sibling_library_shadows_stubs_only_for_its_own_script() {
+    let project = Project::new();
+    let root = &project.0;
+    let script = root.join("scripts/run.py");
+    let other = root.join("other/run.py");
+    let source = "import polars as pl\nobserve(pl.LazyFrame())\n";
+    for path in [&script, &other] {
+        fs::create_dir_all(path.parent().expect("directory")).expect("scripts");
+        fs::write(path, source).expect("consumer");
+    }
+    let module = root.join("scripts/polars.py");
+    fs::write(&module, "class LazyFrame: pass\n").expect("shadow");
+    let mut opts = options();
+    opts.config = crate::Config::default_with_root(root);
+    for package in [false, true] {
+        if package {
+            fs::create_dir(root.join("scripts/polars")).expect("package");
+            fs::rename(&module, root.join("scripts/polars/__init__.py")).expect("package init");
+        }
+        let result = crate::check_paths(std::slice::from_ref(root), &opts).expect("check");
+        assert!(result.io_errors.is_empty(), "{:?}", result.io_errors);
+        assert_eq!(result.diagnostics.len(), 1, "{result:?}");
+        assert_eq!(result.diagnostics[0].path, other);
+        let result = check_source_with_options(source, &script, &opts);
+        assert!(
+            result.io_error.is_none() && result.diagnostics.is_empty(),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn stale_virtual_environment_preserves_pure_checks_but_explicit_python_is_strict() {
+    // Set VIRTUAL_ENV only in a child test process, never in the concurrent test runner.
+    const CHILD: &str = "XPX_TEST_STALE_ENVIRONMENT";
+    if std::env::var_os(CHILD).is_none() {
+        let project = Project::new();
+        let name = std::thread::current().name().expect("test name").to_owned();
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", &name])
+            .env(CHILD, "1")
+            .env("VIRTUAL_ENV", project.0.join("missing"))
+            .output()
+            .expect("run stale environment test");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+    let source = "import polars as pl\npl.DataFrame([[1, 2]], schema=['x', 'y'])\n";
+    let path = Path::new("one.py");
+    let mut opts = options();
+    let result = check_source_with_options(source, path, &opts);
+    assert!(result.io_error.is_none(), "{result:?}");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.rule.name == "polars-dataframe-orient")
+    );
+    opts.python = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from);
+    let result = check_source_with_options(source, path, &opts);
+    assert!(result.io_error.is_some(), "{result:?}");
+}

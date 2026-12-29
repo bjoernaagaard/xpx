@@ -11,13 +11,14 @@ use ruff_python_ast::token::TokenKind;
 use ruff_python_parser::{Mode, lexer::lex};
 use unicode_normalization::UnicodeNormalization;
 
-use super::db::roots_for_system;
-use super::overlay::Buffer;
+use super::db::{canonical_or_absolute_path, roots_for_system};
+use super::overlay::{Buffer, buffer_path};
+use super::stubs::{BUNDLED_STUB_LIBRARIES, has_first_party_module};
 use super::{
     EnvironmentMode, OverlaySystem, TargetLoadError, TyConfig, XpxDb, build_ty_rayon_pool,
     virtual_stub_root,
 };
-use crate::baseline::git::{Revision, Snapshot};
+use crate::baseline::git::Revision;
 use crate::checker::ModuleInput;
 use crate::config::{Config, TypeCheckMode};
 use crate::registry::{Pack, PackSet, RuleSet};
@@ -65,6 +66,19 @@ struct History<'a> {
     revision: &'a Revision,
     root: &'a Path,
     old: &'a str,
+}
+
+struct Target {
+    system: OverlaySystem,
+    project: SystemPathBuf,
+    path: SystemPathBuf,
+    local_library: Option<SystemPathBuf>,
+}
+
+impl Target {
+    fn shared(&self) -> bool {
+        self.path.starts_with(&self.project) && self.local_library.is_none()
+    }
 }
 
 pub(crate) struct Engine<'a> {
@@ -131,11 +145,15 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    fn project_root<'b>(&'b self, config: &'b Config) -> &'b Path {
-        let root = config.project_root();
-        self.repository
-            .filter(|repo| !root.starts_with(repo))
-            .unwrap_or(root)
+    fn project_root(&self, config: &Config, os: &OsSystem) -> Result<SystemPathBuf> {
+        let root = canonical_or_absolute_path(config.project_root(), os)?;
+        if let Some(repo) = self.repository {
+            let repo = canonical_or_absolute_path(repo, os)?;
+            if !root.starts_with(&repo) {
+                return Ok(repo);
+            }
+        }
+        Ok(root)
     }
 
     pub fn active(&self, source: &str, notebook: Option<&Notebook>, rules: &RuleSet) -> bool {
@@ -162,18 +180,7 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn in_project(&self, path: &Path, config: &Config) -> bool {
-        let root = self.project_root(config);
-        if self.history.is_some() {
-            return path.starts_with(root);
-        }
-        std::env::current_dir().is_ok_and(|cwd| {
-            path.canonicalize()
-                .is_ok_and(|p| p.starts_with(cwd.join(root)))
-        })
-    }
-
-    fn database(&self, buffer: Option<Buffer>, path: &Path, config: &Config) -> Result<XpxDb> {
+    fn target(&self, path: &Path, config: &Config) -> Result<Target> {
         let cwd = SystemPathBuf::from_path_buf(std::env::current_dir()?)
             .map_err(|_| anyhow!("non-UTF-8 current directory"))?;
         let mut system = OverlaySystem::new(
@@ -182,9 +189,9 @@ impl<'a> Engine<'a> {
             &BTreeSet::new(),
             false,
         );
-        let root = self.project_root(config);
+        let project = self.project_root(config, system.os())?;
         if let Some(history) = &self.history {
-            system.snapshot = Some(Arc::new(Snapshot::new(history.revision, history.root)?));
+            system.snapshot = Some(history.revision.snapshot(history.root)?);
         }
         let raw = SystemPath::from_std_path(path).context("non-UTF-8 input path")?;
         let target = if self.hermetic {
@@ -192,16 +199,42 @@ impl<'a> Engine<'a> {
             system.isolate(&name)?;
             name
         } else if self.history.is_some() {
-            system.canonicalize_path(raw)?
+            system.canonicalize_path(raw.simplified())?
         } else {
             buffer_path(system.os(), &cwd.join(raw))
         };
-        let project = SystemPath::from_std_path(root).context("non-UTF-8 project root")?;
-        let in_project = target.starts_with(SystemPath::absolute(project, &cwd));
+        // A bundled site-packages stub wins over ty's ancestor fallback. Only a
+        // script with a local library needs its own first-party search path.
+        let local_library = target
+            .parent()
+            .filter(|&parent| {
+                parent != project.as_path()
+                    && parent != project.join("src").as_path()
+                    && BUNDLED_STUB_LIBRARIES
+                        .iter()
+                        .any(|name| has_first_party_module(&system, parent, name))
+            })
+            .map(SystemPath::to_path_buf);
+        Ok(Target {
+            system,
+            project,
+            path: target,
+            local_library,
+        })
+    }
+
+    fn database(&self, buffer: Option<Buffer>, target: Target, config: &Config) -> Result<XpxDb> {
+        let shared = target.shared();
+        let Target {
+            mut system,
+            project,
+            path,
+            local_library,
+        } = target;
         if let Some(input) = buffer {
-            system.buffer = Some(Arc::new((target.clone(), input)));
+            system.buffer = Some(Arc::new((path.clone(), input)));
         }
-        let target = [target.into_std_path_buf()];
+        let target = [path.into_std_path_buf()];
         let python = self
             .options
             .and_then(|o| o.python.as_deref())
@@ -213,10 +246,17 @@ impl<'a> Engine<'a> {
         } else {
             EnvironmentMode::AutoDiscover
         };
-        let roots = roots_for_system(&system, in_project.then_some(root), &target);
+        let root = project.as_std_path();
+        let in_project = target[0].starts_with(root);
+        let mut roots = roots_for_system(&system, in_project.then_some(root), &target);
+        if let Some(parent) = local_library
+            && !roots.contains(&parent)
+        {
+            roots.insert(0, parent);
+        }
         let settings = TyConfig {
             environment,
-            project_root: Some(root.to_owned()),
+            project_root: Some(project.into_std_path_buf()),
             src_roots: roots
                 .into_iter()
                 .map(SystemPathBuf::into_std_path_buf)
@@ -228,7 +268,7 @@ impl<'a> Engine<'a> {
             ..TyConfig::default()
         };
         let db = XpxDb::with_system(&settings, system)?;
-        if !self.buffered && in_project {
+        if !self.buffered && shared {
             db.register_explicit_targets(self.files);
         } else {
             db.register_explicit_targets(&target);
@@ -259,11 +299,14 @@ impl<'a> Engine<'a> {
             } else {
                 target.is_symlink()
             };
-        // Outside the project a standalone script needs a private search path.
+        let prepared = match self.target(target, config) {
+            Ok(prepared) => prepared,
+            Err(error) => return io_failure(path, error.to_string()),
+        };
         let local = SharedDb::new();
         let scoped = if self.buffered {
             &self.shared
-        } else if alias || !self.in_project(target, config) {
+        } else if alias || !prepared.shared() {
             &local
         } else {
             shared
@@ -273,7 +316,7 @@ impl<'a> Engine<'a> {
                 Some(nb) => Buffer::Notebook(Box::new(nb.clone())),
                 None => Buffer::Python(source.to_owned()),
             });
-            self.database(buffer, target, config)
+            self.database(buffer, prepared, config)
                 .map(Mutex::new)
                 .map_err(|err| err.to_string())
         });
@@ -312,19 +355,6 @@ impl<'a> Engine<'a> {
         }
         result
     }
-}
-
-// A virtual leaf need not exist. Resolve its longest existing ancestor before
-// collapsing ".." so a symlink followed by ".." follows the filesystem.
-fn buffer_path(system: &OsSystem, path: &SystemPath) -> SystemPathBuf {
-    for parent in path.ancestors() {
-        if let Ok(base) = system.canonicalize_path(parent)
-            && let Ok(suffix) = path.strip_prefix(parent)
-        {
-            return SystemPath::absolute(suffix, base);
-        }
-    }
-    SystemPath::absolute(path, system.current_directory())
 }
 
 // Inspect only root positions. A from-import's member list, aliases and relative

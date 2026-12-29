@@ -739,13 +739,54 @@ mod typed_tests {
         #[cfg(unix)]
         {
             fs::remove_file(&installed).expect("replace with editable install");
-            std::os::unix::fs::symlink(&project_stub, &installed).expect("editable install");
+            let relative = site
+                .strip_prefix(root)
+                .expect("venv in project")
+                .components()
+                .map(|_| "..")
+                .collect::<PathBuf>()
+                .join("project_stub.pyi");
+            std::os::unix::fs::symlink(relative, &installed).expect("editable install");
             fs::write(&project_stub, "frame: int\n").expect("edit working tree");
+            assert_eq!(counts(), (0, 0, 1));
+            fs::remove_file(&project_stub).expect("dangling editable install");
             assert_eq!(counts(), (0, 0, 1));
             fs::write(&project_stub, stub).expect("restore working tree");
         }
         fs::remove_dir_all(&scripts).expect("delete scripts");
         assert_eq!(counts(), (0, 0, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn since_indexes_directory_aliases_after_file_links_and_skips_non_utf8_destinations() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let project = Project::new();
+        let root = &project.0;
+        git(root, &["init", "-q"]);
+        fs::create_dir(root.join("zzz")).expect("symlink-only directory");
+        fs::write(
+            root.join("factory.py"),
+            "import polars as pl\nframe = pl.LazyFrame()\n",
+        )
+        .expect("factory");
+        symlink("../factory.py", root.join("zzz/__init__.py")).expect("file alias");
+        symlink("zzz", root.join("alias")).expect("directory alias");
+        symlink(std::ffi::OsStr::from_bytes(b"\xff"), root.join("broken")).expect("non-UTF-8 link");
+        let consumer = root.join("consumer.py");
+        fs::write(
+            &consumer,
+            "import polars\nfrom alias import frame\nobserve(frame)\n",
+        )
+        .expect("consumer");
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        let summary = comparison()
+            .check(&[consumer], &options())
+            .expect("compare");
+        assert!(summary.io_errors.is_empty(), "{:?}", summary.io_errors);
+        let report = summary.comparison.expect("counts");
+        assert_eq!((report.new, report.unchanged, report.resolved), (0, 1, 0));
     }
 
     #[cfg(unix)]

@@ -180,6 +180,7 @@ impl OverlaySystem {
     // link back to project code. Never consult a live link inside the checkout.
     fn historical<'a>(&self, path: &'a SystemPath) -> Option<(&Snapshot, Cow<'a, SystemPath>)> {
         let snapshot = self.snapshot.as_deref()?;
+        let path = path.simplified();
         let project_file = |path: &SystemPath| {
             snapshot.contains(path)
                 && !self
@@ -190,13 +191,36 @@ impl OverlaySystem {
         if project_file(path) {
             return Some((snapshot, snapshot.resolve(path)));
         }
-        let physical = self.os.canonicalize_path(path).ok()?;
+        let physical = self.external_destination(path)?;
         project_file(&physical).then(|| {
             (
                 snapshot,
                 Cow::Owned(snapshot.resolve(&physical).into_owned()),
             )
         })
+    }
+
+    // An editable install can link to a file or directory deleted since the
+    // selected commit. Follow the link even when canonicalizing its leaf fails.
+    fn external_destination(&self, path: &SystemPath) -> Option<SystemPathBuf> {
+        if let Ok(physical) = self.os.canonicalize_path(path) {
+            return Some(physical);
+        }
+        for ancestor in path.ancestors() {
+            if let Ok(dest) = ancestor.as_std_path().read_link() {
+                let parent = self.os.canonicalize_path(ancestor.parent()?).ok()?;
+                let target = parent.join(SystemPath::from_std_path(&dest)?);
+                let full = target.join(path.strip_prefix(ancestor).ok()?);
+                return Some(buffer_path(&self.os, &full));
+            }
+            if let Ok(base) = self.os.canonicalize_path(ancestor) {
+                return Some(SystemPath::absolute(
+                    path.strip_prefix(ancestor).ok()?,
+                    base,
+                ));
+            }
+        }
+        None
     }
 
     fn input(&self, path: &SystemPath) -> Option<&Buffer> {
@@ -211,6 +235,19 @@ impl OverlaySystem {
     pub fn virtual_root(&self) -> &SystemPath {
         &self.virtual_tree.root
     }
+}
+
+// A virtual leaf need not exist. Resolve its longest existing ancestor before
+// collapsing ".." so a symlink followed by ".." follows the filesystem.
+pub(super) fn buffer_path(system: &OsSystem, path: &SystemPath) -> SystemPathBuf {
+    for parent in path.ancestors() {
+        if let Ok(base) = system.canonicalize_path(parent)
+            && let Ok(suffix) = path.strip_prefix(parent)
+        {
+            return SystemPath::absolute(suffix, base);
+        }
+    }
+    SystemPath::absolute(path, system.current_directory())
 }
 
 fn not_found(path: &SystemPath) -> io::Error {
