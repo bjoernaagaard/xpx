@@ -1,0 +1,6 @@
+from typing import Any
+from typing_extensions import Self
+
+class TransformedTargetRegressor:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+    def fit(self, X: Any, y: Any, **kwargs: Any) -> Self: ...

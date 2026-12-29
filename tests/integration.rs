@@ -1271,7 +1271,7 @@ def webel_step(mstl_window: int, muller_alpha: float) -> Literal["webbing", "dis
 }
 
 #[test]
-fn cli_distinguishes_promoted_forecast_rules_from_deferred_typed_rules() {
+fn cli_distinguishes_pure_forecast_rules_from_typed_statsmodels_rule() {
     let bin = env!("CARGO_BIN_EXE_xpx");
     let tmp = std::env::temp_dir().join(format!("xpx_typed_select_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -1288,24 +1288,14 @@ fn cli_distinguishes_promoted_forecast_rules_from_deferred_typed_rules() {
             .arg(&py_file)
             .output()
             .expect("run xpx check");
-        assert_eq!(
-            out.status.code(),
-            Some(2),
-            "expected exit 2 for `--select {selector}`, stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
         let stderr = String::from_utf8_lossy(&out.stderr);
         if cfg!(feature = "typed") {
-            assert!(
-                stderr.contains("queued for Phase 2"),
-                "unexpected typed stderr for `{selector}`: {stderr}"
-            );
+            assert!(out.status.success(), "{selector}: {stderr}");
         } else {
+            assert_eq!(out.status.code(), Some(2));
             assert!(
-                stderr.contains(
-                    "requires the typed build (build with --features typed; queued for Phase 2)"
-                ),
-                "unexpected pure stderr for `{selector}`: {stderr}"
+                stderr.contains("requires the typed build"),
+                "{selector}: {stderr}"
             );
         }
     }

@@ -307,6 +307,71 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
         )
     }
 
+    /// Recover constructor or training options only while the variable still
+    /// holds the original state. A later loop iteration can observe a write
+    /// below the prediction, but a write to an unrelated binding cannot.
+    pub(crate) fn unchanged_estimator_call(
+        &self,
+        expr: &'ast ast::Expr,
+    ) -> Option<&'ast ast::ExprCall> {
+        self.unchanged_call(expr, expr.range(), |_| true)
+    }
+
+    /// Check only the writes that invalidate this fact, through its point of use.
+    pub(crate) fn unchanged_call(
+        &self,
+        expr: &'ast ast::Expr,
+        at: TextRange,
+        invalidates: impl Fn(Option<&str>) -> bool,
+    ) -> Option<&'ast ast::ExprCall> {
+        let origin = super::provenance::unique_reaching_call(self, expr)?;
+        if let ast::Expr::Name(name) = expr
+            && let Some(writes) = self.call_index().direct_writes.get(name.id.as_str())
+        {
+            let runs_between = self.runs_between(origin.range(), at);
+            for write in writes {
+                if !invalidates(write.method) || !runs_between(write.receiver.start()) {
+                    continue;
+                }
+                let (defs, complete, _) = self.provider.raw_reaching_definitions(write.receiver)?;
+                if !complete
+                    || defs.into_iter().any(|def| {
+                        self.definition_value(def)
+                            .is_some_and(|value| value.range() == origin.range())
+                    })
+                {
+                    return None;
+                }
+            }
+        }
+        Some(origin)
+    }
+
+    /// Evidence for a single concrete library instance, excluding shadowing
+    /// packages and incomplete unions. The predicate matches the defining class.
+    pub(crate) fn instance_evidence(
+        &self,
+        expr: &ast::Expr,
+        root: &str,
+        matches: impl FnOnce(&str, &str) -> bool,
+    ) -> Option<crate::diagnostic::Evidence> {
+        use crate::diagnostic::{Evidence, Fact};
+        use crate::types::TypeEvidence;
+        let (classes, uncertainty) = self.provider.nominal_fqns(expr);
+        let [class] = classes.as_slice() else {
+            return None;
+        };
+        if uncertainty != TypeUncertainty::None
+            || class.module.split('.').next() != Some(root)
+            || !matches(&class.module, &class.name)
+            || self.provider.is_shadowed(root)
+        {
+            return None;
+        }
+        let evidence = TypeEvidence::matched_with(classes, self.provider.display_type(expr), None);
+        Some(Evidence::new(expr.range(), Fact::Type(evidence)))
+    }
+
     /// Whether `ty` infers a plain Python value such as a number, string or date.
     pub(crate) fn is_scalar(&self, expr: &ast::Expr) -> bool {
         let (classes, uncertainty) = self.provider.nominal_fqns(expr);

@@ -13,6 +13,121 @@ use ruff_text_size::{Ranged, TextRange};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
+mod dart_early_stopping;
+mod deprecated_eval_set;
+mod predict_disabled_shape_check;
+mod removed_training_keyword;
+mod sample_weight_without_eval_weight;
+
+pub const TYPED_RULES: &[&RuleMeta] = &[
+    &dart_early_stopping::RULE,
+    &deprecated_eval_set::RULE,
+    &predict_disabled_shape_check::RULE,
+    &removed_training_keyword::RULE,
+    &sample_weight_without_eval_weight::RULE,
+];
+
+#[cfg(feature = "typed")]
+pub fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    let method = call.func.as_attribute_expr();
+    match method.map(|a| a.attr.as_str()) {
+        Some("predict" | "predict_proba") => {
+            if checker.is_rule_enabled(&predict_disabled_shape_check::RULE) {
+                predict_disabled_shape_check::check(checker, call);
+            }
+            return;
+        }
+        Some("fit") => {
+            if checker.is_rule_enabled(&deprecated_eval_set::RULE) {
+                deprecated_eval_set::check(checker, call);
+            }
+            if checker.is_rule_enabled(&sample_weight_without_eval_weight::RULE) {
+                sample_weight_without_eval_weight::check(checker, call);
+            }
+        }
+        _ if !is_lightgbm_symbol(checker, &call.func, "train")
+            && !is_lightgbm_symbol(checker, &call.func, "cv") =>
+        {
+            return;
+        }
+        _ => {}
+    }
+    if checker.is_rule_enabled(&dart_early_stopping::RULE) {
+        dart_early_stopping::check(checker, call);
+    }
+    if checker.is_rule_enabled(&removed_training_keyword::RULE) {
+        removed_training_keyword::check(checker, call);
+    }
+}
+
+#[cfg(feature = "typed")]
+fn estimator_evidence(checker: &Checker<'_>, model: &Expr) -> Option<crate::diagnostic::Evidence> {
+    checker
+        .facts()?
+        .instance_evidence(model, "lightgbm", |module, name| {
+            module == "lightgbm.sklearn" && LGBM_ESTIMATORS.contains(&name)
+        })
+}
+
+#[cfg(feature = "typed")]
+fn training_evidence(
+    checker: &Checker<'_>,
+    call: &ExprCall,
+) -> Option<crate::diagnostic::Evidence> {
+    use crate::diagnostic::{Evidence, Fact};
+    use crate::types::{TypeEvidence, TypeProvider};
+    if let Expr::Attribute(attr) = &*call.func
+        && attr.attr.as_str() == "fit"
+    {
+        return estimator_evidence(checker, &attr.value);
+    }
+    // Dispatch already resolved the imported train/cv symbol. Verify ty sees a
+    // concrete callable too; cv's return type is a dictionary, not a booster.
+    let facts = checker.facts()?;
+    if !facts.is_known_callable(&call.func) || facts.provider().is_shadowed("lightgbm") {
+        return None;
+    }
+    let evidence =
+        TypeEvidence::matched_with(Vec::new(), facts.provider().display_type(&call.func), None);
+    Some(Evidence::new(call.func.range(), Fact::Type(evidence)))
+}
+
+#[cfg(feature = "typed")]
+fn targets_api(checker: &Checker<'_>, call: &ExprCall, minor: u64) -> bool {
+    checker.targets_since("lightgbm", &[4, minor])
+        && !checker.semantic().current_statements().any(|stmt| {
+            let Stmt::If(branch) = stmt else { return false };
+            ruff_python_ast::stmt_if::if_elif_branches(branch).any(|arm| {
+                if !arm
+                    .body
+                    .iter()
+                    .any(|s| s.range().contains_range(call.range()))
+                {
+                    return false;
+                }
+                let Expr::Call(test) = arm.test else {
+                    return false;
+                };
+                let Expr::Attribute(method) = &*test.func else {
+                    return false;
+                };
+                let [Expr::StringLiteral(prefix)] = test.arguments.args.as_slice() else {
+                    return false;
+                };
+                method.attr.as_str() == "startswith"
+                    && match prefix.value.to_str() {
+                        "3." => true,
+                        "4.0." | "4.1." | "4.2." | "4.3." | "4.4." | "4.5." => minor >= 6,
+                        "4.6." => minor >= 7,
+                        _ => false,
+                    }
+                    && checker.with_eval_scope(checker.guard_scope(stmt), || {
+                        is_lightgbm_symbol(checker, &method.value, "__version__")
+                    })
+            })
+        })
+}
+
 pub const RULES: &[&RuleMeta] = &[
     &lightgbm_manual_cv_loop::RULE,
     &bagging_without_frequency::RULE,

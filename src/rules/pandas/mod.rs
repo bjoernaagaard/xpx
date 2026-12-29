@@ -1640,20 +1640,7 @@ fn backslash_in_range(starts: &[TextSize], source: &str, range: TextRange) -> bo
         .is_some_and(|&start| range.contains(source.line_end(start) - TextSize::from(1)))
 }
 
-/// Returns `true` if the last argument has a comma after it.
-pub fn has_trailing_comma(checker: &Checker<'_>, arguments: &Arguments) -> bool {
-    checker
-        .tokens()
-        .in_range(arguments.inner_range())
-        .iter()
-        .rfind(|token| {
-            !matches!(
-                token.kind(),
-                TokenKind::NonLogicalNewline | TokenKind::Comment
-            )
-        })
-        .is_some_and(|token| token.kind() == TokenKind::Comma)
-}
+use crate::edits::has_trailing_comma;
 
 /// Test files, `conftest.py` and everything below a `tests` folder.
 pub fn is_test_path(path: &Path) -> bool {

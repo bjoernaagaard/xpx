@@ -61,6 +61,27 @@ use crate::edits::{
 };
 use crate::registry::{FixSafety, RuleMeta};
 
+mod class_weight_balanced_uncalibrated;
+mod transformed_target_pipeline_weight;
+
+pub const TYPED_RULES: &[&RuleMeta] = &[
+    &class_weight_balanced_uncalibrated::RULE,
+    &transformed_target_pipeline_weight::RULE,
+];
+
+#[cfg(feature = "typed")]
+pub fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&transformed_target_pipeline_weight::RULE)
+        && let Expr::Attribute(method) = &*call.func
+        && method.attr.as_str() == "fit"
+    {
+        transformed_target_pipeline_weight::check(checker, call, &method.value);
+    }
+    if checker.is_rule_enabled(&class_weight_balanced_uncalibrated::RULE) {
+        class_weight_balanced_uncalibrated::check(checker, call);
+    }
+}
+
 pub const RULES: &[&RuleMeta] = &[
     &array_split_rolling_origin::RULE,
     &auc_from_labels::RULE,
@@ -459,6 +480,63 @@ fn enclosing_suite<'a>(
         Some(parent) => traversal::suite(stmt, parent),
         None => EnclosingSuite::new(checker.module_body(), stmt.into()),
     }
+}
+
+fn pipeline_class_name(class: &str) -> Option<String> {
+    class
+        .starts_with(|c: char| c.is_ascii_uppercase())
+        .then(|| class.to_ascii_lowercase())
+}
+
+fn pipeline_parameter_fix(
+    call: &ExprCall,
+    pipeline: &ExprCall,
+    kind: &str,
+    key: &ruff_python_ast::Identifier,
+    class_name: impl Fn(&Expr) -> Option<String>,
+) -> Option<Fix> {
+    let step = last_step(pipeline, kind, class_name)?;
+    let name = format!("{step}__{key}");
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || !step.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || step.is_empty()
+        || step.contains("__")
+        || call.arguments.find_keyword(&name).is_some()
+    {
+        return None;
+    }
+    Some(Fix::unsafe_edit(Edit::range_replacement(name, key.range())))
+}
+
+fn last_step(
+    pipeline: &ExprCall,
+    kind: &str,
+    class_name: impl Fn(&Expr) -> Option<String>,
+) -> Option<String> {
+    if kind == "Pipeline" {
+        let steps = pipeline
+            .arguments
+            .find_argument_value("steps", 0)?
+            .as_list_expr()?;
+        let pair = steps.elts.last()?.as_tuple_expr()?;
+        return Some(
+            pair.elts
+                .first()?
+                .as_string_literal_expr()?
+                .value
+                .to_str()
+                .to_owned(),
+        );
+    }
+    let (last, earlier) = pipeline.arguments.args.split_last()?;
+    let name = class_name(last)?;
+    // Repeated estimator classes get numbered names that cannot be bare keywords.
+    for step in earlier {
+        if class_name(step)? == name {
+            return None;
+        }
+    }
+    Some(name)
 }
 
 fn supervised_step(checker: &Checker<'_>, step: &Expr) -> bool {

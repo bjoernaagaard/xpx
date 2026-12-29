@@ -6,11 +6,69 @@ pub mod removed_gpu_hist;
 pub mod reused_early_stopping_callback;
 
 use ruff_python_ast::{CmpOp, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
-use ruff_python_semantic::{ScopeId, ScopeKind};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
+
+mod dmatrix_rebuilt_for_predict;
+mod native_predict_after_early_stopping;
+mod removed_fit_keywords;
+mod sample_weight_without_eval_weight;
+
+pub const TYPED_RULES: &[&RuleMeta] = &[
+    &dmatrix_rebuilt_for_predict::RULE,
+    &native_predict_after_early_stopping::RULE,
+    &removed_fit_keywords::RULE,
+    &sample_weight_without_eval_weight::RULE,
+];
+
+#[cfg(feature = "typed")]
+pub fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    let Expr::Attribute(method) = &*call.func else {
+        return;
+    };
+    match method.attr.as_str() {
+        "fit" => {
+            if checker.is_rule_enabled(&removed_fit_keywords::RULE) {
+                removed_fit_keywords::check(checker, call, &method.value);
+            }
+            if checker.is_rule_enabled(&sample_weight_without_eval_weight::RULE) {
+                sample_weight_without_eval_weight::check(checker, call);
+            }
+        }
+        "predict" | "inplace_predict" if method.value.is_name_expr() => {
+            if method.attr.as_str() == "predict"
+                && checker.in_loop()
+                && checker.is_rule_enabled(&dmatrix_rebuilt_for_predict::RULE)
+            {
+                dmatrix_rebuilt_for_predict::check(checker, call, &method.value);
+            }
+            if checker.is_rule_enabled(&native_predict_after_early_stopping::RULE) {
+                native_predict_after_early_stopping::check(checker, call, method);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(feature = "typed")]
+fn estimator_evidence(checker: &Checker<'_>, model: &Expr) -> Option<crate::diagnostic::Evidence> {
+    checker
+        .facts()?
+        .instance_evidence(model, "xgboost", |module, name| {
+            module == "xgboost.sklearn" && XGB_ESTIMATORS.contains(&name)
+        })
+}
+
+#[cfg(feature = "typed")]
+fn booster_evidence(checker: &Checker<'_>, model: &Expr) -> Option<crate::diagnostic::Evidence> {
+    checker
+        .facts()?
+        .instance_evidence(model, "xgboost", |module, name| {
+            module == "xgboost.core" && name == "Booster"
+        })
+}
 
 pub const RULES: &[&RuleMeta] = &[
     &ineffective_max_quantile_batches::RULE,
@@ -255,36 +313,22 @@ fn in_body(body: &[Stmt], call: &ExprCall) -> bool {
         .is_some_and(|(first, last)| first.start() <= call.start() && call.end() <= last.end())
 }
 
-// A guard runs in the scope that owns its statement, even when the guarded
-// expression appears in a nested definition with shadowing parameters.
-fn guard_scope(checker: &Checker<'_>, stmt: &Stmt) -> ScopeId {
-    let semantic = checker.semantic();
-    semantic
-        .current_scope_ids()
-        .find(|&id| match semantic.scopes[id].kind {
-            ScopeKind::Function(f) => f.range().contains_range(stmt.range()),
-            ScopeKind::Class(c) => c.range().contains_range(stmt.range()),
-            _ => false,
-        })
-        .unwrap_or_else(ScopeId::global)
-}
-
 fn expected_failure(checker: &Checker<'_>, call: &ExprCall, exception: &str) -> bool {
     let matches_error = |e: &Expr| match exception {
-        "ValueError" => checker.semantic().match_builtin_expr(e, "ValueError"),
+        "ValueError" | "TypeError" => checker.semantic().match_builtin_expr(e, exception),
         _ => is_xgboost_symbol(checker, e, exception),
     };
     let catches = |e: &Expr| matches_error(e) || sequence(e).iter().any(matches_error);
     for stmt in checker.semantic().current_statements() {
         let expected = match stmt {
             Stmt::FunctionDef(f) if in_body(&f.body, call) => break,
-            Stmt::Try(t) if in_body(&t.body, call) => checker.with_eval_scope(guard_scope(checker, stmt), || {
+            Stmt::Try(t) if in_body(&t.body, call) => checker.with_eval_scope(checker.guard_scope(stmt), || {
                 t.handlers.iter().any(|handler| {
                     let ruff_python_ast::ExceptHandler::ExceptHandler(h) = handler;
                     h.type_.as_deref().is_some_and(catches)
                 })
             }),
-            Stmt::With(w) => checker.with_eval_scope(guard_scope(checker, stmt), || w.items.iter().any(|item| {
+            Stmt::With(w) => checker.with_eval_scope(checker.guard_scope(stmt), || w.items.iter().any(|item| {
                 let Some(ctx) = item.context_expr.as_call_expr() else {
                     return false;
                 };
@@ -339,7 +383,7 @@ fn legacy_branch(checker: &Checker<'_>, call: &ExprCall, versions: &[&str]) -> b
                 && version_operand(rhs)
                     .as_string_literal_expr()
                     .is_some_and(|s| versions.contains(&s.value.to_str()))
-                && checker.with_eval_scope(guard_scope(checker, stmt), || {
+                && checker.with_eval_scope(checker.guard_scope(stmt), || {
                     is_xgboost_symbol(checker, version_operand(lhs), "__version__")
                 })
         })

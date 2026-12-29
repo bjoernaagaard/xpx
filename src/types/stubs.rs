@@ -170,10 +170,35 @@ pub const BUNDLED_STUBS: &[BundledStubFile] = &[
     stub_file!("utilsforecast", "utilsforecast-stubs/__init__.pyi"),
     stub_file!("utilsforecast", "utilsforecast-stubs/evaluation.pyi"),
     stub_file!("utilsforecast", "utilsforecast-stubs/losses.pyi"),
-    // Scikit-learn (minimal for Nixtla contracts fixture)
+    // Scikit-learn
     stub_file!("sklearn", "sklearn-stubs/py.typed"),
     stub_file!("sklearn", "sklearn-stubs/__init__.pyi"),
+    stub_file!("sklearn", "sklearn-stubs/calibration.pyi"),
+    stub_file!("sklearn", "sklearn-stubs/compose/__init__.pyi"),
+    stub_file!("sklearn", "sklearn-stubs/compose/_target.pyi"),
+    stub_file!("sklearn", "sklearn-stubs/ensemble/__init__.pyi"),
+    stub_file!("sklearn", "sklearn-stubs/ensemble/_forest.pyi"),
+    stub_file!(
+        "sklearn",
+        "sklearn-stubs/ensemble/_hist_gradient_boosting/__init__.pyi"
+    ),
+    stub_file!(
+        "sklearn",
+        "sklearn-stubs/ensemble/_hist_gradient_boosting/gradient_boosting.pyi"
+    ),
     stub_file!("sklearn", "sklearn-stubs/linear_model/__init__.pyi"),
+    stub_file!("sklearn", "sklearn-stubs/linear_model/_logistic.pyi"),
+    stub_file!(
+        "sklearn",
+        "sklearn-stubs/linear_model/_stochastic_gradient.pyi"
+    ),
+    stub_file!("sklearn", "sklearn-stubs/pipeline.pyi"),
+    stub_file!("sklearn", "sklearn-stubs/preprocessing/__init__.pyi"),
+    stub_file!("sklearn", "sklearn-stubs/preprocessing/_data.pyi"),
+    stub_file!("sklearn", "sklearn-stubs/svm/__init__.pyi"),
+    stub_file!("sklearn", "sklearn-stubs/svm/_classes.pyi"),
+    stub_file!("sklearn", "sklearn-stubs/tree/__init__.pyi"),
+    stub_file!("sklearn", "sklearn-stubs/tree/_classes.pyi"),
 ];
 
 /// Returns the platform-appropriate virtual stub root as a [`SystemPath`].
