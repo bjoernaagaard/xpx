@@ -9,11 +9,13 @@ use std::cell::Cell;
 
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast as ast;
-use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use ruff_text_size::{Ranged, TextRange, TextSize};
+use rustc_hash::FxHashMap;
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::scope::{NodeWithScopeKind, NodeWithScopeRef};
 use ty_python_core::semantic_index;
+use ty_python_semantic::types::ide_support::resolved_call_definition;
 use ty_python_semantic::types::list_members::all_members;
 use ty_python_semantic::types::{Type, TypeDefinition};
 use ty_python_semantic::{HasType, SemanticModel};
@@ -95,63 +97,164 @@ pub fn prove_join_keys<'ast>(
     })
 }
 
-/// `ty` can miss exceptions from expressions such as a dict literal, so its
-/// post-block bindings and types are only reliable if the manager cannot suppress.
-fn may_resume_after_exception(facts: &FileFacts<'_, '_, '_>, call: &ast::ExprCall) -> bool {
-    struct PriorBlocks<'a, 'f, 'db, 'ast> {
-        facts: &'a FileFacts<'f, 'db, 'ast>,
-        before: ruff_text_size::TextSize,
-        found: bool,
+/// Earliest potentially suppressed exception per function, or `None` for the
+/// module. Class bodies execute in the enclosing flow, methods do not.
+#[derive(Default)]
+pub(super) struct JoinExits {
+    first: FxHashMap<Option<TextRange>, TextSize>,
+}
+
+impl JoinExits {
+    fn record(&mut self, scope: Option<TextRange>, at: TextSize) {
+        let first = self.first.entry(scope).or_insert(at);
+        *first = (*first).min(at);
     }
 
-    impl<'ast> StatementVisitor<'ast> for PriorBlocks<'_, '_, '_, 'ast> {
-        fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
-            if self.found || stmt.start() >= self.before {
+    /// Check each context expression only once per file. `ty` can miss exceptions
+    /// in expressions like dict literals, including when inferring helper results.
+    fn build(facts: &FileFacts<'_, '_, '_>) -> Self {
+        let mut scan = ExitScan {
+            facts,
+            exits: Self::default(),
+            scope: None,
+            loop_start: None,
+            finally_start: None,
+            calls: Vec::new(),
+        };
+        scan.visit_body(&facts.parsed().syntax().body);
+        let mut pending: Vec<_> = scan.exits.first.keys().flatten().copied().collect();
+        if pending.is_empty() {
+            return scan.exits;
+        }
+        // Resolve once, then propagate back through local wrappers in any source
+        // order. Removing each entry bounds the work even for recursive helpers.
+        let mut callers = FxHashMap::<_, Vec<_>>::default();
+        for (scope, at, call) in scan.calls {
+            if let Some(def) = resolved_call_definition(facts.provider().model(), call)
+                && let Some(range) = local_function(facts, def)
+            {
+                callers.entry(range).or_default().push((scope, at));
+            }
+        }
+        while let Some(callee) = pending.pop() {
+            if let Some(sites) = callers.remove(&callee) {
+                for (scope, at) in sites {
+                    scan.exits.record(scope, at);
+                    pending.extend(scope);
+                }
+            }
+        }
+        scan.exits
+    }
+}
+
+fn local_function<'db>(facts: &FileFacts<'_, 'db, '_>, def: Definition<'db>) -> Option<TextRange> {
+    let provider = facts.provider();
+    let db = provider.db();
+    if def.program_file(db) == provider.program_file()
+        && let DefinitionKind::Function(function) = def.kind(db)
+    {
+        return Some(function.node(facts.parsed()).range());
+    }
+    None
+}
+
+struct ExitScan<'a, 'f, 'db, 'ast> {
+    facts: &'a FileFacts<'f, 'db, 'ast>,
+    exits: JoinExits,
+    scope: Option<TextRange>,
+    loop_start: Option<TextSize>,
+    finally_start: Option<TextSize>,
+    calls: Vec<(Option<TextRange>, TextSize, &'ast ast::ExprCall)>,
+}
+
+impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
+    fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
+        let outer = (self.scope, self.loop_start, self.finally_start);
+        match stmt {
+            ast::Stmt::FunctionDef(function) => {
+                self.scope = Some(function.range());
+                self.loop_start = None;
+                self.finally_start = None;
+            }
+            // An exit later in the loop can matter on the next iteration.
+            ast::Stmt::For(_) | ast::Stmt::While(_) => {
+                self.loop_start.get_or_insert(stmt.start());
+            }
+            ast::Stmt::With(block)
+                if block.items.iter().any(|item| {
+                    !propagates_exceptions(self.facts, &item.context_expr, block.is_async)
+                }) =>
+            {
+                self.exits
+                    .record(self.scope, self.loop_start.unwrap_or(stmt.end()));
+            }
+            ast::Stmt::Try(block) => {
+                if let Some(first) = block.finalbody.first() {
+                    let start = self.finally_start.get_or_insert(first.start());
+                    *start = (*start).min(first.start());
+                }
+            }
+            ast::Stmt::Break(_) | ast::Stmt::Continue(_) | ast::Stmt::Return(_)
+                if self
+                    .finally_start
+                    .is_some_and(|start| start <= stmt.start()) =>
+            {
+                self.exits
+                    .record(self.scope, self.loop_start.unwrap_or(stmt.end()));
+            }
+            // The result of a standalone call cannot supply a join input.
+            // Still inspect its arguments and receiver, including inline joins.
+            ast::Stmt::Expr(statement) => {
+                walk_expr(self, &statement.value);
                 return;
             }
-            match stmt {
-                ast::Stmt::ClassDef(_) | ast::Stmt::FunctionDef(_) => return,
-                // On the next iteration even an exit after the join can matter.
-                ast::Stmt::For(_) | ast::Stmt::While(_) => {
-                    self.before = self.before.max(stmt.end());
-                }
-                // Outside a loop a manager enclosing the join has not exited yet.
-                ast::Stmt::With(block) if stmt.end() <= self.before => {
-                    self.found = block.items.iter().any(|item| {
-                        !propagates_exceptions(self.facts, &item.context_expr, block.is_async)
-                    });
-                }
-                _ => {}
-            }
-            walk_stmt(self, stmt);
+            _ => {}
         }
+        walk_stmt(self, stmt);
+        (self.scope, self.loop_start, self.finally_start) = outer;
     }
 
-    let parsed = facts.parsed();
-    let mut scan = PriorBlocks {
-        facts,
-        before: call.start(),
-        found: false,
-    };
+    fn visit_expr(&mut self, expr: &'ast ast::Expr) {
+        if let ast::Expr::Call(call) = expr {
+            self.calls
+                .push((self.scope, self.loop_start.unwrap_or(call.start()), call));
+        }
+        walk_expr(self, expr);
+    }
+}
+
+fn may_resume_after_exception(facts: &FileFacts<'_, '_, '_>, call: &ast::ExprCall) -> bool {
+    let exits = facts.join_exits.get_or_init(|| JoinExits::build(facts));
+    if exits.first.is_empty() {
+        return false;
+    }
     let provider = facts.provider();
     let Some(join_scope) = provider.model().scope(call.into()) else {
         return true;
     };
     let index = semantic_index(provider.db(), provider.program_file());
+    let mut deferred = false;
     for (_, scope) in index.ancestor_scopes(join_scope) {
-        match scope.node() {
-            NodeWithScopeKind::Module => scan.visit_body(&parsed.syntax().body),
-            NodeWithScopeKind::Function(function) => scan.visit_body(&function.node(parsed).body),
-            NodeWithScopeKind::Class(class) => scan.visit_body(&class.node(parsed).body),
-            _ => {}
-        }
-        // A closure can run after the rest of the enclosing scope has executed.
-        if !scope.is_eager() || matches!(scope.node(), NodeWithScopeKind::GeneratorExpression(_)) {
-            scan.before = parsed.syntax().end();
-        }
-        if scan.found {
+        let key = match scope.node() {
+            NodeWithScopeKind::Function(function) => Some(function.node(facts.parsed()).range()),
+            NodeWithScopeKind::Module => None,
+            _ => {
+                deferred |= !scope.is_eager()
+                    || matches!(scope.node(), NodeWithScopeKind::GeneratorExpression(_));
+                continue;
+            }
+        };
+        // A manager enclosing the join has not exited yet. A closure, however,
+        // can run after the rest of its enclosing scope has executed.
+        if exits
+            .first
+            .get(&key)
+            .is_some_and(|&at| deferred || at < call.end())
+        {
             return true;
         }
+        deferred = true;
     }
     false
 }
@@ -171,7 +274,7 @@ fn propagates_exceptions(facts: &FileFacts<'_, '_, '_>, expr: &ast::Expr, is_asy
     else {
         return false;
     };
-    if !matches!(exit.ty, Type::BoundMethod(_) | Type::FunctionLiteral(_)) {
+    if !matches!(exit.ty, Type::BoundMethod(_)) {
         return false;
     }
     let Some(TypeDefinition::Function(def)) = exit.ty.definition(db, &env) else {
@@ -234,6 +337,14 @@ enum KeyPlace {
     /// The index of a `DataFrame`. A list selects its columns, but on a `Series` it selects rows and
     /// can repeat them: `s[["a", "a"]]`.
     FrameIndex,
+}
+
+/// Where the evidence for at least one column comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColumnCheck {
+    Mask,
+    ProjectedPeer,
+    BeforeReset,
 }
 
 /// "Are rows distinct on `keys`, held in `place`, when `at` is evaluated?"
@@ -684,9 +795,31 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         match expr {
             ast::Expr::StringLiteral(name) => PANDAS_AGGREGATIONS.contains(&name.value.to_str()),
             ast::Expr::Lambda(_) => true,
-            ast::Expr::Name(_) | ast::Expr::Attribute(_) => self.facts.is_known_callable(expr),
+            ast::Expr::Name(_) | ast::Expr::Attribute(_) => {
+                self.facts.is_known_callable(expr) && !self.helper_can_suppress(expr)
+            }
             _ => false,
         }
+    }
+
+    /// A callback passed to pandas can be invoked without a call in the source.
+    fn helper_can_suppress(&self, expr: &ast::Expr) -> bool {
+        let provider = self.facts.provider();
+        let db = provider.db();
+        let Some(ty) = provider.inferred_type(expr) else {
+            return true;
+        };
+        let Some(TypeDefinition::Function(def)) = ty.definition(db, &db.program_environment())
+        else {
+            return false;
+        };
+        local_function(self.facts, def).is_some_and(|range| {
+            let exits = self
+                .facts
+                .join_exits
+                .get_or_init(|| JoinExits::build(self.facts));
+            exits.first.contains_key(&Some(range))
+        })
     }
 
     /// Matches `frame.groupby(keys, ...)`, optionally followed by a selection of other columns.
@@ -972,14 +1105,19 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         frame
             .as_name_expr()
             .is_some_and(|name| self.is_row_mask(mask, name, 0))
-            && (self.flat_when_nonempty(frame, mask.range(), 0, false)
+            && (self.flat_when_nonempty(frame, mask.range(), 0, ColumnCheck::Mask)
                 || peer.is_some_and(|(other, at)| {
                     // A frame with rows but no columns can join on a named index.
                     // In that case drop_duplicates skips validation of its subset.
                     other.as_subscript_expr().is_some_and(|projection| {
                         projection.slice.is_list_expr()
                             && self.key_list(&projection.slice).is_some()
-                            && self.flat_when_nonempty(&projection.value, at, 0, true)
+                            && self.flat_when_nonempty(
+                                &projection.value,
+                                at,
+                                0,
+                                ColumnCheck::ProjectedPeer,
+                            )
                     })
                 }))
     }
@@ -991,12 +1129,12 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         expr: &'ast ast::Expr,
         at: TextRange,
         depth: usize,
-        peer: bool,
+        check: ColumnCheck,
     ) -> bool {
         if depth >= MAX_PROOF_DEPTH || !self.take_step() {
             return false;
         }
-        let next = |value, at| self.flat_when_nonempty(value, at, depth + 1, peer);
+        let next = |value, at| self.flat_when_nonempty(value, at, depth + 1, check);
         match expr {
             ast::Expr::Name(name) => {
                 let Some(definitions) = self.facts.local_definitions(name) else {
@@ -1043,7 +1181,8 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                     // On nonempty frames pandas checks membership against complete labels.
                     // A string cannot be a tuple label, even if it names a first level.
                     "drop_duplicates" => {
-                        return !self.facts.is_foreign_frame(receiver, self.library)
+                        return check != ColumnCheck::BeforeReset
+                            && !self.facts.is_foreign_frame(receiver, self.library)
                             && args
                                 .find_argument_value("subset", 0)
                                 .is_some_and(|subset| self.key_list(subset).is_some());
@@ -1053,11 +1192,34 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                             if !self.facts.is_foreign_frame(frame, self.library))
                             && self.flat_aggregation(args);
                     }
-                    // A later projection does not prove a column was already present
-                    // at deduplication if the peer could have acquired it since.
-                    "assign" | "reset_index" if peer => false,
-                    "assign" => self.assign_adds_no_rows(args),
-                    "reset_index" | "drop" | "dropna" => true,
+                    "reset_index" => {
+                        // Restoring an index can add the very first columns to a
+                        // frame on which drop_duplicates skipped subset validation.
+                        if !args
+                            .find_keyword("drop")
+                            .is_some_and(|kw| is_literal_bool(&kw.value, true))
+                        {
+                            return self
+                                .facts
+                                .provider()
+                                .matches_probe(receiver, ProbeId::PandasSeries)
+                                .matched
+                                || self.flat_when_nonempty(
+                                    receiver,
+                                    at,
+                                    depth + 1,
+                                    ColumnCheck::BeforeReset,
+                                );
+                        }
+                        true
+                    }
+                    "size" => {
+                        return matches!(method_call(receiver), Some((frame, "groupby", group))
+                        if !self.facts.is_foreign_frame(frame, self.library)
+                            && group.find_keyword("as_index").is_none_or(|kw| is_literal_bool(&kw.value, true)));
+                    }
+                    "assign" => check == ColumnCheck::Mask && self.assign_adds_no_rows(args),
+                    "drop" | "dropna" => true,
                     _ => PANDAS_ROW_METHODS.contains(&method),
                 };
                 preserves && next(receiver, at)
@@ -1348,28 +1510,80 @@ fn column_of(expr: &ast::Expr) -> Option<(&ast::Expr, Vec<&str>)> {
     Some((&subscript.value, vec![key]))
 }
 
-/// Frame read by a direct column selection or a known column method.
+/// Match only accessors with a one-dimensional result. In particular,
+/// `dt.components`, `str.split(expand=True)` and `style.data` can produce frames.
 fn column_frame(expr: &ast::Expr) -> Option<&ast::ExprName> {
+    match expr {
+        ast::Expr::Attribute(attr) if attr.value.is_attribute_expr() => {
+            const FIELDS: &[&str] = &[
+                "year",
+                "month",
+                "day",
+                "hour",
+                "minute",
+                "second",
+                "date",
+                "time",
+                "dayofweek",
+                "weekday",
+                "dayofyear",
+                "quarter",
+                "days",
+                "seconds",
+            ];
+            let accessor = attr.value.as_attribute_expr()?;
+            if accessor.attr.as_str() != "dt" || !FIELDS.contains(&attr.attr.as_str()) {
+                return None;
+            }
+            direct_column(&accessor.value)
+        }
+        ast::Expr::Call(_) => {
+            const STR_METHODS: &[&str] = &[
+                "len",
+                "lower",
+                "upper",
+                "strip",
+                "lstrip",
+                "rstrip",
+                "startswith",
+                "endswith",
+                "contains",
+                "match",
+                "fullmatch",
+                "casefold",
+                "capitalize",
+                "title",
+                "replace",
+            ];
+            let (receiver, method, _) = method_call(expr)?;
+            if let Some(accessor) = receiver.as_attribute_expr()
+                && accessor.attr.as_str() == "str"
+                && STR_METHODS.contains(&method)
+            {
+                return direct_column(&accessor.value);
+            }
+            COLUMN_METHODS
+                .contains(&method)
+                .then(|| column_frame(receiver))
+                .flatten()
+        }
+        _ => direct_column(expr),
+    }
+}
+
+fn direct_column(expr: &ast::Expr) -> Option<&ast::ExprName> {
     match expr {
         ast::Expr::Subscript(subscript) if subscript.slice.is_string_literal_expr() => {
             subscript.value.as_name_expr()
         }
         ast::Expr::Attribute(attr) => {
             const NON_COLUMNS: &[&str] = &[
-                "style", "T", "values", "iloc", "loc", "iat", "at", "axes", "columns", "index",
-                "dtypes",
+                "style", "T", "values", "iloc", "loc", "iat", "at", "axes", "columns", "dtypes",
             ];
             if attr.attr.starts_with('_') || NON_COLUMNS.contains(&attr.attr.as_str()) {
                 return None;
             }
             attr.value.as_name_expr()
-        }
-        ast::Expr::Call(_) => {
-            let (receiver, method, _) = method_call(expr)?;
-            COLUMN_METHODS
-                .contains(&method)
-                .then(|| column_frame(receiver))
-                .flatten()
         }
         _ => None,
     }

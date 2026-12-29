@@ -34,6 +34,7 @@ pub struct FileFacts<'a, 'db, 'ast> {
     parsed: &'ast ParsedModuleRef,
     call_index: OnceCell<ModuleCallIndex<'ast>>,
     layout: OnceCell<FileLayout<'ast>>,
+    pub(super) join_exits: OnceCell<super::key_provenance::JoinExits>,
     disturbances: RefCell<FxHashMap<DisturbanceKey<'ast>, Rc<[Disturbance]>>>,
 }
 
@@ -126,6 +127,7 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
             parsed,
             call_index: OnceCell::new(),
             layout: OnceCell::new(),
+            join_exits: OnceCell::new(),
             disturbances: RefCell::new(FxHashMap::default()),
         }
     }

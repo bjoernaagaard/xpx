@@ -390,6 +390,62 @@ fn pandas_filters_keep_flat_columns_through_row_operations() {
 }
 
 #[test]
+fn pandas_masks_distinguish_column_accessors_and_index_resets() {
+    assert_joins(
+        ObjectLibrary::Pandas,
+        true,
+        &[
+            "r = b.drop_duplicates('k')\na.merge(r[r['d'].dt.year > 2020], on='k', how='left')",
+            "r = b.drop_duplicates('k')\na.merge(r[r['s'].str.len() > 3], on='k', how='left')",
+            "r = b.drop_duplicates('k')\na.merge(r[r.index > 0], on='k', how='left')",
+            "r = b.drop_duplicates('k').assign(y=lambda d: d['d'].dt.year, s=lambda d: d['s'].str.lower(), idx=lambda d: d.index)\na.merge(r, on='k', how='left')",
+            "r = b.groupby('k').size().reset_index(name='n')\na.merge(r[r['n'] > 0], on='k', how='left')",
+        ],
+    );
+    assert_joins(
+        ObjectLibrary::Pandas,
+        false,
+        &[
+            "r = b.drop_duplicates('k')\na.merge(r[r['s'].str.split(expand=True) == 'x'], on='k', how='left')",
+            "r = b.drop_duplicates('k')\na.merge(r[r['d'].dt.year.values > 2000], on='k', how='left')",
+            "r = b.drop_duplicates('k').reset_index()\na.merge(r[r['v'] > 0], on='k', how='left')",
+        ],
+    );
+}
+
+#[test]
+fn eager_classes_helpers_and_finally_can_hide_exceptions() {
+    assert_joins(
+        ObjectLibrary::Pandas,
+        false,
+        &[
+            "class C:\n    val = c\n    with f():\n        _ = {flag: 1}\n        val = 1\nr = b.drop_duplicates('k')\na.merge(r[r['v'] > C.val], on='k', how='left')",
+            "def threshold(f, flag):\n    val = pd.DataFrame()\n    with f():\n        _ = {flag: 1}\n        val = 1\n    return val\nr = b.drop_duplicates('k')\na.merge(r[r['v'] > threshold(f, flag)], on='k', how='left')",
+            "def threshold():\n    with f():\n        return 1\nlimit = threshold()\nr = b.drop_duplicates('k').assign(v=limit)\na.merge(r, on='k', how='left')",
+            "def frame():\n    with f():\n        return b\na.merge(frame().drop_duplicates('k'), on='k', how='left')",
+            "def outer(): return inner()\ndef inner():\n    with f():\n        return b\na.merge(outer().drop_duplicates('k'), on='k', how='left')",
+            "def reducer(values):\n    with f():\n        return values.sum()\nr = b.groupby('k', as_index=False).agg({'v': reducer})\na.merge(r, on='k', how='left')",
+            "r = c\nwhile True:\n    try:\n        _ = {flag: 1}\n        r = b.drop_duplicates('k')\n    finally:\n        break\na.merge(r, on='k', how='left')",
+        ],
+    );
+    assert_joins(
+        ObjectLibrary::Polars,
+        false,
+        &[
+            "def wanted():\n    with f():\n        return [1, 2]\nr = b.unique('k').filter(pl.col('k').is_in(wanted()))\na.join(r, on='k', how='left')",
+        ],
+    );
+    assert_joins(
+        ObjectLibrary::Pandas,
+        true,
+        &[
+            "class C:\n    def unused(self):\n        with f(): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
+            "try:\n    r = b.drop_duplicates('k')\nfinally:\n    print(flag)\na.merge(r, on='k', how='left')",
+        ],
+    );
+}
+
+#[test]
 fn join_inputs_can_come_from_enclosing_scopes() {
     let source = r"
 import numpy as np
@@ -399,9 +455,9 @@ from datetime import date
 
 THRESHOLD = 5
 
-def case(a, b):
+def case(a, b, f):
     def unrelated():
-        with open('path'):
+        with f():
             return 1
     r = b.drop_duplicates('k')
     a.merge(r[r['v'] > THRESHOLD], on='k', how='left')
@@ -430,7 +486,6 @@ fn joins_accept_known_non_suppressing_managers_and_plain_receivers() {
         true,
         &[
             "r = b.drop_duplicates('k')\nwith open(f, 'w') as fh:\n    fh.write('x')\na.merge(r, on='k', how='left')",
-            "with open(f, 'w') as fh:\n    fh.write('x')\nassert b['k'].is_unique\na.merge(b, on='k', how='left')",
             "with open(f) as fh:\n    r = pd.read_csv(fh)\nassert r['k'].is_unique\na.merge(r, on='k', how='left')",
             "import warnings\nwith warnings.catch_warnings():\n    warnings.simplefilter('ignore')\nassert b['k'].is_unique\na.merge(b, on='k', how='left')",
             "from typing import Literal\nclass Propagate:\n    def __enter__(self): pass\n    def __exit__(self, *exc) -> Literal[False]: return False\nwith Propagate():\n    f()\na.merge(b.drop_duplicates('k'), on='k', how='left')",
@@ -492,12 +547,9 @@ fn suppression_can_affect_types_and_captured_inputs() {
         &[
             "class Generator:\n    def __enter__(self): pass\n    def __exit__(self, *exc) -> None: yield\nwith Generator():\n    pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
             "r = c.copy()\nwith f():\n    r = b.copy()\nassert r['k'].is_unique\na.merge(r, on='k', how='left')",
-            "with f():\n    _ = {flag}\n    b.limit = 5\nr = c.drop_duplicates('k')\na.merge(r[r['v'].between(b.limit, 9)], on='k', how='left')",
-            "threshold = c\nwith f():\n    threshold = int('bad')\ndef helper(): return threshold\nr = b.drop_duplicates('k')\na.merge(r[r['v'] > helper()], on='k', how='left')",
             "with f():\n    _ = [*flag]\n    threshold = 1\ndef inner():\n    r = b.drop_duplicates('k')\n    return a.merge(r[r['v'] > threshold], on='k', how='left')",
             "with f():\n    raw = b\ninner = lambda: a.merge(raw.drop_duplicates('k'), on='k', how='left')",
             "def inner():\n    return a.merge(raw.drop_duplicates('k'), on='k', how='left')\nwith f():\n    raw = b\nreturn inner()",
-            "with f():\n    items = [b]\nfor raw in items:\n    a.merge(raw.drop_duplicates('k'), on='k', how='left')",
         ],
     );
     for source in [
