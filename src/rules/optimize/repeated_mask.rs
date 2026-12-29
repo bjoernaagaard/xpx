@@ -80,7 +80,13 @@ pub fn check<'a>(checker: &mut Checker<'a>, func: &'a StmtFunctionDef) {
     let mut next_suffix = 2usize;
     for finding in findings {
         let fix = if finding.can_hoist {
-            build_fix(checker, &finding, &mut used_names, &mut next_suffix)
+            build_fix(
+                checker,
+                scope_id,
+                &finding,
+                &mut used_names,
+                &mut next_suffix,
+            )
         } else {
             None
         };
@@ -154,10 +160,22 @@ struct AliasCollector<'a, 'b> {
     func_scope: Option<ScopeId>,
     uf: AliasUnionFind<'a>,
     literal_tables: FxHashMap<&'a str, bool>,
+    unknown_call_bound: FxHashSet<&'a str>,
 }
 
 impl<'a> AliasCollector<'a, '_> {
+    fn record_unknown_call_targets(&mut self, target: &'a Expr, value: &'a Expr) {
+        if let Expr::Call(call) = value
+            && !is_readonly_call_shallow(self.checker, self.func_scope, None, call)
+        {
+            collect_target_names(target, &mut |name| {
+                self.unknown_call_bound.insert(name);
+            });
+        }
+    }
+
     fn link_star(&mut self, target: &'a Expr, value: &'a Expr) {
+        self.record_unknown_call_targets(target, value);
         let mut sources = Vec::new();
         collect_alias_source_names(
             self.checker,
@@ -305,6 +323,7 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
 struct AliasGraph<'a> {
     component_of: FxHashMap<&'a str, usize>,
     literal_tables: RefCell<FxHashMap<&'a str, bool>>,
+    unknown_call_bound: FxHashSet<&'a str>,
 }
 
 impl<'a> AliasGraph<'a> {
@@ -314,11 +333,13 @@ impl<'a> AliasGraph<'a> {
             func_scope,
             uf: AliasUnionFind::default(),
             literal_tables: FxHashMap::default(),
+            unknown_call_bound: FxHashSet::default(),
         };
         collector.visit_body(body);
         Self {
             component_of: collector.uf.into_components(),
             literal_tables: RefCell::new(collector.literal_tables),
+            unknown_call_bound: collector.unknown_call_bound,
         }
     }
 
@@ -831,8 +852,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             {
                 if is_bitwise_mask_expr(self.checker, expr) {
                     if self.expr_mutates_mask(expr) {
-                        self.scan_expr(&b.left);
-                        self.scan_expr(&b.right);
+                        self.scan_mutating_bitwise_leaves(expr);
                     } else {
                         self.record_mask(expr, MaskUse::Escaping);
                     }
@@ -844,7 +864,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 if u.op == UnaryOp::Invert && contains_mask_leaf(self.checker, &u.operand) =>
             {
                 if self.expr_mutates_mask(expr) {
-                    self.scan_expr(&u.operand);
+                    self.scan_mutating_bitwise_leaves(&u.operand);
                 } else {
                     self.record_mask(expr, MaskUse::Escaping);
                 }
@@ -1043,28 +1063,46 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         }
     }
 
+    fn scan_mutating_bitwise_leaves(&mut self, expr: &'a Expr) {
+        let mut stack: Vec<&'a Expr> = vec![expr];
+        while let Some(node) = stack.pop() {
+            match node {
+                Expr::BinOp(b)
+                    if matches!(b.op, Operator::BitAnd | Operator::BitOr | Operator::BitXor) =>
+                {
+                    stack.push(&b.right);
+                    stack.push(&b.left);
+                }
+                Expr::UnaryOp(u) if u.op == UnaryOp::Invert => stack.push(&u.operand),
+                _ => self.scan_expr(node),
+            }
+        }
+    }
+
     fn scan_call(&mut self, expr: &'a Expr, call: &'a ExprCall) {
         if is_mask_call(self.checker, call) {
             let exclude = live_mask_idx(self.state, expr);
             let check_state = Some((&*self.state, self.aliases, exclude));
-            let takes_active =
-                call_takes_active_root(self.checker, call, self.state, self.aliases, exclude);
             let args_mutate = call
                 .arguments
                 .args
                 .iter()
                 .chain(call.arguments.keywords.iter().map(|kw| &kw.value))
                 .any(|a| expr_may_mutate_with_state(self.checker, self.func_scope, check_state, a));
-            let receiver_mutates = match call.func.as_ref() {
-                Expr::Attribute(attr) => expr_may_mutate_with_state(
-                    self.checker,
-                    self.func_scope,
-                    check_state,
-                    &attr.value,
-                ),
-                _ => false,
-            };
-            if !takes_active && !args_mutate && !receiver_mutates {
+            let receiver_mutates = !args_mutate
+                && match call.func.as_ref() {
+                    Expr::Attribute(attr) => expr_may_mutate_with_state(
+                        self.checker,
+                        self.func_scope,
+                        check_state,
+                        &attr.value,
+                    ),
+                    _ => false,
+                };
+            if !args_mutate
+                && !receiver_mutates
+                && !call_takes_active_root(self.checker, call, self.state, self.aliases, exclude)
+            {
                 self.record_mask(expr, MaskUse::Escaping);
                 return;
             }
@@ -1148,10 +1186,22 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
 
     fn scan_call_args(&mut self, arguments: &'a Arguments) {
         for arg in &arguments.args {
-            self.scan_expr(arg);
+            if let Expr::Starred(s) = arg {
+                self.scan_expr(&s.value);
+                if !is_non_generator_iterable(self.checker, self.func_scope, &s.value) {
+                    self.reset_all();
+                }
+            } else {
+                self.scan_expr(arg);
+            }
         }
         for kw in &arguments.keywords {
             self.scan_expr(&kw.value);
+            if kw.arg.is_none()
+                && !is_non_generator_iterable(self.checker, self.func_scope, &kw.value)
+            {
+                self.reset_all();
+            }
         }
     }
 }
@@ -1644,7 +1694,7 @@ fn call_takes_active_root(
     aliases: &AliasGraph<'_>,
     exclude: Option<usize>,
 ) -> bool {
-    if call.arguments.is_empty() || state.by_root.is_empty() {
+    if state.by_root.is_empty() {
         return false;
     }
     let Expr::Attribute(attr) = call.func.as_ref() else {
@@ -1653,6 +1703,18 @@ fn call_takes_active_root(
     if is_module_name(checker, &attr.value)
         || (attr.attr.as_str() == "join" && attr.value.is_string_literal_expr())
     {
+        return false;
+    }
+    // Wrapper objects returned by unknown calls (e.g. `box = Box(x); box.copy()`) may mutate the
+    // aliased operand through any method, even with empty or literal arguments.
+    if !aliases.unknown_call_bound.is_empty()
+        && let Some(recv_name) = target_root_name(&attr.value)
+        && aliases.unknown_call_bound.contains(recv_name)
+        && has_live_root_or_alias(state, aliases, recv_name, exclude)
+    {
+        return true;
+    }
+    if call.arguments.is_empty() {
         return false;
     }
     let is_mask_method = matches!(
@@ -2191,11 +2253,21 @@ fn collect_function_names(checker: &Checker<'_>, func: &StmtFunctionDef) -> FxHa
 
 fn allocate_mask_name(
     checker: &Checker<'_>,
+    func_scope: Option<ScopeId>,
     used: &mut FxHashSet<String>,
     next_suffix: &mut usize,
 ) -> String {
+    let semantic = checker.semantic();
     let available = |candidate: &str, used: &FxHashSet<String>| {
-        !used.contains(candidate) && !checker.semantic().has_builtin_binding(candidate)
+        !used.contains(candidate)
+            && !semantic.has_builtin_binding(candidate)
+            && !func_scope.is_some_and(|sid| {
+                semantic
+                    .scopes
+                    .ancestor_ids(sid)
+                    .skip(1)
+                    .any(|anc| semantic.scopes[anc].get(candidate).is_some())
+            })
     };
     if available("mask", used) {
         used.insert("mask".to_string());
@@ -2213,6 +2285,7 @@ fn allocate_mask_name(
 
 fn build_fix<'a>(
     checker: &Checker<'a>,
+    func_scope: Option<ScopeId>,
     finding: &RepeatedMaskFinding<'a>,
     used_names: &mut FxHashSet<String>,
     next_suffix: &mut usize,
@@ -2232,7 +2305,7 @@ fn build_fix<'a>(
         return None;
     }
     let indent = indentation(checker.source(), finding.first_stmt)?;
-    let var_name = allocate_mask_name(checker, used_names, next_suffix);
+    let var_name = allocate_mask_name(checker, func_scope, used_names, next_suffix);
     let mask_source =
         parenthesized_if_multiline(checker, finding.first_expr, finding.first_expr.range());
     let nl = checker.stylist().line_ending().as_str();

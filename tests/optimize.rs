@@ -465,6 +465,20 @@ def f(x):
     ] {
         assert!(check(clean).is_empty(), "expected clean for:\n{clean}");
     }
+
+    // Reserve enclosing module bindings so hoisting does not shadow `@mask` in `.query(...)`.
+    let global_mask = "\
+mask = 3
+def f(df):
+    a = (df[\"x\"] > 0).sum()
+    b = (df[\"x\"] > 0).mean()
+    return a, b, df.query(\"x > @mask\")
+";
+    let fixed_global = apply_unsafe(global_mask);
+    assert!(
+        fixed_global.contains("mask_2 = df[\"x\"] > 0"),
+        "{fixed_global}"
+    );
 }
 
 #[test]
@@ -652,6 +666,10 @@ def f(x):
         "import pandas as pd\ndef f(s, config: pd.DataFrame):\n    return s.isin(config.iloc[0, 0]).sum(), s.isin(config.iloc[0, 0]).sum()\n",
         "import pandas as pd\ndef f(s, config: pd.DataFrame):\n    return s.isin(config.iloc[~0, 0]).sum(), s.isin(config.iloc[~0, 0]).sum()\n",
         "import pandas as pd\ndef f(s, config: pd.Series):\n    return s.isin(config[\"ids\"]).sum(), s.isin(config[\"ids\"]).sum()\n",
+        "import pandas as pd\ndef f(s, it):\n    cfg = pd.concat([pd.Series({\"ids\": it})])\n    return s.isin(cfg[\"ids\"]).sum(), s.isin(cfg[\"ids\"]).sum()\n",
+        "import pandas as pd\ndef f(s, path):\n    cfg = pd.read_pickle(path)\n    return s.isin(cfg[\"ids\"]).sum(), s.isin(cfg[\"ids\"]).sum()\n",
+        "import pandas as pd\ndef f(s, cfg: pd.Series, sel):\n    _ = cfg[sel > 0]\n    return s.isin(cfg[\"ids\"]).sum(), s.isin(cfg[\"ids\"]).sum()\n",
+        "import pandas as pd\ndef f(s, cfg: pd.DataFrame, code):\n    return s.isin(cfg.loc[code == 1, \"ids\"]).sum(), s.isin(cfg.loc[code == 1, \"ids\"]).sum()\n",
         "import pandas as pd\ndef f(s, df: pd.DataFrame):\n    config = df.pipe(lambda d: d.iloc[0])\n    return s.isin(config[\"ids\"]).sum(), s.isin(config[\"ids\"]).sum()\n",
         "def f(s, db):\n    o = db.query(\"select ids\")\n    return s.isin(o[\"ids\"]).sum(), s.isin(o[\"ids\"]).sum()\n",
         "import pandas as pd\ndef f(s, df: pd.DataFrame):\n    o = df.head().to_dict()\n    return s.isin(o[\"ids\"]).sum(), s.isin(o[\"ids\"]).sum()\n",
@@ -683,6 +701,11 @@ fn repeated_mask_alias_and_nested_iteration_barriers() {
         "def f(x, it):\n    a = (x > 0).sum()\n    _ = [v for v, in [it]]\n    return a, (x > 0).sum()\n",
         "def f(x, it):\n    a = (x > 0).sum()\n    _ = [v for (v,), in [(it,)]]\n    return a, (x > 0).sum()\n",
         "def f(x, m, flag):\n    a = (x > 0).sum()\n    _ = flag and {**m}\n    return a, (x > 0).sum()\n",
+        "def f(x, m, sink):\n    a = (x > 0).sum()\n    return sink(**m, b=(x > 0).sum()), a\n",
+        "def f(x, Box):\n    box = Box(x)\n    a = x[x > 0].sum()\n    box.copy()\n    return a, x[x > 0].sum()\n",
+        "def f(x, Box):\n    box = Box(x)\n    a = x[x > 0].sum()\n    box.fillna(5)\n    return a, x[x > 0].sum()\n",
+        "cb = 0\nfrom callbacks import *\ndef f(x, df):\n    a = (x > 0).sum()\n    _ = df.loc[cb]\n    return a + (x > 0).sum()\n",
+        "def f(x, make_dict, n):\n    s = make_dict()\n    _ = s[n > 0]\n    a = (x > 0).sum()\n    _ = x.isin(s[\"ids\"])\n    return a, (x > 0).sum()\n",
         "def f(df, m):\n    a = df[df[\"x\"] == {**m}][\"a\"].sum()\n    b = df[df[\"x\"] == {**m}][\"b\"].sum()\n    return a + b\n",
         "def f(x, it):\n    a = (x > 0).sum()\n    _ = dict([it])\n    return a, (x > 0).sum()\n",
         "def f(df, x, other, g):\n    for _ in range(2):\n        a = (x > 0).sum()\n        _ = df[\"a\"].isin(other[\"id\"])\n        b = (x > 0).sum()\n        other = {\"id\": g}\n    return a, b\n",
@@ -704,7 +727,6 @@ fn repeated_mask_alias_and_nested_iteration_barriers() {
         "import pandas as pd\ndef f(x, g):\n    a = (x > 0).sum()\n    _ = pd.DataFrame(dict(n=g))\n    return a, (x > 0).sum()\n",
         "import pandas as pd\ndef f(x, ids: list[int], gen):\n    def swap():\n        nonlocal ids\n        ids = gen\n    swap()\n    a = (x > 0).sum()\n    _ = pd.Series(ids)\n    return a, (x > 0).sum()\n",
         "from collections.abc import Iterator\ndef f(x, df, cols: dict[str, Iterator[int]]):\n    a = (x > 0).sum()\n    _ = df.isin(cols)\n    return a, (x > 0).sum()\n",
-        "def f(x, h):\n    _ = h.between(x, 0, 1)\n    a = (x > 0).sum()\n    _ = h.between(x, 0, 1)\n    return a, (x > 0).sum()\n",
         "def f(x, box, h):\n    alias = box.get(\"missing\", x)\n    a = (x > 0).sum()\n    h.between(alias, 0, 1)\n    return a, (x > 0).sum()\n",
         "def f(df, x):\n    a = (df[\"x\"] > x).sum()\n    _ = df[\"h\"].quantile(x)\n    return a, (df[\"x\"] > x).sum()\n",
         "def f(df):\n    a = (df[\"a\"] > 0).sum()\n    _ = df[\"a\"].between(df, 1)\n    return a, (df[\"a\"] > 0).sum()\n",
@@ -712,4 +734,18 @@ fn repeated_mask_alias_and_nested_iteration_barriers() {
     ] {
         assert!(check(clean).is_empty(), "expected clean for:\n{clean}");
     }
+
+    // Reserve enclosing module bindings so hoisting does not shadow `@mask` in `.query(...)`.
+    let global_mask = "\
+mask = 3
+def f(df):
+    a = (df[\"x\"] > 0).sum()
+    b = (df[\"x\"] > 0).mean()
+    return a, b, df.query(\"x > @mask\")
+";
+    let fixed_global = apply_unsafe(global_mask);
+    assert!(
+        fixed_global.contains("mask_2 = df[\"x\"] > 0"),
+        "{fixed_global}"
+    );
 }

@@ -7813,6 +7813,21 @@ def p(df: pd.DataFrame):
             "\
 import pandas as pd
 
+def read_col_method(df: pd.DataFrame) -> pd.DataFrame:
+    return df.assign(margin=pd.col(\"cost\").abs())
+
+def join(df: pd.DataFrame) -> pd.DataFrame:
+    return df.join(pd.DataFrame({\"cost\": [2]}, index=df.index))
+
+def p(df: pd.DataFrame):
+    return df.pipe(read_col_method).pipe(join)
+",
+        ),
+        (
+            "step-reads-later-column",
+            "\
+import pandas as pd
+
 def read_nested_copy(df: pd.DataFrame) -> pd.DataFrame:
     df[\"y\"] = df.assign(cost=1)[df.copy()[\"cost\"] > 0][\"a\"]
     return df
@@ -8185,6 +8200,12 @@ def p_custom_box_assign(df: pd.DataFrame, make_box) -> pd.DataFrame:
     box.assign(x=1)
     return join_cost(df)
 
+def p_custom_box_drop(df: pd.DataFrame, make_box) -> pd.DataFrame:
+    box = make_box(df)
+    df = add_cost_ip(df)
+    box.drop(\"cost\")
+    return join_cost(df)
+
 def p_for_unpack_it(df: pd.DataFrame, it) -> pd.DataFrame:
     df = add_cost_ip(df)
     for v, in [it]:
@@ -8282,6 +8303,11 @@ def step_reset_index_col(df: pd.DataFrame) -> pd.DataFrame:
     _ = df.reset_index()[\"cost\"]
     return df
 
+def step_scalar_cmp_and_dyn_join(df: pd.DataFrame, col_name: str) -> pd.DataFrame:
+    _ = df[1 == 1][\"cost\"]
+    df = df.join(pd.DataFrame({col_name: [1]}, index=df.index))
+    return df.assign(k=df[\"cost\"])
+
 def join_cost(frame: pd.DataFrame, _extra=None) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
     return frame.join(cost)
@@ -8309,6 +8335,9 @@ def p7(df: pd.DataFrame) -> pd.DataFrame:
 
 def p8(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(step_reset_index_col).pipe(join_cost)
+
+def p9(df: pd.DataFrame, col_name: str) -> pd.DataFrame:
+    return df.pipe(step_scalar_cmp_and_dyn_join, col_name).pipe(join_cost)
 ";
     assert!(check("step-reads-later-column", temp_deferred_ok).is_empty());
 
@@ -8345,10 +8374,14 @@ def p(df: pd.DataFrame) -> pd.DataFrame:
 }
 
 #[test]
-fn step_order_self_assign_and_fanout_are_linear() {
-    // Self-referential `.assign(cost=cost)` and fan-out chains must never stack-overflow or blow up.
+fn step_order_self_assign_and_fanout_terminate() {
+    // Self-referential `.assign(cost=cost)` and fan-out chains terminate cleanly and still
+    // detect a conflicting earlier column.
     let self_assign = "\
 import pandas as pd
+
+def seed_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(cost=1)
 
 def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
     cost = frame[\"unit_cost\"] * 2
@@ -8356,9 +8389,9 @@ def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.join(cost)
 
 def p(frame: pd.DataFrame) -> pd.DataFrame:
-    return frame.pipe(add_cost)
+    return frame.pipe(seed_cost).pipe(add_cost)
 ";
-    assert!(check("step-joins-existing-column", self_assign).is_empty());
+    assert_eq!(check("step-joins-existing-column", self_assign).len(), 1);
 
     let mut fanout = String::from("import pandas as pd\ndef s(v0):\n");
     for i in 1..=26 {
