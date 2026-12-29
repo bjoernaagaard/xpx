@@ -10,14 +10,11 @@ use std::cell::Cell;
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast as ast;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_text_size::{Ranged, TextRange, TextSize};
-use rustc_hash::{FxHashMap, FxHashSet};
+use ruff_text_size::{Ranged, TextRange};
+use rustc_hash::FxHashSet;
 use ty_python_core::definition::{Definition, DefinitionKind};
-use ty_python_core::scope::{NodeWithScopeKind, NodeWithScopeRef};
+use ty_python_core::scope::NodeWithScopeRef;
 use ty_python_core::semantic_index;
-use ty_python_semantic::types::ide_support::{
-    ResolvedDefinition, definitions_for_callable, static_member_type_for_attribute,
-};
 use ty_python_semantic::types::list_members::all_members;
 use ty_python_semantic::types::{Type, TypeDefinition};
 use ty_python_semantic::{HasType, SemanticModel};
@@ -57,8 +54,8 @@ impl JoinKeyEvidence {
 
 /// Checks the keys of a `left.merge(right, ...)`, `pd.merge(left, right, ...)` or Polars
 /// `left.join(right, ...)` call. Returns `None` when the call does not name its keys as string
-/// literals, passes unsupported arguments such as `**kwargs`, or may run on an exception
-/// path where the inferred bindings are unreliable.
+/// literals, passes unsupported arguments such as `**kwargs`, occurs inside a `finally`
+/// suite, or belongs to a file where suppressed exceptions can invalidate inferred bindings.
 ///
 /// The proof takes pandas uniqueness checks at their word. An `object` key column that mixes
 /// `None`, `NaN` and `pd.NA` passes them although `merge` matches these values with each other.
@@ -82,7 +79,8 @@ pub fn prove_join_keys<'ast>(
     };
     let join = proof.parse_join(call)?;
     let at = call.range();
-    if may_resume_after_exception(facts, call) {
+    let exits = facts.join_exits.get_or_init(|| JoinExits::build(facts));
+    if exits.may_suppress || exits.in_finally.contains(&at) {
         return None;
     }
     let query = |keys, other| Query {
@@ -100,257 +98,82 @@ pub fn prove_join_keys<'ast>(
     })
 }
 
-/// Earliest potentially suppressed exception per function, or `None` for the
-/// module. Class bodies execute in the enclosing flow, methods do not.
+/// Python can invoke helpers implicitly, including through descriptors and callbacks.
+/// A suppression site anywhere in this file can invalidate a type used by the join.
 #[derive(Default)]
 pub(super) struct JoinExits {
-    first: FxHashMap<Option<TextRange>, TextSize>,
-    /// A cleanup can see an earlier binding even if normal execution after it cannot.
+    may_suppress: bool,
+    /// Cleanup code can see an earlier binding even if normal execution after it cannot.
     in_finally: FxHashSet<TextRange>,
 }
 
 impl JoinExits {
-    fn record(&mut self, scope: Option<TextRange>, at: TextSize) {
-        let first = self.first.entry(scope).or_insert(at);
-        *first = (*first).min(at);
-    }
-
-    /// Check each context expression only once per file. `ty` can miss exceptions
-    /// in expressions like dict literals, including when inferring helper results.
     fn build(facts: &FileFacts<'_, '_, '_>) -> Self {
         let mut scan = ExitScan {
             facts,
             exits: Self::default(),
-            context: ExitContext::default(),
-            calls: Vec::new(),
+            caught: false,
+            in_finally: false,
         };
         scan.visit_body(&facts.parsed().syntax().body);
-        let mut pending: Vec<_> = scan.exits.first.keys().flatten().copied().collect();
-        if pending.is_empty() {
-            return scan.exits;
-        }
-        // Resolve once, then propagate back through local wrappers in any source
-        // order. Removing each entry bounds the work even for recursive helpers.
-        let mut callers = FxHashMap::<_, Vec<_>>::default();
-        for (scope, at, invocation) in scan.calls {
-            for range in invocation.local_functions(facts) {
-                callers.entry(range).or_default().push((scope, at));
-            }
-        }
-        while let Some(callee) = pending.pop() {
-            if let Some(sites) = callers.remove(&callee) {
-                for (scope, at) in sites {
-                    scan.exits.record(scope, at);
-                    pending.extend(scope);
-                }
-            }
-        }
         scan.exits
     }
-}
-
-fn local_function<'db>(facts: &FileFacts<'_, 'db, '_>, def: Definition<'db>) -> Option<TextRange> {
-    let provider = facts.provider();
-    let db = provider.db();
-    if def.program_file(db) == provider.program_file()
-        && let DefinitionKind::Function(function) = def.kind(db)
-    {
-        return Some(function.node(facts.parsed()).range());
-    }
-    None
-}
-
-enum Invocation<'ast> {
-    Call(&'ast ast::ExprCall),
-    Implicit(&'ast ast::Expr),
-    Property(&'ast ast::ExprAttribute),
-}
-
-impl Invocation<'_> {
-    fn local_functions<'db>(&self, facts: &FileFacts<'_, 'db, '_>) -> Vec<TextRange> {
-        let provider = facts.provider();
-        let db = provider.db();
-        let mut functions = Vec::new();
-        let ty = match self {
-            Self::Call(call) => {
-                for def in definitions_for_callable(provider.model(), call) {
-                    if let ResolvedDefinition::Definition(def) = def
-                        && let Some(range) = local_function(facts, def)
-                    {
-                        functions.push(range);
-                    }
-                }
-                provider.inferred_type(&call.func)
-            }
-            // Decorators and callbacks are invoked without an explicit call.
-            Self::Implicit(expr) => provider.inferred_type(expr),
-            Self::Property(attr) => static_member_type_for_attribute(provider.model(), attr),
-        };
-        let Some(ty) = ty else {
-            return functions;
-        };
-        // Signature help can collapse distinct functions with identical signatures.
-        // Retain every concrete function in the original union as well.
-        let members = match ty {
-            Type::Union(union) => union.elements(db),
-            _ => std::slice::from_ref(&ty),
-        };
-        let env = db.program_environment();
-        let mut add = |ty: Type<'db>| {
-            if matches!(
-                ty,
-                Type::BoundMethod(_) | Type::FunctionLiteral(_) | Type::PropertyInstance(_)
-            ) && let Some(TypeDefinition::Function(def)) = ty.definition(db, &env)
-                && let Some(range) = local_function(facts, def)
-                && !functions.contains(&range)
-            {
-                functions.push(range);
-            }
-        };
-        for &member in members {
-            if matches!(self, Self::Property(_)) {
-                if matches!(member, Type::PropertyInstance(_)) {
-                    add(member);
-                }
-                continue;
-            }
-            let methods: &[&str] = match member {
-                Type::FunctionLiteral(_) | Type::BoundMethod(_) => {
-                    add(member);
-                    continue;
-                }
-                Type::ClassLiteral(_) => &["__new__", "__init__"],
-                Type::NominalInstance(_) => &["__call__"],
-                _ => continue,
-            };
-            // Only local classes can add same-file methods to this proof.
-            if let Some(TypeDefinition::StaticClass(class)) = member.definition(db, &env)
-                && class.program_file(db) == provider.program_file()
-            {
-                for method in all_members(db, &env, member) {
-                    if methods.contains(&method.name.as_str()) {
-                        add(method.ty);
-                    }
-                }
-            }
-        }
-        functions
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct ExitContext {
-    scope: Option<TextRange>,
-    loop_start: Option<TextSize>,
-    caught_until: Option<TextSize>,
-    in_finally: bool,
 }
 
 struct ExitScan<'a, 'f, 'db, 'ast> {
     facts: &'a FileFacts<'f, 'db, 'ast>,
     exits: JoinExits,
-    context: ExitContext,
-    calls: Vec<(Option<TextRange>, TextSize, Invocation<'ast>)>,
-}
-
-impl ExitScan<'_, '_, '_, '_> {
-    fn record(&mut self, at: TextSize) {
-        self.exits
-            .record(self.context.scope, self.context.loop_start.unwrap_or(at));
-    }
+    caught: bool,
+    in_finally: bool,
 }
 
 impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
     fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
-        let outer = self.context;
+        if self.exits.may_suppress {
+            return;
+        }
         match stmt {
-            ast::Stmt::FunctionDef(function) => {
-                // Only the function body runs in a new scope.
-                for decorator in &function.decorator_list {
-                    self.visit_decorator(decorator);
-                }
-                if let Some(params) = &function.type_params {
-                    self.visit_type_params(params);
-                }
-                self.visit_parameters(&function.parameters);
-                if let Some(returns) = &function.returns {
-                    self.visit_annotation(returns);
-                }
-                self.context = ExitContext {
-                    scope: Some(function.range()),
-                    in_finally: outer.in_finally,
-                    ..ExitContext::default()
-                };
-                self.visit_body(&function.body);
-            }
             ast::Stmt::Try(block) => {
-                // These handlers catch only exceptions from the try suite.
-                if !block.handlers.is_empty() {
-                    self.context.caught_until = block.body.last().map(Ranged::end);
-                }
+                // Only the try suite is covered by these handlers. An outer handler
+                // can still catch exceptions from the rest of the statement.
+                let outer = self.caught;
+                self.caught |=
+                    block
+                        .handlers
+                        .iter()
+                        .any(|ast::ExceptHandler::ExceptHandler(handler)| {
+                            !ends_control_flow(&handler.body)
+                        });
                 self.visit_body(&block.body);
-                self.context = outer;
+                self.caught = outer;
                 for handler in &block.handlers {
                     self.visit_except_handler(handler);
                 }
                 self.visit_body(&block.orelse);
-                self.context.in_finally = true;
+                let outer = self.in_finally;
+                self.in_finally = true;
                 self.visit_body(&block.finalbody);
+                self.in_finally = outer;
             }
-            // An exit later in the loop can matter on the next iteration.
-            ast::Stmt::For(_) | ast::Stmt::While(_) => {
-                self.context.loop_start.get_or_insert(stmt.start());
-                walk_stmt(self, stmt);
-            }
-            ast::Stmt::With(block) => {
+            ast::Stmt::With(block)
                 if block.items.iter().any(|item| {
                     !propagates_exceptions(self.facts, &item.context_expr, block.is_async)
-                }) {
-                    self.record(stmt.end());
-                }
-                walk_stmt(self, stmt);
+                }) =>
+            {
+                self.exits.may_suppress = true;
             }
             ast::Stmt::Break(_) | ast::Stmt::Continue(_) | ast::Stmt::Return(_)
-                if self.context.in_finally =>
+                if self.in_finally =>
             {
-                self.record(stmt.start());
-                walk_stmt(self, stmt);
+                self.exits.may_suppress = true;
             }
             _ => walk_stmt(self, stmt),
         }
-        self.context = outer;
-    }
-
-    fn visit_decorator(&mut self, decorator: &'ast ast::Decorator) {
-        self.calls.push((
-            self.context.scope,
-            self.context.loop_start.unwrap_or(decorator.start()),
-            Invocation::Implicit(&decorator.expression),
-        ));
-        self.visit_expr(&decorator.expression);
     }
 
     fn visit_expr(&mut self, expr: &'ast ast::Expr) {
-        if let ast::Expr::Call(call) = expr {
-            self.calls.push((
-                self.context.scope,
-                self.context.loop_start.unwrap_or(call.start()),
-                Invocation::Call(call),
-            ));
-            if self.context.in_finally {
-                self.exits.in_finally.insert(call.range());
-            }
-        } else if let ast::Expr::Attribute(attr) = expr
-            && attr.ctx.is_load()
-        {
-            self.calls.push((
-                self.context.scope,
-                self.context.loop_start.unwrap_or(attr.start()),
-                Invocation::Property(attr),
-            ));
-        }
         // Hashing, formatting and unpacking can raise without a checkpoint in ty.
-        if let Some(end) = self.context.caught_until
+        if self.caught
             && matches!(
                 expr,
                 ast::Expr::Dict(_)
@@ -359,48 +182,14 @@ impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
                     | ast::Expr::Starred(_)
             )
         {
-            self.record(end);
+            self.exits.may_suppress = true;
+            return;
+        }
+        if self.in_finally && expr.is_call_expr() {
+            self.exits.in_finally.insert(expr.range());
         }
         walk_expr(self, expr);
     }
-}
-
-fn may_resume_after_exception(facts: &FileFacts<'_, '_, '_>, call: &ast::ExprCall) -> bool {
-    let exits = facts.join_exits.get_or_init(|| JoinExits::build(facts));
-    if exits.in_finally.contains(&call.range()) {
-        return true;
-    }
-    if exits.first.is_empty() {
-        return false;
-    }
-    let provider = facts.provider();
-    let Some(join_scope) = provider.model().scope(call.into()) else {
-        return true;
-    };
-    let index = semantic_index(provider.db(), provider.program_file());
-    let mut deferred = false;
-    for (_, scope) in index.ancestor_scopes(join_scope) {
-        let key = match scope.node() {
-            NodeWithScopeKind::Function(function) => Some(function.node(facts.parsed()).range()),
-            NodeWithScopeKind::Module => None,
-            _ => {
-                deferred |= !scope.is_eager()
-                    || matches!(scope.node(), NodeWithScopeKind::GeneratorExpression(_));
-                continue;
-            }
-        };
-        // A manager enclosing the join has not exited yet. A closure, however,
-        // can run after the rest of its enclosing scope has executed.
-        if exits
-            .first
-            .get(&key)
-            .is_some_and(|&at| deferred || at < call.end())
-        {
-            return true;
-        }
-        deferred = true;
-    }
-    false
 }
 
 /// Require a concrete exit method with an explicit, unambiguously false return type.
@@ -411,14 +200,26 @@ fn propagates_exceptions(facts: &FileFacts<'_, '_, '_>, expr: &ast::Expr, is_asy
     };
     let db = provider.db();
     let env = db.program_environment();
+    // Python looks up special methods on the class, ignoring instance attributes.
+    let Some(TypeDefinition::StaticClass(class)) = manager.definition(db, &env) else {
+        return false;
+    };
+    let DefinitionKind::Class(node) = class.kind(db) else {
+        return false;
+    };
+    let parsed = parsed_module(db, class.python_file(db)).load(db);
+    let model = SemanticModel::new(db, class.program_file(db));
+    let Some(class_ty @ Type::ClassLiteral(_)) = node.node(&parsed).inferred_type(&model) else {
+        return false;
+    };
     let name = if is_async { "__aexit__" } else { "__exit__" };
-    let Some(exit) = all_members(db, &env, manager)
+    let Some(exit) = all_members(db, &env, class_ty)
         .into_iter()
         .find(|m| m.name == name)
     else {
         return false;
     };
-    if !matches!(exit.ty, Type::BoundMethod(_)) {
+    if !matches!(exit.ty, Type::FunctionLiteral(_)) {
         return false;
     }
     let Some(TypeDefinition::Function(def)) = exit.ty.definition(db, &env) else {
@@ -939,24 +740,9 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         match expr {
             ast::Expr::StringLiteral(name) => PANDAS_AGGREGATIONS.contains(&name.value.to_str()),
             ast::Expr::Lambda(_) => true,
-            ast::Expr::Name(_) | ast::Expr::Attribute(_) => {
-                self.facts.is_known_callable(expr) && !self.helper_can_suppress(expr)
-            }
+            ast::Expr::Name(_) | ast::Expr::Attribute(_) => self.facts.is_known_callable(expr),
             _ => false,
         }
-    }
-
-    /// A callback passed to pandas can be invoked without a call in the source.
-    fn helper_can_suppress(&self, expr: &ast::Expr) -> bool {
-        let exits = self
-            .facts
-            .join_exits
-            .get_or_init(|| JoinExits::build(self.facts));
-        !exits.first.is_empty()
-            && Invocation::Implicit(expr)
-                .local_functions(self.facts)
-                .into_iter()
-                .any(|range| exits.first.contains_key(&Some(range)))
     }
 
     /// Matches `frame.groupby(keys, ...)`, optionally followed by a selection of other columns.
@@ -1128,6 +914,12 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 .operands
                 .iter()
                 .all(|operand| self.is_row_aligned(operand, frame)),
+            // The index is row-aligned for assign, but reading it in a mask
+            // would not establish that a frame has any columns.
+            ast::Expr::Attribute(attr) if attr.attr.as_str() == "index" => attr
+                .value
+                .as_name_expr()
+                .is_some_and(|name| name.id == frame),
             _ => {
                 column_frame(expr).is_some_and(|name| name.id == frame)
                     || self.facts.is_scalar(expr)
@@ -1729,7 +1521,7 @@ fn direct_column(expr: &ast::Expr) -> Option<&ast::ExprName> {
         ast::Expr::Attribute(attr) => {
             const NON_COLUMNS: &[&str] = &[
                 "style", "shape", "attrs", "flags", "T", "values", "iloc", "loc", "iat", "at",
-                "axes", "columns", "dtypes",
+                "axes", "columns", "dtypes", "index",
             ];
             if attr.attr.starts_with('_') || NON_COLUMNS.contains(&attr.attr.as_str()) {
                 return None;

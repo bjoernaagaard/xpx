@@ -399,7 +399,7 @@ fn pandas_masks_distinguish_column_accessors_and_index_resets() {
             "r = b.drop_duplicates('k')\na.merge(r[r['s'].str.len() > 3], on='k', how='left')",
             "r = b.drop_duplicates('k')\na.merge(r[r['s'].str.strip().str.lower() == 'x'], on='k', how='left')",
             "r = b.drop_duplicates('k')\na.merge(r[r['s'].astype(str).str.len() > 3], on='k', how='left')",
-            "r = b.drop_duplicates('k')\na.merge(r[r.index > 0], on='k', how='left')",
+            "r = b.drop_duplicates('k')\na.merge(r[r['index'] > 0], on='k', how='left')",
             "r = b.drop_duplicates('k').assign(y=lambda d: d['d'].dt.year, s=lambda d: d['s'].str.lower(), idx=lambda d: d.index)\na.merge(r, on='k', how='left')",
             "r = b.groupby('k').size().reset_index(name='n')\na.merge(r[r['n'] > 0], on='k', how='left')",
         ],
@@ -408,6 +408,8 @@ fn pandas_masks_distinguish_column_accessors_and_index_resets() {
         ObjectLibrary::Pandas,
         false,
         &[
+            "r = b.drop_duplicates('k')\na.merge(r[r.index > 0], on='k', how='left')",
+            "b = pd.DataFrame(index=pd.Index(['x', 'x'], name='k'))\nr = b.drop_duplicates('k')\na.merge(r[r.index.str.casefold() == 'x'], on='k', how='left')",
             "r = b.groupby('k').size().reset_index(name=('v', 'x'))\nassert r['k'].is_unique\na.merge(r[r['v'] > 0], on='k', how='left')",
             "r = b.drop_duplicates('k').assign(v=lambda d: d.attrs)\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k').assign(v=lambda d: d.flags)\na.merge(r, on='k', how='left')",
@@ -475,6 +477,9 @@ fn joins_need_reliable_bindings_on_exception_paths() {
         ObjectLibrary::Pandas,
         false,
         &[
+            "try:\n    f()\nfinally:\n    class Cleanup:\n        r = b.drop_duplicates('k')\n        a.merge(r, on='k', how='left')",
+            "def unrelated():\n    try:\n        f()\n    finally:\n        return\na.merge(b.drop_duplicates('k'), on='k', how='left')",
+            "def unrelated():\n    try:\n        _ = {flag: 1}\n    except TypeError:\n        pass\n    except Exception:\n        raise\na.merge(b.drop_duplicates('k'), on='k', how='left')",
             "try:\n    f()\nfinally:\n    def cleanup():\n        r = b.drop_duplicates('k')\n        a.merge(r, on='k', how='left')\n    cleanup()",
             "from typing import NoReturn\ndef abort(f) -> NoReturn:\n    with f():\n        raise ValueError\nr = b.drop_duplicates('k')\nif flag:\n    r = c\n    abort(f)\na.merge(r, on='k', how='left')",
             "r = c\ntry:\n    _ = {flag: 1}\n    r = b.drop_duplicates('k')\nfinally:\n    a.merge(r, on='k', how='left')",
@@ -524,7 +529,7 @@ fn implicit_calls_can_suppress_exceptions() {
         ObjectLibrary::Pandas,
         true,
         &[
-            "class Box:\n    @property\n    def threshold(self) -> int: return 1\n    def unused(self):\n        with f(): pass\nr = b.drop_duplicates('k')\na.merge(r[r['v'] > Box().threshold], on='k', how='left')",
+            "class Box:\n    @property\n    def threshold(self) -> int: return 1\n    def unused(self):\n        with open(f): pass\nr = b.drop_duplicates('k')\na.merge(r[r['v'] > Box().threshold], on='k', how='left')",
         ],
     );
 }
@@ -552,7 +557,7 @@ fn eager_classes_helpers_and_finally_can_hide_exceptions() {
         ObjectLibrary::Pandas,
         true,
         &[
-            "class C:\n    def unused(self):\n        with f(): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
+            "try:\n    _ = {flag: 1}\nexcept TypeError:\n    return\nexcept Exception:\n    raise\na.merge(b.drop_duplicates('k'), on='k', how='left')",
             "try:\n    r = b.drop_duplicates('k')\nfinally:\n    print(flag)\na.merge(r, on='k', how='left')",
         ],
     );
@@ -570,7 +575,7 @@ THRESHOLD = 5
 
 def case(a, b, f):
     def unrelated():
-        with f():
+        with open(f):
             return 1
     r = b.drop_duplicates('k')
     a.merge(r[r['v'] > THRESHOLD], on='k', how='left')
@@ -598,12 +603,30 @@ fn joins_accept_known_non_suppressing_managers_and_plain_receivers() {
         ObjectLibrary::Pandas,
         true,
         &[
+            "class Swallow:\n    def __exit__(self, *exc): return True\nclass M:\n    def __init__(self): self.__exit__ = Swallow().__exit__\n    def __enter__(self): pass\n    def __exit__(self, *exc) -> None: pass\nwith M(): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
+            "from pathlib import Path\nwith Path('data').open(): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
+            "from threading import Lock\nwith Lock(): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
+            "from zipfile import ZipFile\nwith ZipFile('data.zip'): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
+            "import sqlite3\nwith sqlite3.connect(':memory:'): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
             "r = b.drop_duplicates('k')\nwith open(f, 'w') as fh:\n    fh.write('x')\na.merge(r, on='k', how='left')",
             "with open(f) as fh:\n    r = pd.read_csv(fh)\nassert r['k'].is_unique\na.merge(r, on='k', how='left')",
             "import warnings\nwith warnings.catch_warnings():\n    warnings.simplefilter('ignore')\nassert b['k'].is_unique\na.merge(b, on='k', how='left')",
             "from typing import Literal\nclass Propagate:\n    def __enter__(self): pass\n    def __exit__(self, *exc) -> Literal[False]: return False\nwith Propagate():\n    f()\na.merge(b.drop_duplicates('k'), on='k', how='left')",
             "raw, other = f()\na.merge(raw.drop_duplicates('k'), on='k', how='left')",
             "raw = pd.concat([pd.read_csv(p) for p in items])\na.merge(raw.drop_duplicates('k'), on='k', how='left')",
+        ],
+    );
+}
+
+#[test]
+fn manager_entry_and_class_exit_can_suppress_exceptions() {
+    assert_joins(
+        ObjectLibrary::Pandas,
+        false,
+        &[
+            "class Safe:\n    def __exit__(self, *exc) -> None: pass\nclass Swallow:\n    def __enter__(self): pass\n    def __exit__(self, *exc): return True\nclass M(Swallow):\n    def __init__(self): self.__exit__ = Safe().__exit__\nwith M(): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
+            "class Safe:\n    def __exit__(self, *exc) -> None: pass\nclass M:\n    def __init__(self): self.__exit__ = Safe().__exit__\n    def __enter__(self): pass\n    def __exit__(self, *exc): return True\nwith M(): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
+            "class M:\n    def __enter__(self) -> int:\n        with f(): pass\n        return 1\n    def __exit__(self, *exc) -> None: pass\nwith M() as limit:\n    r = b.drop_duplicates('k')\n    a.merge(r[r['v'] > limit], on='k', how='left')",
         ],
     );
 }
@@ -638,12 +661,7 @@ fn context_manager_exits_can_invalidate_join_inputs() {
                     "r = {unique}\nfor x in items:\n    {join}\n    with f():\n        r = c\n        raise ValueError"
                 ),
                 &format!("r = c\nwith open('in') as fh, f():\n    r = {unique}\n{join}"),
-            ],
-        );
-        assert_joins(
-            library,
-            true,
-            &[
+                &format!("def unrelated():\n    with f(): pass\nr = {unique}\n{join}"),
                 &format!("with f():\n    r = {unique}\n    {join}"),
                 &format!("r = {unique}\n{join}\nwith f():\n    r = c"),
                 &format!("with f():\n    for x in items:\n        r = {unique}\n        {join}"),
