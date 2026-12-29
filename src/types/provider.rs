@@ -159,6 +159,7 @@ pub enum ProbeId {
     PandasSeries,
     PlotlyFigure,
     PlotlyFigureWidget,
+    PlotlyFigureLike,
     StatsmodelsOls,
     StatsmodelsRegressionResults,
     SkfolioMeanRisk,
@@ -202,6 +203,7 @@ impl ProbeId {
             Self::PandasSeries => "_probe_pd_series",
             Self::PlotlyFigure => "_probe_plotly_figure",
             Self::PlotlyFigureWidget => "_probe_plotly_figure_widget",
+            Self::PlotlyFigureLike => "_probe_plotly_figure_like",
             Self::StatsmodelsOls => "_probe_sm_ols",
             Self::StatsmodelsRegressionResults => "_probe_sm_regression_results",
             Self::SkfolioMeanRisk => "_probe_skf_mean_risk",
@@ -240,7 +242,9 @@ impl ProbeId {
             | Self::NumpyInt32
             | Self::NumpyBool => Some("numpy"),
             Self::PandasDataFrame | Self::PandasSeries => Some("pandas"),
-            Self::PlotlyFigure | Self::PlotlyFigureWidget => Some("plotly"),
+            Self::PlotlyFigure | Self::PlotlyFigureWidget | Self::PlotlyFigureLike => {
+                Some("plotly")
+            }
             Self::StatsmodelsOls | Self::StatsmodelsRegressionResults => Some("statsmodels"),
             Self::SkfolioMeanRisk => Some("skfolio"),
             Self::CvxpyExpression | Self::CvxpyVariable => Some("cvxpy"),
@@ -607,15 +611,18 @@ impl<'db> TyTypeProvider<'db> {
                 &env,
                 param.parameter.inferred_type(&probes_model)?,
             )?;
-            if is_dynamic_or_unresolved(ty) {
-                return None;
-            }
-            if is_internal_extension_type(self.db, &env, ty) {
-                return None;
-            }
-            // Reject non-sentinel probes whose resolved class definition originates from first-party
-            // code or a non-stub runtime file in `extra_paths`.
-            if probe != ProbeId::Sentinel && is_shadowed_defined_type(self.db, &env, ty) {
+            // Check each target: a missing arm of a union probe could otherwise
+            // make any class assignable, or hide a first-party definition.
+            let targets = match ty {
+                Type::Union(union) => union.elements(self.db),
+                _ => std::slice::from_ref(&ty),
+            };
+            if targets.iter().any(|&target| {
+                is_dynamic_or_unresolved(target)
+                    || is_internal_extension_type(self.db, &env, target)
+                    || (probe != ProbeId::Sentinel
+                        && is_shadowed_defined_type(self.db, &env, target))
+            }) {
                 return None;
             }
             return Some(ty);
