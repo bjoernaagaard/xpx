@@ -439,6 +439,11 @@ const _: () = assert!(Pack::ALL.len() <= 64);
 const _: () = assert!(Pack::ALL.len() == PACK_META.len());
 
 impl PackSet {
+    #[cfg(feature = "typed")]
+    pub(crate) fn remove(&mut self, pack: Pack) {
+        self.0 &= !pack.bit();
+    }
+
     #[inline]
     pub fn insert(&mut self, pack: Pack) {
         self.0 |= pack.bit();
@@ -1062,6 +1067,16 @@ impl RuleSet {
                 enabled_ids.insert(id);
                 enabled_packs.insert(Pack::Policy);
             }
+        }
+        if self.type_packs.contains(Pack::Policy)
+            && [
+                crate::architecture::LAYERS.id,
+                crate::architecture::FORBIDDEN.id,
+            ]
+            .iter()
+            .any(|id| enabled_ids.contains(id))
+        {
+            type_packs.insert(Pack::Policy);
         }
         let mut ignored_meta_ids = self.ignored_meta_ids.clone();
         for &rule in META_RULES {

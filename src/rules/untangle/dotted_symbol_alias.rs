@@ -10,8 +10,17 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 #[cfg(feature = "typed")]
+pub(crate) fn production_module(config: &crate::config::Config, path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "py")
+        && path.file_name().is_some_and(|name| name != "__init__.py")
+        && !crate::rules::pandas::is_test_path(
+            config.relative_path(path).as_deref().unwrap_or(path),
+        )
+}
+
+#[cfg(feature = "typed")]
 pub fn check(checker: &mut crate::checker::Checker<'_>, assign: &ruff_python_ast::StmtAssign) {
-    use crate::rules::{pandas::is_test_path, python::symbol_alias::is_upper_constant};
+    use crate::rules::python::symbol_alias::is_upper_constant;
     use ruff_python_ast::Expr;
     use ruff_python_semantic::Imported;
 
@@ -21,17 +30,15 @@ pub fn check(checker: &mut crate::checker::Checker<'_>, assign: &ruff_python_ast
     let Expr::Attribute(attr) = assign.value.as_ref() else {
         return;
     };
-    let path = checker.path();
-    if checker.semantic().current_statement_parent().is_some()
+    let semantic = checker.semantic();
+    if semantic.current_statement_parent().is_some()
         || target.id.starts_with('_')
         || is_upper_constant(&target.id)
-        || path.file_name().is_none_or(|name| name == "__init__.py")
-        || path.extension().is_none_or(|ext| ext != "py")
-        || is_test_path(path)
+        || semantic.current_scope().get_all(&target.id).count() != 1
+        || !production_module(checker.config(), checker.path())
     {
         return;
     }
-    let semantic = checker.semantic();
     let Some(binding) = crate::checker::expr_head_name(&attr.value)
         .and_then(|head| semantic.resolve_name(head))
         .map(|id| semantic.binding(id))

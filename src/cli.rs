@@ -681,9 +681,6 @@ fn run_policy_test(args: &PolicyTest) -> Result<ExitCode> {
         Some(path) => Config::load_file_for(path, &select, &[])?,
         None => Config::discover_for(&[], &select, &[])?,
     };
-    if let Some(warning) = config.architecture_warning(TypeCheckMode::Auto) {
-        write_stderr(&format!("warning: {warning}\n"));
-    }
     let mut expected = Vec::new();
     if args.expect != ["none"] {
         for id in &args.expect {
@@ -709,6 +706,7 @@ fn run_policy_test(args: &PolicyTest) -> Result<ExitCode> {
         config,
         ..CheckOptions::default()
     };
+    warn_skipped_architecture(&options);
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut code = args.snippet.as_deref().unwrap_or_default().as_bytes();
@@ -744,6 +742,15 @@ fn run_policy_test(args: &PolicyTest) -> Result<ExitCode> {
     Ok(ExitCode::from(EXIT_OK))
 }
 
+fn warn_skipped_architecture(options: &CheckOptions) {
+    if let Some(warning) = options
+        .config
+        .architecture_warning(&options.rule_set, options.type_check)
+    {
+        write_stderr(&format!("warning: {warning}\n"));
+    }
+}
+
 fn configure_rayon_jobs(jobs: Option<NonZeroUsize>) -> Result<()> {
     if let Some(num_threads) = jobs {
         rayon::ThreadPoolBuilder::new()
@@ -760,10 +767,8 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
         bail!("--baseline, --write-baseline and --since require files on disk, not stdin");
     }
     let config = load_config(args, input)?;
-    if let Some(warning) = config.architecture_warning(args.type_check) {
-        write_stderr(&format!("warning: {warning}\n"));
-    }
     let resolved = resolve_check(args, input, config)?;
+    warn_skipped_architecture(&resolved.options);
     if !resolved.options.needs_types() {
         configure_rayon_jobs(args.jobs)?;
     }

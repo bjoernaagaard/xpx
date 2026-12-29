@@ -15,18 +15,32 @@ use ty_python_semantic::{Db as SemanticDb, HasType, SemanticModel};
 use crate::diagnostic::{Evidence, EvidenceOrigin, Fact};
 use crate::types::db::XpxDb;
 
-/// A declaration or a conditional definition is not proof of a runtime binding.
-pub(crate) fn module_binding<'db>(
+/// Preserve unbound paths but not constraints on whether the module itself
+/// finishes importing (e.g. a call can raise before reaching the end).
+pub(crate) fn runtime_bindings<'db>(
     db: &'db dyn SemanticDb,
     file: File,
     name: &str,
-) -> Option<Definition<'db>> {
-    let scope = ty_python_core::global_scope(db, db.program_file(file));
-    let symbol = ty_python_core::place_table(db, scope).symbol_id(name)?;
-    ty_python_core::use_def_map(db, scope)
-        .end_of_scope_symbol_bindings(symbol)
-        .single_unconstrained_binding()
-        .filter(|definition| definition.kind(db).is_user_visible())
+    parsed: &ParsedModuleRef,
+) -> impl Iterator<Item = Option<Definition<'db>>> {
+    let source = db.program_file(file);
+    let scope = ty_python_core::global_scope(db, source);
+    let symbol = ty_python_core::place_table(db, scope).symbol_id(name);
+    let index = ty_python_core::semantic_index(db, source);
+    symbol
+        .into_iter()
+        .flat_map(move |symbol| {
+            ty_python_core::use_def_map(db, scope).end_of_scope_symbol_bindings(symbol)
+        })
+        .map(|row| row.binding.definition())
+        .filter(move |binding| {
+            binding.is_none_or(|def| {
+                let kind = def.kind(db);
+                kind.is_user_visible()
+                    && !index
+                        .is_in_type_checking_block(def.file_scope(db), kind.target_range(parsed))
+            })
+        })
 }
 
 /// Capture coordinates before the database snapshot or source changes.
@@ -457,14 +471,25 @@ impl<'db> TyTypeProvider<'db> {
         let Type::ModuleLiteral(literal) = self.inferred_type(&attr.value)? else {
             return None;
         };
-        let module = literal.module(db);
+        let mut module = literal.module(db);
+        let file = module.file(db)?;
+        if file.is_stub(db) {
+            module = ty_module_resolver::stub_file_to_real_module(
+                db,
+                db.program_file(file).resolver_file(db),
+            )?;
+        }
         let file = super::module_effects::first_party_runtime_file(db, module)?;
         if file == self.program_file.file(db) {
             return None;
         }
-        let definition = module_binding(db, file, &attr.attr)?;
-        let parsed = parsed_module(db, definition.python_file(db)).load(db);
+        let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
         if !parsed.errors().is_empty() {
+            return None;
+        }
+        let mut bindings = runtime_bindings(db, file, &attr.attr, &parsed);
+        let definition = bindings.next()??;
+        if bindings.next().is_some() {
             return None;
         }
         let range = definition.focus_range(db, &parsed).range();

@@ -286,7 +286,7 @@ In `xpx.toml`, omit `tool.xpx.` from both headings. You can use either contract 
 - **`policy/forbidden`** bans every direct or indirect import from a module in `from` to one in `to`. Repeat the table for another ban.
 - Each dotted name covers the module and its submodules. Use at least two layers and nonempty lists. Names in a list cannot overlap.
 
-Both contracts follow explicit workspace imports, including relative imports and imports inside functions. They skip dynamic imports and external libraries. For each forbidden destination, the warning points to the first import and shows one shortest chain, e.g. `shop.domain -> shop.helpers -> shop.database`. Source order breaks ties. Use `--fail-on policy/layers` to gate only layer violations or `# xpx: ignore[policy/forbidden]` on the reported import to suppress a ban.
+Both contracts follow explicit workspace imports, including relative imports, imports inside functions and imports guarded by `if TYPE_CHECKING:`. The typed build checks configured module names against the project root and its `src/` directory before scanning. They skip dynamic imports and external libraries. For each forbidden destination, the warning points to the first import and shows one shortest chain, e.g. `shop.domain -> shop.helpers -> shop.database`. Source order breaks ties. Use `--fail-on policy/layers` to gate only layer violations or `# xpx: ignore[policy/forbidden]` on the reported import to suppress a ban.
 
 Pure `xpx` and `--type-check off` warn and skip import contracts. Other checks still run, so editors and pre-commit can share the CI configuration.
 

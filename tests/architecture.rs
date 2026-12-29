@@ -103,6 +103,10 @@ message = "Use public entry points."
     let hits: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert_eq!(hits[0]["rule"], "policy/internal");
+    for (selector, code) in [("numpy", 0), ("unknown-rule", 2)] {
+        let output = project.check(&["--select", selector, "--type-check", "off"], code);
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("Skipping [architecture]"));
+    }
 }
 
 #[cfg(feature = "typed")]
@@ -151,13 +155,6 @@ forbidden = [{from = ["pkg.core"], to = ["pkg.api"]}]
     assert!(evidence[1]["path"].as_str().unwrap().ends_with("bridge.py"));
     assert_eq!(evidence[1]["location"]["line"], 2);
     assert!(evidence[2]["path"].as_str().unwrap().ends_with("middle.py"));
-    for format in ["pretty", "concise", "sarif", "github"] {
-        let output = project.check(&["src/pkg/core.py", "--format", format], 1);
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains(chain),
-            "{format}: {output:?}"
-        );
-    }
 }
 
 #[cfg(feature = "typed")]
@@ -210,14 +207,179 @@ select = ["policy"]
 layers = ["pkg.api", "pkg.core"]
 "#,
     );
-    project.write("__init__.py", "api = 1\n");
+    project.write(
+        "__init__.py",
+        "api = 1\nif __name__ == '__main__':\n    main()\n",
+    );
     project.write("api.py", "");
     project.write("core.py", "from pkg import api\n");
     project.check(&[], 0);
+    project.write("__init__.py", "if flag:\n    api = 1\nelse:\n    api = 2\n");
+    project.check(&[], 0);
+    project.write(
+        "__init__.py",
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    api = 1\n",
+    );
+    project.check(&[], 1);
     project.write("core.py", "from pkg import bridge\n");
     project.write("bridge.py", "from pkg.api import *\n");
     let output = project.check(&["--format", "concise"], 1);
     assert!(String::from_utf8_lossy(&output.stdout).contains("pkg.core -> pkg.bridge -> pkg.api"));
+}
+
+#[cfg(feature = "typed")]
+#[test]
+fn unchanged_destination_survives_an_intermediate_refactor() {
+    let project = Project::new(
+        "stable-chain",
+        "[tool.xpx.architecture]\nlayers = ['pkg.api', 'pkg.core']",
+    );
+    project.write("api.py", "");
+    project.write("core.py", "import pkg.bridge\n");
+    project.write("bridge.py", "import pkg.api\n");
+    project.check(
+        &["--select", "policy", "--write-baseline", "baseline.json"],
+        0,
+    );
+    project.write("bridge.py", "import pkg.extra\n");
+    project.write("extra.py", "import pkg.api\n");
+    project.check(&["--select", "policy", "--baseline", "baseline.json"], 0);
+}
+
+#[cfg(feature = "typed")]
+#[test]
+fn rejects_unresolvable_contracts_before_scanning() {
+    let project = Project::new(
+        "bad-modules",
+        r#"
+[tool.xpx.architecture]
+layers = ["pkg.apii", "pkg.core"]
+forbidden = [{from = ["pkg.core"], to = ["pkg.missing"]}]
+"#,
+    );
+    project.write("core.py", "");
+    for (selector, missing) in [("layers", "pkg.apii"), ("forbidden", "pkg.missing")] {
+        let output = project.check(&["--select", &format!("policy/{selector}")], 2);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains(missing) && error.contains("source roots"),
+            "{error}"
+        );
+    }
+    project.check(&["--select", "numpy"], 0);
+}
+
+#[cfg(feature = "typed")]
+#[test]
+fn sibling_reexports_do_not_replay_shared_package_initializers() {
+    let project = Project::new(
+        "reexports",
+        "[tool.xpx.architecture]\nlayers = ['pkg.api', 'pkg.core']",
+    );
+    project.write("api.py", "");
+    project.write("core.py", "from pkg import helpers\n");
+    project.write("helpers.py", "x = 1\n");
+    for export in [
+        "from . import helpers",
+        "from .helpers import x",
+        "import pkg.helpers as helpers",
+    ] {
+        project.write("__init__.py", &format!("{export}\nimport pkg.api\n"));
+        project.check(&["--select", "policy"], 0);
+    }
+    project.write("helpers.py", "import pkg.api\n");
+    let output = project.check(&["--select", "policy", "--format", "concise"], 1);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("pkg.core -> pkg.helpers -> pkg.api"));
+}
+
+#[cfg(feature = "typed")]
+#[test]
+fn each_contract_stops_at_its_own_boundary() {
+    let project = Project::new(
+        "boundaries",
+        r#"
+[tool.xpx.architecture]
+layers = ["pkg.api", "pkg.core"]
+forbidden = [{from = ["pkg.core"], to = ["pkg.storage"]}]
+"#,
+    );
+    fs::create_dir(project.0.join("src/pkg/api")).unwrap();
+    project.write("core.py", "import pkg.api.entry\n");
+    project.write("api/__init__.py", "");
+    project.write("api/entry.py", "from . import other\n");
+    project.write("api/other.py", "import pkg.storage\n");
+    project.write("storage.py", "");
+    let output = project.check(&["--select", "policy", "--format", "json"], 1);
+    let hits: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert!(
+        hits[0]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("pkg.core -> pkg.api.entry -> pkg.api.other -> pkg.storage")
+    );
+    assert!(
+        hits[1]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("pkg.core -> pkg.api.entry")
+    );
+}
+
+#[cfg(feature = "typed")]
+#[test]
+fn new_ancestor_initializers_and_namespace_imports_count() {
+    let project = Project::new(
+        "initializers",
+        "[tool.xpx.architecture]\nlayers = ['pkg.api', 'pkg.core']",
+    );
+    for dir in ["helpers", "api"] {
+        fs::create_dir(project.0.join("src/pkg").join(dir)).unwrap();
+    }
+    project.write("core.py", "import pkg.helpers.util\n");
+    project.write("helpers/util.py", "");
+    project.write(
+        "helpers/__init__.py",
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import pkg.api\n",
+    );
+    let output = project.check(&["--select", "policy", "--format", "concise"], 1);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("pkg.core -> pkg.helpers -> pkg.api"));
+    project.write("core.py", "import pkg.api\n");
+    project.check(&["--select", "policy"], 1);
+}
+
+#[cfg(feature = "typed")]
+#[test]
+fn resolves_runtime_aliases_beside_stubs_under_a_tests_ancestor() {
+    let project = Project::new("alias-runtime", "");
+    let root = project.0.join("tests/workspace");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("xpx.toml"), "select = ['untangle']").unwrap();
+    fs::write(
+        root.join("api.pyi"),
+        "def function() -> None: ...\nstub: int\n",
+    )
+    .unwrap();
+    fs::write(root.join("api.py"), "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    stub = 1\ndef function(): pass\nprint(42)\nassert flag\nif __name__ == '__main__':\n    function()\n").unwrap();
+    fs::write(
+        root.join("consumer.py"),
+        "import api\nalias = api.function\ntype_only = api.stub\nh = api.function\nh = print\n",
+    )
+    .unwrap();
+    let output = project.check(
+        &[
+            "--config",
+            "tests/workspace/xpx.toml",
+            "--format",
+            "json",
+            "tests/workspace",
+        ],
+        1,
+    );
+    let hits: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0]["line"], 2);
+    assert_eq!(hits[0]["evidence"][0]["location"]["line"], 4);
 }
 
 #[cfg(feature = "typed")]

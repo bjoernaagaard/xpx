@@ -73,7 +73,6 @@ fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 }
 
 #[cfg(feature = "typed")]
-#[cfg(feature = "typed")]
 fn check_typed_attribute(checker: &mut Checker<'_>, attr: &ExprAttribute) {
     if checker.is_typed_pack_active(Pack::Plotly) && checker.facts().is_some() {
         plotly::check_typed_attribute(checker, attr);
@@ -97,8 +96,6 @@ fn check_typed_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 pub(crate) fn finish_typed_module(checker: &mut Checker<'_>) {
     if checker.is_typed_pack_active(Pack::Plotly) && checker.facts().is_some() {
         plotly::finish(checker);
-    }
-}
     }
 }
 

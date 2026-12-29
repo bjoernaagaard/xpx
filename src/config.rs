@@ -904,8 +904,15 @@ impl Config {
         self.policies.as_ref()?.rules().find(|r| r.id == id)
     }
 
-    pub fn architecture_warning(&self, mode: TypeCheckMode) -> Option<&'static str> {
-        self.policies.as_ref()?.architecture.as_ref()?;
+    pub fn architecture_warning(
+        &self,
+        rules: &RuleSet,
+        mode: TypeCheckMode,
+    ) -> Option<&'static str> {
+        let architecture = self.policies.as_ref()?.architecture.as_ref()?;
+        if !architecture.rules().any(|rule| rules.is_enabled(rule)) {
+            return None;
+        }
         if !cfg!(feature = "typed") {
             Some("Skipping [architecture]: import contracts require xpx-typed.")
         } else if mode == TypeCheckMode::Off {
@@ -1208,14 +1215,10 @@ impl Config {
         if ignored.is_empty() {
             base
         } else {
-            let mut rules = base.without_selectors_and_policies(
+            Cow::Owned(base.without_selectors_and_policies(
                 &ignored,
                 self.policies.iter().flat_map(|p| p.rules()),
-            );
-            if let Some(policies) = &self.policies {
-                policies.enable_architecture(&mut rules);
-            }
-            Cow::Owned(rules)
+            ))
         }
     }
 

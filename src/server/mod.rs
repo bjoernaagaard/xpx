@@ -300,7 +300,9 @@ impl Session {
                 let Some(options) = options else {
                     return Ok(Vec::new());
                 };
-                if let Some(message) = options.config.architecture_warning(options.type_check)
+                if let Some(message) = options
+                    .config
+                    .architecture_warning(&options.rule_set, options.type_check)
                     && self
                         .architecture_warned
                         .insert(options.config.project_root().to_path_buf())
@@ -339,6 +341,7 @@ impl Session {
 
     fn invalidate(&mut self, connection: &Connection, uri: Option<&Url>) -> Result<()> {
         if uri.is_none() {
+            self.architecture_warned.clear();
             for doc in self.docs.values_mut() {
                 doc.options = None;
             }

@@ -379,9 +379,10 @@ impl<'a> Session<'a> {
     }
 
     #[cfg(feature = "typed")]
-    fn with_repository(mut self, root: Option<&'a Path>) -> Self {
-        self.engine.repository = root;
-        self
+    fn prepare_workspace(mut self, repository: Option<&'a Path>) -> Result<Self> {
+        self.engine.repository = repository;
+        self.engine.validate_architecture()?;
+        Ok(self)
     }
 
     fn for_edits(&self) -> Self {
@@ -464,7 +465,10 @@ fn check_python_source(
         return failure;
     }
     #[cfg(feature = "typed")]
-    if session.engine.active(source, None, rule_set) {
+    if session
+        .engine
+        .active(source, None, rule_set, path, session.config)
+    {
         let mut result = session
             .engine
             .check(source, None, path, session.config, |input| {
@@ -1070,6 +1074,8 @@ fn check_paths_inner(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckS
     }
     let (ref_files, pre_read) = precollect_overlapping_references(&files, run_options.as_ref());
     let session = Session::new(&run_options, &files);
+    #[cfg(feature = "typed")]
+    let session = session.prepare_workspace(None)?;
     let mut results: Vec<(PathBuf, FileCheckResult)> = files
         .par_iter()
         .map(|path| {

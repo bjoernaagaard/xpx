@@ -530,7 +530,7 @@ impl BaselineArgs {
         let (_, cache) = crate::precollect_overlapping_references(&files, &options);
         let session = crate::Session::new(&options, &files);
         #[cfg(feature = "typed")]
-        let session = session.with_repository(git.as_ref().map(|_| targets.root.as_path()));
+        let session = session.prepare_workspace(git.as_ref().map(|_| targets.root.as_path()))?;
         let mut checked = files
             .par_iter()
             .map(|path| {
