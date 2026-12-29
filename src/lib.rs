@@ -752,19 +752,22 @@ impl FileCheckResult {
         self.diff = previous.diff;
         if previous.notebook.is_some() && !self.fix_warnings.is_empty() {
             self.notebook = self.notebook.take().or(previous.notebook);
-            let withheld: FxHashSet<_> = previous
-                .diagnostics
-                .iter()
-                .filter(|d| d.fix.is_none())
-                .map(|d| (d.rule.id, d.range, d.message.as_str()))
-                .collect();
-            // Several import aliases can report the same rule on the entire statement.
+            // Match repeated identical aliases in report order, even when only one
+            // occurrence has a comment that prevents its fix.
+            let mut withheld = FxHashMap::<_, Vec<bool>>::default();
+            for d in previous.diagnostics.iter().rev() {
+                withheld
+                    .entry((d.rule.id, d.range, d.message.as_str()))
+                    .or_default()
+                    .push(d.fix.is_none());
+            }
             for diagnostic in &mut self.diagnostics {
-                if withheld.contains(&(
+                let key = (
                     diagnostic.rule.id,
                     diagnostic.range,
                     diagnostic.message.as_str(),
-                )) {
+                );
+                if withheld.get_mut(&key).and_then(Vec::pop) == Some(true) {
                     diagnostic.fix = None;
                 }
             }

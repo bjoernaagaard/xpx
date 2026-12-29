@@ -419,6 +419,78 @@ fn multi_pass_renames_keep_cell_starts_and_later_edits_aligned() {
 }
 
 #[test]
+fn ipython_commands_withhold_import_renames_across_the_notebook() {
+    let local = |command| {
+        code(&format!(
+            "def calculate():\n    import math as maths\n    {command}\n    return maths.pi"
+        ))
+    };
+    for (rule, cells) in [
+        ("python/import-alias", vec![local("%time maths.sqrt(4)")]),
+        ("python/import-alias", vec![local("!echo {maths}")]),
+        ("python/import-alias", vec![local("output = !echo {maths}")]),
+        (
+            "python/import-alias",
+            vec![code("import math as maths"), code("%time maths.sqrt(4)")],
+        ),
+        (
+            "numpy/numpy-import-alias",
+            vec![code("import numpy as num"), code("!echo {num}")],
+        ),
+    ] {
+        let input = notebook(cells, json!({}));
+        let select = ["--select", rule];
+        let check = xpx_stdin(&[&select[..], &["--format", "json"]].concat(), &input);
+        let items = stdout_json(&check);
+        assert_eq!(items[0]["rule"], rule, "{items}");
+        assert_eq!(items[0]["fixable"], false, "{items}");
+        assert!(items[0].get("fix").is_none());
+        let safe = xpx_stdin(&[&select[..], &["--fix"]].concat(), &input);
+        assert_eq!(safe.status.code(), Some(1), "{safe:?}");
+        assert_eq!(stdout_text(&safe), input);
+        for flag in ["--fix", "--diff"] {
+            let out = xpx_stdin(&[&select[..], &[flag, "--unsafe-fixes"]].concat(), &input);
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert_eq!(stdout_text(&out), if flag == "--fix" { &input } else { "" });
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("IPython escape"),
+                "{out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn remaining_diagnostic_uses_the_cell_id_written_by_ruff() {
+    let dir = temp_dir("generated-id");
+    let path = dir.join("nb.ipynb");
+    let input = notebook(
+        vec![code("import os as os\nimport math as maths")],
+        json!({}),
+    );
+    fs::write(&path, input).expect("fixture");
+    let out = xpx(
+        &dir,
+        &[
+            "--no-config",
+            "--select",
+            "python/import-alias",
+            "--fix",
+            "--format",
+            "json",
+            "nb.ipynb",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let fixed: Value =
+        serde_json::from_slice(&fs::read(path).expect("fixed notebook")).expect("JSON");
+    let id = &fixed["cells"][0]["id"];
+    assert!(id.is_string());
+    assert_eq!(stdout_json(&out)[0]["cell_id"], *id);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn cross_cell_alias_edits_are_rejected_as_a_unit() {
     let input = notebook(
         vec![
@@ -746,11 +818,11 @@ fn refreshed_references_keep_rejected_notebook_fixes_and_cell_locations() {
 fn reference_refresh_distinguishes_alias_fixes_on_the_same_statement() {
     let dir = temp_dir("refresh-aliases");
     write_reference_project(&dir);
-    // Only Alpha's alias contains a comment. A separate invalid edit in the
+    // Only the first alias contains a comment. A separate invalid edit in the
     // pattern cell rolls the notebook back before the reference refresh.
     let input = notebook(
         vec![
-            code("from pkg import (Alpha  # preserve\n    as Alpha, Beta as Beta)"),
+            code("from pkg import (Alpha  # preserve\n    as Alpha, Alpha as Alpha)"),
             code("import numpy as np\nsmith_rate = 1"),
             code("match x:\n    case np.PZERO(): pass"),
         ],
@@ -762,13 +834,14 @@ fn reference_refresh_distinguishes_alias_fixes_on_the_same_statement() {
     let items = stdout_json(&out);
     assert_eq!(items[0]["kind"], "fix-warning");
     assert_eq!(items[3]["rule"], "python/source-derived-name", "{items}");
-    let (alpha, beta) = (&items[1], &items[2]);
-    assert_eq!(alpha["rule"], "python/import-alias");
-    assert_eq!(alpha["rule"], beta["rule"]);
-    assert_eq!(alpha["start"], beta["start"]);
-    assert_eq!(alpha["end"], beta["end"]);
-    assert_eq!(alpha["fixable"], false);
-    assert_eq!(beta["fix"]["applicability"], "safe");
+    let (first, second) = (&items[1], &items[2]);
+    assert_eq!(first["rule"], "python/import-alias");
+    assert_eq!(first["rule"], second["rule"]);
+    assert_eq!(first["message"], second["message"]);
+    assert_eq!(first["start"], second["start"]);
+    assert_eq!(first["end"], second["end"]);
+    assert_eq!(first["fixable"], false);
+    assert_eq!(second["fix"]["applicability"], "safe");
     let _ = fs::remove_dir_all(&dir);
 }
 

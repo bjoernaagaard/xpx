@@ -7,7 +7,10 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use ruff_diagnostics::IsolationLevel;
 use ruff_notebook::{Cell, CellOffsets, Notebook, NotebookError, NotebookIndex, RawNotebook};
+use ruff_python_ast::AnyNodeRef;
+use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
 use ruff_python_parser::{Mode, ParseOptions, parse_cells_unchecked};
 use ruff_source_file::{LineColumn, LineIndex, OneIndexed, UniversalNewlineIterator};
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -16,7 +19,7 @@ use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
 use crate::config::Config;
-use crate::diagnostic::{Diagnostic, apply_fixes_with_edits};
+use crate::diagnostic::{Diagnostic, IMPORT_ALIAS_ISOLATION_GROUP, apply_fixes_with_edits};
 use crate::edits::source_map;
 use crate::registry::RuleSet;
 use crate::suppression::UNUSED_SUPPRESSION_RULE;
@@ -139,17 +142,20 @@ fn parse_notebook(source: &str) -> Result<(Notebook, Vec<Option<String>>), Noteb
         // Let `ruff_notebook` classify the failure as invalid JSON or an invalid schema.
         return Notebook::from_source_code(source).map(|notebook| (notebook, Vec::new()));
     };
-    let cell_ids = raw
-        .cells
+    let cell_ids = stored_cell_ids(&raw.cells);
+    let notebook = Notebook::from_raw_notebook(raw, source.ends_with('\n'))?;
+    Ok((notebook, cell_ids))
+}
+
+fn stored_cell_ids(cells: &[Cell]) -> Vec<Option<String>> {
+    cells
         .iter()
         .map(|cell| match cell {
             Cell::Code(cell) => cell.id.clone(),
             Cell::Markdown(cell) => cell.id.clone(),
             Cell::Raw(cell) => cell.id.clone(),
         })
-        .collect();
-    let notebook = Notebook::from_raw_notebook(raw, source.ends_with('\n'))?;
-    Ok((notebook, cell_ids))
+        .collect()
 }
 
 /// Unused suppression messages name a line of the concatenated source. Name the cell line instead.
@@ -164,12 +170,42 @@ fn use_cell_line_in_message(diagnostic: &mut Diagnostic, map: &NotebookMap) {
     }
 }
 
+/// Escape bodies are opaque to alias resolution, including in assignments like `out = !cmd`.
+#[derive(Default)]
+struct EscapeCommands {
+    found: bool,
+}
+
+impl SourceOrderVisitor<'_> for EscapeCommands {
+    fn enter_node(&mut self, node: AnyNodeRef<'_>) -> TraversalSignal {
+        self.found |= matches!(
+            node,
+            AnyNodeRef::StmtIpyEscapeCommand(_) | AnyNodeRef::ExprIpyEscapeCommand(_)
+        );
+        if self.found {
+            TraversalSignal::Skip
+        } else {
+            TraversalSignal::Traverse
+        }
+    }
+}
+
+fn renames_import(diagnostic: &Diagnostic) -> bool {
+    // Redundant re-exports (`import os as os`) keep the binding and are not isolated.
+    (diagnostic.rule.id == crate::rules::python::import_alias::RULE.id
+        || diagnostic.rule.id == crate::rules::numpy::numpy_import_alias::RULE.id)
+        && diagnostic.fix.as_ref().is_some_and(|fix| {
+            fix.isolation() == IsolationLevel::Group(IMPORT_ALIAS_ISOLATION_GROUP)
+        })
+}
+
 /// Keep fixes atomic. An alias rename or import insertion may affect another cell even
 /// when no individual edit spans the synthetic separator.
 fn rejected_fix_reason(
     diagnostic: &Diagnostic,
     map: &NotebookMap,
     code: &str,
+    has_escapes: bool,
 ) -> Option<&'static str> {
     let fix = diagnostic.fix.as_ref()?;
     let Some(cell) = map.cell_range(diagnostic.range.start()).filter(|range| {
@@ -181,6 +217,11 @@ fn rejected_fix_reason(
     }) else {
         return Some("skipped autofix outside a single code cell");
     };
+    if has_escapes && renames_import(diagnostic) {
+        return Some(
+            "skipped import rename because IPython escape commands may reference the alias",
+        );
+    }
     // IPython requires a cell magic to lead the cell, even though its parser accepts
     // an import inserted before it. Protect the header and any preceding blank lines.
     let first = UniversalNewlineIterator::with_offset(&code[cell], cell.start())
@@ -195,9 +236,10 @@ fn restrict_to_cell(
     map: &NotebookMap,
     code: &str,
     fixing: Option<bool>,
+    has_escapes: bool,
 ) {
     for diagnostic in &mut result.diagnostics {
-        if let Some(reason) = rejected_fix_reason(diagnostic, map, code) {
+        if let Some(reason) = rejected_fix_reason(diagnostic, map, code, has_escapes) {
             if fixing.is_some_and(|unsafe_fixes| is_fix_eligible(diagnostic, unsafe_fixes)) {
                 result.fix_warnings.push(FixWarning {
                     path: diagnostic.path.clone(),
@@ -246,7 +288,17 @@ fn check_cells(
         result = filter_min_severity(result, options.min_severity);
     }
     let fixing = options.filter(|o| o.fix || o.fix_output == FixOutput::Diff);
-    restrict_to_cell(&mut result, &map, code, fixing.map(|o| o.unsafe_fixes));
+    let mut escapes = EscapeCommands::default();
+    if result.diagnostics.iter().any(renames_import) {
+        escapes.visit_body(&parsed.syntax().body);
+    }
+    restrict_to_cell(
+        &mut result,
+        &map,
+        code,
+        fixing.map(|o| o.unsafe_fixes),
+        escapes.found,
+    );
     result.notebook = Some(map);
     result
 }
@@ -542,7 +594,11 @@ pub(crate) fn check_notebook_source(
     {
         result.notebook = None;
     } else if let Some(map) = &mut result.notebook {
-        map.cell_ids = cell_ids;
+        map.cell_ids = if result.diff.is_some() {
+            stored_cell_ids(notebook.cells())
+        } else {
+            cell_ids
+        };
     }
     result
 }
