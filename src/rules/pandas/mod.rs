@@ -2309,10 +2309,10 @@ pub(crate) fn is_name_only_comp_target(expr: &Expr) -> bool {
 }
 
 pub(crate) fn is_safe_query_arguments(arguments: &Arguments) -> bool {
-    arguments.keywords.is_empty()
+    arguments.args.len() + arguments.keywords.len() == 1
         && matches!(
-            arguments.args.as_slice(),
-            [Expr::StringLiteral(s)] if !s.value.to_str().contains('@')
+            arguments.find_argument_value("expr", 0),
+            Some(Expr::StringLiteral(s)) if !s.value.to_str().contains('@')
         )
 }
 
@@ -6136,6 +6136,62 @@ fn is_tracked_2d_frame_expr(
     }
 }
 
+fn is_deferred_col_method(method: &str) -> bool {
+    matches!(
+        method,
+        "abs"
+            | "round"
+            | "clip"
+            | "fillna"
+            | "dropna"
+            | "astype"
+            | "isna"
+            | "notna"
+            | "isnull"
+            | "notnull"
+            | "isin"
+            | "between"
+            | "gt"
+            | "ge"
+            | "lt"
+            | "le"
+            | "eq"
+            | "ne"
+            | "add"
+            | "sub"
+            | "mul"
+            | "div"
+            | "truediv"
+            | "floordiv"
+            | "mod"
+            | "pow"
+            | "shift"
+            | "diff"
+            | "pct_change"
+            | "cumsum"
+            | "cumprod"
+            | "cummin"
+            | "cummax"
+            | "sum"
+            | "mean"
+            | "std"
+            | "var"
+            | "min"
+            | "max"
+            | "median"
+            | "lower"
+            | "upper"
+            | "strip"
+            | "lstrip"
+            | "rstrip"
+            | "contains"
+            | "startswith"
+            | "endswith"
+            | "slice"
+            | "len"
+    )
+}
+
 fn is_pd_col_chain(checker: &Checker<'_>, expr: &Expr) -> bool {
     let mut cur = expr;
     loop {
@@ -6145,10 +6201,7 @@ fn is_pd_col_chain(checker: &Checker<'_>, expr: &Expr) -> bool {
                 let Expr::Attribute(attr) = call.func.as_ref() else {
                     return false;
                 };
-                if !matches!(
-                    attr.attr.as_str(),
-                    "abs" | "round" | "clip" | "fillna" | "astype" | "isna" | "notna"
-                ) {
+                if !is_deferred_col_method(attr.attr.as_str()) {
                     return false;
                 }
                 cur = &attr.value;
@@ -6210,6 +6263,7 @@ fn is_non_callable_outer_call(
                 | "astype" | "sort_values" | "sort_index" | "reset_index" | "set_index"
                 | "DataFrame" | "Series" | "col" | "mean" | "std" | "var" | "median" | "abs"
                 | "round" | "clip" | "isna" | "notna" | "isin" => true,
+                m if is_deferred_col_method(m) && is_pd_col_chain(checker, &attr.value) => true,
                 _ => false,
             }
         }
@@ -7076,6 +7130,7 @@ fn is_safe_step_chain_link<'a>(
         | "var" | "min" | "max" | "median" | "abs" | "round" | "clip" | "isna" | "notna" => {
             base.kind.is_safe_recv()
         }
+        m if is_deferred_col_method(m) && is_pd_col_chain(ctx.checker, &attr.value) => true,
         _ => false,
     };
     if ok {
@@ -9146,6 +9201,7 @@ fn is_safe_step_helper_call<'a>(
                 | "notna" => {
                     is_safe_pandas_method_receiver(checker, &attr.value, is_tracked, known)
                 }
+                m if is_deferred_col_method(m) && is_pd_col_chain(checker, &attr.value) => true,
                 _ => false,
             }
         }

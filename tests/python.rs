@@ -2478,6 +2478,12 @@ def outer() -> None:
     def test_inner() -> None:
         price = Mock(return_value=80)
         assert price(100) == 80
+
+def make_helper() -> None:
+    class Local:
+        def test_demo(self) -> None:
+            m = Mock(return_value=100)
+            assert m() == 100
 ";
     assert!(check_mock_echo_path("tests/test_pricing.py", nested).is_empty());
 }

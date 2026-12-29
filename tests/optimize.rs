@@ -904,6 +904,11 @@ fn repeated_mask_closure_and_postfix_barriers() {
         "def f(h):\n    def wire(a, b): a.x = b\n    alias = h.b\n    wire(h, alias)\n    a = (h.b.data > 0).sum()\n    h.x.shift(1)\n    return a, (h.b.data > 0).sum()\n",
         "def f(h):\n    wire = lambda: setattr(h, \"x\", h.b)\n    wire()\n    a = (h.b.data > 0).sum()\n    h.x.shift(1)\n    return a, (h.b.data > 0).sum()\n",
         "def f(buf):\n    items = []\n    give = lambda b: items.append(b)\n    give(buf)\n    alias = items[0]\n    a = (buf.data > 0).sum()\n    alias.shift(1)\n    return a, (buf.data > 0).sum()\n",
+        "def f(x, y):\n    items = []\n    def a(p): items.append(p); b(p)\n    def b(p): c(p)\n    def c(p): a(p)\n    a(y); b(x)\n    alias = items[0]\n    lo = (x.data > 0).sum()\n    alias.shift(1)\n    return lo, (x.data > 0).sum()\n",
+        "def f(buf):\n    items = []\n    def give(out, b): out.append(b)\n    def reg(b): give(items, b)\n    reg(buf)\n    alias = items[0]\n    a = (buf.data > 0).sum()\n    alias.shift(2)\n    return a, (buf.data > 0).sum()\n",
+        "def f(h):\n    out = []\n    def wire(a, b):\n        out.append(a)\n        a.x = b\n    wire(h, h.b)\n    lo = (h.b.data > 0).sum()\n    h.x.shift(1)\n    return lo, (h.b.data > 0).sum(), out\n",
+        "def f(h):\n    def wire():\n        d = h\n        d[\"k\"] = h.b\n    wire()\n    lo = (h.b.data > 0).sum()\n    h[\"k\"].shift(1)\n    return lo, (h.b.data > 0).sum()\n",
+        "def f(buf):\n    items = []\n    f1 = f2 = lambda b: items.append(b)\n    f1(buf)\n    alias = items[0]\n    lo = (buf.data > 0).sum()\n    alias.shift(1)\n    return lo, (buf.data > 0).sum()\n",
         "def f(x: int, y: int):\n    return (x > 0) & (y > 0), (x > 0) & (y > 0)\n",
     ] {
         assert!(check(clean).is_empty(), "expected clean for:\n{clean}");

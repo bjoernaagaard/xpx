@@ -8753,7 +8753,13 @@ def sum_cost(df):
     return df.assign(total=pd.col(\"cost\").sum())
 
 def mod_cost(df):
-    return df.assign(r1=100 % pd.col(\"cost\"), r2=df[\"price\"] % pd.col(\"cost\"))
+    return df.assign(
+        r1=100 % pd.col(\"cost\"),
+        r2=df[\"price\"] % pd.col(\"cost\"),
+        high=pd.col(\"cost\").gt(0),
+        band=pd.col(\"cost\").between(0, 100),
+        lag=pd.col(\"cost\").shift(1),
+    )
 
 def join_cost(df):
     return df.join(pd.DataFrame({\"cost\": [1]}))
@@ -8770,7 +8776,13 @@ def run_mod(df):
         .collect();
     assert_eq!(mod_lines, vec![3, 6]);
 
-    for method in [".head()", ".dropna()", ".fillna(0)", ".query(\"x > 0\")"] {
+    for method in [
+        ".head()",
+        ".dropna()",
+        ".fillna(0)",
+        ".query(\"x > 0\")",
+        ".query(expr=\"x > 0\")",
+    ] {
         let src = format!(
             "import pandas as pd\ndef add_cost(df): return df.assign(cost=1)\ndef join_cost(df): return df.join(pd.DataFrame({{\"cost\": [1]}}))\ndef p(df): return df.pipe(add_cost){method}.pipe(join_cost)\n"
         );

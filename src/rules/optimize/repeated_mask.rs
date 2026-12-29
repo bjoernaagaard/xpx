@@ -463,7 +463,7 @@ struct ClosureEffects<'a> {
     side_effects: Vec<(Vec<&'a str>, bool, Vec<&'a str>)>,
     str_key_writes: Vec<StrKeyWriteGroup<'a>>,
     called_closures: Vec<&'a str>,
-    called_closure_args: Vec<(&'a str, Vec<&'a str>)>,
+    called_closure_args: Vec<(&'a str, Vec<&'a str>, bool)>,
     param_write_sources: Vec<&'a str>,
     param_write_is_attr: bool,
     param_sinks: Vec<(&'a str, bool)>,
@@ -513,7 +513,7 @@ struct AliasCollector<'a, 'b> {
     closure_effects: FxHashMap<&'a str, ClosureEffects<'a>>,
     closure_aliases: FxHashMap<&'a str, Vec<&'a str>>,
     called_closures: Vec<&'a str>,
-    called_closure_args: Vec<(&'a str, Vec<&'a str>)>,
+    called_closure_args: Vec<(&'a str, Vec<&'a str>, Option<&'a str>)>,
     non_attr_edges: Vec<(&'a str, &'a str)>,
     attr_write_groups: Vec<(Vec<&'a str>, Vec<&'a str>)>,
     str_key_attr_writes: Vec<StrKeyWriteGroup<'a>>,
@@ -650,15 +650,24 @@ impl<'a> ClosureReturnFinder<'a, '_> {
                 }
                 Expr::Subscript(sub) => {
                     if let Some(root) = target_root_name(t) {
+                        let is_direct_str_key = sub.value.is_name_expr()
+                            && !AliasCollector::expr_passes_through_attr(t);
                         if self.is_param_or_local_param(root) {
                             writes_param = true;
                             param_attr |= AliasCollector::expr_passes_through_attr(t);
                         } else if let Some((srcs, _)) = self.local_aliases.get(root) {
-                            outer_targets.extend(srcs.iter().copied());
-                            is_attr |= AliasCollector::expr_passes_through_attr(t)
-                                || !sub.slice.is_string_literal_expr();
-                        } else if sub.value.is_name_expr()
-                            && !AliasCollector::expr_passes_through_attr(t)
+                            if is_direct_str_key
+                                && let Expr::StringLiteral(key) = sub.slice.as_ref()
+                            {
+                                let k = key.value.to_str();
+                                for &src in srcs {
+                                    str_key_targets.push((src, k));
+                                }
+                            } else {
+                                outer_targets.extend(srcs.iter().copied());
+                                is_attr = true;
+                            }
+                        } else if is_direct_str_key
                             && let Expr::StringLiteral(key) = sub.slice.as_ref()
                         {
                             str_key_targets.push((root, key.value.to_str()));
@@ -775,21 +784,23 @@ impl<'a> ClosureReturnFinder<'a, '_> {
             self.effects.called_closures.push(n.id.as_str());
             if !call.arguments.is_empty() {
                 let mut arg_sources = Vec::new();
+                let mut any_param = false;
                 for arg in call
                     .arguments
                     .args
                     .iter()
                     .chain(call.arguments.keywords.iter().map(|kw| &kw.value))
                 {
-                    let (s, _) = self.collect_split(arg);
+                    let (s, hp) = self.collect_split(arg);
                     arg_sources.extend(s);
+                    any_param |= hp;
                 }
                 if !arg_sources.is_empty() {
                     arg_sources.sort_unstable();
                     arg_sources.dedup();
                     self.effects
                         .called_closure_args
-                        .push((n.id.as_str(), arg_sources));
+                        .push((n.id.as_str(), arg_sources, any_param));
                 }
             }
         } else if let Some(root) = setattr_target_root(self.checker, self.func_scope, call) {
@@ -997,13 +1008,21 @@ impl<'a> AliasCollector<'a, '_> {
                 closure_srcs.push(src);
             }
         }
-        if !closure_srcs.is_empty() {
-            for &name in targets {
+        if !closure_srcs.is_empty()
+            && let Some(&rep) = targets.first()
+        {
+            closure_srcs.sort_unstable();
+            closure_srcs.dedup();
+            self.local_closures.insert(rep);
+            self.closure_aliases
+                .entry(rep)
+                .or_default()
+                .extend(closure_srcs);
+            for &name in targets.iter().skip(1) {
                 self.local_closures.insert(name);
-                self.closure_aliases
-                    .entry(name)
-                    .or_default()
-                    .extend(closure_srcs.iter().copied());
+                if name != rep {
+                    self.closure_aliases.entry(name).or_default().push(rep);
+                }
             }
         }
     }
@@ -1218,7 +1237,8 @@ impl<'a> AliasCollector<'a, '_> {
                 if !arg_sources.is_empty() {
                     arg_sources.sort_unstable();
                     arg_sources.dedup();
-                    self.called_closure_args.push((n.id.as_str(), arg_sources));
+                    self.called_closure_args
+                        .push((n.id.as_str(), arg_sources, None));
                 }
             }
         } else if let Some(root) = setattr_target_root(self.checker, self.func_scope, call) {
@@ -1319,7 +1339,14 @@ impl<'a> AliasCollector<'a, '_> {
         work.extend(effects.called_closures.iter().copied());
         if !effects.called_closure_args.is_empty() {
             self.called_closure_args
-                .extend(effects.called_closure_args.iter().cloned());
+                .extend(
+                    effects
+                        .called_closure_args
+                        .iter()
+                        .map(|(callee, srcs, has_param)| {
+                            (*callee, srcs.clone(), has_param.then_some(cname))
+                        }),
+                );
         }
         if !effects.return_sources.is_empty() {
             self.record_alias_edges(&[cname], &effects.return_sources);
@@ -1385,65 +1412,104 @@ impl<'a> AliasCollector<'a, '_> {
         direct: &FxHashMap<&'a str, ClosureParamLink>,
         memo: &mut FxHashMap<&'a str, ClosureParamLink>,
     ) -> ClosureParamLink {
+        #[derive(Default)]
+        struct Tarjan<'a> {
+            index_of: FxHashMap<&'a str, usize>,
+            lowlink: FxHashMap<&'a str, usize>,
+            on_stack: FxHashSet<&'a str>,
+            stack: Vec<&'a str>,
+            dfs: Vec<(&'a str, Vec<&'a str>, usize)>,
+            next_idx: usize,
+        }
+        impl<'a> Tarjan<'a> {
+            fn push(&mut self, node: &'a str, children: Vec<&'a str>) {
+                let idx = self.next_idx;
+                self.next_idx += 1;
+                self.index_of.insert(node, idx);
+                self.lowlink.insert(node, idx);
+                self.on_stack.insert(node);
+                self.stack.push(node);
+                self.dfs.push((node, children, 0));
+            }
+        }
         if let Some(&cached) = memo.get(start) {
             return cached;
         }
-        let mut stack: Vec<(&'a str, bool)> = vec![(start, false)];
-        let mut in_visit: FxHashSet<&'a str> = FxHashSet::default();
-        let mut order: Vec<&'a str> = Vec::new();
-        let mut saw_cycle = false;
-        while let Some((node, expanded)) = stack.pop() {
-            if memo.contains_key(node) {
-                continue;
-            }
-            if expanded {
-                let mut link = direct.get(node).copied().unwrap_or_default();
-                for child in self.closure_children(node, effects_map) {
-                    if let Some(&child_link) = memo.get(child) {
-                        if child_link.has_coupled {
-                            self.record_alias_edges(&[node], &[child]);
-                            self.uf.union_star(&[node], &[child]);
-                            self.record_non_attr_edges(&[node], &[child]);
-                        }
-                        link.merge(child_link);
-                    }
-                }
-                memo.insert(node, link);
-                order.push(node);
-                continue;
-            }
-            if !in_visit.insert(node) {
-                continue;
-            }
-            stack.push((node, true));
-            for child in self.closure_children(node, effects_map) {
+        let mut tj = Tarjan::default();
+        tj.push(start, self.closure_children(start, effects_map));
+        while let Some((node, children, pos)) = tj.dfs.last_mut() {
+            let node = *node;
+            if *pos < children.len() {
+                let child = children[*pos];
+                *pos += 1;
                 if memo.contains_key(child) {
                     continue;
                 }
-                if in_visit.contains(child) {
-                    saw_cycle = true;
+                if let Some(&child_idx) = tj.index_of.get(child) {
+                    if tj.on_stack.contains(child)
+                        && let Some(lv) = tj.lowlink.get_mut(node)
+                    {
+                        *lv = (*lv).min(child_idx);
+                    }
                 } else {
-                    stack.push((child, false));
+                    let grand = self.closure_children(child, effects_map);
+                    tj.push(child, grand);
                 }
+                continue;
             }
-        }
-        if saw_cycle {
-            for &node in order.iter().rev() {
-                let mut link = memo.get(node).copied().unwrap_or_default();
-                for child in self.closure_children(node, effects_map) {
-                    if let Some(&child_link) = memo.get(child) {
-                        if child_link.has_coupled {
-                            self.record_alias_edges(&[node], &[child]);
-                            self.uf.union_star(&[node], &[child]);
-                            self.record_non_attr_edges(&[node], &[child]);
-                        }
-                        link.merge(child_link);
+            let _ = tj.dfs.pop();
+            let node_low = tj.lowlink.get(node).copied().unwrap_or(0);
+            if let Some((parent, _, _)) = tj.dfs.last()
+                && let Some(pl) = tj.lowlink.get_mut(*parent)
+            {
+                *pl = (*pl).min(node_low);
+            }
+            if tj.index_of.get(node).copied() == Some(node_low) {
+                let mut comp = Vec::new();
+                while let Some(member) = tj.stack.pop() {
+                    tj.on_stack.remove(member);
+                    comp.push(member);
+                    if member == node {
+                        break;
                     }
                 }
-                memo.insert(node, link);
+                self.finalize_closure_scc(&comp, effects_map, direct, memo);
             }
         }
         memo.get(start).copied().unwrap_or_default()
+    }
+
+    fn finalize_closure_scc(
+        &mut self,
+        comp: &[&'a str],
+        effects_map: &FxHashMap<&'a str, ClosureEffects<'a>>,
+        direct: &FxHashMap<&'a str, ClosureParamLink>,
+        memo: &mut FxHashMap<&'a str, ClosureParamLink>,
+    ) {
+        let mut combined = ClosureParamLink::default();
+        for &member in comp {
+            if let Some(&d) = direct.get(member) {
+                combined.merge(d);
+            }
+            for child in self.closure_children(member, effects_map) {
+                if let Some(&child_link) = memo.get(child) {
+                    if child_link.has_coupled {
+                        self.record_alias_edges(&[member], &[child]);
+                        self.uf.union_star(&[member], &[child]);
+                        self.record_non_attr_edges(&[member], &[child]);
+                    }
+                    combined.merge(child_link);
+                }
+            }
+        }
+        if combined.has_coupled && comp.len() > 1 {
+            self.record_alias_edges(comp, &[]);
+            self.uf.union_star(comp, &[]);
+            self.record_non_attr_edges(comp, &[]);
+        }
+        for &member in comp {
+            memo.insert(member, combined);
+        }
     }
 
     fn closure_children(
@@ -1464,28 +1530,56 @@ impl<'a> AliasCollector<'a, '_> {
     fn apply_called_closure_args(
         &mut self,
         effects_map: &FxHashMap<&'a str, ClosureEffects<'a>>,
-        direct: &FxHashMap<&'a str, ClosureParamLink>,
+        direct: &mut FxHashMap<&'a str, ClosureParamLink>,
     ) {
+        let calls = std::mem::take(&mut self.called_closure_args);
         let mut memo: FxHashMap<&'a str, ClosureParamLink> = FxHashMap::default();
-        for (cname, arg_sources) in std::mem::take(&mut self.called_closure_args) {
+        let mut promoted = false;
+        for &(cname, ref arg_sources, enclosing) in &calls {
+            let Some(host) = enclosing else {
+                continue;
+            };
+            let link = self.resolve_closure_link(cname, effects_map, direct, &mut memo);
+            if !link.is_active() {
+                continue;
+            }
+            self.record_alias_edges(arg_sources, &[host]);
+            self.uf.union_star(arg_sources, &[host]);
+            if link.param_write_is_attr {
+                self.attr_write_groups
+                    .push((arg_sources.clone(), vec![host]));
+            } else {
+                self.record_non_attr_edges(arg_sources, &[host]);
+            }
+            let entry = direct.entry(host).or_default();
+            entry.has_coupled = true;
+            entry.param_write_is_attr |= link.param_write_is_attr;
+            promoted = true;
+        }
+        if promoted {
+            memo.clear();
+        }
+        for (cname, arg_sources, _) in calls {
             let link = self.resolve_closure_link(cname, effects_map, direct, &mut memo);
             if link.has_coupled {
                 self.record_alias_edges(&arg_sources, &[cname]);
                 self.uf.union_star(&arg_sources, &[cname]);
                 if link.param_write_is_attr {
-                    self.attr_write_groups.push((arg_sources, vec![cname]));
+                    self.attr_write_groups
+                        .push((arg_sources.clone(), vec![cname]));
                 } else {
                     self.record_non_attr_edges(&arg_sources, &[cname]);
                 }
-            } else if link.param_to_param {
-                if arg_sources.len() >= 2 {
+            }
+            if link.param_to_param {
+                if !link.has_coupled && arg_sources.len() >= 2 {
                     self.record_alias_edges(&arg_sources, &[]);
                     self.uf.union_star(&arg_sources, &[]);
                 }
                 if link.param_write_is_attr {
                     self.attr_write_groups
                         .push((arg_sources.clone(), arg_sources));
-                } else if arg_sources.len() >= 2 {
+                } else if !link.has_coupled && arg_sources.len() >= 2 {
                     self.record_non_attr_edges(&arg_sources, &[]);
                 }
             }
@@ -1515,7 +1609,7 @@ impl<'a> AliasCollector<'a, '_> {
             }
         }
         if !direct.is_empty() && !self.called_closure_args.is_empty() {
-            self.apply_called_closure_args(&effects_map, &direct);
+            self.apply_called_closure_args(&effects_map, &mut direct);
         }
     }
 }
@@ -1592,6 +1686,34 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
                 }
                 if let [only] = assign.targets.as_slice() {
                     self.link_target(only, &assign.value);
+                } else if let Expr::Lambda(lambda) = assign.value.as_ref()
+                    && assign.targets.iter().all(Expr::is_name_expr)
+                {
+                    let mut names = Vec::with_capacity(assign.targets.len());
+                    for target in &assign.targets {
+                        if let Expr::Name(n) = target {
+                            names.push(n.id.as_str());
+                        }
+                    }
+                    if let Some(&first) = names.first() {
+                        let mut effects = ClosureEffects::default();
+                        self.collect_lambda_closure_sources(lambda, &mut effects);
+                        self.local_closures.insert(first);
+                        self.visited_closures.insert(first);
+                        if !effects.is_empty() {
+                            self.closure_effects
+                                .entry(first)
+                                .or_default()
+                                .extend_from(effects);
+                        }
+                        for &dst in names.iter().skip(1) {
+                            self.local_closures.insert(dst);
+                            self.visited_closures.insert(dst);
+                            if dst != first {
+                                self.closure_aliases.entry(dst).or_default().push(first);
+                            }
+                        }
+                    }
                 } else {
                     // Collect shared RHS sources once for chained assignments (`a = b = ... = rhs`)
                     // so N targets sharing an N-name RHS stay O(N).
@@ -3456,42 +3578,45 @@ fn exceeds_mask_depth(expr: &Expr, max_depth: usize) -> bool {
                 }
             }
             Expr::FString(fstr) => {
-                let mut elts: Vec<(&ruff_python_ast::InterpolatedStringElements, usize)> = fstr
+                let elts = fstr
                     .value
                     .f_strings()
                     .map(|part| (&part.elements, next))
                     .collect();
-                while let Some((elements, d)) = elts.pop() {
-                    if d > max_depth {
-                        return true;
-                    }
-                    for interp in elements.interpolations() {
-                        stack.push((&interp.expression, d));
-                        if let Some(spec) = &interp.format_spec {
-                            elts.push((&spec.elements, d + 1));
-                        }
-                    }
+                if push_interp_depth(elts, &mut stack, max_depth) {
+                    return true;
                 }
             }
             Expr::TString(tstr) => {
-                let mut elts: Vec<(&ruff_python_ast::InterpolatedStringElements, usize)> = tstr
+                let elts = tstr
                     .value
                     .iter()
                     .map(|part| (&part.elements, next))
                     .collect();
-                while let Some((elements, d)) = elts.pop() {
-                    if d > max_depth {
-                        return true;
-                    }
-                    for interp in elements.interpolations() {
-                        stack.push((&interp.expression, d));
-                        if let Some(spec) = &interp.format_spec {
-                            elts.push((&spec.elements, d + 1));
-                        }
-                    }
+                if push_interp_depth(elts, &mut stack, max_depth) {
+                    return true;
                 }
             }
             _ => {}
+        }
+    }
+    false
+}
+
+fn push_interp_depth<'a>(
+    mut elts: Vec<(&'a ruff_python_ast::InterpolatedStringElements, usize)>,
+    stack: &mut Vec<(&'a Expr, usize)>,
+    max_depth: usize,
+) -> bool {
+    while let Some((elements, d)) = elts.pop() {
+        if d > max_depth {
+            return true;
+        }
+        for interp in elements.interpolations() {
+            stack.push((&interp.expression, d));
+            if let Some(spec) = &interp.format_spec {
+                elts.push((&spec.elements, d + 1));
+            }
         }
     }
     false
