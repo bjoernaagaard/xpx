@@ -21,14 +21,19 @@ classifiers = [
     "Topic :: Software Development :: Quality Assurance",
 ]
 
+[project.optional-dependencies]
+typed = ["xpx-typed==0.3.1"]
+
 [project.urls]
 Repository = "https://github.com/bjoernaagaard/xpx"
 
 [tool.maturin]
 bindings = "bin"
+targets = [{ name = "xpx", kind = "bin" }]
 manifest-path = "Cargo.toml"
 strip = true
 exclude = [
     ".github/**/*",
+    "pyproject-typed.toml",
     "tests/**/*",
 ]

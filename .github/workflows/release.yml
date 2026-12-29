@@ -27,6 +27,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Validate wheel versions and typed extra pin
+        run: python3 tests/test_wheels.py Versions
+
       - name: Verify tag matches Cargo.toml version
         id: version
         run: |
@@ -73,16 +76,23 @@ jobs:
       check_binary_size: true
 
   build-wheels:
-    name: Build wheel (${{ matrix.target }})
+    name: Build ${{ matrix.wheel.package }} (${{ matrix.platform.target }})
     needs: [validate-tag]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.platform.os }}
     env:
-      # maturin-action v1.51.0 inherits this on native hosts and passes CARGO_* to Docker with -e.
-      CARGO_PROFILE_RELEASE_PANIC: abort
+      # maturin-action passes CARGO_* through to Docker. Salsa requires unwinding.
+      CARGO_PROFILE_RELEASE_PANIC: ${{ matrix.wheel.panic }}
     strategy:
       fail-fast: false
       matrix:
-        include:
+        wheel:
+          - package: xpx
+            panic: abort
+            suite: PureWheel
+          - package: xpx-typed
+            panic: unwind
+            suite: TypedWheel
+        platform:
           - os: ubicloud-standard-4
             target: x86_64-unknown-linux-gnu
             manylinux: manylinux_2_28
@@ -119,90 +129,64 @@ jobs:
 
       # Only cache on non-container hosts so Docker manylinux builds never collide with host target permissions.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: matrix.manylinux == ''
+        if: matrix.platform.manylinux == ''
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.wheel.package }}-${{ matrix.platform.target }}
+
+      - name: Select the companion wheel manifest
+        if: matrix.wheel.package == 'xpx-typed'
+        run: cp pyproject-typed.toml pyproject.toml
 
       - name: Build Python binary wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
-          target: ${{ matrix.target }}
-          args: --release --out dist
-          manylinux: ${{ matrix.manylinux }}
+          target: ${{ matrix.platform.target }}
+          args: --locked --release --out dist
+          manylinux: ${{ matrix.platform.manylinux }}
 
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
-        if: matrix.smoke != 'musl-docker'
+        if: matrix.platform.smoke != 'musl-docker'
 
       - name: Smoke-test wheel (host / Rosetta)
-        if: matrix.smoke == 'native' || matrix.smoke == 'macos-rosetta'
+        if: matrix.platform.smoke != 'musl-docker'
         env:
-          SMOKE_MODE: ${{ matrix.smoke }}
+          SMOKE_MODE: ${{ matrix.platform.smoke }}
+          PACKAGE: ${{ matrix.wheel.package }}
+          SUITE: ${{ matrix.wheel.suite }}
         run: |
-          set -euo pipefail
-          if [[ "${SMOKE_MODE}" == "macos-rosetta" ]]; then
+          if [[ "$SMOKE_MODE" == macos-rosetta ]]; then
             uv venv --python cpython-3.12-macos-x86_64-none --python-preference only-managed .smoke-venv
-            uv pip install --python .smoke-venv dist/*.whl
-            file .smoke-venv/bin/xpx | grep -q "x86_64"
-            xpx_cmd=(arch -x86_64 .smoke-venv/bin/xpx)
+            python_cmd=(arch -x86_64 .smoke-venv/bin/python)
           else
-            uv venv .smoke-venv
-            uv pip install --python .smoke-venv dist/*.whl
-            if [[ "${RUNNER_OS}" == "Windows" ]]; then
-              xpx_cmd=(.smoke-venv/Scripts/xpx.exe)
+            uv venv --python 3.12 .smoke-venv
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              python_cmd=(.smoke-venv/Scripts/python.exe)
             else
-              xpx_cmd=(.smoke-venv/bin/xpx)
+              python_cmd=(.smoke-venv/bin/python)
             fi
           fi
-          "${xpx_cmd[@]}" --version
-          "${xpx_cmd[@]}" rules >/dev/null
-          mkdir -p .smoke-tmp
-          cat <<'EOF' > .smoke-tmp/smoke.py
-          from arch import arch_model
+          uv pip install --no-index --python .smoke-venv dist/*.whl
+          if [[ "$SMOKE_MODE" == macos-rosetta ]]; then
+            file ".smoke-venv/bin/$PACKAGE" | grep -q x86_64
+          fi
+          "${python_cmd[@]}" tests/test_wheels.py "$SUITE"
 
-          def run(y):
-              res = arch_model(y).fit(disp="off")
-              return res.forecast(horizon=3, reindex=False)
-          EOF
-          set +e
-          "${xpx_cmd[@]}" check --select arch/reindex-is-default --format json .smoke-tmp/smoke.py > .smoke-tmp/smoke.json
-          status=$?
-          set -e
-          test "$status" -eq 1
-          grep -q "arch/reindex-is-default" .smoke-tmp/smoke.json
-          "${xpx_cmd[@]}" check --select arch/reindex-is-default --fix --unsafe-fixes .smoke-tmp/smoke.py
-          "${xpx_cmd[@]}" check --select arch/reindex-is-default .smoke-tmp/smoke.py
-
-      # Host Ubuntu runners use glibc Python (which rejects musllinux wheels), so test musllinux wheels in native-arch Alpine.
-      - name: Smoke-test musllinux wheel in Alpine container
-        if: matrix.smoke == 'musl-docker'
+      # Ubuntu's glibc Python rejects musllinux wheels. Run the same tests on native-arch Alpine.
+      - name: Smoke-test musllinux wheel
+        if: matrix.platform.smoke == 'musl-docker'
+        env:
+          SUITE: ${{ matrix.wheel.suite }}
         run: |
-          set -euo pipefail
-          docker run --rm -i -v "${PWD}/dist:/dist:ro" ghcr.io/astral-sh/uv:python3.12-alpine sh -eu <<'SCRIPT'
+          docker run --rm -i -e SUITE -v "$PWD:/project:ro" -w /project ghcr.io/astral-sh/uv:python3.12-alpine sh -eu <<'SCRIPT'
           uv venv --python "$(command -v python3)" --python-preference only-system /tmp/smoke-venv
-          uv pip install --python /tmp/smoke-venv /dist/*.whl
-          /tmp/smoke-venv/bin/xpx --version
-          /tmp/smoke-venv/bin/xpx rules >/dev/null
-          cat <<'EOF' > /tmp/smoke.py
-          from arch import arch_model
-
-          def run(y):
-              res = arch_model(y).fit(disp="off")
-              return res.forecast(horizon=3, reindex=False)
-          EOF
-          set +e
-          /tmp/smoke-venv/bin/xpx check --select arch/reindex-is-default --format json /tmp/smoke.py > /tmp/smoke.json
-          status=$?
-          set -e
-          test "$status" -eq 1
-          grep -q "arch/reindex-is-default" /tmp/smoke.json
-          /tmp/smoke-venv/bin/xpx check --select arch/reindex-is-default --fix --unsafe-fixes /tmp/smoke.py
-          /tmp/smoke-venv/bin/xpx check --select arch/reindex-is-default /tmp/smoke.py
+          uv pip install --no-index --python /tmp/smoke-venv dist/*.whl
+          /tmp/smoke-venv/bin/python tests/test_wheels.py "$SUITE"
           SCRIPT
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: wheel-${{ matrix.target }}
+          name: wheel-${{ matrix.platform.target }}-${{ matrix.wheel.package }}
           path: dist/*.whl
 
   build-sdist:
@@ -272,10 +256,30 @@ jobs:
           fail_on_unmatched_files: true
           files: dist/*
 
-  publish-pypi:
-    name: Publish to PyPI
+  publish-typed-pypi:
+    name: Publish xpx-typed wheels to PyPI
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.validate-tag.outputs.version != ''
     needs: [validate-tag, validate, publish-github-release]
+    runs-on: ubicloud-standard-4
+    environment:
+      name: pypi
+      url: https://pypi.org/p/xpx-typed
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheel-*-xpx-typed
+          path: dist
+          merge-multiple: true
+
+      - name: Publish via PyPI Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  publish-pypi:
+    name: Publish xpx wheels and sdist to PyPI
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.validate-tag.outputs.version != ''
+    needs: [validate-tag, validate, publish-github-release, publish-typed-pypi]
     runs-on: ubicloud-standard-4
     environment:
       name: pypi
@@ -285,7 +289,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: wheel-*
+          pattern: wheel-*-xpx
           path: dist
           merge-multiple: true
 
