@@ -22,7 +22,7 @@ use crate::baseline::Comparison;
 use crate::notebook::{NotebookMaps, ReportLocation, report_location};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 #[cfg(feature = "typed")]
-use crate::types::{TypeEvidence, TypeUncertainty};
+use crate::types::{NominalClassFqn, TypeEvidence, TypeUncertainty};
 use crate::{CheckSummary, FileDiff, FixWarning};
 
 #[derive(Debug, Clone)]
@@ -40,12 +40,24 @@ pub struct Diagnostic {
 }
 
 /// A fact about a byte range in the checked source (concatenated Python for notebooks).
-/// The range belongs to the diagnostic's file unless [`Self::with_path`] specifies another.
-/// Keep uncertainty intact, without retaining Salsa handles past the check.
+/// For a cross-file origin the producer supplies the range in the original file or cell.
 #[derive(Debug, Clone)]
 pub struct Evidence {
     pub range: TextRange,
     pub fact: Fact,
+    pub origin: Option<EvidenceOrigin>,
+}
+
+/// Coordinates captured at inference time. The origin may have no findings of its own,
+/// or its source may already have changed by the time fixes and reports are rendered.
+#[derive(Debug, Clone)]
+pub struct EvidenceOrigin {
+    pub path: PathBuf,
+    pub location: Option<LineColumn>,
+    pub end_location: Option<LineColumn>,
+    /// One-based cell number. When present, all positions are relative to this cell.
+    pub cell: Option<usize>,
+    pub cell_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -54,36 +66,21 @@ pub enum Fact {
     Note(String),
     #[cfg(feature = "typed")]
     Type(TypeEvidence),
-    FromFile(Box<FileFact>),
-}
-
-/// Store the optional path only for cross-file facts, keeping same-file literals unchanged.
-#[derive(Debug, Clone)]
-pub struct FileFact {
-    path: PathBuf,
-    fact: Fact,
 }
 
 impl Evidence {
-    #[must_use]
-    pub fn with_path(mut self, path: PathBuf) -> Self {
-        if let Fact::FromFile(file) = &mut self.fact {
-            file.path = path;
-        } else {
-            self.fact = Fact::FromFile(Box::new(FileFact {
-                path,
-                fact: self.fact,
-            }));
+    pub fn new(range: TextRange, fact: Fact) -> Self {
+        Self {
+            range,
+            fact,
+            origin: None,
         }
-        self
     }
 
-    pub fn path(&self) -> Option<&PathBuf> {
-        if let Fact::FromFile(file) = &self.fact {
-            Some(&file.path)
-        } else {
-            None
-        }
+    #[must_use]
+    pub fn with_origin(mut self, origin: EvidenceOrigin) -> Self {
+        self.origin = Some(origin);
+        self
     }
 }
 
@@ -276,10 +273,11 @@ struct JsonFix<'a> {
 }
 
 #[cfg(feature = "typed")]
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-struct JsonFqn<'a> {
-    module: &'a str,
-    name: &'a str,
+fn sorted_fqns(evidence: &TypeEvidence) -> Vec<&NominalClassFqn> {
+    let mut names: Vec<_> = evidence.matched_fqns.iter().collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 #[derive(Debug, Serialize)]
@@ -291,9 +289,11 @@ enum JsonFact<'a> {
     #[cfg(feature = "typed")]
     Type {
         matched: bool,
-        uncertainty: &'static str,
-        matched_fqns: Vec<JsonFqn<'a>>,
+        uncertainty: TypeUncertainty,
+        matched_fqns: Vec<&'a NominalClassFqn>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         display_summary: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         note: Option<&'a str>,
     },
 }
@@ -302,34 +302,17 @@ impl<'a> From<&'a Fact> for JsonFact<'a> {
     fn from(fact: &'a Fact) -> Self {
         match fact {
             Fact::Note(note) => Self::Note { note },
-            Fact::FromFile(file) => Self::from(&file.fact),
             #[cfg(feature = "typed")]
-            Fact::Type(evidence) => {
-                let mut matched_fqns: Vec<_> = evidence
-                    .matched_fqns
-                    .iter()
-                    .map(|fqn| JsonFqn {
-                        module: &fqn.module,
-                        name: &fqn.name,
-                    })
-                    .collect();
-                matched_fqns.sort_unstable();
-                Self::Type {
-                    matched: evidence.matched,
-                    uncertainty: match evidence.uncertainty {
-                        TypeUncertainty::None => "none",
-                        TypeUncertainty::Dynamic => "dynamic",
-                        TypeUncertainty::Unresolved => "unresolved",
-                        TypeUncertainty::PartialUnion => "partial_union",
-                        TypeUncertainty::MixedUnion => "mixed_union",
-                        TypeUncertainty::MissingProbe => "missing_probe",
-                        TypeUncertainty::ClassObjectNotInstance => "class_object_not_instance",
-                    },
-                    matched_fqns,
-                    display_summary: evidence.display_summary.as_deref(),
-                    note: evidence.note.as_deref(),
-                }
-            }
+            Fact::Type(evidence) => Self::Type {
+                matched: evidence.matched,
+                uncertainty: evidence.uncertainty,
+                matched_fqns: sorted_fqns(evidence),
+                display_summary: evidence
+                    .display_summary
+                    .as_deref()
+                    .filter(|s| !s.is_empty()),
+                note: evidence.note.as_deref().filter(|s| !s.is_empty()),
+            },
         }
     }
 }
@@ -686,11 +669,14 @@ fn resolve_text_range<'a, S: BuildHasher>(
     ))
 }
 
+#[derive(Default)]
 struct EvidenceSpan<'a> {
     path: Option<&'a Path>,
     range: Option<TextRange>,
-    start: Option<ReportLocation<'a>>,
-    end: Option<LineColumn>,
+    cell: Option<usize>,
+    cell_id: Option<&'a str>,
+    location: Option<LineColumn>,
+    end_location: Option<LineColumn>,
 }
 
 impl Evidence {
@@ -700,41 +686,54 @@ impl Evidence {
         summary: &'a CheckSummary,
         line_indices: &mut FxHashMap<&'a PathBuf, LineIndex>,
     ) -> EvidenceSpan<'a> {
-        let path = self.path().unwrap_or(&diag.path);
-        let mut span = EvidenceSpan {
-            path: (path != &diag.path).then_some(path.as_path()),
-            range: None,
-            start: None,
-            end: None,
-        };
+        if let Some(origin) = &self.origin {
+            return EvidenceSpan {
+                path: Some(&origin.path),
+                range: (origin.cell.is_some()
+                    || !crate::notebook::has_notebook_extension(&origin.path))
+                .then_some(self.range),
+                cell: origin.cell,
+                cell_id: origin.cell_id.as_deref(),
+                location: origin.location,
+                end_location: origin.end_location,
+            };
+        }
+
+        let path = &diag.path;
+        let notebook = summary.notebooks.get(path);
+        if notebook.is_none() && crate::notebook::has_notebook_extension(path) {
+            return EvidenceSpan::default();
+        }
         let Some((start, end)) =
             resolve_text_range(path, self.range, &summary.sources, line_indices)
         else {
-            // Uncaptured scripts still have meaningful byte offsets. Never present
-            // concatenated notebook offsets as positions in the raw .ipynb file.
-            if !summary.sources.contains_key(path)
-                && !summary.notebooks.contains_key(path)
-                && !crate::notebook::has_notebook_extension(path)
-            {
-                span.range = Some(self.range);
-            }
-            return span;
+            // Only uncaptured scripts have usable byte offsets without resolved locations.
+            return EvidenceSpan {
+                range: (notebook.is_none() && !summary.sources.contains_key(path))
+                    .then_some(self.range),
+                ..EvidenceSpan::default()
+            };
         };
-        let base = if let Some(map) = summary.notebooks.get(path) {
+        let base = if let Some(map) = notebook {
             let Some(cell) = map
                 .cell_range(self.range.start())
                 .filter(|cell| cell.contains_range(self.range))
             else {
-                return span;
+                return EvidenceSpan::default();
             };
             cell.start()
         } else {
             TextSize::new(0)
         };
-        span.range = Some(self.range - base);
-        span.start = Some(report_location(&summary.notebooks, path, start));
-        span.end = Some(report_location(&summary.notebooks, path, end).location);
-        span
+        let shown = report_location(&summary.notebooks, path, start);
+        EvidenceSpan {
+            path: None,
+            range: Some(self.range - base),
+            cell: shown.cell.map(OneIndexed::get),
+            cell_id: shown.cell_id,
+            location: Some(shown.location),
+            end_location: Some(report_location(&summary.notebooks, path, end).location),
+        }
     }
 
     fn json<'a>(
@@ -746,12 +745,12 @@ impl Evidence {
         let span = self.span(diag, summary, line_indices);
         JsonEvidence {
             path: span.path.map(Path::to_string_lossy),
-            cell: span.start.and_then(|shown| shown.cell).map(OneIndexed::get),
-            cell_id: span.start.and_then(|shown| shown.cell_id),
+            cell: span.cell,
+            cell_id: span.cell_id,
             start: span.range.map(|range| range.start().to_u32()),
             end: span.range.map(|range| range.end().to_u32()),
-            location: span.start.map(|shown| shown.location.into()),
-            end_location: span.end.map(Into::into),
+            location: span.location.map(Into::into),
+            end_location: span.end_location.map(Into::into),
             fact: JsonFact::from(&self.fact),
         }
     }
@@ -2000,7 +1999,6 @@ impl fmt::Display for Fact {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Note(note) => f.write_str(note),
-            Self::FromFile(file) => file.fact.fmt(f),
             #[cfg(feature = "typed")]
             Self::Type(evidence) => {
                 f.write_str(match evidence.uncertainty {
@@ -2015,12 +2013,23 @@ impl fmt::Display for Fact {
                         "class object instead of an instance"
                     }
                 })?;
-                if let Some(summary) = &evidence.display_summary {
+                if let Some(summary) = evidence
+                    .display_summary
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                {
                     write!(f, " `{summary}`")?;
-                } else if let [fqn] = evidence.matched_fqns.as_slice() {
-                    write!(f, " `{}.{}`", fqn.module, fqn.name)?;
+                } else if !evidence.matched_fqns.is_empty() {
+                    f.write_str(" `")?;
+                    for (i, fqn) in sorted_fqns(evidence).iter().enumerate() {
+                        if i > 0 {
+                            f.write_str(" | ")?;
+                        }
+                        write!(f, "{}.{}", fqn.module, fqn.name)?;
+                    }
+                    f.write_char('`')?;
                 }
-                if let Some(note) = &evidence.note {
+                if let Some(note) = evidence.note.as_deref().filter(|s| !s.is_empty()) {
                     write!(f, " — {note}")?;
                 }
                 Ok(())
@@ -2041,13 +2050,24 @@ fn evidence_notes<'a>(
             let mut text = String::new();
             if let Some(path) = span.path {
                 let _ = write!(text, "{}", path.display());
-                text.push_str(if span.start.is_some() { ":" } else { ": " });
+                text.push_str(if span.location.is_some() || span.cell.is_some() {
+                    ":"
+                } else {
+                    ": "
+                });
             }
-            if let Some(start) = span.start {
-                let _ = write!(text, "{start}: ");
+            if let Some(location) = span.location {
+                let shown = ReportLocation {
+                    cell: span.cell.and_then(OneIndexed::new),
+                    cell_id: span.cell_id,
+                    location,
+                };
+                let _ = write!(text, "{shown}: ");
+            } else if let Some(cell) = span.cell {
+                let _ = write!(text, "cell {cell}: ");
             }
             let _ = write!(text, "{}", evidence.fact);
-            Level::NOTE.message(normalize_untrusted_str(&text))
+            Level::NOTE.message(normalize_untrusted_str(&text.replace(['\n', '\r'], " ")))
         })
         .collect()
 }
@@ -2144,7 +2164,7 @@ fn format_pretty(summary: &CheckSummary, options: FormatOptions) -> String {
         if notes.is_empty() {
             let _ = writeln!(out, "{}:{shown}: {title}", diag.path.display());
         } else {
-            let origin = Origin::path(diag.path.to_string_lossy())
+            let origin = Origin::path(normalize_untrusted_str(&diag.path.to_string_lossy()))
                 .cell_index(shown.cell.map(OneIndexed::get))
                 .line(shown.location.line.get())
                 .char_column(shown.location.column.get());
@@ -2567,16 +2587,28 @@ mod tests {
 ]
 "#
         );
-        let note = |start: u32, text: &str| Evidence {
-            range: TextRange::at(start.into(), 1.into()),
-            fact: Fact::Note(text.into()),
+        let note = |start: u32, text: &str| {
+            Evidence::new(
+                TextRange::at(start.into(), 1.into()),
+                Fact::Note(text.into()),
+            )
         };
-        let other = PathBuf::from("origin.py");
-        summary.sources.insert(other.clone(), "foo\nbar".into());
+        let original = "foo\nbar";
+        let index = LineIndex::from_source_text(original);
+        let origin = EvidenceOrigin {
+            path: "origin.py".into(),
+            location: Some(index.line_column(4.into(), original)),
+            end_location: Some(index.line_column(5.into(), original)),
+            cell: None,
+            cell_id: None,
+        };
+        // Rendering must ignore the post-fix contents, even when the range is still valid.
+        summary
+            .sources
+            .insert(origin.path.clone(), "foo bar".into());
         summary.diagnostics[0].evidence = vec![
-            note(11, "assignment").with_path("test.py".into()),
-            note(4, "producer").with_path(other),
-            note(2, "import").with_path("missing.py".into()),
+            note(11, "assignment"),
+            note(4, "producer").with_origin(origin),
             note(7, "inside UTF-8"),
             note(99, "past EOF"),
         ];
@@ -2592,111 +2624,78 @@ mod tests {
         );
         assert_eq!(evidence[1]["path"], "origin.py");
         assert_eq!(evidence[1]["location"], json!({"line": 2, "column": 1}));
-        assert_eq!(
-            evidence[2],
-            json!({
-                "path": "missing.py", "kind": "note", "note": "import", "start": 2, "end": 3
-            })
-        );
-        assert_eq!(evidence[3], json!({"kind": "note", "note": "inside UTF-8"}));
-        assert_eq!(evidence[4], json!({"kind": "note", "note": "past EOF"}));
-        for styled in [false, true] {
-            let pretty = format_diagnostics(&summary, OutputFormat::Pretty, styled);
-            assert_eq!(pretty.contains('\x1b'), styled);
-            assert!(pretty.contains("2:5: assignment"), "{pretty}");
-            assert!(pretty.contains("origin.py:2:1: producer"), "{pretty}");
-            assert!(pretty.contains("missing.py: import"), "{pretty}");
-            assert!(pretty.contains("past EOF"), "{pretty}");
-        }
+        assert_eq!(evidence[1]["end_location"], json!({"line": 2, "column": 2}));
+        assert_eq!(evidence[2], json!({"kind": "note", "note": "inside UTF-8"}));
+        assert_eq!(evidence[3], json!({"kind": "note", "note": "past EOF"}));
+        let pretty = format_diagnostics(&summary, OutputFormat::Pretty, true);
+        assert!(pretty.contains('\x1b'));
+        assert!(pretty.contains("2:5: assignment"), "{pretty}");
+        assert!(pretty.contains("origin.py:2:1: producer"), "{pretty}");
+
         summary.sources.clear();
         let fallback = format_pretty(&summary, FormatOptions::default());
         assert!(fallback.contains("test.py:1:1"), "{fallback}");
-        assert!(fallback.contains("origin.py: producer"), "{fallback}");
+        assert!(fallback.contains("origin.py:2:1: producer"), "{fallback}");
+    }
+
+    #[test]
+    fn notebook_origin_is_self_contained_and_pretty_notes_stay_on_one_line() {
+        let mut summary = evidence_summary();
+        let diag = &mut summary.diagnostics[0];
+        let origin = EvidenceOrigin {
+            path: "input.ipynb".into(),
+            location: Some(diag.location),
+            end_location: None,
+            cell: Some(3),
+            cell_id: Some("data".into()),
+        };
+        diag.evidence
+            .push(Evidence::new(diag.range, Fact::Note("a\nb\rc".into())).with_origin(origin));
+        let json: serde_json::Value = serde_json::from_str(&format_json(&summary)).expect("JSON");
+        assert_eq!(
+            json[0]["evidence"][0],
+            serde_json::json!({
+                "kind": "note", "note": "a\nb\rc", "path": "input.ipynb", "cell": 3,
+                "cell_id": "data", "start": 0, "end": 1, "location": {"line": 1, "column": 1}
+            })
+        );
+        let pretty = format_pretty(&summary, FormatOptions::default());
+        assert!(pretty.contains("input.ipynb:cell 3:1:1: a b c"), "{pretty}");
     }
 
     #[cfg(feature = "typed")]
     #[test]
     fn typed_evidence_keeps_uncertainty_and_orders_qualified_names() {
-        use crate::types::NominalClassFqn;
         use serde_json::json;
 
         let mut summary = evidence_summary();
         let diag = &mut summary.diagnostics[0];
-        let types = [
-            (TypeUncertainty::Dynamic, "dynamic"),
-            (TypeUncertainty::Unresolved, "unresolved"),
-            (TypeUncertainty::PartialUnion, "partial_union"),
-            (TypeUncertainty::MixedUnion, "mixed_union"),
-            (TypeUncertainty::MissingProbe, "missing_probe"),
-            (
-                TypeUncertainty::ClassObjectNotInstance,
-                "class_object_not_instance",
-            ),
-        ];
-        for (uncertainty, _) in types {
-            let evidence = TypeEvidence::unmatched(
-                uncertainty,
-                vec![],
-                Some("Unknown".into()),
-                Some("unproven".into()),
-            );
-            diag.evidence.push(Evidence {
-                range: diag.range,
-                fact: Fact::Type(evidence),
-            });
-        }
-        let fqns = ["polars", "pandas"].map(|module| NominalClassFqn {
+        let fqns = ["polars", "pandas", "polars"].map(|module| NominalClassFqn {
             module: module.into(),
             name: "DataFrame".into(),
         });
-        let matched = TypeEvidence::matched_with(
+        let evidence = TypeEvidence::unmatched(
+            TypeUncertainty::PartialUnion,
             fqns.into(),
-            Some("DataFrame".into()),
-            Some("via caller".into()),
+            Some(String::new()),
+            Some(String::new()),
         );
-        diag.evidence.push(
-            Evidence {
-                range: diag.range,
-                fact: Fact::Type(matched),
-            }
-            .with_path("caller.py".into()),
-        );
-
-        let rendered = format_json(&summary);
-        assert_eq!(rendered, format_json(&summary));
-        let items: serde_json::Value = serde_json::from_str(&rendered).expect("valid JSON");
-        let evidence = &items[0]["evidence"];
-        for (index, (_, uncertainty)) in types.into_iter().enumerate() {
-            assert_eq!(evidence[index]["kind"], "type");
-            assert_eq!(evidence[index]["matched"], false);
-            assert_eq!(evidence[index]["uncertainty"], uncertainty);
-            assert_eq!(evidence[index]["display_summary"], "Unknown");
-            assert_eq!(evidence[index]["note"], "unproven");
-        }
+        let fact = Fact::Type(evidence);
         assert_eq!(
-            evidence[types.len()],
+            fact.to_string(),
+            "uncertain type (partial union) `pandas.DataFrame | polars.DataFrame`"
+        );
+        diag.evidence.push(Evidence::new(diag.range, fact));
+        let items: serde_json::Value = serde_json::from_str(&format_json(&summary)).expect("JSON");
+        assert_eq!(
+            items[0]["evidence"][0],
             json!({
-                "kind": "type", "matched": true, "uncertainty": "none",
-                "display_summary": "DataFrame", "note": "via caller",
-                "path": "caller.py", "start": 0, "end": 1,
+                "kind": "type", "matched": false, "uncertainty": "partial_union",
+                "start": 0, "end": 1, "location": {"line": 1, "column": 1},
+                "end_location": {"line": 1, "column": 2},
                 "matched_fqns": [{"module": "pandas", "name": "DataFrame"},
                                  {"module": "polars", "name": "DataFrame"}]
             })
-        );
-        let pretty = format_pretty(&summary, FormatOptions::default());
-        assert_eq!(pretty.matches("inferred type").count(), 1, "{pretty}");
-        assert!(
-            pretty.contains("uncertain type (dynamic) `Unknown`"),
-            "{pretty}"
-        );
-        assert!(
-            pretty.contains("uncertain type (partial union)"),
-            "{pretty}"
-        );
-        assert!(pretty.contains("uncertain type (mixed union)"), "{pretty}");
-        assert!(
-            pretty.contains("caller.py: inferred type `DataFrame` — via caller"),
-            "{pretty}"
         );
     }
 

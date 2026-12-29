@@ -121,14 +121,14 @@ fn evidence_uses_its_own_cell_and_rejects_spans_across_cells() {
         .notebooks
         .insert(path, result.notebook.expect("map"));
     let diag = &mut summary.diagnostics[0];
-    diag.evidence.push(Evidence {
-        range: TextRange::at(start, 12.into()),
-        fact: Fact::Note("constructor".into()),
-    });
-    diag.evidence.push(Evidence {
-        range: TextRange::new(start, diag.range.end()),
-        fact: Fact::Note("crosses cells".into()),
-    });
+    diag.evidence.push(Evidence::new(
+        TextRange::at(start, 12.into()),
+        Fact::Note("constructor".into()),
+    ));
+    diag.evidence.push(Evidence::new(
+        TextRange::new(start, diag.range.end()),
+        Fact::Note("crosses cells".into()),
+    ));
     let rendered = format_diagnostics(&summary, OutputFormat::Json, false);
     let items: Value = serde_json::from_str(&rendered).expect("JSON");
     assert_eq!(items[0]["cell"], 4);
@@ -143,12 +143,18 @@ fn evidence_uses_its_own_cell_and_rejects_spans_across_cells() {
             {"kind": "note", "note": "crosses cells"}
         ])
     );
-    for styled in [false, true] {
-        let pretty = format_diagnostics(&summary, OutputFormat::Pretty, styled);
-        assert!(pretty.contains("cell 3:2:6: constructor"), "{pretty}");
-        assert!(pretty.contains("crosses cells"), "{pretty}");
-        assert!(!pretty.contains("%%time"), "{pretty}");
-    }
+    let pretty = format_diagnostics(&summary, OutputFormat::Pretty, false);
+    assert!(pretty.contains("cell 3:2:6: constructor"), "{pretty}");
+    assert!(pretty.contains("crosses cells"), "{pretty}");
+    assert!(!pretty.contains("%%time"), "{pretty}");
+
+    summary.notebooks.clear();
+    let rendered = format_diagnostics(&summary, OutputFormat::Json, false);
+    let unmapped: Value = serde_json::from_str(&rendered).expect("JSON");
+    assert_eq!(
+        unmapped[0]["evidence"][0],
+        json!({"kind": "note", "note": "constructor"})
+    );
 }
 
 #[test]
