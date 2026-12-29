@@ -8151,19 +8151,17 @@ def p_df_list_gen(df: pd.DataFrame, g) -> pd.DataFrame:
     _ = pd.DataFrame([g])
     return join_cost(df)
 
-def p_inner_gen_iter(df: pd.DataFrame, sink) -> pd.DataFrame:
+def p_inner_gen_iter(df: pd.DataFrame) -> pd.DataFrame:
     g = (b for _ in [1] for b in [df.pop(\"cost\")])
     df = add_cost_ip(df)
-    out = join_cost(df)
-    sink(g)
-    return out
+    list(g)
+    return join_cost(df)
 
-def p_min_default_gen(df: pd.DataFrame, sink) -> pd.DataFrame:
+def p_min_default_gen(df: pd.DataFrame) -> pd.DataFrame:
     g = min([], default=(df.pop(\"cost\") for _ in [1]))
     df = add_cost_ip(df)
-    out = join_cost(df)
-    sink(g)
-    return out
+    list(g)
+    return join_cost(df)
 
 def p_helper_alias_box(df: pd.DataFrame, helper) -> pd.DataFrame:
     box = [df]

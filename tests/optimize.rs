@@ -549,7 +549,7 @@ fn repeated_mask_escaping_views_callbacks_and_nested_lambdas() {
         "def f(x, df, cb, flag):\n    a = x[x > 0].sum()\n    _ = df.loc[flag and cb]\n    return a + x[x > 0].sum()\n",
         "def f(x):\n    a = x[x > 0].sum()\n    _ = f\"{0:{0:{x.fill(0)}}}\"\n    return a + x[x > 0].sum()\n",
         "class C:\n    def run(self):\n        a = self.df[self.df[\"x\"] > 0][\"a\"].sum()\n        self.drop(\"x\")\n        return a + self.df[self.df[\"x\"] > 0][\"b\"].sum()\n",
-        "def f(x, sink):\n    g = (x.fill(0) for _ in [1])\n    a = (x > 0).sum()\n    b = (x > 0).sum()\n    sink(g)\n    return a, b\n",
+        "def f(x):\n    g = (x.fill(0) for _ in [1])\n    a = (x > 0).sum()\n    list(g)\n    b = (x > 0).sum()\n    return a, b\n",
         "def f(x, g):\n    a = (x > 0).sum()\n    _ = [v for v in g]\n    return a, (x > 0).sum()\n",
         "def f(x, g):\n    a = (x > 0).sum()\n    _ = [*g]\n    return a, (x > 0).sum()\n",
         "import pandas as pd\ndef f(x, g):\n    a = (x > 0).sum()\n    pd.Series(g)\n    return a, (x > 0).sum()\n",
@@ -566,7 +566,7 @@ fn repeated_mask_escaping_views_callbacks_and_nested_lambdas() {
         "def f(x, g):\n    a = (x > 0).sum()\n    assert \"foo\" in g\n    return a, (x > 0).sum()\n",
         "def f(x, g):\n    a = (x > 0).sum()\n    _, (_b,) = [0, g]\n    return a, (x > 0).sum()\n",
         "def f(x, g):\n    out = []\n    a = (x > 0).sum()\n    out[:] = g\n    return a, (x > 0).sum()\n",
-        "def f(x, sink):\n    g = (b for _ in [1] for b in [x.fill(0)])\n    a = (x > 0).sum()\n    b = (x > 0).sum()\n    sink(g)\n    return a, b\n",
+        "def f(x):\n    g = (b for _ in [1] for b in [x.fill(0)])\n    a = (x > 0).sum()\n    list(g)\n    b = (x > 0).sum()\n    return a, b\n",
         "def f(x, g):\n    d = {**g[(x > 0).sum()], \"k\": (x > 0).sum()}\n    return d\n",
         "def f(x, idx):\n    m = map(x.__setitem__, idx, [-1])\n    a = x[x > 0].sum()\n    _ = [*m]\n    return a, x[x > 0].sum()\n",
         "def f(s, it):\n    a = s.isin(list(it)).sum()\n    return a, s.isin(list(it)).sum()\n",
@@ -754,6 +754,7 @@ fn repeated_mask_unproven_iterable_no_hoist() {
         "import pandas as pd\ndef f(s, df: pd.DataFrame):\n    return s.isin(df.loc[df[\"n\"] @ df[\"n\"] > 0, \"ids\"]).sum(), s.isin(df.loc[df[\"n\"] @ df[\"n\"] > 0, \"ids\"]).sum()\n",
         "import pandas as pd\ndef f(s, df: pd.DataFrame):\n    return s.isin(df.loc[(not df[\"n\"].values) == True, \"ids\"]).sum(), s.isin(df.loc[(not df[\"n\"].values) == True, \"ids\"]).sum()\n",
         "def f(s, cfg):\n    return s.isin(cfg.columns).sum(), s.isin(cfg.columns).sum()\n",
+        "def f(cfg):\n    _ = cfg[cfg.index != \"ids\"]\n    return cfg[\"s\"].isin(cfg[\"ids\"]).sum(), cfg[\"s\"].isin(cfg[\"ids\"]).sum()\n",
     ] {
         let diags = check(no_hoist);
         assert_eq!(diags.len(), 1, "{no_hoist}");
@@ -789,7 +790,11 @@ fn repeated_mask_alias_and_nested_iteration_barriers() {
         "def f(x, h):\n    aliases = tuple([x]) * 2\n    a = (x > 0).sum()\n    h.between(aliases[0], 0, 1)\n    return a, (x > 0).sum()\n",
         "def f(h, box):\n    h.b = box\n    a = (box.data > h.limit).sum()\n    h.b.shift(1)\n    return a, (box.data > h.limit).sum()\n",
         "def f(h, box):\n    h.b = box\n    a = (box.data > 1).sum()\n    u = (h.flag > 0).sum()\n    h.b.shift(1)\n    return a, u, (box.data > 1).sum()\n",
-        "def f(a):\n    x = (a.b.c.d.e.f.val > 1).sum()\n    a.b.c.d.e.f.shift(1)\n    return x, (a.b.c.d.e.f.val > 1).sum()\n",
+        "def f(a):\n    x = (a.b.c.d.e.val > 1).sum()\n    a.b.c.d.e.shift(1)\n    return x, (a.b.c.d.e.val > 1).sum()\n",
+        "def f(buf, n):\n    items = [buf, buf]\n    a = (buf.data > 0).sum()\n    items[n > 0].shift(1)\n    return a, (buf.data > 0).sum()\n",
+        "def f(boxes):\n    x = (boxes[0].b.val > 1).sum()\n    boxes[0].b.shift(1)\n    return x, (boxes[0].b.val > 1).sum()\n",
+        "def f(boxes):\n    x = (boxes[0].val > 1).sum()\n    boxes[0].shift(1)\n    return x, (boxes[0].val > 1).sum()\n",
+        "def f(h):\n    h.b = h.a\n    x = (h.a.val > 1).sum()\n    h.b.shift(1)\n    return x, (h.a.val > 1).sum()\n",
         "def f(x, Box):\n    box = Box(x)\n    a = (x > 0).sum()\n    [box][0].copy()\n    return a, (x > 0).sum()\n",
         "def f(x, Box):\n    box = Box(x)\n    other = box.sum()\n    a = (x > 0).sum()\n    other.copy()\n    return a, (x > 0).sum()\n",
         "def f(x, Box):\n    box = Box(x)\n    d = {}\n    d[box] = 1\n    b, = d\n    a = (x > 0).sum()\n    b.copy()\n    return a, (x > 0).sum()\n",

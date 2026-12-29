@@ -41,6 +41,7 @@ const MESSAGE: &str = "This function computes the same boolean mask or masked sl
 struct MaskAttrContainers<'a> {
     shallow: Vec<ComparableExpr<'a>>,
     roots: Vec<&'a str>,
+    non_shallow_roots: Vec<&'a str>,
 }
 
 struct TrackedMask<'a> {
@@ -283,6 +284,7 @@ struct AliasCollector<'a, 'b> {
     uf: AliasUnionFind<'a>,
     literal_tables: FxHashMap<&'a str, bool>,
     container_names: FxHashSet<&'a str>,
+    same_root_attr_aliases: FxHashSet<&'a str>,
     unknown_call_names: FxHashSet<&'a str>,
     alias_edges: FxHashMap<&'a str, Vec<&'a str>>,
 }
@@ -336,6 +338,22 @@ impl<'a> AliasCollector<'a, '_> {
     fn link_star(&mut self, target: &'a Expr, value: &'a Expr) {
         let mut targets = Vec::new();
         collect_alias_target_names(target, &mut targets);
+        if let Expr::Attribute(_) = target
+            && let Some(root) = target_root_name(target)
+        {
+            let mut srcs = Vec::new();
+            collect_alias_source_names(
+                self.checker,
+                self.func_scope,
+                value,
+                &mut self.literal_tables,
+                &self.container_names,
+                &mut srcs,
+            );
+            if srcs.contains(&root) {
+                self.same_root_attr_aliases.insert(root);
+            }
+        }
         self.link_targets_to_value(&targets, value);
     }
 
@@ -373,6 +391,7 @@ impl<'a> AliasCollector<'a, '_> {
             )
             && let Some(root) = target_root_name(&attr.value)
         {
+            self.container_names.insert(root);
             let mut sources = Vec::new();
             let mut has_unknown = false;
             for arg in call
@@ -446,6 +465,9 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
                     if let Expr::Subscript(sub) = target
                         && let Some(root) = target_root_name(&sub.value)
                     {
+                        if sub.slice.is_number_literal_expr() {
+                            self.container_names.insert(root);
+                        }
                         self.link_targets_to_value(&[root], &sub.slice);
                     }
                 }
@@ -521,6 +543,8 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
 struct AliasGraph<'a> {
     component_of: FxHashMap<&'a str, usize>,
     literal_tables: RefCell<FxHashMap<&'a str, bool>>,
+    container_names: FxHashSet<&'a str>,
+    same_root_attr_aliases: FxHashSet<&'a str>,
     unknown_call_names: FxHashSet<&'a str>,
     unknown_call_components: FxHashSet<usize>,
 }
@@ -533,6 +557,7 @@ impl<'a> AliasGraph<'a> {
             uf: AliasUnionFind::default(),
             literal_tables: FxHashMap::default(),
             container_names: FxHashSet::default(),
+            same_root_attr_aliases: FxHashSet::default(),
             unknown_call_names: FxHashSet::default(),
             alias_edges: FxHashMap::default(),
         };
@@ -556,9 +581,16 @@ impl<'a> AliasGraph<'a> {
         Self {
             component_of,
             literal_tables: RefCell::new(collector.literal_tables),
+            container_names: collector.container_names,
+            same_root_attr_aliases: collector.same_root_attr_aliases,
             unknown_call_names: collector.unknown_call_names,
             unknown_call_components,
         }
+    }
+
+    fn is_scalar_index_container(&self, checker: &Checker<'a>, expr: &'a Expr) -> bool {
+        self.is_literal_table(checker, expr)
+            || matches!(expr, Expr::Name(n) if self.container_names.contains(n.id.as_str()))
     }
 
     fn component(&self, name: &str) -> Option<usize> {
@@ -573,6 +605,7 @@ impl<'a> AliasGraph<'a> {
 
 #[derive(Default)]
 struct BlockState<'a> {
+    epoch: u64,
     active: Vec<Option<TrackedMask<'a>>>,
     by_expr: FxHashMap<ComparableExpr<'a>, usize>,
     by_root: FxHashMap<&'a str, FxHashSet<usize>>,
@@ -580,6 +613,7 @@ struct BlockState<'a> {
     by_multi_comp: FxHashMap<usize, FxHashSet<usize>>,
     by_attr_container: FxHashMap<ComparableExpr<'a>, FxHashSet<usize>>,
     by_attr_container_root: FxHashMap<&'a str, FxHashSet<usize>>,
+    by_non_shallow_attr_root: FxHashMap<&'a str, FxHashSet<usize>>,
     by_attr_container_comp: FxHashMap<usize, FxHashSet<usize>>,
     by_attr_multi_comp: FxHashMap<usize, FxHashSet<usize>>,
     fresh_containers: FxHashSet<&'a str>,
@@ -604,6 +638,7 @@ impl<'a> BlockState<'a> {
         attr_containers: &MaskAttrContainers<'a>,
         aliases: &AliasGraph<'a>,
     ) {
+        self.epoch += 1;
         let mut seen_comp: FxHashSet<usize> = FxHashSet::default();
         for &root in roots {
             self.by_root.entry(root).or_default().insert(idx);
@@ -617,6 +652,12 @@ impl<'a> BlockState<'a> {
         for &container in &attr_containers.shallow {
             self.by_attr_container
                 .entry(container)
+                .or_default()
+                .insert(idx);
+        }
+        for &root in &attr_containers.non_shallow_roots {
+            self.by_non_shallow_attr_root
+                .entry(root)
                 .or_default()
                 .insert(idx);
         }
@@ -639,6 +680,7 @@ impl<'a> BlockState<'a> {
     }
 
     fn flush_active(&mut self, findings: &mut Vec<RepeatedMaskFinding<'a>>) {
+        self.epoch += 1;
         for entry in self.active.drain(..).flatten() {
             push_if_repeated(entry, findings);
         }
@@ -648,6 +690,7 @@ impl<'a> BlockState<'a> {
         self.by_multi_comp.clear();
         self.by_attr_container.clear();
         self.by_attr_container_root.clear();
+        self.by_non_shallow_attr_root.clear();
         self.by_attr_container_comp.clear();
         self.by_attr_multi_comp.clear();
     }
@@ -786,6 +829,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
     }
 
     fn invalidate_name(&mut self, name: &str) {
+        self.state.epoch += 1;
         self.call_mutates_cache.clear();
         self.state.mask_indexed_frames.remove(name);
         let Some(indices) = self.state.by_root.remove(name) else {
@@ -823,6 +867,14 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                         set.remove(&idx);
                         if set.is_empty() {
                             self.state.by_attr_container.remove(&container);
+                        }
+                    }
+                }
+                for &root in &entry.attr_containers.non_shallow_roots {
+                    if let Some(set) = self.state.by_non_shallow_attr_root.get_mut(root) {
+                        set.remove(&idx);
+                        if set.is_empty() {
+                            self.state.by_non_shallow_attr_root.remove(root);
                         }
                     }
                 }
@@ -869,8 +921,10 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         self.state.by_multi_comp.clear();
         self.state.by_attr_container.clear();
         self.state.by_attr_container_root.clear();
+        self.state.by_non_shallow_attr_root.clear();
         self.state.by_attr_container_comp.clear();
         self.state.by_attr_multi_comp.clear();
+        self.state.epoch += 1;
         self.state.fresh_containers.clear();
         self.state.fresh_scalars.clear();
         if let Some(entry) = kept {
@@ -903,10 +957,15 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         if roots.is_empty() {
             return;
         }
+        // Hoisting an iterator-consuming mask requires provable DataFrame/iterable evidence
+        // rather than heuristic `mask_indexed_frames` (a masked `pd.Series` can still hold a
+        // one-shot iterator in an object cell).
+        let hoist_consumes_iter =
+            consumes_iter || mask_may_consume_iterator(self.checker, self.func_scope, None, expr);
         let hoistable_use = mask_use == MaskUse::Consumed
             && !self.in_debug_fstring
             && !matches!(self.current_stmt, Stmt::Assert(_))
-            && !consumes_iter;
+            && !hoist_consumes_iter;
         if let Some(&idx) = self.state.by_expr.get(&comparable)
             && let Some(existing) = self.state.active[idx].as_mut()
         {
@@ -1376,6 +1435,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                     && is_strict_boolean_mask_for_frame(self.checker, row_sel, n.id.as_str())
                 {
                     self.state.mask_indexed_frames.insert(n.id.as_str());
+                    self.state.epoch += 1;
                 }
                 self.record_mask(row_sel, MaskUse::Consumed);
             } else if slice_may_invoke_callable(self.checker, self.func_scope, row_sel) {
@@ -1646,6 +1706,20 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             return;
         }
 
+        if let Expr::Attribute(attr) = call.func.as_ref()
+            && matches!(
+                attr.value.as_ref(),
+                Expr::Call(inner)
+                    if matches!(inner.func.as_ref(), Expr::Attribute(_))
+                        && !is_mask_call(self.checker, inner)
+                        && !is_boolean_mask_expr(self.checker, &attr.value)
+                        && !is_mask_consuming_numpy_call(self.checker, inner)
+            )
+        {
+            self.scan_plain_method_chain(call, attr);
+            return;
+        }
+
         self.scan_expr(&call.func);
         self.scan_call_args(&call.arguments);
 
@@ -1670,6 +1744,79 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         ) || call_takes_active_root(self.checker, call, self.state, self.aliases, None)
         {
             self.reset_all();
+        }
+    }
+
+    fn scan_plain_method_chain(
+        &mut self,
+        outer_call: &'a ExprCall,
+        outer_attr: &'a ruff_python_ast::ExprAttribute,
+    ) {
+        let mut chain: Vec<(&'a ExprCall, &'a ruff_python_ast::ExprAttribute)> =
+            vec![(outer_call, outer_attr)];
+        let mut cursor: &'a Expr = &outer_attr.value;
+        while let Expr::Call(inner) = cursor
+            && let Expr::Attribute(inner_attr) = inner.func.as_ref()
+            && !is_mask_call(self.checker, inner)
+            && !is_boolean_mask_expr(self.checker, &inner_attr.value)
+            && !is_mask_consuming_numpy_call(self.checker, inner)
+        {
+            chain.push((inner, inner_attr));
+            cursor = &inner_attr.value;
+        }
+        self.scan_expr(cursor);
+        let mut cached_base_hits: Option<(u64, bool)> = None;
+        for (idx, (link, link_attr)) in chain.into_iter().rev().enumerate() {
+            self.scan_call_args(&link.arguments);
+            if idx == 0
+                && let Some(container_name) =
+                    fresh_container_append_name(link, &self.state.fresh_containers)
+            {
+                self.stmt_had_effect = true;
+                self.invalidate_name(container_name);
+                for arg in &link.arguments.args {
+                    self.escape_containers_in(arg);
+                }
+                for kw in &link.arguments.keywords {
+                    self.escape_containers_in(&kw.value);
+                }
+                continue;
+            }
+            if !is_readonly_method_shallow(
+                self.checker,
+                self.func_scope,
+                Some(&self.state.mask_indexed_frames),
+                link,
+                link_attr,
+            ) {
+                self.reset_all();
+                continue;
+            }
+            if self.state.by_root.is_empty()
+                || is_module_name(self.checker, &link_attr.value)
+                || (link_attr.attr.as_str() == "join" && link_attr.value.is_string_literal_expr())
+            {
+                continue;
+            }
+            let base_hits = match cached_base_hits {
+                Some((ep, hits)) if ep == self.state.epoch => hits,
+                _ => {
+                    let hits = receiver_hits_attr_container(
+                        self.checker,
+                        cursor,
+                        self.state,
+                        self.aliases,
+                        None,
+                    ) || receiver_hits_wrapper(cursor, self.state, self.aliases, None);
+                    cached_base_hits = Some((self.state.epoch, hits));
+                    hits
+                }
+            };
+            if base_hits
+                || call_args_take_active_root(link, link_attr, self.state, self.aliases, None)
+            {
+                self.reset_all();
+            }
         }
     }
 
@@ -2230,7 +2377,14 @@ fn is_shallow_attr_expr(expr: &Expr) -> bool {
     }
 }
 
-fn subscript_is_row_mask(checker: &Checker<'_>, sub: &ExprSubscript) -> bool {
+fn subscript_is_row_mask<'a>(
+    checker: &Checker<'a>,
+    aliases: &AliasGraph<'a>,
+    sub: &'a ExprSubscript,
+) -> bool {
+    if aliases.is_scalar_index_container(checker, &sub.value) {
+        return false;
+    }
     if is_boolean_mask_expr(checker, &sub.slice) {
         return true;
     }
@@ -2268,7 +2422,8 @@ fn has_live_distinct_attr_container(
 }
 
 fn peel_method_chain_base_with_mask_flag<'a>(
-    checker: &Checker<'_>,
+    checker: &Checker<'a>,
+    aliases: &AliasGraph<'a>,
     expr: &'a Expr,
 ) -> (&'a Expr, bool) {
     let mut cursor = expr;
@@ -2281,7 +2436,7 @@ fn peel_method_chain_base_with_mask_flag<'a>(
                 }
             }
             Expr::Subscript(sub) => {
-                if subscript_is_row_mask(checker, sub) {
+                if subscript_is_row_mask(checker, aliases, sub) {
                     has_row_mask = true;
                 }
                 cursor = match sub.value.as_ref() {
@@ -2335,11 +2490,16 @@ fn scan_attr_container_base<'a>(
                     return;
                 }
                 if let Expr::Name(n) = expr
-                    && self
-                        .aliases
-                        .component(n.id.as_str())
-                        .and_then(|comp| self.state.by_attr_container_comp.get(&comp))
+                    && (self
+                        .state
+                        .by_non_shallow_attr_root
+                        .get(n.id.as_str())
                         .is_some_and(has_other)
+                        || self
+                            .aliases
+                            .component(n.id.as_str())
+                            .and_then(|comp| self.state.by_attr_container_comp.get(&comp))
+                            .is_some_and(has_other))
                 {
                     self.found = true;
                     return;
@@ -2367,7 +2527,10 @@ fn receiver_hits_attr_container<'a>(
     aliases: &AliasGraph<'a>,
     exclude: Option<usize>,
 ) -> bool {
-    if state.by_attr_container.is_empty() && state.by_attr_container_comp.is_empty() {
+    if state.by_attr_container.is_empty()
+        && state.by_attr_container_root.is_empty()
+        && state.by_attr_container_comp.is_empty()
+    {
         return false;
     }
     if is_boolean_mask_expr(checker, recv) || state.is_exempt_frame_receiver(checker, recv) {
@@ -2381,6 +2544,18 @@ fn receiver_hits_attr_container<'a>(
     {
         return true;
     }
+    let root_hits_non_shallow_or_comp = |root: &str| {
+        state
+            .by_non_shallow_attr_root
+            .get(root)
+            .is_some_and(has_other)
+            || aliases.component(root).is_some_and(|comp| {
+                state
+                    .by_attr_container_comp
+                    .get(&comp)
+                    .is_some_and(has_other)
+            })
+    };
     if let Some(root) = target_root_name(recv) {
         return match recv {
             Expr::Name(_) => aliases.component(root).is_some_and(|comp| {
@@ -2390,19 +2565,15 @@ fn receiver_hits_attr_container<'a>(
                     .is_some_and(has_other)
             }),
             Expr::Subscript(sub) => {
-                let (base, has_row_mask) = peel_method_chain_base_with_mask_flag(checker, recv);
+                let (base, has_row_mask) =
+                    peel_method_chain_base_with_mask_flag(checker, aliases, recv);
                 !(has_row_mask
                     || sub.slice.is_string_literal_expr()
                         && state.is_exempt_frame_receiver(checker, base))
-                    && aliases.component(root).is_some_and(|comp| {
-                        state
-                            .by_attr_container_comp
-                            .get(&comp)
-                            .is_some_and(has_other)
-                    })
+                    && root_hits_non_shallow_or_comp(root)
             }
             Expr::Attribute(_) => {
-                if !is_shallow_attr_expr(recv)
+                if (!is_shallow_attr_expr(recv) || aliases.same_root_attr_aliases.contains(root))
                     && (state
                         .by_attr_container_root
                         .get(root)
@@ -2422,7 +2593,7 @@ fn receiver_hits_attr_container<'a>(
             _ => false,
         };
     }
-    let (base, has_row_mask) = peel_method_chain_base_with_mask_flag(checker, recv);
+    let (base, has_row_mask) = peel_method_chain_base_with_mask_flag(checker, aliases, recv);
     if has_row_mask
         || is_boolean_mask_expr(checker, base)
         || state.is_exempt_frame_receiver(checker, base)
@@ -2430,12 +2601,7 @@ fn receiver_hits_attr_container<'a>(
         return false;
     }
     if let Some(root) = target_root_name(base) {
-        return aliases.component(root).is_some_and(|comp| {
-            state
-                .by_attr_container_comp
-                .get(&comp)
-                .is_some_and(has_other)
-        });
+        return root_hits_non_shallow_or_comp(root);
     }
     scan_attr_container_base(checker, base, state, aliases, exclude)
 }
@@ -2549,6 +2715,26 @@ fn is_exempt_mask_frame_arg(
     string_subscript_frame_root(arg) == Some(frame_root)
 }
 
+fn call_args_take_active_root<'a>(
+    call: &'a ExprCall,
+    attr: &'a ruff_python_ast::ExprAttribute,
+    state: &BlockState<'a>,
+    aliases: &AliasGraph<'a>,
+    exclude: Option<usize>,
+) -> bool {
+    if call.arguments.is_empty() {
+        return false;
+    }
+    call.arguments
+        .args
+        .iter()
+        .chain(call.arguments.keywords.iter().map(|kw| &kw.value))
+        .any(|arg| {
+            !is_exempt_mask_frame_arg(attr, arg, state)
+                && expr_has_live_root_or_alias(arg, state, aliases, exclude)
+        })
+}
+
 /// Returns `true` when a non-module method call receives any argument containing a live mask
 /// operand or a local alias of one (blocking `h.between(x, 0, 1)`, `h.between(alias, 0, 1)`,
 /// `h.between([x], 0, 1)`, `h["k"].quantile([x])`, and `df["h"].quantile(x)`), while still
@@ -2577,17 +2763,7 @@ fn call_takes_active_root<'a>(
     {
         return true;
     }
-    if call.arguments.is_empty() {
-        return false;
-    }
-    call.arguments
-        .args
-        .iter()
-        .chain(call.arguments.keywords.iter().map(|kw| &kw.value))
-        .any(|arg| {
-            !is_exempt_mask_frame_arg(attr, arg, state)
-                && expr_has_live_root_or_alias(arg, state, aliases, exclude)
-        })
+    call_args_take_active_root(call, attr, state, aliases, exclude)
 }
 
 fn expr_has_live_root_or_alias<'a>(
@@ -3199,7 +3375,9 @@ fn collect_mask_attr_containers(expr: &Expr) -> MaskAttrContainers<'_> {
     struct AttrContainerCollector<'a> {
         shallow: Vec<ComparableExpr<'a>>,
         roots: Vec<&'a str>,
+        non_shallow_roots: Vec<&'a str>,
         seen_roots: FxHashSet<&'a str>,
+        seen_non_shallow: FxHashSet<&'a str>,
     }
     impl<'a> Visitor<'a> for AttrContainerCollector<'a> {
         fn visit_expr(&mut self, expr: &'a Expr) {
@@ -3249,8 +3427,12 @@ fn collect_mask_attr_containers(expr: &Expr) -> MaskAttrContainers<'_> {
                         ) {
                             continue;
                         }
-                        if base_is_name && rev_idx < 4 {
+                        if base_is_name && rev_idx <= 4 {
                             self.shallow.push(ComparableExpr::from(link.value.as_ref()));
+                        } else if let Some(root) = base_root
+                            && self.seen_non_shallow.insert(root)
+                        {
+                            self.non_shallow_roots.push(root);
                         }
                         if let Some(root) = base_root
                             && self.seen_roots.insert(root)
@@ -3266,12 +3448,15 @@ fn collect_mask_attr_containers(expr: &Expr) -> MaskAttrContainers<'_> {
     let mut collector = AttrContainerCollector {
         shallow: Vec::new(),
         roots: Vec::new(),
+        non_shallow_roots: Vec::new(),
         seen_roots: FxHashSet::default(),
+        seen_non_shallow: FxHashSet::default(),
     };
     collector.visit_expr(expr);
     MaskAttrContainers {
         shallow: collector.shallow,
         roots: collector.roots,
+        non_shallow_roots: collector.non_shallow_roots,
     }
 }
 
