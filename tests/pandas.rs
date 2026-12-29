@@ -8713,9 +8713,14 @@ def p_2d_axis1(df):
     let pct_format_col = "\
 import pandas as pd
 
-def describe(df):
-    fmt = \"expr: %s\"
-    return df.assign(desc=\"expr: %s\" % pd.col(\"cost\"), desc2=fmt % pd.col(\"cost\"))
+def describe(df, fmt=\"%s\"):
+    fmt2 = \"a\" + \"b\" + \"%s\"
+    return df.assign(
+        desc=\"expr: %s\" % pd.col(\"cost\"),
+        desc2=fmt % pd.col(\"cost\"),
+        desc3=fmt2 % pd.col(\"cost\"),
+        desc4=(\"a\" + \"b\" + \"%s\") % pd.col(\"cost\"),
+    )
 
 def join_cost(df):
     return df.join(pd.DataFrame({\"cost\": [1]}))
@@ -8724,4 +8729,18 @@ def run(df):
     return df.pipe(describe).pipe(join_cost)
 ";
     assert!(check("step-reads-later-column", pct_format_col).is_empty());
+
+    let col_sum_read = "\
+import pandas as pd
+
+def sum_cost(df):
+    return df.assign(total=pd.col(\"cost\").sum())
+
+def join_cost(df):
+    return df.join(pd.DataFrame({\"cost\": [1]}))
+
+def run(df):
+    return df.pipe(sum_cost).pipe(join_cost)
+";
+    assert_eq!(check("step-reads-later-column", col_sum_read).len(), 1);
 }

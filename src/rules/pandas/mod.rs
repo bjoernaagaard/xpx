@@ -335,6 +335,7 @@ pub fn check_module<'a>(checker: &mut Checker<'a>, module: &'a ModModule) {
     if checker.is_rule_enabled(&step_reads_later_column::RULE)
         || checker.is_rule_enabled(&step_joins_existing_column::RULE)
     {
+        let _non_gen_cache = enter_non_gen_binding_cache();
         let analysis = PipelineAnalysis::analyze(checker, module);
         step_reads_later_column::check(checker, &analysis);
         step_joins_existing_column::check(checker, &analysis);
@@ -2537,6 +2538,52 @@ fn is_pandas_index_or_columns_attr(
 const MAX_NON_GEN_STEPS: usize = 512;
 const MAX_NON_GEN_DF_STEPS: usize = 256;
 
+type NonGenCacheKey = (BindingId, Option<ScopeId>, u8);
+
+thread_local! {
+    static NON_GEN_BINDING_CACHE: std::cell::RefCell<Option<FxHashMap<NonGenCacheKey, bool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct NonGenCacheGuard;
+
+impl Drop for NonGenCacheGuard {
+    fn drop(&mut self) {
+        NON_GEN_BINDING_CACHE.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                *guard = None;
+            }
+        });
+    }
+}
+
+pub(crate) fn enter_non_gen_binding_cache() -> NonGenCacheGuard {
+    NON_GEN_BINDING_CACHE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            *guard = Some(FxHashMap::default());
+        }
+    });
+    NonGenCacheGuard
+}
+
+fn non_gen_cache_get(key: NonGenCacheKey) -> Option<bool> {
+    NON_GEN_BINDING_CACHE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|guard| guard.as_ref().and_then(|map| map.get(&key).copied()))
+    })
+}
+
+fn non_gen_cache_insert(key: NonGenCacheKey, value: bool) {
+    NON_GEN_BINDING_CACHE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && let Some(map) = guard.as_mut()
+        {
+            map.insert(key, value);
+        }
+    });
+}
+
 struct NonGenCtx {
     remaining: std::cell::Cell<usize>,
     leaf_cache: std::cell::RefCell<FxHashMap<BindingId, bool>>,
@@ -2621,12 +2668,25 @@ fn is_non_generator_iterable_with_frames<'a>(
             },
             _ => false,
         },
-        Expr::Name(_) => {
-            !is_ambiguous_global_star_binding(checker, expr)
+        Expr::Name(n) => {
+            let cache_key = checker
+                .semantic()
+                .resolve_name(n)
+                .map(|id| (id, scope, 0u8));
+            if let Some(key) = cache_key
+                && let Some(cached) = non_gen_cache_get(key)
+            {
+                return cached;
+            }
+            let result = !is_ambiguous_global_star_binding(checker, expr)
                 && !has_excessive_bindings(checker, expr)
                 && checker.all_assignments_match(expr, |rhs| {
                     ctx.tick() && is_non_generator_iterable_rhs(checker, scope, rhs)
-                })
+                });
+            if let Some(key) = cache_key {
+                non_gen_cache_insert(key, result);
+            }
+            result
         }
         _ => false,
     }
@@ -3807,34 +3867,53 @@ fn is_non_generator_nested_data_arg<'a>(
         return ok;
     }
     if let Expr::Name(n) = expr {
-        if has_non_generator_param_annotation(checker, n, mode) {
-            return true;
-        }
-        if is_ambiguous_global_star_binding(checker, expr) || has_excessive_bindings(checker, expr)
+        let mode_tag = match mode {
+            NonGenAnnMode::Strict => 1u8,
+            NonGenAnnMode::FlatSequence => 2u8,
+            NonGenAnnMode::AnyCollection => 3u8,
+        };
+        let cache_key = checker
+            .semantic()
+            .resolve_name(n)
+            .map(|id| (id, scope, mode_tag));
+        if let Some(key) = cache_key
+            && let Some(cached) = non_gen_cache_get(key)
         {
-            return false;
+            return cached;
         }
-        return checker.all_assignments_match(expr, |rhs| {
-            if !ctx.tick() {
-                return false;
-            }
-            match rhs {
-                Expr::Tuple(t) => t.elts.iter().all(|elt| {
-                    !elt.is_starred_expr()
-                        && match mode {
-                            NonGenAnnMode::Strict => is_scalar_literal_expr(elt),
-                            _ => is_directly_non_generator_leaf(checker, scope, elt, ctx),
-                        }
-                }),
-                _ if matches!(mode, NonGenAnnMode::FlatSequence)
-                    && is_materialized_flat_non_dict_rhs(checker, scope, rhs, ctx) =>
-                {
-                    true
+        let result = if has_non_generator_param_annotation(checker, n, mode) {
+            true
+        } else if is_ambiguous_global_star_binding(checker, expr)
+            || has_excessive_bindings(checker, expr)
+        {
+            false
+        } else {
+            checker.all_assignments_match(expr, |rhs| {
+                if !ctx.tick() {
+                    return false;
                 }
-                _ if matches!(mode, NonGenAnnMode::Strict) => is_scalar_literal_expr(rhs),
-                _ => is_scalar_literal_expr(rhs) || is_non_dict_binop(rhs),
-            }
-        });
+                match rhs {
+                    Expr::Tuple(t) => t.elts.iter().all(|elt| {
+                        !elt.is_starred_expr()
+                            && match mode {
+                                NonGenAnnMode::Strict => is_scalar_literal_expr(elt),
+                                _ => is_directly_non_generator_leaf(checker, scope, elt, ctx),
+                            }
+                    }),
+                    _ if matches!(mode, NonGenAnnMode::FlatSequence)
+                        && is_materialized_flat_non_dict_rhs(checker, scope, rhs, ctx) =>
+                    {
+                        true
+                    }
+                    _ if matches!(mode, NonGenAnnMode::Strict) => is_scalar_literal_expr(rhs),
+                    _ => is_scalar_literal_expr(rhs) || is_non_dict_binop(rhs),
+                }
+            })
+        };
+        if let Some(key) = cache_key {
+            non_gen_cache_insert(key, result);
+        }
+        return result;
     }
     if matches!(mode, NonGenAnnMode::Strict) {
         return is_scalar_literal_expr(expr)
@@ -6047,6 +6126,31 @@ fn is_tracked_2d_frame_expr(
     }
 }
 
+fn is_pd_col_chain(checker: &Checker<'_>, expr: &Expr) -> bool {
+    let mut cur = expr;
+    loop {
+        match cur {
+            Expr::Call(call) if is_pandas_function(checker, &call.func, "col") => return true,
+            Expr::Call(call) => {
+                let Expr::Attribute(attr) = call.func.as_ref() else {
+                    return false;
+                };
+                if !matches!(
+                    attr.attr.as_str(),
+                    "abs" | "round" | "clip" | "fillna" | "astype" | "isna" | "notna"
+                ) {
+                    return false;
+                }
+                cur = &attr.value;
+            }
+            Expr::Attribute(attr) if matches!(attr.attr.as_str(), "str" | "dt" | "cat") => {
+                cur = &attr.value;
+            }
+            _ => return false,
+        }
+    }
+}
+
 fn is_non_callable_outer_call(
     checker: &Checker<'_>,
     scope: Option<ScopeId>,
@@ -6080,13 +6184,14 @@ fn is_non_callable_outer_call(
             }
             match attr.attr.as_str() {
                 "min" | "max" | "sum" => {
-                    (is_module_name(checker, &attr.value)
-                        && checker.resolves_unambiguously_to_module(&attr.value, "numpy")
-                        && call.arguments.args.len() == 1
-                        && call.arguments.keywords.is_empty()
-                        && call.arguments.args.first().is_some_and(|arg| {
-                            is_scalar_literal_expr(arg) && !arg.is_none_literal_expr()
-                        }))
+                    is_pd_col_chain(checker, &attr.value)
+                        || (is_module_name(checker, &attr.value)
+                            && checker.resolves_unambiguously_to_module(&attr.value, "numpy")
+                            && call.arguments.args.len() == 1
+                            && call.arguments.keywords.is_empty()
+                            && call.arguments.args.first().is_some_and(|arg| {
+                                is_scalar_literal_expr(arg) && !arg.is_none_literal_expr()
+                            }))
                         || (has_single_axis_reduction_args(&call.arguments)
                             && (is_tracked_2d_frame_expr(checker, &attr.value, frames)
                                 || receiver_is_provably_dataframe(checker, &attr.value, frames)))
@@ -6120,19 +6225,18 @@ fn is_provably_non_callable_assign_value<'a>(
 }
 
 fn is_direct_string_format_expr(expr: &Expr) -> bool {
-    match expr {
-        Expr::StringLiteral(_) | Expr::BytesLiteral(_) | Expr::FString(_) => true,
-        Expr::BinOp(b) if b.op == Operator::Add => {
-            matches!(
-                b.left.as_ref(),
-                Expr::StringLiteral(_) | Expr::BytesLiteral(_) | Expr::FString(_)
-            ) && matches!(
-                b.right.as_ref(),
-                Expr::StringLiteral(_) | Expr::BytesLiteral(_) | Expr::FString(_)
-            )
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Expr::StringLiteral(_) | Expr::BytesLiteral(_) | Expr::FString(_) => {}
+            Expr::BinOp(b) if b.op == Operator::Add => {
+                stack.push(&b.right);
+                stack.push(&b.left);
+            }
+            _ => return false,
         }
-        _ => false,
     }
+    true
 }
 
 fn is_string_format_lhs<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
@@ -6145,16 +6249,33 @@ fn is_string_format_lhs<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
     let semantic = checker.semantic();
     if let Some(id) = semantic.resolve_name(name) {
         let binding = semantic.binding(id);
+        if binding.scope == ScopeId::global()
+            && semantic.scopes[ScopeId::global()].uses_star_imports()
+        {
+            return true;
+        }
         if is_sole_scope_binding(semantic, id, name.id.as_str())
             && !checker.externally_rebound(binding.scope, name.id.as_str())
             && semantic.rebinding_scopes(id).is_none()
         {
             let ann = match (&binding.kind, binding.statement(semantic)) {
-                (BindingKind::Argument, Some(Stmt::FunctionDef(function))) => function
-                    .parameters
-                    .iter_non_variadic_params()
-                    .find(|param| param.identifier() == binding.range)
-                    .and_then(|param| param.annotation()),
+                (BindingKind::Argument, Some(Stmt::FunctionDef(function))) => {
+                    let param = function
+                        .parameters
+                        .iter_non_variadic_params()
+                        .find(|param| param.identifier() == binding.range);
+                    if let Some(p) = param {
+                        if p.default().is_some_and(is_direct_string_format_expr) {
+                            return true;
+                        }
+                        if p.annotation().is_none() {
+                            return true;
+                        }
+                        p.annotation()
+                    } else {
+                        return true;
+                    }
+                }
                 (BindingKind::Assignment | BindingKind::Annotation, Some(Stmt::AnnAssign(a))) => {
                     Some(a.annotation.as_ref())
                 }

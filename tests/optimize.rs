@@ -870,13 +870,21 @@ fn repeated_mask_alias_and_nested_iteration_barriers() {
         "def f(buf):\n    def current(b=buf):\n        return b\n    alias = current()\n    a = (buf.data > 0).sum()\n    alias.shift(1)\n    return a, (buf.data > 0).sum()\n",
         "def f(buf):\n    fns = [lambda: buf]\n    alias = fns[0]()\n    a = (buf.data > 0).sum()\n    alias.shift(1)\n    return a, (buf.data > 0).sum()\n",
         "def f(h):\n    h[\"k\"] = h.b\n    a = (h.b.val > 0).sum()\n    h[\"k\"].shift(1)\n    return a, (h.b.val > 0).sum()\n",
+        "def f(h):\n    h[\"k\"] = h.b[0]\n    a = (h.b.val > 0).sum()\n    h[\"k\"].shift(1)\n    return a, (h.b.val > 0).sum()\n",
+        "def f(buf, other, flag):\n    if flag:\n        def current(): return buf\n    else:\n        def current(): return other\n    alias = current()\n    a = (buf.data > 0).sum()\n    alias.shift(1)\n    return a, (buf.data > 0).sum()\n",
+        "def f(buf):\n    out = []\n    def fill(): out.append(buf)\n    fill()\n    alias = out[0]\n    a = (buf.data > 0).sum()\n    alias.shift(1)\n    return a, (buf.data > 0).sum()\n",
+        "def f(buf):\n    def current(): return buf\n    fns = []\n    fns.append(current)\n    alias = fns[0]()\n    a = (buf.data > 0).sum()\n    alias.shift(1)\n    return a, (buf.data > 0).sum()\n",
+        "def f(buf):\n    alias = None\n    def set_it():\n        nonlocal alias\n        alias = buf\n    set_it()\n    a = (buf.data > 0).sum()\n    alias.shift(1)\n    return a, (buf.data > 0).sum()\n",
         "def f(x: int, y: int):\n    return (x > 0) & (y > 0), (x > 0) & (y > 0)\n",
     ] {
         assert!(check(clean).is_empty(), "expected clean for:\n{clean}");
     }
     for hit in [
         "def f(df):\n    lo = df[df.a > 0][\"b\"].sum()\n    total = df[\"v\"].sum()\n    hi = df[df.a > 0][\"c\"].sum()\n    return lo / total, hi / total\n",
-        "def summarize(orders, users):\n    def refresh():\n        orders.info()\n        users.info()\n    low = orders[orders.amount > 100][\"qty\"].sum()\n    n_users = users[\"id\"].nunique()\n    high = orders[orders.amount > 100][\"price\"].sum()\n    return low, high, n_users\n",
+        "def summarize(orders, users):\n    def pair():\n        return orders, users\n    low = orders[orders.amount > 100][\"qty\"].sum()\n    n_users = users[\"id\"].nunique()\n    high = orders[orders.amount > 100][\"price\"].sum()\n    return low, high, n_users\n",
+        "def f(df):\n    df[\"k\"] = df.price\n    lo = df[df.a > 0][\"b\"].sum()\n    _ = df[\"v\"].mean()\n    hi = df[df.a > 0][\"c\"].sum()\n    return lo, hi\n",
+        "def f(df):\n    a = df[\"w\"] * ((df[\"x\"] > 0) & (df[\"y\"] > 0))\n    b = df[\"v\"] * ((df[\"x\"] > 0) & (df[\"y\"] > 0))\n    return a, b\n",
+        "def f(x):\n    return -(~(x > 0)), -(~(x > 0))\n",
         "def f(x):\n    return x[x[:, 0] > 0, 1], x[x[:, 0] > 0, 2]\n",
         "def f(x):\n    return x[:, x[0, :] > 0], x[:, x[0, :] > 0]\n",
         "from numpy import isfinite\ndef f(x):\n    return isfinite(x).sum(), isfinite(x).mean()\n",
