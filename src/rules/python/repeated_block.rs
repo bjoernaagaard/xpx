@@ -688,6 +688,69 @@ struct SlotScan<'a> {
     breakpoints: Vec<usize>,
 }
 
+fn separator_prefix_blocks_all_groups(
+    window: &[StmtSig<'_>],
+    group_len: usize,
+    cap: usize,
+    stmt_offset: usize,
+    atom_index: usize,
+) -> bool {
+    let (Some(v0), Some(v1), Some(v2)) = (
+        atom_text(window, group_len, 0, stmt_offset, atom_index),
+        atom_text(window, group_len, 1, stmt_offset, atom_index),
+        atom_text(window, group_len, 2, stmt_offset, atom_index),
+    ) else {
+        return false;
+    };
+    if !v0.as_bytes().last().is_some_and(|&b| is_separator_byte(b))
+        || !v1.starts_with(v0)
+        || !v2.starts_with(v0)
+    {
+        return false;
+    }
+    let mut prev = v2;
+    let mut max_len = v0.len().max(v1.len()).max(v2.len());
+    let mut seen: Option<FxHashSet<&str>> = None;
+    for g in 3..cap {
+        let Some(vg) = atom_text(window, group_len, g, stmt_offset, atom_index) else {
+            return false;
+        };
+        if !vg.starts_with(v0) {
+            return false;
+        }
+        if let Some(set) = seen.as_mut() {
+            if !set.insert(vg) {
+                return true;
+            }
+            prev = vg;
+            continue;
+        }
+        if vg.len() > max_len {
+            max_len = vg.len();
+            prev = vg;
+            continue;
+        }
+        // Any repeated value caps the lockstep scan at `<= g`; every group in `1..g` already
+        // starts with separator-terminated `v0`, so group 0 has an empty varying part for all k.
+        if vg == v0 || vg == v1 || vg == v2 || vg == prev {
+            return true;
+        }
+        if g >= 16 {
+            let mut set = FxHashSet::default();
+            for j in 0..=g {
+                if let Some(vj) = atom_text(window, group_len, j, stmt_offset, atom_index)
+                    && !set.insert(vj)
+                {
+                    return true;
+                }
+            }
+            seen = Some(set);
+        }
+        prev = vg;
+    }
+    true
+}
+
 fn collect_varying_slots(
     window: &[StmtSig<'_>],
     group_len: usize,
@@ -717,6 +780,13 @@ fn collect_varying_slots(
         return None;
     }
     let mut filter = build_candidate_filter(window, group_len, &raw_varying)?;
+    // After the O(1) triple filter rejects trivial mismatches/duplicates, prune any window where
+    // a separator-terminated first value remains a prefix of every group before the first repeat.
+    if raw_varying.iter().any(|&(stmt_offset, atom_index, _, _)| {
+        separator_prefix_blocks_all_groups(window, group_len, cap, stmt_offset, atom_index)
+    }) {
+        return None;
+    }
 
     let initial_cap = cap.min(16);
     let mut scans = Vec::with_capacity(raw_varying.len());
@@ -758,8 +828,8 @@ fn collect_varying_slots(
                 cap = g;
                 break 'groups;
             }
-            scan.raw_prefix = common_prefix_len(scan.v0, vg).min(scan.raw_prefix);
-            scan.full_raw_suffix = common_suffix_len(scan.v0, vg).min(scan.full_raw_suffix);
+            scan.raw_prefix = shrink_common_prefix_len(scan.v0, vg, scan.raw_prefix);
+            scan.full_raw_suffix = shrink_common_suffix_len(scan.v0, vg, scan.full_raw_suffix);
             scan.min_len = scan.min_len.min(vg.len());
             let prefix_len = trim_prefix_to_separator(scan.v0, scan.raw_prefix);
             let raw_suffix = scan.full_raw_suffix.min(scan.min_len - prefix_len);
@@ -865,16 +935,36 @@ fn find_best_group_count<'a>(
     None
 }
 
+fn shrink_common_prefix_len(a: &str, b: &str, max_len: usize) -> usize {
+    let limit = max_len.min(a.len()).min(b.len());
+    let a = &a.as_bytes()[..limit];
+    let b = &b.as_bytes()[..limit];
+    if a == b {
+        return limit;
+    }
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+fn shrink_common_suffix_len(a: &str, b: &str, max_len: usize) -> usize {
+    let limit = max_len.min(a.len()).min(b.len());
+    let a = &a.as_bytes()[a.len() - limit..];
+    let b = &b.as_bytes()[b.len() - limit..];
+    if a == b {
+        return limit;
+    }
+    a.iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
 fn common_prefix_len(a: &str, b: &str) -> usize {
-    a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count()
+    shrink_common_prefix_len(a, b, a.len())
 }
 
 fn common_suffix_len(a: &str, b: &str) -> usize {
-    a.bytes()
-        .rev()
-        .zip(b.bytes().rev())
-        .take_while(|(x, y)| x == y)
-        .count()
+    shrink_common_suffix_len(a, b, a.len())
 }
 
 fn trim_prefix_to_separator(s: &str, raw_len: usize) -> usize {
@@ -1590,6 +1680,33 @@ def shrink(sink, values):
             fixed_shrink.contains("for part in (\"q_\", \"q_r\", \"q_s\", \"t_u\"):"),
             "{fixed_shrink}"
         );
+
+        // Without the 4th shrinking group, the separator-terminated prefix leaves group 0 empty.
+        let no_shrink_src = "\
+def no_shrink(sink, values):
+    raw = values.get(\"p_q_\", 0)
+    sink[\"s_q_\"] = raw
+    raw = values.get(\"p_q_r\", 0)
+    sink[\"s_q_r\"] = raw
+    raw = values.get(\"p_q_s\", 0)
+    sink[\"s_q_s\"] = raw
+    return sink
+";
+        assert!(run(no_shrink_src).is_empty());
+
+        // Leading-separator suffix containment must still match when a shared prefix peels off first.
+        let suffix_match_src = "\
+def suffix_match(sink, values):
+    raw = values.get(\"_a_b\", 0)
+    sink[\"_a_b\"] = raw
+    raw = values.get(\"_a_x_a_b\", 0)
+    sink[\"_a_x_a_b\"] = raw
+    raw = values.get(\"_a_y_a_b\", 0)
+    sink[\"_a_y_a_b\"] = raw
+    return sink
+";
+        let suffix_diags = run(suffix_match_src);
+        assert_eq!(suffix_diags.len(), 1);
     }
 
     #[test]
@@ -1691,5 +1808,35 @@ def all_oversized_match(base, sink):
             (&a.0, &a.1, &a.2),
             (&b_bad.0, &b_bad.1, &b_bad.2)
         ));
+    }
+
+    #[test]
+    fn cycling_separator_prefixed_keys_reject_cleanly() {
+        let mut src = String::from("def f(source, sink):\n");
+        let keys = ["p_", "p_a", "p_a"];
+        for i in 0..120 {
+            let key = keys[i % keys.len()];
+            writeln!(src, "    v = source['{key}']\n    sink['{key}'] = v")
+                .expect("writing to a String cannot fail");
+        }
+        assert!(run(&src).is_empty());
+
+        let mut src20 = String::from("def f(source, sink):\n");
+        let mut keys20 = vec!["p_".to_owned()];
+        for j in 0..18 {
+            keys20.push(format!("p_{j:02}"));
+        }
+        keys20.push("p_05".to_owned());
+        for key in &keys20 {
+            writeln!(src20, "    v = source['{key}']\n    sink['{key}'] = v")
+                .expect("writing to a String cannot fail");
+        }
+        let diags = run(&src20);
+        assert_eq!(diags.len(), 1);
+        let (fixed, applied) = apply_fixes(&src20, &diags, true);
+        assert_eq!(applied, 1);
+        assert!(fixed.contains("source['p_']"), "{fixed}");
+        assert!(fixed.contains("\"00\""), "{fixed}");
+        assert!(fixed.contains("\"17\""), "{fixed}");
     }
 }
