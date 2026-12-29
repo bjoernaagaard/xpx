@@ -19,7 +19,6 @@ mod typed {
     use crate::checker::Checker;
     use crate::diagnostic::IMPORT_ALIAS_ISOLATION_GROUP;
     use crate::edits::{ImportTarget, resolve_or_import};
-    use crate::types::unique_reaching_call;
     use ruff_diagnostics::{Edit, Fix, IsolationLevel};
     use ruff_python_ast::{Expr, ExprCall, Stmt};
     use ruff_text_size::Ranged;
@@ -28,13 +27,15 @@ mod typed {
         if method(call) == Some("predict_proba") {
             assigned_prediction(checker, call);
         } else if probability_metric(checker, call) {
-            for arg in &call.arguments.args {
+            for arg in prediction_arguments(call) {
                 if let Expr::Call(prediction) = unsliced(arg)
                     && let Expr::Attribute(attr) = &*prediction.func
                     && attr.attr.as_str() == "predict_proba"
                 {
                     let message = "$EST uses class_weight to reweight class priors, which distorts predicted probabilities under $F unless recalibrated on held-out rows. Fit without class_weight and tune the decision threshold, or wrap the classifier in CalibratedClassifierCV or VennAbersCalibrator.".replace("$F", checker.slice(&*call.func));
-                    report(checker, &attr.value, call.range(), &message, false);
+                    if report(checker, &attr.value, call.range(), &message, false) {
+                        break;
+                    }
                 }
             }
         } else if matches!(
@@ -53,6 +54,16 @@ mod typed {
                 true,
             );
         }
+    }
+
+    fn prediction_arguments(call: &ExprCall) -> impl Iterator<Item = &Expr> {
+        call.arguments
+            .args
+            .iter()
+            .chain(call.arguments.keywords.iter().filter_map(|kw| {
+                matches!(kw.arg.as_deref(), Some("y_pred" | "y_proba" | "y_prob"))
+                    .then_some(&kw.value)
+            }))
     }
 
     fn probability_metric(checker: &Checker<'_>, call: &ExprCall) -> bool {
@@ -94,7 +105,7 @@ mod typed {
         };
         let used = has_call(following(checker), |metric| {
             probability_metric(checker, metric)
-                && metric.arguments.args.iter().any(reaches_assignment)
+                && prediction_arguments(metric).any(reaches_assignment)
         });
         if used && let Expr::Attribute(attr) = &*prediction.func {
             let message = "$EST uses class_weight to reweight class priors, so $V holds distorted probabilities for proper scoring rules (log_loss, brier_score_loss) unless recalibrated. Fit without class_weight and tune the decision threshold, or wrap the classifier in CalibratedClassifierCV or VennAbersCalibrator.".replace("$V", target.id.as_str());
@@ -108,33 +119,47 @@ mod typed {
         range: ruff_text_size::TextRange,
         message: &str,
         cv: bool,
-    ) {
-        let Some(facts) = checker.facts() else { return };
-        let Some(mut ctor) = unique_reaching_call(facts, model) else {
-            return;
+    ) -> bool {
+        let Some(facts) = checker.facts() else {
+            return false;
+        };
+        let Some(mut ctor) = facts.unchanged_estimator_call(model) else {
+            return false;
         };
         if let Expr::Attribute(attr) = &*ctor.func
             && attr.attr.as_str() == "fit"
         {
             if cv {
-                return;
+                return false;
             }
             let Expr::Call(init) = &*attr.value else {
-                return;
+                return false;
             };
             ctor = init;
         }
-        if !weighted_classifier(checker, ctor) {
-            return;
-        }
-        let Some(evidence) = facts.instance_evidence(model, "sklearn", |_, _| true) else {
-            return;
+        let evidence = if lightgbm_classifier(checker, ctor) {
+            facts.instance_evidence(model, "lightgbm", |module, name| {
+                module == "lightgbm.sklearn" && name == "LGBMClassifier"
+            })
+        } else if weighted_classifier(checker, ctor) {
+            facts.instance_evidence(model, "sklearn", |_, _| true)
+        } else {
+            None
+        };
+        let Some(evidence) = evidence else {
+            return false;
         };
         let mut diagnostic =
             checker.diagnostic(&RULE, range, message.replace("$EST", checker.slice(model)));
         diagnostic.evidence.push(evidence);
         diagnostic.fix = calibrate(checker, ctor);
         checker.emit(diagnostic);
+        true
+    }
+
+    fn lightgbm_classifier(checker: &Checker<'_>, ctor: &ExprCall) -> bool {
+        has_weights(ctor)
+            && crate::rules::lightgbm::is_lightgbm_symbol(checker, &ctor.func, "LGBMClassifier")
     }
 
     fn weighted_classifier(checker: &Checker<'_>, ctor: &ExprCall) -> bool {
@@ -149,7 +174,8 @@ mod typed {
             let calibrated = super::super::any_arg(ctor, |expr| {
                 let Expr::Call(step) = expr else { return false };
                 if has_weights(step)
-                    && checker.resolves_unambiguously_to_module(&step.func, "sklearn")
+                    && (checker.resolves_unambiguously_to_module(&step.func, "sklearn")
+                        || lightgbm_classifier(checker, step))
                     && checker
                         .facts()
                         .is_some_and(|facts| facts.is_known_callable(&step.func))

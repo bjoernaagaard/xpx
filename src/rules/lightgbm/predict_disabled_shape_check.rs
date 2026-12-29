@@ -20,7 +20,6 @@ mod typed {
     use super::RULE;
     use crate::checker::Checker;
     use crate::diagnostic::Evidence;
-    use crate::types::unique_reaching_call;
     use ruff_diagnostics::{Edit, Fix};
     use ruff_python_ast::{Expr, ExprCall, token::parenthesized_range};
     use ruff_text_size::Ranged;
@@ -79,7 +78,7 @@ mod typed {
                 .slice
                 .as_string_literal_expr()
                 .is_some_and(|s| s.value.to_str() == "cvbooster")
-            && let Some(cv) = unique_reaching_call(facts, &item.value)
+            && let Some(cv) = facts.unchanged_estimator_call(&item.value)
             && is_lightgbm_symbol(checker, &cv.func, "cv")
             && cv
                 .arguments

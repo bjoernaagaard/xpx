@@ -36,7 +36,12 @@ mod typed {
         let Some(evidence) = estimator_evidence(checker, &method.value) else {
             return;
         };
-        if !targets_api(checker, call, 7) {
+        // Unlike a removal, the migration requires the new API on the
+        // declared minimum release. PEP 440 starts 4.7.* at 4.7.dev0.
+        let floor = pep440_rs::Version::new([4, 7]).with_dev(Some(0));
+        if !targets_api(checker, call, 7)
+            || checker.library_floor_satisfies("lightgbm", &floor) == Some(false)
+        {
             return;
         }
         let mut diagnostic = if let Some(kw) = keyword {

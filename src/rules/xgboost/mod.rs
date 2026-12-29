@@ -6,7 +6,6 @@ pub mod removed_gpu_hist;
 pub mod reused_early_stopping_callback;
 
 use ruff_python_ast::{CmpOp, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
-use ruff_python_semantic::{ScopeId, ScopeKind};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
@@ -67,9 +66,8 @@ fn native_booster<'a>(
     checker: &Checker<'a>,
     model: &'a Expr,
 ) -> Option<(&'a ExprCall, crate::diagnostic::Evidence)> {
-    use crate::types::unique_reaching_call;
     let facts = checker.facts()?;
-    let origin = unique_reaching_call(facts, model)?;
+    let origin = facts.unchanged_estimator_call(model)?;
     if !is_xgboost_symbol(checker, &origin.func, "train")
         && !is_xgboost_symbol(checker, &origin.func, "Booster")
     {
@@ -324,20 +322,6 @@ fn in_body(body: &[Stmt], call: &ExprCall) -> bool {
         .is_some_and(|(first, last)| first.start() <= call.start() && call.end() <= last.end())
 }
 
-// A guard runs in the scope that owns its statement, even when the guarded
-// expression appears in a nested definition with shadowing parameters.
-fn guard_scope(checker: &Checker<'_>, stmt: &Stmt) -> ScopeId {
-    let semantic = checker.semantic();
-    semantic
-        .current_scope_ids()
-        .find(|&id| match semantic.scopes[id].kind {
-            ScopeKind::Function(f) => f.range().contains_range(stmt.range()),
-            ScopeKind::Class(c) => c.range().contains_range(stmt.range()),
-            _ => false,
-        })
-        .unwrap_or_else(ScopeId::global)
-}
-
 fn expected_failure(checker: &Checker<'_>, call: &ExprCall, exception: &str) -> bool {
     let matches_error = |e: &Expr| match exception {
         "ValueError" | "TypeError" => checker.semantic().match_builtin_expr(e, exception),
@@ -347,13 +331,13 @@ fn expected_failure(checker: &Checker<'_>, call: &ExprCall, exception: &str) -> 
     for stmt in checker.semantic().current_statements() {
         let expected = match stmt {
             Stmt::FunctionDef(f) if in_body(&f.body, call) => break,
-            Stmt::Try(t) if in_body(&t.body, call) => checker.with_eval_scope(guard_scope(checker, stmt), || {
+            Stmt::Try(t) if in_body(&t.body, call) => checker.with_eval_scope(checker.guard_scope(stmt), || {
                 t.handlers.iter().any(|handler| {
                     let ruff_python_ast::ExceptHandler::ExceptHandler(h) = handler;
                     h.type_.as_deref().is_some_and(catches)
                 })
             }),
-            Stmt::With(w) => checker.with_eval_scope(guard_scope(checker, stmt), || w.items.iter().any(|item| {
+            Stmt::With(w) => checker.with_eval_scope(checker.guard_scope(stmt), || w.items.iter().any(|item| {
                 let Some(ctx) = item.context_expr.as_call_expr() else {
                     return false;
                 };
@@ -408,7 +392,7 @@ fn legacy_branch(checker: &Checker<'_>, call: &ExprCall, versions: &[&str]) -> b
                 && version_operand(rhs)
                     .as_string_literal_expr()
                     .is_some_and(|s| versions.contains(&s.value.to_str()))
-                && checker.with_eval_scope(guard_scope(checker, stmt), || {
+                && checker.with_eval_scope(checker.guard_scope(stmt), || {
                     is_xgboost_symbol(checker, version_operand(lhs), "__version__")
                 })
         })

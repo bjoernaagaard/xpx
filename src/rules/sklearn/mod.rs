@@ -483,27 +483,30 @@ fn enclosing_suite<'a>(
 }
 
 fn pipeline_parameter_fix(
-    checker: &Checker<'_>,
     call: &ExprCall,
     pipeline: &ExprCall,
     kind: &str,
     key: &ruff_python_ast::Identifier,
+    class_name: impl Fn(&Expr) -> Option<String>,
 ) -> Option<Fix> {
-    last_step(checker, pipeline, kind).and_then(|step| {
-        let name = format!("{step}__{key}");
-        if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            || !step.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            || step.is_empty()
-            || step.contains("__")
-            || call.arguments.find_keyword(&name).is_some()
-        {
-            return None;
-        }
-        Some(Fix::unsafe_edit(Edit::range_replacement(name, key.range())))
-    })
+    let step = last_step(pipeline, kind, class_name)?;
+    let name = format!("{step}__{key}");
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || !step.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || step.is_empty()
+        || step.contains("__")
+        || call.arguments.find_keyword(&name).is_some()
+    {
+        return None;
+    }
+    Some(Fix::unsafe_edit(Edit::range_replacement(name, key.range())))
 }
 
-fn last_step(checker: &Checker<'_>, pipeline: &ExprCall, kind: &str) -> Option<String> {
+fn last_step(
+    pipeline: &ExprCall,
+    kind: &str,
+    class_name: impl Fn(&Expr) -> Option<String>,
+) -> Option<String> {
     if kind == "Pipeline" {
         let steps = pipeline
             .arguments
@@ -520,20 +523,10 @@ fn last_step(checker: &Checker<'_>, pipeline: &ExprCall, kind: &str) -> Option<S
         );
     }
     let (last, earlier) = pipeline.arguments.args.split_last()?;
-    let class = |e: &Expr| {
-        let c = e.as_call_expr()?;
-        let path = checker.semantic().resolve_qualified_name(&c.func);
-        Some(
-            path.as_ref()
-                .and_then(|q| q.segments().last().copied())
-                .or_else(|| called(c))?
-                .to_ascii_lowercase(),
-        )
-    };
-    let name = class(last)?;
+    let name = class_name(last)?;
     // Repeated estimator classes get numbered names that cannot be bare keywords.
     for step in earlier {
-        if class(step)? == name {
+        if class_name(step)? == name {
             return None;
         }
     }

@@ -17,7 +17,6 @@ mod typed {
     use super::super::{is_lgbm_estimator_call, is_lightgbm_symbol, params, training_evidence};
     use super::RULE;
     use crate::checker::Checker;
-    use crate::types::unique_reaching_call;
     use ruff_diagnostics::{Edit, Fix};
     use ruff_python_ast::{ArgOrKeyword, Expr, ExprCall, Number};
     use ruff_text_size::Ranged;
@@ -32,7 +31,7 @@ mod typed {
             if !has_callback(checker, call) {
                 return;
             }
-            let Some(model) = unique_reaching_call(facts, &method.value) else {
+            let Some(model) = facts.unchanged_estimator_call(&method.value) else {
                 return;
             };
             if !is_lgbm_estimator_call(checker, model)

@@ -307,6 +307,36 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
         )
     }
 
+    /// Recover constructor or training options only while the variable still
+    /// holds the original state. A later loop iteration can observe a write
+    /// below the prediction, but a write to an unrelated binding cannot.
+    pub(crate) fn unchanged_estimator_call(
+        &self,
+        expr: &'ast ast::Expr,
+    ) -> Option<&'ast ast::ExprCall> {
+        let origin = super::provenance::unique_reaching_call(self, expr)?;
+        if let ast::Expr::Name(name) = expr
+            && let Some(writes) = self.call_index().direct_writes.get(name.id.as_str())
+        {
+            let runs_between = self.runs_between(origin.range(), name.range());
+            for write in writes {
+                if !runs_between(write.start()) {
+                    continue;
+                }
+                let (defs, complete, _) = self.provider.raw_reaching_definitions(write)?;
+                if !complete
+                    || defs.into_iter().any(|def| {
+                        self.definition_value(def)
+                            .is_some_and(|value| value.range() == origin.range())
+                    })
+                {
+                    return None;
+                }
+            }
+        }
+        Some(origin)
+    }
+
     /// Evidence for a single concrete library instance, excluding shadowing
     /// packages and incomplete unions. The predicate matches the defining class.
     pub(crate) fn instance_evidence(

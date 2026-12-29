@@ -15,7 +15,8 @@ pub use typed::check;
 #[cfg(feature = "typed")]
 mod typed {
     use super::super::{
-        append_option, estimator_evidence, expected_failure, is_xgb_estimator_call, legacy_branch,
+        append_option, estimator_evidence, expected_failure, is_xgb_estimator_call,
+        is_xgboost_symbol, legacy_branch,
     };
     use super::RULE;
     use crate::checker::Checker;
@@ -59,10 +60,22 @@ mod typed {
         let Some(evidence) = estimator_evidence(checker, model) else {
             return;
         };
-        let mut diagnostic = checker.diagnostic(&RULE, call.range(), "XGBoost 2.1 removed eval_metric, early_stopping_rounds and callbacks from estimator fit. Set them in the constructor or with set_params and pass eval_set to fit.");
+        let unsupported_rf_options = (is_xgboost_symbol(checker, &ctor.func, "XGBRFClassifier")
+            || is_xgboost_symbol(checker, &ctor.func, "XGBRFRegressor"))
+            && (call.arguments.find_keyword("callbacks").is_some()
+                || call
+                    .arguments
+                    .find_keyword("early_stopping_rounds")
+                    .is_some());
+        let message = if unsupported_rf_options {
+            "XGBoost random forest estimators do not support callbacks or early_stopping_rounds. Remove those options or use a boosting estimator. Set eval_metric in the constructor."
+        } else {
+            "XGBoost 2.1 removed eval_metric, early_stopping_rounds and callbacks from estimator fit. Set them in the constructor or with set_params and pass eval_set to fit."
+        };
+        let mut diagnostic = checker.diagnostic(&RULE, call.range(), message);
         diagnostic.evidence.push(evidence);
         // A named model may be fitted multiple times with different options.
-        if model.is_call_expr() {
+        if model.is_call_expr() && !unsupported_rf_options {
             diagnostic.fix = move_keywords(checker, call, ctor, removed);
         }
         checker.emit(diagnostic);

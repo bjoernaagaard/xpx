@@ -75,7 +75,7 @@ for batch in batches:
     booster.predict(DMatrix(batch))
 stopped = train({}, data, early_stopping_rounds=0b10, callbacks=())
 stopped.inplace_predict(x)
-XGBRFRegressor().fit(x, y, eval_metric="rmse", eval_set=v, callbacks=[])
+XGBRFRegressor().fit(x, y, eval_metric="rmse", eval_set=v)
 XGBRFRegressor().fit(x, y, sample_weight=w, eval_set=v)
 score(estimator=RF(class_weight="balanced_subsample"), X=x, scoring="neg_brier_score")
 pipe = Pipeline([("ridge", Ridge())])
@@ -172,6 +172,10 @@ if l.__version__.startswith("4.5."):
     for (lightgbm, xgboost, expected) in [
         ("<4", "<2.1", vec![]),
         ("==4.0", "==2.0.3", vec![4]),
+        (">=3.3", ">=2.0", vec![4, 5, 7]),
+        ("==4.*", "==2.*", vec![4, 5, 7]),
+        ("==4.7.*", "==2.1.*", vec![4, 5, 6, 7]),
+        (">=4.6,<5", ">=2.0,<2.1", vec![4, 5]),
         (">=4.6", ">=2.1", vec![4, 5, 7]),
         (">=4.7", ">=2.1.0", vec![4, 5, 6, 7]),
     ] {
@@ -193,7 +197,7 @@ fn migrations_preserve_other_options_and_deferred_failures() {
     let source = r#"
 import lightgbm as lgb
 import xgboost as xgb
-lgb.train({}, data, categorical_feature=cols, callbacks=cb, feature_name=names)
+lgb.train({}, data, categorical_feature="auto", callbacks=cb, feature_name="auto")
 try:
     train = lambda: xgb.XGBModel().fit(x, y, eval_metric="rmse", callbacks=[])
 except TypeError:
@@ -212,6 +216,202 @@ except TypeError:
         "{fixed}"
     );
     assert!(check(&fixed, "").is_empty());
+}
+
+#[test]
+fn estimator_options_expire_on_direct_mutation() {
+    let source = r#"
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import log_loss
+import xgboost as xgb
+import lightgbm as lgb
+
+model = LogisticRegression(class_weight="balanced")
+def different_binding(model):
+    model.set_params(class_weight=None)
+model.fit(x, y)
+log_loss(y, model.predict_proba(x))
+model.set_params(class_weight=None)
+model.fit(x, y)
+log_loss(y, model.predict_proba(x))
+m = lgb.LGBMRegressor(boosting_type="dart")
+if enabled:
+    m.set_params(boosting_type="gbdt")
+m.fit(x, y, callbacks=[lgb.early_stopping(3)])
+booster = xgb.train({}, d, early_stopping_rounds=3)
+booster.predict(d)
+booster.load_model(path)
+booster.predict(d)
+result = lgb.cv({}, d, return_cvbooster=True)
+result["cvbooster"].predict(x, predict_disable_shape_check=True)
+result["cvbooster"] = other
+result["cvbooster"].predict(x, predict_disable_shape_check=True)
+m = lgb.LGBMRegressor(boosting_type="dart")
+m.fit(x, y, callbacks=[lgb.early_stopping(3)])
+m.boosting_type = "gbdt"
+m.fit(x, y, callbacks=[lgb.early_stopping(3)])
+"#;
+    let reports = check(source, "");
+    assert_eq!(
+        reports
+            .iter()
+            .map(|d| d.location.line.get())
+            .collect::<Vec<_>>(),
+        [11, 20, 24, 28]
+    );
+}
+
+#[test]
+fn probability_metrics_accept_keywords_and_report_once() {
+    let source = r#"
+from sklearn.ensemble import HistGradientBoostingClassifier as Hist
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.metrics import brier_score_loss, log_loss
+from lightgbm import LGBMClassifier as LGB
+a = Hist(class_weight="balanced").fit(x,y)
+b = LGB(class_weight="balanced")
+log_loss(y_true=y, y_pred=a.predict_proba(x))
+brier_score_loss(y, y_proba=b.predict_proba(x)[:,1])
+scores = b.predict_proba(x)
+brier_score_loss(y_true=y, y_prob=scores[:,1])
+log_loss(a.predict_proba(x), b.predict_proba(x))
+log_loss(y, probabilities, sample_weight=b.predict_proba(x))
+calibrated = CalibratedClassifierCV(Hist(class_weight="balanced"))
+log_loss(y, y_pred=calibrated.predict_proba(x))
+"#;
+    let reports = check(source, "");
+    assert_eq!(
+        reports
+            .iter()
+            .map(|d| d.location.line.get())
+            .collect::<Vec<_>>(),
+        [8, 9, 10, 12]
+    );
+    let names = reports
+        .iter()
+        .map(|d| {
+            let Fact::Type(ty) = &d.evidence[0].fact else {
+                unreachable!()
+            };
+            ty.matched_fqns[0].name.as_str()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [
+            "HistGradientBoostingClassifier",
+            "LGBMClassifier",
+            "LGBMClassifier",
+            "HistGradientBoostingClassifier"
+        ]
+    );
+}
+
+#[test]
+fn only_move_supported_forest_options_or_automatic_dataset_metadata() {
+    let source = r#"
+import lightgbm as l
+from xgboost import XGBRFRegressor, XGBRFClassifier as RF
+XGBRFRegressor().fit(x, y, callbacks=[], eval_metric="rmse")
+RF().fit(x, y, early_stopping_rounds=3)
+l.train({}, d, categorical_feature=["country"])
+l.cv({}, d, feature_name=names)
+l.train({}, d, feature_name="auto", categorical_feature=cols)
+RF().fit(x, y, eval_metric="logloss")
+l.cv({}, d, feature_name="auto")
+"#;
+    let reports = check(source, "");
+    assert_eq!(reports.len(), 7);
+    assert!(reports[..5].iter().all(|d| d.fix.is_none()));
+    assert!(
+        reports[..2]
+            .iter()
+            .all(|d| d.message.contains("random forest"))
+    );
+    let (fixed, count) = apply_fixes(source, &reports, true);
+    assert_eq!(count, 2);
+    assert!(fixed.contains(r#"RF(eval_metric="logloss").fit(x, y)"#));
+    assert!(fixed.contains("l.cv({}, d)\n"));
+}
+
+#[test]
+fn pipeline_prefix_uses_the_returned_class() {
+    let source = r"
+from sklearn.compose import TransformedTargetRegressor as T
+from sklearn.pipeline import make_pipeline as pipe
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import Ridge as R
+from sklearn.base import clone
+def factory() -> R: return R()
+T(regressor=pipe(clone(R()))).fit(x,y,sample_weight=w)
+T(regressor=pipe(StandardScaler(),factory())).fit(x,y,sample_weight=w)
+T(regressor=pipe(R(),factory())).fit(x,y,sample_weight=w)
+T(regressor=pipe(unknown())).fit(x,y,sample_weight=w)
+";
+    let reports = check(source, "");
+    assert_eq!(reports.len(), 4);
+    let (fixed, count) = apply_fixes(source, &reports, true);
+    assert_eq!(count, 1);
+    assert!(
+        fixed.contains("StandardScaler(),factory())).fit(x,y,ridge__sample_weight=w)"),
+        "{fixed}"
+    );
+    assert!(!fixed.contains("clone__"));
+}
+
+#[test]
+fn guards_use_their_own_scope_and_match_the_actual_type_error() {
+    let source = r#"
+import lightgbm as l
+from lightgbm import train
+import pytest
+import re
+if other:
+    pass
+elif l.__version__.startswith("3."):
+    def legacy(l):
+        train({}, d, verbose_eval=False)
+else:
+    train({}, d, verbose_eval=False)
+with pytest.raises(TypeError, match=r"^train\(\) got an unexpected keyword argument '(fobj|verbose_eval)'$"):
+    train({}, d, fobj=None)
+with self.assertRaisesRegex(TypeError, expected_regex="not the right keyword"):
+    train({}, d, fobj=None)
+with self.assertRaisesRegex(TypeError):
+    train({}, d, verbose_eval=False)
+with self.assertRaisesRegex(TypeError, expected_regex=r"^LGBMClassifier\.fit\(\).*'verbose'$"):
+    l.LGBMClassifier().fit(x,y,verbose=False)
+with pytest.raises(TypeError, match=re.compile(r"cv\(\).*'feature_name'$")):
+    l.cv({}, d, feature_name="auto")
+with pytest.raises(TypeError, match="["):
+    train({}, d, fobj=None)
+"#;
+    let reports = check(source, "");
+    assert_eq!(
+        reports
+            .iter()
+            .map(|d| d.location.line.get())
+            .collect::<Vec<_>>(),
+        [12, 16, 18, 24]
+    );
+}
+
+#[test]
+fn starred_fit_arguments_cannot_prove_covariance_position() {
+    let source = r#"
+import statsmodels.api as sm
+base = sm.OLS(y,z).fit()
+sm.OLS(y,x).fit(*args, "HC0").compare_f_test(base)
+sm.OLS(y,x).fit("pinv", "HC0", *args).compare_f_test(base)
+sm.OLS(y,x).fit(*args, cov_type="HC0").compare_f_test(base)
+sm.OLS(y,x).fit().get_robustcov_results().compare_f_test(base)
+"#;
+    let reports = check(source, "");
+    assert_eq!(reports.len(), 2);
+    let Fact::Type(ty) = &reports[1].evidence[0].fact else {
+        unreachable!()
+    };
+    assert_eq!(ty.matched_fqns[0].name, "OLSResults");
 }
 
 #[test]

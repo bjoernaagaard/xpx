@@ -378,18 +378,29 @@ impl<'a> Checker<'a> {
         true
     }
 
-    /// With no declared floor, report current-API diagnostics unless an upper
-    /// bound excludes the API entirely. Never use this to promote unsafe fixes.
+    /// A removed API can fail on any allowed release at or above the cutoff.
+    /// No declared range (or a contradictory one) provides no exclusion.
     #[cfg(feature = "typed")]
     pub(crate) fn targets_since(&self, library: &str, release: &[u64]) -> bool {
         let Some(range) = self.library_versions.range_for(library) else {
             return true;
         };
         let since = pep440_rs::Version::new(release);
-        self.library_floor_satisfies(library, &since)
-            .unwrap_or_else(|| {
-                range.is_empty() || !range.is_disjoint(&version_ranges::Ranges::higher_than(since))
+        range.is_empty() || !range.is_disjoint(&version_ranges::Ranges::higher_than(since))
+    }
+
+    // A guard runs in the scope that owns its statement, even when the guarded
+    // expression appears in a nested definition with shadowing parameters.
+    pub(crate) fn guard_scope(&self, stmt: &Stmt) -> ScopeId {
+        let semantic = self.semantic();
+        semantic
+            .current_scope_ids()
+            .find(|&id| match semantic.scopes[id].kind {
+                ScopeKind::Function(f) => f.range().contains_range(stmt.range()),
+                ScopeKind::Class(c) => c.range().contains_range(stmt.range()),
+                _ => false,
             })
+            .unwrap_or_else(ScopeId::global)
     }
 
     /// Returns `Some(true)` if the project's declared minimum version floor for `dist_or_pack`

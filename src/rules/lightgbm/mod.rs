@@ -97,30 +97,34 @@ fn targets_api(checker: &Checker<'_>, call: &ExprCall, minor: u64) -> bool {
     checker.targets_since("lightgbm", &[4, minor])
         && !checker.semantic().current_statements().any(|stmt| {
             let Stmt::If(branch) = stmt else { return false };
-            if !branch
-                .body
-                .iter()
-                .any(|s| s.range().contains_range(call.range()))
-            {
-                return false;
-            }
-            let Expr::Call(test) = &*branch.test else {
-                return false;
-            };
-            let Expr::Attribute(method) = &*test.func else {
-                return false;
-            };
-            let [Expr::StringLiteral(prefix)] = test.arguments.args.as_slice() else {
-                return false;
-            };
-            method.attr.as_str() == "startswith"
-                && is_lightgbm_symbol(checker, &method.value, "__version__")
-                && match prefix.value.to_str() {
-                    "3." => true,
-                    "4.0." | "4.1." | "4.2." | "4.3." | "4.4." | "4.5." => minor >= 6,
-                    "4.6." => minor >= 7,
-                    _ => false,
+            ruff_python_ast::stmt_if::if_elif_branches(branch).any(|arm| {
+                if !arm
+                    .body
+                    .iter()
+                    .any(|s| s.range().contains_range(call.range()))
+                {
+                    return false;
                 }
+                let Expr::Call(test) = arm.test else {
+                    return false;
+                };
+                let Expr::Attribute(method) = &*test.func else {
+                    return false;
+                };
+                let [Expr::StringLiteral(prefix)] = test.arguments.args.as_slice() else {
+                    return false;
+                };
+                method.attr.as_str() == "startswith"
+                    && match prefix.value.to_str() {
+                        "3." => true,
+                        "4.0." | "4.1." | "4.2." | "4.3." | "4.4." | "4.5." => minor >= 6,
+                        "4.6." => minor >= 7,
+                        _ => false,
+                    }
+                    && checker.with_eval_scope(checker.guard_scope(stmt), || {
+                        is_lightgbm_symbol(checker, &method.value, "__version__")
+                    })
+            })
         })
 }
 

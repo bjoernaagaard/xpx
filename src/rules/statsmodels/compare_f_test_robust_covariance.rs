@@ -75,8 +75,17 @@ mod typed {
     }
 
     fn robust_covariance(call: &ExprCall, index: usize) -> bool {
-        let Some(Expr::StringLiteral(s)) = call.arguments.find_argument_value("cov_type", index)
-        else {
+        let args = &call.arguments;
+        let cov_type = args
+            .find_keyword("cov_type")
+            .map(|kw| &kw.value)
+            .or_else(|| {
+                if args.args.iter().any(Expr::is_starred_expr) {
+                    return None;
+                }
+                args.find_positional(index)
+            });
+        let Some(Expr::StringLiteral(s)) = cov_type else {
             return false;
         };
         matches!(

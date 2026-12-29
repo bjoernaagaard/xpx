@@ -17,7 +17,7 @@ mod typed {
     use super::super::{member, pipeline_parameter_fix};
     use super::RULE;
     use crate::checker::Checker;
-    use crate::types::unique_reaching_call;
+    use crate::types::{TypeProvider, TypeUncertainty, unique_reaching_call};
     use ruff_python_ast::{Expr, ExprCall};
     use ruff_text_size::Ranged;
 
@@ -55,7 +55,15 @@ mod typed {
                 member(checker, &pipeline.func, "pipeline")
             && let Some(key) = &weight.arg
         {
-            diagnostic.fix = pipeline_parameter_fix(checker, call, pipeline, kind, key);
+            // make_pipeline names the returned instance, not the factory that made it.
+            diagnostic.fix = pipeline_parameter_fix(call, pipeline, kind, key, |step| {
+                let (classes, uncertainty) = facts.provider().nominal_fqns(step);
+                let [class] = classes.as_slice() else {
+                    return None;
+                };
+                (uncertainty == TypeUncertainty::None && class.module.starts_with("sklearn."))
+                    .then(|| class.name.to_ascii_lowercase())
+            });
         }
         checker.emit(diagnostic);
     }

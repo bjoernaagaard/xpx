@@ -17,6 +17,7 @@ mod typed {
     use super::super::{is_lightgbm_symbol, targets_api, training_evidence};
     use super::RULE;
     use crate::checker::Checker;
+    use crate::diagnostic::{Evidence, Fact};
     use crate::edits::remove_keyword_argument;
     use ruff_diagnostics::Fix;
     use ruff_python_ast::{Expr, ExprCall, Keyword, Stmt};
@@ -73,15 +74,15 @@ mod typed {
             } else {
                 0
             };
-            if reported.contains(&removed)
-                || !targets_api(checker, call, minor)
-                || expected_type_error(checker, call, key)
-            {
+            if reported.contains(&removed) || !targets_api(checker, call, minor) {
                 continue;
             }
             let Some(evidence) = training_evidence(checker, call) else {
                 return;
             };
+            if expected_type_error(checker, call, key, &evidence) {
+                continue;
+            }
             let noop = matches!(removed, Removed::NativeDefault | Removed::EstimatorDefault);
             let range = if noop {
                 kw.range()
@@ -91,35 +92,48 @@ mod typed {
             };
             let mut diagnostic =
                 checker.diagnostic(&RULE, range, removed.message().replace("$KEY", key));
-            diagnostic.evidence.push(evidence);
-            let remove = |argument| {
-                remove_keyword_argument(
+            if noop {
+                diagnostic.fix = remove_keyword_argument(
                     &call.arguments,
-                    argument,
+                    kw,
                     checker.tokens(),
                     checker.source(),
                 )
-            };
-            if noop {
-                diagnostic.fix = remove(kw).map(Fix::unsafe_edit);
-            } else if removed == Removed::DatasetOption
-                && let Some(first) = remove(kw)
-            {
-                let other = if key == "feature_name" {
-                    "categorical_feature"
-                } else {
-                    "feature_name"
-                };
-                let second = call
-                    .arguments
-                    .find_keyword(other)
-                    .filter(|_| !expected_type_error(checker, call, other))
-                    .and_then(remove)
-                    .filter(|edit| edit.start() >= first.end());
-                diagnostic.fix = Some(Fix::unsafe_edits(first, second));
+                .map(Fix::unsafe_edit);
+            } else if removed == Removed::DatasetOption {
+                diagnostic.fix = remove_automatic_metadata(checker, call, &evidence);
             }
+            diagnostic.evidence.push(evidence);
             checker.emit(diagnostic);
         }
+    }
+
+    // Do not discard explicit metadata, even in a mixed call with one default.
+    fn remove_automatic_metadata(
+        checker: &Checker<'_>,
+        call: &ExprCall,
+        evidence: &Evidence,
+    ) -> Option<Fix> {
+        let mut options = call.arguments.keywords.iter().filter(|kw| {
+            matches!(
+                kw.arg.as_deref(),
+                Some("feature_name" | "categorical_feature")
+            )
+        });
+        let remove = |kw: &Keyword| {
+            if kw.value.as_string_literal_expr()?.value.to_str() != "auto"
+                || expected_type_error(checker, call, kw.arg.as_deref()?, evidence)
+            {
+                return None;
+            }
+            remove_keyword_argument(&call.arguments, kw, checker.tokens(), checker.source())
+        };
+        let first = remove(options.next()?)?;
+        let Some(other) = options.next() else {
+            return Some(Fix::unsafe_edit(first));
+        };
+        let second = remove(other)?;
+        (second.start() >= first.end()).then(|| Fix::unsafe_edits(first, [second]))
     }
 
     fn classify(
@@ -147,7 +161,12 @@ mod typed {
         })
     }
 
-    fn expected_type_error(checker: &Checker<'_>, call: &ExprCall, key: &str) -> bool {
+    fn expected_type_error(
+        checker: &Checker<'_>,
+        call: &ExprCall,
+        key: &str,
+        evidence: &Evidence,
+    ) -> bool {
         checker.semantic().current_statements().any(|stmt| {
             let Stmt::With(with) = stmt else { return false };
             with.body
@@ -172,27 +191,31 @@ mod typed {
                     } else if let Expr::Attribute(method) = &*ctx.func {
                         match method.attr.as_str() {
                             "assertRaises" => None,
-                            "assertRaisesRegex" => ctx.arguments.find_positional(1),
+                            "assertRaisesRegex" => {
+                                let Some(regex) =
+                                    ctx.arguments.find_argument_value("expected_regex", 1)
+                                else {
+                                    return false;
+                                };
+                                Some(regex)
+                            }
                             _ => return false,
                         }
                     } else {
                         return false;
                     };
-                    pattern.is_none_or(|expr| matches_keyword(checker, expr, key))
+                    pattern.is_none_or(|expr| matches_keyword(checker, expr, call, key, evidence))
                 })
         })
     }
 
-    fn matches_keyword(checker: &Checker<'_>, expr: &Expr, key: &str) -> bool {
-        use regex::Regex;
-        use std::sync::LazyLock;
-        static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(concat!(
-                r"^(?:\.\*)?",
-                r"(?:(?:(?:got an |an )?unexpected keyword(?: argument)?|keyword argument)(?: ?\.\*| )?)?",
-                r"(?:\\?'?(?<key>[a-z_]+)\\?'?)?(?:\.\*)?$",
-            )).expect("static keyword exception pattern must compile")
-        });
+    fn matches_keyword(
+        checker: &Checker<'_>,
+        expr: &Expr,
+        call: &ExprCall,
+        key: &str,
+        evidence: &Evidence,
+    ) -> bool {
         let value = match expr {
             Expr::Call(c)
                 if checker.resolves_unambiguously_to_module(&c.func, "re")
@@ -207,10 +230,21 @@ mod typed {
         let Some(Expr::StringLiteral(s)) = value else {
             return false;
         };
-        let text = s.value.to_str();
-        PATTERN.captures(text).is_some_and(|caps| {
-            caps.name("key")
-                .map_or_else(|| text.contains("keyword"), |name| name.as_str() == key)
-        })
+        let Ok(pattern) = regex::Regex::new(s.value.to_str()) else {
+            return false;
+        };
+        let Fact::Type(ty) = &evidence.fact else {
+            return false;
+        };
+        let function = if let [class] = ty.matched_fqns.as_slice() {
+            format!("{}.fit", class.name)
+        } else if is_lightgbm_symbol(checker, &call.func, "train") {
+            "train".to_owned()
+        } else {
+            "cv".to_owned()
+        };
+        pattern.is_match(&format!(
+            "{function}() got an unexpected keyword argument '{key}'"
+        ))
     }
 }

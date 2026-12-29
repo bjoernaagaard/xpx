@@ -1,1 +1,2 @@
 from sklearn.ensemble._forest import RandomForestClassifier as RandomForestClassifier, ExtraTreesClassifier as ExtraTreesClassifier
+from sklearn.ensemble._hist_gradient_boosting.gradient_boosting import HistGradientBoostingClassifier as HistGradientBoostingClassifier
