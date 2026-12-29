@@ -184,7 +184,9 @@ fn scorer(checker: &mut Checker<'_>, call: &ExprCall) {
                 Expr::BooleanLiteral(b) if !b.value => {
                     remove(checker, call, kw).map(Fix::safe_edit)
                 }
-                Expr::BooleanLiteral(_) if args.find_keyword(other).is_none() => {
+                Expr::BooleanLiteral(_)
+                    if args.find_keyword(other).is_none() && checker.can_insert_quoted_string() =>
+                {
                     let edit =
                         Edit::range_replacement(format!("response_method={method}"), kw.range());
                     Some(

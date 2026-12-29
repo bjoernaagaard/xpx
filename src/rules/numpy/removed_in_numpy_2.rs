@@ -767,7 +767,7 @@ fn check_top_level_attribute(
             format!("NumPy 2 has no {np}.dual. Use the functions of numpy or scipy."),
         ),
         "oldnumeric" | "numarray" => checker.report(
-            RULE.since("2.0"),
+            module_variant(name, None),
             attr.range(),
             format!("NumPy 2 has no {np}.{name}. Port the code to numpy."),
         ),

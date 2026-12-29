@@ -513,10 +513,11 @@ fn check_keyword(
     if let Some(old) = value
         && let Some((new, variant)) = replacement(name, key, old)
     {
-        let fix = (!checker
-            .indexer()
-            .comment_ranges()
-            .intersects(kw.value.range()))
+        let fix = (checker.can_insert_quoted_string()
+            && !checker
+                .indexer()
+                .comment_ranges()
+                .intersects(kw.value.range()))
         .then(|| replace(kw.value.range(), new, Applicability::Safe));
         checker.report_full(
             variant,

@@ -5,7 +5,7 @@ use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::append_keyword;
 use crate::rules::pandas::lists_every_argument;
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{Expr, ExprCall};
+use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -49,12 +49,9 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         };
         (call.range(), edit)
     };
-    // Before Python 3.12 a nested string cannot reuse the f-string delimiter.
-    let in_f_string = checker
-        .semantic()
-        .current_expressions()
-        .any(Expr::is_f_string_expr);
-    let fix = (!in_f_string).then(|| Fix::safe_edit(edit));
+    let fix = checker
+        .can_insert_quoted_string()
+        .then(|| Fix::safe_edit(edit));
     checker.report_full(
         RULE.since("1.6").replacement(&[1, 6]), RULE.severity, range, format!("Specify order for CVXPY {function}. Use order=\"F\" for column-major order or order=\"C\" for row-major order."), fix,
     );

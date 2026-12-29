@@ -866,7 +866,8 @@ fn curve_kwargs(
     supported: bool,
 ) -> Option<Fix> {
     let args = &call.arguments;
-    if has_unpacking(call)
+    if !checker.can_insert_quoted_string()
+        || has_unpacking(call)
         || args.find_keyword("curve_kwargs").is_some()
         || has_trivia(checker, call)
     {

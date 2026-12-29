@@ -21,16 +21,19 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, path: &[&str]) {
                 && args.find_keyword("callback_type").is_none()
                 && !has_kwargs(args)
             {
-                checker.report_with_fix(
+                checker.report_full(
                     &RULE,
+                    RULE.severity,
                     callback.range(),
                     "gmres with callback= and no callback_type= warns DeprecationWarning, \
                     because the default will change. Write callback_type='legacy' to keep \
                     today's calls to the callback, or 'pr_norm' or 'x' for the new ones.",
-                    Fix::safe_edit(Edit::insertion(
-                        ", callback_type='legacy'".into(),
-                        callback.end(),
-                    )),
+                    checker.can_insert_quoted_string().then(|| {
+                        Fix::safe_edit(Edit::insertion(
+                            ", callback_type='legacy'".into(),
+                            callback.end(),
+                        ))
+                    }),
                 );
             }
         }

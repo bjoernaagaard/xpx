@@ -390,9 +390,9 @@ fn removed_in_scipy_import_fixes() {
             Safe,
         ),
         (
-            "from scipy.integrate import simps as s",
-            "from scipy.integrate import simpson as s",
-            Safe,
+            "from scipy.integrate import simps as s\ns(y, x)",
+            "from scipy.integrate import simpson as s\ns(y, x)",
+            Unsafe,
         ),
         (
             "from scipy.linalg import expm2",
@@ -2455,9 +2455,20 @@ results = [linalg.solve(A := make_matrix(), b) for b in rhs_list]
 }
 
 #[test]
-fn council_scipy_simps_positional_dx_withholds_fix() {
-    let source = "import scipy.integrate\nscipy.integrate.simps(y, x, 0.5)\n";
-    let hits = scipy_rule("removed-in-scipy", source);
-    assert_eq!(hits.len(), 1);
-    assert!(hits[0].fix.is_none());
+fn simpson_requires_keyword_only_x_on_scipy_1_14() {
+    let hits = removed_names(
+        "import scipy.integrate as si
+si.simps(y, x)
+si.simps(y, x, 0.5)
+si.simps(*values)
+si.simps(y, **options)
+si.simps(y, x=x)
+",
+    );
+    assert_eq!(hits.len(), 5);
+    assert!(hits[..4].iter().all(|d| d.fix.is_none()));
+    assert_eq!(
+        hits[4].fix.as_ref().expect("keyword x").applicability(),
+        Safe
+    );
 }

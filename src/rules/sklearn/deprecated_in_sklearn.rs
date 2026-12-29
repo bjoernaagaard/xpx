@@ -69,10 +69,11 @@ pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
             if let Some(kw) = args.find_keyword("criterion")
                 && string(kw) == Some("friedman_mse")
             {
-                let fix = (!checker
-                    .indexer()
-                    .comment_ranges()
-                    .intersects(kw.value.range()))
+                let fix = (checker.can_insert_quoted_string()
+                    && !checker
+                        .indexer()
+                        .comment_ranges()
+                        .intersects(kw.value.range()))
                 .then(|| {
                     Fix::safe_edit(Edit::range_replacement(
                         "\"squared_error\"".into(),

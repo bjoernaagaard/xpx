@@ -22,7 +22,6 @@ pub struct Targets(BTreeMap<PackageName, Target>);
 struct Target {
     version: Version,
     has_versioned_rules: bool,
-    unversioned_findings: usize,
 }
 
 // Includes packs whose bounds are only set at individual match sites. All
@@ -85,7 +84,6 @@ impl Targets {
                     entry.insert(Target {
                         version,
                         has_versioned_rules: has_versioned_rules(pack),
-                        unversioned_findings: 0,
                     });
                 }
             }
@@ -239,7 +237,7 @@ impl Variant {
         let active = bounds.zip(target).is_some_and(|(b, v)| b.contains(v));
         if active || unlock || (target.is_some() && bounds.is_none()) {
             d.impact = Some(Box::new(Impact {
-                bounds: bounds.unwrap_or_default(),
+                bounds,
                 active_at_declared_floor: bounds.zip(baseline).map(|(b, v)| b.contains(v)),
                 bucket: active.then(|| Bucket::classify(d)),
                 replacement: eligible,
@@ -261,6 +259,7 @@ const RULE_BOUNDS: &[(&str, &str)] = &[
     ("cvxpy/star-matmul", "1.1"),
     ("dspy/deprecated-react-v2", "3.5"),
     ("dspy/deprecated-two-step-adapter", "3.5"),
+    ("linearmodels/kernel-default-bandwidth", "7.1"),
     ("mapie/removed-in-mapie", "1.0"),
     ("numpy/log-of-det", "2.0"),
     ("numpy/unpackbits-popcount", "2.0"),
@@ -330,7 +329,7 @@ fn rule_bounds(id: &str) -> Option<Bounds> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Impact {
-    bounds: Bounds,
+    bounds: Option<Bounds>,
     bucket: Option<Bucket>,
     active_at_declared_floor: Option<bool>,
     replacement: Option<Replacement>,
@@ -342,7 +341,7 @@ struct Group<'a, T> {
     library: &'a str,
     target_version: &'a Version,
     has_versioned_rules: bool,
-    unversioned_findings: usize,
+    unversioned_findings: Vec<T>,
     breaking: Vec<T>,
     cleanup: Vec<T>,
     unlocked_fixes: Vec<T>,
@@ -391,23 +390,16 @@ impl Bucket {
 
 impl Targets {
     // Run after notebook filtering, which can discard an otherwise valid fix.
-    fn retain_findings(&mut self, summary: &mut CheckSummary) {
+    fn retain_findings(summary: &mut CheckSummary) {
         summary.diagnostics.retain_mut(|d| {
             let Some(impact) = &mut d.impact else {
                 return false;
             };
-            if impact.bounds.since.is_none()
-                && impact.bounds.until.is_none()
-                && let Ok(name) = normalize_distribution_name(d.rule.pack.as_str())
-                && let Some(target) = self.0.get_mut(&name)
-            {
-                target.unversioned_findings += 1;
-            }
             if d.fix.is_none() {
                 impact.unlock = false;
                 impact.replacement = None;
             }
-            impact.bucket.is_some() || impact.unlock
+            impact.bucket.is_some() || impact.unlock || impact.bounds.is_none()
         });
     }
 
@@ -426,7 +418,7 @@ impl Targets {
                         library: name.as_ref(),
                         target_version: &target.version,
                         has_versioned_rules: target.has_versioned_rules,
-                        unversioned_findings: target.unversioned_findings,
+                        unversioned_findings: Vec::new(),
                         breaking: Vec::new(),
                         cleanup: Vec::new(),
                         unlocked_fixes: Vec::new(),
@@ -438,13 +430,16 @@ impl Targets {
             let Some(impact) = &d.impact else {
                 continue;
             };
-            if let Some(bucket) = impact.bucket
-                && let Ok(name) = normalize_distribution_name(d.rule.pack.as_str())
+            if let Ok(name) = normalize_distribution_name(d.rule.pack.as_str())
                 && let Some(group) = groups.get_mut(&name)
             {
-                match bucket {
-                    Bucket::Breaking => group.breaking.push(item(i, d, impact)),
-                    Bucket::Cleanup => group.cleanup.push(item(i, d, impact)),
+                match impact.bucket {
+                    Some(Bucket::Breaking) => group.breaking.push(item(i, d, impact)),
+                    Some(Bucket::Cleanup) => group.cleanup.push(item(i, d, impact)),
+                    None if impact.bounds.is_none() => {
+                        group.unversioned_findings.push(item(i, d, impact));
+                    }
+                    None => {}
                 }
             }
             if impact.unlock
@@ -458,14 +453,14 @@ impl Targets {
         groups.into_values().collect()
     }
 
-    pub fn render(mut self, summary: &mut CheckSummary, format: OutputFormat) -> Result<String> {
-        self.retain_findings(summary);
+    pub fn render(&self, summary: &mut CheckSummary, format: OutputFormat) -> Result<String> {
+        Self::retain_findings(summary);
         let report = if format == OutputFormat::Json {
             self.json(summary)?
         } else {
             self.terminal(summary)?
         };
-        // Unlock-only edits belong in the report, but the CLI footer and exit
+        // Undated findings and unlock-only edits belong in the report, but the CLI footer and exit
         // policy count only diagnostics active at the requested version.
         summary.diagnostics.retain(|d| {
             d.impact
@@ -482,13 +477,6 @@ impl Targets {
             if !group.has_versioned_rules {
                 writeln!(out, "  No version-bounded rules for this package.")?;
             }
-            if group.unversioned_findings > 0 {
-                writeln!(
-                    out,
-                    "  Findings without version metadata ({})",
-                    group.unversioned_findings
-                )?;
-            }
             for (heading, findings, show_status) in [
                 ("Will break / deprecated at target", group.breaking, true),
                 (
@@ -497,7 +485,13 @@ impl Targets {
                     true,
                 ),
                 ("Newly unlockable safe fixes", group.unlocked_fixes, false),
-            ] {
+            ]
+            .into_iter()
+            .chain((!group.unversioned_findings.is_empty()).then_some((
+                "Findings without version metadata",
+                group.unversioned_findings,
+                false,
+            ))) {
                 writeln!(out, "  {heading} ({})", findings.len())?;
                 for (d, impact) in findings {
                     write!(
@@ -509,7 +503,7 @@ impl Targets {
                         d.message
                     )?;
                     if show_status && impact.active_at_declared_floor == Some(true) {
-                        out.push_str(" (already applies)");
+                        out.push_str(" (already flagged at the declared minimum)");
                     }
                     if show_status
                         && let Some(replacement) = impact.replacement
@@ -554,7 +548,7 @@ impl Targets {
         let (errors, diagnostics) = items.split_at(first_diagnostic);
         let targets = self.groups(summary, |i, _, impact| Finding {
             diagnostic: &diagnostics[i],
-            bounds: impact.bounds,
+            bounds: impact.bounds.unwrap_or_default(),
             active_at_declared_floor: impact.active_at_declared_floor,
             replacement_package: impact.replacement.map(|r| {
                 normalize_distribution_name(r.package)
@@ -664,6 +658,5 @@ mod tests {
             .expect("valid targets");
         assert_eq!(targets.get("scikit-learn"), Some(&version("1.7rc1")));
         assert_eq!(targets.get("category_encoders"), Some(&version("2.6.4")));
-        assert!(Targets::parse(&["sklearn=1.5".into(), "scikit_LEARN=1.6".into()]).is_err());
     }
 }

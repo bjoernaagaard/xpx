@@ -64,7 +64,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                     .is_some_and(|kw| plain_string(&kw.value, "wminkowski"))
             {
                 checker.report(
-                    &RULE,
+                    RULE.since("1.6"),
                     call.range(),
                     format!(
                         "{func} no longer knows the metric 'wminkowski' and raises ValueError. \
@@ -88,7 +88,7 @@ fn iterative_solver(checker: &mut Checker<'_>, call: &ExprCall, solver: &str) {
     let args = &call.arguments;
     if args.args.len() >= 4 && !args.args.iter().any(Expr::is_starred_expr) {
         checker.report(
-            &RULE,
+            RULE.since("1.12"),
             call.range(),
             format!(
                 "{solver} takes only A, b and x0 by position, and a fourth positional \
@@ -103,7 +103,7 @@ fn iterative_solver(checker: &mut Checker<'_>, call: &ExprCall, solver: &str) {
             None
         };
         checker.report_full(
-            &RULE,
+            RULE.since("1.12"),
             RULE.severity,
             kw.range(),
             format!(
@@ -118,7 +118,7 @@ fn iterative_solver(checker: &mut Checker<'_>, call: &ExprCall, solver: &str) {
         && plain_string(&kw.value, "legacy")
     {
         checker.report(
-            &RULE,
+            RULE.since("1.12"),
             kw.range(),
             format!(
                 "{solver} rejects atol='legacy' and raises ValueError. Write a number for \
@@ -131,7 +131,7 @@ fn iterative_solver(checker: &mut Checker<'_>, call: &ExprCall, solver: &str) {
     {
         let fix = rename_or_drop(checker, args, kw, "restart");
         checker.report_full(
-            &RULE,
+            RULE.since("0.11"),
             RULE.severity,
             kw.range(),
             "gmres no longer takes restrt= and raises TypeError. Write restart=.",
@@ -148,10 +148,13 @@ fn check_keyword(
     kw: &Keyword,
 ) {
     let Some(key) = kw.arg.as_deref() else { return };
-    let (message, fix) = match (module, func, key) {
+    // Use the first documented deprecation, even when removal came later.
+    let (since, message, fix) = match (module, func, key) {
         ("linalg", "solve", "sym_pos") if matches!(&kw.value, Expr::BooleanLiteral(b) if b.value) =>
         {
-            let fix = if positional_slot_free(args, "assume_a", 7) {
+            let fix = if checker.can_insert_quoted_string()
+                && positional_slot_free(args, "assume_a", 7)
+            {
                 rename(kw, "assume_a").map(|edit| {
                     let value = Edit::range_replacement("'pos'".into(), kw.value.range());
                     Fix::safe_edits(edit, [value])
@@ -160,6 +163,7 @@ fn check_keyword(
                 None
             };
             (
+                "0.19",
                 "solve no longer takes sym_pos= and raises TypeError. Write assume_a='pos' \
                  for a symmetric positive definite matrix."
                     .to_owned(),
@@ -167,6 +171,7 @@ fn check_keyword(
             )
         }
         ("linalg", "solve", "sym_pos") => (
+            "0.19",
             "solve no longer takes sym_pos= and raises TypeError. Delete it, or write \
              assume_a='pos' where the matrix is positive definite."
                 .to_owned(),
@@ -175,6 +180,7 @@ fn check_keyword(
         ("linalg", "eigh" | "eigvalsh", "eigvals") => {
             let fix = rename_or_drop(checker, args, kw, "subset_by_index");
             (
+                "1.5",
                 format!(
                     "{func} no longer takes eigvals= and raises TypeError. Write \
                      subset_by_index= with the same pair of indices."
@@ -183,6 +189,7 @@ fn check_keyword(
             )
         }
         ("linalg", "eigh" | "eigvalsh", "turbo") => (
+            "1.5",
             format!(
                 "{func} no longer takes turbo= and raises TypeError. Delete it, or choose a \
                  LAPACK routine with driver=, such as driver='gvd' for a generalized \
@@ -191,6 +198,7 @@ fn check_keyword(
             None,
         ),
         ("linalg", "pinv" | "pinvh", "cond" | "rcond") => (
+            "1.7",
             format!(
                 "{func} no longer takes cond= or rcond= and raises TypeError. Write atol= \
                  for an absolute cutoff or rtol= for one relative to the largest singular \
@@ -201,12 +209,14 @@ fn check_keyword(
         ("integrate", "simpson", "even") => {
             let fix = remove(checker, args, kw).map(Fix::unsafe_edit);
             (
+                "1.11",
                 "simpson no longer takes even= and raises TypeError. Delete it.".to_owned(),
                 fix,
             )
         }
         ("integrate", "cumulative_trapezoid", "initial") if removed_initial(checker, &kw.value) => {
             (
+                "1.12",
                 "cumulative_trapezoid raises ValueError for an initial other than 0 or \
              None. Write initial=0, and add the start value to the result if it is an \
              offset."
@@ -217,6 +227,7 @@ fn check_keyword(
         ("stats", "kendalltau", "initial_lexsort") => {
             let fix = drop_unused(checker, args, kw);
             (
+                "1.10",
                 "kendalltau no longer takes initial_lexsort= and raises TypeError. Delete it."
                     .to_owned(),
                 fix,
@@ -230,6 +241,7 @@ fn check_keyword(
                 Fix::unsafe_edit(edit)
             };
             (
+                "1.5",
                 format!(
                     "{func} rejects scale='raw' and raises ValueError. Write scale=1.0, the \
                      default, which leaves the result unscaled."
@@ -240,6 +252,7 @@ fn check_keyword(
         ("optimize", "fmin_l_bfgs_b", "iprint" | "disp") => {
             let fix = drop_unused(checker, args, kw);
             (
+                "1.15",
                 "fmin_l_bfgs_b no longer takes iprint= or disp= and raises TypeError. \
                  Delete it, and read the result's message instead of printed output."
                     .to_owned(),
@@ -248,7 +261,7 @@ fn check_keyword(
         }
         _ => return,
     };
-    checker.report_full(&RULE, RULE.severity, kw.range(), message, fix);
+    checker.report_full(RULE.since(since), RULE.severity, kw.range(), message, fix);
 }
 
 fn tree_query<'a>(
@@ -272,7 +285,10 @@ fn tree_query<'a>(
     if !is_ckdtree && !from_tree("KDTree") {
         return;
     }
-    if matches!(method, "query" | "query_ball_point")
+    let supports_workers = matches!(method, "query" | "query_ball_point");
+    // Only these two cKDTree methods used to support n_jobs.
+    let variant = RULE.bounded((is_ckdtree && supports_workers).then_some("1.6"), None);
+    if supports_workers
         && positional_slot_free(args, "workers", 5)
         && let Some(edit) = rename(kw, "workers")
     {
@@ -282,7 +298,7 @@ fn tree_query<'a>(
             Fix::unsafe_edit(edit)
         };
         checker.report_with_fix(
-            &RULE,
+            variant,
             kw.range(),
             format!(
                 "{method} no longer takes n_jobs= and raises TypeError. SciPy renamed it \
@@ -292,7 +308,7 @@ fn tree_query<'a>(
         );
     } else {
         checker.report(
-            &RULE,
+            variant,
             kw.range(),
             format!(
                 "{method} no longer takes n_jobs= and raises TypeError. Delete it, or pass \

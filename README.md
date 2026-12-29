@@ -310,7 +310,7 @@ numpy = ">=2.0"
 
 ### Library upgrade reports
 
-Use `--target` once per library distribution to preview a new minimum version. Each target takes a single PEP 440 version. Unknown packages, non-library packs, and duplicate targets, including aliases for the same package, exit with code 2. Use `--python-version` for Python itself. The report uses the declared minimum for each file as its starting point and leaves files and dependencies untouched.
+Use `--target` once per library distribution to preview a new minimum version. Each target takes a single PEP 440 version. Pre-releases sort before the final release, so `3.0rc1` falls below a `3.0` minimum. Unknown packages, non-library packs, and duplicate targets, including aliases for the same package, exit with code 2. Use `--python-version` for Python itself. The report uses the declared minimum for each file as its starting point and leaves files and dependencies untouched.
 
 ```bash
 xpx check --target pandas=3.0 --target numpy=2.0 src/
@@ -323,7 +323,9 @@ The report groups findings by canonical distribution name and target version. It
 - **Newly redundant / cleanup opportunities** includes active hints, informational findings, modernization suggestions, and redundant defaults such as `forecast(reindex=False)` in arch 6.2.
 - **Newly unlockable safe fixes** lists edits that pass all other safety checks and whose replacement requires a higher minimum than the project declares, or has no declared minimum. A fix can appear here alongside its diagnostic. For example, PyMC 6.0 deprecates `nuts_sampler_kwargs=`, but the safe rewrite requires 6.4.
 
-The first two groups include findings that already apply at the declared floor. The terminal marks these with `already applies` and shows any unmet replacement requirement. It also reports how many findings lack version metadata and flags packages with no version-bounded rules. An empty group for such a package gives no assurance of compatibility.
+The terminal marks a finding `already flagged at the declared minimum` when the rule also applies at the project's current minimum. A deprecated API can still stop working at the target. For example, scikit-learn deprecated `OneHotEncoder(sparse=False)` in 1.2 and removed `sparse` in 1.4. The terminal also shows any unmet replacement requirement.
+
+Both formats list findings without version metadata separately, with the rule ID and source location. The JSON report puts them in the `unversioned_findings` array. They do not count toward the exit status. The report flags packages with no version-bounded rules. An empty report for such a package gives no assurance of compatibility.
 
 JSON returns a `targets` array with `library`, `target_version`, `has_versioned_rules`, `unversioned_findings`, `breaking`, `cleanup`, and `unlocked_fixes` per group, plus a separate `errors` array. Findings include `active_at_declared_floor` (`null` when unknown), the interval, and, when applicable, `replacement_package` and `replacement_minimum`. The replacement can come from another distribution. For example, migrating a MAPIE import to `numpy.typing.NDArray` requires NumPy 1.21.
 
