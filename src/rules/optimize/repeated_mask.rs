@@ -43,6 +43,7 @@ struct TrackedMask<'a> {
     first_stmt: &'a Stmt,
     roots: FxHashSet<&'a str>,
     subscript_roots: Vec<&'a str>,
+    attr_containers: Vec<ComparableExpr<'a>>,
     occurrences: Vec<TextRange>,
     can_hoist: bool,
 }
@@ -468,6 +469,7 @@ struct BlockState<'a> {
     by_root: FxHashMap<&'a str, FxHashSet<usize>>,
     by_component: FxHashMap<usize, FxHashSet<usize>>,
     by_multi_comp: FxHashMap<usize, FxHashSet<usize>>,
+    by_attr_container: FxHashMap<ComparableExpr<'a>, FxHashSet<usize>>,
     fresh_containers: FxHashSet<&'a str>,
     fresh_scalars: FxHashSet<&'a str>,
     mask_indexed_frames: FxHashSet<&'a str>,
@@ -478,6 +480,7 @@ impl<'a> BlockState<'a> {
         &mut self,
         idx: usize,
         roots: &FxHashSet<&'a str>,
+        attr_containers: &[ComparableExpr<'a>],
         aliases: &AliasGraph<'a>,
     ) {
         let mut seen_comp: FxHashSet<usize> = FxHashSet::default();
@@ -490,6 +493,12 @@ impl<'a> BlockState<'a> {
                 }
             }
         }
+        for &container in attr_containers {
+            self.by_attr_container
+                .entry(container)
+                .or_default()
+                .insert(idx);
+        }
     }
 
     fn flush_active(&mut self, findings: &mut Vec<RepeatedMaskFinding<'a>>) {
@@ -500,6 +509,7 @@ impl<'a> BlockState<'a> {
         self.by_root.clear();
         self.by_component.clear();
         self.by_multi_comp.clear();
+        self.by_attr_container.clear();
     }
 
     fn reset_all(&mut self, findings: &mut Vec<RepeatedMaskFinding<'a>>) {
@@ -663,6 +673,14 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                         }
                     }
                 }
+                for container in &entry.attr_containers {
+                    if let Some(set) = self.state.by_attr_container.get_mut(container) {
+                        set.remove(&idx);
+                        if set.is_empty() {
+                            self.state.by_attr_container.remove(container);
+                        }
+                    }
+                }
                 push_if_repeated(entry, self.findings);
             }
         }
@@ -681,10 +699,12 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         self.state.by_root.clear();
         self.state.by_component.clear();
         self.state.by_multi_comp.clear();
+        self.state.by_attr_container.clear();
         self.state.fresh_containers.clear();
         self.state.fresh_scalars.clear();
         if let Some(entry) = kept {
-            self.state.index_mask_roots(0, &entry.roots, self.aliases);
+            self.state
+                .index_mask_roots(0, &entry.roots, &entry.attr_containers, self.aliases);
             self.state.by_expr.insert(entry.comparable, 0);
             self.state.active.push(Some(entry));
         }
@@ -725,7 +745,9 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             }
         } else {
             let idx = self.state.active.len();
-            self.state.index_mask_roots(idx, &roots, self.aliases);
+            let attr_containers = collect_mask_attr_containers(expr);
+            self.state
+                .index_mask_roots(idx, &roots, &attr_containers, self.aliases);
             let subscript_roots = collect_string_subscript_roots(expr);
             self.state.active.push(Some(TrackedMask {
                 comparable,
@@ -733,6 +755,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                 first_stmt: self.current_stmt,
                 roots,
                 subscript_roots,
+                attr_containers,
                 occurrences: vec![expr.range()],
                 can_hoist: !self.stmt_had_effect && hoistable_use,
             }));
@@ -2007,16 +2030,49 @@ fn call_takes_active_root(
     {
         return false;
     }
+    // Calling any method on an attribute-container object whose field appears in a live mask
+    // (e.g. `buf.shift(1)` or `self.buf.round()` with mask `buf.data > 1`) can mutate that field
+    // even when the method shares a read-only pandas/NumPy name.
+    if !state.by_attr_container.is_empty()
+        && !target_root_name(&attr.value).is_some_and(|r| state.mask_indexed_frames.contains(r))
+        && let Some(masks) = state
+            .by_attr_container
+            .get(&ComparableExpr::from(attr.value.as_ref()))
+        && masks.len() > usize::from(exclude.is_some_and(|i| masks.contains(&i)))
+    {
+        return true;
+    }
     // Wrapper objects returned by unknown calls (e.g. `box = Box(x); b = box; b.copy()`) may
     // mutate an aliased mask operand through any method, even with empty or literal arguments.
     // Exempt the mask's own operand so `df = pd.read_csv(path); df[df["a"] > 1].sum()` still fires.
-    if !aliases.unknown_call_components.is_empty()
-        && let Some(recv_name) = target_root_name(&attr.value)
-        && let Some(comp) = aliases.component(recv_name)
-        && aliases.unknown_call_components.contains(&comp)
-        && has_live_distinct_alias(state, aliases, comp, recv_name, exclude)
-    {
-        return true;
+    if !aliases.unknown_call_components.is_empty() {
+        let hits_wrapper = if let Some(recv_name) = target_root_name(&attr.value) {
+            aliases.component(recv_name).is_some_and(|comp| {
+                aliases.unknown_call_components.contains(&comp)
+                    && has_live_distinct_alias(state, aliases, comp, recv_name, exclude)
+            })
+        } else {
+            any_over_expr(&attr.value, |e| {
+                matches!(
+                    e,
+                    Expr::Name(n)
+                        if aliases.unknown_call_names.contains(n.id.as_str())
+                            && aliases.component(n.id.as_str()).is_some_and(|comp| {
+                                aliases.unknown_call_components.contains(&comp)
+                                    && has_live_distinct_alias(
+                                        state,
+                                        aliases,
+                                        comp,
+                                        n.id.as_str(),
+                                        exclude,
+                                    )
+                            })
+                )
+            })
+        };
+        if hits_wrapper {
+            return true;
+        }
     }
     if call.arguments.is_empty() {
         return false;
@@ -2363,7 +2419,16 @@ fn collect_call_alias_sources<'a>(
         return;
     }
     match c.func.as_ref() {
-        Expr::Attribute(a) if is_consuming_mask_reduction(a.attr.as_str()) => return,
+        Expr::Attribute(a)
+            if is_consuming_mask_reduction(a.attr.as_str())
+                && (!matches!(
+                    a.attr.as_str(),
+                    "item" | "min" | "max" | "tolist" | "to_list"
+                ) || string_subscript_frame_root(&a.value).is_some()
+                    || is_boolean_mask_expr(checker, &a.value)) =>
+        {
+            return;
+        }
         Expr::Name(n)
             if matches!(
                 n.id.as_str(),
@@ -2447,6 +2512,9 @@ fn collect_alias_source_names<'a>(
             );
         }
         Expr::DictComp(c) => {
+            if let Some(key) = c.key.as_deref() {
+                collect_alias_source_names(checker, func_scope, key, literal_tables, out);
+            }
             collect_comp_alias_sources(
                 checker,
                 func_scope,
@@ -2495,6 +2563,9 @@ fn collect_alias_source_names<'a>(
         }
         Expr::Dict(d) => {
             for item in &d.items {
+                if let Some(key) = item.key.as_ref() {
+                    collect_alias_source_names(checker, func_scope, key, literal_tables, out);
+                }
                 collect_alias_source_names(checker, func_scope, &item.value, literal_tables, out);
             }
         }
@@ -2515,6 +2586,62 @@ fn collect_alias_source_names<'a>(
         }
         _ => {}
     }
+}
+
+fn collect_mask_attr_containers(expr: &Expr) -> Vec<ComparableExpr<'_>> {
+    struct AttrContainerCollector<'a> {
+        containers: Vec<ComparableExpr<'a>>,
+    }
+    impl<'a> Visitor<'a> for AttrContainerCollector<'a> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Call(call) => {
+                    if let Expr::Attribute(attr) = call.func.as_ref() {
+                        self.visit_expr(&attr.value);
+                    } else {
+                        self.visit_expr(&call.func);
+                    }
+                    for arg in &call.arguments.args {
+                        self.visit_expr(arg);
+                    }
+                    for kw in &call.arguments.keywords {
+                        self.visit_expr(&kw.value);
+                    }
+                }
+                Expr::Attribute(attr) => {
+                    if !matches!(
+                        attr.attr.as_str(),
+                        "index"
+                            | "columns"
+                            | "values"
+                            | "array"
+                            | "loc"
+                            | "iloc"
+                            | "str"
+                            | "dt"
+                            | "cat"
+                            | "T"
+                            | "shape"
+                            | "size"
+                            | "dtype"
+                            | "dtypes"
+                            | "empty"
+                            | "ndim"
+                    ) {
+                        self.containers
+                            .push(ComparableExpr::from(attr.value.as_ref()));
+                    }
+                    self.visit_expr(&attr.value);
+                }
+                _ => visitor::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut collector = AttrContainerCollector {
+        containers: Vec::new(),
+    };
+    collector.visit_expr(expr);
+    collector.containers
 }
 
 fn collect_expr_names(expr: &Expr) -> FxHashSet<&str> {

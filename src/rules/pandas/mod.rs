@@ -2914,7 +2914,7 @@ fn is_vector_operand_expr(
             is_vector_operand_expr(checker, &b.left, frame_root, known_frames, ctx)
                 || is_vector_operand_expr(checker, &b.right, frame_root, known_frames, ctx)
         }
-        Expr::UnaryOp(u) => {
+        Expr::UnaryOp(u) if u.op != UnaryOp::Not => {
             is_vector_operand_expr(checker, &u.operand, frame_root, known_frames, ctx)
         }
         Expr::Call(call) => {
@@ -4035,12 +4035,13 @@ impl<'a> PipelineState<'a> {
             cur = node.parent.as_deref();
         }
         let mut flat = Self::default();
+        let mut seen: FxHashSet<(&'a str, TextRange)> = FxHashSet::default();
         for node in chain.into_iter().rev() {
             for (&col, readers) in &node.pending_reads {
                 if !flat.known_added.contains(col) {
                     let entry = flat.pending_reads.entry(col).or_default();
                     for &r in readers {
-                        if !entry.iter().any(|f| f.range() == r.range()) {
+                        if seen.insert((col, r.range())) {
                             entry.push(r);
                         }
                     }
@@ -5630,7 +5631,31 @@ fn chain_root_name(expr: &Expr) -> Option<&str> {
                 let Expr::Attribute(a) = c.func.as_ref() else {
                     return None;
                 };
-                if matches!(a.attr.as_str(), "attrs" | "at" | "iat" | "style" | "plot") {
+                let attr = a.attr.as_str();
+                if matches!(
+                    attr,
+                    "attrs"
+                        | "at"
+                        | "iat"
+                        | "style"
+                        | "plot"
+                        | "item"
+                        | "to_numpy"
+                        | "to_dict"
+                        | "to_list"
+                        | "tolist"
+                        | "to_records"
+                ) {
+                    return None;
+                }
+                if matches!(
+                    attr,
+                    "sum" | "mean" | "std" | "var" | "min" | "max" | "median"
+                ) && !matches!(
+                    a.value.as_ref(),
+                    Expr::Call(inner)
+                        if matches!(inner.func.as_ref(), Expr::Attribute(gb) if gb.attr.as_str() == "groupby")
+                ) {
                     return None;
                 }
                 cursor = &a.value;
@@ -5857,24 +5882,23 @@ impl<'a> ChainBaseInfo<'a> {
         if self.kind == ChainBaseKind::StringLiteral
             || matches!(
                 method,
-                "to_numpy" | "to_dict" | "to_list" | "tolist" | "to_records"
-            )
-        {
-            self.kind = ChainBaseKind::Unsafe;
-        } else if self.kind == ChainBaseKind::ProvablyDf
-            && matches!(
-                method,
-                "sum"
+                "to_numpy"
+                    | "to_dict"
+                    | "to_list"
+                    | "tolist"
+                    | "to_records"
+                    | "sum"
                     | "mean"
                     | "std"
                     | "var"
                     | "min"
                     | "max"
                     | "median"
-                    | "isna"
-                    | "notna"
-                    | "isin"
             )
+        {
+            self.kind = ChainBaseKind::Unsafe;
+        } else if self.kind == ChainBaseKind::ProvablyDf
+            && matches!(method, "isna" | "notna" | "isin")
         {
             self.kind = ChainBaseKind::SafeExpr;
         }
@@ -6649,13 +6673,13 @@ impl<'a> FrameCols<'a> {
     }
 
     fn add_assign_col(rc: &mut Rc<Self>, col: &'a str) {
-        if !rc.has_assign_col(col) || !rc.has_local_added(col) {
+        if !rc.has_assign_col(col) {
             Self::fork_for_mutation(rc).record_assign_col(col);
         }
     }
 
     fn add_join_col(rc: &mut Rc<Self>, col: &'a str, site: TextRange) {
-        if !rc.has_join_col(col) || !rc.has_local_added(col) {
+        if !rc.has_join_col(col) {
             Self::fork_for_mutation(rc).record_join_col(col, site);
         }
     }
@@ -7659,9 +7683,36 @@ impl<'a> StepSummaryBuilder<'a> {
     }
 }
 
-fn is_local_only_inplace_call(call: &ExprCall, attr: &ruff_python_ast::ExprAttribute) -> bool {
+fn is_safe_local_inplace_arg<'a>(
+    checker: &Checker<'a>,
+    scope: Option<ScopeId>,
+    known: KnownFrames<'_, '_>,
+    expr: &'a Expr,
+) -> bool {
+    is_scalar_literal_expr(expr)
+        || is_inline_flat_non_dict_iterable(checker, scope, expr)
+        || is_non_generator_data_arg(checker, scope, expr, known)
+        || matches!(
+            expr,
+            Expr::Dict(d)
+                if d.items.iter().all(|it| {
+                    it.key.is_some()
+                        && (is_scalar_literal_expr(&it.value)
+                            || is_non_generator_data_arg(checker, scope, &it.value, known))
+                })
+        )
+}
+
+fn is_local_only_inplace_call<'a>(
+    checker: &Checker<'a>,
+    scope: Option<ScopeId>,
+    known: KnownFrames<'_, '_>,
+    call: &'a ExprCall,
+    attr: &'a ruff_python_ast::ExprAttribute,
+) -> bool {
     let method = attr.attr.as_str();
     lists_every_argument(&call.arguments)
+        && !helper_object_call_suspicious(checker, attr, &call.arguments)
         && call
             .arguments
             .find_keyword("inplace")
@@ -7683,6 +7734,15 @@ fn is_local_only_inplace_call(call: &ExprCall, attr: &ruff_python_ast::ExprAttri
                 | "interpolate"
                 | "astype"
         )
+        && call
+            .arguments
+            .args
+            .iter()
+            .all(|arg| is_safe_local_inplace_arg(checker, scope, known, arg))
+        && call.arguments.keywords.iter().all(|kw| {
+            kw.arg.as_deref() == Some("inplace")
+                || is_safe_local_inplace_arg(checker, scope, known, &kw.value)
+        })
         && match method {
             "sort_values" | "sort_index" => call
                 .arguments
@@ -7738,7 +7798,13 @@ impl<'a> StepMutationScan<'a, '_> {
                     && base_info.root.is_some_and(|r| {
                         r != self.builder.frame_name && self.builder.local_frames.contains_key(r)
                     })
-                    && is_local_only_inplace_call(link_call, link_attr);
+                    && is_local_only_inplace_call(
+                        self.checker,
+                        self.builder.step_scope,
+                        self.builder.known_frames(None),
+                        link_call,
+                        link_attr,
+                    );
                 if !local_only {
                     self.builder.invalidate_all();
                     return;
@@ -7830,7 +7896,13 @@ impl<'a> Visitor<'a> for StepMutationScan<'a, '_> {
                         c.func.as_ref(),
                         Expr::Attribute(a)
                             if matches!(a.value.as_ref(), Expr::Name(n) if self.builder.local_frames.contains_key(n.id.as_str()))
-                                && is_local_only_inplace_call(c, a)
+                                && is_local_only_inplace_call(
+                                    self.checker,
+                                    self.builder.step_scope,
+                                    self.builder.known_frames(None),
+                                    c,
+                                    a,
+                                )
                     )
             );
             if mutated == self.builder.frame_name || !local_only {

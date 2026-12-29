@@ -8393,16 +8393,26 @@ def sneaks_subobj_col(frame: pd.DataFrame) -> pd.DataFrame:
     return frame
 
 def sneaks_at(frame: pd.DataFrame) -> pd.DataFrame:
-    frame.at[0, \"cleaner\"].drop(\"cost\")
+    frame.at[0, \"cleaner\"].join(frame)
     return frame
 
 def sneaks_iat(frame: pd.DataFrame) -> pd.DataFrame:
-    frame.iat[0, 0].drop(\"cost\")
+    frame.iat[0, 0].copy()
     return frame
 
 def sneaks_max_update(frame: pd.DataFrame, cleaner) -> pd.DataFrame:
     part = pd.Series([cleaner], name=\"a\")
     part.max().update(frame)
+    return frame
+
+def sneaks_max_join(frame: pd.DataFrame, cleaner) -> pd.DataFrame:
+    part = pd.Series([cleaner], name=\"a\")
+    part.max().join(frame)
+    return frame
+
+def sneaks_drop_gen(frame: pd.DataFrame, cols) -> pd.DataFrame:
+    part = pd.DataFrame({\"x\": [1]}, index=frame.index)
+    part.drop(columns=cols, inplace=True)
     return frame
 
 def sneaks_update_cb(frame: pd.DataFrame) -> pd.DataFrame:
@@ -8440,6 +8450,17 @@ def p_iat(df: pd.DataFrame) -> pd.DataFrame:
 
 def p_max_update(df: pd.DataFrame, cleaner) -> pd.DataFrame:
     return df.pipe(add_cost).pipe(sneaks_max_update, cleaner).pipe(join_cost)
+
+def p_max_join(df: pd.DataFrame, cleaner) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(sneaks_max_join, cleaner).pipe(join_cost)
+
+def p_drop_gen(df: pd.DataFrame, cols) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(sneaks_drop_gen, cols).pipe(join_cost)
+
+def p_pipe_max_join(df: pd.DataFrame) -> pd.DataFrame:
+    df = add_cost(df)
+    df[\"cleaner\"].max().join(df)
+    return join_cost(df)
 
 def p_update_cb(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(add_cost).pipe(sneaks_update_cb).pipe(join_cost)
