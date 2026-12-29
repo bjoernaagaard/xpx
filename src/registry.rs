@@ -66,6 +66,7 @@ impl Serialize for Pack {
 #[derive(Debug, Clone, Copy)]
 pub struct PackMeta {
     pub name: &'static str,
+    pub opt_in: bool,
     pub every_file: bool,
     pub import_roots: &'static [&'static str],
 }
@@ -73,231 +74,284 @@ pub struct PackMeta {
 const PACK_META: [PackMeta; 46] = [
     PackMeta {
         name: "arch",
+        opt_in: false,
         every_file: false,
         import_roots: &["arch"],
     },
     PackMeta {
         name: "category_encoders",
+        opt_in: false,
         every_file: false,
         import_roots: &["category_encoders"],
     },
     PackMeta {
         name: "cvxpy",
+        opt_in: false,
         every_file: false,
         import_roots: &["cvxpy"],
     },
     PackMeta {
         name: "dspy",
+        opt_in: false,
         every_file: false,
         import_roots: &["dspy"],
     },
     PackMeta {
         name: "effector",
+        opt_in: false,
         every_file: false,
         import_roots: &["effector"],
     },
     PackMeta {
         name: "feature-engineering",
-        every_file: false,
+        opt_in: true,
+        every_file: true,
         import_roots: &[],
     },
     PackMeta {
         name: "feature_engine",
+        opt_in: false,
         every_file: false,
         import_roots: &["feature_engine"],
     },
     PackMeta {
         name: "fippy",
+        opt_in: false,
         every_file: false,
         import_roots: &["fippy"],
     },
     PackMeta {
         name: "glum",
+        opt_in: false,
         every_file: false,
         import_roots: &["glum"],
     },
     PackMeta {
         name: "hamilton",
+        opt_in: false,
         every_file: false,
         import_roots: &["hamilton"],
     },
     PackMeta {
         name: "interpret",
+        opt_in: false,
         every_file: false,
         import_roots: &["interpret"],
     },
     PackMeta {
         name: "lightgbm",
+        opt_in: false,
         every_file: false,
         import_roots: &["lightgbm"],
     },
     PackMeta {
         name: "linearmodels",
+        opt_in: false,
         every_file: false,
         import_roots: &["linearmodels"],
     },
     PackMeta {
         name: "mapie",
+        opt_in: false,
         every_file: false,
         import_roots: &["mapie"],
     },
     PackMeta {
         name: "model_diagnostics",
+        opt_in: false,
         every_file: false,
         import_roots: &["model_diagnostics"],
     },
     PackMeta {
         name: "numpy",
+        opt_in: false,
         every_file: false,
         import_roots: &["numpy"],
     },
     PackMeta {
         name: "optbinning",
+        opt_in: false,
         every_file: false,
         import_roots: &["optbinning"],
     },
     PackMeta {
         name: "optuna",
+        opt_in: false,
         every_file: false,
         import_roots: &["optuna"],
     },
     PackMeta {
         name: "optuna_integration",
+        opt_in: false,
         every_file: false,
         import_roots: &["optuna_integration", "optuna"],
     },
     PackMeta {
         name: "pandas",
+        opt_in: false,
         every_file: false,
         import_roots: &["pandas"],
     },
     PackMeta {
         name: "plotly",
+        opt_in: false,
         every_file: false,
         import_roots: &["plotly", "pandas"],
     },
     PackMeta {
         name: "polars",
+        opt_in: false,
         every_file: false,
         import_roots: &["polars"],
     },
     PackMeta {
         name: "pymc",
+        opt_in: false,
         every_file: false,
         import_roots: &["pymc"],
     },
     PackMeta {
         name: "pymoo",
+        opt_in: false,
         every_file: false,
         import_roots: &["pymoo"],
     },
     PackMeta {
         name: "python",
+        opt_in: false,
         every_file: true,
         import_roots: &[],
     },
     PackMeta {
         name: "quantile_forest",
+        opt_in: false,
         every_file: false,
         import_roots: &["quantile_forest"],
     },
     PackMeta {
         name: "scipy",
+        opt_in: false,
         every_file: false,
         import_roots: &["scipy"],
     },
     PackMeta {
         name: "shap",
+        opt_in: false,
         every_file: false,
         import_roots: &["shap"],
     },
     PackMeta {
         name: "skfolio",
+        opt_in: false,
         every_file: false,
         import_roots: &["skfolio"],
     },
     PackMeta {
         name: "sklearn",
+        opt_in: false,
         every_file: false,
         import_roots: &["sklearn", "xgboost", "lightgbm", "catboost"],
     },
     PackMeta {
         name: "sklego",
+        opt_in: false,
         every_file: false,
         import_roots: &["sklego"],
     },
     PackMeta {
         name: "skore",
+        opt_in: false,
         every_file: false,
         import_roots: &["skore"],
     },
     PackMeta {
         name: "skrub",
+        opt_in: false,
         every_file: false,
         import_roots: &["skrub"],
     },
     PackMeta {
         name: "time-series",
+        opt_in: true,
         every_file: false,
-        import_roots: &[],
+        import_roots: &[
+            "pandas",
+            "polars",
+            "sklearn",
+            "mlforecast",
+            "statsforecast",
+            "utilsforecast",
+        ],
     },
     PackMeta {
         name: "tslearn",
+        opt_in: false,
         every_file: false,
         import_roots: &["tslearn"],
     },
     PackMeta {
         name: "venn_abers",
+        opt_in: false,
         every_file: false,
         import_roots: &["venn_abers"],
     },
     PackMeta {
         name: "xgboost",
+        opt_in: false,
         every_file: false,
         import_roots: &["xgboost"],
     },
     PackMeta {
         name: "xpx",
+        opt_in: false,
         every_file: true,
         import_roots: &[],
     },
     PackMeta {
         name: "coreforecast",
+        opt_in: false,
         every_file: false,
         import_roots: &["coreforecast"],
     },
     PackMeta {
         name: "hierarchicalforecast",
+        opt_in: false,
         every_file: false,
         import_roots: &["hierarchicalforecast"],
     },
     PackMeta {
         name: "mlforecast",
+        opt_in: false,
         every_file: false,
         import_roots: &["mlforecast"],
     },
     PackMeta {
         name: "statsforecast",
+        opt_in: false,
         every_file: false,
         import_roots: &["statsforecast"],
     },
     PackMeta {
         name: "statsmodels",
+        opt_in: false,
         every_file: false,
         import_roots: &["statsmodels"],
     },
     PackMeta {
         name: "utilsforecast",
+        opt_in: false,
         every_file: false,
         import_roots: &["utilsforecast"],
     },
     PackMeta {
         name: "optimize",
+        opt_in: false,
         every_file: true,
         import_roots: &[],
     },
     PackMeta {
         name: "policy",
+        opt_in: false,
         every_file: false,
         import_roots: &[],
     },
@@ -712,6 +766,7 @@ pub struct RuleSet {
     typed_enabled: bool,
     enabled_ids: FxHashSet<&'static str>,
     enabled_packs: PackSet,
+    workflow_candidates: PackSet,
     type_packs: PackSet,
     meta_enabled: bool,
     ignored_meta_ids: FxHashSet<&'static str>,
@@ -721,9 +776,12 @@ impl Default for RuleSet {
     fn default() -> Self {
         let typed_enabled = cfg!(feature = "typed");
         let mut enabled_packs = PackSet::default();
+        let mut workflow_candidates = PackSet::default();
         let mut type_packs = PackSet::default();
         for &(rule, tier) in ALL_CATALOG_ENTRIES.iter() {
-            if tier.requires_types() {
+            if rule.pack.meta().opt_in {
+                workflow_candidates.insert(rule.pack);
+            } else if tier.requires_types() {
                 if typed_enabled {
                     enabled_packs.insert(rule.pack);
                     type_packs.insert(rule.pack);
@@ -737,6 +795,7 @@ impl Default for RuleSet {
             typed_enabled,
             enabled_ids: FxHashSet::default(),
             enabled_packs,
+            workflow_candidates,
             type_packs,
             meta_enabled: true,
             ignored_meta_ids: FxHashSet::default(),
@@ -747,7 +806,7 @@ impl Default for RuleSet {
 impl RuleSet {
     /// Compile `--select` / `--ignore` selectors once, failing on any unknown selector.
     ///
-    /// An empty `select` slice means "all rules" (for CLI invocations where `--select` was omitted).
+    /// An empty `select` slice means "default rules" (for CLI invocations where `--select` was omitted).
     /// Use [`Self::from_optional_selectors`] when an explicit empty `select = []` must select zero rules.
     pub fn from_selectors(select: &[String], ignore: &[String]) -> Result<Self> {
         let select_opt = (!select.is_empty()).then_some(select);
@@ -756,7 +815,7 @@ impl RuleSet {
 
     /// Compile optional `select` and `ignore` selectors once, failing on any unknown selector.
     ///
-    /// `select = None` selects all rules; `select = Some(&[])` selects zero rules.
+    /// `select = None` selects default rules; `select = Some(&[])` selects zero rules.
     pub fn from_optional_selectors(select: Option<&[String]>, ignore: &[String]) -> Result<Self> {
         Self::from_optional_selectors_with_mode(select, ignore, TypeCheckMode::Auto)
     }
@@ -764,7 +823,7 @@ impl RuleSet {
     /// Compile optional `select` and `ignore` selectors with an explicit [`TypeCheckMode`].
     ///
     /// In pure builds (`#[cfg(not(feature = "typed"))]`), explicitly selecting a `requires_types`
-    /// rule fails loudly with an actionable error, while omitting `select` runs all pure rules cleanly.
+    /// rule fails loudly with an actionable error, while omitting `select` runs default pure rules.
     pub fn from_optional_selectors_with_mode(
         select: Option<&[String]>,
         ignore: &[String],
@@ -840,6 +899,7 @@ impl RuleSet {
                 typed_enabled,
                 enabled_ids: FxHashSet::default(),
                 enabled_packs: PackSet::default(),
+                workflow_candidates: PackSet::default(),
                 type_packs: PackSet::default(),
                 meta_enabled: false,
                 ignored_meta_ids: FxHashSet::default(),
@@ -848,6 +908,7 @@ impl RuleSet {
 
         let mut enabled_ids = FxHashSet::default();
         let mut enabled_packs = PackSet::default();
+        let mut workflow_candidates = PackSet::default();
         let mut type_packs = PackSet::default();
         let all_enabled = select.is_none() && ignore.is_empty();
 
@@ -861,6 +922,10 @@ impl RuleSet {
             if selected && !ignored {
                 if !all_enabled || rule.pack == Pack::Policy {
                     enabled_ids.insert(rule.id);
+                }
+                if select.is_none() && rule.pack.meta().opt_in {
+                    workflow_candidates.insert(rule.pack);
+                    continue;
                 }
                 enabled_packs.insert(rule.pack);
                 if tier.requires_types() {
@@ -891,10 +956,21 @@ impl RuleSet {
             typed_enabled,
             enabled_ids,
             enabled_packs,
+            workflow_candidates,
             type_packs,
             meta_enabled: true,
             ignored_meta_ids,
         })
+    }
+
+    pub(crate) fn with_workflow(&self, packs: PackSet) -> Option<Self> {
+        let activate = packs.intersection(self.workflow_candidates);
+        if activate.is_empty() {
+            return None;
+        }
+        let mut rules = self.clone();
+        rules.enabled_packs.0 |= activate.0;
+        Some(rules)
     }
 
     /// Return a copy of this [`RuleSet`] with additional already-validated selectors ignored.
@@ -946,6 +1022,7 @@ impl RuleSet {
         Self {
             all_enabled: false,
             typed_enabled: self.typed_enabled,
+            workflow_candidates: PackSet::default(),
             enabled_ids,
             enabled_packs,
             type_packs,
@@ -957,6 +1034,9 @@ impl RuleSet {
     #[inline]
     #[must_use]
     pub fn is_enabled(&self, rule: &RuleMeta) -> bool {
+        if rule.pack.meta().opt_in && !self.enabled_packs.contains(rule.pack) {
+            return false;
+        }
         if !self.all_enabled {
             return self.enabled_ids.contains(rule.id);
         }

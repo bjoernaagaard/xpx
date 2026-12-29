@@ -20,6 +20,15 @@ const RULES_WITHOUT_POSITIVE_MARKERS: &[&str] = &[
     "python/canonical-api",
     "python/mock-return-echo",
     "python/module-getattr-shim",
+    // Workflow fixtures have no markers. Their fixes are exercised explicitly below.
+    "feature-engineering/rolling-crosses-groups",
+    "feature-engineering/rolling-includes-current",
+    "feature-engineering/target-encoder-before-outer-cv",
+    "time-series/gap-unsafe-lag",
+    "time-series/mape-on-intermittent",
+    "time-series/missing-future-exog",
+    "time-series/random-time-split",
+    "time-series/ungrouped-lag",
 ];
 
 /// Packs exercised together in the shared `samples/nixtla/` fixture directory.
@@ -768,4 +777,62 @@ fn source_derived_name_stays_silent_when_unconfigured_on_golden_sample() {
         "source-derived-name must stay silent when no source words are configured, got: {:?}",
         unconfigured.diagnostics
     );
+}
+
+#[test]
+fn workflow_fixes_require_unsafe_and_clear_their_markerless_samples() {
+    let root = curated_rules_root().join("samples");
+    let config = Config::parse_xpx_toml(
+        r#"
+        [[workflow.features]]
+        node = "historical_price"
+        owner = "features.py"
+        rolling = { source = "price", prior_only = true, group_keys = ["zone"] }
+        "#,
+        &root.join("feature-engineering"),
+        None,
+    )
+    .expect("workflow metadata");
+    for (id, sample) in [
+        (
+            "feature-engineering/rolling-includes-current",
+            "features.py",
+        ),
+        (
+            "feature-engineering/target-encoder-before-outer-cv",
+            "train.py",
+        ),
+        ("time-series/random-time-split", "faults.py"),
+    ] {
+        let path = root
+            .join(id.split_once('/').expect("pack/rule").0)
+            .join(sample);
+        if !path.is_file() && std::env::var_os("XPX_REQUIRE_GOLDEN").is_none() {
+            continue;
+        }
+        let source = fs::read_to_string(&path).expect("workflow fixture");
+        let rules = RuleSet::from_selectors(&[id.to_owned()], &[]).expect("workflow rule");
+        let check = |text| xpx::check_source_with_config(text, &path, &rules, &config);
+        let before = check(&source);
+        assert_eq!(before.diagnostics.len(), 1, "{id}");
+        let diagnostic = &before.diagnostics[0];
+        assert_eq!(diagnostic.rule.id, id);
+        assert_eq!(diagnostic.rule.fix_safety, FixSafety::Unsafe);
+        assert_eq!(
+            diagnostic
+                .fix
+                .as_ref()
+                .expect("workflow fix")
+                .applicability(),
+            Applicability::Unsafe
+        );
+        assert_eq!(apply_fixes(&source, &before.diagnostics, false).1, 0);
+        let (fixed, count) = apply_fixes(&source, &before.diagnostics, true);
+        assert_eq!(count, 1, "{id}");
+        let after = check(&fixed);
+        assert!(
+            after.syntax_error.is_none() && after.diagnostics.is_empty(),
+            "{id} got {fixed}"
+        );
+    }
 }

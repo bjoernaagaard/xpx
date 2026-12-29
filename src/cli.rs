@@ -258,6 +258,7 @@ struct RuleInfo {
     severity: Severity,
     fix_safety: FixSafety,
     fixable: bool,
+    opt_in: bool,
     tier: RuleTier,
     requires_types: bool,
     summary: &'static str,
@@ -274,6 +275,7 @@ impl RuleInfo {
         Self {
             id: rule.id,
             pack: rule.pack,
+            opt_in: rule.pack.meta().opt_in,
             name: rule.name,
             severity: rule.severity,
             fix_safety: rule.fix_safety,
@@ -881,10 +883,15 @@ fn run_rules(args: &RulesArgs) -> Result<ExitCode> {
             for rule in filtered {
                 let _ = writeln!(
                     buf,
-                    "{:<40} {:<7} {:<6} {}",
+                    "{:<40} {:<7} {:<6} {}{}",
                     rule.id,
                     rule.severity.as_str(),
                     fix_safety_str(rule.fix_safety),
+                    if rule.pack.meta().opt_in {
+                        "[opt-in] "
+                    } else {
+                        ""
+                    },
                     rule.summary
                 );
             }

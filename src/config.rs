@@ -22,7 +22,7 @@ use crate::references::{
     CollectionMode, ReferenceExtractFlags, collect_references_with_sources,
     collect_references_with_sources_map, normalize_banned_word, reference_python_files_map,
 };
-use crate::registry::{RuleMeta, RuleSet, Severity, is_known_selector};
+use crate::registry::{Pack, PackSet, RuleMeta, RuleSet, Severity, is_known_selector};
 use crate::versions::{LibraryVersions, has_project_boundary};
 
 /// Default directory and artifact patterns excluded during directory traversal when `exclude` is
@@ -176,11 +176,92 @@ struct RawReferencesConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Workflow {
+    #[serde(alias = "feature-engineering")]
+    feature_engineering: Option<bool>,
+    #[serde(alias = "time-series")]
+    time_series: Option<bool>,
+    target: Option<String>,
+    #[serde(alias = "prediction-cutoff")]
+    prediction_cutoff: Option<String>,
+    features: Vec<Feature>,
+    source: Option<String>,
+    #[serde(alias = "group-keys")]
+    group_keys: Vec<String>,
+    #[serde(alias = "prior-only")]
+    prior_only: bool,
+    pub(crate) gaps: bool,
+    pub(crate) intermittent: bool,
+    #[serde(skip)]
+    root: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+struct Manifest {
+    target: String,
+    prediction_cutoff: String,
+    features: Vec<Feature>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Feature {
+    owner: PathBuf,
+    node: String,
+    rolling: Option<Rolling>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Rolling {
+    source: String,
+    #[serde(default, alias = "group-keys")]
+    group_keys: Vec<String>,
+    #[serde(default, alias = "prior-only")]
+    prior_only: bool,
+}
+
+impl Workflow {
+    fn packs(&self) -> PackSet {
+        let mut packs = PackSet::default();
+        if self.feature_engineering.unwrap_or(
+            !self.features.is_empty()
+                || self.source.is_some()
+                || self.target.is_some()
+                || !self.group_keys.is_empty()
+                || self.prior_only,
+        ) {
+            packs.insert(Pack::FeatureEngineering);
+        }
+        if self.time_series.unwrap_or(self.gaps || self.intermittent) {
+            packs.insert(Pack::TimeSeries);
+        }
+        packs
+    }
+
+    pub(crate) fn rolling(&self, path: &Path, node: &str, source: &str) -> Option<(bool, bool)> {
+        if self.features.is_empty() {
+            return (self.source.as_ref().or(self.target.as_ref())? == source)
+                .then_some((!self.group_keys.is_empty(), self.prior_only));
+        }
+        let owner = project_relative_path(&self.root, None, path)?;
+        let mut entries = self
+            .features
+            .iter()
+            .filter(|f| f.owner == owner && f.node == node);
+        let rolling = entries.next()?.rolling.as_ref()?;
+        (entries.next().is_none() && rolling.source == source)
+            .then_some((!rolling.group_keys.is_empty(), rolling.prior_only))
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 struct RawConfig {
     policy: Vec<RawPolicy>,
     #[serde(deserialize_with = "deserialize_table_only")]
     canonical_apis: BTreeMap<String, toml::Value>,
+    #[serde(deserialize_with = "deserialize_opt_table_only")]
+    workflow: Option<Workflow>,
     select: Option<Vec<String>>,
     ignore: Option<Vec<String>>,
     per_file_ignores: BTreeMap<String, Vec<String>>,
@@ -252,6 +333,7 @@ struct CompiledMatchers {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub(crate) policies: Option<Arc<Policies>>,
+    pub(crate) workflow: Option<Arc<Workflow>>,
     project_root: PathBuf,
     source_file: Option<PathBuf>,
     select: Option<Vec<String>>,
@@ -299,6 +381,7 @@ impl Config {
             project_root,
             source_file: None,
             policies: None,
+            workflow: None,
             select: None,
             ignore: None,
             per_file_ignores: BTreeMap::new(),
@@ -402,7 +485,14 @@ impl Config {
         let mut nearest_project: Option<(PathBuf, toml::Value)> = None;
         let mut boundary_dir: Option<PathBuf> = None;
 
+        let mut manifest = None;
         for dir in start_dir.ancestors() {
+            if manifest.is_none() {
+                let path = dir.join("feature-engineering.json");
+                if probe_config_file(&path)? {
+                    manifest = Some(path);
+                }
+            }
             let xpx_toml = dir.join("xpx.toml");
             if probe_config_file(&xpx_toml)? {
                 let mut config = Self::load_xpx_file(&xpx_toml, dir, boundary_dir.is_none())?;
@@ -413,7 +503,7 @@ impl Config {
                 } else if let Some(boundary) = &boundary_dir {
                     config.fallback_deps_dir = Some(boundary.clone());
                 }
-                return Ok(config);
+                return config.with_manifest(manifest.as_deref());
             }
 
             let pyproject = dir.join("pyproject.toml");
@@ -438,7 +528,7 @@ impl Config {
                             &config.library_version_overrides,
                         ));
                     }
-                    return Ok(config);
+                    return config.with_manifest(manifest.as_deref());
                 }
                 if boundary_dir.is_none() && has_project_boundary(&doc) {
                     nearest_project = Some((dir.to_path_buf(), doc));
@@ -466,7 +556,31 @@ impl Config {
             },
         };
         config.auto_discover_pyproject_deps = true;
-        Ok(config)
+        config.with_manifest(manifest.as_deref())
+    }
+
+    fn with_manifest(mut self, path: Option<&Path>) -> Result<Self> {
+        let Some(path) = path else { return Ok(self) };
+        let workflow = self.workflow.get_or_insert_with(Arc::default);
+        let workflow = Arc::get_mut(workflow).expect("configuration is private during discovery");
+        if workflow.feature_engineering != Some(false)
+            && workflow.features.is_empty()
+            && workflow.source.is_none()
+        {
+            let manifest: Manifest = serde_json::from_slice(
+                &fs::read(path).with_context(|| format!("failed to read {}", path.display()))?,
+            )
+            .with_context(|| format!("invalid workflow manifest {}", path.display()))?;
+            if manifest.target.trim().is_empty() || manifest.prediction_cutoff.trim().is_empty() {
+                bail!("empty target or prediction_cutoff in {}", path.display());
+            }
+            workflow.root = path.parent().unwrap_or(Path::new("")).to_path_buf();
+            workflow.target = Some(manifest.target);
+            workflow.prediction_cutoff = Some(manifest.prediction_cutoff);
+            workflow.features = manifest.features;
+            workflow.feature_engineering = Some(true);
+        }
+        Ok(self)
     }
 
     /// Load configuration explicitly from `path` (`xpx.toml` or `pyproject.toml`).
@@ -507,7 +621,8 @@ impl Config {
             Self::load_xpx_file(path, &project_root, true)?
         };
         config.auto_discover_pyproject_deps = true;
-        Ok(config)
+        let path = project_root.join("feature-engineering.json");
+        config.with_manifest(probe_config_file(&path)?.then_some(&path))
     }
 
     fn load_xpx_file(path: &Path, project_root: &Path, check_sibling: bool) -> Result<Self> {
@@ -639,6 +754,10 @@ impl Config {
             .with_context(|| format!("invalid {label}"))?;
 
         Ok(Self {
+            workflow: raw.workflow.map(|mut workflow| {
+                workflow.root.clone_from(&project_root);
+                Arc::new(workflow)
+            }),
             project_root,
             source_file,
             policies,
@@ -924,11 +1043,16 @@ impl Config {
     }
 
     /// Return the effective [`RuleSet`] for `path`, applying any matching `per-file-ignores`.
-    /// Borrows `base` without allocation when no `per-file-ignores` pattern matches `path`.
+    /// Borrows `base` when neither workflow settings nor per-file ignores change it.
     #[must_use]
     pub fn rule_set_for_path<'a>(&self, base: &'a RuleSet, path: &Path) -> Cow<'a, RuleSet> {
+        let base = self
+            .workflow
+            .as_ref()
+            .and_then(|w| base.with_workflow(w.packs()))
+            .map_or(Cow::Borrowed(base), Cow::Owned);
         if self.compiled.per_file_ignores.is_empty() {
-            return Cow::Borrowed(base);
+            return base;
         }
 
         let rel = self.relative_path(path);
@@ -953,7 +1077,7 @@ impl Config {
         }
 
         if ignored.is_empty() {
-            Cow::Borrowed(base)
+            base
         } else {
             Cow::Owned(base.without_selectors_and_policies(
                 &ignored,
