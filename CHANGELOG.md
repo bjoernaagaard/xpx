@@ -4,13 +4,15 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-29
+
 ### Added
 
-- Four behavioral rules from Phase 1 of the [roadmap](https://github.com/bjoernaagaard/xpx/blob/main/docs/behavioral-roadmap.md) bring the total to 608 analysis rules across 42 active packs (#13):
-  - `optimize/repeated-mask`, the first rule of the new `optimize` pack, reports a boolean mask that one straight-line block computes more than once. The unsafe fix binds the mask to a local variable.
-  - `pandas/step-reads-later-column` reports a pipeline step that reads a column before a later step joins it.
-  - `pandas/step-joins-existing-column` reports a pipeline step that joins a column that an earlier step added.
-  - `python/mock-return-echo` reports a test that only asserts the literal `return_value` of its own mock.
+- Add the four behavioral rules from Phase 1 of the [behavioral roadmap](https://github.com/bjoernaagaard/xpx/blob/v0.3.1/docs/behavioral-roadmap.md), bringing the catalog to 608 domain rules across 42 active packs (#13, #64):
+  - `optimize/repeated-mask` (first rule in the always-active `optimize` pack) flags identical boolean masks computed more than once in one straight-line block and offers an unsafe fix hoisting the mask to a local variable.
+  - `pandas/step-reads-later-column` flags a pipeline step reading a column before a later step joins it.
+  - `pandas/step-joins-existing-column` flags a pipeline step joining a column added by an earlier step.
+  - `python/mock-return-echo` flags undecorated, fixture-free tests that only assert a local mock's literal `return_value`.
 
 ## [0.3.0] - 2026-12-29
 
@@ -91,7 +93,8 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 - `feature-engineering` (3 rules) and `time-series` (5 rules) workflow packs remain empty stubs pending a decision on import gating.
 - `python/source-derived-name` requires project-level `[tool.xpd.references]` configuration and remains unregistered in `0.1.0`.
 
-[Unreleased]: https://github.com/bjoernaagaard/xpx/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/bjoernaagaard/xpx/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/bjoernaagaard/xpx/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/bjoernaagaard/xpx/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/bjoernaagaard/xpx/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/bjoernaagaard/xpx/compare/v0.1.0...v0.1.1
