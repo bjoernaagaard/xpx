@@ -5,6 +5,7 @@ from polars.dataframe.frame import DataFrame
 from polars.expr.expr import Expr
 from polars.lazyframe.frame import LazyFrame
 from polars.series.series import Series
+from polars import selectors as selectors
 
 __all__ = [
     "DataFrame",
@@ -24,6 +25,14 @@ __all__ = [
     "scan_ipc",
     "scan_ndjson",
     "scan_parquet",
+    "Array",
+    "Categorical",
+    "collect_all_async",
+    "corr",
+    "read_avro",
+    "read_ipc_stream",
+    "selectors",
+    "union",
 ]
 
 _PolarsT = TypeVar("_PolarsT", DataFrame, LazyFrame, Series, Expr)
@@ -41,3 +50,14 @@ def scan_csv(source: Any, *args: Any, **kwargs: Any) -> LazyFrame: ...
 def scan_ipc(source: Any, *args: Any, **kwargs: Any) -> LazyFrame: ...
 def scan_ndjson(source: Any, *args: Any, **kwargs: Any) -> LazyFrame: ...
 def scan_parquet(source: Any, *args: Any, **kwargs: Any) -> LazyFrame: ...
+def read_avro(source: Any, *args: Any, **kwargs: Any) -> DataFrame: ...
+def read_ipc_stream(source: Any, *args: Any, **kwargs: Any) -> DataFrame: ...
+def union(items: Iterable[_PolarsT], *args: Any, **kwargs: Any) -> _PolarsT: ...
+def collect_all_async(*args: Any, **kwargs: Any) -> Any: ...
+def corr(*args: Any, **kwargs: Any) -> Expr: ...
+
+class Categorical:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
+class Array:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
