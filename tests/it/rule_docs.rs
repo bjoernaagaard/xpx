@@ -5,7 +5,7 @@ use std::process::Command;
 use serde::Deserialize;
 use xpx::registry::{FixSafety, META_RULES, RuleSet, all_rules};
 
-const RAW_RULE_DOCS_JSON: &str = include_str!("../assets/rule-docs.json");
+const RAW_RULE_DOCS_JSON: &str = include_str!("../../assets/rule-docs.json");
 
 #[derive(Debug, Deserialize)]
 struct RuleExample {

@@ -42,7 +42,7 @@ Source specs and golden samples live in `/home/bsa/Code/curated-rules`.
    ```bash
    XPX_REQUIRE_GOLDEN=1 cargo fmt --check && cargo clippy --all-targets -- -D warnings && XPX_REQUIRE_GOLDEN=1 cargo test
    ```
-   `tests/golden.rs` validates every rule available in the current build against all `# xpd: <rule>` markers in its pack's golden sample files (zero false negatives, zero false positives, ≥1 positive hit per rule unless listed in `RULES_WITHOUT_POSITIVE_MARKERS`, `fix_safety` matches emitted `Fix::applicability()` — use `FixSafety::Mixed` for rules with both safe and unsafe variants, and `Checker::report_full` for per-variant severity overrides) and verifies both `Safe` and `Unsafe` autofixes parse cleanly (with `Safe` fixes clearing diagnostics).
+   `tests/it/golden.rs` validates every rule available in the current build against all `# xpd: <rule>` markers in its pack's golden sample files (zero false negatives, zero false positives, ≥1 positive hit per rule unless listed in `RULES_WITHOUT_POSITIVE_MARKERS`, `fix_safety` matches emitted `Fix::applicability()` — use `FixSafety::Mixed` for rules with both safe and unsafe variants, and `Checker::report_full` for per-variant severity overrides) and verifies both `Safe` and `Unsafe` autofixes parse cleanly (with `Safe` fixes clearing diagnostics).
 
 ## Porting a typed rule
 

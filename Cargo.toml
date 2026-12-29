@@ -84,6 +84,12 @@ name = "ty_phase0"
 harness = false
 required-features = ["typed"]
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
