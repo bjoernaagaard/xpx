@@ -15,7 +15,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::scope::{NodeWithScopeKind, NodeWithScopeRef};
 use ty_python_core::semantic_index;
-use ty_python_semantic::types::ide_support::{ResolvedDefinition, definitions_for_callable};
+use ty_python_semantic::types::ide_support::{
+    ResolvedDefinition, definitions_for_callable, static_member_type_for_attribute,
+};
 use ty_python_semantic::types::list_members::all_members;
 use ty_python_semantic::types::{Type, TypeDefinition};
 use ty_python_semantic::{HasType, SemanticModel};
@@ -55,7 +57,8 @@ impl JoinKeyEvidence {
 
 /// Checks the keys of a `left.merge(right, ...)`, `pd.merge(left, right, ...)` or Polars
 /// `left.join(right, ...)` call. Returns `None` when the call does not name its keys as string
-/// literals, or passes arguments that this proof does not understand, such as `**kwargs`.
+/// literals, passes unsupported arguments such as `**kwargs`, or may run on an exception
+/// path where the inferred bindings are unreliable.
 ///
 /// The proof takes pandas uniqueness checks at their word. An `object` key column that mixes
 /// `None`, `NaN` and `pd.NA` passes them although `merge` matches these values with each other.
@@ -130,12 +133,8 @@ impl JoinExits {
         // order. Removing each entry bounds the work even for recursive helpers.
         let mut callers = FxHashMap::<_, Vec<_>>::default();
         for (scope, at, invocation) in scan.calls {
-            for def in invocation.definitions(facts) {
-                if let ResolvedDefinition::Definition(def) = def
-                    && let Some(range) = local_function(facts, def)
-                {
-                    callers.entry(range).or_default().push((scope, at));
-                }
+            for range in invocation.local_functions(facts) {
+                callers.entry(range).or_default().push((scope, at));
             }
         }
         while let Some(callee) = pending.pop() {
@@ -163,40 +162,79 @@ fn local_function<'db>(facts: &FileFacts<'_, 'db, '_>, def: Definition<'db>) -> 
 
 enum Invocation<'ast> {
     Call(&'ast ast::ExprCall),
-    Decorator(&'ast ast::Expr),
+    Implicit(&'ast ast::Expr),
+    Property(&'ast ast::ExprAttribute),
 }
 
 impl Invocation<'_> {
-    fn definitions<'db>(&self, facts: &FileFacts<'_, 'db, '_>) -> Vec<ResolvedDefinition<'db>> {
+    fn local_functions<'db>(&self, facts: &FileFacts<'_, 'db, '_>) -> Vec<TextRange> {
         let provider = facts.provider();
         let db = provider.db();
-        let (expr, mut definitions) = match self {
-            Self::Call(call) => (
-                call.func.as_ref(),
-                definitions_for_callable(provider.model(), call),
-            ),
-            // A decorator is called implicitly with the newly defined object.
-            Self::Decorator(expr) => (*expr, Vec::new()),
+        let mut functions = Vec::new();
+        let ty = match self {
+            Self::Call(call) => {
+                for def in definitions_for_callable(provider.model(), call) {
+                    if let ResolvedDefinition::Definition(def) = def
+                        && let Some(range) = local_function(facts, def)
+                    {
+                        functions.push(range);
+                    }
+                }
+                provider.inferred_type(&call.func)
+            }
+            // Decorators and callbacks are invoked without an explicit call.
+            Self::Implicit(expr) => provider.inferred_type(expr),
+            Self::Property(attr) => static_member_type_for_attribute(provider.model(), attr),
         };
-        let Some(ty) = provider.inferred_type(expr) else {
-            return definitions;
+        let Some(ty) = ty else {
+            return functions;
         };
         // Signature help can collapse distinct functions with identical signatures.
         // Retain every concrete function in the original union as well.
         let members = match ty {
             Type::Union(union) => union.elements(db),
-            _ if definitions.is_empty() => std::slice::from_ref(&ty),
-            _ => return definitions,
+            _ => std::slice::from_ref(&ty),
         };
         let env = db.program_environment();
-        for member in members {
-            if matches!(member, Type::BoundMethod(_) | Type::FunctionLiteral(_))
-                && let Some(TypeDefinition::Function(def)) = member.definition(db, &env)
+        let mut add = |ty: Type<'db>| {
+            if matches!(
+                ty,
+                Type::BoundMethod(_) | Type::FunctionLiteral(_) | Type::PropertyInstance(_)
+            ) && let Some(TypeDefinition::Function(def)) = ty.definition(db, &env)
+                && let Some(range) = local_function(facts, def)
+                && !functions.contains(&range)
             {
-                definitions.push(ResolvedDefinition::Definition(def));
+                functions.push(range);
+            }
+        };
+        for &member in members {
+            if matches!(self, Self::Property(_)) {
+                if matches!(member, Type::PropertyInstance(_)) {
+                    add(member);
+                }
+                continue;
+            }
+            let methods: &[&str] = match member {
+                Type::FunctionLiteral(_) | Type::BoundMethod(_) => {
+                    add(member);
+                    continue;
+                }
+                Type::ClassLiteral(_) => &["__new__", "__init__"],
+                Type::NominalInstance(_) => &["__call__"],
+                _ => continue,
+            };
+            // Only local classes can add same-file methods to this proof.
+            if let Some(TypeDefinition::StaticClass(class)) = member.definition(db, &env)
+                && class.program_file(db) == provider.program_file()
+            {
+                for method in all_members(db, &env, member) {
+                    if methods.contains(&method.name.as_str()) {
+                        add(method.ty);
+                    }
+                }
             }
         }
-        definitions
+        functions
     }
 }
 
@@ -240,6 +278,7 @@ impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
                 }
                 self.context = ExitContext {
                     scope: Some(function.range()),
+                    in_finally: outer.in_finally,
                     ..ExitContext::default()
                 };
                 self.visit_body(&function.body);
@@ -286,7 +325,7 @@ impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
         self.calls.push((
             self.context.scope,
             self.context.loop_start.unwrap_or(decorator.start()),
-            Invocation::Decorator(&decorator.expression),
+            Invocation::Implicit(&decorator.expression),
         ));
         self.visit_expr(&decorator.expression);
     }
@@ -301,6 +340,14 @@ impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
             if self.context.in_finally {
                 self.exits.in_finally.insert(call.range());
             }
+        } else if let ast::Expr::Attribute(attr) = expr
+            && attr.ctx.is_load()
+        {
+            self.calls.push((
+                self.context.scope,
+                self.context.loop_start.unwrap_or(attr.start()),
+                Invocation::Property(attr),
+            ));
         }
         // Hashing, formatting and unpacking can raise without a checkpoint in ty.
         if let Some(end) = self.context.caught_until
@@ -382,7 +429,7 @@ fn propagates_exceptions(facts: &FileFacts<'_, '_, '_>, expr: &ast::Expr, is_asy
     };
     let parsed = parsed_module(db, def.python_file(db)).load(db);
     let node = function.node(&parsed);
-    if node.is_async != is_async || !node.decorator_list.is_empty() {
+    if node.name.as_str() != name || node.is_async != is_async || !node.decorator_list.is_empty() {
         return false;
     }
     // A generator returns a truthy generator object regardless of its annotation.
@@ -441,7 +488,7 @@ enum KeyPlace {
 enum ColumnCheck {
     Mask,
     ProjectedPeer,
-    BeforeReset,
+    BeforeReset { named: bool },
 }
 
 /// "Are rows distinct on `keys`, held in `place`, when `at` is evaluated?"
@@ -901,22 +948,15 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
 
     /// A callback passed to pandas can be invoked without a call in the source.
     fn helper_can_suppress(&self, expr: &ast::Expr) -> bool {
-        let provider = self.facts.provider();
-        let db = provider.db();
-        let Some(ty) = provider.inferred_type(expr) else {
-            return true;
-        };
-        let Some(TypeDefinition::Function(def)) = ty.definition(db, &db.program_environment())
-        else {
-            return false;
-        };
-        local_function(self.facts, def).is_some_and(|range| {
-            let exits = self
-                .facts
-                .join_exits
-                .get_or_init(|| JoinExits::build(self.facts));
-            exits.first.contains_key(&Some(range))
-        })
+        let exits = self
+            .facts
+            .join_exits
+            .get_or_init(|| JoinExits::build(self.facts));
+        !exits.first.is_empty()
+            && Invocation::Implicit(expr)
+                .local_functions(self.facts)
+                .into_iter()
+                .any(|range| exits.first.contains_key(&Some(range)))
     }
 
     /// Matches `frame.groupby(keys, ...)`, optionally followed by a selection of other columns.
@@ -1278,7 +1318,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                     // On nonempty frames pandas checks membership against complete labels.
                     // A string cannot be a tuple label, even if it names a first level.
                     "drop_duplicates" => {
-                        return check != ColumnCheck::BeforeReset
+                        return !matches!(check, ColumnCheck::BeforeReset { .. })
                             && !self.facts.is_foreign_frame(receiver, self.library)
                             && args
                                 .find_argument_value("subset", 0)
@@ -1291,10 +1331,8 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                     }
                     "reset_index" => {
                         // Even a group size becomes a two-level frame with a tuple name.
-                        if args
-                            .find_keyword("name")
-                            .is_some_and(|kw| !kw.value.is_string_literal_expr())
-                        {
+                        let name = args.find_keyword("name");
+                        if name.is_some_and(|kw| !kw.value.is_string_literal_expr()) {
                             return false;
                         }
                         // Restoring an index can add the very first columns to a
@@ -1307,15 +1345,28 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                                 receiver,
                                 at,
                                 depth + 1,
-                                ColumnCheck::BeforeReset,
+                                ColumnCheck::BeforeReset {
+                                    named: name.is_some(),
+                                },
                             );
                         }
                         true
                     }
                     "size" => {
-                        return matches!(method_call(receiver), Some((frame, "groupby", group))
-                        if !self.facts.is_foreign_frame(frame, self.library)
-                            && group.find_keyword("as_index").is_none_or(|kw| is_literal_bool(&kw.value, true)));
+                        // SeriesGroupBy.size preserves a possibly tuple-valued Series name.
+                        let Some((frame, "groupby", group)) = method_call(receiver) else {
+                            return false;
+                        };
+                        return !self.facts.is_foreign_frame(frame, self.library)
+                            && group
+                                .find_keyword("as_index")
+                                .is_none_or(|kw| is_literal_bool(&kw.value, true))
+                            && (matches!(check, ColumnCheck::BeforeReset { named: true })
+                                || self
+                                    .facts
+                                    .provider()
+                                    .matches_probe(frame, ProbeId::PandasDataFrame)
+                                    .matched);
                     }
                     "assign" => check == ColumnCheck::Mask && self.assign_adds_no_rows(args),
                     "drop" | "dropna" => true,
@@ -1677,8 +1728,8 @@ fn direct_column(expr: &ast::Expr) -> Option<&ast::ExprName> {
         }
         ast::Expr::Attribute(attr) => {
             const NON_COLUMNS: &[&str] = &[
-                "style", "shape", "T", "values", "iloc", "loc", "iat", "at", "axes", "columns",
-                "dtypes",
+                "style", "shape", "attrs", "flags", "T", "values", "iloc", "loc", "iat", "at",
+                "axes", "columns", "dtypes",
             ];
             if attr.attr.starts_with('_') || NON_COLUMNS.contains(&attr.attr.as_str()) {
                 return None;

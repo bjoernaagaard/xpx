@@ -409,6 +409,8 @@ fn pandas_masks_distinguish_column_accessors_and_index_resets() {
         false,
         &[
             "r = b.groupby('k').size().reset_index(name=('v', 'x'))\nassert r['k'].is_unique\na.merge(r[r['v'] > 0], on='k', how='left')",
+            "r = b.drop_duplicates('k').assign(v=lambda d: d.attrs)\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k').assign(v=lambda d: d.flags)\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k').assign(v=lambda d: d.shape)\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\na.merge(r[r['s'].str.split(expand=True) == 'x'], on='k', how='left')",
             "r = b.drop_duplicates('k')\na.merge(r[r['d'].dt.year.values > 2000], on='k', how='left')",
@@ -427,6 +429,11 @@ def tuple_name(a: pd.DataFrame):
     assert r['k'].is_unique
     return a.merge(r[r['v'] > 0], on='k', how='left')
 
+def tuple_group_size(a: pd.DataFrame):
+    b = pd.Series([1, 2], name=('v', 'x'), index=pd.Index([1, 2], name='k'))
+    r = b.groupby('k').size().reset_index()
+    return a.merge(r[r['v'] > 0], on='k', how='left')
+
 def annotated(a: pd.DataFrame, b: pd.DataFrame):
     r = b.groupby('k')['v'].sum().reset_index()
     return a.merge(r[r['v'] > 0], on='k', how='left')
@@ -435,7 +442,7 @@ def annotated(a: pd.DataFrame, b: pd.DataFrame):
 fn assert_ambiguous_resets(facts: &FileFacts<'_, '_, '_>, source: &str) {
     assert_eq!(
         unproven_join_lines(facts, source, ObjectLibrary::Pandas).len(),
-        2
+        3
     );
 }
 
@@ -445,11 +452,30 @@ fn series_type_does_not_prove_flat_columns_after_reset() {
 }
 
 #[test]
+fn group_sizes_with_known_output_names_have_flat_columns() {
+    let source = r"
+import pandas as pd
+
+def frame_size(a, b: pd.DataFrame):
+    r = b.groupby('k').size().reset_index()
+    return a.merge(r[r['k'] > 0], on='k', how='left')
+
+def renamed_size(a, b: pd.Series):
+    r = b.groupby('k').size().reset_index(name='n')
+    return a.merge(r[r['n'] > 0], on='k', how='left')
+";
+    with_source(source, |facts, source| {
+        assert!(unproven_join_lines(facts, source, ObjectLibrary::Pandas).is_empty());
+    });
+}
+
+#[test]
 fn joins_need_reliable_bindings_on_exception_paths() {
     assert_joins(
         ObjectLibrary::Pandas,
         false,
         &[
+            "try:\n    f()\nfinally:\n    def cleanup():\n        r = b.drop_duplicates('k')\n        a.merge(r, on='k', how='left')\n    cleanup()",
             "from typing import NoReturn\ndef abort(f) -> NoReturn:\n    with f():\n        raise ValueError\nr = b.drop_duplicates('k')\nif flag:\n    r = c\n    abort(f)\na.merge(r, on='k', how='left')",
             "r = c\ntry:\n    _ = {flag: 1}\n    r = b.drop_duplicates('k')\nfinally:\n    a.merge(r, on='k', how='left')",
             "r = c\ntry:\n    _ = {flag: 1}\n    r = b.drop_duplicates('k')\nfinally:\n    return a.merge(r, on='k', how='left')",
@@ -457,7 +483,7 @@ fn joins_need_reliable_bindings_on_exception_paths() {
     );
     for expr in ["{flag: 1}", "{flag}", "f'{flag:d}'", "[*flag]"] {
         let body = format!(
-            "r = c\ntry:\n    _ = {expr}\n    r = b.drop_duplicates('k')\nexcept Exception:\n    pass\na.merge(r, on='k', how='left')"
+            "def limit(flag):\n    val = pd.DataFrame()\n    try:\n        _ = {expr}\n        val = 1\n    except Exception:\n        pass\n    return val\nr = b.drop_duplicates('k')\na.merge(r[r['v'] > limit(flag)], on='k', how='left')"
         );
         assert!(!join_is_proven(ObjectLibrary::Pandas, &body), "{body}");
     }
@@ -477,6 +503,30 @@ fn calls_from_function_headers_and_union_members_can_suppress() {
         );
         assert!(!join_is_proven(ObjectLibrary::Pandas, &body), "{body}");
     }
+}
+
+#[test]
+fn implicit_calls_can_suppress_exceptions() {
+    assert_joins(
+        ObjectLibrary::Pandas,
+        false,
+        &[
+            "class Box:\n    @property\n    def threshold(self) -> int:\n        with f(): pass\n        return 1\nr = b.drop_duplicates('k')\na.merge(r[r['v'] > Box().threshold], on='k', how='left')",
+            "class Risky:\n    def __init__(self, fn):\n        with f(): pass\n@Risky\ndef nested(): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
+            "class Risky:\n    def __new__(cls, fn):\n        with f(): pass\n        return fn\n@Risky\ndef nested(): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
+            "class Risky:\n    def __call__(self, fn):\n        with f(): pass\n        return fn\n@Risky()\ndef nested(): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
+            "class Safe:\n    def __init__(self): pass\nclass Risky:\n    def __init__(self):\n        with f(): pass\n(Safe if flag else Risky)()\na.merge(b.drop_duplicates('k'), on='k', how='left')",
+            "class Reducer:\n    def __init__(self, values):\n        with f(): pass\nr = b.groupby('k', as_index=False).agg({'v': Reducer})\na.merge(r, on='k', how='left')",
+            "class Manager:\n    def __init__(self): self.__exit__ = self._noop\n    def _noop(self, *exc) -> None: pass\n    def __enter__(self): pass\n    def __exit__(self, *exc): return True\nwith Manager(): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
+        ],
+    );
+    assert_joins(
+        ObjectLibrary::Pandas,
+        true,
+        &[
+            "class Box:\n    @property\n    def threshold(self) -> int: return 1\n    def unused(self):\n        with f(): pass\nr = b.drop_duplicates('k')\na.merge(r[r['v'] > Box().threshold], on='k', how='left')",
+        ],
+    );
 }
 
 #[test]
@@ -629,13 +679,11 @@ def case(a, b, f, threshold: int | pd.DataFrame):
         r"
 import pandas as pd
 
-THRESHOLD = pd.DataFrame()
 with manager():
-    THRESHOLD = int('bad')
+    pass
 
 def captured(a, b):
-    r = b.drop_duplicates('k')
-    return a.merge(r[r['v'] > THRESHOLD], on='k', how='left')
+    return a.merge(b.drop_duplicates('k'), on='k', how='left')
 ",
     ] {
         with_source(source, |facts, source| {
