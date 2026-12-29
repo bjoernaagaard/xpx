@@ -157,6 +157,11 @@ fn real_venv_rule_parity_when_configured() {
     for (rule, sample, count) in [
         (COLLECT, "polars/lazy.py", 1),
         (DIAGONAL, "numpy/reductions-and-linalg.py", 8),
+        (TEMPLATE, "plotly/data_ink.py", 4),
+        (TEMPLATE, "plotly/default_look.py", 1),
+        (TEMPLATE, "plotly/default_look_go.py", 1),
+        (TEMPLATE, "plotly/pandas_backend.py", 1),
+        (TEMPLATE, "plotly/pandas_backend_look.py", 1),
     ] {
         let Some(path) = super::curated_sample(sample) else {
             continue;
@@ -183,4 +188,106 @@ fn real_venv_rule_parity_when_configured() {
         };
         assert_eq!(edits(result.diagnostics), edits(expected), "{sample}");
     }
+}
+
+const TEMPLATE: &str = "plotly/default-template";
+
+#[test]
+fn explicit_template_requires_a_plotly_target_or_unanimous_callers() {
+    let source = r"
+from plotly import express as px
+import plotly.graph_objects as go
+def style(fig):
+    fig.update_layout(template='seaborn')
+def mixed(fig):
+    fig.update_layout(template='plotly')
+def unknown(fig):
+    fig.update_layout(template='ggplot2')
+def shadow(px):
+    px.scatter(template='plotly')
+style(px.scatter())
+style(go.Figure())
+mixed(go.Figure())
+mixed(object())
+go.Figure(layout_template='ggplot2')
+go.Layout(template='plotly_white')
+";
+    let diagnostics = findings(TEMPLATE, source);
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    assert_eq!(&source[diagnostics[0].range], "'seaborn'");
+    let Fact::Type(proof) = &diagnostics[0].evidence[0].fact;
+    assert!(
+        proof
+            .note
+            .as_deref()
+            .is_some_and(|s| s.contains("2 intra-file caller")),
+        "{proof:?}"
+    );
+    assert_eq!(apply_fixes(source, &diagnostics, false).1, 0);
+    let (fixed, count) = apply_fixes(source, &diagnostics, true);
+    assert_eq!(count, 2);
+    assert!(findings(TEMPLATE, &fixed).is_empty());
+}
+
+#[test]
+fn implicit_theme_requires_a_plot_area_and_a_complete_import_walk() {
+    let source = "import plotly.express as px\nimport plotly.graph_objects as go\n";
+    for body in [
+        "px.pie()\ngo.Figure(go.Table())",
+        "px.scatter()\nimport streamlit",
+        "px.scatter().update_layout(plot_bgcolor='white')",
+        "from .missing import theme\npx.scatter()",
+        "def f(px): return px.scatter()",
+        "px.unknown()",
+    ] {
+        let input = format!("{source}{body}\n");
+        assert!(findings(TEMPLATE, &input).is_empty(), "{body}");
+    }
+    let input = format!("{source}px.scatter(hovertemplate='x')\ngo.Figure()\n");
+    let diagnostics = findings(TEMPLATE, &input);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(&input[diagnostics[0].range], "import plotly.express as px");
+    assert!(diagnostics[0].fix.is_none());
+}
+
+#[test]
+fn first_party_shadows_cannot_prove_library_facts() {
+    let project = super::TempWorkspace::new("shadowed");
+    for (name, rule, source) in [
+        ("numpy", DIAGONAL, "import numpy as np\nnp.diag(a @ b)\n"),
+        (
+            "polars",
+            COLLECT,
+            "import polars as pl\nfor _ in range(2): pl.LazyFrame().collect()\n",
+        ),
+        (
+            "plotly",
+            TEMPLATE,
+            "import plotly.express as px\npx.scatter(template='plotly')\n",
+        ),
+    ] {
+        project.write(&format!("{name}.py"), "class LazyFrame: pass\n");
+        let path = project.write("test.py", source);
+        let options = xpx::CheckOptions {
+            rule_set: RuleSet::from_selectors(&[rule.into()], &[]).expect("selector"),
+            config: Config::default_with_root(project.path()),
+            ..xpx::CheckOptions::default()
+        };
+        let report = xpx::check_source_with_options(source, &path, &options);
+        assert!(
+            report.io_error.is_none() && report.syntax_error.is_none(),
+            "{report:?}"
+        );
+        assert!(report.diagnostics.is_empty(), "{report:?}");
+    }
+}
+
+#[test]
+fn two_diagonal_operands_report_one_product() {
+    let source = "import numpy as np\nv = np.ones(2)\nx = np.diag(v) @ np.diag(v)\n";
+    let diagnostics = findings(DIAGONAL, source);
+    assert_eq!(diagnostics.len(), 1);
+    let (fixed, count) = apply_fixes(source, &diagnostics, false);
+    assert_eq!(count, 1, "{fixed}");
+    assert!(findings(DIAGONAL, &fixed).is_empty());
 }

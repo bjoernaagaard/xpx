@@ -122,6 +122,17 @@ mod typed {
         } else {
             (&*product.left, DiagonalSide::Right)
         };
+        // Both children of diag(u) @ diag(v) visit the same product. Prefer
+        // scaling columns when either rewrite applies.
+        if side == DiagonalSide::Left
+            && let Expr::Call(rhs) = matrix
+            && let Some(other) = one_arg(rhs)
+            && numpy_attr(checker, &rhs.func).is_some_and(|attr| attr.attr.as_str() == "diag")
+            && diagonal_product_evidence(facts, &product.left, other, DiagonalSide::Right)
+                .operands_match
+        {
+            return;
+        }
         let proof = diagonal_product_evidence(facts, matrix, vector, side);
         if !proof.operands_match {
             return;

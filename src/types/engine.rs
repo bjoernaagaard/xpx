@@ -47,13 +47,25 @@ pub fn check_source_hermetic(
     rules: &RuleSet,
     config: &Config,
 ) -> FileCheckResult {
+    check_fixture_hermetic(source, path, rules, config, None)
+}
+
+/// Resolve imports from a fixture's project when supplied, keeping the virtual
+/// path for rule configuration and diagnostics. Never discover site packages.
+pub fn check_fixture_hermetic(
+    source: &str,
+    path: &Path,
+    rules: &RuleSet,
+    config: &Config,
+    fixture: Option<&Path>,
+) -> FileCheckResult {
     let rules = config.rule_set_for_path(rules, path);
     if rules.type_packs().is_empty() {
         return crate::check_buffer(source, path, &rules, &crate::Session::source(config));
     }
     install(0, || {
         let mut session = crate::Session::source(config);
-        session.engine.hermetic = true;
+        session.engine.hermetic = Some(fixture.map_or(Hermetic::Isolated, Hermetic::Fixture));
         crate::check_buffer(source, path, &rules, &session)
     })
     .unwrap_or_else(|err| io_failure(path, err.to_string()))
@@ -81,12 +93,18 @@ impl Target {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Hermetic<'a> {
+    Isolated,
+    Fixture(&'a Path),
+}
+
 pub(crate) struct Engine<'a> {
     options: Option<&'a CheckOptions>,
     files: &'a [PathBuf],
     history: Option<History<'a>>,
     shared: SharedDb,
-    hermetic: bool,
+    hermetic: Option<Hermetic<'a>>,
     buffered: bool,
     pub(crate) repository: Option<&'a Path>,
     pub(crate) open: Option<&'a BufferSource<'a>>,
@@ -99,7 +117,7 @@ impl<'a> Engine<'a> {
             files,
             history: None,
             shared: OnceLock::new(),
-            hermetic: false,
+            hermetic: None,
             buffered: files.is_empty(),
             repository: None,
             open: None,
@@ -197,12 +215,17 @@ impl<'a> Engine<'a> {
             &BTreeSet::new(),
             false,
         );
-        let project = self.project_root(config, system.os())?;
+        let mut project = self.project_root(config, system.os())?;
         if let Some(history) = &self.history {
             system.snapshot = Some(history.revision.snapshot(history.root)?);
         }
         let raw = SystemPath::from_std_path(path).context("non-UTF-8 input path")?;
-        let target = if self.hermetic {
+        let target = if let Some(Hermetic::Fixture(fixture)) = self.hermetic {
+            let name = canonical_or_absolute_path(fixture, &system)?;
+            let dir = name.parent().context("missing fixture parent")?;
+            project = nearest_non_package_parent(&system, dir);
+            name
+        } else if self.hermetic.is_some() {
             let name = SystemPath::absolute(raw, &cwd);
             system.isolate(&name)?;
             name
@@ -251,7 +274,7 @@ impl<'a> Engine<'a> {
             .options
             .and_then(|o| o.python.clone())
             .or_else(|| config.resolved_python());
-        let environment = if self.hermetic {
+        let environment = if self.hermetic.is_some() {
             EnvironmentMode::OfflineHermetic
         } else if let Some(python) = python {
             EnvironmentMode::Explicit(python)

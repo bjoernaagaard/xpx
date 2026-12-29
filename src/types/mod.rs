@@ -13,7 +13,7 @@ pub use db::{
     EnvironmentMode, FixLoopOutcome, LoadedTargetFile, ParsedHandle, TargetLoadError, TyConfig,
     XpxDb, apply_fix_loop_with_db, build_ty_rayon_pool, derive_src_roots, is_ipynb_path,
 };
-pub use engine::check_source_hermetic;
+pub use engine::{check_fixture_hermetic, check_source_hermetic};
 pub use facts::{FileFacts, ObjectLibrary};
 pub use key_provenance::{JoinKeyEvidence, prove_join_keys};
 pub use module_effects::{

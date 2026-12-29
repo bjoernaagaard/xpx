@@ -42,6 +42,8 @@ pub(crate) struct ModuleInput<'a> {
 
 pub struct Checker<'a> {
     #[cfg(feature = "typed")]
+    pub(crate) plotly_templates: rules::plotly::TemplateState,
+    #[cfg(feature = "typed")]
     facts: Option<crate::types::FileFacts<'a, 'a, 'a>>,
     source: &'a str,
     tokens: &'a Tokens,
@@ -194,6 +196,8 @@ impl<'a> Checker<'a> {
         });
         let mut checker = Checker {
             #[cfg(feature = "typed")]
+            plotly_templates: rules::plotly::TemplateState::default(),
+            #[cfg(feature = "typed")]
             facts: provider
                 .as_ref()
                 .map(|(provider, parsed)| crate::types::FileFacts::new(provider, parsed)),
@@ -246,6 +250,8 @@ impl<'a> Checker<'a> {
             .map(Cow::Borrowed);
         }
         checker.visit_body(&module.body);
+        #[cfg(feature = "typed")]
+        rules::finish_typed_module(&mut checker);
         checker.finish_diagnostics(citation_path.as_deref().unwrap_or(path));
         if !checker.diagnostics.is_empty() {
             crate::baseline::capture_scopes(module, tokens, Some(&checker.semantic));
