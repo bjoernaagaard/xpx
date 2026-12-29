@@ -62,21 +62,12 @@ fn estimator_evidence(checker: &Checker<'_>, model: &Expr) -> Option<crate::diag
 }
 
 #[cfg(feature = "typed")]
-fn native_booster<'a>(
-    checker: &Checker<'a>,
-    model: &'a Expr,
-) -> Option<(&'a ExprCall, crate::diagnostic::Evidence)> {
-    let facts = checker.facts()?;
-    let origin = facts.unchanged_estimator_call(model)?;
-    if !is_xgboost_symbol(checker, &origin.func, "train")
-        && !is_xgboost_symbol(checker, &origin.func, "Booster")
-    {
-        return None;
-    }
-    let evidence = facts.instance_evidence(model, "xgboost", |module, name| {
-        module == "xgboost.core" && name == "Booster"
-    })?;
-    Some((origin, evidence))
+fn booster_evidence(checker: &Checker<'_>, model: &Expr) -> Option<crate::diagnostic::Evidence> {
+    checker
+        .facts()?
+        .instance_evidence(model, "xgboost", |module, name| {
+            module == "xgboost.core" && name == "Booster"
+        })
 }
 
 pub const RULES: &[&RuleMeta] = &[

@@ -374,7 +374,13 @@ struct CallSite<'ast> {
     enclosing_func: Option<&'ast ast::StmtFunctionDef>,
 }
 
-type DirectWrites<'ast> = FxHashMap<&'ast str, Vec<&'ast ast::ExprName>>;
+pub(super) struct DirectWrite<'ast> {
+    pub receiver: &'ast ast::ExprName,
+    /// None for assignment or deletion through an attribute or subscript.
+    pub method: Option<&'ast str>,
+}
+
+type DirectWrites<'ast> = FxHashMap<&'ast str, Vec<DirectWrite<'ast>>>;
 
 pub(crate) struct ModuleCallIndex<'ast> {
     pub(super) direct_writes: DirectWrites<'ast>,
@@ -436,10 +442,10 @@ struct CallIndexVisitor<'a, 'ast> {
 
 // ty follows assignments to a variable, but writes through its value leave
 // the reaching definition intact. Collect direct writes in the same index.
-fn direct_write(expr: &ast::Expr) -> Option<&ast::ExprName> {
-    let receiver = match expr {
-        ast::Expr::Attribute(attr) if !attr.ctx.is_load() => &attr.value,
-        ast::Expr::Subscript(item) if !item.ctx.is_load() => &item.value,
+fn direct_write(expr: &ast::Expr) -> Option<DirectWrite<'_>> {
+    let (receiver, method) = match expr {
+        ast::Expr::Attribute(attr) if !attr.ctx.is_load() => (&attr.value, None),
+        ast::Expr::Subscript(item) if !item.ctx.is_load() => (&item.value, None),
         ast::Expr::Call(call) => {
             let method = call.func.as_attribute_expr()?;
             if !matches!(
@@ -447,6 +453,7 @@ fn direct_write(expr: &ast::Expr) -> Option<&ast::ExprName> {
                 "set_params"
                     | "set_param"
                     | "load_model"
+                    | "boost"
                     | "set_attr"
                     | "update"
                     | "clear"
@@ -459,11 +466,14 @@ fn direct_write(expr: &ast::Expr) -> Option<&ast::ExprName> {
             ) {
                 return None;
             }
-            &method.value
+            (&method.value, Some(method.attr.as_str()))
         }
         _ => return None,
     };
-    receiver.as_name_expr()
+    Some(DirectWrite {
+        receiver: receiver.as_name_expr()?,
+        method,
+    })
 }
 
 impl<'ast> Visitor<'ast> for CallIndexVisitor<'_, 'ast> {
@@ -489,11 +499,11 @@ impl<'ast> Visitor<'ast> for CallIndexVisitor<'_, 'ast> {
     }
 
     fn visit_expr(&mut self, expr: &'ast ast::Expr) {
-        if let Some(name) = direct_write(expr) {
+        if let Some(write) = direct_write(expr) {
             self.direct_writes
-                .entry(name.id.as_str())
+                .entry(write.receiver.id.as_str())
                 .or_default()
-                .push(name);
+                .push(write);
         }
         match expr {
             ast::Expr::Call(call) => {

@@ -14,7 +14,7 @@ pub use typed::check;
 
 #[cfg(feature = "typed")]
 mod typed {
-    use super::super::{append_option, is_xgboost_symbol, native_booster};
+    use super::super::{append_option, booster_evidence, is_xgboost_symbol};
     use super::RULE;
     use crate::checker::Checker;
     use crate::edits::{has_continuation_on_range_lines, has_trailing_comma};
@@ -34,12 +34,18 @@ mod typed {
         {
             return;
         }
-        let Some((train, evidence)) = native_booster(checker, &method.value) else {
+        let Some(facts) = checker.facts() else { return };
+        let Some(train) = facts.unchanged_call(&method.value, method.value.range(), |write| {
+            matches!(write, Some("load_model" | "update" | "boost"))
+        }) else {
             return;
         };
         if !is_xgboost_symbol(checker, &train.func, "train") || !early_stopping(train) {
             return;
         }
+        let Some(evidence) = booster_evidence(checker, &method.value) else {
+            return;
+        };
         let model = checker.slice(&*method.value);
         let mut diagnostic = checker.diagnostic(&RULE, call.range(), format!("Native XGBoost prediction uses all retained rounds after early stopping. To predict at the best round, pass iteration_range=(0, {model}.best_iteration + 1)."));
         diagnostic.evidence.push(evidence);

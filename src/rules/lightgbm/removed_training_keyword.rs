@@ -19,8 +19,9 @@ mod typed {
     use crate::checker::Checker;
     use crate::diagnostic::{Evidence, Fact};
     use crate::edits::remove_keyword_argument;
+    use regex::RegexBuilder;
     use ruff_diagnostics::Fix;
-    use ruff_python_ast::{Expr, ExprCall, Keyword, Stmt};
+    use ruff_python_ast::{ArgOrKeyword, Expr, ExprCall, Keyword, Operator, Stmt};
     use ruff_text_size::Ranged;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -209,6 +210,29 @@ mod typed {
         })
     }
 
+    fn apply_regex_flags(checker: &Checker<'_>, flags: &Expr, builder: &mut RegexBuilder) -> bool {
+        if let Expr::BinOp(binary) = flags
+            && binary.op == Operator::BitOr
+        {
+            return apply_regex_flags(checker, &binary.left, builder)
+                && apply_regex_flags(checker, &binary.right, builder);
+        }
+        if !checker.resolves_unambiguously_to_module(flags, "re") {
+            return false;
+        }
+        let Some(name) = checker.semantic().resolve_qualified_name(flags) else {
+            return false;
+        };
+        match name.segments() {
+            ["re", "I" | "IGNORECASE"] => builder.case_insensitive(true),
+            ["re", "M" | "MULTILINE"] => builder.multi_line(true),
+            ["re", "S" | "DOTALL"] => builder.dot_matches_new_line(true),
+            ["re", "X" | "VERBOSE"] => builder.ignore_whitespace(true),
+            _ => return false,
+        };
+        true
+    }
+
     fn matches_keyword(
         checker: &Checker<'_>,
         expr: &Expr,
@@ -216,21 +240,35 @@ mod typed {
         key: &str,
         evidence: &Evidence,
     ) -> bool {
-        let value = match expr {
+        let (value, flags) = match expr {
             Expr::Call(c)
                 if checker.resolves_unambiguously_to_module(&c.func, "re")
                     && checker
                         .semantic()
                         .matches_qualified_name(&c.func, &["re", "compile"]) =>
             {
-                c.arguments.find_positional(0)
+                if c.arguments
+                    .iter_source_order()
+                    .any(ArgOrKeyword::is_variadic)
+                {
+                    return true;
+                }
+                (
+                    c.arguments.find_argument_value("pattern", 0),
+                    c.arguments.find_argument_value("flags", 1),
+                )
             }
-            _ => Some(expr),
+            _ => (Some(expr), None),
         };
         let Some(Expr::StringLiteral(s)) = value else {
             return false;
         };
-        let Ok(pattern) = regex::Regex::new(s.value.to_str()) else {
+        let mut builder = RegexBuilder::new(s.value.to_str());
+        // Unknown flags may make this an intentional failure. Leave the test intact.
+        if flags.is_some_and(|f| !apply_regex_flags(checker, f, &mut builder)) {
+            return true;
+        }
+        let Ok(pattern) = builder.build() else {
             return false;
         };
         let Fact::Type(ty) = &evidence.fact else {

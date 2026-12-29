@@ -415,6 +415,100 @@ sm.OLS(y,x).fit().get_robustcov_results().compare_f_test(base)
 }
 
 #[test]
+fn dmatrix_conversion_depends_on_booster_identity_not_trained_rounds() {
+    let source = r#"
+import xgboost as xgb
+b = xgb.Booster()
+b.load_model("m.json")
+for batch in batches:
+    b.predict(xgb.DMatrix(batch))
+
+stopped = xgb.train({}, d, early_stopping_rounds=3)
+stopped.set_param({"device": "cuda"})
+stopped.feature_names = names
+stopped.predict(d)
+stopped.update(d, 1)
+for batch in batches:
+    stopped.predict(xgb.DMatrix(batch))
+
+loaded = xgb.train({}, d, early_stopping_rounds=3)
+loaded.load_model(path)
+loaded.predict(d)
+"#;
+    let reports = check(source, "");
+    assert_eq!(
+        reports
+            .iter()
+            .map(|d| (d.location.line.get(), d.rule.name))
+            .collect::<Vec<_>>(),
+        [
+            (6, "dmatrix-rebuilt-for-predict"),
+            (11, "native-predict-after-early-stopping"),
+            (14, "dmatrix-rebuilt-for-predict"),
+        ]
+    );
+}
+
+#[test]
+fn pipeline_weight_tracks_wrapper_and_pipeline_until_fit() {
+    let source = r#"
+from sklearn.compose import TransformedTargetRegressor as T
+from sklearn.pipeline import make_pipeline as pipe
+from sklearn.linear_model import Ridge, LinearRegression as LR
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.base import clone as Clone
+m = T(regressor=pipe(Ridge()))
+m.set_params(regressor=Ridge())
+m.fit(x, y, sample_weight=w)
+p = pipe(Ridge())
+wrapper = T(regressor=p)
+p.set_params(steps=[("other", LR())])
+wrapper.fit(x, y, sample_weight=w)
+T(regressor=p).fit(x, y, sample_weight=w)
+T(regressor=pipe(LR())).fit(x, y, sample_weight=w)
+T(regressor=pipe(RandomForestRegressor())).fit(x, y, sample_weight=w)
+T(regressor=pipe(Clone(Ridge()))).fit(x, y, sample_weight=w)
+"#;
+    let reports = check(source, "");
+    assert_eq!(
+        reports
+            .iter()
+            .map(|d| d.location.line.get())
+            .collect::<Vec<_>>(),
+        [13, 14, 15, 16, 17]
+    );
+    let (fixed, count) = apply_fixes(source, &reports, true);
+    assert_eq!(count, 2, "{fixed}");
+    assert!(fixed.contains("linearregression__sample_weight=w"));
+    assert!(fixed.contains("randomforestregressor__sample_weight=w"));
+}
+
+#[test]
+fn compiled_exception_patterns_respect_flags() {
+    let source = r#"
+import pytest
+import re
+from re import IGNORECASE as icase
+from lightgbm import train
+with pytest.raises(TypeError, match=re.compile("FOBJ", re.I)):
+    train({}, d, fobj=None)
+with pytest.raises(TypeError, match=re.compile(pattern="F O B J", flags=icase | re.VERBOSE)):
+    train({}, d, fobj=None)
+with pytest.raises(TypeError, match=re.compile("unrelated", re.M | re.S)):
+    train({}, d, fobj=None)
+with pytest.raises(TypeError, match=re.compile("FOBJ", flags=unknown)):
+    train({}, d, fobj=None)
+"#;
+    let reports = check(source, "");
+    let (fixed, count) = apply_fixes(source, &reports, true);
+    assert_eq!(count, 1, "{fixed}");
+    assert!(
+        fixed.contains("re.M | re.S)):\n    train({}, d)"),
+        "{fixed}"
+    );
+}
+
+#[test]
 fn prediction_ranges_callbacks_and_loop_bindings() {
     let source = r"
 import xgboost as x

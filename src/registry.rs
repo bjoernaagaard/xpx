@@ -607,11 +607,11 @@ pub const PACK_RULES: &[&[&RuleMeta]] = &[
 
 /// Rules that require the opt-in `typed` (`ty_python_semantic`) build.
 pub const PACK_TYPED_RULES: &[&[&RuleMeta]] = &[
+    crate::rules::lightgbm::TYPED_RULES,
     crate::rules::numpy::TYPED_RULES,
     crate::rules::pandas::TYPED_RULES,
     crate::rules::plotly::TYPED_RULES,
     crate::rules::polars::TYPED_RULES,
-    crate::rules::lightgbm::TYPED_RULES,
     crate::rules::sklearn::TYPED_RULES,
     crate::rules::statsmodels::TYPED_RULES,
     crate::rules::untangle::TYPED_RULES,

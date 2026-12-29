@@ -14,9 +14,10 @@ pub use typed::check;
 
 #[cfg(feature = "typed")]
 mod typed {
-    use super::super::{in_body, is_xgboost_symbol, native_booster};
+    use super::super::{booster_evidence, in_body, is_xgboost_symbol};
     use super::RULE;
     use crate::checker::Checker;
+    use crate::types::unique_reaching_call;
     use ruff_diagnostics::{Edit, Fix};
     use ruff_python_ast::{Expr, ExprCall, Stmt};
     use ruff_text_size::Ranged;
@@ -35,12 +36,22 @@ mod typed {
         {
             return;
         }
-        let Some((origin, evidence)) = native_booster(checker, model) else {
+        // Loading or updating a model does not remove the per-batch conversion.
+        let Some(origin) = checker
+            .facts()
+            .and_then(|facts| unique_reaching_call(facts, model))
+        else {
             return;
         };
-        if linear_booster(checker, origin) {
+        if !(is_xgboost_symbol(checker, &origin.func, "train")
+            || is_xgboost_symbol(checker, &origin.func, "Booster"))
+            || linear_booster(checker, origin)
+        {
             return;
         }
+        let Some(evidence) = booster_evidence(checker, model) else {
+            return;
+        };
         let (model, batch) = (checker.slice(model), checker.slice(batch));
         let message = format!(
             "XGBoost builds a DMatrix for each batch in this loop. For tree boosters and supported inputs on a compatible device, use {model}.inplace_predict({batch}) to avoid that conversion."

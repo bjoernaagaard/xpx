@@ -17,7 +17,7 @@ mod typed {
     use super::super::{member, pipeline_parameter_fix};
     use super::RULE;
     use crate::checker::Checker;
-    use crate::types::{TypeProvider, TypeUncertainty, unique_reaching_call};
+    use crate::types::{TypeProvider, TypeUncertainty};
     use ruff_python_ast::{Expr, ExprCall};
     use ruff_text_size::Ranged;
 
@@ -29,7 +29,7 @@ mod typed {
             return;
         }
         let Some(facts) = checker.facts() else { return };
-        let Some(ctor) = unique_reaching_call(facts, model) else {
+        let Some(ctor) = facts.unchanged_estimator_call(model) else {
             return;
         };
         if member(checker, &ctor.func, "compose") != Some("TransformedTargetRegressor") {
@@ -50,7 +50,8 @@ mod typed {
         };
         let mut diagnostic = checker.diagnostic(&RULE, call.range(), "TransformedTargetRegressor forwards sample_weight directly to its inner regressor, which raises ValueError on a Pipeline unless metadata routing is enabled and each step declares set_fit_request(sample_weight=...).");
         diagnostic.evidence.extend([target, evidence]);
-        if let Some(pipeline) = unique_reaching_call(facts, regressor)
+        // A named pipeline can change after the wrapper captures it but before fit.
+        if let Some(pipeline) = facts.unchanged_call(regressor, model.range(), |_| true)
             && let Some(kind @ ("Pipeline" | "make_pipeline")) =
                 member(checker, &pipeline.func, "pipeline")
             && let Some(key) = &weight.arg
@@ -58,11 +59,20 @@ mod typed {
             // make_pipeline names the returned instance, not the factory that made it.
             diagnostic.fix = pipeline_parameter_fix(call, pipeline, kind, key, |step| {
                 let (classes, uncertainty) = facts.provider().nominal_fqns(step);
-                let [class] = classes.as_slice() else {
-                    return None;
-                };
-                (uncertainty == TypeUncertainty::None && class.module.starts_with("sklearn."))
-                    .then(|| class.name.to_ascii_lowercase())
+                match (classes.as_slice(), uncertainty) {
+                    ([class], TypeUncertainty::None) if class.module.starts_with("sklearn.") => {
+                        Some(class.name.to_ascii_lowercase())
+                    }
+                    ([], TypeUncertainty::Dynamic | TypeUncertainty::Unresolved) => {
+                        let ctor = step.as_call_expr()?;
+                        if !checker.resolves_unambiguously_to_module(&ctor.func, "sklearn") {
+                            return None;
+                        }
+                        let path = checker.semantic().resolve_qualified_name(&ctor.func)?;
+                        super::super::pipeline_class_name(path.segments().last()?)
+                    }
+                    _ => None,
+                }
             });
         }
         checker.emit(diagnostic);

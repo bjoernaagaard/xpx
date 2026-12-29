@@ -482,6 +482,12 @@ fn enclosing_suite<'a>(
     }
 }
 
+fn pipeline_class_name(class: &str) -> Option<String> {
+    class
+        .starts_with(|c: char| c.is_ascii_uppercase())
+        .then(|| class.to_ascii_lowercase())
+}
+
 fn pipeline_parameter_fix(
     call: &ExprCall,
     pipeline: &ExprCall,

@@ -47,9 +47,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             .as_ref()
             .and_then(|q| q.segments().last().copied())
             .or_else(|| super::called(c))?;
-        class
-            .starts_with(|c: char| c.is_ascii_uppercase())
-            .then(|| class.to_ascii_lowercase())
+        super::pipeline_class_name(class)
     });
     checker.report_full(&RULE, RULE.severity, call.range(), format!("Pipeline.fit rejects {key} with metadata routing off. Prefix it with the step name, as in <step>__{key}."), fix);
 }

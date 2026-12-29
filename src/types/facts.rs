@@ -314,16 +314,26 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
         &self,
         expr: &'ast ast::Expr,
     ) -> Option<&'ast ast::ExprCall> {
+        self.unchanged_call(expr, expr.range(), |_| true)
+    }
+
+    /// Check only the writes that invalidate this fact, through its point of use.
+    pub(crate) fn unchanged_call(
+        &self,
+        expr: &'ast ast::Expr,
+        at: TextRange,
+        invalidates: impl Fn(Option<&str>) -> bool,
+    ) -> Option<&'ast ast::ExprCall> {
         let origin = super::provenance::unique_reaching_call(self, expr)?;
         if let ast::Expr::Name(name) = expr
             && let Some(writes) = self.call_index().direct_writes.get(name.id.as_str())
         {
-            let runs_between = self.runs_between(origin.range(), name.range());
+            let runs_between = self.runs_between(origin.range(), at);
             for write in writes {
-                if !runs_between(write.start()) {
+                if !invalidates(write.method) || !runs_between(write.receiver.start()) {
                     continue;
                 }
-                let (defs, complete, _) = self.provider.raw_reaching_definitions(write)?;
+                let (defs, complete, _) = self.provider.raw_reaching_definitions(write.receiver)?;
                 if !complete
                     || defs.into_iter().any(|def| {
                         self.definition_value(def)
