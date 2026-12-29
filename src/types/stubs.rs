@@ -223,7 +223,11 @@ pub fn join_virtual_stub_path(root: &SystemPath, rel_posix: &str) -> SystemPathB
     path
 }
 
-fn has_first_party_module(system: &dyn System, root: &SystemPath, library: &str) -> bool {
+pub(super) fn has_first_party_module(
+    system: &dyn System,
+    root: &SystemPath,
+    library: &str,
+) -> bool {
     let py_file = root.join(format!("{library}.py"));
     if system.is_file(&py_file) {
         return true;

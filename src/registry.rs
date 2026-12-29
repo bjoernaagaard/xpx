@@ -592,7 +592,12 @@ pub const PACK_RULES: &[&[&RuleMeta]] = &[
 ];
 
 /// Rules that require the opt-in `typed` (`ty_python_semantic`) build.
-pub const PACK_TYPED_RULES: &[&[&RuleMeta]] = &[];
+pub const PACK_TYPED_RULES: &[&[&RuleMeta]] = &[
+    crate::rules::numpy::TYPED_RULES,
+    crate::rules::pandas::TYPED_RULES,
+    crate::rules::plotly::TYPED_RULES,
+    crate::rules::polars::TYPED_RULES,
+];
 
 /// Typed-tier rules in the new packs that are queued for Phase 2 implementation.
 /// Kept discoverable so explicit `--select` fails loudly with an actionable message instead of
@@ -857,6 +862,16 @@ impl RuleSet {
         )
     }
 
+    #[cfg(all(test, feature = "typed"))]
+    pub(crate) fn with_test_probe() -> Self {
+        let mut rules = Self::from_selectors(&["polars".into()], &[]).expect("known pack");
+        rules
+            .enabled_ids
+            .insert(crate::types::engine::tests::RULE.id);
+        rules.type_packs.insert(Pack::Polars);
+        rules
+    }
+
     fn from_catalog(
         catalog: &[(&'static RuleMeta, RuleTier)],
         deferred: &[DeferredTypedRule],
@@ -997,6 +1012,17 @@ impl RuleSet {
                 if tier.requires_types() {
                     type_packs.insert(rule.pack);
                 }
+            }
+        }
+        #[cfg(all(test, feature = "typed"))]
+        {
+            let rule = &crate::types::engine::tests::RULE;
+            if self.enabled_ids.contains(rule.id)
+                && !ignore.iter().any(|s| matches_selector(rule, s))
+            {
+                enabled_ids.insert(rule.id);
+                enabled_packs.insert(rule.pack);
+                type_packs.insert(rule.pack);
             }
         }
         if !ignore.contains(&"policy") {

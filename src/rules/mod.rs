@@ -48,14 +48,41 @@ use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use crate::checker::Checker;
 use crate::registry::Pack;
 
+// Typed rules join the normal AST walk. Only dispatch into a typed pack when
+// both its import gate and the effective per-file selectors allow it.
+#[cfg(feature = "typed")]
+fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.facts().is_none() {
+        return;
+    }
+    if checker.is_typed_pack_active(Pack::Polars) {
+        polars::check_typed_call(checker, call);
+        #[cfg(test)]
+        crate::types::engine::tests::check_probe(checker, call);
+    }
+    if checker.is_typed_pack_active(Pack::Numpy) {
+        numpy::check_typed_call(checker, call);
+    }
+    if checker.is_typed_pack_active(Pack::Pandas) {
+        pandas::check_typed_call(checker, call);
+    }
+    if checker.is_typed_pack_active(Pack::Plotly) {
+        plotly::check_typed_call(checker, call);
+    }
+}
+
 macro_rules! define_hook_dispatch {
-    ($hook:ident, $node_ty:ty, $g1:ident, $g2:ident, $g3:ident, $g4:ident, $g5:ident) => {
+    ($hook:ident, $node_ty:ty, $g1:ident, $g2:ident, $g3:ident, $g4:ident, $g5:ident $(, $typed:ident)?) => {
         pub fn $hook<'a>(checker: &mut Checker<'a>, node: &'a $node_ty) {
             $g1(checker, node);
             $g2(checker, node);
             $g3(checker, node);
             $g4(checker, node);
             $g5(checker, node);
+            $(
+                #[cfg(feature = "typed")]
+                $typed(checker, node);
+            )?
         }
 
         fn $g1<'a>(checker: &mut Checker<'a>, node: &'a $node_ty) {
@@ -241,7 +268,8 @@ define_hook_dispatch!(
     check_call_g2,
     check_call_g3,
     check_call_g4,
-    check_call_g5
+    check_call_g5,
+    check_typed_call
 );
 define_hook_dispatch!(
     check_attribute,

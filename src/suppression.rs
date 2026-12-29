@@ -417,15 +417,15 @@ impl<'a> ParsedSuppressions<'a> {
                 .effective_severity(&INVALID_SUPPRESSION_RULE, INVALID_SUPPRESSION_RULE.severity);
             for item in self.invalid {
                 let location = ctx.locator.line_column(item.range.start(), ctx.source);
-                out.push(Diagnostic {
-                    rule: &INVALID_SUPPRESSION_RULE,
-                    severity,
-                    path: ctx.path.to_path_buf(),
-                    range: item.range,
+                let mut diagnostic = Diagnostic::new(
+                    &INVALID_SUPPRESSION_RULE,
+                    ctx.path,
+                    item.range,
                     location,
-                    message: item.message,
-                    fix: None,
-                });
+                    item.message,
+                );
+                diagnostic.severity = severity;
+                out.push(diagnostic);
             }
         }
 
@@ -441,18 +441,18 @@ impl<'a> ParsedSuppressions<'a> {
                     continue;
                 }
                 let location = ctx.locator.line_column(entry.range.start(), ctx.source);
-                out.push(Diagnostic {
-                    rule: &UNUSED_SUPPRESSION_RULE,
-                    severity,
-                    path: ctx.path.to_path_buf(),
-                    range: entry.range,
+                let mut diagnostic = Diagnostic::new(
+                    &UNUSED_SUPPRESSION_RULE,
+                    ctx.path,
+                    entry.range,
                     location,
-                    message: format!(
+                    format!(
                         "Unused `# xpx: ignore[{}]` suppression on line {}.",
                         entry.target_rule.id, entry.line
                     ),
-                    fix: None,
-                });
+                );
+                diagnostic.severity = severity;
+                out.push(diagnostic);
             }
         }
     }

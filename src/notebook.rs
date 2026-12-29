@@ -18,7 +18,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
-use crate::config::Config;
+use crate::Session;
+use crate::checker::ModuleInput;
 use crate::diagnostic::{Diagnostic, IMPORT_ALIAS_ISOLATION_GROUP, apply_fixes_with_edits};
 use crate::edits::source_map;
 use crate::registry::RuleSet;
@@ -61,7 +62,7 @@ pub struct NotebookMap {
 }
 
 impl NotebookMap {
-    fn new(notebook: &Notebook) -> Self {
+    pub(crate) fn new(notebook: &Notebook) -> Self {
         Self {
             index: notebook.index().clone(),
             cell_offsets: notebook.cell_offsets().clone(),
@@ -79,7 +80,7 @@ impl NotebookMap {
     }
 
     /// Restrict `range` to the cell it starts in, so both ends translate to the same cell.
-    fn clamp_to_cell(&self, range: TextRange) -> TextRange {
+    pub(crate) fn clamp_to_cell(&self, range: TextRange) -> TextRange {
         self.cell_range(range.start()).map_or(range, |cell| {
             TextRange::new(range.start().min(cell.end()), range.end().min(cell.end()))
         })
@@ -259,11 +260,42 @@ fn check_cells(
     notebook: &Notebook,
     path: &Path,
     rules: &RuleSet,
-    config: &Config,
+    session: &Session<'_>,
     options: Option<&CheckOptions>,
 ) -> FileCheckResult {
     let code = notebook.source_code();
     let map = NotebookMap::new(notebook);
+    let check = |input: ModuleInput<'_>| {
+        let module = input.module;
+        let mut result = check_parsed_with_resolved_rules(input, code, path, rules, session.config);
+        if let Some(options) = options {
+            result = filter_min_severity(result, options.min_severity);
+        }
+        let fixing = options.filter(|o| o.fix || o.fix_output == FixOutput::Diff);
+        let mut escapes = EscapeCommands::default();
+        if result.diagnostics.iter().any(renames_import) {
+            escapes.visit_body(&module.body);
+        }
+        restrict_to_cell(
+            &mut result,
+            &map,
+            code,
+            fixing.map(|o| o.unsafe_fixes),
+            escapes.found,
+        );
+        result
+    };
+    #[cfg(feature = "typed")]
+    if session.engine.active(code, Some(notebook), rules) {
+        let mut result = session
+            .engine
+            .check(code, Some(notebook), path, session.config, check);
+        result.used_types = true;
+        result.notebook = Some(map);
+        return result;
+    }
+    #[cfg(test)]
+    crate::count_parse();
     // Ruff parses each cell independently and combines the results for cross-cell resolution.
     let parsed = parse_cells_unchecked(
         code,
@@ -283,22 +315,12 @@ fn check_cells(
         };
     }
 
-    let mut result = check_parsed_with_resolved_rules(&parsed, code, path, rules, config);
-    if let Some(options) = options {
-        result = filter_min_severity(result, options.min_severity);
-    }
-    let fixing = options.filter(|o| o.fix || o.fix_output == FixOutput::Diff);
-    let mut escapes = EscapeCommands::default();
-    if result.diagnostics.iter().any(renames_import) {
-        escapes.visit_body(&parsed.syntax().body);
-    }
-    restrict_to_cell(
-        &mut result,
-        &map,
-        code,
-        fixing.map(|o| o.unsafe_fixes),
-        escapes.found,
-    );
+    let mut result = check(ModuleInput {
+        module: parsed.syntax(),
+        tokens: parsed.tokens(),
+        #[cfg(feature = "typed")]
+        typed: None,
+    });
     result.notebook = Some(map);
     result
 }
@@ -476,8 +498,8 @@ fn fix_notebook(
     notebook: &mut Notebook,
     source: &str,
     path: &Path,
-    rules: &RuleSet,
-    options: &CheckOptions,
+    (rules, options): (&RuleSet, &CheckOptions),
+    edits: &mut Session<'_>,
     mut initial: FileCheckResult,
 ) -> FileCheckResult {
     // Keep the original diagnostics and Python text for rollback, without copying cell outputs.
@@ -497,11 +519,19 @@ fn fix_notebook(
         if let Some(failure) = oversized_source(&pass.source, path) {
             return failure;
         }
-        notebook.update(&source_map(&pass.edits), pass.source);
+        let map = source_map(&pass.edits);
+        #[cfg(feature = "typed")]
+        if let Err(err) = edits.engine.update(&pass.source, &map) {
+            return io_failure(path, err.message);
+        }
+        notebook.update(&map, pass.source);
         if notebook.source_code() == original_code {
             return initial;
         }
-        let mut next = check_cells(notebook, path, rules, &options.config, Some(options));
+        let mut next = check_cells(notebook, path, rules, edits, Some(options));
+        if next.io_error.is_some() {
+            return next;
+        }
         if let Some(error) = next.syntax_error {
             rollback(&mut initial, notebook, error, options.unsafe_fixes);
             initial.source = Some(original_code);
@@ -559,7 +589,7 @@ pub(crate) fn check_notebook_source(
     source: &str,
     path: &Path,
     rule_set: &RuleSet,
-    config: &Config,
+    session: &Session<'_>,
     options: Option<&CheckOptions>,
 ) -> FileCheckResult {
     if let Some(failure) = oversized_source(source, path) {
@@ -573,7 +603,7 @@ pub(crate) fn check_notebook_source(
         return FileCheckResult::default();
     }
     let rules = rule_set.without_selectors(IMPORTABLE_MODULE_RULES);
-    let mut result = check_cells(&notebook, path, &rules, config, options);
+    let mut result = check_cells(&notebook, path, &rules, session, options);
     if let Some(options) = options
         && (options.fix || options.fix_output == FixOutput::Diff)
         && result
@@ -581,7 +611,14 @@ pub(crate) fn check_notebook_source(
             .iter()
             .any(|d| is_fix_eligible(d, options.unsafe_fixes))
     {
-        result = fix_notebook(&mut notebook, source, path, &rules, options, result);
+        result = fix_notebook(
+            &mut notebook,
+            source,
+            path,
+            (&rules, options),
+            &mut session.for_edits(),
+            result,
+        );
     }
     if options.is_some_and(|o| !o.capture_sources || result.diagnostics.is_empty()) {
         result.source = None;
@@ -607,7 +644,8 @@ pub(crate) fn check_notebook_with_options(
     source: &str,
     path: &Path,
     options: &CheckOptions,
+    session: &Session<'_>,
 ) -> FileCheckResult {
     let rules = options.config.rule_set_for_path(&options.rule_set, path);
-    check_notebook_source(source, path, &rules, &options.config, Some(options))
+    check_notebook_source(source, path, &rules, session, Some(options))
 }

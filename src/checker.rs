@@ -28,7 +28,21 @@ use crate::suppression::{
 };
 use crate::versions::LibraryVersions;
 
+#[derive(Clone, Copy)]
+pub(crate) struct ModuleInput<'a> {
+    pub module: &'a ModModule,
+    pub tokens: &'a Tokens,
+    #[cfg(feature = "typed")]
+    pub typed: Option<(
+        &'a crate::types::XpxDb,
+        ruff_db::files::File,
+        &'a ruff_db::parsed::ParsedModuleRef,
+    )>,
+}
+
 pub struct Checker<'a> {
+    #[cfg(feature = "typed")]
+    facts: Option<crate::types::FileFacts<'a, 'a, 'a>>,
     source: &'a str,
     tokens: &'a Tokens,
     path: &'a Path,
@@ -85,6 +99,39 @@ impl<'a> Checker<'a> {
         rule_set: &'a RuleSet,
         config: &'a Config,
     ) -> Vec<Diagnostic> {
+        Self::check_input(
+            ModuleInput {
+                module,
+                tokens,
+                #[cfg(feature = "typed")]
+                typed: None,
+            },
+            source,
+            path,
+            rule_set,
+            config,
+        )
+    }
+
+    #[cfg(feature = "typed")]
+    pub(crate) fn is_typed_pack_active(&self, pack: Pack) -> bool {
+        self.is_pack_active(pack) && self.rule_set.type_packs().contains(pack)
+    }
+
+    #[cfg(feature = "typed")]
+    pub fn facts(&self) -> Option<&crate::types::FileFacts<'a, 'a, 'a>> {
+        self.facts.as_ref()
+    }
+
+    pub(crate) fn check_input(
+        input: ModuleInput<'a>,
+        source: &'a str,
+        path: &'a Path,
+        rule_set: &'a RuleSet,
+        config: &'a Config,
+    ) -> Vec<Diagnostic> {
+        let module = input.module;
+        let tokens = input.tokens;
         // The live citation matcher may follow a retargeted symlink. Disable
         // it for newly selected files, or use the old configured spelling
         // just for the citation rule and its suppression eligibility.
@@ -137,7 +184,19 @@ impl<'a> Checker<'a> {
             build.semantic.flags |= SemanticModelFlags::FUTURE_ANNOTATIONS;
         }
         let library_versions = config.library_versions_for_path(path);
+        #[cfg(feature = "typed")]
+        let provider = input.typed.map(|(db, file, parsed)| {
+            use ty_python_semantic::Db as _;
+            (
+                crate::types::TyTypeProvider::new(db, db.program_file(file)),
+                parsed,
+            )
+        });
         let mut checker = Checker {
+            #[cfg(feature = "typed")]
+            facts: provider
+                .as_ref()
+                .map(|(provider, parsed)| crate::types::FileFacts::new(provider, parsed)),
             source,
             tokens,
             path,
@@ -801,23 +860,33 @@ impl<'a> Checker<'a> {
         if !self.is_rule_enabled(rule) {
             return;
         }
-        // Preserve the severity selected by this rule's semantic context
-        // when a snapshot needs to survive changes to project overrides.
-        let severity = if self.config.rules().is_empty() || crate::baseline::recording_snapshot() {
-            severity
-        } else {
-            self.config.effective_severity(rule, severity)
-        };
+        let mut diagnostic = self.diagnostic(rule, range, message);
+        diagnostic.severity = severity;
+        diagnostic.fix = fix;
+        self.emit(diagnostic);
+    }
+
+    pub fn diagnostic(
+        &self,
+        rule: &'static RuleMeta,
+        range: TextRange,
+        message: impl Into<String>,
+    ) -> Diagnostic {
         let location = self.locator().line_column(range.start(), self.source);
-        self.diagnostics.push(Diagnostic {
-            rule,
-            severity,
-            path: self.path.to_path_buf(),
-            range,
-            location,
-            message: message.into(),
-            fix,
-        });
+        Diagnostic::new(rule, self.path, range, location, message)
+    }
+
+    /// Apply the same selection and severity policy to pure and evidence-backed reports.
+    pub fn emit(&mut self, mut diagnostic: Diagnostic) {
+        if !self.is_rule_enabled(diagnostic.rule) {
+            return;
+        }
+        if !self.config.rules().is_empty() && !crate::baseline::recording_snapshot() {
+            diagnostic.severity = self
+                .config
+                .effective_severity(diagnostic.rule, diagnostic.severity);
+        }
+        self.diagnostics.push(diagnostic);
     }
 
     fn check_policy_stmt(&mut self, stmt: &Stmt) {

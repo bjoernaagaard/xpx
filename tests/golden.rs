@@ -142,6 +142,32 @@ fn load_spec_index(root: &Path) -> Option<SpecIndex> {
     })
 }
 
+fn check_sample(
+    source: &str,
+    path: &Path,
+    rules: &RuleSet,
+    config: &Config,
+) -> xpx::FileCheckResult {
+    #[cfg(feature = "typed")]
+    let result = xpx::types::check_source_hermetic(source, path, rules, config);
+    #[cfg(not(feature = "typed"))]
+    let result = xpx::check_source_with_config(source, path, rules, config);
+    assert!(
+        result.io_error.is_none(),
+        "{}: {:?}",
+        path.display(),
+        result.io_error
+    );
+    result
+}
+
+fn exercised_rules() -> impl Iterator<Item = &'static RuleMeta> {
+    all_rules()
+        .iter()
+        .copied()
+        .filter(|rule| cfg!(feature = "typed") || !rule.requires_types())
+}
+
 fn virtual_sample_path(samples_root: &Path, path: &Path) -> PathBuf {
     // Strip the checkout prefix (e.g. `tests/fixtures/curated/samples`) so ancestor `tests`
     // components never trigger `is_test_path` rules on non-test golden samples.
@@ -373,7 +399,7 @@ fn apply_fixes_to_fixpoint(
     let mut current = initial.to_string();
     let mut total = 0;
     for _ in 0..10 {
-        let res = xpx::check_source_with_config(&current, path, rule_set, config);
+        let res = check_sample(&current, path, rule_set, config);
         assert!(
             res.syntax_error.is_none(),
             "autofix produced invalid Python in {}: {:?}",
@@ -427,10 +453,10 @@ fn golden_samples_match_registered_rules() {
     };
 
     let registered_by_id: BTreeMap<&str, &'static RuleMeta> =
-        all_rules().iter().copied().map(|r| (r.id, r)).collect();
+        exercised_rules().map(|r| (r.id, r)).collect();
     let rule_set = RuleSet::default();
     let sample_config = golden_sample_config(&samples_root);
-    let mut hits_per_rule: BTreeMap<&str, usize> = all_rules().iter().map(|r| (r.id, 0)).collect();
+    let mut hits_per_rule: BTreeMap<&str, usize> = exercised_rules().map(|r| (r.id, 0)).collect();
     let mut failures = Vec::new();
 
     for path in collect_all_sample_files(&samples_root) {
@@ -439,8 +465,7 @@ fn golden_samples_match_registered_rules() {
         let source = fs::read_to_string(&path).expect("failed to read golden sample");
         let expected = parse_expected_markers(&source, sample_packs, &spec, &registered_by_id);
 
-        let result =
-            xpx::check_source_with_config(&source, &virtual_path, &rule_set, &sample_config);
+        let result = check_sample(&source, &virtual_path, &rule_set, &sample_config);
         assert!(
             result.syntax_error.is_none(),
             "unexpected syntax error in {}: {:?}",
@@ -556,8 +581,7 @@ fn autofixes_produce_valid_python_and_safe_fixes_clear_diagnostics() {
     for path in collect_all_sample_files(&samples_root) {
         let virtual_path = virtual_sample_path(&samples_root, &path);
         let source = fs::read_to_string(&path).expect("failed to read sample");
-        let initial =
-            xpx::check_source_with_config(&source, &virtual_path, &rule_set, &sample_config);
+        let initial = check_sample(&source, &virtual_path, &rule_set, &sample_config);
         for diag in &initial.diagnostics {
             if diag
                 .fix
@@ -571,12 +595,7 @@ fn autofixes_produce_valid_python_and_safe_fixes_clear_diagnostics() {
         let (safe_fixed, safe_applied) =
             apply_fixes_to_fixpoint(&source, &virtual_path, &rule_set, &sample_config, false);
         if safe_applied > 0 {
-            let after = xpx::check_source_with_config(
-                &safe_fixed,
-                &virtual_path,
-                &rule_set,
-                &sample_config,
-            );
+            let after = check_sample(&safe_fixed, &virtual_path, &rule_set, &sample_config);
             assert!(
                 after.syntax_error.is_none(),
                 "safe autofix produced invalid Python in {}: {:?}",
@@ -599,8 +618,7 @@ fn autofixes_produce_valid_python_and_safe_fixes_clear_diagnostics() {
         let (all_fixed, all_applied) =
             apply_fixes_to_fixpoint(&source, &virtual_path, &rule_set, &sample_config, true);
         if all_applied > 0 {
-            let after_all =
-                xpx::check_source_with_config(&all_fixed, &virtual_path, &rule_set, &sample_config);
+            let after_all = check_sample(&all_fixed, &virtual_path, &rule_set, &sample_config);
             assert!(
                 after_all.syntax_error.is_none(),
                 "unsafe autofix produced invalid Python in {}: {:?}",
@@ -610,10 +628,7 @@ fn autofixes_produce_valid_python_and_safe_fixes_clear_diagnostics() {
         }
     }
 
-    for rule in all_rules()
-        .iter()
-        .filter(|r| r.fix_safety == FixSafety::Safe)
-    {
+    for rule in exercised_rules().filter(|r| r.fix_safety == FixSafety::Safe) {
         if RULES_WITHOUT_POSITIVE_MARKERS.contains(&rule.id)
             || unexercised_allowlist.contains_key(rule.id)
         {
@@ -695,8 +710,7 @@ fn registered_rules_match_pure_spec_metadata_and_exercise_fixes() {
     for path in collect_all_sample_files(&samples_root) {
         let virtual_path = virtual_sample_path(&samples_root, &path);
         let source = fs::read_to_string(&path).expect("failed to read sample");
-        let result =
-            xpx::check_source_with_config(&source, &virtual_path, &rule_set, &sample_config);
+        let result = check_sample(&source, &virtual_path, &rule_set, &sample_config);
         for diag in &result.diagnostics {
             if diag.fix.is_some() {
                 rules_with_emitted_fix.insert(diag.rule.id);
@@ -704,10 +718,7 @@ fn registered_rules_match_pure_spec_metadata_and_exercise_fixes() {
         }
     }
 
-    for rule in all_rules()
-        .iter()
-        .filter(|r| r.fix_safety != FixSafety::None)
-    {
+    for rule in exercised_rules().filter(|r| r.fix_safety != FixSafety::None) {
         if RULES_WITHOUT_POSITIVE_MARKERS.contains(&rule.id)
             || unexercised_allowlist.contains_key(rule.id)
         {
@@ -812,7 +823,7 @@ fn workflow_fixes_require_unsafe_and_clear_their_markerless_samples() {
         }
         let source = fs::read_to_string(&path).expect("workflow fixture");
         let rules = RuleSet::from_selectors(&[id.to_owned()], &[]).expect("workflow rule");
-        let check = |text| xpx::check_source_with_config(text, &path, &rules, &config);
+        let check = |text| check_sample(text, &path, &rules, &config);
         let before = check(&source);
         assert_eq!(before.diagnostics.len(), 1, "{id}");
         let diagnostic = &before.diagnostics[0];

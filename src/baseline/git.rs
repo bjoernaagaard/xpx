@@ -1,9 +1,9 @@
 //! Read a commit without checking it out. Git supplies rename pairs and the
 //! tracked inventory, while normal xpx discovery supplies working-tree targets.
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, ensure};
 use rustc_hash::FxHashMap;
@@ -93,6 +93,7 @@ struct LinkLookup {
     hops: u8,
     retargeted: bool,
     leaf_link: bool,
+    committed_only: bool,
 }
 
 #[derive(Default)]
@@ -101,14 +102,22 @@ struct InputChanges {
     added: Vec<PathBuf>,
 }
 
-pub(super) struct Revision {
+pub(crate) struct Revision {
+    #[cfg(feature = "typed")]
+    pub(crate) db: crate::types::engine::SharedDb,
+    #[cfg(feature = "typed")]
+    snapshot: OnceLock<Result<std::sync::Arc<Snapshot>, String>>,
+    #[cfg(feature = "typed")]
+    pub(crate) targets: Vec<PathBuf>,
+    #[cfg(feature = "typed")]
+    submodules: BTreeSet<String>,
     commit: String,
     tracked: BTreeSet<String>,
-    links: BTreeMap<PathBuf, OnceCell<PathBuf>>,
+    links: BTreeMap<PathBuf, OnceLock<PathBuf>>,
     name_roots: Vec<Selection>,
     citations: Vec<Selection>,
     added: BTreeSet<PathBuf>,
-    untracked: OnceCell<BTreeSet<PathBuf>>,
+    untracked: OnceLock<BTreeSet<PathBuf>>,
     changed: BTreeSet<String>,
     converted: BTreeSet<String>,
     renamed: BTreeMap<String, String>,
@@ -116,7 +125,7 @@ pub(super) struct Revision {
 }
 
 impl Revision {
-    pub(super) fn load(root: &Path, reference: &str) -> Result<Self> {
+    fn resolve_commit(root: &Path, reference: &str) -> Result<String> {
         ensure!(!reference.trim().is_empty(), "empty Git ref for --since");
         let commit = git(
             root,
@@ -133,10 +142,17 @@ impl Revision {
             matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid Git ref {reference:?} for --since"
         );
+        Ok(commit)
+    }
+
+    pub(super) fn load(root: &Path, reference: &str) -> Result<Self> {
+        let commit = Self::resolve_commit(root, reference)?;
         let tree = git(root, &["ls-tree", "-rz", &commit, "--"])?;
         // Decode paths individually. Unrelated non-UTF-8 names must not
         // invalidate the inventory or desynchronize rename fields.
         let mut tracked = BTreeSet::new();
+        #[cfg(feature = "typed")]
+        let mut submodules = BTreeSet::new();
         let mut links = BTreeMap::new();
         for entry in tree.split(|&b| b == 0) {
             let Some((mode, path)) = std::str::from_utf8(entry)
@@ -145,10 +161,14 @@ impl Revision {
             else {
                 continue;
             };
+            #[cfg(feature = "typed")]
+            if mode.starts_with("160000") {
+                submodules.insert(path.to_owned());
+            }
             if mode.starts_with("100") {
                 tracked.insert(path.to_owned());
             } else if mode.starts_with("120000") {
-                links.insert(root.join(path), OnceCell::new());
+                links.insert(root.join(path), OnceLock::new());
             }
         }
         let diff = git(
@@ -216,13 +236,21 @@ impl Revision {
             }
         }
         let mut revision = Self {
+            #[cfg(feature = "typed")]
+            db: OnceLock::new(),
+            #[cfg(feature = "typed")]
+            snapshot: OnceLock::new(),
+            #[cfg(feature = "typed")]
+            targets: Vec::new(),
+            #[cfg(feature = "typed")]
+            submodules,
             commit,
             tracked,
             links,
             name_roots: Vec::new(),
             citations: Vec::new(),
             added,
-            untracked: OnceCell::new(),
+            untracked: OnceLock::new(),
             changed,
             converted,
             renamed,
@@ -269,19 +297,7 @@ impl Revision {
     }
 
     fn show(&self, root: &Path, path: &str) -> Result<Option<String>> {
-        let object = format!("{}:{path}", self.commit);
-        // Compare checkout content on both sides, including LFS notebooks
-        // whose raw blobs are only pointers. Git applies configured filters.
-        let bytes = if self.converted.contains(path) {
-            git_with_attrs(
-                root,
-                &["cat-file", "--filters", &object],
-                Some(&self.commit),
-            )
-        } else {
-            git(root, &["show", "--no-textconv", &object, "--"])
-        }
-        .with_context(|| format!("cannot read {path:?} at {}", self.commit))?;
+        let bytes = read_blob(root, &self.commit, &self.converted, path)?;
         // Invalid historical input has no comparable diagnostics. A Git
         // failure above is still fatal, as are errors in the current file.
         Ok(String::from_utf8(bytes).ok())
@@ -360,6 +376,55 @@ impl Revision {
         Ok(changes)
     }
 
+    #[cfg(feature = "typed")]
+    pub(crate) fn snapshot(&self, root: &Path) -> Result<std::sync::Arc<Snapshot>> {
+        self.snapshot
+            .get_or_init(|| {
+                Snapshot::new(self, root)
+                    .map(std::sync::Arc::new)
+                    .map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .map(std::sync::Arc::clone)
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    }
+
+    #[cfg(feature = "typed")]
+    fn historical_targets(
+        &self,
+        targets: &Targets<'_>,
+        checked: &[Checked<'_>],
+        changes: &InputChanges,
+        config: &Config,
+    ) -> Vec<PathBuf> {
+        let current = checked.iter().map(|file| {
+            targets
+                .root
+                .join(self.renamed.get(&file.relative).unwrap_or(&file.relative))
+        });
+        // Deleted scripts, moves out of scope, and former directory-link targets have
+        // no current counterpart. Register them before any worker imports them.
+        let previous = self
+            .historical_candidates(changes)
+            .iter()
+            .filter(|old| self.tracked.contains(*old))
+            .map(|old| targets.root.join(old))
+            .filter(|path| targets.historical_path(path, config).is_some());
+        current
+            .chain(previous)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn historical_candidates(&self, changes: &InputChanges) -> &BTreeSet<String> {
+        if changes.previous.is_empty() {
+            &self.changed
+        } else {
+            &self.tracked
+        }
+    }
+
     pub(super) fn counts(
         mut self,
         targets: &mut Targets<'_>,
@@ -367,6 +432,10 @@ impl Revision {
         checked: &[Checked<'_>],
     ) -> Result<(Counts, usize)> {
         let changes = self.restore_inputs(targets)?;
+        #[cfg(feature = "typed")]
+        if options.needs_types() {
+            self.targets = self.historical_targets(targets, checked, &changes, &options.config);
+        }
         let mut prior = options.clone();
         let cross_file = options.config.has_source_reference_config()
             && options
@@ -423,9 +492,10 @@ impl Revision {
             } else {
                 file.path
             };
-            // A clean tracked file under identical settings has exactly the same
-            // multiset. No subprocess or second check is needed for that file.
-            if old == path
+            // Reuse only file-local results. A clean typed target still depends
+            // on its imported modules, including those outside the selected paths.
+            if !file.result.used_types
+                && old == path
                 && input == file.path
                 && !self.changed.contains(path)
                 && !self.context_changed(targets, file, config, cross_file)?
@@ -441,11 +511,7 @@ impl Revision {
         }
         // A link can move away from a whole directory without changing
         // any of the old files. Count those files once even if still on disk.
-        let candidates = if changes.previous.is_empty() {
-            &self.changed
-        } else {
-            &self.tracked
-        };
+        let candidates = self.historical_candidates(&changes);
         let mut resolved = 0;
         for old in candidates {
             if consumed.contains(old) || !self.tracked.contains(old) {
@@ -482,15 +548,16 @@ impl Revision {
         let root = &targets.root;
         // An unchanged name target may need re-evaluation under the old
         // reference corpus. Its bytes are already available locally.
-        let source = if self.changed.contains(old) || !root.join(old).is_file() {
-            let Some(text) = self.show(root, old)? else {
-                return Ok(Vec::new());
+        let source =
+            if options.needs_types() || self.changed.contains(old) || !root.join(old).is_file() {
+                let Some(text) = self.show(root, old)? else {
+                    return Ok(Vec::new());
+                };
+                text
+            } else {
+                std::fs::read_to_string(root.join(old))
+                    .with_context(|| format!("cannot read {old:?}"))?
             };
-            text
-        } else {
-            std::fs::read_to_string(root.join(old))
-                .with_context(|| format!("cannot read {old:?}"))?
-        };
         // Path-sensitive rules must see the same spelling on both sides.
         let original = root.join(old);
         let mode = scopes::Mode::Historical(scopes::Historical {
@@ -500,18 +567,29 @@ impl Revision {
             citation: self.selected(root, &original, check_path, &self.citations)?,
         });
         let notebook = self.was_notebook(root, &original, check_path)?;
+        let session = crate::Session {
+            config: &options.config,
+            #[cfg(feature = "typed")]
+            engine: crate::types::engine::Engine::historical(options, self, root, old),
+        };
         let (mut result, scopes) = scopes::with_scopes(mode, || {
             if notebook {
-                return crate::notebook::check_notebook_with_options(&source, check_path, options);
+                return crate::notebook::check_notebook_with_options(
+                    &source, check_path, options, &session,
+                );
             }
             let rules = options
                 .config
                 .rule_set_for_path(&options.rule_set, check_path);
-            let mut result =
-                crate::check_python_source(&source, check_path, &rules, &options.config);
+            let mut result = crate::check_python_source(&source, check_path, &rules, &session);
             result.source = Some(source);
             crate::filter_min_severity(result, options.min_severity)
         });
+        if result.used_types
+            && let Some(error) = result.io_error.as_ref()
+        {
+            anyhow::bail!("cannot check {old:?} at {}: {}", self.commit, error.message);
+        }
         // As with historical Python syntax errors, malformed notebooks
         // contribute no findings and can be fixed or deleted.
         Ok(fingerprints(path, &mut result, &scopes))
@@ -650,10 +728,16 @@ impl Revision {
                 } else {
                     let object = format!("{}:{}", self.commit, relative(root, &resolved)?);
                     let bytes = git(root, &["show", "--no-textconv", &object, "--"])?;
-                    let target = std::str::from_utf8(&bytes)?;
+                    let target = match std::str::from_utf8(&bytes) {
+                        Ok(target) => target,
+                        // An unrelated non-UTF-8 destination cannot name a module in the index.
+                        Err(_) if lookup.committed_only => return Ok(None),
+                        Err(error) => return Err(error.into()),
+                    };
                     slot.get_or_init(|| PathBuf::from(target))
                 }
-            } else if !root.starts_with(&resolved)
+            } else if !lookup.committed_only
+                && !root.starts_with(&resolved)
                 && let Ok(target) = resolved.read_link()
                 && (!resolved.starts_with(root) || self.ignored_link(root, &resolved)?)
             {
@@ -844,5 +928,214 @@ impl Revision {
             .collect();
         config.init_references_with_sources_map(&files, &borrowed);
         Ok(())
+    }
+}
+
+fn read_blob(
+    root: &Path,
+    commit: &str,
+    converted: &BTreeSet<String>,
+    path: &str,
+) -> Result<Vec<u8>> {
+    let object = format!("{commit}:{path}");
+    // Compare checkout content on both sides, including LFS notebooks
+    // whose raw blobs are only pointers. Git applies configured filters.
+    let bytes = if converted.contains(path) {
+        git_with_attrs(root, &["cat-file", "--filters", &object], Some(commit))
+    } else {
+        git(root, &["show", "--no-textconv", &object, "--"])
+    }
+    .with_context(|| format!("cannot read {path:?} at {commit}"))?;
+    Ok(bytes)
+}
+
+/// Ruff owns metadata, directory lookup and canonicalization in a closed filesystem.
+/// Only blobs actually requested by ty are decoded, using the same Git filters as targets.
+#[cfg(feature = "typed")]
+#[derive(Debug)]
+pub(crate) struct Snapshot {
+    pub index: ruff_db::system::InMemorySystem,
+    external: BTreeSet<ruff_db::system::SystemPathBuf>,
+    links: BTreeMap<ruff_db::system::SystemPathBuf, ruff_db::system::SystemPathBuf>,
+    root: PathBuf,
+    commit: String,
+    converted: BTreeSet<String>,
+    pub error: OnceLock<String>,
+}
+
+#[cfg(feature = "typed")]
+impl Snapshot {
+    pub fn new(revision: &Revision, root: &Path) -> Result<Self> {
+        use ruff_db::system::{InMemorySystem, SystemPath};
+        let index = InMemorySystem::default();
+        let base = SystemPath::from_std_path(root)
+            .context("non-UTF-8 Git root")?
+            .simplified();
+        // Git does not track its own marker, but ty needs it to locate src/ for
+        // scripts outside an explicitly configured subproject.
+        index.fs().create_directory_all(base.join(".git"))?;
+        for name in &revision.tracked {
+            index.fs().write_file_all(base.join(name), "")?;
+        }
+        let external = Self::index_external(revision, root, base, &index)?;
+        // MemoryFileSystem has no symlink nodes. Index each valid link for directory
+        // listings, and route its contents through the same committed-link resolver.
+        let mut links = BTreeMap::new();
+        let mut directories = Vec::new();
+        for path in revision.links.keys() {
+            let mut lookup = LinkLookup {
+                committed_only: true,
+                ..LinkLookup::default()
+            };
+            let Some((destination, _)) = revision.resolve_reference(root, path, &mut lookup)?
+            else {
+                continue;
+            };
+            let link = SystemPath::from_std_path(path)
+                .context("non-UTF-8 Git link")?
+                .simplified();
+            let Some(dest) = SystemPath::from_std_path(&destination).map(SystemPath::simplified)
+            else {
+                continue;
+            };
+            // Only the roots of ignored trees and submodules appear in the index.
+            let outside = !dest.starts_with(base) || dest.ancestors().any(|p| external.contains(p));
+            if index.fs().is_file(dest) || (outside && dest.as_std_path().is_file()) {
+                index.fs().write_file_all(link, "")?;
+            } else if outside && dest.as_std_path().is_dir() {
+                index.fs().create_directory_all(link)?;
+            } else {
+                directories.push((link.to_path_buf(), dest.to_path_buf()));
+                continue;
+            }
+            links.insert(link.to_path_buf(), dest.to_path_buf());
+        }
+        // File aliases may be the only entries creating a directory in the index.
+        while !directories.is_empty() {
+            let count = directories.len();
+            let mut pending = Vec::new();
+            for (link, dest) in directories {
+                if index.fs().is_directory(&dest) {
+                    index.fs().create_directory_all(&link)?;
+                    links.insert(link, dest);
+                } else {
+                    pending.push((link, dest));
+                }
+            }
+            if pending.len() == count {
+                break;
+            }
+            directories = pending;
+        }
+        Ok(Self {
+            index,
+            external,
+            links,
+            root: base.as_std_path().to_owned(),
+            commit: revision.commit.clone(),
+            converted: revision.converted.clone(),
+            error: OnceLock::new(),
+        })
+    }
+
+    // Make external entries visible in the parent's historical directory listing.
+    // Ask Git only for ignored names, collapsing ignored trees such as .venv/.
+    fn index_external(
+        revision: &Revision,
+        raw_root: &Path,
+        root: &ruff_db::system::SystemPath,
+        index: &ruff_db::system::InMemorySystem,
+    ) -> Result<BTreeSet<ruff_db::system::SystemPathBuf>> {
+        let ignored = git(
+            raw_root,
+            &[
+                "ls-files",
+                "-z",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+                "--",
+            ],
+        )?;
+        let names = ignored
+            .split(|&byte| byte == 0)
+            .filter_map(|name| std::str::from_utf8(name).ok())
+            .map(|name| name.trim_end_matches('/'))
+            .filter(|name| !name.is_empty());
+        let mut external = BTreeSet::new();
+        for name in names.chain(revision.submodules.iter().map(String::as_str)) {
+            let path = root.join(name);
+            // Git link keys retain the canonical Windows verbatim prefix.
+            let raw_path = raw_root.join(name);
+            // Do not overlay a historical file or link with a newly ignored tree.
+            if revision.changed.contains(name)
+                || revision.renamed.contains_key(name)
+                || revision.tracks(name)
+                || revision.has_links_under(&raw_path)
+                || raw_path
+                    .ancestors()
+                    .any(|entry| revision.links.contains_key(entry))
+                || path
+                    .ancestors()
+                    .any(|entry| index.fs().is_file(entry) || external.contains(entry))
+            {
+                continue;
+            }
+            if path.as_std_path().is_dir() {
+                index.fs().create_directory_all(&path)?;
+            } else if path.as_std_path().is_file() {
+                index.fs().write_file_all(&path, "")?;
+            } else {
+                continue;
+            }
+            external.insert(path);
+        }
+        Ok(external)
+    }
+
+    pub fn contains(&self, path: &ruff_db::system::SystemPath) -> bool {
+        path.as_std_path().starts_with(&self.root)
+            && !path.ancestors().any(|p| self.external.contains(p))
+    }
+
+    pub fn resolve<'a>(
+        &self,
+        mut resolved: std::borrow::Cow<'a, ruff_db::system::SystemPath>,
+    ) -> std::borrow::Cow<'a, ruff_db::system::SystemPath> {
+        use std::borrow::Cow;
+        if self.links.is_empty() {
+            return resolved;
+        }
+        // A directory alias may contain another link. Bound recursive directory aliases.
+        for _ in 0..40 {
+            let Some(next) = resolved.ancestors().find_map(|parent| {
+                let target = self.links.get(parent)?;
+                Some(if parent == resolved.as_ref() {
+                    target.to_path_buf()
+                } else {
+                    target.join(resolved.strip_prefix(parent).ok()?)
+                })
+            }) else {
+                break;
+            };
+            resolved = Cow::Owned(next);
+        }
+        resolved
+    }
+
+    pub fn read(&self, path: &ruff_db::system::SystemPath) -> std::io::Result<String> {
+        let path = self.index.fs().canonicalize(path)?;
+        // A cycle through an external alias can exhaust the resolver's hop limit.
+        if self.links.contains_key(&path) {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        let key = relative(&self.root, path.as_std_path()).map_err(std::io::Error::other)?;
+        let bytes =
+            read_blob(&self.root, &self.commit, &self.converted, &key).map_err(|error| {
+                self.error.get_or_init(|| error.to_string());
+                std::io::Error::other(error)
+            })?;
+        String::from_utf8(bytes).map_err(std::io::Error::other)
     }
 }

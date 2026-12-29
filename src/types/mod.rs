@@ -1,4 +1,5 @@
 pub mod db;
+pub(crate) mod engine;
 pub mod facts;
 pub mod key_provenance;
 pub mod module_effects;
@@ -12,6 +13,7 @@ pub use db::{
     EnvironmentMode, FixLoopOutcome, LoadedTargetFile, ParsedHandle, TargetLoadError, TyConfig,
     XpxDb, apply_fix_loop_with_db, build_ty_rayon_pool, derive_src_roots, is_ipynb_path,
 };
+pub use engine::check_source_hermetic;
 pub use facts::{FileFacts, ObjectLibrary};
 pub use key_provenance::{JoinKeyEvidence, prove_join_keys};
 pub use module_effects::{

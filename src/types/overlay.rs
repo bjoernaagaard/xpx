@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use ruff_db::system::{
 };
 use ruff_notebook::{Notebook, NotebookError};
 
+use crate::baseline::git::Snapshot;
 use crate::types::stubs::{
     BUNDLED_STUBS, PROBES_FILE_NAME, PROBES_STUB_CONTENT, join_virtual_stub_path,
 };
@@ -106,13 +108,23 @@ impl VirtualStubTree {
     }
 }
 
+#[derive(Debug)]
+pub(super) enum Buffer {
+    Python(String),
+    Notebook(Box<Notebook>),
+}
+
 /// Cross-platform [`System`] overlaying an immutable virtual stub directory on top of [`OsSystem`].
 ///
 /// Implements [`System`] directly without delegating Windows paths to `MemoryFileSystem`.
 #[derive(Debug, Clone)]
 pub struct OverlaySystem {
     os: OsSystem,
+    isolated: Option<ruff_db::system::InMemorySystem>,
     virtual_tree: Arc<VirtualStubTree>,
+    pub(super) environment_roots: Arc<[SystemPathBuf]>,
+    pub(super) snapshot: Option<Arc<Snapshot>>,
+    pub(super) buffer: Option<Arc<(SystemPathBuf, Buffer)>>,
 }
 
 impl OverlaySystem {
@@ -127,16 +139,132 @@ impl OverlaySystem {
             enabled_libraries,
             mount_probes,
         ));
-        Self { os, virtual_tree }
+        Self {
+            os,
+            isolated: None,
+            virtual_tree,
+            environment_roots: Arc::default(),
+            snapshot: None,
+            buffer: None,
+        }
     }
 
-    pub fn virtual_root(&self) -> &SystemPath {
-        &self.virtual_tree.root
+    pub(super) fn mount_stubs(&mut self, libraries: &BTreeSet<&'static str>) {
+        self.virtual_tree = Arc::new(VirtualStubTree::new(
+            self.virtual_root().to_path_buf(),
+            libraries,
+            true,
+        ));
+    }
+
+    pub(super) fn isolate(&mut self, path: &SystemPath) -> Result<()> {
+        let memory = ruff_db::system::InMemorySystem::default();
+        memory.fs().create_directory_all(self.current_directory())?;
+        if let Some(parent) = path.parent() {
+            memory.fs().create_directory_all(parent)?;
+        }
+        self.isolated = Some(memory);
+        Ok(())
+    }
+
+    fn base(&self) -> &dyn System {
+        if let Some(memory) = &self.isolated {
+            memory
+        } else {
+            &self.os
+        }
+    }
+
+    // Read repository files at the revision, except for the selected interpreter's
+    // libraries. Check external aliases as well, including editable installs that
+    // link back to project code. Never consult a live link inside the checkout.
+    fn resolve<'a>(&self, path: &'a SystemPath) -> (Option<&Snapshot>, Cow<'a, SystemPath>) {
+        let Some(snapshot) = self.snapshot.as_deref() else {
+            return (None, Cow::Borrowed(path));
+        };
+        let project_file = |path: &SystemPath| {
+            snapshot.contains(path)
+                && !self
+                    .environment_roots
+                    .iter()
+                    .any(|root| path.starts_with(root))
+        };
+        let mut current = Cow::Borrowed(path.simplified());
+        for _ in 0..40 {
+            if project_file(&current) {
+                current = snapshot.resolve(current);
+                // A committed link can target an ignored module or submodule.
+                // Keep its committed destination even if the live link changed.
+                if project_file(&current) {
+                    return (Some(snapshot), current);
+                }
+            }
+            let Some(next) = Self::external_destination(&current) else {
+                return (None, current);
+            };
+            current = Cow::Owned(next);
+        }
+        // Never follow a cycle back into the live checkout.
+        (Some(snapshot), current)
+    }
+
+    fn filesystem<'a>(&self, path: &'a SystemPath) -> (&dyn System, Cow<'a, SystemPath>) {
+        let (snapshot, resolved) = self.resolve(path);
+        let system: &dyn System = match snapshot {
+            Some(snapshot) => &snapshot.index,
+            None => self.base(),
+        };
+        (system, resolved)
+    }
+
+    // Expand only the first external link. Its destination may itself be a
+    // committed link that was deleted or retargeted in the working tree.
+    fn external_destination(path: &SystemPath) -> Option<SystemPathBuf> {
+        let mut prefix = std::path::PathBuf::new();
+        let mut parts = path.as_std_path().components();
+        while let Some(part) = parts.next() {
+            prefix.push(part);
+            if let Ok(target) = prefix.read_link() {
+                let parent = SystemPath::from_std_path(prefix.parent()?)?;
+                let target = SystemPath::from_std_path(&target)?.simplified();
+                let suffix = SystemPath::from_std_path(parts.as_path())?;
+                let destination = SystemPath::absolute(target, parent);
+                // Joining an empty suffix appends a directory separator to a file.
+                return Some(if suffix.as_str().is_empty() {
+                    destination
+                } else {
+                    destination.join(suffix)
+                });
+            }
+        }
+        None
+    }
+
+    fn input(&self, path: &SystemPath) -> Option<&Buffer> {
+        let (target, buffer) = self.buffer.as_deref()?;
+        (target.as_path() == path).then_some(buffer)
     }
 
     pub fn os(&self) -> &OsSystem {
         &self.os
     }
+
+    pub fn virtual_root(&self) -> &SystemPath {
+        &self.virtual_tree.root
+    }
+}
+
+// A virtual leaf need not exist. Resolve its longest existing ancestor before
+// collapsing ".." so a symlink followed by ".." follows the filesystem.
+pub(super) fn buffer_path(system: &OsSystem, path: &SystemPath) -> SystemPathBuf {
+    for parent in path.ancestors() {
+        if let Ok(base) = system.canonicalize_path(parent)
+            && let Ok(suffix) = path.strip_prefix(parent)
+        {
+            return SystemPath::absolute(suffix, base);
+        }
+    }
+    SystemPath::absolute(path, system.current_directory())
 }
 
 fn not_found(path: &SystemPath) -> io::Error {
@@ -158,7 +286,24 @@ fn is_a_directory(path: &SystemPath) -> io::Error {
 }
 
 impl System for OverlaySystem {
+    fn source_type(&self, path: &SystemPath) -> Option<ruff_python_ast::PySourceType> {
+        if crate::notebook::has_notebook_extension(path.as_std_path()) {
+            return Some(ruff_python_ast::PySourceType::Ipynb);
+        }
+        match self.input(path)? {
+            Buffer::Notebook(_) => Some(ruff_python_ast::PySourceType::Ipynb),
+            Buffer::Python(_) => Some(ruff_python_ast::PySourceType::from(path.as_std_path())),
+        }
+    }
+
     fn path_metadata(&self, path: &SystemPath) -> Result<Metadata> {
+        if self.input(path).is_some() {
+            return Ok(Metadata::new(
+                FileRevision::new(1),
+                Some(0o444),
+                FileType::File,
+            ));
+        }
         if self.virtual_tree.is_under_root(path) {
             let Some((_, node)) = self.virtual_tree.lookup(path) else {
                 return Err(not_found(path));
@@ -169,20 +314,28 @@ impl System for OverlaySystem {
             };
             return Ok(Metadata::new(FileRevision::new(1), Some(0o444), file_type));
         }
-        self.os.path_metadata(path)
+        let (system, resolved) = self.filesystem(path);
+        system.path_metadata(&resolved)
     }
 
     fn canonicalize_path(&self, path: &SystemPath) -> Result<SystemPathBuf> {
+        if self.input(path).is_some() {
+            return Ok(path.to_path_buf());
+        }
         if self.virtual_tree.is_under_root(path) {
             let Some((normalized, _)) = self.virtual_tree.lookup(path) else {
                 return Err(not_found(path));
             };
             return Ok(normalized);
         }
-        self.os.canonicalize_path(path)
+        let (system, resolved) = self.filesystem(path);
+        system.canonicalize_path(&resolved)
     }
 
     fn is_same_file(&self, first: &SystemPath, second: &SystemPath) -> Result<bool> {
+        if self.snapshot.is_some() || self.input(first).is_some() || self.input(second).is_some() {
+            return Ok(self.canonicalize_path(first)? == self.canonicalize_path(second)?);
+        }
         let first_virtual = self.virtual_tree.is_under_root(first);
         let second_virtual = self.virtual_tree.is_under_root(second);
         if first_virtual || second_virtual {
@@ -194,7 +347,7 @@ impl System for OverlaySystem {
                         .0,
                 )
             } else {
-                let _ = self.os.path_metadata(first)?;
+                let _ = self.base().path_metadata(first)?;
                 None
             };
             let second_norm = if second_virtual {
@@ -205,20 +358,20 @@ impl System for OverlaySystem {
                         .0,
                 )
             } else {
-                let _ = self.os.path_metadata(second)?;
+                let _ = self.base().path_metadata(second)?;
                 None
             };
             return Ok(first_norm.is_some() && first_norm == second_norm);
         }
-        self.os.is_same_file(first, second)
+        self.base().is_same_file(first, second)
     }
 
     fn which(&self, binary_name: &str) -> WhichResult {
-        self.os.which(binary_name)
+        self.base().which(binary_name)
     }
 
     fn command_executor(&self) -> Option<&dyn CommandExecutor> {
-        self.os.command_executor()
+        self.base().command_executor()
     }
 
     fn read_to_string(&self, path: &SystemPath) -> Result<String> {
@@ -229,25 +382,39 @@ impl System for OverlaySystem {
                 None => Err(not_found(path)),
             };
         }
-        self.os.read_to_string(path)
+        if let Some(Buffer::Python(text)) = self.input(path) {
+            return Ok(text.to_owned());
+        }
+        let (snapshot, resolved) = self.resolve(path);
+        if let Some(snapshot) = snapshot {
+            return snapshot.read(&resolved);
+        }
+        self.base().read_to_string(&resolved)
     }
 
     fn read_to_notebook(&self, path: &SystemPath) -> std::result::Result<Notebook, NotebookError> {
         if self.virtual_tree.is_under_root(path) {
             return Err(NotebookError::from(not_found(path)));
         }
-        self.os.read_to_notebook(path)
+        if let Some(Buffer::Notebook(notebook)) = self.input(path) {
+            return Ok(notebook.as_ref().clone());
+        }
+        let (snapshot, resolved) = self.resolve(path);
+        if let Some(snapshot) = snapshot {
+            return Notebook::from_source_code(&snapshot.read(&resolved)?);
+        }
+        self.base().read_to_notebook(&resolved)
     }
 
     fn read_virtual_path_to_string(&self, path: &SystemVirtualPath) -> Result<String> {
-        self.os.read_virtual_path_to_string(path)
+        self.base().read_virtual_path_to_string(path)
     }
 
     fn read_virtual_path_to_notebook(
         &self,
         path: &SystemVirtualPath,
     ) -> std::result::Result<Notebook, NotebookError> {
-        self.os.read_virtual_path_to_notebook(path)
+        self.base().read_virtual_path_to_notebook(path)
     }
 
     fn current_directory(&self) -> &SystemPath {
@@ -255,11 +422,11 @@ impl System for OverlaySystem {
     }
 
     fn user_config_directory(&self) -> Option<SystemPathBuf> {
-        self.os.user_config_directory()
+        self.base().user_config_directory()
     }
 
     fn cache_dir(&self) -> Option<SystemPathBuf> {
-        self.os.cache_dir()
+        self.base().cache_dir()
     }
 
     fn read_directory<'a>(
@@ -279,15 +446,43 @@ impl System for OverlaySystem {
                 .collect();
             return Ok(Box::new(entries.into_iter()));
         }
-        self.os.read_directory(path)
+        let (system, resolved) = self.filesystem(path);
+        let entries = system.read_directory(&resolved)?;
+        if resolved.as_ref() != path {
+            let parent = path.to_path_buf();
+            return Ok(Box::new(entries.map(move |entry| {
+                let entry = entry?;
+                let name = entry
+                    .path()
+                    .file_name()
+                    .ok_or_else(|| not_found(entry.path()))?;
+                Ok(DirectoryEntry::new(parent.join(name), entry.file_type()))
+            })));
+        }
+        let Some((target, _)) = self
+            .buffer
+            .as_deref()
+            .filter(|(target, _)| target.parent() == Some(path))
+        else {
+            return Ok(entries);
+        };
+        // ty discovers package modules through directory listings, including
+        // unsaved buffers. Replace any disk entry with the same virtual leaf.
+        let leaf = DirectoryEntry::new(target.to_path_buf(), FileType::File);
+        Ok(Box::new(
+            entries
+                .filter(move |entry| !matches!(entry, Ok(e) if e.path() == target.as_path()))
+                .chain(std::iter::once(Ok(leaf))),
+        ))
     }
 
     fn walk_directory(&self, path: &SystemPath) -> WalkDirectoryBuilder {
-        self.os.walk_directory(path)
+        let (system, resolved) = self.filesystem(path);
+        system.walk_directory(&resolved)
     }
 
     fn env_var(&self, name: &str) -> std::result::Result<String, std::env::VarError> {
-        self.os.env_var(name)
+        self.base().env_var(name)
     }
 
     fn as_writable(&self) -> Option<&dyn WritableSystem> {
