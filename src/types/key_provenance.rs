@@ -55,7 +55,7 @@ impl JoinKeyEvidence {
 /// Checks the keys of a `left.merge(right, ...)`, `pd.merge(left, right, ...)` or Polars
 /// `left.join(right, ...)` call. Returns `None` when the call does not name its keys as string
 /// literals, passes unsupported arguments such as `**kwargs`, occurs inside a `finally`
-/// suite, or belongs to a file where suppressed exceptions can invalidate inferred bindings.
+/// suite, or belongs to a file where exception handling can invalidate inferred bindings.
 ///
 /// The proof takes pandas uniqueness checks at their word. An `object` key column that mixes
 /// `None`, `NaN` and `pd.NA` passes them although `merge` matches these values with each other.
@@ -80,7 +80,7 @@ pub fn prove_join_keys<'ast>(
     let join = proof.parse_join(call)?;
     let at = call.range();
     let exits = facts.join_exits.get_or_init(|| JoinExits::build(facts));
-    if exits.may_suppress || exits.in_finally.contains(&at) {
+    if exits.unreliable_bindings || exits.in_finally.contains(&at) {
         return None;
     }
     let query = |keys, other| Query {
@@ -99,10 +99,10 @@ pub fn prove_join_keys<'ast>(
 }
 
 /// Python can invoke helpers implicitly, including through descriptors and callbacks.
-/// A suppression site anywhere in this file can invalidate a type used by the join.
+/// A suppression site or a write during cleanup can invalidate a type used by any join.
 #[derive(Default)]
 pub(super) struct JoinExits {
-    may_suppress: bool,
+    unreliable_bindings: bool,
     /// Cleanup code can see an earlier binding even if normal execution after it cannot.
     in_finally: FxHashSet<TextRange>,
 }
@@ -129,7 +129,7 @@ struct ExitScan<'a, 'f, 'db, 'ast> {
 
 impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
     fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
-        if self.exits.may_suppress {
+        if self.exits.unreliable_bindings {
             return;
         }
         match stmt {
@@ -142,7 +142,11 @@ impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
                         .handlers
                         .iter()
                         .any(|ast::ExceptHandler::ExceptHandler(handler)| {
-                            !ends_control_flow(&handler.body)
+                            // Even a return expression can read a stale binding.
+                            !matches!(
+                                handler.body.as_slice(),
+                                [ast::Stmt::Raise(r)] if r.exc.is_none() && r.cause.is_none()
+                            )
                         });
                 self.visit_body(&block.body);
                 self.caught = outer;
@@ -160,29 +164,38 @@ impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
                     !propagates_exceptions(self.facts, &item.context_expr, block.is_async)
                 }) =>
             {
-                self.exits.may_suppress = true;
+                self.exits.unreliable_bindings = true;
             }
             ast::Stmt::Break(_) | ast::Stmt::Continue(_) | ast::Stmt::Return(_)
                 if self.in_finally =>
             {
-                self.exits.may_suppress = true;
+                self.exits.unreliable_bindings = true;
             }
             _ => walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr_context(&mut self, context: &'ast ast::ExprContext) {
+        // On abnormal exits ty can miss writes and deletes in the cleanup suite.
+        if self.in_finally && !context.is_load() {
+            self.exits.unreliable_bindings = true;
         }
     }
 
     fn visit_expr(&mut self, expr: &'ast ast::Expr) {
         // Hashing, formatting and unpacking can raise without a checkpoint in ty.
         if self.caught
-            && matches!(
-                expr,
-                ast::Expr::Dict(_)
-                    | ast::Expr::Set(_)
-                    | ast::Expr::FString(_)
-                    | ast::Expr::Starred(_)
-            )
+            && match expr {
+                ast::Expr::Dict(dict) => dict
+                    .items
+                    .iter()
+                    .any(|item| !item.key.as_ref().is_some_and(ast::Expr::is_literal_expr)),
+                ast::Expr::Set(set) => !set.elts.iter().all(ast::Expr::is_literal_expr),
+                ast::Expr::FString(_) | ast::Expr::Starred(_) => true,
+                _ => false,
+            }
         {
-            self.exits.may_suppress = true;
+            self.exits.unreliable_bindings = true;
             return;
         }
         if self.in_finally && expr.is_call_expr() {
@@ -285,10 +298,11 @@ enum KeyPlace {
 }
 
 /// Where the evidence for at least one column comes from.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ColumnCheck {
-    Mask,
-    ProjectedPeer,
+#[derive(Clone, Copy)]
+enum ColumnCheck<'ast> {
+    Mask(Option<(&'ast ast::Expr, TextRange)>),
+    Projection,
+    BeforeAssign,
     BeforeReset { named: bool },
 }
 
@@ -1029,26 +1043,21 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         frame: &'ast ast::Expr,
         peer: Option<(&'ast ast::Expr, TextRange)>,
     ) -> bool {
-        // pandas requires equal column depths at merge. If either input of an inner merge
-        // is empty there are no matches. Do not carry this fact through intervening calls.
         frame
             .as_name_expr()
             .is_some_and(|name| self.is_row_mask(mask, name, 0))
-            && (self.flat_when_nonempty(frame, mask.range(), 0, ColumnCheck::Mask)
-                || peer.is_some_and(|(other, at)| {
-                    // A frame with rows but no columns can join on a named index.
-                    // In that case drop_duplicates skips validation of its subset.
-                    other.as_subscript_expr().is_some_and(|projection| {
-                        projection.slice.is_list_expr()
-                            && self.key_list(&projection.slice).is_some()
-                            && self.flat_when_nonempty(
-                                &projection.value,
-                                at,
-                                0,
-                                ColumnCheck::ProjectedPeer,
-                            )
-                    })
-                }))
+            && self.flat_when_nonempty(frame, mask.range(), 0, ColumnCheck::Mask(peer))
+    }
+
+    /// Equal column depths at an inner merge establish the depth of a grouped
+    /// result when rows match. They cannot prove that a prior deduplication
+    /// checked its subset before an assignment added the first column.
+    fn flat_peer(&self, other: &'ast ast::Expr, at: TextRange) -> bool {
+        other.as_subscript_expr().is_some_and(|projection| {
+            projection.slice.is_list_expr()
+                && self.key_list(&projection.slice).is_some()
+                && self.flat_when_nonempty(&projection.value, at, 0, ColumnCheck::Projection)
+        })
     }
 
     /// Positive evidence for a single column level. A uniqueness guard says nothing about
@@ -1058,12 +1067,12 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         expr: &'ast ast::Expr,
         at: TextRange,
         depth: usize,
-        check: ColumnCheck,
+        check: ColumnCheck<'ast>,
     ) -> bool {
         if depth >= MAX_PROOF_DEPTH || !self.take_step() {
             return false;
         }
-        let next = |value, at| self.flat_when_nonempty(value, at, depth + 1, check);
+        let next = |value, at, check| self.flat_when_nonempty(value, at, depth + 1, check);
         match expr {
             ast::Expr::Name(name) => {
                 let Some(definitions) = self.facts.local_definitions(name) else {
@@ -1074,11 +1083,13 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                         .definition_value(definition)
                         .is_some_and(|value| {
                             self.is_undisturbed(name, value.range(), at)
-                                && next(value, value.range())
+                                && next(value, value.range(), check)
                         })
                 })
             }
-            ast::Expr::If(branch) => next(&branch.body, at) && next(&branch.orelse, at),
+            ast::Expr::If(branch) => {
+                next(&branch.body, at, check) && next(&branch.orelse, at, check)
+            }
             ast::Expr::Subscript(subscript) => {
                 let slice = subscript.slice.as_ref();
                 let frame = match subscript.value.as_ref() {
@@ -1092,12 +1103,19 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                     }
                     value => value,
                 };
+                if slice.is_list_expr() && self.key_list(slice).is_some() {
+                    if matches!(check, ColumnCheck::BeforeAssign)
+                        && !subscript.value.is_attribute_expr()
+                    {
+                        return next(frame, at, ColumnCheck::Projection);
+                    }
+                    return next(frame, at, check);
+                }
                 (slice.is_slice_expr()
-                    || (slice.is_list_expr() && self.key_list(slice).is_some())
                     || frame
                         .as_name_expr()
                         .is_some_and(|name| self.is_row_mask(slice, name, 0)))
-                    && next(frame, at)
+                    && next(frame, at, check)
             }
             ast::Expr::Call(call) => {
                 let Some((receiver, method, args)) = method_parts(call) else {
@@ -1110,7 +1128,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                     // On nonempty frames pandas checks membership against complete labels.
                     // A string cannot be a tuple label, even if it names a first level.
                     "drop_duplicates" => {
-                        return !matches!(check, ColumnCheck::BeforeReset { .. })
+                        return matches!(check, ColumnCheck::Mask(_) | ColumnCheck::Projection)
                             && !self.facts.is_foreign_frame(receiver, self.library)
                             && args
                                 .find_argument_value("subset", 0)
@@ -1127,16 +1145,22 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                         if name.is_some_and(|kw| !kw.value.is_string_literal_expr()) {
                             return false;
                         }
+                        if let ColumnCheck::Mask(Some((other, merge))) = check
+                            && let Some((_, reduction, _)) = method_call(receiver)
+                            && PANDAS_AGGREGATIONS.contains(&reduction)
+                            && self.flat_peer(other, merge)
+                        {
+                            return true;
+                        }
                         // Restoring an index can add the very first columns to a
                         // frame on which drop_duplicates skipped subset validation.
                         if !args
                             .find_keyword("drop")
                             .is_some_and(|kw| is_literal_bool(&kw.value, true))
                         {
-                            return self.flat_when_nonempty(
+                            return next(
                                 receiver,
                                 at,
-                                depth + 1,
                                 ColumnCheck::BeforeReset {
                                     named: name.is_some(),
                                 },
@@ -1144,30 +1168,38 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                         }
                         true
                     }
-                    "size" => {
-                        // SeriesGroupBy.size preserves a possibly tuple-valued Series name.
-                        let Some((frame, "groupby", group)) = method_call(receiver) else {
-                            return false;
-                        };
-                        return !self.facts.is_foreign_frame(frame, self.library)
-                            && group
-                                .find_keyword("as_index")
-                                .is_none_or(|kw| is_literal_bool(&kw.value, true))
-                            && (matches!(check, ColumnCheck::BeforeReset { named: true })
-                                || self
-                                    .facts
-                                    .provider()
-                                    .matches_probe(frame, ProbeId::PandasDataFrame)
-                                    .matched);
+                    "size" => return self.flat_group_size(receiver, check),
+                    // The assignment can create the first column after a no-op
+                    // drop_duplicates on a frame with only a named index.
+                    "assign" => {
+                        return matches!(check, ColumnCheck::Mask(_) | ColumnCheck::BeforeAssign)
+                            && self.assign_adds_no_rows(args)
+                            && next(receiver, at, ColumnCheck::BeforeAssign);
                     }
-                    "assign" => check == ColumnCheck::Mask && self.assign_adds_no_rows(args),
                     "drop" | "dropna" => true,
                     _ => PANDAS_ROW_METHODS.contains(&method),
                 };
-                preserves && next(receiver, at)
+                preserves && next(receiver, at, check)
             }
             _ => false,
         }
+    }
+
+    /// `SeriesGroupBy.size` preserves a possibly tuple-valued Series name.
+    fn flat_group_size(&self, receiver: &ast::Expr, check: ColumnCheck<'_>) -> bool {
+        let Some((frame, "groupby", group)) = method_call(receiver) else {
+            return false;
+        };
+        !self.facts.is_foreign_frame(frame, self.library)
+            && group
+                .find_keyword("as_index")
+                .is_none_or(|kw| is_literal_bool(&kw.value, true))
+            && (matches!(check, ColumnCheck::BeforeReset { named: true })
+                || self
+                    .facts
+                    .provider()
+                    .matches_probe(frame, ProbeId::PandasDataFrame)
+                    .matched)
     }
 
     /// Named outputs or one reduction per string label, never a list of reductions.

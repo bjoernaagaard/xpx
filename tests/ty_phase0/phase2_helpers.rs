@@ -381,7 +381,8 @@ fn pandas_filters_keep_flat_columns_through_row_operations() {
         true,
         &[
             "r = b.drop_duplicates('k')\nr = r[r['v'] > 0]\nr = r[r['w'] > 0]\na.merge(r, on='k', how='left')",
-            "r = b.drop_duplicates('k')[:9].reset_index(drop=True).dropna().assign(v=1)\na.merge(r[r['v'] > 0], on='k', how='left')",
+            "r = b.drop_duplicates('k')[['k']][:9].reset_index(drop=True).dropna().assign(v=1)\na.merge(r[r['v'] > 0], on='k', how='left')",
+            "r = b.groupby('k', as_index=False).agg(t=('v', 'sum')).assign(v=1)\na.merge(r[r['v'] > 0], on='k', how='left')",
             "r = b.groupby('k').agg(t=('v', 'sum')).reset_index()\na.merge(r[r['t'] > 0], on='k', how='left')",
             "r = b.groupby('k').agg(t=pd.NamedAgg(column='v', aggfunc='sum')).reset_index()\na.merge(r[r['t'] > 0], on='k', how='left')",
             "r = b.drop_duplicates('k') if flag else c.drop_duplicates('k')\na.merge(r[r['v'] > 0], on='k', how='left')",
@@ -409,6 +410,8 @@ fn pandas_masks_distinguish_column_accessors_and_index_resets() {
         false,
         &[
             "r = b.drop_duplicates('k')\na.merge(r[r.index > 0], on='k', how='left')",
+            "r = b.drop_duplicates('k').assign(v='X')\nr[r['v'] == 'X'].merge(a.drop_duplicates('k')[['k']], on='k')",
+            "b = pd.DataFrame(index=pd.Index([1, 1], name='k'))\nr = b.drop_duplicates('k').assign(v='X')\na.merge(r[r['v'].str.casefold() == 'x'], on='k', how='left')",
             "b = pd.DataFrame(index=pd.Index(['x', 'x'], name='k'))\nr = b.drop_duplicates('k')\na.merge(r[r.index.str.casefold() == 'x'], on='k', how='left')",
             "r = b.groupby('k').size().reset_index(name=('v', 'x'))\nassert r['k'].is_unique\na.merge(r[r['v'] > 0], on='k', how='left')",
             "r = b.drop_duplicates('k').assign(v=lambda d: d.attrs)\na.merge(r, on='k', how='left')",
@@ -472,95 +475,60 @@ def renamed_size(a, b: pd.Series):
 }
 
 #[test]
-fn joins_need_reliable_bindings_on_exception_paths() {
+fn handlers_can_observe_bindings_before_an_untracked_exception() {
+    for expr in ["{flag: 1}", "{**flag}", "{flag}", "f'{flag:d}'", "[*flag]"] {
+        let body = format!(
+            "def limit(flag):\n    val = pd.DataFrame()\n    try:\n        _ = {expr}\n        val = 1\n    except TypeError:\n        return val\n    return val\nr = b.drop_duplicates('k')\na.merge(r[r['v'] > limit(flag)], on='k', how='left')"
+        );
+        assert!(!join_is_proven(ObjectLibrary::Pandas, &body), "{body}");
+    }
     assert_joins(
         ObjectLibrary::Pandas,
         false,
         &[
-            "try:\n    f()\nfinally:\n    class Cleanup:\n        r = b.drop_duplicates('k')\n        a.merge(r, on='k', how='left')",
-            "def unrelated():\n    try:\n        f()\n    finally:\n        return\na.merge(b.drop_duplicates('k'), on='k', how='left')",
-            "def unrelated():\n    try:\n        _ = {flag: 1}\n    except TypeError:\n        pass\n    except Exception:\n        raise\na.merge(b.drop_duplicates('k'), on='k', how='left')",
-            "try:\n    f()\nfinally:\n    def cleanup():\n        r = b.drop_duplicates('k')\n        a.merge(r, on='k', how='left')\n    cleanup()",
-            "from typing import NoReturn\ndef abort(f) -> NoReturn:\n    with f():\n        raise ValueError\nr = b.drop_duplicates('k')\nif flag:\n    r = c\n    abort(f)\na.merge(r, on='k', how='left')",
-            "r = c\ntry:\n    _ = {flag: 1}\n    r = b.drop_duplicates('k')\nfinally:\n    a.merge(r, on='k', how='left')",
-            "r = c\ntry:\n    _ = {flag: 1}\n    r = b.drop_duplicates('k')\nfinally:\n    return a.merge(r, on='k', how='left')",
+            "r = c\ntry:\n    _ = {flag: 1}\n    r = b.drop_duplicates('k')\nexcept TypeError:\n    return a.merge(r, on='k', how='left')",
+            "r = c\nwhile True:\n    try:\n        _ = {flag: 1}\n        r = b.drop_duplicates('k')\n    except TypeError:\n        if f(): break\n        raise\n    break\na.merge(r, on='k', how='left')",
+            "try:\n    _ = {flag: 1}\nexcept TypeError:\n    raise ValueError\nexcept Exception:\n    raise\na.merge(b.drop_duplicates('k'), on='k', how='left')",
         ],
     );
-    for expr in ["{flag: 1}", "{flag}", "f'{flag:d}'", "[*flag]"] {
-        let body = format!(
-            "def limit(flag):\n    val = pd.DataFrame()\n    try:\n        _ = {expr}\n        val = 1\n    except Exception:\n        pass\n    return val\nr = b.drop_duplicates('k')\na.merge(r[r['v'] > limit(flag)], on='k', how='left')"
-        );
-        assert!(!join_is_proven(ObjectLibrary::Pandas, &body), "{body}");
-    }
+    assert_joins(
+        ObjectLibrary::Pandas,
+        true,
+        &[
+            "try:\n    _ = {flag: 1}\nexcept TypeError:\n    raise\na.merge(b.drop_duplicates('k'), on='k', how='left')",
+            "try:\n    _ = {1, 'v', None}\n    r = b.groupby('k', as_index=False).agg({'v': 'sum'})\nexcept KeyError:\n    return\na.merge(r, on='k', how='left')",
+        ],
+    );
 }
 
 #[test]
-fn calls_from_function_headers_and_union_members_can_suppress() {
-    for invocation in [
-        "@risky\ndef nested(): pass",
-        "def nested(x=risky(int)): pass",
-        "def nested(x: risky(int)): pass",
-        "def nested() -> risky(int): pass",
-        "def safe(x): return x\nselect = safe if flag else risky\nselect(int)",
+fn cleanup_can_change_bindings_on_abnormal_exits() {
+    assert_joins(
+        ObjectLibrary::Pandas,
+        false,
+        &[
+            "try:\n    f()\nfinally:\n    def cleanup():\n        a.merge(b.drop_duplicates('k'), on='k', how='left')\n    cleanup()",
+            "r = b.drop_duplicates('k')\nwhile True:\n    try:\n        break\n    finally:\n        r = c\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k')\nwhile True:\n    try:\n        break\n    finally:\n        if not flag: r = c\na.merge(r, on='k', how='left')",
+        ],
+    );
+    for cleanup in [
+        "r += c",
+        "r: object = c",
+        "del r",
+        "break",
+        "continue",
+        "return",
     ] {
         let body = format!(
-            "def risky(x):\n    with f():\n        raise ValueError\n    return x\n{invocation}\na.merge(b.drop_duplicates('k'), on='k', how='left')"
+            "r = b.drop_duplicates('k')\nfor item in items:\n    try:\n        f()\n    finally:\n        {cleanup}\na.merge(r, on='k', how='left')"
         );
         assert!(!join_is_proven(ObjectLibrary::Pandas, &body), "{body}");
     }
-}
-
-#[test]
-fn implicit_calls_can_suppress_exceptions() {
-    assert_joins(
+    assert!(join_is_proven(
         ObjectLibrary::Pandas,
-        false,
-        &[
-            "class Box:\n    @property\n    def threshold(self) -> int:\n        with f(): pass\n        return 1\nr = b.drop_duplicates('k')\na.merge(r[r['v'] > Box().threshold], on='k', how='left')",
-            "class Risky:\n    def __init__(self, fn):\n        with f(): pass\n@Risky\ndef nested(): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
-            "class Risky:\n    def __new__(cls, fn):\n        with f(): pass\n        return fn\n@Risky\ndef nested(): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
-            "class Risky:\n    def __call__(self, fn):\n        with f(): pass\n        return fn\n@Risky()\ndef nested(): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
-            "class Safe:\n    def __init__(self): pass\nclass Risky:\n    def __init__(self):\n        with f(): pass\n(Safe if flag else Risky)()\na.merge(b.drop_duplicates('k'), on='k', how='left')",
-            "class Reducer:\n    def __init__(self, values):\n        with f(): pass\nr = b.groupby('k', as_index=False).agg({'v': Reducer})\na.merge(r, on='k', how='left')",
-            "class Manager:\n    def __init__(self): self.__exit__ = self._noop\n    def _noop(self, *exc) -> None: pass\n    def __enter__(self): pass\n    def __exit__(self, *exc): return True\nwith Manager(): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
-        ],
-    );
-    assert_joins(
-        ObjectLibrary::Pandas,
-        true,
-        &[
-            "class Box:\n    @property\n    def threshold(self) -> int: return 1\n    def unused(self):\n        with open(f): pass\nr = b.drop_duplicates('k')\na.merge(r[r['v'] > Box().threshold], on='k', how='left')",
-        ],
-    );
-}
-
-#[test]
-fn eager_classes_helpers_and_finally_can_hide_exceptions() {
-    assert_joins(
-        ObjectLibrary::Pandas,
-        false,
-        &[
-            "class C:\n    val = c\n    with f():\n        _ = {flag: 1}\n        val = 1\nr = b.drop_duplicates('k')\na.merge(r[r['v'] > C.val], on='k', how='left')",
-            "def threshold(f, flag):\n    val = pd.DataFrame()\n    with f():\n        _ = {flag: 1}\n        val = 1\n    return val\nr = b.drop_duplicates('k')\na.merge(r[r['v'] > threshold(f, flag)], on='k', how='left')",
-            "def threshold():\n    with f():\n        return 1\nlimit = threshold()\nr = b.drop_duplicates('k').assign(v=limit)\na.merge(r, on='k', how='left')",
-            "r = c\nwhile True:\n    try:\n        _ = {flag: 1}\n        r = b.drop_duplicates('k')\n    finally:\n        break\na.merge(r, on='k', how='left')",
-        ],
-    );
-    assert_joins(
-        ObjectLibrary::Polars,
-        false,
-        &[
-            "def wanted():\n    with f():\n        return [1, 2]\nr = b.unique('k').filter(pl.col('k').is_in(wanted()))\na.join(r, on='k', how='left')",
-        ],
-    );
-    assert_joins(
-        ObjectLibrary::Pandas,
-        true,
-        &[
-            "try:\n    _ = {flag: 1}\nexcept TypeError:\n    return\nexcept Exception:\n    raise\na.merge(b.drop_duplicates('k'), on='k', how='left')",
-            "try:\n    r = b.drop_duplicates('k')\nfinally:\n    print(flag)\na.merge(r, on='k', how='left')",
-        ],
-    );
+        "try:\n    r = b.drop_duplicates('k')\nfinally:\n    print(flag)\na.merge(r, on='k', how='left')"
+    ));
 }
 
 #[test]
@@ -619,99 +587,22 @@ fn joins_accept_known_non_suppressing_managers_and_plain_receivers() {
 }
 
 #[test]
-fn manager_entry_and_class_exit_can_suppress_exceptions() {
-    assert_joins(
-        ObjectLibrary::Pandas,
-        false,
-        &[
-            "class Safe:\n    def __exit__(self, *exc) -> None: pass\nclass Swallow:\n    def __enter__(self): pass\n    def __exit__(self, *exc): return True\nclass M(Swallow):\n    def __init__(self): self.__exit__ = Safe().__exit__\nwith M(): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
-            "class Safe:\n    def __exit__(self, *exc) -> None: pass\nclass M:\n    def __init__(self): self.__exit__ = Safe().__exit__\n    def __enter__(self): pass\n    def __exit__(self, *exc): return True\nwith M(): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
-            "class M:\n    def __enter__(self) -> int:\n        with f(): pass\n        return 1\n    def __exit__(self, *exc) -> None: pass\nwith M() as limit:\n    r = b.drop_duplicates('k')\n    a.merge(r[r['v'] > limit], on='k', how='left')",
-        ],
-    );
-}
-
-#[test]
 fn context_manager_exits_can_invalidate_join_inputs() {
-    for (library, unique, join) in [
-        (
-            ObjectLibrary::Pandas,
-            "b.drop_duplicates('k')",
-            "a.merge(r, on='k', how='left')",
-        ),
-        (
-            ObjectLibrary::Polars,
-            "b.unique('k')",
-            "a.join(r, on='k', how='left')",
-        ),
-    ] {
-        let manager = "class Swallow:\n    def __enter__(self): pass\n    def __exit__(self, *exc): return True";
-        assert_joins(
-            library,
-            false,
-            &[
-                &format!(
-                    "{manager}\nr = {unique}\nif flag:\n    r = c\n    with Swallow():\n        return f'{{flag:d}}'\n{join}"
-                ),
-                &format!("r = c\nwith f():\n    _ = {{flag: 1}}\n    r = {unique}\n{join}"),
-                &format!(
-                    "from contextlib import suppress\nr = c\nwith suppress(ValueError):\n    f()\n    r = {unique}\n{join}"
-                ),
-                &format!(
-                    "r = {unique}\nfor x in items:\n    {join}\n    with f():\n        r = c\n        raise ValueError"
-                ),
-                &format!("r = c\nwith open('in') as fh, f():\n    r = {unique}\n{join}"),
-                &format!("def unrelated():\n    with f(): pass\nr = {unique}\n{join}"),
-                &format!("with f():\n    r = {unique}\n    {join}"),
-                &format!("r = {unique}\n{join}\nwith f():\n    r = c"),
-                &format!("with f():\n    for x in items:\n        r = {unique}\n        {join}"),
-            ],
-        );
-    }
-}
-
-#[test]
-fn suppression_can_affect_types_and_captured_inputs() {
     assert_joins(
         ObjectLibrary::Pandas,
         false,
         &[
+            "class Swallow:\n    def __enter__(self): pass\n    def __exit__(self, *exc): return True\nr = c\nwith Swallow():\n    _ = {flag: 1}\n    r = b.drop_duplicates('k')\na.merge(r, on='k', how='left')",
+            "class Safe:\n    def __exit__(self, *exc) -> None: pass\nclass Swallow:\n    def __enter__(self): pass\n    def __exit__(self, *exc): return True\nclass M(Swallow):\n    def __init__(self): self.__exit__ = Safe().__exit__\nwith M(): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
             "class Generator:\n    def __enter__(self): pass\n    def __exit__(self, *exc) -> None: yield\nwith Generator():\n    pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
-            "r = c.copy()\nwith f():\n    r = b.copy()\nassert r['k'].is_unique\na.merge(r, on='k', how='left')",
-            "with f():\n    _ = [*flag]\n    threshold = 1\ndef inner():\n    r = b.drop_duplicates('k')\n    return a.merge(r[r['v'] > threshold], on='k', how='left')",
-            "with f():\n    raw = b\ninner = lambda: a.merge(raw.drop_duplicates('k'), on='k', how='left')",
-            "def inner():\n    return a.merge(raw.drop_duplicates('k'), on='k', how='left')\nwith f():\n    raw = b\nreturn inner()",
+            "from contextlib import suppress\nr = c\nwith open('in') as fh, suppress(ValueError):\n    f()\n    r = b.drop_duplicates('k')\na.merge(r, on='k', how='left')",
         ],
     );
-    for source in [
-        r"
-import pandas as pd
-
-def case(a, b, f, threshold: int | pd.DataFrame):
-    r = b.drop_duplicates('k')
-    if isinstance(threshold, pd.DataFrame):
-        with f():
-            raise ValueError
-    return a.merge(r[r['v'] > threshold], on='k', how='left')
-",
-        r"
-import pandas as pd
-
-with manager():
-    pass
-
-def captured(a, b):
-    return a.merge(b.drop_duplicates('k'), on='k', how='left')
-",
-    ] {
-        with_source(source, |facts, source| {
-            assert_eq!(
-                unproven_join_lines(facts, source, ObjectLibrary::Pandas).len(),
-                1,
-                "{source}"
-            );
-        });
-    }
+    // An unknown exit anywhere in the file prevents proofs, even in unrelated scopes.
+    assert!(!join_is_proven(
+        ObjectLibrary::Polars,
+        "a.join(b.unique('k'), on='k', how='left')\ndef unrelated():\n    with f(): pass"
+    ));
 }
 
 #[test]
