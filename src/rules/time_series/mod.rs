@@ -69,16 +69,16 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     {
         return;
     }
+    let args = &call.arguments;
     if keyword_value(call, "axis").is_some()
+        || (name == "transform" && args.find_argument_value("axis", 1).is_some())
         || (name == "rolling"
-            && call
-                .arguments
+            && args
                 .find_argument_value("window", 0)
                 .is_none_or(|v| int_value(v).is_none() && !v.is_string_literal_expr()))
         || (is_lag_method(name)
-            && (call.arguments.args.len() > 1
-                || call
-                    .arguments
+            && (args.args.len() > 1
+                || args
                     .find_argument_value("periods", 0)
                     .or_else(|| keyword_value(call, "n"))
                     .is_some_and(|v| int_value(v).is_none_or(|n| n == 0))))
@@ -170,7 +170,7 @@ fn lag_frame<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<(Frame<'a>, bo
     } else {
         (source, false)
     };
-    let frame = frame(checker, source)?;
+    let frame = partition(checker, source, None)?;
     if column == Some("unique_id")
         || (polars_expr && !frame.polars)
         || (grouped && (frame.polars || frame.ids.is_none()))
@@ -187,27 +187,29 @@ fn lag_frame<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<(Frame<'a>, bo
     Some((frame, grouped))
 }
 
-fn split_input<'a>(checker: &Checker<'a>, expr: &'a Expr, index: usize) -> Option<&'a ExprCall> {
+fn split_input<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<(&'a ExprCall, usize)> {
     let binding = fresh_binding(checker, expr)?;
     let assignment = binding.statement(checker.semantic())?.as_assign_stmt()?;
     let [Expr::Tuple(pair)] = assignment.targets.as_slice() else {
         return None;
     };
     let call = assignment.value.as_call_expr()?;
-    if pair.elts.len() != 2
-        || pair.elts.get(index)?.range() != binding.range()
-        || call.arguments.args.len() != 1
-        || !split(checker, call)
-    {
-        return None;
-    }
-    Some(call)
+    let index = pair
+        .elts
+        .iter()
+        .position(|e| e.range() == binding.range())?;
+    (pair.elts.len() == 2 && call.arguments.args.len() == 1 && split(checker, call))
+        .then_some((call, index))
 }
 
-fn partition<'a>(checker: &Checker<'a>, expr: &'a Expr, index: usize) -> Option<Frame<'a>> {
-    let Some(call) = split_input(checker, expr, index) else {
+// Fit expects training rows (0), metrics expect test rows (1), and lags accept either.
+fn partition<'a>(checker: &Checker<'a>, expr: &'a Expr, side: Option<usize>) -> Option<Frame<'a>> {
+    let Some((call, index)) = split_input(checker, expr) else {
         return frame(checker, expr);
     };
+    if side.is_some_and(|i| i != index) {
+        return None;
+    }
     let mut data = frame(checker, call.arguments.args.first()?)?;
     let cut = training_len(call, data.times.len()).filter(|_| data.sorted.is_none());
     // Retain schema evidence even when we cannot identify the rows.

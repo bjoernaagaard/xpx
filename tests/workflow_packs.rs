@@ -966,3 +966,115 @@ fn training_panel_evidence_is_partition_specific() {
         ["ungrouped-lag"]
     );
 }
+
+#[test]
+fn rolling_consumers_do_not_establish_grouping() {
+    let rule = "feature-engineering/rolling-crosses-groups";
+    for expr in [
+        "frame.groupby('zone')['price'].shift(1).rolling(3).apply(np.mean)",
+        "frame['price'].rolling(24).apply(fn)",
+        "frame['price'].rolling(24).mean().transform(fn)",
+        "frame['price'].rolling(24).mean().apply(fn)",
+    ] {
+        let code = format!("def f(frame):\n    return {expr}");
+        assert_eq!(
+            check(&code, rule, ROLL),
+            ["rolling-crosses-groups"],
+            "{code}"
+        );
+    }
+    for expr in [
+        "frame.groupby('zone')['price'].rolling(3).apply(np.mean)",
+        "frame.groupby('zone')['price'].apply(lambda s: s.rolling(3).apply(np.mean))",
+        "frame.groupby('zone')['price'].transform(lambda s: s.shift(1).rolling(3).mean())",
+    ] {
+        let code = format!("def f(frame):\n    return {expr}");
+        assert_eq!(check(&code, rule, ROLL), [] as [&str; 0], "{code}");
+    }
+}
+
+#[test]
+fn shifted_group_accepts_literal_fill() {
+    for shift in ["shift(1,fill_value=0)", "shift(periods=1,fill_value=0)"] {
+        let code = format!(
+            "def f(frame):\n    return frame.groupby('zone')['price'].{shift}.rolling(3).mean()"
+        );
+        assert_eq!(
+            check(&code, "feature-engineering", ROLL),
+            ["rolling-crosses-groups"],
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn rebound_lambda_parameter_is_not_a_group() {
+    for expr in [
+        "((s := other), s.rolling(3).mean())[1]",
+        "((s := other), s.shift(1).rolling(3).mean())[1]",
+    ] {
+        let code = format!(
+            "def f(frame):\n    return frame.groupby('other')['price'].transform(lambda s: {expr})"
+        );
+        assert_eq!(
+            check(&code, "feature-engineering", ROLL),
+            [] as [&str; 0],
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn trailing_shift_is_never_fixed_twice() {
+    let config = Config::parse_xpx_toml(ROLL, Path::new(""), None).expect("workflow");
+    let rules = RuleSet::from_selectors(
+        &["feature-engineering/rolling-includes-current".to_owned()],
+        &[],
+    )
+    .expect("known");
+    for expr in [
+        "frame['price'].rolling(3).mean().shift(1)",
+        "frame.groupby('zone')['price'].transform(lambda s: s.rolling(3).sum().shift(periods=1))",
+    ] {
+        let code = format!("def f(frame):\n    return {expr}");
+        let result =
+            xpx::check_source_with_config(&code, Path::new("features.py"), &rules, &config);
+        assert!(result.syntax_error.is_none());
+        assert_eq!(result.diagnostics.len(), 1, "{code}");
+        assert!(result.diagnostics[0].fix.is_none(), "{code}");
+    }
+}
+
+#[test]
+fn direct_lags_use_only_the_selected_partition() {
+    let source = format!(
+        "{FRAME}from sklearn.model_selection import train_test_split\ntrain,test=train_test_split(df,shuffle=False,test_size=1)\ntrain['y'].shift(1)"
+    );
+    assert_eq!(check(&source, "time-series", ""), ["gap-unsafe-lag"]);
+    let panel = source.replace("'a','a','b'", "'a','b','b'");
+    assert_eq!(check(&panel, "time-series", ""), ["ungrouped-lag"]);
+    assert_eq!(
+        check(
+            &source.replace("shuffle=False", "shuffle=True"),
+            "time-series",
+            ""
+        ),
+        ["random-time-split"]
+    );
+    let holdout = source
+        .replace("test_size=1", "test_size=2")
+        .replace("train['y']", "test['y']");
+    assert_eq!(check(&holdout, "time-series", ""), ["ungrouped-lag"]);
+}
+
+#[test]
+fn transform_axis_must_be_unambiguous() {
+    for axis in ["1", "axis=1", "axis_name"] {
+        let code = format!("{FRAME}df.transform('shift',{axis})");
+        assert_eq!(check(&code, "time-series", ""), [] as [&str; 0], "{code}");
+    }
+    assert_eq!(
+        check(&format!("{FRAME}df.transform('shift')"), "time-series", ""),
+        ["ungrouped-lag"]
+    );
+}

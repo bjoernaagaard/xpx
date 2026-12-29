@@ -37,7 +37,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     let Some(actuals) = args
         .find_argument_value("df", 0)
-        .and_then(|df| partition(checker, df, 1)?.actuals)
+        .and_then(|df| partition(checker, df, Some(1))?.actuals)
     else {
         return;
     };

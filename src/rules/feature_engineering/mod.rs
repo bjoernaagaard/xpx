@@ -163,7 +163,15 @@ fn declaration(checker: &Checker<'_>, receiver: &Expr) -> Option<Window> {
     let workflow = checker.config().workflow.as_ref()?;
     let sem = checker.semantic();
     let source = if let Some((method, args)) = method_call(receiver) {
-        if method.attr.as_str() != "shift" || !lists_every_argument(args) || args.len() > 1 {
+        if method.attr.as_str() != "shift"
+            || !lists_every_argument(args)
+            || args.args.len() > 1
+            || args.keywords.iter().any(|kw| match kw.arg.as_deref() {
+                Some("periods") => !args.args.is_empty(),
+                Some("fill_value") => !kw.value.is_literal_expr(),
+                _ => true,
+            })
+        {
             return None;
         }
         &*method.value
@@ -183,10 +191,8 @@ fn declaration(checker: &Checker<'_>, receiver: &Expr) -> Option<Window> {
             };
             if !matches!(method.attr.as_str(), "transform" | "apply")
                 || args.len() != 1
-                || !crate::rules::pandas::is_name(
-                    source,
-                    crate::rules::pandas::single_parameter(lambda)?,
-                )
+                || crate::rules::pandas::single_parameter(lambda).is_none()
+                || !matches!(local_binding(checker, source)?.kind, BindingKind::Argument)
             {
                 return None;
             }

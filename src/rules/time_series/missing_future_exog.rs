@@ -41,7 +41,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, model: &'a Expr)
         }
         _ => None,
     };
-    if let Some(frame) = input.and_then(|data| partition(checker, data, 0))
+    if let Some(frame) = input.and_then(|data| partition(checker, data, Some(0)))
         && frame.time_column == "ds"
         && frame.extra
         && frame.actuals.is_some()

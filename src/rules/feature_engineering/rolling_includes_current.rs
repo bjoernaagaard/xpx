@@ -47,8 +47,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, receiver: &Expr, groupe
         }
         return;
     }
+    // The parent of the reduction call is the next attribute in the chain.
+    let shifted = matches!(
+        sem.current_expressions().nth(3),
+        Some(Expr::Attribute(a)) if a.attr.as_str() == "shift"
+    );
     // Shifting a GroupBy returns an ungrouped series.
-    let fix = (!grouped)
+    let fix = (!grouped && !shifted)
         .then(|| Fix::unsafe_edit(Edit::insertion(".shift(1)".to_owned(), receiver.end())));
     checker.report_full(&RULE, RULE.severity, call.range(), RULE.summary, fix);
 }

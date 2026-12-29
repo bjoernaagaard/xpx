@@ -38,7 +38,7 @@ pub fn forecast<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, model: &'a Ex
             .iter()
             .all(|n| int_value(n).is_some_and(|n| n > 0))
         && let Some(input) = call.arguments.find_argument_value("df", 0)
-        && let Some(frame) = partition(checker, input, 0)
+        && let Some(frame) = partition(checker, input, Some(0))
         && frame.time_column == "ds"
         && frame.panel()
         && frame.sorted != Some(super::Order::Panel)
