@@ -2545,25 +2545,27 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) struct NonGenCacheGuard;
+pub(crate) struct NonGenCacheGuard {
+    prev: Option<FxHashMap<NonGenCacheKey, bool>>,
+}
 
 impl Drop for NonGenCacheGuard {
     fn drop(&mut self) {
         NON_GEN_BINDING_CACHE.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
-                *guard = None;
+                *guard = self.prev.take();
             }
         });
     }
 }
 
 pub(crate) fn enter_non_gen_binding_cache() -> NonGenCacheGuard {
-    NON_GEN_BINDING_CACHE.with(|cell| {
-        if let Ok(mut guard) = cell.try_borrow_mut() {
-            *guard = Some(FxHashMap::default());
-        }
+    let prev = NON_GEN_BINDING_CACHE.with(|cell| {
+        cell.try_borrow_mut()
+            .ok()
+            .and_then(|mut guard| guard.replace(FxHashMap::default()))
     });
-    NonGenCacheGuard
+    NonGenCacheGuard { prev }
 }
 
 fn non_gen_cache_get(key: NonGenCacheKey) -> Option<bool> {
@@ -2609,6 +2611,10 @@ impl NonGenCtx {
         }
         self.remaining.set(rem - 1);
         true
+    }
+
+    fn budget_exhausted(&self) -> bool {
+        self.remaining.get() == 0 || self.df_ctx.borrow().steps >= MAX_PROVENANCE_STEPS
     }
 }
 
@@ -2683,7 +2689,9 @@ fn is_non_generator_iterable_with_frames<'a>(
                 && checker.all_assignments_match(expr, |rhs| {
                     ctx.tick() && is_non_generator_iterable_rhs(checker, scope, rhs)
                 });
-            if let Some(key) = cache_key {
+            if let Some(key) = cache_key
+                && (result || !ctx.budget_exhausted())
+            {
                 non_gen_cache_insert(key, result);
             }
             result
@@ -3333,7 +3341,9 @@ fn is_directly_non_generator_leaf<'a>(
                                 || is_non_dict_binop(&assign.value)
                                 || is_materialized_flat_non_dict_rhs(checker, scope, &assign.value, ctx))
                 );
-            ctx.leaf_cache.borrow_mut().insert(id, result);
+            if result || !ctx.budget_exhausted() {
+                ctx.leaf_cache.borrow_mut().insert(id, result);
+            }
             return result;
         }
     }
@@ -3910,7 +3920,9 @@ fn is_non_generator_nested_data_arg<'a>(
                 }
             })
         };
-        if let Some(key) = cache_key {
+        if let Some(key) = cache_key
+            && (result || !ctx.budget_exhausted())
+        {
             non_gen_cache_insert(key, result);
         }
         return result;
@@ -4944,9 +4956,7 @@ impl<'a> PipelineAnalysis<'a> {
                                 state = Rc::default();
                             }
                         }
-                        "copy" => {}
-                        "sort_index" if is_column_preserving_sort(&call.arguments, 0) => {}
-                        "sort_values" if is_column_preserving_sort(&call.arguments, 1) => {}
+                        m if is_column_preserving_frame_method(m, &call.arguments) => {}
                         "assign" if lists_every_argument(&call.arguments) => {
                             let needs_update = call.arguments.keywords.iter().any(|kw| {
                                 kw.arg.as_deref().is_some_and(|col| {
@@ -6224,23 +6234,39 @@ fn is_provably_non_callable_assign_value<'a>(
         })
 }
 
-fn is_direct_string_format_expr(expr: &Expr) -> bool {
-    let mut stack = vec![expr];
-    while let Some(cur) = stack.pop() {
-        match cur {
-            Expr::StringLiteral(_) | Expr::BytesLiteral(_) | Expr::FString(_) => {}
-            Expr::BinOp(b) if b.op == Operator::Add => {
-                stack.push(&b.right);
-                stack.push(&b.left);
-            }
-            _ => return false,
+fn is_column_preserving_frame_method(method: &str, arguments: &Arguments) -> bool {
+    match method {
+        "copy" | "head" | "tail" | "fillna" | "astype" => {
+            !has_inplace_or_variadic_kwargs(arguments)
         }
+        "dropna" => is_row_only_dropna(arguments),
+        "query" => !has_inplace_or_variadic_kwargs(arguments) && is_safe_query_arguments(arguments),
+        "sort_index" => is_column_preserving_sort(arguments, 0),
+        "sort_values" => is_column_preserving_sort(arguments, 1),
+        _ => false,
     }
-    true
 }
 
-fn is_string_format_lhs<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
-    if is_direct_string_format_expr(expr) {
+fn is_direct_arithmetic_mod_lhs(checker: &Checker<'_>, expr: &Expr, frame_name: &str) -> bool {
+    match expr {
+        Expr::NumberLiteral(_) | Expr::UnaryOp(_) => true,
+        Expr::BinOp(b) => {
+            matches!(
+                b.op,
+                Operator::Sub | Operator::Div | Operator::FloorDiv | Operator::Pow
+            ) || (b.op == Operator::Add
+                && (b.left.is_number_literal_expr() || b.right.is_number_literal_expr()))
+        }
+        Expr::Subscript(sub) => {
+            sub.slice.is_string_literal_expr()
+                && matches!(sub.value.as_ref(), Expr::Name(n) if n.id.as_str() == frame_name)
+        }
+        _ => is_pd_col_chain(checker, expr),
+    }
+}
+
+fn is_arithmetic_mod_lhs<'a>(checker: &Checker<'a>, expr: &'a Expr, frame_name: &str) -> bool {
+    if is_direct_arithmetic_mod_lhs(checker, expr, frame_name) {
         return true;
     }
     let Expr::Name(name) = expr else {
@@ -6249,33 +6275,16 @@ fn is_string_format_lhs<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
     let semantic = checker.semantic();
     if let Some(id) = semantic.resolve_name(name) {
         let binding = semantic.binding(id);
-        if binding.scope == ScopeId::global()
-            && semantic.scopes[ScopeId::global()].uses_star_imports()
-        {
-            return true;
-        }
         if is_sole_scope_binding(semantic, id, name.id.as_str())
             && !checker.externally_rebound(binding.scope, name.id.as_str())
             && semantic.rebinding_scopes(id).is_none()
         {
             let ann = match (&binding.kind, binding.statement(semantic)) {
-                (BindingKind::Argument, Some(Stmt::FunctionDef(function))) => {
-                    let param = function
-                        .parameters
-                        .iter_non_variadic_params()
-                        .find(|param| param.identifier() == binding.range);
-                    if let Some(p) = param {
-                        if p.default().is_some_and(is_direct_string_format_expr) {
-                            return true;
-                        }
-                        if p.annotation().is_none() {
-                            return true;
-                        }
-                        p.annotation()
-                    } else {
-                        return true;
-                    }
-                }
+                (BindingKind::Argument, Some(Stmt::FunctionDef(function))) => function
+                    .parameters
+                    .iter_non_variadic_params()
+                    .find(|param| param.identifier() == binding.range)
+                    .and_then(|param| param.annotation()),
                 (BindingKind::Assignment | BindingKind::Annotation, Some(Stmt::AnnAssign(a))) => {
                     Some(a.annotation.as_ref())
                 }
@@ -6283,7 +6292,14 @@ fn is_string_format_lhs<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
             };
             if ann
                 .and_then(|a| semantic.resolve_qualified_name(a))
-                .is_some_and(|qn| matches!(qn.segments(), ["", "str" | "bytes"]))
+                .is_some_and(|qn| {
+                    matches!(
+                        qn.segments(),
+                        ["", "int" | "float" | "complex"]
+                            | ["pandas", "Series"]
+                            | ["numpy", "ndarray"]
+                    )
+                })
             {
                 return true;
             }
@@ -6291,7 +6307,9 @@ fn is_string_format_lhs<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
     }
     !is_ambiguous_global_star_binding(checker, expr)
         && !has_excessive_bindings(checker, expr)
-        && checker.all_assignments_match(expr, is_direct_string_format_expr)
+        && checker.all_assignments_match(expr, |rhs| {
+            is_direct_arithmetic_mod_lhs(checker, rhs, frame_name)
+        })
 }
 
 fn is_safe_assign_arguments<'a>(
@@ -7893,11 +7911,12 @@ impl<'a> StepSummaryBuilder<'a> {
             Expr::Call(call) => self.scan_call_read(checker, call, in_frame_context),
             Expr::BinOp(b) => {
                 let mut stack: Vec<(&'a Expr, bool)> = Vec::new();
+                let frame_name = self.frame_name;
                 let push_binop = |stack: &mut Vec<(&'a Expr, bool)>,
                                   binop: &'a ruff_python_ast::ExprBinOp,
                                   ctx: bool| {
-                    let is_string_mod =
-                        binop.op == Operator::Mod && is_string_format_lhs(checker, &binop.left);
+                    let is_string_mod = binop.op == Operator::Mod
+                        && !is_arithmetic_mod_lhs(checker, &binop.left, frame_name);
                     stack.push((&binop.right, ctx && !is_string_mod));
                     stack.push((&binop.left, ctx));
                 };
@@ -8367,26 +8386,7 @@ impl<'a> StepSummaryBuilder<'a> {
                     FrameCols::mark_joined_unknown(cols);
                 }
             }
-            "dropna" => {
-                if !is_row_only_dropna(arguments) {
-                    FrameCols::mark_unknown(cols);
-                }
-            }
-            "sort_index" => {
-                if !is_column_preserving_sort(arguments, 0) {
-                    FrameCols::mark_unknown(cols);
-                }
-            }
-            "sort_values" => {
-                if !is_column_preserving_sort(arguments, 1) {
-                    FrameCols::mark_unknown(cols);
-                }
-            }
-            "copy" | "head" | "tail" | "fillna" | "astype" | "query" => {
-                if has_inplace_or_variadic_kwargs(arguments) {
-                    FrameCols::mark_unknown(cols);
-                }
-            }
+            m if is_column_preserving_frame_method(m, arguments) => {}
             _ => {
                 FrameCols::mark_unknown(cols);
             }

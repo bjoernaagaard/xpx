@@ -8562,7 +8562,11 @@ def p_local_self(df: pd.DataFrame) -> pd.DataFrame:
 def p_local_alias(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(add_cost).pipe(join_local_alias_write)
 ";
-    assert_eq!(check("step-joins-existing-column", dedup_assign).len(), 3);
+    let lines: Vec<usize> = check("step-joins-existing-column", dedup_assign)
+        .into_iter()
+        .map(|d| d.location.line.get())
+        .collect();
+    assert_eq!(lines, vec![10, 18, 24]);
 }
 
 #[test]
@@ -8653,7 +8657,11 @@ def p10(df: pd.DataFrame) -> pd.DataFrame:
 def p11(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(read_head_mask).pipe(add_cost)
 ";
-    assert_eq!(check("step-reads-later-column", recall_shapes).len(), 11);
+    let lines: Vec<usize> = check("step-reads-later-column", recall_shapes)
+        .into_iter()
+        .map(|d| d.location.line.get())
+        .collect();
+    assert_eq!(lines, vec![3, 8, 11, 14, 18, 23, 27, 32, 36, 40, 44]);
 }
 
 #[test]
@@ -8712,21 +8720,29 @@ def p_2d_axis1(df):
 
     let pct_format_col = "\
 import pandas as pd
+from templates import FMT
 
 def describe(df, fmt=\"%s\"):
+    template = fmt
     fmt2 = \"a\" + \"b\" + \"%s\"
     return df.assign(
         desc=\"expr: %s\" % pd.col(\"cost\"),
-        desc2=fmt % pd.col(\"cost\"),
+        desc2=template % pd.col(\"cost\"),
         desc3=fmt2 % pd.col(\"cost\"),
-        desc4=(\"a\" + \"b\" + \"%s\") % pd.col(\"cost\"),
+        desc4=(\"%s\" * 1) % pd.col(\"cost\"),
+        desc5=FMT % pd.col(\"cost\"),
+        desc6=FMT[\"prefix\"] % pd.col(\"cost\"),
     )
+
+def describe_rebound(df, fmt=None):
+    fmt = \"%s\"
+    return df.assign(desc=fmt % pd.col(\"cost\"))
 
 def join_cost(df):
     return df.join(pd.DataFrame({\"cost\": [1]}))
 
 def run(df):
-    return df.pipe(describe).pipe(join_cost)
+    return df.pipe(describe).pipe(describe_rebound).pipe(join_cost)
 ";
     assert!(check("step-reads-later-column", pct_format_col).is_empty());
 
@@ -8736,11 +8752,34 @@ import pandas as pd
 def sum_cost(df):
     return df.assign(total=pd.col(\"cost\").sum())
 
+def mod_cost(df):
+    return df.assign(r1=100 % pd.col(\"cost\"), r2=df[\"price\"] % pd.col(\"cost\"))
+
 def join_cost(df):
     return df.join(pd.DataFrame({\"cost\": [1]}))
 
 def run(df):
     return df.pipe(sum_cost).pipe(join_cost)
+
+def run_mod(df):
+    return df.pipe(mod_cost).pipe(join_cost)
 ";
-    assert_eq!(check("step-reads-later-column", col_sum_read).len(), 1);
+    let mod_lines: Vec<usize> = check("step-reads-later-column", col_sum_read)
+        .into_iter()
+        .map(|d| d.location.line.get())
+        .collect();
+    assert_eq!(mod_lines, vec![3, 6]);
+
+    for method in [".head()", ".dropna()", ".fillna(0)"] {
+        let src = format!(
+            "import pandas as pd\ndef add_cost(df): return df.assign(cost=1)\ndef join_cost(df): return df.join(pd.DataFrame({{\"cost\": [1]}}))\ndef p(df): return df.pipe(add_cost){method}.pipe(join_cost)\n"
+        );
+        assert_eq!(
+            check("step-joins-existing-column", &src).len(),
+            1,
+            "expected hit for {method}"
+        );
+    }
+    let dropna_cols = "import pandas as pd\ndef add_cost(df): return df.assign(cost=1)\ndef join_cost(df): return df.join(pd.DataFrame({\"cost\": [1]}))\ndef p(df): return df.pipe(add_cost).dropna(axis=1).pipe(join_cost)\n";
+    assert!(check("step-joins-existing-column", dropna_cols).is_empty());
 }
