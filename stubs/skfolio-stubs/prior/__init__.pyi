@@ -12,3 +12,6 @@ class CharacteristicsFactorModel:
 
 class SyntheticData:
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
+class FactorModel:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...

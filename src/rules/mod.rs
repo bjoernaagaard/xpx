@@ -96,13 +96,19 @@ fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if checker.is_typed_pack_active(Pack::Pandas) {
         pandas::check_typed_call(checker, call);
     }
+    if checker.is_typed_pack_active(Pack::Skfolio) {
+        skfolio::typed::check_typed_call(checker, call);
+    }
     if checker.is_typed_pack_active(Pack::Plotly) {
         plotly::check_typed_call(checker, call);
     }
 }
 
 #[cfg(feature = "typed")]
-fn check_typed_attribute(checker: &mut Checker<'_>, attr: &ExprAttribute) {
+fn check_typed_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
+    if checker.is_typed_pack_active(Pack::Skfolio) && checker.facts().is_some() {
+        skfolio::typed::check_typed_attribute(checker, attr);
+    }
     if checker.is_typed_pack_active(Pack::Plotly) && checker.facts().is_some() {
         plotly::check_typed_attribute(checker, attr);
     }
@@ -110,6 +116,9 @@ fn check_typed_attribute(checker: &mut Checker<'_>, attr: &ExprAttribute) {
 
 #[cfg(feature = "typed")]
 fn check_typed_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if checker.is_typed_pack_active(Pack::Skfolio) && checker.facts().is_some() {
+        skfolio::typed::check_typed_stmt(checker, stmt);
+    }
     if checker.is_typed_pack_active(Pack::Plotly) && checker.facts().is_some() {
         plotly::check_typed_stmt(checker, stmt);
     }

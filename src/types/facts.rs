@@ -191,7 +191,7 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
     }
 
     /// Whether `earlier` always runs before `later` within one pass through their shared block.
-    fn dominates(&self, earlier: TextRange, later: TextRange) -> bool {
+    pub(crate) fn dominates(&self, earlier: TextRange, later: TextRange) -> bool {
         earlier.end() <= later.start()
             && self
                 .layout()
@@ -246,7 +246,11 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
     }
 
     /// Returns a test for whether the code at an offset can run after `anchor` and before `at`.
-    fn runs_between(&self, anchor: TextRange, at: TextRange) -> impl Fn(TextSize) -> bool {
+    pub(crate) fn runs_between(
+        &self,
+        anchor: TextRange,
+        at: TextRange,
+    ) -> impl Fn(TextSize) -> bool {
         let anchor_dominates = self.dominates(anchor, at);
         move |offset| {
             let repeats = || {

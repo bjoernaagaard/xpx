@@ -116,6 +116,22 @@ pub const BUNDLED_STUBS: &[BundledStubFile] = &[
     stub_file!("skfolio", "skfolio-stubs/model_selection/__init__.pyi"),
     stub_file!("skfolio", "skfolio-stubs/uncertainty_set/__init__.pyi"),
     stub_file!("skfolio", "skfolio-stubs/preprocessing/__init__.pyi"),
+    stub_file!("skfolio", "skfolio-stubs/portfolio/__init__.pyi"),
+    stub_file!("skfolio", "skfolio-stubs/population/__init__.pyi"),
+    stub_file!("skfolio", "skfolio-stubs/datasets/__init__.pyi"),
+    stub_file!("skfolio", "skfolio-stubs/pre_selection/__init__.pyi"),
+    stub_file!("skfolio", "skfolio-stubs/seriation/__init__.pyi"),
+    stub_file!("skfolio", "skfolio-stubs/utils/__init__.pyi"),
+    stub_file!("skfolio", "skfolio-stubs/utils/sorting.pyi"),
+    stub_file!(
+        "skfolio",
+        "skfolio-stubs/optimization/hierarchical/__init__.pyi"
+    ),
+    stub_file!("skfolio", "skfolio-stubs/optimization/cluster/__init__.pyi"),
+    stub_file!(
+        "skfolio",
+        "skfolio-stubs/optimization/cluster/hierarchical/__init__.pyi"
+    ),
     // CVXPY
     stub_file!("cvxpy", "cvxpy-stubs/py.typed"),
     stub_file!("cvxpy", "cvxpy-stubs/__init__.pyi"),
@@ -192,6 +208,7 @@ pub const BUNDLED_STUBS: &[BundledStubFile] = &[
         "sklearn",
         "sklearn-stubs/linear_model/_stochastic_gradient.pyi"
     ),
+    stub_file!("sklearn", "sklearn-stubs/model_selection/__init__.pyi"),
     stub_file!("sklearn", "sklearn-stubs/pipeline.pyi"),
     stub_file!("sklearn", "sklearn-stubs/preprocessing/__init__.pyi"),
     stub_file!("sklearn", "sklearn-stubs/preprocessing/_data.pyi"),
