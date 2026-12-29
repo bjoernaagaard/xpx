@@ -476,6 +476,18 @@ fn golden_samples_match_registered_rules() {
         let mut actual_own: BTreeMap<(usize, String), usize> = BTreeMap::new();
         let mut actual_foreign: BTreeMap<(usize, String), usize> = BTreeMap::new();
         for diag in &result.diagnostics {
+            if diag.rule.requires_types() {
+                assert!(
+                    !diag.evidence.is_empty(),
+                    "{}:{}: typed rule {} has no evidence",
+                    path.display(),
+                    diag.location.line,
+                    diag.rule.id
+                );
+                for evidence in &diag.evidence {
+                    assert_ne!(&source[evidence.range], "");
+                }
+            }
             if let Some(fix) = &diag.fix {
                 let allowed = matches!(
                     (diag.rule.fix_safety, fix.applicability()),

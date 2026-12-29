@@ -59,8 +59,12 @@ impl Project {
     }
 
     fn json(&self, args: &[&str], code: i32) -> Value {
+        self.json_for(RULE, args, code)
+    }
+
+    fn json_for(&self, rule: &str, args: &[&str], code: i32) -> Value {
         let output = self.run(
-            &[&["--format", "json", "--select", RULE][..], args].concat(),
+            &[&["--format", "json", "--select", rule][..], args].concat(),
             code,
         );
         assert!(output.stderr.is_empty(), "{output:?}");
@@ -528,4 +532,41 @@ fn comment_and_logging_edits_preserve_findings_but_changed_draws_do_not() {
     assert!(
         String::from_utf8_lossy(&p.run(&args, 1).stderr).contains("1 new, 0 unchanged, 1 resolved")
     );
+}
+
+#[cfg(feature = "typed")]
+#[test]
+fn unchanged_consumer_tracks_imported_return_type_in_both_directions() {
+    const COLLECT: &str = "polars/polars-collect-in-loop";
+    const EAGER: &str = "import polars as pl\ndef frame(): return pl.DataFrame()\n";
+    const LAZY: &str = "import polars as pl\ndef frame(): return pl.LazyFrame()\n";
+    let p = Project::new("typed-import");
+    p.write(
+        "consumer.py",
+        "import polars\nfrom helper import frame\nfor i in range(2):\n    frame().collect()\n",
+    );
+    p.write("helper.py", EAGER);
+    p.commit();
+    p.write("helper.py", LAZY);
+    let since = ["--since", "HEAD", "consumer.py"];
+    let added = p.json_for(COLLECT, &since, 1);
+    assert_eq!(
+        added["summary"],
+        json!({"new":1,"unchanged":0,"resolved":0})
+    );
+    assert_eq!(added["diagnostics"][0]["rule"], COLLECT);
+    p.commit();
+    let stored = p.json_for(COLLECT, &["--write-baseline", "debt.json"], 0);
+    assert_eq!(stored[0]["rule"], COLLECT);
+    let baseline = ["--baseline", "debt.json"];
+    assert_eq!(p.json_for(COLLECT, &baseline, 0)["summary"]["unchanged"], 1);
+    p.write("helper.py", EAGER);
+    for args in [&since[..], &baseline[..]] {
+        let resolved = p.json_for(COLLECT, args, 0);
+        assert_eq!(
+            resolved["summary"],
+            json!({"new":0,"unchanged":0,"resolved":1})
+        );
+        assert_eq!(resolved["diagnostics"], json!([]));
+    }
 }
