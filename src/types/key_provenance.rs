@@ -74,6 +74,35 @@ pub fn prove_join_keys<'ast>(
     })
 }
 
+/// Suppress a Polars warning only for a direct, typed key producer or a
+/// terminating check on the frame itself. Do not follow aliases, transforms,
+/// nested joins, or speculative types through the broader provenance model.
+pub(crate) fn polars_join_cannot_repeat_rows<'ast>(
+    facts: &FileFacts<'_, '_, 'ast>,
+    call: &'ast ast::ExprCall,
+    allow_guards: bool,
+) -> bool {
+    let proof = KeyProof {
+        facts,
+        library: ObjectLibrary::Polars,
+        steps_left: Cell::new(MAX_PROOF_STEPS),
+    };
+    let Some(join) = proof.parse_join(call) else {
+        return false;
+    };
+    let unique = |frame, keys| {
+        proof.polars_key_producer(frame, Query::columns(keys, call.range()), allow_guards)
+    };
+    match join.kind {
+        JoinKind::Left => unique(join.right, &join.right_keys),
+        JoinKind::Right => unique(join.left, &join.left_keys),
+        JoinKind::Inner | JoinKind::Outer => {
+            unique(join.left, &join.left_keys) && unique(join.right, &join.right_keys)
+        }
+        JoinKind::Dynamic => false,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JoinKind {
     Inner,
@@ -633,6 +662,60 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 .is_some_and(|keys| {
                     query.covers(&keys) && !selected.iter().any(|column| keys.contains(column))
                 })
+    }
+
+    fn polars_key_producer(
+        &self,
+        frame: &'ast ast::Expr,
+        query: Query<'_, 'ast>,
+        allow_guards: bool,
+    ) -> bool {
+        let typed = |expr| {
+            self.facts
+                .provider()
+                .matches_probe(expr, ProbeId::PolarsFrame)
+                .matched
+        };
+        if !typed(frame) || query.keys.contains(&"*") {
+            return false;
+        }
+        let value = if let ast::Expr::Name(name) = frame {
+            let Some(definitions) = self.facts.local_definitions(name) else {
+                return false;
+            };
+            let [definition] = definitions.as_slice() else {
+                return false;
+            };
+            // Only a guard in the same suite can dominate this use. A with or
+            // try boundary can swallow the exception that enforces uniqueness.
+            if allow_guards && self.guard_proves(name, &definitions, query) {
+                return true;
+            }
+            let Some(value) = self.facts.definition_value(*definition) else {
+                return false;
+            };
+            if value.end() > query.at.start() || !self.is_undisturbed(name, value.range(), query.at)
+            {
+                return false;
+            }
+            value
+        } else {
+            frame
+        };
+        let Some((source, method, args)) = method_call(value) else {
+            return false;
+        };
+        if has_star_or_kw_spread(args) {
+            return false;
+        }
+        match method {
+            "unique" => typed(source) && self.deduplicates(source, args, query),
+            "agg" => {
+                method_call(source).is_some_and(|(base, op, _)| op == "group_by" && typed(base))
+                    && self.polars_group_is_unique(source, query)
+            }
+            _ => false,
+        }
     }
 
     /// Matches `frame.group_by(keys)`. Polars raises when an aggregate reuses a key name.

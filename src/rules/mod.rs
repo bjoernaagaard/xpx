@@ -103,6 +103,9 @@ fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 
 #[cfg(feature = "typed")]
 fn check_typed_attribute(checker: &mut Checker<'_>, attr: &ExprAttribute) {
+    if checker.is_typed_pack_active(Pack::Polars) && checker.facts().is_some() {
+        polars::check_typed_attribute(checker, attr);
+    }
     if checker.is_typed_pack_active(Pack::Plotly) && checker.facts().is_some() {
         plotly::check_typed_attribute(checker, attr);
     }

@@ -140,6 +140,8 @@ pub enum ProbeId {
     Sentinel,
     PolarsLazyFrame,
     PolarsDataFrame,
+    PolarsFrame,
+    PolarsFrameOrSeries,
     PolarsExpr,
     NumpyNdarrayFloat64,
     NumpyNdarrayFloat32,
@@ -183,6 +185,8 @@ impl ProbeId {
             Self::Sentinel => "_probe_sentinel",
             Self::PolarsLazyFrame => "_probe_pl_lazyframe",
             Self::PolarsDataFrame => "_probe_pl_dataframe",
+            Self::PolarsFrame => "_probe_pl_frame",
+            Self::PolarsFrameOrSeries => "_probe_pl_frame_or_series",
             Self::PolarsExpr => "_probe_pl_expr",
             Self::NumpyNdarrayFloat64 => "_probe_np_ndarray_float64",
             Self::NumpyNdarrayFloat32 => "_probe_np_ndarray_float32",
@@ -224,7 +228,11 @@ impl ProbeId {
     const fn library_root(self) -> Option<&'static str> {
         match self {
             Self::Sentinel => None,
-            Self::PolarsLazyFrame | Self::PolarsDataFrame | Self::PolarsExpr => Some("polars"),
+            Self::PolarsLazyFrame
+            | Self::PolarsDataFrame
+            | Self::PolarsFrame
+            | Self::PolarsFrameOrSeries
+            | Self::PolarsExpr => Some("polars"),
             Self::NumpyNdarrayFloat64
             | Self::NumpyNdarrayFloat32
             | Self::NumpyNdarrayFloat16
@@ -590,15 +598,18 @@ impl<'db> TyTypeProvider<'db> {
                 &env,
                 param.parameter.inferred_type(&probes_model)?,
             )?;
-            if is_dynamic_or_unresolved(ty) {
-                return None;
-            }
-            if is_internal_extension_type(self.db, &env, ty) {
-                return None;
-            }
-            // Reject non-sentinel probes whose resolved class definition originates from first-party
-            // code or a non-stub runtime file in `extra_paths`.
-            if probe != ProbeId::Sentinel && is_shadowed_defined_type(self.db, &env, ty) {
+            // A missing class in a partial stub must not turn a union target into
+            // "anything is assignable". Validate every alternative independently.
+            let members = match ty {
+                Type::Union(union) => union.elements(self.db),
+                _ => std::slice::from_ref(&ty),
+            };
+            if members.iter().any(|&member| {
+                is_dynamic_or_unresolved(member)
+                    || is_internal_extension_type(self.db, &env, member)
+                    || (probe != ProbeId::Sentinel
+                        && is_shadowed_defined_type(self.db, &env, member))
+            }) {
                 return None;
             }
             return Some(ty);
