@@ -18,7 +18,7 @@ pub fn check_import(checker: &mut Checker<'_>, import: &StmtImportFrom) {
         && import.module.as_deref() == Some("sklearn.metrics.cluster")
         && import.names.iter().any(|a| a.name.as_str() == "entropy")
     {
-        checker.report(&RULE,import.range(),
+        checker.report(RULE.since("1.8"), import.range(),
             "sklearn.metrics.cluster.entropy is deprecated since 1.8 and removed in 1.10. Call scipy.stats.entropy on the class counts from np.unique(labels, return_counts=True)[1].");
     }
 }

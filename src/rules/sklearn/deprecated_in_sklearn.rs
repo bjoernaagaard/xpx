@@ -131,7 +131,13 @@ pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
             if args.find_keyword("copy").is_none() && !has_unpacking(call) =>
         {
             let fix = append_keyword(checker, args, "copy=False").map(Fix::unsafe_edit);
-            checker.report_full(&RULE,RULE.severity,call.range(),"HDBSCAN changes the default copy to True in 1.10. Specify copy=False to retain current behavior.",fix);
+            checker.report_full(
+                RULE.since("1.8"),
+                RULE.severity,
+                call.range(),
+                "HDBSCAN changes the default copy to True in 1.10. Specify copy=False to retain current behavior.",
+                fix,
+            );
         }
         ["sklearn", "linear_model", "lasso_path" | "enet_path"] => alphas(checker, call),
         [

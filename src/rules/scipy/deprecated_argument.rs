@@ -31,7 +31,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, module: &str, member: &
                     "Drop the deprecated positional precenter argument of lombscargle, center \
                  y if it was True and pass normalize by keyword."
                 };
-                checker.report(&RULE, call.range(), message);
+                checker.report(RULE.since("1.17"), call.range(), message);
             }
             (
                 "precenter",
@@ -42,7 +42,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, module: &str, member: &
         ("linalg", "qr") => {
             if positional >= 3 {
                 checker.report(
-                    &RULE,
+                    RULE.since("1.18"),
                     call.range(),
                     "qr no longer uses the third positional argument lwork. Delete it and \
                  pass mode and later arguments by keyword.",
@@ -100,7 +100,11 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, module: &str, member: &
         (message, None)
     };
     checker.report_full(
-        RULE.bounded((key == "midrank").then_some("1.17"), None),
+        RULE.since(match key {
+            "precenter" | "midrank" => "1.17",
+            "lwork" => "1.18",
+            _ => "1.9", // linprog's legacy methods
+        }),
         RULE.severity,
         kw.range(),
         message,

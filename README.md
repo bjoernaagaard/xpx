@@ -310,7 +310,7 @@ numpy = ">=2.0"
 
 ### Library upgrade reports
 
-Use `--target` once per distribution to preview a new minimum version. Each target takes a single PEP 440 version. The report uses the declared minimum for each file as its starting point and leaves files and dependencies untouched.
+Use `--target` once per distribution to preview a new minimum version. Each target takes a single PEP 440 version. Unknown package names and duplicate targets, including aliases for the same package, exit with code 2. The report uses the declared minimum for each file as its starting point and leaves files and dependencies untouched.
 
 ```bash
 xpx check --target pandas=3.0 --target numpy=2.0 src/
@@ -320,12 +320,14 @@ xpx check --target arch=6.2 --format json model.py
 The report groups findings by canonical distribution name and target version. It covers rules with explicit version metadata. A variant applies from `since` up to, but excluding, `until`.
 
 - **Will break / deprecated at target** lists active errors, deprecations, and behavior changes.
-- **Newly redundant / cleanup opportunities** includes active hints, informational findings, and redundant defaults such as `forecast(reindex=False)` in arch 6.2.
+- **Newly redundant / cleanup opportunities** includes active hints, informational findings, modernization suggestions, and redundant defaults such as `forecast(reindex=False)` in arch 6.2.
 - **Newly unlockable safe fixes** lists edits that pass all other safety checks and whose replacement requires a higher minimum than the project declares, or has no declared minimum. A fix can appear here alongside its diagnostic. For example, PyMC 6.0 deprecates `nuts_sampler_kwargs=`, but the safe rewrite requires 6.4.
 
-The first two groups include findings that already apply at the declared floor. JSON returns a `targets` array with `library`, `target_version`, `breaking`, `cleanup`, and `unlocked_fixes` per group, plus a separate `errors` array. Findings include `active_at_declared_floor` (`null` when unknown), the interval, and the replacement minimum when applicable.
+The first two groups include findings that already apply at the declared floor. The terminal marks these with `already applies` and shows any unmet replacement requirement. It also reports how many findings lack version metadata and flags packages with no version-bounded rules. An empty group for such a package gives no assurance of compatibility.
 
-The usual rule selectors, suppressions, severity filters, and exit policy apply. Use pretty, concise, or JSON output. Fix, diff, statistics, and regression modes cannot be combined with `--target`.
+JSON returns a `targets` array with `library`, `target_version`, `has_versioned_rules`, `unversioned_findings`, `breaking`, `cleanup`, and `unlocked_fixes` per group, plus a separate `errors` array. Findings include `active_at_declared_floor` (`null` when unknown), the interval, and, when applicable, `replacement_package` and `replacement_minimum`. The replacement can come from another distribution. For example, migrating a MAPIE import to `numpy.typing.NDArray` requires NumPy 1.21.
+
+The usual rule selectors, suppressions, severity filters, and exit policy apply. Severity overrides affect filtering and exit status while each finding keeps its original upgrade category. Use pretty, concise, or JSON output. Fix, diff, statistics, and regression modes cannot be combined with `--target`.
 
 ### File selection, severity, and references
 

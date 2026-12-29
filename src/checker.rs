@@ -909,16 +909,18 @@ impl<'a> Checker<'a> {
         if !self.is_rule_enabled(diagnostic.rule) {
             return;
         }
-        if !self.config.rules().is_empty() && !crate::baseline::recording_snapshot() {
-            diagnostic.severity = self
-                .config
-                .effective_severity(diagnostic.rule, diagnostic.severity);
-        }
+        // Upgrade categories reflect the intrinsic variant, even when the project
+        // changes its reporting severity for filtering and exit policy.
         variant.evaluate(
             &mut diagnostic,
             &self.library_versions,
             &self.config.targets,
         );
+        if !self.config.rules().is_empty() && !crate::baseline::recording_snapshot() {
+            diagnostic.severity = self
+                .config
+                .effective_severity(diagnostic.rule, diagnostic.severity);
+        }
         self.diagnostics.push(diagnostic);
     }
 

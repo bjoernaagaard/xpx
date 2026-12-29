@@ -12,11 +12,43 @@ use serde::Serialize;
 use crate::CheckSummary;
 use crate::diagnostic::{Diagnostic, OutputFormat, json_items};
 use crate::notebook::report_location;
-use crate::registry::{RuleMeta, Severity};
+use crate::registry::{Pack, RuleMeta, Severity};
 use crate::versions::{LibraryVersions, normalize_distribution_name};
 
 #[derive(Debug, Clone, Default)]
-pub struct Targets(BTreeMap<PackageName, Version>);
+pub struct Targets(BTreeMap<PackageName, Target>);
+
+#[derive(Debug, Clone)]
+struct Target {
+    version: Version,
+    has_versioned_rules: bool,
+    unversioned_findings: usize,
+}
+
+// Includes packs whose bounds are only set at individual match sites. All
+// replacement distributions currently correspond to registered packs too.
+fn has_versioned_rules(pack: Pack) -> bool {
+    matches!(
+        pack,
+        Pack::Arch
+            | Pack::CategoryEncoders
+            | Pack::Cvxpy
+            | Pack::Dspy
+            | Pack::Linearmodels
+            | Pack::Mapie
+            | Pack::Numpy
+            | Pack::Optuna
+            | Pack::Pandas
+            | Pack::Pymc
+            | Pack::Pymoo
+            | Pack::Scipy
+            | Pack::Skfolio
+            | Pack::Sklearn
+            | Pack::Sklego
+            | Pack::Statsmodels
+            | Pack::Xgboost
+    )
+}
 
 impl Targets {
     pub fn parse(raw: &[String]) -> Result<Self> {
@@ -31,6 +63,11 @@ impl Targets {
             }
             let name = normalize_distribution_name(name)
                 .with_context(|| format!("invalid package name in --target `{arg}`"))?;
+            let Some(&pack) = Pack::ALL.iter().find(|pack| {
+                normalize_distribution_name(pack.as_str()).is_ok_and(|dist| dist == name)
+            }) else {
+                bail!("unknown --target package `{name}`");
+            };
             let version = version
                 .parse::<Version>()
                 .with_context(|| format!("invalid version in --target `{arg}`"))?;
@@ -39,7 +76,11 @@ impl Targets {
                     bail!("duplicate --target for `{}`", entry.key());
                 }
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(version);
+                    entry.insert(Target {
+                        version,
+                        has_versioned_rules: has_versioned_rules(pack),
+                        unversioned_findings: 0,
+                    });
                 }
             }
         }
@@ -50,7 +91,9 @@ impl Targets {
         if self.0.is_empty() {
             return None;
         }
-        self.0.get(&normalize_distribution_name(name).ok()?)
+        self.0
+            .get(&normalize_distribution_name(name).ok()?)
+            .map(|t| &t.version)
     }
 
     /// Select the old advice only for an explicitly requested older release.
@@ -141,6 +184,12 @@ impl Variant {
         self
     }
 
+    pub(crate) fn active_at(self, target: &Version) -> bool {
+        self.bounds
+            .or_else(|| rule_bounds(self.rule.id))
+            .is_some_and(|b| b.contains(target))
+    }
+
     pub(crate) fn evaluate(
         self,
         d: &mut Diagnostic,
@@ -182,11 +231,11 @@ impl Variant {
             return;
         }
         let active = bounds.zip(target).is_some_and(|(b, v)| b.contains(v));
-        if active || unlock {
+        if active || unlock || (target.is_some() && bounds.is_none()) {
             d.impact = Some(Box::new(Impact {
                 bounds: bounds.unwrap_or_default(),
                 active_at_declared_floor: bounds.zip(baseline).map(|(b, v)| b.contains(v)),
-                active,
+                bucket: active.then(|| Bucket::classify(d)),
                 replacement: eligible,
                 unlock,
             }));
@@ -206,24 +255,20 @@ fn rule_bounds(id: &str) -> Option<Bounds> {
         "category_encoders/removed-in-category-encoders" => "2.0",
         "cvxpy/star-matmul" => "1.1",
         "mapie/removed-in-mapie" => "1.0",
-        "numpy/removed-in-numpy-2"
-        | "numpy/deprecated-in-numpy-2"
-        | "numpy/log-of-det"
-        | "numpy/unpackbits-popcount"
-        | "numpy/vecdot" => "2.0",
-        "pandas/chained-assignment"
-        | "pandas/inplace-on-column"
-        | "pandas/write-through-values"
+        "dspy/deprecated-react-v2" | "dspy/deprecated-two-step-adapter" => "3.5",
+        "optuna/deprecated-suggest-api" => "3.0",
+        "pandas/reduction-level-argument" | "pandas/str-replace-regex-default" => "2.0",
+        "numpy/log-of-det" | "numpy/unpackbits-popcount" | "numpy/vecdot" => "2.0",
+        "pandas/positional-key-on-labels" | "pandas/mixed-offsets-without-utc" => "2.1",
+        "pandas/chained-assignment" | "pandas/inplace-on-column" => "2.2",
+        "pandas/write-through-values"
         | "pandas/stack-dropna"
         | "pandas/day-frequency-with-time-zone"
         | "pandas/merge-indicator-anti-join"
-        | "pandas/reduction-level-argument"
         | "pandas/deprecated-in-pandas-3"
         | "pandas/object-dtype-check"
         | "pandas/datetime-unit-check"
-        | "pandas/epoch-from-int-cast"
-        | "pandas/positional-key-on-labels"
-        | "pandas/mixed-offsets-without-utc" => "3.0",
+        | "pandas/epoch-from-int-cast" => "3.0",
         "pandas/filter-items" | "pandas/concat-then-category" => "3.1",
         "pymc/deprecated-nuts-sampler-kwargs"
         | "pymc/deprecated-return-inferencedata-false"
@@ -267,7 +312,7 @@ fn rule_bounds(id: &str) -> Option<Bounds> {
 #[derive(Debug, Clone)]
 pub(crate) struct Impact {
     bounds: Bounds,
-    active: bool,
+    bucket: Option<Bucket>,
     active_at_declared_floor: Option<bool>,
     replacement: Option<Replacement>,
     unlock: bool,
@@ -277,37 +322,73 @@ pub(crate) struct Impact {
 struct Group<'a, T> {
     library: &'a str,
     target_version: &'a Version,
+    has_versioned_rules: bool,
+    unversioned_findings: usize,
     breaking: Vec<T>,
     cleanup: Vec<T>,
     unlocked_fixes: Vec<T>,
 }
 
-impl Impact {
-    fn cleanup(d: &Diagnostic) -> bool {
-        matches!(d.severity, Severity::Info | Severity::Hint)
+#[derive(Clone, Copy, Debug)]
+enum Bucket {
+    Breaking,
+    Cleanup,
+}
+
+impl Bucket {
+    fn classify(d: &Diagnostic) -> Self {
+        if matches!(d.severity, Severity::Info | Severity::Hint)
             || matches!(
                 d.rule.id,
                 "arch/reindex-is-default"
+                    | "arch/arch-unseeded-draws"
+                    | "category_encoders/cols-left-to-dtype"
+                    | "pymoo/hv-reference-point"
+                    | "sklearn/auc-from-labels"
+                    | "numpy/char-module"
+                    | "numpy/log-of-det"
+                    | "scipy/ckdtree"
+                    | "scipy/rng-keyword"
+                    | "scipy/sparse-matrix-api"
+                    | "scipy/log-of-special"
+                    | "scipy/special-complement"
+                    | "scipy/legacy-interpolate"
+                    | "scipy/legacy-signal"
+                    | "skfolio/skfolio-cost-periodicity"
+                    | "skfolio/skfolio-cpcv-zero-purge"
+                    | "skfolio/skfolio-unseeded-estimator"
                     | "numpy/vecdot"
                     | "numpy/unpackbits-popcount"
                     | "pandas/merge-indicator-anti-join"
                     | "pandas/concat-then-category"
             )
+        {
+            Self::Cleanup
+        } else {
+            Self::Breaking
+        }
     }
 }
 
 impl Targets {
     // Run after notebook filtering, which can discard an otherwise valid fix.
-    pub fn retain_findings(&self, summary: &mut CheckSummary) {
+    fn retain_findings(&mut self, summary: &mut CheckSummary) {
         summary.diagnostics.retain_mut(|d| {
             let Some(impact) = &mut d.impact else {
                 return false;
             };
+            if impact.bounds.since.is_none()
+                && impact.bounds.until.is_none()
+                && let Ok(name) = normalize_distribution_name(d.rule.pack.as_str())
+                && let Some(target) = self.0.get_mut(&name)
+            {
+                target.unversioned_findings += 1;
+            }
             if d.fix.is_none() {
                 impact.unlock = false;
                 impact.replacement = None;
             }
-            impact.active || impact.unlock
+            impact.bucket.is_some() || impact.unlock
         });
     }
 
@@ -319,12 +400,14 @@ impl Targets {
         let mut groups: BTreeMap<_, _> = self
             .0
             .iter()
-            .map(|(name, version)| {
+            .map(|(name, target)| {
                 (
                     name,
                     Group {
                         library: name.as_ref(),
-                        target_version: version,
+                        target_version: &target.version,
+                        has_versioned_rules: target.has_versioned_rules,
+                        unversioned_findings: target.unversioned_findings,
                         breaking: Vec::new(),
                         cleanup: Vec::new(),
                         unlocked_fixes: Vec::new(),
@@ -336,16 +419,14 @@ impl Targets {
             let Some(impact) = &d.impact else {
                 continue;
             };
-            if impact.active
+            if let Some(bucket) = impact.bucket
                 && let Ok(name) = normalize_distribution_name(d.rule.pack.as_str())
                 && let Some(group) = groups.get_mut(&name)
             {
-                let bucket = if Impact::cleanup(d) {
-                    &mut group.cleanup
-                } else {
-                    &mut group.breaking
-                };
-                bucket.push(item(i, d, impact));
+                match bucket {
+                    Bucket::Breaking => group.breaking.push(item(i, d, impact)),
+                    Bucket::Cleanup => group.cleanup.push(item(i, d, impact)),
+                }
             }
             if impact.unlock
                 && let Some(replacement) = impact.replacement
@@ -358,21 +439,32 @@ impl Targets {
         groups.into_values().collect()
     }
 
-    pub fn render(&self, summary: &CheckSummary, format: OutputFormat) -> Result<String> {
+    pub fn render(mut self, summary: &mut CheckSummary, format: OutputFormat) -> Result<String> {
+        self.retain_findings(summary);
         if format == OutputFormat::Json {
             return self.json(summary);
         }
         let mut out = String::new();
-        for group in self.groups(summary, |_, d, _| d) {
+        for group in self.groups(summary, |_, d, impact| (d, impact)) {
             writeln!(out, "{}={}", group.library, group.target_version)?;
+            if !group.has_versioned_rules {
+                writeln!(out, "  No version-bounded rules for this package.")?;
+            }
+            if group.unversioned_findings > 0 {
+                writeln!(
+                    out,
+                    "  Findings without version metadata ({})",
+                    group.unversioned_findings
+                )?;
+            }
             for (heading, findings) in [
                 ("Will break / deprecated at target", group.breaking),
                 ("Newly redundant / cleanup opportunities", group.cleanup),
                 ("Newly unlockable safe fixes", group.unlocked_fixes),
             ] {
                 writeln!(out, "  {heading} ({})", findings.len())?;
-                for d in findings {
-                    writeln!(
+                for (d, impact) in findings {
+                    write!(
                         out,
                         "    {}:{} [{}] {}",
                         d.path.display(),
@@ -380,6 +472,22 @@ impl Targets {
                         d.rule.id,
                         d.message
                     )?;
+                    if impact.active_at_declared_floor == Some(true) {
+                        out.push_str(" (already applies)");
+                    }
+                    if let Some(replacement) = impact.replacement
+                        && d.fix
+                            .as_ref()
+                            .is_some_and(|fix| fix.applicability() == Applicability::Unsafe)
+                    {
+                        write!(
+                            out,
+                            " (safe fix requires {}>={})",
+                            normalize_distribution_name(replacement.package)?,
+                            Version::new(replacement.minimum)
+                        )?;
+                    }
+                    out.push('\n');
                 }
             }
         }
@@ -395,6 +503,8 @@ impl Targets {
             #[serde(flatten)]
             bounds: Bounds,
             #[serde(skip_serializing_if = "Option::is_none")]
+            replacement_package: Option<PackageName>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             replacement_minimum: Option<Version>,
             active_at_declared_floor: Option<bool>,
         }
@@ -409,6 +519,10 @@ impl Targets {
             diagnostic: &diagnostics[i],
             bounds: impact.bounds,
             active_at_declared_floor: impact.active_at_declared_floor,
+            replacement_package: impact.replacement.map(|r| {
+                normalize_distribution_name(r.package)
+                    .expect("replacement distributions must be valid package names")
+            }),
             replacement_minimum: impact.replacement.map(|r| Version::new(r.minimum)),
         });
         let mut out = serde_json::to_string_pretty(&Report { targets, errors })?;
@@ -479,13 +593,24 @@ mod tests {
             d.fix = Some(Fix::safe_edit(Edit::range_deletion(TextRange::default())));
             variant.evaluate(&mut d, &LibraryVersions::default(), &targets);
             assert_eq!(
-                d.impact.as_ref().is_some_and(|impact| impact.active),
+                d.impact
+                    .as_ref()
+                    .is_some_and(|impact| impact.bucket.is_some()),
                 active
             );
             assert_eq!(
                 d.impact.as_ref().is_some_and(|impact| impact.unlock),
                 unlocked
             );
+        }
+    }
+
+    #[test]
+    fn packs_with_default_bounds_advertise_coverage() {
+        for rule in all_rules() {
+            if rule_bounds(rule.id).is_some() {
+                assert!(has_versioned_rules(rule.pack), "{}", rule.id);
+            }
         }
     }
 

@@ -193,7 +193,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             for alias in &imp.names {
                 if let Some(hint) = removed_module_hint(alias.name.as_str()) {
                     checker.report(
-                        &RULE,
+                        RULE.since("2.0"),
                         alias.name.range(),
                         format!("NumPy 2 has no module {}. {hint}", alias.name),
                     );
@@ -218,7 +218,7 @@ fn check_import_from(checker: &mut Checker<'_>, imp: &StmtImportFrom) {
                     "dec" | "decorators" | "nosetester" | "Tester" | "raises" | "run_module_suite"
                 ) {
                     checker.report(
-                        &RULE,
+                        RULE.since("2.0"),
                         alias.name.range(),
                         format!("numpy.testing no longer has {}. Use pytest.", alias.name),
                     );
@@ -228,14 +228,14 @@ fn check_import_from(checker: &mut Checker<'_>, imp: &StmtImportFrom) {
         _ => {
             if let Some(dest) = fixable_from_import_module(path) {
                 checker.report_with_fix(
-                    &RULE,
+                    RULE.since("2.0"),
                     module.range(),
                     format!("NumPy 2 has no module {path}. Import from {dest}."),
                     Fix::unsafe_edit(Edit::range_replacement(dest.to_owned(), module.range())),
                 );
             } else if let Some(hint) = removed_module_hint(path) {
                 checker.report(
-                    &RULE,
+                    RULE.since("2.0"),
                     module.range(),
                     format!("NumPy 2 has no module {path}. {hint}"),
                 );
@@ -280,7 +280,7 @@ fn check_numpy_from_import(
         }
     {
         checker.report_with_fix(
-            &RULE,
+            RULE.since("2.0"),
             imp.range(),
             format!(
                 "NumPy 2 no longer has numpy.{}. Import it from {dest}.",
@@ -308,19 +308,18 @@ fn check_numpy_from_import(
             _ => None,
         } {
             checker.report(
-                &RULE,
+                RULE.since("2.0"),
                 alias.name.range(),
                 format!("NumPy 2 no longer has numpy.{name}. {hint}"),
             );
         } else if is_removed_numpy_import(name) {
             let hint = removed_name_hint(name);
             checker.report(
-                RULE.since(if name == "in1d" {
-                    "2.4"
-                } else if builtin_alias_target(name).is_some() {
-                    "1.24"
-                } else {
-                    "2.0"
+                RULE.since(match name {
+                    "in1d" => "2.4",
+                    "asscalar" => "1.23",
+                    _ if builtin_alias_target(name).is_some() => "1.24",
+                    _ => "2.0",
                 }),
                 alias.name.range(),
                 format!("NumPy 2 no longer has numpy.{name}. {hint}"),
@@ -343,7 +342,7 @@ fn check_numpy_lib_from_import(
         .any(|a| a.name.as_str() == "*" || !is_moved_lib_name(a.name.as_str()));
     if !keeps_lib {
         checker.report_with_fix(
-            &RULE,
+            RULE.since("2.0"),
             imp.range(),
             "NumPy 2 removed these names from numpy.lib. Import them from numpy, where they are the same functions.",
             Fix::safe_edit(Edit::range_replacement("numpy".into(), module.range())),
@@ -354,7 +353,7 @@ fn check_numpy_lib_from_import(
         if is_moved_lib_name(alias.name.as_str()) {
             let fix = import_move_fix(checker, imp, module, alias, "numpy");
             checker.report_full(
-                &RULE,
+                RULE.since("2.0"),
                 RULE.severity,
                 alias.name.range(),
                 format!(
@@ -555,7 +554,7 @@ fn check_two_level_attribute(
             let fix = (!has_comment(checker, del_range))
                 .then(|| Fix::safe_edit(Edit::range_deletion(del_range)));
             checker.report_full(
-                &RULE,
+                RULE.since("2.0"),
                 RULE.severity,
                 attr.range(),
                 format!(
@@ -584,7 +583,7 @@ fn check_two_level_attribute(
             let fix = (!submod_parenthesized && !has_comment(checker, del_range))
                 .then(|| Fix::unsafe_edit(Edit::range_deletion(del_range)));
             checker.report_full(
-                &RULE,
+                RULE.since("2.0"),
                 RULE.severity,
                 attr.range(),
                 format!("NumPy 2 has no {np}.lib.{name}. Write {np}."),
@@ -597,7 +596,7 @@ fn check_two_level_attribute(
             let fix = (!has_comment(checker, del_range))
                 .then(|| Fix::unsafe_edit(Edit::range_deletion(del_range)));
             checker.report_full(
-                &RULE,
+                RULE.since("2.0"),
                 RULE.severity,
                 attr.range(),
                 format!("NumPy 2 has no {np}.{sub}.{name}. Write {np}.{sub}."),
@@ -605,42 +604,42 @@ fn check_two_level_attribute(
             );
         }
         ("lib", "math") => checker.report(
-            &RULE,
+            RULE.since("2.0"),
             attr.range(),
             format!("NumPy 2 has no {np}.lib.math. Import the standard math module."),
         ),
         ("lib", "financial") => checker.report(
-            &RULE,
+            RULE.since("2.0"),
             attr.range(),
             format!(
                 "NumPy 2 has no {np}.lib.financial. Install numpy-financial and import numpy_financial."
             ),
         ),
         ("lib", "arrayterator") => checker.report(
-            &RULE,
+            RULE.since("2.0"),
             attr.range(),
             format!("NumPy 2 has no {np}.lib.arrayterator. Use {np}.lib.Arrayterator."),
         ),
         ("lib", "utils") => checker.report(
-            &RULE,
+            RULE.since("2.0"),
             attr.range(),
             format!("NumPy 2 has no {np}.lib.utils. Use the same names on {np}."),
         ),
         ("core", "umath_tests") => checker.report(
-            &RULE,
+            RULE.since("2.0"),
             attr.range(),
             format!(
                 "NumPy 2 has no {np}.core.umath_tests. Use np.matmul or np.einsum for what it computed."
             ),
         ),
         ("testing", "raises") => checker.report(
-            &RULE,
+            RULE.since("2.0"),
             attr.range(),
             format!("NumPy 2 has no {np}.testing.raises. Use pytest.raises."),
         ),
         ("testing", "dec" | "decorators" | "nosetester" | "Tester" | "run_module_suite") => {
             checker.report(
-                &RULE,
+                RULE.since("2.0"),
                 attr.range(),
                 format!("NumPy 2 has no {np}.testing.{name}. Use pytest."),
             );
@@ -681,7 +680,7 @@ fn check_top_level_attribute(
     }
     if let Some((new, kind_msg)) = safe_attr_rename(name) {
         checker.report_with_fix(
-            &RULE,
+            RULE.since("2.0"),
             attr.range(),
             format!("{np}.{name} was removed in NumPy 2. Write {np}.{new}{kind_msg}"),
             Fix::safe_edit(Edit::range_replacement(new.to_owned(), attr.attr.range())),
@@ -703,7 +702,7 @@ fn check_top_level_attribute(
             let fix = (!has_comment(checker, attr))
                 .then(|| Fix::safe_edit(Edit::range_replacement("0.0".into(), attr.range())));
             checker.report_full(
-                &RULE,
+                RULE.since("2.0"),
                 RULE.severity,
                 attr.range(),
                 format!("{np}.PZERO was removed in NumPy 2. Write 0.0."),
@@ -736,26 +735,26 @@ fn check_top_level_attribute(
             );
         }
         "distutils" => checker.report(
-            &RULE,
+            RULE.since("2.0"),
             attr.range(),
             format!(
                 "NumPy 2 has no {np}.distutils. Build the extension with meson-python or setuptools."
             ),
         ),
         "dual" => checker.report(
-            &RULE,
+            RULE.since("2.0"),
             attr.range(),
             format!("NumPy 2 has no {np}.dual. Use the functions of numpy or scipy."),
         ),
         "oldnumeric" | "numarray" => checker.report(
-            &RULE,
+            RULE.since("2.0"),
             attr.range(),
             format!("NumPy 2 has no {np}.{name}. Port the code to numpy."),
         ),
         _ if is_removed_numpy_attr_only(name) => {
             let hint = removed_name_hint(name);
             checker.report(
-                &RULE,
+                RULE.since("2.0"),
                 attr.range(),
                 format!("NumPy 2 no longer has numpy.{name}. {hint}"),
             );
@@ -803,7 +802,7 @@ fn check_negative_constant(
         }
     };
     checker.report_full(
-        &RULE,
+        RULE.since("2.0"),
         RULE.severity,
         attr.range(),
         format!("{np}.{name} was removed in NumPy 2. Write {replacement}."),
@@ -1145,7 +1144,7 @@ fn check_msort(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttribute)
         )
     });
     checker.report_full(
-        &RULE,
+        RULE.since("2.0"),
         RULE.severity,
         call.range(),
         format!(
@@ -1193,7 +1192,7 @@ fn check_asscalar(checker: &mut Checker<'_>, call: &ExprCall) {
         (text, edit)
     };
     checker.report_full(
-        &RULE,
+        RULE.since("1.23"),
         RULE.severity,
         call.range(),
         format!("asscalar was removed. Write {replacement}."),
@@ -1258,7 +1257,7 @@ fn check_ptp_method(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttri
     } else {
         format!("ndarray.ptp was removed in NumPy 2. Write np.ptp({receiver}, ...).")
     };
-    checker.report_full(&RULE, RULE.severity, call.range(), msg, fix);
+    checker.report_full(RULE.since("2.0"), RULE.severity, call.range(), msg, fix);
 }
 
 fn check_tostring_method(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttribute) {
@@ -1361,7 +1360,7 @@ fn check_itemset_method(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprA
             None,
         ),
     };
-    checker.report_full(&RULE, RULE.severity, call.range(), msg, fix);
+    checker.report_full(RULE.since("2.0"), RULE.severity, call.range(), msg, fix);
 }
 
 fn expr_end_with_parens(checker: &Checker<'_>, child: &Expr, parent: &ExprAttribute) -> TextSize {
@@ -1531,7 +1530,17 @@ fn check_removed_keywords(checker: &mut Checker<'_>, call: &ExprCall, names: &[&
             "{func_name} no longer takes the {first_kw} keyword, which had no effect. Delete it."
         )
     };
-    checker.report_full(&RULE, RULE.severity, call.range(), msg, fix);
+    checker.report_full(
+        RULE.since(match first_kw {
+            "style" => "1.14",
+            "fix_imports" => "2.1",
+            _ => "1.10", // corrcoef bias and ddof
+        }),
+        RULE.severity,
+        call.range(),
+        msg,
+        fix,
+    );
 }
 
 fn check_normed_kw(checker: &mut Checker<'_>, call: &ExprCall) {
@@ -1647,7 +1656,7 @@ fn check_array_copy_false(checker: &mut Checker<'_>, call: &ExprCall, attr: &Exp
                 )
             });
         checker.report_full(
-            &RULE,
+            RULE.since("2.0"),
             RULE.severity,
             call.range(),
             format!(
@@ -1659,7 +1668,7 @@ fn check_array_copy_false(checker: &mut Checker<'_>, call: &ExprCall, attr: &Exp
     }
 
     checker.report_with_fix(
-        &RULE,
+        RULE.since("2.0"),
         call.range(),
         "np.array(copy=False) raises on NumPy 2 when it must copy. Write copy=None, which copies only when needed, as np.asarray does.",
         Fix::unsafe_edit(Edit::range_replacement("None".into(), copy_kw.value.range())),

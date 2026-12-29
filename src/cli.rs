@@ -833,9 +833,11 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
         }
 
         let rendered = if !args.target.is_empty() {
-            let targets = &resolved.options.config.targets;
-            targets.retain_findings(&mut summary);
-            targets.render(&summary, resolved.format)?
+            resolved
+                .options
+                .config
+                .targets
+                .render(&mut summary, resolved.format)?
         } else if args.fix.diff {
             format_diffs(&summary.diffs)
         } else if args.statistics {

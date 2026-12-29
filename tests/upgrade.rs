@@ -68,11 +68,14 @@ fn pinned_upgrade_separates_active_advice_and_newly_safe_edits() {
     assert_eq!(lines(&arch["unlocked_fixes"]), [16]);
     assert_eq!(arch["cleanup"][1]["fix"]["applicability"], "unsafe");
     assert_eq!(numpy["library"], "numpy");
-    assert_eq!(lines(&numpy["breaking"]), [12, 13, 14]);
+    assert_eq!(lines(&numpy["breaking"]), [12, 13]);
+    assert_eq!(lines(&numpy["cleanup"]), [14]);
     assert_eq!(lines(&numpy["unlocked_fixes"]), [12]);
     assert_eq!(numpy["breaking"][1]["active_at_declared_floor"], true);
-    assert_eq!(numpy["breaking"][2]["replacement_minimum"], "2.3");
+    assert_eq!(numpy["cleanup"][0]["replacement_minimum"], "2.3");
     assert_eq!(pandas["library"], "pandas");
+    assert_eq!(pandas["has_versioned_rules"], true);
+    assert_eq!(pandas["unversioned_findings"], 1);
     assert_eq!(pandas["target_version"], "3.0");
     assert_eq!(lines(&pandas["breaking"]), [6]);
     assert_eq!(lines(&pandas["cleanup"]), [7, 8, 9, 10]);
@@ -92,10 +95,12 @@ fn pinned_upgrade_separates_active_advice_and_newly_safe_edits() {
     assert_eq!(terminal.status.code(), Some(1));
     let text = String::from_utf8(terminal.stdout).expect("terminal");
     assert!(text.starts_with("arch=6.2\n  Will break / deprecated at target (0)"));
-    assert!(text.contains("pandas=3.0\n  Will break / deprecated at target (1)"));
+    assert!(text.contains("pandas=3.0\n  Findings without version metadata (1)\n  Will break / deprecated at target (1)"));
     assert!(text.contains("Newly redundant / cleanup opportunities (4)"));
     assert!(text.contains("Newly unlockable safe fixes (1)"));
     assert!(text.contains("analysis.py:7:"));
+    assert!(text.contains("(already applies)"));
+    assert!(text.contains("(safe fix requires numpy>=2.3)"));
     assert!(!text.contains("apply-pd-series"));
 }
 
@@ -210,6 +215,9 @@ fn fixes_can_unlock_before_or_after_the_warning_and_in_a_different_package() {
         groups[0]["unlocked_fixes"][0]["rule"],
         "mapie/removed-in-mapie"
     );
+    let mapie = &groups[0]["unlocked_fixes"][0];
+    assert_eq!(mapie["replacement_package"], "numpy");
+    assert_eq!(mapie["replacement_minimum"], "1.21");
     assert_eq!(groups[0]["breaking"], json!([]));
     assert_eq!(lines(&groups[1]["breaking"]), [4]);
     assert_eq!(groups[1]["breaking"][0]["replacement_minimum"], "6.4");
@@ -263,6 +271,7 @@ fn rejects_bad_targets_and_conflicting_modes() {
         "pandas",
         "=3",
         "bad name=3",
+        "pandsa=3.0",
         "pandas=",
         "pandas=invalid",
         "pandas==3",
@@ -333,4 +342,169 @@ fn notebook_does_not_unlock_an_import_edit_in_another_cell() {
     assert_eq!(pandas["cleanup"][0]["cell"], 2);
     assert_eq!(pandas["cleanup"][0]["fixable"], false);
     assert_eq!(pandas["unlocked_fixes"], json!([]));
+}
+
+#[test]
+fn configured_severity_controls_filters_and_exit_but_not_impact() {
+    let source = "import numpy as np\nnp.float_\nimport pandas as pd\ndf = pd.DataFrame()\ndf.assign(b=lambda d: d['a'] * 2)\n";
+    let args = [
+        "-",
+        "--config",
+        "overrides/xpx.toml",
+        "--target",
+        "numpy=2",
+        "--target",
+        "pandas=3",
+    ];
+    let result = report(&args, source);
+    let groups = &result["targets"];
+    assert_eq!(groups[0]["breaking"][0]["severity"], "hint");
+    assert_eq!(groups[0]["cleanup"], json!([]));
+    assert_eq!(groups[1]["cleanup"][0]["severity"], "error");
+    assert_eq!(groups[1]["breaking"], json!([]));
+    let mut filtered = args.to_vec();
+    filtered.extend(["--min-severity", "error"]);
+    let result = report(&filtered, source);
+    assert_eq!(result["targets"][0]["breaking"], json!([]));
+    assert_eq!(lines(&result["targets"][1]["cleanup"]), [5]);
+    assert_eq!(check(&filtered, source).status.code(), Some(1));
+}
+
+#[test]
+fn known_pack_without_coverage_is_distinct_from_a_clean_report() {
+    let args = ["-", "--target", "polars=1.0"];
+    let result = report(&args, "");
+    assert_eq!(result["targets"][0]["has_versioned_rules"], false);
+    assert_eq!(result["targets"][0]["unversioned_findings"], 0);
+    let output = check(&args, "");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("No version-bounded rules"));
+}
+
+#[test]
+fn mixed_import_only_rewrites_names_active_at_target() {
+    let source = "from pymoo.util.misc import euclidean_distance, calc_perpendicular_distance\n";
+    let early = report(&["-", "--target", "pymoo=0.5"], source);
+    let breaking = &early["targets"][0]["breaking"];
+    assert_eq!(lines(breaking), [1]);
+    assert_eq!(
+        breaking[0]["fix"]["edits"][0]["content"],
+        "from pymoo.indicators.distance_indicator import euclidean_distance\nfrom pymoo.util.misc import calc_perpendicular_distance"
+    );
+    let late = report(&["-", "--target", "pymoo=0.6.1.6"], source);
+    assert_eq!(lines(&late["targets"][0]["breaking"]), [1, 1]);
+}
+
+#[test]
+fn modernization_warnings_are_cleanup() {
+    let source = "import scipy as sp
+import numpy as np
+from skfolio.optimization import MeanRisk
+np.log(np.linalg.det(a))
+sp.spatial.cKDTree(x)
+sp.sparse.csr_matrix(x)
+sp.signal.sosfreqz(x)
+sp.interpolate.Rbf(x,y)
+np.log(sp.special.expit(x))
+1 - sp.special.betainc(a, b, x)
+sp.optimize.differential_evolution(f, bounds, seed=2)
+MeanRisk(management_fees=0.1)
+";
+    let result = report(
+        &[
+            "-",
+            "--target",
+            "numpy=2.0",
+            "--target",
+            "scipy=1.18",
+            "--target",
+            "skfolio=1.14.4",
+        ],
+        source,
+    );
+    let groups = &result["targets"];
+    for group in groups.as_array().expect("targets") {
+        assert_eq!(group["breaking"], json!([]));
+    }
+    assert_eq!(lines(&groups[0]["cleanup"]), [4]);
+    assert_eq!(lines(&groups[1]["cleanup"]), [5, 6, 7, 8, 9, 10, 11]);
+    assert_eq!(lines(&groups[2]["cleanup"]), [12]);
+}
+
+#[test]
+fn release_specific_variants_start_at_their_own_boundaries() {
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "numpy=2.5",
+            "import numpy as np
+np.char.array(xs)
+np.random.random_integers(10)
+np.datetime64('2016-01-01T10:00+01:00')
+np.array2string(a, style=str)
+np.float_",
+            &["2.5", "1.11", "1.11", "1.14", "2.0"],
+        ),
+        (
+            "pandas=3",
+            "import pandas as pd
+df['x'].str.replace(r'\\d+', '')
+df['x'].sum(level='k')
+pd.to_timedelta(x, unit='H')
+df['x'][0] = 1
+df.dtypes[0]
+pd.Timestamp.utcnow()",
+            &["2.0", "2.0", "2.2", "2.2", "2.1", "3.0"],
+        ),
+        (
+            "scipy=1.18.1",
+            "import scipy as sp
+from scipy import odr
+from scipy.spatial import tsearch, distance_matrix, minkowski_distance
+from scipy.cluster.vq import py_vq
+from scipy.interpolate import lagrange, pade, approximate_taylor_polynomial
+from scipy.stats.stats import pearsonr
+sp.signal.lombscargle(x, y, f, precenter=False)
+sp.integrate.trapz(x)",
+            &[
+                "1.17", "1.18", "1.18", "1.18", "1.18", "1.18", "1.18", "1.18", "1.18.1", "1.17",
+                "1.14",
+            ],
+        ),
+        (
+            "sklearn=1.8",
+            "from sklearn.datasets import load_boston
+from sklearn.externals import joblib
+from sklearn.linear_model import Ridge, LogisticRegression
+Ridge(normalize=True)
+LogisticRegression(multi_class='ovr')
+from sklearn.cluster import HDBSCAN
+HDBSCAN()
+from sklearn.metrics.cluster import entropy",
+            &["1.2", "0.23", "1.2", "1.8", "1.8", "1.8"],
+        ),
+        (
+            "dspy=3.5",
+            "import dspy\ndspy.ReActV2('x -> y')\ndspy.TwoStepAdapter(foo)",
+            &["3.5", "3.5"],
+        ),
+        (
+            "optuna=3",
+            "import optuna\ntrial.suggest_uniform('x', 0, 1)",
+            &["3.0"],
+        ),
+    ];
+    for &(target, source, expected) in cases {
+        let result = report(&["-", "--target", target], source);
+        let findings = result["targets"][0]["breaking"]
+            .as_array()
+            .expect("breaking");
+        let starts: Vec<_> = findings
+            .iter()
+            .map(|d| d["since"].as_str().expect("since"))
+            .collect();
+        assert_eq!(starts, expected, "{target}");
+    }
+    let old = report(&["-", "--target", "numpy=2.4"], cases[0].1);
+    assert_eq!(lines(&old["targets"][0]["breaking"]), [3, 4, 5, 6]);
+    let old = report(&["-", "--target", "pandas=2.0"], cases[1].1);
+    assert_eq!(lines(&old["targets"][0]["breaking"]), [2, 3]);
 }

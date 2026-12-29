@@ -121,7 +121,7 @@ fn check_import_from(checker: &mut Checker<'_>, import: &StmtImportFrom) {
         checker.report_full(variant, RULE.severity, module.range(), message, fix);
         return;
     }
-    let findings: Vec<Finding<'_>> = if module.as_str() == FACTORY {
+    let mut findings: Vec<Finding<'_>> = if module.as_str() == FACTORY {
         import.names.iter().map(factory_finding).collect()
     } else {
         import
@@ -130,6 +130,10 @@ fn check_import_from(checker: &mut Checker<'_>, import: &StmtImportFrom) {
             .filter_map(|alias| name_finding(checker, module.as_str(), alias))
             .collect()
     };
+    // Build the shared edit only from names that move at this target.
+    if let Some(target) = checker.config().targets.get("pymoo") {
+        findings.retain(|finding| finding.variant.active_at(target));
+    }
     if !findings.is_empty() && !in_compat_code(checker) {
         report_names(checker, import, findings);
     }

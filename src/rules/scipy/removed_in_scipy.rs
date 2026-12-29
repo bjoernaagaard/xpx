@@ -22,6 +22,24 @@ const MISC_MODULE: &str = "scipy.misc is empty on SciPy 1.18.1, and importing it
      DeprecationWarning. Import comb, factorial and logsumexp from scipy.special, and face, \
      ascent and electrocardiogram from scipy.datasets.";
 
+// Use the removal release where known. For older names with no removal
+// release in the spec, 1.18.1 is the first version verified by the fixture.
+fn removed_since(path: &[&str], name: &str, change: Change) -> &'static str {
+    match (path, name) {
+        (["integrate"], "quadrature" | "romberg") => "1.15",
+        (["integrate" | "interpolate"], _) => "1.14",
+        (["linalg"], "tri" | "triu" | "tril") => "1.13",
+        (["linalg"], "kron") | (["special"], "sph_harm" | "clpmn" | "lpn" | "lpmn") => "1.17",
+        (["signal"], _) if matches!(change, Change::Moved { .. }) => "1.13",
+        (["signal"], "impulse2" | "lsim2" | "step2") => "1.13",
+        (["signal"], "cwt" | "daub" | "morlet" | "morlet2" | "qmf" | "ricker" | "cascade") => {
+            "1.15"
+        }
+        ([], _) if matches!(change, Change::Reexported(_)) => "1.13",
+        _ => "1.18.1",
+    }
+}
+
 pub fn check(checker: &mut Checker<'_>, attr: &ExprAttribute) {
     // Assigning a name to the module still works. An augmented assignment reads it first.
     if attr.ctx.is_store() && !matches!(checker.semantic().current_statement(), Stmt::AugAssign(_))
@@ -43,7 +61,13 @@ pub fn check(checker: &mut Checker<'_>, attr: &ExprAttribute) {
     }
     let message = attribute_message(change, path, checker.slice(&*attr.value), name);
     let fix = attribute_fix(checker, attr, path, change);
-    checker.report_full(&RULE, RULE.severity, attr.range(), message, fix);
+    checker.report_full(
+        RULE.since(removed_since(path, name, change)),
+        RULE.severity,
+        attr.range(),
+        message,
+        fix,
+    );
 }
 
 fn attribute_message(change: Change, path: &[&str], object: &str, name: &str) -> String {
@@ -147,7 +171,7 @@ pub fn check_import(checker: &mut Checker<'_>, stmt: &Stmt) {
         Stmt::Import(import) => {
             for alias in &import.names {
                 if is_misc_module(alias.name.as_str()) && !in_compat_code(checker) {
-                    checker.report(&RULE, alias.name.range(), MISC_MODULE);
+                    checker.report(RULE.since("1.18.1"), alias.name.range(), MISC_MODULE);
                 }
             }
         }
@@ -169,7 +193,7 @@ fn check_import_from(checker: &mut Checker<'_>, stmt: &Stmt, import: &StmtImport
         return;
     }
     if is_misc_module(module.as_str()) {
-        checker.report(&RULE, module.range(), MISC_MODULE);
+        checker.report(RULE.since("1.18.1"), module.range(), MISC_MODULE);
         return;
     }
     let path: Vec<&str> = segments.collect();
@@ -189,11 +213,17 @@ fn check_import_from(checker: &mut Checker<'_>, stmt: &Stmt, import: &StmtImport
             _ => None,
         };
         let message = import_message(change, module.as_str(), alias.name.as_str());
-        checker.report_full(&RULE, RULE.severity, alias.name.range(), message, fix);
+        checker.report_full(
+            RULE.since(removed_since(&path, alias.name.as_str(), change)),
+            RULE.severity,
+            alias.name.range(),
+            message,
+            fix,
+        );
     }
     if path.is_empty() {
         for alias in import.names.iter().filter(|a| a.name.as_str() == "misc") {
-            checker.report(&RULE, alias.name.range(), MISC_MODULE);
+            checker.report(RULE.since("1.18.1"), alias.name.range(), MISC_MODULE);
         }
     }
 }

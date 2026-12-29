@@ -88,13 +88,13 @@ pub fn check_import(checker: &mut Checker<'_>, stmt: &Stmt) {
                 } else if path == "externals.joblib" {
                     if alias.asname.is_some() {
                         checker.report_with_fix(
-                            &RULE,
+                            RULE.since("0.23"),
                             module.range(),
                             JOBLIB,
                             replace(module.range(), "joblib", Applicability::Unsafe),
                         );
                     } else if import.names.len() == 1 {
-                        checker.report(&RULE, import.range(), JOBLIB);
+                        checker.report(RULE.since("0.23"), import.range(), JOBLIB);
                     }
                 } else if is_six(path) {
                     if !six_seen {
@@ -167,7 +167,7 @@ fn check_from(checker: &mut Checker<'_>, import: &StmtImportFrom, module: &Ident
                         .iter()
                         .any(|t| t.kind() == TokenKind::Lpar);
                 let fix = plain.then(|| replace(range, "import joblib", Applicability::Unsafe));
-                checker.report_full(&RULE, RULE.severity, range, JOBLIB, fix);
+                checker.report_full(RULE.since("0.23"), RULE.severity, range, JOBLIB, fix);
             }
             if has("six") {
                 checker.report(&RULE, range, SIX);
@@ -183,14 +183,14 @@ fn check_from(checker: &mut Checker<'_>, import: &StmtImportFrom, module: &Ident
                 Applicability::Unsafe
             };
             checker.report_with_fix(
-                &RULE,
+                RULE.since("0.23"),
                 module.range(),
                 JOBLIB,
                 replace(module.range(), "joblib", safety),
             );
         }
         name if is_six(name) => checker.report(&RULE, range, SIX),
-        "datasets" if has("load_boston") => checker.report(&RULE, range, BOSTON),
+        "datasets" if has("load_boston") => checker.report(RULE.since("1.2"), range, BOSTON),
         "preprocessing" if has("Imputer") => {
             let fix = imputer_import(checker, import);
             checker.report_full(&RULE, RULE.severity, range, IMPUTER, fix);
@@ -383,7 +383,9 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     }
     if call.func.is_attribute_expr() {
         match qualified.segments() {
-            ["sklearn", "datasets", "load_boston"] => checker.report(&RULE, call.range(), BOSTON),
+            ["sklearn", "datasets", "load_boston"] => {
+                checker.report(RULE.since("1.2"), call.range(), BOSTON);
+            }
             ["sklearn", "preprocessing", "Imputer"] => {
                 let fix = import_member(checker, "sklearn.impute", "SimpleImputer", call.start())
                     .map(|imports| {
@@ -623,6 +625,7 @@ fn dropped(checker: &mut Checker<'_>, call: &ExprCall, name: &str, key: &str, kw
             (true, "Drop min_impurity_split=None, the old default.")
         }
         (_, "normalize") => {
+            variant = RULE.since("1.2");
             let Some(safety) = normalization(name) else {
                 return;
             };
@@ -742,7 +745,7 @@ fn multi_class(checker: &mut Checker<'_>, call: &ExprCall, kw: &Keyword) {
         }
     };
     checker.report_full(
-        &RULE,
+        RULE.since("1.8"),
         RULE.severity,
         range,
         format!("Logistic regression no longer takes multi_class=. {hint}"),
