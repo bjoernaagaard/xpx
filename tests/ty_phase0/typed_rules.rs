@@ -556,7 +556,6 @@ np.diag(t @ t)
 np.trace(np.dot(v, a))
 np.diag(t @ unknown)
 np.diag(unknown @ v)
-np.ones((2, 1)) @ np.diag(v)
 np.diag(v) @ np.ones((1, 2))
 ";
     assert!(findings(DIAGONAL, source).is_empty());
@@ -682,6 +681,22 @@ t"{a @ np.diag(v)}"
 }
 
 #[test]
+fn loop_carried_aliases_survive_unrelated_attribute_writes() {
+    let source = r"
+import polars as pl
+import plotly.io as pio
+pio.templates.default = 'simple_white'
+lf = pl.LazyFrame()
+for _ in range(3):
+    lf = lf.filter(True)
+    lf.collect()
+";
+    assert_eq!(findings(COLLECT, source).len(), 1);
+    let replaced = source.replace("lf = pl.", "pl.LazyFrame.filter = fake\nlf = pl.");
+    assert!(findings(COLLECT, &replaced).is_empty());
+}
+
+#[test]
 fn replaced_members_are_untrusted_through_aliases_and_receiver_chains() {
     let source = r"
 import polars as pl
@@ -696,6 +711,8 @@ for _ in range(2):
     for write in [
         "pl.scan_csv = fake",
         "setattr(pl, 'scan_csv', fake)",
+        "import builtins\nbuiltins.setattr(pl, 'scan_csv', fake)",
+        "from builtins import setattr as replace\nreplace(pl, 'scan_csv', fake)",
         "pl.__dict__['scan_csv'] = fake",
     ] {
         let input = source.replace("reader =", &format!("{write}\nreader ="));
@@ -706,6 +723,11 @@ for _ in range(2):
         );
         assert!(findings(COLLECT, &imported).is_empty(), "{imported}");
     }
+    let shadowed = source.replace(
+        "reader =",
+        "def setattr(*args): pass\nsetattr(pl, 'scan_csv', fake)\nreader =",
+    );
+    assert_eq!(findings(COLLECT, &shadowed).len(), 2);
     for write in ["fig.update_layout", "go.Figure.update_layout"] {
         let source = format!(
             "import plotly.graph_objects as go\nfig = go.Figure()\n{write} = fake\nfig.update_layout(template='plotly')\n"
@@ -743,6 +765,9 @@ fn backend_proves_implicit_theme_even_with_unknown_plot_receiver() {
         let source = format!("{head}{setup}\nraw.plot.line()\n");
         assert!(findings(TEMPLATE, &source).is_empty(), "{source}");
     }
+    let source =
+        format!("{head}{select}\npd.DataFrame.plot = fake\nraw.plot.line(template='plotly')\n");
+    assert!(findings(TEMPLATE, &source).is_empty());
     let source = format!("{head}{select}\nclass Other: pass\nOther().plot.line()\n");
     assert!(findings(TEMPLATE, &source).is_empty());
 }

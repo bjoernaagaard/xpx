@@ -44,7 +44,7 @@ mod typed {
             receiver,
             ProbeId::PolarsLazyFrame,
         );
-        if !evidence.matched || provider.method_written(&evidence, "collect") {
+        if !evidence.matched || provider.method_written(&evidence.matched_fqns, "collect") {
             return;
         }
         let mut diagnostic = checker.diagnostic(&RULE, call.range(),

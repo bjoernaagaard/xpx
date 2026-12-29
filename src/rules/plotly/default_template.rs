@@ -215,10 +215,7 @@ mod typed {
         if name == "update_layout" {
             if let Some(value) = template
                 && let Some(proof) = figure(checker, &attr.value)
-                && let Fact::Type(evidence) = &proof.fact
-                && checker
-                    .facts()
-                    .is_some_and(|facts| !facts.provider().method_written(evidence, name))
+                && intact_method(checker, &proof, name)
             {
                 report_tint(checker, value.range(), proof);
             }
@@ -335,6 +332,7 @@ mod typed {
         if let Some(value) = template {
             if call.arguments.args.is_empty()
                 && let Some(proof) = pandas_receiver(checker, receiver)
+                && intact_method(checker, &proof, "plot")
             {
                 // Capture fix eligibility while the enclosing f-string is still in scope.
                 let diagnostic = tint_diagnostic(checker, value.range(), proof);
@@ -349,6 +347,17 @@ mod typed {
                 checker.plotly_templates.pandas = Some(PandasDraw { receiver: proof });
             }
         }
+    }
+
+    fn intact_method(checker: &Checker<'_>, proof: &Evidence, name: &str) -> bool {
+        let Fact::Type(evidence) = &proof.fact else {
+            return false;
+        };
+        checker.facts().is_some_and(|facts| {
+            !facts
+                .provider()
+                .method_written(&evidence.matched_fqns, name)
+        })
     }
 
     fn pandas_receiver<'a>(checker: &Checker<'a>, receiver: &'a Expr) -> Option<Evidence> {

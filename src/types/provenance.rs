@@ -174,13 +174,18 @@ pub fn expr_matches_probe_with_caller_propagation<'ast>(
 fn intact_origin<'ast>(facts: &FileFacts<'_, '_, 'ast>, value: &'ast ast::Expr) -> bool {
     let provider = facts.provider();
     let mut pending = vec![value];
-    for _ in 0..MAX_CALLER_VISITS {
-        let Some(expr) = pending.pop() else {
-            return true;
-        };
+    let mut visited = FxHashSet::default();
+    while let Some(expr) = pending.pop() {
+        // Loop-carried assignments can reach their own right-hand side.
+        if !visited.insert(expr.range()) {
+            continue;
+        }
+        if visited.len() > MAX_CALLER_VISITS {
+            return false;
+        }
         match expr {
             ast::Expr::Name(name) => {
-                if !follow_aliases(facts, name, &mut pending) {
+                if !follow_aliases(facts, name, &visited, &mut pending) {
                     return false;
                 }
             }
@@ -191,6 +196,10 @@ fn intact_origin<'ast>(facts: &FileFacts<'_, '_, 'ast>, value: &'ast ast::Expr) 
                         return false;
                     }
                 } else {
+                    let (classes, _) = provider.nominal_fqns(&attr.value);
+                    if provider.method_written(&classes, attr.attr.as_str()) {
+                        return false;
+                    }
                     pending.push(&attr.value);
                 }
             }
@@ -199,12 +208,13 @@ fn intact_origin<'ast>(facts: &FileFacts<'_, '_, 'ast>, value: &'ast ast::Expr) 
             _ => {}
         }
     }
-    false
+    true
 }
 
 fn follow_aliases<'ast>(
     facts: &FileFacts<'_, '_, 'ast>,
     name: &ast::ExprName,
+    visited: &FxHashSet<TextRange>,
     pending: &mut Vec<&'ast ast::Expr>,
 ) -> bool {
     let provider = facts.provider();
@@ -212,11 +222,17 @@ fn follow_aliases<'ast>(
     let Some(defs) = provider.model().reaching_definitions(name) else {
         return true;
     };
-    if pending.len() + defs.definitions().len() > MAX_CALLER_VISITS {
-        return false;
-    }
+    let mut candidates = pending.len();
     for &def in defs.definitions() {
-        if let Some(value) = facts.definition_value(def) {
+        let value = facts.definition_value(def);
+        if value.is_some_and(|expr| visited.contains(&expr.range())) {
+            continue;
+        }
+        candidates += 1;
+        if candidates > MAX_CALLER_VISITS {
+            return false;
+        }
+        if let Some(value) = value {
             pending.push(value);
         } else if def.file(db) == provider.program_file().file(db)
             && let DefinitionKind::ImportFrom(import) = def.kind(db)

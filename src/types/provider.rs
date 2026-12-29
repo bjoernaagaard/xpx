@@ -7,7 +7,7 @@ use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
-use ty_module_resolver::{ModuleName, file_to_module, resolve_module_confident};
+use ty_module_resolver::{KnownModule, ModuleName, file_to_module, resolve_module_confident};
 use ty_python_core::ProgramFile;
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_semantic::types::{ProgramEnvironment, Type, TypeDefinition, TypeDetail};
@@ -386,6 +386,22 @@ struct ModuleWrites<'a, 'db> {
 }
 
 impl ModuleWrites<'_, '_> {
+    // Resolve the function itself, including from-imports and aliases. The
+    // write index is still being built, so library_member would recurse.
+    fn is_setattr(&self, func: &ast::Expr) -> bool {
+        let db = self.provider.db;
+        let Some(TypeDefinition::Function(def)) = self
+            .provider
+            .inferred_type(func)
+            .and_then(|ty| ty.definition(db, &db.program_environment()))
+        else {
+            return false;
+        };
+        file_to_module(db, def.program_file(db).resolver_file(db))
+            .is_some_and(|module| module.is_known(db, KnownModule::Builtins))
+            && def.name(db).as_deref() == Some("setattr")
+    }
+
     fn record(&mut self, receiver: &ast::Expr, member: &str) {
         if let Some(path) = self.provider.module_path(receiver) {
             self.paths.insert(format!("{path}.{member}"));
@@ -426,10 +442,8 @@ impl<'ast> Visitor<'ast> for ModuleWrites<'_, '_> {
                 }
             }
             ast::Expr::Call(call) => {
-                if let ast::Expr::Name(name) = &*call.func
-                    && name.id == "setattr"
-                    && let [base, ast::Expr::StringLiteral(key), _] = &*call.arguments.args
-                    && self.provider.is_builtin(name)
+                if let [base, ast::Expr::StringLiteral(key), _] = &*call.arguments.args
+                    && self.is_setattr(&call.func)
                 {
                     self.record(base, key.value.to_str());
                 }
@@ -533,9 +547,9 @@ impl<'db> TyTypeProvider<'db> {
                     .any(|(end, _)| writes.contains(&path[..end])))
     }
 
-    pub(crate) fn method_written(&self, proof: &TypeEvidence, method: &str) -> bool {
+    pub(crate) fn method_written(&self, classes: &[NominalClassFqn], method: &str) -> bool {
         !self.writes().is_empty()
-            && proof.matched_fqns.iter().any(|class| {
+            && classes.iter().any(|class| {
                 self.member_written(&format!("{}.{}.{method}", class.module, class.name))
             })
     }
