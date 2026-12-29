@@ -307,6 +307,31 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
         )
     }
 
+    /// Evidence for a single concrete library instance, excluding shadowing
+    /// packages and incomplete unions. The predicate matches the defining class.
+    pub(crate) fn instance_evidence(
+        &self,
+        expr: &ast::Expr,
+        root: &str,
+        matches: impl FnOnce(&str, &str) -> bool,
+    ) -> Option<crate::diagnostic::Evidence> {
+        use crate::diagnostic::{Evidence, Fact};
+        use crate::types::TypeEvidence;
+        let (classes, uncertainty) = self.provider.nominal_fqns(expr);
+        let [class] = classes.as_slice() else {
+            return None;
+        };
+        if uncertainty != TypeUncertainty::None
+            || class.module.split('.').next() != Some(root)
+            || !matches(&class.module, &class.name)
+            || self.provider.is_shadowed(root)
+        {
+            return None;
+        }
+        let evidence = TypeEvidence::matched_with(classes, self.provider.display_type(expr), None);
+        Some(Evidence::new(expr.range(), Fact::Type(evidence)))
+    }
+
     /// Whether `ty` infers a plain Python value such as a number, string or date.
     pub(crate) fn is_scalar(&self, expr: &ast::Expr) -> bool {
         let (classes, uncertainty) = self.provider.nominal_fqns(expr);

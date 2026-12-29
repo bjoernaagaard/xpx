@@ -176,6 +176,21 @@ pub(crate) fn source_map(edits: &[Edit]) -> SourceMap {
     map
 }
 
+/// Returns `true` if the last argument has a comma after it.
+pub fn has_trailing_comma(checker: &Checker<'_>, arguments: &Arguments) -> bool {
+    checker
+        .tokens()
+        .in_range(arguments.inner_range())
+        .iter()
+        .rfind(|token| {
+            !matches!(
+                token.kind(),
+                TokenKind::NonLogicalNewline | TokenKind::Comment
+            )
+        })
+        .is_some_and(|token| token.kind() == TokenKind::Comma)
+}
+
 /// Returns `true` when `expr` is a pure scalar literal constant (`int`, `float`, `complex`, `str`,
 /// `bytes`, `bool`, `None`, or unary `+`/`-` applied to a numeric literal).
 ///

@@ -12,6 +12,75 @@ use ruff_text_size::{Ranged, TextRange};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
+mod dmatrix_rebuilt_for_predict;
+mod native_predict_after_early_stopping;
+mod removed_fit_keywords;
+mod sample_weight_without_eval_weight;
+
+pub const TYPED_RULES: &[&RuleMeta] = &[
+    &dmatrix_rebuilt_for_predict::RULE,
+    &native_predict_after_early_stopping::RULE,
+    &removed_fit_keywords::RULE,
+    &sample_weight_without_eval_weight::RULE,
+];
+
+#[cfg(feature = "typed")]
+pub fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    let Expr::Attribute(method) = &*call.func else {
+        return;
+    };
+    match method.attr.as_str() {
+        "fit" => {
+            if checker.is_rule_enabled(&removed_fit_keywords::RULE) {
+                removed_fit_keywords::check(checker, call, &method.value);
+            }
+            if checker.is_rule_enabled(&sample_weight_without_eval_weight::RULE) {
+                sample_weight_without_eval_weight::check(checker, call);
+            }
+        }
+        "predict" | "inplace_predict" if method.value.is_name_expr() => {
+            if method.attr.as_str() == "predict"
+                && checker.in_loop()
+                && checker.is_rule_enabled(&dmatrix_rebuilt_for_predict::RULE)
+            {
+                dmatrix_rebuilt_for_predict::check(checker, call, &method.value);
+            }
+            if checker.is_rule_enabled(&native_predict_after_early_stopping::RULE) {
+                native_predict_after_early_stopping::check(checker, call, method);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(feature = "typed")]
+fn estimator_evidence(checker: &Checker<'_>, model: &Expr) -> Option<crate::diagnostic::Evidence> {
+    checker
+        .facts()?
+        .instance_evidence(model, "xgboost", |module, name| {
+            module == "xgboost.sklearn" && XGB_ESTIMATORS.contains(&name)
+        })
+}
+
+#[cfg(feature = "typed")]
+fn native_booster<'a>(
+    checker: &Checker<'a>,
+    model: &'a Expr,
+) -> Option<(&'a ExprCall, crate::diagnostic::Evidence)> {
+    use crate::types::unique_reaching_call;
+    let facts = checker.facts()?;
+    let origin = unique_reaching_call(facts, model)?;
+    if !is_xgboost_symbol(checker, &origin.func, "train")
+        && !is_xgboost_symbol(checker, &origin.func, "Booster")
+    {
+        return None;
+    }
+    let evidence = facts.instance_evidence(model, "xgboost", |module, name| {
+        module == "xgboost.core" && name == "Booster"
+    })?;
+    Some((origin, evidence))
+}
+
 pub const RULES: &[&RuleMeta] = &[
     &ineffective_max_quantile_batches::RULE,
     &removed_gpu_hist::RULE,
@@ -271,7 +340,7 @@ fn guard_scope(checker: &Checker<'_>, stmt: &Stmt) -> ScopeId {
 
 fn expected_failure(checker: &Checker<'_>, call: &ExprCall, exception: &str) -> bool {
     let matches_error = |e: &Expr| match exception {
-        "ValueError" => checker.semantic().match_builtin_expr(e, "ValueError"),
+        "ValueError" | "TypeError" => checker.semantic().match_builtin_expr(e, exception),
         _ => is_xgboost_symbol(checker, e, exception),
     };
     let catches = |e: &Expr| matches_error(e) || sequence(e).iter().any(matches_error);

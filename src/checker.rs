@@ -378,6 +378,20 @@ impl<'a> Checker<'a> {
         true
     }
 
+    /// With no declared floor, report current-API diagnostics unless an upper
+    /// bound excludes the API entirely. Never use this to promote unsafe fixes.
+    #[cfg(feature = "typed")]
+    pub(crate) fn targets_since(&self, library: &str, release: &[u64]) -> bool {
+        let Some(range) = self.library_versions.range_for(library) else {
+            return true;
+        };
+        let since = pep440_rs::Version::new(release);
+        self.library_floor_satisfies(library, &since)
+            .unwrap_or_else(|| {
+                range.is_empty() || !range.is_disjoint(&version_ranges::Ranges::higher_than(since))
+            })
+    }
+
     /// Returns `Some(true)` if the project's declared minimum version floor for `dist_or_pack`
     /// provably satisfies `>= min_version`, `Some(false)` if a declared floor is below
     /// `min_version`, or `None` when unknown (so unknown floors stay conservatively `Unsafe`).

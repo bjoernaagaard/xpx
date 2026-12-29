@@ -1,6 +1,6 @@
 from xgboost.callback import EarlyStopping
 from xgboost.core import Booster, DMatrix, QuantileDMatrix
-from xgboost.sklearn import XGBClassifier, XGBRegressor
+from xgboost.sklearn import XGBClassifier, XGBModel, XGBRanker, XGBRegressor, XGBRFClassifier, XGBRFRegressor
 from xgboost.training import cv, train
 
 __all__ = [
@@ -9,7 +9,11 @@ __all__ = [
     "EarlyStopping",
     "QuantileDMatrix",
     "XGBClassifier",
+    "XGBModel",
+    "XGBRanker",
     "XGBRegressor",
+    "XGBRFClassifier",
+    "XGBRFRegressor",
     "cv",
     "train",
 ]

@@ -1,3 +1,3 @@
-from sklearn import linear_model
+from sklearn import compose, ensemble, linear_model, pipeline, svm, tree
 
-__all__ = ["linear_model"]
+__all__ = ["compose", "ensemble", "linear_model", "pipeline", "svm", "tree"]

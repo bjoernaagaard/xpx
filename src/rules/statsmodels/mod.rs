@@ -10,6 +10,20 @@ use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
+mod compare_f_test_robust_covariance;
+
+pub const TYPED_RULES: &[&RuleMeta] = &[&compare_f_test_robust_covariance::RULE];
+
+#[cfg(feature = "typed")]
+pub fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if checker.is_rule_enabled(&compare_f_test_robust_covariance::RULE)
+        && let Expr::Attribute(method) = &*call.func
+        && method.attr.as_str() == "compare_f_test"
+    {
+        compare_f_test_robust_covariance::check(checker, call, &method.value);
+    }
+}
+
 pub const RULES: &[&RuleMeta] = &[
     &deprecated_var_seed::RULE,
     &glm_logged_exposure::RULE,

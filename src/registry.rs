@@ -611,24 +611,12 @@ pub const PACK_TYPED_RULES: &[&[&RuleMeta]] = &[
     crate::rules::pandas::TYPED_RULES,
     crate::rules::plotly::TYPED_RULES,
     crate::rules::polars::TYPED_RULES,
+    crate::rules::lightgbm::TYPED_RULES,
+    crate::rules::sklearn::TYPED_RULES,
+    crate::rules::statsmodels::TYPED_RULES,
     crate::rules::untangle::TYPED_RULES,
+    crate::rules::xgboost::TYPED_RULES,
 ];
-
-/// Typed-tier rules in the new packs that are queued for Phase 2 implementation.
-/// Kept discoverable so explicit `--select` fails loudly with an actionable message instead of
-/// reporting an unknown selector or silently running zero rules.
-#[derive(Debug, Clone, Copy)]
-struct DeferredTypedRule {
-    id: &'static str,
-    name: &'static str,
-    pack: Pack,
-}
-
-const DEFERRED_TYPED_RULES: &[DeferredTypedRule] = &[DeferredTypedRule {
-    id: "statsmodels/compare-f-test-robust-covariance",
-    name: "compare-f-test-robust-covariance",
-    pack: Pack::Statsmodels,
-}];
 
 const _: () = assert!(PACK_RULES.len() + 1 == Pack::ALL.len());
 
@@ -853,7 +841,6 @@ impl RuleSet {
     ) -> Result<Self> {
         Self::from_catalog(
             &ALL_CATALOG_ENTRIES,
-            DEFERRED_TYPED_RULES,
             select,
             ignore,
             cfg!(feature = "typed"),
@@ -869,14 +856,7 @@ impl RuleSet {
     ) -> Result<Self> {
         let mut catalog = ALL_CATALOG_ENTRIES.to_vec();
         catalog.extend(policies.map(|rule| (rule, RuleTier::Pure)));
-        Self::from_catalog(
-            &catalog,
-            DEFERRED_TYPED_RULES,
-            select,
-            ignore,
-            cfg!(feature = "typed"),
-            mode,
-        )
+        Self::from_catalog(&catalog, select, ignore, cfg!(feature = "typed"), mode)
     }
 
     #[cfg(all(test, feature = "typed"))]
@@ -897,7 +877,6 @@ impl RuleSet {
 
     fn from_catalog(
         catalog: &[(&'static RuleMeta, RuleTier)],
-        deferred: &[DeferredTypedRule],
         select: Option<&[String]>,
         ignore: &[String],
         build_has_typed: bool,
@@ -905,30 +884,23 @@ impl RuleSet {
     ) -> Result<Self> {
         if let Some(selected) = select {
             for selector in selected {
-                if !is_known_in_catalog(selector, catalog, deferred) {
+                if !is_known_in_catalog(selector, catalog) {
                     bail!("unknown rule or pack selector `{selector}`");
                 }
             }
         }
         for selector in ignore {
-            if !is_known_in_catalog(selector, catalog, deferred) {
+            if !is_known_in_catalog(selector, catalog) {
                 bail!("unknown rule or pack selector `{selector}`");
             }
         }
 
         let typed_enabled = build_has_typed && type_check == TypeCheckMode::Auto;
 
-        if let Some(selected) = select {
-            validate_no_explicit_deferred_selection(
-                catalog,
-                deferred,
-                selected,
-                ignore,
-                build_has_typed,
-            )?;
-            if !typed_enabled {
-                validate_no_explicit_typed_selection(catalog, selected, ignore, build_has_typed)?;
-            }
+        if let Some(selected) = select
+            && !typed_enabled
+        {
+            validate_no_explicit_typed_selection(catalog, selected, ignore, build_has_typed)?;
         }
 
         if let Some([]) = select {
@@ -1149,10 +1121,6 @@ impl RuleSet {
     }
 }
 
-fn matches_deferred(rule: DeferredTypedRule, selector: &str) -> bool {
-    selector == rule.id || selector == rule.name || selector == rule.pack.as_str()
-}
-
 fn validate_no_explicit_typed_selection(
     catalog: &[(&'static RuleMeta, RuleTier)],
     selected: &[String],
@@ -1198,53 +1166,7 @@ fn validate_no_explicit_typed_selection(
     Ok(())
 }
 
-fn validate_no_explicit_deferred_selection(
-    catalog: &[(&'static RuleMeta, RuleTier)],
-    deferred: &[DeferredTypedRule],
-    selected: &[String],
-    ignore: &[String],
-    build_has_typed: bool,
-) -> Result<()> {
-    let fail_for = |rule_id: &str| {
-        if build_has_typed {
-            bail!(
-                "rule {rule_id} requires typed analysis and is queued for Phase 2 (not yet implemented)"
-            );
-        }
-        bail!(
-            "rule {rule_id} requires the typed build (build with --features typed; queued for Phase 2)"
-        );
-    };
-
-    for selector in selected {
-        for &rule in deferred {
-            if (selector == rule.id || selector == rule.name)
-                && !ignore.iter().any(|ig| matches_deferred(rule, ig))
-            {
-                return fail_for(rule.id);
-            }
-        }
-        if let Some(&pack) = Pack::ALL.iter().find(|p| p.as_str() == selector.as_str()) {
-            let has_runnable = catalog.iter().any(|&(rule, _)| {
-                rule.pack == pack && !ignore.iter().any(|ig| matches_selector(rule, ig))
-            });
-            if !has_runnable
-                && let Some(rule) = deferred.iter().copied().find(|&rule| {
-                    rule.pack == pack && !ignore.iter().any(|ig| matches_deferred(rule, ig))
-                })
-            {
-                return fail_for(rule.id);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn is_known_in_catalog(
-    selector: &str,
-    catalog: &[(&'static RuleMeta, RuleTier)],
-    deferred: &[DeferredTypedRule],
-) -> bool {
+fn is_known_in_catalog(selector: &str, catalog: &[(&'static RuleMeta, RuleTier)]) -> bool {
     Pack::ALL.iter().any(|p| p.as_str() == selector)
         || catalog
             .iter()
@@ -1252,14 +1174,11 @@ fn is_known_in_catalog(
         || META_RULES
             .iter()
             .any(|rule| rule.id == selector || rule.name == selector)
-        || deferred
-            .iter()
-            .any(|rule| rule.id == selector || rule.name == selector)
 }
 
 #[must_use]
 pub fn is_known_selector(selector: &str) -> bool {
-    is_known_in_catalog(selector, &ALL_CATALOG_ENTRIES, DEFERRED_TYPED_RULES)
+    is_known_in_catalog(selector, &ALL_CATALOG_ENTRIES)
 }
 
 #[must_use]
@@ -1341,8 +1260,7 @@ mod tests {
 
         // Default run in a pure build succeeds cleanly and skips typed rules.
         let pure_default =
-            RuleSet::from_catalog(&catalog, &[], None, &[], false, TypeCheckMode::Auto)
-                .expect("ok");
+            RuleSet::from_catalog(&catalog, None, &[], false, TypeCheckMode::Auto).expect("ok");
         assert!(pure_default.enabled_packs().contains(Pack::Statsmodels));
         assert!(!pure_default.enabled_packs().contains(Pack::Statsforecast));
         assert!(pure_default.type_packs().is_empty());
@@ -1350,7 +1268,6 @@ mod tests {
         // Explicit rule selection by full ID or short name fails loudly in a pure build.
         let err_full = RuleSet::from_catalog(
             &catalog,
-            &[],
             Some(&["statsmodels/compare-f-test-robust-covariance".to_string()]),
             &[],
             false,
@@ -1364,7 +1281,6 @@ mod tests {
 
         let err_short = RuleSet::from_catalog(
             &catalog,
-            &[],
             Some(&["fitted-values-without-fitted".to_string()]),
             &[],
             false,
@@ -1378,7 +1294,6 @@ mod tests {
         // Selecting a typed-only pack fails loudly in a pure build.
         let err_pack = RuleSet::from_catalog(
             &catalog,
-            &[],
             Some(&["statsforecast".to_string()]),
             &[],
             false,
@@ -1394,7 +1309,6 @@ mod tests {
         // Selecting a mixed pack in a pure build succeeds and enables only its pure rules.
         let mixed_pure = RuleSet::from_catalog(
             &catalog,
-            &[],
             Some(&["statsmodels".to_string()]),
             &[],
             false,
@@ -1407,7 +1321,6 @@ mod tests {
         // Ignoring the explicitly selected typed rule suppresses the error.
         let ignored_typed = RuleSet::from_catalog(
             &catalog,
-            &[],
             Some(&["statsforecast/fitted-values-without-fitted".to_string()]),
             &["statsforecast/fitted-values-without-fitted".to_string()],
             false,
@@ -1418,19 +1331,18 @@ mod tests {
 
         // Typed build with TypeCheckMode::Auto populates type_packs.
         let typed_auto =
-            RuleSet::from_catalog(&catalog, &[], None, &[], true, TypeCheckMode::Auto).expect("ok");
+            RuleSet::from_catalog(&catalog, None, &[], true, TypeCheckMode::Auto).expect("ok");
         assert!(typed_auto.type_packs().contains(Pack::Statsmodels));
         assert!(typed_auto.type_packs().contains(Pack::Statsforecast));
         assert!(!typed_auto.type_packs().contains(Pack::Arch));
 
         // Typed build with TypeCheckMode::Off disables typed packs on default run, errors on explicit selection.
         let typed_off =
-            RuleSet::from_catalog(&catalog, &[], None, &[], true, TypeCheckMode::Off).expect("ok");
+            RuleSet::from_catalog(&catalog, None, &[], true, TypeCheckMode::Off).expect("ok");
         assert!(typed_off.type_packs().is_empty());
         assert!(!typed_off.enabled_packs().contains(Pack::Statsforecast));
         let err_off = RuleSet::from_catalog(
             &catalog,
-            &[],
             Some(&["statsforecast/fitted-values-without-fitted".to_string()]),
             &[],
             true,

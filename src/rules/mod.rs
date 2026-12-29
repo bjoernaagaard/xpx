@@ -49,12 +49,41 @@ use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use crate::checker::Checker;
 use crate::registry::Pack;
 
+/// `LightGBM` and `XGBoost` use different names for the same validation options.
+#[cfg(feature = "typed")]
+fn unweighted_validation(
+    args: &ruff_python_ast::Arguments,
+    validation: &[&str],
+    eval_weight: &str,
+) -> bool {
+    let supplied = |key| {
+        args.find_keyword(key)
+            .is_some_and(|kw| !kw.value.is_none_literal_expr())
+    };
+    supplied("sample_weight")
+        && validation.iter().copied().any(supplied)
+        && !supplied(eval_weight)
+        && args.keywords.iter().all(|kw| kw.arg.is_some())
+}
+
 // Typed rules join the normal AST walk. Only dispatch into a typed pack when
 // both its import gate and the effective per-file selectors allow it.
 #[cfg(feature = "typed")]
 fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if checker.facts().is_none() {
         return;
+    }
+    if checker.is_typed_pack_active(Pack::Lightgbm) {
+        lightgbm::check_typed_call(checker, call);
+    }
+    if checker.is_typed_pack_active(Pack::Xgboost) {
+        xgboost::check_typed_call(checker, call);
+    }
+    if checker.is_typed_pack_active(Pack::Sklearn) {
+        sklearn::check_typed_call(checker, call);
+    }
+    if checker.is_typed_pack_active(Pack::Statsmodels) {
+        statsmodels::check_typed_call(checker, call);
     }
     if checker.is_typed_pack_active(Pack::Polars) {
         polars::check_typed_call(checker, call);
