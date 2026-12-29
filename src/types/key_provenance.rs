@@ -11,10 +11,10 @@ use ruff_db::parsed::parsed_module;
 use ruff_python_ast as ast;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_pattern, walk_stmt};
 use ruff_text_size::{Ranged, TextRange};
-use rustc_hash::FxHashSet;
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::scope::NodeWithScopeRef;
 use ty_python_core::semantic_index;
+use ty_python_core::symbol::Symbol;
 use ty_python_semantic::types::list_members::all_members;
 use ty_python_semantic::types::{Type, TypeDefinition};
 use ty_python_semantic::{HasType, SemanticModel};
@@ -82,8 +82,10 @@ pub fn prove_join_keys<'ast>(
     };
     let join = proof.parse_join(call)?;
     let at = call.range();
-    let exits = facts.join_exits.get_or_init(|| JoinExits::build(facts));
-    if exits.unreliable_bindings || exits.in_finally.contains(&at) {
+    if *facts
+        .unreliable_join_bindings
+        .get_or_init(|| unreliable_join_bindings(facts))
+    {
         return None;
     }
     let query = |keys, other| Query {
@@ -103,39 +105,34 @@ pub fn prove_join_keys<'ast>(
 
 /// Python can invoke helpers implicitly, including through descriptors and callbacks.
 /// A suppression site or a write during cleanup can invalidate a type used by any join.
-#[derive(Default)]
-pub(super) struct JoinExits {
-    unreliable_bindings: bool,
-    /// Cleanup code can see an earlier binding even if normal execution after it cannot.
-    in_finally: FxHashSet<TextRange>,
-}
-
-impl JoinExits {
-    fn build(facts: &FileFacts<'_, '_, '_>) -> Self {
-        let mut scan = ExitScan {
-            facts,
-            exits: Self::default(),
-            caught: false,
-            in_finally: false,
-        };
-        scan.visit_body(&facts.parsed().syntax().body);
-        scan.exits
-    }
+fn unreliable_join_bindings(facts: &FileFacts<'_, '_, '_>) -> bool {
+    let mut scan = ExitScan {
+        facts,
+        unreliable_bindings: false,
+        caught: false,
+        in_finally: false,
+    };
+    scan.visit_body(&facts.parsed().syntax().body);
+    scan.unreliable_bindings
 }
 
 struct ExitScan<'a, 'f, 'db, 'ast> {
     facts: &'a FileFacts<'f, 'db, 'ast>,
-    exits: JoinExits,
+    unreliable_bindings: bool,
     caught: bool,
     in_finally: bool,
 }
 
 impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
     fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
-        if self.exits.unreliable_bindings {
+        if self.unreliable_bindings {
             return;
         }
         match stmt {
+            // Several except* handlers can run in sequence, but ty resets their bindings.
+            ast::Stmt::Try(block) if block.is_star && block.handlers.len() > 1 => {
+                self.unreliable_bindings = true;
+            }
             ast::Stmt::Try(block) => {
                 // Only the try suite is covered by these handlers. An outer handler
                 // can still catch exceptions from the rest of the statement.
@@ -145,7 +142,7 @@ impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
                 self.caught = outer;
                 for handler in &block.handlers {
                     let ast::ExceptHandler::ExceptHandler(except) = handler;
-                    self.exits.unreliable_bindings |= self.in_finally && except.name.is_some();
+                    self.unreliable_bindings |= self.in_finally && except.name.is_some();
                     self.visit_except_handler(handler);
                 }
                 self.visit_body(&block.orelse);
@@ -159,7 +156,7 @@ impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
                     !propagates_exceptions(self.facts, &item.context_expr, block.is_async)
                 }) =>
             {
-                self.exits.unreliable_bindings = true;
+                self.unreliable_bindings = true;
             }
             ast::Stmt::Break(_)
             | ast::Stmt::Continue(_)
@@ -171,21 +168,21 @@ impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
             | ast::Stmt::TypeAlias(_)
                 if self.in_finally =>
             {
-                self.exits.unreliable_bindings = true;
+                self.unreliable_bindings = true;
             }
             _ => walk_stmt(self, stmt),
         }
     }
 
     fn visit_pattern(&mut self, pattern: &'ast ast::Pattern) {
-        self.exits.unreliable_bindings |= self.in_finally && pattern.capture_name().is_some();
+        self.unreliable_bindings |= self.in_finally && pattern.capture_name().is_some();
         walk_pattern(self, pattern);
     }
 
     fn visit_expr_context(&mut self, context: &'ast ast::ExprContext) {
         // On abnormal exits ty can miss writes and deletes in the cleanup suite.
         if self.in_finally && !context.is_load() {
-            self.exits.unreliable_bindings = true;
+            self.unreliable_bindings = true;
         }
     }
 
@@ -199,14 +196,23 @@ impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
                     .any(|item| !item.key.as_ref().is_some_and(ast::Expr::is_literal_expr)),
                 ast::Expr::Set(set) => !set.elts.iter().all(ast::Expr::is_literal_expr),
                 ast::Expr::FString(_) | ast::Expr::Starred(_) => true,
+                ast::Expr::Call(call) => has_star_or_kw_spread(&call.arguments),
                 _ => false,
             }
         {
-            self.exits.unreliable_bindings = true;
+            self.unreliable_bindings = true;
             return;
         }
-        if self.in_finally && expr.is_call_expr() {
-            self.exits.in_finally.insert(expr.range());
+        // Yields and method arguments can carry stale types out of cleanup.
+        // This also covers every join we recognize, since each takes a right frame.
+        if self.in_finally {
+            self.unreliable_bindings |= match expr {
+                ast::Expr::Yield(_) | ast::Expr::YieldFrom(_) => true,
+                ast::Expr::Call(call) => {
+                    call.func.is_attribute_expr() && !call.arguments.is_empty()
+                }
+                _ => false,
+            };
         }
         walk_expr(self, expr);
     }
@@ -268,8 +274,17 @@ fn propagates_exceptions(facts: &FileFacts<'_, '_, '_>, expr: &ast::Expr, is_asy
     if node.name.as_str() != name || node.is_async != is_async || !node.decorator_list.is_empty() {
         return false;
     }
-    // A generator returns a truthy generator object regardless of its annotation.
     let index = semantic_index(db, def.program_file(db));
+    // A later class binding can replace the annotated method.
+    if index
+        .place_table(def.file_scope(db))
+        .place(def.place(db))
+        .as_symbol()
+        .is_none_or(Symbol::is_reassigned)
+    {
+        return false;
+    }
+    // A generator returns a truthy generator object regardless of its annotation.
     if index
         .try_node_scope(NodeWithScopeRef::Function(node))
         .is_none_or(|scope| scope.is_generator_function(index))
@@ -1125,10 +1140,11 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                     }
                     value => value,
                 };
-                if slice.is_list_expr() && self.key_list(slice).is_some() {
-                    if matches!(check, ColumnCheck::RequireColumns)
-                        && !subscript.value.is_attribute_expr()
-                    {
+                if !subscript.value.is_attribute_expr()
+                    && slice.is_list_expr()
+                    && self.key_list(slice).is_some()
+                {
+                    if matches!(check, ColumnCheck::RequireColumns) {
                         return next(frame, at, ColumnCheck::Projection);
                     }
                     return next(frame, at, check);
@@ -1582,7 +1598,7 @@ fn direct_column(expr: &ast::Expr) -> Option<&ast::ExprName> {
         ast::Expr::Attribute(attr) => {
             const NON_COLUMNS: &[&str] = &[
                 "style", "shape", "attrs", "flags", "T", "values", "iloc", "loc", "iat", "at",
-                "axes", "columns", "dtypes", "index",
+                "axes", "columns", "dtypes", "index", "size", "empty", "ndim",
             ];
             if attr.attr.starts_with('_') || NON_COLUMNS.contains(&attr.attr.as_str()) {
                 return None;

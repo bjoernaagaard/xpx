@@ -430,8 +430,8 @@ fn pandas_masks_distinguish_column_accessors_and_index_resets() {
             "b = pd.DataFrame(index=pd.Index([1, 1], name='k'))\nr = b.drop_duplicates('k').assign(v='X')\na.merge(r[r['v'].str.casefold() == 'x'], on='k', how='left')",
             "b = pd.DataFrame(index=pd.Index(['x', 'x'], name='k'))\nr = b.drop_duplicates('k')\na.merge(r[r.index.str.casefold() == 'x'], on='k', how='left')",
             "r = b.groupby('k').size().reset_index(name=('v', 'x'))\nassert r['k'].is_unique\na.merge(r[r['v'] > 0], on='k', how='left')",
-            "r = b.drop_duplicates('k').assign(v=lambda d: d.attrs)\na.merge(r, on='k', how='left')",
-            "r = b.drop_duplicates('k').assign(v=lambda d: d.flags)\na.merge(r, on='k', how='left')",
+            "r = b.drop_duplicates('k').loc[['a']].copy()\nassert r['k'].is_unique\na.merge(r[r['v'] > 0], on='k', how='left')",
+            "r = b.drop_duplicates('k')\na.merge(r.loc[r.size == 0], on='k', how='left')",
             "r = b.drop_duplicates('k').assign(v=lambda d: d.shape)\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\na.merge(r[r['s'].str.split(expand=True) == 'x'], on='k', how='left')",
             "r = b.drop_duplicates('k')\na.merge(r[r['d'].dt.year.values > 2000], on='k', how='left')",
@@ -502,6 +502,8 @@ fn handlers_can_observe_bindings_before_an_untracked_exception() {
         ObjectLibrary::Pandas,
         false,
         &[
+            "val = pd.DataFrame()\ntry:\n    f(**flag, x=(val := 1))\nexcept TypeError:\n    pass\nr = b.drop_duplicates('k')\na.merge(r[r['v'] > val], on='k', how='left')",
+            "r = b.drop_duplicates('k')\ntry:\n    f()\nexcept* ValueError:\n    r = c\nexcept* TypeError:\n    a.merge(r, on='k', how='left')",
             "r = c\ntry:\n    _ = {flag: 1}\n    r = b.drop_duplicates('k')\nexcept TypeError:\n    return a.merge(r, on='k', how='left')",
             "r = c\nwhile True:\n    try:\n        _ = {flag: 1}\n        r = b.drop_duplicates('k')\n    except TypeError:\n        if f(): break\n        raise\n    break\na.merge(r, on='k', how='left')",
             "try:\n    _ = {flag: 1}\nexcept f():\n    raise\na.merge(b.drop_duplicates('k'), on='k', how='left')",
@@ -522,18 +524,14 @@ fn handlers_can_observe_bindings_before_an_untracked_exception() {
 
 #[test]
 fn cleanup_can_change_bindings_on_abnormal_exits() {
-    assert_joins(
-        ObjectLibrary::Pandas,
-        false,
-        &[
-            "try:\n    f()\nfinally:\n    a.merge(b.drop_duplicates('k'), on='k', how='left')",
-            "limit = 1\nwhile True:\n    try:\n        break\n    finally:\n        match c:\n            case {'limit': limit}: pass\nr = b.drop_duplicates('k')\na.merge(r[r['v'] > limit], on='k', how='left')",
-            "r = b.drop_duplicates('k')\nwhile True:\n    try:\n        break\n    finally:\n        from data import r\na.merge(r, on='k', how='left')",
-            "r = b.drop_duplicates('k')\nwhile True:\n    try:\n        break\n    finally:\n        r = c\na.merge(r, on='k', how='left')",
-            "r = b.drop_duplicates('k')\nwhile True:\n    try:\n        break\n    finally:\n        if not flag: r = c\na.merge(r, on='k', how='left')",
-        ],
-    );
     for cleanup in [
+        "r = c",
+        "if not flag: r = c",
+        "from data import r",
+        "match c:\n            case {'limit': r}: pass",
+        "yield c",
+        "yield from items",
+        "items.append(c)",
         "match c:\n            case [*r]: pass",
         "match c:\n            case {**r}: pass",
         "try: f()\n        except Exception as r: pass",
@@ -549,13 +547,13 @@ fn cleanup_can_change_bindings_on_abnormal_exits() {
         "return",
     ] {
         let body = format!(
-            "r = b.drop_duplicates('k')\nfor item in items:\n    try:\n        f()\n    finally:\n        {cleanup}\na.merge(r, on='k', how='left')"
+            "r = b.drop_duplicates('k')\nfor item in items:\n    try:\n        break\n    finally:\n        {cleanup}\na.merge(r, on='k', how='left')"
         );
         assert!(!join_is_proven(ObjectLibrary::Pandas, &body), "{body}");
     }
     assert!(join_is_proven(
         ObjectLibrary::Pandas,
-        "try:\n    r = b.drop_duplicates('k')\nfinally:\n    match c:\n        case {'limit': _}: print(flag)\na.merge(r, on='k', how='left')"
+        "try:\n    r = b.drop_duplicates('k')\nfinally:\n    f.close()\n    match c:\n        case {'limit': _}: print(flag)\na.merge(r, on='k', how='left')"
     ));
 }
 
@@ -594,7 +592,7 @@ def case(a, b, f):
 }
 
 #[test]
-fn joins_accept_known_non_suppressing_managers_and_plain_receivers() {
+fn joins_accept_known_non_suppressing_managers() {
     assert_joins(
         ObjectLibrary::Pandas,
         true,
@@ -608,8 +606,6 @@ fn joins_accept_known_non_suppressing_managers_and_plain_receivers() {
             "with open(f) as fh:\n    r = pd.read_csv(fh)\nassert r['k'].is_unique\na.merge(r, on='k', how='left')",
             "import warnings\nwith warnings.catch_warnings():\n    warnings.simplefilter('ignore')\nassert b['k'].is_unique\na.merge(b, on='k', how='left')",
             "from typing import Literal\nclass Propagate:\n    def __enter__(self): pass\n    def __exit__(self, *exc) -> Literal[False]: return False\nwith Propagate():\n    f()\na.merge(b.drop_duplicates('k'), on='k', how='left')",
-            "raw, other = f()\na.merge(raw.drop_duplicates('k'), on='k', how='left')",
-            "raw = pd.concat([pd.read_csv(p) for p in items])\na.merge(raw.drop_duplicates('k'), on='k', how='left')",
         ],
     );
 }
@@ -622,6 +618,7 @@ fn context_manager_exits_can_invalidate_join_inputs() {
         &[
             "class Swallow:\n    def __enter__(self): pass\n    def __exit__(self, *exc): return True\nr = c\nwith Swallow():\n    _ = {flag: 1}\n    r = b.drop_duplicates('k')\na.merge(r, on='k', how='left')",
             "class Safe:\n    def __exit__(self, *exc) -> None: pass\nclass Swallow:\n    def __enter__(self): pass\n    def __exit__(self, *exc): return True\nclass M(Swallow):\n    def __init__(self): self.__exit__ = Safe().__exit__\nwith M(): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
+            "class M:\n    def __enter__(self): pass\n    def __exit__(self, *exc) -> None: pass\n    __exit__ = lambda *exc: True\nwith M(): pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
             "class Generator:\n    def __enter__(self): pass\n    def __exit__(self, *exc) -> None: yield\nwith Generator():\n    pass\na.merge(b.drop_duplicates('k'), on='k', how='left')",
             "from contextlib import suppress\nr = c\nwith open('in') as fh, suppress(ValueError):\n    f()\n    r = b.drop_duplicates('k')\na.merge(r, on='k', how='left')",
         ],
