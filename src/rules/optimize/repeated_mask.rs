@@ -222,19 +222,29 @@ struct AliasCollector<'a, 'b> {
     uf: AliasUnionFind<'a>,
     literal_tables: FxHashMap<&'a str, bool>,
     unknown_call_names: FxHashSet<&'a str>,
+    alias_edges: FxHashMap<&'a str, Vec<&'a str>>,
 }
 
 impl<'a> AliasCollector<'a, '_> {
+    fn record_alias_edges(&mut self, targets: &[&'a str], sources: &[&'a str]) {
+        let Some(&rep) = targets.first() else {
+            return;
+        };
+        for &src in sources {
+            if src != rep {
+                self.alias_edges.entry(src).or_default().push(rep);
+            }
+        }
+        for &dst in targets.iter().skip(1) {
+            if dst != rep {
+                self.alias_edges.entry(rep).or_default().push(dst);
+            }
+        }
+    }
+
     fn link_targets_to_value(&mut self, targets: &[&'a str], value: &'a Expr) {
         if targets.is_empty() {
             return;
-        }
-        let value_is_unknown = expr_contains_unknown_call(self.checker, self.func_scope, value)
-            || matches!(value, Expr::Name(n) if self.unknown_call_names.contains(n.id.as_str()));
-        if value_is_unknown {
-            for &name in targets {
-                self.unknown_call_names.insert(name);
-            }
         }
         let mut sources = Vec::new();
         collect_alias_source_names(
@@ -244,7 +254,13 @@ impl<'a> AliasCollector<'a, '_> {
             &mut self.literal_tables,
             &mut sources,
         );
+        if expr_contains_unknown_call(self.checker, self.func_scope, value) {
+            for &name in targets {
+                self.unknown_call_names.insert(name);
+            }
+        }
         if !sources.is_empty() {
+            self.record_alias_edges(targets, &sources);
             self.uf.union_star(targets, &sources);
         }
     }
@@ -372,6 +388,7 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
                         self.unknown_call_names.insert(root);
                     }
                     if !sources.is_empty() {
+                        self.record_alias_edges(&[root], &sources);
                         self.uf.union_star(&[root], &sources);
                     }
                 } else if let Expr::Name(n) = call.func.as_ref()
@@ -407,8 +424,19 @@ impl<'a> AliasGraph<'a> {
             uf: AliasUnionFind::default(),
             literal_tables: FxHashMap::default(),
             unknown_call_names: FxHashSet::default(),
+            alias_edges: FxHashMap::default(),
         };
         collector.visit_body(body);
+        let mut queue: Vec<&'a str> = collector.unknown_call_names.iter().copied().collect();
+        while let Some(name) = queue.pop() {
+            if let Some(nexts) = collector.alias_edges.get(name) {
+                for &next in nexts {
+                    if collector.unknown_call_names.insert(next) {
+                        queue.push(next);
+                    }
+                }
+            }
+        }
         let component_of = collector.uf.into_components();
         let unknown_call_components = collector
             .unknown_call_names

@@ -12,12 +12,12 @@ fn check(source: &str) -> Vec<Diagnostic> {
 
 fn apply_unsafe(source: &str) -> String {
     let diags = check(source);
-    assert_eq!(
-        apply_fixes(source, &diags, false).1,
-        0,
-        "must be unsafe fix"
-    );
-    let (fixed, applied) = apply_fixes(source, &diags, true);
+    apply_unsafe_diags(source, &diags)
+}
+
+fn apply_unsafe_diags(source: &str, diags: &[Diagnostic]) -> String {
+    assert_eq!(apply_fixes(source, diags, false).1, 0, "must be unsafe fix");
+    let (fixed, applied) = apply_fixes(source, diags, true);
     assert!(applied > 0, "expected unsafe fix to apply:\n{source}");
     assert!(
         check(&fixed).is_empty(),
@@ -680,8 +680,9 @@ def f(x):
     return a, total, b
 ",
     ] {
-        assert_eq!(check(pos).len(), 1, "expected hit for:\n{pos}");
-        let _ = apply_unsafe(pos);
+        let diags = check(pos);
+        assert_eq!(diags.len(), 1, "expected hit for:\n{pos}");
+        let _ = apply_unsafe_diags(pos, &diags);
     }
 }
 
@@ -720,6 +721,8 @@ fn repeated_mask_unproven_iterable_no_hoist() {
         "def f(s, cfg, other):\n    _ = cfg[other[\"n\"] > 0]\n    return s.isin(cfg[\"ids\"]).sum(), s.isin(cfg[\"ids\"]).sum()\n",
         "def f(s, cfg, n):\n    _ = cfg.loc[n > 0, \"a\"]\n    return s.isin(cfg[\"ids\"]).sum(), s.isin(cfg[\"ids\"]).sum()\n",
         "import pandas as pd\ndef f(s, df: pd.DataFrame):\n    return s.isin(df.loc[df.copy == df.copy, \"ids\"]).sum(), s.isin(df.loc[df.copy == df.copy, \"ids\"]).sum()\n",
+        "import pandas as pd\ndef f(s, df: pd.DataFrame):\n    return s.isin(df.loc[df.sample == df.sample, \"ids\"]).sum(), s.isin(df.loc[df.sample == df.sample, \"ids\"]).sum()\n",
+        "import pandas as pd\ndef f(s, df: pd.DataFrame):\n    return s.isin(df.loc[df[\"n\"] @ df[\"n\"] > 0, \"ids\"]).sum(), s.isin(df.loc[df[\"n\"] @ df[\"n\"] > 0, \"ids\"]).sum()\n",
         "import pandas as pd\ndef f(s, df: pd.DataFrame):\n    return s.isin(df.loc[df.__class__ == pd.DataFrame, \"ids\"]).sum(), s.isin(df.loc[df.__class__ == pd.DataFrame, \"ids\"]).sum()\n",
         "def f(s, cfg):\n    return s.isin(cfg.columns).sum(), s.isin(cfg.columns).sum()\n",
     ] {
@@ -745,6 +748,9 @@ fn repeated_mask_alias_and_nested_iteration_barriers() {
         "def f(x, Box):\n    box = Box(x)\n    other = box\n    a = x[x > 0]\n    other.copy()\n    return a, x[x > 0]\n",
         "def f(x, Box):\n    boxes = [Box(x)]\n    b = boxes[0]\n    a = x[x > 0].sum()\n    b.copy()\n    return a, x[x > 0].sum()\n",
         "def f(x, Box):\n    box = Box(x)\n    a = (x > box.limit).sum()\n    box.copy()\n    return a, (x > box.limit).sum()\n",
+        "def f(x, Box):\n    pair = Box(x)\n    other = pair.inner\n    a = x[x > other.limit].sum()\n    other.copy()\n    return a, x[x > other.limit].sum()\n",
+        "def f(x, Box):\n    boxes = [Box(x)]\n    b = boxes[0]\n    a = (x > b.limit).sum()\n    b.copy()\n    return a, (x > b.limit).sum()\n",
+        "def f(x, Box, fallback):\n    box = Box(x)\n    b = box or fallback\n    a = (x > b.limit).sum()\n    b.copy()\n    return a, (x > b.limit).sum()\n",
         "def f(x, h):\n    a = (x > 0).sum()\n    _ = h.between(0, 1, inplace=True)\n    return a, (x > 0).sum()\n",
         "cb = 0\nfrom callbacks import *\ndef f(x, df):\n    a = (x > 0).sum()\n    _ = df.loc[cb]\n    return a + (x > 0).sum()\n",
         "def f(x, make_dict, n):\n    s = make_dict()\n    _ = s[n > 0]\n    a = (x > 0).sum()\n    _ = x.isin(s[\"ids\"])\n    return a, (x > 0).sum()\n",

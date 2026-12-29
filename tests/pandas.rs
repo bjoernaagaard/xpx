@@ -8024,7 +8024,7 @@ def p_series(df: pd.DataFrame) -> pd.DataFrame:
 }
 
 #[test]
-fn step_order_council_round6_regressions() {
+fn step_order_sort_and_mutation_barrier_regressions() {
     let clean = "\
 import pandas as pd
 
@@ -8317,6 +8317,14 @@ def step_plain_alias_write(frame: pd.DataFrame) -> pd.DataFrame:
     base[\"m\"] = frame[\"cost\"]
     return base
 
+def step_alias_rebind_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    raw = frame.copy()
+    out = frame.copy()
+    frame = out
+    out[\"cost\"] = 1
+    _ = frame[\"cost\"].sum()
+    return raw
+
 def join_cost(frame: pd.DataFrame, _extra=None) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
     return frame.join(cost)
@@ -8350,6 +8358,9 @@ def p9(df: pd.DataFrame, col_name: str) -> pd.DataFrame:
 
 def p10(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(step_plain_alias_write).pipe(join_cost)
+
+def p11(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(step_alias_rebind_frame).pipe(join_cost)
 ";
     assert!(check("step-reads-later-column", temp_deferred_ok).is_empty());
 }
@@ -8389,6 +8400,23 @@ def sneaks_iat(frame: pd.DataFrame) -> pd.DataFrame:
     frame.iat[0, 0].drop(\"cost\")
     return frame
 
+def sneaks_max_update(frame: pd.DataFrame, cleaner) -> pd.DataFrame:
+    part = pd.Series([cleaner], name=\"a\")
+    part.max().update(frame)
+    return frame
+
+def sneaks_update_cb(frame: pd.DataFrame) -> pd.DataFrame:
+    part = pd.DataFrame({\"x\": [1]})
+    def remove(col):
+        return frame.pop(\"cost\") > 0
+    part.update(part.copy(), filter_func=remove)
+    return frame
+
+def sneaks_pipe_kwargs(frame: pd.DataFrame, strip) -> pd.DataFrame:
+    part = pd.DataFrame({\"x\": [1]})
+    part.pipe(strip, frame, **{})
+    return frame
+
 def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.join(pd.DataFrame({\"cost\": [1]}, index=frame.index))
 
@@ -8409,6 +8437,15 @@ def p_at(df: pd.DataFrame) -> pd.DataFrame:
 
 def p_iat(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(add_cost).pipe(sneaks_iat).pipe(join_cost)
+
+def p_max_update(df: pd.DataFrame, cleaner) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(sneaks_max_update, cleaner).pipe(join_cost)
+
+def p_update_cb(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(sneaks_update_cb).pipe(join_cost)
+
+def p_pipe_kwargs(df: pd.DataFrame, strip) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(sneaks_pipe_kwargs, strip).pipe(join_cost)
 
 def p_attrs(df: pd.DataFrame) -> pd.DataFrame:
     df = add_cost(df)
@@ -8433,9 +8470,29 @@ def join_overwrite(frame: pd.DataFrame) -> pd.DataFrame:
 
 def p(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(add_cost).pipe(join_overwrite)
-";
-    assert_eq!(check("step-joins-existing-column", dedup_assign).len(), 1);
 
+def join_local_self_assign(frame: pd.DataFrame) -> pd.DataFrame:
+    part = pd.DataFrame({\"a\": [1]}, index=frame.index)
+    part = part.assign(cost=part[\"a\"])
+    return frame.join(part)
+
+def join_local_alias_write(frame: pd.DataFrame) -> pd.DataFrame:
+    part = pd.DataFrame(index=frame.index)
+    alias = part
+    alias[\"cost\"] = 2
+    return frame.join(part)
+
+def p_local_self(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(join_local_self_assign)
+
+def p_local_alias(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(join_local_alias_write)
+";
+    assert_eq!(check("step-joins-existing-column", dedup_assign).len(), 3);
+}
+
+#[test]
+fn step_order_recall_shapes() {
     // Arithmetic receivers, chained `pd.col`, local arithmetic variables, returned temporaries,
     // and LHS subscript conditions still report `step-reads-later-column`.
     let recall_shapes = "\
@@ -8465,11 +8522,20 @@ def read_copy_assign(frame: pd.DataFrame) -> pd.DataFrame:
     out = frame.copy()
     return out.assign(x=out[\"cost\"])
 
+def read_copy_self_assign(frame: pd.DataFrame) -> pd.DataFrame:
+    out = frame.copy()
+    out = out.assign(x=out[\"cost\"])
+    return out
+
+def read_dropna_chain(frame: pd.DataFrame) -> pd.DataFrame:
+    frame[\"y\"] = frame.dropna()[\"cost\"]
+    return frame
+
 def read_known_join_unrelated(frame: pd.DataFrame) -> pd.DataFrame:
     frame[\"x\"] = frame.join(pd.DataFrame({\"other\": [1]}, index=frame.index))[\"cost\"]
     return frame
 
-def read_values_and_head_mask(frame: pd.DataFrame) -> pd.DataFrame:
+def read_values_mask(frame: pd.DataFrame) -> pd.DataFrame:
     _ = frame[frame[\"a\"].values > 0][\"cost\"]
     return frame
 
@@ -8499,15 +8565,21 @@ def p6(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(read_copy_assign).pipe(add_cost)
 
 def p7(df: pd.DataFrame) -> pd.DataFrame:
-    return df.pipe(read_known_join_unrelated).pipe(add_cost)
+    return df.pipe(read_copy_self_assign).pipe(add_cost)
 
 def p8(df: pd.DataFrame) -> pd.DataFrame:
-    return df.pipe(read_values_and_head_mask).pipe(add_cost)
+    return df.pipe(read_dropna_chain).pipe(add_cost)
 
 def p9(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(read_known_join_unrelated).pipe(add_cost)
+
+def p10(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(read_values_mask).pipe(add_cost)
+
+def p11(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(read_head_mask).pipe(add_cost)
 ";
-    assert_eq!(check("step-reads-later-column", recall_shapes).len(), 9);
+    assert_eq!(check("step-reads-later-column", recall_shapes).len(), 11);
 }
 
 #[test]

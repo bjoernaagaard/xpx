@@ -2460,7 +2460,12 @@ enum KnownFrames<'a, 'b> {
     None,
     Set(&'b FxHashSet<&'a str>),
     Single(&'b str),
-    Step(&'b str, &'b FxHashMap<&'a str, Rc<FrameCols<'a>>>),
+    Step {
+        frame: &'b str,
+        extra: Option<&'b str>,
+        derived: &'b FxHashMap<&'a str, Rc<FrameCols<'a>>>,
+        locals: &'b LocalFrameStore<'a>,
+    },
     Tracked(TrackedNames<'a, 'b>),
 }
 
@@ -2470,7 +2475,17 @@ impl KnownFrames<'_, '_> {
             Self::None => false,
             Self::Set(set) => set.contains(name),
             Self::Single(only) => only == name,
-            Self::Step(only, derived) => only == name || derived.contains_key(name),
+            Self::Step {
+                frame,
+                extra,
+                derived,
+                locals,
+            } => {
+                frame == name
+                    || extra == Some(name)
+                    || derived.contains_key(name)
+                    || locals.is_dataframe(name)
+            }
             Self::Tracked(tracked) => tracked.contains(name),
         }
     }
@@ -2767,8 +2782,7 @@ fn expr_references_frame_column(expr: &Expr, frame_name: &str) -> bool {
                     return;
                 }
                 Expr::Attribute(attr)
-                    if is_name(&attr.value, self.frame_name)
-                        && is_frame_column_or_index_attr(attr.attr.as_str()) =>
+                    if is_name(&attr.value, self.frame_name) && attr.attr.as_str() == "index" =>
                 {
                     self.found = true;
                     return;
@@ -2803,116 +2817,17 @@ fn is_direct_frame_expr(
     known_frames: KnownFrames<'_, '_>,
     ctx: &mut DfProvenanceCtx,
 ) -> bool {
-    if frame_root.is_some_and(|r| is_name(expr, r))
-        || receiver_is_provably_dataframe_ctx(checker, expr, known_frames, ctx)
-    {
+    if frame_root.is_some_and(|r| is_name(expr, r)) {
         return true;
     }
-    frame_root.is_some_and(|root| {
-        matches!(
-            classify_dataframe_chain_ctx(checker, expr, Some(root), known_frames, ctx),
-            ChainProvenance::SelfRef
-        )
-    })
-}
-
-fn is_frame_column_or_index_attr(name: &str) -> bool {
-    !name.starts_with('_')
-        && !matches!(
-            name,
-            "shape"
-                | "size"
-                | "ndim"
-                | "empty"
-                | "dtype"
-                | "dtypes"
-                | "nbytes"
-                | "T"
-                | "attrs"
-                | "axes"
-                | "flags"
-                | "values"
-                | "style"
-                | "loc"
-                | "iloc"
-                | "at"
-                | "iat"
-                | "columns"
-                | "plot"
-                | "is_copy"
-                | "copy"
-                | "head"
-                | "tail"
-                | "sum"
-                | "mean"
-                | "std"
-                | "var"
-                | "min"
-                | "max"
-                | "median"
-                | "count"
-                | "dropna"
-                | "fillna"
-                | "assign"
-                | "join"
-                | "merge"
-                | "query"
-                | "sort_values"
-                | "sort_index"
-                | "reset_index"
-                | "set_index"
-                | "drop"
-                | "drop_duplicates"
-                | "groupby"
-                | "pipe"
-                | "apply"
-                | "map"
-                | "agg"
-                | "aggregate"
-                | "transform"
-                | "astype"
-                | "isin"
-                | "isna"
-                | "isnull"
-                | "notna"
-                | "notnull"
-                | "between"
-                | "duplicated"
-                | "abs"
-                | "round"
-                | "clip"
-                | "shift"
-                | "diff"
-                | "pct_change"
-                | "cumsum"
-                | "cumprod"
-                | "cummin"
-                | "cummax"
-                | "to_numpy"
-                | "to_dict"
-                | "to_list"
-                | "tolist"
-                | "to_records"
-                | "to_frame"
-                | "to_csv"
-                | "to_parquet"
-                | "info"
-                | "describe"
-                | "memory_usage"
-                | "rename"
-                | "reindex"
-                | "replace"
-                | "pop"
-                | "insert"
-                | "update"
-                | "eval"
-                | "items"
-                | "iterrows"
-                | "itertuples"
-                | "keys"
-                | "get"
-                | "equals"
-        )
+    match classify_dataframe_chain_ctx(checker, expr, frame_root, known_frames, ctx) {
+        ChainProvenance::Proven | ChainProvenance::SelfRef => true,
+        ChainProvenance::RootName(n) => {
+            frame_root == Some(n.id.as_str())
+                || name_is_provably_dataframe_ctx(checker, n, known_frames, ctx)
+        }
+        ChainProvenance::Invalid => false,
+    }
 }
 
 fn is_pandas_dt_vector_attr(name: &str) -> bool {
@@ -2959,8 +2874,10 @@ fn is_vector_operand_expr(
         }
         Expr::Attribute(attr) => {
             let name = attr.attr.as_str();
-            if is_direct_frame_expr(checker, &attr.value, frame_root, known_frames, ctx) {
-                return is_frame_column_or_index_attr(name);
+            if name == "index"
+                && is_direct_frame_expr(checker, &attr.value, frame_root, known_frames, ctx)
+            {
+                return true;
             }
             if matches!(name, "values" | "array") {
                 return is_vector_operand_expr(checker, &attr.value, frame_root, known_frames, ctx);
@@ -2993,7 +2910,7 @@ fn is_vector_operand_expr(
             }
             false
         }
-        Expr::BinOp(b) => {
+        Expr::BinOp(b) if b.op != Operator::MatMult => {
             is_vector_operand_expr(checker, &b.left, frame_root, known_frames, ctx)
                 || is_vector_operand_expr(checker, &b.right, frame_root, known_frames, ctx)
         }
@@ -6373,6 +6290,8 @@ fn collect_same_module_steps<'a>(
 
 #[derive(Clone, Default)]
 struct LocalFrameData<'a> {
+    parent: Option<Rc<Self>>,
+    depth: u8,
     cols: Vec<(&'a str, TextRange)>,
     col_idx: Option<FxHashMap<&'a str, usize>>,
 }
@@ -6380,12 +6299,14 @@ struct LocalFrameData<'a> {
 impl<'a> LocalFrameData<'a> {
     fn from_cols(cols: Vec<(&'a str, TextRange)>) -> Self {
         Self {
+            parent: None,
+            depth: 0,
             cols,
             col_idx: None,
         }
     }
 
-    fn upsert(&mut self, col: &'a str, site: TextRange) {
+    fn upsert_local(&mut self, col: &'a str, site: TextRange) {
         if self.col_idx.is_none() && self.cols.len() >= 16 {
             let mut map =
                 FxHashMap::with_capacity_and_hasher(self.cols.len() + 1, rustc_hash::FxBuildHasher);
@@ -6407,6 +6328,62 @@ impl<'a> LocalFrameData<'a> {
             self.cols.push((col, site));
         }
     }
+
+    fn flatten(&self) -> Self {
+        let mut chain = Vec::new();
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            chain.push(node);
+            cur = node.parent.as_deref();
+        }
+        let mut flat = Self::default();
+        for node in chain.into_iter().rev() {
+            for &(col, site) in &node.cols {
+                flat.upsert_local(col, site);
+            }
+        }
+        flat
+    }
+
+    fn compact_if_deep(rc: &mut Rc<Self>) {
+        if rc.depth >= MAX_SNAPSHOT_DEPTH {
+            *rc = Rc::new(rc.flatten());
+        }
+    }
+
+    fn fork_for_mutation(rc: &mut Rc<Self>) -> &mut Self {
+        if Rc::strong_count(rc) > 1 {
+            if rc.depth >= MAX_SNAPSHOT_DEPTH {
+                *rc = Rc::new(rc.flatten());
+            } else {
+                let parent = Rc::clone(rc);
+                let depth = parent.depth + 1;
+                *rc = Rc::new(Self {
+                    parent: Some(parent),
+                    depth,
+                    cols: Vec::new(),
+                    col_idx: None,
+                });
+            }
+        }
+        Rc::make_mut(rc)
+    }
+
+    fn upsert(rc: &mut Rc<Self>, col: &'a str, site: TextRange) {
+        Self::fork_for_mutation(rc).upsert_local(col, site);
+    }
+
+    fn for_each_col(&self, mut f: impl FnMut(&'a str, TextRange)) {
+        if self.parent.is_none() {
+            for &(col, site) in &self.cols {
+                f(col, site);
+            }
+            return;
+        }
+        for (col, site) in self.flatten().cols {
+            f(col, site);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -6415,11 +6392,130 @@ struct LocalFrame<'a> {
     is_series: bool,
 }
 
+struct LocalFrameSlot<'a> {
+    frame: LocalFrame<'a>,
+    refs: usize,
+}
+
+#[derive(Default)]
+struct LocalFrameStore<'a> {
+    slots: Vec<Option<LocalFrameSlot<'a>>>,
+    by_name: FxHashMap<&'a str, usize>,
+}
+
+impl<'a> LocalFrameStore<'a> {
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.by_name.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_name.is_empty()
+    }
+
+    fn contains_key(&self, name: &str) -> bool {
+        self.by_name
+            .get(name)
+            .and_then(|&slot| self.slots.get(slot))
+            .is_some_and(Option::is_some)
+    }
+
+    fn is_dataframe(&self, name: &str) -> bool {
+        self.get(name).is_some_and(|frame| !frame.is_series)
+    }
+
+    fn get(&self, name: &str) -> Option<&LocalFrame<'a>> {
+        let &slot = self.by_name.get(name)?;
+        self.slots.get(slot)?.as_ref().map(|s| &s.frame)
+    }
+
+    fn get_mut(&mut self, name: &str) -> Option<&mut LocalFrame<'a>> {
+        let &slot = self.by_name.get(name)?;
+        self.slots.get_mut(slot)?.as_mut().map(|s| &mut s.frame)
+    }
+
+    fn dec_slot(&mut self, slot: usize) {
+        if let Some(entry) = self.slots.get_mut(slot)
+            && let Some(s) = entry.as_mut()
+        {
+            s.refs = s.refs.saturating_sub(1);
+            if s.refs == 0 {
+                *entry = None;
+            }
+        }
+    }
+
+    fn remove_name(&mut self, name: &str) {
+        if let Some(slot) = self.by_name.remove(name) {
+            self.dec_slot(slot);
+        }
+    }
+
+    fn invalidate_slot(&mut self, name: &str) {
+        if let Some(slot) = self.by_name.remove(name)
+            && let Some(entry) = self.slots.get_mut(slot)
+        {
+            *entry = None;
+        }
+    }
+
+    fn insert_new(&mut self, name: &'a str, frame: LocalFrame<'a>) {
+        if let Some(old_slot) = self.by_name.remove(name) {
+            self.dec_slot(old_slot);
+        }
+        let slot = self.slots.len();
+        self.slots.push(Some(LocalFrameSlot { frame, refs: 1 }));
+        self.by_name.insert(name, slot);
+    }
+
+    fn alias(&mut self, target: &'a str, source: &str) -> bool {
+        let Some(&src_slot) = self.by_name.get(source) else {
+            return false;
+        };
+        if self.slots.get(src_slot).and_then(Option::as_ref).is_none() {
+            return false;
+        }
+        if target == source {
+            return true;
+        }
+        if let Some(old_slot) = self.by_name.remove(target) {
+            if old_slot == src_slot {
+                self.by_name.insert(target, src_slot);
+                return true;
+            }
+            self.dec_slot(old_slot);
+        }
+        if let Some(Some(s)) = self.slots.get_mut(src_slot) {
+            s.refs += 1;
+            self.by_name.insert(target, src_slot);
+            return true;
+        }
+        false
+    }
+
+    fn take_or_clone(&mut self, name: &str, can_move: bool) -> Option<LocalFrame<'a>> {
+        if can_move {
+            let slot = self.by_name.remove(name)?;
+            let entry = self.slots.get_mut(slot)?;
+            let s = entry.as_mut()?;
+            s.refs = s.refs.saturating_sub(1);
+            if s.refs == 0 {
+                return entry.take().map(|s| s.frame);
+            }
+            LocalFrameData::compact_if_deep(&mut s.frame.data);
+            return Some(s.frame.clone());
+        }
+        let &slot = self.by_name.get(name)?;
+        let s = self.slots.get_mut(slot)?.as_mut()?;
+        LocalFrameData::compact_if_deep(&mut s.frame.data);
+        Some(s.frame.clone())
+    }
+}
+
 #[derive(Clone, Default)]
 struct FrameCols<'a> {
     parent: Option<Rc<Self>>,
     depth: u8,
-    local_added: FxHashSet<&'a str>,
     frame_joined_unknown: bool,
     added_assign: Vec<&'a str>,
     added_assign_set: FxHashSet<&'a str>,
@@ -6432,7 +6528,7 @@ impl<'a> FrameCols<'a> {
     fn has_local_added(&self, col: &str) -> bool {
         let mut cur = Some(self);
         while let Some(node) = cur {
-            if node.local_added.contains(col) {
+            if node.added_assign_set.contains(col) || node.added_join_set.contains(col) {
                 return true;
             }
             cur = node.parent.as_deref();
@@ -6485,14 +6581,12 @@ impl<'a> FrameCols<'a> {
     }
 
     fn record_assign_col(&mut self, col: &'a str) {
-        self.local_added.insert(col);
         if self.added_assign_set.insert(col) {
             self.added_assign.push(col);
         }
     }
 
     fn record_join_col(&mut self, col: &'a str, site: TextRange) {
-        self.local_added.insert(col);
         if self.added_join_set.insert(col) {
             self.added_join.push((col, site));
         }
@@ -6581,7 +6675,7 @@ struct StepSummaryBuilder<'a> {
     read_set: FxHashSet<&'a str>,
     temp_chain: TempChainState<'a>,
     frame_cols: Rc<FrameCols<'a>>,
-    local_frames: FxHashMap<&'a str, LocalFrame<'a>>,
+    local_frames: LocalFrameStore<'a>,
     derived_frames: FxHashMap<&'a str, Rc<FrameCols<'a>>>,
     mutates_frame_inplace: bool,
 }
@@ -6595,9 +6689,18 @@ impl<'a> StepSummaryBuilder<'a> {
             read_set: FxHashSet::default(),
             temp_chain: TempChainState::default(),
             frame_cols: Rc::default(),
-            local_frames: FxHashMap::default(),
+            local_frames: LocalFrameStore::default(),
             derived_frames: FxHashMap::default(),
             mutates_frame_inplace: false,
+        }
+    }
+
+    fn known_frames(&self, extra: Option<&'a str>) -> KnownFrames<'a, '_> {
+        KnownFrames::Step {
+            frame: self.frame_name,
+            extra,
+            derived: &self.derived_frames,
+            locals: &self.local_frames,
         }
     }
 
@@ -6615,7 +6718,7 @@ impl<'a> StepSummaryBuilder<'a> {
         if name == self.frame_name {
             self.mark_unknown_columns();
         }
-        self.local_frames.remove(name);
+        self.local_frames.remove_name(name);
         self.derived_frames.remove(name);
     }
 
@@ -6662,9 +6765,13 @@ impl<'a> StepSummaryBuilder<'a> {
 
     fn root_has_local_or_unknown(&self, root: &str, col: &str) -> bool {
         if root == self.frame_name {
-            self.frame_cols.is_joined_unknown() || self.frame_cols.has_local_added(col)
+            self.frame_cols.is_unknown_columns()
+                || self.frame_cols.is_joined_unknown()
+                || self.frame_cols.has_local_added(col)
         } else if let Some(derived) = self.derived_frames.get(root) {
-            derived.is_joined_unknown() || derived.has_local_added(col)
+            derived.is_unknown_columns()
+                || derived.is_joined_unknown()
+                || derived.has_local_added(col)
         } else {
             true
         }
@@ -7115,18 +7222,17 @@ impl<'a> StepSummaryBuilder<'a> {
         }
         if attr.attr.as_str() == "join" {
             if let Some(other) = extract_unconditional_overlap_join_target(&call.arguments)
-                && let Some(local) = extract_constructed_frame(
+                && let Some(local) = extract_constructed_frame_read(
                     checker,
                     other,
-                    &mut self.local_frames,
+                    &self.local_frames,
                     self.step_scope,
-                    KnownFrames::Step(self.frame_name, &self.derived_frames),
-                    None,
+                    self.known_frames(None),
                 )
             {
-                for &(col, _) in &local.data.cols {
+                local.data.for_each_col(|col, _| {
                     self.temp_chain.added.insert(col);
-                }
+                });
             } else {
                 self.temp_chain.joined = true;
             }
@@ -7135,6 +7241,12 @@ impl<'a> StepSummaryBuilder<'a> {
         }
         match attr.attr.as_str() {
             "assign" | "join" | "copy" | "head" | "tail" | "fillna" => true,
+            "dropna" => is_row_only_dropna(&call.arguments),
+            "astype" => !has_inplace_or_variadic_kwargs(&call.arguments),
+            "query" => {
+                !has_inplace_or_variadic_kwargs(&call.arguments)
+                    && is_safe_query_arguments(&call.arguments)
+            }
             "sort_index" => is_column_preserving_sort(&call.arguments, 0),
             "sort_values" => is_column_preserving_sort(&call.arguments, 1),
             _ => false,
@@ -7176,7 +7288,7 @@ impl<'a> StepSummaryBuilder<'a> {
         checker: &Checker<'a>,
         step_scope: Option<ScopeId>,
         known: KnownFrames<'a, '_>,
-        local_frames: &mut FxHashMap<&'a str, LocalFrame<'a>>,
+        local_frames: &LocalFrameStore<'a>,
         cols: &mut Rc<FrameCols<'a>>,
         links: Vec<&'a Expr>,
     ) {
@@ -7206,7 +7318,7 @@ impl<'a> StepSummaryBuilder<'a> {
         checker: &Checker<'a>,
         step_scope: Option<ScopeId>,
         known: KnownFrames<'a, '_>,
-        local_frames: &mut FxHashMap<&'a str, LocalFrame<'a>>,
+        local_frames: &LocalFrameStore<'a>,
         cols: &mut Rc<FrameCols<'a>>,
         call: &'a ExprCall,
     ) {
@@ -7233,11 +7345,11 @@ impl<'a> StepSummaryBuilder<'a> {
                     return;
                 };
                 if let Some(local) =
-                    extract_constructed_frame(checker, other, local_frames, step_scope, known, None)
+                    extract_constructed_frame_read(checker, other, local_frames, step_scope, known)
                 {
-                    for &(col, site) in &local.data.cols {
+                    local.data.for_each_col(|col, site| {
                         FrameCols::add_join_col(cols, col, site);
-                    }
+                    });
                 } else {
                     FrameCols::mark_joined_unknown(cols);
                 }
@@ -7279,6 +7391,12 @@ impl<'a> StepSummaryBuilder<'a> {
             return;
         };
         if root != self.frame_name {
+            // Never snapshot a live plain alias (`frame = out`) as an independent copy, because
+            // mutations through `out` also mutate `frame`.
+            if links.is_empty() && !move_hint.is_some_and(|h| h.can_move(root)) {
+                self.invalidate_all();
+                return;
+            }
             let derived = if move_hint.is_some_and(|h| h.can_move(root)) {
                 self.derived_frames.remove(root)
             } else if let Some(existing) = self.derived_frames.get_mut(root) {
@@ -7292,12 +7410,12 @@ impl<'a> StepSummaryBuilder<'a> {
                 return;
             };
             let prev_unknown = self.frame_cols.is_unknown_columns();
-            let known = KnownFrames::Step(self.frame_name, &self.derived_frames);
+            let known = self.known_frames(Some(root));
             Self::apply_links_to_cols(
                 checker,
                 self.step_scope,
                 known,
-                &mut self.local_frames,
+                &self.local_frames,
                 &mut target_cols,
                 links,
             );
@@ -7310,12 +7428,17 @@ impl<'a> StepSummaryBuilder<'a> {
         if links.is_empty() {
             return;
         }
-        let known = KnownFrames::Step(self.frame_name, &self.derived_frames);
+        let known = KnownFrames::Step {
+            frame: self.frame_name,
+            extra: None,
+            derived: &self.derived_frames,
+            locals: &self.local_frames,
+        };
         Self::apply_links_to_cols(
             checker,
             self.step_scope,
             known,
-            &mut self.local_frames,
+            &self.local_frames,
             &mut self.frame_cols,
             links,
         );
@@ -7344,12 +7467,12 @@ impl<'a> StepSummaryBuilder<'a> {
             Rc::clone(existing)
         };
         if !links.is_empty() {
-            let known = KnownFrames::Step(self.frame_name, &self.derived_frames);
+            let known = self.known_frames(Some(root));
             Self::apply_links_to_cols(
                 checker,
                 self.step_scope,
                 known,
-                &mut self.local_frames,
+                &self.local_frames,
                 &mut cols,
                 links,
             );
@@ -7378,22 +7501,20 @@ impl<'a> StepSummaryBuilder<'a> {
                 } else {
                     let hint =
                         move_hint.map(|h| MoveHint::new(h.stmt_idx, h.last_uses, Some(name)));
-                    let known = KnownFrames::Step(self.frame_name, &self.derived_frames);
-                    if let Some(local) = extract_constructed_frame(
-                        checker,
-                        value,
-                        &mut self.local_frames,
-                        self.step_scope,
-                        known,
-                        hint,
-                    ) {
+                    if let Expr::Name(src) = value
+                        && self.local_frames.alias(name, src.id.as_str())
+                    {
                         self.derived_frames.remove(name);
-                        self.local_frames.insert(name, local);
+                    } else if let Some(local) =
+                        self.extract_constructed_frame_assign(checker, value, hint)
+                    {
+                        self.derived_frames.remove(name);
+                        self.local_frames.insert_new(name, local);
                     } else if let Some(derived) = self.extract_derived_frame(checker, value, hint) {
-                        self.local_frames.remove(name);
+                        self.local_frames.remove_name(name);
                         self.derived_frames.insert(name, derived);
                     } else {
-                        self.local_frames.remove(name);
+                        self.local_frames.remove_name(name);
                         self.derived_frames.remove(name);
                     }
                 }
@@ -7414,9 +7535,9 @@ impl<'a> StepSummaryBuilder<'a> {
                     if local.is_series {
                         // Index assignment on a `Series` mutates rows, not its column name.
                     } else if let Expr::StringLiteral(s) = sub.slice.as_ref() {
-                        Rc::make_mut(&mut local.data).upsert(s.value.to_str(), sub.range());
+                        LocalFrameData::upsert(&mut local.data, s.value.to_str(), sub.range());
                     } else {
-                        self.local_frames.remove(target.id.as_str());
+                        self.local_frames.invalidate_slot(target.id.as_str());
                     }
                 } else {
                     self.invalidate_all();
@@ -7503,7 +7624,7 @@ impl<'a> StepSummaryBuilder<'a> {
             self.derived_frames.clear();
         } else {
             for name in effects.mutated_names {
-                self.local_frames.remove(name);
+                self.local_frames.remove_name(name);
                 self.derived_frames.remove(name);
             }
         }
@@ -7513,6 +7634,70 @@ impl<'a> StepSummaryBuilder<'a> {
         }
         false
     }
+
+    fn extract_constructed_frame_assign(
+        &mut self,
+        checker: &Checker<'a>,
+        expr: &'a Expr,
+        move_hint: Option<MoveHint<'_, 'a>>,
+    ) -> Option<LocalFrame<'a>> {
+        let (cursor, links) = peel_constructed_frame_links(checker, expr)?;
+        let (mut local, moved_df_name) = match cursor {
+            Expr::Name(name) => {
+                let id = name.id.as_str();
+                let local = self
+                    .local_frames
+                    .take_or_clone(id, move_hint.is_some_and(|h| h.can_move(id)))?;
+                let extra = (!local.is_series).then_some(id);
+                (local, extra)
+            }
+            _ => (construct_base_local_frame(checker, cursor)?, None),
+        };
+        let known = self.known_frames(moved_df_name);
+        apply_constructed_frame_links(checker, self.step_scope, known, &mut local, links)?;
+        Some(local)
+    }
+}
+
+fn is_local_only_inplace_call(call: &ExprCall, attr: &ruff_python_ast::ExprAttribute) -> bool {
+    let method = attr.attr.as_str();
+    lists_every_argument(&call.arguments)
+        && call
+            .arguments
+            .find_keyword("inplace")
+            .is_some_and(|kw| matches!(&kw.value, Expr::BooleanLiteral(b) if b.value))
+        && matches!(
+            method,
+            "fillna"
+                | "dropna"
+                | "ffill"
+                | "bfill"
+                | "replace"
+                | "drop"
+                | "rename"
+                | "reset_index"
+                | "set_index"
+                | "sort_values"
+                | "sort_index"
+                | "clip"
+                | "interpolate"
+                | "astype"
+        )
+        && match method {
+            "sort_values" | "sort_index" => call
+                .arguments
+                .find_keyword("key")
+                .is_none_or(|kw| kw.value.is_none_literal_expr()),
+            "rename" => {
+                call.arguments.args.is_empty()
+                    && call.arguments.find_keyword("mapper").is_none()
+                    && call.arguments.keywords.iter().all(|kw| {
+                        !matches!(kw.arg.as_deref(), Some("index" | "columns"))
+                            || matches!(kw.value, Expr::Dict(_) | Expr::NoneLiteral(_))
+                    })
+            }
+            _ => true,
+        }
 }
 
 struct StepMutationScan<'a, 'b> {
@@ -7538,7 +7723,7 @@ impl<'a> StepMutationScan<'a, '_> {
             return;
         }
         let mut base_info = {
-            let known = KnownFrames::Step(self.builder.frame_name, &self.builder.derived_frames);
+            let known = self.builder.known_frames(None);
             ChainBaseInfo::for_step(
                 self.checker,
                 base,
@@ -7546,13 +7731,15 @@ impl<'a> StepMutationScan<'a, '_> {
                 known,
             )
         };
-        for (link_call, link_attr) in chain.into_iter().rev() {
+        for (idx, (link_call, link_attr)) in chain.into_iter().rev().enumerate() {
             if is_inplace_method_call(link_call, link_attr) {
-                if !base.is_name_expr()
-                    || base_info.root.is_none_or(|r| {
-                        r == self.builder.frame_name || !self.builder.local_frames.contains_key(r)
+                let local_only = idx == 0
+                    && base.is_name_expr()
+                    && base_info.root.is_some_and(|r| {
+                        r != self.builder.frame_name && self.builder.local_frames.contains_key(r)
                     })
-                {
+                    && is_local_only_inplace_call(link_call, link_attr);
+                if !local_only {
                     self.builder.invalidate_all();
                     return;
                 }
@@ -7576,8 +7763,7 @@ impl<'a> StepMutationScan<'a, '_> {
             }
             let link_ok = {
                 let is_tracked = |name: &str| self.builder.is_tracked_step_name(name);
-                let known =
-                    KnownFrames::Step(self.builder.frame_name, &self.builder.derived_frames);
+                let known = self.builder.known_frames(None);
                 let link_ctx = StepLinkCtx {
                     checker: self.checker,
                     scope: self.builder.step_scope,
@@ -7637,16 +7823,17 @@ impl<'a> Visitor<'a> for StepMutationScan<'a, '_> {
             return;
         }
         if let Some(mutated) = inplace_mutated_name(inner) {
-            let direct_local_receiver = matches!(
+            let local_only = matches!(
                 inner,
                 Expr::Call(c)
                     if matches!(
                         c.func.as_ref(),
                         Expr::Attribute(a)
                             if matches!(a.value.as_ref(), Expr::Name(n) if self.builder.local_frames.contains_key(n.id.as_str()))
+                                && is_local_only_inplace_call(c, a)
                     )
             );
-            if mutated == self.builder.frame_name || !direct_local_receiver {
+            if mutated == self.builder.frame_name || !local_only {
                 self.builder.mark_unknown_columns();
             }
             self.builder.local_frames.clear();
@@ -7656,7 +7843,7 @@ impl<'a> Visitor<'a> for StepMutationScan<'a, '_> {
                 self.checker,
                 self.builder.step_scope,
                 call,
-                KnownFrames::Step(self.builder.frame_name, &self.builder.derived_frames),
+                self.builder.known_frames(None),
                 &|name| self.builder.is_tracked_step_name(name),
             )
         {
@@ -7762,7 +7949,7 @@ fn summarize_step_function<'a>(
             }
         }
         for name in &expire_at[idx] {
-            builder.local_frames.remove(name);
+            builder.local_frames.remove_name(name);
             builder.derived_frames.remove(name);
         }
     }
@@ -7920,14 +8107,10 @@ fn extract_unconditional_overlap_join_target(arguments: &Arguments) -> Option<&E
     arguments.find_argument_value("other", 0)
 }
 
-fn extract_constructed_frame<'a>(
+fn peel_constructed_frame_links<'a>(
     checker: &Checker<'a>,
     expr: &'a Expr,
-    local_frames: &mut FxHashMap<&'a str, LocalFrame<'a>>,
-    scope: Option<ScopeId>,
-    known: KnownFrames<'a, '_>,
-    move_hint: Option<MoveHint<'_, 'a>>,
-) -> Option<LocalFrame<'a>> {
+) -> Option<(&'a Expr, Vec<(&'a str, &'a Arguments)>)> {
     let mut links: Vec<(&'a str, &'a Arguments)> = Vec::new();
     let mut cursor = expr;
     while let Expr::Call(call) = cursor {
@@ -7945,21 +8128,22 @@ fn extract_constructed_frame<'a>(
         links.push((attr.attr.as_str(), &call.arguments));
         cursor = &attr.value;
     }
-    let mut local = match cursor {
-        Expr::Name(name) => {
-            let id = name.id.as_str();
-            if move_hint.is_some_and(|h| h.can_move(id)) {
-                local_frames.remove(id)?
-            } else {
-                local_frames.get(id).cloned()?
-            }
+    Some((cursor, links))
+}
+
+fn construct_base_local_frame<'a>(
+    checker: &Checker<'a>,
+    cursor: &'a Expr,
+) -> Option<LocalFrame<'a>> {
+    match cursor {
+        Expr::Call(call) if is_pandas_function(checker, &call.func, "DataFrame") => {
+            Some(LocalFrame {
+                data: Rc::new(LocalFrameData::from_cols(
+                    extract_dataframe_constructor_columns(&call.arguments)?,
+                )),
+                is_series: false,
+            })
         }
-        Expr::Call(call) if is_pandas_function(checker, &call.func, "DataFrame") => LocalFrame {
-            data: Rc::new(LocalFrameData::from_cols(
-                extract_dataframe_constructor_columns(&call.arguments)?,
-            )),
-            is_series: false,
-        },
         Expr::Call(call) if is_pandas_function(checker, &call.func, "Series") => {
             if !lists_every_argument(&call.arguments) {
                 return None;
@@ -7968,31 +8152,53 @@ fn extract_constructed_frame<'a>(
             let Expr::StringLiteral(s) = &kw.value else {
                 return None;
             };
-            LocalFrame {
+            Some(LocalFrame {
                 data: Rc::new(LocalFrameData::from_cols(vec![(
                     s.value.to_str(),
                     kw.range(),
                 )])),
                 is_series: true,
-            }
+            })
         }
-        _ => return None,
-    };
+        _ => None,
+    }
+}
+
+fn apply_constructed_frame_links<'a>(
+    checker: &Checker<'a>,
+    scope: Option<ScopeId>,
+    known: KnownFrames<'a, '_>,
+    local: &mut LocalFrame<'a>,
+    links: Vec<(&'a str, &'a Arguments)>,
+) -> Option<()> {
     for (method, arguments) in links.into_iter().rev() {
         if method == "assign" {
             if local.is_series || !is_safe_assign_arguments(checker, scope, arguments, known) {
                 return None;
             }
-            if !arguments.keywords.is_empty() {
-                let data = Rc::make_mut(&mut local.data);
-                for kw in &arguments.keywords {
-                    if let Some(arg) = &kw.arg {
-                        data.upsert(arg.as_str(), kw.range());
-                    }
+            for kw in &arguments.keywords {
+                if let Some(arg) = &kw.arg {
+                    LocalFrameData::upsert(&mut local.data, arg.as_str(), kw.range());
                 }
             }
         }
     }
+    Some(())
+}
+
+fn extract_constructed_frame_read<'a>(
+    checker: &Checker<'a>,
+    expr: &'a Expr,
+    local_frames: &LocalFrameStore<'a>,
+    scope: Option<ScopeId>,
+    known: KnownFrames<'a, '_>,
+) -> Option<LocalFrame<'a>> {
+    let (cursor, links) = peel_constructed_frame_links(checker, expr)?;
+    let mut local = match cursor {
+        Expr::Name(name) => local_frames.get(name.id.as_str())?.clone(),
+        _ => construct_base_local_frame(checker, cursor)?,
+    };
+    apply_constructed_frame_links(checker, scope, known, &mut local, links)?;
     Some(local)
 }
 
@@ -8355,6 +8561,50 @@ impl<'a> Visitor<'a> for EffectVisitor<'a, '_> {
             collect_target_names(&named.target, &mut |n| {
                 self.mutated_names.insert(n);
             });
+        }
+        if let Expr::Call(call) = expr
+            && let Expr::Attribute(attr) = call.func.as_ref()
+            && matches!(
+                attr.value.as_ref(),
+                Expr::Call(inner_call)
+                    if matches!(
+                        inner_call.func.as_ref(),
+                        Expr::Attribute(inner_attr)
+                            if !is_module_name(self.checker, &inner_attr.value)
+                    )
+            )
+        {
+            let (base, chain) = peel_attr_call_chain(self.checker, call, attr);
+            self.visit_expr(base);
+            let mut base_info =
+                ChainBaseInfo::for_step(self.checker, base, self.is_tracked, KnownFrames::None);
+            for (link_call, link_attr) in chain.into_iter().rev() {
+                if is_inplace_method_call(link_call, link_attr) {
+                    self.has_alias_mutation = true;
+                    if let Some(root) = base_info.root {
+                        self.mutated_names.insert(root);
+                    }
+                    base_info.kind = ChainBaseKind::Unsafe;
+                } else {
+                    let link_ctx = StepLinkCtx {
+                        checker: self.checker,
+                        scope: self.scope,
+                        frame_name: None,
+                        is_tracked: self.is_tracked,
+                        known: KnownFrames::None,
+                    };
+                    if !is_safe_step_chain_link(&link_ctx, link_call, link_attr, &mut base_info) {
+                        self.has_alias_mutation = true;
+                    }
+                }
+                for arg in &link_call.arguments.args {
+                    self.visit_expr(arg);
+                }
+                for kw in &link_call.arguments.keywords {
+                    self.visit_expr(&kw.value);
+                }
+            }
+            return;
         }
         if let Some(name) = inplace_mutated_name(expr) {
             self.has_alias_mutation = true;
