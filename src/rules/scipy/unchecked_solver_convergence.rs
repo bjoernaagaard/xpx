@@ -67,10 +67,13 @@ mod typed {
             None => checker.module_body(),
             _ => return,
         };
-        let Some(call) = unchecked_call(facts, body, &attr.value) else {
+        let Some(following) = enclosing_continuations(checker) else {
             return;
         };
-        let Some(origin) = solver_origin(provider, call, evidence) else {
+        let Some(call) = unchecked_call(facts, body, &following, &attr.value) else {
+            return;
+        };
+        let Some(origin) = solver_origin(provider, call, field, evidence) else {
             return;
         };
         let mut diagnostic = checker.diagnostic(&RULE, attr.range(), format!(
@@ -78,6 +81,26 @@ mod typed {
         ));
         diagnostic.evidence.push(origin);
         checker.emit(diagnostic);
+    }
+
+    // A check after a with, loop or branch still sees the same locals. Follow
+    // only the statements after each enclosing block, never its other arms.
+    fn enclosing_continuations<'a>(checker: &Checker<'a>) -> Option<Vec<&'a [Stmt]>> {
+        let mut following = Vec::new();
+        let mut parents = checker.semantic().current_statements().skip(1);
+        let mut block = parents.next();
+        while let Some(stmt @ (Stmt::With(_) | Stmt::If(_) | Stmt::For(_) | Stmt::While(_))) = block
+        {
+            block = parents.next();
+            let siblings = if let Some(parent) = block {
+                suite(stmt, parent)?.next_siblings()
+            } else {
+                let module = checker.module_body();
+                &module[module.partition_point(|s| s.start() <= stmt.start())..]
+            };
+            following.push(siblings);
+        }
+        Some(following)
     }
 
     // Match the exact nominal instance, not a structural protocol. In particular,
@@ -130,6 +153,7 @@ mod typed {
     fn unchecked_call<'a>(
         facts: &FileFacts<'_, '_, 'a>,
         body: &[Stmt],
+        following: &[&[Stmt]],
         read: &'a Expr,
     ) -> Option<&'a Expr> {
         let mut value = read;
@@ -165,7 +189,10 @@ mod typed {
 
         // Include the whole consuming statement and subsequent checks: callers
         // often unpack the solution before returning it alongside its status.
-        for stmt in statements {
+        for stmt in statements
+            .iter()
+            .chain(following.iter().flat_map(|suite| suite.iter()))
+        {
             if stmt.start() <= read.start()
                 && !matches!(
                     stmt,
@@ -190,20 +217,16 @@ mod typed {
             if guarded_or_escaped(stmt, value, read, &aliases) {
                 return None;
             }
-            if stmt.end() >= read.end() {
-                if matches!(stmt, Stmt::Return(_) | Stmt::Raise(_)) {
-                    break;
-                }
-                if stmt.start() > producer.start()
-                    && let Some((target, _)) = assignment(stmt)
-                {
-                    aliases.remove(target);
-                }
-                if aliases.is_empty() {
-                    break;
-                }
-            } else if matches!(stmt, Stmt::Return(_)) {
-                return None;
+            if stmt.start() > producer.start()
+                && let Some((target, _)) = assignment(stmt)
+            {
+                aliases.remove(target);
+            }
+            if matches!(stmt, Stmt::Return(_) | Stmt::Raise(_)) {
+                return (stmt.end() >= read.end()).then_some(value);
+            }
+            if aliases.is_empty() {
+                break;
             }
         }
         Some(value)
@@ -223,6 +246,33 @@ mod typed {
         Some((target.as_name_expr()?.id.as_str(), value))
     }
 
+    fn is_data_field(field: &str) -> bool {
+        is_solution_field(field)
+            || matches!(
+                field,
+                "message"
+                    | "nit"
+                    | "nfev"
+                    | "njev"
+                    | "nhev"
+                    | "nlu"
+                    | "jac"
+                    | "hess"
+                    | "hess_inv"
+                    | "grad"
+                    | "cost"
+                    | "active_mask"
+                    | "t"
+                    | "t_events"
+                    | "y_events"
+                    | "yp"
+                    | "p"
+                    | "iterations"
+                    | "function_calls"
+                    | "method"
+            )
+    }
+
     // Only simple data attributes are known not to check convergence. Passing
     // the whole object anywhere (including a return) may delegate validation.
     fn guarded_or_escaped(
@@ -237,11 +287,7 @@ mod typed {
                 return false;
             }
             match expr {
-                Expr::Attribute(attr)
-                    if attr.ctx.is_load()
-                        && (is_solution_field(&attr.attr)
-                            || matches!(attr.attr.as_str(), "message" | "nit" | "nfev")) =>
-                {
+                Expr::Attribute(attr) if attr.ctx.is_load() && is_data_field(&attr.attr) => {
                     data_receiver = Some(attr.value.range());
                     false
                 }
@@ -330,6 +376,7 @@ mod typed {
     fn solver_origin(
         provider: &TyTypeProvider<'_>,
         call: &Expr,
+        field: &str,
         evidence: TypeEvidence,
     ) -> Option<Evidence> {
         let definition = called_function(provider, call)?;
@@ -362,9 +409,16 @@ mod typed {
         }
         let helper = TyTypeProvider::new(db, definition.program_file(db));
         let facts = FileFacts::new(&helper, &parsed);
-        let producer = unchecked_call(&facts, body, ret.value.as_deref()?)?;
-        if helper.inferred_type(producer)? != provider.inferred_type(call)?
-            || !is_solver(&helper, called_function(&helper, producer)?)
+        let producer = unchecked_call(&facts, body, &[], ret.value.as_deref()?)?;
+        // Installed SciPy stubs specialize OptimizeResult per solver. Require
+        // a known nominal result before checking the wrapper's wider annotation.
+        let (_, evidence) = solution_type(&helper, producer, field)?;
+        if !is_solver(&helper, called_function(&helper, producer)?)
+            || !helper.inferred_type(producer)?.is_assignable_to(
+                db,
+                &db.program_environment(),
+                provider.inferred_type(call)?,
+            )
         {
             return None;
         }

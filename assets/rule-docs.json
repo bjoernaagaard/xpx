@@ -4986,7 +4986,7 @@
     ]
   },
   "scipy/unchecked-solver-convergence": {
-    "explanation": "SciPy can return a candidate solution even when a solver fails. Check `.success` before using an optimization or integration result. For `root_scalar`, check `.converged` before reading `.root`. The typed rule follows local aliases and simple solver wrappers across files. It skips uncertain types, branches and results passed to a possible guard helper. CVXPY solves belong to `cvxpy/unchecked-solver-status`.",
+    "explanation": "SciPy can return a candidate solution even when a solver fails. Check `.success` before using an optimization or integration result. For `root_scalar`, check `.converged` before reading `.root`. The typed rule follows local aliases and simple solver wrappers across files. It recognizes status checks after a block and skips uncertain types, ambiguous assignments and results passed to a possible guard helper. A custom residual check on `.fun` (for example, comparing the largest absolute residual to a tolerance) can still trigger a warning. CVXPY solves belong to `cvxpy/unchecked-solver-status`.",
     "examples": [
       {
         "before": "result = minimize(loss, x0)\nreturn result.x",

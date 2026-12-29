@@ -49,12 +49,12 @@ def area(f):
 
 def trajectory(f):
     solution = integrate.solve_ivp(f, (0, 1), [1])
-    return solution.y
+    return solution.t, solution.y
 
 def multiple(f):
     result = fit(f, 0)
     print(result.message)
-    return result.x, result.fun
+    return result.x, result.jac, result.fun
 ";
     let diagnostics = solver_findings(source);
     let reads: Vec<_> = diagnostics
@@ -208,6 +208,25 @@ def status(f):
     r = minimize(f, 1)
     print(r.fun)
     return r.status
+
+def nested(f, starts):
+    for start in starts:
+        with timer():
+            r = minimize(f, start)
+            x = r.x
+        alias = r
+    if not alias.success:
+        raise RuntimeError(alias.message)
+    return x
+
+def methods(f, fast):
+    if fast:
+        r = minimize(f, 1)
+        x = r.x
+    else:
+        r = minimize(f, 2)
+        x = r.x
+    return x, r.success
 ";
     assert_eq!(solver_findings(source).len(), 0);
     assert_eq!(

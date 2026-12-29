@@ -217,11 +217,29 @@ fn scipy_stub_specific_result_classes_require_a_solver_producer() {
     fs::write(scipy.join("__init__.pyi"), "").unwrap();
     fs::write(
         optimize.join("__init__.pyi"),
-        "from ._minimize import minimize as minimize, isotonic_regression as isotonic_regression\n",
+        "from ._minimize import minimize as minimize, isotonic_regression as isotonic_regression\nfrom ._optimize import OptimizeResult as OptimizeResult\n",
     )
     .unwrap();
-    fs::write(optimize.join("_minimize.pyi"), "class OptimizeResult:\n    x: float\n    success: bool\ndef minimize(f, x) -> OptimizeResult: ...\ndef isotonic_regression(y) -> OptimizeResult: ...\n").unwrap();
-    let source = "from scipy.optimize import minimize, isotonic_regression as iso\nx = minimize(f, 1).x\ny = iso([1, 2]).x\n";
+    fs::write(
+        optimize.join("_optimize.pyi"),
+        "class OptimizeResult:\n    x: float\n    success: bool\n",
+    )
+    .unwrap();
+    fs::write(
+        optimize.join("_minimize.pyi"),
+        "from ._optimize import OptimizeResult as Base
+class OptimizeResult(Base): ...
+def minimize(f, x) -> OptimizeResult: ...
+def isotonic_regression(y) -> OptimizeResult: ...
+",
+    )
+    .unwrap();
+    let source = "from scipy.optimize import OptimizeResult, minimize, isotonic_regression as iso
+def solve(f) -> OptimizeResult:
+    return minimize(f, 1)
+x = solve(f).x
+y = iso([1, 2]).x
+";
     let path = ws.write("solver.py", source);
     let options = xpx::CheckOptions {
         python: Some(python),
@@ -235,7 +253,8 @@ fn scipy_stub_specific_result_classes_require_a_solver_producer() {
     let report = xpx::check_paths(&[path], &options).unwrap();
     assert_eq!(report.diagnostics.len(), 1, "{report:?}");
     let hit = &report.diagnostics[0];
-    assert_eq!(&source[hit.range], "minimize(f, 1).x");
+    assert_eq!(&source[hit.range], "solve(f).x");
+    assert_eq!(&source[hit.evidence[0].range], "minimize(f, 1)");
     assert!(
         hit.evidence[0]
             .fact
