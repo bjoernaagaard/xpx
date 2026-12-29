@@ -104,19 +104,19 @@ pub const RULES: &[&RuleMeta] = &[
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
         "python/pass-through-function",
-        "The samples use wildcard imports or have no local callers eligible for a direct rewrite. Forwarding and deprecated wrappers with callers are tested in tests/python.rs.",
+        "The samples use wildcard imports or have no local callers eligible for a direct rewrite. Forwarding and deprecated wrappers with callers are tested in tests/it/python.rs.",
     ),
     (
         "python/orjson-loads-decoded",
-        "The wildcard import in style.py prevents proving that orjson is unambiguous. Tests in tests/python.rs cover explicit imports.",
+        "The wildcard import in style.py prevents proving that orjson is unambiguous. Tests in tests/it/python.rs cover explicit imports.",
     ),
     (
         "python/module-private-name",
-        "Both golden files contain wildcard imports. Renaming a binding could capture a wildcard export. Explicit binding rewrites are tested in tests/python.rs.",
+        "Both golden files contain wildcard imports. Renaming a binding could capture a wildcard export. Explicit binding rewrites are tested in tests/it/python.rs.",
     ),
     (
         "python/elapsed-without-perf-counter",
-        "The star import in style.py prevents proving both time references unambiguous. The two-edit fix is exercised in tests/python.rs.",
+        "The star import in style.py prevents proving both time references unambiguous. The two-edit fix is exercised in tests/it/python.rs.",
     ),
     (
         "python/deprecated-without-decorator",
@@ -124,23 +124,23 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     ),
     (
         "python/comprehension-multi-line",
-        "Both golden examples contain comments inside the comprehension. Comment-free rewrites are tested in tests/python.rs.",
+        "Both golden examples contain comments inside the comprehension. Comment-free rewrites are tested in tests/it/python.rs.",
     ),
     (
         "python/comprehension-merges-dicts",
-        "The golden comprehension contains an inline marker comment that expanding the loop would discard. A comment-free rewrite is covered in tests/python.rs.",
+        "The golden comprehension contains an inline marker comment that expanding the loop would discard. A comment-free rewrite is covered in tests/it/python.rs.",
     ),
     (
         "python/toml-without-tomllib",
-        "The golden sample only exercises bare `import tomli` and `toml.load(...)`, which are diagnostic-only. Autofixes for `from tomli import ...` and `import tomli as ...` are tested in tests/python.rs.",
+        "The golden sample only exercises bare `import tomli` and `toml.load(...)`, which are diagnostic-only. Autofixes for `from tomli import ...` and `import tomli as ...` are tested in tests/it/python.rs.",
     ),
     (
         "python/unpacked-comprehension",
-        "The golden sample returns the dict literal directly with an inline marker comment; expansion applies to comment-free function-local assignments and is tested in tests/python.rs.",
+        "The golden sample returns the dict literal directly with an inline marker comment; expansion applies to comment-free function-local assignments and is tested in tests/it/python.rs.",
     ),
     (
         "python/setdefault-without-defaultdict",
-        "The star import in style.py prevents proving that the container factory builtin (list/dict/set) is unshadowed. Autofixes for explicit-import files are tested in tests/python.rs.",
+        "The star import in style.py prevents proving that the container factory builtin (list/dict/set) is unshadowed. Autofixes for explicit-import files are tested in tests/it/python.rs.",
     ),
 ];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(

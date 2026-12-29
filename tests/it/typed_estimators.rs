@@ -1,5 +1,3 @@
-#![cfg(feature = "typed")]
-
 use std::path::Path;
 
 use ruff_diagnostics::Applicability;

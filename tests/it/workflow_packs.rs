@@ -7,10 +7,10 @@ use xpx::config::Config;
 use xpx::diagnostic::apply_fixes;
 use xpx::registry::{Pack, RuleSet, all_rules};
 
-const FEATURES: &str = include_str!("fixtures/curated/samples/feature-engineering/features.py");
-const TRAIN: &str = include_str!("fixtures/curated/samples/feature-engineering/train.py");
-const FAULTS: &str = include_str!("fixtures/curated/samples/time-series/faults.py");
-const ORDERED: &str = include_str!("fixtures/curated/samples/time-series/chronological.py");
+const FEATURES: &str = include_str!("../fixtures/curated/samples/feature-engineering/features.py");
+const TRAIN: &str = include_str!("../fixtures/curated/samples/feature-engineering/train.py");
+const FAULTS: &str = include_str!("../fixtures/curated/samples/time-series/faults.py");
+const ORDERED: &str = include_str!("../fixtures/curated/samples/time-series/chronological.py");
 const FRAME: &str = "import pandas as pd\ndf = pd.DataFrame({'unique_id':['a','a','b'],'ds':[1,3,1],'y':[0,2,3],'promo':[1,0,1]})\n";
 const ROLL: &str = r#"
 [workflow]

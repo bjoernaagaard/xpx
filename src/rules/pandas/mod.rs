@@ -293,23 +293,23 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
         "pandas/column-loop",
         "the fix replaces the whole loop and is withheld when that drops a comment, and each \
-         fixable sample loop has its `# xpd:` marker after the colon; tests/pandas.rs covers the \
+         fixable sample loop has its `# xpd:` marker after the colon; tests/it/pandas.rs covers the \
          fix",
     ),
     (
         "pandas/filter-before-frame",
         "the fix writes two statements for an assignment, and the only sample is a `return` of \
-         records without `columns=`; tests/pandas.rs covers the fix",
+         records without `columns=`; tests/it/pandas.rs covers the fix",
     ),
     (
         "pandas/groupby-loop-collects",
         "the fix replaces the whole loop and is withheld when that drops a comment, and the only \
-         sample loop has its `# xpd:` marker after the colon; tests/pandas.rs covers the fix",
+         sample loop has its `# xpd:` marker after the colon; tests/it/pandas.rs covers the fix",
     ),
     (
         "pandas/repeat-rows-by-index",
         "the fix needs the statement after the repeat, which names the column of positions, and \
-         the only sample returns the repeated rows; tests/pandas.rs covers the fix",
+         the only sample returns the repeated rows; tests/it/pandas.rs covers the fix",
     ),
 ];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
