@@ -187,6 +187,12 @@ fn absolute(path: &Path) -> Result<PathBuf> {
     Ok(canonicalize_existing_ancestor(&path).unwrap_or(path))
 }
 
+// A replacement directory link may hide the deletion of a file at the
+// same relative path. Snapshot keys always name canonical files.
+fn still_present(path: &Path) -> bool {
+    path.is_file() && fs::canonicalize(path).is_ok_and(|p| p == path)
+}
+
 fn relative(root: &Path, path: &Path) -> Result<String> {
     let relative = path
         .strip_prefix(root)
@@ -404,7 +410,7 @@ impl<'a> Targets<'a> {
                 path
             } else {
                 let full = self.root.join(&key.path);
-                if fs::symlink_metadata(&full).is_ok_and(|meta| meta.is_file()) {
+                if still_present(&full) {
                     continue;
                 }
                 let Some(input) = self.historical_path(&full, &options.config) else {

@@ -383,6 +383,11 @@ fn explicit_links_preserve_walk_filters_and_prior_scope() {
     p.git(&["mv", "src/skip.py", "src/visible.py"]);
     p.since(&["link"], 1, 1, 0);
     fs::remove_file(&link).expect("unlink");
+    p.since(&["link/keep.py"], 0, 0, 1);
+    p.json(&["--since", "HEAD", "link/never.py"], 2);
+    symlink("typo", &link).expect("broken target");
+    p.json(&["--since", "HEAD", "link"], 2);
+    fs::remove_file(&link).expect("unlink");
     symlink("other", link).expect("retarget");
     p.since(&["link"], 1, 0, 1);
     p.since(&["link", "other"], 0, 1, 1);

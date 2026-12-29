@@ -89,6 +89,13 @@ struct Selection {
 }
 
 #[derive(Default)]
+struct LinkLookup {
+    hops: u8,
+    retargeted: bool,
+    leaf_link: bool,
+}
+
+#[derive(Default)]
 struct InputChanges {
     previous: Vec<PathBuf>,
     added: Vec<PathBuf>,
@@ -281,16 +288,42 @@ impl Revision {
     }
 
     pub(super) fn was_deleted(&self, root: &Path, path: &Path) -> bool {
-        absolute(path)
-            .and_then(|p| relative(root, &p))
-            .is_ok_and(|rel| {
-                !path.exists()
-                    && (self.links.contains_key(&root.join(&rel))
-                        || self
-                            .changed
-                            .intersection(&self.tracked)
-                            .any(|old| Path::new(old).starts_with(&rel)))
-            })
+        let Ok(current) = absolute(path) else {
+            return false;
+        };
+        // A dangling link (including an ancestor) or a permission error
+        // must remain an I/O error. Only suppress a genuinely absent input.
+        for entry in current.ancestors() {
+            match entry.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(meta) if entry != current && meta.is_dir() => break,
+                _ => return false,
+            }
+        }
+        let mut lookup = LinkLookup::default();
+        let Ok(cwd) = std::env::current_dir() else {
+            return false;
+        };
+        let Ok(previous) = self.resolve_reference(root, &cwd.join(path), &mut lookup) else {
+            return false;
+        };
+        // Even a dangling link can itself have been deleted. Its missing
+        // children still need proof that they existed at this revision.
+        if lookup.leaf_link {
+            return true;
+        }
+        let Some((old, _)) = previous else {
+            return false;
+        };
+        relative(root, &old).is_ok_and(|key| {
+            if lookup.retargeted {
+                self.tracks(&key)
+            } else {
+                self.changed
+                    .intersection(&self.tracked)
+                    .any(|old| Path::new(old).starts_with(&key))
+            }
+        })
     }
 
     // Deduplication keeps the first input spelling, with notebook aliases
@@ -301,9 +334,9 @@ impl Revision {
         let mut changes = InputChanges::default();
         for (physical, input) in targets.paths.iter_mut().zip(targets.inputs) {
             let path = cwd.join(input);
-            let committed = path.ancestors().any(|dir| self.links.contains_key(dir));
+            let mut lookup = LinkLookup::default();
             let old = self
-                .resolve_reference(&targets.root, &path, &mut 40)?
+                .resolve_reference(&targets.root, &path, &mut lookup)?
                 .map_or(path, |(old, _)| old);
             if old == *physical {
                 continue;
@@ -311,7 +344,8 @@ impl Revision {
             // An added link can expose a file already checked by a repository
             // walk. A retargeted or repaired link has its own prior scope.
             let current = std::mem::replace(physical, old);
-            if !committed
+            if !lookup.retargeted
+                && !lookup.leaf_link
                 && let Ok(key) = relative(&targets.root, physical)
                 && !self.tracks(&key)
             {
@@ -360,10 +394,13 @@ impl Revision {
             let input = if old != path || !changes.previous.is_empty() || !changes.added.is_empty()
             {
                 let original = targets.root.join(old);
-                let spelling = if old != path {
-                    targets.predecessor(&original, &targets.root.join(path), config)
-                } else if changes.added.iter().any(|root| original.starts_with(root)) {
-                    targets.predecessor(&original, &original, config)
+                let current = targets.root.join(path);
+                // Only ordinary renames and newly added aliases can reach
+                // outside the old selection for a predecessor.
+                let spelling = if changes.added.iter().any(|root| current.starts_with(root))
+                    || (old != path && targets.paths.iter().any(|root| current.starts_with(root)))
+                {
+                    targets.predecessor(&original, &current, config)
                 } else {
                     targets.historical_path(&original, config)
                 };
@@ -409,8 +446,7 @@ impl Revision {
                 .previous
                 .iter()
                 .any(|root| original.starts_with(root))
-                && (!self.changed.contains(old)
-                    || original.symlink_metadata().is_ok_and(|meta| meta.is_file()))
+                && (!self.changed.contains(old) || super::still_present(&original))
             {
                 continue;
             }
@@ -524,7 +560,7 @@ impl Revision {
             let project = std::env::current_dir()?.join(config.project_root());
             for (index, entry) in entries.iter().enumerate() {
                 if let Some((resolved, spelling)) =
-                    self.resolve_reference(root, &project.join(entry), &mut 40)?
+                    self.resolve_reference(root, &project.join(entry), &mut LinkLookup::default())?
                 {
                     roots.push(Selection {
                         index,
@@ -567,7 +603,7 @@ impl Revision {
             return Ok(None);
         }
         Ok(self
-            .resolve_reference(root, &input, &mut 40)?
+            .resolve_reference(root, &input, &mut LinkLookup::default())?
             .and_then(|(target, spelling)| (target == original).then_some(spelling)))
     }
 
@@ -577,11 +613,12 @@ impl Revision {
         &self,
         root: &Path,
         path: &Path,
-        remaining: &mut u8,
+        lookup: &mut LinkLookup,
     ) -> Result<Option<(PathBuf, PathBuf)>> {
         let mut resolved = PathBuf::new();
         let mut spelling = PathBuf::new();
-        for part in path.components() {
+        let mut parts = path.components();
+        while let Some(part) = parts.next() {
             if part == Component::ParentDir {
                 resolved.pop();
                 spelling.clone_from(&resolved);
@@ -592,7 +629,11 @@ impl Revision {
             // An external alias can lead back into the checkout. Ignored
             // links, like ignored references, have no version in Git.
             let external;
-            let link = if let Some(slot) = self.links.get(&resolved) {
+            let committed = self.links.get(&resolved);
+            let link = if let Some(slot) = committed {
+                // Resolve unchanged ancestors first. An added link beneath
+                // one is still new, even through an external or ignored alias.
+                lookup.retargeted |= self.changed.contains(&relative(root, &resolved)?);
                 if let Some(target) = slot.get() {
                     target
                 } else {
@@ -610,12 +651,15 @@ impl Revision {
             } else {
                 continue;
             };
-            if *remaining == 0 {
+            if lookup.hops == 40 {
                 return Ok(None);
             }
-            *remaining -= 1;
+            lookup.hops += 1;
             let target = resolved.with_file_name(link);
-            let Some((dest, _)) = self.resolve_reference(root, &target, remaining)? else {
+            let result = self.resolve_reference(root, &target, lookup)?;
+            lookup.leaf_link =
+                parts.as_path().as_os_str().is_empty() && (committed.is_some() || lookup.leaf_link);
+            let Some((dest, _)) = result else {
                 return Ok(None);
             };
             resolved = dest;
@@ -673,7 +717,9 @@ impl Revision {
         let mut roots = Vec::new();
         for entry in entries {
             let path = project.join(entry);
-            let Some((resolved, spelling)) = self.resolve_reference(root, &path, &mut 40)? else {
+            let Some((resolved, spelling)) =
+                self.resolve_reference(root, &path, &mut LinkLookup::default())?
+            else {
                 continue;
             };
             // Only walk configured paths that still reach the same place.
