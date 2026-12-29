@@ -15,6 +15,7 @@ use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use serde::de::{self, MapAccess, Visitor, value::MapAccessDeserializer};
 
+use crate::architecture::Architecture;
 use crate::diagnostic::OutputFormat;
 use crate::policy::{Policies, RawPolicy};
 pub use crate::references::CollectedReferences;
@@ -303,6 +304,8 @@ impl Workflow {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 struct RawConfig {
     policy: Vec<RawPolicy>,
+    #[serde(deserialize_with = "deserialize_opt_table_only")]
+    architecture: Option<Architecture>,
     #[serde(deserialize_with = "deserialize_table_only")]
     canonical_apis: BTreeMap<String, toml::Value>,
     #[serde(deserialize_with = "deserialize_opt_table_only")]
@@ -891,7 +894,7 @@ impl Config {
             config = config.with_manifest(search)?;
         }
         // Intern policy metadata only after every fallible config check has passed.
-        config.policies = Policies::compile(raw.policy, raw.canonical_apis)
+        config.policies = Policies::compile(raw.policy, raw.canonical_apis, raw.architecture)
             .with_context(|| format!("invalid {label}"))?;
         Ok(config)
     }
@@ -901,6 +904,24 @@ impl Config {
         self.policies.as_ref()?.rules().find(|r| r.id == id)
     }
 
+    pub fn architecture_warning(
+        &self,
+        rules: &RuleSet,
+        mode: TypeCheckMode,
+    ) -> Option<&'static str> {
+        let architecture = self.policies.as_ref()?.architecture.as_ref()?;
+        if !architecture.rules().any(|rule| rules.is_enabled(rule)) {
+            return None;
+        }
+        if !cfg!(feature = "typed") {
+            Some("Skipping [architecture]: import contracts require xpx-typed.")
+        } else if mode == TypeCheckMode::Off {
+            Some("Skipping [architecture]: --type-check off disables import contracts.")
+        } else {
+            None
+        }
+    }
+
     pub fn rule_set(
         &self,
         select: Option<&[String]>,
@@ -908,7 +929,11 @@ impl Config {
         mode: TypeCheckMode,
     ) -> Result<RuleSet> {
         match &self.policies {
-            Some(policies) => RuleSet::with_policies(select, ignore, mode, policies.rules()),
+            Some(policies) => {
+                let mut rules = RuleSet::with_policies(select, ignore, mode, policies.rules())?;
+                policies.enable_architecture(&mut rules);
+                Ok(rules)
+            }
             None => RuleSet::from_optional_selectors_with_mode(select, ignore, mode),
         }
     }
@@ -1470,8 +1495,27 @@ fn format_parse_error(source_file: Option<&Path>, err: &toml::de::Error) -> anyh
 }
 
 fn validate_raw_config(raw: &RawConfig, label: &str) -> Result<()> {
+    if let Some(architecture) = &raw.architecture {
+        architecture
+            .validate()
+            .with_context(|| format!("invalid {label}"))?;
+        for rule in architecture.rules() {
+            if raw
+                .policy
+                .iter()
+                .any(|p| Some(p.id.as_str()) == rule.id.strip_prefix("policy/"))
+            {
+                bail!("invalid {label}: duplicate policy `{}`", rule.id);
+            }
+        }
+    }
     let validate = |selector: &str, field: &str| -> Result<()> {
         if !is_known_selector(selector)
+            && !raw
+                .architecture
+                .iter()
+                .flat_map(Architecture::rules)
+                .any(|rule| rule.id == selector)
             && !selector
                 .strip_prefix("policy/")
                 .is_some_and(|id| raw.policy.iter().any(|p| p.id == id))

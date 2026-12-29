@@ -182,8 +182,15 @@ impl<'a> Engine<'a> {
         Ok(root)
     }
 
-    pub fn active(&self, source: &str, notebook: Option<&Notebook>, rules: &RuleSet) -> bool {
-        let packs = rules.type_packs();
+    pub fn active(
+        &self,
+        source: &str,
+        notebook: Option<&Notebook>,
+        rules: &RuleSet,
+        path: &Path,
+        config: &Config,
+    ) -> bool {
+        let mut packs = rules.type_packs();
         if packs.is_empty()
             || self
                 .options
@@ -191,9 +198,23 @@ impl<'a> Engine<'a> {
         {
             return false;
         }
+        if notebook.is_some() {
+            packs.remove(Pack::Policy);
+            packs.remove(Pack::Untangle);
+        } else if packs.contains(Pack::Untangle)
+            && !crate::rules::untangle::dotted_symbol_alias::production_module(config, path)
+        {
+            packs.remove(Pack::Untangle);
+        }
+        if packs.is_empty() {
+            return false;
+        }
+        if self.buffered && packs.contains(Pack::Policy) {
+            return true;
+        }
         if Pack::ALL
             .iter()
-            .any(|&p| packs.contains(p) && p.meta().every_file)
+            .any(|&p| packs.contains(p) && p.meta().every_file && p != Pack::Untangle)
         {
             return true;
         }
@@ -303,12 +324,44 @@ impl<'a> Engine<'a> {
             ..TyConfig::default()
         };
         let db = XpxDb::with_system(&settings, system)?;
+        if self.buffered
+            && !crate::notebook::has_notebook_extension(&target[0])
+            && self.history.is_none()
+            && let Some(options) = self
+                .options
+                .filter(|o| o.rule_set.type_packs().contains(Pack::Policy))
+        {
+            super::architecture::validate_modules(&db, options)?;
+        }
         if !self.buffered && shared {
             db.register_explicit_targets(self.files);
         } else {
             db.register_explicit_targets(&target);
         }
         Ok(db)
+    }
+
+    /// Resolve contracts before workers start, even when no file contains an import.
+    pub fn validate_architecture(&self) -> Result<()> {
+        let Some(options) = self.options.filter(|o| {
+            o.type_check != TypeCheckMode::Off && o.rule_set.type_packs().contains(Pack::Policy)
+        }) else {
+            return Ok(());
+        };
+        let config = &options.config;
+        if !self.files.is_empty()
+            && self
+                .files
+                .iter()
+                .all(|path| crate::notebook::has_notebook_extension(path))
+        {
+            return Ok(());
+        }
+        let target = self.target(config.project_root(), config, None)?;
+        let db = self.database(target, config)?;
+        super::architecture::validate_modules(&db, options)?;
+        self.shared.get_or_init(|| Ok(Mutex::new(db)));
+        Ok(())
     }
 
     pub fn check(
@@ -429,10 +482,33 @@ fn imports(source: &str, mode: Mode, packs: PackSet) -> bool {
     };
     let mut lexer = lex(source, mode);
     let mut position = Position::Other;
+    let mut imported = false;
+    let mut after_equal = false;
+    let mut indent = 0u32;
+    let mut nesting = 0u32;
     loop {
         let kind = lexer.next_token();
         if kind.is_trivia() {
             continue;
+        }
+        // Project imports have no fixed library root. Relative imports count too.
+        if kind == TokenKind::Import && packs.contains(Pack::Policy) {
+            return true;
+        }
+        if packs.contains(Pack::Untangle) {
+            match kind {
+                TokenKind::Import => imported = true,
+                TokenKind::Indent => indent += 1,
+                TokenKind::Dedent => indent = indent.saturating_sub(1),
+                TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => nesting += 1,
+                TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace => {
+                    nesting = nesting.saturating_sub(1);
+                }
+                TokenKind::Equal => after_equal = imported && indent == 0 && nesting == 0,
+                TokenKind::Newline | TokenKind::Semi => after_equal = false,
+                TokenKind::Dot if after_equal => return true,
+                _ => {}
+            }
         }
         position = match (kind, position) {
             (TokenKind::EndOfFile, _) => return false,
@@ -620,6 +696,22 @@ fn editor_resolves_symlinked_modules_and_new_files_in_linked_packages() {
         real.join("new.py")
     );
     assert!(system.is_same_file(&linked, &real).expect("same package"));
+}
+
+#[test]
+fn untangle_skips_non_production_files_and_nested_assignments() {
+    let config = Config::default();
+    let engine = Engine::new(None, &[]);
+    let rules = RuleSet::from_selectors(&["untangle".to_string()], &[]).expect("typed alias rule");
+    let active =
+        |path: &str, source: &str| engine.active(source, None, &rules, Path::new(path), &config);
+    let alias = "import lib\nx = lib.x\n";
+    assert!(active("app.py", alias));
+    for path in ["__init__.py", "app.pyi", "tests/main.py", "test_api.py"] {
+        assert!(!active(path, alias), "{path}");
+    }
+    assert!(!active("app.py", "import lib\ndef f():\n    x = lib.x\n"));
+    assert!(!active("app.py", "import lib\nf(x=lib.x)\n"));
 }
 
 #[test]

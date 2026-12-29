@@ -263,7 +263,7 @@ impl<'db> ImportReplay<'db> {
     }
 }
 
-fn first_party_runtime_file(db: &dyn SemanticDb, module: Module<'_>) -> Option<File> {
+pub(crate) fn first_party_runtime_file(db: &dyn SemanticDb, module: Module<'_>) -> Option<File> {
     let file = module.file(db)?;
     let is_runtime = !file.is_stub(db) && !file.path(db).is_vendored_path();
     let is_first_party = module

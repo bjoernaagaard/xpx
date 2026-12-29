@@ -286,7 +286,10 @@ fn check_cells(
         result
     };
     #[cfg(feature = "typed")]
-    if session.engine.active(code, Some(notebook), rules) {
+    if session
+        .engine
+        .active(code, Some(notebook), rules, path, session.config)
+    {
         let mut result = session
             .engine
             .check(code, Some(notebook), path, session.config, check);

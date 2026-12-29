@@ -12,7 +12,49 @@ use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_semantic::types::{ProgramEnvironment, Type, TypeDefinition, TypeDetail};
 use ty_python_semantic::{Db as SemanticDb, HasType, SemanticModel};
 
+use crate::diagnostic::{Evidence, EvidenceOrigin, Fact};
 use crate::types::db::XpxDb;
+
+/// Preserve unbound paths but not constraints on whether the module itself
+/// finishes importing (e.g. a call can raise before reaching the end).
+pub(crate) fn runtime_bindings<'db>(
+    db: &'db dyn SemanticDb,
+    file: File,
+    name: &str,
+    parsed: &ParsedModuleRef,
+) -> impl Iterator<Item = Option<Definition<'db>>> {
+    let source = db.program_file(file);
+    let scope = ty_python_core::global_scope(db, source);
+    let symbol = ty_python_core::place_table(db, scope).symbol_id(name);
+    let index = ty_python_core::semantic_index(db, source);
+    symbol
+        .into_iter()
+        .flat_map(move |symbol| {
+            ty_python_core::use_def_map(db, scope).end_of_scope_symbol_bindings(symbol)
+        })
+        .map(|row| row.binding.definition())
+        .filter(move |binding| {
+            binding.is_none_or(|def| {
+                let kind = def.kind(db);
+                kind.is_user_visible()
+                    && !index
+                        .is_in_type_checking_block(def.file_scope(db), kind.target_range(parsed))
+            })
+        })
+}
+
+/// Capture coordinates before the database snapshot or source changes.
+pub(crate) fn evidence_origin(db: &XpxDb, file: File, range: TextRange) -> Option<EvidenceOrigin> {
+    let source = ruff_db::source::source_text(db, file);
+    let index = ruff_db::source::line_index(db, file);
+    Some(EvidenceOrigin {
+        path: file.path(db).as_system_path()?.as_std_path().to_path_buf(),
+        location: Some(index.line_column(range.start(), source.as_str())),
+        end_location: Some(index.line_column(range.end(), source.as_str())),
+        cell: None,
+        cell_id: None,
+    })
+}
 
 const MAX_TYPE_UNWRAP_DEPTH: usize = 8;
 const MAX_PROBE_TYPE_VISITS: usize = 128;
@@ -421,6 +463,40 @@ impl<'db> TyTypeProvider<'db> {
     /// Infers the raw `ty` [`Type`] for `expr`.
     pub fn inferred_type(&self, expr: &ast::Expr) -> Option<Type<'db>> {
         expr.inferred_type(self.model())
+    }
+
+    /// Require one concrete binding in the imported first-party module itself.
+    pub(crate) fn workspace_symbol(&self, attr: &ast::ExprAttribute) -> Option<Evidence> {
+        let db = self.db;
+        let Type::ModuleLiteral(literal) = self.inferred_type(&attr.value)? else {
+            return None;
+        };
+        let mut module = literal.module(db);
+        let file = module.file(db)?;
+        if file.is_stub(db) {
+            module = ty_module_resolver::stub_file_to_real_module(
+                db,
+                db.program_file(file).resolver_file(db),
+            )?;
+        }
+        let file = super::module_effects::first_party_runtime_file(db, module)?;
+        if file == self.program_file.file(db) {
+            return None;
+        }
+        let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+        if !parsed.errors().is_empty() {
+            return None;
+        }
+        let mut bindings = runtime_bindings(db, file, &attr.attr, &parsed);
+        let definition = bindings.next()??;
+        if bindings.next().is_some() {
+            return None;
+        }
+        let range = definition.focus_range(db, &parsed).range();
+        let symbol = format!("{}.{} is bound here", module.name(db), attr.attr);
+        Some(
+            Evidence::new(range, Fact::Note(symbol)).with_origin(evidence_origin(db, file, range)?),
+        )
     }
 
     /// Returns raw reaching `Definition` handles for same-file AST inspection.

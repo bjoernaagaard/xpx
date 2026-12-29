@@ -464,7 +464,7 @@ fn is_rule_active_for_config(rule: &RuleMeta, ctx: &MetaEmitContext<'_>) -> bool
             .config
             .policies
             .as_ref()
-            .is_some_and(|p| p.active_for_path(ctx.config, ctx.path, rule));
+            .is_some_and(|p| p.active_for_path(ctx.config, ctx.path, rule, ctx.rule_set));
     }
     match rule.id {
         "python/citation-outside-references" => ctx.config.matches_citation_path(ctx.path),

@@ -267,6 +267,31 @@ surname-directory = "papers"
 allowed-names = ["distortion"]
 ```
 
+### Import contracts
+
+Use `xpx-typed check` to enforce package boundaries. In `pyproject.toml`:
+
+```toml
+[tool.xpx.architecture]
+layers = ["shop.web", "shop.services", "shop.domain"]
+
+[[tool.xpx.architecture.forbidden]]
+from = ["shop.domain", "shop.services"]
+to = ["shop.database"]
+```
+
+In `xpx.toml`, omit `tool.xpx.` from both headings. You can use either contract alone.
+
+- **`policy/layers`** lists layers from highest to lowest. A layer may import its own modules or lower layers. For example, `shop.web` may import `shop.domain`, but `shop.domain` cannot reach `shop.web` even through an unlisted module.
+- **`policy/forbidden`** bans every direct or indirect import from a module in `from` to one in `to`. Repeat the table for another ban.
+- Each dotted name covers the module and its submodules. Use at least two layers and nonempty lists. Names in a list cannot overlap.
+
+Both contracts follow explicit workspace imports, including relative imports, imports inside functions and imports guarded by `if TYPE_CHECKING:`. The typed build checks configured module names against the project root and its `src/` directory before scanning. They skip dynamic imports and external libraries. For each forbidden destination, the warning points to the first import and shows one shortest chain, e.g. `shop.domain -> shop.helpers -> shop.database`. Source order breaks ties. Use `--fail-on policy/layers` to gate only layer violations or `# xpx: ignore[policy/forbidden]` on the reported import to suppress a ban.
+
+Pure `xpx` and `--type-check off` warn and skip import contracts. Other checks still run, so editors and pre-commit can share the CI configuration.
+
+The typed rule `untangle/dotted-symbol-alias` also uses workspace resolution. It flags public aliases such as `parse = parser.parse` and points to the binding in `parser`. It needs no architecture configuration.
+
 ### Minimum library versions
 
 Some autofixes adopt APIs missing from older library releases, such as replacing `np.trapz` with `np.trapezoid` (NumPy 2.0). A version-gated fix stays `unsafe` unless the declared minimum supports the replacement and all other safety checks pass.

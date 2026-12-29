@@ -6,7 +6,7 @@ mod document;
 #[cfg(feature = "typed")]
 mod typed;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -152,6 +152,7 @@ struct Session {
     jobs: VecDeque<Job>,
     queue: ReqQueue<(), ()>,
     versioned: bool,
+    architecture_warned: BTreeSet<PathBuf>,
     initial_unsafe_fixes: bool,
     unsafe_fixes: bool,
 }
@@ -299,6 +300,21 @@ impl Session {
                 let Some(options) = options else {
                     return Ok(Vec::new());
                 };
+                if let Some(message) = options
+                    .config
+                    .architecture_warning(&options.rule_set, options.type_check)
+                    && self
+                        .architecture_warned
+                        .insert(options.config.project_root().to_path_buf())
+                {
+                    let params = LogMessageParams {
+                        typ: MessageType::WARNING,
+                        message: message.into(),
+                    };
+                    connection.sender.send(
+                        Notification::new(notification::LogMessage::METHOD.into(), params).into(),
+                    )?;
+                }
                 let result = self.docs[&job.uri].check(
                     &options,
                     #[cfg(feature = "typed")]
@@ -325,6 +341,7 @@ impl Session {
 
     fn invalidate(&mut self, connection: &Connection, uri: Option<&Url>) -> Result<()> {
         if uri.is_none() {
+            self.architecture_warned.clear();
             for doc in self.docs.values_mut() {
                 doc.options = None;
             }

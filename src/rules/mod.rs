@@ -39,6 +39,7 @@ pub mod statsforecast;
 pub mod statsmodels;
 pub mod time_series;
 pub mod tslearn;
+pub mod untangle;
 pub mod utilsforecast;
 pub mod venn_abers;
 pub mod xgboost;
@@ -82,6 +83,12 @@ fn check_typed_attribute(checker: &mut Checker<'_>, attr: &ExprAttribute) {
 fn check_typed_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     if checker.is_typed_pack_active(Pack::Plotly) && checker.facts().is_some() {
         plotly::check_typed_stmt(checker, stmt);
+    }
+    if let Stmt::Assign(assign) = stmt
+        && checker.is_typed_pack_active(Pack::Untangle)
+        && checker.is_rule_enabled(&untangle::dotted_symbol_alias::RULE)
+    {
+        untangle::dotted_symbol_alias::check(checker, assign);
     }
 }
 

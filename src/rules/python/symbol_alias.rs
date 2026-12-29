@@ -189,7 +189,7 @@ fn is_discard_or_dunder(name: &str) -> bool {
     name == "_" || (name.len() >= 4 && name.starts_with("__") && name.ends_with("__"))
 }
 
-fn is_upper_constant(name: &str) -> bool {
+pub(crate) fn is_upper_constant(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;
