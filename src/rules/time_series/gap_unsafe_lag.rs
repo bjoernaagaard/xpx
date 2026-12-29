@@ -49,7 +49,11 @@ fn gaps(frame: &Frame<'_>) -> Option<bool> {
     }
     let mut previous = rustc_hash::FxHashMap::default();
     let mut gap = false;
-    for (index, time) in frame.times.iter().enumerate() {
+    let mut rows: Vec<_> = frame.times.iter().enumerate().collect();
+    if frame.sorted.is_some() {
+        rows.sort_unstable_by_key(|(_, time)| int_value(time));
+    }
+    for (index, time) in rows {
         let id = match frame.ids {
             Some(ids) => match ids.get(index)? {
                 ruff_python_ast::Expr::StringLiteral(s) => Series::Name(s.value.to_str()),

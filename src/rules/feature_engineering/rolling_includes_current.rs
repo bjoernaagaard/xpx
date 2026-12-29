@@ -16,7 +16,7 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Shift the declared prior-only input before a trailing rolling reduction.",
 };
 
-pub fn check(checker: &mut Checker<'_>, call: &ExprCall, receiver: &Expr) {
+pub fn check(checker: &mut Checker<'_>, call: &ExprCall, receiver: &Expr, grouped: bool) {
     let sem = checker.semantic();
     let Some((method, _)) = sem.current_expression_grandparent().and_then(method_call) else {
         return;
@@ -47,10 +47,8 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, receiver: &Expr) {
         }
         return;
     }
-    checker.report_with_fix(
-        &RULE,
-        call.range(),
-        RULE.summary,
-        Fix::unsafe_edit(Edit::insertion(".shift(1)".to_owned(), receiver.end())),
-    );
+    // Shifting a GroupBy returns an ungrouped series.
+    let fix = (!grouped)
+        .then(|| Fix::unsafe_edit(Edit::insertion(".shift(1)".to_owned(), receiver.end())));
+    checker.report_full(&RULE, RULE.severity, call.range(), RULE.summary, fix);
 }

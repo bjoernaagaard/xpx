@@ -44,7 +44,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     };
     match method.attr.as_str() {
         "sample"
-            if frame(checker, &method.value).is_some()
+            if !crate::rules::pandas::has_column_axis(&call.arguments)
+                && frame(checker, &method.value).is_some()
                 && (keyword_value(call, "frac").is_some_and(Expr::is_number_literal_expr)
                     || call
                         .arguments
@@ -54,13 +55,14 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         {
             checker.report(&RULE, call.range(), RULE.summary);
         }
-        "split"
-            if call
+        "split" => {
+            let Some(data) = call
                 .arguments
                 .find_argument_value("X", 0)
                 .and_then(|x| frame(checker, x))
-                .is_some() =>
-        {
+            else {
+                return;
+            };
             if let Some(ctor) = fresh_value(checker, &method.value).and_then(Expr::as_call_expr)
                 && lists_every_argument(&ctor.arguments)
                 && ["KFold", "ShuffleSplit"].iter().any(|name| {
@@ -68,7 +70,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 })
             {
                 let fix = if method.value.is_call_expr() {
-                    forward_split(checker, ctor)
+                    forward_split(checker, ctor, data.times.len())
                 } else {
                     None
                 };
@@ -79,7 +81,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
 }
 
-fn forward_split(checker: &Checker<'_>, ctor: &ExprCall) -> Option<Fix> {
+fn forward_split(checker: &Checker<'_>, ctor: &ExprCall, rows: usize) -> Option<Fix> {
     if checker.indexer().comment_ranges().intersects(ctor.range())
         || ctor.arguments.args.len() > 1
         || !crate::rules::pandas::has_only_literals(&ctor.arguments)
@@ -90,6 +92,9 @@ fn forward_split(checker: &Checker<'_>, ctor: &ExprCall) -> Option<Fix> {
         Some(value) => super::int_value(value).filter(|n| *n > 1)?,
         None => 5,
     };
+    if rows <= usize::try_from(folds).ok()? {
+        return None;
+    }
     let (name, import) = resolve_or_import(
         checker,
         ImportTarget::Member {

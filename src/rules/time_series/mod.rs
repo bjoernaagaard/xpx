@@ -112,7 +112,7 @@ struct Frame<'a> {
     ids: Option<&'a [Expr]>,
     actuals: Option<&'a [Expr]>,
     extra: bool,
-    sorted: bool,
+    sorted: Option<Order>,
     time_column: &'a str,
 }
 
@@ -169,7 +169,8 @@ fn lag_frame<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<(Frame<'a>, bo
         (source, false)
     };
     let frame = frame(checker, source)?;
-    if (polars_expr && !frame.polars)
+    if column == Some("unique_id")
+        || (polars_expr && !frame.polars)
         || (grouped && (frame.polars || frame.ids.is_none()))
         || column.is_some_and(|col| {
             !frame
@@ -184,7 +185,7 @@ fn lag_frame<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<(Frame<'a>, bo
     Some((frame, grouped))
 }
 
-fn split_input<'a>(checker: &Checker<'a>, expr: &'a Expr, index: usize) -> Option<&'a Expr> {
+fn split_input<'a>(checker: &Checker<'a>, expr: &'a Expr, index: usize) -> Option<&'a ExprCall> {
     let sem = checker.semantic();
     let binding = local_binding(checker, expr)?;
     if binding
@@ -209,11 +210,16 @@ fn split_input<'a>(checker: &Checker<'a>, expr: &'a Expr, index: usize) -> Optio
     {
         return None;
     }
-    call.arguments.args.first()
+    Some(call)
 }
 
 fn training_frame<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<Frame<'a>> {
-    frame(checker, split_input(checker, expr, 0).unwrap_or(expr))
+    frame(
+        checker,
+        split_input(checker, expr, 0)
+            .and_then(|c| c.arguments.args.first())
+            .unwrap_or(expr),
+    )
 }
 
 fn frame<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<Frame<'a>> {
@@ -299,11 +305,17 @@ fn frame<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<Frame<'a>> {
         ids,
         actuals,
         extra,
-        sorted: sorted || pre_sorted,
+        sorted: sorted.or(pre_sorted),
     })
 }
 
-fn unsort(expr: &Expr) -> Option<(&Expr, bool)> {
+#[derive(PartialEq, Eq)]
+enum Order {
+    Time,
+    Panel,
+}
+
+fn unsort(expr: &Expr) -> Option<(&Expr, Option<Order>)> {
     if let Some((method, args)) = method_call(expr)
         && matches!(method.attr.as_str(), "sort_values" | "sort")
     {
@@ -312,15 +324,15 @@ fn unsort(expr: &Expr) -> Option<(&Expr, bool)> {
         }
         let by = args.find_argument_value("by", 0)?;
         if string(by) == Some("ds") {
-            return Some((&method.value, false));
+            return Some((&method.value, Some(Order::Time)));
         }
         let [key, time] = by.as_list_expr()?.elts.as_slice() else {
             return None;
         };
         return (string(key) == Some("unique_id") && string(time) == Some("ds"))
-            .then_some((&method.value, true));
+            .then_some((&method.value, Some(Order::Panel)));
     }
-    Some((expr, false))
+    Some((expr, None))
 }
 
 fn default_columns(args: &ruff_python_ast::Arguments) -> bool {

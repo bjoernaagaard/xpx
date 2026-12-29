@@ -41,7 +41,9 @@ pub fn forecast<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, model: &'a Ex
         && let Some(frame) = training_frame(checker, input)
         && frame.time_column == "ds"
         && frame.panel()
-        && !frame.sorted
+        && frame.sorted != Some(super::Order::Panel)
+        && keyword_value(call, "sort_df")
+            .is_none_or(|v| matches!(v,Expr::BooleanLiteral(b) if !b.value))
         && frame.actuals.is_some()
     {
         checker.report(&RULE, ctor.range(), RULE.summary);

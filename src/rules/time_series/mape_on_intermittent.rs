@@ -26,14 +26,23 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             .find_argument_value("metrics", 1)
             .and_then(Expr::as_list_expr)
             .is_some_and(|l| l.elts.iter().any(mape)))
-        || keyword_value(call, "target_col").is_some()
+        || call
+            .arguments
+            .find_argument_value("target_col", 2)
+            .is_some()
     {
         return;
     }
     let Some(input) = call.arguments.find_argument_value("df", 0) else {
         return;
     };
-    let Some(data) = frame(checker, split_input(checker, input, 1).unwrap_or(input)) else {
+    let split = split_input(checker, input, 1);
+    let Some(data) = frame(
+        checker,
+        split
+            .and_then(|s| s.arguments.args.first())
+            .unwrap_or(input),
+    ) else {
         return;
     };
     let zero = |value: &Expr| {
@@ -41,14 +50,36 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             || matches!(value, Expr::NumberLiteral(n)
             if matches!(n.value, ruff_python_ast::Number::Float(0.0)))
     };
-    if let Some(actuals) = data.actuals
-        && (actuals.iter().any(zero)
-            || checker
-                .config()
-                .workflow
-                .as_ref()
-                .is_some_and(|w| w.intermittent))
+    let Some(values) = data.actuals else {
+        return;
+    };
+    let actuals = match split {
+        None => values,
+        Some(call) if data.sorted.is_none() => holdout(call, values).unwrap_or_default(),
+        _ => &[],
+    };
+    if actuals.iter().any(zero)
+        || checker
+            .config()
+            .workflow
+            .as_ref()
+            .is_some_and(|w| w.intermittent)
     {
         checker.report(&RULE, call.range(), RULE.summary);
     }
+}
+
+// Only a known chronological suffix provides evidence about the test rows.
+fn holdout<'a>(call: &ExprCall, values: &'a [Expr]) -> Option<&'a [Expr]> {
+    if !matches!(keyword_value(call, "shuffle")?, Expr::BooleanLiteral(b) if !b.value)
+        || keyword_value(call, "train_size").is_some()
+        || keyword_value(call, "stratify").is_some()
+    {
+        return None;
+    }
+    let n = match keyword_value(call, "test_size") {
+        None => values.len().div_ceil(4),
+        Some(size) => usize::try_from(int_value(size)?).ok()?,
+    };
+    (n < values.len()).then(|| &values[values.len() - n..])
 }

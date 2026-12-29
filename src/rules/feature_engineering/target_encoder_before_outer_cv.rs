@@ -173,7 +173,14 @@ fn pipeline(
     x: &str,
 ) -> Option<Fix> {
     let model = cv.arguments.find_argument_value("estimator", 0)?;
-    if !matches!(model, Expr::Name(_) | Expr::Call(_) | Expr::Attribute(_))
+    if checker.semantic().matches_qualified_name(
+        &cv.func,
+        &["sklearn", "model_selection", "validation_curve"],
+    ) || ["params", "fit_params"]
+        .iter()
+        .any(|key| cv.arguments.find_keyword(key).is_some())
+        || (encoder.is_name_expr() && local_binding(checker, encoder)?.references().count() != 1)
+        || !matches!(model, Expr::Name(_) | Expr::Call(_) | Expr::Attribute(_))
         || checker
             .indexer()
             .comment_ranges()

@@ -82,9 +82,12 @@ pub(super) fn resolved(checker: &Checker<'_>, func: &Expr, path: &[&str]) -> boo
         return false;
     };
     // Imports can be patched without rebinding the imported name.
-    !sem.binding(id).references().any(|id| {
-        let reference = sem.reference(id);
-        if reference.start() >= func.start() {
+    !sem.binding(id).references().any(|reference_id| {
+        let reference = sem.reference(reference_id);
+        // A module-level patch after a function definition may run before its body.
+        if reference.start() == func.start()
+            || (reference.start() > func.start() && sem.binding(id).scope == sem.scope_id)
+        {
             return false;
         }
         let Some(node) = reference.expression_id() else {
@@ -120,18 +123,24 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     {
         return;
     }
-    let Some((panel, prior)) = declaration(checker, &method.value) else {
+    let Some(window) = declaration(checker, &method.value) else {
         return;
     };
-    if panel && checker.is_rule_enabled(&rolling_crosses_groups::RULE) {
+    if window.crosses_groups && checker.is_rule_enabled(&rolling_crosses_groups::RULE) {
         rolling_crosses_groups::check(checker, call);
     }
-    if prior && checker.is_rule_enabled(&rolling_includes_current::RULE) {
-        rolling_includes_current::check(checker, call, &method.value);
+    if window.prior && checker.is_rule_enabled(&rolling_includes_current::RULE) {
+        rolling_includes_current::check(checker, call, &method.value, window.direct_groupby);
     }
 }
 
-fn declaration(checker: &Checker<'_>, receiver: &Expr) -> Option<(bool, bool)> {
+struct Window {
+    crosses_groups: bool,
+    prior: bool,
+    direct_groupby: bool,
+}
+
+fn declaration(checker: &Checker<'_>, receiver: &Expr) -> Option<Window> {
     let workflow = checker.config().workflow.as_ref()?;
     let sem = checker.semantic();
     let source = if let Some((method, args)) = method_call(receiver) {
@@ -142,46 +151,66 @@ fn declaration(checker: &Checker<'_>, receiver: &Expr) -> Option<(bool, bool)> {
     } else {
         receiver
     };
-    if let ScopeKind::Lambda(lambda) = sem.current_scope().kind {
-        let mut parents = sem
-            .current_expressions()
-            .skip_while(|e| e.range() != lambda.range());
-        let (outer, args) = method_call(parents.nth(1)?)?;
-        let ScopeKind::Function(function) = sem.current_scopes().nth(1)?.kind else {
-            return None;
-        };
-        let sub = outer.value.as_subscript_expr()?;
-        let (group, keys) = method_call(&sub.value)?;
-        let frame = sem.binding(sem.only_binding(group.value.as_name_expr()?)?);
-        if !matches!(outer.attr.as_str(), "transform" | "apply")
-            || args.len() != 1
-            || group.attr.as_str() != "groupby"
-            || !lists_every_argument(keys)
-            || !matches!(frame.kind, BindingKind::Argument)
-            || frame.references().count() != 1
-            || !crate::rules::pandas::is_name(
-                source,
-                crate::rules::pandas::single_parameter(lambda)?,
-            )
-        {
-            return None;
+    let (function, input, lambda) = match sem.current_scope().kind {
+        ScopeKind::Function(function) => (function, source, false),
+        ScopeKind::Lambda(lambda) => {
+            let outer = sem
+                .current_expressions()
+                .skip_while(|e| e.range() != lambda.range())
+                .nth(1)?;
+            let (method, args) = method_call(outer)?;
+            let ScopeKind::Function(function) = sem.current_scopes().nth(1)?.kind else {
+                return None;
+            };
+            if !matches!(method.attr.as_str(), "transform" | "apply")
+                || args.len() != 1
+                || !crate::rules::pandas::is_name(
+                    source,
+                    crate::rules::pandas::single_parameter(lambda)?,
+                )
+            {
+                return None;
+            }
+            (function, &*method.value, true)
         }
-        let column = sub.slice.as_string_literal_expr()?.value.to_str();
-        let (_, prior) = workflow.rolling(checker.path(), &function.name, column)?;
-        return Some((false, prior));
-    }
-    let ScopeKind::Function(function) = sem.current_scope().kind else {
-        return None;
+        _ => return None,
     };
-    let (frame, column) = if let Expr::Subscript(sub) = source {
-        (
+    let (base, column) = match input {
+        Expr::Subscript(sub) => (
             &*sub.value,
             sub.slice.as_string_literal_expr()?.value.to_str(),
-        )
-    } else {
-        (source, source.as_name_expr()?.id.as_str())
+        ),
+        Expr::Name(name) => (input, name.id.as_str()),
+        _ => return None,
     };
-    let binding = local_binding(checker, frame)?;
+    let (required, prior) = workflow.rolling(checker.path(), &function.name, column)?;
+    let (frame, missing, grouped) = if let Some((method, args)) = method_call(base) {
+        if method.attr.as_str() != "groupby" || !lists_every_argument(args) {
+            return None;
+        }
+        let by = args.find_argument_value("by", 0)?;
+        let keys = by
+            .as_list_expr()
+            .map_or_else(|| std::slice::from_ref(by), |l| l.elts.as_slice());
+        if !keys.iter().all(Expr::is_string_literal_expr) {
+            return None;
+        }
+        let missing = required.iter().any(|k| {
+            !keys
+                .iter()
+                .any(|key| crate::rules::feature_engine::is_string_literal(key, k))
+        });
+        (&*method.value, missing, true)
+    } else if lambda {
+        return None;
+    } else {
+        (base, !required.is_empty(), false)
+    };
+    let binding = if lambda {
+        sem.binding(sem.only_binding(frame.as_name_expr()?)?)
+    } else {
+        local_binding(checker, frame)?
+    };
     if !matches!(binding.kind, BindingKind::Argument)
         || binding
             .references()
@@ -189,5 +218,9 @@ fn declaration(checker: &Checker<'_>, receiver: &Expr) -> Option<(bool, bool)> {
     {
         return None;
     }
-    workflow.rolling(checker.path(), &function.name, column)
+    Some(Window {
+        crosses_groups: missing,
+        prior,
+        direct_groupby: grouped && !lambda,
+    })
 }

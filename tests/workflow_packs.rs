@@ -75,7 +75,6 @@ fn workflow_packs_are_dormant_by_default() {
     assert_eq!(
         check(FAULTS, "time-series", ""),
         [
-            "mape-on-intermittent",
             "missing-future-exog",
             "random-time-split",
             "ungrouped-lag",
@@ -302,6 +301,15 @@ fn unsafe_edits_rewrite_only_the_affected_expressions() {
     }
 }
 
+fn project(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("xpx-workflow-{label}-{}", std::process::id()));
+    if dir.exists() {
+        fs::remove_dir_all(&dir).expect("pre-clean");
+    }
+    fs::create_dir(&dir).expect("project");
+    dir
+}
+
 fn cli(dir: &Path, args: &[&str]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_xpx"))
         .current_dir(dir)
@@ -314,6 +322,68 @@ fn cli(dir: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout).expect("UTF-8")
+}
+
+#[test]
+fn policy_and_workflow_selectors_share_one_configuration() {
+    let dir = project("policy");
+    let config = r#"
+[per-file-ignores]
+"features.py" = ["rolling-crosses-groups"]
+[canonical-apis]
+"math.erf" = {replacement = "billing.distributions.erf", files = ["features.py"]}
+[[policy]]
+id = "internal"
+kind = "ban-imports"
+imports = ["billing.private"]
+message = "Use public entry points."
+"#;
+    let manifest = dir.join("feature-engineering.json");
+    fs::write(&manifest, MANIFEST).expect("manifest");
+    fs::write(dir.join("xpx.toml"), config).expect("config");
+    fs::write(
+        dir.join("features.py"),
+        format!("import billing.private\nfrom math import erf\n{FEATURES}"),
+    )
+    .expect("source");
+    let run = |extra: &[&str]| {
+        let mut args = vec!["check", "features.py", "--exit-zero", "--format", "concise"];
+        args.extend_from_slice(extra);
+        cli(&dir, &args)
+    };
+    let all = run(&[]);
+    for id in [
+        "python/canonical-api",
+        "policy/internal",
+        "feature-engineering/rolling-includes-current",
+    ] {
+        assert!(all.contains(id), "{all}");
+    }
+    assert!(!all.contains("rolling-crosses-groups"), "{all}");
+    let selected = run(&["--select", "policy/internal,feature-engineering"]);
+    assert!(
+        selected.contains("policy/internal")
+            && selected.contains("rolling-includes-current")
+            && !selected.contains("canonical-api"),
+        "{selected}"
+    );
+    fs::write(&manifest, "{").expect("invalid manifest");
+    assert!(Config::discover(std::slice::from_ref(&dir)).is_err());
+    assert!(run(&["--select", "policy/internal"]).contains("policy/internal"));
+    cli(
+        &dir,
+        &[
+            "policy",
+            "test",
+            "--path",
+            "features.py",
+            "--snippet",
+            "import billing.private",
+            "--expect",
+            "policy/internal",
+        ],
+    );
+    fs::remove_dir_all(dir).expect("cleanup");
 }
 
 #[test]
@@ -333,7 +403,7 @@ fn rules_exposes_opt_in_in_both_formats() {
 
 #[test]
 fn config_and_manifest_discovery_respect_select_and_ignore() {
-    let dir = std::env::temp_dir().join(format!("xpx-workflows-{}", std::process::id()));
+    let dir = project("selection");
     fs::create_dir_all(dir.join("nested")).expect("project");
     for (name, src) in [
         ("features.py", FEATURES),
@@ -393,7 +463,18 @@ fn config_and_manifest_discovery_respect_select_and_ignore() {
     fs::write(&pyproject, "[tool.xpx]\nselect=[]").expect("empty select");
     assert!(!check_cli("features.py", &[]).contains("feature-engineering/"));
     fs::write(dir.join("feature-engineering.json"), "{").expect("invalid manifest");
+    assert!(Config::discover(std::slice::from_ref(&dir)).is_ok());
+    fs::write(&pyproject, "[tool.xpx]").expect("default");
     assert!(Config::discover(std::slice::from_ref(&dir)).is_err());
+    for flags in [["--select", "pandas"], ["--ignore", "feature-engineering"]] {
+        check_cli("features.py", &flags);
+        check_cli(
+            "features.py",
+            &["--config", "pyproject.toml", flags[0], flags[1]],
+        );
+    }
+    fs::write(&pyproject, "[tool.xpx]\nselect=['pandas']").expect("select pandas");
+    check_cli("features.py", &[]);
     fs::remove_dir_all(dir).expect("cleanup");
 }
 
@@ -494,7 +575,7 @@ fn forecast_requires_future_rows_only_with_proven_dynamic_columns() {
 #[test]
 fn forward_split_edit_reuses_the_existing_import() {
     let code = format!(
-        "{FRAME}from sklearn.model_selection import KFold, TimeSeriesSplit\nfolds=KFold(4,shuffle=True).split(df)"
+        "{FRAME}from sklearn.model_selection import KFold, TimeSeriesSplit\nfolds=KFold(2,shuffle=True).split(df)"
     );
     let rules = RuleSet::from_selectors(&["time-series".to_owned()], &[]).expect("known");
     let result = xpx::check_source(&code, Path::new("split.py"), &rules);
@@ -502,7 +583,7 @@ fn forward_split_edit_reuses_the_existing_import() {
     let (fixed, count) = apply_fixes(&code, &result.diagnostics, true);
     assert_eq!(count, 1);
     assert!(
-        fixed.contains("TimeSeriesSplit(n_splits=4).split(df)"),
+        fixed.contains("TimeSeriesSplit(n_splits=2).split(df)"),
         "{fixed}"
     );
     let after = xpx::check_source(&fixed, Path::new("split.py"), &rules);
@@ -518,4 +599,227 @@ fn grouping_does_not_close_calendar_gaps() {
     let changed=TRAIN.replace("return cross_val_score(model, TargetEncoder().fit_transform(X, y), y)",
         "z = TargetEncoder().fit_transform(X, y)\n    y[:] = 0\n    return cross_val_score(model, z, y)");
     assert_eq!(check(&changed, "feature-engineering", ""), [] as [&str; 0]);
+}
+
+fn diagnostic_without_fix(source: &str, rule: &str) {
+    let rules = RuleSet::from_selectors(&[rule.to_string()], &[]).expect("known");
+    let result = xpx::check_source(source, Path::new("source.py"), &rules);
+    assert!(result.syntax_error.is_none(), "{source}");
+    assert_eq!(result.diagnostics.len(), 1, "{source}");
+    assert!(result.diagnostics[0].fix.is_none(), "{source}");
+}
+
+#[test]
+fn pipeline_fix_preserves_parameter_routing_and_encoder_state() {
+    for (consumer, params, after) in [
+        (
+            "validation_curve",
+            ", param_name='depth', param_range=[2,3]",
+            "",
+        ),
+        ("cross_validate", ", params=options", ""),
+        ("cross_val_score", ", fit_params=options", ""),
+        ("cross_val_score", "", "\n    enc.transform(test)"),
+    ] {
+        let source = format!(
+            "from sklearn.preprocessing import TargetEncoder\nfrom sklearn.model_selection import {consumer} as score\ndef train(X,y,model,test):\n    enc=TargetEncoder()\n    results=score(model,enc.fit_transform(X,y),y{params}){after}"
+        );
+        diagnostic_without_fix(
+            &source,
+            "feature-engineering/target-encoder-before-outer-cv",
+        );
+    }
+}
+
+#[test]
+fn forward_split_needs_a_row_for_the_initial_training_set() {
+    for count in [3, 4] {
+        let code = format!(
+            "{FRAME}from sklearn.model_selection import KFold\nKFold(n_splits={count}).split(df)"
+        );
+        diagnostic_without_fix(&code, "time-series/random-time-split");
+    }
+}
+
+#[test]
+fn normalized_owners_and_toml_precedence() {
+    let dir = project("owners");
+    let file = dir.join("features.py");
+    fs::write(&file, FEATURES).expect("features");
+    let manifest = dir.join("feature-engineering.json");
+    let toml = dir.join("pyproject.toml");
+    let run = || {
+        cli(
+            &dir,
+            &["check", "features.py", "--exit-zero", "--format", "concise"],
+        )
+    };
+    for owner in ["./features.py", "sub/../features.py"] {
+        fs::write(&manifest, MANIFEST.replace("features.py", owner)).expect("manifest");
+        assert!(run().contains("rolling-crosses-groups"));
+        let declaration = format!(
+            "[[tool.xpx.workflow.features]]\nowner='{owner}'\nnode='historical_price'\nrolling={{source='price',prior_only=true}}"
+        );
+        fs::write(&toml, declaration).expect("owner");
+        let text = run();
+        assert!(
+            text.contains("rolling-includes-current") && !text.contains("rolling-crosses-groups"),
+            "{text}"
+        );
+        fs::remove_file(&toml).expect("clear");
+    }
+    for field in [
+        "target='other'",
+        "group_keys=['other']",
+        "prior_only=true",
+        "prior_only=false",
+        "group_keys=[]",
+    ] {
+        fs::write(&toml, format!("[tool.xpx.workflow]\n{field}")).expect("metadata");
+        assert!(!run().contains("feature-engineering/"), "{field}");
+    }
+    for text in [
+        "[workflow]\nprior_onyl=true",
+        "[[workflow.features]]\nowner='features.py'\nnode='f'\nrollling={source='price'}",
+        "[[workflow.features]]\nowner='features.py'\nnode='f'\nrolling={source='price',prior_onyl=true}",
+    ] {
+        assert!(Config::parse_xpx_toml(text, &dir, None).is_err(), "{text}");
+    }
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_workflow_paths_match_their_real_owners() {
+    use std::os::unix::fs::symlink;
+    let dir = project("links");
+    let root = dir.join("real");
+    fs::create_dir(&root).expect("real root");
+    let source = root.join("features.py");
+    fs::write(&source, FEATURES).expect("source");
+    let link = dir.join("linked");
+    symlink(&root, &link).expect("link project");
+    symlink(&source, dir.join("linked.py")).expect("link source");
+    symlink(&source, root.join("alias.py")).expect("in-project alias");
+    fs::write(root.join("feature-engineering.json"), MANIFEST).expect("manifest");
+    let check_paths = || {
+        let config = Config::discover(std::slice::from_ref(&link)).expect("linked project");
+        for path in [
+            &source,
+            &dir.join("linked.py"),
+            &link.join("features.py"),
+            &root.join("alias.py"),
+        ] {
+            let result =
+                xpx::check_source_with_config(FEATURES, path, &RuleSet::default(), &config);
+            assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.rule.name == "rolling-includes-current"),
+                "{path:?}"
+            );
+        }
+    };
+    check_paths();
+    fs::write(
+        root.join("xpx.toml"),
+        r"
+        [[workflow.features]]
+        owner='./features.py'
+        node='historical_price'
+        rolling={source='price',prior_only=true}
+    ",
+    )
+    .expect("toml");
+    check_paths();
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn declared_keys_must_be_covered_in_direct_and_lambda_rolls() {
+    let config = ROLL.replace("[\"zone\"]", "['zone','market']");
+    for (keys, expected) in [
+        ("['market','zone'] ", vec!["rolling-includes-current"]),
+        (
+            "'zone'",
+            vec!["rolling-crosses-groups", "rolling-includes-current"],
+        ),
+        (
+            "'other'",
+            vec!["rolling-crosses-groups", "rolling-includes-current"],
+        ),
+        ("keys", vec![]),
+    ] {
+        for reduction in [
+            "rolling(24).mean()",
+            "transform(lambda v: v.rolling(24).mean())",
+        ] {
+            let src =
+                format!("def f(frame):\n    return frame.groupby({keys})['price'].{reduction}");
+            assert_eq!(
+                check(&src, "feature-engineering", &config),
+                expected,
+                "{src}"
+            );
+        }
+    }
+}
+
+#[test]
+fn holdout_evidence_is_partition_specific() {
+    let source = "import pandas as pd\nfrom sklearn.model_selection import train_test_split\nfrom utilsforecast.losses import mape\ndf=pd.DataFrame({'ds':[1,2,3,4],'y':[0,2,3,4]})\ntrain,test=train_test_split(df,shuffle=False,test_size=1)\nmape(test,models=['pred'])";
+    let rule = "time-series/mape-on-intermittent";
+    assert_eq!(check(source, rule, ""), [] as [&str; 0]);
+    assert_eq!(
+        check(&source.replace("[0,2,3,4]", "[3,2,1,0]"), rule, ""),
+        ["mape-on-intermittent"]
+    );
+    assert_eq!(
+        check(&source.replace("shuffle=False", "shuffle=True"), rule, ""),
+        [] as [&str; 0]
+    );
+    assert_eq!(
+        check(
+            &format!("{FRAME}from utilsforecast.losses import mape\nmape(df,['pred'],'other')"),
+            rule,
+            ""
+        ),
+        [] as [&str; 0]
+    );
+    assert_eq!(
+        check(FAULTS, rule, "[workflow]\nintermittent=true"),
+        ["mape-on-intermittent"]
+    );
+}
+
+#[test]
+fn time_order_and_column_guards() {
+    let gap = format!("{FRAME}df.sort_values('ds')['y'].shift(1)").replace("1,3,1", "3,1,1");
+    assert_eq!(
+        check(&gap, "time-series/gap-unsafe-lag", ""),
+        ["gap-unsafe-lag"]
+    );
+    let sorted = FRAME.replace("})", "}).sort_values(['unique_id','ds'])");
+    let fit = format!(
+        "{sorted}from mlforecast import MLForecast\nm=MLForecast(models=[],freq=1,lags=[1])\nm.fit(df.sort_values('ds'))"
+    );
+    assert_eq!(
+        check(&fit, "time-series/ungrouped-lag", ""),
+        ["ungrouped-lag"]
+    );
+    for src in [
+        fit.replace("m.fit(df.sort_values('ds'))","m.fit(df.sort_values('ds'),sort_df=True)"),
+        format!("{FRAME}df['unique_id'].shift(1)"),
+        format!("{FRAME}df.sample(n=1,axis=1)"),
+        format!("{FRAME}df.sample(frac=0.5,axis='columns')"),
+        "import pandas as pd\nimport sklearn.model_selection as ms\ndef f():\n    df=pd.DataFrame({'ds':[1,2]})\n    return ms.train_test_split(df)\nms.train_test_split=custom\nf()".to_owned()
+    ]{
+        assert!(check(&src,"time-series","").is_empty(),"{src}");
+    }
+    let text = cli(Path::new("."), &["rule", "time-series/random-time-split"]);
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("opt-in:") && line.ends_with("true"))
+    );
 }
