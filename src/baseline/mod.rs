@@ -233,11 +233,10 @@ fn repository_ignores(root: &Path) -> Vec<Gitignore> {
 }
 
 struct Targets<'a> {
-    inputs: &'a [PathBuf],
     ignores: Vec<Gitignore>,
     parent_ignores: Vec<Gitignore>,
     root: PathBuf,
-    paths: Vec<PathBuf>,
+    paths: Vec<(PathBuf, &'a Path)>,
     // Portable keys are canonical. Per-file ignores use the walker's spelling.
     files: BTreeMap<String, &'a Path>,
     types: ignore::types::Types,
@@ -247,10 +246,10 @@ impl<'a> Targets<'a> {
     fn new(inputs: &'a [PathBuf], config: &Config, since: bool) -> Result<Self> {
         let paths = inputs
             .iter()
-            .map(|p| absolute(p))
+            .map(|p| absolute(p).map(|physical| (physical, p.as_path())))
             .collect::<Result<Vec<_>>>()?;
-        let mut common = paths[0].as_path();
-        while !common.is_dir() || !paths.iter().all(|p| p.starts_with(common)) {
+        let mut common = paths[0].0.as_path();
+        while !common.is_dir() || !paths.iter().all(|(p, _)| p.starts_with(common)) {
             common = common.parent().context("no common check root")?;
         }
         let root = if since {
@@ -270,7 +269,6 @@ impl<'a> Targets<'a> {
             common.to_owned()
         };
         Ok(Self {
-            inputs,
             ignores: repository_ignores(&root),
             parent_ignores: root
                 .ancestors()
@@ -290,12 +288,12 @@ impl<'a> Targets<'a> {
     // walker would have used even when the file no longer exists.
     fn historical_path(&self, full: &Path, config: &Config) -> Option<PathBuf> {
         let mut first = None;
-        for (physical, input) in self.paths.iter().zip(self.inputs) {
+        for (physical, input) in &self.paths {
             let Ok(suffix) = full.strip_prefix(physical) else {
                 continue;
             };
             let candidate = if suffix.as_os_str().is_empty() {
-                input.to_owned()
+                input.to_path_buf()
             } else {
                 let Some(candidate) = self.discoverable(physical, input, suffix, config) else {
                     continue;
@@ -317,11 +315,11 @@ impl<'a> Targets<'a> {
     // file shares its parent's filters with its predecessor, including the
     // spelling of directory links. Never retry an excluded path at repo scope.
     fn predecessor(&self, old: &Path, new: &Path, config: &Config) -> Option<PathBuf> {
-        if self.paths.iter().any(|root| old.starts_with(root)) {
+        if self.paths.iter().any(|(root, _)| old.starts_with(root)) {
             return self.historical_path(old, config);
         }
         let mut sibling = false;
-        for (physical, input) in self.paths.iter().zip(self.inputs) {
+        for (physical, input) in &self.paths {
             if physical == new
                 && let (Some(parent), Some(dir)) = (physical.parent(), input.parent())
                 && let Ok(rel) = old.strip_prefix(parent)
@@ -503,6 +501,10 @@ impl BaselineArgs {
         if let Some(rev) = &git {
             errors.retain(|e| !rev.was_deleted(&targets.root, &e.path));
         }
+        // A failed input cannot establish that its old findings were resolved.
+        targets
+            .paths
+            .retain(|(_, input)| !errors.iter().any(|e| e.path == *input));
         let mut options = crate::options_with_fresh_references(options).into_owned();
         options.capture_sources = true;
         // Save the rule variant's intrinsic severity, but show and filter by
@@ -576,12 +578,13 @@ impl BaselineArgs {
                     .with_context(|| format!("cannot write baseline {}", path.display()))?;
             }
         } else {
-            let mut counts = match (git, snapshot) {
+            let (mut counts, resolved) = match (git, snapshot) {
                 (Some(rev), _) => rev.counts(&mut targets, &options, &checked)?,
-                (_, Some(snapshot)) => targets.counts(snapshot, &options),
+                (_, Some(snapshot)) => (targets.counts(snapshot, &options), 0),
                 _ => bail!("expected a baseline or Git revision"),
             };
             let mut report = compare(&mut checked, &mut counts);
+            report.resolved += resolved;
             if self.prune_baseline && report.resolved > 0 {
                 report.warning = Some(format!(
                     "{} stale baseline entries. Review and regenerate with --write-baseline.",

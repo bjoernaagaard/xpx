@@ -320,7 +320,8 @@ fn tracked_renames_deletions_and_untracked_files_are_scoped() {
     p.since(&["other"], 0, 0, 1);
     p.write("ignored.py", &source);
     p.write("a.py", &source);
-    p.since(&["a.py"], 1, 0, 0);
+    // The old finding left this scope. It cannot mask its replacement.
+    p.since(&["a.py"], 1, 0, 1);
     p.since(&[], 2, 1, 1);
 }
 
@@ -386,7 +387,8 @@ fn explicit_links_preserve_walk_filters_and_prior_scope() {
     p.since(&["link/keep.py"], 0, 0, 1);
     p.json(&["--since", "HEAD", "link/never.py"], 2);
     symlink("typo", &link).expect("broken target");
-    p.json(&["--since", "HEAD", "link"], 2);
+    let broken = p.json(&["--since", "HEAD", "link"], 2);
+    assert_eq!(broken["summary"]["resolved"], 0);
     fs::remove_file(&link).expect("unlink");
     symlink("other", link).expect("retarget");
     p.since(&["link"], 1, 0, 1);

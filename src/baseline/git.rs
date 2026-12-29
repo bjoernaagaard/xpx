@@ -8,7 +8,7 @@ use std::process::Command;
 use anyhow::{Context, Result, ensure};
 use rustc_hash::FxHashMap;
 
-use super::{Checked, Counts, Targets, absolute, fingerprints, relative, scopes};
+use super::{Checked, Counts, Entry, Targets, absolute, fingerprints, relative, scopes};
 use crate::CheckOptions;
 use crate::config::{Config, ReferencesConfig};
 use crate::references::ReferenceExtractFlags;
@@ -288,23 +288,24 @@ impl Revision {
     }
 
     pub(super) fn was_deleted(&self, root: &Path, path: &Path) -> bool {
-        let Ok(current) = absolute(path) else {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+
+        let Ok(cwd) = std::env::current_dir() else {
             return false;
         };
-        // A dangling link (including an ancestor) or a permission error
-        // must remain an I/O error. Only suppress a genuinely absent input.
+        // Keep ".." until each link is resolved. A dangling ancestor or
+        // access error is different from a directory replaced by a file.
+        let current: PathBuf = cwd.join(path).components().collect();
         for entry in current.ancestors() {
             match entry.symlink_metadata() {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Ok(meta) if entry != current && meta.is_dir() => break,
+                Err(e)
+                    if matches!(e.kind(), NotFound | NotADirectory) && !entry.ends_with("..") => {}
+                Ok(_) if entry != current && entry.exists() => break,
                 _ => return false,
             }
         }
         let mut lookup = LinkLookup::default();
-        let Ok(cwd) = std::env::current_dir() else {
-            return false;
-        };
-        let Ok(previous) = self.resolve_reference(root, &cwd.join(path), &mut lookup) else {
+        let Ok(previous) = self.resolve_reference(root, &current, &mut lookup) else {
             return false;
         };
         // Even a dangling link can itself have been deleted. Its missing
@@ -317,11 +318,13 @@ impl Revision {
         };
         relative(root, &old).is_ok_and(|key| {
             if lookup.retargeted {
-                self.tracks(&key)
+                self.tracks(&key) || self.has_links_under(&old)
             } else {
-                self.changed
-                    .intersection(&self.tracked)
-                    .any(|old| Path::new(old).starts_with(&key))
+                self.changed.iter().any(|name| {
+                    Path::new(name).starts_with(&key)
+                        && (self.tracked.contains(name)
+                            || self.links.contains_key(&root.join(name)))
+                })
             }
         })
     }
@@ -332,7 +335,7 @@ impl Revision {
     fn restore_inputs(&self, targets: &mut Targets<'_>) -> Result<InputChanges> {
         let cwd = std::env::current_dir()?;
         let mut changes = InputChanges::default();
-        for (physical, input) in targets.paths.iter_mut().zip(targets.inputs) {
+        for (physical, input) in &mut targets.paths {
             let path = cwd.join(input);
             let mut lookup = LinkLookup::default();
             let old = self
@@ -362,7 +365,7 @@ impl Revision {
         targets: &mut Targets<'_>,
         options: &CheckOptions,
         checked: &[Checked<'_>],
-    ) -> Result<Counts> {
+    ) -> Result<(Counts, usize)> {
         let changes = self.restore_inputs(targets)?;
         let mut prior = options.clone();
         let cross_file = options.config.has_source_reference_config()
@@ -398,7 +401,11 @@ impl Revision {
                 // Only ordinary renames and newly added aliases can reach
                 // outside the old selection for a predecessor.
                 let spelling = if changes.added.iter().any(|root| current.starts_with(root))
-                    || (old != path && targets.paths.iter().any(|root| current.starts_with(root)))
+                    || (old != path
+                        && targets
+                            .paths
+                            .iter()
+                            .any(|(root, _)| current.starts_with(root)))
                 {
                     targets.predecessor(&original, &current, config)
                 } else {
@@ -427,7 +434,9 @@ impl Revision {
                     *counts.entry(entry.clone()).or_default() += 1;
                 }
             } else {
-                self.add_file(targets, old, (path, input), &prior, &mut counts)?;
+                for entry in self.file_entries(targets, old, (path, input), &prior)? {
+                    *counts.entry(entry).or_default() += 1;
+                }
             }
         }
         // A link can move away from a whole directory without changing
@@ -437,6 +446,7 @@ impl Revision {
         } else {
             &self.tracked
         };
+        let mut resolved = 0;
         for old in candidates {
             if consumed.contains(old) || !self.tracked.contains(old) {
                 continue;
@@ -446,31 +456,35 @@ impl Revision {
                 .previous
                 .iter()
                 .any(|root| original.starts_with(root))
+                && !self.moved.contains(old)
                 && (!self.changed.contains(old) || super::still_present(&original))
             {
                 continue;
             }
             if let Some(input) = targets.historical_path(&original, config) {
-                self.add_file(targets, old, (old, &input), &prior, &mut counts)?;
+                // A move out of scope resolves the original findings even
+                // if an unrelated new file now occupies the same path.
+                resolved += self
+                    .file_entries(targets, old, (old, &input), &prior)?
+                    .len();
             }
         }
-        Ok(counts)
+        Ok((counts, resolved))
     }
 
-    fn add_file(
+    fn file_entries(
         &self,
         targets: &Targets<'_>,
         old: &str,
         (path, check_path): (&str, &Path),
         options: &CheckOptions,
-        counts: &mut Counts,
-    ) -> Result<()> {
+    ) -> Result<Vec<Entry>> {
         let root = &targets.root;
         // An unchanged name target may need re-evaluation under the old
         // reference corpus. Its bytes are already available locally.
         let source = if self.changed.contains(old) || !root.join(old).is_file() {
             let Some(text) = self.show(root, old)? else {
-                return Ok(());
+                return Ok(Vec::new());
             };
             text
         } else {
@@ -500,10 +514,7 @@ impl Revision {
         });
         // As with historical Python syntax errors, malformed notebooks
         // contribute no findings and can be fixed or deleted.
-        for entry in fingerprints(path, &mut result, &scopes) {
-            *counts.entry(entry).or_default() += 1;
-        }
-        Ok(())
+        Ok(fingerprints(path, &mut result, &scopes))
     }
 
     fn context_changed(
@@ -662,6 +673,16 @@ impl Revision {
             let Some((dest, _)) = result else {
                 return Ok(None);
             };
+            // An unchanged link may have been dangling until a new
+            // intermediate link was added. Its children enter scope too.
+            if committed.is_some()
+                && !parts.as_path().as_os_str().is_empty()
+                && let Ok(key) = relative(root, &dest)
+                && !self.tracks(&key)
+                && !self.has_links_under(&dest)
+            {
+                lookup.retargeted = true;
+            }
             resolved = dest;
         }
         Ok(Some((resolved, spelling)))
@@ -698,8 +719,16 @@ impl Revision {
                 .any(|dir| self.added.contains(dir) || others.contains(dir)))
     }
 
+    fn has_links_under(&self, path: &Path) -> bool {
+        self.links
+            .range(path.to_owned()..)
+            .next()
+            .is_some_and(|(link, _)| link.starts_with(path))
+    }
+
     fn tracks(&self, key: &str) -> bool {
-        self.tracked.contains(key)
+        key.is_empty()
+            || self.tracked.contains(key)
             || self
                 .tracked
                 .range(format!("{key}/")..)
