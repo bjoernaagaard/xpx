@@ -117,8 +117,7 @@ fn key_guarantee_fixtures_match_every_marker() {
     }
 }
 
-/// Wraps statements in a function and returns whether its one join is proven.
-fn join_is_proven(library: ObjectLibrary, body: &str) -> bool {
+fn join_case_source(body: &str) -> String {
     let mut source = String::from(
         "import pandas as pd\nimport polars as pl\n\ndef case(a, b, c, f, flag, items):\n",
     );
@@ -127,12 +126,16 @@ fn join_is_proven(library: ObjectLibrary, body: &str) -> bool {
         source.push_str(line);
         source.push('\n');
     }
-    with_source(&source, |facts, _| {
-        let method = if library == ObjectLibrary::Pandas {
-            "merge"
-        } else {
-            "join"
-        };
+    source
+}
+
+fn join_is_proven_in_db(db: &XpxDb, path: &Path, library: ObjectLibrary) -> bool {
+    let method = if library == ObjectLibrary::Pandas {
+        "merge"
+    } else {
+        "join"
+    };
+    with_facts(db, path, |facts, _| {
         let body = &facts.parsed().syntax().body;
         let call = find_method_calls(body, method)
             .into_iter()
@@ -143,10 +146,20 @@ fn join_is_proven(library: ObjectLibrary, body: &str) -> bool {
     })
 }
 
+/// Wraps statements in a function and returns whether its one join is proven.
+fn join_is_proven(library: ObjectLibrary, body: &str) -> bool {
+    let ws = TempWorkspace::new("phase2");
+    let path = ws.write("case.py", &join_case_source(body));
+    join_is_proven_in_db(&offline_db(ws.path()), &path, library)
+}
+
 fn assert_joins(library: ObjectLibrary, expected: bool, cases: &[&str]) {
-    for body in cases {
+    let ws = TempWorkspace::new("phase2_joins");
+    let db = offline_db(ws.path());
+    for (idx, body) in cases.iter().enumerate() {
+        let path = ws.write(&format!("case_{idx}.py"), &join_case_source(body));
         assert_eq!(
-            join_is_proven(library, body),
+            join_is_proven_in_db(&db, &path, library),
             expected,
             "{library:?}:\n{body}"
         );

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
 use ruff_diagnostics::Applicability;
 use serde::Deserialize;
 use xpx::config::{Config, ReferencesConfig};
@@ -421,16 +422,27 @@ fn parse_spec_severity(spec: &SpecRule) -> Severity {
     }
 }
 
-fn apply_fixes_to_fixpoint(
+fn apply_fixes_to_fixpoint_from_initial(
     initial: &str,
+    initial_result: &xpx::FileCheckResult,
     path: &Path,
     rule_set: &RuleSet,
     config: &Config,
     include_unsafe: bool,
-) -> (String, usize) {
-    let mut current = initial.to_string();
-    let mut total = 0;
-    for _ in 0..10 {
+) -> (String, usize, Option<xpx::FileCheckResult>) {
+    assert!(
+        initial_result.syntax_error.is_none(),
+        "autofix input has invalid Python in {}: {:?}",
+        path.display(),
+        initial_result.syntax_error
+    );
+    let (updated, applied) = apply_fixes(initial, &initial_result.diagnostics, include_unsafe);
+    if applied == 0 || updated == initial {
+        return (initial.to_string(), 0, None);
+    }
+    let mut current = updated;
+    let mut total = applied;
+    for _ in 1..10 {
         let res = check_sample(&current, path, rule_set, config);
         assert!(
             res.syntax_error.is_none(),
@@ -438,14 +450,21 @@ fn apply_fixes_to_fixpoint(
             path.display(),
             res.syntax_error
         );
-        let (updated, applied) = apply_fixes(&current, &res.diagnostics, include_unsafe);
-        if applied == 0 || updated == current {
-            break;
+        let (next, next_applied) = apply_fixes(&current, &res.diagnostics, include_unsafe);
+        if next_applied == 0 || next == current {
+            return (current, total, Some(res));
         }
-        current = updated;
-        total += applied;
+        current = next;
+        total += next_applied;
     }
-    (current, total)
+    let final_res = check_sample(&current, path, rule_set, config);
+    assert!(
+        final_res.syntax_error.is_none(),
+        "autofix produced invalid Python in {}: {:?}",
+        path.display(),
+        final_res.syntax_error
+    );
+    (current, total, Some(final_res))
 }
 
 fn golden_sample_config(samples_root: &Path) -> Config {
@@ -532,6 +551,118 @@ fn pure_fact_gated_evidence_points_into_the_sample_in_both_formats() {
     assert_eq!(seen, ids.iter().map(String::as_str).collect());
 }
 
+struct GoldenSampleOutcome {
+    hits: Vec<&'static str>,
+    emitted_fixes: Vec<&'static str>,
+    failures: Vec<String>,
+}
+
+fn verify_golden_sample(
+    samples_root: &Path,
+    path: &Path,
+    spec: &SpecIndex,
+    registered_by_id: &BTreeMap<&str, &'static RuleMeta>,
+    rule_set: &RuleSet,
+    sample_config: &Config,
+) -> GoldenSampleOutcome {
+    let sample_packs = packs_for_sample(samples_root, path);
+    let virtual_path = virtual_sample_path(samples_root, path);
+    let source = fs::read_to_string(path).expect("failed to read golden sample");
+    let expected = parse_expected_markers(&source, sample_packs, spec, registered_by_id);
+
+    let result = check_sample(&source, &virtual_path, rule_set, sample_config);
+    assert!(
+        result.syntax_error.is_none(),
+        "unexpected syntax error in {}: {:?}",
+        path.display(),
+        result.syntax_error
+    );
+
+    let mut actual_own: BTreeMap<(usize, String), usize> = BTreeMap::new();
+    let mut actual_foreign: BTreeMap<(usize, String), usize> = BTreeMap::new();
+    let mut hits = Vec::new();
+    let mut emitted_fixes = Vec::new();
+    let mut failures = Vec::new();
+
+    for diag in &result.diagnostics {
+        if let Some(fix) = &diag.fix {
+            emitted_fixes.push(diag.rule.id);
+            let allowed = matches!(
+                (diag.rule.fix_safety, fix.applicability()),
+                (FixSafety::Safe, Applicability::Safe)
+                    | (FixSafety::Unsafe, Applicability::Unsafe)
+                    | (
+                        FixSafety::Mixed,
+                        Applicability::Safe | Applicability::Unsafe
+                    )
+            );
+            if !allowed {
+                failures.push(format!(
+                    "{}:{}: rule `{}` declared fix_safety={:?} but emitted {:?}",
+                    path.display(),
+                    diag.location.line.get(),
+                    diag.rule.id,
+                    diag.rule.fix_safety,
+                    fix.applicability()
+                ));
+            }
+        }
+        let key = (diag.location.line.get(), diag.rule.id.to_string());
+        if sample_packs.contains(diag.rule.pack) {
+            hits.push(diag.rule.id);
+            *actual_own.entry(key).or_insert(0) += 1;
+        } else {
+            *actual_foreign.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    let rel = path.strip_prefix(samples_root).unwrap_or(path);
+    let mut lines = Vec::new();
+    if expected.own != actual_own {
+        for (key, exp_count) in &expected.own {
+            let act_count = actual_own.get(key).copied().unwrap_or(0);
+            if act_count < *exp_count {
+                lines.push(format!(
+                    "  missing line {} `{}` (expected {}, got {})",
+                    key.0, key.1, exp_count, act_count
+                ));
+            }
+        }
+        for (key, act_count) in &actual_own {
+            let exp_count = expected.own.get(key).copied().unwrap_or(0);
+            if *act_count > exp_count {
+                lines.push(format!(
+                    "  unexpected line {} `{}` (expected {}, got {})",
+                    key.0, key.1, exp_count, act_count
+                ));
+            }
+        }
+    }
+    for (key, exp_count) in &expected.foreign {
+        let act_count = actual_foreign.get(key).copied().unwrap_or(0);
+        if act_count < *exp_count {
+            lines.push(format!(
+                "  missing foreign marker line {} `{}` (expected {}, got {})",
+                key.0, key.1, exp_count, act_count
+            ));
+        }
+        if let Some(&rule) = registered_by_id.get(key.1.as_str()) {
+            for _ in 0..act_count.min(*exp_count) {
+                hits.push(rule.id);
+            }
+        }
+    }
+    if !lines.is_empty() {
+        failures.push(format!("{}:\n{}", rel.display(), lines.join("\n")));
+    }
+
+    GoldenSampleOutcome {
+        hits,
+        emitted_fixes,
+        failures,
+    }
+}
+
 #[test]
 fn golden_samples_match_registered_rules() {
     let root = curated_rules_root();
@@ -554,95 +685,34 @@ fn golden_samples_match_registered_rules() {
 
     let registered_by_id: BTreeMap<&str, &'static RuleMeta> =
         exercised_rules().map(|r| (r.id, r)).collect();
+    let unexercised_allowlist = unexercised_fix_allowlist();
     let rule_set = RuleSet::default().without_selectors(NATIVE_RULES);
     let sample_config = golden_sample_config(&samples_root);
     let mut hits_per_rule: BTreeMap<&str, usize> = exercised_rules().map(|r| (r.id, 0)).collect();
+    let mut rules_with_emitted_fix: BTreeSet<&str> = BTreeSet::new();
     let mut failures = Vec::new();
 
-    for path in collect_all_sample_files(&samples_root) {
-        let sample_packs = packs_for_sample(&samples_root, &path);
-        let virtual_path = virtual_sample_path(&samples_root, &path);
-        let source = fs::read_to_string(&path).expect("failed to read golden sample");
-        let expected = parse_expected_markers(&source, sample_packs, &spec, &registered_by_id);
+    let files = collect_all_sample_files(&samples_root);
+    let outcomes: Vec<GoldenSampleOutcome> = files
+        .par_iter()
+        .map(|path| {
+            verify_golden_sample(
+                &samples_root,
+                path,
+                &spec,
+                &registered_by_id,
+                &rule_set,
+                &sample_config,
+            )
+        })
+        .collect();
 
-        let result = check_sample(&source, &virtual_path, &rule_set, &sample_config);
-        assert!(
-            result.syntax_error.is_none(),
-            "unexpected syntax error in {}: {:?}",
-            path.display(),
-            result.syntax_error
-        );
-
-        let mut actual_own: BTreeMap<(usize, String), usize> = BTreeMap::new();
-        let mut actual_foreign: BTreeMap<(usize, String), usize> = BTreeMap::new();
-        for diag in &result.diagnostics {
-            if let Some(fix) = &diag.fix {
-                let allowed = matches!(
-                    (diag.rule.fix_safety, fix.applicability()),
-                    (FixSafety::Safe, Applicability::Safe)
-                        | (FixSafety::Unsafe, Applicability::Unsafe)
-                        | (
-                            FixSafety::Mixed,
-                            Applicability::Safe | Applicability::Unsafe
-                        )
-                );
-                if !allowed {
-                    failures.push(format!(
-                        "{}:{}: rule `{}` declared fix_safety={:?} but emitted {:?}",
-                        path.display(),
-                        diag.location.line.get(),
-                        diag.rule.id,
-                        diag.rule.fix_safety,
-                        fix.applicability()
-                    ));
-                }
-            }
-            let key = (diag.location.line.get(), diag.rule.id.to_string());
-            if sample_packs.contains(diag.rule.pack) {
-                *hits_per_rule.entry(diag.rule.id).or_insert(0) += 1;
-                *actual_own.entry(key).or_insert(0) += 1;
-            } else {
-                *actual_foreign.entry(key).or_insert(0) += 1;
-            }
+    for outcome in outcomes {
+        for rule_id in outcome.hits {
+            *hits_per_rule.entry(rule_id).or_insert(0) += 1;
         }
-
-        let rel = path.strip_prefix(&samples_root).unwrap_or(&path);
-        let mut lines = Vec::new();
-        if expected.own != actual_own {
-            for (key, exp_count) in &expected.own {
-                let act_count = actual_own.get(key).copied().unwrap_or(0);
-                if act_count < *exp_count {
-                    lines.push(format!(
-                        "  missing line {} `{}` (expected {}, got {})",
-                        key.0, key.1, exp_count, act_count
-                    ));
-                }
-            }
-            for (key, act_count) in &actual_own {
-                let exp_count = expected.own.get(key).copied().unwrap_or(0);
-                if *act_count > exp_count {
-                    lines.push(format!(
-                        "  unexpected line {} `{}` (expected {}, got {})",
-                        key.0, key.1, exp_count, act_count
-                    ));
-                }
-            }
-        }
-        for (key, exp_count) in &expected.foreign {
-            let act_count = actual_foreign.get(key).copied().unwrap_or(0);
-            if act_count < *exp_count {
-                lines.push(format!(
-                    "  missing foreign marker line {} `{}` (expected {}, got {})",
-                    key.0, key.1, exp_count, act_count
-                ));
-            }
-            if let Some(&rule) = registered_by_id.get(key.1.as_str()) {
-                *hits_per_rule.entry(rule.id).or_insert(0) += act_count.min(*exp_count);
-            }
-        }
-        if !lines.is_empty() {
-            failures.push(format!("{}:\n{}", rel.display(), lines.join("\n")));
-        }
+        rules_with_emitted_fix.extend(outcome.emitted_fixes);
+        failures.extend(outcome.failures);
     }
 
     for (rule_id, count) in hits_per_rule {
@@ -653,11 +723,79 @@ fn golden_samples_match_registered_rules() {
         }
     }
 
+    for rule in exercised_rules().filter(|r| r.fix_safety != FixSafety::None) {
+        if RULES_WITHOUT_POSITIVE_MARKERS.contains(&rule.id)
+            || unexercised_allowlist.contains_key(rule.id)
+        {
+            continue;
+        }
+        if !rules_with_emitted_fix.contains(rule.id) {
+            failures.push(format!(
+                "fixable rule `{}` ({:?}) never emitted a fix across golden samples (add fix or record reason in UNEXERCISED_FIX_REASONS)",
+                rule.id, rule.fix_safety
+            ));
+        }
+    }
+
     assert!(
         failures.is_empty(),
         "Golden test mismatches:\n\n{}",
         failures.join("\n\n")
     );
+}
+
+fn verify_sample_autofixes(
+    samples_root: &Path,
+    path: &Path,
+    rule_set: &RuleSet,
+    sample_config: &Config,
+) -> Vec<&'static str> {
+    let virtual_path = virtual_sample_path(samples_root, path);
+    let source = fs::read_to_string(path).expect("failed to read sample");
+    let initial = check_sample(&source, &virtual_path, rule_set, sample_config);
+    let mut safe_rules = Vec::new();
+    for diag in &initial.diagnostics {
+        if diag
+            .fix
+            .as_ref()
+            .is_some_and(|f| f.applicability().is_safe())
+        {
+            safe_rules.push(diag.rule.id);
+        }
+    }
+
+    let (_, safe_applied, safe_after) = apply_fixes_to_fixpoint_from_initial(
+        &source,
+        &initial,
+        &virtual_path,
+        rule_set,
+        sample_config,
+        false,
+    );
+    if safe_applied > 0 {
+        let after = safe_after.expect("applied safe fixes must produce a checked final result");
+        let remaining_safe: Vec<_> = after
+            .diagnostics
+            .iter()
+            .filter(|d| d.fix.as_ref().is_some_and(|f| f.applicability().is_safe()))
+            .collect();
+        assert!(
+            remaining_safe.is_empty(),
+            "safe autofix did not clear fixable safe diagnostics in {}: {:?}",
+            path.display(),
+            remaining_safe
+        );
+    }
+
+    let _ = apply_fixes_to_fixpoint_from_initial(
+        &source,
+        &initial,
+        &virtual_path,
+        rule_set,
+        sample_config,
+        true,
+    );
+    safe_rules
 }
 
 #[test]
@@ -676,57 +814,14 @@ fn autofixes_produce_valid_python_and_safe_fixes_clear_diagnostics() {
     let unexercised_allowlist = unexercised_fix_allowlist();
     let rule_set = RuleSet::default().without_selectors(NATIVE_RULES);
     let sample_config = golden_sample_config(&samples_root);
-    let mut safe_rules_exercised: BTreeSet<&str> = BTreeSet::new();
 
-    for path in collect_all_sample_files(&samples_root) {
-        let virtual_path = virtual_sample_path(&samples_root, &path);
-        let source = fs::read_to_string(&path).expect("failed to read sample");
-        let initial = check_sample(&source, &virtual_path, &rule_set, &sample_config);
-        for diag in &initial.diagnostics {
-            if diag
-                .fix
-                .as_ref()
-                .is_some_and(|f| f.applicability().is_safe())
-            {
-                safe_rules_exercised.insert(diag.rule.id);
-            }
-        }
-
-        let (safe_fixed, safe_applied) =
-            apply_fixes_to_fixpoint(&source, &virtual_path, &rule_set, &sample_config, false);
-        if safe_applied > 0 {
-            let after = check_sample(&safe_fixed, &virtual_path, &rule_set, &sample_config);
-            assert!(
-                after.syntax_error.is_none(),
-                "safe autofix produced invalid Python in {}: {:?}",
-                path.display(),
-                after.syntax_error
-            );
-            let remaining_safe: Vec<_> = after
-                .diagnostics
-                .iter()
-                .filter(|d| d.fix.as_ref().is_some_and(|f| f.applicability().is_safe()))
-                .collect();
-            assert!(
-                remaining_safe.is_empty(),
-                "safe autofix did not clear fixable safe diagnostics in {}: {:?}",
-                path.display(),
-                remaining_safe
-            );
-        }
-
-        let (all_fixed, all_applied) =
-            apply_fixes_to_fixpoint(&source, &virtual_path, &rule_set, &sample_config, true);
-        if all_applied > 0 {
-            let after_all = check_sample(&all_fixed, &virtual_path, &rule_set, &sample_config);
-            assert!(
-                after_all.syntax_error.is_none(),
-                "unsafe autofix produced invalid Python in {}: {:?}",
-                path.display(),
-                after_all.syntax_error
-            );
-        }
-    }
+    let files = collect_all_sample_files(&samples_root);
+    let safe_rules_exercised: BTreeSet<&str> = files
+        .par_iter()
+        .flat_map_iter(|path| {
+            verify_sample_autofixes(&samples_root, path, &rule_set, &sample_config)
+        })
+        .collect();
 
     for rule in exercised_rules().filter(|r| r.fix_safety == FixSafety::Safe) {
         if RULES_WITHOUT_POSITIVE_MARKERS.contains(&rule.id)
@@ -745,18 +840,9 @@ fn autofixes_produce_valid_python_and_safe_fixes_clear_diagnostics() {
 #[test]
 fn registered_rules_match_pure_spec_metadata_and_exercise_fixes() {
     let root = curated_rules_root();
-    let samples_root = root.join("samples");
     let Some(spec) = load_spec_index(&root) else {
         return;
     };
-    if !samples_root.is_dir() {
-        assert!(
-            std::env::var_os("XPX_REQUIRE_GOLDEN").is_none(),
-            "curated-rules samples directory not found at {}",
-            samples_root.display()
-        );
-        return;
-    }
 
     let overrides = fix_safety_overrides();
     let unexercised_allowlist = unexercised_fix_allowlist();
@@ -800,34 +886,6 @@ fn registered_rules_match_pure_spec_metadata_and_exercise_fixes() {
             failures.push(format!(
                 "rule `{}` fix_safety mismatch: registered {:?}, expected {:?}",
                 rule.id, rule.fix_safety, expected_fix_safety
-            ));
-        }
-    }
-
-    let rule_set = RuleSet::default().without_selectors(NATIVE_RULES);
-    let sample_config = golden_sample_config(&samples_root);
-    let mut rules_with_emitted_fix: BTreeSet<&str> = BTreeSet::new();
-    for path in collect_all_sample_files(&samples_root) {
-        let virtual_path = virtual_sample_path(&samples_root, &path);
-        let source = fs::read_to_string(&path).expect("failed to read sample");
-        let result = check_sample(&source, &virtual_path, &rule_set, &sample_config);
-        for diag in &result.diagnostics {
-            if diag.fix.is_some() {
-                rules_with_emitted_fix.insert(diag.rule.id);
-            }
-        }
-    }
-
-    for rule in exercised_rules().filter(|r| r.fix_safety != FixSafety::None) {
-        if RULES_WITHOUT_POSITIVE_MARKERS.contains(&rule.id)
-            || unexercised_allowlist.contains_key(rule.id)
-        {
-            continue;
-        }
-        if !rules_with_emitted_fix.contains(rule.id) {
-            failures.push(format!(
-                "fixable rule `{}` ({:?}) never emitted a fix across golden samples (add fix or record reason in UNEXERCISED_FIX_REASONS)",
-                rule.id, rule.fix_safety
             ));
         }
     }
