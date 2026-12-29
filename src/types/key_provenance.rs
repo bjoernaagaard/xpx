@@ -9,6 +9,7 @@ use std::cell::Cell;
 
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast as ast;
+use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_pattern, walk_stmt};
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_core::definition::{Definition, DefinitionKind};
@@ -16,7 +17,7 @@ use ty_python_core::scope::NodeWithScopeRef;
 use ty_python_core::semantic_index;
 use ty_python_core::symbol::Symbol;
 use ty_python_semantic::types::list_members::all_members;
-use ty_python_semantic::types::{Type, TypeDefinition};
+use ty_python_semantic::types::{KnownClass, Type, TypeDefinition, TypeVarKind};
 use ty_python_semantic::{HasType, SemanticModel};
 
 use crate::types::facts::{FileFacts, ObjectLibrary};
@@ -56,6 +57,9 @@ impl JoinKeyEvidence {
 /// `left.join(right, ...)` call. Returns `None` when the call does not name its keys as string
 /// literals, passes unsupported arguments such as `**kwargs`, occurs inside a `finally`
 /// suite, or belongs to a file where exception handling can invalidate inferred bindings.
+///
+/// The proof assumes that even unannotated subclass overrides honor the base class's
+/// declared exit behavior.
 ///
 /// The proof takes pandas uniqueness checks at their word. An `object` key column that mixes
 /// `None`, `NaN` and `pd.NA` passes them although `merge` matches these values with each other.
@@ -129,8 +133,11 @@ impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
             return;
         }
         match stmt {
-            // Several except* handlers can run in sequence, but ty resets their bindings.
-            ast::Stmt::Try(block) if block.is_star && block.handlers.len() > 1 => {
+            // ty can miss an unmatched subgroup escaping except* or an exception
+            // raised during cleanup on the way to an outer handler.
+            ast::Stmt::Try(block)
+                if block.is_star || (self.caught && !block.finalbody.is_empty()) =>
+            {
                 self.unreliable_bindings = true;
             }
             ast::Stmt::Try(block) => {
@@ -140,8 +147,16 @@ impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
                 self.caught |= !block.handlers.iter().all(simply_reraises);
                 self.visit_body(&block.body);
                 self.caught = outer;
-                for handler in &block.handlers {
+                for (i, handler) in block.handlers.iter().enumerate() {
                     let ast::ExceptHandler::ExceptHandler(except) = handler;
+                    // Evaluating an earlier exception type can rebind a later handler's inputs.
+                    if i + 1 < block.handlers.len()
+                        && let Some(ty) = &except.type_
+                        && any_over_expr(ty, ast::Expr::is_named_expr)
+                    {
+                        self.unreliable_bindings = true;
+                        return;
+                    }
                     self.unreliable_bindings |= self.in_finally && except.name.is_some();
                     self.visit_except_handler(handler);
                 }
@@ -187,6 +202,14 @@ impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
     }
 
     fn visit_expr(&mut self, expr: &'ast ast::Expr) {
+        if let ast::Expr::Attribute(attr) = expr
+            && !attr.ctx.is_load()
+            && matches!(attr.attr.as_str(), "__exit__" | "__aexit__")
+            && !is_non_class_instance(self.facts, &attr.value)
+        {
+            self.unreliable_bindings = true;
+            return;
+        }
         // Hashing, formatting and unpacking can raise without a checkpoint in ty.
         if self.caught
             && match expr {
@@ -195,7 +218,7 @@ impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
                     .iter()
                     .any(|item| !item.key.as_ref().is_some_and(ast::Expr::is_literal_expr)),
                 ast::Expr::Set(set) => !set.elts.iter().all(ast::Expr::is_literal_expr),
-                ast::Expr::FString(_) | ast::Expr::Starred(_) => true,
+                ast::Expr::FString(_) | ast::Expr::TString(_) | ast::Expr::Starred(_) => true,
                 ast::Expr::Call(call) => has_star_or_kw_spread(&call.arguments),
                 _ => false,
             }
@@ -231,6 +254,25 @@ fn simply_reraises(handler: &ast::ExceptHandler) -> bool {
             handler.body.as_slice(),
             [ast::Stmt::Raise(r)] if r.exc.is_none() && r.cause.is_none()
         )
+}
+
+/// Python ignores instance attributes during special method lookup. A metaclass
+/// instance, however, is itself a class, and `object` can include classes.
+fn is_non_class_instance(facts: &FileFacts<'_, '_, '_>, expr: &ast::Expr) -> bool {
+    let provider = facts.provider();
+    let db = provider.db();
+    let Some(ty) = provider.inferred_type(expr) else {
+        return false;
+    };
+    match ty {
+        Type::NominalInstance(_) => {}
+        Type::TypeVar(var)
+            if matches!(var.typevar(db).kind(db), TypeVarKind::TypingSelf { .. }) => {}
+        _ => return false,
+    }
+    let env = db.program_environment();
+    let class = KnownClass::Type.to_instance(db, &env);
+    !ty.is_assignable_to(db, &env, class) && !class.is_assignable_to(db, &env, ty)
 }
 
 /// Require a concrete exit method with an explicit, unambiguously false return type.
