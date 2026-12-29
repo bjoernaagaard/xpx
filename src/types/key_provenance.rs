@@ -8,12 +8,15 @@
 use std::cell::Cell;
 
 use ruff_python_ast as ast;
+use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 use ty_python_core::definition::{Definition, DefinitionKind};
+use ty_python_core::narrowing_constraints::{NarrowingConstraints, ScopedNarrowingConstraint};
 use ty_python_core::predicate::PredicateNode;
 use ty_python_core::reachability_constraints::ScopedReachabilityConstraintId as Constraint;
-use ty_python_core::{UseDefMap, semantic_index};
+use ty_python_core::scope::NodeWithScopeKind;
+use ty_python_core::{BindingWithConstraintsIterator, UseDefMap, semantic_index};
 
 use crate::types::facts::{FileFacts, ObjectLibrary};
 use crate::types::provenance::has_star_or_kw_spread;
@@ -74,6 +77,9 @@ pub fn prove_join_keys<'ast>(
     };
     let join = proof.parse_join(call)?;
     let at = call.range();
+    if has_suppressible_exit(facts, call) {
+        return None;
+    }
     let query = |keys, other| Query {
         keys,
         place: KeyPlace::Columns,
@@ -87,6 +93,62 @@ pub fn prove_join_keys<'ast>(
         right_unique: proof.is_unique(join.right, query(&join.right_keys, join.left)),
         kind: join.kind,
     })
+}
+
+/// `ty` does not place an exception checkpoint on every expression evaluated while
+/// leaving a block. For example, formatting a value during `return` can raise, and
+/// an enclosing manager can then resume execution with a binding absent from the CFG.
+fn has_suppressible_exit(facts: &FileFacts<'_, '_, '_>, call: &ast::ExprCall) -> bool {
+    struct Exits {
+        before: ruff_text_size::TextSize,
+        in_with: bool,
+        found: bool,
+    }
+
+    impl<'ast> StatementVisitor<'ast> for Exits {
+        fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
+            if self.found || stmt.start() >= self.before {
+                return;
+            }
+            match stmt {
+                ast::Stmt::ClassDef(_) | ast::Stmt::FunctionDef(_) => {}
+                ast::Stmt::With(block) => {
+                    let outer = std::mem::replace(&mut self.in_with, true);
+                    self.visit_body(&block.body);
+                    self.in_with = outer;
+                }
+                // A later statement can affect a join in the next iteration.
+                ast::Stmt::For(_) | ast::Stmt::While(_) => {
+                    self.before = self.before.max(stmt.end());
+                    walk_stmt(self, stmt);
+                }
+                ast::Stmt::Return(_)
+                | ast::Stmt::Raise(_)
+                | ast::Stmt::Break(_)
+                | ast::Stmt::Continue(_) => {
+                    self.found = self.in_with && stmt.end() <= self.before;
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+    }
+
+    let parsed = facts.parsed();
+    let mut exits = Exits {
+        before: call.start(),
+        in_with: false,
+        found: false,
+    };
+    for (_, scope) in facts.provider().model().ancestor_scopes(call.into()) {
+        match scope.node() {
+            NodeWithScopeKind::Module => exits.visit_body(&parsed.syntax().body),
+            NodeWithScopeKind::Function(function) => exits.visit_body(&function.node(parsed).body),
+            NodeWithScopeKind::Class(class) => exits.visit_body(&class.node(parsed).body),
+            _ => continue,
+        }
+        break;
+    }
+    exits.found
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,43 +388,121 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
             return true;
         };
         let map = index.use_def_map(db, scope);
-        let mut pending: Vec<_> = map
-            .bindings_at_use(use_id)
-            .filter_map(|row| {
-                Some((
-                    row.binding.definition()?,
-                    row.reachability_constraint,
-                    false,
-                ))
-            })
-            .collect();
+        let checked = guard.map(|at| (at, name.range()));
+        if self.bindings_may_change(map, map.bindings_at_use(use_id), reported, checked) {
+            return true;
+        }
+        // A captured name is read in the inner scope but its writes live in the owner.
+        reported.iter().any(|&definition| {
+            if definition.program_file(db) != provider.program_file() {
+                return true;
+            }
+            let owner = definition.file_scope(db);
+            if owner == scope {
+                return false;
+            }
+            let map = index.use_def_map(db, owner);
+            let place = definition.place(db);
+            self.bindings_may_change(map, map.end_of_scope_bindings(place), reported, None)
+                || self.bindings_may_change(map, map.reachable_bindings(place), reported, None)
+        })
+    }
+
+    fn bindings_may_change(
+        &self,
+        map: &UseDefMap<'db>,
+        rows: BindingWithConstraintsIterator<'_, 'db>,
+        reported: &[Definition<'db>],
+        guard: Option<(TextRange, TextRange)>,
+    ) -> bool {
+        let db = self.facts.provider().db();
+        let mut pending = Vec::new();
+        for row in rows {
+            let narrowing = &row.narrowing_constraint;
+            let graph = narrowing.narrowing_constraints();
+            let definition = row.binding.definition();
+            // A fresh guard also checks the hidden alternatives that reached it.
+            // Validate their origin below, independently of the normal path's type.
+            if (guard.is_none() || definition.is_some_and(|def| reported.contains(&def)))
+                && self.narrowed_by_suppression(map, graph, narrowing.constraint())
+            {
+                return true;
+            }
+            if let Some(definition) = definition {
+                pending.push((definition, row.reachability_constraint, graph, false));
+            }
+        }
         let mut visited = FxHashSet::default();
-        while let Some((definition, constraint, inherited)) = pending.pop() {
+        while let Some((definition, constraint, graph, inherited)) = pending.pop() {
             if reported.contains(&definition) {
                 continue;
             }
             let suppressed = inherited || self.depends_on_suppression(map, constraint);
             if let DefinitionKind::LoopHeader(header) = definition.kind(db) {
                 if visited.insert((definition, suppressed)) {
-                    let sources = map
+                    for row in map
                         .loop_header(header.loop_header_id())
-                        .bindings_for_place(header.place());
-                    pending.extend(sources.filter_map(|row| {
-                        let source = map.definition(row.binding()).definition()?;
-                        Some((source, row.reachability_constraint(), suppressed))
-                    }));
+                        .bindings_for_place(header.place())
+                    {
+                        if self.narrowed_by_suppression(map, graph, row.narrowing_constraint()) {
+                            return true;
+                        }
+                        if let Some(source) = map.definition(row.binding()).definition() {
+                            pending.push((
+                                source,
+                                row.reachability_constraint(),
+                                graph,
+                                suppressed,
+                            ));
+                        }
+                    }
                 }
                 continue;
             }
             if suppressed
-                && guard.is_none_or(|checked| {
-                    self.facts
-                        .rebinds_between(&[definition], checked, name.range())
+                && guard.is_none_or(|(checked, at)| {
+                    self.facts.rebinds_between(&[definition], checked, at)
                         || self.facts.binds_shared_object(definition)
+                        || self
+                            .facts
+                            .definition_value(definition)
+                            .is_none_or(|value| self.facts.is_foreign_frame(value, self.library))
                 })
             {
                 return true;
             }
+        }
+        false
+    }
+
+    /// The binding can be unchanged while an exception path hides a member of its type union.
+    fn narrowed_by_suppression(
+        &self,
+        map: &UseDefMap<'db>,
+        graph: &NarrowingConstraints,
+        root: ScopedNarrowingConstraint,
+    ) -> bool {
+        if root.is_terminal() {
+            return false;
+        }
+        let mut pending = vec![root];
+        let mut seen = FxHashSet::default();
+        while let Some(id) = pending.pop() {
+            if id.is_terminal() || !seen.insert(id) {
+                continue;
+            }
+            if !self.take_step() {
+                return true;
+            }
+            let node = graph.get_interior_node(id);
+            if matches!(
+                map.predicates()[node.atom].node,
+                PredicateNode::ContextManagerSuppresses { .. }
+                    | PredicateNode::FinallyNormalPathImpossible { .. }
+            ) {
+                return true;
+            }
+            pending.extend([node.if_true, node.if_false, node.if_uncertain]);
         }
         false
     }
@@ -594,13 +734,29 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
             })
     }
 
+    fn is_frame_receiver(&self, receiver: &ast::Expr) -> bool {
+        if self.facts.is_foreign_frame(receiver, self.library) {
+            return false;
+        }
+        // A loop target is a fresh receiver on each iteration. It need not provide
+        // scalar or callable evidence for the operation that establishes uniqueness.
+        self.has_stable_inputs(receiver, 0)
+            || receiver.as_name_expr().is_some_and(|name| {
+                self.local_definitions(name).is_some_and(|definitions| {
+                    definitions.iter().all(|def| {
+                        matches!(def.kind(self.facts.provider().db()), DefinitionKind::For(_))
+                    })
+                })
+            })
+    }
+
     fn deduplicates(
         &self,
         receiver: &ast::Expr,
         arguments: &'ast ast::Arguments,
         query: Query<'_, 'ast>,
     ) -> bool {
-        !self.facts.is_foreign_frame(receiver, self.library)
+        self.is_frame_receiver(receiver)
             && arguments
                 .find_argument_value("subset", 0)
                 .and_then(|subset| self.key_list(subset))
@@ -732,7 +888,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         };
         is_understood
             && is_expected_place
-            && !self.facts.is_foreign_frame(frame, self.library)
+            && self.is_frame_receiver(frame)
             && !has_star_or_kw_spread(arguments)
             && arguments
                 .find_argument_value("by", 0)
@@ -754,7 +910,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 .is_some_and(|arg| arg == "maintain_order")
         });
         is_understood
-            && !self.facts.is_foreign_frame(frame, self.library)
+            && self.is_frame_receiver(frame)
             && self
                 .positional_keys(arguments)
                 .is_some_and(|keys| query.covers(&keys))
@@ -837,14 +993,28 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
             let Some(name) = operand.as_name_expr() else {
                 return false;
             };
-            let Some(definitions) = self.local_definitions(name) else {
-                return !self.facts.is_builtin(name);
+            let provider = self.facts.provider();
+            let Some((definitions, complete, crosses_scope)) =
+                provider.raw_reaching_definitions(name)
+            else {
+                return true;
             };
-            definitions.into_iter().any(|definition| {
-                self.facts
-                    .definition_value(definition)
-                    .is_some_and(|value| !self.has_stable_inputs(value, depth + 1))
-            })
+            crosses_scope
+                || (!complete && !definitions.is_empty())
+                || self.has_suppressed_binding(name, &definitions, None)
+                || definitions.into_iter().any(|definition| {
+                    if let Some(value) = self.facts.definition_value(definition) {
+                        return !self.has_stable_inputs(value, depth + 1);
+                    }
+                    !matches!(
+                        definition.kind(provider.db()),
+                        DefinitionKind::Parameter(_)
+                            | DefinitionKind::Class(_)
+                            | DefinitionKind::Function(_)
+                            | DefinitionKind::Import(_)
+                            | DefinitionKind::ImportFrom(_)
+                    )
+                })
         })
     }
 
@@ -908,6 +1078,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         let (classes, uncertainty) = self.facts.provider().nominal_fqns(expr);
         uncertainty == TypeUncertainty::None
             && !classes.is_empty()
+            && self.has_stable_inputs(expr, 0)
             && classes.iter().all(|class| {
                 class.module == "builtins"
                     && matches!(
@@ -1047,14 +1218,14 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                     // On nonempty frames pandas checks membership against complete labels.
                     // A string cannot be a tuple label, even if it names a first level.
                     "drop_duplicates" => {
-                        return !self.facts.is_foreign_frame(receiver, self.library)
+                        return self.is_frame_receiver(receiver)
                             && args
                                 .find_argument_value("subset", 0)
                                 .is_some_and(|subset| self.key_list(subset).is_some());
                     }
                     "agg" | "aggregate" => {
                         return matches!(method_call(receiver), Some((frame, "groupby", _))
-                            if !self.facts.is_foreign_frame(frame, self.library))
+                            if self.is_frame_receiver(frame))
                             && self.flat_aggregation(args);
                     }
                     "assign" => self.assign_adds_no_rows(args),
@@ -1153,14 +1324,22 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
             ast::Expr::UnaryOp(unary) if unary.op == ast::UnaryOp::Invert => {
                 self.is_row_mask(&unary.operand, frame, depth + 1)
             }
-            ast::Expr::Call(_) => method_call(expr).is_some_and(|(receiver, method, _)| {
+            ast::Expr::Call(_) => method_call(expr).is_some_and(|(receiver, method, args)| {
+                if method == "between" {
+                    return is_column(receiver)
+                        && !has_star_or_kw_spread(args)
+                        && ["left", "right"].iter().enumerate().all(|(pos, bound)| {
+                            args.find_argument_value(bound, pos)
+                                .is_some_and(|value| is_column(value) || self.is_scalar(value))
+                        });
+                }
                 (method == "duplicated"
                     && receiver
                         .as_name_expr()
                         .is_some_and(|source| self.same_frame(source, frame)))
                     || (matches!(
                         method,
-                        "between" | "duplicated" | "isin" | "isna" | "isnull" | "notna" | "notnull"
+                        "duplicated" | "isin" | "isna" | "isnull" | "notna" | "notnull"
                     ) && is_column(receiver))
             }),
             ast::Expr::Name(name) => self.local_definitions(name).is_some_and(|definitions| {

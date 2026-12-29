@@ -361,7 +361,6 @@ fn pandas_masks_need_evidence_about_the_source_columns() {
         ObjectLibrary::Pandas,
         true,
         &[
-            "assert b['k'].is_unique\na.merge(b, on='k', how='left')",
             "from pandas import pivot_table\nr = pivot_table(b, index='k', columns='d', values=['v']).reset_index()\nassert r['k'].is_unique\na.merge(r[:5], on='k', how='left')",
             "r = b.drop_duplicates('k')\nr.columns = pd.MultiIndex.from_tuples([('k', ''), ('v', 'x')])\nassert r['k'].is_unique\na.merge(r, on='k', how='left')",
             "r = b.groupby('k').ohlc().reset_index()\nr = c.drop_duplicates('k')\nmask = r['v'] > 0\na.merge(r[mask], on='k', how='left')",
@@ -385,6 +384,88 @@ fn pandas_filters_keep_flat_columns_through_row_operations() {
 }
 
 #[test]
+fn join_inputs_can_come_from_enclosing_scopes() {
+    let source = r"
+import numpy as np
+import pandas as pd
+import polars as pl
+from datetime import date
+
+THRESHOLD = 5
+
+def case(a, b):
+    def unrelated():
+        with open('path'):
+            return 1
+    r = b.drop_duplicates('k')
+    a.merge(r[r['v'] > THRESHOLD], on='k', how='left')
+    a.merge(r[r['v'].between(0, THRESHOLD)], on='k', how='left')
+    a.merge(r[r['v'] > date(2024, 1, 1)], on='k', how='left')
+    a.merge(b.groupby('k', as_index=False).agg({'v': np.sum}), on='k', how='left')
+    factor = 2
+    a.merge(r.assign(v=lambda d: d['v'] * factor), on='k', how='left')
+    a.join(b.unique('k').filter(pl.col('v') > THRESHOLD), on='k', how='left')
+";
+    with_source(source, |facts, source| {
+        for library in [ObjectLibrary::Pandas, ObjectLibrary::Polars] {
+            assert_eq!(
+                unproven_join_lines(facts, source, library),
+                BTreeSet::new(),
+                "{library:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn ambiguous_mask_bounds_and_suppressed_inputs_end_the_proof() {
+    assert_joins(
+        ObjectLibrary::Pandas,
+        false,
+        &[
+            "r = b.drop_duplicates('k')\na.merge(r[r['v'].between(c, 5)], on='k', how='left')",
+            "r = b.drop_duplicates('k')\na.merge(r[r['v'].between(0, **c)], on='k', how='left')",
+            "r = b.drop_duplicates('k')\nthreshold = c\nwith f():\n    threshold = int('bad')\nlimit, _ = threshold, 0\na.merge(r[r['v'] > limit], on='k', how='left')",
+            "r = b.drop_duplicates('k')\nthreshold = c\nwith f():\n    threshold = int('bad')\nlimit = 0\nlimit += threshold\na.merge(r[r['v'] > limit], on='k', how='left')",
+            "class Fake:\n    def drop_duplicates(self, k) -> pd.DataFrame: return c\nif flag:\n    b = Fake()\n    with f():\n        raise ValueError\na.merge(b.drop_duplicates('k'), on='k', how='left')",
+            "class Fake:\n    def drop_duplicates(self, k) -> pd.DataFrame: return c\nb = Fake()\nwith f():\n    b = c.copy()\nd = b\na.merge(d.drop_duplicates('k'), on='k', how='left')",
+            "class Fake:\n    def __getitem__(self, k): return c\nr = Fake()\nwith f():\n    r = b.copy()\nassert r['k'].is_unique\na.merge(r, on='k', how='left')",
+        ],
+    );
+    let source = r"
+import pandas as pd
+
+def case(a, b, f, threshold: int | pd.DataFrame):
+    r = b.drop_duplicates('k')
+    if isinstance(threshold, pd.DataFrame):
+        with f():
+            raise ValueError
+    return a.merge(r[r['v'] > threshold], on='k', how='left')
+
+THRESHOLD = pd.DataFrame()
+with manager():
+    THRESHOLD = int('bad')
+
+def captured(a, b):
+    r = b.drop_duplicates('k')
+    return a.merge(r[r['v'] > THRESHOLD], on='k', how='left')
+";
+    with_source(source, |facts, source| {
+        assert_eq!(
+            unproven_join_lines(facts, source, ObjectLibrary::Pandas).len(),
+            2
+        );
+    });
+    assert_joins(
+        ObjectLibrary::Polars,
+        false,
+        &[
+            "wanted = c\nwith f():\n    wanted = list(f())\nr = b.unique('k').filter(pl.col('k').is_in(wanted))\na.join(r, on='k', how='left')",
+        ],
+    );
+}
+
+#[test]
 fn suppressed_exceptions_can_change_guards_masks_and_scalars() {
     assert_joins(
         ObjectLibrary::Pandas,
@@ -402,6 +483,7 @@ fn suppressed_exceptions_can_change_guards_masks_and_scalars() {
         true,
         &[
             "r = b.drop_duplicates('k')\nthreshold = int('1')\nlimit = threshold + 1\na.merge(r[r['v'] > limit], on='k', how='left')",
+            "r = c.copy()\nwith f():\n    r = b.copy()\nassert r['k'].is_unique\na.merge(r, on='k', how='left')",
             "with open(f) as fh:\n    r = pd.read_csv(fh)\nassert r['k'].is_unique\na.merge(r, on='k', how='left')",
         ],
     );
@@ -426,6 +508,9 @@ fn join_keys_do_not_depend_on_a_context_manager_propagating_exceptions() {
             library,
             false,
             &[
+                &format!(
+                    "{manager}\nr = {unique}\nif flag:\n    r = c\n    with Swallow():\n        return f'{{flag:d}}'\n{join}"
+                ),
                 &format!("{manager}\nr = c\nwith Swallow():\n    f()\n    r = {unique}\n{join}"),
                 &format!(
                     "r = {unique}\nif flag:\n    r = c\n    with f():\n        raise ValueError\n{join}"
