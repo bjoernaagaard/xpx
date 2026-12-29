@@ -708,9 +708,6 @@ fn separator_prefix_blocks_all_groups(
     {
         return false;
     }
-    if v0 == v1 || v0 == v2 || v1 == v2 {
-        return true;
-    }
     let mut prev = v2;
     let mut max_len = v0.len().max(v1.len()).max(v2.len());
     let mut seen: Option<FxHashSet<&str>> = None;
@@ -1824,13 +1821,22 @@ def all_oversized_match(base, sink):
         }
         assert!(run(&src).is_empty());
 
-        let mut src4 = String::from("def f(source, sink):\n");
-        let keys4 = ["p_", "p_a", "p_b", "p_a"];
-        for i in 0..120 {
-            let key = keys4[i % keys4.len()];
-            writeln!(src4, "    v = source['{key}']\n    sink['{key}'] = v")
+        let mut src20 = String::from("def f(source, sink):\n");
+        let mut keys20 = vec!["p_".to_owned()];
+        for j in 0..18 {
+            keys20.push(format!("p_{j:02}"));
+        }
+        keys20.push("p_05".to_owned());
+        for key in &keys20 {
+            writeln!(src20, "    v = source['{key}']\n    sink['{key}'] = v")
                 .expect("writing to a String cannot fail");
         }
-        assert!(run(&src4).is_empty());
+        let diags = run(&src20);
+        assert_eq!(diags.len(), 1);
+        let (fixed, applied) = apply_fixes(&src20, &diags, true);
+        assert_eq!(applied, 1);
+        assert!(fixed.contains("source['p_']"), "{fixed}");
+        assert!(fixed.contains("\"00\""), "{fixed}");
+        assert!(fixed.contains("\"17\""), "{fixed}");
     }
 }
