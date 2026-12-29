@@ -49,6 +49,7 @@ pub struct Checker<'a> {
     active_packs: PackSet,
     rule_set: &'a RuleSet,
     config: &'a Config,
+    policies: Option<Box<crate::policy::FilePolicies<'a>>>,
     source_references: Option<Cow<'a, CollectedReferences>>,
     first_declaration_cache: FxHashMap<(ScopeId, &'a str), Option<TextRange>>,
     active_type_params: Vec<(ScopeId, &'a str)>,
@@ -112,7 +113,14 @@ impl<'a> Checker<'a> {
             }
         }
         let imported_roots = collect_imported_modules(&module.body);
-        let active_packs = rule_set.active_packs(&imported_roots);
+        let mut active_packs = rule_set.active_packs(&imported_roots);
+        let policies = config
+            .policies
+            .as_ref()
+            .and_then(|p| p.for_file(config, path, rule_set));
+        if policies.is_some() {
+            active_packs.insert(Pack::Policy);
+        }
         if active_packs.is_empty() {
             if !source.contains("xpx:") {
                 return Vec::new();
@@ -148,6 +156,7 @@ impl<'a> Checker<'a> {
             isolated_edits: RefCell::default(),
             eval_scope: Cell::new(None),
             active_packs,
+            policies,
             rule_set,
             config,
             source_references: None,
@@ -178,29 +187,40 @@ impl<'a> Checker<'a> {
             .map(Cow::Borrowed);
         }
         checker.visit_body(&module.body);
-        checker.isolate_import_fixes();
-        if source.contains("xpx:") {
-            let mut diagnostics = std::mem::take(&mut checker.diagnostics);
-            let source_derived_name_active = checker.source_references.is_some();
-            let ctx = SuppressionContext {
-                meta: MetaEmitContext {
-                    source: checker.source,
-                    path: citation_path.as_deref().unwrap_or(checker.path),
-                    locator: checker.locator(),
-                    rule_set: checker.rule_set,
-                    config: checker.config,
-                    source_derived_name_active,
-                },
-                tokens: checker.tokens,
-                indexer: checker.indexer(),
-            };
-            apply_suppressions(&ctx, &mut diagnostics);
-            checker.diagnostics = diagnostics;
-        }
+        checker.finish_diagnostics(citation_path.as_deref().unwrap_or(path));
         if !checker.diagnostics.is_empty() {
             crate::baseline::capture_scopes(module, tokens, Some(&checker.semantic));
         }
         checker.diagnostics
+    }
+
+    fn finish_diagnostics(&mut self, suppression_path: &Path) {
+        let mut canonical = self
+            .policies
+            .take()
+            .map_or_default(|policies| policies.finish(self));
+        self.isolate_import_fixes();
+        if self.source.contains("xpx:") {
+            let mut diagnostics = std::mem::take(&mut self.diagnostics);
+            let source_derived_name_active = self.source_references.is_some();
+            let ctx = SuppressionContext {
+                meta: MetaEmitContext {
+                    source: self.source,
+                    path: suppression_path,
+                    locator: self.locator(),
+                    rule_set: self.rule_set,
+                    config: self.config,
+                    source_derived_name_active,
+                },
+                tokens: self.tokens,
+                indexer: self.indexer(),
+            };
+            apply_suppressions(&ctx, &mut diagnostics, &mut canonical);
+            self.diagnostics = diagnostics;
+        }
+        if !canonical.is_empty() {
+            rules::python::canonical_api::report(self, &canonical);
+        }
     }
 
     // A module-private rename can be reported before a conflicting import is requested.
@@ -800,6 +820,13 @@ impl<'a> Checker<'a> {
         });
     }
 
+    fn check_policy_stmt(&mut self, stmt: &Stmt) {
+        if let Some(mut policies) = self.policies.take() {
+            policies.check_stmt(self, stmt);
+            self.policies = Some(policies);
+        }
+    }
+
     fn visit_in_scope<F>(&mut self, range: TextRange, reset_loop_depth: bool, f: F)
     where
         F: FnOnce(&mut Self),
@@ -869,7 +896,7 @@ fn module_has_future_annotations(body: &[Stmt]) -> bool {
     false
 }
 
-fn expr_head_name(mut expr: &Expr) -> Option<&ruff_python_ast::ExprName> {
+pub(crate) fn expr_head_name(mut expr: &Expr) -> Option<&ruff_python_ast::ExprName> {
     while let Expr::Attribute(attr) = expr {
         expr = &attr.value;
     }
@@ -879,7 +906,9 @@ fn expr_head_name(mut expr: &Expr) -> Option<&ruff_python_ast::ExprName> {
     }
 }
 
-fn expr_head_and_attrs(mut expr: &Expr) -> Option<(&ruff_python_ast::ExprName, Vec<&str>)> {
+pub(crate) fn expr_head_and_attrs(
+    mut expr: &Expr,
+) -> Option<(&ruff_python_ast::ExprName, Vec<&str>)> {
     let mut attrs = Vec::new();
     while let Expr::Attribute(attr) = expr {
         attrs.push(attr.attr.as_str());
@@ -911,6 +940,9 @@ impl<'a> Visitor<'a> for Checker<'a> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         self.semantic.push_node(stmt);
         rules::check_stmt(self, stmt);
+        if !matches!(stmt, Stmt::ClassDef(_)) {
+            self.check_policy_stmt(stmt);
+        }
 
         match stmt {
             Stmt::FunctionDef(func) => {
@@ -993,6 +1025,8 @@ impl<'a> Visitor<'a> for Checker<'a> {
                     self.visit_type_params(type_params);
                     self.semantic.flags = prev_flags;
                 }
+                // Base expressions see the class's PEP 695 type parameters.
+                self.check_policy_stmt(stmt);
                 if let Some(args) = &cls.arguments {
                     self.visit_arguments(args);
                 }
@@ -1039,6 +1073,10 @@ impl<'a> Visitor<'a> for Checker<'a> {
     fn visit_expr(&mut self, expr: &'a Expr) {
         self.semantic.push_node(expr);
         rules::check_expr(self, expr);
+        if let Some(mut policies) = self.policies.take() {
+            policies.check_expr(self, expr);
+            self.policies = Some(policies);
+        }
 
         match expr {
             Expr::Call(call) => {

@@ -10,6 +10,7 @@ use rustc_hash::FxHashMap;
 use crate::config::Config;
 use crate::diagnostic::Diagnostic;
 use crate::registry::{FixSafety, META_RULES, Pack, RuleMeta, RuleSet, Severity, all_rules};
+use crate::rules::python::canonical_api;
 
 pub static UNUSED_SUPPRESSION_RULE: RuleMeta = RuleMeta {
     id: "xpx/unused-suppression",
@@ -55,7 +56,12 @@ enum ResolvedRule {
     Unknown,
 }
 
-fn resolve_rule_id(raw: &str) -> ResolvedRule {
+fn resolve_rule_id(raw: &str, config: &Config) -> ResolvedRule {
+    if raw.starts_with("policy/")
+        && let Some(rule) = config.policy_rule(raw)
+    {
+        return ResolvedRule::Exact(rule);
+    }
     let lookup = &*RULE_LOOKUP;
     if let Some(&rule) = lookup.by_id.get(raw) {
         return ResolvedRule::Exact(rule);
@@ -92,17 +98,24 @@ struct InvalidSuppression {
     message: String,
 }
 
-#[derive(Debug, Default)]
-struct ParsedSuppressions {
+#[derive(Debug)]
+struct ParsedSuppressions<'a> {
+    config: &'a Config,
     entries: Vec<SuppressionEntry>,
     by_line: FxHashMap<usize, Vec<usize>>,
     invalid: Vec<InvalidSuppression>,
     multiline_string_lines: Vec<(usize, usize)>,
 }
 
-impl ParsedSuppressions {
-    fn from_tokens(source: &str, tokens: &Tokens, locator: &LineIndex) -> Self {
-        let mut parsed = Self::default();
+impl<'a> ParsedSuppressions<'a> {
+    fn from_tokens(source: &str, tokens: &Tokens, locator: &LineIndex, config: &'a Config) -> Self {
+        let mut parsed = Self {
+            config,
+            entries: Vec::new(),
+            by_line: FxHashMap::default(),
+            invalid: Vec::new(),
+            multiline_string_lines: Vec::new(),
+        };
         for token in tokens {
             if token.kind().is_comment() {
                 let text = &source[token.range()];
@@ -263,7 +276,7 @@ impl ParsedSuppressions {
     }
 
     fn record_rule_token(&mut self, token: &str, range: TextRange, line: usize) {
-        match resolve_rule_id(token) {
+        match resolve_rule_id(token, self.config) {
             ResolvedRule::Exact(rule) => {
                 let idx = self.entries.len();
                 self.entries.push(SuppressionEntry {
@@ -374,6 +387,13 @@ impl ParsedSuppressions {
 }
 
 fn is_rule_active_for_config(rule: &RuleMeta, ctx: &MetaEmitContext<'_>) -> bool {
+    if rule.pack == Pack::Policy || rule.id == "python/canonical-api" {
+        return ctx
+            .config
+            .policies
+            .as_ref()
+            .is_some_and(|p| p.active_for_path(ctx.config, ctx.path, rule));
+    }
     match rule.id {
         "python/citation-outside-references" => ctx.config.matches_citation_path(ctx.path),
         "python/source-derived-name" => ctx.source_derived_name_active,
@@ -398,8 +418,17 @@ pub(crate) struct SuppressionContext<'a> {
 
 /// Filter suppressed diagnostics in place and append any `xpx/invalid-suppression` or
 /// `xpx/unused-suppression` diagnostics.
-pub(crate) fn apply_suppressions(ctx: &SuppressionContext<'_>, diagnostics: &mut Vec<Diagnostic>) {
-    let mut parsed = ParsedSuppressions::from_tokens(ctx.meta.source, ctx.tokens, ctx.meta.locator);
+pub(crate) fn apply_suppressions(
+    ctx: &SuppressionContext<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+    canonical: &mut Vec<canonical_api::Hit<'_>>,
+) {
+    let mut parsed = ParsedSuppressions::from_tokens(
+        ctx.meta.source,
+        ctx.tokens,
+        ctx.meta.locator,
+        ctx.meta.config,
+    );
     if parsed.entries.is_empty() && parsed.invalid.is_empty() {
         return;
     }
@@ -411,15 +440,12 @@ pub(crate) fn apply_suppressions(ctx: &SuppressionContext<'_>, diagnostics: &mut
     );
     let mut candidates = Vec::with_capacity(4);
 
-    diagnostics.retain(|diag| {
-        collect_candidate_lines(
-            diag.range,
-            ctx.meta.locator,
-            &jump_intervals,
-            &mut candidates,
-        );
-        !parsed.suppress_diagnostic(&candidates, diag.rule.id)
-    });
+    let mut visible = |range, rule| {
+        collect_candidate_lines(range, ctx.meta.locator, &jump_intervals, &mut candidates);
+        !parsed.suppress_diagnostic(&candidates, rule)
+    };
+    diagnostics.retain(|diag| visible(diag.range, diag.rule.id));
+    canonical.retain(|hit| visible(hit.range(), canonical_api::RULE.id));
 
     parsed.emit_meta_diagnostics(&ctx.meta, diagnostics);
 }
@@ -438,7 +464,7 @@ pub(crate) fn check_suppressions_only(
         return Vec::new();
     }
     let locator = LineIndex::from_source_text(source);
-    let parsed = ParsedSuppressions::from_tokens(source, tokens, &locator);
+    let parsed = ParsedSuppressions::from_tokens(source, tokens, &locator, config);
     let mut diagnostics = Vec::new();
     let meta = MetaEmitContext {
         source,

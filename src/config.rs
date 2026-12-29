@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde::de::{self, MapAccess, Visitor, value::MapAccessDeserializer};
 
 use crate::diagnostic::OutputFormat;
+use crate::policy::{Policies, RawPolicy};
 pub use crate::references::CollectedReferences;
 use crate::references::{
     CollectionMode, ReferenceExtractFlags, collect_references_with_sources,
@@ -120,7 +121,7 @@ enum ExcludeScope {
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(try_from = "String", bound = "")]
-struct Named<T: ValueEnum>(T);
+pub(crate) struct Named<T: ValueEnum>(pub(crate) T);
 
 impl<T: ValueEnum> TryFrom<String> for Named<T> {
     type Error = String;
@@ -177,6 +178,9 @@ struct RawReferencesConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 struct RawConfig {
+    policy: Vec<RawPolicy>,
+    #[serde(deserialize_with = "deserialize_table_only")]
+    canonical_apis: BTreeMap<String, toml::Value>,
     select: Option<Vec<String>>,
     ignore: Option<Vec<String>>,
     per_file_ignores: BTreeMap<String, Vec<String>>,
@@ -247,6 +251,7 @@ struct CompiledMatchers {
 /// Validated project configuration loaded from `xpx.toml`, `pyproject.toml`, or defaults.
 #[derive(Debug, Clone)]
 pub struct Config {
+    pub(crate) policies: Option<Arc<Policies>>,
     project_root: PathBuf,
     source_file: Option<PathBuf>,
     select: Option<Vec<String>>,
@@ -293,6 +298,7 @@ impl Config {
         Self {
             project_root,
             source_file: None,
+            policies: None,
             select: None,
             ignore: None,
             per_file_ignores: BTreeMap::new(),
@@ -399,22 +405,13 @@ impl Config {
         for dir in start_dir.ancestors() {
             let xpx_toml = dir.join("xpx.toml");
             if probe_config_file(&xpx_toml)? {
-                let mut config = Self::load_xpx_file(&xpx_toml, dir)?;
+                let mut config = Self::load_xpx_file(&xpx_toml, dir, boundary_dir.is_none())?;
                 config.auto_discover_pyproject_deps = true;
                 if let Some((dep_dir, dep_doc)) = &nearest_project {
                     config.apply_pyproject_doc(dep_doc, dep_dir);
                     config.fallback_deps_dir = Some(dep_dir.clone());
                 } else if let Some(boundary) = &boundary_dir {
                     config.fallback_deps_dir = Some(boundary.clone());
-                } else {
-                    let sibling = dir.join("pyproject.toml");
-                    if probe_config_file(&sibling)?
-                        && let Ok(raw) = fs::read_to_string(&sibling)
-                        && let Ok(doc) = toml::from_str::<toml::Value>(&raw)
-                        && has_project_boundary(&doc)
-                    {
-                        config.apply_pyproject_doc(&doc, dir);
-                    }
                 }
                 return Ok(config);
             }
@@ -507,25 +504,27 @@ impl Config {
                     )
                 })?
         } else {
-            let mut cfg = Self::load_xpx_file(path, &project_root)?;
-            let sibling = project_root.join("pyproject.toml");
-            if probe_config_file(&sibling)?
-                && let Ok(raw) = fs::read_to_string(&sibling)
-                && let Ok(doc) = toml::from_str::<toml::Value>(&raw)
-                && has_project_boundary(&doc)
-            {
-                cfg.apply_pyproject_doc(&doc, &project_root);
-            }
-            cfg
+            Self::load_xpx_file(path, &project_root, true)?
         };
         config.auto_discover_pyproject_deps = true;
         Ok(config)
     }
 
-    fn load_xpx_file(path: &Path, project_root: &Path) -> Result<Self> {
+    fn load_xpx_file(path: &Path, project_root: &Path, check_sibling: bool) -> Result<Self> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("failed to read configuration file `{}`", path.display()))?;
-        Self::parse_xpx_toml(&content, project_root, Some(path.to_path_buf()))
+        // A failed probe must not leave policy IDs interned by parse_xpx_toml.
+        let sibling = project_root.join("pyproject.toml");
+        let has_sibling = check_sibling && probe_config_file(&sibling)?;
+        let mut config = Self::parse_xpx_toml(&content, project_root, Some(path.to_path_buf()))?;
+        if has_sibling
+            && let Ok(raw) = fs::read_to_string(&sibling)
+            && let Ok(doc) = toml::from_str::<toml::Value>(&raw)
+            && has_project_boundary(&doc)
+        {
+            config.apply_pyproject_doc(&doc, project_root);
+        }
+        Ok(config)
     }
 
     /// Parse top-level `xpx.toml` contents strictly.
@@ -583,7 +582,6 @@ impl Config {
     ) -> Result<Self> {
         let label = config_label(source_file.as_deref());
         validate_raw_config(&raw, &label)?;
-
         let python_version = raw
             .python_version
             .as_deref()
@@ -636,9 +634,14 @@ impl Config {
         let rules: BTreeMap<String, Severity> =
             raw.rules.into_iter().map(|(k, v)| (k, v.0)).collect();
 
+        // Intern policy metadata only after every fallible config check has passed.
+        let policies = Policies::compile(raw.policy, raw.canonical_apis)
+            .with_context(|| format!("invalid {label}"))?;
+
         Ok(Self {
             project_root,
             source_file,
+            policies,
             select: raw.select,
             ignore: raw.ignore,
             per_file_ignores: raw.per_file_ignores,
@@ -668,6 +671,60 @@ impl Config {
                 pyproject_deps_cache: Mutex::new(FxHashMap::default()),
             }),
         })
+    }
+
+    #[must_use]
+    pub fn policy_rule(&self, id: &str) -> Option<&'static RuleMeta> {
+        self.policies.as_ref()?.rules().find(|r| r.id == id)
+    }
+
+    pub fn rule_set(
+        &self,
+        select: Option<&[String]>,
+        ignore: &[String],
+        mode: TypeCheckMode,
+    ) -> Result<RuleSet> {
+        match &self.policies {
+            Some(policies) => RuleSet::with_policies(select, ignore, mode, policies.rules()),
+            None => RuleSet::from_optional_selectors_with_mode(select, ignore, mode),
+        }
+    }
+
+    pub fn policy_test_path(&self, path: &Path) -> Result<PathBuf> {
+        let cwd;
+        let root = if self.project_root.as_os_str().is_empty() {
+            cwd = std::env::current_dir()?;
+            cwd.as_path()
+        } else {
+            &self.project_root
+        };
+        let candidate = root.join(path);
+        let fallback;
+        let canonical_root = if let Some(root) = self.compiled.canonical_project_root.as_deref() {
+            root
+        } else {
+            fallback = crate::diagnostic::canonicalize_existing_ancestor(root)
+                .context("cannot resolve the project root")?;
+            fallback.as_path()
+        };
+        if path.file_name().is_none()
+            || path
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+            || crate::diagnostic::canonicalize_existing_ancestor(&candidate)
+                .is_none_or(|resolved| !resolved.starts_with(canonical_root))
+        {
+            bail!("--path must name a project-relative file inside the project root");
+        }
+        Ok(candidate)
+    }
+
+    pub(crate) fn relative_path(&self, path: &Path) -> Option<PathBuf> {
+        project_relative_path(
+            &self.project_root,
+            self.compiled.canonical_project_root.as_deref(),
+            path,
+        )
     }
 
     #[must_use]
@@ -874,11 +931,7 @@ impl Config {
             return Cow::Borrowed(base);
         }
 
-        let rel = project_relative_path(
-            &self.project_root,
-            self.compiled.canonical_project_root.as_deref(),
-            path,
-        );
+        let rel = self.relative_path(path);
         let rel_slash = rel.as_deref().map(path_to_slash_str);
         let file_name = path.file_name().and_then(|n| n.to_str());
 
@@ -902,7 +955,10 @@ impl Config {
         if ignored.is_empty() {
             Cow::Borrowed(base)
         } else {
-            Cow::Owned(base.without_selectors(&ignored))
+            Cow::Owned(base.without_selectors_and_policies(
+                &ignored,
+                self.policies.iter().flat_map(|p| p.rules()),
+            ))
         }
     }
 
@@ -1175,25 +1231,29 @@ fn format_parse_error(source_file: Option<&Path>, err: &toml::de::Error) -> anyh
 }
 
 fn validate_raw_config(raw: &RawConfig, label: &str) -> Result<()> {
-    if let Some(select) = &raw.select {
-        validate_selectors(select, "select", label)?;
-    }
-    if let Some(ignore) = &raw.ignore {
-        validate_selectors(ignore, "ignore", label)?;
+    let validate = |selector: &str, field: &str| -> Result<()> {
+        if !is_known_selector(selector)
+            && !selector
+                .strip_prefix("policy/")
+                .is_some_and(|id| raw.policy.iter().any(|p| p.id == id))
+        {
+            bail!("invalid {label}: unknown rule or pack selector `{selector}` in `{field}`");
+        }
+        Ok(())
+    };
+    for (field, selectors) in [("select", &raw.select), ("ignore", &raw.ignore)] {
+        for selector in selectors.iter().flatten() {
+            validate(selector, field)?;
+        }
     }
     for (pattern, selectors) in &raw.per_file_ignores {
+        let field = format!("per-file-ignores.\"{pattern}\"");
         for selector in selectors {
-            if !is_known_selector(selector) {
-                bail!(
-                    "invalid {label}: unknown rule or pack selector `{selector}` in `per-file-ignores.\"{pattern}\"`"
-                );
-            }
+            validate(selector, &field)?;
         }
     }
     for selector in raw.rules.keys() {
-        if !is_known_selector(selector) {
-            bail!("invalid {label}: unknown rule or pack selector `{selector}` in `rules`");
-        }
+        validate(selector, "rules")?;
     }
     if let (Some(Named(fail_on)), Some(Named(min_severity))) = (raw.fail_on, raw.min_severity)
         && let Some(threshold) = fail_on.threshold()
@@ -1204,15 +1264,6 @@ fn validate_raw_config(raw: &RawConfig, label: &str) -> Result<()> {
             fail_on.as_str(),
             min_severity.as_str(),
         );
-    }
-    Ok(())
-}
-
-fn validate_selectors(selectors: &[String], field: &str, label: &str) -> Result<()> {
-    for selector in selectors {
-        if !is_known_selector(selector) {
-            bail!("invalid {label}: unknown rule or pack selector `{selector}` in `{field}`");
-        }
     }
     Ok(())
 }
@@ -1315,7 +1366,7 @@ fn has_windows_drive_prefix(s: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-fn normalize_glob_pattern(
+pub(crate) fn normalize_glob_pattern(
     raw: &str,
     field: &str,
     label: &str,

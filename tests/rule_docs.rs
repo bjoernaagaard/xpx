@@ -73,7 +73,7 @@ fn find_unknown_xpx_cli_subcommand(text: &str) -> Option<String> {
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .collect();
-        if !subcmd.is_empty() && !matches!(subcmd.as_str(), "check" | "rules" | "rule") {
+        if !subcmd.is_empty() && !matches!(subcmd.as_str(), "check" | "rules" | "rule" | "policy") {
             return Some(format!("`xpx {subcmd}`"));
         }
         start = cmd_start;

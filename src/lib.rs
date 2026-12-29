@@ -4,6 +4,7 @@ pub mod config;
 pub mod diagnostic;
 pub mod edits;
 pub mod notebook;
+mod policy;
 mod references;
 pub mod registry;
 pub mod rules;

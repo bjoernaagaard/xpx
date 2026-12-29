@@ -1,3 +1,4 @@
+pub mod canonical_api;
 pub mod citation_outside_references;
 pub mod comprehension_among_arguments;
 pub mod comprehension_merges_dicts;
@@ -54,6 +55,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 pub const RULES: &[&RuleMeta] = &[
+    &canonical_api::RULE,
     &citation_outside_references::RULE,
     &comprehension_among_arguments::RULE,
     &comprehension_merges_dicts::RULE,

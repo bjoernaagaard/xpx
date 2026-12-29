@@ -17,7 +17,9 @@ use crate::config::{Config, resolve_existing_or_lexical};
 use crate::diagnostic::canonicalize_existing_ancestor;
 use crate::registry::{META_RULES, Severity, all_rules};
 use crate::{CheckOptions, CheckSummary, FileCheckResult, collect_python_files_with_config};
-pub(crate) use scopes::{capture_scopes, historical, recording_snapshot};
+pub(crate) use scopes::{
+    capture_canonical, capture_policy_target, capture_scopes, historical, recording_snapshot,
+};
 
 #[derive(Debug, clap::Args)]
 pub struct BaselineArgs {
@@ -399,7 +401,9 @@ impl<'a> Targets<'a> {
         let rules: BTreeMap<_, _> = all_rules()
             .iter()
             .chain(META_RULES.iter())
-            .map(|&r| (r.id, r))
+            .copied()
+            .chain(options.config.policies.iter().flat_map(|p| p.rules()))
+            .map(|r| (r.id, r))
             .collect();
         for mut entry in snapshot.entries {
             let key = &entry.fingerprint;
