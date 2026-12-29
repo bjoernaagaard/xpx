@@ -18,7 +18,9 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::hash_map::Entry;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use ignore::WalkBuilder;
@@ -210,10 +212,12 @@ pub fn collect_python_files_with_config(
                 entry.insert(files.len());
                 files.push(path);
             }
-            // Keep the notebook name of a file, so another name cannot bypass its protection.
+            // Prefer the notebook spelling so per-file ignores apply in either argument order.
             Entry::Occupied(entry) => {
                 let kept = &mut files[*entry.get()];
-                if notebook::is_notebook_path(&path) && !notebook::is_notebook_path(kept) {
+                if notebook::has_notebook_extension(&path)
+                    && !notebook::has_notebook_extension(kept)
+                {
                     *kept = path;
                 }
             }
@@ -315,7 +319,7 @@ fn check_source_with_resolved_rules(
     config: &Config,
 ) -> FileCheckResult {
     if notebook::is_notebook_path(path) {
-        return notebook::check_notebook_source(source, path, rule_set, config);
+        return notebook::check_notebook_source(source, path, rule_set, config, None);
     }
     check_python_source(source, path, rule_set, config)
 }
@@ -447,12 +451,7 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
             refreshed.fix = false;
             refreshed.fix_output = FixOutput::InPlace;
             refreshed.config = options.config.with_fresh_references();
-            let prev_applied = res.fixes_applied;
-            let prev_fix_counts = std::mem::take(&mut res.fix_counts);
-            let prev_max_severity = res.max_fixed_severity;
-            let prev_warnings = std::mem::take(&mut res.fix_warnings);
-            let prev_diff = res.diff.take();
-            res = if let Some(ref diff) = prev_diff {
+            let mut next = if let Some(diff) = &res.diff {
                 let mut overrides = FxHashMap::default();
                 overrides.insert(canon_key, diff.fixed.as_str());
                 refreshed
@@ -462,11 +461,8 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
             } else {
                 check_file_once(path, &refreshed)
             };
-            res.fixes_applied = prev_applied;
-            res.fix_counts = prev_fix_counts;
-            res.max_fixed_severity = prev_max_severity;
-            res.fix_warnings = prev_warnings;
-            res.diff = prev_diff;
+            next.retain_fix_outcome(res);
+            res = next;
         }
     }
     res
@@ -745,6 +741,40 @@ fn isolate_valid_fixes(
     }
 }
 
+impl FileCheckResult {
+    /// A reference refresh rechecks the same final text without running autofix. Do not
+    /// re-advertise notebook edits that validation rejected on that text.
+    fn retain_fix_outcome(&mut self, previous: Self) {
+        self.fixes_applied = previous.fixes_applied;
+        self.fix_counts = previous.fix_counts;
+        self.max_fixed_severity = previous.max_fixed_severity;
+        self.fix_warnings = previous.fix_warnings;
+        self.diff = previous.diff;
+        if previous.notebook.is_some() && !self.fix_warnings.is_empty() {
+            self.notebook = self.notebook.take().or(previous.notebook);
+            // Match repeated identical aliases in report order, even when only one
+            // occurrence has a comment that prevents its fix.
+            let mut withheld = FxHashMap::<_, Vec<bool>>::default();
+            for d in previous.diagnostics.iter().rev() {
+                withheld
+                    .entry((d.rule.id, d.range, d.message.as_str()))
+                    .or_default()
+                    .push(d.fix.is_none());
+            }
+            for diagnostic in &mut self.diagnostics {
+                let key = (
+                    diagnostic.rule.id,
+                    diagnostic.range,
+                    diagnostic.message.as_str(),
+                );
+                if withheld.get_mut(&key).and_then(Vec::pop) == Some(true) {
+                    diagnostic.fix = None;
+                }
+            }
+        }
+    }
+}
+
 fn refresh_reference_diagnostics(
     results: Vec<(PathBuf, FileCheckResult)>,
     options: &CheckOptions,
@@ -815,26 +845,21 @@ fn refresh_reference_diagnostics(
 
     results
         .into_par_iter()
-        .map(|(path, mut prev)| {
+        .map(|(path, prev)| {
             if prev.io_error.is_some()
                 || prev.syntax_error.is_some()
                 || !refreshed.config.matches_name_path(&path)
             {
                 return (path, prev);
             }
-            let prev_diff = prev.diff.take();
-            let mut next = if let Some(ref diff) = prev_diff {
+            let mut next = if let Some(diff) = &prev.diff {
                 check_source_with_options(&diff.fixed, &path, &refreshed)
             } else if is_diff {
                 check_path_with_cache(&path, &refreshed, pre_read)
             } else {
                 check_path_with_cache(&path, &refreshed, &refreshed_cache)
             };
-            next.fixes_applied = prev.fixes_applied;
-            next.fix_counts = prev.fix_counts;
-            next.max_fixed_severity = prev.max_fixed_severity;
-            next.fix_warnings = prev.fix_warnings;
-            next.diff = prev_diff;
+            next.retain_fix_outcome(prev);
             (path, next)
         })
         .collect()
@@ -925,6 +950,86 @@ fn summarize(
     summary
 }
 
+/// Persists `contents` via a same-directory temporary file (created `0600` on Unix before any
+/// bytes are written) and atomic `rename`, preserving existing permissions and refusing read-only
+/// targets so a partial or failed write (e.g., `EFBIG` / `ENOSPC`) never truncates or corrupts
+/// the original file on disk. Note: atomic replace-by-rename breaks existing hard links, matching
+/// standard editor/formatter semantics.
+fn write_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    // Replace the target in its own directory, leaving any symlinks intact.
+    let path = fs::canonicalize(path)?;
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target path has no parent directory",
+        )
+    })?;
+    let existing_perms = fs::metadata(&path)?.permissions();
+    if existing_perms.readonly() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to overwrite read-only file",
+        ));
+    }
+    let pid = std::process::id();
+
+    let (tmp_path, mut tmp_file) = create_unique_temp_file(parent, pid, &TMP_COUNTER)?;
+
+    let write_result = (|| -> std::io::Result<()> {
+        tmp_file.write_all(contents.as_bytes())?;
+        tmp_file.flush()?;
+        tmp_file.set_permissions(existing_perms)?;
+        Ok(())
+    })();
+    drop(tmp_file);
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+fn create_unique_temp_file(
+    parent: &Path,
+    pid: u32,
+    counter: &AtomicU64,
+) -> std::io::Result<(PathBuf, fs::File)> {
+    let mut last_err = None;
+    for _ in 0..64 {
+        let seq = counter.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".xpx-fix-tmp-{pid}-{seq}"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary file for atomic write",
+        )
+    }))
+}
+
 fn check_cached_source(
     path: &Path,
     source: Cow<'_, str>,
@@ -932,7 +1037,15 @@ fn check_cached_source(
     execution: FixExecution,
 ) -> FileCheckResult {
     if notebook::is_notebook_path(path) {
-        return notebook::check_notebook_with_options(&source, path, options);
+        let mut result = notebook::check_notebook_with_options(&source, path, options);
+        if execution == FixExecution::AllowDiskWrite
+            && options.fix_output == FixOutput::InPlace
+            && let Some(diff) = result.diff.take()
+            && let Err(err) = write_file_atomically(path, &diff.fixed)
+        {
+            return io_failure(path, format!("failed to write fixed notebook: {err}"));
+        }
+        return result;
     }
 
     let effective_rules = options.config.rule_set_for_path(&options.rule_set, path);
@@ -994,7 +1107,7 @@ fn check_cached_source(
         }
     } else {
         if res.fixes_applied > 0
-            && let Err(err) = fs::write(path, &final_source)
+            && let Err(err) = write_file_atomically(path, &final_source)
         {
             return io_failure(path, format!("failed to write fixed file: {err}"));
         }

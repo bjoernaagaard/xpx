@@ -989,7 +989,7 @@ _ = arch_model(y).fit().forecast(horizon=3)
 }
 
 #[test]
-fn stdin_fix_preserves_syntax_errors_rejects_ipynb_and_validates_flags() {
+fn stdin_fix_preserves_syntax_errors_and_validates_notebooks_and_flags() {
     let bin = env!("CARGO_BIN_EXE_xpx");
 
     // Syntax error on stdin `--fix`: stdout preserves original source unchanged (never wipes
@@ -1016,20 +1016,19 @@ fn stdin_fix_preserves_syntax_errors_rejects_ipynb_and_validates_flags() {
         String::from_utf8_lossy(&syn_out.stderr)
     );
 
-    // `.ipynb` rejection stays intact with `--fix`: empty stdout, IO error on stderr, exit 2.
+    // Empty v4 notebooks pass through byte-for-byte. Unsupported versions remain IO errors.
     for nb in ["notebook.ipynb", "NOTEBOOK.IPYNB"] {
-        let nb_out = run_stdin(
-            bin,
-            &["check", "--no-config", "-", "--stdin-filename", nb, "--fix"],
-            br#"{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}"#,
-        );
-        assert_eq!(nb_out.status.code(), Some(2));
-        assert_eq!(nb_out.stdout, b"");
-        assert!(
-            String::from_utf8_lossy(&nb_out.stderr).contains(".ipynb"),
-            "stderr: {}",
-            String::from_utf8_lossy(&nb_out.stderr)
-        );
+        let args = ["check", "--no-config", "-", "--stdin-filename", nb, "--fix"];
+        let valid = br#"{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}"#;
+        let clean = run_stdin(bin, &args, valid);
+        assert_eq!(clean.status.code(), Some(0));
+        assert_eq!(clean.stdout, valid);
+
+        let unsupported = br#"{"cells": [], "metadata": {}, "nbformat": 3, "nbformat_minor": 0}"#;
+        let rejected = run_stdin(bin, &args, unsupported);
+        assert_eq!(rejected.status.code(), Some(2));
+        assert_eq!(rejected.stdout, b"");
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("io error"));
     }
 
     // Invalid UTF-8 on stdin `--fix`: empty stdout, IO error on stderr, exit 2.

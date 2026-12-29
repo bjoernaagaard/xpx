@@ -20,7 +20,7 @@ use similar::TextDiff;
 use crate::baseline::Comparison;
 use crate::notebook::{NotebookMaps, ReportLocation, report_location};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::{CheckSummary, FileDiff};
+use crate::{CheckSummary, FileDiff, FixWarning};
 
 #[derive(Debug, Clone)]
 pub struct Diagnostic {
@@ -400,6 +400,35 @@ fn github_file_property(path: &Path) -> Cow<'_, Path> {
     }
 }
 
+impl FixWarning {
+    fn cell_location<'a>(&self, notebooks: &'a NotebookMaps) -> Option<ReportLocation<'a>> {
+        let location = LineColumn {
+            line: OneIndexed::new(self.line?)?,
+            column: OneIndexed::MIN,
+        };
+        let shown = report_location(notebooks, &self.path, location);
+        shown.cell.map(|_| shown)
+    }
+
+    pub fn display<'a>(&'a self, notebooks: &'a NotebookMaps) -> impl fmt::Display + 'a {
+        fmt::from_fn(move |f| {
+            let Some(ReportLocation {
+                cell: Some(cell),
+                location,
+                ..
+            }) = self.cell_location(notebooks)
+            else {
+                return write!(f, "{self}");
+            };
+            write!(f, "{}:cell {cell}:{}: ", self.path.display(), location.line)?;
+            if let Some(rule) = self.rule {
+                write!(f, "[{rule}] ")?;
+            }
+            f.write_str(&self.message)
+        })
+    }
+}
+
 fn format_github(summary: &CheckSummary) -> String {
     let mut out = String::new();
     let mut line_indices: FxHashMap<&PathBuf, LineIndex> = FxHashMap::default();
@@ -445,7 +474,9 @@ fn format_github(summary: &CheckSummary) -> String {
         let prop_path = github_file_property(&warning.path);
         out.push_str("::warning file=");
         let _ = write!(GithubEscaper::property(&mut out), "{}", prop_path.display());
-        if let Some(line) = warning.line {
+        if let Some(line) = warning.line
+            && !summary.notebooks.contains_key(&warning.path)
+        {
             let _ = write!(out, ",line={line}");
         }
         out.push_str(",title=xpx (");
@@ -455,7 +486,11 @@ fn format_github(summary: &CheckSummary) -> String {
             warning.rule.unwrap_or("fix-warning")
         );
         out.push_str(")::");
-        let _ = write!(GithubEscaper::data(&mut out), "{warning}");
+        let _ = write!(
+            GithubEscaper::data(&mut out),
+            "{}",
+            warning.display(&summary.notebooks)
+        );
         out.push('\n');
     }
 
@@ -718,6 +753,7 @@ impl SarifLocation {
         uri: String,
         region: Option<SarifRegion>,
         start: ReportLocation<'_>,
+        start_column: Option<usize>,
         end: Option<LineColumn>,
     ) -> Self {
         let mut location = Self::in_file(uri, region);
@@ -729,7 +765,7 @@ impl SarifLocation {
                 cell: cell.get(),
                 cell_id: start.cell_id.map(str::to_string),
                 start_line: start.location.line.get(),
-                start_column: start.location.column.get(),
+                start_column,
                 end_line: end.map(|end| end.line.get()),
                 end_column: end.map(|end| end.column.get()),
             });
@@ -750,7 +786,8 @@ struct SarifCellProperties {
     #[serde(skip_serializing_if = "Option::is_none")]
     cell_id: Option<String>,
     start_line: usize,
-    start_column: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_column: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     end_line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1121,7 +1158,7 @@ fn build_sarif_notifications<'a>(
             uri: cached_sarif_uri(&warning.path, cwd, canonical_cwd, uri_cache),
             line: warning.line.filter(|&line| line >= 1),
             column: None,
-            cell: None,
+            cell: warning.cell_location(&summary.notebooks),
             message,
         });
     }
@@ -1153,7 +1190,7 @@ fn build_sarif_notifications<'a>(
                 .copied()
                 .unwrap_or_default();
             let location = match item.cell {
-                Some(cell) => SarifLocation::in_cell(item.uri, None, cell, None),
+                Some(cell) => SarifLocation::in_cell(item.uri, None, cell, item.column, None),
                 None => SarifLocation::in_file(
                     item.uri,
                     item.line.map(|start_line| SarifRegion {
@@ -1210,7 +1247,13 @@ fn sarif_result_position<'a>(
     let end = end.map(|end| report_location(notebooks, &diag.path, end).location);
     (
         sarif_owned_message(format!("{shown}: {}", diag.message)),
-        SarifLocation::in_cell(uri, Some(region), shown, end),
+        SarifLocation::in_cell(
+            uri,
+            Some(region),
+            shown,
+            Some(shown.location.column.get()),
+            end,
+        ),
     )
 }
 
@@ -1410,27 +1453,36 @@ fn format_concise(summary: &CheckSummary) -> String {
     out
 }
 
-fn build_json_fix<'a, S: BuildHasher>(
+fn build_json_fix<'a>(
     diag: &'a Diagnostic,
     fix: &'a Fix,
-    sources: &HashMap<PathBuf, String, S>,
+    summary: &'a CheckSummary,
+    base: TextSize,
     line_indices: &mut FxHashMap<&'a PathBuf, LineIndex>,
 ) -> JsonFix<'a> {
     let edits = fix
         .edits()
         .iter()
         .map(|edit| {
-            let (location, end_location) =
-                match resolve_text_range(&diag.path, edit.range(), sources, line_indices) {
-                    Some((start_loc, end_loc)) => (
-                        Some(JsonLocation::from(start_loc)),
-                        Some(JsonLocation::from(end_loc)),
-                    ),
-                    None => (None, None),
-                };
+            let (location, end_location) = match resolve_text_range(
+                &diag.path,
+                edit.range(),
+                &summary.sources,
+                line_indices,
+            ) {
+                Some((start_loc, end_loc)) => (
+                    Some(JsonLocation::from(
+                        report_location(&summary.notebooks, &diag.path, start_loc).location,
+                    )),
+                    Some(JsonLocation::from(
+                        report_location(&summary.notebooks, &diag.path, end_loc).location,
+                    )),
+                ),
+                None => (None, None),
+            };
             JsonEdit {
-                start: edit.start().to_u32(),
-                end: edit.end().to_u32(),
+                start: (edit.start() - base).to_u32(),
+                end: (edit.end() - base).to_u32(),
                 location,
                 end_location,
                 content: edit.content().unwrap_or(""),
@@ -1454,7 +1506,6 @@ fn format_json(summary: &CheckSummary) -> String {
         syntax_errors,
         io_errors,
         fix_warnings,
-        sources,
         notebooks,
         ..
     } = summary;
@@ -1503,6 +1554,7 @@ fn format_json(summary: &CheckSummary) -> String {
     }
 
     for warning in fix_warnings {
+        let cell = warning.cell_location(notebooks);
         items.push(JsonItem {
             kind: "fix-warning",
             rule: warning.rule,
@@ -1511,9 +1563,9 @@ fn format_json(summary: &CheckSummary) -> String {
                 .and_then(|id| id.split_once('/').map(|(p, _)| p)),
             severity: Severity::Warning,
             path: warning.path.display().to_string(),
-            cell: None,
-            cell_id: None,
-            line: warning.line,
+            cell: cell.and_then(|shown| shown.cell).map(OneIndexed::get),
+            cell_id: cell.and_then(|shown| shown.cell_id),
+            line: cell.map(|shown| shown.location.line.get()).or(warning.line),
             column: None,
             start: None,
             end: None,
@@ -1524,15 +1576,15 @@ fn format_json(summary: &CheckSummary) -> String {
     }
 
     for d in diagnostics {
-        let fix = d
-            .fix
-            .as_ref()
-            .map(|fix| build_json_fix(d, fix, sources, &mut line_indices));
         let shown = report_location(notebooks, &d.path, d.location);
         let base = notebooks
             .get(&d.path)
             .and_then(|map| map.cell_range(d.range.start()))
             .map_or(TextSize::new(0), TextRange::start);
+        let fix = d
+            .fix
+            .as_ref()
+            .map(|fix| build_json_fix(d, fix, summary, base, &mut line_indices));
         items.push(JsonItem {
             kind: "diagnostic",
             rule: Some(d.rule.id),
@@ -1567,6 +1619,7 @@ fn build_patch_snippet<'a>(
     entries: &[(usize, usize, Cow<'a, str>)],
     source: &'a str,
     index: &LineIndex,
+    first_line: usize,
 ) -> Option<Snippet<'a, Patch<'a>>> {
     let first_start = entries.first()?.0;
     let &(last_start, last_end, _) = entries.last()?;
@@ -1611,7 +1664,7 @@ fn build_patch_snippet<'a>(
     });
     Some(
         Snippet::source(window)
-            .line_start(start_line)
+            .line_start(start_line.checked_sub(first_line)? + 1)
             .patches(patches),
     )
 }
@@ -1625,6 +1678,7 @@ fn build_fix_suggestion_group<'a>(
     fix: &'a Fix,
     source: &'a str,
     index: &LineIndex,
+    first_line: usize,
 ) -> Option<Group<'a>> {
     let edits = fix.edits();
     if edits.is_empty() {
@@ -1699,12 +1753,13 @@ fn build_fix_suggestion_group<'a>(
                 std::slice::from_ref(entry),
                 source,
                 index,
+                first_line,
             )?);
         }
         return Some(Level::HELP.secondary_title(title).elements(snippets));
     }
 
-    let snippet = build_patch_snippet(&coalesced, source, index)?;
+    let snippet = build_patch_snippet(&coalesced, source, index, first_line)?;
     Some(Level::HELP.secondary_title(title).element(snippet))
 }
 
@@ -1783,7 +1838,8 @@ fn format_pretty(summary: &CheckSummary, options: FormatOptions) -> String {
                 ];
                 if options.show_fixes
                     && let Some(fix) = &diag.fix
-                    && let Some(suggestion) = build_fix_suggestion_group(fix, source, index)
+                    && let Some(suggestion) =
+                        build_fix_suggestion_group(fix, source, index, first_line)
                 {
                     groups.push(suggestion);
                 }

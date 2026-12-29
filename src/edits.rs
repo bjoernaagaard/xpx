@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use ruff_diagnostics::{Edit, IsolationLevel};
+use ruff_diagnostics::{Edit, IsolationLevel, SourceMap};
 use ruff_python_ast::helpers::{is_compound_statement, is_docstring_stmt};
 use ruff_python_ast::token::{Token, TokenKind, Tokens};
 use ruff_python_ast::{Arguments, Expr, Keyword, Stmt, UnaryOp};
@@ -12,6 +12,22 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::checker::Checker;
 use crate::diagnostic::IMPORT_ALIAS_ISOLATION_GROUP;
 use crate::rules::{numpy::numpy_import_alias, python::import_alias};
+
+/// Map a completed pass, after conflict resolution and import deduplication. Keep both
+/// markers for insertions so Ruff can distinguish the end of one cell from the next start.
+pub(crate) fn source_map(edits: &[Edit]) -> SourceMap {
+    let mut map = SourceMap::default();
+    let mut cursor = TextSize::default();
+    let mut output = TextSize::default();
+    for edit in edits {
+        output += edit.start() - cursor;
+        map.push_start_marker(edit, output);
+        output += TextSize::of(edit.content().unwrap_or_default());
+        map.push_end_marker(edit, output);
+        cursor = edit.end();
+    }
+    map
+}
 
 /// Returns `true` when `expr` is a pure scalar literal constant (`int`, `float`, `complex`, `str`,
 /// `bytes`, `bool`, `None`, or unary `+`/`-` applied to a numeric literal).
