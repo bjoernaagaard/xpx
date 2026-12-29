@@ -106,21 +106,7 @@ pub fn expr_matches_probe_with_caller_propagation<'ast>(
     probe: ProbeId,
 ) -> TypeEvidence {
     let provider = facts.provider();
-    // A module member can be replaced even when ty still infers its declared
-    // return type. Apply the same check to direct receivers and caller arguments.
-    let prove = |value: &'ast ast::Expr| {
-        let evidence = provider.matches_probe(value, probe);
-        if evidence.matched && provider.has_member_writes() && !intact_origin(facts, value) {
-            return TypeEvidence::unmatched(
-                TypeUncertainty::Unresolved,
-                Vec::new(),
-                None,
-                Some("cannot verify the original call target".into()),
-            );
-        }
-        evidence
-    };
-    let direct = prove(expr);
+    let direct = provider.matches_probe(expr, probe);
     if direct.matched {
         return direct;
     }
@@ -142,7 +128,7 @@ pub fn expr_matches_probe_with_caller_propagation<'ast>(
     }
     let mut combined: Option<TypeEvidence> = None;
     let callers = prove_parameter_via_callers(facts, func, name, |arg| {
-        let evidence = prove(arg);
+        let evidence = provider.matches_probe(arg, probe);
         if !evidence.matched {
             return false;
         }
@@ -167,83 +153,6 @@ pub fn expr_matches_probe_with_caller_propagation<'ast>(
         callers.caller_count
     ));
     proof
-}
-
-/// Follow receiver chains and their same-file aliases, including an alias
-/// of the constructor itself. Bound both cycles and branching definitions.
-fn intact_origin<'ast>(facts: &FileFacts<'_, '_, 'ast>, value: &'ast ast::Expr) -> bool {
-    let provider = facts.provider();
-    let mut pending = vec![value];
-    let mut visited = FxHashSet::default();
-    while let Some(expr) = pending.pop() {
-        // Loop-carried assignments can reach their own right-hand side.
-        if !visited.insert(expr.range()) {
-            continue;
-        }
-        if visited.len() > MAX_CALLER_VISITS {
-            return false;
-        }
-        match expr {
-            ast::Expr::Name(name) => {
-                if !follow_aliases(facts, name, &visited, &mut pending) {
-                    return false;
-                }
-            }
-            ast::Expr::Call(call) => pending.push(&call.func),
-            ast::Expr::Attribute(attr) => {
-                if let Some(path) = provider.module_path(expr) {
-                    if provider.member_written(&path) {
-                        return false;
-                    }
-                } else {
-                    let (classes, _) = provider.nominal_fqns(&attr.value);
-                    if provider.method_written(&classes, attr.attr.as_str()) {
-                        return false;
-                    }
-                    pending.push(&attr.value);
-                }
-            }
-            ast::Expr::Subscript(sub) => pending.push(&sub.value),
-            ast::Expr::If(branch) => pending.extend([branch.body.as_ref(), branch.orelse.as_ref()]),
-            _ => {}
-        }
-    }
-    true
-}
-
-fn follow_aliases<'ast>(
-    facts: &FileFacts<'_, '_, 'ast>,
-    name: &ast::ExprName,
-    visited: &FxHashSet<TextRange>,
-    pending: &mut Vec<&'ast ast::Expr>,
-) -> bool {
-    let provider = facts.provider();
-    let db = provider.db();
-    let Some(defs) = provider.model().reaching_definitions(name) else {
-        return true;
-    };
-    let mut candidates = pending.len();
-    for &def in defs.definitions() {
-        let value = facts.definition_value(def);
-        if value.is_some_and(|expr| visited.contains(&expr.range())) {
-            continue;
-        }
-        candidates += 1;
-        if candidates > MAX_CALLER_VISITS {
-            return false;
-        }
-        if let Some(value) = value {
-            pending.push(value);
-        } else if def.file(db) == provider.program_file().file(db)
-            && let DefinitionKind::ImportFrom(import) = def.kind(db)
-            && import.import(facts.parsed()).level == 0
-            && let Some(module) = &import.import(facts.parsed()).module
-            && provider.member_written(&format!("{module}.{}", import.alias(facts.parsed()).name))
-        {
-            return false;
-        }
-    }
-    true
 }
 
 fn parameter_has_annotation(params: &ast::Parameters, name: &str) -> bool {

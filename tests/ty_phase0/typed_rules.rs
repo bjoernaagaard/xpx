@@ -240,11 +240,15 @@ fn implicit_theme_requires_a_plot_area_and_a_complete_import_walk() {
     let source = "import plotly.express as px\nimport plotly.graph_objects as go\n";
     for body in [
         "px.pie()\ngo.Figure(go.Table())",
+        "Trace = go.Pie\ngo.Figure(Trace(values=[1]))",
+        "go.Figure(list(map(go.Pie, data)))",
+        "go.Figure().add_pie(values=[1])",
         "px.scatter()\nimport streamlit",
         "px.scatter().update_layout(plot_bgcolor='white')",
         "from .missing import theme\npx.scatter()",
         "def f(px): return px.scatter()",
         "px.unknown()",
+        "px.unknown(template='plotly')",
     ] {
         let input = format!("{source}{body}\n");
         assert!(findings(TEMPLATE, &input).is_empty(), "{body}");
@@ -334,18 +338,33 @@ fn diagonal_edits_preserve_token_boundaries_and_multiline_grouping() {
 }
 
 #[test]
-fn diagonal_rejects_replaced_module_members_and_vector_contractions() {
-    for target in ["np.diag", "other.eye", "np.ones"] {
+fn broadcast_requires_unmodified_operands_and_runtime_evaluation() {
+    for body in [
+        "result = a @ np.diag(v) if a.fill(np.inf) is None else None",
+        "Transform() @ a\na @ np.diag(v)",
+        "a + Transform()\na @ np.diag(v)",
+        "Transform() == a\na @ np.diag(v)",
+        "x: Annotated[int, a @ np.diag(v)]",
+        "np.diag = lambda v: np.zeros((2, 2))\na @ np.diag(v)",
+    ] {
         let source = format!(
-            "import numpy as np\nimport numpy as other\n{target} = lambda v: np.zeros((2, 2))\nnp.eye(2) @ np.diag(np.ones(2))\n"
+            r"from __future__ import annotations
+from typing import Annotated
+import numpy as np
+class Transform:
+    __array_priority__ = 1000
+    def __matmul__(self, x):
+        x.fill(np.inf)
+    __radd__ = __eq__ = __matmul__
+a = np.eye(2)
+v = np.ones(2)
+{body}
+"
         );
-        assert!(findings(DIAGONAL, &source).is_empty(), "{target}");
+        let diagnostics = findings(DIAGONAL, &source);
+        assert_eq!(diagnostics.len(), 1, "{body}");
+        assert!(diagnostics[0].fix.is_none(), "{body}");
     }
-    let source =
-        "import numpy as np\na = np.eye(2)\nw = np.ones(2)\nnp.diag(a @ w) @ a\nnp.diag(a @ w)\n";
-    let diagnostics = findings(DIAGONAL, source);
-    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-    assert_eq!(&source[diagnostics[0].range], "np.diag(a @ w) @ a");
 }
 
 #[test]
@@ -418,26 +437,21 @@ pd.options.plotting.backend = 'plotly'
 }
 
 #[test]
-fn express_must_construct_a_figure_and_graph_uses_its_own_import() {
+fn plotly_trace_chains_preserve_the_figure_type() {
     let source = r"
-import plotly.express as px
 import plotly.graph_objects as go
-px.unknown(template='plotly')
-px.scatter = lambda **kw: go.Figure()
-px.scatter(template='plotly')
-reassigned = px.scatter()
-reassigned.update_layout(template='plotly')
-def indirect(fig):
-    fig.update_layout(template='plotly')
-indirect(px.scatter())
-def style(fig):
-    return [fig.update_layout(template='seaborn') for _ in range(2)]
-style(go.Figure())
+go.Figure().add_box(x=[1, 2]).update_layout(template='ggplot2')
+go.Figure().add_histogram(x=[1, 2]).update_layout(template='seaborn')
 ";
     let diagnostics = findings(TEMPLATE, source);
-    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-    assert_eq!(&source[diagnostics[0].range], "'seaborn'");
-    let source = "import plotly.express as px\nimport plotly.graph_objects as go\ngo.Figure()\n";
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    assert_eq!(&source[diagnostics[0].range], "'ggplot2'");
+    assert_eq!(&source[diagnostics[1].range], "'seaborn'");
+}
+
+#[test]
+fn graph_uses_its_own_import() {
+    let source = "import plotly.express as px\nimport plotly.graph_objects as go\ngo.Figure().add_pie().add_scatter()\n";
     let diagnostics = findings(TEMPLATE, source);
     assert_eq!(diagnostics.len(), 1);
     assert_eq!(
@@ -634,56 +648,10 @@ a @ np.diag(a[i])
 }
 
 #[test]
-fn writes_through_alternative_modules_and_method_overrides_block_rewrites() {
-    for (rule, source) in [
-        (
-            DIAGONAL,
-            "import numpy as np\nfrom types import SimpleNamespace\nm = np if flag else SimpleNamespace()\nm.diag = replacement\nnp.eye(2) @ np.diag(np.ones(2))",
-        ),
-        (
-            COLLECT,
-            "import polars as pl\npl.LazyFrame = replacement\nfor _ in range(2): pl.LazyFrame().collect()",
-        ),
-        (
-            COLLECT,
-            "import polars as pl\npl.LazyFrame.collect = replacement\nfor _ in range(2): pl.LazyFrame().collect()",
-        ),
-        (
-            COLLECT,
-            "import polars as pl\nlf = pl.LazyFrame()\nlf.collect = replacement\nfor _ in range(2): lf.collect()",
-        ),
-        (
-            TEMPLATE,
-            "import plotly.express as px\nfrom types import SimpleNamespace\nm = px if flag else SimpleNamespace()\nm.scatter = replacement\npx.scatter(template='plotly')",
-        ),
-    ] {
-        assert!(findings(rule, source).is_empty(), "{source}");
-    }
-    for (rule, source) in [
-        (
-            DIAGONAL,
-            "import numpy as np\nnp.einsum = replacement\nnp.diag(a @ b)",
-        ),
-        (
-            COLLECT,
-            "import polars as pl\npl.collect_all = replacement\nfor _ in range(2): pl.LazyFrame().collect()",
-        ),
-    ] {
-        let reports = findings(rule, source);
-        assert_eq!(reports.len(), 1, "{source}");
-        assert!(reports[0].fix.is_none(), "{source}");
-    }
-}
-
-#[test]
-fn plotly_pairs_imports_with_uses_and_follows_pandas_callers() {
-    for source in [
-        "import plotly.graph_objects as go\ndef f():\n    import plotly.express as px\n    return px.scatter()",
-        "import plotly.express as px\ndef f():\n    import plotly.graph_objects as go\n    return go.Figure()",
-        "import pandas as pd\npd.options.plotting.backend = 'plotly'\ndef f():\n    import plotly\n    return pd.DataFrame().plot.line()",
-    ] {
-        assert!(findings(TEMPLATE, source).is_empty(), "{source}");
-    }
+fn plotly_follows_pandas_callers_and_imported_options() {
+    let imported = "from pandas import options, DataFrame\noptions.plotting.backend = 'plotly'\nDataFrame().plot.line()";
+    assert_eq!(findings(TEMPLATE, imported).len(), 1);
+    assert!(findings(TEMPLATE, &format!("{imported}\ndef f(): import plotly")).is_empty());
     let source = "import pandas as pd\npd.options.plotting.backend = 'plotly'\ndef draw(df): return df.plot.line()\ndraw(pd.DataFrame())";
     let reports = findings(TEMPLATE, source);
     assert_eq!(reports.len(), 1);
@@ -728,59 +696,22 @@ t"{a @ np.diag(v)}"
 }
 
 #[test]
-fn loop_carried_aliases_survive_unrelated_attribute_writes() {
-    let source = r"
-import polars as pl
-import plotly.io as pio
-pio.templates.default = 'simple_white'
+fn collect_recognizes_stored_and_long_lazy_pipelines() {
+    let source = format!(
+        "import polars as pl
+class State: pass
+s = State()
 lf = pl.LazyFrame()
+s.lf = lf
+{}
 for _ in range(3):
+    s.lf.collect()
     lf = lf.filter(True)
     lf.collect()
-";
-    assert_eq!(findings(COLLECT, source).len(), 1);
-    let replaced = source.replace("lf = pl.", "pl.LazyFrame.filter = fake\nlf = pl.");
-    assert!(findings(COLLECT, &replaced).is_empty());
-}
-
-#[test]
-fn replaced_members_are_untrusted_through_aliases_and_receiver_chains() {
-    let source = r"
-import polars as pl
-reader = pl.scan_csv
-lf = reader('x')
-other = lf
-for _ in range(2):
-    other.collect()
-    lf.filter(True).collect()
-";
-    assert_eq!(findings(COLLECT, source).len(), 2);
-    for write in [
-        "pl.scan_csv = fake",
-        "setattr(pl, 'scan_csv', fake)",
-        "import builtins\nbuiltins.setattr(pl, 'scan_csv', fake)",
-        "from builtins import setattr as replace\nreplace(pl, 'scan_csv', fake)",
-        "pl.__dict__['scan_csv'] = fake",
-    ] {
-        let input = source.replace("reader =", &format!("{write}\nreader ="));
-        assert!(findings(COLLECT, &input).is_empty(), "{input}");
-        let imported = input.replace(
-            "reader = pl.scan_csv",
-            "from polars import scan_csv as reader",
-        );
-        assert!(findings(COLLECT, &imported).is_empty(), "{imported}");
-    }
-    let shadowed = source.replace(
-        "reader =",
-        "def setattr(*args): pass\nsetattr(pl, 'scan_csv', fake)\nreader =",
+",
+        "lf = lf.filter(True)\n".repeat(24)
     );
-    assert_eq!(findings(COLLECT, &shadowed).len(), 2);
-    for write in ["fig.update_layout", "go.Figure.update_layout"] {
-        let source = format!(
-            "import plotly.graph_objects as go\nfig = go.Figure()\n{write} = fake\nfig.update_layout(template='plotly')\n"
-        );
-        assert!(findings(TEMPLATE, &source).is_empty(), "{source}");
-    }
+    assert_eq!(findings(COLLECT, &source).len(), 2);
 }
 
 #[test]
@@ -802,19 +733,12 @@ fn backend_proves_implicit_theme_even_with_unknown_plot_receiver() {
         assert!(reports[0].fix.is_none());
     }
     for setup in [
-        "pd.options = fake\npd.options.plotting.backend = 'plotly'",
-        "pd.options.plotting = fake\npd.options.plotting.backend = 'plotly'",
-        "pd.set_option = fake\npd.set_option('plotting.backend', 'plotly')",
-        "setattr(pd, 'set_option', fake)\npd.set_option('plotting.backend', 'plotly')",
         "def setup(): pd.options.plotting.backend = 'plotly'",
         "def reset(): pd.options.plotting.backend = 'other'\npd.options.plotting.backend = 'plotly'",
     ] {
         let source = format!("{head}{setup}\nraw.plot.line()\n");
         assert!(findings(TEMPLATE, &source).is_empty(), "{source}");
     }
-    let source =
-        format!("{head}{select}\npd.DataFrame.plot = fake\nraw.plot.line(template='plotly')\n");
-    assert!(findings(TEMPLATE, &source).is_empty());
     let source = format!("{head}{select}\nclass Other: pass\nOther().plot.line()\n");
     assert!(findings(TEMPLATE, &source).is_empty());
 }

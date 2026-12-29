@@ -72,6 +72,13 @@ fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 }
 
 #[cfg(feature = "typed")]
+fn check_typed_attribute(checker: &mut Checker<'_>, attr: &ExprAttribute) {
+    if checker.is_typed_pack_active(Pack::Plotly) && checker.facts().is_some() {
+        plotly::check_typed_attribute(checker, attr);
+    }
+}
+
+#[cfg(feature = "typed")]
 fn check_typed_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     if checker.is_typed_pack_active(Pack::Plotly) && checker.facts().is_some() {
         plotly::check_typed_stmt(checker, stmt);
@@ -293,5 +300,6 @@ define_hook_dispatch!(
     check_attribute_g2,
     check_attribute_g3,
     check_attribute_g4,
-    check_attribute_g5
+    check_attribute_g5,
+    check_typed_attribute
 );

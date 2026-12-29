@@ -39,6 +39,8 @@ uv build --wheel
 cargo install --path . --features typed
 ```
 
+Typed rules assume library APIs behave as declared. If your code replaces methods or functions at runtime, for example with `setattr(np, "diag", ...)`, review suggested fixes before applying them.
+
 ## Quick start
 
 `xpx check` reads files, directories, or stdin (`-`), defaulting to `.`.

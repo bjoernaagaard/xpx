@@ -34,6 +34,7 @@ pub struct FileFacts<'a, 'db, 'ast> {
     parsed: &'ast ParsedModuleRef,
     call_index: OnceCell<ModuleCallIndex<'ast>>,
     layout: OnceCell<FileLayout<'ast>>,
+    has_numpy_member_assignment: OnceCell<bool>,
     disturbances: RefCell<FxHashMap<DisturbanceKey<'ast>, Rc<[Disturbance]>>>,
 }
 
@@ -130,6 +131,7 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
             parsed,
             call_index: OnceCell::new(),
             layout: OnceCell::new(),
+            has_numpy_member_assignment: OnceCell::new(),
             disturbances: RefCell::new(FxHashMap::default()),
         }
     }
@@ -387,9 +389,37 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
                 .any(|&probe| self.provider.matches_probe(expr, probe).matched)
     }
 
+    /// Direct `NumPy` assignments invalidate the API assumed by broadcast fixes.
+    /// Use ty's indexed definitions; reflective changes at runtime are out of scope.
+    pub(crate) fn has_numpy_member_assignment(&self) -> bool {
+        *self.has_numpy_member_assignment.get_or_init(|| {
+            let db = self.provider.db();
+            let index = ty_python_core::semantic_index(db, self.provider.program_file());
+            index.scope_ids().any(|scope| {
+                index
+                    .use_def_map(db, scope.file_scope_id(db))
+                    .definitions_with_usage()
+                    .any(|(_, def, _)| {
+                        let target = match def.kind(db) {
+                            DefinitionKind::Assignment(a) => a.target(self.parsed),
+                            DefinitionKind::AnnotatedAssignment(a) if a.has_value() => {
+                                a.target(self.parsed)
+                            }
+                            _ => return false,
+                        };
+                        target.is_attribute_expr()
+                            && self.provider.library_member(target, "numpy").is_some()
+                    })
+            })
+        })
+    }
+
     /// Whether `name` can only be the builtin of that name.
     pub(crate) fn is_builtin(&self, name: &ast::ExprName) -> bool {
-        self.provider.is_builtin(name)
+        self.provider
+            .model()
+            .reaching_definitions(name)
+            .is_some_and(|defs| defs.definitions().is_empty())
     }
 }
 
@@ -811,6 +841,40 @@ impl<'ast> DisturbanceFinder<'_, '_, '_, 'ast> {
         self.deferred = outer;
     }
 
+    fn visit_binary_operands(
+        &mut self,
+        left: &'ast ast::Expr,
+        right: &'ast ast::Expr,
+        read_effect: Option<DisturbanceKind>,
+    ) {
+        for (operand, other) in [(left, right), (right, left)] {
+            // An unknown operator (including the reflected one) can mutate its input.
+            let effect = if self.library != ObjectLibrary::Numpy || !self.is_tracked(operand) {
+                None
+            } else if self.known_numeric_operand(other) {
+                read_effect
+            } else {
+                Some(DisturbanceKind::Mutated)
+            };
+            self.visit_in(operand, effect);
+        }
+    }
+
+    fn known_numeric_operand(&self, expr: &ast::Expr) -> bool {
+        if expr.is_number_literal_expr() || expr.is_boolean_literal_expr() {
+            return true;
+        }
+        let (classes, uncertainty) = self.facts.provider.nominal_fqns(expr);
+        uncertainty == TypeUncertainty::None
+            && !classes.is_empty()
+            && classes.iter().all(|class| {
+                matches!(
+                    (class.module.as_str(), class.name.as_str()),
+                    ("builtins", "int" | "float" | "complex" | "bool") | ("numpy", "ndarray")
+                )
+            })
+    }
+
     fn visit_call(&mut self, call: &'ast ast::ExprCall) {
         if self.library == ObjectLibrary::Numpy
             && let [arg] = &*call.arguments.args
@@ -1015,21 +1079,32 @@ impl<'ast> Visitor<'ast> for DisturbanceFinder<'_, '_, '_, 'ast> {
                 self.visit_in(&subscript.value, context);
                 self.visit_in(&subscript.slice, None);
             }
+            ast::Expr::If(branch) => {
+                // The condition runs before the true branch despite appearing after it.
+                let start = self.events.len();
+                self.visit_expr(&branch.test);
+                for event in &mut self.events[start..] {
+                    event.at = branch.start();
+                }
+                self.visit_expr(&branch.body);
+                self.visit_expr(&branch.orelse);
+            }
             ast::Expr::BinOp(binary) => {
-                // Array arithmetic reads its inputs, but `rows * 2` and `rows + more`
-                // can expose a row before `np.array(rows)` converts it.
-                let context = (self.library == ObjectLibrary::Numpy
-                    && matches!(binary.op, ast::Operator::Add | ast::Operator::Mult))
-                .then_some(DisturbanceKind::SequenceAlias);
-                self.visit_in(&binary.left, context);
-                self.visit_in(&binary.right, context);
+                // Sequence concatenation and repetition share nested rows.
+                let effect = matches!(binary.op, ast::Operator::Add | ast::Operator::Mult)
+                    .then_some(DisturbanceKind::SequenceAlias);
+                self.visit_binary_operands(&binary.left, &binary.right, effect);
             }
             ast::Expr::UnaryOp(unary) => self.visit_in(&unary.operand, None),
-            ast::Expr::Compare(compare) => {
-                for operand in &compare.operands {
-                    self.visit_in(operand, None);
+            ast::Expr::Compare(compare) => match (&*compare.ops, &*compare.operands) {
+                ([ast::CmpOp::Is | ast::CmpOp::IsNot], [left, right]) => {
+                    self.visit_in(left, None);
+                    self.visit_in(right, None);
                 }
-            }
+                ([_], [left, right]) => self.visit_binary_operands(left, right, None),
+                // Both neighbours of a chained comparison can overload their operator.
+                _ => walk_expr(self, expr),
+            },
             ast::Expr::Lambda(lambda) => {
                 // Defaults run here, outside the scope of the parameters.
                 let parameters = lambda.parameters.as_deref();

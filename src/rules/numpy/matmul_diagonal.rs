@@ -125,12 +125,7 @@ mod typed {
         diagnostic
             .evidence
             .push(Evidence::new(call.func.range(), Fact::Type(callee)));
-        if !has_comment(checker, call)
-            && !in_f_string(checker)
-            && checker
-                .facts()
-                .is_some_and(|facts| !facts.provider().member_written("numpy.einsum"))
-        {
+        if !has_comment(checker, call) && !in_f_string(checker) {
             diagnostic.fix = Some(Fix::unsafe_edit(expression_edit(
                 checker,
                 call.range(),
@@ -188,7 +183,11 @@ mod typed {
                 )),
             ));
         }
+        let postponed =
+            checker.semantic().in_annotation() && checker.semantic().future_annotations_or_stub();
         if proof.is_value_preserving()
+            && !postponed
+            && !facts.has_numpy_member_assignment()
             && !has_comment(checker, product)
             && !in_debug_field(checker, product.range())
         {

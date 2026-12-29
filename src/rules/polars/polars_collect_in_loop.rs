@@ -32,19 +32,13 @@ mod typed {
             return;
         }
         let Some(facts) = checker.facts() else { return };
-        let provider = facts.provider();
-        if provider.member_written("polars.LazyFrame")
-            || provider.member_written("polars.LazyFrame.collect")
-        {
-            return;
-        }
         let evidence = expr_matches_probe_with_caller_propagation(
             facts,
             checker.enclosing_function(),
             receiver,
             ProbeId::PolarsLazyFrame,
         );
-        if !evidence.matched || provider.method_written(&evidence.matched_fqns, "collect") {
+        if !evidence.matched {
             return;
         }
         let mut diagnostic = checker.diagnostic(&RULE, call.range(),
@@ -57,13 +51,7 @@ mod typed {
     }
 
     fn batch(checker: &Checker<'_>, call: &ExprCall, receiver: &Expr) -> Option<Fix> {
-        if !call.arguments.is_empty()
-            || in_debug_field(checker, call.range())
-            || checker
-                .facts()?
-                .provider()
-                .member_written("polars.collect_all")
-        {
+        if !call.arguments.is_empty() || in_debug_field(checker, call.range()) {
             return None;
         }
         let semantic = checker.semantic();

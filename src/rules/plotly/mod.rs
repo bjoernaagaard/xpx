@@ -33,6 +33,13 @@ pub(super) fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall
 }
 
 #[cfg(feature = "typed")]
+pub(super) fn check_typed_attribute(checker: &mut Checker<'_>, attr: &ExprAttribute) {
+    if checker.is_rule_enabled(&default_template::RULE) {
+        default_template::check_attribute(checker, attr);
+    }
+}
+
+#[cfg(feature = "typed")]
 pub(super) fn check_typed_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     if checker.is_rule_enabled(&default_template::RULE) {
         default_template::check_stmt(checker, stmt);

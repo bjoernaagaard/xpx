@@ -10,7 +10,7 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 #[cfg(feature = "typed")]
-pub(crate) use typed::{TemplateState, check, check_stmt, finish};
+pub(crate) use typed::{TemplateState, check, check_attribute, check_stmt, finish};
 
 #[cfg(feature = "typed")]
 mod typed {
@@ -18,7 +18,7 @@ mod typed {
 
     use regex::Regex;
     use ruff_diagnostics::{Edit, Fix};
-    use ruff_python_ast::{Expr, ExprCall, Stmt};
+    use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Stmt};
     use ruff_text_size::{Ranged, TextRange};
 
     use super::RULE;
@@ -92,13 +92,38 @@ mod typed {
         }
 
         fn trace(&mut self, name: &str) {
-            match name {
-                "Pie" | "Treemap" | "Sunburst" | "Icicle" | "Funnelarea" | "Parcoords"
-                | "Parcats" | "Sankey" | "Table" | "Indicator" => self.other_trace = true,
-                "Layout" | "Frame" => {}
-                _ if name.starts_with(char::is_uppercase) => self.area_trace = true,
-                _ => {}
+            if [
+                "Pie",
+                "Treemap",
+                "Sunburst",
+                "Icicle",
+                "Funnelarea",
+                "Parcoords",
+                "Parcats",
+                "Sankey",
+                "Table",
+                "Indicator",
+            ]
+            .iter()
+            .any(|trace| name.eq_ignore_ascii_case(trace))
+            {
+                self.other_trace = true;
+            } else {
+                self.area_trace = true;
             }
+        }
+    }
+
+    pub(crate) fn check_attribute(checker: &mut Checker<'_>, attr: &ExprAttribute) {
+        let name = attr.attr.as_str();
+        if attr.ctx.is_load()
+            && name.starts_with(char::is_uppercase)
+            && !matches!(name, "Figure" | "FigureWidget" | "Layout" | "Frame")
+            && plotly_path(checker, &attr.value).is_some_and(|path| {
+                matches!(path.segments(), ["plotly", "graph_objects" | "graph_objs"])
+            })
+        {
+            checker.plotly_templates.trace(name);
         }
     }
 
@@ -131,9 +156,6 @@ mod typed {
                         target,
                         &["pandas", "options", "plotting", "backend"],
                     ) && checker.resolves_unambiguously_to_module(target, "pandas")
-                        && checker.facts().is_some_and(|facts| {
-                            facts.provider().library_member(target, "pandas").is_some()
-                        })
                     {
                         let top_level = checker.semantic().at_top_level().then_some(stmt.range());
                         checker
@@ -156,24 +178,6 @@ mod typed {
         }
     }
 
-    fn intact_option_function(checker: &Checker<'_>, func: &Expr, reset: bool) -> bool {
-        let Some(facts) = checker.facts() else {
-            return false;
-        };
-        let provider = facts.provider();
-        if func.is_name_expr() {
-            // A direct from-import has no module expression to inspect.
-            let path = if reset {
-                "pandas.reset_option"
-            } else {
-                "pandas.set_option"
-            };
-            !provider.member_written(path)
-        } else {
-            provider.library_member(func, "pandas").is_some()
-        }
-    }
-
     fn check_backend(checker: &mut Checker<'_>, call: &ExprCall) {
         if call
             .arguments
@@ -186,7 +190,6 @@ mod typed {
         let reset = semantic.matches_qualified_name(&call.func, &["pandas", "reset_option"]);
         if (reset || semantic.matches_qualified_name(&call.func, &["pandas", "set_option"]))
             && checker.resolves_unambiguously_to_module(&call.func, "pandas")
-            && intact_option_function(checker, &call.func, reset)
             && let Some(backend) = option_call_backend(call, reset)
         {
             // Only the exact two-argument selection is a curated positive.
@@ -215,13 +218,12 @@ mod typed {
         if name == "update_layout" {
             if let Some(value) = template
                 && let Some(proof) = figure(checker, &attr.value)
-                && intact_method(checker, &proof, name)
             {
                 report_tint(checker, value.range(), proof);
             }
             return;
         }
-        if name.starts_with("add_")
+        if let Some(trace) = name.strip_prefix("add_")
             && !checker.plotly_templates.area_trace
             && !customized(checker)
             && !matches!(
@@ -238,7 +240,7 @@ mod typed {
             )
             && figure(checker, &attr.value).is_some()
         {
-            checker.plotly_templates.area_trace = true;
+            checker.plotly_templates.trace(trace);
         }
         if let Expr::Attribute(plot) = &*attr.value
             && plot.attr.as_str() == "plot"
@@ -264,10 +266,7 @@ mod typed {
                     }
                     return;
                 }
-                _ => {
-                    checker.plotly_templates.trace(name);
-                    return;
-                }
+                _ => return,
             },
             _ => return,
         };
@@ -332,7 +331,6 @@ mod typed {
         if let Some(value) = template {
             if call.arguments.args.is_empty()
                 && let Some(proof) = pandas_receiver(checker, receiver)
-                && intact_method(checker, &proof, "plot")
             {
                 // Capture fix eligibility while the enclosing f-string is still in scope.
                 let diagnostic = tint_diagnostic(checker, value.range(), proof);
@@ -347,17 +345,6 @@ mod typed {
                 checker.plotly_templates.pandas = Some(PandasDraw { receiver: proof });
             }
         }
-    }
-
-    fn intact_method(checker: &Checker<'_>, proof: &Evidence, name: &str) -> bool {
-        let Fact::Type(evidence) = &proof.fact else {
-            return false;
-        };
-        checker.facts().is_some_and(|facts| {
-            !facts
-                .provider()
-                .method_written(&evidence.matched_fqns, name)
-        })
     }
 
     fn pandas_receiver<'a>(checker: &Checker<'a>, receiver: &'a Expr) -> Option<Evidence> {
@@ -468,7 +455,10 @@ mod typed {
         }
         // Require both a consistent file-wide choice and a definite runtime
         // backend. Imports or conditional settings can leave the latter unknown.
-        if !state.backend.conflict && effects.pandas_plotting_backend.is_plotly() {
+        if !state.backend.conflict
+            && effects.pandas_plotting_backend.is_plotly()
+            && !provider.is_shadowed("pandas")
+        {
             for diagnostic in state.pandas_tints {
                 checker.emit(diagnostic);
             }

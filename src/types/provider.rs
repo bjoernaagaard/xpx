@@ -3,11 +3,10 @@ use std::cell::{OnceCell, RefCell};
 use ruff_db::files::File;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_python_ast as ast;
-use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
-use ty_module_resolver::{KnownModule, ModuleName, file_to_module, resolve_module_confident};
+use ty_module_resolver::{ModuleName, file_to_module, resolve_module_confident};
 use ty_python_core::ProgramFile;
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_semantic::types::{ProgramEnvironment, Type, TypeDefinition, TypeDetail};
@@ -376,82 +375,7 @@ pub struct TyTypeProvider<'db> {
     db: &'db XpxDb,
     program_file: ProgramFile<'db>,
     model: OnceCell<SemanticModel<'db>>,
-    module_writes: OnceCell<FxHashSet<String>>,
     probe_cache: RefCell<FxHashMap<ProbeId, Option<Type<'db>>>>,
-}
-
-struct ModuleWrites<'a, 'db> {
-    provider: &'a TyTypeProvider<'db>,
-    paths: FxHashSet<String>,
-}
-
-impl ModuleWrites<'_, '_> {
-    // Resolve the function itself, including from-imports and aliases. The
-    // write index is still being built, so library_member would recurse.
-    fn is_setattr(&self, func: &ast::Expr) -> bool {
-        let db = self.provider.db;
-        let Some(TypeDefinition::Function(def)) = self
-            .provider
-            .inferred_type(func)
-            .and_then(|ty| ty.definition(db, &db.program_environment()))
-        else {
-            return false;
-        };
-        file_to_module(db, def.program_file(db).resolver_file(db))
-            .is_some_and(|module| module.is_known(db, KnownModule::Builtins))
-            && def.name(db).as_deref() == Some("setattr")
-    }
-
-    fn record(&mut self, receiver: &ast::Expr, member: &str) {
-        if let Some(path) = self.provider.module_path(receiver) {
-            self.paths.insert(format!("{path}.{member}"));
-        }
-        let Some(base) = self.provider.inferred_type(receiver) else {
-            return;
-        };
-        let db = self.provider.db;
-        let env = db.program_environment();
-        // One possible module is enough to invalidate a read through any alias.
-        let alternatives = match base {
-            Type::Union(union) => union.elements(db),
-            _ => std::slice::from_ref(&base),
-        };
-        for &ty in alternatives {
-            if let Some(TypeDefinition::Module(module)) = ty.definition(db, &env) {
-                self.paths.insert(format!("{}.{member}", module.name(db)));
-            } else if let Some(class) = nominal_class_fqn_of_type(db, &env, ty) {
-                self.paths
-                    .insert(format!("{}.{}.{member}", class.module, class.name));
-            }
-        }
-    }
-}
-
-impl<'ast> Visitor<'ast> for ModuleWrites<'_, '_> {
-    fn visit_expr(&mut self, expr: &'ast ast::Expr) {
-        match expr {
-            ast::Expr::Attribute(attr) if !attr.ctx.is_load() => {
-                self.record(&attr.value, attr.attr.as_str());
-            }
-            ast::Expr::Subscript(sub) if !sub.ctx.is_load() => {
-                if let ast::Expr::Attribute(dict) = &*sub.value
-                    && dict.attr.as_str() == "__dict__"
-                    && let ast::Expr::StringLiteral(key) = &*sub.slice
-                {
-                    self.record(&dict.value, key.value.to_str());
-                }
-            }
-            ast::Expr::Call(call) => {
-                if let [base, ast::Expr::StringLiteral(key), _] = &*call.arguments.args
-                    && self.is_setattr(&call.func)
-                {
-                    self.record(base, key.value.to_str());
-                }
-            }
-            _ => {}
-        }
-        walk_expr(self, expr);
-    }
 }
 
 struct ProbeContext<'a, 'db> {
@@ -476,7 +400,6 @@ impl<'db> TyTypeProvider<'db> {
             db,
             program_file,
             model: OnceCell::new(),
-            module_writes: OnceCell::new(),
             probe_cache: RefCell::new(FxHashMap::default()),
         }
     }
@@ -500,12 +423,6 @@ impl<'db> TyTypeProvider<'db> {
         expr.inferred_type(self.model())
     }
 
-    pub(crate) fn is_builtin(&self, name: &ast::ExprName) -> bool {
-        self.model()
-            .reaching_definitions(name)
-            .is_some_and(|defs| defs.definitions().is_empty())
-    }
-
     /// Returns raw reaching `Definition` handles for same-file AST inspection.
     pub fn raw_reaching_definitions(
         &self,
@@ -519,59 +436,10 @@ impl<'db> TyTypeProvider<'db> {
         ))
     }
 
-    /// Returns the attribute path below the exact library module, such as `linalg.norm`.
-    /// A module type alone cannot prove its members are intact. Reject visible writes
-    /// through any alias, including writes to a parent of the requested member.
+    /// Returns the attribute path of `expr` below the library module `root`, such as `linalg.norm`
+    /// for `np.linalg.norm`. The base must be inferred as that exact module, so rebound aliases,
+    /// ambiguous imports and first-party modules that shadow the library return `None`.
     pub fn library_member(&self, expr: &ast::Expr, root: &str) -> Option<String> {
-        let path = self.module_path(expr)?;
-        let member = path.strip_prefix(root)?.strip_prefix('.')?;
-        if self.is_shadowed(root) {
-            return None;
-        }
-        // A store names the member being written. Only a load relies on its
-        // previous value. Both need the path to its parent to be intact.
-        let required = if matches!(expr, ast::Expr::Attribute(a) if a.ctx.is_load()) {
-            path.as_str()
-        } else {
-            path.rsplit_once('.')?.0
-        };
-        (!self.member_written(required)).then(|| member.to_owned())
-    }
-
-    pub(crate) fn member_written(&self, path: &str) -> bool {
-        let writes = self.writes();
-        !writes.is_empty()
-            && (writes.contains(path)
-                || path
-                    .match_indices('.')
-                    .any(|(end, _)| writes.contains(&path[..end])))
-    }
-
-    pub(crate) fn method_written(&self, classes: &[NominalClassFqn], method: &str) -> bool {
-        !self.writes().is_empty()
-            && classes.iter().any(|class| {
-                self.member_written(&format!("{}.{}.{method}", class.module, class.name))
-            })
-    }
-
-    pub(crate) fn has_member_writes(&self) -> bool {
-        !self.writes().is_empty()
-    }
-
-    fn writes(&self) -> &FxHashSet<String> {
-        self.module_writes.get_or_init(|| {
-            let parsed =
-                parsed_module(self.db, self.program_file.python_file(self.db)).load(self.db);
-            let mut index = ModuleWrites {
-                provider: self,
-                paths: FxHashSet::default(),
-            };
-            index.visit_body(&parsed.syntax().body);
-            index.paths
-        })
-    }
-
-    pub(crate) fn module_path(&self, expr: &ast::Expr) -> Option<String> {
         let mut path = Vec::new();
         let mut base = expr;
         while let ast::Expr::Attribute(attr) = base {
@@ -586,8 +454,15 @@ impl<'db> TyTypeProvider<'db> {
         else {
             return None;
         };
-        let name = module.name(self.db);
-        path.push(name.as_str());
+        let submodule = module.name(self.db).as_str().strip_prefix(root)?;
+        if is_shadowed_library_module(self.db, root) {
+            return None;
+        }
+        if let Some(submodule) = submodule.strip_prefix('.') {
+            path.push(submodule);
+        } else if !submodule.is_empty() {
+            return None;
+        }
         path.reverse();
         Some(path.join("."))
     }

@@ -1544,24 +1544,3 @@ fn real_venv_helper_parity_when_configured() {
         }
     }
 }
-
-#[test]
-fn imported_replacement_invalidates_pandas_option_tracking() {
-    for member in ["options", "options.plotting", "set_option"] {
-        let effects = effects_of(&[
-            (
-                "main.py",
-                "import look\nimport pandas as pd\npd.set_option('plotting.backend', 'plotly')\n",
-            ),
-            (
-                "look.py",
-                &format!("import pandas as pd\npd.{member} = fake\n"),
-            ),
-        ]);
-        assert_eq!(
-            effects.pandas_plotting_backend,
-            PandasPlottingBackend::Unknown,
-            "{member}"
-        );
-    }
-}

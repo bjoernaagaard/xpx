@@ -140,8 +140,7 @@ struct ImportReplay<'db> {
     db: &'db dyn SemanticDb,
     entry: ProgramFile<'db>,
     effects: ImportedSideEffects,
-    /// Every pandas backend that may be selected at this point. Empty once
-    /// the pandas option API itself has been overwritten, even in an import.
+    /// Every pandas backend that may be selected at this point.
     backends: Vec<PandasPlottingBackend>,
     /// Files already run, mapped to whether that run was certain.
     runs: FxHashMap<File, bool>,
@@ -207,11 +206,7 @@ impl<'db> ImportReplay<'db> {
             Effect::ExpressTemplate => {
                 effects.plotly_express_template = effects.plotly_express_template.max(certainty);
             }
-            Effect::PandasOptionsOverwritten => self.backends.clear(),
             Effect::PandasBackend(value) => {
-                if self.backends.is_empty() {
-                    return;
-                }
                 if mode.certain {
                     // An earlier run may have come before later writes, so only `Unset` is over.
                     self.backends.retain(|backend| {
@@ -319,7 +314,6 @@ enum Effect {
     GlobalTemplate,
     ExpressTemplate,
     PandasBackend(PandasPlottingBackend),
-    PandasOptionsOverwritten,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -762,10 +756,6 @@ impl<'ast> SummaryWalker<'_, 'ast> {
                 let (owner, effect) = match attr.attr.as_str() {
                     "default" => (PLOTLY_TEMPLATES, Effect::GlobalTemplate),
                     "template" => (EXPRESS_DEFAULTS, Effect::ExpressTemplate),
-                    "options" | "set_option" | "reset_option" => {
-                        (PANDAS, Effect::PandasOptionsOverwritten)
-                    }
-                    "plotting" => (PANDAS_OPTIONS, Effect::PandasOptionsOverwritten),
                     "backend" => (PANDAS_PLOTTING, Effect::PandasBackend(backend_of(value))),
                     _ => return,
                 };
