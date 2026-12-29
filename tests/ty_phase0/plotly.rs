@@ -53,6 +53,9 @@ fn titles_and_grid_keep_html_escapes_and_neighboring_options() {
         r"
 px.line(title='<b>RIVER SALES</b>\nBY STORE', labels={'x': 'TOTAL COST'})
 go.Layout(title={'text':'ANNUAL REPORT'})
+go.Figure({'data':[], 'layout':{'title':'SALES BY REGION'}})
+go.bar.Marker(colorbar=dict(title='TOTAL SALES'))
+go.heatmap.ColorBar(title='GROSS MARGIN')
 make_subplots(subplot_titles=['NORTH ZONE', 'Sales by region'])
 px.scatter(title='GDP USD', labels={'COLUMN HEADER':'Total'})
 ",
@@ -63,6 +66,9 @@ px.scatter(title='GDP USD', labels={'COLUMN HEADER':'Total'})
             ),
             ("'TOTAL COST'", Some("'Total cost'")),
             ("'ANNUAL REPORT'", Some("'Annual report'")),
+            ("'SALES BY REGION'", Some("'Sales by region'")),
+            ("'TOTAL SALES'", Some("'Total sales'")),
+            ("'GROSS MARGIN'", Some("'Gross margin'")),
             ("'NORTH ZONE'", Some("'North zone'")),
         ],
     );
@@ -111,6 +117,10 @@ go.Layout(yaxis12_tickangle=60)
 go.Figure(layout={'xaxis':{'tickangle':270}})
 go.Layout(xaxis=dict(tickangle=180), yaxis_tickangle=-360.0)
 go.Heatmap(colorbar=dict(tickangle=90))
+go.Figure().update_legends().update_layout({'xaxis':{'tickangle':45}})
+f.for_each_shape(fn).update_xaxes(tickangle=+30)
+f.update_xaxes(tickangle=not 1)
+f.update_yaxes(tickangle=~0)
 ",
         &[
             ("tickangle=-45", Some("update_yaxes(title='value')")),
@@ -118,6 +128,8 @@ go.Heatmap(colorbar=dict(tickangle=90))
             ("yaxis_tickangle=30.0", Some("go.Layout()")),
             ("yaxis12_tickangle=60", None),
             ("'tickangle':270", None),
+            ("'tickangle':45", None),
+            ("tickangle=+30", Some("for_each_shape(fn).update_xaxes()")),
         ],
     );
 }
@@ -170,6 +182,19 @@ go.Figure(go.Bar(),layout=dict(yaxis=go.layout.YAxis(range=[5,10])))
 px.bar(range_y=[1,100])
 px.bar(base=4,range_y=[8,10])
 px.bar(range_y=[10,20],**options)
+def zoom():
+    bars=go.Figure()
+    bars.add_trace(go.Bar())
+    if flag:
+        for i in rows:
+            bars.update_yaxes(range=[90,100])
+        bars=go.Figure()
+        bars.update_yaxes(range=[90,101])
+import pandas as pd
+pd.options.plotting.backend='plotly'
+df=pd.DataFrame()
+df.plot.bar(x='year',y='sold').update_layout(title='Sales').update_yaxes(range=[85,105])
+df.plot.hist(x='year',range_y=[6,20])
 ",
         &[
             ("[3,9]", Some("[0,9]")),
@@ -177,6 +202,9 @@ px.bar(range_y=[10,20],**options)
             ("[80, # keep upper\n100]", Some("[0, # keep upper")),
             ("[91,105]", Some("[0,105]")),
             ("[5,10]", Some("[0,10]")),
+            ("[90,100]", Some("[0,100]")),
+            ("[85,105]", Some("[0,105]")),
+            ("[6,20]", Some("[0,20]")),
         ],
     );
     cases(
@@ -200,6 +228,10 @@ f=make_subplots(specs=[[dict(secondary_y=True)]])
 f.add_trace(go.Bar(),secondary_y=False)
 f.add_trace(go.Bar(),secondary_y=True) # keep trace
 go.Layout(yaxis2={'overlaying':'y3'})
+go.Figure().update_layout({'yaxis2':{'overlaying':'y'}})
+make_subplots(specs=[[{'secondary_y':True}]]*2)
+make_subplots(specs=[[dict(secondary_y=True)] for _ in range(n)])
+make_subplots(specs=(({'secondary_y':True},),))
 go.layout.YAxis(overlaying='x')
 go.Layout(yaxis2=go.layout.YAxis(overlaying='y'))
 go.Figure().update_layout(yaxis2=dict(overlaying='y',matches='y'))
@@ -207,6 +239,10 @@ go.Figure().update_layout(yaxis2=dict(overlaying='y',matches='y'))
         &[
             ("secondary_y=True", Some("row=2, col=1) # keep trace")),
             ("'overlaying':'y3'", None),
+            ("'overlaying':'y'", None),
+            ("'secondary_y':True", None),
+            ("secondary_y=True", None),
+            ("'secondary_y':True", None),
             ("overlaying='y'", None),
         ],
     );
@@ -276,6 +312,15 @@ go.Layout(colorscale_sequential='rainbow')
 go.FigureWidget().update_layout(coloraxis={'colorscale':'TURBO'})
 px.imshow(color_continuous_scale=px.colors.cyclical.HSV_r)
 px.scatter(color_discrete_sequence=px.colors.sequential.Jet)
+go.Figure(data=[{'type':'heatmap','colorscale':'Jet'}])
+go.Figure((dict(type='heatmap',colorscale='Rainbow'),))
+go.Figure().add_trace(dict(type='heatmap',colorscale='Turbo'))
+go.Scatter(marker=go.scatter.Marker(colorscale='Jet'))
+go.layout.Coloraxis(colorscale='HSV')
+go.Histogram2dContour(colorscale='Jet')
+go.Cone(colorscale='Rainbow')
+def shadow(go):
+    go.scatter.Marker(colorscale='Jet')
 ",
         &[
             ("r'Jet_r'", Some("r'Viridis_r'")),
@@ -285,6 +330,13 @@ px.scatter(color_discrete_sequence=px.colors.sequential.Jet)
                 "px.colors.cyclical.HSV_r",
                 Some("px.colors.sequential.Viridis_r"),
             ),
+            ("'Jet'", Some("'colorscale':'Viridis'")),
+            ("'Rainbow'", Some("colorscale='Viridis'")),
+            ("'Turbo'", Some("colorscale='Viridis'")),
+            ("'Jet'", Some("Marker(colorscale='Viridis'")),
+            ("'HSV'", Some("Coloraxis(colorscale='Viridis'")),
+            ("'Jet'", Some("Histogram2dContour(colorscale='Viridis'")),
+            ("'Rainbow'", Some("Cone(colorscale='Viridis'")),
         ],
     );
 }
@@ -330,6 +382,26 @@ px.pie(df,names='region',values='sales',facet_col='year')
             ),
         ],
     );
+    cases(
+        "plotly/pie-chart",
+        r"
+cells=make_subplots(specs=[[{'type':'domain'}]])
+cells.add_trace(go.Pie(labels=a,values=b),row=1,col=1)
+cells.add_traces([go.Pie(labels=c,values=d)],rows=[1],cols=[1])
+f=go.Figure()
+f.add_trace(go.Pie(labels=e,values=f),1,1)
+f.add_trace(go.Pie(labels=g,values=h))
+def unknown(fig):
+    fig.add_trace(go.Pie(labels=i,values=j))
+",
+        &[
+            ("go.Pie(labels=a,values=b)", None),
+            ("go.Pie(labels=c,values=d)", None),
+            ("go.Pie(labels=e,values=f)", None),
+            ("go.Pie(labels=g,values=h)", Some("go.Bar(y=g,x=h,")),
+            ("go.Pie(labels=i,values=j)", None),
+        ],
+    );
     let source = format!(
         "{IMPORTS}def draw(f):\n    f.add_traces([go.Pie(),go.Pie()])\ngo.Figure([go.Pie(),go.Pie()])\n"
     );
@@ -367,6 +439,39 @@ mixed(px.area())
         panic!("expected a type proof")
     };
     assert!(fact.note.as_deref().is_some_and(|s| s.contains("caller")));
+}
+
+#[test]
+fn figure_proof_accepts_both_identities_but_no_other_union_arms() {
+    let source = format!(
+        "{IMPORTS}{}",
+        r"
+def both(fig: go.Figure | go.FigureWidget):
+    fig.update_xaxes(showgrid=True)
+def inferred(fig):
+    fig.update_xaxes(showgrid=True)
+inferred(go.Figure())
+inferred(go.FigureWidget())
+def other(fig: go.Figure | int):
+    fig.update_xaxes(showgrid=True)
+def uncertain(fig: go.Figure | Missing):
+    fig.update_xaxes(showgrid=True)
+def mixed(fig):
+    fig.update_xaxes(showgrid=True)
+mixed(go.Figure())
+mixed(object())
+"
+    );
+    let hits = findings("plotly/explicit-grid", &source);
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    for d in hits {
+        let Fact::Type(fact) = &d.evidence[0].fact else {
+            panic!("expected figure evidence")
+        };
+        let mut names: Vec<_> = fact.matched_fqns.iter().map(|f| f.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Figure", "FigureWidget"]);
+    }
 }
 
 #[test]

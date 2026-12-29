@@ -107,9 +107,44 @@ mod typed {
         }
     }
 
+    /// A domain subplot accepts pies but rejects bars. Require an unpositioned
+    /// trace in a plain Figure rather than guessing from the receiver's type.
+    fn plain_figure(checker: &Checker<'_>) -> Option<()> {
+        let semantic = checker.semantic();
+        let mut data = semantic.current_expression()?;
+        let mut parent = semantic.current_expression_parent()?;
+        if matches!(parent, Expr::List(_) | Expr::Tuple(_)) {
+            data = parent;
+            parent = semantic.current_expression_grandparent()?;
+        }
+        let call = parent.as_call_expr()?;
+        let args = &call.arguments;
+        if graph_trace(checker, call, "Figure") {
+            return (args.find_argument_value("data", 0)?.range() == data.range()).then_some(());
+        }
+        let attr = call.func.as_attribute_expr()?;
+        let key = match attr.attr.as_str() {
+            "add_trace" => "trace",
+            "add_traces" => "data",
+            _ => return None,
+        };
+        if args.len() != 1 || args.find_argument_value(key, 0)?.range() != data.range() {
+            return None;
+        }
+        let origin = checker
+            .facts()?
+            .unchanged_call(&attr.value, call.range(), |method| {
+                method == Some("set_subplots")
+            })?;
+        graph_trace(checker, origin, "Figure").then_some(())
+    }
+
     fn bar_fix(checker: &Checker<'_>, site: Site<'_>) -> Option<Fix> {
         let args = &site.call.arguments;
         let express = matches!(site.kind, Kind::Express(_));
+        if !express {
+            plain_figure(checker)?;
+        }
         let labels = if express { "names" } else { "labels" };
         let compatible = |name: &str| {
             name == labels

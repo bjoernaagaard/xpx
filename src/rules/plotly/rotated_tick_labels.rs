@@ -22,7 +22,7 @@ mod typed {
         typed::{Setting, Site},
     };
     use regex::Regex;
-    use ruff_python_ast::Expr;
+    use ruff_python_ast::{Expr, UnaryOp};
     use std::sync::LazyLock;
 
     pub(crate) fn check<'a>(checker: &mut Checker<'a>, site: Site<'a>, field: Setting<'a>) {
@@ -30,7 +30,8 @@ mod typed {
             Regex::new(r"^[-+]?(0+|180|360)(\.0*)?$").expect("valid horizontal angles")
         });
         let value = field.value;
-        if !(is_number(value) || matches!(value, Expr::UnaryOp(op) if is_number(&op.operand)))
+        if !(is_number(value)
+            || matches!(value, Expr::UnaryOp(op) if matches!(op.op, UnaryOp::UAdd | UnaryOp::USub) && is_number(&op.operand)))
             || LEVEL.is_match(checker.slice(value))
         {
             return;

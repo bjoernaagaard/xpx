@@ -295,7 +295,7 @@ mod typed {
     use regex::Regex;
     use ruff_diagnostics::{Edit, Fix};
     use ruff_python_ast::{
-        Arguments, Expr, ExprCall, ExprDict, Keyword,
+        Arguments, Expr, ExprCall, ExprDict, ExprList, ExprTuple, Keyword, Operator,
         helpers::any_over_expr,
         traversal::{self, EnclosingSuite},
     };
@@ -310,7 +310,7 @@ mod typed {
         receiver_proof(
             checker,
             receiver,
-            [ProbeId::PandasDataFrame, ProbeId::PandasSeries],
+            &[ProbeId::PandasDataFrame, ProbeId::PandasSeries],
         )
     }
 
@@ -330,23 +330,19 @@ mod typed {
     }
 
     pub(super) fn figure<'a>(checker: &Checker<'a>, receiver: &'a Expr) -> Option<Evidence> {
-        receiver_proof(
-            checker,
-            receiver,
-            [ProbeId::PlotlyFigure, ProbeId::PlotlyFigureWidget],
-        )
+        receiver_proof(checker, receiver, &[ProbeId::PlotlyFigureLike])
     }
 
     fn receiver_proof<'a>(
         checker: &Checker<'a>,
         receiver: &'a Expr,
-        probes: [ProbeId; 2],
+        probes: &[ProbeId],
     ) -> Option<Evidence> {
         let facts = checker.facts()?;
         let function = checker.enclosing_function();
         let proof = probes
-            .into_iter()
-            .map(|probe| {
+            .iter()
+            .map(|&probe| {
                 expr_matches_probe_with_caller_propagation(facts, function, receiver, probe)
             })
             .find(|proof| proof.matched)?;
@@ -360,6 +356,7 @@ mod typed {
         Method(&'a str),
         Subplots,
         Axis,
+        GraphProperty,
     }
 
     #[derive(Clone, Copy)]
@@ -383,6 +380,7 @@ mod typed {
                         "layout",
                         "XAxis" | "YAxis",
                     ] => Axis,
+                    ["plotly", "graph_objects" | "graph_objs", _, _] => Kind::GraphProperty,
                     ["plotly", "subplots" | "tools", "make_subplots"] => Subplots,
                     _ => return None,
                 }
@@ -391,13 +389,8 @@ mod typed {
                 let name = attr.attr.as_str();
                 if name == "update" || chained(name) {
                     Method(name)
-                } else if call.arguments.args.is_empty()
-                    && matches!(name, "bar" | "line" | "area" | "scatter" | "box" | "hist")
-                    && matches!(&*attr.value, Expr::Attribute(plot) if plot.attr.as_str() == "plot")
-                {
-                    Express(name)
                 } else {
-                    return None;
+                    Express(pandas_kind(call)?)
                 }
             };
             Some(Self { call, kind })
@@ -415,9 +408,8 @@ mod typed {
             match self.kind {
                 Kind::Method(_) => {
                     let receiver = self.receiver()?;
-                    figure(checker, receiver).or_else(|| {
-                        pandas_draw(checker, unique_reaching_call(checker.facts()?, receiver)?)
-                    })
+                    figure(checker, receiver)
+                        .or_else(|| pandas_draw(checker, chain_origin(checker, receiver)?))
                 }
                 Kind::Express(_) | Kind::Subplots => {
                     if matches!(self.kind, Kind::Express(_))
@@ -431,7 +423,7 @@ mod typed {
                     }
                     figure(checker, expr)
                 }
-                Kind::Graph(_) | Kind::Axis => {
+                Kind::Graph(_) | Kind::Axis | Kind::GraphProperty => {
                     let provider = checker.facts()?.provider();
                     if !matches!(
                         provider.inferred_type(&self.call.func)?,
@@ -474,17 +466,24 @@ mod typed {
         checker.emit(diagnostic);
     }
 
-    fn pandas_draw<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> Option<Evidence> {
+    fn pandas_kind(call: &ExprCall) -> Option<&str> {
         let attr = call.func.as_attribute_expr()?;
-        let plot = attr.value.as_attribute_expr()?;
-        if plot.attr.as_str() != "plot"
-            || !call.arguments.args.is_empty()
-            || !matches!(
-                attr.attr.as_str(),
-                "bar" | "line" | "area" | "scatter" | "box" | "hist"
-            )
-            || !pandas_backend::is_plotly(checker)
+        if !call.arguments.args.is_empty()
+            || attr.value.as_attribute_expr()?.attr.as_str() != "plot"
         {
+            return None;
+        }
+        match attr.attr.as_str() {
+            "hist" => Some("histogram"),
+            name @ ("bar" | "line" | "area" | "scatter" | "box") => Some(name),
+            _ => None,
+        }
+    }
+
+    fn pandas_draw<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> Option<Evidence> {
+        pandas_kind(call)?;
+        let plot = call.func.as_attribute_expr()?.value.as_attribute_expr()?;
+        if !pandas_backend::is_plotly(checker) {
             return None;
         }
         let mut proof = pandas_receiver(checker, &plot.value)?;
@@ -508,6 +507,20 @@ mod typed {
         name.starts_with("update_") || name.starts_with("add_") || name.starts_with("for_each_")
     }
 
+    /// A fluent method preserves its receiver, including pandas backend figures
+    /// that ty alone sees as Any. Bound cyclic assignments and very deep chains.
+    fn chain_origin<'a>(checker: &Checker<'a>, mut expr: &'a Expr) -> Option<&'a ExprCall> {
+        let facts = checker.facts()?;
+        for _ in 0..32 {
+            let call = unique_reaching_call(facts, expr)?;
+            let Some(attr) = call.func.as_attribute_expr().filter(|a| chained(&a.attr)) else {
+                return Some(call);
+            };
+            expr = &attr.value;
+        }
+        None
+    }
+
     /// Shape-specific rules need the constructor as well as a nominal Figure.
     /// Follow the reaching assignment and require agreement across every caller.
     pub(super) fn constructed_by<'a>(
@@ -519,49 +532,32 @@ mod typed {
             return false;
         };
         let matches = |expr: &'a Expr| {
-            let mut current = expr;
-            // Bound both cyclic assignments and extremely deep method chains.
-            for _ in 0..32 {
-                let Some(call) = unique_reaching_call(facts, current) else {
+            let Some(call) = chain_origin(checker, expr) else {
+                return false;
+            };
+            let kind = if let Some(name) = facts.provider().library_member(&call.func, "plotly") {
+                let Some((module, _)) = name.rsplit_once('.') else {
                     return false;
                 };
-                if let Some(attr) = call.func.as_attribute_expr()
-                    && chained(&attr.attr)
-                {
-                    current = &attr.value;
-                    continue;
+                let Some(attr) = call.func.as_attribute_expr() else {
+                    return false;
+                };
+                match module {
+                    "express" => Kind::Express(&attr.attr),
+                    "graph_objects" | "graph_objs" => Kind::Graph(&attr.attr),
+                    "subplots" | "tools" if attr.attr.as_str() == "make_subplots" => Kind::Subplots,
+                    _ => return false,
                 }
-                let kind = if let Some(name) = facts.provider().library_member(&call.func, "plotly")
-                {
-                    let Some((module, _)) = name.rsplit_once('.') else {
-                        return false;
-                    };
-                    let Some(attr) = call.func.as_attribute_expr() else {
-                        return false;
-                    };
-                    match module {
-                        "express" => Kind::Express(&attr.attr),
-                        "graph_objects" | "graph_objs" => Kind::Graph(&attr.attr),
-                        "subplots" | "tools" if attr.attr.as_str() == "make_subplots" => {
-                            Kind::Subplots
-                        }
-                        _ => return false,
-                    }
-                } else if pandas_draw(checker, call).is_some() {
-                    let Some(attr) = call.func.as_attribute_expr() else {
-                        return false;
-                    };
-                    Kind::Express(&attr.attr)
-                } else if let Some(site) = Site::new(checker, call)
-                    && site.kind == Kind::Subplots
-                {
-                    site.kind
-                } else {
-                    return false;
-                };
-                return predicate(Site { call, kind });
-            }
-            false
+            } else if let Some(kind) = pandas_kind(call)
+                && pandas_draw(checker, call).is_some()
+            {
+                Kind::Express(kind)
+            } else if Site::new(checker, call).is_some_and(|s| s.kind == Kind::Subplots) {
+                Kind::Subplots
+            } else {
+                return false;
+            };
+            predicate(Site { call, kind })
         };
         if matches(receiver) {
             return true;
@@ -590,11 +586,23 @@ mod typed {
     }
 
     pub(super) fn suite<'a>(checker: &Checker<'a>) -> Option<EnclosingSuite<'a>> {
-        let stmt = checker.semantic().current_statement();
-        match checker.semantic().current_statement_parent() {
-            Some(parent) => traversal::suite(stmt, parent),
-            None => EnclosingSuite::new(checker.module_body(), stmt.into()),
-        }
+        enclosing_suites(checker).next()
+    }
+
+    pub(super) fn enclosing_suites<'a>(
+        checker: &Checker<'a>,
+    ) -> impl Iterator<Item = EnclosingSuite<'a>> {
+        let mut statements = checker.semantic().current_statements().peekable();
+        std::iter::from_fn(move || {
+            let stmt = statements.next()?;
+            if stmt.is_function_def_stmt() || stmt.is_class_def_stmt() {
+                return None;
+            }
+            match statements.peek() {
+                Some(&parent) => traversal::suite(stmt, parent),
+                None => EnclosingSuite::new(checker.module_body(), stmt.into()),
+            }
+        })
     }
 
     /// Compare complete reaching definitions, not the spelling of a reused figure variable.
@@ -809,6 +817,21 @@ mod typed {
         settings: Settings<'a>,
         parent: Option<&'a str>,
     ) {
+        if let Settings::Arguments(args) = settings {
+            // Figure accepts data, layout and frames. For updates only the
+            // first argument is a patch; later arguments can be selectors.
+            let positional = match site.kind {
+                Kind::Express(_) | Kind::Subplots if parent.is_none() => 0,
+                Kind::Graph("Figure" | "FigureWidget") if parent.is_none() => 3,
+                _ => 1,
+            };
+            for arg in args.args.iter().take(positional) {
+                nested_settings(checker, site, parent, arg);
+            }
+            for kw in args.keywords.iter().filter(|kw| kw.arg.is_none()) {
+                nested_settings(checker, site, parent, &kw.value);
+            }
+        }
         for field in settings.fields(parent) {
             if checker.is_rule_enabled(&all_caps_title::RULE) {
                 all_caps_title::check(checker, site, field);
@@ -833,28 +856,32 @@ mod typed {
                     _ => {}
                 }
             }
-            nested_settings(checker, site, field.name, field.value);
+            nested_settings(checker, site, Some(field.name), field.value);
         }
     }
 
     fn nested_settings<'a>(
         checker: &mut Checker<'a>,
         site: Site<'a>,
-        key: &'a str,
+        key: Option<&'a str>,
         value: &'a Expr,
     ) {
         match value {
-            Expr::Dict(dict) => check_settings(checker, site, Settings::Dict(dict), Some(key)),
+            Expr::Dict(dict) => check_settings(checker, site, Settings::Dict(dict), key),
             Expr::Call(call) if checker.semantic().match_builtin_expr(&call.func, "dict") => {
-                check_settings(
-                    checker,
-                    site,
-                    Settings::Arguments(&call.arguments),
-                    Some(key),
-                );
+                check_settings(checker, site, Settings::Arguments(&call.arguments), key);
             }
-            Expr::List(list) if key == "specs" => {
-                for entry in &list.elts {
+            Expr::ListComp(comp) if key == Some("specs") => {
+                nested_settings(checker, site, key, &comp.elt);
+            }
+            Expr::BinOp(op) if key == Some("specs") && op.op == Operator::Mult => {
+                nested_settings(checker, site, key, &op.left);
+                nested_settings(checker, site, key, &op.right);
+            }
+            Expr::List(ExprList { elts, .. }) | Expr::Tuple(ExprTuple { elts, .. })
+                if matches!(key, None | Some("specs" | "data" | "frames" | "traces")) =>
+            {
+                for entry in elts {
                     nested_settings(checker, site, key, entry);
                 }
             }

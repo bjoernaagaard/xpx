@@ -89,7 +89,83 @@ pub const BUNDLED_STUBS: &[BundledStubFile] = &[
     stub_file!("plotly", "plotly-stubs/graph_objects/__init__.pyi"),
     stub_file!("plotly", "plotly-stubs/express/__init__.pyi"),
     stub_file!("plotly", "plotly-stubs/io/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/bar/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/barpolar/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/carpet/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/choropleth/__init__.pyi"),
+    stub_file!(
+        "plotly",
+        "plotly-stubs/graph_objs/choroplethmap/__init__.pyi"
+    ),
+    stub_file!(
+        "plotly",
+        "plotly-stubs/graph_objs/choroplethmapbox/__init__.pyi"
+    ),
+    stub_file!("plotly", "plotly-stubs/graph_objs/cone/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/contour/__init__.pyi"),
+    stub_file!(
+        "plotly",
+        "plotly-stubs/graph_objs/contourcarpet/__init__.pyi"
+    ),
+    stub_file!("plotly", "plotly-stubs/graph_objs/densitymap/__init__.pyi"),
+    stub_file!(
+        "plotly",
+        "plotly-stubs/graph_objs/densitymapbox/__init__.pyi"
+    ),
+    stub_file!("plotly", "plotly-stubs/graph_objs/funnel/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/heatmap/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/histogram/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/histogram2d/__init__.pyi"),
+    stub_file!(
+        "plotly",
+        "plotly-stubs/graph_objs/histogram2dcontour/__init__.pyi"
+    ),
+    stub_file!("plotly", "plotly-stubs/graph_objs/icicle/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/isosurface/__init__.pyi"),
     stub_file!("plotly", "plotly-stubs/graph_objs/layout/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/mesh3d/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/parcats/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/parcoords/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/quiver/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/scatter/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/scatter3d/__init__.pyi"),
+    stub_file!(
+        "plotly",
+        "plotly-stubs/graph_objs/scattercarpet/__init__.pyi"
+    ),
+    stub_file!("plotly", "plotly-stubs/graph_objs/scattergeo/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/scattergl/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/scattermap/__init__.pyi"),
+    stub_file!(
+        "plotly",
+        "plotly-stubs/graph_objs/scattermapbox/__init__.pyi"
+    ),
+    stub_file!(
+        "plotly",
+        "plotly-stubs/graph_objs/scatterpolar/__init__.pyi"
+    ),
+    stub_file!(
+        "plotly",
+        "plotly-stubs/graph_objs/scatterpolargl/__init__.pyi"
+    ),
+    stub_file!(
+        "plotly",
+        "plotly-stubs/graph_objs/scattersmith/__init__.pyi"
+    ),
+    stub_file!(
+        "plotly",
+        "plotly-stubs/graph_objs/scatterternary/__init__.pyi"
+    ),
+    stub_file!(
+        "plotly",
+        "plotly-stubs/graph_objs/scatterternarygl/__init__.pyi"
+    ),
+    stub_file!("plotly", "plotly-stubs/graph_objs/splom/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/streamtube/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/sunburst/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/surface/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/treemap/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/volume/__init__.pyi"),
     stub_file!("plotly", "plotly-stubs/subplots.pyi"),
     stub_file!("plotly", "plotly-stubs/tools.pyi"),
     // Statsmodels

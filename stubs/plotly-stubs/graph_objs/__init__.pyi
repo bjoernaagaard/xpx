@@ -1,6 +1,50 @@
 from typing import Any
 
-from plotly.graph_objs import layout
+# Trace classes and property modules for title and colorscale checks.
+# Keep the three Mapbox traces for Plotly 5 and 6.
+from plotly.graph_objs import (
+    bar,
+    barpolar,
+    carpet,
+    choropleth,
+    choroplethmap,
+    choroplethmapbox,
+    cone,
+    contour,
+    contourcarpet,
+    densitymap,
+    densitymapbox,
+    funnel,
+    heatmap,
+    histogram,
+    histogram2d,
+    histogram2dcontour,
+    icicle,
+    isosurface,
+    layout,
+    mesh3d,
+    parcats,
+    parcoords,
+    quiver,
+    scatter,
+    scatter3d,
+    scattercarpet,
+    scattergeo,
+    scattergl,
+    scattermap,
+    scattermapbox,
+    scatterpolar,
+    scatterpolargl,
+    scattersmith,
+    scatterternary,
+    scatterternarygl,
+    splom,
+    streamtube,
+    sunburst,
+    surface,
+    treemap,
+    volume,
+)
 from plotly.graph_objs._figure import Figure
 from plotly.graph_objs._figurewidget import FigureWidget
 
@@ -11,7 +55,13 @@ __all__ = [
     "Candlestick",
     "Carpet",
     "Choropleth",
+    "Choroplethmap",
+    "Choroplethmapbox",
+    "Cone",
     "Contour",
+    "Contourcarpet",
+    "Densitymap",
+    "Densitymapbox",
     "Figure",
     "FigureWidget",
     "Frame",
@@ -20,6 +70,8 @@ __all__ = [
     "Heatmap",
     "Histogram",
     "Histogram2d",
+    "Histogram2dContour",
+    "Histogram2dcontour",
     "Icicle",
     "Image",
     "Indicator",
@@ -30,16 +82,22 @@ __all__ = [
     "Parcats",
     "Parcoords",
     "Pie",
+    "Quiver",
     "Sankey",
     "Scatter",
     "Scatter3d",
     "Scattercarpet",
     "Scattergeo",
     "Scattergl",
+    "Scattermap",
+    "Scattermapbox",
     "Scatterpolar",
+    "Scatterpolargl",
     "Scattersmith",
     "Scatterternary",
+    "Scatterternarygl",
     "Splom",
+    "Streamtube",
     "Sunburst",
     "Surface",
     "Table",
@@ -47,7 +105,47 @@ __all__ = [
     "Violin",
     "Volume",
     "Waterfall",
+    "bar",
+    "barpolar",
+    "carpet",
+    "choropleth",
+    "choroplethmap",
+    "choroplethmapbox",
+    "cone",
+    "contour",
+    "contourcarpet",
+    "densitymap",
+    "densitymapbox",
+    "funnel",
+    "heatmap",
+    "histogram",
+    "histogram2d",
+    "histogram2dcontour",
+    "icicle",
+    "isosurface",
     "layout",
+    "mesh3d",
+    "parcats",
+    "parcoords",
+    "quiver",
+    "scatter",
+    "scatter3d",
+    "scattercarpet",
+    "scattergeo",
+    "scattergl",
+    "scattermap",
+    "scattermapbox",
+    "scatterpolar",
+    "scatterpolargl",
+    "scattersmith",
+    "scatterternary",
+    "scatterternarygl",
+    "splom",
+    "streamtube",
+    "sunburst",
+    "surface",
+    "treemap",
+    "volume",
 ]
 
 class Bar:
@@ -68,7 +166,25 @@ class Carpet:
 class Choropleth:
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
 
+class Choroplethmap:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
+class Choroplethmapbox:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
+class Cone:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
 class Contour:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
+class Contourcarpet:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
+class Densitymap:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
+class Densitymapbox:
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
 
 class Frame:
@@ -83,10 +199,16 @@ class Funnelarea:
 class Heatmap:
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
 
-class Histogram:
+class Histogram2d:
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
 
-class Histogram2d:
+class Histogram2dContour:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
+class Histogram2dcontour:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
+class Histogram:
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
 
 class Icicle:
@@ -119,19 +241,19 @@ class Parcoords:
 class Pie:
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
 
-class Sankey:
+class Quiver:
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
 
-class Scatter:
+class Sankey:
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
 
 class Scatter3d:
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
 
-class Scattercarpet:
+class Scatter:
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
 
-class Scattersmith:
+class Scattercarpet:
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
 
 class Scattergeo:
@@ -140,13 +262,31 @@ class Scattergeo:
 class Scattergl:
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
 
+class Scattermap:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
+class Scattermapbox:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
 class Scatterpolar:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
+class Scatterpolargl:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
+class Scattersmith:
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
 
 class Scatterternary:
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
 
+class Scatterternarygl:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
 class Splom:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
+class Streamtube:
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
 
 class Sunburst:

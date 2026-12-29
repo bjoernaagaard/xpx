@@ -1,5 +1,11 @@
 from typing import Any
 
+class Coloraxis:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
+class Legend:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
 class XAxis:
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
 
