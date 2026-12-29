@@ -11,11 +11,11 @@ use ruff_db::parsed::parsed_module;
 use ruff_python_ast as ast;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::scope::{NodeWithScopeKind, NodeWithScopeRef};
 use ty_python_core::semantic_index;
-use ty_python_semantic::types::ide_support::resolved_call_definition;
+use ty_python_semantic::types::ide_support::{ResolvedDefinition, definitions_for_callable};
 use ty_python_semantic::types::list_members::all_members;
 use ty_python_semantic::types::{Type, TypeDefinition};
 use ty_python_semantic::{HasType, SemanticModel};
@@ -102,6 +102,8 @@ pub fn prove_join_keys<'ast>(
 #[derive(Default)]
 pub(super) struct JoinExits {
     first: FxHashMap<Option<TextRange>, TextSize>,
+    /// A cleanup can see an earlier binding even if normal execution after it cannot.
+    in_finally: FxHashSet<TextRange>,
 }
 
 impl JoinExits {
@@ -116,9 +118,7 @@ impl JoinExits {
         let mut scan = ExitScan {
             facts,
             exits: Self::default(),
-            scope: None,
-            loop_start: None,
-            finally_start: None,
+            context: ExitContext::default(),
             calls: Vec::new(),
         };
         scan.visit_body(&facts.parsed().syntax().body);
@@ -129,11 +129,13 @@ impl JoinExits {
         // Resolve once, then propagate back through local wrappers in any source
         // order. Removing each entry bounds the work even for recursive helpers.
         let mut callers = FxHashMap::<_, Vec<_>>::default();
-        for (scope, at, call) in scan.calls {
-            if let Some(def) = resolved_call_definition(facts.provider().model(), call)
-                && let Some(range) = local_function(facts, def)
-            {
-                callers.entry(range).or_default().push((scope, at));
+        for (scope, at, invocation) in scan.calls {
+            for def in invocation.definitions(facts) {
+                if let ResolvedDefinition::Definition(def) = def
+                    && let Some(range) = local_function(facts, def)
+                {
+                    callers.entry(range).or_default().push((scope, at));
+                }
             }
         }
         while let Some(callee) = pending.pop() {
@@ -159,66 +161,158 @@ fn local_function<'db>(facts: &FileFacts<'_, 'db, '_>, def: Definition<'db>) -> 
     None
 }
 
+enum Invocation<'ast> {
+    Call(&'ast ast::ExprCall),
+    Decorator(&'ast ast::Expr),
+}
+
+impl Invocation<'_> {
+    fn definitions<'db>(&self, facts: &FileFacts<'_, 'db, '_>) -> Vec<ResolvedDefinition<'db>> {
+        let provider = facts.provider();
+        let db = provider.db();
+        let (expr, mut definitions) = match self {
+            Self::Call(call) => (
+                call.func.as_ref(),
+                definitions_for_callable(provider.model(), call),
+            ),
+            // A decorator is called implicitly with the newly defined object.
+            Self::Decorator(expr) => (*expr, Vec::new()),
+        };
+        let Some(ty) = provider.inferred_type(expr) else {
+            return definitions;
+        };
+        // Signature help can collapse distinct functions with identical signatures.
+        // Retain every concrete function in the original union as well.
+        let members = match ty {
+            Type::Union(union) => union.elements(db),
+            _ if definitions.is_empty() => std::slice::from_ref(&ty),
+            _ => return definitions,
+        };
+        let env = db.program_environment();
+        for member in members {
+            if matches!(member, Type::BoundMethod(_) | Type::FunctionLiteral(_))
+                && let Some(TypeDefinition::Function(def)) = member.definition(db, &env)
+            {
+                definitions.push(ResolvedDefinition::Definition(def));
+            }
+        }
+        definitions
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ExitContext {
+    scope: Option<TextRange>,
+    loop_start: Option<TextSize>,
+    caught_until: Option<TextSize>,
+    in_finally: bool,
+}
+
 struct ExitScan<'a, 'f, 'db, 'ast> {
     facts: &'a FileFacts<'f, 'db, 'ast>,
     exits: JoinExits,
-    scope: Option<TextRange>,
-    loop_start: Option<TextSize>,
-    finally_start: Option<TextSize>,
-    calls: Vec<(Option<TextRange>, TextSize, &'ast ast::ExprCall)>,
+    context: ExitContext,
+    calls: Vec<(Option<TextRange>, TextSize, Invocation<'ast>)>,
+}
+
+impl ExitScan<'_, '_, '_, '_> {
+    fn record(&mut self, at: TextSize) {
+        self.exits
+            .record(self.context.scope, self.context.loop_start.unwrap_or(at));
+    }
 }
 
 impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
     fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
-        let outer = (self.scope, self.loop_start, self.finally_start);
+        let outer = self.context;
         match stmt {
             ast::Stmt::FunctionDef(function) => {
-                self.scope = Some(function.range());
-                self.loop_start = None;
-                self.finally_start = None;
+                // Only the function body runs in a new scope.
+                for decorator in &function.decorator_list {
+                    self.visit_decorator(decorator);
+                }
+                if let Some(params) = &function.type_params {
+                    self.visit_type_params(params);
+                }
+                self.visit_parameters(&function.parameters);
+                if let Some(returns) = &function.returns {
+                    self.visit_annotation(returns);
+                }
+                self.context = ExitContext {
+                    scope: Some(function.range()),
+                    ..ExitContext::default()
+                };
+                self.visit_body(&function.body);
+            }
+            ast::Stmt::Try(block) => {
+                // These handlers catch only exceptions from the try suite.
+                if !block.handlers.is_empty() {
+                    self.context.caught_until = block.body.last().map(Ranged::end);
+                }
+                self.visit_body(&block.body);
+                self.context = outer;
+                for handler in &block.handlers {
+                    self.visit_except_handler(handler);
+                }
+                self.visit_body(&block.orelse);
+                self.context.in_finally = true;
+                self.visit_body(&block.finalbody);
             }
             // An exit later in the loop can matter on the next iteration.
             ast::Stmt::For(_) | ast::Stmt::While(_) => {
-                self.loop_start.get_or_insert(stmt.start());
+                self.context.loop_start.get_or_insert(stmt.start());
+                walk_stmt(self, stmt);
             }
-            ast::Stmt::With(block)
+            ast::Stmt::With(block) => {
                 if block.items.iter().any(|item| {
                     !propagates_exceptions(self.facts, &item.context_expr, block.is_async)
-                }) =>
-            {
-                self.exits
-                    .record(self.scope, self.loop_start.unwrap_or(stmt.end()));
-            }
-            ast::Stmt::Try(block) => {
-                if let Some(first) = block.finalbody.first() {
-                    let start = self.finally_start.get_or_insert(first.start());
-                    *start = (*start).min(first.start());
+                }) {
+                    self.record(stmt.end());
                 }
+                walk_stmt(self, stmt);
             }
             ast::Stmt::Break(_) | ast::Stmt::Continue(_) | ast::Stmt::Return(_)
-                if self
-                    .finally_start
-                    .is_some_and(|start| start <= stmt.start()) =>
+                if self.context.in_finally =>
             {
-                self.exits
-                    .record(self.scope, self.loop_start.unwrap_or(stmt.end()));
+                self.record(stmt.start());
+                walk_stmt(self, stmt);
             }
-            // The result of a standalone call cannot supply a join input.
-            // Still inspect its arguments and receiver, including inline joins.
-            ast::Stmt::Expr(statement) => {
-                walk_expr(self, &statement.value);
-                return;
-            }
-            _ => {}
+            _ => walk_stmt(self, stmt),
         }
-        walk_stmt(self, stmt);
-        (self.scope, self.loop_start, self.finally_start) = outer;
+        self.context = outer;
+    }
+
+    fn visit_decorator(&mut self, decorator: &'ast ast::Decorator) {
+        self.calls.push((
+            self.context.scope,
+            self.context.loop_start.unwrap_or(decorator.start()),
+            Invocation::Decorator(&decorator.expression),
+        ));
+        self.visit_expr(&decorator.expression);
     }
 
     fn visit_expr(&mut self, expr: &'ast ast::Expr) {
         if let ast::Expr::Call(call) = expr {
-            self.calls
-                .push((self.scope, self.loop_start.unwrap_or(call.start()), call));
+            self.calls.push((
+                self.context.scope,
+                self.context.loop_start.unwrap_or(call.start()),
+                Invocation::Call(call),
+            ));
+            if self.context.in_finally {
+                self.exits.in_finally.insert(call.range());
+            }
+        }
+        // Hashing, formatting and unpacking can raise without a checkpoint in ty.
+        if let Some(end) = self.context.caught_until
+            && matches!(
+                expr,
+                ast::Expr::Dict(_)
+                    | ast::Expr::Set(_)
+                    | ast::Expr::FString(_)
+                    | ast::Expr::Starred(_)
+            )
+        {
+            self.record(end);
         }
         walk_expr(self, expr);
     }
@@ -226,6 +320,9 @@ impl<'ast> Visitor<'ast> for ExitScan<'_, '_, '_, 'ast> {
 
 fn may_resume_after_exception(facts: &FileFacts<'_, '_, '_>, call: &ast::ExprCall) -> bool {
     let exits = facts.join_exits.get_or_init(|| JoinExits::build(facts));
+    if exits.in_finally.contains(&call.range()) {
+        return true;
+    }
     if exits.first.is_empty() {
         return false;
     }
@@ -1193,23 +1290,25 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                             && self.flat_aggregation(args);
                     }
                     "reset_index" => {
+                        // Even a group size becomes a two-level frame with a tuple name.
+                        if args
+                            .find_keyword("name")
+                            .is_some_and(|kw| !kw.value.is_string_literal_expr())
+                        {
+                            return false;
+                        }
                         // Restoring an index can add the very first columns to a
                         // frame on which drop_duplicates skipped subset validation.
                         if !args
                             .find_keyword("drop")
                             .is_some_and(|kw| is_literal_bool(&kw.value, true))
                         {
-                            return self
-                                .facts
-                                .provider()
-                                .matches_probe(receiver, ProbeId::PandasSeries)
-                                .matched
-                                || self.flat_when_nonempty(
-                                    receiver,
-                                    at,
-                                    depth + 1,
-                                    ColumnCheck::BeforeReset,
-                                );
+                            return self.flat_when_nonempty(
+                                receiver,
+                                at,
+                                depth + 1,
+                                ColumnCheck::BeforeReset,
+                            );
                         }
                         true
                     }
@@ -1535,7 +1634,7 @@ fn column_frame(expr: &ast::Expr) -> Option<&ast::ExprName> {
             if accessor.attr.as_str() != "dt" || !FIELDS.contains(&attr.attr.as_str()) {
                 return None;
             }
-            direct_column(&accessor.value)
+            column_frame(&accessor.value)
         }
         ast::Expr::Call(_) => {
             const STR_METHODS: &[&str] = &[
@@ -1560,7 +1659,7 @@ fn column_frame(expr: &ast::Expr) -> Option<&ast::ExprName> {
                 && accessor.attr.as_str() == "str"
                 && STR_METHODS.contains(&method)
             {
-                return direct_column(&accessor.value);
+                return column_frame(&accessor.value);
             }
             COLUMN_METHODS
                 .contains(&method)
@@ -1578,7 +1677,8 @@ fn direct_column(expr: &ast::Expr) -> Option<&ast::ExprName> {
         }
         ast::Expr::Attribute(attr) => {
             const NON_COLUMNS: &[&str] = &[
-                "style", "T", "values", "iloc", "loc", "iat", "at", "axes", "columns", "dtypes",
+                "style", "shape", "T", "values", "iloc", "loc", "iat", "at", "axes", "columns",
+                "dtypes",
             ];
             if attr.attr.starts_with('_') || NON_COLUMNS.contains(&attr.attr.as_str()) {
                 return None;

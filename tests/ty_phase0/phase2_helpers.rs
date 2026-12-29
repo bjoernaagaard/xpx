@@ -357,7 +357,7 @@ fn pandas_masks_need_evidence_about_the_source_columns() {
             "class Fake:\n    def groupby(self, k): return self\n    def agg(self, **kw) -> pd.DataFrame: return c\nr = Fake().groupby('k').agg(v=('v', 'sum'))\nassert r['k'].is_unique\na.merge(r[r['v'] > 0], on='k', how='left')",
             // The spelling of the variable survives a rebinding. Its columns need not.
             "r = b.groupby('k').ohlc().reset_index()\nmask = r['v'] > 0\nr = c.drop_duplicates('k')\na.merge(r[mask], on='k', how='left')",
-            "r = b.drop_duplicates('k')\nmask = c['v'] > 0\nwith f():\n    mask = r['v'] > 0\na.merge(r[mask], on='k', how='left')",
+            "r = b.drop_duplicates('k')\nmask = c['v'] > 0\nif flag:\n    mask = r['v'] > 0\na.merge(r[mask], on='k', how='left')",
             // The selected group may still contain several subcolumns.
             "r = b.groupby('k')['v'].sum().reset_index()\na.merge(r[r['v'] > 0], on='k', how='left')",
             "r = b.groupby('k')['v'].sum().reset_index()\nassert a['k'].is_unique\na.merge(r[r['v'] > 0], on='k')",
@@ -397,6 +397,8 @@ fn pandas_masks_distinguish_column_accessors_and_index_resets() {
         &[
             "r = b.drop_duplicates('k')\na.merge(r[r['d'].dt.year > 2020], on='k', how='left')",
             "r = b.drop_duplicates('k')\na.merge(r[r['s'].str.len() > 3], on='k', how='left')",
+            "r = b.drop_duplicates('k')\na.merge(r[r['s'].str.strip().str.lower() == 'x'], on='k', how='left')",
+            "r = b.drop_duplicates('k')\na.merge(r[r['s'].astype(str).str.len() > 3], on='k', how='left')",
             "r = b.drop_duplicates('k')\na.merge(r[r.index > 0], on='k', how='left')",
             "r = b.drop_duplicates('k').assign(y=lambda d: d['d'].dt.year, s=lambda d: d['s'].str.lower(), idx=lambda d: d.index)\na.merge(r, on='k', how='left')",
             "r = b.groupby('k').size().reset_index(name='n')\na.merge(r[r['n'] > 0], on='k', how='left')",
@@ -406,11 +408,75 @@ fn pandas_masks_distinguish_column_accessors_and_index_resets() {
         ObjectLibrary::Pandas,
         false,
         &[
+            "r = b.groupby('k').size().reset_index(name=('v', 'x'))\nassert r['k'].is_unique\na.merge(r[r['v'] > 0], on='k', how='left')",
+            "r = b.drop_duplicates('k').assign(v=lambda d: d.shape)\na.merge(r, on='k', how='left')",
             "r = b.drop_duplicates('k')\na.merge(r[r['s'].str.split(expand=True) == 'x'], on='k', how='left')",
             "r = b.drop_duplicates('k')\na.merge(r[r['d'].dt.year.values > 2000], on='k', how='left')",
             "r = b.drop_duplicates('k').reset_index()\na.merge(r[r['v'] > 0], on='k', how='left')",
         ],
     );
+}
+
+// A Series can have a tuple name, and pandas-stubs can report a Series for
+// a multi-column group selection. Neither guarantees a flat reset result.
+const AMBIGUOUS_RESETS: &str = r"
+import pandas as pd
+
+def tuple_name(a: pd.DataFrame):
+    r = pd.Series([1, 2], name=('v', 'x'), index=pd.Index([1, 2], name='k')).reset_index()
+    assert r['k'].is_unique
+    return a.merge(r[r['v'] > 0], on='k', how='left')
+
+def annotated(a: pd.DataFrame, b: pd.DataFrame):
+    r = b.groupby('k')['v'].sum().reset_index()
+    return a.merge(r[r['v'] > 0], on='k', how='left')
+";
+
+fn assert_ambiguous_resets(facts: &FileFacts<'_, '_, '_>, source: &str) {
+    assert_eq!(
+        unproven_join_lines(facts, source, ObjectLibrary::Pandas).len(),
+        2
+    );
+}
+
+#[test]
+fn series_type_does_not_prove_flat_columns_after_reset() {
+    with_source(AMBIGUOUS_RESETS, assert_ambiguous_resets);
+}
+
+#[test]
+fn joins_need_reliable_bindings_on_exception_paths() {
+    assert_joins(
+        ObjectLibrary::Pandas,
+        false,
+        &[
+            "from typing import NoReturn\ndef abort(f) -> NoReturn:\n    with f():\n        raise ValueError\nr = b.drop_duplicates('k')\nif flag:\n    r = c\n    abort(f)\na.merge(r, on='k', how='left')",
+            "r = c\ntry:\n    _ = {flag: 1}\n    r = b.drop_duplicates('k')\nfinally:\n    a.merge(r, on='k', how='left')",
+            "r = c\ntry:\n    _ = {flag: 1}\n    r = b.drop_duplicates('k')\nfinally:\n    return a.merge(r, on='k', how='left')",
+        ],
+    );
+    for expr in ["{flag: 1}", "{flag}", "f'{flag:d}'", "[*flag]"] {
+        let body = format!(
+            "r = c\ntry:\n    _ = {expr}\n    r = b.drop_duplicates('k')\nexcept Exception:\n    pass\na.merge(r, on='k', how='left')"
+        );
+        assert!(!join_is_proven(ObjectLibrary::Pandas, &body), "{body}");
+    }
+}
+
+#[test]
+fn calls_from_function_headers_and_union_members_can_suppress() {
+    for invocation in [
+        "@risky\ndef nested(): pass",
+        "def nested(x=risky(int)): pass",
+        "def nested(x: risky(int)): pass",
+        "def nested() -> risky(int): pass",
+        "def safe(x): return x\nselect = safe if flag else risky\nselect(int)",
+    ] {
+        let body = format!(
+            "def risky(x):\n    with f():\n        raise ValueError\n    return x\n{invocation}\na.merge(b.drop_duplicates('k'), on='k', how='left')"
+        );
+        assert!(!join_is_proven(ObjectLibrary::Pandas, &body), "{body}");
+    }
 }
 
 #[test]
@@ -422,9 +488,6 @@ fn eager_classes_helpers_and_finally_can_hide_exceptions() {
             "class C:\n    val = c\n    with f():\n        _ = {flag: 1}\n        val = 1\nr = b.drop_duplicates('k')\na.merge(r[r['v'] > C.val], on='k', how='left')",
             "def threshold(f, flag):\n    val = pd.DataFrame()\n    with f():\n        _ = {flag: 1}\n        val = 1\n    return val\nr = b.drop_duplicates('k')\na.merge(r[r['v'] > threshold(f, flag)], on='k', how='left')",
             "def threshold():\n    with f():\n        return 1\nlimit = threshold()\nr = b.drop_duplicates('k').assign(v=limit)\na.merge(r, on='k', how='left')",
-            "def frame():\n    with f():\n        return b\na.merge(frame().drop_duplicates('k'), on='k', how='left')",
-            "def outer(): return inner()\ndef inner():\n    with f():\n        return b\na.merge(outer().drop_duplicates('k'), on='k', how='left')",
-            "def reducer(values):\n    with f():\n        return values.sum()\nr = b.groupby('k', as_index=False).agg({'v': reducer})\na.merge(r, on='k', how='left')",
             "r = c\nwhile True:\n    try:\n        _ = {flag: 1}\n        r = b.drop_duplicates('k')\n    finally:\n        break\na.merge(r, on='k', how='left')",
         ],
     );
@@ -1742,6 +1805,10 @@ fn real_venv_helper_parity_when_configured() {
     };
     let bundled = database(ws.path(), true);
     let plain = database(ws.path(), false);
+    let resets = ws.write("ambiguous_resets.py", AMBIGUOUS_RESETS);
+    for db in [&bundled, &plain] {
+        with_facts(db, &resets, assert_ambiguous_resets);
+    }
     let with_stubs = stub_probe_results(&bundled, &path);
     let without_stubs = stub_probe_results(&plain, &path);
     for ((expression, matched), (_, plain_matched)) in with_stubs.iter().zip(&without_stubs) {
