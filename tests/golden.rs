@@ -51,6 +51,7 @@ struct SpecRule {
     id: String,
     full_id: String,
     severity: String,
+    tier: Option<String>,
     #[serde(default)]
     variants: Vec<SpecVariant>,
 }
@@ -467,11 +468,24 @@ fn golden_sample_config(samples_root: &Path) -> Config {
 fn pure_fact_gated_evidence_points_into_the_sample_in_both_formats() {
     use xpx::diagnostic::{OutputFormat, format_diagnostics};
 
-    let catalog: SpecCatalog =
-        serde_json::from_str(include_str!("fixtures/curated/rules-fact-gated.json")).unwrap();
+    let root = curated_rules_root();
+    let mut path = root.join("rules-fact-gated.json");
+    if !path.is_file() {
+        path = root.join("rules-all.json");
+    }
+    if !path.is_file() || !root.join("samples").is_dir() {
+        assert!(
+            std::env::var_os("XPX_REQUIRE_GOLDEN").is_none(),
+            "missing fixtures in {}",
+            root.display()
+        );
+        return;
+    }
+    let catalog: SpecCatalog = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
     let ids: Vec<_> = catalog
         .rules
         .into_iter()
+        .filter(|spec| spec.tier.as_deref().is_none_or(|tier| tier == "fact_gated"))
         .filter(|spec| {
             all_rules()
                 .iter()
@@ -481,7 +495,7 @@ fn pure_fact_gated_evidence_points_into_the_sample_in_both_formats() {
         .collect();
     assert_eq!(ids.len(), 46);
     let rules = RuleSet::from_selectors(&ids, &[]).unwrap();
-    let root = Path::new("tests/fixtures/curated/samples");
+    let root = &root.join("samples");
     let mut seen = BTreeSet::new();
     for path in collect_all_sample_files(root) {
         let source = fs::read_to_string(&path).unwrap();
@@ -660,7 +674,7 @@ fn autofixes_produce_valid_python_and_safe_fixes_clear_diagnostics() {
     }
 
     let unexercised_allowlist = unexercised_fix_allowlist();
-    let rule_set = RuleSet::default();
+    let rule_set = RuleSet::default().without_selectors(NATIVE_RULES);
     let sample_config = golden_sample_config(&samples_root);
     let mut safe_rules_exercised: BTreeSet<&str> = BTreeSet::new();
 
@@ -790,7 +804,7 @@ fn registered_rules_match_pure_spec_metadata_and_exercise_fixes() {
         }
     }
 
-    let rule_set = RuleSet::default();
+    let rule_set = RuleSet::default().without_selectors(NATIVE_RULES);
     let sample_config = golden_sample_config(&samples_root);
     let mut rules_with_emitted_fix: BTreeSet<&str> = BTreeSet::new();
     for path in collect_all_sample_files(&samples_root) {

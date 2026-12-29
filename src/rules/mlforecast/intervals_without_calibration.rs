@@ -1,5 +1,6 @@
 use super::mlforecast_callable;
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::edits::{ImportTarget, resolve_or_import};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::{int_value, set_keyword};
@@ -63,7 +64,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
         call.range(),
         message,
         fix,
-        (
+        Evidence::note(
             stmt.value.range(),
             "Preceding fit omits interval calibration",
         ),

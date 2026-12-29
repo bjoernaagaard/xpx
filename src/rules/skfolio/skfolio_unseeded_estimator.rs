@@ -3,6 +3,7 @@ use ruff_python_ast::{ArgOrKeyword, Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -28,7 +29,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str, vine_availa
             call.range(),
             GLOBAL,
             None,
-            (call.func.range(), "skfolio Random uses global randomness"),
+            Evidence::note(call.func.range(), "skfolio Random uses global randomness"),
         );
         return;
     }
@@ -67,7 +68,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str, vine_availa
         call.range(),
         message,
         edit.map(Fix::unsafe_edit),
-        (
+        Evidence::note(
             call.func.range(),
             "Randomized skfolio constructor with default randomness",
         ),

@@ -3,6 +3,7 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::edits::{ImportTarget, resolve_or_import};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::{append_keyword, set_keyword};
@@ -53,9 +54,9 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         call.range(),
         message,
         fix,
-        (
+        Evidence::note(
             ft_call.range(),
-            "FunctionTransformer has a forward function but no inverse",
+            "A func argument is supplied without an explicit inverse function",
         ),
     );
 }

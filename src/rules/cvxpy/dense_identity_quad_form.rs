@@ -1,5 +1,6 @@
 use super::{dimension, local_leaf};
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::edits::{ImportTarget, resolve_or_import};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use ruff_diagnostics::{Edit, Fix};
@@ -59,7 +60,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         call.range(),
         RULE.summary,
         fix,
-        (
+        Evidence::note(
             identity.range(),
             "NumPy identity matrix matches the CVXPY variable length",
         ),

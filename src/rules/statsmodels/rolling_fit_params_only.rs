@@ -3,6 +3,7 @@ use ruff_python_ast::{Expr, ExprAttribute};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::statsmodels::{StatsmodelsCallee, statsmodels_callee};
 
@@ -53,7 +54,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
         args_range,
         message,
         fix,
-        (
+        Evidence::note(
             checker.receiver_origin(model),
             "Receiver originates from RollingOLS or RollingWLS",
         ),

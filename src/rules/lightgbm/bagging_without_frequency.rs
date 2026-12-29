@@ -3,6 +3,7 @@ use ruff_python_ast::{Expr, ExprCall, Number};
 use ruff_text_size::{Ranged, TextSize};
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -57,7 +58,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, member: &str) {
         call.range(),
         message,
         Some(Fix::unsafe_edit(edit)),
-        (
+        Evidence::note(
             call.arguments.range(),
             "Bagging fraction is below one with no positive frequency",
         ),

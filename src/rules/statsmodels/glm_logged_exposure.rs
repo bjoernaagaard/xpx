@@ -4,6 +4,7 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::linearmodels::has_unpacking;
 use crate::rules::statsmodels::StatsmodelsCallee;
@@ -46,7 +47,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, callee: StatsmodelsCall
         && !log_call.arguments.args[0].is_starred_expr()
         && log_call.arguments.keywords.is_empty();
 
-    let evidence = (
+    let evidence = Evidence::note(
         log_call.func.range(),
         "Exposure is passed through a logarithm",
     );

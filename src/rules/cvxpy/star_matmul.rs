@@ -1,5 +1,6 @@
 use super::{dimension, local_leaf};
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::pandas::lists_every_argument;
 use ruff_diagnostics::{Edit, Fix};
@@ -37,7 +38,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, product: &'a ExprBinOp) {
         product.range(),
         RULE.summary,
         fix,
-        (
+        Evidence::note(
             checker.receiver_origin(&product.left),
             "CVXPY operand has the same inner dimension as the right operand",
         ),

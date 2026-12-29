@@ -2,6 +2,7 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::linearmodels::has_unpacking;
 use crate::rules::utilsforecast::utilsforecast_callable;
@@ -47,7 +48,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         call.range(),
         message,
         None,
-        (metrics.range(), "Metric sequence references MASE"),
+        Evidence::note(metrics.range(), "Metric sequence references MASE"),
     );
 }
 

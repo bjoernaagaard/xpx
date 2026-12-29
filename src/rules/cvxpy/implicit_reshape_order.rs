@@ -1,5 +1,6 @@
 use super::leaf;
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::edits::has_continuation_on_range_lines;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::append_keyword;
@@ -60,7 +61,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         range,
         message,
         fix,
-        (
+        Evidence::note(
             call.func.range(),
             "CVXPY operation with an implicit element order",
         ),

@@ -3,6 +3,7 @@ use ruff_python_ast::{Expr, ExprAttribute, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::linearmodels::has_unpacking;
 use crate::rules::statsmodels::{StatsmodelsCallee, statsmodels_callee};
@@ -54,7 +55,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, attr: &'a ExprAt
         seed_kw.range(),
         message,
         Some(fix),
-        (
+        Evidence::note(
             checker.receiver_origin(receiver),
             "Receiver originates from a statsmodels VAR fit",
         ),

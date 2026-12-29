@@ -170,6 +170,96 @@ def ambiguous(flag, f):
 
 #[cfg(feature = "typed")]
 #[test]
+fn solver_guards_can_follow_the_solution_read() {
+    let source = r"from scipy.optimize import minimize, root_scalar
+def delayed(f):
+    r = minimize(f, 1)
+    x = r.x
+    if not r.success:
+        return None
+    return x
+
+def packed(f):
+    r = minimize(f, 1)
+    return r.x, r.success
+
+def constructed(f):
+    r = minimize(f, 1)
+    return Result(x=r.x, converged=r.success)
+
+def alias(f):
+    r = root_scalar(f, bracket=(1, 2))
+    other = r
+    x = r.root
+    return x, other.converged
+
+def delegated(f):
+    r = minimize(f, 1)
+    x = r.x
+    other = r
+    guard(other)
+    return x
+
+def whole(f):
+    r = minimize(f, 1)
+    return r.x, r
+
+def status(f):
+    r = minimize(f, 1)
+    print(r.fun)
+    return r.status
+";
+    assert_eq!(solver_findings(source).len(), 0);
+    assert_eq!(
+        solver_findings(&source.replace("    guard(other)\n", "")).len(),
+        1
+    );
+    let before = "from scipy.optimize import minimize\nr = minimize(f, 1)\nother = r\nguard(other)\nprint(r.x)\n";
+    assert_eq!(solver_findings(before).len(), 0);
+    assert_eq!(
+        solver_findings(&before.replace("guard(other)\n", "")).len(),
+        1
+    );
+}
+
+#[cfg(feature = "typed")]
+#[test]
+fn inline_objectives_and_straight_line_suites() {
+    let source = r"from scipy.optimize import minimize, root_scalar
+def fit(self, f, out, starts, cond):
+    self.coef_ = minimize(lambda x: x[0]**2, [1.0]).x
+    out[0] = root_scalar(lambda x: x*x - 2, bracket=(1, 3)).root
+    with timer():
+        r = minimize(f, [n for n in starts])
+        a, b = r.x
+    for i in starts:
+        fit = minimize(lambda x: x**2, i)
+        out[i] += fit.fun
+    if cond:
+        sol = minimize(f if cond else g, 0)
+        self.coef_ = sol.x
+    else:
+        sol = minimize(f, 0)
+        out[1] = sol.x
+";
+    let diagnostics = solver_findings(source);
+    assert_eq!(diagnostics.len(), 6, "{diagnostics:?}");
+    let uncertain = r"from scipy.optimize import minimize
+def delayed(f):
+    r = minimize(f, 1)
+    return lambda: r.x
+def comprehension(f):
+    r = minimize(f, 1)
+    return [r.x for _ in range(5)]
+def escaped(f):
+    r = other = minimize(f, 1)
+    return r.x
+";
+    assert_eq!(solver_findings(uncertain).len(), 0);
+}
+
+#[cfg(feature = "typed")]
+#[test]
 fn cvxpy_owns_problem_value_reads() {
     let diagnostics = solver_findings(
         r"import cvxpy as cp
@@ -179,10 +269,14 @@ def unchecked():
     problem = cp.Problem(cp.Minimize(cp.abs(x)))
     problem.solve()
     return problem.value
+
+def scipy_fit(f):
+    return scipy.optimize.minimize(f, 1).x
 ",
     );
-    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics.len(), 2);
     assert_eq!(diagnostics[0].rule.id, "cvxpy/unchecked-solver-status");
+    assert_eq!(diagnostics[1].rule.id, "scipy/unchecked-solver-convergence");
 }
 
 fn removed_keywords(source: &str) -> Vec<Diagnostic> {

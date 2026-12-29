@@ -2,6 +2,7 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::coreforecast::is_nonpositive_int_literal;
 use crate::rules::linearmodels::has_unpacking;
@@ -42,6 +43,6 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         call.range(),
         message,
         None,
-        (method.range(), "Box-Cox method is Guerrero"),
+        Evidence::note(method.range(), "Box-Cox method is Guerrero"),
     );
 }

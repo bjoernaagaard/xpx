@@ -208,6 +208,43 @@ fn create_fake_venv(ws: &TempWorkspace, venv_name: &str) -> (PathBuf, PathBuf) {
 }
 
 #[test]
+fn scipy_stub_specific_result_classes_require_a_solver_producer() {
+    let ws = TempWorkspace::new("scipy_stubs");
+    let (python, site) = create_fake_venv(&ws, ".venv");
+    let scipy = site.join("scipy-stubs");
+    let optimize = scipy.join("optimize");
+    fs::create_dir_all(&optimize).unwrap();
+    fs::write(scipy.join("__init__.pyi"), "").unwrap();
+    fs::write(
+        optimize.join("__init__.pyi"),
+        "from ._minimize import minimize as minimize, isotonic_regression as isotonic_regression\n",
+    )
+    .unwrap();
+    fs::write(optimize.join("_minimize.pyi"), "class OptimizeResult:\n    x: float\n    success: bool\ndef minimize(f, x) -> OptimizeResult: ...\ndef isotonic_regression(y) -> OptimizeResult: ...\n").unwrap();
+    let source = "from scipy.optimize import minimize, isotonic_regression as iso\nx = minimize(f, 1).x\ny = iso([1, 2]).x\n";
+    let path = ws.write("solver.py", source);
+    let options = xpx::CheckOptions {
+        python: Some(python),
+        rule_set: xpx::registry::RuleSet::from_selectors(
+            &["scipy/unchecked-solver-convergence".into()],
+            &[],
+        )
+        .unwrap(),
+        ..Default::default()
+    };
+    let report = xpx::check_paths(&[path], &options).unwrap();
+    assert_eq!(report.diagnostics.len(), 1, "{report:?}");
+    let hit = &report.diagnostics[0];
+    assert_eq!(&source[hit.range], "minimize(f, 1).x");
+    assert!(
+        hit.evidence[0]
+            .fact
+            .to_string()
+            .contains("scipy.optimize._minimize.OptimizeResult")
+    );
+}
+
+#[test]
 fn polars_lazy_subclasses_class_vs_instance_unions_and_return_inference() {
     let ws = TempWorkspace::new("polars_lazy");
     let file = ws.write(

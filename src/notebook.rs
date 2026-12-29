@@ -286,13 +286,18 @@ fn check_cells(
         result
     };
     #[cfg(feature = "typed")]
-    if session
-        .engine
-        .active(code, Some(notebook), rules, path, session.config)
-    {
-        let mut result = session
+    if let Some(project_packs) =
+        session
             .engine
-            .check(code, Some(notebook), path, session.config, check);
+            .active(code, Some(notebook), rules, path, session.config)
+    {
+        let mut result =
+            session
+                .engine
+                .check(code, Some(notebook), path, session.config, |mut input| {
+                    input.project_packs = project_packs;
+                    check(input)
+                });
         result.used_types = true;
         result.notebook = Some(map);
         return result;
@@ -320,6 +325,7 @@ fn check_cells(
 
     let mut result = check(ModuleInput {
         module: parsed.syntax(),
+        project_packs: crate::registry::PackSet::default(),
         tokens: parsed.tokens(),
         #[cfg(feature = "typed")]
         typed: None,

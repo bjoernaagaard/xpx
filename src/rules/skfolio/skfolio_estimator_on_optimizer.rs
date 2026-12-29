@@ -3,6 +3,7 @@ use ruff_python_ast::{ArgOrKeyword, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -29,7 +30,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, prior_available: bool) 
             call.range(),
             MESSAGE,
             None,
-            (call.func.range(), "skfolio optimizer constructor"),
+            Evidence::note(call.func.range(), "skfolio optimizer constructor"),
         );
         return;
     }
@@ -45,6 +46,6 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, prior_available: bool) 
         kw.range(),
         MESSAGE,
         fix,
-        (call.func.range(), "skfolio optimizer constructor"),
+        Evidence::note(call.func.range(), "skfolio optimizer constructor"),
     );
 }

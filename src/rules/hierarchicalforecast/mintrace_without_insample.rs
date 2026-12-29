@@ -3,6 +3,7 @@ use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::hierarchicalforecast::hf_callable;
 use crate::rules::linearmodels::has_unpacking;
@@ -48,7 +49,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
         call.range(),
         message,
         None,
-        (
+        Evidence::note(
             checker.receiver_origin(receiver),
             "Reconciler includes MinTrace with mint_shrink",
         ),

@@ -34,6 +34,8 @@ use crate::versions::LibraryVersions;
 #[derive(Clone, Copy)]
 pub(crate) struct ModuleInput<'a> {
     pub module: &'a ModModule,
+    /// Extra typed packs reached through project imports, never pure packs.
+    pub project_packs: PackSet,
     pub tokens: &'a Tokens,
     #[cfg(feature = "typed")]
     pub typed: Option<(
@@ -41,19 +43,6 @@ pub(crate) struct ModuleInput<'a> {
         ruff_db::files::File,
         &'a ruff_db::parsed::ParsedModuleRef,
     )>,
-}
-
-#[cfg(feature = "typed")]
-impl ModuleInput<'_> {
-    // A solver may arrive through a project import. Only widen the typed
-    // gate: pure SciPy rules still require a direct SciPy import.
-    fn active_typed_packs(self, active: PackSet, rules: &RuleSet) -> PackSet {
-        let mut packs = active.intersection(rules.type_packs());
-        if self.typed.is_some() && rules.type_packs().contains(Pack::Scipy) {
-            packs.insert(Pack::Scipy);
-        }
-        packs
-    }
 }
 
 pub struct Checker<'a> {
@@ -124,6 +113,7 @@ impl<'a> Checker<'a> {
         Self::check_input(
             ModuleInput {
                 module,
+                project_packs: PackSet::default(),
                 tokens,
                 #[cfg(feature = "typed")]
                 typed: None,
@@ -190,11 +180,7 @@ impl<'a> Checker<'a> {
         if policies.is_some() {
             active_packs.insert(Pack::Policy);
         }
-        #[cfg(feature = "typed")]
-        let active_typed_packs = input.active_typed_packs(active_packs, rule_set);
-        #[cfg(not(feature = "typed"))]
-        let active_typed_packs = PackSet::default();
-        if active_packs.is_empty() && active_typed_packs.is_empty() {
+        if active_packs.is_empty() && input.project_packs.is_empty() {
             if !source.contains("xpx:") {
                 return Vec::new();
             }
@@ -246,7 +232,9 @@ impl<'a> Checker<'a> {
             eval_scope: Cell::new(None),
             active_packs,
             #[cfg(feature = "typed")]
-            active_typed_packs,
+            active_typed_packs: active_packs
+                .union(input.project_packs)
+                .intersection(rule_set.type_packs()),
             policies,
             rule_set,
             config,
@@ -265,18 +253,7 @@ impl<'a> Checker<'a> {
             rules::python::citation_outside_references::check(&mut checker);
             checker.path = path;
         }
-        // Historical modules already have a complete reference corpus. The
-        // live buffer overlay can otherwise replace a different file through
-        // a working-tree symlink, or add back a deleted, ignored module.
-        if config.has_source_reference_config()
-            && let Some(old) = history
-        {
-            checker.source_references = (old.check_names
-                && rule_set.is_enabled(&rules::python::source_derived_name::RULE))
-            .then(|| config.collected_references())
-            .filter(|refs| !refs.is_empty())
-            .map(Cow::Borrowed);
-        }
+        checker.use_historical_references();
         checker.visit_body(&module.body);
         #[cfg(feature = "typed")]
         rules::finish_typed_module(&mut checker);
@@ -285,6 +262,24 @@ impl<'a> Checker<'a> {
             crate::baseline::capture_scopes(module, tokens, Some(&checker.semantic));
         }
         checker.diagnostics
+    }
+
+    fn use_historical_references(&mut self) {
+        let config = self.config;
+        // Historical modules already have a complete reference corpus. The
+        // live buffer overlay can otherwise replace a different file through
+        // a working-tree symlink, or add back a deleted, ignored module.
+        if config.has_source_reference_config()
+            && let Some(old) = crate::baseline::historical()
+        {
+            self.source_references = (old.check_names
+                && self
+                    .rule_set
+                    .is_enabled(&rules::python::source_derived_name::RULE))
+            .then(|| config.collected_references())
+            .filter(|refs| !refs.is_empty())
+            .map(Cow::Borrowed);
+        }
     }
 
     fn finish_diagnostics(&mut self, suppression_path: &Path) {
@@ -931,12 +926,12 @@ impl<'a> Checker<'a> {
         range: TextRange,
         message: impl Into<String>,
         fix: Option<Fix>,
-        (origin, note): (TextRange, &str),
+        evidence: crate::diagnostic::Evidence,
     ) {
         let variant = rule.into();
         let mut diagnostic = self.diagnostic(variant.rule, range, message);
         diagnostic.fix = fix;
-        diagnostic.add_note(origin, note);
+        diagnostic.evidence.push(evidence);
         self.emit_variant(diagnostic, variant);
     }
 
@@ -991,6 +986,8 @@ impl<'a> Checker<'a> {
                 .config
                 .effective_severity(diagnostic.rule, diagnostic.severity);
         }
+        #[cfg(feature = "typed")]
+        diagnostic.relativize_origins();
         self.diagnostics.push(diagnostic);
     }
 

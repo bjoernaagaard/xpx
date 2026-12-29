@@ -3,6 +3,7 @@ use ruff_python_ast::ExprCall;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -29,7 +30,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
             call.range(),
             BOUNDS,
             None,
-            (args.range(), "Minimum weight exceeds maximum weight"),
+            Evidence::note(args.range(), "Minimum weight exceeds maximum weight"),
         );
     }
     if name == "MeanRisk" {
@@ -44,7 +45,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
                 call.range(),
                 PENALTY,
                 Some(Fix::unsafe_edits(first, edits)),
-                (args.range(), "Negative regularization coefficient"),
+                Evidence::note(args.range(), "Negative regularization coefficient"),
             );
         }
     }
@@ -73,7 +74,10 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         let mut diagnostic = checker.diagnostic(&RULE, call.range(), CONFIDENCE);
         diagnostic.severity = Severity::Warning;
         diagnostic.fix = edit.map(Fix::unsafe_edit);
-        diagnostic.add_note(beta.value.range(), "Confidence level is outside [0, 1]");
+        diagnostic.evidence.push(Evidence::note(
+            beta.value.range(),
+            "Confidence level is outside [0, 1]",
+        ));
         checker.emit(diagnostic);
     }
 }

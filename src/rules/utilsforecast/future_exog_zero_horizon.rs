@@ -3,6 +3,7 @@ use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::{append_keyword, set_keyword};
 use crate::rules::coreforecast::is_nonpositive_int_literal;
@@ -46,6 +47,6 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         call.range(),
         message,
         fix,
-        (call.func.range(), "Resolves to future_exog_to_historic"),
+        Evidence::note(call.func.range(), "Resolves to future_exog_to_historic"),
     );
 }

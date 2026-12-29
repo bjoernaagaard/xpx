@@ -1,5 +1,6 @@
 use super::{has_unpacking, member, string};
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::set_keyword;
 use ruff_diagnostics::Fix;
@@ -17,7 +18,10 @@ pub static RULE: RuleMeta = RuleMeta {
 
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     let args = &call.arguments;
-    if args.find_keyword("cv").and_then(string) != Some("prefit")
+    let Some(cv) = args.find_keyword("cv") else {
+        return;
+    };
+    if string(cv) != Some("prefit")
         || has_unpacking(call)
         || args
             .find_keyword("refit")
@@ -34,9 +38,6 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         call.range(),
         message,
         fix,
-        (
-            call.func.range(),
-            "TunedThresholdClassifierCV uses prefit mode",
-        ),
+        Evidence::note(cv.range(), "TunedThresholdClassifierCV uses prefit mode"),
     );
 }

@@ -1,5 +1,6 @@
 use super::member;
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::{append_keyword, last_identifier};
 use crate::rules::pandas::lists_every_argument;
@@ -44,7 +45,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
             call.range(),
             message,
             fix,
-            (score.range(), "Scoring function name matches a loss"),
+            Evidence::note(score.range(), "Scoring function name matches a loss"),
         );
     }
 }

@@ -4,6 +4,7 @@ use ruff_python_ast::{ArgOrKeyword, Arguments, Expr, ExprCall, Number, UnaryOp};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
@@ -45,7 +46,10 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     let mut diagnostic = checker.diagnostic(&RULE, call.range(), message);
     diagnostic.severity = severity;
     diagnostic.fix = fix;
-    diagnostic.add_note(span.value().range(), "Explicit IntervalEncoder span");
+    diagnostic.evidence.push(Evidence::note(
+        span.value().range(),
+        "Explicit IntervalEncoder span",
+    ));
     checker.emit(diagnostic);
 }
 

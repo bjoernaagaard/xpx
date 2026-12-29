@@ -1,4 +1,5 @@
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::set_keyword;
 use crate::rules::pandas::{enclosing_suite, is_name, lists_every_argument, method_call};
@@ -59,7 +60,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &ExprCall, receiver: &'a Expr)
         call.range(),
         RULE.summary,
         fix,
-        (
+        Evidence::note(
             forecast.range(),
             "Preceding forecast does not request fitted values",
         ),

@@ -466,13 +466,14 @@ fn check_python_source(
         return failure;
     }
     #[cfg(feature = "typed")]
-    if session
+    if let Some(project_packs) = session
         .engine
         .active(source, None, rule_set, path, session.config)
     {
         let mut result = session
             .engine
-            .check(source, None, path, session.config, |input| {
+            .check(source, None, path, session.config, |mut input| {
+                input.project_packs = project_packs;
                 check_parsed_with_resolved_rules(input, source, path, rule_set, session.config)
             });
         result.used_types = true;
@@ -499,6 +500,7 @@ fn check_python_source(
     check_parsed_with_resolved_rules(
         ModuleInput {
             module: parsed.syntax(),
+            project_packs: crate::registry::PackSet::default(),
             tokens: parsed.tokens(),
             #[cfg(feature = "typed")]
             typed: None,

@@ -1,5 +1,6 @@
 use super::{is_quantile, legacy_branch};
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::pandas::{is_integer_literal, lists_every_argument};
@@ -43,6 +44,6 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, limit: &Keyword) {
         limit.range(),
         RULE.summary,
         fix,
-        (call.func.range(), "XGBoost quantile matrix constructor"),
+        Evidence::note(limit.value.range(), "Explicit max_quantile_batches value"),
     );
 }

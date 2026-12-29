@@ -2,6 +2,7 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::mlforecast::mlforecast_callable;
 
@@ -38,7 +39,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
         call.range(),
         message,
         None,
-        (
+        Evidence::note(
             checker.receiver_origin(receiver),
             "MLForecast models include a scikit-learn pipeline",
         ),

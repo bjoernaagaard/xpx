@@ -3,6 +3,7 @@ use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::diagnostic::IMPORT_ALIAS_ISOLATION_GROUP;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
@@ -57,7 +58,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             item.range(),
             MESSAGE,
             fix,
-            (ctor.range(), "EarlyStopping constructed before the loop"),
+            Evidence::note(ctor.range(), "EarlyStopping constructed before the loop"),
         );
     }
 }

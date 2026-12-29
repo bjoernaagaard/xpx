@@ -2,6 +2,7 @@ use ruff_python_ast::{ArgOrKeyword, Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -30,7 +31,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
             call.range(),
             FEES,
             None,
-            (fees.range(), "Explicit management fee argument"),
+            Evidence::note(fees.range(), "Explicit management fee argument"),
         );
     }
     if let Some(costs) = args.find_keyword("transaction_costs")
@@ -45,7 +46,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
             call.range(),
             COSTS,
             None,
-            (
+            Evidence::note(
                 costs.range(),
                 "Transaction costs supplied without previous weights",
             ),

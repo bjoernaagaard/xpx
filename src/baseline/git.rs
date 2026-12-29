@@ -52,7 +52,7 @@ pub(super) fn root(dir: &Path) -> Result<PathBuf> {
 
 // Keep "../" for a sibling directory so parent names outside the repository
 // can't affect path-sensitive rules.
-fn relative_to_cwd(path: &Path) -> Result<PathBuf> {
+pub(crate) fn relative_to_cwd(path: &Path) -> Result<PathBuf> {
     let cwd = absolute(Path::new("."))?;
     let mut up = PathBuf::new();
     for dir in cwd.ancestors() {

@@ -3,6 +3,7 @@ use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
@@ -35,9 +36,9 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         call.range(),
         MESSAGE,
         fix,
-        (
+        Evidence::note(
             args.range(),
-            "Both direction options have non-None arguments",
+            "Both direction keywords are supplied; neither is a literal None",
         ),
     );
 }

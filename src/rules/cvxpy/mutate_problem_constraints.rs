@@ -1,5 +1,6 @@
 use super::is_problem;
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::edits::{ImportTarget, resolve_or_import};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::pandas::method_call;
@@ -34,7 +35,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
                     s.value.range(),
                     RULE.summary,
                     fix,
-                    (
+                    Evidence::note(
                         checker.receiver_origin(problem),
                         "Receiver originates from cvxpy.Problem",
                     ),
@@ -57,9 +58,9 @@ pub fn check<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             stmt.range(),
             RULE.summary,
             None,
-            (
+            Evidence::note(
                 target.range(),
-                "Subscript targets a CVXPY problem’s constraints",
+                "Subscript targets a CVXPY problem's constraints",
             ),
         );
     }

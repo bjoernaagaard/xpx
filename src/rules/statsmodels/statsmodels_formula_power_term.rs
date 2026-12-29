@@ -3,6 +3,7 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -40,7 +41,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         formula_lit.range(),
         message,
         Some(fix),
-        (call.func.range(), "statsmodels OLS formula API"),
+        Evidence::note(call.func.range(), "statsmodels OLS formula API"),
     );
 }
 

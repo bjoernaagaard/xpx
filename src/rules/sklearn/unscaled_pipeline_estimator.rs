@@ -1,5 +1,6 @@
 use super::{any_arg, called, import_member, member};
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::pandas::lists_every_argument;
 use ruff_diagnostics::{Edit, Fix};
@@ -60,14 +61,19 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
             .map(|step| (step, args.into()))
     };
     let Some((step, parent)) = step else {
-        if any_arg(call, |e| sensitive(checker, e)) {
+        let mut origin = None;
+        any_arg(call, |expr| {
+            origin = sensitive(checker, expr).then(|| expr.range());
+            origin.is_some()
+        });
+        if let Some(origin) = origin {
             checker.report_fact(
                 &RULE,
                 call.range(),
                 RULE.summary,
                 None,
-                (
-                    call.func.range(),
+                Evidence::note(
+                    origin,
                     "scikit-learn pipeline contains a scale-sensitive estimator",
                 ),
             );
@@ -98,8 +104,8 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         step.range(),
         message,
         fix,
-        (
-            call.func.range(),
+        Evidence::note(
+            step.range(),
             "scikit-learn pipeline contains a scale-sensitive estimator",
         ),
     );

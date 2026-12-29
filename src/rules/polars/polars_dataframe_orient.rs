@@ -3,6 +3,7 @@ use ruff_python_ast::{ArgOrKeyword, Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -38,6 +39,6 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         call.range(),
         MESSAGE,
         Some(Fix::unsafe_edit(edit)),
-        (rows.range(), "Data is a nonempty list of lists"),
+        Evidence::note(rows.range(), "Data is a nonempty list of lists"),
     );
 }

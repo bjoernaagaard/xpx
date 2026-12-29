@@ -3,6 +3,7 @@ use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -42,6 +43,6 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, receiver: &Expr) {
         call.range(),
         MESSAGE,
         Some(Fix::unsafe_edit(edit)),
-        (when.func.range(), "Resolves to polars.when"),
+        Evidence::note(when.func.range(), "Resolves to polars.when"),
     );
 }

@@ -108,7 +108,7 @@ def unknown():
     fs::write(root.join("helper.py"), helper).unwrap();
     fs::write(
         root.join("consumer.py"),
-        r"from helper import solve as run, check_convergence, checked, unknown
+        r"# Imports below the function still resolve at runtime.
 def bad(f):
     result = run(f)
     alias = result
@@ -121,6 +121,8 @@ def good(f):
 
 def others(f):
     return checked(f).x, unknown().fun
+
+from helper import solve as run, check_convergence, checked, unknown
 ",
     )
     .unwrap();
@@ -151,12 +153,12 @@ def others(f):
     let origin = &items[0]["evidence"][0];
     assert_eq!(origin["kind"], "type");
     assert_eq!(origin["matched_fqns"][0]["name"], "OptimizeResult");
-    assert!(origin["path"].as_str().unwrap().ends_with("helper.py"));
+    assert_eq!(origin["path"], "helper.py");
     assert_eq!(origin["location"]["line"], 4);
     let pretty = run("1", "pretty");
     assert_eq!(pretty, run("4", "pretty"));
     assert!(
-        pretty.contains("helper.py:4:12: inferred type `scipy.optimize.OptimizeResult`"),
+        pretty.contains("note: helper.py:4:12: inferred type `scipy.optimize.OptimizeResult`"),
         "{pretty}"
     );
     fs::remove_dir_all(root).unwrap();

@@ -104,6 +104,7 @@ pub(crate) struct Engine<'a> {
     files: &'a [PathBuf],
     history: Option<History<'a>>,
     shared: SharedDb,
+    scipy_imported: OnceLock<bool>,
     hermetic: Option<Hermetic<'a>>,
     buffered: bool,
     pub(crate) repository: Option<&'a Path>,
@@ -117,6 +118,7 @@ impl<'a> Engine<'a> {
             files,
             history: None,
             shared: OnceLock::new(),
+            scipy_imported: OnceLock::new(),
             hermetic: None,
             buffered: files.is_empty(),
             repository: None,
@@ -182,6 +184,8 @@ impl<'a> Engine<'a> {
         Ok(root)
     }
 
+    /// None selects the pure parser. A typed parse can additionally activate
+    /// rules whose producer is in a different project module.
     pub fn active(
         &self,
         source: &str,
@@ -189,14 +193,14 @@ impl<'a> Engine<'a> {
         rules: &RuleSet,
         path: &Path,
         config: &Config,
-    ) -> bool {
+    ) -> Option<PackSet> {
         let mut packs = rules.type_packs();
         if packs.is_empty()
             || self
                 .options
                 .is_some_and(|o| o.type_check == TypeCheckMode::Off)
         {
-            return false;
+            return None;
         }
         if notebook.is_some() {
             packs.remove(Pack::Policy);
@@ -207,25 +211,57 @@ impl<'a> Engine<'a> {
             packs.remove(Pack::Untangle);
         }
         if packs.is_empty() {
+            return None;
+        }
+        let always = (self.buffered && packs.contains(Pack::Policy))
+            || Pack::ALL
+                .iter()
+                .any(|&p| packs.contains(p) && p.meta().every_file && p != Pack::Untangle);
+        let mut solver = SolverCandidate::default();
+        let direct = match notebook {
+            Some(nb) => {
+                let mut found = false;
+                for range in nb.cell_offsets().content_ranges() {
+                    found |= imports(&source[range], Mode::Ipython, packs, &mut solver);
+                }
+                found
+            }
+            None => imports(source, Mode::Module, packs, &mut solver),
+        };
+        let mut project = PackSet::default();
+        if solver.has_import
+            && solver.usage == SolverUse::Solution
+            && !solver.direct
+            && self.project_may_use_scipy()
+        {
+            project.insert(Pack::Scipy);
+        }
+        (always || direct || !project.is_empty()).then_some(project)
+    }
+
+    // A single target, edited buffer or historical snapshot may import a helper
+    // outside the live target list. Don't consult the working tree for these.
+    // In a bulk scan, share a lazy, lexer-only import check across all workers.
+    fn project_may_use_scipy(&self) -> bool {
+        if self.hermetic.is_some() {
             return false;
         }
-        if self.buffered && packs.contains(Pack::Policy) {
+        if self.buffered || self.history.is_some() || self.files.len() <= 1 {
             return true;
         }
-        if Pack::ALL
-            .iter()
-            .any(|&p| packs.contains(p) && p.meta().every_file && p != Pack::Untangle)
-        {
-            return true;
-        }
-        let mut imported = false;
-        match notebook {
-            Some(nb) => nb
-                .cell_offsets()
-                .content_ranges()
-                .any(|range| imports(&source[range], Mode::Ipython, packs, &mut imported)),
-            None => imports(source, Mode::Module, packs, &mut imported),
-        }
+        *self.scipy_imported.get_or_init(|| {
+            let mut scipy = PackSet::default();
+            scipy.insert(Pack::Scipy);
+            self.files.iter().any(|path| {
+                if crate::notebook::has_notebook_extension(path) || !path.is_file() {
+                    return false;
+                }
+                std::fs::read_to_string(path).is_ok_and(|text| {
+                    (text.contains("scipy") || !text.is_ascii())
+                        && imports(&text, Mode::Module, scipy, &mut SolverCandidate::default())
+                })
+            })
+        })
     }
 
     fn target(&self, path: &Path, config: &Config, buffer: Option<Buffer>) -> Result<Target> {
@@ -453,6 +489,7 @@ impl<'a> Engine<'a> {
         let parsed = loaded.parsed();
         let result = check(ModuleInput {
             module: parsed.syntax(),
+            project_packs: PackSet::default(),
             tokens: parsed.tokens(&db),
             typed: Some((&db, file, parsed)),
         });
@@ -463,9 +500,26 @@ impl<'a> Engine<'a> {
     }
 }
 
+#[derive(Default)]
+struct SolverCandidate {
+    has_import: bool,
+    usage: SolverUse,
+    direct: bool,
+}
+
+// A project helper must be called before its solution can be read.
+// The import itself can come later, e.g. below a function definition.
+#[derive(Default, PartialEq, Eq)]
+enum SolverUse {
+    #[default]
+    None,
+    Call,
+    Solution,
+}
+
 // Inspect only root positions. A from-import's member list, aliases and relative
 // imports cannot activate a library pack. The AST gate remains authoritative.
-fn imports(source: &str, mode: Mode, packs: PackSet, imported: &mut bool) -> bool {
+fn imports(source: &str, mode: Mode, packs: PackSet, solver: &mut SolverCandidate) -> bool {
     enum Position {
         Other,
         FromRoot,
@@ -488,14 +542,20 @@ fn imports(source: &str, mode: Mode, packs: PackSet, imported: &mut bool) -> boo
     let mut indent = 0u32;
     let mut nesting = 0u32;
     let mut after_dot = false;
+    let mut in_import = false;
+    let mut active = false;
+    let check_solver = packs.contains(Pack::Scipy);
     loop {
         let kind = lexer.next_token();
         if kind.is_trivia() {
             continue;
         }
+        if active && (!check_solver || solver.direct) {
+            return true;
+        }
         // Project imports have no fixed library root. Relative imports count too.
         if kind == TokenKind::Import && packs.contains(Pack::Policy) {
-            return true;
+            active = true;
         }
         if packs.contains(Pack::Untangle) {
             match kind {
@@ -508,41 +568,55 @@ fn imports(source: &str, mode: Mode, packs: PackSet, imported: &mut bool) -> boo
                 }
                 TokenKind::Equal => after_equal = untangle_imported && indent == 0 && nesting == 0,
                 TokenKind::Newline | TokenKind::Semi => after_equal = false,
-                TokenKind::Dot if after_equal => return true,
+                TokenKind::Dot if after_equal => active = true,
                 _ => {}
             }
         }
-        // A project helper can return a SciPy result without importing scipy
-        // at the read site. Keep unrelated imports cold unless a field matches.
-        if packs.contains(Pack::Scipy) {
-            *imported |= kind == TokenKind::Import;
-            if *imported
-                && after_dot
-                && crate::rules::scipy::unchecked_solver_convergence::is_solution_field(
-                    &source[lexer.current_range()],
-                )
-            {
-                return true;
+        if check_solver {
+            match kind {
+                TokenKind::From => in_import = true,
+                TokenKind::Import => {
+                    solver.has_import = true;
+                    in_import = true;
+                }
+                TokenKind::Newline | TokenKind::Semi => in_import = false,
+                TokenKind::Rpar if !in_import && solver.usage == SolverUse::None => {
+                    solver.usage = SolverUse::Call;
+                }
+                _ if after_dot
+                    && !in_import
+                    && solver.usage == SolverUse::Call
+                    && crate::rules::scipy::unchecked_solver_convergence::is_solution_field(
+                        &source[lexer.current_range()],
+                    ) =>
+                {
+                    solver.usage = SolverUse::Solution;
+                }
+                _ => {}
             }
             after_dot = kind == TokenKind::Dot;
         }
         position = match (kind, position) {
-            (TokenKind::EndOfFile, _) => return false,
+            (TokenKind::EndOfFile, _) => return active,
             (TokenKind::Newline | TokenKind::Semi, _) => Position::Other,
             // Wait for "import" so "yield from polars" and exception chaining stay cold.
             (TokenKind::From, _) => Position::FromRoot,
-            (TokenKind::Import, Position::FromModule(true)) => return true,
-            (TokenKind::Import, Position::FromModule(false)) => Position::Other,
+            (TokenKind::Import, Position::FromModule(matched)) => {
+                active |= matched;
+                Position::Other
+            }
             (TokenKind::Import, _) | (TokenKind::Comma, Position::ImportList) => {
                 Position::ImportRoot
             }
             (_, Position::FromRoot) => {
-                Position::FromModule(matches(&source[lexer.current_range()]))
+                let name = &source[lexer.current_range()];
+                solver.direct |= check_solver && name == "scipy";
+                Position::FromModule(matches(name))
             }
             (_, Position::ImportRoot) => {
-                if matches(&source[lexer.current_range()]) {
-                    return true;
-                }
+                let name = &source[lexer.current_range()];
+                solver.direct |= check_solver && name == "scipy";
+                active |= matches(name);
                 Position::ImportList
             }
             (_, current) => current,
@@ -719,8 +793,11 @@ fn untangle_skips_non_production_files_and_nested_assignments() {
     let config = Config::default();
     let engine = Engine::new(None, &[]);
     let rules = RuleSet::from_selectors(&["untangle".to_string()], &[]).expect("typed alias rule");
-    let active =
-        |path: &str, source: &str| engine.active(source, None, &rules, Path::new(path), &config);
+    let active = |path: &str, source: &str| {
+        engine
+            .active(source, None, &rules, Path::new(path), &config)
+            .is_some()
+    };
     let alias = "import lib\nx = lib.x\n";
     assert!(active("app.py", alias));
     for path in ["__init__.py", "app.pyi", "tests/main.py", "test_api.py"] {
@@ -728,6 +805,43 @@ fn untangle_skips_non_production_files_and_nested_assignments() {
     }
     assert!(!active("app.py", "import lib\ndef f():\n    x = lib.x\n"));
     assert!(!active("app.py", "import lib\nf(x=lib.x)\n"));
+}
+
+#[test]
+fn scipy_project_gate_ignores_dotted_imports_and_cold_projects() {
+    let root = tests::Project::new();
+    let files = [root.0.join("helper.py"), root.0.join("consumer.py")];
+    let config = Config::default_with_root(&root.0);
+    let rules =
+        RuleSet::from_selectors(&["scipy/unchecked-solver-convergence".into()], &[]).unwrap();
+    let source = "def consume(): return run().x\nfrom helper import run\n";
+    std::fs::write(&files[1], source).unwrap();
+    std::fs::write(&files[0], "# import scipy\nfrom .scipy import run\n").unwrap();
+    let cold = Engine::new(None, &files);
+    for input in [source, "import os\nprint(point.x, point.y)\n"] {
+        assert!(
+            cold.active(input, None, &rules, &files[1], &config)
+                .is_none()
+        );
+    }
+    std::fs::write(&files[0], "from scipy.optimize import minimize\n").unwrap();
+    let warm = Engine::new(None, &files);
+    for input in [
+        "setup()\nimport foo.x\n",
+        "setup()\nfrom foo.y import solve\n",
+        "obj.x\n",
+        "import os\nprint(point.x)\n",
+    ] {
+        assert!(
+            warm.active(input, None, &rules, &files[1], &config)
+                .is_none()
+        );
+    }
+    assert!(
+        warm.active(source, None, &rules, &files[1], &config)
+            .unwrap()
+            .contains(Pack::Scipy)
+    );
 }
 
 #[test]

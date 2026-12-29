@@ -3,6 +3,7 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
@@ -53,7 +54,7 @@ fn report_removed_keyword(
         call.range(),
         message,
         fix,
-        (kw.range(), "Removed keyword passed explicitly"),
+        Evidence::note(kw.range(), "Removed keyword passed explicitly"),
     );
 }
 
@@ -82,6 +83,6 @@ fn check_kpss_nlags(checker: &mut Checker<'_>, call: &ExprCall) {
         expr.range(),
         message,
         Some(fix),
-        (call.func.range(), "Resolves to statsmodels kpss"),
+        Evidence::note(expr.range(), "nlags is a literal None"),
     );
 }

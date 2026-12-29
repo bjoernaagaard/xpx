@@ -4,6 +4,7 @@ use ruff_python_semantic::Imported;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -112,7 +113,7 @@ fn check_cv(checker: &mut Checker<'_>, call: &ExprCall, splitter_range: ruff_tex
         call.range(),
         MESSAGE,
         edit.map(Fix::unsafe_edit),
-        (
+        Evidence::note(
             splitter_range,
             "Time-series splitter imported or referenced in this module",
         ),

@@ -5,6 +5,7 @@ use ruff_python_ast::{
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
@@ -54,7 +55,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         limit.range(),
         message,
         edit.map(Fix::safe_edit),
-        (
+        Evidence::note(
             params.range(),
             "These parameters specify a different round count",
         ),

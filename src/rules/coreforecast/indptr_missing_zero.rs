@@ -4,6 +4,7 @@ use ruff_python_ast::{Expr, ExprCall, Number};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::diagnostic::Evidence;
 use crate::edits::has_continuation_on_range_lines;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::linearmodels::has_unpacking;
@@ -59,7 +60,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         seq_range,
         message,
         Some(fix),
-        (first_elt.range(), "First offset is a positive integer"),
+        Evidence::note(first_elt.range(), "First offset is a positive integer"),
     );
 }
 

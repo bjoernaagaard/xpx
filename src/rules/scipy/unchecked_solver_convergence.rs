@@ -15,17 +15,22 @@ pub(crate) use typed::{check, is_solution_field};
 #[cfg(feature = "typed")]
 mod typed {
     use ruff_db::parsed::parsed_module;
-    use ruff_db::source::{line_index, source_text};
-    use ruff_python_ast::{Expr, ExprAttribute, Stmt, helpers::any_over_stmt};
+    use ruff_db::source::source_text;
+    use ruff_python_ast::{
+        Expr, ExprAttribute, Stmt,
+        helpers::{any_over_expr, any_over_stmt},
+        traversal::suite,
+    };
     use ruff_text_size::Ranged;
-    use rustc_hash::FxHashMap;
+    use rustc_hash::FxHashSet;
     use ty_module_resolver::file_to_module;
     use ty_python_core::definition::{Definition, DefinitionKind};
     use ty_python_semantic::types::{Type, TypeDefinition};
 
     use super::RULE;
     use crate::checker::Checker;
-    use crate::diagnostic::{Evidence, EvidenceOrigin, Fact};
+    use crate::diagnostic::{Evidence, Fact};
+    use crate::types::provider::evidence_origin;
     use crate::types::{FileFacts, TyTypeProvider, TypeEvidence, TypeProvider, TypeUncertainty};
 
     pub(crate) fn is_solution_field(field: &str) -> bool {
@@ -43,8 +48,22 @@ mod typed {
             return;
         };
         let semantic = checker.semantic();
+        if semantic
+            .current_statements()
+            .take_while(|stmt| !stmt.is_function_def_stmt())
+            .any(Stmt::is_try_stmt)
+        {
+            return;
+        }
+        let enclosing;
         let body = match semantic.current_statement_parent() {
-            Some(Stmt::FunctionDef(function)) => &function.body[..],
+            Some(parent @ (Stmt::FunctionDef(_) | Stmt::With(_) | Stmt::For(_) | Stmt::If(_))) => {
+                let Some(found) = suite(semantic.current_statement(), parent) else {
+                    return;
+                };
+                enclosing = found;
+                &enclosing[..]
+            }
             None => checker.module_body(),
             _ => return,
         };
@@ -77,12 +96,27 @@ mod typed {
         let [class] = names.as_slice() else {
             return None;
         };
-        let status = match (class.module.as_str(), class.name.as_str(), field) {
-            ("scipy.optimize" | "scipy.optimize._optimize", "OptimizeResult", "x" | "fun")
-            | ("scipy.integrate" | "scipy.integrate._ivp.ivp", "OdeResult", "y" | "sol")
-            | ("scipy.integrate" | "scipy.integrate._bvp", "BVPResult", "x" | "y" | "sol")
-            | ("scipy._lib._util", "_RichResult", "integral") => "success",
-            ("scipy.optimize" | "scipy.optimize._zeros_py", "RootResults", "root") => "converged",
+        let module = class.module.as_str();
+        let optimize = module == "scipy.optimize" || module.starts_with("scipy.optimize.");
+        let integrate = module == "scipy.integrate" || module.starts_with("scipy.integrate.");
+        let status = match (class.name.as_str(), field) {
+            (
+                "OptimizeResult"
+                | "_OptimizeResult"
+                | "_MinimizeScalarResult"
+                | "_OptimizeResultHighs"
+                | "_CobylaResult",
+                "x" | "fun",
+            ) if optimize => "success",
+            ("RootResults", "root") if optimize => "converged",
+            ("OdeResult", "y" | "sol")
+            | ("BVPResult", "x" | "y" | "sol")
+            | ("_TanhSinhResult", "integral")
+                if integrate =>
+            {
+                "success"
+            }
+            ("_RichResult", "integral") if module == "scipy._lib._util" => "success",
             _ => return None,
         };
         if provider.is_shadowed("scipy") {
@@ -91,25 +125,21 @@ mod typed {
         Some((status, TypeEvidence::matched_with(names, None, None)))
     }
 
-    // Follow only ty's unique reaching assignments in the same straight-line
-    // suite. Allow plain data reads, but stop on a status check or an escape
-    // to any possible guard helper. Skip branches and exception paths.
+    // Ty determines the exact producer; scan forward from that assignment to
+    // see all aliases, including those not used to spell the solution read.
     fn unchecked_call<'a>(
         facts: &FileFacts<'_, '_, 'a>,
-        body: &'a [Stmt],
+        body: &[Stmt],
         read: &'a Expr,
     ) -> Option<&'a Expr> {
         let mut value = read;
-        let mut aliases = FxHashMap::default();
         while let Expr::Name(name) = value {
             let definitions = facts.local_definitions(name)?;
             let [definition] = definitions.as_slice() else {
                 return None;
             };
             value = facts.definition_value(*definition)?;
-            if value.end() >= name.start()
-                || aliases.insert(name.id.as_str(), name.range()).is_some()
-            {
+            if value.end() >= name.start() {
                 return None;
             }
         }
@@ -119,35 +149,107 @@ mod typed {
             return None;
         }
         let first = body.partition_point(|stmt| stmt.end() <= value.start());
-        let end = body.partition_point(|stmt| stmt.start() <= read.start());
-        let statements = body.get(first..end)?;
-        let last = statements.last()?;
-        if !last.range().contains_range(read.range()) {
+        let statements = body.get(first..)?;
+        let producer = statements.first()?;
+        if !producer.range().contains_range(value.range()) {
             return None;
         }
-        for stmt in statements {
-            match stmt {
-                Stmt::Assign(assign) if matches!(assign.targets.as_slice(), [Expr::Name(_)]) => {}
-                Stmt::AnnAssign(assign) if assign.target.is_name_expr() => {}
-                Stmt::Expr(_) => {}
-                Stmt::Return(_) if stmt.range() == last.range() => {}
-                _ => return None,
+        let mut aliases = FxHashSet::default();
+        if value.range() != read.range() {
+            let (target, rhs) = assignment(producer)?;
+            if rhs.range() != value.range() {
+                return None;
             }
-            let mut field_receiver = None;
-            if any_over_stmt(stmt, |expr| match expr {
+            aliases.insert(target);
+        }
+
+        // Include the whole consuming statement and subsequent checks: callers
+        // often unpack the solution before returning it alongside its status.
+        for stmt in statements {
+            if stmt.start() <= read.start()
+                && !matches!(
+                    stmt,
+                    Stmt::Assign(_)
+                        | Stmt::AnnAssign(_)
+                        | Stmt::AugAssign(_)
+                        | Stmt::Expr(_)
+                        | Stmt::Return(_)
+                )
+            {
+                return None;
+            }
+            if stmt.start() > producer.start()
+                && let Some((target, rhs)) = assignment(stmt)
+                && rhs
+                    .as_name_expr()
+                    .is_some_and(|name| aliases.contains(name.id.as_str()))
+            {
+                aliases.insert(target);
+                continue;
+            }
+            if guarded_or_escaped(stmt, value, read, &aliases) {
+                return None;
+            }
+            if stmt.end() >= read.end() {
+                if matches!(stmt, Stmt::Return(_) | Stmt::Raise(_)) {
+                    break;
+                }
+                if stmt.start() > producer.start()
+                    && let Some((target, _)) = assignment(stmt)
+                {
+                    aliases.remove(target);
+                }
+                if aliases.is_empty() {
+                    break;
+                }
+            } else if matches!(stmt, Stmt::Return(_)) {
+                return None;
+            }
+        }
+        Some(value)
+    }
+
+    fn assignment(stmt: &Stmt) -> Option<(&str, &Expr)> {
+        let (target, value) = match stmt {
+            Stmt::Assign(assign) => {
+                let [target] = assign.targets.as_slice() else {
+                    return None;
+                };
+                (target, &*assign.value)
+            }
+            Stmt::AnnAssign(assign) => (&*assign.target, assign.value.as_deref()?),
+            _ => return None,
+        };
+        Some((target.as_name_expr()?.id.as_str(), value))
+    }
+
+    // Only simple data attributes are known not to check convergence. Passing
+    // the whole object anywhere (including a return) may delegate validation.
+    fn guarded_or_escaped(
+        stmt: &Stmt,
+        producer: &Expr,
+        read: &Expr,
+        aliases: &FxHashSet<&str>,
+    ) -> bool {
+        let mut data_receiver = None;
+        any_over_stmt(stmt, |expr| {
+            if producer.range().contains_range(expr.range()) {
+                return false;
+            }
+            match expr {
                 Expr::Attribute(attr)
                     if attr.ctx.is_load()
                         && (is_solution_field(&attr.attr)
                             || matches!(attr.attr.as_str(), "message" | "nit" | "nfev")) =>
                 {
-                    field_receiver = Some(attr.value.range());
+                    data_receiver = Some(attr.value.range());
                     false
                 }
-                Expr::Name(name) if name.ctx.is_load() && name.start() < read.start() => {
-                    field_receiver != Some(name.range())
-                        && aliases
-                            .get(name.id.as_str())
-                            .is_some_and(|&use_site| use_site != name.range())
+                Expr::Name(name) => {
+                    name.ctx.is_load()
+                        && name.range() != read.range()
+                        && data_receiver != Some(name.range())
+                        && aliases.contains(name.id.as_str())
                 }
                 Expr::Lambda(_)
                 | Expr::Generator(_)
@@ -159,13 +261,17 @@ mod typed {
                 | Expr::Named(_)
                 | Expr::Yield(_)
                 | Expr::YieldFrom(_)
-                | Expr::Await(_) => true,
+                | Expr::Await(_) => {
+                    expr.range().contains_range(read.range())
+                        || any_over_expr(expr, |nested| {
+                            nested
+                                .as_name_expr()
+                                .is_some_and(|name| aliases.contains(name.id.as_str()))
+                        })
+                }
                 _ => false,
-            }) {
-                return None;
             }
-        }
-        Some(value)
+        })
     }
 
     fn called_function<'db>(
@@ -191,9 +297,32 @@ mod typed {
             return false;
         };
         let name = module.name(db).as_str();
-        matches!(name, "scipy.optimize" | "scipy.integrate")
-            || name.starts_with("scipy.optimize.")
-            || name.starts_with("scipy.integrate.")
+        // OptimizeResult is also used for non-iterative APIs such as
+        // isotonic_regression and quadratic_assignment, which have no success.
+        let Some(function) = definition.name(db) else {
+            return false;
+        };
+        if name == "scipy.optimize" || name.starts_with("scipy.optimize.") {
+            matches!(
+                function.as_str(),
+                "minimize"
+                    | "minimize_scalar"
+                    | "root"
+                    | "root_scalar"
+                    | "least_squares"
+                    | "lsq_linear"
+                    | "linprog"
+                    | "milp"
+                    | "differential_evolution"
+                    | "dual_annealing"
+                    | "shgo"
+                    | "direct"
+                    | "basinhopping"
+            )
+        } else {
+            (name == "scipy.integrate" || name.starts_with("scipy.integrate."))
+                && matches!(function.as_str(), "solve_ivp" | "solve_bvp" | "tanhsinh")
+        }
     }
 
     // A project helper might return a result it has already validated. Accept
@@ -246,14 +375,7 @@ mod typed {
             if source.is_notebook() {
                 return None;
             }
-            let index = line_index(db, file);
-            evidence = evidence.with_origin(EvidenceOrigin {
-                path: file.path(db).as_system_path()?.as_std_path().to_path_buf(),
-                location: Some(index.line_column(producer.start(), &source)),
-                end_location: Some(index.line_column(producer.end(), &source)),
-                cell: None,
-                cell_id: None,
-            });
+            evidence = evidence.with_origin(evidence_origin(db, file, producer.range())?);
         }
         Some(evidence)
     }
