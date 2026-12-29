@@ -7,16 +7,16 @@
 
 use std::cell::Cell;
 
+use ruff_db::parsed::parsed_module;
 use ruff_python_ast as ast;
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_text_size::{Ranged, TextRange};
-use rustc_hash::FxHashSet;
 use ty_python_core::definition::{Definition, DefinitionKind};
-use ty_python_core::narrowing_constraints::{NarrowingConstraints, ScopedNarrowingConstraint};
-use ty_python_core::predicate::PredicateNode;
-use ty_python_core::reachability_constraints::ScopedReachabilityConstraintId as Constraint;
-use ty_python_core::scope::NodeWithScopeKind;
-use ty_python_core::{BindingWithConstraintsIterator, UseDefMap, semantic_index};
+use ty_python_core::scope::{NodeWithScopeKind, NodeWithScopeRef};
+use ty_python_core::semantic_index;
+use ty_python_semantic::types::list_members::all_members;
+use ty_python_semantic::types::{Type, TypeDefinition};
+use ty_python_semantic::{HasType, SemanticModel};
 
 use crate::types::facts::{FileFacts, ObjectLibrary};
 use crate::types::provenance::has_star_or_kw_spread;
@@ -77,7 +77,7 @@ pub fn prove_join_keys<'ast>(
     };
     let join = proof.parse_join(call)?;
     let at = call.range();
-    if has_suppressible_exit(facts, call) {
+    if may_resume_after_exception(facts, call) {
         return None;
     }
     let query = |keys, other| Query {
@@ -95,60 +95,113 @@ pub fn prove_join_keys<'ast>(
     })
 }
 
-/// `ty` does not place an exception checkpoint on every expression evaluated while
-/// leaving a block. For example, formatting a value during `return` can raise, and
-/// an enclosing manager can then resume execution with a binding absent from the CFG.
-fn has_suppressible_exit(facts: &FileFacts<'_, '_, '_>, call: &ast::ExprCall) -> bool {
-    struct Exits {
+/// `ty` can miss exceptions from expressions such as a dict literal, so its
+/// post-block bindings and types are only reliable if the manager cannot suppress.
+fn may_resume_after_exception(facts: &FileFacts<'_, '_, '_>, call: &ast::ExprCall) -> bool {
+    struct PriorBlocks<'a, 'f, 'db, 'ast> {
+        facts: &'a FileFacts<'f, 'db, 'ast>,
         before: ruff_text_size::TextSize,
-        in_with: bool,
         found: bool,
     }
 
-    impl<'ast> StatementVisitor<'ast> for Exits {
+    impl<'ast> StatementVisitor<'ast> for PriorBlocks<'_, '_, '_, 'ast> {
         fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
             if self.found || stmt.start() >= self.before {
                 return;
             }
             match stmt {
-                ast::Stmt::ClassDef(_) | ast::Stmt::FunctionDef(_) => {}
-                ast::Stmt::With(block) => {
-                    let outer = std::mem::replace(&mut self.in_with, true);
-                    self.visit_body(&block.body);
-                    self.in_with = outer;
-                }
-                // A later statement can affect a join in the next iteration.
+                ast::Stmt::ClassDef(_) | ast::Stmt::FunctionDef(_) => return,
+                // On the next iteration even an exit after the join can matter.
                 ast::Stmt::For(_) | ast::Stmt::While(_) => {
                     self.before = self.before.max(stmt.end());
-                    walk_stmt(self, stmt);
                 }
-                ast::Stmt::Return(_)
-                | ast::Stmt::Raise(_)
-                | ast::Stmt::Break(_)
-                | ast::Stmt::Continue(_) => {
-                    self.found = self.in_with && stmt.end() <= self.before;
+                // Outside a loop a manager enclosing the join has not exited yet.
+                ast::Stmt::With(block) if stmt.end() <= self.before => {
+                    self.found = block.items.iter().any(|item| {
+                        !propagates_exceptions(self.facts, &item.context_expr, block.is_async)
+                    });
                 }
-                _ => walk_stmt(self, stmt),
+                _ => {}
             }
+            walk_stmt(self, stmt);
         }
     }
 
     let parsed = facts.parsed();
-    let mut exits = Exits {
+    let mut scan = PriorBlocks {
+        facts,
         before: call.start(),
-        in_with: false,
         found: false,
     };
-    for (_, scope) in facts.provider().model().ancestor_scopes(call.into()) {
+    let provider = facts.provider();
+    let Some(join_scope) = provider.model().scope(call.into()) else {
+        return true;
+    };
+    let index = semantic_index(provider.db(), provider.program_file());
+    for (_, scope) in index.ancestor_scopes(join_scope) {
         match scope.node() {
-            NodeWithScopeKind::Module => exits.visit_body(&parsed.syntax().body),
-            NodeWithScopeKind::Function(function) => exits.visit_body(&function.node(parsed).body),
-            NodeWithScopeKind::Class(class) => exits.visit_body(&class.node(parsed).body),
-            _ => continue,
+            NodeWithScopeKind::Module => scan.visit_body(&parsed.syntax().body),
+            NodeWithScopeKind::Function(function) => scan.visit_body(&function.node(parsed).body),
+            NodeWithScopeKind::Class(class) => scan.visit_body(&class.node(parsed).body),
+            _ => {}
         }
-        break;
+        // A closure can run after the rest of the enclosing scope has executed.
+        if !scope.is_eager() || matches!(scope.node(), NodeWithScopeKind::GeneratorExpression(_)) {
+            scan.before = parsed.syntax().end();
+        }
+        if scan.found {
+            return true;
+        }
     }
-    exits.found
+    false
+}
+
+/// Require a concrete exit method with an explicit, unambiguously false return type.
+fn propagates_exceptions(facts: &FileFacts<'_, '_, '_>, expr: &ast::Expr, is_async: bool) -> bool {
+    let provider = facts.provider();
+    let Some(manager @ Type::NominalInstance(_)) = provider.inferred_type(expr) else {
+        return false;
+    };
+    let db = provider.db();
+    let env = db.program_environment();
+    let name = if is_async { "__aexit__" } else { "__exit__" };
+    let Some(exit) = all_members(db, &env, manager)
+        .into_iter()
+        .find(|m| m.name == name)
+    else {
+        return false;
+    };
+    if !matches!(exit.ty, Type::BoundMethod(_) | Type::FunctionLiteral(_)) {
+        return false;
+    }
+    let Some(TypeDefinition::Function(def)) = exit.ty.definition(db, &env) else {
+        return false;
+    };
+    let DefinitionKind::Function(function) = def.kind(db) else {
+        return false;
+    };
+    let parsed = parsed_module(db, def.python_file(db)).load(db);
+    let node = function.node(&parsed);
+    if node.is_async != is_async || !node.decorator_list.is_empty() {
+        return false;
+    }
+    // A generator returns a truthy generator object regardless of its annotation.
+    let index = semantic_index(db, def.program_file(db));
+    if index
+        .try_node_scope(NodeWithScopeRef::Function(node))
+        .is_none_or(|scope| scope.is_generator_function(index))
+    {
+        return false;
+    }
+    let model = SemanticModel::new(db, def.program_file(db));
+    node.returns
+        .as_ref()
+        .and_then(|ret| ret.inferred_type(&model))
+        .is_some_and(|ty| {
+            ty.is_none(db)
+                || (matches!(ty, Type::LiteralValue(_))
+                    && ty.is_assignable_to(db, &env, Type::bool_literal(false)))
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,21 +295,8 @@ const POLARS_AGGREGATIONS: &[&str] = &[
 /// Aggregations that take the function to apply as an argument.
 const PANDAS_GENERIC_AGGREGATIONS: &[&str] = &["agg", "aggregate"];
 
-/// Column methods that return one column of the same length.
-const COLUMN_METHODS: &[&str] = &[
-    "abs",
-    "astype",
-    "clip",
-    "contains",
-    "endswith",
-    "fillna",
-    "len",
-    "lower",
-    "round",
-    "startswith",
-    "strip",
-    "upper",
-];
+/// Series methods that return a column of the same length.
+const COLUMN_METHODS: &[&str] = &["abs", "astype", "clip", "fillna", "round"];
 
 /// Expression methods that return one value per row, or one value in total.
 const POLARS_ROW_EXPRESSIONS: &[&str] = &[
@@ -364,186 +404,12 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         }
     }
 
-    fn local_definitions(&self, name: &ast::ExprName) -> Option<Vec<Definition<'db>>> {
-        let definitions = self.facts.local_definitions(name)?;
-        (!self.has_suppressed_binding(name, &definitions, None)).then_some(definitions)
-    }
-
-    /// An unknown `__exit__` can suppress an exception even when `ty` assumes it propagates.
-    /// Inspect the unfiltered bindings at this read, including paths through a loop back edge.
-    /// An explicit guard can establish uniqueness afresh after a context manager exits.
-    fn has_suppressed_binding(
-        &self,
-        name: &ast::ExprName,
-        reported: &[Definition<'db>],
-        guard: Option<TextRange>,
-    ) -> bool {
-        let provider = self.facts.provider();
-        let db = provider.db();
-        let index = semantic_index(db, provider.program_file());
-        let Some(use_id) = index.try_expression_use_id(name.into()) else {
-            return true;
-        };
-        let Some(scope) = provider.model().scope(name.into()) else {
-            return true;
-        };
-        let map = index.use_def_map(db, scope);
-        let checked = guard.map(|at| (at, name.range()));
-        if self.bindings_may_change(map, map.bindings_at_use(use_id), reported, checked) {
-            return true;
-        }
-        // A captured name is read in the inner scope but its writes live in the owner.
-        reported.iter().any(|&definition| {
-            if definition.program_file(db) != provider.program_file() {
-                return true;
-            }
-            let owner = definition.file_scope(db);
-            if owner == scope {
-                return false;
-            }
-            let map = index.use_def_map(db, owner);
-            let place = definition.place(db);
-            self.bindings_may_change(map, map.end_of_scope_bindings(place), reported, None)
-                || self.bindings_may_change(map, map.reachable_bindings(place), reported, None)
-        })
-    }
-
-    fn bindings_may_change(
-        &self,
-        map: &UseDefMap<'db>,
-        rows: BindingWithConstraintsIterator<'_, 'db>,
-        reported: &[Definition<'db>],
-        guard: Option<(TextRange, TextRange)>,
-    ) -> bool {
-        let db = self.facts.provider().db();
-        let mut pending = Vec::new();
-        for row in rows {
-            let narrowing = &row.narrowing_constraint;
-            let graph = narrowing.narrowing_constraints();
-            let definition = row.binding.definition();
-            // A fresh guard also checks the hidden alternatives that reached it.
-            // Validate their origin below, independently of the normal path's type.
-            if (guard.is_none() || definition.is_some_and(|def| reported.contains(&def)))
-                && self.narrowed_by_suppression(map, graph, narrowing.constraint())
-            {
-                return true;
-            }
-            if let Some(definition) = definition {
-                pending.push((definition, row.reachability_constraint, graph, false));
-            }
-        }
-        let mut visited = FxHashSet::default();
-        while let Some((definition, constraint, graph, inherited)) = pending.pop() {
-            if reported.contains(&definition) {
-                continue;
-            }
-            let suppressed = inherited || self.depends_on_suppression(map, constraint);
-            if let DefinitionKind::LoopHeader(header) = definition.kind(db) {
-                if visited.insert((definition, suppressed)) {
-                    for row in map
-                        .loop_header(header.loop_header_id())
-                        .bindings_for_place(header.place())
-                    {
-                        if self.narrowed_by_suppression(map, graph, row.narrowing_constraint()) {
-                            return true;
-                        }
-                        if let Some(source) = map.definition(row.binding()).definition() {
-                            pending.push((
-                                source,
-                                row.reachability_constraint(),
-                                graph,
-                                suppressed,
-                            ));
-                        }
-                    }
-                }
-                continue;
-            }
-            if suppressed
-                && guard.is_none_or(|(checked, at)| {
-                    self.facts.rebinds_between(&[definition], checked, at)
-                        || self.facts.binds_shared_object(definition)
-                        || self
-                            .facts
-                            .definition_value(definition)
-                            .is_none_or(|value| self.facts.is_foreign_frame(value, self.library))
-                })
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// The binding can be unchanged while an exception path hides a member of its type union.
-    fn narrowed_by_suppression(
-        &self,
-        map: &UseDefMap<'db>,
-        graph: &NarrowingConstraints,
-        root: ScopedNarrowingConstraint,
-    ) -> bool {
-        if root.is_terminal() {
-            return false;
-        }
-        let mut pending = vec![root];
-        let mut seen = FxHashSet::default();
-        while let Some(id) = pending.pop() {
-            if id.is_terminal() || !seen.insert(id) {
-                continue;
-            }
-            if !self.take_step() {
-                return true;
-            }
-            let node = graph.get_interior_node(id);
-            if matches!(
-                map.predicates()[node.atom].node,
-                PredicateNode::ContextManagerSuppresses { .. }
-                    | PredicateNode::FinallyNormalPathImpossible { .. }
-            ) {
-                return true;
-            }
-            pending.extend([node.if_true, node.if_false, node.if_uncertain]);
-        }
-        false
-    }
-
-    /// Check all three branches of each `ty` reachability constraint without evaluating predicates.
-    fn depends_on_suppression(&self, map: &UseDefMap<'db>, root: Constraint) -> bool {
-        let mut pending = vec![root];
-        let mut seen = FxHashSet::default();
-        while let Some(id) = pending.pop() {
-            if matches!(
-                id,
-                Constraint::ALWAYS_TRUE | Constraint::ALWAYS_FALSE | Constraint::AMBIGUOUS
-            ) || !seen.insert(id)
-            {
-                continue;
-            }
-            if !self.take_step() {
-                return true;
-            }
-            let node = map.reachability_constraints().get_interior_node(id);
-            match map.predicates()[node.atom()].node {
-                PredicateNode::ContextManagerSuppresses { .. } => return true,
-                PredicateNode::FinallyNormalPathImpossible { continuation, .. } => {
-                    pending.push(continuation);
-                }
-                _ => {}
-            }
-            pending.extend([node.if_true(), node.if_false(), node.if_ambiguous()]);
-        }
-        false
-    }
-
     fn name_is_unique(&self, name: &'ast ast::ExprName, query: Query<'_, 'ast>) -> bool {
         let Some(definitions) = self.facts.local_definitions(name) else {
             return false;
         };
         if query.place == KeyPlace::Columns && self.guard_proves(name, &definitions, query) {
             return true;
-        }
-        if self.has_suppressed_binding(name, &definitions, None) {
-            return false;
         }
         definitions.iter().all(|&definition| {
             let Some(value) = self.facts.definition_value(definition) else {
@@ -584,7 +450,6 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 self.facts
                     .local_definitions(frame)
                     .is_some_and(|seen| seen == definitions)
-                    && !self.has_suppressed_binding(name, definitions, Some(checked_at))
                     && self.is_undisturbed(name, checked_at, query.at)
                     && !self
                         .facts
@@ -734,29 +599,13 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
             })
     }
 
-    fn is_frame_receiver(&self, receiver: &ast::Expr) -> bool {
-        if self.facts.is_foreign_frame(receiver, self.library) {
-            return false;
-        }
-        // A loop target is a fresh receiver on each iteration. It need not provide
-        // scalar or callable evidence for the operation that establishes uniqueness.
-        self.has_stable_inputs(receiver, 0)
-            || receiver.as_name_expr().is_some_and(|name| {
-                self.local_definitions(name).is_some_and(|definitions| {
-                    definitions.iter().all(|def| {
-                        matches!(def.kind(self.facts.provider().db()), DefinitionKind::For(_))
-                    })
-                })
-            })
-    }
-
     fn deduplicates(
         &self,
         receiver: &ast::Expr,
         arguments: &'ast ast::Arguments,
         query: Query<'_, 'ast>,
     ) -> bool {
-        self.is_frame_receiver(receiver)
+        !self.facts.is_foreign_frame(receiver, self.library)
             && arguments
                 .find_argument_value("subset", 0)
                 .and_then(|subset| self.key_list(subset))
@@ -835,9 +684,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         match expr {
             ast::Expr::StringLiteral(name) => PANDAS_AGGREGATIONS.contains(&name.value.to_str()),
             ast::Expr::Lambda(_) => true,
-            ast::Expr::Name(_) | ast::Expr::Attribute(_) => {
-                self.facts.is_known_callable(expr) && self.has_stable_inputs(expr, 0)
-            }
+            ast::Expr::Name(_) | ast::Expr::Attribute(_) => self.facts.is_known_callable(expr),
             _ => false,
         }
     }
@@ -888,7 +735,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         };
         is_understood
             && is_expected_place
-            && self.is_frame_receiver(frame)
+            && !self.facts.is_foreign_frame(frame, self.library)
             && !has_star_or_kw_spread(arguments)
             && arguments
                 .find_argument_value("by", 0)
@@ -910,7 +757,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 .is_some_and(|arg| arg == "maintain_order")
         });
         is_understood
-            && self.is_frame_receiver(frame)
+            && !self.facts.is_foreign_frame(frame, self.library)
             && self
                 .positional_keys(arguments)
                 .is_some_and(|keys| query.covers(&keys))
@@ -979,45 +826,6 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         keeps_keys && self.is_unique(&subscript.value, query)
     }
 
-    fn is_scalar(&self, expr: &ast::Expr) -> bool {
-        self.facts.is_scalar(expr) && self.has_stable_inputs(expr, 0)
-    }
-
-    /// A scalar or callable inferred on the normal path can hide another value on a
-    /// suppressed path, even when the value is copied to a new name before use.
-    fn has_stable_inputs(&self, expr: &ast::Expr, depth: usize) -> bool {
-        if depth >= MAX_PROOF_DEPTH || !self.take_step() {
-            return false;
-        }
-        !ast::helpers::any_over_expr(expr, |operand| {
-            let Some(name) = operand.as_name_expr() else {
-                return false;
-            };
-            let provider = self.facts.provider();
-            let Some((definitions, complete, crosses_scope)) =
-                provider.raw_reaching_definitions(name)
-            else {
-                return true;
-            };
-            crosses_scope
-                || (!complete && !definitions.is_empty())
-                || self.has_suppressed_binding(name, &definitions, None)
-                || definitions.into_iter().any(|definition| {
-                    if let Some(value) = self.facts.definition_value(definition) {
-                        return !self.has_stable_inputs(value, depth + 1);
-                    }
-                    !matches!(
-                        definition.kind(provider.db()),
-                        DefinitionKind::Parameter(_)
-                            | DefinitionKind::Class(_)
-                            | DefinitionKind::Function(_)
-                            | DefinitionKind::Import(_)
-                            | DefinitionKind::ImportFrom(_)
-                    )
-                })
-        })
-    }
-
     fn assign_adds_no_rows(&self, arguments: &ast::Arguments) -> bool {
         arguments
             .keywords
@@ -1028,7 +836,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
     /// Whether an `assign` value is a plain Python value, or a lambda that computes one value per
     /// row from the columns of its frame.
     fn adds_no_rows(&self, value: &ast::Expr) -> bool {
-        self.is_scalar(value)
+        self.facts.is_scalar(value)
             || value.as_lambda_expr().is_some_and(|lambda| {
                 lambda
                     .parameters
@@ -1050,7 +858,10 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 .operands
                 .iter()
                 .all(|operand| self.is_row_aligned(operand, frame)),
-            _ => column_frame(expr).is_some_and(|name| name.id == frame) || self.is_scalar(expr),
+            _ => {
+                column_frame(expr).is_some_and(|name| name.id == frame)
+                    || self.facts.is_scalar(expr)
+            }
         }
     }
 
@@ -1078,7 +889,6 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         let (classes, uncertainty) = self.facts.provider().nominal_fqns(expr);
         uncertainty == TypeUncertainty::None
             && !classes.is_empty()
-            && self.has_stable_inputs(expr, 0)
             && classes.iter().all(|class| {
                 class.module == "builtins"
                     && matches!(
@@ -1147,7 +957,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                 };
                 is_row_method && self.fits_rows(receiver)
             }
-            _ => self.is_scalar(expr),
+            _ => self.facts.is_scalar(expr),
         }
     }
 
@@ -1162,31 +972,46 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         frame
             .as_name_expr()
             .is_some_and(|name| self.is_row_mask(mask, name, 0))
-            && (self.flat_when_nonempty(frame, mask.range(), 0)
-                || peer.is_some_and(|(other, at)| self.flat_when_nonempty(other, at, 0)))
+            && (self.flat_when_nonempty(frame, mask.range(), 0, false)
+                || peer.is_some_and(|(other, at)| {
+                    // A frame with rows but no columns can join on a named index.
+                    // In that case drop_duplicates skips validation of its subset.
+                    other.as_subscript_expr().is_some_and(|projection| {
+                        projection.slice.is_list_expr()
+                            && self.key_list(&projection.slice).is_some()
+                            && self.flat_when_nonempty(&projection.value, at, 0, true)
+                    })
+                }))
     }
 
     /// Positive evidence for a single column level. A uniqueness guard says nothing about
     /// column depth, and a write to `columns` invalidates even a known producer.
-    fn flat_when_nonempty(&self, expr: &'ast ast::Expr, at: TextRange, depth: usize) -> bool {
+    fn flat_when_nonempty(
+        &self,
+        expr: &'ast ast::Expr,
+        at: TextRange,
+        depth: usize,
+        peer: bool,
+    ) -> bool {
         if depth >= MAX_PROOF_DEPTH || !self.take_step() {
             return false;
         }
+        let next = |value, at| self.flat_when_nonempty(value, at, depth + 1, peer);
         match expr {
-            ast::Expr::Name(name) => self.local_definitions(name).is_some_and(|definitions| {
+            ast::Expr::Name(name) => {
+                let Some(definitions) = self.facts.local_definitions(name) else {
+                    return false;
+                };
                 definitions.into_iter().all(|definition| {
                     self.facts
                         .definition_value(definition)
                         .is_some_and(|value| {
                             self.is_undisturbed(name, value.range(), at)
-                                && self.flat_when_nonempty(value, value.range(), depth + 1)
+                                && next(value, value.range())
                         })
                 })
-            }),
-            ast::Expr::If(branch) => {
-                self.flat_when_nonempty(&branch.body, at, depth + 1)
-                    && self.flat_when_nonempty(&branch.orelse, at, depth + 1)
             }
+            ast::Expr::If(branch) => next(&branch.body, at) && next(&branch.orelse, at),
             ast::Expr::Subscript(subscript) => {
                 let slice = subscript.slice.as_ref();
                 let frame = match subscript.value.as_ref() {
@@ -1205,7 +1030,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                     || frame
                         .as_name_expr()
                         .is_some_and(|name| self.is_row_mask(slice, name, 0)))
-                    && self.flat_when_nonempty(frame, at, depth + 1)
+                    && next(frame, at)
             }
             ast::Expr::Call(call) => {
                 let Some((receiver, method, args)) = method_parts(call) else {
@@ -1218,21 +1043,24 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                     // On nonempty frames pandas checks membership against complete labels.
                     // A string cannot be a tuple label, even if it names a first level.
                     "drop_duplicates" => {
-                        return self.is_frame_receiver(receiver)
+                        return !self.facts.is_foreign_frame(receiver, self.library)
                             && args
                                 .find_argument_value("subset", 0)
                                 .is_some_and(|subset| self.key_list(subset).is_some());
                     }
                     "agg" | "aggregate" => {
                         return matches!(method_call(receiver), Some((frame, "groupby", _))
-                            if self.is_frame_receiver(frame))
+                            if !self.facts.is_foreign_frame(frame, self.library))
                             && self.flat_aggregation(args);
                     }
+                    // A later projection does not prove a column was already present
+                    // at deduplication if the peer could have acquired it since.
+                    "assign" | "reset_index" if peer => false,
                     "assign" => self.assign_adds_no_rows(args),
                     "reset_index" | "drop" | "dropna" => true,
                     _ => PANDAS_ROW_METHODS.contains(&method),
                 };
-                preserves && self.flat_when_nonempty(receiver, at, depth + 1)
+                preserves && next(receiver, at)
             }
             _ => false,
         }
@@ -1274,7 +1102,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         if source.id != frame.id {
             return false;
         }
-        let Some(seen) = self.local_definitions(source) else {
+        let Some(seen) = self.facts.local_definitions(source) else {
             return false;
         };
         let (start, end) = if source.start() < frame.start() {
@@ -1282,7 +1110,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
         } else {
             (frame.range(), source.range())
         };
-        self.local_definitions(frame).as_ref() == Some(&seen)
+        self.facts.local_definitions(frame).as_ref() == Some(&seen)
             && !self.facts.rebinds_between(&seen, start, end)
             && self.is_undisturbed(frame, start, end)
     }
@@ -1307,7 +1135,7 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                         }
                         _ => operand,
                     };
-                    is_column(base) || self.is_scalar(operand)
+                    is_column(base) || self.facts.is_scalar(operand)
                 };
                 compare.operands.iter().any(is_column)
                     && compare.operands.iter().all(has_one_dimension)
@@ -1329,8 +1157,9 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                     return is_column(receiver)
                         && !has_star_or_kw_spread(args)
                         && ["left", "right"].iter().enumerate().all(|(pos, bound)| {
-                            args.find_argument_value(bound, pos)
-                                .is_some_and(|value| is_column(value) || self.is_scalar(value))
+                            args.find_argument_value(bound, pos).is_some_and(|value| {
+                                is_column(value) || self.facts.is_scalar(value)
+                            })
                         });
                 }
                 (method == "duplicated"
@@ -1342,17 +1171,21 @@ impl<'db, 'ast> KeyProof<'_, '_, 'db, 'ast> {
                         "duplicated" | "isin" | "isna" | "isnull" | "notna" | "notnull"
                     ) && is_column(receiver))
             }),
-            ast::Expr::Name(name) => self.local_definitions(name).is_some_and(|definitions| {
-                definitions.iter().all(|&definition| {
-                    self.facts
-                        .definition_value(definition)
-                        .is_some_and(|value| {
-                            value.end() <= frame.start()
-                                && self.is_undisturbed(name, value.range(), name.range())
-                                && self.is_row_mask(value, frame, depth + 1)
+            ast::Expr::Name(name) => {
+                self.facts
+                    .local_definitions(name)
+                    .is_some_and(|definitions| {
+                        definitions.iter().all(|&definition| {
+                            self.facts
+                                .definition_value(definition)
+                                .is_some_and(|value| {
+                                    value.end() <= frame.start()
+                                        && self.is_undisturbed(name, value.range(), name.range())
+                                        && self.is_row_mask(value, frame, depth + 1)
+                                })
                         })
-                })
-            }),
+                    })
+            }
             _ => false,
         }
     }
@@ -1515,26 +1348,21 @@ fn column_of(expr: &ast::Expr) -> Option<(&ast::Expr, Vec<&str>)> {
     Some((&subscript.value, vec![key]))
 }
 
-/// Frame read by a column expression such as `df["v"]`, `df.v` or `df["v"].str.len()`.
+/// Frame read by a direct column selection or a known column method.
 fn column_frame(expr: &ast::Expr) -> Option<&ast::ExprName> {
     match expr {
         ast::Expr::Subscript(subscript) if subscript.slice.is_string_literal_expr() => {
             subscript.value.as_name_expr()
         }
-        ast::Expr::Attribute(attr) if attr.value.is_name_expr() => {
-            if attr.attr.starts_with('_')
-                || matches!(attr.attr.as_str(), "T" | "values" | "iloc" | "loc")
-            {
+        ast::Expr::Attribute(attr) => {
+            const NON_COLUMNS: &[&str] = &[
+                "style", "T", "values", "iloc", "loc", "iat", "at", "axes", "columns", "index",
+                "dtypes",
+            ];
+            if attr.attr.starts_with('_') || NON_COLUMNS.contains(&attr.attr.as_str()) {
                 return None;
             }
             attr.value.as_name_expr()
-        }
-        // An array broadcasts against a two-dimensional array. `dt.components` is a frame.
-        ast::Expr::Attribute(attr)
-            if !attr.attr.starts_with('_')
-                && !matches!(attr.attr.as_str(), "array" | "components" | "values") =>
-        {
-            column_frame(&attr.value)
         }
         ast::Expr::Call(_) => {
             let (receiver, method, _) = method_call(expr)?;
