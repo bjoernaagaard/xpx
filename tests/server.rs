@@ -482,14 +482,21 @@ fn ignore_skips_continuations_and_multiline_literals() {
     let mut client = Client::new("multiline", json!({"capabilities":{}}));
     let uri = client.uri.as_str().to_owned();
     assert_eq!(client.open(""), json!([]));
-    for (version, argument) in [(2, "sd=1 + \\\n 2"), (4, "sd='''a\nb'''")] {
-        let source = format!("import pymc as pm\npm.Normal('x', {argument})\n");
+    for (version, source, target) in [
+        (2, "import pymc as pm\npm.Normal('x', sd=1 + \\\n 2)\n", 2),
+        (4, "import pymc as pm\npm.Normal('x', sd='''a\nb''')\n", 2),
+        (
+            6,
+            "\u{feff}import pymc as pm; pm.Normal(name, sd=1 + \\\n2)",
+            1,
+        ),
+    ] {
         client.change(version, &json!([{"text":source}]));
         let diagnostics = client.diagnostics(Some(version));
         assert_eq!(diagnostics[0]["code"], RULE);
         let actions = client.actions(&diagnostics[0], "quickfix");
         let edit = &actions[1]["edit"]["changes"][&uri][0];
-        assert_eq!(edit["range"]["start"]["line"], 2);
+        assert_eq!(edit["range"]["start"]["line"], target);
         client.change(
             version + 1,
             &json!([{"range":edit["range"],"text":edit["newText"]}]),
@@ -587,4 +594,136 @@ fn removing_unsafe_setting_restores_safe_default() {
     }
     client.notify("exit", Value::Null);
     assert_eq!(client.child.wait().expect("server exit").code(), Some(1));
+}
+
+#[test]
+fn excluded_files_never_offer_actions() {
+    let mut client = Client::new("excluded", json!({"capabilities":{}}));
+    let range = json!({"range":{"start":{"line":0,"character":0},"end":{"line":2,"character":0}}});
+    for path in [
+        ".venv/site-packages/pkg.py",
+        "build/output.py",
+        "gen/output.py",
+        "vendor/dep.py",
+    ] {
+        if path == "gen/output.py" {
+            fs::write(
+                client.root.join("xpx.toml"),
+                "exclude = ['vendor']\nextend-exclude = ['gen/**']\n",
+            )
+            .expect("project config");
+        }
+        let path = client.root.join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create excluded dir");
+        client.uri = Url::from_file_path(path).expect("excluded URI");
+        assert_eq!(client.open(TEXT), json!([]));
+        assert_eq!(
+            client.actions_with_context(
+                &range,
+                &json!({"diagnostics":[],"only":["source.fixAll.xpx","quickfix"]})
+            ),
+            json!([])
+        );
+    }
+    client.shutdown();
+}
+
+#[test]
+fn notebook_cell_uris_are_ignored() {
+    let mut client = Client::new("notebook", json!({"capabilities":{}}));
+    let uri = "vscode-notebook-cell:/project/analysis.ipynb#cell";
+    client.notify(
+        "textDocument/didOpen",
+        json!({"textDocument":{
+            "uri":uri,"languageId":"python","version":1,"text":TEXT
+        }}),
+    );
+    client.notify("textDocument/didSave", json!({"textDocument":{"uri":uri}}));
+    let hover = client.request(
+        3,
+        "textDocument/hover",
+        json!({
+            "textDocument":{"uri":uri},"position":{"line":1,"character":17}
+        }),
+    );
+    assert_eq!(hover, Value::Null);
+    client.shutdown();
+}
+
+#[test]
+fn saving_references_refreshes_other_open_files() {
+    let mut client = Client::new("references", json!({"capabilities":{}}));
+    fs::create_dir_all(client.root.join("src")).expect("src directory");
+    fs::write(
+        client.root.join("xpx.toml"),
+        r#"select = ["python/source-derived-name"]
+[references]
+name-paths = ["src"]
+surname-reference-paths = ["src/refs.py"]
+"#,
+    )
+    .expect("references config");
+    let refs = client.root.join("src/refs.py");
+    fs::write(&refs, "").expect("empty references");
+    client.uri = Url::from_file_path(client.root.join("src/model.py")).expect("model URI");
+    let source = "def muller_step():\n    pass\n";
+    assert_eq!(client.open(source), json!([]));
+    let model = std::mem::replace(
+        &mut client.uri,
+        Url::from_file_path(&refs).expect("references URI"),
+    );
+    assert_eq!(client.open(""), json!([]));
+    let notes = "\"\"\"Model notes.\n\nReferences\n----------\n.. [1] Müller, A., & Lee, B. (2019). Study.\n\"\"\"\n";
+    fs::write(&refs, notes).expect("new references");
+    client.notify(
+        "textDocument/didSave",
+        json!({"textDocument":{"uri":client.uri},"text":notes}),
+    );
+    let refs = std::mem::replace(&mut client.uri, model);
+    let diagnostics = client.diagnostics(Some(1));
+    let cli: Value =
+        serde_json::from_str(&client.cli(source, &["--format", "json"])).expect("CLI JSON");
+    assert_eq!(cli[0]["rule"], "python/source-derived-name");
+    assert_eq!(diagnostics[0]["code"], cli[0]["rule"]);
+    client.uri = refs;
+    assert_eq!(client.diagnostics(Some(1)), json!([]));
+    client.shutdown();
+}
+
+#[test]
+fn cancelling_a_large_selection_leaves_cursor_actions_responsive() {
+    let mut client = Client::new("selection", json!({"capabilities":{}}));
+    let text = format!(
+        "import pymc as pm\n{}",
+        "pm.Normal('x', sd=1)\n".repeat(1500)
+    );
+    let diagnostics = client.open(&text);
+    assert_eq!(diagnostics.as_array().expect("findings").len(), 1500);
+    client.send(Request::new(
+        4.into(),
+        "textDocument/codeAction".into(),
+        json!({
+            "textDocument":{"uri":client.uri},
+            "range":{"start":{"line":0,"character":0},"end":{"line":1501,"character":0}},
+            "context":{"diagnostics":[],"only":["quickfix"]}
+        }),
+    ));
+    // Let validation start before cancelling the whole-file selection.
+    std::thread::sleep(Duration::from_millis(20));
+    client.notify("$/cancelRequest", json!({"id":4}));
+    assert_eq!(
+        client
+            .response(4)
+            .response_result
+            .expect_err("cancelled")
+            .code,
+        -32800
+    );
+    let cursor = &diagnostics[0]["range"]["end"];
+    let range = json!({"range":{"start":cursor,"end":cursor}});
+    let actions =
+        client.actions_with_context(&range, &json!({"diagnostics":[],"only":["quickfix"]}));
+    assert_eq!(actions[0]["title"], format!("Fix {RULE}"));
+    assert_eq!(actions.as_array().expect("actions").len(), 2);
+    client.shutdown();
 }

@@ -19,7 +19,7 @@ pub(super) struct Document {
     pub version: i32,
     synchronized: bool,
     pub text: String,
-    index: LineIndex,
+    pub index: LineIndex,
     pub findings: Vec<Finding>,
     pub options: Option<CheckOptions>,
 }
@@ -146,7 +146,7 @@ impl Document {
         })
     }
 
-    pub fn refresh(&mut self, unsafe_fixes: bool) -> Result<Vec<Diagnostic>> {
+    pub fn refresh(&mut self, unsafe_fixes: bool, roots: &[PathBuf]) -> Result<Vec<Diagnostic>> {
         self.findings.clear();
         if !self.synchronized {
             return Ok(Vec::new());
@@ -155,6 +155,17 @@ impl Document {
             Some(options) => options,
             None => self.discover_options(unsafe_fixes)?,
         };
+        let config = &options.config;
+        let mut root = config.project_root();
+        if root.as_os_str().is_empty()
+            && let Some(workspace) = roots.iter().find(|dir| self.path.starts_with(dir))
+        {
+            root = workspace;
+        }
+        if config.is_excluded_entry(&self.path, root, false) {
+            self.options = Some(options);
+            return Ok(Vec::new());
+        }
         let result = self.check(&options);
         self.options = Some(options);
         if let Some(error) = result.io_error {

@@ -1315,7 +1315,7 @@ impl Config {
     }
 
     #[must_use]
-    pub(crate) fn has_filesystem_reference_config(&self) -> bool {
+    pub fn has_filesystem_reference_config(&self) -> bool {
         self.has_docstring_reference_paths() || self.references.surname_directory.is_some()
     }
 

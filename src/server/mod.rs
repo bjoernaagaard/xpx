@@ -5,6 +5,7 @@ mod actions;
 mod document;
 
 use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -62,6 +63,7 @@ pub fn run() -> Result<ExitCode> {
     let init = connection.initialize(serde_json::to_value(capabilities)?)?;
     let initial_unsafe_fixes = unsafe_setting(&init["initializationOptions"]).unwrap_or_default();
     let mut session = Session {
+        roots: workspace_roots(&init),
         versioned: init.pointer("/capabilities/workspace/workspaceEdit/documentChanges")
             == Some(&Value::Bool(true)),
         initial_unsafe_fixes,
@@ -96,6 +98,22 @@ pub fn run() -> Result<ExitCode> {
     Ok(status)
 }
 
+fn workspace_roots(init: &Value) -> Vec<PathBuf> {
+    let mut roots: Vec<_> = init["workspaceFolders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|folder| &folder["uri"])
+        .chain([&init["rootUri"]])
+        .filter_map(|value| Url::deserialize(value).ok()?.to_file_path().ok())
+        .collect();
+    if roots.is_empty() {
+        roots.extend(std::env::current_dir());
+    }
+    roots.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+    roots
+}
+
 fn unsafe_setting(settings: &Value) -> Option<bool> {
     let settings = settings.get("settings").unwrap_or(settings);
     let settings = settings.get("xpx").unwrap_or(settings);
@@ -107,6 +125,7 @@ fn unsafe_setting(settings: &Value) -> Option<bool> {
 
 #[derive(Default)]
 struct Session {
+    roots: Vec<PathBuf>,
     docs: BTreeMap<Url, Document>,
     jobs: VecDeque<Job>,
     queue: ReqQueue<(), ()>,
@@ -123,7 +142,7 @@ struct Job {
 
 enum Query {
     Hover(lsp_types::Position),
-    Actions(Box<CodeActionParams>),
+    Actions(Box<actions::Actions>),
 }
 
 impl Session {
@@ -137,10 +156,11 @@ impl Session {
             } else {
                 // The stdio reader uses a rendezvous channel. Allow a short
                 // burst of edits to coalesce before starting or sending work.
-                connection
-                    .receiver
-                    .recv_timeout(Duration::from_millis(1))
-                    .ok()
+                match connection.receiver.recv_timeout(Duration::from_millis(1)) {
+                    Ok(message) => Some(message),
+                    Err(error) if error.is_disconnected() => break,
+                    Err(_) => None,
+                }
             };
             match input {
                 Some(Message::Request(req)) => {
@@ -173,8 +193,12 @@ impl Session {
                     .map(|p| (p.text_document.uri, Query::Hover(p.position)))
             }
             request::CodeActionRequest::METHOD => {
-                serde_json::from_value::<CodeActionParams>(req.params)
-                    .map(|p| (p.text_document.uri.clone(), Query::Actions(Box::new(p))))
+                serde_json::from_value::<CodeActionParams>(req.params).map(|p| {
+                    (
+                        p.text_document.uri.clone(),
+                        Query::Actions(Box::new(actions::Actions::new(p))),
+                    )
+                })
             }
             _ => {
                 connection.sender.send(
@@ -210,20 +234,22 @@ impl Session {
             }
             self.jobs.pop_front();
             connection.sender.send(message)?;
-        } else if let Some((id, query)) = &job.request {
-            let doc = self.docs.get(&job.uri);
-            let response = match query {
-                Query::Hover(position) => {
-                    Response::new_ok(id.clone(), doc.and_then(|d| d.hover(*position)))
+        } else if let Some((id, query)) = &mut job.request {
+            let response = match (query, self.docs.get(&job.uri)) {
+                (_, None) => Response::new_ok(id.clone(), ()),
+                (Query::Hover(position), Some(doc)) => {
+                    Response::new_ok(id.clone(), doc.hover(*position))
                 }
-                Query::Actions(params) => Response::new_ok(
-                    id.clone(),
-                    doc.map(|d| actions::actions(d, params, self.versioned)),
-                ),
+                (Query::Actions(actions), Some(doc)) => {
+                    let Some(result) = actions.advance(doc, self.versioned) else {
+                        return Ok(());
+                    };
+                    Response::new_ok(id.clone(), result)
+                }
             };
             job.ready = Some(response.into());
         } else if let Some(doc) = self.docs.get_mut(&job.uri) {
-            let diagnostics = match doc.refresh(self.unsafe_fixes) {
+            let diagnostics = match doc.refresh(self.unsafe_fixes, &self.roots) {
                 Ok(list) => list,
                 Err(error) => {
                     log_error(connection, &error)?;
@@ -303,13 +329,12 @@ impl Session {
             notification::DidOpenTextDocument::METHOD => {
                 let item =
                     serde_json::from_value::<DidOpenTextDocumentParams>(note.params)?.text_document;
-                if item.language_id != "python" {
+                if item.language_id != "python" || item.uri.scheme() != "file" {
                     return Ok(());
                 }
-                let path = item
-                    .uri
-                    .to_file_path()
-                    .unwrap_or_else(|()| "untitled.py".into());
+                let Ok(path) = item.uri.to_file_path() else {
+                    return Ok(());
+                };
                 let doc = Document::new(path, item.version, item.text)?;
                 self.docs.insert(item.uri.clone(), doc);
                 item.uri
@@ -320,10 +345,24 @@ impl Session {
             notification::DidSaveTextDocument::METHOD => {
                 let params: DidSaveTextDocumentParams = serde_json::from_value(note.params)?;
                 let uri = params.text_document.uri;
+                let Ok(path) = uri.to_file_path() else {
+                    return Ok(());
+                };
+                let python = self.docs.contains_key(&uri)
+                    || path.extension().is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("py") || ext.eq_ignore_ascii_case("pyi")
+                    });
+                let refresh_references = python
+                    && self.docs.values().any(|doc| {
+                        doc.options.as_ref().is_some_and(|options| {
+                            options.config.has_filesystem_reference_config()
+                                && path.starts_with(options.config.project_root())
+                        })
+                    });
                 if let Some(doc) = self.docs.get_mut(&uri) {
                     doc.save(params.text)?;
                 }
-                if is_config(&uri) {
+                if refresh_references || is_config(&uri) {
                     return self.invalidate(connection, None);
                 }
                 uri
