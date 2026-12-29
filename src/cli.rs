@@ -668,7 +668,7 @@ fn emit_stderr_footer(summary: &CheckSummary, args: &CheckArgs) {
 
 pub fn run(cli: &Cli) -> Result<ExitCode> {
     match &cli.command {
-        Command::Server => crate::server::run().map(|()| ExitCode::SUCCESS),
+        Command::Server => crate::server::run(),
         Command::Check(args) => run_check(args),
         Command::Policy(PolicyCommand::Test(args)) => run_policy_test(args),
         Command::Rules(args) => run_rules(args),

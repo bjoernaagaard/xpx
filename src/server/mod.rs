@@ -5,6 +5,7 @@ mod actions;
 mod document;
 
 use std::collections::{BTreeMap, VecDeque};
+use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -22,11 +23,20 @@ use lsp_types::{
     PublishDiagnosticsParams, Registration, RegistrationParams, ServerCapabilities,
     TextDocumentPositionParams, TextDocumentSyncKind, TextDocumentSyncOptions, Url,
 };
+use serde::Deserialize as _;
 use serde_json::Value;
 
 use document::Document;
 
-pub fn run() -> Result<()> {
+const CONFIG_FILES: &[&str] = &[
+    "xpx.toml",
+    "pyproject.toml",
+    "feature-engineering.json",
+    "setup.cfg",
+    "setup.py",
+];
+
+pub fn run() -> Result<ExitCode> {
     let (connection, threads) = Connection::stdio();
     let capabilities = ServerCapabilities {
         position_encoding: Some(PositionEncodingKind::UTF16),
@@ -50,10 +60,12 @@ pub fn run() -> Result<()> {
         ..ServerCapabilities::default()
     };
     let init = connection.initialize(serde_json::to_value(capabilities)?)?;
+    let initial_unsafe_fixes = unsafe_setting(&init["initializationOptions"]).unwrap_or_default();
     let mut session = Session {
         versioned: init.pointer("/capabilities/workspace/workspaceEdit/documentChanges")
             == Some(&Value::Bool(true)),
-        unsafe_fixes: unsafe_setting(&init["initializationOptions"]).unwrap_or_default(),
+        initial_unsafe_fixes,
+        unsafe_fixes: initial_unsafe_fixes,
         ..Session::default()
     };
     if init.pointer("/capabilities/workspace/didChangeWatchedFiles/dynamicRegistration")
@@ -61,7 +73,7 @@ pub fn run() -> Result<()> {
     {
         let options = DidChangeWatchedFilesRegistrationOptions {
             watchers: vec![FileSystemWatcher {
-                glob_pattern: "**/{xpx.toml,pyproject.toml}".to_owned().into(),
+                glob_pattern: format!("**/{{{}}}", CONFIG_FILES.join(",")).into(),
                 kind: None,
             }],
         };
@@ -78,10 +90,10 @@ pub fn run() -> Result<()> {
         );
         connection.sender.send(request.into())?;
     }
-    session.serve(&connection)?;
+    let status = session.serve(&connection)?;
     drop(connection);
     threads.join()?;
-    Ok(())
+    Ok(status)
 }
 
 fn unsafe_setting(settings: &Value) -> Option<bool> {
@@ -99,6 +111,7 @@ struct Session {
     jobs: VecDeque<Job>,
     queue: ReqQueue<(), ()>,
     versioned: bool,
+    initial_unsafe_fixes: bool,
     unsafe_fixes: bool,
 }
 
@@ -114,7 +127,7 @@ enum Query {
 }
 
 impl Session {
-    fn serve(&mut self, connection: &Connection) -> Result<()> {
+    fn serve(&mut self, connection: &Connection) -> Result<ExitCode> {
         loop {
             let input = if self.jobs.is_empty() {
                 let Ok(message) = connection.receiver.recv() else {
@@ -131,13 +144,8 @@ impl Session {
             };
             match input {
                 Some(Message::Request(req)) => {
-                    if req.method == request::Shutdown::METHOD {
-                        while !self.jobs.is_empty() {
-                            self.advance(connection)?;
-                        }
-                    }
                     if connection.handle_shutdown(&req)? {
-                        break;
+                        return Ok(ExitCode::SUCCESS);
                     }
                     self.enqueue(connection, req)?;
                 }
@@ -155,7 +163,7 @@ impl Session {
                 None => self.advance(connection)?,
             }
         }
-        Ok(())
+        Ok(ExitCode::FAILURE)
     }
 
     fn enqueue(&mut self, connection: &Connection, req: Request) -> Result<()> {
@@ -230,6 +238,11 @@ impl Session {
     }
 
     fn invalidate(&mut self, connection: &Connection, uri: Option<&Url>) -> Result<()> {
+        if uri.is_none() {
+            for doc in self.docs.values_mut() {
+                doc.options = None;
+            }
+        }
         let mut stale = Vec::new();
         self.jobs.retain(|job| {
             if uri.is_some_and(|uri| *uri != job.uri) {
@@ -237,8 +250,11 @@ impl Session {
             }
             if let Some((id, _)) = &job.request {
                 self.queue.incoming.complete(id);
-                // Both hover and code actions permit a null response.
-                stale.push(Response::new_ok(id.clone(), ()));
+                stale.push(Response::new_err(
+                    id.clone(),
+                    ErrorCode::ContentModified as i32,
+                    "Document changed".into(),
+                ));
             }
             false
         });
@@ -258,12 +274,36 @@ impl Session {
         Ok(())
     }
 
+    fn change(&mut self, connection: &Connection, params: &Value) -> Result<()> {
+        // Even a malformed range can carry a valid document ID. Losing that
+        // change invalidates every subsequent delta against the old buffer.
+        let (id, changes) = match DidChangeTextDocumentParams::deserialize(params) {
+            Ok(p) => (p.text_document, Ok(p.content_changes)),
+            Err(error) => (
+                lsp_types::VersionedTextDocumentIdentifier::deserialize(&params["textDocument"])?,
+                Err(error.into()),
+            ),
+        };
+        let Some(doc) = self.docs.get_mut(&id.uri) else {
+            return Ok(());
+        };
+        if id.version <= doc.version {
+            return Ok(());
+        }
+        doc.version = id.version;
+        if let Err(error) = changes.and_then(|edits| doc.change(edits)) {
+            doc.desynchronize();
+            log_error(connection, &error)?;
+        }
+        self.invalidate(connection, Some(&id.uri))
+    }
+
     fn notify(&mut self, connection: &Connection, note: Notification) -> Result<()> {
         let uri = match note.method.as_str() {
             notification::DidOpenTextDocument::METHOD => {
                 let item =
                     serde_json::from_value::<DidOpenTextDocumentParams>(note.params)?.text_document;
-                if is_config(&item.uri) || item.language_id != "python" {
+                if item.language_id != "python" {
                     return Ok(());
                 }
                 let path = item
@@ -275,27 +315,16 @@ impl Session {
                 item.uri
             }
             notification::DidChangeTextDocument::METHOD => {
-                let params: DidChangeTextDocumentParams = serde_json::from_value(note.params)?;
-                let id = params.text_document;
-                let Some(doc) = self.docs.get_mut(&id.uri) else {
-                    return Ok(());
-                };
-                if id.version <= doc.version {
-                    return Ok(());
-                }
-                doc.change(id.version, params.content_changes)?;
-                id.uri
+                return self.change(connection, &note.params);
             }
             notification::DidSaveTextDocument::METHOD => {
                 let params: DidSaveTextDocumentParams = serde_json::from_value(note.params)?;
                 let uri = params.text_document.uri;
+                if let Some(doc) = self.docs.get_mut(&uri) {
+                    doc.save(params.text)?;
+                }
                 if is_config(&uri) {
                     return self.invalidate(connection, None);
-                }
-                if let Some(doc) = self.docs.get_mut(&uri)
-                    && let Some(text) = params.text
-                {
-                    *doc = Document::new(doc.path.clone(), doc.version, text)?;
                 }
                 uri
             }
@@ -319,9 +348,11 @@ impl Session {
             }
             notification::DidChangeConfiguration::METHOD => {
                 let params: DidChangeConfigurationParams = serde_json::from_value(note.params)?;
-                if let Some(value) = unsafe_setting(&params.settings) {
-                    self.unsafe_fixes = value;
+                if params.settings.is_null() {
+                    return Ok(());
                 }
+                self.unsafe_fixes =
+                    unsafe_setting(&params.settings).unwrap_or(self.initial_unsafe_fixes);
                 return self.invalidate(connection, None);
             }
             notification::Cancel::METHOD => {
@@ -348,10 +379,9 @@ impl Session {
 
 fn is_config(uri: &Url) -> bool {
     uri.to_file_path().is_ok_and(|path| {
-        matches!(
-            path.file_name().and_then(|name| name.to_str()),
-            Some("xpx.toml" | "pyproject.toml")
-        )
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| CONFIG_FILES.contains(&name))
     })
 }
 

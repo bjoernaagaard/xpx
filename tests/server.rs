@@ -118,12 +118,19 @@ impl Client {
     }
 
     fn actions(&mut self, diagnostic: &Value, kind: &str) -> Value {
+        self.actions_with_context(
+            diagnostic,
+            &json!({"diagnostics":[diagnostic], "only":[kind]}),
+        )
+    }
+
+    fn actions_with_context(&mut self, diagnostic: &Value, context: &Value) -> Value {
         self.request(
             5,
             "textDocument/codeAction",
             json!({
                 "textDocument": {"uri": self.uri}, "range": diagnostic["range"],
-                "context": {"diagnostics": [diagnostic], "only": [kind]}
+                "context": context
             }),
         )
     }
@@ -201,7 +208,16 @@ fn overlay_utf16_quickfix_hover_change_and_close() {
     assert_eq!(hover["range"], d["range"]);
     let docs = hover["contents"]["value"].as_str().expect("markdown");
     assert!(docs.contains(RULE) && docs.contains("## Explanation") && docs.contains("## Example"));
-    let actions = client.actions(d, "quickfix");
+    let actions = client.actions_with_context(
+        d,
+        &json!({
+            "triggerKind": 2,
+            "diagnostics": [{"range":d["range"],"source":"other","message":"unrelated"}]
+        }),
+    );
+    assert_eq!(actions.as_array().expect("quick fixes").len(), 2);
+    assert_eq!(actions[0]["kind"], "quickfix");
+    assert_eq!(actions[1]["kind"], "quickfix");
     let change = &actions[0]["edit"]["documentChanges"][0];
     assert_eq!(change["textDocument"]["version"], 1);
     let edit = &change["edits"][0];
@@ -379,28 +395,41 @@ fn cancellation_stale_versions_and_malformed_edits_recover() {
     let mut client = Client::new("cancel", json!({"capabilities":{}}));
     let initial = client.open(TEXT);
     let hover = json!({"textDocument":{"uri":client.uri}, "position":initial[0]["range"]["start"]});
-    let mut batch = Vec::new();
-    for message in [
-        Message::from(Request::new(
-            4.into(),
-            "textDocument/hover".into(),
-            hover.clone(),
-        )),
-        Message::from(Notification::new("$/cancelRequest".into(), json!({"id":4}))),
+    for (note, expected) in [
+        (
+            Notification::new("$/cancelRequest".into(), json!({"id":4})),
+            -32800,
+        ),
+        (
+            Notification::new(
+                "textDocument/didSave".into(),
+                json!({"textDocument":{"uri":client.uri}}),
+            ),
+            -32801,
+        ),
     ] {
-        message.write(&mut batch).expect("frame batch");
+        let mut batch = Vec::new();
+        let request = Request::new(4.into(), "textDocument/hover".into(), hover.clone());
+        for message in [Message::from(request), Message::from(note)] {
+            message.write(&mut batch).expect("frame batch");
+        }
+        client
+            .child
+            .stdin
+            .as_mut()
+            .expect("piped stdin")
+            .write_all(&batch)
+            .expect("send batch");
+        assert_eq!(
+            client
+                .response(4)
+                .response_result
+                .expect_err("stale or cancelled")
+                .code,
+            expected
+        );
     }
-    client
-        .child
-        .stdin
-        .as_mut()
-        .expect("piped stdin")
-        .write_all(&batch)
-        .expect("cancel request");
-    assert_eq!(
-        client.response(4).response_result.expect_err("cancel").code,
-        -32800
-    );
+    assert_eq!(client.diagnostics(Some(1)), initial);
     client.send(Request::new(
         6.into(),
         "textDocument/hover".into(),
@@ -414,22 +443,31 @@ fn cancellation_stale_versions_and_malformed_edits_recover() {
             .code,
         -32602
     );
-    // Split the emoji after a valid first edit. Neither edit may be committed.
+    // A surrogate split after a valid first edit invalidates the entire buffer.
     client.change(2, &json!([
-        {"range":{"start":{"line":1,"character":17},"end":{"line":1,"character":19}},"text":"sigma"},
+        {"range":{"start":{"line":1,"character":20},"end":{"line":1,"character":21}},"text":"2"},
         {"range":{"start":{"line":1,"character":13},"end":{"line":1,"character":14}},"text":""}
     ]));
     let Message::Notification(error) = client.read() else {
         panic!("expected a recoverable error")
     };
     assert_eq!(error.method, "window/logMessage", "{error:?}");
+    assert_eq!(client.diagnostics(Some(2)), json!([]));
+    assert_eq!(client.actions(&initial[0], "quickfix"), json!([]));
+    client.change(3, &json!([{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"text":"# new\n"}]));
+    assert!(matches!(client.read(), Message::Notification(n) if n.method == "window/logMessage"));
+    assert_eq!(client.diagnostics(Some(3)), json!([]));
+    assert_eq!(client.actions(&initial[0], "source.fixAll"), json!([]));
     client.notify(
         "textDocument/didSave",
         json!({"textDocument":{"uri":client.uri}}),
     );
-    assert_eq!(client.diagnostics(Some(1)), initial);
-    client.change(4, &json!([{"text":"a = '🐍'; )\n"}]));
-    let syntax = client.diagnostics(Some(4));
+    assert_eq!(client.diagnostics(Some(3)), json!([]));
+    client.change(4, &json!([{"text":TEXT.trim_end()}]));
+    assert_eq!(client.diagnostics(Some(4)), initial);
+    let eof = json!({"start":{"line":0,"character":0},"end":{"line":2,"character":0}});
+    client.change(5, &json!([{"range":eof, "text":"a = '🐍'; )\n"}]));
+    let syntax = client.diagnostics(Some(5));
     assert_eq!(
         syntax[0]["range"]["start"],
         json!({"line":0,"character":10})
@@ -459,4 +497,94 @@ fn ignore_skips_continuations_and_multiline_literals() {
         assert_eq!(client.diagnostics(Some(version + 1)), json!([]));
     }
     client.shutdown();
+}
+
+#[test]
+fn rejects_an_individual_fix_that_breaks_python() {
+    let mut client = Client::new("invalid-fix", json!({"capabilities":{}}));
+    let source = "import numpy as np\nif(np.sum(x > 0)) > 0:\n    pass\n";
+    let diagnostics = client.open(source);
+    assert_eq!(diagnostics[0]["code"], "numpy/count-nonzero");
+    assert_eq!(client.cli(source, &["--fix"]), source);
+    let actions =
+        client.actions_with_context(&diagnostics[0], &json!({"triggerKind":1, "diagnostics":[]}));
+    assert_eq!(actions.as_array().expect("only ignore").len(), 1);
+    assert!(
+        actions[0]["title"]
+            .as_str()
+            .expect("action")
+            .starts_with("Ignore")
+    );
+    client.shutdown();
+}
+
+#[test]
+fn malformed_suppressions_get_a_separate_directive() {
+    let mut client = Client::new("malformed", json!({"capabilities":{}}));
+    client.open("");
+    for (version, suffix) in [
+        (2, "[   ]"),
+        (4, "[python/import-alias,]"),
+        (6, "[python/import-alias]oops"),
+        (8, "[unknown] -- reason"),
+    ] {
+        let source = TEXT.replace("# note", &format!("# xpx: ignore{suffix}"));
+        client.change(version, &json!([{"text":source}]));
+        let diagnostics = client.diagnostics(Some(version));
+        assert_eq!(diagnostics[0]["code"], RULE);
+        let actions = client.actions(&diagnostics[0], "quickfix");
+        let edit = &actions[1]["edit"]["changes"][client.uri.as_str()][0];
+        assert_eq!(edit["newText"], format!("  # xpx: ignore[{RULE}]"));
+        client.change(
+            version + 1,
+            &json!([{"range":edit["range"],"text":edit["newText"]}]),
+        );
+        let after = client.diagnostics(Some(version + 1));
+        // The malformed directive and any unused IDs must remain visible.
+        assert_eq!(
+            after.as_array().expect("after"),
+            &diagnostics.as_array().expect("before")[1..],
+            "{suffix}"
+        );
+    }
+    client.shutdown();
+}
+
+#[test]
+fn removing_unsafe_setting_restores_safe_default() {
+    let mut client = Client::new("reset", json!({"capabilities":{}}));
+    let diagnostics = client.open("import pandas as pd\ndf['pair'].apply(pd.Series)\n");
+    for settings in [json!({"xpx":{}}), json!({})] {
+        client.notify(
+            "workspace/didChangeConfiguration",
+            json!({"settings":{"xpx":{"unsafeFixes":true}}}),
+        );
+        assert_eq!(client.diagnostics(Some(1)), diagnostics);
+        client.notify("workspace/didChangeConfiguration", json!({"settings":null}));
+        let actions = client
+            .actions_with_context(&diagnostics[0], &json!({"triggerKind":1,"diagnostics":[]}));
+        assert!(
+            actions
+                .as_array()
+                .expect("invoked actions")
+                .iter()
+                .any(|a| a["kind"] == "source.fixAll.xpx")
+        );
+        client.notify(
+            "workspace/didChangeConfiguration",
+            json!({"settings":settings}),
+        );
+        assert_eq!(client.diagnostics(Some(1)), diagnostics);
+        assert_eq!(client.actions(&diagnostics[0], "source.fixAll"), json!([]));
+        assert_eq!(
+            client
+                .actions(&diagnostics[0], "quickfix")
+                .as_array()
+                .expect("ignore only")
+                .len(),
+            1
+        );
+    }
+    client.notify("exit", Value::Null);
+    assert_eq!(client.child.wait().expect("server exit").code(), Some(1));
 }

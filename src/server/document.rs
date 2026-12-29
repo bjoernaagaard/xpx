@@ -15,8 +15,9 @@ use xpx::{CheckOptions, FileCheckResult};
 use crate::rule_docs;
 
 pub(super) struct Document {
-    pub path: PathBuf,
+    path: PathBuf,
     pub version: i32,
+    synchronized: bool,
     pub text: String,
     index: LineIndex,
     pub findings: Vec<Finding>,
@@ -29,6 +30,7 @@ impl Document {
         Ok(Self {
             path,
             version,
+            synchronized: true,
             index: LineIndex::from_source_text(&text),
             text,
             findings: Vec::new(),
@@ -36,29 +38,46 @@ impl Document {
         })
     }
 
-    pub fn change(
-        &mut self,
-        version: i32,
-        changes: Vec<TextDocumentContentChangeEvent>,
-    ) -> Result<()> {
-        // An invalid edit must not leave the buffer half way through a batch.
-        let mut text = self.text.clone();
-        let mut index = self.index.clone();
-        for change in changes {
-            if let Some(range) = change.range {
-                let start = offset(&index, &text, range.start)?;
-                let end = offset(&index, &text, range.end)?;
-                ensure!(start <= end, "Reversed edit range");
-                text.replace_range(start..end, &change.text);
-            } else {
-                text = change.text;
-            }
-            ensure!(u32::try_from(text.len()).is_ok(), "Document exceeds 4 GiB");
-            index = LineIndex::from_source_text(&text);
+    pub fn save(&mut self, text: Option<String>) -> Result<()> {
+        self.options = None;
+        if self.synchronized
+            && let Some(text) = text
+        {
+            *self = Self::new(self.path.clone(), self.version, text)?;
         }
-        self.text = text;
-        self.index = index;
-        self.version = version;
+        Ok(())
+    }
+
+    pub fn desynchronize(&mut self) {
+        self.synchronized = false;
+        self.findings.clear();
+        self.options = None;
+    }
+
+    pub fn change(&mut self, changes: Vec<TextDocumentContentChangeEvent>) -> Result<()> {
+        // A full replacement supersedes all earlier edits, including a lost
+        // incremental update. Never apply a delta to an unknown base.
+        let replacement = changes.iter().rposition(|change| change.range.is_none());
+        ensure!(
+            self.synchronized || replacement.is_some(),
+            "Awaiting a full document after an invalid edit"
+        );
+        for change in changes.into_iter().skip(replacement.unwrap_or_default()) {
+            if let Some(range) = change.range {
+                let start = offset(&self.index, &self.text, range.start)?;
+                let end = offset(&self.index, &self.text, range.end)?;
+                ensure!(start <= end, "Reversed edit range");
+                self.text.replace_range(start..end, &change.text);
+            } else {
+                self.text = change.text;
+            }
+            ensure!(
+                u32::try_from(self.text.len()).is_ok(),
+                "Document exceeds 4 GiB"
+            );
+            self.index = LineIndex::from_source_text(&self.text);
+        }
+        self.synchronized = true;
         Ok(())
     }
 
@@ -90,20 +109,7 @@ impl Document {
             range: self.range(finding.range),
             severity: Some(severity),
             code: Some(NumberOrString::String(id.to_owned())),
-            code_description: rule_docs::lookup(id).and_then(|_| {
-                // Escape Markdown before URL parsing so headings aren't
-                // fragments and newlines survive the URL parser's trimming.
-                let content = markdown(finding)
-                    .replace('%', "%25")
-                    .replace('#', "%23")
-                    .replace('?', "%3F")
-                    .replace(' ', "%20")
-                    .replace('\n', "%0A")
-                    .replace('\t', "%09");
-                let href =
-                    Url::parse(&format!("data:text/markdown;charset=utf-8,{content}")).ok()?;
-                Some(CodeDescription { href })
-            }),
+            code_description: explanation_link(id),
             source: Some("xpx".into()),
             message: finding.message.clone(),
             ..Diagnostic::default()
@@ -125,12 +131,10 @@ impl Document {
         })
     }
 
-    pub fn refresh(&mut self, unsafe_fixes: bool) -> Result<Vec<Diagnostic>> {
-        self.findings.clear();
-        self.options = None;
+    fn discover_options(&self, unsafe_fixes: bool) -> Result<CheckOptions> {
         let config = Config::discover(std::slice::from_ref(&self.path))?;
         let (select, ignore) = config.selectors(&[], &[]);
-        let options = CheckOptions {
+        Ok(CheckOptions {
             rule_set: config.rule_set(select, ignore, xpx::config::TypeCheckMode::Auto)?,
             min_severity: config.min_severity().unwrap_or(Severity::Hint),
             // Only the editor may opt into unsafe on-save edits.
@@ -139,8 +143,20 @@ impl Document {
             python: config.python().map(ToOwned::to_owned),
             config,
             ..CheckOptions::default()
+        })
+    }
+
+    pub fn refresh(&mut self, unsafe_fixes: bool) -> Result<Vec<Diagnostic>> {
+        self.findings.clear();
+        if !self.synchronized {
+            return Ok(Vec::new());
+        }
+        let options = match self.options.take() {
+            Some(options) => options,
+            None => self.discover_options(unsafe_fixes)?,
         };
         let result = self.check(&options);
+        self.options = Some(options);
         if let Some(error) = result.io_error {
             anyhow::bail!("{}", error.message);
         }
@@ -167,7 +183,6 @@ impl Document {
                 ..Diagnostic::default()
             }]);
         }
-        self.options = Some(options);
         self.findings = result.diagnostics;
         self.findings.sort_by_key(|d| (d.location, d.rule.id));
         Ok(self.findings.iter().map(|d| self.diagnostic(d)).collect())
@@ -180,6 +195,23 @@ impl Document {
     }
 }
 
+// Keep full docs in hover. Diagnostics carry only the opening paragraph,
+// encoded once per embedded rule, even across document versions.
+fn explanation_link(id: &str) -> Option<CodeDescription> {
+    let doc = rule_docs::lookup(id)?;
+    let href = doc.explanation_uri.get_or_init(|| {
+        let mut url = Url::parse("data:text/markdown;charset=utf-8,").ok()?;
+        url.query_pairs_mut()
+            .append_key_only(doc.explanation.split("\n\n").next()?);
+        let encoded = url.query()?.replace('+', "%20");
+        Url::parse(&format!(
+            "data:text/markdown;charset=utf-8,%23%20{id}%0A%0A%23%23%20Explanation%0A%0A{encoded}"
+        ))
+        .ok()
+    });
+    href.clone().map(|href| CodeDescription { href })
+}
+
 fn markdown(finding: &Finding) -> String {
     let rule = finding.rule;
     let mut text = format!("# `{}`\n\n{}\n", rule.id, rule.summary);
@@ -188,6 +220,9 @@ fn markdown(finding: &Finding) -> String {
 }
 
 fn offset(index: &LineIndex, text: &str, position: Position) -> Result<usize> {
+    if position.line as usize == index.line_count() && position.character == 0 {
+        return Ok(text.len());
+    }
     ensure!(
         (position.line as usize) < index.line_count(),
         "Invalid edit line"

@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::sync::LazyLock;
 
+use ruff_diagnostics::Edit;
 use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_index::Indexer;
 use ruff_source_file::LineIndex;
@@ -107,15 +108,51 @@ struct ParsedSuppressions<'a> {
     multiline_string_lines: Vec<(usize, usize)>,
 }
 
+enum Insertion {
+    Extend(TextSize),
+    Append(TextSize),
+}
+
+/// Extend a valid suppression in the trailing comment, or add a new directive.
+/// Use the same rule lookup, malformed-list recovery and trailing-reason
+/// boundaries as the checker.
+pub fn ignore_edit(
+    source: &str,
+    line: TextRange,
+    index: &Indexer,
+    config: &Config,
+    rule_id: &str,
+) -> Edit {
+    let insertion = index
+        .comment_ranges()
+        .comments_in_range(line)
+        .last()
+        .and_then(|comment| {
+            let text = &source[*comment];
+            if !text.contains("xpx:") {
+                return None;
+            }
+            ParsedSuppressions::new(config).parse_comment_token(text, comment.start(), 1)
+        });
+    match insertion.unwrap_or(Insertion::Append(line.end())) {
+        Insertion::Extend(at) => Edit::insertion(format!(", {rule_id}"), at),
+        Insertion::Append(at) => Edit::insertion(format!("  # xpx: ignore[{rule_id}]"), at),
+    }
+}
+
 impl<'a> ParsedSuppressions<'a> {
-    fn from_tokens(source: &str, tokens: &Tokens, locator: &LineIndex, config: &'a Config) -> Self {
-        let mut parsed = Self {
+    fn new(config: &'a Config) -> Self {
+        Self {
             config,
             entries: Vec::new(),
             by_line: FxHashMap::default(),
             invalid: Vec::new(),
             multiline_string_lines: Vec::new(),
-        };
+        }
+    }
+
+    fn from_tokens(source: &str, tokens: &Tokens, locator: &LineIndex, config: &'a Config) -> Self {
+        let mut parsed = Self::new(config);
         for token in tokens {
             if token.kind().is_comment() {
                 let text = &source[token.range()];
@@ -136,7 +173,13 @@ impl<'a> ParsedSuppressions<'a> {
         parsed
     }
 
-    fn parse_comment_token(&mut self, text: &str, token_start: TextSize, line: usize) {
+    fn parse_comment_token(
+        &mut self,
+        text: &str,
+        token_start: TextSize,
+        line: usize,
+    ) -> Option<Insertion> {
+        let mut insertion = None;
         let bytes = text.as_bytes();
         let mut cursor = 0usize;
         while cursor < bytes.len() {
@@ -221,16 +264,30 @@ impl<'a> ParsedSuppressions<'a> {
                 continue;
             }
 
+            let errors = self.invalid.len();
             self.parse_rule_list(text, token_start, inner_start, close_pos, line);
+            if self.invalid.len() == errors {
+                insertion = self
+                    .entries
+                    .last()
+                    .map(|entry| Insertion::Extend(entry.range.end()));
+            }
 
             let trailing_start = skip_hspaces(text, after_close);
             if text[trailing_start..].starts_with('#') {
                 cursor = trailing_start;
             } else {
-                // Trailing explanation (e.g. `-- reason` or prose) owns the rest of the comment.
+                // A trailing explanation owns the rest of the comment. Insert
+                // before it even when the preceding list was malformed.
+                if insertion.is_none() && trailing_start < text.len() {
+                    insertion = Some(Insertion::Append(
+                        sub_range(token_start, close_pos, after_close).end(),
+                    ));
+                }
                 break;
             }
         }
+        insertion
     }
 
     fn parse_rule_list(

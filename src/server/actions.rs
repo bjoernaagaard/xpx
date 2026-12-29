@@ -1,17 +1,14 @@
-use std::sync::LazyLock;
-
 use lsp_types::{
-    CodeAction, CodeActionKind, CodeActionParams, DocumentChanges, OneOf,
+    CodeAction, CodeActionKind, CodeActionParams, CodeActionTriggerKind, DocumentChanges, OneOf,
     OptionalVersionedTextDocumentIdentifier, Range, TextDocumentEdit, TextEdit, Url, WorkspaceEdit,
 };
-use regex::Regex;
 use ruff_diagnostics::Applicability;
 use ruff_python_ast::token::Tokens;
 use ruff_python_index::Indexer;
 use ruff_python_parser::parse_module;
 use ruff_source_file::LineRanges;
-use ruff_text_size::{Ranged, TextLen, TextRange};
-use xpx::diagnostic::Diagnostic as Finding;
+use ruff_text_size::{Ranged, TextLen};
+use xpx::diagnostic::{Diagnostic as Finding, apply_fixes};
 use xpx::registry::Pack;
 
 use super::document::Document;
@@ -25,6 +22,11 @@ pub(super) fn actions(
 ) -> Vec<CodeAction> {
     let Some(options) = &doc.options else {
         return Vec::new();
+    };
+    let required = if options.unsafe_fixes {
+        Applicability::Unsafe
+    } else {
+        Applicability::Safe
     };
     let uri = &params.text_document.uri;
     let requested = |kind: &CodeActionKind| {
@@ -46,19 +48,13 @@ pub(super) fn actions(
         });
         for finding in &doc.findings {
             let range = doc.range(finding.range);
-            if range.end < params.range.start || params.range.end < range.start {
-                continue;
-            }
-            let diagnostic = doc.diagnostic(finding);
-            if !params.context.diagnostics.is_empty()
-                && !params.context.diagnostics.iter().any(|d| {
-                    d.range == range
-                        && d.code == diagnostic.code
-                        && d.source.as_deref().is_none_or(|s| s == "xpx")
-                })
+            // LSP ranges are half-open. A cursor at the start still matches.
+            if range.start != params.range.start
+                && (range.end <= params.range.start || params.range.end <= range.start)
             {
                 continue;
             }
+            let diagnostic = doc.diagnostic(finding);
             let quickfix = |title, edits, preferred| CodeAction {
                 title,
                 kind: Some(CodeActionKind::QUICKFIX),
@@ -69,11 +65,8 @@ pub(super) fn actions(
             };
             let id = finding.rule.id;
             if let Some(fix) = &finding.fix
-                && fix.applies(if options.unsafe_fixes {
-                    Applicability::Unsafe
-                } else {
-                    Applicability::Safe
-                })
+                && fix.applies(required)
+                && valid_fix(&doc.text, finding, options.unsafe_fixes)
             {
                 let safe = fix.applicability() == Applicability::Safe;
                 let label = if safe { "Fix" } else { "Fix (unsafe)" };
@@ -101,7 +94,15 @@ pub(super) fn actions(
             }
         }
     }
-    if requested(&FIX_ALL) && doc.findings.iter().any(|d| d.fix.is_some()) {
+    let explicit = params.context.only.is_some()
+        || params.context.trigger_kind == Some(CodeActionTriggerKind::INVOKED);
+    if explicit
+        && requested(&FIX_ALL)
+        && doc
+            .findings
+            .iter()
+            .any(|d| d.fix.as_ref().is_some_and(|fix| fix.applies(required)))
+    {
         let mut options = options.clone();
         options.fix = true;
         if let Some(diff) = doc.check(&options).diff {
@@ -126,6 +127,14 @@ pub(super) fn actions(
     result
 }
 
+fn valid_fix(text: &str, finding: &Finding, unsafe_fixes: bool) -> bool {
+    let (fixed, applied) = apply_fixes(text, std::slice::from_ref(finding), unsafe_fixes);
+    applied == 1
+        && fixed != text
+        && u32::try_from(fixed.len()).is_ok()
+        && parse_module(&fixed).is_ok()
+}
+
 fn workspace_edit(uri: &Url, version: i32, edits: Vec<TextEdit>, versioned: bool) -> WorkspaceEdit {
     if !versioned {
         return WorkspaceEdit::new([(uri.clone(), edits)].into());
@@ -146,10 +155,6 @@ fn ignore_edit(
     tokens: &Tokens,
     index: &Indexer,
 ) -> Option<TextEdit> {
-    static DIRECTIVE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"#[ \t]*xpx:[ \t]*ignore[ \t]*\[([^\]#]+)\]")
-            .expect("static xpx directive pattern must compile")
-    });
     let text = &doc.text;
     let id = finding.rule.id;
     let mut line = text.line_range(finding.range.start());
@@ -178,19 +183,9 @@ fn ignore_edit(
             break;
         }
     }
-    if let Some(comment) = index.comment_ranges().comments_in_range(line).last()
-        && let Some(list) = DIRECTIVE
-            .captures(&text[*comment])
-            .and_then(|caps| caps.get(1))
-    {
-        let insert = comment.start() + ruff_text_size::TextSize::try_from(list.end()).ok()?;
-        return Some(TextEdit::new(
-            doc.range(TextRange::empty(insert)),
-            format!(", {id}"),
-        ));
-    }
+    let edit = xpx::suppression::ignore_edit(text, line, index, &doc.options.as_ref()?.config, id);
     Some(TextEdit::new(
-        doc.range(TextRange::empty(line.end())),
-        format!("  # xpx: ignore[{id}]"),
+        doc.range(edit.range()),
+        edit.content()?.into(),
     ))
 }
