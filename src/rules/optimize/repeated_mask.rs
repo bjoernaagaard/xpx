@@ -2827,7 +2827,7 @@ fn is_readonly_call_shallow<'a>(
 }
 
 fn live_mask_idx<'a>(state: &BlockState<'a>, expr: &'a Expr) -> Option<usize> {
-    if state.by_expr.is_empty() {
+    if state.by_expr.is_empty() || exceeds_mask_depth(expr, 256) {
         return None;
     }
     let key = ComparableExpr::from(expr);

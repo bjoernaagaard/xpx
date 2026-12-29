@@ -5243,6 +5243,14 @@ impl<'a> Visitor<'a> for MutatingGenFinder<'a, '_> {
             }
             return;
         }
+        if let Expr::UnaryOp(unary) = expr {
+            let mut cur: &'a Expr = &unary.operand;
+            while let Expr::UnaryOp(inner) = cur {
+                cur = &inner.operand;
+            }
+            self.visit_expr(cur);
+            return;
+        }
         match expr {
             Expr::Generator(gen_expr) => {
                 if !generator_expr_body_is_pure(self.checker, self.scope, gen_expr) {
