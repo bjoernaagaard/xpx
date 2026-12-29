@@ -187,7 +187,7 @@ impl Document {
             // Only the editor may opt into unsafe on-save edits.
             unsafe_fixes,
             python_version: config.python_version(),
-            python: config.python().map(|path| config.project_root().join(path)),
+            python: config.resolved_python(),
             config,
             ..CheckOptions::default()
         })

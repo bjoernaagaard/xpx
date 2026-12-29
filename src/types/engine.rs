@@ -249,12 +249,12 @@ impl<'a> Engine<'a> {
         let target = [path.into_std_path_buf()];
         let python = self
             .options
-            .and_then(|o| o.python.as_deref())
-            .or_else(|| config.python());
+            .and_then(|o| o.python.clone())
+            .or_else(|| config.resolved_python());
         let environment = if self.hermetic {
             EnvironmentMode::OfflineHermetic
         } else if let Some(python) = python {
-            EnvironmentMode::Explicit(python.to_owned())
+            EnvironmentMode::Explicit(python)
         } else {
             EnvironmentMode::AutoDiscover
         };

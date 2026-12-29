@@ -232,11 +232,23 @@ impl Session {
         match query {
             Ok((uri, query)) => {
                 self.queue.incoming.register(req.id.clone(), ());
-                self.jobs.push_back(Job {
+                // Wait for this document and earlier requests, but don't
+                // queue an interactive query behind unrelated consumers.
+                #[cfg(feature = "typed")]
+                let at = self
+                    .jobs
+                    .iter()
+                    .rposition(|job| job.request.is_some() || job.uri == uri)
+                    .map_or(0, |last| last + 1);
+                let job = Job {
                     uri,
                     request: Some((req.id, query)),
                     ready: None,
-                });
+                };
+                #[cfg(feature = "typed")]
+                self.jobs.insert(at, job);
+                #[cfg(not(feature = "typed"))]
+                self.jobs.push_back(job);
             }
             Err(error) => connection.sender.send(
                 Response::new_err(req.id, ErrorCode::InvalidParams as i32, error.to_string())
@@ -326,6 +338,20 @@ impl Session {
             }
             uri.is_none_or(|uri| uri == key)
         };
+        // A disk change can supersede an edit's analysis while it is still
+        // queued. Keep its place when rebuilding the consumer jobs.
+        #[cfg(feature = "typed")]
+        let priority = match uri {
+            Some(key) if !self.docs.contains_key(key) => self
+                .jobs
+                .front()
+                .filter(|job| job.request.is_none())
+                .and_then(|job| self.docs.get_key_value(&job.uri))
+                .map(|(key, _)| key),
+            _ => uri,
+        };
+        #[cfg(not(feature = "typed"))]
+        let priority = uri;
         let mut stale = Vec::new();
         self.jobs.retain(|job| {
             if !affected(&job.uri) {
@@ -352,7 +378,7 @@ impl Session {
             };
             // Publish the active edit before rechecking its consumers. Otherwise
             // each keystroke can cancel this refresh before it reaches the front.
-            if Some(key) == uri {
+            if Some(key) == priority {
                 self.jobs.push_front(job);
             } else {
                 self.jobs.push_back(job);

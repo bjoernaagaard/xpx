@@ -518,10 +518,7 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
     let (fail_on, fail_policy) = resolve_fail_on(min_severity, args, &config, &rule_set)?;
     let unsafe_fixes =
         fix_active && (args.fix.unsafe_fixes || config.unsafe_fixes().unwrap_or(false));
-    let python = args
-        .python
-        .clone()
-        .or_else(|| config.python().map(|path| config.project_root().join(path)));
+    let python = args.python.clone().or_else(|| config.resolved_python());
     let python_version = args.python_version.or_else(|| config.python_version());
     let config = match args.python_version {
         Some(version) => config.with_python_version(version),

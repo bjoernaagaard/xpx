@@ -186,3 +186,55 @@ fn watched_dependencies_refresh_only_typed_consumers_once() {
         }
     }
 }
+
+#[test]
+fn interactive_queries_follow_their_edit_even_after_a_disk_change() {
+    use lsp_server::{Connection, Notification, Request};
+    use serde_json::json;
+
+    let (server, _client) = Connection::memory();
+    let mut session = super::Session::default();
+    let root = std::env::temp_dir();
+    let uri = |name| Url::from_file_path(root.join(name)).expect("file URI");
+    let edited = uri("z.py");
+    for name in ["a.py", "z.py", "idle.py"] {
+        let mut doc = Document::new(root.join(name), 1, String::new()).expect("document");
+        doc.used_types = name != "idle.py";
+        session.docs.insert(uri(name), doc);
+    }
+    session.invalidate(&server, Some(&edited)).expect("edit");
+    session
+        .notify(
+            &server,
+            Notification::new(
+                "workspace/didChangeWatchedFiles".into(),
+                json!({"changes":[{"uri":uri("external.py"),"type":2}]}),
+            ),
+        )
+        .expect("disk change");
+    let cursor = json!({"line":0,"character":0});
+    let hover = json!({"textDocument":{"uri":edited},"position":cursor});
+    let actions = json!({"textDocument":{"uri":uri("idle.py")},
+        "range":{"start":cursor,"end":cursor},"context":{"diagnostics":[]}});
+    session
+        .enqueue(
+            &server,
+            Request::new(1.into(), "textDocument/hover".into(), hover),
+        )
+        .expect("hover");
+    session
+        .enqueue(
+            &server,
+            Request::new(2.into(), "textDocument/codeAction".into(), actions),
+        )
+        .expect("actions");
+    assert_eq!(session.jobs.len(), 4);
+    assert_eq!(session.jobs[0].uri, edited);
+    assert!(session.jobs[0].request.is_none());
+    assert_eq!(session.jobs[1].request.as_ref().expect("hover").0, 1.into());
+    assert_eq!(
+        session.jobs[2].request.as_ref().expect("actions").0,
+        2.into()
+    );
+    assert_eq!(session.jobs[3].uri, uri("a.py"));
+}

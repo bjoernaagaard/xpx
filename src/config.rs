@@ -1039,6 +1039,13 @@ impl Config {
         self.python.as_deref()
     }
 
+    /// Resolve the configured interpreter relative to the project, preserving
+    /// symlinks so a virtual environment keeps its own site-packages.
+    #[must_use]
+    pub fn resolved_python(&self) -> Option<PathBuf> {
+        self.python().map(|path| self.project_root().join(path))
+    }
+
     #[must_use]
     pub fn references(&self) -> &ReferencesConfig {
         &self.references

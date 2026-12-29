@@ -155,7 +155,19 @@ impl<'a> FromIterator<(&'a Path, &'a str)> for OpenBuffers {
                 }
                 kind = FileType::Directory;
             }
-            buffers.files.insert(path, Buffer::Python(text.to_owned()));
+            // Different URIs may name the same file. Until the aliases agree,
+            // consumers must see neither version nor the underlying disk text.
+            buffers
+                .files
+                .entry(path)
+                .and_modify(|buffer| {
+                    if let Buffer::Python(previous) = buffer
+                        && previous != text
+                    {
+                        previous.clear();
+                    }
+                })
+                .or_insert_with(|| Buffer::Python(text.to_owned()));
         }
         buffers
     }
@@ -370,7 +382,12 @@ impl System for OverlaySystem {
         if crate::notebook::has_notebook_extension(path.as_std_path()) {
             return Some(ruff_python_ast::PySourceType::Ipynb);
         }
-        match self.input(path)? {
+        // Imported editor buffers use Ruff's normal extension-based fallback.
+        let (target, buffer) = self.buffer.as_deref()?;
+        if target.as_path() != path {
+            return None;
+        }
+        match buffer {
             Buffer::Notebook(_) => Some(ruff_python_ast::PySourceType::Ipynb),
             Buffer::Python(_) => Some(ruff_python_ast::PySourceType::from(path.as_std_path())),
         }
@@ -607,4 +624,50 @@ impl System for OverlaySystem {
     fn dyn_clone(&self) -> Box<dyn System> {
         Box::new(self.clone())
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn conflicting_open_aliases_mask_imports_but_keep_the_checked_buffer() {
+    use crate::types::{engine::tests::Project, virtual_stub_root};
+    use std::os::unix::fs::symlink;
+
+    let project = Project::new();
+    let real = project.0.join("real.py");
+    let alias = project.0.join("alias.py");
+    std::fs::write(&real, "disk").expect("disk module");
+    symlink(&real, &alias).expect("alias");
+    let cwd = SystemPath::from_std_path(&project.0).expect("UTF-8");
+    let mut system = OverlaySystem::new(
+        OsSystem::new(cwd),
+        virtual_stub_root().to_path_buf(),
+        &BTreeSet::new(),
+        false,
+    );
+    let path = cwd.join("alias.py");
+    let first = (real.as_path(), "first");
+    let second = (alias.as_path(), "second");
+    for (documents, expected) in [
+        (vec![first, (alias.as_path(), "first")], "first"),
+        (vec![first, second], ""),
+        (vec![second, first], ""),
+        (vec![first, second, first], ""),
+        (vec![second], "second"),
+    ] {
+        system.open = Some(Arc::new(documents.into_iter().collect()));
+        assert_eq!(system.read_to_string(&path).expect("import"), expected);
+        assert_eq!(
+            system
+                .read_to_string(&cwd.join("real.py"))
+                .expect("direct import"),
+            expected
+        );
+    }
+    system.open = Some(Arc::new([first, second].into_iter().collect()));
+    let canonical = system.canonicalize_path(&path).expect("canonical path");
+    system.buffer = Some(Arc::new((canonical, Buffer::Python("private".into()))));
+    assert_eq!(
+        system.read_to_string(&path).expect("checked buffer"),
+        "private"
+    );
 }
