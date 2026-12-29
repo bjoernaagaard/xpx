@@ -542,7 +542,7 @@ fn check_keyword(
                 no_penalty(checker, kw)
             };
             checker.report_full(
-                RULE.since("1.8").replacement(&[1, 8]),
+                RULE.since("1.2").replacement(&[1, 8]),
                 RULE.severity,
                 kw.range(),
                 "Replace penalty=\"none\" with C=np.inf for no penalty.",
@@ -745,7 +745,7 @@ fn multi_class(checker: &mut Checker<'_>, call: &ExprCall, kw: &Keyword) {
         }
     };
     checker.report_full(
-        RULE.since("1.8"),
+        RULE.since("1.5"),
         RULE.severity,
         range,
         format!("Logistic regression no longer takes multi_class=. {hint}"),

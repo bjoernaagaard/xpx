@@ -71,7 +71,9 @@ fn pinned_upgrade_separates_active_advice_and_newly_safe_edits() {
     assert_eq!(lines(&numpy["breaking"]), [12, 13]);
     assert_eq!(lines(&numpy["cleanup"]), [14]);
     assert_eq!(lines(&numpy["unlocked_fixes"]), [12]);
-    assert_eq!(numpy["breaking"][1]["active_at_declared_floor"], true);
+    assert_eq!(numpy["breaking"][1]["active_at_declared_floor"], false);
+    assert_eq!(numpy["breaking"][1]["since"], "2.0");
+    assert_eq!(numpy["breaking"][1]["replacement_minimum"], "1.25");
     assert_eq!(numpy["cleanup"][0]["replacement_minimum"], "2.3");
     assert_eq!(pandas["library"], "pandas");
     assert_eq!(pandas["has_versioned_rules"], true);
@@ -99,7 +101,7 @@ fn pinned_upgrade_separates_active_advice_and_newly_safe_edits() {
     assert!(text.contains("Newly redundant / cleanup opportunities (4)"));
     assert!(text.contains("Newly unlockable safe fixes (1)"));
     assert!(text.contains("analysis.py:7:"));
-    assert!(text.contains("(already applies)"));
+    assert!(text.contains("numpy.strings.slice on NumPy 2.3 or later"));
     assert!(text.contains("(safe fix requires numpy>=2.3)"));
     assert!(!text.contains("apply-pd-series"));
 }
@@ -155,6 +157,8 @@ fn output_is_stable_across_argument_order_and_workers_and_respects_nested_floors
     assert_eq!(lines(&pandas["cleanup"]), [7, 8, 9, 10, 3]);
     assert_eq!(lines(&pandas["unlocked_fixes"]), [7, 8, 9]);
     assert_eq!(pandas["cleanup"][4]["active_at_declared_floor"], true);
+    let output = check(&["nested", "--target", "pandas=3.0.2"], "");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("(already applies)"));
 }
 
 #[test]
@@ -183,6 +187,12 @@ fn pymoo_changes_replacement_exactly_at_exclusive_upper_bounds() {
             .ends_with("from pymoo.core.problem.")
     );
     assert_eq!(mid[2]["fixable"], false);
+    assert!(
+        mid[2]["message"]
+            .as_str()
+            .expect("advice")
+            .contains("requires pymoo 0.6.2")
+    );
     let new = at("pymoo=0.6.1.6");
     assert_eq!(lines(&new), [1, 2, 3]);
     assert!(
@@ -272,6 +282,12 @@ fn rejects_bad_targets_and_conflicting_modes() {
         "=3",
         "bad name=3",
         "pandsa=3.0",
+        "python=3.13",
+        "xpx=1",
+        "optimize=1",
+        "policy=1",
+        "feature-engineering=1",
+        "time-series=1",
         "pandas=",
         "pandas=invalid",
         "pandas==3",
@@ -280,7 +296,11 @@ fn rejects_bad_targets_and_conflicting_modes() {
     ] {
         let output = check(&["-", "--target", invalid], "");
         assert_eq!(output.status.code(), Some(2), "{invalid}");
-        assert!(String::from_utf8_lossy(&output.stderr).contains("--target"));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("--target"));
+        if invalid == "python=3.13" {
+            assert!(error.contains("--python-version"));
+        }
     }
     for flags in [
         &["--target", "SCIKIT_learn=1.7"][..],
@@ -305,7 +325,7 @@ fn targets_do_not_activate_later_variants_of_the_same_rule() {
     let source =
         "import numpy as np\nnp.trapz(x)\nnp.in1d(x,y)\nnp.maximum(a,b,out)\nnp.typename(t)\n";
     for (target, expected) in [
-        ("numpy=2.0", &[2][..]),
+        ("numpy=2.0", &[2, 3][..]),
         ("numpy=2.4", &[2, 3, 4][..]),
         ("numpy=2.5", &[2, 3, 4, 5][..]),
     ] {
@@ -455,7 +475,7 @@ pd.Timestamp.utcnow()",
             &["2.0", "2.0", "2.2", "2.2", "2.1", "3.0"],
         ),
         (
-            "scipy=1.18.1",
+            "scipy=1.18",
             "import scipy as sp
 from scipy import odr
 from scipy.spatial import tsearch, distance_matrix, minkowski_distance
@@ -465,7 +485,7 @@ from scipy.stats.stats import pearsonr
 sp.signal.lombscargle(x, y, f, precenter=False)
 sp.integrate.trapz(x)",
             &[
-                "1.17", "1.18", "1.18", "1.18", "1.18", "1.18", "1.18", "1.18", "1.18.1", "1.17",
+                "1.17", "1.18", "1.18", "1.18", "1.18", "1.18", "1.18", "1.18", "1.8", "1.17",
                 "1.14",
             ],
         ),
@@ -479,7 +499,7 @@ LogisticRegression(multi_class='ovr')
 from sklearn.cluster import HDBSCAN
 HDBSCAN()
 from sklearn.metrics.cluster import entropy",
-            &["1.2", "0.23", "1.2", "1.8", "1.8", "1.8"],
+            &["1.2", "0.23", "1.2", "1.5", "1.8", "1.8"],
         ),
         (
             "dspy=3.5",
@@ -507,4 +527,132 @@ from sklearn.metrics.cluster import entropy",
     assert_eq!(lines(&old["targets"][0]["breaking"]), [3, 4, 5, 6]);
     let old = report(&["-", "--target", "pandas=2.0"], cases[1].1);
     assert_eq!(lines(&old["targets"][0]["breaking"]), [2, 3]);
+}
+
+#[test]
+fn scipy_known_removals_and_unknown_dates_are_disjoint() {
+    let source = "import scipy as sp
+sp.linalg.pinv2(x)
+sp.stats.binom_test(x)
+sp.special.btdtr(x, y, z)
+sp.special.btdtri(x, y, z)
+sp.signal.cmplx_sort(x)
+sp.stats.rvs_ratio_uniforms(f)
+sp.misc.derivative(f, x)
+sp.misc.comb(n, k)
+from scipy.misc import comb
+from scipy.stats.stats import pearsonr
+sp.linalg.slogdet(x)
+";
+    for (target, expected) in [
+        ("scipy=1.8", &[9, 10, 11][..]),
+        ("scipy=1.9", &[2, 9, 10, 11][..]),
+        ("scipy=1.12", &[2, 3, 9, 10, 11][..]),
+        ("scipy=1.18", &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11][..]),
+        ("scipy=1.18.1", &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11][..]),
+    ] {
+        let result = report(&["-", "--target", target], source);
+        let group = &result["targets"][0];
+        assert_eq!(lines(&group["breaking"]), expected, "{target}");
+        assert_eq!(group["unversioned_findings"], 1, "{target}");
+    }
+}
+
+#[test]
+fn deprecations_and_replacement_availability_have_independent_floors() {
+    let numpy = "import numpy as np
+np.AxisError
+from numpy import AxisError
+from numpy import ComplexWarning, array
+np.in1d(x,y)
+np.reshape(a, newshape=(3, 2))
+np.quantile(a, q, interpolation='linear')
+";
+    for (target, expected) in [
+        ("numpy=1.22", &[7][..]),
+        ("numpy=1.25", &[7][..]),
+        ("numpy=2.0", &[2, 3, 4, 5, 7][..]),
+        ("numpy=2.1", &[2, 3, 4, 5, 6, 7][..]),
+    ] {
+        let result = report(&["-", "--target", target], numpy);
+        assert_eq!(
+            lines(&result["targets"][0]["breaking"]),
+            expected,
+            "{target}"
+        );
+    }
+    let sklearn = "from sklearn.linear_model import LogisticRegression
+LogisticRegression(penalty='none')
+LogisticRegression(multi_class='ovr')
+";
+    let early = report(&["-", "--target", "sklearn=1.2"], sklearn);
+    let group = &early["targets"][0];
+    assert_eq!(lines(&group["breaking"]), [2]);
+    assert_eq!(group["breaking"][0]["replacement_minimum"], "1.8");
+    assert_eq!(group["unlocked_fixes"], json!([]));
+    let late = report(&["-", "--target", "sklearn=1.8"], sklearn);
+    assert_eq!(lines(&late["targets"][0]["breaking"]), [2, 3]);
+    assert_eq!(lines(&late["targets"][0]["unlocked_fixes"]), [2]);
+}
+
+#[test]
+fn intrinsic_errors_win_over_rule_level_cleanup_tags() {
+    let source = "from pymoo.indicators.hv import HV
+HV()
+HV(ref_point=F.max(axis=0))
+from sklearn.metrics import make_scorer, roc_auc_score
+make_scorer(roc_auc_score, greater_is_better=True)
+";
+    let result = report(
+        &["-", "--target", "pymoo=0.6", "--target", "sklearn=1.4"],
+        source,
+    );
+    let groups = &result["targets"];
+    assert_eq!(lines(&groups[0]["breaking"]), [2]);
+    assert_eq!(lines(&groups[0]["cleanup"]), [3]);
+    assert_eq!(lines(&groups[1]["breaking"]), [5]);
+    assert_eq!(groups[1]["cleanup"], json!([]));
+}
+
+#[test]
+fn unlock_only_edits_do_not_count_as_active_issues() {
+    let source = "import numpy as np
+np.AxisError
+from mapie._typing import NDArray
+";
+    let args = ["-", "--no-config", "--target", "numpy=1.25"];
+    let result = check(&args, source);
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("Newly unlockable safe fixes (2)"));
+    assert_eq!(
+        String::from_utf8_lossy(&result.stderr),
+        "Checked 1 Python files.\n"
+    );
+    let mut json_args = args.to_vec();
+    json_args.extend(["--format", "json"]);
+    let output = check(&json_args, source);
+    assert!(output.status.success());
+    let json: Value = serde_json::from_slice(&output.stdout).expect("report");
+    assert_eq!(lines(&json["targets"][0]["unlocked_fixes"]), [2, 3]);
+    let mixed = check(&args, &format!("{source}np.float\n"));
+    assert_eq!(mixed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&mixed.stderr).contains("found 1 issue(s)"));
+}
+
+#[test]
+fn unversioned_scipy_names_do_not_take_or_expand_shared_edits() {
+    for names in [
+        "kendalltau_seasonal, find_repeats",
+        "find_repeats, kendalltau_seasonal",
+    ] {
+        let source = format!("from scipy.stats import {names}\n");
+        let result = report(&["-", "--target", "scipy=1.18"], &source);
+        let group = &result["targets"][0];
+        assert_eq!(group["unversioned_findings"], 1);
+        assert_eq!(lines(&group["breaking"]), [1]);
+        assert_eq!(
+            group["breaking"][0]["fix"]["edits"][0]["content"],
+            "from scipy.stats import kendalltau_seasonal\nfrom scipy.stats.mstats import find_repeats"
+        );
+    }
 }

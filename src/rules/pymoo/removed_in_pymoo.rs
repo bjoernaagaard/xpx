@@ -181,7 +181,12 @@ fn name_finding<'a>(checker: &Checker<'_>, module: &str, alias: &'a Alias) -> Op
                     variant = RULE.since("0.6.2");
                 }
             }
-            (format!("{gone} Import it from {target}."), destination)
+            let message = if destination.is_some() {
+                format!("{gone} Import it from {target}.")
+            } else {
+                format!("{gone} Importing it from {target} requires pymoo 0.6.2 or later.")
+            };
+            (message, destination)
         }
         Change::Gone(_)
             if module == "pymoo.core.problem"

@@ -63,8 +63,14 @@ impl Targets {
             }
             let name = normalize_distribution_name(name)
                 .with_context(|| format!("invalid package name in --target `{arg}`"))?;
+            if name.as_ref() == "python" {
+                bail!("use --python-version to set the Python version instead of --target");
+            }
             let Some(&pack) = Pack::ALL.iter().find(|pack| {
-                normalize_distribution_name(pack.as_str()).is_ok_and(|dist| dist == name)
+                let meta = pack.meta();
+                !meta.import_roots.is_empty()
+                    && !meta.opt_in
+                    && normalize_distribution_name(pack.as_str()).is_ok_and(|dist| dist == name)
             }) else {
                 bail!("unknown --target package `{name}`");
             };
@@ -245,66 +251,77 @@ impl Variant {
 
 // Uniform intervals and defaults for families whose exceptions are tagged at the match site.
 // Mixed families with unbounded cases have no default. Keep unrelated checks out of the report.
+const RULE_BOUNDS: &[(&str, &str)] = &[
+    ("arch/arch-unseeded-draws", "5.0"),
+    ("arch/opt-bandwidth-as-bandwidth", "9.0"),
+    ("arch/reindex-is-default", "6.2"),
+    ("arch/removed-in-arch", "8.0"),
+    ("category_encoders/cols-left-to-dtype", "2.10"),
+    ("category_encoders/removed-in-category-encoders", "2.0"),
+    ("cvxpy/star-matmul", "1.1"),
+    ("dspy/deprecated-react-v2", "3.5"),
+    ("dspy/deprecated-two-step-adapter", "3.5"),
+    ("mapie/removed-in-mapie", "1.0"),
+    ("numpy/log-of-det", "2.0"),
+    ("numpy/unpackbits-popcount", "2.0"),
+    ("numpy/vecdot", "2.0"),
+    ("optuna/deprecated-suggest-api", "3.0"),
+    ("pandas/chained-assignment", "2.2"),
+    ("pandas/concat-then-category", "3.1"),
+    ("pandas/datetime-unit-check", "3.0"),
+    ("pandas/day-frequency-with-time-zone", "3.0"),
+    ("pandas/deprecated-in-pandas-3", "3.0"),
+    ("pandas/epoch-from-int-cast", "3.0"),
+    ("pandas/filter-items", "3.1"),
+    ("pandas/inplace-on-column", "2.2"),
+    ("pandas/merge-indicator-anti-join", "3.0"),
+    ("pandas/mixed-offsets-without-utc", "2.1"),
+    ("pandas/object-dtype-check", "3.0"),
+    ("pandas/positional-key-on-labels", "2.1"),
+    ("pandas/reduction-level-argument", "2.0"),
+    ("pandas/stack-dropna", "3.0"),
+    ("pandas/str-replace-regex-default", "2.0"),
+    ("pandas/write-through-values", "3.0"),
+    ("pymc/deprecated-nuts-sampler-kwargs", "6.0"),
+    ("pymc/deprecated-return-inferencedata-false", "6.0"),
+    ("pymc/removed-data-container", "6.0"),
+    ("pymc/removed-sd-parameter", "5.0"),
+    ("pymoo/algorithm-read-after-minimize", "0.6"),
+    ("pymoo/constraint-not-declared", "0.6"),
+    ("pymoo/elementwise-runner", "0.6"),
+    ("pymoo/evaluate-returns-value", "0.6"),
+    ("pymoo/has-terminated-assignment", "0.6"),
+    ("pymoo/hv-reference-point", "0.6"),
+    ("pymoo/ignored-problem-keyword", "0.6"),
+    ("pymoo/indicator-normalize-ignored", "0.6"),
+    ("pymoo/moead-arguments", "0.5"),
+    ("pymoo/mutation-prob-per-individual", "0.6"),
+    ("pymoo/n-constr-keyword", "0.6"),
+    ("pymoo/numpy-seed-ignored", "0.6.1.6"),
+    ("pymoo/objectives-stacked-by-row", "0.6"),
+    ("pymoo/positional-problem-bounds", "0.6"),
+    ("pymoo/reused-algorithm-without-copy", "0.6"),
+    ("pymoo/setup-positional-termination", "0.6"),
+    ("scipy/ckdtree", "1.6"),
+    ("scipy/rng-keyword", "1.15"),
+    ("skfolio/skfolio-cost-periodicity", "1.14.4"),
+    ("skfolio/skfolio-cpcv-zero-purge", "1.14.4"),
+    ("skfolio/skfolio-estimator-on-optimizer", "1.14.4"),
+    ("skfolio/skfolio-invalid-convex-bounds", "1.14.4"),
+    ("skfolio/skfolio-string-enum-option", "1.14.4"),
+    ("skfolio/skfolio-unseeded-estimator", "1.14.4"),
+    ("sklego/removed-in-sklego", "0.8"),
+    ("statsmodels/deprecated-var-seed", "0.15"),
+    ("statsmodels/removed-tsa-arguments", "0.15"),
+    ("xgboost/removed-gpu-hist", "3.1.0"),
+];
+
 fn rule_bounds(id: &str) -> Option<Bounds> {
-    let since = match id {
-        "arch/arch-unseeded-draws" => "5.0",
-        "arch/opt-bandwidth-as-bandwidth" => "9.0",
-        "arch/reindex-is-default" => "6.2",
-        "arch/removed-in-arch" => "8.0",
-        "category_encoders/cols-left-to-dtype" => "2.10",
-        "category_encoders/removed-in-category-encoders" => "2.0",
-        "cvxpy/star-matmul" => "1.1",
-        "mapie/removed-in-mapie" => "1.0",
-        "dspy/deprecated-react-v2" | "dspy/deprecated-two-step-adapter" => "3.5",
-        "optuna/deprecated-suggest-api" => "3.0",
-        "pandas/reduction-level-argument" | "pandas/str-replace-regex-default" => "2.0",
-        "numpy/log-of-det" | "numpy/unpackbits-popcount" | "numpy/vecdot" => "2.0",
-        "pandas/positional-key-on-labels" | "pandas/mixed-offsets-without-utc" => "2.1",
-        "pandas/chained-assignment" | "pandas/inplace-on-column" => "2.2",
-        "pandas/write-through-values"
-        | "pandas/stack-dropna"
-        | "pandas/day-frequency-with-time-zone"
-        | "pandas/merge-indicator-anti-join"
-        | "pandas/deprecated-in-pandas-3"
-        | "pandas/object-dtype-check"
-        | "pandas/datetime-unit-check"
-        | "pandas/epoch-from-int-cast" => "3.0",
-        "pandas/filter-items" | "pandas/concat-then-category" => "3.1",
-        "pymc/deprecated-nuts-sampler-kwargs"
-        | "pymc/deprecated-return-inferencedata-false"
-        | "pymc/removed-data-container" => "6.0",
-        "pymc/removed-sd-parameter" => "5.0",
-        "pymoo/algorithm-read-after-minimize"
-        | "pymoo/constraint-not-declared"
-        | "pymoo/elementwise-runner"
-        | "pymoo/evaluate-returns-value"
-        | "pymoo/has-terminated-assignment"
-        | "pymoo/hv-reference-point"
-        | "pymoo/ignored-problem-keyword"
-        | "pymoo/indicator-normalize-ignored"
-        | "pymoo/mutation-prob-per-individual"
-        | "pymoo/n-constr-keyword"
-        | "pymoo/objectives-stacked-by-row"
-        | "pymoo/positional-problem-bounds"
-        | "pymoo/reused-algorithm-without-copy"
-        | "pymoo/setup-positional-termination" => "0.6",
-        "pymoo/moead-arguments" => "0.5",
-        "pymoo/numpy-seed-ignored" => "0.6.1.6",
-        "scipy/ckdtree" => "1.6",
-        "scipy/rng-keyword" => "1.15",
-        "skfolio/skfolio-cost-periodicity"
-        | "skfolio/skfolio-cpcv-zero-purge"
-        | "skfolio/skfolio-estimator-on-optimizer"
-        | "skfolio/skfolio-invalid-convex-bounds"
-        | "skfolio/skfolio-string-enum-option"
-        | "skfolio/skfolio-unseeded-estimator" => "1.14.4",
-        "sklego/removed-in-sklego" => "0.8",
-        "statsmodels/deprecated-var-seed" | "statsmodels/removed-tsa-arguments" => "0.15",
-        "xgboost/removed-gpu-hist" => "3.1.0",
-        _ => return None,
-    };
+    let index = RULE_BOUNDS
+        .binary_search_by_key(&id, |(rule, _)| *rule)
+        .ok()?;
     Some(Bounds {
-        since: Some(since),
+        since: Some(RULE_BOUNDS[index].1),
         until: None,
     })
 }
@@ -335,37 +352,36 @@ enum Bucket {
     Cleanup,
 }
 
+const CLEANUP_RULES: &[&str] = &[
+    "arch/arch-unseeded-draws",
+    "arch/reindex-is-default",
+    "category_encoders/cols-left-to-dtype",
+    "numpy/char-module",
+    "numpy/log-of-det",
+    "numpy/unpackbits-popcount",
+    "numpy/vecdot",
+    "pandas/concat-then-category",
+    "pandas/merge-indicator-anti-join",
+    "pymoo/hv-reference-point",
+    "scipy/ckdtree",
+    "scipy/legacy-interpolate",
+    "scipy/legacy-signal",
+    "scipy/log-of-special",
+    "scipy/rng-keyword",
+    "scipy/sparse-matrix-api",
+    "scipy/special-complement",
+    "skfolio/skfolio-cost-periodicity",
+    "skfolio/skfolio-cpcv-zero-purge",
+    "skfolio/skfolio-unseeded-estimator",
+];
+
 impl Bucket {
     fn classify(d: &Diagnostic) -> Self {
-        if matches!(d.severity, Severity::Info | Severity::Hint)
-            || matches!(
-                d.rule.id,
-                "arch/reindex-is-default"
-                    | "arch/arch-unseeded-draws"
-                    | "category_encoders/cols-left-to-dtype"
-                    | "pymoo/hv-reference-point"
-                    | "sklearn/auc-from-labels"
-                    | "numpy/char-module"
-                    | "numpy/log-of-det"
-                    | "scipy/ckdtree"
-                    | "scipy/rng-keyword"
-                    | "scipy/sparse-matrix-api"
-                    | "scipy/log-of-special"
-                    | "scipy/special-complement"
-                    | "scipy/legacy-interpolate"
-                    | "scipy/legacy-signal"
-                    | "skfolio/skfolio-cost-periodicity"
-                    | "skfolio/skfolio-cpcv-zero-purge"
-                    | "skfolio/skfolio-unseeded-estimator"
-                    | "numpy/vecdot"
-                    | "numpy/unpackbits-popcount"
-                    | "pandas/merge-indicator-anti-join"
-                    | "pandas/concat-then-category"
-            )
-        {
-            Self::Cleanup
-        } else {
-            Self::Breaking
+        match d.severity {
+            Severity::Error => Self::Breaking,
+            Severity::Info | Severity::Hint => Self::Cleanup,
+            Severity::Warning if CLEANUP_RULES.contains(&d.rule.id) => Self::Cleanup,
+            Severity::Warning => Self::Breaking,
         }
     }
 }
@@ -441,9 +457,22 @@ impl Targets {
 
     pub fn render(mut self, summary: &mut CheckSummary, format: OutputFormat) -> Result<String> {
         self.retain_findings(summary);
-        if format == OutputFormat::Json {
-            return self.json(summary);
-        }
+        let report = if format == OutputFormat::Json {
+            self.json(summary)?
+        } else {
+            self.terminal(summary)?
+        };
+        // Unlock-only edits belong in the report, but the CLI footer and exit
+        // policy count only diagnostics active at the requested version.
+        summary.diagnostics.retain(|d| {
+            d.impact
+                .as_ref()
+                .is_some_and(|impact| impact.bucket.is_some())
+        });
+        Ok(report)
+    }
+
+    fn terminal(&self, summary: &CheckSummary) -> Result<String> {
         let mut out = String::new();
         for group in self.groups(summary, |_, d, impact| (d, impact)) {
             writeln!(out, "{}={}", group.library, group.target_version)?;
@@ -606,11 +635,18 @@ mod tests {
     }
 
     #[test]
-    fn packs_with_default_bounds_advertise_coverage() {
-        for rule in all_rules() {
-            if rule_bounds(rule.id).is_some() {
-                assert!(has_versioned_rules(rule.pack), "{}", rule.id);
-            }
+    fn static_metadata_references_registered_rules_and_valid_versions() {
+        assert!(RULE_BOUNDS.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        for id in RULE_BOUNDS.iter().map(|(id, _)| id).chain(CLEANUP_RULES) {
+            let rule = all_rules()
+                .iter()
+                .find(|rule| rule.id == *id)
+                .unwrap_or_else(|| panic!("unregistered upgrade rule {id}"));
+            assert!(has_versioned_rules(rule.pack), "{id}");
+        }
+        for &(id, _) in RULE_BOUNDS {
+            let bounds = rule_bounds(id).expect("sorted rule lookup");
+            assert!(!bounds.contains(&version("0")), "{id}");
         }
     }
 

@@ -310,7 +310,7 @@ numpy = ">=2.0"
 
 ### Library upgrade reports
 
-Use `--target` once per distribution to preview a new minimum version. Each target takes a single PEP 440 version. Unknown package names and duplicate targets, including aliases for the same package, exit with code 2. The report uses the declared minimum for each file as its starting point and leaves files and dependencies untouched.
+Use `--target` once per library distribution to preview a new minimum version. Each target takes a single PEP 440 version. Unknown packages, non-library packs, and duplicate targets, including aliases for the same package, exit with code 2. Use `--python-version` for Python itself. The report uses the declared minimum for each file as its starting point and leaves files and dependencies untouched.
 
 ```bash
 xpx check --target pandas=3.0 --target numpy=2.0 src/
@@ -327,7 +327,7 @@ The first two groups include findings that already apply at the declared floor. 
 
 JSON returns a `targets` array with `library`, `target_version`, `has_versioned_rules`, `unversioned_findings`, `breaking`, `cleanup`, and `unlocked_fixes` per group, plus a separate `errors` array. Findings include `active_at_declared_floor` (`null` when unknown), the interval, and, when applicable, `replacement_package` and `replacement_minimum`. The replacement can come from another distribution. For example, migrating a MAPIE import to `numpy.typing.NDArray` requires NumPy 1.21.
 
-The usual rule selectors, suppressions, severity filters, and exit policy apply. Severity overrides affect filtering and exit status while each finding keeps its original upgrade category. Use pretty, concise, or JSON output. Fix, diff, statistics, and regression modes cannot be combined with `--target`.
+The usual rule selectors, suppressions, severity filters, and exit policy apply. Severity overrides affect filtering and exit status while each finding keeps its original upgrade category. A newly safe fix alone adds nothing to the issue count or exit status. Use pretty, concise, or JSON output. Fix, diff, statistics, and regression modes cannot be combined with `--target`.
 
 ### File selection, severity, and references
 

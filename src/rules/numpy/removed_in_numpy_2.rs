@@ -175,6 +175,8 @@ fn is_moved_lib_name(name: &str) -> bool {
     MOVED_LIB_NAMES.binary_search(&name).is_ok()
 }
 
+// The curated 1.25 bound marks availability of numpy.exceptions.
+// Top-level exception names were removed in 2.0, independently of that floor.
 fn is_moved_exception(name: &str) -> bool {
     matches!(
         name,
@@ -260,7 +262,7 @@ fn check_numpy_from_import(
             .all(|a| is_moved_exception(a.name.as_str()))
     {
         checker.report_with_fix(
-            RULE.since("1.25"),
+            RULE.since("2.0").replacement(&[1, 25]),
             imp.range(),
             "NumPy 2 no longer has these names in numpy. Import them from numpy.exceptions.",
             Fix::unsafe_edit(Edit::range_replacement(
@@ -295,7 +297,7 @@ fn check_numpy_from_import(
         if is_moved_exception(name) {
             let fix = import_move_fix(checker, imp, module, alias, "numpy.exceptions");
             checker.report_full(
-                RULE.since("1.25"),
+                RULE.since("2.0").replacement(&[1, 25]),
                 RULE.severity,
                 alias.name.range(),
                 format!("NumPy 2 no longer has numpy.{name}. Import it from numpy.exceptions."),
@@ -316,7 +318,6 @@ fn check_numpy_from_import(
             let hint = removed_name_hint(name);
             checker.report(
                 RULE.since(match name {
-                    "in1d" => "2.4",
                     "asscalar" => "1.23",
                     _ if builtin_alias_target(name).is_some() => "1.24",
                     _ => "2.0",
@@ -723,10 +724,11 @@ fn check_top_level_attribute(
             } else {
                 &[1, 25]
             };
-            let fix = Fix::safe_edit(Edit::range_replacement(format!("exceptions.{name}"), attr.attr.range()),
-            );
+            let fix = Fix::safe_edit(Edit::range_replacement(
+                format!("exceptions.{name}"), attr.attr.range(),
+            ));
             checker.report_with_fix(
-                RULE.since(if name == "RankWarning" { "2.0" } else { "1.25" }).replacement(min_numpy),
+                RULE.since("2.0").replacement(min_numpy),
                 attr.range(),
                 format!(
                     "{np}.{name} was removed in NumPy 2. Write {np}.exceptions.{name}, which is the same class."
@@ -1104,7 +1106,7 @@ fn check_numpy_call(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttri
         "in1d" => {
             let np = checker.slice(&*attr.value);
             checker.report_with_fix(
-                RULE.since("2.4"),
+                RULE.since("2.0"),
                 call.range(),
                 format!(
                     "{np}.in1d was removed in NumPy 2.4. Write {np}.isin(...), and add .ravel() when the first argument has more than one dimension."
@@ -1409,7 +1411,7 @@ fn check_reshape_newshape(checker: &mut Checker<'_>, call: &ExprCall, attr: &Exp
         let fix = (!has_comment(checker, del_range))
             .then(|| Fix::safe_edit(Edit::range_deletion(del_range)));
         checker.report_full(
-            RULE.since("2.4"),
+            RULE.since("2.1"),
             RULE.severity,
             call.range(),
             format!(
@@ -1436,7 +1438,7 @@ fn check_reshape_newshape(checker: &mut Checker<'_>, call: &ExprCall, attr: &Exp
             ))
         });
         checker.report_full(
-            RULE.since("2.4"),
+            RULE.since("2.1"),
             RULE.severity,
             call.range(),
             format!(
@@ -1448,7 +1450,7 @@ fn check_reshape_newshape(checker: &mut Checker<'_>, call: &ExprCall, attr: &Exp
     }
 
     checker.report(
-        RULE.since("2.4"),
+        RULE.since("2.1"),
         call.range(),
         "reshape(newshape=) was removed in NumPy 2.4. Pass the shape by position after the array.",
     );

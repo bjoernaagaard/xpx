@@ -22,22 +22,55 @@ const MISC_MODULE: &str = "scipy.misc is empty on SciPy 1.18.1, and importing it
      DeprecationWarning. Import comb, factorial and logsumexp from scipy.special, and face, \
      ascent and electrocardiogram from scipy.datasets.";
 
-// Use the removal release where known. For older names with no removal
-// release in the spec, 1.18.1 is the first version verified by the fixture.
-fn removed_since(path: &[&str], name: &str, change: Change) -> &'static str {
-    match (path, name) {
-        (["integrate"], "quadrature" | "romberg") => "1.15",
-        (["integrate" | "interpolate"], _) => "1.14",
-        (["linalg"], "tri" | "triu" | "tril") => "1.13",
-        (["linalg"], "kron") | (["special"], "sph_harm" | "clpmn" | "lpn" | "lpmn") => "1.17",
-        (["signal"], _) if matches!(change, Change::Moved { .. }) => "1.13",
-        (["signal"], "impulse2" | "lsim2" | "step2") => "1.13",
-        (["signal"], "cwt" | "daub" | "morlet" | "morlet2" | "qmf" | "ricker" | "cascade") => {
-            "1.15"
+// The curated messages describe behavior observed on 1.18.1. Only attach
+// a bound when the removal or deprecation release is known.
+fn removed_since(path: &[&str], name: &str, change: Change) -> Option<&'static str> {
+    Some(match (path, name) {
+        (["sparse"], "speye") => "0.9",
+        (["optimize"], "anneal") | (["stats"], "fastsort") => "0.16",
+        (["linalg"], "expm2" | "expm3" | "calc_lwork")
+        | (["sparse"], "cs_graph_components")
+        | (
+            ["stats"],
+            "betai" | "chisqprob" | "histogram" | "histogram2" | "signaltonoise" | "square_of_sums"
+            | "ss" | "threshold",
+        ) => "1.0",
+        (["stats"], "itemfreq") => "1.1",
+        (["ndimage"], "imread") => "1.2",
+        (["misc"], _) if old_misc_alias(name) => "1.3",
+        (["spatial", "distance"], "wminkowski") => "1.8",
+        (["linalg"], "pinv2") | (["stats"], "median_absolute_deviation") => "1.9",
+        (["stats"], "NumericalInverseHermite") => "1.10",
+        (["stats"], "gilbrat") => "1.11",
+        (["stats"], "binom_test") => "1.12",
+        (["linalg"], "tri" | "triu" | "tril")
+        | (["signal"], "impulse2" | "lsim2" | "step2" | "bspline" | "quadratic" | "cubic") => {
+            "1.13"
         }
+        (["signal"], _) if matches!(change, Change::Moved { .. }) => "1.13",
         ([], _) if matches!(change, Change::Reexported(_)) => "1.13",
-        _ => "1.18.1",
-    }
+        (["integrate"], "simps" | "trapz" | "cumtrapz") | (["interpolate"], "interp2d") => "1.14",
+        (["integrate"], "quadrature" | "romberg")
+        | (
+            ["signal"],
+            "cmplx_sort" | "cwt" | "daub" | "morlet" | "morlet2" | "qmf" | "ricker" | "cascade",
+        )
+        | (["misc"], "derivative" | "face" | "ascent" | "electrocardiogram")
+        | (["special"], "btdtr" | "btdtri")
+        | (["stats"], "rvs_ratio_uniforms") => "1.15",
+        (["linalg"], "kron")
+        | (["special"], "sph_harm" | "clpmn" | "lpn" | "lpmn")
+        | (["stats"], "find_repeats") => "1.17",
+        _ => return None,
+    })
+}
+
+// These names disappeared in 1.3, before the remaining functions in 1.15.
+fn old_misc_alias(name: &str) -> bool {
+    matches!(
+        name,
+        "comb" | "factorial" | "factorial2" | "factorialk" | "logsumexp" | "pade" | "imread"
+    )
 }
 
 pub fn check(checker: &mut Checker<'_>, attr: &ExprAttribute) {
@@ -62,7 +95,7 @@ pub fn check(checker: &mut Checker<'_>, attr: &ExprAttribute) {
     let message = attribute_message(change, path, checker.slice(&*attr.value), name);
     let fix = attribute_fix(checker, attr, path, change);
     checker.report_full(
-        RULE.since(removed_since(path, name, change)),
+        RULE.bounded(removed_since(path, name, change), None),
         RULE.severity,
         attr.range(),
         message,
@@ -171,7 +204,7 @@ pub fn check_import(checker: &mut Checker<'_>, stmt: &Stmt) {
         Stmt::Import(import) => {
             for alias in &import.names {
                 if is_misc_module(alias.name.as_str()) && !in_compat_code(checker) {
-                    checker.report(RULE.since("1.18.1"), alias.name.range(), MISC_MODULE);
+                    checker.report(RULE.since("1.10"), alias.name.range(), MISC_MODULE);
                 }
             }
         }
@@ -193,7 +226,13 @@ fn check_import_from(checker: &mut Checker<'_>, stmt: &Stmt, import: &StmtImport
         return;
     }
     if is_misc_module(module.as_str()) {
-        checker.report(RULE.since("1.18.1"), module.range(), MISC_MODULE);
+        // This diagnostic covers the statement, so use the first affected release.
+        let since = if import.names.iter().any(|a| old_misc_alias(&a.name)) {
+            "1.3"
+        } else {
+            "1.15"
+        };
+        checker.report(RULE.since(since), module.range(), MISC_MODULE);
         return;
     }
     let path: Vec<&str> = segments.collect();
@@ -204,26 +243,29 @@ fn check_import_from(checker: &mut Checker<'_>, stmt: &Stmt, import: &StmtImport
         .collect();
     let mut move_fix = move_import(checker, stmt, import, &path, &changes);
     for (alias, change) in changes {
+        let variant = RULE.bounded(removed_since(&path, &alias.name, change), None);
         let fix = match change {
             Change::Renamed { new, safety } => Some(rename_import(alias, new, safety)),
             Change::Replaced { new, .. } if !new.contains('.') => {
                 Some(rename_import(alias, new, Applicability::Unsafe))
             }
-            Change::Moved { .. } | Change::Reexported(_) => move_fix.take(),
+            Change::Moved { .. } | Change::Reexported(_)
+                if checker
+                    .config()
+                    .targets
+                    .get("scipy")
+                    .is_none_or(|v| variant.active_at(v)) =>
+            {
+                move_fix.take()
+            }
             _ => None,
         };
         let message = import_message(change, module.as_str(), alias.name.as_str());
-        checker.report_full(
-            RULE.since(removed_since(&path, alias.name.as_str(), change)),
-            RULE.severity,
-            alias.name.range(),
-            message,
-            fix,
-        );
+        checker.report_full(variant, RULE.severity, alias.name.range(), message, fix);
     }
     if path.is_empty() {
         for alias in import.names.iter().filter(|a| a.name.as_str() == "misc") {
-            checker.report(RULE.since("1.18.1"), alias.name.range(), MISC_MODULE);
+            checker.report(RULE.since("1.10"), alias.name.range(), MISC_MODULE);
         }
     }
 }
@@ -285,12 +327,21 @@ fn move_import(
         Change::Reexported(_) => Some("numpy".to_owned()),
         _ => None,
     })?;
+    let version = checker.config().targets.get("scipy");
     let (moved, kept): (Vec<&Alias>, Vec<&Alias>) = import.names.iter().partition(|alias| {
-        matches!(
-            removed_member(path, alias.name.as_str()),
-            Some(Change::Moved { .. } | Change::Reexported(_))
-        )
+        let Some(change @ (Change::Moved { .. } | Change::Reexported(_))) =
+            removed_member(path, &alias.name)
+        else {
+            return false;
+        };
+        version.is_none_or(|v| {
+            RULE.bounded(removed_since(path, &alias.name, change), None)
+                .active_at(v)
+        })
     });
+    if moved.is_empty() {
+        return None;
+    }
     if kept.is_empty() {
         return Some(Fix::unsafe_edit(Edit::range_replacement(
             target,

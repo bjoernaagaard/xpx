@@ -17,6 +17,7 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Replace private modules and functions that SciPy deprecated.",
 };
 
+const PRIVATE_SINCE: &str = "1.8";
 const ODR: &str = "scipy.odr is deprecated since SciPy 1.17.0, warns with DeprecationWarning when \
      imported, and goes away in 1.19.0. Use the odrpack package from PyPI, as SciPy says.";
 const WARNS_WHEN_CALLED: &str =
@@ -62,7 +63,7 @@ fn private_member(
              DeprecationWarning or raises AttributeError on SciPy 1.18.1. Import the public names \
              from scipy.{public}."
         );
-        return Some(("1.18.1", message, None));
+        return Some((PRIVATE_SINCE, message, None));
     };
     let parent = checker.slice(&*module.value);
     let (replacement, edit) = if public == "stats.mstats" {
@@ -80,7 +81,7 @@ fn private_member(
          DeprecationWarning on SciPy 1.18.1. Write {replacement}, which is the same object."
     );
     let fix = edit.map(|edit| Fix::applicable_edit(edit, move_safety(public_name)));
-    Some(("1.18.1", message, fix))
+    Some((PRIVATE_SINCE, message, fix))
 }
 
 fn move_safety(public_name: PublicName) -> Applicability {
@@ -256,7 +257,7 @@ fn module_import(module: &Identifier) -> Option<(&'static str, String, Option<Fi
          scipy.{public}."
     );
     let edit = Edit::range_replacement(format!("scipy.{public}"), module.range());
-    Some(("1.18.1", message, Some(Fix::unsafe_edit(edit))))
+    Some((PRIVATE_SINCE, message, Some(Fix::unsafe_edit(edit))))
 }
 
 fn path_below_scipy(module: &Identifier) -> Option<Vec<&str>> {
@@ -286,7 +287,7 @@ fn check_import_from(checker: &mut Checker<'_>, import: &StmtImportFrom) {
         let deprecated = format!("{module} is a private module that SciPy deprecated, so this");
         match public_names {
             Some(public_name) => checker.report_with_fix(
-                RULE.since("1.18.1"),
+                RULE.since(PRIVATE_SINCE),
                 module.range(),
                 format!(
                     "{deprecated} import warns with DeprecationWarning on SciPy 1.18.1. Import \
@@ -298,7 +299,7 @@ fn check_import_from(checker: &mut Checker<'_>, import: &StmtImportFrom) {
                 ),
             ),
             None => checker.report(
-                RULE.since("1.18.1"),
+                RULE.since(PRIVATE_SINCE),
                 module.range(),
                 format!(
                     "{deprecated} import warns with DeprecationWarning or raises ImportError on \
@@ -383,5 +384,5 @@ fn imported_private_module(
          warns with DeprecationWarning or raises AttributeError on SciPy 1.18.1. The public names \
          are in scipy.{public}."
     );
-    Some(("1.18.1", message, None))
+    Some((PRIVATE_SINCE, message, None))
 }
