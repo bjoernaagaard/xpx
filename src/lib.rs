@@ -1,3 +1,4 @@
+mod architecture;
 pub mod baseline;
 pub mod checker;
 pub mod config;

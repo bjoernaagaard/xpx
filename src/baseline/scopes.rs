@@ -73,7 +73,7 @@ pub(super) fn with_scopes<T>(mode: Mode, check: impl FnOnce() -> T) -> (T, Scope
     )
 }
 
-// Several APIs can share an import range. Associate each diagnostic with
+// Several APIs or dependency chains can share an import range. Associate each diagnostic with
 // its external name without making wording or replacement changes part of the hash.
 pub(crate) fn capture_canonical(message: &str, external: &str) {
     CAPTURE.with_borrow_mut(|slot| {
@@ -215,7 +215,9 @@ impl Scopes {
             }
         }
         let target = if d.rule.pack == crate::registry::Pack::Policy {
-            self.policy_targets.get(&(d.rule.id, d.range))
+            self.policy_targets
+                .get(&(d.rule.id, d.range))
+                .or_else(|| self.canonical.get(&d.message))
         } else if d.rule.id == crate::rules::python::canonical_api::RULE.id {
             self.canonical.get(&d.message)
         } else {

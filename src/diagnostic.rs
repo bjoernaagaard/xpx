@@ -2196,7 +2196,7 @@ enum EditCheck {
     Conflict,
 }
 
-fn is_python_identifier(s: &str) -> bool {
+pub(crate) fn is_python_identifier(s: &str) -> bool {
     !s.is_empty()
         && parse_expression(s).is_ok_and(|parsed| {
             matches!(parsed.expr(), Expr::Name(_))

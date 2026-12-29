@@ -15,6 +15,7 @@ use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use serde::Deserialize;
 
+use crate::architecture::Architecture;
 use crate::checker::Checker;
 use crate::config::{Config, Named, normalize_glob_pattern};
 use crate::edits::is_unconditional_in_scope;
@@ -297,7 +298,8 @@ impl RawPolicy {
 
 #[derive(Debug)]
 pub(crate) struct Policies {
-    policies: Vec<Policy>,
+    pub architecture: Option<Architecture>,
+    local: Vec<Policy>,
     canonical: Vec<Canonical>,
 }
 
@@ -305,8 +307,9 @@ impl Policies {
     pub(crate) fn compile(
         raw: Vec<RawPolicy>,
         apis: BTreeMap<String, toml::Value>,
+        architecture: Option<Architecture>,
     ) -> Result<Option<Arc<Self>>> {
-        if raw.is_empty() && apis.is_empty() {
+        if raw.is_empty() && apis.is_empty() && architecture.is_none() {
             return Ok(None);
         }
         let mut ids = FxHashSet::default();
@@ -326,22 +329,51 @@ impl Policies {
             .map(|(key, value)| Canonical::compile(key, value))
             .collect::<Result<_>>()?;
         Ok(Some(Arc::new(Self {
-            policies: register(prepared)?,
+            architecture,
+            local: register(prepared)?,
             canonical,
         })))
     }
 
     pub(crate) fn rules(&self) -> impl Iterator<Item = &'static RuleMeta> {
-        self.policies.iter().map(|p| p.rule)
+        self.local
+            .iter()
+            .map(|p| p.rule)
+            .chain(self.architecture.iter().flat_map(Architecture::rules))
     }
 
-    pub(crate) fn active_for_path(&self, config: &Config, path: &Path, rule: &RuleMeta) -> bool {
+    pub fn enable_architecture(&self, rules: &mut RuleSet) {
+        if self
+            .architecture
+            .iter()
+            .flat_map(Architecture::rules)
+            .any(|r| rules.is_enabled(r))
+        {
+            rules.enable_architecture();
+        }
+    }
+
+    pub(crate) fn active_for_path(
+        &self,
+        config: &Config,
+        path: &Path,
+        rule: &RuleMeta,
+        rules: &RuleSet,
+    ) -> bool {
         let Some(rel) = config.relative_path(path) else {
             return false;
         };
+        if self
+            .architecture
+            .iter()
+            .flat_map(Architecture::rules)
+            .any(|r| r.id == rule.id)
+        {
+            return rules.type_packs().contains(Pack::Policy);
+        }
         if rule.pack == Pack::Policy {
             return self
-                .policies
+                .local
                 .iter()
                 .any(|p| p.rule.id == rule.id && p.files.matches(&rel));
         }
@@ -357,21 +389,26 @@ impl Policies {
     ) -> Option<Box<FilePolicies<'a>>> {
         let rel = config.relative_path(path)?;
         let policies: Vec<_> = self
-            .policies
+            .local
             .iter()
             .filter(|p| rules.is_enabled(p.rule) && p.files.matches(&rel))
             .collect();
         let canonical = !self.canonical.is_empty() && rules.is_enabled(&canonical_api::RULE);
-        if policies.is_empty() && !canonical {
+        let architecture = rules.type_packs().contains(Pack::Policy);
+        if policies.is_empty() && !canonical && !architecture {
             return None;
         }
-        let module = module_path(config.project_root(), &rel);
+        let module = if policies.is_empty() && !canonical {
+            Vec::new()
+        } else {
+            module_path(config.project_root(), &rel)
+        };
         let apis: Vec<_> = self
             .canonical
             .iter()
             .filter(|api| canonical && api.active(&rel, &module))
             .collect();
-        if policies.is_empty() && apis.is_empty() {
+        if policies.is_empty() && apis.is_empty() && !architecture {
             return None;
         }
         let track_origins = !apis.is_empty()
@@ -389,6 +426,12 @@ impl Policies {
             apis,
             module,
             track_origins,
+            #[cfg(feature = "typed")]
+            architecture: self
+                .architecture
+                .as_ref()
+                .filter(|_| architecture)
+                .map(crate::types::architecture::ImportGraph::new),
             ..FilePolicies::default()
         }))
     }
@@ -419,6 +462,8 @@ fn module_path(root: &Path, rel: &Path) -> Vec<String> {
 
 #[derive(Default)]
 pub(crate) struct FilePolicies<'a> {
+    #[cfg(feature = "typed")]
+    architecture: Option<crate::types::architecture::ImportGraph<'a>>,
     policies: Vec<&'a Policy>,
     apis: Vec<&'a Canonical>,
     module: Vec<String>,
@@ -486,7 +531,11 @@ fn boolean_test(checker: &Checker<'_>, expr: &Expr) -> bool {
 }
 
 impl<'a> FilePolicies<'a> {
-    pub(crate) fn check_stmt(&mut self, checker: &Checker<'_>, stmt: &Stmt) {
+    pub(crate) fn check_stmt(&mut self, checker: &Checker<'_>, stmt: &'a Stmt) {
+        #[cfg(feature = "typed")]
+        if let Some(graph) = &mut self.architecture {
+            graph.collect(stmt);
+        }
         match stmt {
             Stmt::Import(s) => {
                 for alias in &s.names {
@@ -713,6 +762,10 @@ impl<'a> FilePolicies<'a> {
                 }
                 checker.report(policy.rule, range, policy.message.as_str());
             }
+        }
+        #[cfg(feature = "typed")]
+        if let Some(graph) = self.architecture {
+            graph.report(checker);
         }
         self.canonical.retain(|hit| hit.stable(stable));
         self.canonical

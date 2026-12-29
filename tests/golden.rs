@@ -19,6 +19,7 @@ use xpx::registry::{
 const RULES_WITHOUT_POSITIVE_MARKERS: &[&str] = &[
     "python/canonical-api",
     "python/mock-return-echo",
+    "untangle/dotted-symbol-alias",
     "python/module-getattr-shim",
     // Workflow fixtures have no markers. Their fixes are exercised explicitly below.
     "feature-engineering/rolling-crosses-groups",

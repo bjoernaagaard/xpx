@@ -193,7 +193,7 @@ impl<'a> Engine<'a> {
         }
         if Pack::ALL
             .iter()
-            .any(|&p| packs.contains(p) && p.meta().every_file)
+            .any(|&p| packs.contains(p) && p.meta().every_file && p != Pack::Untangle)
         {
             return true;
         }
@@ -429,10 +429,25 @@ fn imports(source: &str, mode: Mode, packs: PackSet) -> bool {
     };
     let mut lexer = lex(source, mode);
     let mut position = Position::Other;
+    let mut imported = false;
+    let mut after_equal = false;
     loop {
         let kind = lexer.next_token();
         if kind.is_trivia() {
             continue;
+        }
+        // Project imports have no fixed library root. Relative imports count too.
+        if kind == TokenKind::Import && packs.contains(Pack::Policy) {
+            return true;
+        }
+        if packs.contains(Pack::Untangle) {
+            match kind {
+                TokenKind::Import => imported = true,
+                TokenKind::Equal => after_equal = imported,
+                TokenKind::Newline | TokenKind::Semi => after_equal = false,
+                TokenKind::Dot if after_equal => return true,
+                _ => {}
+            }
         }
         position = match (kind, position) {
             (TokenKind::EndOfFile, _) => return false,

@@ -929,7 +929,7 @@ impl<'a> Checker<'a> {
         self.diagnostics.push(diagnostic);
     }
 
-    fn check_policy_stmt(&mut self, stmt: &Stmt) {
+    fn check_policy_stmt(&mut self, stmt: &'a Stmt) {
         if let Some(mut policies) = self.policies.take() {
             policies.check_stmt(self, stmt);
             self.policies = Some(policies);

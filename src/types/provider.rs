@@ -12,7 +12,35 @@ use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_semantic::types::{ProgramEnvironment, Type, TypeDefinition, TypeDetail};
 use ty_python_semantic::{Db as SemanticDb, HasType, SemanticModel};
 
+use crate::diagnostic::{Evidence, EvidenceOrigin, Fact};
 use crate::types::db::XpxDb;
+
+/// A declaration or a conditional definition is not proof of a runtime binding.
+pub(crate) fn module_binding<'db>(
+    db: &'db dyn SemanticDb,
+    file: File,
+    name: &str,
+) -> Option<Definition<'db>> {
+    let scope = ty_python_core::global_scope(db, db.program_file(file));
+    let symbol = ty_python_core::place_table(db, scope).symbol_id(name)?;
+    ty_python_core::use_def_map(db, scope)
+        .end_of_scope_symbol_bindings(symbol)
+        .single_unconstrained_binding()
+        .filter(|definition| definition.kind(db).is_user_visible())
+}
+
+/// Capture coordinates before the database snapshot or source changes.
+pub(crate) fn evidence_origin(db: &XpxDb, file: File, range: TextRange) -> Option<EvidenceOrigin> {
+    let source = ruff_db::source::source_text(db, file);
+    let index = ruff_db::source::line_index(db, file);
+    Some(EvidenceOrigin {
+        path: file.path(db).as_system_path()?.as_std_path().to_path_buf(),
+        location: Some(index.line_column(range.start(), source.as_str())),
+        end_location: Some(index.line_column(range.end(), source.as_str())),
+        cell: None,
+        cell_id: None,
+    })
+}
 
 const MAX_TYPE_UNWRAP_DEPTH: usize = 8;
 const MAX_PROBE_TYPE_VISITS: usize = 128;
@@ -421,6 +449,29 @@ impl<'db> TyTypeProvider<'db> {
     /// Infers the raw `ty` [`Type`] for `expr`.
     pub fn inferred_type(&self, expr: &ast::Expr) -> Option<Type<'db>> {
         expr.inferred_type(self.model())
+    }
+
+    /// Require one concrete binding in the imported first-party module itself.
+    pub(crate) fn workspace_symbol(&self, attr: &ast::ExprAttribute) -> Option<Evidence> {
+        let db = self.db;
+        let Type::ModuleLiteral(literal) = self.inferred_type(&attr.value)? else {
+            return None;
+        };
+        let module = literal.module(db);
+        let file = super::module_effects::first_party_runtime_file(db, module)?;
+        if file == self.program_file.file(db) {
+            return None;
+        }
+        let definition = module_binding(db, file, &attr.attr)?;
+        let parsed = parsed_module(db, definition.python_file(db)).load(db);
+        if !parsed.errors().is_empty() {
+            return None;
+        }
+        let range = definition.focus_range(db, &parsed).range();
+        let symbol = format!("{}.{} is bound here", module.name(db), attr.attr);
+        Some(
+            Evidence::new(range, Fact::Note(symbol)).with_origin(evidence_origin(db, file, range)?),
+        )
     }
 
     /// Returns raw reaching `Definition` handles for same-file AST inspection.

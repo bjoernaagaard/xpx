@@ -681,6 +681,9 @@ fn run_policy_test(args: &PolicyTest) -> Result<ExitCode> {
         Some(path) => Config::load_file_for(path, &select, &[])?,
         None => Config::discover_for(&[], &select, &[])?,
     };
+    if let Some(warning) = config.architecture_warning(TypeCheckMode::Auto) {
+        write_stderr(&format!("warning: {warning}\n"));
+    }
     let mut expected = Vec::new();
     if args.expect != ["none"] {
         for id in &args.expect {
@@ -700,7 +703,7 @@ fn run_policy_test(args: &PolicyTest) -> Result<ExitCode> {
         rule_set: config.rule_set(
             Some(&select),
             config.ignore().unwrap_or_default(),
-            TypeCheckMode::Off,
+            TypeCheckMode::Auto,
         )?,
         capture_sources: args.format.needs_sources(),
         config,
@@ -757,6 +760,9 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
         bail!("--baseline, --write-baseline and --since require files on disk, not stdin");
     }
     let config = load_config(args, input)?;
+    if let Some(warning) = config.architecture_warning(args.type_check) {
+        write_stderr(&format!("warning: {warning}\n"));
+    }
     let resolved = resolve_check(args, input, config)?;
     if !resolved.options.needs_types() {
         configure_rayon_jobs(args.jobs)?;

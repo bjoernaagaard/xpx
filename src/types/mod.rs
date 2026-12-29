@@ -1,3 +1,4 @@
+pub(crate) mod architecture;
 pub mod db;
 pub(crate) mod engine;
 pub mod facts;

@@ -6218,6 +6218,15 @@
       }
     ]
   },
+  "untangle/dotted-symbol-alias": {
+    "explanation": "A public alias for another project module's symbol gives callers two import paths to maintain. Import the symbol directly and update callers to use its defining module.",
+    "examples": [
+      {
+        "before": "from pkg import parsing\nparse_row = parsing.parse_row",
+        "after": "from pkg.parsing import parse_row"
+      }
+    ]
+  },
   "utilsforecast/future-exog-zero-horizon": {
     "explanation": "`utilsforecast.feature_engineering.future_exog_to_historic` shifts future-unknown exogenous columns by `h` steps so they become historic features. Its default is `h=0`, which silently returns the input DataFrame unchanged and an empty future DataFrame.\n\n## What the rule reports\n\nCalls to `future_exog_to_historic` that omit `h` or pass `h=0` or a negative integer literal.\n\n## How to fix it\n\nPass the positive forecast horizon `h` matching the number of steps ahead the model predicts.",
     "examples": [

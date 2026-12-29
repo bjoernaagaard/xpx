@@ -55,6 +55,7 @@ pub enum Pack {
     Utilsforecast = 43,
     Optimize = 44,
     Policy = 45,
+    Untangle = 46,
 }
 
 impl Serialize for Pack {
@@ -71,7 +72,7 @@ pub struct PackMeta {
     pub import_roots: &'static [&'static str],
 }
 
-const PACK_META: [PackMeta; 46] = [
+const PACK_META: [PackMeta; 47] = [
     PackMeta {
         name: "arch",
         opt_in: false,
@@ -355,6 +356,12 @@ const PACK_META: [PackMeta; 46] = [
         every_file: false,
         import_roots: &[],
     },
+    PackMeta {
+        name: "untangle",
+        opt_in: false,
+        every_file: true,
+        import_roots: &[],
+    },
 ];
 
 impl Pack {
@@ -405,6 +412,7 @@ impl Pack {
         Self::Utilsforecast,
         Self::Optimize,
         Self::Policy,
+        Self::Untangle,
     ];
 
     #[must_use]
@@ -589,6 +597,7 @@ pub const PACK_RULES: &[&[&RuleMeta]] = &[
     crate::rules::utilsforecast::RULES,
     crate::rules::optimize::RULES,
     &[], // Project policies are registered by configuration.
+    &[], // Untangle is typed only.
 ];
 
 /// Rules that require the opt-in `typed` (`ty_python_semantic`) build.
@@ -597,6 +606,7 @@ pub const PACK_TYPED_RULES: &[&[&RuleMeta]] = &[
     crate::rules::pandas::TYPED_RULES,
     crate::rules::plotly::TYPED_RULES,
     crate::rules::polars::TYPED_RULES,
+    crate::rules::untangle::TYPED_RULES,
 ];
 
 /// Typed-tier rules in the new packs that are queued for Phase 2 implementation.
@@ -663,6 +673,7 @@ pub const PACK_UNEXERCISED_FIX_REASONS: &[&[(&str, &str)]] = &[
     crate::rules::utilsforecast::UNEXERCISED_FIX_REASONS,
     crate::rules::optimize::UNEXERCISED_FIX_REASONS,
     &[], // Project policies are registered by configuration.
+    &[], // Untangle is typed only.
 ];
 
 const _: () = assert!(PACK_UNEXERCISED_FIX_REASONS.len() + 1 == Pack::ALL.len());
@@ -713,6 +724,7 @@ pub const PACK_FIX_SAFETY_OVERRIDES: &[&[(&str, FixSafety, &str)]] = &[
     crate::rules::utilsforecast::FIX_SAFETY_OVERRIDES,
     crate::rules::optimize::FIX_SAFETY_OVERRIDES,
     &[], // Project policies are registered by configuration.
+    &[], // Untangle is typed only.
 ];
 
 pub const META_RULES: &[&RuleMeta] = &[
@@ -982,6 +994,12 @@ impl RuleSet {
             meta_enabled: true,
             ignored_meta_ids,
         })
+    }
+
+    pub(crate) fn enable_architecture(&mut self) {
+        if self.typed_enabled {
+            self.type_packs.insert(Pack::Policy);
+        }
     }
 
     pub(crate) fn with_workflow(&self, packs: PackSet) -> Option<Self> {
@@ -1263,7 +1281,7 @@ mod tests {
                 .import_roots
                 .contains(&"optuna")
         );
-        assert_eq!(Pack::ALL.len(), 46);
+        assert_eq!(Pack::ALL.len(), 47);
         assert_eq!(Pack::Xpx as u8, 37);
         assert_eq!(Pack::Coreforecast as u8, 38);
         assert_eq!(Pack::Hierarchicalforecast as u8, 39);
