@@ -4,15 +4,18 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
 ### Changed
 
 - Consolidated integration tests into a single `tests/it` harness and trimmed default dev/test debug info, shrinking local `target/` builds by ~10x (#89).
-- Sped up `python/repeated-block` matching (#94) and bounded `--jobs` worker pools (#96).
+- Sped up `python/repeated-block` matching (#94), eliminated per-file path canonicalization on single-root walks and NumPy/checker hot-path overhead, and bounded `--jobs` worker pools (#96).
+- Switched CI and release pipelines back to standard free GitHub-hosted runners.
 
 ### Removed
 
 - Shelved the experimental `typed` feature (`xpx-typed`, `ty`/`Salsa` integration, bundled stubs, and 60 typed rules), custom `[tool.xpx.policy]`/`[tool.xpx.architecture]`/`[tool.xpx.canonical-apis]` rules, and `--since <GIT_REF>` in-memory Git comparison. The full pre-cut history is preserved at the `archive/typed` Git tag.
-- Stripped bespoke non-core subsystems and dependencies (`xpx server` LSP, `--baseline`/`--write-baseline`, `--target` library upgrade reports, PEP 440/508 version resolver, `.ipynb` notebook parser, `python/source-derived-name`, `xpx rule` embedded JSON docs, `feature-engineering`/`time-series` packs, SARIF/GitHub formatters, `--diff`, Criterion benchmarks, and GitHub Actions workflows). Core `xpx` is now a pure Astral-backed CLI with 607 domain rules across 42 packs plus 2 inline suppression checks.
+- Stripped bespoke non-core subsystems and dependencies (`xpx server` LSP, `--baseline`/`--write-baseline`, `--target` library upgrade reports, PEP 440/508 version resolver, `.ipynb` notebook parser, `python/source-derived-name`, `xpx rule` embedded JSON docs, `feature-engineering`/`time-series` packs, SARIF/GitHub formatters, `--diff`, and Criterion benchmarks). Core `xpx` is now a pure Astral-backed CLI with 607 domain rules across 42 packs plus 2 inline suppression checks.
 
 ## [0.3.1] - 2026-12-29
 
