@@ -688,6 +688,72 @@ struct SlotScan<'a> {
     breakpoints: Vec<usize>,
 }
 
+fn separator_prefix_blocks_all_groups(
+    window: &[StmtSig<'_>],
+    group_len: usize,
+    cap: usize,
+    stmt_offset: usize,
+    atom_index: usize,
+) -> bool {
+    let (Some(v0), Some(v1), Some(v2)) = (
+        atom_text(window, group_len, 0, stmt_offset, atom_index),
+        atom_text(window, group_len, 1, stmt_offset, atom_index),
+        atom_text(window, group_len, 2, stmt_offset, atom_index),
+    ) else {
+        return false;
+    };
+    if !v0.as_bytes().last().is_some_and(|&b| is_separator_byte(b))
+        || !v1.starts_with(v0)
+        || !v2.starts_with(v0)
+    {
+        return false;
+    }
+    if v0 == v1 || v0 == v2 || v1 == v2 {
+        return true;
+    }
+    let mut prev = v2;
+    let mut max_len = v0.len().max(v1.len()).max(v2.len());
+    let mut seen: Option<FxHashSet<&str>> = None;
+    for g in 3..cap {
+        let Some(vg) = atom_text(window, group_len, g, stmt_offset, atom_index) else {
+            return false;
+        };
+        if !vg.starts_with(v0) {
+            return false;
+        }
+        if let Some(set) = seen.as_mut() {
+            if !set.insert(vg) {
+                return true;
+            }
+            prev = vg;
+            continue;
+        }
+        if vg.len() > max_len {
+            max_len = vg.len();
+            prev = vg;
+            continue;
+        }
+        // Any repeated value caps the lockstep scan at `<= g`; every group in `1..g` already
+        // starts with separator-terminated `v0`, so group 0 has an empty varying part for all k.
+        if vg == v0 || vg == v1 || vg == v2 || vg == prev {
+            return true;
+        }
+        if g >= 16 {
+            let mut set = FxHashSet::default();
+            for j in 0..=g {
+                if let Some(vj) = atom_text(window, group_len, j, stmt_offset, atom_index)
+                    && !set.insert(vj)
+                {
+                    return true;
+                }
+            }
+            seen = Some(set);
+        }
+        prev = vg;
+    }
+    true
+}
+
 fn collect_varying_slots(
     window: &[StmtSig<'_>],
     group_len: usize,
@@ -716,21 +782,14 @@ fn collect_varying_slots(
     if raw_varying.is_empty() {
         return None;
     }
-    // If any varying slot's first value ends with a separator and is a prefix of every later
-    // group in the window, then for every `k` in `3..=cap` its trimmed prefix equals `v0.len()`,
-    // leaving an empty varying part for group 0.
-    for &(stmt_offset, atom_index, _, _) in &raw_varying {
-        let v0 = atom_text(window, group_len, 0, stmt_offset, atom_index)?;
-        if v0.as_bytes().last().is_some_and(|&b| is_separator_byte(b))
-            && (1..cap).all(|g| {
-                atom_text(window, group_len, g, stmt_offset, atom_index)
-                    .is_some_and(|vg| vg.starts_with(v0))
-            })
-        {
-            return None;
-        }
-    }
     let mut filter = build_candidate_filter(window, group_len, &raw_varying)?;
+    // After the O(1) triple filter rejects trivial mismatches/duplicates, prune any window where
+    // a separator-terminated first value remains a prefix of every group before the first repeat.
+    if raw_varying.iter().any(|&(stmt_offset, atom_index, _, _)| {
+        separator_prefix_blocks_all_groups(window, group_len, cap, stmt_offset, atom_index)
+    }) {
+        return None;
+    }
 
     let initial_cap = cap.min(16);
     let mut scans = Vec::with_capacity(raw_varying.len());
@@ -1752,5 +1811,26 @@ def all_oversized_match(base, sink):
             (&a.0, &a.1, &a.2),
             (&b_bad.0, &b_bad.1, &b_bad.2)
         ));
+    }
+
+    #[test]
+    fn cycling_separator_prefixed_keys_reject_cleanly() {
+        let mut src = String::from("def f(source, sink):\n");
+        let keys = ["p_", "p_a", "p_a"];
+        for i in 0..120 {
+            let key = keys[i % keys.len()];
+            writeln!(src, "    v = source['{key}']\n    sink['{key}'] = v")
+                .expect("writing to a String cannot fail");
+        }
+        assert!(run(&src).is_empty());
+
+        let mut src4 = String::from("def f(source, sink):\n");
+        let keys4 = ["p_", "p_a", "p_b", "p_a"];
+        for i in 0..120 {
+            let key = keys4[i % keys4.len()];
+            writeln!(src4, "    v = source['{key}']\n    sink['{key}'] = v")
+                .expect("writing to a String cannot fail");
+        }
+        assert!(run(&src4).is_empty());
     }
 }
