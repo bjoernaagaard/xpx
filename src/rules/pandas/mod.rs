@@ -3998,7 +3998,8 @@ pub struct PipelineAnalysis<'a> {
     pub joins_existing_hits: Vec<TextRange>,
     seen_reads_later: FxHashSet<TextRange>,
     seen_joins_existing: FxHashSet<TextRange>,
-    empty_step_states: FxHashMap<&'a str, Rc<PipelineState<'a>>>,
+    next_state_id: u64,
+    step_transitions: FxHashMap<(u64, &'a str), Rc<PipelineState<'a>>>,
 }
 
 struct StepSummary<'a> {
@@ -4017,6 +4018,7 @@ const MAX_SNAPSHOT_DEPTH: u8 = 64;
 /// keeping both lookup time and retained memory O(1) amortized across branching pipelines.
 #[derive(Clone, Default)]
 struct PipelineState<'a> {
+    id: u64,
     parent: Option<Rc<Self>>,
     depth: u8,
     known_added: FxHashSet<&'a str>,
@@ -4098,7 +4100,10 @@ impl<'a> PipelineState<'a> {
             chain.push(node);
             cur = node.parent.as_deref();
         }
-        let mut flat = Self::default();
+        let mut flat = Self {
+            id: self.id,
+            ..Self::default()
+        };
         let mut seen: FxHashSet<(&'a str, TextRange)> = FxHashSet::default();
         for node in chain.into_iter().rev() {
             for (&col, readers) in &node.pending_reads {
@@ -4124,22 +4129,35 @@ impl<'a> PipelineState<'a> {
         }
     }
 
-    fn fork_for_mutation(rc: &mut Rc<Self>) -> &mut Self {
+    fn fork_for_mutation(rc: &mut Rc<Self>, new_id: u64) -> &mut Self {
+        if rc.is_empty() {
+            *rc = Rc::new(Self {
+                id: new_id,
+                ..Self::default()
+            });
+            return Rc::make_mut(rc);
+        }
         if Rc::strong_count(rc) > 1 {
             if rc.depth >= MAX_SNAPSHOT_DEPTH {
-                *rc = Rc::new(rc.flatten());
+                let mut flat = rc.flatten();
+                flat.id = new_id;
+                *rc = Rc::new(flat);
             } else {
                 let parent = Rc::clone(rc);
                 let depth = parent.depth + 1;
                 *rc = Rc::new(Self {
+                    id: new_id,
                     parent: Some(parent),
                     depth,
                     known_added: FxHashSet::default(),
                     pending_reads: FxHashMap::default(),
                 });
             }
+            return Rc::make_mut(rc);
         }
-        Rc::make_mut(rc)
+        let mutable = Rc::make_mut(rc);
+        mutable.id = new_id;
+        mutable
     }
 }
 
@@ -4240,6 +4258,11 @@ impl<'a> PipelineAnalysis<'a> {
         }
     }
 
+    fn alloc_state_id(&mut self) -> u64 {
+        self.next_state_id += 1;
+        self.next_state_id
+    }
+
     fn apply_known_step(
         &mut self,
         state: &mut Rc<PipelineState<'a>>,
@@ -4258,37 +4281,21 @@ impl<'a> PipelineAnalysis<'a> {
             }
             return;
         }
-        if state.is_empty() {
-            if let Some(cached) = self.empty_step_states.get(step_key) {
-                *state = Rc::clone(cached);
-                return;
-            }
-            let mut fresh = PipelineState::default();
-            for &col in &summary.reads {
-                fresh
-                    .pending_reads
-                    .entry(col)
-                    .or_default()
-                    .push(summary.func);
-            }
-            for &col in &summary.added_assign {
-                fresh.mark_added(col);
-            }
-            for &(col, _) in &summary.added_join {
-                fresh.mark_added(col);
-            }
-            let rc = Rc::new(fresh);
-            self.empty_step_states.insert(step_key, Rc::clone(&rc));
-            *state = rc;
+        let in_id = state.id;
+        if let Some(cached) = self.step_transitions.get(&(in_id, step_key)) {
+            *state = Rc::clone(cached);
             return;
         }
-        for &(col, site) in &summary.added_join {
-            if state.has_added(col) {
-                self.record_joins_existing(site);
+        let cacheable = in_id == 0 || Rc::strong_count(state) > 1;
+        if !state.is_empty() {
+            for &(col, site) in &summary.added_join {
+                if state.has_added(col) {
+                    self.record_joins_existing(site);
+                }
+                state.for_each_pending_reader(col, |read_func| {
+                    self.record_reads_later(read_func);
+                });
             }
-            state.for_each_pending_reader(col, |read_func| {
-                self.record_reads_later(read_func);
-            });
         }
         let needs_read_update = summary.reads.iter().any(|&col| {
             !state.has_added(col) && !state.has_pending_read_for(col, summary.func.range())
@@ -4300,6 +4307,10 @@ impl<'a> PipelineAnalysis<'a> {
             .chain(summary.added_join.iter().map(|&(col, _)| col))
             .any(|col| !state.has_added(col) || state.has_any_pending_read(col));
         if !needs_read_update && !needs_add_update {
+            if cacheable {
+                self.step_transitions
+                    .insert((in_id, step_key), Rc::clone(state));
+            }
             return;
         }
         let to_read: Vec<&'a str> = summary
@@ -4310,7 +4321,8 @@ impl<'a> PipelineAnalysis<'a> {
                 !state.has_added(col) && !state.has_pending_read_for(col, summary.func.range())
             })
             .collect();
-        let mutable = PipelineState::fork_for_mutation(state);
+        let new_id = self.alloc_state_id();
+        let mutable = PipelineState::fork_for_mutation(state, new_id);
         for col in to_read {
             let entry = mutable.pending_reads.entry(col).or_default();
             if !entry.iter().any(|f| f.range() == summary.func.range()) {
@@ -4322,6 +4334,10 @@ impl<'a> PipelineAnalysis<'a> {
         }
         for &(col, _) in &summary.added_join {
             mutable.mark_added(col);
+        }
+        if cacheable {
+            self.step_transitions
+                .insert((in_id, step_key), Rc::clone(state));
         }
     }
 
@@ -4497,8 +4513,12 @@ impl<'a> PipelineAnalysis<'a> {
                             .get(root)
                             .is_none_or(|st| !st.has_added(col) || st.has_any_pending_read(col));
                         if needs_update {
-                            PipelineState::fork_for_mutation(states.entry(root).or_default())
-                                .mark_added(col);
+                            let new_id = self.alloc_state_id();
+                            PipelineState::fork_for_mutation(
+                                states.entry(root).or_default(),
+                                new_id,
+                            )
+                            .mark_added(col);
                         }
                     } else {
                         states.clear();
@@ -4609,7 +4629,8 @@ impl<'a> PipelineAnalysis<'a> {
                                 })
                             });
                             if needs_update {
-                                let mutable = PipelineState::fork_for_mutation(&mut state);
+                                let new_id = self.alloc_state_id();
+                                let mutable = PipelineState::fork_for_mutation(&mut state, new_id);
                                 for kw in &call.arguments.keywords {
                                     if let Some(col) = kw.arg.as_deref() {
                                         mutable.mark_added(col);
@@ -5302,6 +5323,7 @@ fn expr_has_pipeline_effects<'a>(
         tracked,
         alias_mutated: &mut alias_mutated,
         walrus_targets: &mut walrus_targets,
+        depth: 0,
     };
     scan.visit_expr(expr);
     alias_mutated || walrus_targets.iter().any(|name| tracked.contains(name))
@@ -5312,11 +5334,31 @@ struct PipelineExprEffectScan<'a, 'b> {
     tracked: TrackedNames<'a, 'b>,
     alias_mutated: &'b mut bool,
     walrus_targets: &'b mut Vec<&'a str>,
+    depth: u16,
 }
 
 impl<'a> Visitor<'a> for PipelineExprEffectScan<'a, '_> {
     fn visit_expr(&mut self, expr: &'a Expr) {
         if *self.alias_mutated {
+            return;
+        }
+        if self.depth >= MAX_STEP_SCAN_DEPTH {
+            *self.alias_mutated = true;
+            return;
+        }
+        if let Expr::BinOp(binop) = expr {
+            let mut stack = vec![binop.right.as_ref(), binop.left.as_ref()];
+            while let Some(cur) = stack.pop() {
+                if *self.alias_mutated {
+                    return;
+                }
+                if let Expr::BinOp(inner) = cur {
+                    stack.push(&inner.right);
+                    stack.push(&inner.left);
+                } else {
+                    self.visit_expr(cur);
+                }
+            }
             return;
         }
         if expr_has_implicit_iter_or_control_effect(self.ctx.checker, self.ctx.func_scope, expr) {
@@ -5340,7 +5382,9 @@ impl<'a> Visitor<'a> for PipelineExprEffectScan<'a, '_> {
                     )
             )
         {
+            self.depth += 1;
             self.visit_attr_call_chain(call, attr);
+            self.depth -= 1;
             return;
         }
         if inplace_mutated_name(expr).is_some() {
@@ -5353,7 +5397,9 @@ impl<'a> Visitor<'a> for PipelineExprEffectScan<'a, '_> {
             *self.alias_mutated = true;
             return;
         }
+        self.depth += 1;
         visitor::walk_expr(self, expr);
+        self.depth -= 1;
     }
 }
 
@@ -5529,6 +5575,7 @@ fn invalidate_pipeline_expr_effects<'a>(
         tracked,
         alias_mutated: &mut alias_mutated,
         walrus_targets: &mut walrus_targets,
+        depth: 0,
     };
     scan.visit_expr(expr);
     if alias_mutated {
@@ -5808,6 +5855,48 @@ fn chain_roots_at_pandas_constructor(checker: &Checker<'_>, expr: &Expr) -> bool
     }
 }
 
+fn expr_contains_tracked_name(expr: &Expr, is_tracked: &dyn Fn(&str) -> bool) -> bool {
+    struct TrackedNameFinder<'b> {
+        is_tracked: &'b dyn Fn(&str) -> bool,
+        found: bool,
+    }
+    impl<'a> Visitor<'a> for TrackedNameFinder<'_> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found {
+                return;
+            }
+            if let Expr::BinOp(binop) = expr {
+                let mut stack = vec![binop.right.as_ref(), binop.left.as_ref()];
+                while let Some(cur) = stack.pop() {
+                    if self.found {
+                        return;
+                    }
+                    if let Expr::BinOp(inner) = cur {
+                        stack.push(&inner.right);
+                        stack.push(&inner.left);
+                    } else {
+                        self.visit_expr(cur);
+                    }
+                }
+                return;
+            }
+            if let Expr::Name(n) = expr
+                && (self.is_tracked)(n.id.as_str())
+            {
+                self.found = true;
+                return;
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+    let mut finder = TrackedNameFinder {
+        is_tracked,
+        found: false,
+    };
+    finder.visit_expr(expr);
+    finder.found
+}
+
 fn helper_method_takes_tracked_arg(
     checker: &Checker<'_>,
     attr: &ruff_python_ast::ExprAttribute,
@@ -5829,12 +5918,7 @@ fn helper_method_takes_tracked_arg(
         .args
         .iter()
         .chain(arguments.keywords.iter().map(|kw| &kw.value))
-        .any(|arg| {
-            any_over_expr(
-                arg,
-                |e| matches!(e, Expr::Name(n) if is_tracked(n.id.as_str())),
-            )
-        })
+        .any(|arg| expr_contains_tracked_name(arg, &is_tracked))
 }
 
 /// Loose syntactic root lookup used only for identifying the candidate frame root inside boolean
@@ -6005,46 +6089,39 @@ fn expr_is_safe_pandas_arithmetic(
     is_tracked: &dyn Fn(&str) -> bool,
     known_frames: KnownFrames<'_, '_>,
 ) -> bool {
-    fn is_safe_operand(
-        checker: &Checker<'_>,
-        expr: &Expr,
-        is_tracked: &dyn Fn(&str) -> bool,
-        known_frames: KnownFrames<'_, '_>,
-        saw_pandas: &mut bool,
-    ) -> bool {
-        if is_scalar_literal_expr(expr) {
-            return true;
-        }
-        match expr {
-            Expr::BinOp(b) => {
-                is_safe_operand(checker, &b.left, is_tracked, known_frames, saw_pandas)
-                    && is_safe_operand(checker, &b.right, is_tracked, known_frames, saw_pandas)
-            }
-            Expr::UnaryOp(u) => {
-                is_safe_operand(checker, &u.operand, is_tracked, known_frames, saw_pandas)
-            }
-            Expr::Compare(c) => c
-                .operands
-                .iter()
-                .all(|op| is_safe_operand(checker, op, is_tracked, known_frames, saw_pandas)),
-            _ => {
-                if pandas_chain_root(checker, expr, known_frames).is_some_and(is_tracked)
-                    || chain_roots_at_pandas_constructor(checker, expr)
-                    || receiver_is_provably_dataframe(checker, expr, known_frames)
-                {
-                    *saw_pandas = true;
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-    }
     if !matches!(expr, Expr::BinOp(_) | Expr::UnaryOp(_) | Expr::Compare(_)) {
         return false;
     }
     let mut saw_pandas = false;
-    is_safe_operand(checker, expr, is_tracked, known_frames, &mut saw_pandas) && saw_pandas
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        if is_scalar_literal_expr(cur) {
+            continue;
+        }
+        match cur {
+            Expr::BinOp(b) => {
+                stack.push(&b.right);
+                stack.push(&b.left);
+            }
+            Expr::UnaryOp(u) => stack.push(&u.operand),
+            Expr::Compare(c) => {
+                for op in &c.operands {
+                    stack.push(op);
+                }
+            }
+            _ => {
+                if pandas_chain_root(checker, cur, known_frames).is_some_and(is_tracked)
+                    || chain_roots_at_pandas_constructor(checker, cur)
+                    || receiver_is_provably_dataframe(checker, cur, known_frames)
+                {
+                    saw_pandas = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    saw_pandas
 }
 
 fn is_safe_pandas_method_receiver<'a>(
@@ -6199,12 +6276,7 @@ fn link_args_take_tracked(arguments: &Arguments, is_tracked: &dyn Fn(&str) -> bo
         .args
         .iter()
         .chain(arguments.keywords.iter().map(|kw| &kw.value))
-        .any(|arg| {
-            any_over_expr(
-                arg,
-                |e| matches!(e, Expr::Name(n) if is_tracked(n.id.as_str())),
-            )
-        })
+        .any(|arg| expr_contains_tracked_name(arg, is_tracked))
 }
 
 fn is_safe_pipeline_chain_link<'a>(
@@ -6563,6 +6635,9 @@ fn is_unique_module_step(checker: &Checker<'_>, name: &str) -> bool {
             return false;
         }
         def_count += 1;
+        if def_count > 1 {
+            return false;
+        }
     }
     def_count == 1
 }
@@ -6572,11 +6647,15 @@ fn collect_same_module_steps<'a>(
     body: &'a [Stmt],
 ) -> FxHashMap<&'a str, StepSummary<'a>> {
     let mut steps = FxHashMap::default();
+    let mut checked_names: FxHashSet<&'a str> = FxHashSet::default();
     for stmt in body {
         let Stmt::FunctionDef(func) = stmt else {
             continue;
         };
         if func.is_async || !func.decorator_list.is_empty() {
+            continue;
+        }
+        if !checked_names.insert(func.name.as_str()) {
             continue;
         }
         if !is_unique_module_step(checker, func.name.as_str()) {
@@ -8873,6 +8952,7 @@ struct EffectVisitor<'a, 'b> {
     is_tracked: &'b dyn Fn(&str) -> bool,
     mutated_names: FxHashSet<&'a str>,
     has_alias_mutation: bool,
+    depth: u16,
 }
 
 impl<'a> Visitor<'a> for EffectVisitor<'a, '_> {
@@ -8990,6 +9070,22 @@ impl<'a> Visitor<'a> for EffectVisitor<'a, '_> {
     }
 
     fn visit_expr(&mut self, expr: &'a Expr) {
+        if self.depth >= MAX_STEP_SCAN_DEPTH {
+            self.has_alias_mutation = true;
+            return;
+        }
+        if let Expr::BinOp(binop) = expr {
+            let mut stack = vec![binop.right.as_ref(), binop.left.as_ref()];
+            while let Some(cur) = stack.pop() {
+                if let Expr::BinOp(inner) = cur {
+                    stack.push(&inner.right);
+                    stack.push(&inner.left);
+                } else {
+                    self.visit_expr(cur);
+                }
+            }
+            return;
+        }
         if expr_has_implicit_iter_or_control_effect(self.checker, self.scope, expr) {
             self.has_alias_mutation = true;
         }
@@ -9010,6 +9106,7 @@ impl<'a> Visitor<'a> for EffectVisitor<'a, '_> {
                     )
             )
         {
+            self.depth += 1;
             let (base, chain) = peel_attr_call_chain(self.checker, call, attr);
             self.visit_expr(base);
             let mut base_info =
@@ -9040,6 +9137,7 @@ impl<'a> Visitor<'a> for EffectVisitor<'a, '_> {
                     self.visit_expr(&kw.value);
                 }
             }
+            self.depth -= 1;
             return;
         }
         if let Some(name) = inplace_mutated_name(expr) {
@@ -9057,7 +9155,9 @@ impl<'a> Visitor<'a> for EffectVisitor<'a, '_> {
         {
             self.has_alias_mutation = true;
         }
+        self.depth += 1;
         visitor::walk_expr(self, expr);
+        self.depth -= 1;
     }
 }
 
@@ -9073,6 +9173,7 @@ fn collect_stmt_effects<'a>(
         is_tracked,
         mutated_names: FxHashSet::default(),
         has_alias_mutation: false,
+        depth: 0,
     };
     visitor.visit_stmt(stmt);
     StmtEffects {

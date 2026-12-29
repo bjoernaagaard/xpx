@@ -2,7 +2,7 @@ use std::cell::RefCell;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
-use ruff_python_ast::helpers::{any_over_body, map_subscript};
+use ruff_python_ast::helpers::map_subscript;
 use ruff_python_ast::identifier::Identifier;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::whitespace::indentation;
@@ -38,13 +38,18 @@ pub static RULE: RuleMeta = RuleMeta {
 
 const MESSAGE: &str = "This function computes the same boolean mask or masked slice more than once. Bind the mask once and reuse it.";
 
+struct MaskAttrContainers<'a> {
+    shallow: Vec<ComparableExpr<'a>>,
+    roots: Vec<&'a str>,
+}
+
 struct TrackedMask<'a> {
     comparable: ComparableExpr<'a>,
     first_expr: &'a Expr,
     first_stmt: &'a Stmt,
     roots: FxHashSet<&'a str>,
     subscript_roots: Vec<&'a str>,
-    attr_containers: Vec<(ComparableExpr<'a>, Option<&'a str>)>,
+    attr_containers: MaskAttrContainers<'a>,
     occurrences: Vec<TextRange>,
     can_hoist: bool,
 }
@@ -128,7 +133,11 @@ pub fn check<'a>(checker: &mut Checker<'a>, func: &'a StmtFunctionDef) {
     }
     findings.sort_by_key(|f| f.occurrences[0].start());
 
-    let mut used_names = collect_function_names(checker, func);
+    let mut used_names = if findings.iter().any(|f| f.can_hoist) {
+        collect_function_names(checker, func)
+    } else {
+        FxHashSet::default()
+    };
     let mut next_suffix = 2usize;
     for finding in findings {
         let fix = if finding.can_hoist {
@@ -279,29 +288,6 @@ struct AliasCollector<'a, 'b> {
 }
 
 impl<'a> AliasCollector<'a, '_> {
-    fn is_container_expr(&self, expr: &Expr) -> bool {
-        match expr {
-            Expr::List(_)
-            | Expr::Tuple(_)
-            | Expr::Set(_)
-            | Expr::Dict(_)
-            | Expr::ListComp(_)
-            | Expr::SetComp(_)
-            | Expr::DictComp(_) => true,
-            Expr::Name(n) => self.container_names.contains(n.id.as_str()),
-            Expr::Call(c) => matches!(
-                c.func.as_ref(),
-                Expr::Name(n)
-                    if matches!(n.id.as_str(), "list" | "tuple" | "set" | "dict")
-                        && is_unshadowed_builtin(self.checker, n, self.func_scope)
-            ),
-            Expr::BinOp(b) if matches!(b.op, Operator::Add | Operator::BitOr | Operator::Mult) => {
-                self.is_container_expr(&b.left) || self.is_container_expr(&b.right)
-            }
-            _ => false,
-        }
-    }
-
     fn record_alias_edges(&mut self, targets: &[&'a str], sources: &[&'a str]) {
         let Some(&rep) = targets.first() else {
             return;
@@ -331,7 +317,7 @@ impl<'a> AliasCollector<'a, '_> {
             &self.container_names,
             &mut sources,
         );
-        if self.is_container_expr(value) {
+        if is_container_expr(self.checker, self.func_scope, value, &self.container_names) {
             for &name in targets {
                 self.container_names.insert(name);
             }
@@ -593,7 +579,9 @@ struct BlockState<'a> {
     by_component: FxHashMap<usize, FxHashSet<usize>>,
     by_multi_comp: FxHashMap<usize, FxHashSet<usize>>,
     by_attr_container: FxHashMap<ComparableExpr<'a>, FxHashSet<usize>>,
+    by_attr_container_root: FxHashMap<&'a str, FxHashSet<usize>>,
     by_attr_container_comp: FxHashMap<usize, FxHashSet<usize>>,
+    by_attr_multi_comp: FxHashMap<usize, FxHashSet<usize>>,
     fresh_containers: FxHashSet<&'a str>,
     fresh_scalars: FxHashSet<&'a str>,
     mask_indexed_frames: FxHashSet<&'a str>,
@@ -613,7 +601,7 @@ impl<'a> BlockState<'a> {
         &mut self,
         idx: usize,
         roots: &FxHashSet<&'a str>,
-        attr_containers: &[(ComparableExpr<'a>, Option<&'a str>)],
+        attr_containers: &MaskAttrContainers<'a>,
         aliases: &AliasGraph<'a>,
     ) {
         let mut seen_comp: FxHashSet<usize> = FxHashSet::default();
@@ -626,18 +614,26 @@ impl<'a> BlockState<'a> {
                 }
             }
         }
-        for &(container, root_name) in attr_containers {
+        for &container in &attr_containers.shallow {
             self.by_attr_container
                 .entry(container)
                 .or_default()
                 .insert(idx);
-            if let Some(root) = root_name
-                && let Some(comp) = aliases.component(root)
-            {
+        }
+        let mut seen_attr_comp: FxHashSet<usize> = FxHashSet::default();
+        for &root in &attr_containers.roots {
+            self.by_attr_container_root
+                .entry(root)
+                .or_default()
+                .insert(idx);
+            if let Some(comp) = aliases.component(root) {
                 self.by_attr_container_comp
                     .entry(comp)
                     .or_default()
                     .insert(idx);
+                if !seen_attr_comp.insert(comp) {
+                    self.by_attr_multi_comp.entry(comp).or_default().insert(idx);
+                }
             }
         }
     }
@@ -651,7 +647,9 @@ impl<'a> BlockState<'a> {
         self.by_component.clear();
         self.by_multi_comp.clear();
         self.by_attr_container.clear();
+        self.by_attr_container_root.clear();
         self.by_attr_container_comp.clear();
+        self.by_attr_multi_comp.clear();
     }
 
     fn reset_all(&mut self, findings: &mut Vec<RepeatedMaskFinding<'a>>) {
@@ -820,20 +818,33 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
                         }
                     }
                 }
-                for &(container, root_name) in &entry.attr_containers {
+                for &container in &entry.attr_containers.shallow {
                     if let Some(set) = self.state.by_attr_container.get_mut(&container) {
                         set.remove(&idx);
                         if set.is_empty() {
                             self.state.by_attr_container.remove(&container);
                         }
                     }
-                    if let Some(root) = root_name
-                        && let Some(comp) = self.aliases.component(root)
-                        && let Some(set) = self.state.by_attr_container_comp.get_mut(&comp)
-                    {
+                }
+                for &root in &entry.attr_containers.roots {
+                    if let Some(set) = self.state.by_attr_container_root.get_mut(root) {
                         set.remove(&idx);
                         if set.is_empty() {
-                            self.state.by_attr_container_comp.remove(&comp);
+                            self.state.by_attr_container_root.remove(root);
+                        }
+                    }
+                    if let Some(comp) = self.aliases.component(root) {
+                        if let Some(set) = self.state.by_attr_container_comp.get_mut(&comp) {
+                            set.remove(&idx);
+                            if set.is_empty() {
+                                self.state.by_attr_container_comp.remove(&comp);
+                            }
+                        }
+                        if let Some(set) = self.state.by_attr_multi_comp.get_mut(&comp) {
+                            set.remove(&idx);
+                            if set.is_empty() {
+                                self.state.by_attr_multi_comp.remove(&comp);
+                            }
                         }
                     }
                 }
@@ -857,7 +868,9 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         self.state.by_component.clear();
         self.state.by_multi_comp.clear();
         self.state.by_attr_container.clear();
+        self.state.by_attr_container_root.clear();
         self.state.by_attr_container_comp.clear();
+        self.state.by_attr_multi_comp.clear();
         self.state.fresh_containers.clear();
         self.state.fresh_scalars.clear();
         if let Some(entry) = kept {
@@ -2217,9 +2230,73 @@ fn is_shallow_attr_expr(expr: &Expr) -> bool {
     }
 }
 
-fn receiver_hits_attr_container<'a>(
+fn subscript_is_row_mask(checker: &Checker<'_>, sub: &ExprSubscript) -> bool {
+    if is_boolean_mask_expr(checker, &sub.slice) {
+        return true;
+    }
+    matches!(
+        sub.value.as_ref(),
+        Expr::Attribute(attr) if attr.attr.as_str() == "loc"
+    ) && matches!(
+        sub.slice.as_ref(),
+        Expr::Tuple(t) if t.elts.first().is_some_and(|e| is_boolean_mask_expr(checker, e))
+    )
+}
+
+fn has_live_distinct_attr_container(
+    state: &BlockState<'_>,
+    aliases: &AliasGraph<'_>,
+    root: &str,
+    exclude: Option<usize>,
+) -> bool {
+    let Some(comp) = aliases.component(root) else {
+        return false;
+    };
+    if let Some(multi) = state.by_attr_multi_comp.get(&comp) {
+        let excluded = exclude.is_some_and(|i| multi.contains(&i));
+        if multi.len() > usize::from(excluded) {
+            return true;
+        }
+    }
+    let Some(in_comp) = state.by_attr_container_comp.get(&comp) else {
+        return false;
+    };
+    let own = state.by_attr_container_root.get(root);
+    let excluded =
+        exclude.is_some_and(|i| in_comp.contains(&i) && !own.is_some_and(|s| s.contains(&i)));
+    in_comp.len() > own.map_or(0, FxHashSet::len) + usize::from(excluded)
+}
+
+fn peel_method_chain_base_with_mask_flag<'a>(
+    checker: &Checker<'_>,
+    expr: &'a Expr,
+) -> (&'a Expr, bool) {
+    let mut cursor = expr;
+    let mut has_row_mask = false;
+    loop {
+        match cursor {
+            Expr::Call(call) if matches!(call.func.as_ref(), Expr::Attribute(_)) => {
+                if let Expr::Attribute(attr) = call.func.as_ref() {
+                    cursor = &attr.value;
+                }
+            }
+            Expr::Subscript(sub) => {
+                if subscript_is_row_mask(checker, sub) {
+                    has_row_mask = true;
+                }
+                cursor = match sub.value.as_ref() {
+                    Expr::Attribute(attr) if attr.attr.as_str() == "loc" => &attr.value,
+                    other => other,
+                };
+            }
+            _ => return (cursor, has_row_mask),
+        }
+    }
+}
+
+fn scan_attr_container_base<'a>(
     checker: &Checker<'a>,
-    recv: &'a Expr,
+    base: &'a Expr,
     state: &BlockState<'a>,
     aliases: &AliasGraph<'a>,
     exclude: Option<usize>,
@@ -2271,6 +2348,25 @@ fn receiver_hits_attr_container<'a>(
             visitor::walk_expr(self, expr);
         }
     }
+    let mut scan = ContainerBaseScan {
+        checker,
+        state,
+        aliases,
+        exclude,
+        steps: 0,
+        found: false,
+    };
+    scan.visit_expr(base);
+    scan.found
+}
+
+fn receiver_hits_attr_container<'a>(
+    checker: &Checker<'a>,
+    recv: &'a Expr,
+    state: &BlockState<'a>,
+    aliases: &AliasGraph<'a>,
+    exclude: Option<usize>,
+) -> bool {
     if state.by_attr_container.is_empty() && state.by_attr_container_comp.is_empty() {
         return false;
     }
@@ -2286,29 +2382,51 @@ fn receiver_hits_attr_container<'a>(
         return true;
     }
     if let Some(root) = target_root_name(recv) {
-        let check_comp = match recv {
-            Expr::Name(_) => true,
-            Expr::Subscript(sub) => {
-                let mut base = sub.value.as_ref();
-                while let Expr::Subscript(inner) = base {
-                    base = inner.value.as_ref();
-                }
-                !(sub.slice.is_string_literal_expr()
-                    && state.is_exempt_frame_receiver(checker, base))
-            }
-            Expr::Attribute(_) => !state.by_root.contains_key(root),
-            _ => false,
-        };
-        return check_comp
-            && aliases.component(root).is_some_and(|comp| {
+        return match recv {
+            Expr::Name(_) => aliases.component(root).is_some_and(|comp| {
                 state
                     .by_attr_container_comp
                     .get(&comp)
                     .is_some_and(has_other)
-            });
+            }),
+            Expr::Subscript(sub) => {
+                let (base, has_row_mask) = peel_method_chain_base_with_mask_flag(checker, recv);
+                !(has_row_mask
+                    || sub.slice.is_string_literal_expr()
+                        && state.is_exempt_frame_receiver(checker, base))
+                    && aliases.component(root).is_some_and(|comp| {
+                        state
+                            .by_attr_container_comp
+                            .get(&comp)
+                            .is_some_and(has_other)
+                    })
+            }
+            Expr::Attribute(_) => {
+                if !is_shallow_attr_expr(recv)
+                    && (state
+                        .by_attr_container_root
+                        .get(root)
+                        .is_some_and(has_other)
+                        || aliases.component(root).is_some_and(|comp| {
+                            state
+                                .by_attr_container_comp
+                                .get(&comp)
+                                .is_some_and(has_other)
+                        }))
+                {
+                    true
+                } else {
+                    has_live_distinct_attr_container(state, aliases, root, exclude)
+                }
+            }
+            _ => false,
+        };
     }
-    let base = peel_method_chain_base(recv);
-    if is_boolean_mask_expr(checker, base) || state.is_exempt_frame_receiver(checker, base) {
+    let (base, has_row_mask) = peel_method_chain_base_with_mask_flag(checker, recv);
+    if has_row_mask
+        || is_boolean_mask_expr(checker, base)
+        || state.is_exempt_frame_receiver(checker, base)
+    {
         return false;
     }
     if let Some(root) = target_root_name(base) {
@@ -2319,16 +2437,7 @@ fn receiver_hits_attr_container<'a>(
                 .is_some_and(has_other)
         });
     }
-    let mut scan = ContainerBaseScan {
-        checker,
-        state,
-        aliases,
-        exclude,
-        steps: 0,
-        found: false,
-    };
-    scan.visit_expr(base);
-    scan.found
+    scan_attr_container_base(checker, base, state, aliases, exclude)
 }
 
 fn receiver_hits_wrapper<'a>(
@@ -2978,14 +3087,35 @@ impl<'a> AliasSourceCollector<'a, '_> {
                 self.collect_comp(&c.value, &c.generators);
             }
             Expr::Generator(c) => self.collect_comp(&c.elt, &c.generators),
-            Expr::BinOp(b)
-                if (b.op == Operator::BitOr && !is_bitwise_mask_expr(self.checker, expr))
-                    || (matches!(b.op, Operator::Add | Operator::Mult)
-                        && (is_container_operand(&b.left, self.container_names)
-                            || is_container_operand(&b.right, self.container_names))) =>
-            {
-                self.collect(&b.left);
-                self.collect(&b.right);
+            Expr::BinOp(b) if b.op == Operator::BitOr => {
+                if !is_bitwise_mask_expr(self.checker, expr) {
+                    let mut stack = vec![b.right.as_ref(), b.left.as_ref()];
+                    while let Some(cur) = stack.pop() {
+                        if let Expr::BinOp(inner) = cur
+                            && inner.op == Operator::BitOr
+                        {
+                            stack.push(&inner.right);
+                            stack.push(&inner.left);
+                        } else {
+                            self.collect(cur);
+                        }
+                    }
+                }
+            }
+            Expr::BinOp(b) if matches!(b.op, Operator::Add | Operator::Mult) => {
+                if is_container_expr(self.checker, self.func_scope, expr, self.container_names) {
+                    let mut stack = vec![b.right.as_ref(), b.left.as_ref()];
+                    while let Some(cur) = stack.pop() {
+                        if let Expr::BinOp(inner) = cur
+                            && matches!(inner.op, Operator::Add | Operator::Mult)
+                        {
+                            stack.push(&inner.right);
+                            stack.push(&inner.left);
+                        } else {
+                            self.collect(cur);
+                        }
+                    }
+                }
             }
             Expr::List(l) => l.elts.iter().for_each(|e| self.collect(e)),
             Expr::Tuple(t) => t.elts.iter().for_each(|e| self.collect(e)),
@@ -3010,11 +3140,41 @@ impl<'a> AliasSourceCollector<'a, '_> {
     }
 }
 
-fn is_container_operand(expr: &Expr, container_names: &FxHashSet<&str>) -> bool {
-    matches!(
-        expr,
-        Expr::List(_) | Expr::Tuple(_) | Expr::Set(_) | Expr::Dict(_)
-    ) || matches!(expr, Expr::Name(n) if container_names.contains(n.id.as_str()))
+fn is_container_expr(
+    checker: &Checker<'_>,
+    func_scope: Option<ScopeId>,
+    expr: &Expr,
+    container_names: &FxHashSet<&str>,
+) -> bool {
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Expr::List(_)
+            | Expr::Tuple(_)
+            | Expr::Set(_)
+            | Expr::Dict(_)
+            | Expr::ListComp(_)
+            | Expr::SetComp(_)
+            | Expr::DictComp(_) => return true,
+            Expr::Name(n) if container_names.contains(n.id.as_str()) => return true,
+            Expr::Call(c)
+                if matches!(
+                    c.func.as_ref(),
+                    Expr::Name(n)
+                        if matches!(n.id.as_str(), "list" | "tuple" | "set" | "dict")
+                            && is_unshadowed_builtin(checker, n, func_scope)
+                ) =>
+            {
+                return true;
+            }
+            Expr::BinOp(b) if matches!(b.op, Operator::Add | Operator::BitOr | Operator::Mult) => {
+                stack.push(&b.right);
+                stack.push(&b.left);
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn collect_alias_source_names<'a>(
@@ -3035,9 +3195,11 @@ fn collect_alias_source_names<'a>(
     collector.collect(expr);
 }
 
-fn collect_mask_attr_containers(expr: &Expr) -> Vec<(ComparableExpr<'_>, Option<&str>)> {
+fn collect_mask_attr_containers(expr: &Expr) -> MaskAttrContainers<'_> {
     struct AttrContainerCollector<'a> {
-        containers: Vec<(ComparableExpr<'a>, Option<&'a str>)>,
+        shallow: Vec<ComparableExpr<'a>>,
+        roots: Vec<&'a str>,
+        seen_roots: FxHashSet<&'a str>,
     }
     impl<'a> Visitor<'a> for AttrContainerCollector<'a> {
         fn visit_expr(&mut self, expr: &'a Expr) {
@@ -3056,41 +3218,61 @@ fn collect_mask_attr_containers(expr: &Expr) -> Vec<(ComparableExpr<'_>, Option<
                     }
                 }
                 Expr::Attribute(attr) => {
-                    if !matches!(
-                        attr.attr.as_str(),
-                        "index"
-                            | "columns"
-                            | "values"
-                            | "array"
-                            | "loc"
-                            | "iloc"
-                            | "str"
-                            | "dt"
-                            | "cat"
-                            | "T"
-                            | "shape"
-                            | "size"
-                            | "dtype"
-                            | "dtypes"
-                            | "empty"
-                            | "ndim"
-                    ) {
-                        self.containers.push((
-                            ComparableExpr::from(attr.value.as_ref()),
-                            target_root_name(&attr.value),
-                        ));
+                    let mut chain = vec![attr];
+                    let mut base: &'a Expr = &attr.value;
+                    while let Expr::Attribute(inner) = base {
+                        chain.push(inner);
+                        base = &inner.value;
                     }
-                    self.visit_expr(&attr.value);
+                    self.visit_expr(base);
+                    let base_root = target_root_name(base);
+                    let base_is_name = base.is_name_expr();
+                    for (rev_idx, link) in chain.iter().rev().enumerate() {
+                        if matches!(
+                            link.attr.as_str(),
+                            "index"
+                                | "columns"
+                                | "values"
+                                | "array"
+                                | "loc"
+                                | "iloc"
+                                | "str"
+                                | "dt"
+                                | "cat"
+                                | "T"
+                                | "shape"
+                                | "size"
+                                | "dtype"
+                                | "dtypes"
+                                | "empty"
+                                | "ndim"
+                        ) {
+                            continue;
+                        }
+                        if base_is_name && rev_idx < 4 {
+                            self.shallow.push(ComparableExpr::from(link.value.as_ref()));
+                        }
+                        if let Some(root) = base_root
+                            && self.seen_roots.insert(root)
+                        {
+                            self.roots.push(root);
+                        }
+                    }
                 }
                 _ => visitor::walk_expr(self, expr),
             }
         }
     }
     let mut collector = AttrContainerCollector {
-        containers: Vec::new(),
+        shallow: Vec::new(),
+        roots: Vec::new(),
+        seen_roots: FxHashSet::default(),
     };
     collector.visit_expr(expr);
-    collector.containers
+    MaskAttrContainers {
+        shallow: collector.shallow,
+        roots: collector.roots,
+    }
 }
 
 fn collect_expr_names(expr: &Expr) -> FxHashSet<&str> {
@@ -3113,22 +3295,43 @@ fn collect_expr_names(expr: &Expr) -> FxHashSet<&str> {
 }
 
 fn collect_function_names(checker: &Checker<'_>, func: &StmtFunctionDef) -> FxHashSet<String> {
-    let mut names = FxHashSet::default();
+    struct BodyNameCollector {
+        names: FxHashSet<String>,
+    }
+    impl<'a> Visitor<'a> for BodyNameCollector {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if let Expr::BinOp(binop) = expr {
+                let mut stack = vec![binop.right.as_ref(), binop.left.as_ref()];
+                while let Some(cur) = stack.pop() {
+                    if let Expr::BinOp(inner) = cur {
+                        stack.push(&inner.right);
+                        stack.push(&inner.left);
+                    } else {
+                        self.visit_expr(cur);
+                    }
+                }
+                return;
+            }
+            if let Expr::Name(n) = expr {
+                self.names.insert(n.id.to_string());
+                return;
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+    let mut collector = BodyNameCollector {
+        names: FxHashSet::default(),
+    };
     for param in &func.parameters {
-        names.insert(param.name().to_string());
+        collector.names.insert(param.name().to_string());
     }
     if let Some(scope_id) = checker.scope_id_for_range(func.range()) {
         for (bound_name, _) in checker.semantic().scopes[scope_id].bindings() {
-            names.insert(bound_name.to_string());
+            collector.names.insert(bound_name.to_string());
         }
     }
-    let _ = any_over_body(&func.body, |expr| {
-        if let Expr::Name(n) = expr {
-            names.insert(n.id.to_string());
-        }
-        false
-    });
-    names
+    collector.visit_body(&func.body);
+    collector.names
 }
 
 fn allocate_mask_name(

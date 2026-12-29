@@ -78,42 +78,36 @@ def f(frame):
     let fixed_bitwise = apply_unsafe_diags(bitwise, &diags);
     assert!(fixed_bitwise.contains("mask = (frame[\"a\"] > 1) & (frame[\"b\"] < 5)"));
 
-    let loc_src = "\
+    for src in [
+        "\
 def f(frame):
     a = frame.loc[frame[\"a\"] > 1, \"x\"].sum()
     b = frame.loc[frame[\"a\"] > 1, \"y\"].sum()
     return a + b
-";
-    assert_eq!(check(loc_src).len(), 1);
-    let _ = apply_unsafe(loc_src);
-
-    let reduction_src = "\
+",
+        "\
 def f(frame):
     count = (frame[\"a\"] > 1).sum()
     share = (frame[\"a\"] > 1).mean()
     return count, share
-";
-    assert_eq!(check(reduction_src).len(), 1);
-    let _ = apply_unsafe(reduction_src);
-
-    // Mask methods with named arguments (`between(lo, hi)`, `.str.contains(pat)`) still trigger.
-    let between_src = "\
+",
+        "\
 def f(df, lo, hi):
     a = df[df[\"x\"].between(lo, hi)][\"a\"].sum()
     b = df[df[\"x\"].between(lo, hi)][\"b\"].sum()
     return a + b
-";
-    assert_eq!(check(between_src).len(), 1);
-    let _ = apply_unsafe(between_src);
-
-    let contains_src = "\
+",
+        "\
 def f(df, pat):
     a = df[df[\"s\"].str.contains(pat)][\"a\"].sum()
     b = df[df[\"s\"].str.contains(pat)][\"b\"].sum()
     return a + b
-";
-    assert_eq!(check(contains_src).len(), 1);
-    let _ = apply_unsafe(contains_src);
+",
+    ] {
+        let diags = check(src);
+        assert_eq!(diags.len(), 1, "expected hit for:\n{src}");
+        let _ = apply_unsafe_diags(src, &diags);
+    }
 
     // Chained receivers (`abs().between`, `.str.lower().str.contains`), `quantile(lo)` on a
     // subscript, and unrelated pure generators in the same function still trigger.
@@ -586,12 +580,15 @@ fn repeated_mask_escaping_views_callbacks_and_nested_lambdas() {
         assert!(check(clean).is_empty(), "expected clean for:\n{clean}");
     }
 
-    // Deeply nested lambdas stay O(N) (no exponential blowup).
+    // Deeply nested lambdas stay O(N) (no exponential blowup), with a real mask outside the
+    // lambdas so the prefilter does not bypass analysis.
     let mut nested = String::from("x");
     for _ in 0..20 {
         nested = format!("x.assign(c=lambda x: {nested})");
     }
-    let deep_src = format!("def f(x):\n    return {nested}\n");
+    let deep_src = format!(
+        "def f(x):\n    a = (x > 0).sum()\n    b = {nested}\n    return a, b, (x > 0).mean()\n"
+    );
     assert!(check(&deep_src).is_empty());
 }
 
@@ -696,6 +693,13 @@ def f(df):
     b = (df.price > 1).mean()
     return a, b
 ",
+        "\
+def f(df):
+    head = df.head()
+    lo = df.loc[df.v > 0, \"b\"].mean()
+    hi = df.loc[df.v > 0, \"c\"].mean()
+    return head, lo, hi
+",
     ] {
         let diags = check(pos);
         assert_eq!(diags.len(), 1, "expected hit for:\n{pos}");
@@ -781,6 +785,11 @@ fn repeated_mask_alias_and_nested_iteration_barriers() {
         "def f(buf):\n    a = buf[buf.data > 0].sum()\n    buf.shift(1)\n    return a, buf[buf.data > 0].sum()\n",
         "def f(x, box):\n    ys = [box]\n    a = x[x > box.limit].sum()\n    ys[0].shift(1)\n    return a, x[x > box.limit].sum()\n",
         "def f(x, h):\n    aliases = [x] * 2\n    a = (x > 0).sum()\n    h.between(aliases[0], 0, 1)\n    return a, (x > 0).sum()\n",
+        "def f(x, h):\n    aliases = ([x] * 2) * 2\n    a = (x > 0).sum()\n    h.between(aliases[0], 0, 1)\n    return a, (x > 0).sum()\n",
+        "def f(x, h):\n    aliases = tuple([x]) * 2\n    a = (x > 0).sum()\n    h.between(aliases[0], 0, 1)\n    return a, (x > 0).sum()\n",
+        "def f(h, box):\n    h.b = box\n    a = (box.data > h.limit).sum()\n    h.b.shift(1)\n    return a, (box.data > h.limit).sum()\n",
+        "def f(h, box):\n    h.b = box\n    a = (box.data > 1).sum()\n    u = (h.flag > 0).sum()\n    h.b.shift(1)\n    return a, u, (box.data > 1).sum()\n",
+        "def f(a):\n    x = (a.b.c.d.e.f.val > 1).sum()\n    a.b.c.d.e.f.shift(1)\n    return x, (a.b.c.d.e.f.val > 1).sum()\n",
         "def f(x, Box):\n    box = Box(x)\n    a = (x > 0).sum()\n    [box][0].copy()\n    return a, (x > 0).sum()\n",
         "def f(x, Box):\n    box = Box(x)\n    other = box.sum()\n    a = (x > 0).sum()\n    other.copy()\n    return a, (x > 0).sum()\n",
         "def f(x, Box):\n    box = Box(x)\n    d = {}\n    d[box] = 1\n    b, = d\n    a = (x > 0).sum()\n    b.copy()\n    return a, (x > 0).sum()\n",

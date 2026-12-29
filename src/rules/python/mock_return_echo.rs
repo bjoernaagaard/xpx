@@ -1,5 +1,6 @@
 use ruff_python_ast::comparable::ComparableExpr;
-use ruff_python_ast::helpers::{any_over_body, is_docstring_stmt};
+use ruff_python_ast::helpers::is_docstring_stmt;
+use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{CmpOp, Expr, ExprCall, Stmt, StmtFunctionDef, UnaryOp};
 use ruff_python_semantic::ScopeKind;
 
@@ -23,10 +24,13 @@ pub fn check<'a>(checker: &mut Checker<'a>, func: &'a StmtFunctionDef) {
     if !checker.is_rule_enabled(&RULE) || !test_path(checker.path()) {
         return;
     }
+    let body = strip_docstring_and_mock_imports(&func.body);
+    if !(2..=4).contains(&body.len()) {
+        return;
+    }
     if !is_undecorated_fixture_free_test(checker, func) {
         return;
     }
-    let body = strip_docstring_and_mock_imports(&func.body);
     let matches = if let Some(scope_id) = checker.scope_id_for_range(func.range) {
         checker.with_eval_scope(scope_id, || matches_mock_return_echo(checker, body))
     } else {
@@ -66,15 +70,50 @@ fn is_undecorated_fixture_free_test(checker: &Checker<'_>, func: &StmtFunctionDe
                 && first.default.is_none()
                 && first.parameter.name.as_str() == "self"
             {
-                return !any_over_body(
-                    &func.body,
-                    |expr| matches!(expr, Expr::Name(n) if n.id.as_str() == "self"),
-                );
+                return !body_references_self(&func.body);
             }
             false
         }
         _ => false,
     }
+}
+
+fn body_references_self(body: &[Stmt]) -> bool {
+    struct SelfNameFinder {
+        found: bool,
+    }
+    impl<'a> Visitor<'a> for SelfNameFinder {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found {
+                return;
+            }
+            if let Expr::BinOp(binop) = expr {
+                let mut stack = vec![binop.right.as_ref(), binop.left.as_ref()];
+                while let Some(cur) = stack.pop() {
+                    if self.found {
+                        return;
+                    }
+                    if let Expr::BinOp(inner) = cur {
+                        stack.push(&inner.right);
+                        stack.push(&inner.left);
+                    } else {
+                        self.visit_expr(cur);
+                    }
+                }
+                return;
+            }
+            if let Expr::Name(n) = expr
+                && n.id.as_str() == "self"
+            {
+                self.found = true;
+                return;
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+    let mut finder = SelfNameFinder { found: false };
+    finder.visit_body(body);
+    finder.found
 }
 
 fn strip_docstring_and_mock_imports(mut body: &[Stmt]) -> &[Stmt] {
