@@ -234,7 +234,7 @@ pub struct CheckArgs {
     pub type_check: TypeCheckMode,
 
     /// Maximum number of worker threads (defaults to `RAYON_NUM_THREADS` or available CPU count)
-    #[arg(short = 'j', long, value_name = "N")]
+    #[arg(short = 'j', long, value_name = "N", value_parser = parse_jobs)]
     pub jobs: Option<NonZeroUsize>,
 
     #[command(flatten)]
@@ -564,7 +564,11 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
             python_version,
             type_check: args.type_check,
             #[cfg(feature = "typed")]
-            jobs: args.jobs.map_or(0, NonZeroUsize::get),
+            jobs: if matches!(input, InputMode::Stdin(_)) {
+                1
+            } else {
+                args.jobs.map_or(0, NonZeroUsize::get)
+            },
             config,
         },
         format,
@@ -769,6 +773,19 @@ fn warn_skipped_architecture(options: &CheckOptions) {
     }
 }
 
+fn parse_jobs(raw: &str) -> Result<NonZeroUsize, String> {
+    let parsed: NonZeroUsize = raw
+        .parse()
+        .map_err(|_| format!("invalid value '{raw}' for '--jobs': expected a positive integer"))?;
+    let max = rayon::max_num_threads();
+    if parsed.get() > max {
+        return Err(format!(
+            "`{raw}` exceeds the maximum supported worker count ({max})"
+        ));
+    }
+    Ok(parsed)
+}
+
 fn configure_rayon_jobs(jobs: Option<NonZeroUsize>) -> Result<()> {
     if let Some(num_threads) = jobs {
         rayon::ThreadPoolBuilder::new()
@@ -787,7 +804,7 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
     let config = load_config(args, input)?;
     let resolved = resolve_check(args, input, config)?;
     warn_skipped_architecture(&resolved.options);
-    if !resolved.options.needs_types() {
+    if !resolved.options.needs_types() && !matches!(input, InputMode::Stdin(_)) {
         configure_rayon_jobs(args.jobs)?;
     }
     let stdin_fix = matches!(input, InputMode::Stdin(_)) && args.fix.fix;
@@ -1337,5 +1354,9 @@ python-version = "3.11"
             let err = parse_check(&invalid).expect_err("invalid --jobs must fail");
             assert_eq!(err.exit_code(), i32::from(EXIT_ERROR), "{invalid:?}");
         }
+
+        let above_max = (rayon::max_num_threads() + 1).to_string();
+        let err = parse_check(&["--jobs", &above_max]).expect_err("--jobs above max must fail");
+        assert_eq!(err.exit_code(), i32::from(EXIT_ERROR));
     }
 }
