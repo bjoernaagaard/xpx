@@ -89,7 +89,9 @@ pub const BUNDLED_STUBS: &[BundledStubFile] = &[
     stub_file!("plotly", "plotly-stubs/graph_objects/__init__.pyi"),
     stub_file!("plotly", "plotly-stubs/express/__init__.pyi"),
     stub_file!("plotly", "plotly-stubs/io/__init__.pyi"),
+    stub_file!("plotly", "plotly-stubs/graph_objs/layout/__init__.pyi"),
     stub_file!("plotly", "plotly-stubs/subplots.pyi"),
+    stub_file!("plotly", "plotly-stubs/tools.pyi"),
     // Statsmodels
     stub_file!("statsmodels", "statsmodels-stubs/py.typed"),
     stub_file!("statsmodels", "statsmodels-stubs/__init__.pyi"),

@@ -4,6 +4,9 @@ use xpx::diagnostic::{Diagnostic, Fact, apply_fixes};
 use xpx::registry::RuleSet;
 use xpx::types::{TypeUncertainty, check_source_hermetic};
 
+#[path = "plotly.rs"]
+mod plotly;
+
 const COLLECT: &str = "polars/polars-collect-in-loop";
 
 fn findings(rule: &str, source: &str) -> Vec<Diagnostic> {

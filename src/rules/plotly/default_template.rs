@@ -25,11 +25,13 @@ mod typed {
     use crate::checker::Checker;
     use crate::diagnostic::{Diagnostic, Evidence, Fact};
     use crate::edits::in_f_string;
-    use crate::rules::plotly::{is_string, plotly_path};
+    use crate::rules::plotly::{
+        is_string, plotly_path,
+        typed::{figure, member, pandas_receiver},
+    };
     use crate::types::module_effects::option_call_backend;
     use crate::types::{
-        ImportWalkStatus, ObjectLibrary, ProbeId, TypeEvidence, collect_imported_side_effects,
-        expr_matches_probe_with_caller_propagation,
+        ImportWalkStatus, ObjectLibrary, TypeEvidence, collect_imported_side_effects,
     };
 
     /// Keep the first use of each API during the checker walk. Later calls may add
@@ -345,53 +347,6 @@ mod typed {
                 checker.plotly_templates.pandas = Some(PandasDraw { receiver: proof });
             }
         }
-    }
-
-    fn pandas_receiver<'a>(checker: &Checker<'a>, receiver: &'a Expr) -> Option<Evidence> {
-        receiver_proof(
-            checker,
-            receiver,
-            [ProbeId::PandasDataFrame, ProbeId::PandasSeries],
-        )
-    }
-
-    fn member(checker: &Checker<'_>, target: &Expr) -> Option<Evidence> {
-        let name = checker
-            .facts()?
-            .provider()
-            .library_member(target, "plotly")?;
-        Some(Evidence::new(
-            target.range(),
-            Fact::Type(TypeEvidence::matched_with(
-                vec![],
-                Some(format!("plotly.{name}")),
-                Some("Resolved Plotly member".into()),
-            )),
-        ))
-    }
-
-    fn figure<'a>(checker: &Checker<'a>, receiver: &'a Expr) -> Option<Evidence> {
-        receiver_proof(
-            checker,
-            receiver,
-            [ProbeId::PlotlyFigure, ProbeId::PlotlyFigureWidget],
-        )
-    }
-
-    fn receiver_proof<'a>(
-        checker: &Checker<'a>,
-        receiver: &'a Expr,
-        probes: [ProbeId; 2],
-    ) -> Option<Evidence> {
-        let facts = checker.facts()?;
-        let function = checker.enclosing_function();
-        let proof = probes
-            .into_iter()
-            .map(|probe| {
-                expr_matches_probe_with_caller_propagation(facts, function, receiver, probe)
-            })
-            .find(|proof| proof.matched)?;
-        Some(Evidence::new(receiver.range(), Fact::Type(proof)))
     }
 
     fn tinted(value: &Expr) -> bool {
