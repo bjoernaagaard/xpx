@@ -16,7 +16,8 @@ use xpx::registry::{
 
 /// Explicit allowlist for curated rules that genuinely have no `# xpd:` marker anywhere in
 /// `curated-rules/samples`. Pre-populated in Wave 0 by scanning all 566 rules.
-const RULES_WITHOUT_POSITIVE_MARKERS: &[&str] = &["python/module-getattr-shim"];
+const RULES_WITHOUT_POSITIVE_MARKERS: &[&str] =
+    &["python/mock-return-echo", "python/module-getattr-shim"];
 
 /// Packs exercised together in the shared `samples/nixtla/` fixture directory.
 const NIXTLA_PACKS: &[Pack] = &[
@@ -96,6 +97,7 @@ fn load_spec_index(root: &Path) -> Option<SpecIndex> {
     insert_catalog_rules(&pure_path, &mut by_full_id, &mut by_short_name);
 
     let fact_gated_path = root.join("rules-fact-gated.json");
+    let behavioral_path = root.join("rules-behavioral.json");
     let all_path = root.join("rules-all.json");
     if fact_gated_path.is_file() {
         insert_catalog_rules(&fact_gated_path, &mut by_full_id, &mut by_short_name);
@@ -106,6 +108,18 @@ fn load_spec_index(root: &Path) -> Option<SpecIndex> {
             std::env::var_os("XPX_REQUIRE_GOLDEN").is_none(),
             "fact-gated catalog not found at {} or {}",
             fact_gated_path.display(),
+            all_path.display()
+        );
+    }
+    if behavioral_path.is_file() {
+        insert_catalog_rules(&behavioral_path, &mut by_full_id, &mut by_short_name);
+    } else if all_path.is_file() {
+        insert_catalog_rules(&all_path, &mut by_full_id, &mut by_short_name);
+    } else {
+        assert!(
+            std::env::var_os("XPX_REQUIRE_GOLDEN").is_none(),
+            "behavioral catalog not found at {} or {}",
+            behavioral_path.display(),
             all_path.display()
         );
     }
@@ -640,7 +654,7 @@ fn registered_rules_match_pure_spec_metadata_and_exercise_fixes() {
     for rule in all_rules() {
         let Some(spec_rule) = spec.by_full_id.get(rule.id) else {
             failures.push(format!(
-                "registered rule `{}` not found in rules-pure.json or rules-fact-gated.json",
+                "registered rule `{}` not found in rules-pure.json, rules-fact-gated.json, or rules-behavioral.json",
                 rule.id
             ));
             continue;

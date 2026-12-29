@@ -53,6 +53,7 @@ pub enum Pack {
     Statsforecast = 41,
     Statsmodels = 42,
     Utilsforecast = 43,
+    Optimize = 44,
 }
 
 impl Serialize for Pack {
@@ -68,7 +69,7 @@ pub struct PackMeta {
     pub import_roots: &'static [&'static str],
 }
 
-const PACK_META: [PackMeta; 44] = [
+const PACK_META: [PackMeta; 45] = [
     PackMeta {
         name: "arch",
         every_file: false,
@@ -289,6 +290,11 @@ const PACK_META: [PackMeta; 44] = [
         every_file: false,
         import_roots: &["utilsforecast"],
     },
+    PackMeta {
+        name: "optimize",
+        every_file: true,
+        import_roots: &[],
+    },
 ];
 
 impl Pack {
@@ -337,6 +343,7 @@ impl Pack {
         Self::Statsforecast,
         Self::Statsmodels,
         Self::Utilsforecast,
+        Self::Optimize,
     ];
 
     #[must_use]
@@ -519,6 +526,7 @@ pub const PACK_RULES: &[&[&RuleMeta]] = &[
     crate::rules::statsforecast::RULES,
     crate::rules::statsmodels::RULES,
     crate::rules::utilsforecast::RULES,
+    crate::rules::optimize::RULES,
 ];
 
 /// Rules that require the opt-in `typed` (`ty_python_semantic`) build.
@@ -586,6 +594,7 @@ pub const PACK_UNEXERCISED_FIX_REASONS: &[&[(&str, &str)]] = &[
     crate::rules::statsforecast::UNEXERCISED_FIX_REASONS,
     crate::rules::statsmodels::UNEXERCISED_FIX_REASONS,
     crate::rules::utilsforecast::UNEXERCISED_FIX_REASONS,
+    crate::rules::optimize::UNEXERCISED_FIX_REASONS,
 ];
 
 const _: () = assert!(PACK_UNEXERCISED_FIX_REASONS.len() + 1 == Pack::ALL.len());
@@ -634,6 +643,7 @@ pub const PACK_FIX_SAFETY_OVERRIDES: &[&[(&str, FixSafety, &str)]] = &[
     crate::rules::statsforecast::FIX_SAFETY_OVERRIDES,
     crate::rules::statsmodels::FIX_SAFETY_OVERRIDES,
     crate::rules::utilsforecast::FIX_SAFETY_OVERRIDES,
+    crate::rules::optimize::FIX_SAFETY_OVERRIDES,
 ];
 
 pub const META_RULES: &[&RuleMeta] = &[
@@ -1083,6 +1093,7 @@ mod tests {
         assert_eq!(Pack::FeatureEngineering.as_str(), "feature-engineering");
         assert_eq!(Pack::TimeSeries.as_str(), "time-series");
         assert!(Pack::Python.meta().every_file);
+        assert!(Pack::Optimize.meta().every_file);
         assert!(Pack::Sklearn.meta().import_roots.contains(&"xgboost"));
         assert!(
             Pack::OptunaIntegration
@@ -1090,7 +1101,7 @@ mod tests {
                 .import_roots
                 .contains(&"optuna")
         );
-        assert_eq!(Pack::ALL.len(), 44);
+        assert_eq!(Pack::ALL.len(), 45);
         assert_eq!(Pack::Xpx as u8, 37);
         assert_eq!(Pack::Coreforecast as u8, 38);
         assert_eq!(Pack::Hierarchicalforecast as u8, 39);
@@ -1098,6 +1109,7 @@ mod tests {
         assert_eq!(Pack::Statsforecast as u8, 41);
         assert_eq!(Pack::Statsmodels as u8, 42);
         assert_eq!(Pack::Utilsforecast as u8, 43);
+        assert_eq!(Pack::Optimize as u8, 44);
     }
 
     #[test]

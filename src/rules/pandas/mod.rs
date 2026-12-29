@@ -108,6 +108,9 @@ pub mod silent_dtype_coercion;
 pub mod sort_then_head;
 pub mod stack_dropna;
 pub mod stack_then_reset_index;
+pub mod step_joins_existing_column;
+pub mod step_order;
+pub mod step_reads_later_column;
 pub mod str_replace_regex_default;
 pub mod strftime_date_part;
 pub mod strftime_round_trip;
@@ -260,6 +263,8 @@ pub const RULES: &[&RuleMeta] = &[
     &sort_then_head::RULE,
     &stack_dropna::RULE,
     &stack_then_reset_index::RULE,
+    &step_joins_existing_column::RULE,
+    &step_reads_later_column::RULE,
     &str_replace_regex_default::RULE,
     &strftime_date_part::RULE,
     &strftime_round_trip::RULE,
@@ -322,7 +327,9 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
 ];
 
 #[inline]
-pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
+pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
+    step_order::check(checker);
+}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
@@ -1723,6 +1730,15 @@ pub fn is_test_path(path: &Path) -> bool {
             .is_some_and(|stem| {
                 stem == "conftest" || stem.starts_with("test_") || stem.ends_with("_test")
             })
+}
+
+/// Returns `true` if each argument is a literal, without `*args` or `**kwargs`.
+pub fn has_only_literals(arguments: &Arguments) -> bool {
+    arguments.args.iter().all(Expr::is_literal_expr)
+        && arguments
+            .keywords
+            .iter()
+            .all(|keyword| keyword.arg.is_some() && keyword.value.is_literal_expr())
 }
 
 /// Returns `false` for a call with `*args` or `**kwargs`, which can hold any argument.

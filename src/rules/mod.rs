@@ -18,6 +18,7 @@ pub mod mlforecast;
 pub mod model_diagnostics;
 pub mod numpy;
 pub mod optbinning;
+pub mod optimize;
 pub mod optuna;
 pub mod optuna_integration;
 pub mod pandas;
@@ -198,6 +199,9 @@ macro_rules! define_hook_dispatch {
             }
             if checker.is_pack_active(Pack::Utilsforecast) {
                 utilsforecast::$hook(checker, node);
+            }
+            if checker.is_pack_active(Pack::Optimize) {
+                optimize::$hook(checker, node);
             }
         }
     };
