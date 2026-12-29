@@ -1,3 +1,6 @@
+#[cfg(all(feature = "typed", panic = "abort"))]
+compile_error!("typed analysis requires panic=unwind for Salsa cancellation");
+
 use std::sync::LazyLock;
 
 use anyhow::{Result, bail};
@@ -1132,7 +1135,7 @@ fn validate_no_explicit_typed_selection(
             bail!("rule {rule_id} requires type checking (remove `--type-check off`)");
         }
         bail!(
-            "rule {rule_id} requires the typed build (from the xpx source directory, run `cargo install --locked --features typed --path .`)"
+            "rule {rule_id} requires the typed build. Run `xpx-typed` (install with `uv tool install xpx-typed` or `pip install \"xpx[typed]\"`)"
         );
     };
 
@@ -1276,7 +1279,7 @@ mod tests {
         .expect_err("explicit typed rule must error in pure build");
         assert_eq!(
             err_full.to_string(),
-            "rule statsmodels/compare-f-test-robust-covariance requires the typed build (from the xpx source directory, run `cargo install --locked --features typed --path .`)"
+            "rule statsmodels/compare-f-test-robust-covariance requires the typed build. Run `xpx-typed` (install with `uv tool install xpx-typed` or `pip install \"xpx[typed]\"`)"
         );
 
         let err_short = RuleSet::from_catalog(
@@ -1287,9 +1290,11 @@ mod tests {
             TypeCheckMode::Auto,
         )
         .expect_err("explicit typed short name must error in pure build");
-        assert!(err_short.to_string().contains(
-            "requires the typed build (from the xpx source directory, run `cargo install --locked --features typed --path .`)"
-        ));
+        assert!(
+            err_short
+                .to_string()
+                .contains("requires the typed build. Run `xpx-typed`")
+        );
 
         // Selecting a typed-only pack fails loudly in a pure build.
         let err_pack = RuleSet::from_catalog(

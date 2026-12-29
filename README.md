@@ -29,15 +29,26 @@ uv tool install xpx
 pip install xpx
 ```
 
-The 0.3.1 PyPI wheels ship the pure analyzer, which uses syntax and name resolution without a type checker. CI caps the stripped Linux release binary at 12 MiB. `xpx` defines no `xpx[typed]` extra.
+`xpx` uses syntax and name resolution without a type checker. CI caps the stripped Linux binary at 12 MiB.
 
-You can build a local wheel or compile the experimental `typed` feature from a source checkout with Rust `1.101`. The `typed` feature bundles Astral's `ty` crates and Phase 2A type helpers; no shipping rule requires it in 0.3.1.
+### Type-aware checks
+
+Starting with 0.4.0, use `xpx-typed` to run the same checks plus rules that need Astral's `ty`. For example, `polars/polars-collect-in-loop` checks that the receiver is a `LazyFrame` before reporting a repeated query.
 
 ```bash
-uv build --wheel
-# or
-cargo install --path . --features typed
+uv tool install xpx-typed
+xpx-typed check --select polars/polars-collect-in-loop path/to/project
 ```
+
+To install both commands in a virtual environment, run `pip install "xpx[typed]"` or `uv pip install "xpx[typed]"`. The extra pins `xpx-typed` to the same version as `xpx`. The two commands stay independent: `xpx` always runs the pure analyzer, and uninstalling either package leaves the other command in place.
+
+`uv tool install "xpx[typed]"` exposes only `xpx` because uv puts only the requested package's executables on your PATH by default. To expose both commands, run:
+
+```bash
+uv tool install --with-executables-from xpx-typed "xpx[typed]"
+```
+
+`xpx-typed` ships as wheels for Linux (glibc and musl) and macOS on x86-64 and ARM64, and Windows on x86-64. To build it from a checkout with Rust 1.101, run `cargo install --locked --path . --features typed --bin xpx-typed`.
 
 Typed rules assume library APIs behave as declared. If your code replaces methods or functions at runtime, for example with `setattr(np, "diag", ...)`, review suggested fixes before applying them.
 
