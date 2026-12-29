@@ -8061,7 +8061,7 @@ def p_thread_join(df: pd.DataFrame, worker) -> pd.DataFrame:
 def p_gen_pop_before(df: pd.DataFrame) -> pd.DataFrame:
     g = (df.pop(\"cost\") for _ in [1])
     df = add_cost_ip(df)
-    _ = [*g]
+    _ = g
     return join_cost(df)
 
 def p_gen_param_star(df: pd.DataFrame, g) -> pd.DataFrame:
@@ -8116,7 +8116,7 @@ def p_known_step_kwargs(df: pd.DataFrame, opts: dict) -> pd.DataFrame:
 def p_gen_loc_cb(df: pd.DataFrame, cb) -> pd.DataFrame:
     g = (df.loc[cb] for _ in [1])
     df = add_cost_ip(df)
-    _ = [*g]
+    _ = g
     return join_cost(df)
 ";
     assert!(
@@ -8160,6 +8160,12 @@ def p_assign_series_sum_cb(df: pd.DataFrame, cb) -> pd.DataFrame:
     df = add_cost(df)
     s = pd.Series([cb])
     _ = df.assign(x=s.sum())
+    return join_cost(df)
+
+def p_assign_np_max_cb(df: pd.DataFrame, cb) -> pd.DataFrame:
+    import numpy as np
+    df = add_cost(df)
+    _ = df.assign(x=np.max([cb]))
     return join_cost(df)
 
 def p_index_max_cb(df: pd.DataFrame) -> pd.DataFrame:

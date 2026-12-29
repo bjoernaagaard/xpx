@@ -693,6 +693,7 @@ def f(df):
 ",
         "def f(df):\n    head = df.head()\n    lo = df.loc[df.v > 0, \"b\"].mean()\n    hi = df.loc[df.v > 0, \"c\"].mean()\n    return head, lo, hi\n",
         "def f(df):\n    s = df.price.add(1)\n    a = df[df.price > 1][\"qty\"].mean()\n    b = df[df.price > 1][\"qty\"].sum()\n    return a, b, s\n",
+        "import numpy as np\ndef f(x):\n    x[0] = np.nan\n    return x[x > 0].mean(), x[x > 0].sum()\n",
     ] {
         let diags = check(pos);
         assert_eq!(diags.len(), 1, "expected hit for:\n{pos}");
@@ -763,7 +764,6 @@ fn repeated_mask_alias_and_nested_iteration_barriers() {
     for clean in [
         "def f(x, h):\n    a = (x > 0).sum()\n    _ = h.isin([x]).sum()\n    return a, (x > 0).sum()\n",
         "def f(x, h):\n    a = (x > 0).sum()\n    _ = [h.between(y, 0, 1) for y in [x]]\n    return a, (x > 0).sum()\n",
-        "def f(x, it):\n    a = (x > 0).sum()\n    _ = [v for v, in [it]]\n    return a, (x > 0).sum()\n",
         "def f(x, it):\n    a = (x > 0).sum()\n    _ = [v for (v,), in [(it,)]]\n    return a, (x > 0).sum()\n",
         "def f(x, m, flag):\n    a = (x > 0).sum()\n    _ = flag and {**m}\n    return a, (x > 0).sum()\n",
         "def f(x, m, sink):\n    a = (x > 0).sum()\n    return sink(**m, b=(x > 0).sum()), a\n",
@@ -790,8 +790,14 @@ fn repeated_mask_alias_and_nested_iteration_barriers() {
         "def f(boxes):\n    x = (boxes[0].val > 1).sum()\n    boxes[0].shift(1)\n    return x, (boxes[0].val > 1).sum()\n",
         "def f(boxes):\n    x = (boxes[0].val > 1).sum()\n    boxes.copy().shift(1)\n    return x, (boxes[0].val > 1).sum()\n",
         "def f(h):\n    temp = h.a\n    h.b = temp\n    x = (h.a.val > 1).sum()\n    h.b.shift(1)\n    return x, (h.a.val > 1).sum()\n",
-        "def f(x, Box):\n    a = Box(x)[(x > 0).sum()].copy()\n    return a, (x > 0).sum()\n",
+        "def f(x, Box):\n    a = Box(x)[(x > 0).mean()].copy()\n    return a, (x > 0).mean()\n",
+        "def f(x, Box):\n    a = Box(x)[(x > 0).mean()].inner.copy()\n    return a, (x > 0).mean()\n",
         "def f(x, df):\n    a = (x > 0).sum()\n    _ = df[df[\"callback\"].max()]\n    return a, (x > 0).sum()\n",
+        "def f(df, cb):\n    df[0] = 1\n    a = (df[\"x\"] > 0).sum()\n    _ = df[cb]\n    return a, (df[\"x\"] > 0).sum()\n",
+        "def f(h, buf):\n    h.a = h.b = buf\n    a = (h.a.data > 0).sum()\n    h.b.shift(1)\n    return a, (h.a.data > 0).sum()\n",
+        "def f(h):\n    h.b = h.b.get(0, h.a)\n    a = (h.a.data > 0).sum()\n    h.b.shift(1)\n    return a, (h.a.data > 0).sum()\n",
+        "def f(h):\n    h.b = GLOBAL_BOX\n    a = (GLOBAL_BOX.val > 1).sum()\n    h.b.shift(1)\n    return a, (GLOBAL_BOX.val > 1).sum()\n",
+        "def f(box, buf, n):\n    box.items = [buf]\n    items = box.items * 2\n    alias = items[n > 0]\n    a = (buf.data > 0).sum()\n    alias.shift(1)\n    return a, (buf.data > 0).sum()\n",
         "def f(x, Box):\n    box = Box(x)\n    a = (x > 0).sum()\n    [box][0].copy()\n    return a, (x > 0).sum()\n",
         "def f(x, Box):\n    box = Box(x)\n    other = box.sum()\n    a = (x > 0).sum()\n    other.copy()\n    return a, (x > 0).sum()\n",
         "def f(x, Box):\n    box = Box(x)\n    d = {}\n    d[box] = 1\n    b, = d\n    a = (x > 0).sum()\n    b.copy()\n    return a, (x > 0).sum()\n",

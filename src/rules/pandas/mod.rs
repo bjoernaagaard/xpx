@@ -2284,10 +2284,11 @@ pub(crate) fn is_unshadowed_builtin(
     if let Some(bid) = semantic.resolve_name(name) {
         return matches!(semantic.binding(bid).kind, BindingKind::Builtin);
     }
-    semantic
-        .scopes
-        .ancestor_ids(scope_id)
-        .all(|sid| semantic.scopes[sid].get(name.id.as_str()).is_none())
+    semantic.has_builtin_binding(name.id.as_str())
+        && semantic
+            .scopes
+            .ancestor_ids(scope_id)
+            .all(|sid| semantic.scopes[sid].get(name.id.as_str()).is_none())
 }
 
 pub(crate) fn generators_may_mutate(generators: &[ruff_python_ast::Comprehension]) -> bool {
@@ -4374,7 +4375,8 @@ impl<'a> PipelineAnalysis<'a> {
             return;
         }
         if !state.is_empty() && !summary.added_join.is_empty() {
-            let already_checked = Rc::strong_count(state) > 1
+            let already_checked = (Rc::strong_count(state) > 1
+                || state.last_step == Some(summary.func.range()))
                 && !self
                     .checked_join_pairs
                     .insert((state.id, summary.func.range()));
@@ -5784,7 +5786,13 @@ fn is_non_callable_outer_call(
             match attr.attr.as_str() {
                 "min" | "max" | "sum" => {
                     (is_module_name(checker, &attr.value)
-                        && checker.resolves_unambiguously_to_module(&attr.value, "numpy"))
+                        && checker.resolves_unambiguously_to_module(&attr.value, "numpy")
+                        && call.arguments.args.first().is_some_and(|first| {
+                            is_scalar_literal_expr(first)
+                                || receiver_is_provably_dataframe(checker, first, frames)
+                                || pandas_chain_root(checker, first, frames)
+                                    .is_some_and(|r| frames.contains(r))
+                        }))
                         || receiver_is_provably_dataframe(checker, &attr.value, frames)
                         || pandas_chain_root(checker, &attr.value, frames)
                             .is_some_and(|r| frames.contains(r))
