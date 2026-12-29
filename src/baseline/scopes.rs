@@ -8,6 +8,7 @@ use ruff_python_ast::token::{Token, TokenIterWithContext, TokenKind, Tokens};
 use ruff_python_ast::{ModModule, Stmt};
 use ruff_python_semantic::{ScopeKind, SemanticModel};
 use ruff_text_size::{Ranged, TextRange};
+use rustc_hash::FxHashMap;
 
 #[derive(Default, Clone, Copy)]
 pub(super) enum Mode {
@@ -28,6 +29,7 @@ pub(super) struct Scopes {
     mode: Mode,
     named: Vec<(TextRange, String)>,
     tokens: Vec<Token>,
+    canonical: FxHashMap<String, String>,
 }
 
 thread_local! {
@@ -68,6 +70,18 @@ pub(super) fn with_scopes<T>(mode: Mode, check: impl FnOnce() -> T) -> (T, Scope
             .take()
             .expect("scope capture stays active for one file"),
     )
+}
+
+// Several APIs can share an import range. Associate each diagnostic with
+// its external name without making wording or replacement changes part of the hash.
+pub(crate) fn capture_canonical(message: &str, external: &str) {
+    CAPTURE.with_borrow_mut(|slot| {
+        if let Some(scopes) = slot {
+            scopes
+                .canonical
+                .insert(message.to_owned(), external.to_owned());
+        }
+    });
 }
 
 pub(crate) fn capture_scopes(
@@ -187,6 +201,11 @@ impl Scopes {
                 };
                 hash = fnv1a_64_update(hash, &[0]);
             }
+        }
+        if d.rule.id == crate::rules::python::canonical_api::RULE.id
+            && let Some(symbol) = self.canonical.get(&d.message)
+        {
+            hash = fnv1a_64_update(hash, symbol.as_bytes());
         }
         hash
     }

@@ -699,11 +699,14 @@ impl Config {
             &self.project_root
         };
         let candidate = root.join(path);
-        let canonical_root = self
-            .compiled
-            .canonical_project_root
-            .as_deref()
-            .unwrap_or(root);
+        let fallback;
+        let canonical_root = if let Some(root) = self.compiled.canonical_project_root.as_deref() {
+            root
+        } else {
+            fallback = crate::diagnostic::canonicalize_existing_ancestor(root)
+                .context("cannot resolve the project root")?;
+            fallback.as_path()
+        };
         if path.file_name().is_none()
             || path
                 .components()

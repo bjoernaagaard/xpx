@@ -304,6 +304,7 @@ fn invalid_configurations_are_rejected() {
         IMPORTS.replace("id = \"internal\"", "id = \"bad/id\""),
         IMPORTS.replace("src/billing/**/*.py", "/absolute/**"),
         IMPORTS.replace("src/billing/**/*.py", "."),
+        IMPORTS.replace("src/billing/**/*.py", "src/./billing/**"),
         IMPORTS.replace("src/billing/legacy/**", "./"),
         IMPORTS.replace("billing.private\",", "[broken\","),
         IMPORTS.replace("src/billing/**/*.py", "src/../other/**"),
@@ -673,6 +674,7 @@ fn any_stable_matching_base_reports_the_definition_once() {
 fn module_references_escape_through_defaults_returns_yields_and_match_subjects() {
     let config = parse(CANONICAL);
     for stmt in [
+        "class C(Base, mod=m): pass",
         "def patch(alias=m): alias.erf = f",
         "def patch(*, alias=m): alias.erf = f",
         "def expose(): return m",
@@ -705,6 +707,14 @@ fn policy_test_discovers_from_the_invocation_directory_before_resolving_virtual_
     fs::write(project.join("xpx.toml"), CANONICAL).unwrap();
     fs::write(other.join("xpx.toml"), IMPORTS).unwrap();
     std::os::unix::fs::symlink(&other, project.join("link")).unwrap();
+    let virtual_root = project.join("link/missing");
+    let config = Config::default_with_root(&virtual_root);
+    assert_eq!(
+        config
+            .policy_test_path(Path::new("pkg/virtual.py"))
+            .unwrap(),
+        virtual_root.join("pkg/virtual.py")
+    );
     let output = cli(
         &project,
         &[
@@ -721,4 +731,105 @@ fn policy_test_discovers_from_the_invocation_directory_before_resolving_virtual_
     );
     assert_eq!(output, "");
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn canonical_api_suppressions_apply_before_deduplication() {
+    let config = parse(CANONICAL);
+    let path = "billing/use.py";
+    let src = "import math\nmath.erf(1)  # xpx: ignore[python/canonical-api]\nmath.erf(2)";
+    let hits = run(&config, path, src);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].rule.id, "python/canonical-api");
+    assert_eq!(hits[0].location.line.get(), 3);
+    let src = "import math\nmath.erf(1)\nfrom math import erf\nmath.erf(2)";
+    assert_eq!(lines(&config, path, src), [3]);
+    let src = "import math\nfrom math import erf  # xpx: ignore[python/canonical-api]\nmath.erf(1)\nmath.erf(2)  # xpx: ignore[python/canonical-api]\nmath.erf(3)";
+    assert_eq!(lines(&config, path, src), [3]);
+    let src = "import math\nmath.erf(1)  # xpx: ignore[python/canonical-api]\nmath.erf(2)  # xpx: ignore[python/canonical-api]";
+    assert!(run(&config, path, src).is_empty());
+}
+
+#[test]
+fn canonical_api_baselines_distinguish_qualified_symbols_with_identical_import_spans() {
+    let root = std::env::temp_dir().join(format!("xpx-canonical-base-{}", std::process::id()));
+    fs::create_dir_all(root.join("billing")).unwrap();
+    let file = root.join("billing/use.py");
+    fs::write(
+        root.join("xpx.toml"),
+        "[canonical-apis]\n'math.sqrt'='billing.lib.sqrt'\n'cmath.sqrt'='billing.lib.sqrt'",
+    )
+    .unwrap();
+    fs::write(&file, "from math import sqrt\n").unwrap();
+    cli(
+        &root,
+        &[
+            "check",
+            "--write-baseline",
+            "base.json",
+            "--select",
+            "python/canonical-api",
+        ],
+        0,
+    );
+    let compare = |exit| {
+        let out = cli(
+            &root,
+            &[
+                "check",
+                "--baseline",
+                "base.json",
+                "--select",
+                "python/canonical-api",
+                "--format",
+                "json",
+            ],
+            exit,
+        );
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()
+    };
+    fs::write(
+        root.join("xpx.toml"),
+        "[canonical-apis]\n'math.sqrt'='billing.lib.other'\n'cmath.sqrt'='billing.lib.sqrt'",
+    )
+    .unwrap();
+    assert_eq!(compare(0)["summary"]["unchanged"], 1);
+    fs::write(&file, "from cmath import sqrt\n").unwrap();
+    let report = compare(1);
+    assert_eq!(
+        report["summary"],
+        serde_json::json!({"new":1,"unchanged":0,"resolved":1})
+    );
+    assert_eq!(report["diagnostics"][0]["column"], 19);
+    assert!(
+        report["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cmath.sqrt")
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn boolean_tests_do_not_expose_modules_but_boolean_values_can() {
+    let config = parse(CANONICAL);
+    for stmt in [
+        "if m and ready: pass",
+        "if (m and ready) or done: pass",
+        "while m or ready: break",
+        "assert m and ready",
+        "ok = not (m and ready)",
+        "value = 1 if m and ready else 0",
+    ] {
+        let src = format!("import math as m\n{stmt}\nm.erf(1)");
+        assert_eq!(lines(&config, "billing/use.py", &src), [3], "{src}");
+    }
+    for stmt in [
+        "alias = ready and m",
+        "if mutate(m or other): pass",
+        "assert ready, m or other",
+    ] {
+        let src = format!("import math as m\n{stmt}\nm.erf(1)");
+        assert!(run(&config, "billing/use.py", &src).is_empty(), "{src}");
+    }
 }

@@ -17,7 +17,7 @@ use crate::config::{Config, resolve_existing_or_lexical};
 use crate::diagnostic::canonicalize_existing_ancestor;
 use crate::registry::{META_RULES, Severity, all_rules};
 use crate::{CheckOptions, CheckSummary, FileCheckResult, collect_python_files_with_config};
-pub(crate) use scopes::{capture_scopes, historical, recording_snapshot};
+pub(crate) use scopes::{capture_canonical, capture_scopes, historical, recording_snapshot};
 
 #[derive(Debug, clap::Args)]
 pub struct BaselineArgs {

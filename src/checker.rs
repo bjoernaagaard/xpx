@@ -187,32 +187,40 @@ impl<'a> Checker<'a> {
             .map(Cow::Borrowed);
         }
         checker.visit_body(&module.body);
-        if let Some(policies) = checker.policies.take() {
-            policies.finish(&mut checker);
-        }
-        checker.isolate_import_fixes();
-        if source.contains("xpx:") {
-            let mut diagnostics = std::mem::take(&mut checker.diagnostics);
-            let source_derived_name_active = checker.source_references.is_some();
-            let ctx = SuppressionContext {
-                meta: MetaEmitContext {
-                    source: checker.source,
-                    path: citation_path.as_deref().unwrap_or(checker.path),
-                    locator: checker.locator(),
-                    rule_set: checker.rule_set,
-                    config: checker.config,
-                    source_derived_name_active,
-                },
-                tokens: checker.tokens,
-                indexer: checker.indexer(),
-            };
-            apply_suppressions(&ctx, &mut diagnostics);
-            checker.diagnostics = diagnostics;
-        }
+        checker.finish_diagnostics(citation_path.as_deref().unwrap_or(path));
         if !checker.diagnostics.is_empty() {
             crate::baseline::capture_scopes(module, tokens, Some(&checker.semantic));
         }
         checker.diagnostics
+    }
+
+    fn finish_diagnostics(&mut self, suppression_path: &Path) {
+        let mut canonical = self
+            .policies
+            .take()
+            .map_or_default(|policies| policies.finish(self));
+        self.isolate_import_fixes();
+        if self.source.contains("xpx:") {
+            let mut diagnostics = std::mem::take(&mut self.diagnostics);
+            let source_derived_name_active = self.source_references.is_some();
+            let ctx = SuppressionContext {
+                meta: MetaEmitContext {
+                    source: self.source,
+                    path: suppression_path,
+                    locator: self.locator(),
+                    rule_set: self.rule_set,
+                    config: self.config,
+                    source_derived_name_active,
+                },
+                tokens: self.tokens,
+                indexer: self.indexer(),
+            };
+            apply_suppressions(&ctx, &mut diagnostics, &mut canonical);
+            self.diagnostics = diagnostics;
+        }
+        if !canonical.is_empty() {
+            rules::python::canonical_api::report(self, &canonical);
+        }
     }
 
     // A module-private rename can be reported before a conflicting import is requested.

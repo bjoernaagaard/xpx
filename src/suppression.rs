@@ -10,6 +10,7 @@ use rustc_hash::FxHashMap;
 use crate::config::Config;
 use crate::diagnostic::Diagnostic;
 use crate::registry::{FixSafety, META_RULES, Pack, RuleMeta, RuleSet, Severity, all_rules};
+use crate::rules::python::canonical_api;
 
 pub static UNUSED_SUPPRESSION_RULE: RuleMeta = RuleMeta {
     id: "xpx/unused-suppression",
@@ -417,7 +418,11 @@ pub(crate) struct SuppressionContext<'a> {
 
 /// Filter suppressed diagnostics in place and append any `xpx/invalid-suppression` or
 /// `xpx/unused-suppression` diagnostics.
-pub(crate) fn apply_suppressions(ctx: &SuppressionContext<'_>, diagnostics: &mut Vec<Diagnostic>) {
+pub(crate) fn apply_suppressions(
+    ctx: &SuppressionContext<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+    canonical: &mut Vec<canonical_api::Hit<'_>>,
+) {
     let mut parsed = ParsedSuppressions::from_tokens(
         ctx.meta.source,
         ctx.tokens,
@@ -435,15 +440,12 @@ pub(crate) fn apply_suppressions(ctx: &SuppressionContext<'_>, diagnostics: &mut
     );
     let mut candidates = Vec::with_capacity(4);
 
-    diagnostics.retain(|diag| {
-        collect_candidate_lines(
-            diag.range,
-            ctx.meta.locator,
-            &jump_intervals,
-            &mut candidates,
-        );
-        !parsed.suppress_diagnostic(&candidates, diag.rule.id)
-    });
+    let mut visible = |range, rule| {
+        collect_candidate_lines(range, ctx.meta.locator, &jump_intervals, &mut candidates);
+        !parsed.suppress_diagnostic(&candidates, rule)
+    };
+    diagnostics.retain(|diag| visible(diag.range, diag.rule.id));
+    canonical.retain(|hit| visible(hit.range(), canonical_api::RULE.id));
 
     parsed.emit_meta_diagnostics(&ctx.meta, diagnostics);
 }

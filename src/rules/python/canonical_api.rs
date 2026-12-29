@@ -2,6 +2,7 @@ use std::path::Path;
 
 use anyhow::{Result, ensure};
 use ruff_text_size::TextRange;
+use rustc_hash::FxHashSet;
 use serde::Deserialize;
 
 use crate::checker::Checker;
@@ -89,20 +90,36 @@ pub(crate) struct Hit<'a> {
 }
 
 impl Hit<'_> {
-    pub(crate) fn report(self, checker: &mut Checker<'_>, stable: impl Fn(&str) -> bool) {
-        let range = match self.evidence {
-            Evidence::Import(range) => range,
-            Evidence::Access(range) if stable(&self.api.external) => range,
-            Evidence::Access(_) => return,
-        };
-        checker.report(
-            &RULE,
-            range,
-            format!(
-                "Use `{}` instead of `{}`.",
-                self.api.replacement, self.api.external
-            ),
-        );
+    pub(crate) fn stable(&self, stable: impl Fn(&str) -> bool) -> bool {
+        matches!(self.evidence, Evidence::Import(_)) || stable(&self.api.external)
+    }
+
+    pub(crate) fn range(&self) -> TextRange {
+        match self.evidence {
+            Evidence::Import(range) | Evidence::Access(range) => range,
+        }
+    }
+}
+
+// Only unsuppressed occurrences compete for the single diagnostic per symbol.
+// An explicit import takes priority over an access, even if it occurs later.
+pub(crate) fn report(checker: &mut Checker<'_>, hits: &[Hit<'_>]) {
+    let imports: FxHashSet<_> = hits
+        .iter()
+        .filter(|hit| matches!(hit.evidence, Evidence::Import(_)))
+        .map(|hit| hit.api.external.as_str())
+        .collect();
+    let mut seen = FxHashSet::default();
+    for hit in hits {
+        let external = hit.api.external.as_str();
+        if (matches!(hit.evidence, Evidence::Access(_)) && imports.contains(external))
+            || !seen.insert(external)
+        {
+            continue;
+        }
+        let message = format!("Use `{}` instead of `{external}`.", hit.api.replacement);
+        crate::baseline::capture_canonical(&message, external);
+        checker.report(&RULE, hit.range(), message);
     }
 }
 
@@ -115,12 +132,5 @@ pub(crate) fn check<'a>(
     let Some(&api) = apis.iter().find(|api| api.external == symbol) else {
         return;
     };
-    if let Some(hit) = hits.iter_mut().find(|h| h.api.external == symbol) {
-        // An explicit import remains evidence even when a module escapes.
-        if matches!(hit.evidence, Evidence::Access(_)) && matches!(evidence, Evidence::Import(_)) {
-            hit.evidence = evidence;
-        }
-    } else {
-        hits.push(Hit { api, evidence });
-    }
+    hits.push(Hit { api, evidence });
 }

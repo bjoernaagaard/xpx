@@ -122,10 +122,9 @@ fn globs(patterns: &[String], paths: bool) -> Result<GlobSet> {
         let normalized;
         let pattern = if paths {
             let (path, anchored) = normalize_glob_pattern(raw, "paths", "policy", true)?;
-            ensure!(path != ".", "empty policy path glob `{raw}`");
             ensure!(
-                !path.split('/').any(|part| part == ".."),
-                "parent component in policy glob `{raw}`"
+                !path.split('/').any(|part| matches!(part, "." | "..")),
+                "relative component in policy glob `{raw}`"
             );
             normalized = if !anchored && !path.contains('/') {
                 format!("**/{path}")
@@ -460,7 +459,33 @@ fn qualified(checker: &Checker<'_>, expr: &Expr, module: &[String]) -> Option<St
     Some(semantic.resolve_qualified_name(expr)?.to_string())
 }
 
-impl FilePolicies<'_> {
+// A short-circuit expression can return an operand, unless its result
+// is used only for truth testing. Stop at any intervening value consumer.
+fn boolean_test(checker: &Checker<'_>, expr: &Expr) -> bool {
+    let model = checker.semantic();
+    let mut range = expr.range();
+    for parent in model.current_expressions().skip(1) {
+        match parent {
+            Expr::BoolOp(_) => range = parent.range(),
+            Expr::UnaryOp(op) => return op.op == UnaryOp::Not,
+            Expr::If(branch) => return branch.test.range() == range,
+            _ => return false,
+        }
+    }
+    match model.current_statement() {
+        Stmt::If(s) => {
+            s.test.range() == range
+                || s.elif_else_clauses
+                    .iter()
+                    .any(|c| c.test.as_ref().is_some_and(|test| test.range() == range))
+        }
+        Stmt::While(s) => s.test.range() == range,
+        Stmt::Assert(s) => s.test.range() == range,
+        _ => false,
+    }
+}
+
+impl<'a> FilePolicies<'a> {
     pub(crate) fn check_stmt(&mut self, checker: &Checker<'_>, stmt: &Stmt) {
         match stmt {
             Stmt::Import(s) => {
@@ -501,7 +526,12 @@ impl FilePolicies<'_> {
                 }
                 self.definition(checker, &f.name, &[]);
             }
-            Stmt::ClassDef(c) => self.definition(checker, &c.name, c.bases()),
+            Stmt::ClassDef(c) => {
+                for kw in c.keywords() {
+                    self.escape(checker, &kw.value);
+                }
+                self.definition(checker, &c.name, c.bases());
+            }
             _ => {}
         }
     }
@@ -581,7 +611,6 @@ impl FilePolicies<'_> {
                         | Expr::Lambda(_)
                         | Expr::Yield(_)
                         | Expr::YieldFrom(_)
-                        | Expr::BoolOp(_)
                 )
             )
         {
@@ -601,6 +630,11 @@ impl FilePolicies<'_> {
                         canonical_api::Evidence::Access(expr.range()),
                         &mut self.canonical,
                     );
+                }
+            }
+            Expr::BoolOp(op) if self.track_origins && !boolean_test(checker, expr) => {
+                for value in &op.values {
+                    self.escape(checker, value);
                 }
             }
             Expr::If(branch) => {
@@ -663,7 +697,7 @@ impl FilePolicies<'_> {
         }
     }
 
-    pub(crate) fn finish(self, checker: &mut Checker<'_>) {
+    pub(crate) fn finish(mut self, checker: &mut Checker<'_>) -> Vec<canonical_api::Hit<'a>> {
         // A later store can precede a deferred function invocation. Reject uncertain
         // origins over the entire file, independent of statement traversal order.
         let stable = |name: &str| {
@@ -676,9 +710,8 @@ impl FilePolicies<'_> {
                 checker.report(policy.rule, range, policy.message.as_str());
             }
         }
-        for hit in self.canonical {
-            hit.report(checker, stable);
-        }
+        self.canonical.retain(|hit| hit.stable(stable));
+        self.canonical
     }
 }
 
