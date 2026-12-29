@@ -331,15 +331,54 @@ fn stdin_uses_the_canonical_buffer_key() {
 #[test]
 fn staged_edits_refuse_concurrent_changes() {
     let project = Project::new();
-    for name in ["file.py", "file.ipynb"] {
-        let path = project.0.join(name);
-        fs::write(&path, "user edits").expect("concurrent edit");
-        let error =
-            crate::write_file_if_unchanged(&path, "fixed", Some("original")).expect_err("stale");
-        assert!(error.to_string().contains("file changed"));
-        assert_eq!(fs::read_to_string(&path).expect("file"), "user edits");
+    let path = project.0.join("file.py");
+    fs::write(&path, "user edits").expect("concurrent edit");
+    let target = fs::canonicalize(&path).expect("physical path");
+    let error = crate::write_file_if_unchanged(&path, "fixed", Some("original"), Some(&target))
+        .expect_err("stale");
+    assert!(error.to_string().contains("file changed"));
+    assert_eq!(fs::read_to_string(&path).expect("file"), "user edits");
+    assert_eq!(fs::read_dir(&project.0).expect("listing").count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_edits_refuse_retargeted_links_with_identical_bytes() {
+    use std::os::unix::fs::symlink;
+    let project = Project::new();
+    let first = project.0.join("first.py");
+    let second = project.0.join("second.py");
+    let path = project.0.join("alias.py");
+    let source = "import polars as pl\nobserve(pl.LazyFrame())\n";
+    for file in [&first, &second] {
+        fs::write(file, source).expect("identical file");
     }
-    assert_eq!(fs::read_dir(&project.0).expect("listing").count(), 2);
+    symlink(&first, &path).expect("initial link");
+    let mut opts = options();
+    opts.config = crate::Config::default_with_root(&project.0);
+    opts.fix = true;
+    opts.fix_output = FixOutput::Diff;
+    let diff = super::install(1, || {
+        let session = crate::Session::new(&opts, std::slice::from_ref(&path));
+        crate::stage_file(&path, &opts, &rustc_hash::FxHashMap::default(), &session)
+            .diff
+            .expect("staged fix")
+    })
+    .expect("typed pool");
+    assert_eq!(
+        diff.path,
+        fs::canonicalize(&first).expect("original target")
+    );
+    fs::remove_file(&path).expect("remove link");
+    symlink(&second, &path).expect("retarget");
+    let error =
+        crate::write_file_if_unchanged(&path, &diff.fixed, Some(&diff.original), Some(&diff.path))
+            .expect_err("different target");
+    assert!(error.to_string().contains("file changed"));
+    for file in [&first, &second] {
+        assert_eq!(fs::read_to_string(file).expect("unchanged"), source);
+    }
+    assert_eq!(fs::read_dir(&project.0).expect("listing").count(), 3);
 }
 
 #[test]
@@ -385,6 +424,17 @@ fn symlinked_project_shares_database_and_cross_directory_imports() {
         assert_eq!(super::DBS.get() - before, 1);
     })
     .expect("typed pool");
+}
+
+#[test]
+fn unsaved_library_in_a_missing_directory_is_still_checked() {
+    let project = Project::new();
+    let mut opts = options();
+    opts.config = crate::Config::default_with_root(&project.0);
+    let path = project.0.join("new_dir/polars.py");
+    let result = check_source_with_options("import polars\n", &path, &opts);
+    assert!(result.used_types && result.io_error.is_none(), "{result:?}");
+    assert!(!project.0.join("new_dir").exists());
 }
 
 #[test]

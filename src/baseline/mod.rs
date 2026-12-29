@@ -787,6 +787,39 @@ mod typed_tests {
 
     #[cfg(unix)]
     #[test]
+    fn since_excludes_ignored_files_below_replaced_committed_links() {
+        let project = Project::new();
+        let root = &project.0;
+        git(root, &["init", "-q"]);
+        fs::write(root.join(".gitignore"), "gen.py\n").expect("ignore file");
+        fs::write(
+            root.join("module.py"),
+            "import polars as pl\nframe = pl.LazyFrame()\n",
+        )
+        .expect("module");
+        let alias = root.join("factory.py");
+        std::os::unix::fs::symlink("module.py", &alias).expect("committed link");
+        let consumer = root.join("consumer.py");
+        fs::write(
+            &consumer,
+            "import polars\nfrom factory import frame\nobserve(frame)\n",
+        )
+        .expect("consumer");
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        fs::remove_file(&alias).expect("remove link");
+        fs::create_dir(&alias).expect("replacement directory");
+        fs::write(alias.join("gen.py"), "pass\n").expect("ignored child");
+        let result = comparison()
+            .check(&[consumer], &options())
+            .expect("compare");
+        assert!(result.io_errors.is_empty(), "{:?}", result.io_errors);
+        let report = result.comparison.expect("counts");
+        assert_eq!((report.new, report.unchanged, report.resolved), (0, 0, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn since_resolves_committed_links_inside_external_directories() {
         use std::os::unix::fs::symlink;
         let project = Project::new();

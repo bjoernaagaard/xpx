@@ -705,6 +705,7 @@ where
             canonical_path.as_std_path(),
             current_source_obj.as_str(),
             None,
+            None,
         ) {
             db.clear_source_override(file);
             file.sync(db);

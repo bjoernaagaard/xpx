@@ -223,7 +223,8 @@ impl<'a> Engine<'a> {
             };
             // A package adapter such as pkg/polars.py is not a top-level module.
             let base = nearest_non_package_parent(&system, parent);
-            (base.starts_with(&project) && shadows(&base)).then_some(base)
+            (base.starts_with(&project) && system.is_directory(&base) && shadows(&base))
+                .then_some(base)
         });
         Ok(Target {
             system,

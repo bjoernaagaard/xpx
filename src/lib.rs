@@ -1000,6 +1000,32 @@ fn refresh_reference_diagnostics(
         .collect()
 }
 
+// Keep the input spelling for diagnostics and config, but bind a staged edit
+// to the physical file that supplied its bytes. Public previews keep their spelling.
+fn stage_file(
+    path: &Path,
+    options: &CheckOptions,
+    pre_read: &FxHashMap<PathBuf, String>,
+    session: &Session<'_>,
+) -> FileCheckResult {
+    let target = match fs::canonicalize(path) {
+        Ok(target) => target,
+        Err(err) => return io_failure(path, err.to_string()),
+    };
+    let source = match pre_read.get(&target) {
+        Some(text) => Cow::Borrowed(text.as_str()),
+        None => match fs::read_to_string(&target) {
+            Ok(text) => Cow::Owned(text),
+            Err(err) => return io_failure(path, err.to_string()),
+        },
+    };
+    let mut result = check_cached_source(path, source, options, FixExecution::InMemory, session);
+    if let Some(diff) = &mut result.diff {
+        diff.path = target;
+    }
+    result
+}
+
 pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
     in_pool(options, || check_paths_inner(paths, options))
 }
@@ -1022,17 +1048,24 @@ fn check_paths_inner(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckS
     let mut results: Vec<(PathBuf, FileCheckResult)> = files
         .par_iter()
         .map(|path| {
-            (
-                path.clone(),
-                check_path_with_cache(path, run_options.as_ref(), &pre_read, &session),
-            )
+            let result = if stage_writes {
+                stage_file(path, &run_options, &pre_read, &session)
+            } else {
+                check_path_with_cache(path, &run_options, &pre_read, &session)
+            };
+            (path.clone(), result)
         })
         .collect();
 
     if stage_writes {
         for (path, result) in &mut results {
             if let Some(diff) = result.diff.take()
-                && let Err(err) = write_file_if_unchanged(path, &diff.fixed, Some(&diff.original))
+                && let Err(err) = write_file_if_unchanged(
+                    path,
+                    &diff.fixed,
+                    Some(&diff.original),
+                    Some(&diff.path),
+                )
             {
                 *result = io_failure(path, format!("failed to write fixed file: {err}"));
             }
@@ -1116,11 +1149,17 @@ fn write_file_if_unchanged(
     path: &Path,
     contents: &str,
     original: Option<&str>,
+    expected_path: Option<&Path>,
 ) -> std::io::Result<()> {
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     // Replace the target in its own directory, leaving any symlinks intact.
     let path = fs::canonicalize(path)?;
+    if expected_path.is_some_and(|expected| expected != path) {
+        return Err(std::io::Error::other(
+            "file changed during analysis, refusing to overwrite a different target",
+        ));
+    }
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1210,7 +1249,7 @@ fn check_cached_source(
         if execution == FixExecution::AllowDiskWrite
             && options.fix_output == FixOutput::InPlace
             && let Some(diff) = result.diff.take()
-            && let Err(err) = write_file_if_unchanged(path, &diff.fixed, Some(&diff.original))
+            && let Err(err) = write_file_if_unchanged(path, &diff.fixed, Some(&diff.original), None)
         {
             return io_failure(path, format!("failed to write fixed notebook: {err}"));
         }
@@ -1289,7 +1328,7 @@ fn check_cached_source(
     } else {
         if res.fixes_applied > 0
             && let Err(err) =
-                write_file_if_unchanged(path, &final_source, original_for_diff.as_deref())
+                write_file_if_unchanged(path, &final_source, original_for_diff.as_deref(), None)
         {
             return io_failure(path, format!("failed to write fixed file: {err}"));
         }
@@ -1343,30 +1382,30 @@ fn precollect_overlapping_references(
     }
 
     let ref_files = options.config.reference_python_files_map();
-    let overlapping: Vec<(PathBuf, &PathBuf)> = files
+    let overlapping: Vec<PathBuf> = files
         .iter()
         .filter_map(|path| {
-            let key = references::canonical_or_lexical(path);
-            ref_files.contains_key(&key).then_some((key, path))
+            let key = fs::canonicalize(path).ok()?;
+            ref_files.contains_key(&key).then_some(key)
         })
         .collect();
 
-    let read_file = |(key, path): &(PathBuf, &PathBuf)| -> Option<(PathBuf, String)> {
-        let meta = fs::metadata(path).ok()?;
+    let read_file = |path: PathBuf| -> Option<(PathBuf, String)> {
+        let meta = fs::metadata(&path).ok()?;
         if meta.len() > u64::from(u32::MAX) {
             return None;
         }
-        let source = fs::read_to_string(path).ok()?;
+        let source = fs::read_to_string(&path).ok()?;
         u32::try_from(source.len())
             .is_ok()
-            .then_some((key.clone(), source))
+            .then_some((path, source))
     };
 
     let entries: Vec<(PathBuf, String)> =
         if overlapping.len() > 1 && rayon::current_thread_index().is_none() {
-            overlapping.par_iter().filter_map(read_file).collect()
+            overlapping.into_par_iter().filter_map(read_file).collect()
         } else {
-            overlapping.iter().filter_map(read_file).collect()
+            overlapping.into_iter().filter_map(read_file).collect()
         };
 
     let cached: FxHashMap<PathBuf, String> = entries.into_iter().collect();

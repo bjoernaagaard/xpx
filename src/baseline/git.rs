@@ -977,7 +977,7 @@ impl Snapshot {
         for name in &revision.tracked {
             index.fs().write_file_all(base.join(name), "")?;
         }
-        let external = Self::index_external(revision, base, &index)?;
+        let external = Self::index_external(revision, root, base, &index)?;
         // MemoryFileSystem has no symlink nodes. Index each valid link for directory
         // listings, and route its contents through the same committed-link resolver.
         let mut links = BTreeMap::new();
@@ -1042,11 +1042,12 @@ impl Snapshot {
     // Ask Git only for ignored names, collapsing ignored trees such as .venv/.
     fn index_external(
         revision: &Revision,
+        raw_root: &Path,
         root: &ruff_db::system::SystemPath,
         index: &ruff_db::system::InMemorySystem,
     ) -> Result<BTreeSet<ruff_db::system::SystemPathBuf>> {
         let ignored = git(
-            root.as_std_path(),
+            raw_root,
             &[
                 "ls-files",
                 "-z",
@@ -1065,11 +1066,16 @@ impl Snapshot {
         let mut external = BTreeSet::new();
         for name in names.chain(revision.submodules.iter().map(String::as_str)) {
             let path = root.join(name);
+            // Git link keys retain the canonical Windows verbatim prefix.
+            let raw_path = raw_root.join(name);
             // Do not overlay a historical file or link with a newly ignored tree.
             if revision.changed.contains(name)
                 || revision.renamed.contains_key(name)
                 || revision.tracks(name)
-                || revision.has_links_under(path.as_std_path())
+                || revision.has_links_under(&raw_path)
+                || raw_path
+                    .ancestors()
+                    .any(|entry| revision.links.contains_key(entry))
                 || path
                     .ancestors()
                     .any(|entry| index.fs().is_file(entry) || external.contains(entry))
