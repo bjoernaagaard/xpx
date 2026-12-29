@@ -2516,6 +2516,14 @@ class TestPatchedSuite:
             price = Mock(return_value=80)
             assert price(100) == 80
 ",
+        // Type parameter that hides `Mock`
+        "\
+from unittest.mock import Mock
+
+def test_generic[Mock]() -> None:
+    price = Mock(return_value=80)
+    assert price(100) == 80
+",
         // Fixture parameter
         "\
 from unittest.mock import Mock

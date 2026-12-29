@@ -8,7 +8,7 @@ use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_body, walk_stmt};
 use ruff_python_ast::token::TokenKind;
-use ruff_python_ast::{CmpOp, Expr, ExprCall, Operator, Stmt, StmtFunctionDef, UnaryOp};
+use ruff_python_ast::{Expr, ExprCall, ExprCompare, Operator, Stmt, StmtFunctionDef, UnaryOp};
 use ruff_python_trivia::indentation_at_offset;
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextSize};
@@ -16,6 +16,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::pandas::is_value_comparison;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "optimize/repeated-mask",
@@ -51,7 +52,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, func: &'a StmtFunctionDef) {
 struct Mask<'a> {
     first: &'a Expr,
     repeats: Vec<&'a Expr>,
-    /// The statement of `first`, unless something with a side effect runs before `first` in it.
+    /// The statement of `first`, if the mask can move before it.
     anchor: Option<&'a Stmt>,
 }
 
@@ -63,6 +64,8 @@ struct Blocks<'a> {
     rebound: FxHashMap<&'a str, TextSize>,
     /// The current statement, until something with a side effect runs in it.
     anchor: Option<&'a Stmt>,
+    /// Inside `try` or `with`, where moving a mask could change which exception is caught.
+    is_guarded: bool,
     repeated: Vec<Mask<'a>>,
 }
 
@@ -74,7 +77,7 @@ impl<'a> StatementVisitor<'a> for Blocks<'a> {
     }
 
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
-        self.anchor = Some(stmt);
+        self.anchor = (!self.is_guarded).then_some(stmt);
         match stmt {
             Stmt::Assign(assign) => {
                 self.scan(&assign.value);
@@ -104,7 +107,10 @@ impl<'a> StatementVisitor<'a> for Blocks<'a> {
             Stmt::FunctionDef(_) | Stmt::ClassDef(_) => self.forget(),
             _ => {
                 self.forget();
+                let was_guarded = self.is_guarded;
+                self.is_guarded |= matches!(stmt, Stmt::Try(_) | Stmt::With(_));
                 walk_stmt(self, stmt);
+                self.is_guarded = was_guarded;
             }
         }
     }
@@ -137,7 +143,8 @@ impl<'a> Blocks<'a> {
             Expr::Subscript(subscript) => {
                 self.scan(&subscript.value);
                 // `("no", "yes")[n > 1]` picks one value and scans nothing.
-                let selects_rows = !matches!(*subscript.value, Expr::List(_) | Expr::Tuple(_));
+                let selects_rows = !subscript.value.is_literal_expr()
+                    && !matches!(*subscript.value, Expr::List(_) | Expr::Tuple(_));
                 for key in index_keys(&subscript.slice) {
                     if selects_rows && is_mask(key) {
                         self.record(key);
@@ -159,8 +166,7 @@ impl<'a> Blocks<'a> {
                 self.scan(&binary.right);
             }
             Expr::UnaryOp(unary) => self.scan(&unary.operand),
-            // `a < b < c` reads `c` only if `a < b`.
-            Expr::Compare(compare) if compare.ops.len() == 1 => {
+            Expr::Compare(compare) if is_elementwise(compare) => {
                 for operand in &compare.operands {
                     self.scan(operand);
                 }
@@ -229,39 +235,39 @@ fn is_mask(expr: &Expr) -> bool {
     is_boolean(expr) && is_pure(expr)
 }
 
-/// A comparison, or `&`, `|`, `^` and `~` of one. `x[a & b]` can index with integers.
+/// A comparison, or `&`, `|`, `^` and `~` of comparisons. `x[(a > 0) | b]` can index with integers.
 fn is_boolean(expr: &Expr) -> bool {
     match expr {
-        Expr::Compare(compare) => matches!(
-            compare.ops.as_ref(),
-            [CmpOp::Eq | CmpOp::NotEq | CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE]
-        ),
+        Expr::Compare(compare) => is_elementwise(compare),
         Expr::BinOp(binary) => {
             matches!(
                 binary.op,
                 Operator::BitAnd | Operator::BitOr | Operator::BitXor
-            ) && (is_boolean(&binary.left) || is_boolean(&binary.right))
+            ) && is_boolean(&binary.left)
+                && is_boolean(&binary.right)
         }
         Expr::UnaryOp(unary) => unary.op == UnaryOp::Invert && is_boolean(&unary.operand),
         _ => false,
     }
 }
 
+/// One comparison. `a < b < c` may not read `c`, and `a in b` can consume `b`.
+fn is_elementwise(compare: &ExprCompare) -> bool {
+    matches!(compare.ops.as_ref(), [op] if is_value_comparison(*op))
+}
+
 /// Only names, literals, attributes, subscripts and operators.
 fn is_pure(expr: &Expr) -> bool {
-    !any_over_expr(expr, |inner| {
-        !(inner.is_literal_expr()
-            || matches!(
-                inner,
-                Expr::Name(_)
-                    | Expr::Attribute(_)
-                    | Expr::Subscript(_)
-                    | Expr::Slice(_)
-                    | Expr::Tuple(_)
-                    | Expr::BinOp(_)
-                    | Expr::UnaryOp(_)
-                    | Expr::Compare(_)
-            ))
+    !any_over_expr(expr, |inner| match inner {
+        Expr::Compare(compare) => !is_elementwise(compare),
+        Expr::Name(_)
+        | Expr::Attribute(_)
+        | Expr::Subscript(_)
+        | Expr::Slice(_)
+        | Expr::Tuple(_)
+        | Expr::BinOp(_)
+        | Expr::UnaryOp(_) => false,
+        _ => !inner.is_literal_expr(),
     })
 }
 

@@ -7200,6 +7200,7 @@ fn step_order_follows_one_frame_through_known_steps() {
         ("df.pipe(reads, 1).pipe(joins)", 0, 0),
         ("df.pipe(reads).pipe(joins, how=1)", 0, 0),
         ("joins(df) if reads(df) else None", 0, 0),
+        ("joins(reads(*df))", 0, 0),
     ] {
         for code in [
             format!("result = {pipeline}"),
@@ -7250,6 +7251,7 @@ fn step_order_forgets_frames_at_unknown_statements() {
         "@cache\ndef run(df):\n    return joins(reads(df))",
         "async def run(df):\n    return joins(reads(df))",
         "def run(df, joins):\n    return joins(reads(df))",
+        "def run[joins](df):\n    return joins(reads(df))",
         // Another definition can replace the step.
         "def joins(frame):\n    return frame\nresult = joins(reads(df))",
         "def patch():\n    global joins\n    joins = None\nresult = joins(reads(df))",
@@ -7287,6 +7289,10 @@ fn step_order_reads_only_known_steps() {
         "return frame.assign(m=frame[f\"{name}\"])",
         "return frame.assign(m=other[\"cost\"])",
         "m = pd.col(\"cost\")\nreturn frame.assign(m=m)",
+        // A row of a MultiIndex, and a function that `assign` calls.
+        "return frame.assign(m=frame.loc[\"Q1\", \"cost\"])",
+        "frame[\"m\"] = frame[\"cost\"]\nreturn frame.assign(n=clean)",
+        "frame[\"m\"] = frame[\"cost\"]\nn = clean\nreturn frame.assign(n=n)",
         // Reads that may not run.
         "return frame.assign(m=frame[\"cost\"] if n else 1)",
         "return frame.assign(m=n and frame[\"cost\"])",

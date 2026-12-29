@@ -1,12 +1,13 @@
 use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::helpers::is_docstring_stmt;
-use ruff_python_ast::{CmpOp, Expr, ExprCall, Stmt, StmtFunctionDef, UnaryOp};
+use ruff_python_ast::{CmpOp, Expr, ExprCall, Stmt, StmtFunctionDef};
 use ruff_python_semantic::ScopeKind;
 
 use crate::checker::Checker;
+use crate::edits::is_scalar_literal;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::test_path;
+use super::{assignment, test_path};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "python/mock-return-echo",
@@ -20,29 +21,27 @@ pub static RULE: RuleMeta = RuleMeta {
 const MESSAGE: &str = "This test only asserts the literal return_value configured on its own local unittest.mock object. Replace it with a real operation and an independent expected result.";
 
 pub fn check<'a>(checker: &mut Checker<'a>, func: &'a StmtFunctionDef) {
-    if !checker.is_rule_enabled(&RULE) || !test_path(checker.path()) {
+    if !test_path(checker.path()) || !is_undecorated_fixture_free_test(checker, func) {
         return;
     }
-    let body = strip_docstring_and_mock_imports(&func.body);
-    if !(2..=4).contains(&body.len()) {
+    let Some(scope) = checker.scope_id_for_range(func.range) else {
         return;
-    }
-    if !is_undecorated_fixture_free_test(checker, func) {
-        return;
-    }
-    let matches = if let Some(scope_id) = checker.scope_id_for_range(func.range) {
-        checker.with_eval_scope(scope_id, || matches_mock_return_echo(checker, body))
-    } else {
-        matches_mock_return_echo(checker, body)
     };
-    if !matches {
-        return;
+    let body = strip_docstring_and_mock_imports(&func.body);
+    if checker
+        .with_eval_scope(scope, || matches_mock_return_echo(checker, body))
+        .is_some()
+    {
+        checker.report(&RULE, func.range, MESSAGE);
     }
-    checker.report(&RULE, func.range, MESSAGE);
 }
 
 fn is_undecorated_fixture_free_test(checker: &Checker<'_>, func: &StmtFunctionDef) -> bool {
-    if !func.decorator_list.is_empty() || !func.name.as_str().starts_with("test_") {
+    // A type parameter can hide `Mock`.
+    if !func.decorator_list.is_empty()
+        || func.type_params.is_some()
+        || !func.name.as_str().starts_with("test_")
+    {
         return false;
     }
     let semantic = checker.semantic();
@@ -51,7 +50,9 @@ fn is_undecorated_fixture_free_test(checker: &Checker<'_>, func: &StmtFunctionDe
         ScopeKind::Class(_) => {
             if semantic.scopes.ancestor_ids(semantic.scope_id).any(|id| {
                 match semantic.scopes[id].kind {
-                    ScopeKind::Class(class_def) => !class_def.decorator_list.is_empty(),
+                    ScopeKind::Class(class_def) => {
+                        !class_def.decorator_list.is_empty() || class_def.type_params.is_some()
+                    }
                     ScopeKind::Module => false,
                     _ => true,
                 }
@@ -104,58 +105,37 @@ fn strip_docstring_and_mock_imports(mut body: &[Stmt]) -> &[Stmt] {
     body
 }
 
-fn matches_mock_return_echo<'a>(checker: &Checker<'a>, body: &'a [Stmt]) -> bool {
-    let Some((mock_stmt, rest)) = body.split_first() else {
-        return false;
-    };
-    let Some((mock_name, mut return_value)) = parse_mock_binding(checker, mock_stmt) else {
-        return false;
-    };
-
-    let mut idx = 0;
-    if return_value.is_none() {
-        let Some(cfg_stmt) = rest.get(idx) else {
-            return false;
-        };
-        let Some(lit) = parse_return_value_attr_assign(cfg_stmt, mock_name) else {
-            return false;
-        };
-        return_value = Some(lit);
-        idx += 1;
-    }
-    let Some(return_value) = return_value else {
-        return false;
-    };
-
-    let remaining = &rest[idx..];
-    match remaining {
-        [Stmt::Assert(assert_stmt)] => {
-            assert_echoes_mock_call(assert_stmt, mock_name, None, return_value)
+/// `Some(())` for a mock binding, its `return_value`, and one assert of a direct call.
+fn matches_mock_return_echo<'a>(checker: &Checker<'a>, body: &'a [Stmt]) -> Option<()> {
+    let (binding, rest) = body.split_first()?;
+    let (mock_name, configured) = parse_mock_binding(checker, binding)?;
+    let (return_value, rest) = match configured {
+        Some(literal) => (literal, rest),
+        None => {
+            let (configure, rest) = rest.split_first()?;
+            (parse_return_value_attr_assign(configure, mock_name)?, rest)
         }
-        [call_stmt, Stmt::Assert(assert_stmt)] => {
-            let Some(result_name) = parse_direct_mock_call_binding(call_stmt, mock_name) else {
-                return false;
-            };
-            result_name != mock_name
-                && assert_echoes_mock_call(assert_stmt, mock_name, Some(result_name), return_value)
+    };
+    let (assert_stmt, result_name) = match rest {
+        [Stmt::Assert(assert_stmt)] => (assert_stmt, None),
+        [call, Stmt::Assert(assert_stmt)] => {
+            let (name, value) = assignment(call)?;
+            if name == mock_name || !is_literal_args_mock_call(value, mock_name) {
+                return None;
+            }
+            (assert_stmt, Some(name))
         }
-        _ => false,
-    }
+        _ => return None,
+    };
+    assert_echoes_mock_call(assert_stmt, mock_name, result_name, return_value).then_some(())
 }
 
 fn parse_mock_binding<'a>(
     checker: &Checker<'a>,
     stmt: &'a Stmt,
 ) -> Option<(&'a str, Option<&'a Expr>)> {
-    let (target, value) = match stmt {
-        Stmt::Assign(a) if a.targets.len() == 1 => (&a.targets[0], a.value.as_ref()),
-        Stmt::AnnAssign(a) => (a.target.as_ref(), a.value.as_deref()?),
-        _ => return None,
-    };
-    let name = target.as_name_expr()?.id.as_str();
-    let Expr::Call(call) = value else {
-        return None;
-    };
+    let (name, value) = assignment(stmt)?;
+    let call = value.as_call_expr()?;
     if !is_unittest_mock_constructor(checker, call) {
         return None;
     }
@@ -200,16 +180,6 @@ fn parse_return_value_attr_assign<'a>(stmt: &'a Stmt, mock_name: &str) -> Option
         && attr.attr.as_str() == "return_value"
         && is_pure_literal(&assign.value))
     .then_some(assign.value.as_ref())
-}
-
-fn parse_direct_mock_call_binding<'a>(stmt: &'a Stmt, mock_name: &str) -> Option<&'a str> {
-    let (target, value) = match stmt {
-        Stmt::Assign(a) if a.targets.len() == 1 => (&a.targets[0], a.value.as_ref()),
-        Stmt::AnnAssign(a) => (a.target.as_ref(), a.value.as_deref()?),
-        _ => return None,
-    };
-    let name = target.as_name_expr()?.id.as_str();
-    is_literal_args_mock_call(value, mock_name).then_some(name)
 }
 
 fn assert_echoes_mock_call(
@@ -262,14 +232,6 @@ fn is_literal_args_mock_call(expr: &Expr, mock_name: &str) -> bool {
 
 fn is_pure_literal(expr: &Expr) -> bool {
     match expr {
-        Expr::NumberLiteral(_)
-        | Expr::StringLiteral(_)
-        | Expr::BytesLiteral(_)
-        | Expr::BooleanLiteral(_)
-        | Expr::NoneLiteral(_) => true,
-        Expr::UnaryOp(u) => {
-            matches!(u.op, UnaryOp::UAdd | UnaryOp::USub) && u.operand.is_number_literal_expr()
-        }
         Expr::List(l) => l
             .elts
             .iter()
@@ -285,6 +247,6 @@ fn is_pure_literal(expr: &Expr) -> bool {
         Expr::Dict(d) => d.items.iter().all(|item| {
             item.key.as_ref().is_some_and(is_pure_literal) && is_pure_literal(&item.value)
         }),
-        _ => false,
+        _ => is_scalar_literal(expr),
     }
 }

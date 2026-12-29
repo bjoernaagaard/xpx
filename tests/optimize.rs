@@ -85,6 +85,9 @@ fn withholds_a_fix_that_could_move_or_observe_the_mask() {
         "if z: return x[x > 0] + y[x > 0]",
         "b = x[x\n  > 0] + y[x > 0]",
         "a = x[x > 0] + y[x > 0]\nreturn locals()",
+        // The first exception of the block could change.
+        "try:\n    return x[\"a\"], y[x > 0], z[x > 0]\nexcept KeyError:\n    pass",
+        "with z:\n    if g:\n        return x[\"a\"], y[x > 0], z[x > 0]",
         "ｍask = 1\na = x[x > 0] + y[x > 0]",
     ] {
         assert_manual(body);
@@ -114,6 +117,7 @@ fn forgets_masks_at_anything_that_could_write() {
         "global v",
         "n = (x := y)",
         "n = z and x.sort()",
+        "n = 1 in x",
         "n = [x.sort() for _ in z]",
         "n = f\"{x}\"",
         "n = {**x}",
@@ -148,6 +152,9 @@ fn leaves_other_expressions_alone() {
         "return (x > 0) + (x > 0)",
         "return (\"no\", \"yes\")[x > 1] + (\"no\", \"yes\")[x > 1]",
         "return x[y in z] + x[y in z]",
+        "return \"+-\"[x > 1] + \"+-\"[x > 1]",
+        "return x[(x > 0) | y] + x[(x > 0) | y]",
+        "return x[(x > 0) & (1 in y)] + x[(x > 0) & (1 in y)]",
         "return x[g(x) > 0] + x[g(x) > 0]",
         "return x[(y := z) > 0] + x[(y := z) > 0]",
         "return x[x > 0] + x[x > 1]",

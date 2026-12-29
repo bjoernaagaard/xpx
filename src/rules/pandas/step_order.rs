@@ -6,7 +6,7 @@
 //! pipeline drops all that is known about every frame. No operation in the list removes a column,
 //! so a column that a step read or added is still there in each later known step.
 
-use ruff_python_ast::helpers::{any_over_body, is_docstring_stmt};
+use ruff_python_ast::helpers::{any_over_body, is_compound_statement, is_docstring_stmt};
 use ruff_python_ast::{Expr, ExprCall, ExprSubscript, Stmt, StmtFunctionDef};
 use ruff_python_semantic::ScopeId;
 use ruff_text_size::{Ranged, TextRange};
@@ -14,10 +14,7 @@ use rustc_hash::FxHashMap;
 
 use crate::checker::Checker;
 
-use super::{
-    binds_or_suspends, is_pandas_function, method_call, step_joins_existing_column,
-    step_reads_later_column,
-};
+use super::{is_pandas_function, method_call, step_joins_existing_column, step_reads_later_column};
 
 pub fn check(checker: &mut Checker<'_>) {
     if !checker.is_rule_enabled(&step_reads_later_column::RULE)
@@ -38,8 +35,10 @@ pub fn check(checker: &mut Checker<'_>) {
     };
     pipelines.run(checker.module_body());
     for function in plain_functions(checker.module_body()) {
-        if !function.body.iter().any(is_branch_or_definition)
-            && !any_over_body(&function.body, binds_or_suspends)
+        if !function.body.iter().any(is_compound_statement)
+            && !any_over_body(&function.body, |expr| {
+                matches!(expr, Expr::Yield(_) | Expr::YieldFrom(_))
+            })
             && let Some(scope) = checker.scope_id_for_range(function.range())
         {
             checker.with_eval_scope(scope, || pipelines.run(&function.body));
@@ -62,25 +61,15 @@ fn in_source_order(mut ranges: Vec<TextRange>) -> Vec<TextRange> {
     ranges
 }
 
-/// Top-level functions without `async` or a decorator.
+/// Top-level functions without `async`, a decorator or type parameters, which can hide a name.
 fn plain_functions(body: &[Stmt]) -> impl Iterator<Item = &StmtFunctionDef> {
     body.iter()
         .filter_map(Stmt::as_function_def_stmt)
-        .filter(|function| !function.is_async && function.decorator_list.is_empty())
-}
-
-fn is_branch_or_definition(stmt: &Stmt) -> bool {
-    matches!(
-        stmt,
-        Stmt::If(_)
-            | Stmt::For(_)
-            | Stmt::While(_)
-            | Stmt::With(_)
-            | Stmt::Try(_)
-            | Stmt::Match(_)
-            | Stmt::FunctionDef(_)
-            | Stmt::ClassDef(_)
-    )
+        .filter(|function| {
+            !function.is_async
+                && function.decorator_list.is_empty()
+                && function.type_params.is_none()
+        })
 }
 
 /// What a step needs from its frame, and what it adds to the frame that it returns.
@@ -195,7 +184,7 @@ impl<'c, 'a> StepReader<'c, 'a> {
                 self.new_columns(value).map(Local::NewColumns)
             }
             Some(("assign" | "join" | "copy", _)) => self.frame(value).map(Local::Frame),
-            _ => self.value(value, None).map(|()| Local::Value),
+            _ => self.column_value(value, None).map(|()| Local::Value),
         }
     }
 
@@ -215,7 +204,7 @@ impl<'c, 'a> StepReader<'c, 'a> {
             ("assign", []) => {
                 for keyword in &arguments.keywords {
                     let column = keyword.arg.as_deref()?;
-                    self.value(&keyword.value, Some(&added))?;
+                    self.column_value(&keyword.value, Some(&added))?;
                     added.push(column);
                 }
             }
@@ -261,10 +250,23 @@ impl<'c, 'a> StepReader<'c, 'a> {
             .keywords
             .iter()
             .map(|keyword| {
-                self.value(&keyword.value, None)?;
+                self.column_value(&keyword.value, None)?;
                 Some((keyword.arg.as_deref()?, keyword.range()))
             })
             .collect()
+    }
+
+    /// Like [`Self::value`], without a bare global: `assign` calls a function that it gets.
+    fn column_value(&mut self, expr: &'a Expr, added: Option<&[&'a str]>) -> Option<()> {
+        if self.is_global(expr) {
+            return None;
+        }
+        self.value(expr, added)
+    }
+
+    fn is_global(&self, expr: &Expr) -> bool {
+        expr.as_name_expr()
+            .is_some_and(|name| !self.locals.contains_key(name.id.as_str()))
     }
 
     /// Collect the columns that a value reads. `added` holds the columns that `pd.col` can see
@@ -294,7 +296,7 @@ impl<'c, 'a> StepReader<'c, 'a> {
         }
     }
 
-    /// `frame["name"]` or `frame.loc[rows, "name"]`.
+    /// `frame["name"]`, `frame.loc[:, "name"]` or `frame.loc[frame["key"] > 1, "name"]`.
     fn column(&mut self, subscript: &'a ExprSubscript) -> Option<()> {
         let (frame, column) = match (subscript.value.as_ref(), subscript.slice.as_ref()) {
             (Expr::Attribute(loc), Expr::Tuple(key)) if loc.attr.as_str() == "loc" => {
@@ -307,6 +309,11 @@ impl<'c, 'a> StepReader<'c, 'a> {
                         if rows.lower.is_none() && rows.upper.is_none() && rows.step.is_none()
                 );
                 if !all_rows {
+                    // `frame.loc["key", "name"]` can be one row of a MultiIndex.
+                    let mask = rows.as_compare_expr()?;
+                    if !mask.operands.first()?.is_subscript_expr() {
+                        return None;
+                    }
                     self.value(rows, None)?;
                 }
                 (loc.value.as_ref(), column)
@@ -355,15 +362,11 @@ impl<'c, 'a> StepReader<'c, 'a> {
                 .keywords
                 .iter()
                 .all(|keyword| keyword.arg.is_some() && keyword.value.is_literal_expr());
-        // The method of a global can do anything.
-        let is_global = method
-            .value
-            .as_name_expr()
-            .is_some_and(|name| !self.locals.contains_key(name.id.as_str()));
-        if !is_known || is_global {
+        if !is_known {
             return None;
         }
-        self.value(&method.value, added)
+        // The method of a global can do anything.
+        self.column_value(&method.value, added)
     }
 
     /// The columns added so far to the frame that `expr` names.
@@ -503,6 +506,9 @@ fn application(call: &ExprCall) -> Option<(&Expr, &Expr)> {
     ) else {
         return None;
     };
+    if argument.is_starred_expr() {
+        return None;
+    }
     match call.func.as_ref() {
         Expr::Attribute(method) if method.attr.as_str() == "pipe" => {
             Some((&method.value, argument))
