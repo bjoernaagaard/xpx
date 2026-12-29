@@ -28,7 +28,7 @@ use ty_python_semantic::{
 
 use crate::types::overlay::OverlaySystem;
 use crate::types::stubs::{PROBES_FILE_NAME, select_conditional_stub_libraries, virtual_stub_root};
-use crate::{FileIoError, SyntaxDiagnostic, write_file_atomically};
+use crate::{FileIoError, SyntaxDiagnostic, write_file_if_unchanged};
 
 /// How `XpxDb` locates a Python environment and its `site-packages`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -106,9 +106,11 @@ pub(super) fn roots_for_system(
         if os.is_directory(&src_dir) {
             push_unique(src_dir);
         }
+        // ty resolves sibling imports relative to each importing file below a first-party
+        // root. Making every parent global would let a/utils.py shadow b/utils.py.
         push_unique(sys);
+        return roots;
     }
-
     for target in targets {
         let Ok(abs_sys) = canonical_existing_system_path(target, os) else {
             continue;
@@ -265,10 +267,19 @@ impl XpxDb {
         let extra_paths = resolve_optional_paths(&config.extra_paths, os)?;
 
         let (python_environment, env_site_packages, real_stdlib_path, discovered_version) =
-            resolve_environment(&config.environment, &project_root, os)?;
+            resolve_environment(&config.environment, &project_root, system.os())?;
+        if system.snapshot.is_some() {
+            system.environment_roots = env_site_packages
+                .iter()
+                .chain(&real_stdlib_path)
+                .flat_map(|root| {
+                    std::iter::once(root.clone()).chain(system.os().canonicalize_path(root).ok())
+                })
+                .collect();
+        }
 
         let mounted_stub_libraries = if config.enable_bundled_stubs {
-            select_conditional_stub_libraries(os, &src_roots, &extra_paths, &env_site_packages)
+            select_conditional_stub_libraries(&system, &src_roots, &extra_paths, &env_site_packages)
         } else {
             BTreeSet::new()
         };
@@ -334,6 +345,24 @@ impl XpxDb {
         // Prime cached Program before cloning across workers.
         let _ = db.program();
         Ok(db)
+    }
+
+    pub(super) fn buffer_path(&self) -> Option<&Path> {
+        self.system
+            .buffer
+            .as_deref()
+            .map(|(key, _)| key.as_std_path())
+    }
+
+    /// The edit loop owns its private database, so no worker can observe a candidate.
+    pub(super) fn update_buffer(&mut self, text: &str, map: &SourceMap) -> Result<(), FileIoError> {
+        let path = self
+            .buffer_path()
+            .expect("edit sessions always open a buffer");
+        let file = self.open_target_file(path)?;
+        let updated = source_text(self, file).with_text(text.to_owned(), map);
+        file.set_source_text_override(self).to(Some(updated));
+        Ok(())
     }
 
     pub(super) fn snapshot_error(&self) -> Option<&String> {
@@ -656,9 +685,11 @@ where
             file.sync(db);
             anyhow::bail!("refusing to overwrite externally modified file {canonical_path}");
         }
-        if let Err(err) =
-            write_file_atomically(canonical_path.as_std_path(), current_source_obj.as_str())
-        {
+        if let Err(err) = write_file_if_unchanged(
+            canonical_path.as_std_path(),
+            current_source_obj.as_str(),
+            None,
+        ) {
             db.clear_source_override(file);
             file.sync(db);
             return Err(err)

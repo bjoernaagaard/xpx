@@ -60,6 +60,7 @@ pub fn check_source_hermetic(
 
 pub(crate) type SharedDb = OnceLock<Result<Mutex<XpxDb>, String>>;
 
+#[derive(Clone, Copy)]
 struct History<'a> {
     revision: &'a Revision,
     root: &'a Path,
@@ -72,6 +73,8 @@ pub(crate) struct Engine<'a> {
     history: Option<History<'a>>,
     shared: SharedDb,
     hermetic: bool,
+    buffered: bool,
+    pub(crate) repository: Option<&'a Path>,
 }
 
 impl<'a> Engine<'a> {
@@ -82,6 +85,8 @@ impl<'a> Engine<'a> {
             history: None,
             shared: OnceLock::new(),
             hermetic: false,
+            buffered: files.is_empty(),
+            repository: None,
         }
     }
 
@@ -97,9 +102,40 @@ impl<'a> Engine<'a> {
                 root,
                 old,
             }),
-            hermetic: true,
+            repository: Some(root),
+            buffered: false,
             ..Self::new(Some(options), &revision.targets)
         }
+    }
+
+    pub fn for_edits(&self) -> Self {
+        Self {
+            buffered: true,
+            repository: self.repository,
+            history: self.history,
+            hermetic: self.hermetic,
+            ..Self::new(self.options, self.files)
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        text: &str,
+        map: &ruff_diagnostics::SourceMap,
+    ) -> Result<(), crate::FileIoError> {
+        if let Some(Ok(db)) = self.shared.get_mut() {
+            db.get_mut()
+                .expect("private edit database has no concurrent users")
+                .update_buffer(text, map)?;
+        }
+        Ok(())
+    }
+
+    fn project_root<'b>(&'b self, config: &'b Config) -> &'b Path {
+        let root = config.project_root();
+        self.repository
+            .filter(|repo| !root.starts_with(repo))
+            .unwrap_or(root)
     }
 
     pub fn active(&self, source: &str, notebook: Option<&Notebook>, rules: &RuleSet) -> bool {
@@ -126,6 +162,17 @@ impl<'a> Engine<'a> {
         }
     }
 
+    fn in_project(&self, path: &Path, config: &Config) -> bool {
+        let root = self.project_root(config);
+        if self.history.is_some() {
+            return path.starts_with(root);
+        }
+        std::env::current_dir().is_ok_and(|cwd| {
+            path.canonicalize()
+                .is_ok_and(|p| p.starts_with(cwd.join(root)))
+        })
+    }
+
     fn database(&self, buffer: Option<Buffer>, path: &Path, config: &Config) -> Result<XpxDb> {
         let cwd = SystemPathBuf::from_path_buf(std::env::current_dir()?)
             .map_err(|_| anyhow!("non-UTF-8 current directory"))?;
@@ -135,27 +182,26 @@ impl<'a> Engine<'a> {
             &BTreeSet::new(),
             false,
         );
-        let mut root = config.project_root();
+        let root = self.project_root(config);
         if let Some(history) = &self.history {
             system.snapshot = Some(Arc::new(Snapshot::new(history.revision, history.root)?));
-            if !root.starts_with(history.root) {
-                root = history.root;
-            }
         }
-        let target;
-        let files = if let Some(input) = buffer {
-            let raw = SystemPath::from_std_path(path).context("non-UTF-8 input path")?;
-            let absolute = SystemPath::absolute(raw, &cwd);
-            if self.hermetic && self.history.is_none() {
-                system.isolate(&absolute)?;
-            }
-            let name = system.canonicalize_path(&absolute).unwrap_or(absolute);
-            target = name.as_std_path().to_owned();
-            system.buffer = Some(Arc::new((name, input)));
-            std::slice::from_ref(&target)
+        let raw = SystemPath::from_std_path(path).context("non-UTF-8 input path")?;
+        let target = if self.hermetic {
+            let name = SystemPath::absolute(raw, &cwd);
+            system.isolate(&name)?;
+            name
+        } else if self.history.is_some() {
+            system.canonicalize_path(raw)?
         } else {
-            self.files
+            buffer_path(system.os(), &cwd.join(raw))
         };
+        let project = SystemPath::from_std_path(root).context("non-UTF-8 project root")?;
+        let in_project = target.starts_with(SystemPath::absolute(project, &cwd));
+        if let Some(input) = buffer {
+            system.buffer = Some(Arc::new((target.clone(), input)));
+        }
+        let target = [target.into_std_path_buf()];
         let python = self
             .options
             .and_then(|o| o.python.as_deref())
@@ -167,7 +213,7 @@ impl<'a> Engine<'a> {
         } else {
             EnvironmentMode::AutoDiscover
         };
-        let roots = roots_for_system(&system, Some(root), files);
+        let roots = roots_for_system(&system, in_project.then_some(root), &target);
         let settings = TyConfig {
             environment,
             project_root: Some(root.to_owned()),
@@ -182,7 +228,11 @@ impl<'a> Engine<'a> {
             ..TyConfig::default()
         };
         let db = XpxDb::with_system(&settings, system)?;
-        db.register_explicit_targets(files);
+        if !self.buffered && in_project {
+            db.register_explicit_targets(self.files);
+        } else {
+            db.register_explicit_targets(&target);
+        }
         Ok(db)
     }
 
@@ -209,16 +259,20 @@ impl<'a> Engine<'a> {
             } else {
                 target.is_symlink()
             };
+        // Outside the project a standalone script needs a private search path.
         let local = SharedDb::new();
-        let shared = if alias { &local } else { shared };
-        let db = shared.get_or_init(|| {
-            let buffer =
-                (alias || (self.files.is_empty() && self.history.is_none())).then(
-                    || match notebook {
-                        Some(nb) => Buffer::Notebook(Box::new(nb.clone())),
-                        None => Buffer::Python(source.to_owned()),
-                    },
-                );
+        let scoped = if self.buffered {
+            &self.shared
+        } else if alias || !self.in_project(target, config) {
+            &local
+        } else {
+            shared
+        };
+        let db = scoped.get_or_init(|| {
+            let buffer = (alias || self.buffered).then(|| match notebook {
+                Some(nb) => Buffer::Notebook(Box::new(nb.clone())),
+                None => Buffer::Python(source.to_owned()),
+            });
             self.database(buffer, target, config)
                 .map(Mutex::new)
                 .map_err(|err| err.to_string())
@@ -230,11 +284,11 @@ impl<'a> Engine<'a> {
                 .clone(),
             Err(err) => return io_failure(path, err.to_owned()),
         };
-        let file = match db.open_target_file(target) {
+        let file = match db.open_target_file(db.buffer_path().unwrap_or(target)) {
             Ok(file) => file,
             Err(err) => return io_failure(path, err.message),
         };
-        let loaded = match db.load_opened_file(file, path, false) {
+        let loaded = match db.load_opened_file(file, path, true) {
             Ok(loaded) => loaded,
             Err(TargetLoadError::Io(err)) => return io_failure(path, err.message),
             Err(TargetLoadError::Syntax(err)) => {
@@ -258,6 +312,19 @@ impl<'a> Engine<'a> {
         }
         result
     }
+}
+
+// A virtual leaf need not exist. Resolve its longest existing ancestor before
+// collapsing ".." so a symlink followed by ".." follows the filesystem.
+fn buffer_path(system: &OsSystem, path: &SystemPath) -> SystemPathBuf {
+    for parent in path.ancestors() {
+        if let Ok(base) = system.canonicalize_path(parent)
+            && let Ok(suffix) = path.strip_prefix(parent)
+        {
+            return SystemPath::absolute(suffix, base);
+        }
+    }
+    SystemPath::absolute(path, system.current_directory())
 }
 
 // Inspect only root positions. A from-import's member list, aliases and relative

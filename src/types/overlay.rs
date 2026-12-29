@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
@@ -121,6 +122,7 @@ pub struct OverlaySystem {
     os: OsSystem,
     isolated: Option<ruff_db::system::InMemorySystem>,
     virtual_tree: Arc<VirtualStubTree>,
+    pub(super) environment_roots: Arc<[SystemPathBuf]>,
     pub(super) snapshot: Option<Arc<Snapshot>>,
     pub(super) buffer: Option<Arc<(SystemPathBuf, Buffer)>>,
 }
@@ -141,6 +143,7 @@ impl OverlaySystem {
             os,
             isolated: None,
             virtual_tree,
+            environment_roots: Arc::default(),
             snapshot: None,
             buffer: None,
         }
@@ -165,13 +168,35 @@ impl OverlaySystem {
     }
 
     fn base(&self) -> &dyn System {
-        if let Some(snapshot) = &self.snapshot {
-            &snapshot.index
-        } else if let Some(memory) = &self.isolated {
+        if let Some(memory) = &self.isolated {
             memory
         } else {
             &self.os
         }
+    }
+
+    // Read repository files at the revision, except for the selected interpreter's
+    // libraries. Check external aliases as well, including editable installs that
+    // link back to project code. Never consult a live link inside the checkout.
+    fn historical<'a>(&self, path: &'a SystemPath) -> Option<(&Snapshot, Cow<'a, SystemPath>)> {
+        let snapshot = self.snapshot.as_deref()?;
+        let project_file = |path: &SystemPath| {
+            snapshot.contains(path)
+                && !self
+                    .environment_roots
+                    .iter()
+                    .any(|root| path.starts_with(root))
+        };
+        if project_file(path) {
+            return Some((snapshot, snapshot.resolve(path)));
+        }
+        let physical = self.os.canonicalize_path(path).ok()?;
+        project_file(&physical).then(|| {
+            (
+                snapshot,
+                Cow::Owned(snapshot.resolve(&physical).into_owned()),
+            )
+        })
     }
 
     fn input(&self, path: &SystemPath) -> Option<&Buffer> {
@@ -235,6 +260,9 @@ impl System for OverlaySystem {
             };
             return Ok(Metadata::new(FileRevision::new(1), Some(0o444), file_type));
         }
+        if let Some((snapshot, resolved)) = self.historical(path) {
+            return snapshot.index.path_metadata(&resolved);
+        }
         self.base().path_metadata(path)
     }
 
@@ -248,11 +276,14 @@ impl System for OverlaySystem {
             };
             return Ok(normalized);
         }
+        if let Some((snapshot, resolved)) = self.historical(path) {
+            return snapshot.index.canonicalize_path(&resolved);
+        }
         self.base().canonicalize_path(path)
     }
 
     fn is_same_file(&self, first: &SystemPath, second: &SystemPath) -> Result<bool> {
-        if self.input(first).is_some() || self.input(second).is_some() {
+        if self.snapshot.is_some() || self.input(first).is_some() || self.input(second).is_some() {
             return Ok(self.canonicalize_path(first)? == self.canonicalize_path(second)?);
         }
         let first_virtual = self.virtual_tree.is_under_root(first);
@@ -304,8 +335,8 @@ impl System for OverlaySystem {
         if let Some(Buffer::Python(text)) = self.input(path) {
             return Ok(text.to_owned());
         }
-        if let Some(snapshot) = &self.snapshot {
-            return snapshot.read(path);
+        if let Some((snapshot, resolved)) = self.historical(path) {
+            return snapshot.read(&resolved);
         }
         self.base().read_to_string(path)
     }
@@ -317,8 +348,8 @@ impl System for OverlaySystem {
         if let Some(Buffer::Notebook(notebook)) = self.input(path) {
             return Ok(notebook.as_ref().clone());
         }
-        if let Some(snapshot) = &self.snapshot {
-            return Notebook::from_source_code(&snapshot.read(path)?);
+        if let Some((snapshot, resolved)) = self.historical(path) {
+            return Notebook::from_source_code(&snapshot.read(&resolved)?);
         }
         self.base().read_to_notebook(path)
     }
@@ -363,10 +394,28 @@ impl System for OverlaySystem {
                 .collect();
             return Ok(Box::new(entries.into_iter()));
         }
+        if let Some((snapshot, resolved)) = self.historical(path) {
+            let entries = snapshot.index.read_directory(&resolved)?;
+            if resolved.as_ref() == path {
+                return Ok(entries);
+            }
+            let parent = path.to_path_buf();
+            return Ok(Box::new(entries.map(move |entry| {
+                let entry = entry?;
+                let name = entry
+                    .path()
+                    .file_name()
+                    .ok_or_else(|| not_found(entry.path()))?;
+                Ok(DirectoryEntry::new(parent.join(name), entry.file_type()))
+            })));
+        }
         self.base().read_directory(path)
     }
 
     fn walk_directory(&self, path: &SystemPath) -> WalkDirectoryBuilder {
+        if let Some((snapshot, resolved)) = self.historical(path) {
+            return snapshot.index.walk_directory(&resolved);
+        }
         self.base().walk_directory(path)
     }
 

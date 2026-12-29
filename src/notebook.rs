@@ -498,8 +498,8 @@ fn fix_notebook(
     notebook: &mut Notebook,
     source: &str,
     path: &Path,
-    rules: &RuleSet,
-    options: &CheckOptions,
+    (rules, options): (&RuleSet, &CheckOptions),
+    edits: &mut Session<'_>,
     mut initial: FileCheckResult,
 ) -> FileCheckResult {
     // Keep the original diagnostics and Python text for rollback, without copying cell outputs.
@@ -519,17 +519,16 @@ fn fix_notebook(
         if let Some(failure) = oversized_source(&pass.source, path) {
             return failure;
         }
-        notebook.update(&source_map(&pass.edits), pass.source);
+        let map = source_map(&pass.edits);
+        #[cfg(feature = "typed")]
+        if let Err(err) = edits.engine.update(&pass.source, &map) {
+            return io_failure(path, err.message);
+        }
+        notebook.update(&map, pass.source);
         if notebook.source_code() == original_code {
             return initial;
         }
-        let mut next = check_cells(
-            notebook,
-            path,
-            rules,
-            &Session::new(options, &[]),
-            Some(options),
-        );
+        let mut next = check_cells(notebook, path, rules, edits, Some(options));
         if next.io_error.is_some() {
             return next;
         }
@@ -612,7 +611,14 @@ pub(crate) fn check_notebook_source(
             .iter()
             .any(|d| is_fix_eligible(d, options.unsafe_fixes))
     {
-        result = fix_notebook(&mut notebook, source, path, &rules, options, result);
+        result = fix_notebook(
+            &mut notebook,
+            source,
+            path,
+            (&rules, options),
+            &mut session.for_edits(),
+            result,
+        );
     }
     if options.is_some_and(|o| !o.capture_sources || result.diagnostics.is_empty()) {
         result.source = None;

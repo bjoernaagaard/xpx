@@ -48,14 +48,6 @@ pub struct Evidence {
 pub enum Fact {
     #[cfg(feature = "typed")]
     Type(crate::types::TypeEvidence),
-    #[cfg(feature = "typed")]
-    Callers(crate::types::CallerArgProvenance),
-    #[cfg(feature = "typed")]
-    JoinKeys(crate::types::JoinKeyEvidence),
-    #[cfg(feature = "typed")]
-    Diagonal(crate::types::DiagonalRewriteEvidence),
-    #[cfg(feature = "typed")]
-    Imports(crate::types::ImportedSideEffects),
 }
 
 impl Diagnostic {

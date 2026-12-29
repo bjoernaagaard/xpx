@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::ExprCall;
@@ -9,6 +10,25 @@ use crate::diagnostic::{Evidence, Fact};
 use crate::registry::{FixSafety, Pack, RuleMeta, RuleSet, Severity};
 use crate::types::{ProbeId, TypeProvider};
 use crate::{CheckOptions, FixOutput, check_source_with_options};
+
+pub(crate) struct Project(pub PathBuf);
+
+impl Project {
+    pub fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("xpx-typed-{}-{id}", std::process::id()));
+        fs::create_dir(&root).expect("create project");
+        Self(root)
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 thread_local! {
     static QUERIES: std::cell::RefCell<Vec<salsa::DatabaseKeyIndex>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -33,10 +53,14 @@ pub(crate) static RULE: RuleMeta = RuleMeta {
 };
 
 pub(crate) fn check_probe(checker: &mut Checker<'_>, call: &ExprCall) {
-    if !checker.is_rule_enabled(&RULE) || call.func.as_name_expr().is_none_or(|n| n.id != "observe")
-    {
+    if !checker.is_rule_enabled(&RULE) {
         return;
     }
+    let replacement = match call.func.as_name_expr().map(|name| name.id.as_str()) {
+        Some("observe") => "observed",
+        Some("observe_twice") => "observe",
+        _ => return,
+    };
     let Some(arg) = call.arguments.args.first() else {
         return;
     };
@@ -56,7 +80,7 @@ pub(crate) fn check_probe(checker: &mut Checker<'_>, call: &ExprCall) {
         range: arg.range(),
         fact: Fact::Type(evidence),
     });
-    let rename = Edit::range_replacement("observed".into(), call.func.range());
+    let rename = Edit::range_replacement(replacement.into(), call.func.range());
     diagnostic.fix = Some(if call.arguments.args.len() == 1 {
         Fix::safe_edit(rename)
     } else {
@@ -98,13 +122,18 @@ fn stdin_and_cell_safe_fix() {
     let result = check_source_with_options(&nb.to_string(), Path::new("virtual.ipynb"), &options);
     assert_eq!(result.fixes_applied, 1, "{result:?}");
     let preview = result.diff.expect("notebook diff").fixed;
+    let two_pass = nb.to_string().replace("observe(x)", "observe_twice(x)");
+    let result = check_source_with_options(&two_pass, Path::new("virtual.ipynb"), &options);
+    assert_eq!(result.fixes_applied, 2, "{result:?}");
+    assert_eq!(result.diff.expect("two passes").fixed, preview);
     let cross_cell = nb.to_string().replace("observe(x)", "observe(x, 1)");
     let refused = check_source_with_options(&cross_cell, Path::new("virtual.ipynb"), &options);
     assert_eq!(refused.fixes_applied, 0);
     assert_eq!(refused.fix_warnings.len(), 1);
     assert!(refused.diff.is_none());
     assert!(refused.diagnostics[0].fix.is_none());
-    let path = std::env::temp_dir().join(format!("xpx-typed-{}.IPYNB", std::process::id()));
+    let project = Project::new();
+    let path = project.0.join("typed.IPYNB");
     std::fs::write(&path, nb.to_string()).expect("write notebook");
     let paths = std::slice::from_ref(&path);
     let disk = crate::check_paths(paths, &options).expect("disk preview");
@@ -122,7 +151,7 @@ fn stdin_and_cell_safe_fix() {
         std::fs::read_to_string(&path).expect("fixed notebook"),
         preview
     );
-    std::fs::remove_file(path).expect("clean up");
+
     let fixed: serde_json::Value = serde_json::from_str(&preview).expect("JSON");
     assert_eq!(fixed["cells"][1]["id"], "b");
     assert!(
@@ -189,7 +218,8 @@ fn deep_disk_stdin_and_hermetic_checks_use_typed_pool() {
         "import polars as pl\nobserve(pl.LazyFrame())\nx = 0{}\n",
         " + 1".repeat(2000)
     );
-    let path = std::env::temp_dir().join(format!("xpx-deep-{}.py", std::process::id()));
+    let project = Project::new();
+    let path = project.0.join("deep.py");
     let paths = [path.with_extension("other.py"), path];
     for path in &paths {
         std::fs::write(path, &source).expect("deep target");
@@ -222,7 +252,101 @@ fn deep_disk_stdin_and_hermetic_checks_use_typed_pool() {
         &options.config,
     );
     assert_eq!(result.diagnostics.len(), 1, "{result:?}");
-    for path in paths {
-        std::fs::remove_file(path).expect("clean up");
+}
+
+#[test]
+fn same_named_siblings_resolve_locally_across_selections_and_edits() {
+    let project = Project::new();
+    let root = &project.0;
+    let source = "import polars\nfrom utils import frame\nobserve_twice(frame)\n";
+    for (name, implementation) in [
+        ("a", "frame = 42\n"),
+        ("b", "import polars as pl\nframe = pl.LazyFrame()\n"),
+    ] {
+        let dir = root.join(name);
+        fs::create_dir(&dir).expect("directory");
+        fs::write(dir.join("run.py"), source).expect("script");
+        fs::write(dir.join("utils.py"), implementation).expect("sibling module");
+    }
+    let a = root.join("a/run.py");
+    let b = root.join("b/run.py");
+    let mut opts = options();
+    for config in [
+        crate::Config::default(),
+        crate::Config::default_with_root(root),
+    ] {
+        opts.config = config;
+        for paths in [
+            vec![root.clone()],
+            vec![b.clone(), a.clone()],
+            vec![b.clone()],
+        ] {
+            let result = crate::check_paths(&paths, &opts).expect("check");
+            assert!(result.io_errors.is_empty(), "{:?}", result.io_errors);
+            assert_eq!(result.diagnostics.len(), 1, "{result:?}");
+            assert_eq!(result.diagnostics[0].path, b);
+        }
+    }
+    opts.fix = true;
+    let result = crate::check_paths(std::slice::from_ref(root), &opts).expect("fix");
+    assert_eq!(result.fixes_applied, 2, "{result:?}");
+    assert_eq!(fs::read_to_string(a).expect("a"), source);
+    assert_eq!(
+        fs::read_to_string(b).expect("b"),
+        source.replace("observe_twice", "observed")
+    );
+    opts.fix = false;
+    let result = crate::check_paths(std::slice::from_ref(root), &opts).expect("recheck");
+    assert!(
+        result.diagnostics.is_empty() && result.io_errors.is_empty(),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn stdin_uses_the_canonical_buffer_key() {
+    let opts = options();
+    let source = "import polars as pl\nobserve(pl.LazyFrame())\n";
+    for path in ["../pkg/new.py", "missing/../foo.py"] {
+        let result = check_source_with_options(source, Path::new(path), &opts);
+        assert_eq!(result.diagnostics.len(), 1, "{result:?}");
+    }
+    #[cfg(unix)]
+    {
+        let project = Project::new();
+        let root = &project.0;
+        fs::create_dir_all(root.join("a/sub")).expect("sub");
+        std::os::unix::fs::symlink("a/sub", root.join("link")).expect("symlink");
+        fs::write(
+            root.join("a/factory.py"),
+            "import polars as pl\nframe = pl.LazyFrame()\n",
+        )
+        .expect("module");
+        let source = "import polars\nfrom factory import frame\nobserve(frame)\n";
+        let result = check_source_with_options(source, &root.join("link/../new.py"), &opts);
+        assert_eq!(result.diagnostics.len(), 1, "{result:?}");
+    }
+}
+
+#[test]
+fn staged_edits_refuse_concurrent_changes() {
+    let project = Project::new();
+    for name in ["file.py", "file.ipynb"] {
+        let path = project.0.join(name);
+        fs::write(&path, "user edits").expect("concurrent edit");
+        let error =
+            crate::write_file_if_unchanged(&path, "fixed", Some("original")).expect_err("stale");
+        assert!(error.to_string().contains("file changed"));
+        assert_eq!(fs::read_to_string(&path).expect("file"), "user edits");
+    }
+    assert_eq!(fs::read_dir(&project.0).expect("listing").count(), 2);
+}
+
+#[test]
+fn probe_respects_pack_and_rule_ignores() {
+    for selector in ["polars", RULE.name, RULE.id] {
+        let selected = RuleSet::with_test_probe().without_selectors(&[selector]);
+        assert!(!selected.is_enabled(&RULE));
+        assert!(selected.type_packs().is_empty());
     }
 }

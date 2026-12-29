@@ -529,6 +529,8 @@ impl BaselineArgs {
         }
         let (_, cache) = crate::precollect_overlapping_references(&files, &options);
         let session = crate::Session::new(&options, &files);
+        #[cfg(feature = "typed")]
+        let session = session.with_repository(git.as_ref().map(|_| targets.root.as_path()));
         let mut checked = files
             .par_iter()
             .map(|path| {
@@ -617,29 +619,39 @@ mod typed_tests {
     use std::process::Command;
 
     use super::*;
-    use crate::types::engine::tests::options;
+    use crate::types::engine::tests::{Project, options};
+
+    fn git(root: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args([
+                "-c",
+                "user.name=xpx",
+                "-c",
+                "user.email=xpx@example.org",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    fn comparison() -> BaselineArgs {
+        BaselineArgs {
+            since: Some("HEAD".into()),
+            baseline: None,
+            prune_baseline: false,
+            write_baseline: None,
+        }
+    }
 
     #[test]
     fn unchanged_consumer_uses_dependencies_from_each_revision() {
-        let root = std::env::temp_dir().join(format!("xpx-typed-since-{}", std::process::id()));
-        fs::create_dir(&root).expect("create project");
-        let git = |args: &[&str]| {
-            let output = Command::new("git")
-                .current_dir(&root)
-                .args([
-                    "-c",
-                    "user.name=xpx",
-                    "-c",
-                    "user.email=xpx@example.org",
-                    "-c",
-                    "commit.gpgSign=false",
-                ])
-                .args(args)
-                .output()
-                .expect("git");
-            assert!(output.status.success(), "{output:?}");
-        };
-        git(&["init", "-q"]);
+        let project = Project::new();
+        let root = &project.0;
+        git(root, &["init", "-q"]);
         let consumer = root.join("consumer.py");
         let dependency = root.join("factory.py");
         let deep = " + 1".repeat(2000);
@@ -648,20 +660,15 @@ mod typed_tests {
             format!("import polars\nfrom factory import frame\nobserve(frame)\nx = 0{deep}\n"),
         )
         .expect("consumer");
-        let since = BaselineArgs {
-            since: Some("HEAD".into()),
-            baseline: None,
-            prune_baseline: false,
-            write_baseline: None,
-        };
+        let since = comparison();
         let mut options = options();
-        options.config = Config::default_with_root(&root);
+        options.config = Config::default_with_root(root);
         let hit = "import polars as pl\nframe = pl.LazyFrame()\n";
         let miss = "frame = 42\n";
         for (old, new, introduced, resolved) in [(miss, hit, 1, 0), (hit, miss, 0, 1)] {
             fs::write(&dependency, old).expect("old dependency");
-            git(&["add", "."]);
-            git(&["commit", "-qm", "base"]);
+            git(root, &["add", "."]);
+            git(root, &["commit", "-qm", "base"]);
             fs::write(&dependency, new).expect("change only the unselected dependency");
             for jobs in [1, 3] {
                 options.jobs = jobs;
@@ -677,6 +684,105 @@ mod typed_tests {
                 assert_eq!(summary.diagnostics.len(), introduced);
             }
         }
-        fs::remove_dir_all(root).expect("clean up project");
+    }
+
+    #[test]
+    fn since_uses_selected_environment_and_deleted_script_siblings() {
+        let project = Project::new();
+        let root = &project.0;
+        git(root, &["init", "-q"]);
+        let scripts = root.join("scripts");
+        fs::create_dir(&scripts).expect("scripts");
+        let consumer = scripts.join("run.py");
+        fs::write(
+            &consumer,
+            "import polars\nfrom factory import frame\nobserve(frame)\n",
+        )
+        .expect("script");
+        fs::write(
+            scripts.join("factory.py"),
+            "from installed_factory import frame as frame\n",
+        )
+        .expect("local factory");
+        let stub = "import polars as pl\nframe: pl.LazyFrame\n";
+        let project_stub = root.join("project_stub.pyi");
+        fs::write(&project_stub, stub).expect("committed stub");
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        // This interpreter is deliberately inside the repo and absent from the commit.
+        let env = root.join("venv");
+        let site = env.join(if cfg!(windows) {
+            "Lib/site-packages"
+        } else {
+            "lib/python3.12/site-packages"
+        });
+        fs::create_dir_all(&site).expect("site-packages");
+        fs::write(
+            env.join("pyvenv.cfg"),
+            "home = /usr/bin\nversion = 3.12.4\n",
+        )
+        .expect("metadata");
+        let installed = site.join("installed_factory.pyi");
+        fs::write(&installed, stub).expect("installed module");
+        let mut opts = options();
+        opts.config = Config::default_with_root(root);
+        opts.python = Some(env);
+        let counts = || {
+            let result = comparison()
+                .check(std::slice::from_ref(&consumer), &opts)
+                .expect("compare");
+            assert!(result.io_errors.is_empty(), "{:?}", result.io_errors);
+            let report = result.comparison.expect("counts");
+            (report.new, report.unchanged, report.resolved)
+        };
+        assert_eq!(counts(), (0, 1, 0));
+        #[cfg(unix)]
+        {
+            fs::remove_file(&installed).expect("replace with editable install");
+            std::os::unix::fs::symlink(&project_stub, &installed).expect("editable install");
+            fs::write(&project_stub, "frame: int\n").expect("edit working tree");
+            assert_eq!(counts(), (0, 0, 1));
+            fs::write(&project_stub, stub).expect("restore working tree");
+        }
+        fs::remove_dir_all(&scripts).expect("delete scripts");
+        assert_eq!(counts(), (0, 0, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn since_resolves_committed_module_symlinks_before_live_retargeting() {
+        use std::os::unix::fs::symlink;
+        let project = Project::new();
+        let root = &project.0;
+        git(root, &["init", "-q"]);
+        let consumer = root.join("consumer.py");
+        let link = root.join("factory.py");
+        fs::write(
+            &consumer,
+            "import polars\nfrom factory import frame\nobserve(frame)\n",
+        )
+        .expect("script");
+        fs::write(
+            root.join("implementation.py"),
+            "import polars as pl\nframe = pl.LazyFrame()\n",
+        )
+        .expect("implementation");
+        fs::write(root.join("other.py"), "frame = 42\n").expect("other");
+        symlink("implementation.py", &link).expect("link");
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        let opts = options();
+        for expected in [(0, 1, 0), (0, 0, 1)] {
+            if expected.2 == 1 {
+                fs::remove_file(&link).expect("remove link");
+                symlink("other.py", &link).expect("retarget");
+            }
+            let summary = comparison()
+                .check(std::slice::from_ref(&consumer), &opts)
+                .expect("compare");
+            assert!(summary.io_errors.is_empty(), "{:?}", summary.io_errors);
+            let report = summary.comparison.expect("counts");
+            assert_eq!((report.new, report.unchanged, report.resolved), expected);
+        }
     }
 }

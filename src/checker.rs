@@ -857,6 +857,9 @@ impl<'a> Checker<'a> {
         message: impl Into<String>,
         fix: Option<Fix>,
     ) {
+        if !self.is_rule_enabled(rule) {
+            return;
+        }
         let mut diagnostic = self.diagnostic(rule, range, message);
         diagnostic.severity = severity;
         diagnostic.fix = fix;

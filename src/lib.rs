@@ -353,6 +353,20 @@ impl<'a> Session<'a> {
         }
     }
 
+    #[cfg(feature = "typed")]
+    fn with_repository(mut self, root: Option<&'a Path>) -> Self {
+        self.engine.repository = root;
+        self
+    }
+
+    fn for_edits(&self) -> Self {
+        Self {
+            config: self.config,
+            #[cfg(feature = "typed")]
+            engine: self.engine.for_edits(),
+        }
+    }
+
     fn source(config: &'a Config) -> Self {
         Self {
             config,
@@ -680,9 +694,11 @@ where
     result
         .fix_warnings
         .extend(tracked_warnings.into_iter().map(|(_, warning)| warning));
-    result.fixes_applied = total_applied;
-    result.fix_counts = fix_counts;
-    result.max_fixed_severity = max_fixed_severity;
+    if result.io_error.is_none() {
+        result.fixes_applied = total_applied;
+        result.fix_counts = fix_counts;
+        result.max_fixed_severity = max_fixed_severity;
+    }
     (current_source, result)
 }
 
@@ -924,16 +940,19 @@ fn refresh_reference_diagnostics(
     refreshed.fix_output = FixOutput::InPlace;
     refreshed.config = options.config.with_fresh_references();
 
-    let has_name_targets = results.iter().any(|(path, prev)| {
-        prev.io_error.is_none()
-            && prev.syntax_error.is_none()
-            && refreshed.config.matches_name_path(path)
-    });
-    if !has_name_targets {
+    let is_diff = options.fix_output == FixOutput::Diff;
+    let refreshed_paths: Vec<PathBuf> = results
+        .iter()
+        .filter(|(path, prev)| {
+            prev.io_error.is_none()
+                && prev.syntax_error.is_none()
+                && refreshed.config.matches_name_path(path)
+        })
+        .map(|(path, _)| path.clone())
+        .collect();
+    if refreshed_paths.is_empty() {
         return results;
     }
-
-    let is_diff = options.fix_output == FixOutput::Diff;
     let refreshed_cache = if is_diff {
         let mut overrides: FxHashMap<PathBuf, &str> = pre_read
             .iter()
@@ -949,19 +968,11 @@ fn refresh_reference_diagnostics(
             .init_references_with_sources_map(&ref_files, &overrides);
         FxHashMap::default()
     } else {
-        let refreshed_paths: Vec<PathBuf> = results
-            .iter()
-            .filter(|(path, prev)| {
-                prev.io_error.is_none()
-                    && prev.syntax_error.is_none()
-                    && refreshed.config.matches_name_path(path)
-            })
-            .map(|(path, _)| path.clone())
-            .collect();
         let (_, cache) = precollect_overlapping_references(&refreshed_paths, &refreshed);
         cache
     };
 
+    let session = Session::new(&refreshed, &refreshed_paths);
     results
         .into_par_iter()
         .map(|(path, prev)| {
@@ -979,15 +990,9 @@ fn refresh_reference_diagnostics(
                     FixExecution::InMemory,
                     &Session::new(&refreshed, &[]),
                 )
-            } else if is_diff {
-                check_path_with_cache(&path, &refreshed, pre_read, &Session::new(&refreshed, &[]))
             } else {
-                check_path_with_cache(
-                    &path,
-                    &refreshed,
-                    &refreshed_cache,
-                    &Session::new(&refreshed, &[]),
-                )
+                let cache = if is_diff { pre_read } else { &refreshed_cache };
+                check_path_with_cache(&path, &refreshed, cache, &session)
             };
             next.retain_fix_outcome(prev);
             (path, next)
@@ -1027,7 +1032,7 @@ fn check_paths_inner(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckS
     if stage_writes {
         for (path, result) in &mut results {
             if let Some(diff) = result.diff.take()
-                && let Err(err) = write_file_atomically(path, &diff.fixed)
+                && let Err(err) = write_file_if_unchanged(path, &diff.fixed, Some(&diff.original))
             {
                 *result = io_failure(path, format!("failed to write fixed file: {err}"));
             }
@@ -1107,7 +1112,11 @@ fn summarize(
 /// targets so a partial or failed write (e.g., `EFBIG` / `ENOSPC`) never truncates or corrupts
 /// the original file on disk. Note: atomic replace-by-rename breaks existing hard links, matching
 /// standard editor/formatter semantics.
-fn write_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
+fn write_file_if_unchanged(
+    path: &Path,
+    contents: &str,
+    original: Option<&str>,
+) -> std::io::Result<()> {
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     // Replace the target in its own directory, leaving any symlinks intact.
@@ -1133,6 +1142,13 @@ fn write_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
         tmp_file.write_all(contents.as_bytes())?;
         tmp_file.flush()?;
         tmp_file.set_permissions(existing_perms)?;
+        if let Some(original) = original
+            && fs::read(&path)? != original.as_bytes()
+        {
+            return Err(std::io::Error::other(
+                "file changed during analysis, refusing to overwrite",
+            ));
+        }
         Ok(())
     })();
     drop(tmp_file);
@@ -1194,7 +1210,7 @@ fn check_cached_source(
         if execution == FixExecution::AllowDiskWrite
             && options.fix_output == FixOutput::InPlace
             && let Some(diff) = result.diff.take()
-            && let Err(err) = write_file_atomically(path, &diff.fixed)
+            && let Err(err) = write_file_if_unchanged(path, &diff.fixed, Some(&diff.original))
         {
             return io_failure(path, format!("failed to write fixed notebook: {err}"));
         }
@@ -1224,21 +1240,25 @@ fn check_cached_source(
     }
 
     let preview_only = is_diff || execution == FixExecution::InMemory;
-    let original_for_diff = preview_only.then(|| source.as_ref().to_owned());
+    let original_for_diff =
+        (preview_only || options.needs_types()).then(|| source.as_ref().to_owned());
 
+    let edits = &mut session.for_edits();
     let (final_source, mut res) = run_fix_loop_with_initial(
         source.into_owned(),
         initial,
         path,
         options.unsafe_fixes,
         |src| {
+            #[cfg(feature = "typed")]
+            if let Err(err) = edits
+                .engine
+                .update(src, &ruff_diagnostics::SourceMap::default())
+            {
+                return io_failure(path, err.message);
+            }
             filter_min_severity(
-                check_python_source(
-                    src,
-                    path,
-                    effective_rules.as_ref(),
-                    &Session::new(options, &[]),
-                ),
+                check_python_source(src, path, effective_rules.as_ref(), edits),
                 options.min_severity,
             )
         },
@@ -1268,7 +1288,8 @@ fn check_cached_source(
         }
     } else {
         if res.fixes_applied > 0
-            && let Err(err) = write_file_atomically(path, &final_source)
+            && let Err(err) =
+                write_file_if_unchanged(path, &final_source, original_for_diff.as_deref())
         {
             return io_failure(path, format!("failed to write fixed file: {err}"));
         }
@@ -1463,6 +1484,29 @@ mod tests {
             message: "synthetic".to_string(),
             fix: Some(Fix::safe_edit(edit)),
         }
+    }
+
+    #[test]
+    fn failed_recheck_does_not_count_unwritten_fixes() {
+        let path = Path::new("edited.py");
+        let (_, result) = run_fix_loop("a = 1".into(), path, false, |src| {
+            if src == "a = 1" {
+                synthetic_check(src, path, |_| {
+                    vec![synthetic_diag(
+                        path,
+                        1,
+                        TextRange::new(0.into(), 5.into()),
+                        "a = 2",
+                    )]
+                })
+            } else {
+                io_failure(path, "failed recheck".into())
+            }
+        });
+        assert!(result.io_error.is_some());
+        assert_eq!(result.fixes_applied, 0);
+        assert!(result.fix_counts.is_empty());
+        assert!(result.max_fixed_severity.is_none());
     }
 
     #[test]

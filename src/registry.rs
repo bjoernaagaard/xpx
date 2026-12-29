@@ -1015,12 +1015,15 @@ impl RuleSet {
             }
         }
         #[cfg(all(test, feature = "typed"))]
-        if self
-            .enabled_ids
-            .contains(crate::types::engine::tests::RULE.id)
         {
-            enabled_ids.insert(crate::types::engine::tests::RULE.id);
-            type_packs.insert(Pack::Polars);
+            let rule = &crate::types::engine::tests::RULE;
+            if self.enabled_ids.contains(rule.id)
+                && !ignore.iter().any(|s| matches_selector(rule, s))
+            {
+                enabled_ids.insert(rule.id);
+                enabled_packs.insert(rule.pack);
+                type_packs.insert(rule.pack);
+            }
         }
         if !ignore.contains(&"policy") {
             let ids = self

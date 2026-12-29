@@ -93,6 +93,7 @@ struct LinkLookup {
     hops: u8,
     retargeted: bool,
     leaf_link: bool,
+    committed_only: bool,
 }
 
 #[derive(Default)]
@@ -356,6 +357,42 @@ impl Revision {
         Ok(changes)
     }
 
+    #[cfg(feature = "typed")]
+    fn historical_targets(
+        &self,
+        targets: &Targets<'_>,
+        checked: &[Checked<'_>],
+        changes: &InputChanges,
+        config: &Config,
+    ) -> Vec<PathBuf> {
+        let current = checked.iter().map(|file| {
+            targets
+                .root
+                .join(self.renamed.get(&file.relative).unwrap_or(&file.relative))
+        });
+        // Deleted scripts, moves out of scope, and former directory-link targets have
+        // no current counterpart. Register them before any worker imports them.
+        let previous = self
+            .historical_candidates(changes)
+            .iter()
+            .filter(|old| self.tracked.contains(*old))
+            .map(|old| targets.root.join(old))
+            .filter(|path| targets.historical_path(path, config).is_some());
+        current
+            .chain(previous)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn historical_candidates(&self, changes: &InputChanges) -> &BTreeSet<String> {
+        if changes.previous.is_empty() {
+            &self.changed
+        } else {
+            &self.tracked
+        }
+    }
+
     pub(super) fn counts(
         mut self,
         targets: &mut Targets<'_>,
@@ -365,14 +402,7 @@ impl Revision {
         let changes = self.restore_inputs(targets)?;
         #[cfg(feature = "typed")]
         if options.needs_types() {
-            self.targets = checked
-                .iter()
-                .map(|file| {
-                    targets
-                        .root
-                        .join(self.renamed.get(&file.relative).unwrap_or(&file.relative))
-                })
-                .collect();
+            self.targets = self.historical_targets(targets, checked, &changes, &options.config);
         }
         let mut prior = options.clone();
         let cross_file = options.config.has_source_reference_config()
@@ -449,11 +479,7 @@ impl Revision {
         }
         // A link can move away from a whole directory without changing
         // any of the old files. Count those files once even if still on disk.
-        let candidates = if changes.previous.is_empty() {
-            &self.changed
-        } else {
-            &self.tracked
-        };
+        let candidates = self.historical_candidates(&changes);
         let mut resolved = 0;
         for old in candidates {
             if consumed.contains(old) || !self.tracked.contains(old) {
@@ -673,7 +699,8 @@ impl Revision {
                     let target = std::str::from_utf8(&bytes)?;
                     slot.get_or_init(|| PathBuf::from(target))
                 }
-            } else if !root.starts_with(&resolved)
+            } else if !lookup.committed_only
+                && !root.starts_with(&resolved)
                 && let Ok(target) = resolved.read_link()
                 && (!resolved.starts_with(root) || self.ignored_link(root, &resolved)?)
             {
@@ -891,6 +918,7 @@ fn read_blob(
 #[derive(Debug)]
 pub(crate) struct Snapshot {
     pub index: ruff_db::system::InMemorySystem,
+    links: BTreeMap<ruff_db::system::SystemPathBuf, ruff_db::system::SystemPathBuf>,
     root: PathBuf,
     commit: String,
     converted: BTreeSet<String>,
@@ -906,13 +934,70 @@ impl Snapshot {
         for name in &revision.tracked {
             index.fs().write_file_all(base.join(name), "")?;
         }
+        // MemoryFileSystem has no symlink nodes. Index each valid link for directory
+        // listings, and route its contents through the same committed-link resolver.
+        let mut links = BTreeMap::new();
+        for path in revision.links.keys() {
+            let mut lookup = LinkLookup {
+                committed_only: true,
+                ..LinkLookup::default()
+            };
+            let Some((destination, _)) = revision.resolve_reference(root, path, &mut lookup)?
+            else {
+                continue;
+            };
+            let link = SystemPath::from_std_path(path).context("non-UTF-8 Git link")?;
+            let Some(dest) =
+                SystemPath::from_std_path(&destination).filter(|p| p.starts_with(base))
+            else {
+                continue;
+            };
+            if index.fs().is_file(dest) {
+                index.fs().write_file_all(link, "")?;
+            } else if index.fs().is_directory(dest) {
+                index.fs().create_directory_all(link)?;
+            } else {
+                continue;
+            }
+            links.insert(link.to_path_buf(), dest.to_path_buf());
+        }
         Ok(Self {
             index,
+            links,
             root: root.to_owned(),
             commit: revision.commit.clone(),
             converted: revision.converted.clone(),
             error: OnceLock::new(),
         })
+    }
+
+    pub fn contains(&self, path: &ruff_db::system::SystemPath) -> bool {
+        path.as_std_path().starts_with(&self.root)
+    }
+
+    pub fn resolve<'a>(
+        &self,
+        path: &'a ruff_db::system::SystemPath,
+    ) -> std::borrow::Cow<'a, ruff_db::system::SystemPath> {
+        use std::borrow::Cow;
+        if self.links.is_empty() {
+            return Cow::Borrowed(path);
+        }
+        let mut resolved = Cow::Borrowed(path);
+        // A directory alias may contain another link. Bound recursive directory aliases.
+        for _ in 0..40 {
+            let Some(next) = resolved.ancestors().find_map(|parent| {
+                Some(
+                    self.links
+                        .get(parent)?
+                        .join(resolved.strip_prefix(parent).ok()?),
+                )
+            }) else {
+                break;
+            };
+            resolved = Cow::Owned(next);
+        }
+        resolved
     }
 
     pub fn read(&self, path: &ruff_db::system::SystemPath) -> std::io::Result<String> {
