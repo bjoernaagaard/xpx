@@ -135,11 +135,7 @@ fn lacks_background(arguments: &Arguments) -> bool {
 /// Replace the value of `keyword`, unless that drops a comment or injects quotes into an f-string.
 fn replace_keyword_value(checker: &Checker<'_>, keyword: &Keyword, value: &str) -> Option<Fix> {
     let range = keyword.value.range();
-    let in_f_string = value.contains(['"', '\''])
-        && checker
-            .semantic()
-            .current_expressions()
-            .any(Expr::is_f_string_expr);
+    let in_f_string = value.contains(['"', '\'']) && crate::edits::in_f_string(checker);
     (!in_f_string && !checker.indexer().comment_ranges().intersects(range))
         .then(|| Fix::unsafe_edit(Edit::range_replacement(value.to_owned(), range)))
 }

@@ -173,7 +173,11 @@ fn check_sample(
                 diag.rule.id
             );
             for evidence in &diag.evidence {
-                assert_ne!(&source[evidence.range], "");
+                if evidence.origin.is_none() {
+                    assert_ne!(&source[evidence.range], "");
+                } else {
+                    assert!(!evidence.range.is_empty());
+                }
             }
         }
     }

@@ -385,13 +385,41 @@ struct ModuleWrites<'a, 'db> {
     paths: FxHashSet<String>,
 }
 
+impl ModuleWrites<'_, '_> {
+    fn record(&mut self, attr: &ast::ExprAttribute) {
+        let Some(base) = self.provider.inferred_type(&attr.value) else {
+            return;
+        };
+        let db = self.provider.db;
+        let env = db.program_environment();
+        // One possible module is enough to invalidate a read through any alias.
+        let alternatives = match base {
+            Type::Union(union) => union.elements(db),
+            _ => std::slice::from_ref(&base),
+        };
+        for &ty in alternatives {
+            if let Some(TypeDefinition::Module(module)) = ty.definition(db, &env) {
+                self.paths
+                    .insert(format!("{}.{}", module.name(db), attr.attr));
+            } else if attr.attr.as_str() == "collect"
+                && let Some(class) = nominal_class_fqn_of_type(db, &env, ty)
+            {
+                self.paths
+                    .insert(format!("{}.{}.collect", class.module, class.name));
+            }
+        }
+    }
+}
+
 impl<'ast> Visitor<'ast> for ModuleWrites<'_, '_> {
     fn visit_expr(&mut self, expr: &'ast ast::Expr) {
         if let ast::Expr::Attribute(attr) = expr
             && !attr.ctx.is_load()
-            && let Some(path) = self.provider.module_path(expr)
         {
-            self.paths.insert(path);
+            self.record(attr);
+            if let Some(path) = self.provider.module_path(expr) {
+                self.paths.insert(path);
+            }
         }
         walk_expr(self, expr);
     }
@@ -465,7 +493,34 @@ impl<'db> TyTypeProvider<'db> {
         if self.is_shadowed(root) {
             return None;
         }
-        let writes = self.module_writes.get_or_init(|| {
+        // A store names the member being written. Only a load relies on its
+        // previous value. Both need the path to its parent to be intact.
+        let required = if matches!(expr, ast::Expr::Attribute(a) if a.ctx.is_load()) {
+            path.as_str()
+        } else {
+            path.rsplit_once('.')?.0
+        };
+        (!self.member_written(required)).then(|| member.to_owned())
+    }
+
+    pub(crate) fn member_written(&self, path: &str) -> bool {
+        let writes = self.writes();
+        !writes.is_empty()
+            && (writes.contains(path)
+                || path
+                    .match_indices('.')
+                    .any(|(end, _)| writes.contains(&path[..end])))
+    }
+
+    pub(crate) fn callee_written(&self, func: &ast::Expr) -> bool {
+        !self.writes().is_empty()
+            && self
+                .module_path(func)
+                .is_some_and(|path| self.member_written(&path))
+    }
+
+    fn writes(&self) -> &FxHashSet<String> {
+        self.module_writes.get_or_init(|| {
             let parsed =
                 parsed_module(self.db, self.program_file.python_file(self.db)).load(self.db);
             let mut index = ModuleWrites {
@@ -474,18 +529,7 @@ impl<'db> TyTypeProvider<'db> {
             };
             index.visit_body(&parsed.syntax().body);
             index.paths
-        });
-        // A store names the member being written. Only a load relies on its
-        // previous value. Both need the path to its parent to be intact.
-        if (matches!(expr, ast::Expr::Attribute(a) if a.ctx.is_load()) && writes.contains(&path))
-            || !writes.is_empty()
-                && path
-                    .match_indices('.')
-                    .any(|(end, _)| writes.contains(&path[..end]))
-        {
-            return None;
-        }
-        Some(member.to_owned())
+        })
     }
 
     fn module_path(&self, expr: &ast::Expr) -> Option<String> {

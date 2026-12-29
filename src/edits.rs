@@ -13,6 +13,35 @@ use crate::checker::Checker;
 use crate::diagnostic::IMPORT_ALIAS_ISOLATION_GROUP;
 use crate::rules::{numpy::numpy_import_alias, python::import_alias};
 
+/// Before Python 3.12 a nested string cannot reuse the f-string delimiter.
+pub(crate) fn in_f_string(checker: &Checker<'_>) -> bool {
+    checker
+        .semantic()
+        .current_expressions()
+        .any(Expr::is_f_string_expr)
+}
+
+/// Debug fields include their source spelling in the resulting string.
+#[cfg(feature = "typed")]
+pub(crate) fn in_debug_field(checker: &Checker<'_>, range: TextRange) -> bool {
+    fn contains_debug(
+        elements: &ruff_python_ast::InterpolatedStringElements,
+        range: TextRange,
+    ) -> bool {
+        elements.interpolations().any(|field| {
+            field.range().contains_range(range)
+                && ((field.debug_text.is_some() && field.expression.range().contains_range(range))
+                    || field
+                        .format_spec
+                        .as_ref()
+                        .is_some_and(|spec| contains_debug(&spec.elements, range)))
+        })
+    }
+    checker.semantic().current_expressions().any(|expr| {
+        matches!(expr, Expr::FString(f) if f.value.f_strings().any(|part| contains_debug(&part.elements, range)))
+    })
+}
+
 /// Preserve token boundaries in `return[...]` and `f()if ...`, and restore
 /// implicit line joining when the replacement drops enclosing delimiters.
 pub(crate) fn expression_edit(

@@ -106,7 +106,24 @@ pub fn expr_matches_probe_with_caller_propagation<'ast>(
     probe: ProbeId,
 ) -> TypeEvidence {
     let provider = facts.provider();
-    let direct = provider.matches_probe(expr, probe);
+    // A module member can be replaced even when ty still infers its declared
+    // return type. Apply the same check to direct receivers and caller arguments.
+    let prove = |value: &'ast ast::Expr| {
+        let evidence = provider.matches_probe(value, probe);
+        if evidence.matched
+            && unique_reaching_call(facts, value)
+                .is_some_and(|call| provider.callee_written(&call.func))
+        {
+            return TypeEvidence::unmatched(
+                TypeUncertainty::Unresolved,
+                Vec::new(),
+                None,
+                Some("call target was reassigned".into()),
+            );
+        }
+        evidence
+    };
+    let direct = prove(expr);
     if direct.matched {
         return direct;
     }
@@ -128,7 +145,7 @@ pub fn expr_matches_probe_with_caller_propagation<'ast>(
     }
     let mut combined: Option<TypeEvidence> = None;
     let callers = prove_parameter_via_callers(facts, func, name, |arg| {
-        let evidence = provider.matches_probe(arg, probe);
+        let evidence = prove(arg);
         if !evidence.matched {
             return false;
         }

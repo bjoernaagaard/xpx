@@ -31,6 +31,13 @@ mod typed {
             return;
         }
         let Some(facts) = checker.facts() else { return };
+        let provider = facts.provider();
+        if provider.member_written("polars.LazyFrame")
+            || provider.member_written("polars.LazyFrame.collect")
+            || provider.member_written("polars.lazyframe.frame.LazyFrame.collect")
+        {
+            return;
+        }
         let evidence = expr_matches_probe_with_caller_propagation(
             facts,
             checker.enclosing_function(),
@@ -50,7 +57,12 @@ mod typed {
     }
 
     fn batch(checker: &Checker<'_>, call: &ExprCall, receiver: &Expr) -> Option<Fix> {
-        if !call.arguments.is_empty() {
+        if !call.arguments.is_empty()
+            || checker
+                .facts()?
+                .provider()
+                .member_written("polars.collect_all")
+        {
             return None;
         }
         let semantic = checker.semantic();

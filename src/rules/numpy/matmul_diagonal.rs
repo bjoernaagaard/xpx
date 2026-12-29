@@ -21,9 +21,11 @@ mod typed {
     use super::RULE;
     use crate::checker::Checker;
     use crate::diagnostic::{Evidence, Fact};
-    use crate::edits::expression_edit;
+    use crate::edits::{expression_edit, in_debug_field, in_f_string};
     use crate::rules::numpy::{grouped_operand, has_comment, numpy_attr, one_arg, same};
-    use crate::types::{DiagonalSide, TypeEvidence, array_facts, diagonal_product_evidence};
+    use crate::types::{
+        DiagonalSide, ShapeCompatibility, TypeEvidence, array_facts, diagonal_product_evidence,
+    };
 
     pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, attr: &'a ExprAttribute) {
         let Some(arg) = one_arg(call) else { return };
@@ -53,7 +55,11 @@ mod typed {
         }
         if let Some((left, right)) = operands(checker, attr, arg)
             && let Some(facts) = checker.facts()
-            && array_facts(facts, arg).ndim != Some(1)
+            && [left, right].into_iter().all(|operand| {
+                array_facts(facts, operand)
+                    .ndim
+                    .is_none_or(|rank| rank == 2)
+            })
         {
             contract(checker, call, attr, left, right);
         }
@@ -119,7 +125,12 @@ mod typed {
         diagnostic
             .evidence
             .push(Evidence::new(call.func.range(), Fact::Type(callee)));
-        if !has_comment(checker, call) {
+        if !has_comment(checker, call)
+            && !in_f_string(checker)
+            && checker
+                .facts()
+                .is_some_and(|facts| !facts.provider().member_written("numpy.einsum"))
+        {
             diagnostic.fix = Some(Fix::unsafe_edit(expression_edit(
                 checker,
                 call.range(),
@@ -155,7 +166,7 @@ mod typed {
             return false;
         }
         let proof = diagonal_product_evidence(facts, matrix, vector, side);
-        if !proof.operands_match {
+        if !proof.operands_match || proof.shape == ShapeCompatibility::Incompatible {
             return false;
         }
         let a = grouped_operand(checker, matrix, matrix.range());
@@ -177,7 +188,10 @@ mod typed {
                 )),
             ));
         }
-        if proof.is_value_preserving() && !has_comment(checker, product) {
+        if proof.is_value_preserving()
+            && !has_comment(checker, product)
+            && !in_debug_field(checker, product.range())
+        {
             diagnostic.fix = Some(Fix::safe_edit(expression_edit(
                 checker,
                 product.range(),

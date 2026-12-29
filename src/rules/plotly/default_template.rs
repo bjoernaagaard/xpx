@@ -23,11 +23,12 @@ mod typed {
 
     use super::RULE;
     use crate::checker::Checker;
-    use crate::diagnostic::{Evidence, Fact};
+    use crate::diagnostic::{Diagnostic, Evidence, Fact};
+    use crate::edits::in_f_string;
     use crate::rules::plotly::{is_string, plotly_path};
     use crate::types::module_effects::option_call_backend;
     use crate::types::{
-        ImportWalkStatus, ProbeId, TypeEvidence, TypeProvider, collect_imported_side_effects,
+        ImportWalkStatus, ProbeId, TypeEvidence, collect_imported_side_effects,
         expr_matches_probe_with_caller_propagation,
     };
 
@@ -39,7 +40,7 @@ mod typed {
         express_import: Option<TextRange>,
         graph_import: Option<TextRange>,
         backend: Backend,
-        pandas_tints: Vec<(TextRange, Evidence)>,
+        pandas_tints: Vec<Diagnostic>,
         express: Option<Evidence>,
         graph: Option<Evidence>,
         pandas: Option<Evidence>,
@@ -65,8 +66,14 @@ mod typed {
     }
 
     impl TemplateState {
+        pub(crate) fn new(imports_plotly: bool) -> Self {
+            Self {
+                imports_plotly,
+                ..Self::default()
+            }
+        }
+
         fn import(&mut self, module: &str, range: TextRange) {
-            self.imports_plotly = true;
             match module {
                 "express" => {
                     self.express_import.get_or_insert(range);
@@ -93,9 +100,7 @@ mod typed {
         match stmt {
             Stmt::Import(import) if checker.semantic().at_top_level() => {
                 for alias in &import.names {
-                    if alias.name.as_str() == "plotly" {
-                        checker.plotly_templates.imports_plotly = true;
-                    } else if let Some(module) = alias.name.as_str().strip_prefix("plotly.") {
+                    if let Some(module) = alias.name.as_str().strip_prefix("plotly.") {
                         checker.plotly_templates.import(module, stmt.range());
                     }
                 }
@@ -187,6 +192,8 @@ mod typed {
             return;
         }
         if name.starts_with("add_")
+            && !checker.plotly_templates.area_trace
+            && !customized(checker)
             && !matches!(
                 name,
                 "add_annotation"
@@ -296,23 +303,21 @@ mod typed {
             if call.arguments.args.is_empty()
                 && let Some(proof) = pandas_receiver(checker, receiver)
             {
-                checker
-                    .plotly_templates
-                    .pandas_tints
-                    .push((value.range(), proof));
+                // Capture fix eligibility while the enclosing f-string is still in scope.
+                let diagnostic = tint_diagnostic(checker, value.range(), proof);
+                checker.plotly_templates.pandas_tints.push(diagnostic);
             }
         } else if checker.plotly_templates.pandas.is_none() && !customized(checker) {
             checker.plotly_templates.pandas = pandas_receiver(checker, receiver);
         }
     }
 
-    fn pandas_receiver(checker: &Checker<'_>, receiver: &Expr) -> Option<Evidence> {
-        let provider = checker.facts()?.provider();
-        let proof = [ProbeId::PandasDataFrame, ProbeId::PandasSeries]
-            .into_iter()
-            .map(|id| provider.matches_probe(receiver, id))
-            .find(|e| e.matched)?;
-        Some(Evidence::new(receiver.range(), Fact::Type(proof)))
+    fn pandas_receiver<'a>(checker: &Checker<'a>, receiver: &'a Expr) -> Option<Evidence> {
+        receiver_proof(
+            checker,
+            receiver,
+            [ProbeId::PandasDataFrame, ProbeId::PandasSeries],
+        )
     }
 
     fn member(checker: &Checker<'_>, target: &Expr) -> Option<Evidence> {
@@ -331,9 +336,21 @@ mod typed {
     }
 
     fn figure<'a>(checker: &Checker<'a>, receiver: &'a Expr) -> Option<Evidence> {
+        receiver_proof(
+            checker,
+            receiver,
+            [ProbeId::PlotlyFigure, ProbeId::PlotlyFigureWidget],
+        )
+    }
+
+    fn receiver_proof<'a>(
+        checker: &Checker<'a>,
+        receiver: &'a Expr,
+        probes: [ProbeId; 2],
+    ) -> Option<Evidence> {
         let facts = checker.facts()?;
         let function = checker.enclosing_function();
-        let proof = [ProbeId::PlotlyFigure, ProbeId::PlotlyFigureWidget]
+        let proof = probes
             .into_iter()
             .map(|probe| {
                 expr_matches_probe_with_caller_propagation(facts, function, receiver, probe)
@@ -347,16 +364,20 @@ mod typed {
     }
 
     fn report_tint(checker: &mut Checker<'_>, value: TextRange, proof: Evidence) {
+        checker.emit(tint_diagnostic(checker, value, proof));
+    }
+
+    fn tint_diagnostic(checker: &Checker<'_>, value: TextRange, proof: Evidence) -> Diagnostic {
         let mut diagnostic = checker.diagnostic(&RULE, value,
             format!("The template {} tints the plot area and draws a grid. Choose a non-tinted template such as simple_white.", checker.slice(value)));
         diagnostic.evidence.push(proof);
-        if !checker.indexer().comment_ranges().intersects(value) {
+        if !in_f_string(checker) && !checker.indexer().comment_ranges().intersects(value) {
             diagnostic.fix = Some(Fix::unsafe_edit(Edit::range_replacement(
                 "\"simple_white\"".into(),
                 value,
             )));
         }
-        checker.emit(diagnostic);
+        diagnostic
     }
 
     fn customized(checker: &Checker<'_>) -> bool {
@@ -377,17 +398,15 @@ mod typed {
         let go = state
             .graph
             .filter(|_| !state.other_trace || state.area_trace);
-        let express_only = go.is_none();
-        let candidate = if state.imports_plotly {
-            state
-                .express_import
-                .filter(|_| state.express.is_some())
-                .or(state.graph_import)
-                .zip(go.or(state.express))
-        } else {
-            state.backend.first.zip(state.pandas)
-        };
-        if candidate.is_none() && state.pandas_tints.is_empty() {
+        // A top-level import anchors only its own proven use. An unused px
+        // import must not take the location of a go.Figure report, or vice versa.
+        let graph = state.graph_import.zip(go);
+        let express = state.express_import.zip(state.express);
+        let pandas = (!state.imports_plotly)
+            .then_some(state.backend.first.zip(state.pandas))
+            .flatten();
+        if express.is_none() && graph.is_none() && pandas.is_none() && state.pandas_tints.is_empty()
+        {
             return;
         }
         let Some(facts) = checker.facts() else { return };
@@ -402,24 +421,31 @@ mod typed {
         // Require both a consistent file-wide choice and a definite runtime
         // backend. Imports or conditional settings can leave the latter unknown.
         if !state.backend.conflict && effects.pandas_plotting_backend.is_plotly() {
-            for (range, proof) in state.pandas_tints {
-                report_tint(checker, range, proof);
+            for diagnostic in state.pandas_tints {
+                checker.emit(diagnostic);
             }
         } else if !state.imports_plotly {
             return;
         }
+        if effects.plotly_global_template.may_be_set() {
+            return;
+        }
+        let candidate = if effects.plotly_express_template.may_be_set() {
+            graph
+        } else {
+            express.or(graph).or(pandas)
+        };
         let Some((range, mut proof)) = candidate else {
             return;
         };
-        if effects.plotly_global_template.may_be_set()
-            || (express_only && effects.plotly_express_template.may_be_set())
-        {
-            return;
-        }
         let Fact::Type(evidence) = &mut proof.fact else {
             return;
         };
-        evidence.note = Some("No applicable template found in the module or its imports".into());
+        let note = evidence.note.get_or_insert_default();
+        if !note.is_empty() {
+            note.push_str(". ");
+        }
+        note.push_str("No applicable template found in the module or its imports");
         let mut diagnostic = checker.diagnostic(&RULE, range,
             "Plotly uses its tinted default grid here. Choose a template or set plotly.io.templates.default once.");
         diagnostic.evidence.push(proof);

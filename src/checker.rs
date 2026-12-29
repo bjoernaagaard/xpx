@@ -196,7 +196,7 @@ impl<'a> Checker<'a> {
         });
         let mut checker = Checker {
             #[cfg(feature = "typed")]
-            plotly_templates: rules::plotly::TemplateState::default(),
+            plotly_templates: rules::plotly::TemplateState::new(imported_roots.contains("plotly")),
             #[cfg(feature = "typed")]
             facts: provider
                 .as_ref()

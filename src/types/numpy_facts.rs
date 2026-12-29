@@ -107,6 +107,13 @@ impl ValueRange {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    RowMajor,
+    #[default]
+    Unknown,
+}
+
 /// What is known about the value of one expression. Every unknown property stays `None` or
 /// `Unknown`, and nothing here is a guess.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -119,6 +126,7 @@ pub struct ArrayFacts {
     pub shape: Option<Vec<Option<u64>>>,
     /// Evaluating the expression has no side effects, so it can be repeated or reordered.
     pub pure: bool,
+    layout: Layout,
     range: Option<ValueRange>,
 }
 
@@ -137,6 +145,7 @@ impl ArrayFacts {
             ndim: Some(0),
             shape: Some(Vec::new()),
             pure: true,
+            layout: Layout::RowMajor,
             range,
         }
     }
@@ -148,6 +157,7 @@ impl ArrayFacts {
             ndim: shape.as_ref().map(Vec::len),
             shape,
             pure: true,
+            layout: Layout::Unknown,
             range: None,
         }
     }
@@ -200,6 +210,9 @@ pub struct DiagonalRewriteEvidence {
     /// do not: any such reference ends `finite`.
     pub operands_match: bool,
     pub shape: ShapeCompatibility,
+    // Matmul returns a C-order result. Elementwise multiplication can preserve
+    // a transposed input's layout, observable via strides or ravel("K").
+    matrix_layout: Layout,
     /// Every element of both operands is finite.
     pub finite: bool,
     /// No element of either operand is negative or a negative zero.
@@ -215,6 +228,7 @@ impl DiagonalRewriteEvidence {
     pub fn is_value_preserving(self) -> bool {
         self.operands_match
             && self.shape == ShapeCompatibility::Compatible
+            && self.matrix_layout == Layout::RowMajor
             && self.finite
             && self.sign_positive
     }
@@ -244,6 +258,7 @@ pub fn diagonal_product_evidence<'ast>(
             (Some(_), Some(_)) => ShapeCompatibility::Incompatible,
             _ => ShapeCompatibility::Unknown,
         },
+        matrix_layout: matrix.layout,
         finite: matrix.is_finite() && vector.is_finite(),
         sign_positive: [&matrix, &vector]
             .iter()
@@ -396,6 +411,7 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
             name.range(),
         ) {
             None => facts,
+            Some(DisturbanceKind::DiagonalView) if facts.ndim == Some(1) => facts,
             Some(DisturbanceKind::Reshaped) => unknown,
             // Writes into an array change its values, but not its dtype or shape.
             Some(_) if facts.kind == ValueKind::Array => {
@@ -555,6 +571,7 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
         }
         match attr.attr.as_str() {
             "T" => ArrayFacts {
+                layout: Layout::Unknown,
                 shape: base.shape.map(|mut shape| {
                     shape.reverse();
                     shape
@@ -701,6 +718,13 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
             Family::Elementwise => elementwise(&self.evaluate(first, depth), &function),
             Family::Reduction => reduction(&self.evaluate(first, depth), &function),
         };
+        if matches!(
+            signature.family,
+            Family::Filled(..) | Family::Identity | Family::Full
+        ) || (matches!(signature.family, Family::Diagonal) && facts.ndim == Some(2))
+        {
+            facts.layout = Layout::RowMajor;
+        }
         facts.pure &= arguments
             .args
             .iter()
@@ -744,6 +768,11 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
         let source = self.evaluate(source, depth);
         let facts = ArrayFacts {
             ndim: source.ndim,
+            layout: if source.kind == ValueKind::Sequence {
+                Layout::RowMajor
+            } else {
+                source.layout
+            },
             ..ArrayFacts::array(declared.unwrap_or(source.dtype), source.shape)
         };
         facts.with_range(source.range)
@@ -934,6 +963,11 @@ fn broadcast(dtype: ArrayDtype, left: &ArrayFacts, right: &ArrayFacts) -> ArrayF
         kind,
         dtype,
         ndim: rank,
+        layout: if left.layout == right.layout {
+            left.layout
+        } else {
+            Layout::Unknown
+        },
         shape,
         pure: left.pure && right.pure,
         range: None,

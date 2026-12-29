@@ -1,5 +1,5 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{Expr, ExprCall};
+use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -32,11 +32,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, function: &str) {
     if !super::is_named_metric(name) || !checker.resolves_unambiguously_to_module(metric, "scipy") {
         return;
     }
-    // Before Python 3.12, a string inside an f-string cannot reuse its quotes.
-    let in_f_string = checker
-        .semantic()
-        .current_expressions()
-        .any(Expr::is_f_string_expr);
+    let in_f_string = crate::edits::in_f_string(checker);
     let fix = (!in_f_string && !super::has_comment(checker, metric)).then(|| {
         let quote = checker.stylist().quote();
         Fix::unsafe_edit(Edit::range_replacement(

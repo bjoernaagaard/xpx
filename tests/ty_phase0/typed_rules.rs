@@ -108,6 +108,8 @@ v = np.ones(2)
 a @ np.diag(v)
 np.diag(v**2) @ (a + a)
 np.ones((2, 1)) @ np.diag(v)
+(a
+ .T) @ np.diag(v)
 np.array([[-0.0, 1.0]]) @ np.diag(v)
 np.empty((2, 2)) @ np.diag(v)
 a @ np.diag(np.ones(2, dtype=int))
@@ -310,7 +312,10 @@ fn diagonal_edits_preserve_token_boundaries_and_multiline_grouping() {
             "return np.diag(v\n .T) @ a",
             "return ((v\n .T)[:, None] * a)",
         ),
-        ("return (a\n .T) @ np.diag(v)", "return (a\n .T * v)"),
+        (
+            "return (np\n .eye(2)) @ np.diag(v)",
+            "return (np\n .eye(2) * v)",
+        ),
         ("return a @ np.diag(a\n [0])", "return (a * a\n [0])"),
     ] {
         let source = format!(
@@ -421,6 +426,11 @@ import plotly.graph_objects as go
 px.unknown(template='plotly')
 px.scatter = lambda **kw: go.Figure()
 px.scatter(template='plotly')
+reassigned = px.scatter()
+reassigned.update_layout(template='plotly')
+def indirect(fig):
+    fig.update_layout(template='plotly')
+indirect(px.scatter())
 def style(fig):
     return [fig.update_layout(template='seaborn') for _ in range(2)]
 style(go.Figure())
@@ -499,4 +509,143 @@ style(px.scatter())
     );
     assert_eq!(items[2]["evidence"][0]["matched_fqns"][0]["name"], "Figure");
     assert!(pretty.contains("proven via 1 intra-file caller"));
+}
+
+#[test]
+fn edits_preserve_f_string_delimiters_and_debug_text() {
+    let source = r#"
+import numpy as np
+a = np.eye(2)
+v = np.ones(2)
+f"{np.diag(a @ a)}"
+f"{a @ np.diag(v)=}"
+f"{(a @ np.diag(v)).shape=}"
+f"{a @ np.diag(v)}"
+"#;
+    let reports = findings(DIAGONAL, source);
+    assert_eq!(reports.len(), 4, "{reports:?}");
+    assert!(reports[..3].iter().all(|d| d.fix.is_none()));
+    let (fixed, count) = apply_fixes(source, &reports, true);
+    assert_eq!(count, 1);
+    assert!(fixed.ends_with("f\"{a * v}\"\n"), "{fixed}");
+    assert_eq!(findings(DIAGONAL, &fixed).len(), 3);
+    for source in [
+        r#"import plotly.express as px
+f"{px.scatter(template='plotly')}"
+"#,
+        r#"import pandas as pd
+pd.options.plotting.backend = 'plotly'
+f"{pd.DataFrame().plot.line(template='plotly')}"
+"#,
+    ] {
+        let reports = findings(TEMPLATE, source);
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].fix.is_none());
+    }
+}
+
+#[test]
+fn skip_contractions_of_known_nonmatrices_and_incompatible_broadcasts() {
+    let source = r"
+import numpy as np
+a = np.eye(2)
+v = np.ones(2)
+t = np.ones((2, 2, 2))
+np.diag(np.dot(a, v))
+np.diag(v @ v)
+np.diag(t @ t)
+np.trace(np.dot(v, a))
+np.diag(t @ unknown)
+np.diag(unknown @ v)
+np.ones((2, 1)) @ np.diag(v)
+np.diag(v) @ np.ones((1, 2))
+";
+    assert!(findings(DIAGONAL, source).is_empty());
+}
+
+#[test]
+fn broadcast_needs_stable_values_and_row_major_layout() {
+    for setup in [
+        "a = np.eye(2)\nnp.diag(a).base[0, 0] = np.inf",
+        "a = np.eye(2)\nx = np.diag(a)\nx.base[0, 0] = np.inf",
+        "a = np.array([[1., 2.], [3., 4.]]).T",
+        "a = np.eye(2).T + np.eye(2).T",
+        "a = np.asarray(np.eye(2).T)",
+        "a = np.eye(2)[:, ::-1]",
+    ] {
+        let source = format!("import numpy as np\n{setup}\n(a @ np.diag(np.ones(2))).ravel('K')\n");
+        let diagnostics = findings(DIAGONAL, &source);
+        assert_eq!(diagnostics.len(), 1, "{source}");
+        assert!(diagnostics[0].fix.is_none(), "{source}");
+    }
+    let source = r"
+import numpy as np
+v = np.ones(2)
+np.ones((2, 2), order='F') @ np.diag(v)
+np.eye(2).transpose() @ np.diag(v)
+np.eye(2).swapaxes(0, 1) @ np.diag(v)
+";
+    assert_eq!(apply_fixes(source, &findings(DIAGONAL, source), false).1, 0);
+}
+
+#[test]
+fn writes_through_alternative_modules_and_method_overrides_block_rewrites() {
+    for (rule, source) in [
+        (
+            DIAGONAL,
+            "import numpy as np\nfrom types import SimpleNamespace\nm = np if flag else SimpleNamespace()\nm.diag = replacement\nnp.eye(2) @ np.diag(np.ones(2))",
+        ),
+        (
+            COLLECT,
+            "import polars as pl\npl.LazyFrame = replacement\nfor _ in range(2): pl.LazyFrame().collect()",
+        ),
+        (
+            COLLECT,
+            "import polars as pl\npl.LazyFrame.collect = replacement\nfor _ in range(2): pl.LazyFrame().collect()",
+        ),
+        (
+            COLLECT,
+            "import polars as pl\nlf = pl.LazyFrame()\nlf.collect = replacement\nfor _ in range(2): lf.collect()",
+        ),
+        (
+            TEMPLATE,
+            "import plotly.express as px\nfrom types import SimpleNamespace\nm = px if flag else SimpleNamespace()\nm.scatter = replacement\npx.scatter(template='plotly')",
+        ),
+    ] {
+        assert!(findings(rule, source).is_empty(), "{source}");
+    }
+    for (rule, source) in [
+        (
+            DIAGONAL,
+            "import numpy as np\nnp.einsum = replacement\nnp.diag(a @ b)",
+        ),
+        (
+            COLLECT,
+            "import polars as pl\npl.collect_all = replacement\nfor _ in range(2): pl.LazyFrame().collect()",
+        ),
+    ] {
+        let reports = findings(rule, source);
+        assert_eq!(reports.len(), 1, "{source}");
+        assert!(reports[0].fix.is_none(), "{source}");
+    }
+}
+
+#[test]
+fn plotly_pairs_imports_with_uses_and_follows_pandas_callers() {
+    for source in [
+        "import plotly.graph_objects as go\ndef f():\n    import plotly.express as px\n    return px.scatter()",
+        "import plotly.express as px\ndef f():\n    import plotly.graph_objects as go\n    return go.Figure()",
+        "import pandas as pd\npd.options.plotting.backend = 'plotly'\ndef f():\n    import plotly\n    return pd.DataFrame().plot.line()",
+    ] {
+        assert!(findings(TEMPLATE, source).is_empty(), "{source}");
+    }
+    let source = "import pandas as pd\npd.options.plotting.backend = 'plotly'\ndef draw(df): return df.plot.line()\ndraw(pd.DataFrame())";
+    let reports = findings(TEMPLATE, source);
+    assert_eq!(reports.len(), 1);
+    assert!(
+        reports[0].evidence[0]
+            .fact
+            .to_string()
+            .contains("proven via 1 intra-file caller")
+    );
 }

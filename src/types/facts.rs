@@ -43,6 +43,8 @@ type DisturbanceKey<'ast> = (TextRange, &'ast str, ObjectLibrary);
 /// How a use may invalidate a fact about an object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum DisturbanceKind {
+    /// A diagonal can expose its input matrix via the returned view's base.
+    DiagonalView,
     /// Another name, container or view may now refer to the object.
     Aliased,
     /// The contents may have changed, directly or in a call that receives the object.
@@ -545,7 +547,6 @@ const NUMPY_READING_FUNCTIONS: &[&str] = &[
     "concatenate",
     "cov",
     "cumsum",
-    "diag",
     "dot",
     "exp",
     "full_like",
@@ -807,6 +808,28 @@ impl<'ast> DisturbanceFinder<'_, '_, '_, 'ast> {
     }
 
     fn visit_call(&mut self, call: &'ast ast::ExprCall) {
+        if self.library == ObjectLibrary::Numpy
+            && let [arg] = &*call.arguments.args
+            && call.arguments.keywords.is_empty()
+            && self.is_tracked(arg)
+            && self
+                .facts
+                .provider
+                .library_member(&call.func, "numpy")
+                .as_deref()
+                == Some("diag")
+        {
+            // A bare vector produces a copy. Slicing can change the rank, so
+            // conservatively invalidate the base after the call returns.
+            let effect = if arg.is_name_expr() {
+                DisturbanceKind::DiagonalView
+            } else {
+                DisturbanceKind::Aliased
+            };
+            self.visit_in(arg, None);
+            self.record(effect, call.end());
+            return;
+        }
         let inputs = self.count_read_arguments(call);
         let context_of = |is_input: bool| (!is_input).then_some(DisturbanceKind::Mutated);
         match call.func.as_ref() {
