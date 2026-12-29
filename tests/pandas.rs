@@ -8714,7 +8714,8 @@ def p_2d_axis1(df):
 import pandas as pd
 
 def describe(df):
-    return df.assign(desc=\"expr: %s\" % pd.col(\"cost\"))
+    fmt = \"expr: %s\"
+    return df.assign(desc=\"expr: %s\" % pd.col(\"cost\"), desc2=fmt % pd.col(\"cost\"))
 
 def join_cost(df):
     return df.join(pd.DataFrame({\"cost\": [1]}))

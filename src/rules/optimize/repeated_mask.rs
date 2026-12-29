@@ -217,6 +217,28 @@ impl<'a> AliasUnionFind<'a> {
     }
 }
 
+fn peel_unary(mut expr: &Expr) -> &Expr {
+    while let Expr::UnaryOp(inner) = expr {
+        expr = &inner.operand;
+    }
+    expr
+}
+
+fn walk_binop_leaves<'a>(
+    binop: &'a ruff_python_ast::ExprBinOp,
+    mut f: impl FnMut(&'a Expr) -> bool,
+) {
+    let mut stack = vec![binop.right.as_ref(), binop.left.as_ref()];
+    while let Some(cur) = stack.pop() {
+        if let Expr::BinOp(inner) = cur {
+            stack.push(&inner.right);
+            stack.push(&inner.left);
+        } else if !f(cur) {
+            return;
+        }
+    }
+}
+
 fn expr_contains_unknown_call<'a>(
     checker: &Checker<'a>,
     func_scope: Option<ScopeId>,
@@ -233,26 +255,14 @@ fn expr_contains_unknown_call<'a>(
                 return;
             }
             if let Expr::BinOp(b) = expr {
-                let mut stack = vec![b.right.as_ref(), b.left.as_ref()];
-                while let Some(cur) = stack.pop() {
-                    if self.found {
-                        return;
-                    }
-                    if let Expr::BinOp(inner) = cur {
-                        stack.push(&inner.right);
-                        stack.push(&inner.left);
-                    } else {
-                        self.visit_expr(cur);
-                    }
-                }
+                walk_binop_leaves(b, |cur| {
+                    self.visit_expr(cur);
+                    !self.found
+                });
                 return;
             }
             if let Expr::UnaryOp(u) = expr {
-                let mut cur: &'a Expr = &u.operand;
-                while let Expr::UnaryOp(inner) = cur {
-                    cur = &inner.operand;
-                }
-                self.visit_expr(cur);
+                self.visit_expr(peel_unary(&u.operand));
                 return;
             }
             if let Expr::Call(call) = expr
@@ -359,6 +369,8 @@ struct AliasCollector<'a, 'b> {
     literal_tables: FxHashMap<&'a str, bool>,
     containers: ScalarContainers<'a>,
     local_closures: FxHashSet<&'a str>,
+    closure_returns: FxHashMap<&'a str, Vec<&'a str>>,
+    called_closures: Vec<&'a str>,
     non_attr_edges: Vec<(&'a str, &'a str)>,
     attr_write_groups: Vec<(Vec<&'a str>, Vec<&'a str>)>,
     unknown_call_names: FxHashSet<&'a str>,
@@ -442,7 +454,14 @@ impl<'a> AliasCollector<'a, '_> {
         }
         let mut sources = Vec::new();
         self.collect_sources(value, &mut sources);
-        if sources.iter().any(|s| self.local_closures.contains(s)) {
+        let mut saw_closure = false;
+        for &src in &sources {
+            if self.local_closures.contains(src) {
+                saw_closure = true;
+                self.called_closures.push(src);
+            }
+        }
+        if saw_closure {
             for &name in targets {
                 self.local_closures.insert(name);
             }
@@ -479,6 +498,7 @@ impl<'a> AliasCollector<'a, '_> {
     fn partition_target_roots(
         target: &'a Expr,
         rebind_base: Option<ComparableExpr<'a>>,
+        rhs_is_attr_or_name: bool,
         non_attr_out: &mut Vec<&'a str>,
         attr_out: &mut Vec<&'a str>,
     ) {
@@ -493,7 +513,9 @@ impl<'a> AliasCollector<'a, '_> {
             }
             Expr::Subscript(sub) => {
                 if let Some(root) = target_root_name(target) {
-                    if Self::expr_passes_through_attr(target) || !sub.slice.is_string_literal_expr()
+                    if Self::expr_passes_through_attr(target)
+                        || !sub.slice.is_string_literal_expr()
+                        || rhs_is_attr_or_name
                     {
                         attr_out.push(root);
                     } else {
@@ -503,31 +525,63 @@ impl<'a> AliasCollector<'a, '_> {
             }
             Expr::Tuple(t) => {
                 for elt in &t.elts {
-                    Self::partition_target_roots(elt, rebind_base, non_attr_out, attr_out);
+                    Self::partition_target_roots(
+                        elt,
+                        rebind_base,
+                        rhs_is_attr_or_name,
+                        non_attr_out,
+                        attr_out,
+                    );
                 }
             }
             Expr::List(l) => {
                 for elt in &l.elts {
-                    Self::partition_target_roots(elt, rebind_base, non_attr_out, attr_out);
+                    Self::partition_target_roots(
+                        elt,
+                        rebind_base,
+                        rhs_is_attr_or_name,
+                        non_attr_out,
+                        attr_out,
+                    );
                 }
             }
             Expr::Starred(s) => {
-                Self::partition_target_roots(&s.value, rebind_base, non_attr_out, attr_out);
+                Self::partition_target_roots(
+                    &s.value,
+                    rebind_base,
+                    rhs_is_attr_or_name,
+                    non_attr_out,
+                    attr_out,
+                );
             }
             _ => collect_target_names(target, &mut |name| non_attr_out.push(name)),
         }
     }
 
     fn link_star(&mut self, target: &'a Expr, value: &'a Expr) {
+        if let (Expr::Name(n), Expr::Lambda(_)) = (target, value) {
+            let mut sources = Vec::new();
+            self.collect_sources(value, &mut sources);
+            self.local_closures.insert(n.id.as_str());
+            self.closure_returns.insert(n.id.as_str(), sources);
+            return;
+        }
         let mut targets = Vec::new();
         collect_alias_target_names(target, &mut targets);
         if is_container_expr(self.checker, self.func_scope, value, &self.containers) {
             self.containers.record_target(target);
         }
         let rebind_base = Self::extract_rebind_attr_base(value);
+        let rhs_is_attr_or_name = matches!(value, Expr::Attribute(_) | Expr::Name(_));
         let mut non_attr = Vec::new();
         let mut attr_roots = Vec::new();
-        Self::partition_target_roots(target, rebind_base, &mut non_attr, &mut attr_roots);
+        Self::partition_target_roots(
+            target,
+            rebind_base,
+            rhs_is_attr_or_name,
+            &mut non_attr,
+            &mut attr_roots,
+        );
         self.link_targets_to_value(&targets, &non_attr, attr_roots, value);
     }
 
@@ -606,6 +660,10 @@ impl<'a> AliasCollector<'a, '_> {
                 }
             }
         } else if let Expr::Name(n) = call.func.as_ref()
+            && self.local_closures.contains(n.id.as_str())
+        {
+            self.called_closures.push(n.id.as_str());
+        } else if let Expr::Name(n) = call.func.as_ref()
             && n.id.as_str() == "setattr"
             && is_unshadowed_builtin(self.checker, n, self.func_scope)
             && call.arguments.args.len() >= 3
@@ -643,7 +701,7 @@ impl<'a> AliasCollector<'a, '_> {
         func_def: &'a StmtFunctionDef,
         out: &mut Vec<&'a str>,
     ) {
-        struct ClosureCaptureFinder<'a, 'b> {
+        struct ClosureReturnFinder<'a, 'b> {
             checker: &'b Checker<'a>,
             func_scope: Option<ScopeId>,
             literal_tables: &'b mut FxHashMap<&'a str, bool>,
@@ -651,8 +709,8 @@ impl<'a> AliasCollector<'a, '_> {
             local_closures: &'b FxHashSet<&'a str>,
             out: &'b mut Vec<&'a str>,
         }
-        impl<'a> Visitor<'a> for ClosureCaptureFinder<'a, '_> {
-            fn visit_expr(&mut self, expr: &'a Expr) {
+        impl<'a> ClosureReturnFinder<'a, '_> {
+            fn collect_expr(&mut self, expr: &'a Expr) {
                 let mut collector = AliasSourceCollector {
                     checker: self.checker,
                     func_scope: self.func_scope,
@@ -664,13 +722,58 @@ impl<'a> AliasCollector<'a, '_> {
                 collector.collect(expr);
             }
         }
+        impl<'a> Visitor<'a> for ClosureReturnFinder<'a, '_> {
+            fn visit_stmt(&mut self, stmt: &'a Stmt) {
+                match stmt {
+                    Stmt::Return(ret) => {
+                        if let Some(val) = ret.value.as_deref() {
+                            self.collect_expr(val);
+                        }
+                    }
+                    Stmt::Assign(assign) => self.collect_expr(&assign.value),
+                    Stmt::AnnAssign(ann) => {
+                        if let Some(val) = ann.value.as_deref() {
+                            self.collect_expr(val);
+                        }
+                    }
+                    Stmt::AugAssign(aug) => self.collect_expr(&aug.value),
+                    Stmt::For(for_stmt) => {
+                        self.collect_expr(&for_stmt.iter);
+                        visitor::walk_stmt(self, stmt);
+                    }
+                    Stmt::With(with_stmt) => {
+                        for item in &with_stmt.items {
+                            if item.optional_vars.is_some() {
+                                self.collect_expr(&item.context_expr);
+                            }
+                        }
+                        visitor::walk_stmt(self, stmt);
+                    }
+                    Stmt::Expr(expr_stmt) => match expr_stmt.value.as_ref() {
+                        Expr::Yield(y) => {
+                            if let Some(val) = y.value.as_deref() {
+                                self.collect_expr(val);
+                            }
+                        }
+                        Expr::YieldFrom(yf) => self.collect_expr(&yf.value),
+                        _ => {}
+                    },
+                    _ => visitor::walk_stmt(self, stmt),
+                }
+            }
+        }
+        for param in func_def.parameters.iter_non_variadic_params() {
+            if let Some(default) = param.default() {
+                self.collect_sources(default, out);
+            }
+        }
         let param_names: FxHashSet<&'a str> = func_def
             .parameters
             .iter()
             .map(|p| p.name().as_str())
             .collect();
         let start = out.len();
-        let mut finder = ClosureCaptureFinder {
+        let mut finder = ClosureReturnFinder {
             checker: self.checker,
             func_scope: self.func_scope,
             literal_tables: &mut self.literal_tables,
@@ -736,9 +839,7 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
             let mut sources = Vec::new();
             self.collect_closure_body_sources(func_def, &mut sources);
             if !sources.is_empty() {
-                self.record_alias_edges(&[fname], &sources);
-                self.uf.union_star(&[fname], &sources);
-                self.record_non_attr_edges(&[fname], &sources);
+                self.closure_returns.insert(fname, sources);
             }
             return;
         }
@@ -769,6 +870,8 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
                         &self.containers,
                     );
                     let rebind_base = Self::extract_rebind_attr_base(&assign.value);
+                    let rhs_is_attr_or_name =
+                        matches!(assign.value.as_ref(), Expr::Attribute(_) | Expr::Name(_));
                     let mut targets = Vec::new();
                     let mut non_attr = Vec::new();
                     let mut attr_roots = Vec::new();
@@ -780,6 +883,7 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
                         Self::partition_target_roots(
                             target,
                             rebind_base,
+                            rhs_is_attr_or_name,
                             &mut non_attr,
                             &mut attr_roots,
                         );
@@ -825,23 +929,14 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
         }
         match expr {
             Expr::BinOp(b) => {
-                let mut stack = vec![b.right.as_ref(), b.left.as_ref()];
-                while let Some(cur) = stack.pop() {
-                    if let Expr::BinOp(inner) = cur {
-                        stack.push(&inner.right);
-                        stack.push(&inner.left);
-                    } else {
-                        self.visit_expr(cur);
-                    }
-                }
+                walk_binop_leaves(b, |cur| {
+                    self.visit_expr(cur);
+                    true
+                });
                 return;
             }
             Expr::UnaryOp(u) => {
-                let mut cur: &'a Expr = &u.operand;
-                while let Expr::UnaryOp(inner) = cur {
-                    cur = &inner.operand;
-                }
-                self.visit_expr(cur);
+                self.visit_expr(peel_unary(&u.operand));
                 return;
             }
             Expr::Named(n) => self.link_target(&n.target, &n.value),
@@ -938,12 +1033,37 @@ impl<'a> AliasGraph<'a> {
             literal_tables: FxHashMap::default(),
             containers: ScalarContainers::default(),
             local_closures,
+            closure_returns: FxHashMap::default(),
+            called_closures: Vec::new(),
             non_attr_edges: Vec::new(),
             attr_write_groups: Vec::new(),
             unknown_call_names: FxHashSet::default(),
             alias_edges: FxHashMap::default(),
         };
         collector.visit_body(body);
+        // Link captured return sources only for closures that were actually called or referenced,
+        // so an unused nested `def` mentioning two frames never merges them.
+        if !collector.called_closures.is_empty() && !collector.closure_returns.is_empty() {
+            let mut work = std::mem::take(&mut collector.called_closures);
+            let mut visited: FxHashSet<&'a str> = FxHashSet::default();
+            while let Some(cname) = work.pop() {
+                if !visited.insert(cname) {
+                    continue;
+                }
+                if let Some(sources) = collector.closure_returns.remove(cname)
+                    && !sources.is_empty()
+                {
+                    collector.record_alias_edges(&[cname], &sources);
+                    collector.uf.union_star(&[cname], &sources);
+                    collector.record_non_attr_edges(&[cname], &sources);
+                    for src in sources {
+                        if collector.closure_returns.contains_key(src) {
+                            work.push(src);
+                        }
+                    }
+                }
+            }
+        }
         let mut queue: Vec<&'a str> = collector.unknown_call_names.iter().copied().collect();
         while let Some(name) = queue.pop() {
             if let Some(nexts) = collector.alias_edges.get(name) {
@@ -1642,12 +1762,20 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             }
             Expr::UnaryOp(u) if u.op == UnaryOp::Invert => self.scan_invert(expr, u),
             Expr::BinOp(b) => {
-                self.scan_expr(&b.left);
-                self.scan_expr(&b.right);
+                walk_binop_leaves(b, |cur| {
+                    self.scan_expr(cur);
+                    true
+                });
             }
-            Expr::UnaryOp(u) => self.scan_expr(&u.operand),
+            Expr::UnaryOp(u) => self.scan_expr(peel_unary(&u.operand)),
             Expr::Compare(c) => self.scan_compare(c),
-            Expr::Attribute(a) => self.scan_expr(&a.value),
+            Expr::Attribute(a) => {
+                let mut cur: &'a Expr = &a.value;
+                while let Expr::Attribute(inner) = cur {
+                    cur = &inner.value;
+                }
+                self.scan_expr(cur);
+            }
             Expr::List(l) => self.scan_exprs(&l.elts),
             Expr::Tuple(t) => self.scan_exprs(&t.elts),
             Expr::Set(s) => self.scan_exprs(&s.elts),
@@ -1841,34 +1969,31 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             Expr::Attribute(attr) if attr.attr.as_str() == "loc"
         );
         if let Expr::Tuple(tuple) = sub.slice.as_ref()
-            && let [row_sel, rest @ ..] = tuple.elts.as_slice()
-            && !rest.is_empty()
-            && (is_loc
-                || !is_heuristic_container
-                || target_root_name(&sub.value)
-                    .is_some_and(|root| expr_references_name(row_sel, root)))
+            && tuple.elts.len() >= 2
         {
-            if is_boolean_mask_expr(self.checker, row_sel) && !self.expr_mutates_mask(row_sel) {
-                if is_loc
-                    && let Expr::Attribute(attr) = sub.value.as_ref()
-                    && let Expr::Name(n) = attr.value.as_ref()
-                    && is_strict_boolean_mask_for_frame(self.checker, row_sel, n.id.as_str())
+            let value_root = target_root_name(&sub.value);
+            for (idx, sel) in tuple.elts.iter().enumerate() {
+                let can_be_mask = (is_loc && idx == 0)
+                    || !is_heuristic_container
+                    || value_root.is_some_and(|root| expr_references_name(sel, root));
+                if can_be_mask
+                    && is_boolean_mask_expr(self.checker, sel)
+                    && !self.expr_mutates_mask(sel)
                 {
-                    self.state.mask_indexed_frames.insert(n.id.as_str());
-                    self.state.epoch += 1;
-                }
-                self.record_mask(row_sel, MaskUse::Consumed);
-            } else if slice_may_invoke_callable(self.checker, self.func_scope, row_sel) {
-                self.reset_all();
-                return;
-            } else {
-                self.scan_expr(row_sel);
-            }
-            for col_sel in rest {
-                if slice_may_invoke_callable(self.checker, self.func_scope, col_sel) {
+                    if is_loc
+                        && idx == 0
+                        && let Expr::Attribute(attr) = sub.value.as_ref()
+                        && let Expr::Name(n) = attr.value.as_ref()
+                        && is_strict_boolean_mask_for_frame(self.checker, sel, n.id.as_str())
+                    {
+                        self.state.mask_indexed_frames.insert(n.id.as_str());
+                        self.state.epoch += 1;
+                    }
+                    self.record_mask(sel, MaskUse::Consumed);
+                } else if slice_may_invoke_callable(self.checker, self.func_scope, sel) {
                     self.reset_all();
                 } else {
-                    self.scan_expr(col_sel);
+                    self.scan_expr(sel);
                 }
             }
             return;
@@ -2441,12 +2566,75 @@ fn exceeds_mask_depth(expr: &Expr, max_depth: usize) -> bool {
         if depth > max_depth {
             return true;
         }
+        let next = depth + 1;
         match cur {
             Expr::BinOp(b) => {
-                stack.push((&b.right, depth + 1));
-                stack.push((&b.left, depth + 1));
+                stack.push((&b.right, next));
+                stack.push((&b.left, next));
             }
-            Expr::UnaryOp(u) => stack.push((&u.operand, depth + 1)),
+            Expr::UnaryOp(u) => stack.push((&u.operand, next)),
+            Expr::Compare(c) => {
+                for op in &c.operands {
+                    stack.push((op, next));
+                }
+            }
+            Expr::Attribute(a) => stack.push((&a.value, next)),
+            Expr::Subscript(s) => {
+                stack.push((&s.slice, next));
+                stack.push((&s.value, next));
+            }
+            Expr::Call(c) => {
+                stack.push((&c.func, next));
+                for arg in &c.arguments.args {
+                    stack.push((arg, next));
+                }
+                for kw in &c.arguments.keywords {
+                    stack.push((&kw.value, next));
+                }
+            }
+            Expr::Tuple(t) => {
+                for elt in &t.elts {
+                    stack.push((elt, next));
+                }
+            }
+            Expr::List(l) => {
+                for elt in &l.elts {
+                    stack.push((elt, next));
+                }
+            }
+            Expr::Set(s) => {
+                for elt in &s.elts {
+                    stack.push((elt, next));
+                }
+            }
+            Expr::Dict(d) => {
+                for item in &d.items {
+                    if let Some(k) = &item.key {
+                        stack.push((k, next));
+                    }
+                    stack.push((&item.value, next));
+                }
+            }
+            Expr::BoolOp(b) => {
+                for val in &b.values {
+                    stack.push((val, next));
+                }
+            }
+            Expr::If(t) => {
+                stack.push((&t.orelse, next));
+                stack.push((&t.body, next));
+                stack.push((&t.test, next));
+            }
+            Expr::Named(n) => {
+                stack.push((&n.value, next));
+                stack.push((&n.target, next));
+            }
+            Expr::Starred(s) => stack.push((&s.value, next)),
+            Expr::Slice(s) => {
+                for bound in [&s.lower, &s.upper, &s.step].into_iter().flatten() {
+                    stack.push((bound, next));
+                }
+            }
             _ => {}
         }
     }
@@ -2495,6 +2683,26 @@ fn is_mask_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
                     && !matches!(kw.value, Expr::BooleanLiteral(ref b) if !b.value))
         })
     {
+        return false;
+    }
+    if let Expr::Name(_) = call.func.as_ref() {
+        let semantic = checker.semantic();
+        if (semantic.matches_qualified_name(&call.func, &["pandas", "isna"])
+            || semantic.matches_qualified_name(&call.func, &["pandas", "isnull"])
+            || semantic.matches_qualified_name(&call.func, &["pandas", "notna"])
+            || semantic.matches_qualified_name(&call.func, &["pandas", "notnull"]))
+            && checker.resolves_unambiguously_to_module(&call.func, "pandas")
+        {
+            return true;
+        }
+        if call.arguments.args.len() == 1
+            && (semantic.matches_qualified_name(&call.func, &["numpy", "isnan"])
+                || semantic.matches_qualified_name(&call.func, &["numpy", "isfinite"])
+                || semantic.matches_qualified_name(&call.func, &["numpy", "isinf"]))
+            && checker.resolves_unambiguously_to_module(&call.func, "numpy")
+        {
+            return true;
+        }
         return false;
     }
     let Expr::Attribute(attr) = call.func.as_ref() else {
@@ -2624,26 +2832,14 @@ fn mask_may_consume_iterator<'a>(
                 return;
             }
             if let Expr::BinOp(b) = expr {
-                let mut stack = vec![b.right.as_ref(), b.left.as_ref()];
-                while let Some(cur) = stack.pop() {
-                    if self.found {
-                        return;
-                    }
-                    if let Expr::BinOp(inner) = cur {
-                        stack.push(&inner.right);
-                        stack.push(&inner.left);
-                    } else {
-                        self.visit_expr(cur);
-                    }
-                }
+                walk_binop_leaves(b, |cur| {
+                    self.visit_expr(cur);
+                    !self.found
+                });
                 return;
             }
             if let Expr::UnaryOp(u) = expr {
-                let mut cur: &'a Expr = &u.operand;
-                while let Expr::UnaryOp(inner) = cur {
-                    cur = &inner.operand;
-                }
-                self.visit_expr(cur);
+                self.visit_expr(peel_unary(&u.operand));
                 return;
             }
             if expr.is_starred_expr() {
@@ -2733,6 +2929,8 @@ fn is_readonly_method_shallow<'a>(
         || arguments.keywords.iter().any(|kw| {
             kw.arg.is_none()
                 || kw.arg.as_deref() == Some("out")
+                || (kw.arg.as_deref() == Some("where")
+                    && !matches!(kw.value, Expr::BooleanLiteral(ref b) if b.value))
                 || (matches!(kw.arg.as_deref(), Some("inplace" | "overwrite_input"))
                     && !matches!(kw.value, Expr::BooleanLiteral(ref b) if !b.value))
         })
@@ -2820,7 +3018,8 @@ fn is_readonly_call_shallow<'a>(
                         known_frames,
                     );
             }
-            is_safe_builtin_call(checker, func_scope, name, &call.arguments)
+            is_mask_call(checker, call)
+                || is_safe_builtin_call(checker, func_scope, name, &call.arguments)
         }
         _ => false,
     }
@@ -2891,23 +3090,14 @@ fn collect_string_subscript_roots(expr: &Expr) -> Vec<&str> {
     impl<'a> Visitor<'a> for SubRootFinder<'a> {
         fn visit_expr(&mut self, expr: &'a Expr) {
             if let Expr::BinOp(b) = expr {
-                let mut stack = vec![b.right.as_ref(), b.left.as_ref()];
-                while let Some(cur) = stack.pop() {
-                    if let Expr::BinOp(inner) = cur {
-                        stack.push(&inner.right);
-                        stack.push(&inner.left);
-                    } else {
-                        self.visit_expr(cur);
-                    }
-                }
+                walk_binop_leaves(b, |cur| {
+                    self.visit_expr(cur);
+                    true
+                });
                 return;
             }
             if let Expr::UnaryOp(u) = expr {
-                let mut cur: &'a Expr = &u.operand;
-                while let Expr::UnaryOp(inner) = cur {
-                    cur = &inner.operand;
-                }
-                self.visit_expr(cur);
+                self.visit_expr(peel_unary(&u.operand));
                 return;
             }
             if let Expr::Subscript(sub) = expr
@@ -3018,26 +3208,14 @@ fn expr_references_name(expr: &Expr, target: &str) -> bool {
                 return;
             }
             if let Expr::BinOp(b) = expr {
-                let mut stack = vec![b.right.as_ref(), b.left.as_ref()];
-                while let Some(cur) = stack.pop() {
-                    if self.found {
-                        return;
-                    }
-                    if let Expr::BinOp(inner) = cur {
-                        stack.push(&inner.right);
-                        stack.push(&inner.left);
-                    } else {
-                        self.visit_expr(cur);
-                    }
-                }
+                walk_binop_leaves(b, |cur| {
+                    self.visit_expr(cur);
+                    !self.found
+                });
                 return;
             }
             if let Expr::UnaryOp(u) = expr {
-                let mut cur: &'a Expr = &u.operand;
-                while let Expr::UnaryOp(inner) = cur {
-                    cur = &inner.operand;
-                }
-                self.visit_expr(cur);
+                self.visit_expr(peel_unary(&u.operand));
                 return;
             }
             if let Expr::Name(n) = expr
@@ -3545,26 +3723,14 @@ fn expr_has_live_root_or_alias<'a>(
                 return;
             }
             if let Expr::BinOp(b) = expr {
-                let mut stack = vec![b.right.as_ref(), b.left.as_ref()];
-                while let Some(cur) = stack.pop() {
-                    if self.found {
-                        return;
-                    }
-                    if let Expr::BinOp(inner) = cur {
-                        stack.push(&inner.right);
-                        stack.push(&inner.left);
-                    } else {
-                        self.visit_expr(cur);
-                    }
-                }
+                walk_binop_leaves(b, |cur| {
+                    self.visit_expr(cur);
+                    !self.found
+                });
                 return;
             }
             if let Expr::UnaryOp(u) = expr {
-                let mut cur: &'a Expr = &u.operand;
-                while let Expr::UnaryOp(inner) = cur {
-                    cur = &inner.operand;
-                }
-                self.visit_expr(cur);
+                self.visit_expr(peel_unary(&u.operand));
                 return;
             }
             if let Expr::Name(n) = expr
@@ -3800,20 +3966,6 @@ impl<'a, 'b> MutationCheck<'a, 'b> {
         }
         self.visit_call_args_checked(call, attr_to_check);
     }
-    fn visit_binop_chain(&mut self, binop: &'a ruff_python_ast::ExprBinOp) {
-        let mut stack = vec![binop.right.as_ref(), binop.left.as_ref()];
-        while let Some(cur) = stack.pop() {
-            if self.found {
-                return;
-            }
-            if let Expr::BinOp(inner) = cur {
-                stack.push(&inner.right);
-                stack.push(&inner.left);
-            } else {
-                self.visit_expr(cur);
-            }
-        }
-    }
 }
 
 impl<'a> Visitor<'a> for MutationCheck<'a, '_> {
@@ -3915,14 +4067,11 @@ impl<'a> Visitor<'a> for MutationCheck<'a, '_> {
                     }
                 }
             }
-            Expr::BinOp(b) => self.visit_binop_chain(b),
-            Expr::UnaryOp(u) => {
-                let mut cur: &'a Expr = &u.operand;
-                while let Expr::UnaryOp(inner) = cur {
-                    cur = &inner.operand;
-                }
+            Expr::BinOp(b) => walk_binop_leaves(b, |cur| {
                 self.visit_expr(cur);
-            }
+                !self.found
+            }),
+            Expr::UnaryOp(u) => self.visit_expr(peel_unary(&u.operand)),
             Expr::Subscript(sub) => {
                 if slice_may_invoke_callable(self.checker, self.func_scope, &sub.slice) {
                     self.found = true;
@@ -4180,7 +4329,6 @@ fn is_scalar_only_reduction(method: &str) -> bool {
             | "quantile"
             | "idxmin"
             | "idxmax"
-            | "size"
     )
 }
 
@@ -4202,6 +4350,13 @@ impl<'a> AliasSourceCollector<'a, '_> {
     }
 
     fn collect_lambda_body(&mut self, lambda: &'a ruff_python_ast::ExprLambda) {
+        if let Some(params) = &lambda.parameters {
+            for param in params.iter_non_variadic_params() {
+                if let Some(default) = param.default() {
+                    self.collect(default);
+                }
+            }
+        }
         let start = self.out.len();
         self.collect(&lambda.body);
         if let Some(params) = &lambda.parameters {
@@ -4230,12 +4385,14 @@ impl<'a> AliasSourceCollector<'a, '_> {
                 if (is_consuming_mask_reduction(a.attr.as_str())
                     && is_boolean_mask_expr(self.checker, &a.value))
                     || (is_scalar_only_reduction(a.attr.as_str())
-                        && (string_subscript_frame_root(&a.value).is_some()
-                            || matches!(
-                                a.value.as_ref(),
-                                Expr::Call(inner)
-                                    if matches!(inner.func.as_ref(), Expr::Attribute(gb) if gb.attr.as_str() == "groupby")
-                            ))) =>
+                        && string_subscript_frame_root(&a.value).is_some())
+                    || ((is_scalar_only_reduction(a.attr.as_str())
+                        || a.attr.as_str() == "size")
+                        && matches!(
+                            a.value.as_ref(),
+                            Expr::Call(inner)
+                                if matches!(inner.func.as_ref(), Expr::Attribute(gb) if gb.attr.as_str() == "groupby")
+                        )) =>
             {
                 return;
             }
@@ -4264,6 +4421,7 @@ impl<'a> AliasSourceCollector<'a, '_> {
                 self.out.push(n.id.as_str());
             }
             Expr::Lambda(lambda) => self.collect_lambda_body(lambda),
+            Expr::Subscript(_) | Expr::Call(_) => self.collect(&c.func),
             Expr::Attribute(a) if !is_module_name(self.checker, &a.value) => {
                 self.collect(&a.value);
             }
@@ -4414,24 +4572,11 @@ fn collect_mask_attr_containers(expr: &Expr) -> MaskAttrContainers<'_> {
     impl<'a> Visitor<'a> for AttrContainerCollector<'a> {
         fn visit_expr(&mut self, expr: &'a Expr) {
             match expr {
-                Expr::BinOp(b) => {
-                    let mut stack = vec![b.right.as_ref(), b.left.as_ref()];
-                    while let Some(cur) = stack.pop() {
-                        if let Expr::BinOp(inner) = cur {
-                            stack.push(&inner.right);
-                            stack.push(&inner.left);
-                        } else {
-                            self.visit_expr(cur);
-                        }
-                    }
-                }
-                Expr::UnaryOp(u) => {
-                    let mut cur: &'a Expr = &u.operand;
-                    while let Expr::UnaryOp(inner) = cur {
-                        cur = &inner.operand;
-                    }
+                Expr::BinOp(b) => walk_binop_leaves(b, |cur| {
                     self.visit_expr(cur);
-                }
+                    true
+                }),
+                Expr::UnaryOp(u) => self.visit_expr(peel_unary(&u.operand)),
                 Expr::Call(call) => {
                     if let Expr::Attribute(attr) = call.func.as_ref() {
                         self.visit_expr(&attr.value);
@@ -4517,23 +4662,14 @@ fn collect_expr_names(expr: &Expr) -> FxHashSet<&str> {
     impl<'a> Visitor<'a> for NameCollector<'a> {
         fn visit_expr(&mut self, expr: &'a Expr) {
             if let Expr::BinOp(b) = expr {
-                let mut stack = vec![b.right.as_ref(), b.left.as_ref()];
-                while let Some(cur) = stack.pop() {
-                    if let Expr::BinOp(inner) = cur {
-                        stack.push(&inner.right);
-                        stack.push(&inner.left);
-                    } else {
-                        self.visit_expr(cur);
-                    }
-                }
+                walk_binop_leaves(b, |cur| {
+                    self.visit_expr(cur);
+                    true
+                });
                 return;
             }
             if let Expr::UnaryOp(u) = expr {
-                let mut cur: &'a Expr = &u.operand;
-                while let Expr::UnaryOp(inner) = cur {
-                    cur = &inner.operand;
-                }
-                self.visit_expr(cur);
+                self.visit_expr(peel_unary(&u.operand));
                 return;
             }
             if let Expr::Name(n) = expr {
@@ -4557,15 +4693,14 @@ fn collect_function_names(checker: &Checker<'_>, func: &StmtFunctionDef) -> FxHa
     impl<'a> Visitor<'a> for BodyNameCollector {
         fn visit_expr(&mut self, expr: &'a Expr) {
             if let Expr::BinOp(binop) = expr {
-                let mut stack = vec![binop.right.as_ref(), binop.left.as_ref()];
-                while let Some(cur) = stack.pop() {
-                    if let Expr::BinOp(inner) = cur {
-                        stack.push(&inner.right);
-                        stack.push(&inner.left);
-                    } else {
-                        self.visit_expr(cur);
-                    }
-                }
+                walk_binop_leaves(binop, |cur| {
+                    self.visit_expr(cur);
+                    true
+                });
+                return;
+            }
+            if let Expr::UnaryOp(u) = expr {
+                self.visit_expr(peel_unary(&u.operand));
                 return;
             }
             if let Expr::Name(n) = expr {

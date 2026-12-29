@@ -695,11 +695,33 @@ def f(df):
         "def f(df):\n    s = df.price.add(1)\n    a = df[df.price > 1][\"qty\"].mean()\n    b = df[df.price > 1][\"qty\"].sum()\n    return a, b, s\n",
         "import numpy as np\ndef f(x):\n    x[0] = np.nan\n    return x[x > 0].mean(), x[x > 0].sum()\n",
         "def f(df, flag):\n    lo = df[df.a > 0][\"b\"].sum()\n    y = df[\"c\"].mean() if flag else 0\n    hi = df[df.a > 0][\"c\"].sum()\n    return lo, hi, y\n",
-        "def f(x):\n    a = (x > 0).sum()\n    _ = [0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9].copy()\n    return a, (x > 0).mean()\n",
     ] {
         let diags = check(pos);
         assert_eq!(diags.len(), 1, "expected hit for:\n{pos}");
         let _ = apply_unsafe_diags(pos, &diags);
+    }
+}
+
+#[test]
+fn repeated_mask_large_literal_and_nan_regressions() {
+    let big_list = format!(
+        "[{}]",
+        (0..70)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    for pos in [
+        format!(
+            "def f(x):\n    a = (x > 0).sum()\n    _ = {big_list}.copy()\n    return a, (x > 0).mean()\n"
+        ),
+        format!(
+            "def f(df):\n    lo = df[df.a > 0][\"b\"].sum()\n    _ = {big_list}.copy()\n    hi = df[df.a > 0][\"c\"].sum()\n    return lo, hi\n"
+        ),
+    ] {
+        let diags = check(&pos);
+        assert_eq!(diags.len(), 1, "expected hit for:\n{pos}");
+        let _ = apply_unsafe_diags(&pos, &diags);
     }
     // Writing `np.nan` into an array must not alias `np` into the array's component.
     let nan_assert = "\
@@ -843,14 +865,21 @@ fn repeated_mask_alias_and_nested_iteration_barriers() {
         "import pandas as pd\ndef f(x, Box):\n    df = pd.DataFrame({\"g\": [1], \"box\": [Box(x)]})\n    g = df.groupby(\"g\").max()\n    obj = g[\"box\"].item()\n    a = (x > 0).sum()\n    obj.copy()\n    return a, (x > 0).sum()\n",
         "def f(buf):\n    def current():\n        return buf\n    alias = current()\n    a = (buf.data > 0).sum()\n    alias.shift(1)\n    return a, (buf.data > 0).sum()\n",
         "import numpy as np\ndef f(x):\n    return np.isfinite(x, where=x > 0).sum(), np.isfinite(x, where=x > 0).sum()\n",
+        "import numpy as np\ndef f(x):\n    return x[np.isfinite(x, where=x > 0) == True], x[np.isfinite(x, where=x > 0) == True]\n",
+        "def f(x, Box):\n    box = Box(x)\n    other = box[\"k\"].size()\n    a = (x > 0).sum()\n    other.copy()\n    return a, (x > 0).sum()\n",
+        "def f(buf):\n    def current(b=buf):\n        return b\n    alias = current()\n    a = (buf.data > 0).sum()\n    alias.shift(1)\n    return a, (buf.data > 0).sum()\n",
+        "def f(buf):\n    fns = [lambda: buf]\n    alias = fns[0]()\n    a = (buf.data > 0).sum()\n    alias.shift(1)\n    return a, (buf.data > 0).sum()\n",
+        "def f(h):\n    h[\"k\"] = h.b\n    a = (h.b.val > 0).sum()\n    h[\"k\"].shift(1)\n    return a, (h.b.val > 0).sum()\n",
         "def f(x: int, y: int):\n    return (x > 0) & (y > 0), (x > 0) & (y > 0)\n",
     ] {
         assert!(check(clean).is_empty(), "expected clean for:\n{clean}");
     }
     for hit in [
         "def f(df):\n    lo = df[df.a > 0][\"b\"].sum()\n    total = df[\"v\"].sum()\n    hi = df[df.a > 0][\"c\"].sum()\n    return lo / total, hi / total\n",
-        "def f(df):\n    lo = df[df.a > 0][\"b\"].sum()\n    _ = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69].copy()\n    hi = df[df.a > 0][\"c\"].sum()\n    return lo, hi\n",
+        "def summarize(orders, users):\n    def refresh():\n        orders.info()\n        users.info()\n    low = orders[orders.amount > 100][\"qty\"].sum()\n    n_users = users[\"id\"].nunique()\n    high = orders[orders.amount > 100][\"price\"].sum()\n    return low, high, n_users\n",
         "def f(x):\n    return x[x[:, 0] > 0, 1], x[x[:, 0] > 0, 2]\n",
+        "def f(x):\n    return x[:, x[0, :] > 0], x[:, x[0, :] > 0]\n",
+        "from numpy import isfinite\ndef f(x):\n    return isfinite(x).sum(), isfinite(x).mean()\n",
     ] {
         assert_eq!(check(hit).len(), 1, "expected 1 hit for:\n{hit}");
     }
