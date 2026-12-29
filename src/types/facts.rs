@@ -35,6 +35,7 @@ pub struct FileFacts<'a, 'db, 'ast> {
     call_index: OnceCell<ModuleCallIndex<'ast>>,
     layout: OnceCell<FileLayout<'ast>>,
     has_numpy_member_assignment: OnceCell<bool>,
+    has_polars_api_write: OnceCell<bool>,
     disturbances: RefCell<FxHashMap<DisturbanceKey<'ast>, Rc<[Disturbance]>>>,
 }
 
@@ -132,6 +133,7 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
             call_index: OnceCell::new(),
             layout: OnceCell::new(),
             has_numpy_member_assignment: OnceCell::new(),
+            has_polars_api_write: OnceCell::new(),
             disturbances: RefCell::new(FxHashMap::default()),
         }
     }
@@ -479,6 +481,16 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
                         target.is_attribute_expr()
                             && self.provider.library_member(target, "numpy").is_some()
                     })
+            })
+        })
+    }
+
+    /// A write through an alias can change either side of a Polars migration.
+    pub(crate) fn has_polars_api_write(&self) -> bool {
+        *self.has_polars_api_write.get_or_init(|| {
+            ast::helpers::any_over_body(&self.parsed.syntax().body, |expr| {
+                matches!(expr, ast::Expr::Attribute(attr) if attr.ctx != ast::ExprContext::Load
+                    && matches!(attr.attr.as_str(), "Utf8" | "String" | "concat" | "union" | "Categorical"))
             })
         })
     }

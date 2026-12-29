@@ -68,6 +68,7 @@ pub const BUNDLED_STUBS: &[BundledStubFile] = &[
     stub_file!("polars", "polars-stubs/expr/expr.pyi"),
     stub_file!("polars", "polars-stubs/series/__init__.pyi"),
     stub_file!("polars", "polars-stubs/series/series.pyi"),
+    stub_file!("polars", "polars-stubs/selectors.pyi"),
     // NumPy
     stub_file!("numpy", "numpy-stubs/py.typed"),
     stub_file!("numpy", "numpy-stubs/__init__.pyi"),

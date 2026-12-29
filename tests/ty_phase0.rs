@@ -19,6 +19,8 @@ use xpx::types::{
 
 #[path = "ty_phase0/phase2_helpers.rs"]
 mod phase2_helpers;
+#[path = "ty_phase0/polars_expressions.rs"]
+mod polars_expressions;
 #[path = "ty_phase0/typed_rules.rs"]
 mod typed_rules;
 
