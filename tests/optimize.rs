@@ -612,7 +612,9 @@ def f(df, pat):
     return a + b, hit
 ",
         "\
-def f(df, other):
+import pandas as pd
+
+def f(df, other: pd.DataFrame):
     a = df[df[\"a\"].isin(other[other[\"k\"] > 0][\"id\"])][\"x\"].sum()
     b = df[df[\"a\"].isin(other[other[\"k\"] > 0][\"id\"])][\"y\"].sum()
     return a + b
@@ -648,6 +650,13 @@ def f(x):
         "def f(s):\n    d = {\"ids\": [1]}\n    d = {\"ids\": d[\"ids\"]}\n    return s.isin(d[\"ids\"]).sum(), s.isin(d[\"ids\"]).sum()\n",
         "def f(s, config):\n    return s.isin(config[\"ids\"]).sum(), s.isin(config[\"ids\"]).sum()\n",
         "import pandas as pd\ndef f(s, config: pd.DataFrame):\n    return s.isin(config.iloc[0, 0]).sum(), s.isin(config.iloc[0, 0]).sum()\n",
+        "import pandas as pd\ndef f(s, config: pd.DataFrame):\n    return s.isin(config.iloc[~0, 0]).sum(), s.isin(config.iloc[~0, 0]).sum()\n",
+        "import pandas as pd\ndef f(s, config: pd.Series):\n    return s.isin(config[\"ids\"]).sum(), s.isin(config[\"ids\"]).sum()\n",
+        "import pandas as pd\ndef f(s, df: pd.DataFrame):\n    config = df.pipe(lambda d: d.iloc[0])\n    return s.isin(config[\"ids\"]).sum(), s.isin(config[\"ids\"]).sum()\n",
+        "def f(s, db):\n    o = db.query(\"select ids\")\n    return s.isin(o[\"ids\"]).sum(), s.isin(o[\"ids\"]).sum()\n",
+        "import pandas as pd\ndef f(s, df: pd.DataFrame):\n    o = df.head().to_dict()\n    return s.isin(o[\"ids\"]).sum(), s.isin(o[\"ids\"]).sum()\n",
+        "def f(s, g, n):\n    table = ({\"ids\": g}, {\"ids\": g})\n    o = table[n > 0]\n    return s.isin(o[\"ids\"]).sum(), s.isin(o[\"ids\"]).sum()\n",
+        "ids = [1]\nfrom config import *\ndef f(s):\n    return s.isin(ids).sum(), s.isin(ids).sum()\n",
         "def f(s, g):\n    vals = [1, 2]\n    for _ in range(2):\n        a = s.isin({\"ids\": vals}[\"ids\"]).sum()\n        b = s.isin({\"ids\": vals}[\"ids\"]).sum()\n        vals = g\n    return a, b\n",
         "def f(s, g):\n    data = {\"ids\": g}\n    a1 = data\n    a2 = a1\n    return s.isin(a2[\"ids\"]).sum(), s.isin(a2[\"ids\"]).sum()\n",
         "def f(s, g):\n    vals, _ = (g, 1)\n    return s.isin({\"ids\": vals}[\"ids\"]).sum(), s.isin({\"ids\": vals}[\"ids\"]).sum()\n",
@@ -664,10 +673,17 @@ def f(x):
     // Helper `.isin([x]).sum()`, multi-target/post-reset/nested-block/for/match/comp/table-index
     // aliases, nested iteration, DataFrame nested-data fallthrough, loop-rebound dicts, and
     // scalar-index receivers (`str`, `tuple[str, str]`).
+}
+
+#[test]
+fn repeated_mask_alias_and_nested_iteration_barriers() {
     for clean in [
         "def f(x, h):\n    a = (x > 0).sum()\n    _ = h.isin([x]).sum()\n    return a, (x > 0).sum()\n",
         "def f(x, h):\n    a = (x > 0).sum()\n    _ = [h.between(y, 0, 1) for y in [x]]\n    return a, (x > 0).sum()\n",
         "def f(x, it):\n    a = (x > 0).sum()\n    _ = [v for v, in [it]]\n    return a, (x > 0).sum()\n",
+        "def f(x, it):\n    a = (x > 0).sum()\n    _ = [v for (v,), in [(it,)]]\n    return a, (x > 0).sum()\n",
+        "def f(x, m, flag):\n    a = (x > 0).sum()\n    _ = flag and {**m}\n    return a, (x > 0).sum()\n",
+        "def f(df, m):\n    a = df[df[\"x\"] == {**m}][\"a\"].sum()\n    b = df[df[\"x\"] == {**m}][\"b\"].sum()\n    return a + b\n",
         "def f(x, it):\n    a = (x > 0).sum()\n    _ = dict([it])\n    return a, (x > 0).sum()\n",
         "def f(df, x, other, g):\n    for _ in range(2):\n        a = (x > 0).sum()\n        _ = df[\"a\"].isin(other[\"id\"])\n        b = (x > 0).sum()\n        other = {\"id\": g}\n    return a, b\n",
         "import pandas as pd\ndef f(x, g):\n    a = (x > 0).sum()\n    _ = pd.DataFrame(list([g]))\n    return a, (x > 0).sum()\n",

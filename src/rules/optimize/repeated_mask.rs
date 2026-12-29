@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::helpers::{any_over_body, any_over_expr, map_subscript};
@@ -17,10 +19,11 @@ use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::pandas::{
     body_has_mutating_generator, call_consumes_unproven_iterable_with_frames,
     collect_pattern_names, collect_target_names, comprehension_iter_may_mutate, has_comment,
-    helper_object_call_suspicious, is_module_name, is_non_generator_iterable,
-    is_non_pandas_numpy_module, is_safe_builtin_call, is_safe_query_arguments,
-    is_scalar_literal_expr, is_sole_scope_binding, is_unshadowed_builtin, pad_adjacent_identifiers,
-    parenthesized_if_multiline, slice_may_invoke_callable, target_root_name,
+    helper_object_call_suspicious, is_ambiguous_global_star_binding, is_module_name,
+    is_non_generator_iterable, is_non_pandas_numpy_module, is_safe_builtin_call,
+    is_safe_query_arguments, is_scalar_literal_expr, is_sole_scope_binding, is_unshadowed_builtin,
+    pad_adjacent_identifiers, parenthesized_if_multiline, slice_may_invoke_callable,
+    target_root_name,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -301,7 +304,7 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
 #[derive(Default)]
 struct AliasGraph<'a> {
     component_of: FxHashMap<&'a str, usize>,
-    literal_tables: FxHashMap<&'a str, bool>,
+    literal_tables: RefCell<FxHashMap<&'a str, bool>>,
 }
 
 impl<'a> AliasGraph<'a> {
@@ -315,12 +318,17 @@ impl<'a> AliasGraph<'a> {
         collector.visit_body(body);
         Self {
             component_of: collector.uf.into_components(),
-            literal_tables: collector.literal_tables,
+            literal_tables: RefCell::new(collector.literal_tables),
         }
     }
 
     fn component(&self, name: &str) -> Option<usize> {
         self.component_of.get(name).copied()
+    }
+
+    fn is_literal_table(&self, checker: &Checker<'a>, expr: &'a Expr) -> bool {
+        let mut cache = self.literal_tables.borrow_mut();
+        is_literal_table_cached(checker, expr, &mut cache)
     }
 }
 
@@ -328,8 +336,8 @@ impl<'a> AliasGraph<'a> {
 struct BlockState<'a> {
     active: Vec<Option<TrackedMask<'a>>>,
     by_expr: FxHashMap<ComparableExpr<'a>, usize>,
-    by_root: FxHashMap<&'a str, Vec<usize>>,
-    by_component: FxHashMap<usize, Vec<usize>>,
+    by_root: FxHashMap<&'a str, FxHashSet<usize>>,
+    by_component: FxHashMap<usize, FxHashSet<usize>>,
     fresh_containers: FxHashSet<&'a str>,
     fresh_scalars: FxHashSet<&'a str>,
     mask_indexed_frames: FxHashSet<&'a str>,
@@ -479,9 +487,27 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         let Some(indices) = self.state.by_root.remove(name) else {
             return;
         };
-        for idx in indices {
+        let mut sorted: Vec<usize> = indices.into_iter().collect();
+        sorted.sort_unstable();
+        for idx in sorted {
             if let Some(entry) = self.state.active[idx].take() {
                 self.state.by_expr.remove(&entry.comparable);
+                for &root in &entry.roots {
+                    if let Some(set) = self.state.by_root.get_mut(root) {
+                        set.remove(&idx);
+                        if set.is_empty() {
+                            self.state.by_root.remove(root);
+                        }
+                    }
+                    if let Some(comp) = self.aliases.component(root)
+                        && let Some(set) = self.state.by_component.get_mut(&comp)
+                    {
+                        set.remove(&idx);
+                        if set.is_empty() {
+                            self.state.by_component.remove(&comp);
+                        }
+                    }
+                }
                 push_if_repeated(entry, self.findings);
             }
         }
@@ -503,9 +529,9 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         self.state.fresh_scalars.clear();
         if let Some(entry) = kept {
             for &root in &entry.roots {
-                self.state.by_root.entry(root).or_default().push(0);
+                self.state.by_root.entry(root).or_default().insert(0);
                 if let Some(comp) = self.aliases.component(root) {
-                    self.state.by_component.entry(comp).or_default().push(0);
+                    self.state.by_component.entry(comp).or_default().insert(0);
                 }
             }
             self.state.by_expr.insert(entry.comparable, 0);
@@ -549,9 +575,9 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         } else {
             let idx = self.state.active.len();
             for &root in &roots {
-                self.state.by_root.entry(root).or_default().push(idx);
+                self.state.by_root.entry(root).or_default().insert(idx);
                 if let Some(comp) = self.aliases.component(root) {
-                    self.state.by_component.entry(comp).or_default().push(idx);
+                    self.state.by_component.entry(comp).or_default().insert(idx);
                 }
             }
             let subscript_roots = collect_string_subscript_roots(expr);
@@ -973,7 +999,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
     }
 
     fn scan_subscript_indices(&mut self, sub: &'a ExprSubscript) {
-        if is_literal_table_lookup(self.checker, &sub.value, &self.aliases.literal_tables) {
+        if self.aliases.is_literal_table(self.checker, &sub.value) {
             self.scan_expr(&sub.slice);
             return;
         }
@@ -1327,6 +1353,15 @@ fn mask_may_consume_iterator<'a>(
                 self.found = true;
                 return;
             }
+            if let Expr::Dict(d) = expr
+                && d.items.iter().any(|item| {
+                    item.key.is_none()
+                        && !is_non_generator_iterable(self.checker, self.func_scope, &item.value)
+                })
+            {
+                self.found = true;
+                return;
+            }
             if let Expr::Compare(cmp) = expr {
                 for (op, rhs) in cmp.ops.iter().zip(cmp.operands.iter().skip(1)) {
                     if matches!(op, CmpOp::In | CmpOp::NotIn)
@@ -1495,6 +1530,9 @@ fn is_readonly_call_shallow<'a>(
 }
 
 fn live_mask_idx<'a>(state: &BlockState<'a>, expr: &'a Expr) -> Option<usize> {
+    if state.by_expr.is_empty() {
+        return None;
+    }
     let key = ComparableExpr::from(expr);
     state
         .by_expr
@@ -1509,18 +1547,18 @@ fn has_live_root_or_alias(
     name: &str,
     exclude: Option<usize>,
 ) -> bool {
-    let live_other = |indices: &[usize]| {
+    let live_other = |indices: &FxHashSet<usize>| {
         indices
             .iter()
             .any(|&idx| Some(idx) != exclude && state.active[idx].is_some())
     };
-    if state.by_root.get(name).is_some_and(|v| live_other(v)) {
+    if state.by_root.get(name).is_some_and(live_other) {
         return true;
     }
     aliases
         .component(name)
         .and_then(|comp| state.by_component.get(&comp))
-        .is_some_and(|v| live_other(v))
+        .is_some_and(live_other)
 }
 
 /// Extracts the base frame name when `expr` is rooted at a string-key subscript (e.g. `df["d"]`,
@@ -1574,15 +1612,23 @@ fn shares_live_subscript_frame(state: &BlockState<'_>, frame_root: &str, arg_nam
     if arg_name == frame_root {
         return false;
     }
-    let Some(indices) = state.by_root.get(frame_root) else {
+    let (Some(frame_set), Some(arg_set)) =
+        (state.by_root.get(frame_root), state.by_root.get(arg_name))
+    else {
         return false;
     };
-    indices.iter().any(|&idx| {
-        state.active[idx].as_ref().is_some_and(|m| {
-            m.subscript_roots.contains(&frame_root)
-                && !m.subscript_roots.contains(&arg_name)
-                && m.roots.contains(arg_name)
-        })
+    let (smaller, larger) = if arg_set.len() <= frame_set.len() {
+        (arg_set, frame_set)
+    } else {
+        (frame_set, arg_set)
+    };
+    smaller.iter().any(|&idx| {
+        larger.contains(&idx)
+            && state.active[idx].as_ref().is_some_and(|m| {
+                m.subscript_roots.contains(&frame_root)
+                    && !m.subscript_roots.contains(&arg_name)
+                    && m.roots.contains(arg_name)
+            })
     })
 }
 
@@ -1598,6 +1644,9 @@ fn call_takes_active_root(
     aliases: &AliasGraph<'_>,
     exclude: Option<usize>,
 ) -> bool {
+    if call.arguments.is_empty() || state.by_root.is_empty() {
+        return false;
+    }
     let Expr::Attribute(attr) = call.func.as_ref() else {
         return false;
     };
@@ -1606,11 +1655,13 @@ fn call_takes_active_root(
     {
         return false;
     }
-    let recv_frame = string_subscript_frame_root(&attr.value);
     let is_mask_method = matches!(
         attr.attr.as_str(),
         "between" | "isin" | "contains" | "startswith" | "endswith" | "match" | "fullmatch"
     );
+    let recv_frame = is_mask_method
+        .then(|| string_subscript_frame_root(&attr.value))
+        .flatten();
     call.arguments
         .args
         .iter()
@@ -1657,6 +1708,16 @@ impl<'a> Visitor<'a> for MutationCheck<'a, '_> {
             }
             Expr::Starred(s) => {
                 if !is_non_generator_iterable(self.checker, self.func_scope, &s.value) {
+                    self.found = true;
+                    return;
+                }
+                visitor::walk_expr(self, expr);
+            }
+            Expr::Dict(d) => {
+                if d.items.iter().any(|item| {
+                    item.key.is_none()
+                        && !is_non_generator_iterable(self.checker, self.func_scope, &item.value)
+                }) {
                     self.found = true;
                     return;
                 }
@@ -1905,27 +1966,10 @@ fn is_literal_table_cached<'a>(
         return cached;
     }
     let result = is_scalar_index_table_param(checker, n)
-        || checker.all_assignments_match(expr, is_direct_literal_table);
+        || (!is_ambiguous_global_star_binding(checker, expr)
+            && checker.all_assignments_match(expr, is_direct_literal_table));
     cache.insert(n.id.as_str(), result);
     result
-}
-
-fn is_literal_table_lookup<'a>(
-    checker: &Checker<'a>,
-    expr: &'a Expr,
-    cache: &FxHashMap<&'a str, bool>,
-) -> bool {
-    if is_direct_literal_table(expr) {
-        return true;
-    }
-    let Expr::Name(n) = expr else {
-        return false;
-    };
-    if let Some(&cached) = cache.get(n.id.as_str()) {
-        return cached;
-    }
-    is_scalar_index_table_param(checker, n)
-        || checker.all_assignments_match(expr, is_direct_literal_table)
 }
 
 fn collect_comp_alias_sources<'a>(

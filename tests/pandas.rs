@@ -7297,7 +7297,7 @@ def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
 def drop_cost(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.drop(columns=[\"cost\"])
 
-def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+def join_cost(frame: pd.DataFrame, _extra=None) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
     return frame.join(cost)
 
@@ -7380,7 +7380,7 @@ def pop_cost(frame: pd.DataFrame) -> pd.DataFrame:
     _old = frame.pop(\"cost\")
     return frame
 
-def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+def join_cost(frame: pd.DataFrame, _extra=None) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
     return frame.join(cost)
 
@@ -7399,7 +7399,7 @@ def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
 def keep_cols(frame: pd.DataFrame) -> pd.DataFrame:
     return frame[KEEP]
 
-def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+def join_cost(frame: pd.DataFrame, _extra=None) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
     return frame.join(cost)
 
@@ -7416,7 +7416,7 @@ def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
 def clean_cols(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.dropna(axis=1)
 
-def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+def join_cost(frame: pd.DataFrame, _extra=None) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
     return frame.join(cost)
 
@@ -7445,7 +7445,7 @@ def unrelated_col(frame: pd.DataFrame) -> pd.DataFrame:
     _ = pd.DataFrame({\"cost\": [1]}).assign(x=pd.col(\"cost\") * 2)
     return frame
 
-def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+def join_cost(frame: pd.DataFrame, _extra=None) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
     return frame.join(cost)
 
@@ -7495,7 +7495,7 @@ def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
 def strip(frame: pd.DataFrame) -> None:
     del frame[\"cost\"]
 
-def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+def join_cost(frame: pd.DataFrame, _extra=None) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
     return frame.join(cost)
 
@@ -7896,7 +7896,7 @@ def rename_cols(frame: pd.DataFrame) -> pd.DataFrame:
 def nothing(frame: pd.DataFrame) -> None:
     pass
 
-def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+def join_cost(frame: pd.DataFrame, _extra=None) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
     return frame.join(cost)
 
@@ -8020,7 +8020,7 @@ def add_cost_ip(frame: pd.DataFrame) -> pd.DataFrame:
     frame[\"cost\"] = frame[\"unit_cost\"]
     return frame
 
-def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+def join_cost(frame: pd.DataFrame, _extra=None) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
     return frame.join(cost)
 
@@ -8122,7 +8122,7 @@ def add_cost_ip(frame: pd.DataFrame) -> pd.DataFrame:
     frame[\"cost\"] = frame[\"unit_cost\"]
     return frame
 
-def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+def join_cost(frame: pd.DataFrame, _extra=None) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
     return frame.join(cost)
 
@@ -8173,6 +8173,35 @@ def p_single_expr_helper_assign(df: pd.DataFrame, helper) -> pd.DataFrame:
 def p_single_expr_helper_isin(df: pd.DataFrame, helper) -> pd.DataFrame:
     return df.pipe(add_cost_ip).pipe(join_cost, helper.isin([df]))
 
+def p_helper_isin_box(df: pd.DataFrame, helper) -> pd.DataFrame:
+    box = [df]
+    df = add_cost_ip(df)
+    helper.isin(box)
+    return join_cost(df)
+
+def p_custom_box_assign(df: pd.DataFrame, make_box) -> pd.DataFrame:
+    box = make_box(df)
+    df = add_cost_ip(df)
+    box.assign(x=1)
+    return join_cost(df)
+
+def p_for_unpack_it(df: pd.DataFrame, it) -> pd.DataFrame:
+    df = add_cost_ip(df)
+    for v, in [it]:
+        pass
+    return join_cost(df)
+
+def p_assign_scalar_iloc(df: pd.DataFrame) -> pd.DataFrame:
+    df = add_cost_ip(df)
+    _ = df.assign(other=df.iloc[0, 0])
+    return join_cost(df)
+
+def select_int_bitor(frame: pd.DataFrame, ids) -> pd.DataFrame:
+    return frame[ids | 0]
+
+def p_int_bitor_select(df: pd.DataFrame, ids) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(select_int_bitor, ids).pipe(join_cost)
+
 def p_df_dict_call_gen(df: pd.DataFrame, g) -> pd.DataFrame:
     df = add_cost(df)
     _ = pd.DataFrame(dict(n=g))
@@ -8201,7 +8230,7 @@ def step_eager(df: pd.DataFrame) -> pd.DataFrame:
     df[\"y\"] = df.assign(cost=1, y=df[\"cost\"])[\"y\"]
     return df
 
-def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+def join_cost(frame: pd.DataFrame, _extra=None) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
     return frame.join(cost)
 
@@ -8253,7 +8282,7 @@ def step_reset_index_col(df: pd.DataFrame) -> pd.DataFrame:
     _ = df.reset_index()[\"cost\"]
     return df
 
-def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+def join_cost(frame: pd.DataFrame, _extra=None) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
     return frame.join(cost)
 
@@ -8298,7 +8327,7 @@ def p(df: pd.DataFrame) -> pd.DataFrame:
 ";
     assert!(check("step-joins-existing-column", multiindex_loc_write).is_empty());
 
-    // Overwritten `.assign` column on constructed DataFrame emits a single overlap diagnostic.
+    // Overwritten `.assign` and duplicate dict keys emit a single overlap diagnostic.
     let dedup_assign = "\
 import pandas as pd
 
@@ -8306,7 +8335,7 @@ def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.assign(cost=1)
 
 def join_overwrite(frame: pd.DataFrame) -> pd.DataFrame:
-    part = pd.DataFrame({\"cost\": [1]}, index=frame.index).assign(cost=2)
+    part = pd.DataFrame({\"cost\": [1], \"cost\": [2]}, index=frame.index).assign(cost=3)
     return frame.join(part)
 
 def p(df: pd.DataFrame) -> pd.DataFrame:
