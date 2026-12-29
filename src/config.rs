@@ -405,22 +405,13 @@ impl Config {
         for dir in start_dir.ancestors() {
             let xpx_toml = dir.join("xpx.toml");
             if probe_config_file(&xpx_toml)? {
-                let mut config = Self::load_xpx_file(&xpx_toml, dir)?;
+                let mut config = Self::load_xpx_file(&xpx_toml, dir, boundary_dir.is_none())?;
                 config.auto_discover_pyproject_deps = true;
                 if let Some((dep_dir, dep_doc)) = &nearest_project {
                     config.apply_pyproject_doc(dep_doc, dep_dir);
                     config.fallback_deps_dir = Some(dep_dir.clone());
                 } else if let Some(boundary) = &boundary_dir {
                     config.fallback_deps_dir = Some(boundary.clone());
-                } else {
-                    let sibling = dir.join("pyproject.toml");
-                    if probe_config_file(&sibling)?
-                        && let Ok(raw) = fs::read_to_string(&sibling)
-                        && let Ok(doc) = toml::from_str::<toml::Value>(&raw)
-                        && has_project_boundary(&doc)
-                    {
-                        config.apply_pyproject_doc(&doc, dir);
-                    }
                 }
                 return Ok(config);
             }
@@ -513,25 +504,27 @@ impl Config {
                     )
                 })?
         } else {
-            let mut cfg = Self::load_xpx_file(path, &project_root)?;
-            let sibling = project_root.join("pyproject.toml");
-            if probe_config_file(&sibling)?
-                && let Ok(raw) = fs::read_to_string(&sibling)
-                && let Ok(doc) = toml::from_str::<toml::Value>(&raw)
-                && has_project_boundary(&doc)
-            {
-                cfg.apply_pyproject_doc(&doc, &project_root);
-            }
-            cfg
+            Self::load_xpx_file(path, &project_root, true)?
         };
         config.auto_discover_pyproject_deps = true;
         Ok(config)
     }
 
-    fn load_xpx_file(path: &Path, project_root: &Path) -> Result<Self> {
+    fn load_xpx_file(path: &Path, project_root: &Path, check_sibling: bool) -> Result<Self> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("failed to read configuration file `{}`", path.display()))?;
-        Self::parse_xpx_toml(&content, project_root, Some(path.to_path_buf()))
+        // A failed probe must not leave policy IDs interned by parse_xpx_toml.
+        let sibling = project_root.join("pyproject.toml");
+        let has_sibling = check_sibling && probe_config_file(&sibling)?;
+        let mut config = Self::parse_xpx_toml(&content, project_root, Some(path.to_path_buf()))?;
+        if has_sibling
+            && let Ok(raw) = fs::read_to_string(&sibling)
+            && let Ok(doc) = toml::from_str::<toml::Value>(&raw)
+            && has_project_boundary(&doc)
+        {
+            config.apply_pyproject_doc(&doc, project_root);
+        }
+        Ok(config)
     }
 
     /// Parse top-level `xpx.toml` contents strictly.
@@ -698,19 +691,25 @@ impl Config {
     }
 
     pub fn policy_test_path(&self, path: &Path) -> Result<PathBuf> {
-        let candidate = self.project_root.join(path);
+        let cwd;
+        let root = if self.project_root.as_os_str().is_empty() {
+            cwd = std::env::current_dir()?;
+            cwd.as_path()
+        } else {
+            &self.project_root
+        };
+        let candidate = root.join(path);
+        let canonical_root = self
+            .compiled
+            .canonical_project_root
+            .as_deref()
+            .unwrap_or(root);
         if path.file_name().is_none()
             || path
                 .components()
                 .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
-            || self
-                .compiled
-                .canonical_project_root
-                .as_deref()
-                .is_some_and(|root| {
-                    crate::diagnostic::canonicalize_existing_ancestor(&candidate)
-                        .is_none_or(|resolved| !resolved.starts_with(root))
-                })
+            || crate::diagnostic::canonicalize_existing_ancestor(&candidate)
+                .is_none_or(|resolved| !resolved.starts_with(canonical_root))
         {
             bail!("--path must name a project-relative file inside the project root");
         }

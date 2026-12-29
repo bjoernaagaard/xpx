@@ -682,7 +682,7 @@ pub fn run(cli: &Cli) -> Result<ExitCode> {
 fn run_policy_test(args: &PolicyTest) -> Result<ExitCode> {
     let config = match &args.config {
         Some(path) => Config::load_file(path)?,
-        None => Config::discover(std::slice::from_ref(&args.path))?,
+        None => Config::discover(&[])?,
     };
     let mut expected = Vec::new();
     if args.expect != ["none"] {

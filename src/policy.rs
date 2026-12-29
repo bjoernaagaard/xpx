@@ -122,6 +122,7 @@ fn globs(patterns: &[String], paths: bool) -> Result<GlobSet> {
         let normalized;
         let pattern = if paths {
             let (path, anchored) = normalize_glob_pattern(raw, "paths", "policy", true)?;
+            ensure!(path != ".", "empty policy path glob `{raw}`");
             ensure!(
                 !path.split('/').any(|part| part == ".."),
                 "parent component in policy glob `{raw}`"
@@ -424,7 +425,9 @@ pub(crate) struct FilePolicies<'a> {
     module: Vec<String>,
     track_origins: bool,
     mutated: FxHashSet<String>,
-    pending: Vec<(&'a Policy, TextRange, Option<String>)>,
+    // A finding with no origin filter is unconditional. Otherwise any stable
+    // origin suffices, even if a different matching base escaped.
+    pending: Vec<(&'a Policy, TextRange, Vec<String>)>,
     canonical: Vec<canonical_api::Hit<'a>>,
 }
 
@@ -482,7 +485,22 @@ impl FilePolicies<'_> {
                     self.escape(checker, value);
                 }
             }
-            Stmt::FunctionDef(f) => self.definition(checker, &f.name, &[]),
+            Stmt::Match(s) => self.escape(checker, &s.subject),
+            Stmt::Return(s) => {
+                if let Some(value) = &s.value {
+                    self.escape(checker, value);
+                }
+            }
+            Stmt::FunctionDef(f) => {
+                if self.track_origins {
+                    for param in &f.parameters {
+                        if let Some(default) = param.default() {
+                            self.escape(checker, default);
+                        }
+                    }
+                }
+                self.definition(checker, &f.name, &[]);
+            }
             Stmt::ClassDef(c) => self.definition(checker, &c.name, c.bases()),
             _ => {}
         }
@@ -495,7 +513,7 @@ impl FilePolicies<'_> {
                 && !allow.is_match(symbol)
                 && !module.is_some_and(|m| allow.is_match(m))
             {
-                self.pending.push((policy, range, None));
+                self.pending.push((policy, range, Vec::new()));
             }
         }
         for name in module.into_iter().chain([symbol]) {
@@ -522,7 +540,7 @@ impl FilePolicies<'_> {
                 continue;
             }
             let resolved = if let Some(pattern) = base {
-                let Some(matched) = bases
+                let matched: Vec<_> = bases
                     .iter()
                     .filter_map(|expr| {
                         let expr = if let Expr::Subscript(s) = expr {
@@ -532,13 +550,14 @@ impl FilePolicies<'_> {
                         };
                         qualified(checker, expr, &self.module)
                     })
-                    .find(|q| pattern.is_match(q))
-                else {
+                    .filter(|q| pattern.is_match(q))
+                    .collect();
+                if matched.is_empty() {
                     continue;
-                };
-                Some(matched)
+                }
+                matched
             } else {
-                None
+                Vec::new()
             };
             self.pending.push((policy, id.range(), resolved));
         }
@@ -559,7 +578,9 @@ impl FilePolicies<'_> {
                         | Expr::DictComp(_)
                         | Expr::SetComp(_)
                         | Expr::Generator(_)
-                        | Expr::If(_)
+                        | Expr::Lambda(_)
+                        | Expr::Yield(_)
+                        | Expr::YieldFrom(_)
                         | Expr::BoolOp(_)
                 )
             )
@@ -581,6 +602,10 @@ impl FilePolicies<'_> {
                         &mut self.canonical,
                     );
                 }
+            }
+            Expr::If(branch) => {
+                self.escape(checker, &branch.body);
+                self.escape(checker, &branch.orelse);
             }
             Expr::Named(named) => self.escape(checker, &named.value),
             Expr::Call(call) => self.call(checker, call),
@@ -631,7 +656,8 @@ impl FilePolicies<'_> {
                     .is_some_and(|id| keyword.is_match(id.as_str()))
                     && value.matches(&kw.value)
                 {
-                    self.pending.push((policy, kw.range(), resolved.clone()));
+                    self.pending
+                        .push((policy, kw.range(), resolved.as_slice().to_vec()));
                 }
             }
         }
@@ -645,8 +671,8 @@ impl FilePolicies<'_> {
                 .match_indices('.')
                 .any(|(end, _)| self.mutated.contains(&name[..end]))
         };
-        for (policy, range, origin) in self.pending {
-            if origin.as_deref().is_none_or(stable) {
+        for (policy, range, origins) in self.pending {
+            if origins.is_empty() || origins.iter().any(|name| stable(name)) {
                 checker.report(policy.rule, range, policy.message.as_str());
             }
         }
@@ -691,5 +717,36 @@ mod tests {
                 .unwrap()
                 .contains_key(&("never-intern", Severity::Warning))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_sibling_does_not_intern_explicit_or_discovered_policies() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("xpx-policy-sibling-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let config = root.join("xpx.toml");
+        std::os::unix::fs::symlink("missing.toml", root.join("pyproject.toml")).unwrap();
+        for id in ["explicit-sibling", "discovered-sibling"] {
+            fs::write(
+                &config,
+                format!("[[policy]]\nid='{id}'\nkind='ban-imports'\nimports=['a']\nmessage='test'"),
+            )
+            .unwrap();
+            let result = if id == "explicit-sibling" {
+                Config::load_file(&config)
+            } else {
+                Config::discover(std::slice::from_ref(&root))
+            };
+            assert!(result.unwrap_err().to_string().contains("broken symlink"));
+        }
+        fs::remove_dir_all(&root).unwrap();
+        for id in ["explicit-sibling", "discovered-sibling"] {
+            let registered = REGISTRY
+                .lock()
+                .unwrap()
+                .contains_key(&(id, Severity::Warning));
+            assert!(!registered, "{id}");
+        }
     }
 }

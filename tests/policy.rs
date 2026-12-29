@@ -303,6 +303,8 @@ fn invalid_configurations_are_rejected() {
         format!("{IMPORTS}{IMPORTS}"),
         IMPORTS.replace("id = \"internal\"", "id = \"bad/id\""),
         IMPORTS.replace("src/billing/**/*.py", "/absolute/**"),
+        IMPORTS.replace("src/billing/**/*.py", "."),
+        IMPORTS.replace("src/billing/legacy/**", "./"),
         IMPORTS.replace("billing.private\",", "[broken\","),
         IMPORTS.replace("src/billing/**/*.py", "src/../other/**"),
         IMPORTS.replace("src/billing/legacy/**", "../outside.py"),
@@ -649,5 +651,74 @@ fn policy_test_validates_paths_and_expected_ids_before_reporting() {
         std::os::unix::fs::symlink(root.parent().unwrap(), root.join("link")).unwrap();
         test("link/virtual.py", "", "none", 2);
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn any_stable_matching_base_reports_the_definition_once() {
+    let config =
+        parse("[[policy]]\nid='bases'\nkind='forbid-definitions'\nbase='*.Base'\nmessage='owned'");
+    for (mutation, expected) in [
+        ("", vec![3]),
+        ("mutate(a)", vec![3]),
+        ("mutate(b)", vec![3]),
+        ("mutate(a, b)", vec![]),
+    ] {
+        let src = format!("import a, b\n{mutation}\nclass C(a.Base, b.Base): pass");
+        assert_eq!(lines(&config, "billing/use.py", &src), expected, "{src}");
+    }
+}
+
+#[test]
+fn module_references_escape_through_defaults_returns_yields_and_match_subjects() {
+    let config = parse(CANONICAL);
+    for stmt in [
+        "def patch(alias=m): alias.erf = f",
+        "def patch(*, alias=m): alias.erf = f",
+        "def expose(): return m",
+        "def expose(): yield m",
+        "def expose(): yield from m",
+        "expose = lambda: m",
+        "expose = lambda alias=m: alias",
+        "match m:\n    case alias: alias.erf = f",
+        "alias = other if cond else m",
+    ] {
+        let src = format!("import math as m\n{stmt}\nm.erf(1)");
+        assert!(run(&config, "billing/use.py", &src).is_empty(), "{src}");
+    }
+}
+
+#[test]
+fn a_conditional_test_alone_does_not_expose_a_module() {
+    let src = "import math as m\nx = 1 if m else 0\nm.erf(1)";
+    assert_eq!(lines(&parse(CANONICAL), "billing/use.py", src), [3]);
+}
+
+#[cfg(unix)]
+#[test]
+fn policy_test_discovers_from_the_invocation_directory_before_resolving_virtual_paths() {
+    let root = std::env::temp_dir().join(format!("xpx-policy-discover-{}", std::process::id()));
+    let project = root.join("project");
+    let other = root.join("other");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fs::write(project.join("xpx.toml"), CANONICAL).unwrap();
+    fs::write(other.join("xpx.toml"), IMPORTS).unwrap();
+    std::os::unix::fs::symlink(&other, project.join("link")).unwrap();
+    let output = cli(
+        &project,
+        &[
+            "policy",
+            "test",
+            "--path",
+            "link/virtual.py",
+            "--snippet",
+            "",
+            "--expect",
+            "none",
+        ],
+        2,
+    );
+    assert_eq!(output, "");
     fs::remove_dir_all(root).unwrap();
 }
