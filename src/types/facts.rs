@@ -372,6 +372,13 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
         Some(Evidence::new(expr.range(), Fact::Type(evidence)))
     }
 
+    /// Reject unions with dynamic members even when only one class is known.
+    pub(crate) fn nominal_instance(&self, expr: &ast::Expr, module: &str, name: &str) -> bool {
+        let (classes, uncertainty) = self.provider.nominal_fqns(expr);
+        uncertainty == TypeUncertainty::None
+            && matches!(classes.as_slice(), [class] if class.matches(module, name))
+    }
+
     /// Whether `ty` infers a plain Python value such as a number, string or date.
     pub(crate) fn is_scalar(&self, expr: &ast::Expr) -> bool {
         let (classes, uncertainty) = self.provider.nominal_fqns(expr);

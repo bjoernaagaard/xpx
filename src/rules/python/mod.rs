@@ -11,6 +11,7 @@ pub mod dual_key_fallback;
 pub mod elapsed_without_perf_counter;
 pub mod error_message_prefix;
 pub mod fallback_on_exception;
+pub mod float_around_number;
 pub mod fraction_to_float;
 pub mod front_insert_in_loop;
 pub mod generic_verb_name;
@@ -31,6 +32,7 @@ pub mod parameter_alias;
 pub mod pass_through_function;
 pub mod record_without_namedtuple;
 pub mod repeated_block;
+pub mod same_type_conversion;
 pub mod setdefault_without_defaultdict;
 pub mod slotted_base_without_slots;
 pub mod source_derived_name;
@@ -53,6 +55,136 @@ use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
+
+#[cfg(feature = "typed")]
+pub(crate) fn numeric_file(imported_roots: &rustc_hash::FxHashSet<&str>) -> bool {
+    (imported_roots.contains("numpy") || imported_roots.contains("pandas"))
+        && !imported_roots.iter().any(|root| {
+            matches!(
+                *root,
+                "torch"
+                    | "jax"
+                    | "tensorflow"
+                    | "xarray"
+                    | "cupy"
+                    | "dask"
+                    | "mlx"
+                    | "polars"
+                    | "sympy"
+            )
+        })
+}
+
+#[cfg(feature = "typed")]
+pub(super) fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    let Expr::Name(func) = &*call.func else {
+        return;
+    };
+    let name = func.id.as_str();
+    if !matches!(name, "float" | "int" | "bool" | "str")
+        || call.arguments.len() != 1
+        || !checker.semantic().match_builtin_expr(&call.func, name)
+    {
+        return;
+    }
+    let Some(value) = call.arguments.find_positional(0) else {
+        return;
+    };
+    if name == "float" {
+        if float_annotation(checker) {
+            return;
+        }
+        if !value.is_call_expr()
+            && !matches!(value, Expr::BinOp(op) if op.op == ruff_python_ast::Operator::Div)
+        {
+            if checker.numeric_file && checker.is_rule_enabled(&float_around_number::RULE) {
+                float_around_number::check(checker, call, value);
+            }
+            return;
+        }
+    }
+    if checker.is_rule_enabled(&same_type_conversion::RULE) {
+        same_type_conversion::check(checker, call, name, value);
+    }
+}
+
+#[cfg(feature = "typed")]
+fn float_annotation(checker: &Checker<'_>) -> bool {
+    use ruff_python_ast::helpers::any_over_expr;
+    let has_float = |annotation: &Expr| {
+        any_over_expr(annotation, |e| match e {
+            Expr::Name(name) => name.id == "float",
+            Expr::Attribute(attr) => attr.attr.as_str() == "float",
+            Expr::StringLiteral(s) => s.value.to_str().contains("float"),
+            _ => false,
+        })
+    };
+    let mut returning = false;
+    for stmt in checker.semantic().current_statements() {
+        match stmt {
+            Stmt::Return(_) => returning = true,
+            Stmt::AnnAssign(assign) => return has_float(&assign.annotation),
+            Stmt::FunctionDef(f) => {
+                return returning && f.returns.as_deref().is_some_and(has_float);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cfg(feature = "typed")]
+fn report_conversion(
+    checker: &mut Checker<'_>,
+    rule: &'static RuleMeta,
+    call: &ExprCall,
+    value: &Expr,
+    evidence: (&Expr, &'static str),
+    safety: FixSafety,
+) {
+    use crate::diagnostic::{Evidence, Fact};
+    use crate::types::TypeEvidence;
+    use ruff_python_edits::unwrapped_call_argument;
+    let (source, reason) = evidence;
+    let mut diagnostic = checker.diagnostic(
+        rule,
+        call.range(),
+        format!(
+            "{}: consider dropping the surrounding {}() call.",
+            reason,
+            checker.slice(&*call.func)
+        ),
+    );
+    diagnostic.evidence.push(Evidence::new(
+        source.range(),
+        Fact::Type(TypeEvidence::matched_with(
+            vec![],
+            Some(reason.into()),
+            None,
+        )),
+    ));
+    let semantic = checker.semantic();
+    let postponed = semantic.in_annotation() && semantic.future_annotations_or_stub();
+    if safety != FixSafety::None
+        && !checker.indexer().comment_ranges().intersects(call.range())
+        && !postponed
+        && !crate::edits::in_f_string(checker)
+    {
+        let replacement =
+            unwrapped_call_argument(call, value, None, checker.tokens(), checker.source());
+        let edit = Edit::range_replacement(replacement, call.range());
+        diagnostic.fix = Some(
+            if safety == FixSafety::Safe && !semantic.global_scope().uses_star_imports() {
+                Fix::safe_edit(edit)
+            } else {
+                Fix::unsafe_edit(edit)
+            },
+        );
+    }
+    checker.emit(diagnostic);
+}
+
+pub const TYPED_RULES: &[&RuleMeta] = &[&float_around_number::RULE, &same_type_conversion::RULE];
 
 pub const RULES: &[&RuleMeta] = &[
     &canonical_api::RULE,

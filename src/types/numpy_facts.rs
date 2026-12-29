@@ -120,6 +120,8 @@ enum Layout {
 pub struct ArrayFacts {
     pub kind: ValueKind,
     pub dtype: ArrayDtype,
+    /// `RealFloat` also includes float16, float32 and extended precision.
+    pub float64: bool,
     /// Known rank. Implied by `shape` when that is known.
     pub ndim: Option<usize>,
     /// Length of each dimension, where `None` is an unknown length.
@@ -142,6 +144,7 @@ impl ArrayFacts {
         Self {
             kind: ValueKind::Scalar,
             dtype,
+            float64: false,
             ndim: Some(0),
             shape: Some(Vec::new()),
             pure: true,
@@ -154,6 +157,7 @@ impl ArrayFacts {
         Self {
             kind: ValueKind::Array,
             dtype,
+            float64: false,
             ndim: shape.as_ref().map(Vec::len),
             shape,
             pure: true,
@@ -167,6 +171,11 @@ impl ArrayFacts {
         if self.dtype == ArrayDtype::RealFloat || self.kind != ValueKind::Array {
             self.range = range;
         }
+        self
+    }
+
+    fn with_float64(mut self, proven: bool) -> Self {
+        self.float64 = self.dtype == ArrayDtype::RealFloat && proven;
         self
     }
 
@@ -264,6 +273,47 @@ pub fn diagonal_product_evidence<'ast>(
             .iter()
             .all(|facts| facts.range.is_some_and(ValueRange::is_sign_positive)),
     }
+}
+
+/// Small, fresh float64 arrays of zeros and ones. All sums, squares and
+/// pairwise products in the rewrite rules are exact for these dimensions.
+/// A dtype, shape or finiteness proof alone cannot rule out rounding changes.
+pub(crate) fn small_binary_array<'ast>(
+    facts: &FileFacts<'_, '_, 'ast>,
+    name: &'ast ast::ExprName,
+    value: &'ast ast::Expr,
+    use_site: TextRange,
+) -> Option<Vec<u64>> {
+    let definitions = facts.local_definitions(name)?;
+    let [definition] = definitions.as_slice() else {
+        return None;
+    };
+    let call = value.as_call_expr()?;
+    if facts.definition_value(*definition)?.range() != value.range()
+        || facts
+            .disturbance_between(
+                name,
+                ObjectLibrary::Numpy,
+                value.range(),
+                TextRange::empty(use_site.start()),
+            )
+            .is_some()
+        || !matches!(
+            facts
+                .provider()
+                .library_member(&call.func, "numpy")?
+                .as_str(),
+            "ones" | "zeros" | "eye" | "identity"
+        )
+    {
+        return None;
+    }
+    let array = array_facts(facts, value);
+    if !array.float64 || !array.pure || array.layout != Layout::RowMajor || !array.is_finite() {
+        return None;
+    }
+    let shape: Vec<u64> = array.shape?.into_iter().collect::<Option<_>>()?;
+    (matches!(shape.len(), 1 | 2) && shape.iter().all(|n| (1..=32).contains(n))).then_some(shape)
 }
 
 /// Computes what is provable about `expr`.
@@ -372,11 +422,24 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
         if kind == ValueKind::Array && !is_plain_array() {
             return facts;
         }
+        if facts.kind == ValueKind::Unknown
+            && kind == ValueKind::Unknown
+            && self.facts.nominal_instance(expr, "builtins", "int")
+        {
+            // Used for arithmetic and range bounds only. An int annotation can
+            // include bool and does not by itself prove a scalar array index.
+            return ArrayFacts {
+                pure: facts.pure,
+                ..ArrayFacts::scalar(ArrayDtype::Int, None)
+            };
+        }
         if facts.kind == ValueKind::Unknown {
             facts.kind = kind;
         }
         if facts.kind == kind && facts.dtype == ArrayDtype::Unknown {
             facts.dtype = dtype;
+            facts.float64 = dtype == ArrayDtype::RealFloat
+                && matches(&[ProbeId::NumpyNdarrayFloat64, ProbeId::NumpyFloat64]);
         }
         if facts.kind == ValueKind::Array && facts.ndim.is_none() {
             facts.ndim = if matches(&[ProbeId::NumpyNdarray1d]) {
@@ -436,7 +499,10 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
                 None => facts,
                 Some(mut all) => {
                     understood &= all.shape == facts.shape;
-                    all.dtype = promote(all.dtype, facts.dtype);
+                    let dtype = promote(all.dtype, facts.dtype);
+                    all.float64 =
+                        dtype == ArrayDtype::RealFloat && promotes_to_float64(&all, &facts);
+                    all.dtype = dtype;
                     all.range = all.range.zip(facts.range).map(|(a, b)| a.cover(b));
                     all
                 }
@@ -453,6 +519,7 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
             result.ndim = Some(shape.len());
             result.shape = Some(shape);
             result.dtype = inner.dtype;
+            result.float64 = inner.float64;
             result.range = inner.range;
         }
         result
@@ -491,7 +558,19 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
             op,
             ast::CmpOp::Is | ast::CmpOp::IsNot | ast::CmpOp::In | ast::CmpOp::NotIn
         );
-        let left = self.evaluate(left, depth);
+        let mut left_facts = self.evaluate(left, depth);
+        // Even a bare ndarray has elementwise comparisons against numeric scalars.
+        if left_facts.kind == ValueKind::Unknown
+            && right.is_number_literal_expr()
+            && self.facts.nominal_instance(left, "numpy", "ndarray")
+            && !self.facts.provider().is_shadowed("numpy")
+            && is_elementwise
+        {
+            left_facts.kind = ValueKind::Array;
+            left_facts.dtype = ArrayDtype::Bool;
+            return left_facts;
+        }
+        let left = left_facts;
         let right = self.evaluate(right, depth);
         if !is_elementwise || !is_numeric(&left) || !is_numeric(&right) {
             return ArrayFacts::unknown(false);
@@ -546,7 +625,7 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
             } else {
                 ArrayFacts {
                     pure: left.pure && right.pure,
-                    ..ArrayFacts::scalar(dtype, None)
+                    ..ArrayFacts::scalar(dtype, None).with_float64(promotes_to_float64(left, right))
                 }
             };
         }
@@ -595,6 +674,32 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
     /// Applies integer, slice and `None` indices, which select elements without computing any.
     fn subscript(&self, subscript: &'ast ast::ExprSubscript, depth: usize) -> ArrayFacts {
         let base = self.evaluate(&subscript.value, depth);
+        if base.kind == ValueKind::Sequence
+            && subscript
+                .value
+                .as_attribute_expr()
+                .is_some_and(|attr| attr.attr.as_str() == "shape")
+            && self.is_integer(&subscript.slice, depth)
+        {
+            return ArrayFacts {
+                pure: base.pure,
+                ..ArrayFacts::scalar(ArrayDtype::Int, None)
+            };
+        }
+        // A builtin int conversion gives an integer index, unlike an int
+        // annotation (which admits bool). Only refine the scalar result here.
+        if base.kind == ValueKind::Array
+            && base.ndim == Some(1)
+            && let Some(call) = crate::types::unique_reaching_call(self.facts, &subscript.slice)
+            && let ast::Expr::Name(func) = &*call.func
+            && func.id == "int"
+            && self.facts.is_builtin(func)
+        {
+            return ArrayFacts {
+                pure: base.pure && subscript.slice.is_name_expr(),
+                ..ArrayFacts::scalar(base.dtype, None).with_float64(base.float64)
+            };
+        }
         let indices = match subscript.slice.as_ref() {
             ast::Expr::Tuple(tuple) => tuple.elts.as_slice(),
             single => std::slice::from_ref(single),
@@ -642,11 +747,32 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
             None => return ArrayFacts::unknown(false),
         };
         facts.pure = pure;
+        facts.float64 = base.float64;
         facts
     }
 
     fn call(&self, call: &'ast ast::ExprCall, depth: usize) -> ArrayFacts {
         let arguments = &call.arguments;
+        if let ast::Expr::Attribute(method) = &*call.func
+            && method.attr.as_str() == "astype"
+            && arguments.len() == 1
+            && let Some(dtype) = arguments.find_argument_value("dtype", 0)
+        {
+            let source = self.evaluate(&method.value, depth);
+            if source.kind == ValueKind::Array
+                || (self
+                    .facts
+                    .nominal_instance(&method.value, "numpy", "ndarray")
+                    && !self.facts.provider().is_shadowed("numpy"))
+            {
+                let (dtype, float64) = self.dtype_argument(dtype);
+                return ArrayFacts {
+                    pure: false,
+                    ndim: source.ndim,
+                    ..ArrayFacts::array(dtype, source.shape).with_float64(float64)
+                };
+            }
+        }
         let Some(function) = self
             .facts
             .provider()
@@ -660,6 +786,16 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
         else {
             return ArrayFacts::unknown(false);
         };
+        self.numpy_call(arguments, signature, depth)
+    }
+
+    fn numpy_call(
+        &self,
+        arguments: &'ast ast::Arguments,
+        signature: &Signature,
+        depth: usize,
+    ) -> ArrayFacts {
+        let function = signature.name;
         let is_understood = arguments.args.len() <= signature.parameters.len()
             && !arguments.args.iter().any(ast::Expr::is_starred_expr)
             && arguments.keywords.iter().all(|keyword| {
@@ -679,7 +815,8 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
             return ArrayFacts::unknown(false);
         };
         let dtype = argument("dtype");
-        let declared = dtype.map(|dtype| self.dtype_argument(dtype));
+        let precision = dtype.map(|dtype| self.dtype_argument(dtype));
+        let declared = precision.map(|(kind, _)| kind);
         let mut facts = match signature.family {
             Family::Filled(low, high) => ArrayFacts::array(
                 declared.unwrap_or(ArrayDtype::RealFloat),
@@ -721,9 +858,25 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
                 .with_range(ValueRange::new(0.0, 1.0))
             }
             Family::Convert => self.converted(first, declared, depth),
+            Family::Linspace => {
+                let Some(stop) = argument("stop") else {
+                    return ArrayFacts::unknown(false);
+                };
+                if ![first, stop].into_iter().all(|arg| {
+                    arg.as_number_literal_expr()
+                        .is_some_and(|n| !matches!(n.value, ast::Number::Complex { .. }))
+                }) {
+                    return ArrayFacts::unknown(false);
+                }
+                ArrayFacts::array(
+                    ArrayDtype::RealFloat,
+                    Some(vec![argument("num").and_then(|n| self.length(n, depth))]),
+                )
+                .with_float64(true)
+            }
             Family::Diagonal => diagonal(&self.evaluate(first, depth)),
-            Family::Elementwise => elementwise(&self.evaluate(first, depth), &function),
-            Family::Reduction => reduction(&self.evaluate(first, depth), &function),
+            Family::Elementwise => elementwise(&self.evaluate(first, depth), function),
+            Family::Reduction => reduction(&self.evaluate(first, depth), function),
         };
         if matches!(
             signature.family,
@@ -731,6 +884,24 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
         ) || (matches!(signature.family, Family::Diagonal) && facts.ndim == Some(2))
         {
             facts.layout = Layout::RowMajor;
+        }
+        if let Some((_, float64)) = precision {
+            facts.float64 = float64;
+        } else if matches!(
+            signature.family,
+            Family::Filled(..) | Family::Uninitialized | Family::Identity
+        ) {
+            facts.float64 = true;
+        }
+        // A single int dimension yields a vector if construction succeeds.
+        // Do not infer shape or exact values: bool is also an int.
+        if facts.ndim.is_none()
+            && signature.parameters[0] == "shape"
+            && first.is_name_expr()
+            && self.facts.nominal_instance(first, "builtins", "int")
+        {
+            facts.ndim = Some(1);
+            facts.range = None;
         }
         facts.pure &= arguments
             .args
@@ -775,6 +946,7 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
         let source = self.evaluate(source, depth);
         let facts = ArrayFacts {
             ndim: source.ndim,
+            float64: source.float64,
             layout: if source.kind == ValueKind::Sequence {
                 Layout::RowMajor
             } else {
@@ -819,7 +991,10 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
         // A Python `int` annotation admits bool, which NumPy treats as a mask.
         match expr {
             ast::Expr::Name(_) => self.length(expr, depth).is_some(),
-            ast::Expr::NumberLiteral(_) | ast::Expr::Attribute(_) | ast::Expr::UnaryOp(_) => {
+            ast::Expr::Attribute(attr) if matches!(attr.attr.as_str(), "ndim" | "size") => {
+                self.evaluate(&attr.value, depth).kind == ValueKind::Array
+            }
+            ast::Expr::NumberLiteral(_) | ast::Expr::UnaryOp(_) => {
                 let facts = self.evaluate(expr, depth);
                 facts.kind == ValueKind::Scalar && facts.dtype == ArrayDtype::Int
             }
@@ -827,26 +1002,24 @@ impl<'ast> ArrayEvaluator<'_, '_, '_, 'ast> {
         }
     }
 
-    fn dtype_argument(&self, expr: &ast::Expr) -> ArrayDtype {
-        let member = self
-            .facts
-            .provider()
-            .library_member(expr, ObjectLibrary::Numpy.root());
+    fn dtype_argument(&self, expr: &ast::Expr) -> (ArrayDtype, bool) {
+        let member = self.facts.provider().library_member(expr, "numpy");
         let name = match expr {
             ast::Expr::StringLiteral(literal) => literal.value.to_str(),
             ast::Expr::Name(name) if self.facts.is_builtin(name) => name.id.as_str(),
             _ => member.as_deref().unwrap_or(""),
         };
-        match name {
-            "float" | "float16" | "float32" | "float64" | "half" | "single" | "double"
-            | "longdouble" => ArrayDtype::RealFloat,
+        let dtype = match name {
+            "float" | "float64" | "double" => return (ArrayDtype::RealFloat, true),
+            "float16" | "float32" | "half" | "single" | "longdouble" => ArrayDtype::RealFloat,
             "int" | "int8" | "int16" | "int32" | "int64" | "intp" => ArrayDtype::Int,
             "bool" | "bool_" => ArrayDtype::Bool,
             "complex" | "complex64" | "complex128" => ArrayDtype::Complex,
             // This includes unsigned integers. Their sum is `uint64`, which becomes `float64` when
             // combined with a signed array.
             _ => ArrayDtype::Unknown,
-        }
+        };
+        (dtype, false)
     }
 }
 
@@ -856,6 +1029,7 @@ enum Family {
     /// Every element lies in the given range.
     Filled(f64, f64),
     Uninitialized,
+    Linspace,
     Full,
     Identity,
     Convert,
@@ -885,6 +1059,7 @@ const fn signature(
 }
 
 const SIGNATURES: &[Signature] = &[
+    signature("linspace", &["start", "stop", "num"], Family::Linspace),
     signature("zeros", &["shape", "dtype"], Family::Filled(0.0, 0.0)),
     signature("ones", &["shape", "dtype"], Family::Filled(1.0, 1.0)),
     signature("empty", &["shape", "dtype"], Family::Uninitialized),
@@ -923,6 +1098,7 @@ fn number_facts(number: &ast::Number) -> ArrayFacts {
         ast::Number::Complex { .. } => (ArrayDtype::Complex, None),
     };
     ArrayFacts::scalar(dtype, value.and_then(|value| ValueRange::new(value, value)))
+        .with_float64(true)
 }
 
 fn small_exponent(expr: &ast::Expr) -> Option<u8> {
@@ -949,6 +1125,12 @@ fn promote(left: ArrayDtype, right: ArrayDtype) -> ArrayDtype {
     }
 }
 
+fn promotes_to_float64(left: &ArrayFacts, right: &ArrayFacts) -> bool {
+    [left, right]
+        .iter()
+        .all(|arg| arg.float64 || matches!(arg.dtype, ArrayDtype::Bool | ArrayDtype::Int))
+}
+
 /// Combines two operands elementwise. Shapes that cannot broadcast raise, so they stay unknown.
 fn broadcast(dtype: ArrayDtype, left: &ArrayFacts, right: &ArrayFacts) -> ArrayFacts {
     let shapes = left.shape.as_ref().zip(right.shape.as_ref());
@@ -969,6 +1151,7 @@ fn broadcast(dtype: ArrayDtype, left: &ArrayFacts, right: &ArrayFacts) -> ArrayF
         kind,
         dtype,
         ndim: rank,
+        float64: dtype == ArrayDtype::RealFloat && promotes_to_float64(left, right),
         layout: if left.layout == right.layout {
             left.layout
         } else {

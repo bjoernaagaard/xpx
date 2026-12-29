@@ -615,6 +615,7 @@ pub const PACK_TYPED_RULES: &[&[&RuleMeta]] = &[
     crate::rules::pandas::TYPED_RULES,
     crate::rules::plotly::TYPED_RULES,
     crate::rules::polars::TYPED_RULES,
+    crate::rules::python::TYPED_RULES,
     crate::rules::sklearn::TYPED_RULES,
     crate::rules::statsmodels::TYPED_RULES,
     crate::rules::untangle::TYPED_RULES,

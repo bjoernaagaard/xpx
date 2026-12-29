@@ -4,6 +4,8 @@ use xpx::diagnostic::{Diagnostic, Fact, apply_fixes};
 use xpx::registry::RuleSet;
 use xpx::types::{TypeUncertainty, check_source_hermetic};
 
+mod arrays;
+
 const COLLECT: &str = "polars/polars-collect-in-loop";
 
 fn findings(rule: &str, source: &str) -> Vec<Diagnostic> {
@@ -161,6 +163,23 @@ fn real_venv_rule_parity_when_configured() {
     for (rule, sample, count) in [
         (COLLECT, "polars/lazy.py", 1),
         (DIAGONAL, "numpy/reductions-and-linalg.py", 8),
+        ("numpy/einsum-optimize", "numpy/reductions-and-linalg.py", 3),
+        ("numpy/indexed-sum-loop", "numpy/axis-reduce.py", 2),
+        ("numpy/norm-by-hand", "numpy/reductions-and-linalg.py", 5),
+        (
+            "numpy/sort-then-select",
+            "numpy/reductions-and-linalg.py",
+            15,
+        ),
+        (
+            "numpy/sum-of-products",
+            "numpy/reductions-and-linalg.py",
+            10,
+        ),
+        ("numpy/where-shortcut", "numpy/reductions-and-linalg.py", 9),
+        ("python/float-around-number", "python/float_dtype.py", 2),
+        ("python/same-type-conversion", "python/float_dtype.py", 3),
+        ("python/same-type-conversion", "python/style.py", 3),
         (TEMPLATE, "plotly/data_ink.py", 4),
         (TEMPLATE, "plotly/default_look.py", 1),
         (TEMPLATE, "plotly/default_look_go.py", 1),

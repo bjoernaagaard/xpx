@@ -16,10 +16,12 @@ pub mod count_nonzero;
 pub mod deprecated_in_numpy_2;
 pub mod dot_on_matrices;
 pub mod eig_on_symmetric;
+pub mod einsum_optimize;
 pub mod element_loop;
 pub mod expm1_log1p;
 pub mod file_roundtrip;
 pub mod growth_in_loop;
+pub mod indexed_sum_loop;
 pub mod int_mask_as_index;
 pub mod inv_then_multiply;
 pub mod iterator_to_array;
@@ -37,6 +39,7 @@ pub mod mergesort_kind;
 pub mod nan_to_int;
 pub mod needless_copy;
 pub mod nonuniform_central_difference;
+pub mod norm_by_hand;
 pub mod numpy_import_alias;
 pub mod per_value_comprehension;
 pub mod percentile_of_fraction;
@@ -56,10 +59,13 @@ pub mod running_sum_loop;
 pub mod same_kind_real_check;
 pub mod slice_fill_loop;
 pub mod sliding_window_loop;
+pub mod sort_then_select;
 pub mod stick_breaking_loop;
+pub mod sum_of_products;
 pub mod unpackbits_popcount;
 pub mod vecdot;
 pub mod weighted_quantile_method;
+pub mod where_shortcut;
 pub mod where_tuple_length;
 pub mod write_to_copy;
 
@@ -77,15 +83,46 @@ use crate::registry::{FixSafety, RuleMeta};
 
 #[cfg(feature = "typed")]
 pub(super) fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if let Expr::Attribute(attr) = &*call.func
-        && matches!(attr.attr.as_str(), "diag" | "diagonal" | "trace")
-        && checker.is_rule_enabled(&matmul_diagonal::RULE)
-    {
-        matmul_diagonal::check(checker, call, attr);
+    let Expr::Attribute(attr) = &*call.func else {
+        if matches!(&*call.func, Expr::Name(name) if name.id == "sum")
+            && checker.is_rule_enabled(&indexed_sum_loop::RULE)
+        {
+            indexed_sum_loop::check(checker, call);
+        }
+        return;
+    };
+    match attr.attr.as_str() {
+        "diag" | "diagonal" | "trace" if checker.is_rule_enabled(&matmul_diagonal::RULE) => {
+            matmul_diagonal::check(checker, call, attr);
+        }
+        "einsum" if checker.is_rule_enabled(&einsum_optimize::RULE) => {
+            einsum_optimize::check(checker, call);
+        }
+        "sqrt" if checker.is_rule_enabled(&norm_by_hand::RULE) => {
+            norm_by_hand::check(checker, call);
+        }
+        "sum" | "mean" if checker.is_rule_enabled(&sum_of_products::RULE) => {
+            sum_of_products::check(checker, call);
+        }
+        "argsort" if checker.is_rule_enabled(&sort_then_select::RULE) => {
+            sort_then_select::check_ranks(checker, call);
+        }
+        "where" if checker.is_rule_enabled(&where_shortcut::RULE) => {
+            where_shortcut::check(checker, call);
+        }
+        _ => {}
     }
 }
 
-pub const TYPED_RULES: &[&RuleMeta] = &[&matmul_diagonal::RULE];
+pub const TYPED_RULES: &[&RuleMeta] = &[
+    &einsum_optimize::RULE,
+    &indexed_sum_loop::RULE,
+    &matmul_diagonal::RULE,
+    &norm_by_hand::RULE,
+    &sort_then_select::RULE,
+    &sum_of_products::RULE,
+    &where_shortcut::RULE,
+];
 
 pub const RULES: &[&RuleMeta] = &[
     &almost_equal_assert::RULE,
@@ -171,6 +208,11 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     ),
 ];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
+    (
+        "numpy/indexed-sum-loop",
+        FixSafety::Unsafe,
+        "Advanced indexing and NumPy reduction can change bounds errors, accumulation order, and the result type of an empty sum.",
+    ),
     (
         "numpy/char-module",
         FixSafety::Unsafe,
@@ -282,6 +324,18 @@ fn in_numpy_compat_context(checker: &Checker<'_>) -> bool {
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    #[cfg(feature = "typed")]
+    if let Expr::Subscript(sub) = expr
+        && checker.is_typed_pack_active(crate::registry::Pack::Numpy)
+        && checker.facts().is_some()
+    {
+        if checker.is_rule_enabled(&sort_then_select::RULE) {
+            sort_then_select::check(checker, sub);
+        }
+        if checker.is_rule_enabled(&where_shortcut::RULE) {
+            where_shortcut::check_positions(checker, sub);
+        }
+    }
     if let Expr::Subscript(sub) = expr
         && checker.is_rule_enabled(&reduce_last::RULE)
     {
@@ -650,6 +704,98 @@ fn numpy_attr<'a>(checker: &Checker<'_>, expr: &'a Expr) -> Option<&'a ExprAttri
             .semantic()
             .matches_qualified_name(&attr.value, &["numpy"]))
     .then_some(attr)
+}
+
+#[cfg(feature = "typed")]
+fn verified_numpy_attr<'a>(checker: &Checker<'_>, call: &'a ExprCall) -> Option<&'a ExprAttribute> {
+    let attr = numpy_attr(checker, &call.func)?;
+    (checker
+        .facts()?
+        .provider()
+        .library_member(&call.func, "numpy")?
+        == attr.attr.as_str())
+    .then_some(attr)
+}
+
+#[cfg(feature = "typed")]
+fn numpy_evidence(node: impl Ranged, summary: impl Into<String>) -> crate::diagnostic::Evidence {
+    use crate::diagnostic::{Evidence, Fact};
+    use crate::types::TypeEvidence;
+    Evidence::new(
+        node.range(),
+        Fact::Type(TypeEvidence::matched_with(
+            vec![],
+            Some(summary.into()),
+            None,
+        )),
+    )
+}
+
+#[cfg(feature = "typed")]
+fn numpy_edit(
+    checker: &Checker<'_>,
+    range: ruff_text_size::TextRange,
+    text: String,
+    exact: bool,
+) -> Option<ruff_diagnostics::Fix> {
+    use crate::edits::{expression_edit, in_f_string};
+    use ruff_diagnostics::Fix;
+    if has_comment(checker, range)
+        || in_f_string(checker)
+        || (checker.semantic().in_annotation() && checker.semantic().future_annotations_or_stub())
+        || checker.facts()?.has_numpy_member_assignment()
+    {
+        return None;
+    }
+    let edit = expression_edit(checker, range, text);
+    Some(if exact {
+        Fix::safe_edit(edit)
+    } else {
+        Fix::unsafe_edit(edit)
+    })
+}
+
+#[cfg(feature = "typed")]
+fn square_operand<'a>(checker: &Checker<'_>, expr: &'a Expr) -> Option<&'a Expr> {
+    match expr {
+        Expr::BinOp(op)
+            if op.op == ruff_python_ast::Operator::Pow && checker.slice(&*op.right) == "2" =>
+        {
+            Some(&op.left)
+        }
+        Expr::Call(call) if verified_numpy_attr(checker, call)?.attr.as_str() == "square" => {
+            one_arg(call)
+        }
+        _ => None,
+    }
+}
+
+// A chained assignment can expose the same storage under another name.
+#[cfg(feature = "typed")]
+fn exact_shape<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<Vec<u64>> {
+    let name = expr.as_name_expr()?;
+    let semantic = checker.semantic();
+    let binding = semantic.binding(semantic.only_binding(name)?);
+    let stmt = binding.statement(semantic)?.as_assign_stmt()?;
+    if stmt.targets.len() != 1 || !stmt.targets[0].is_name_expr() {
+        return None;
+    }
+    let use_site = semantic.current_expression()?.range();
+    // Even an otherwise read-only operation can hand an array to a user
+    // implementation of __array_function__. Allow only metadata reads before use.
+    if binding.references().any(|id| {
+        let reference = semantic.reference(id);
+        reference.start() < use_site.start()
+            && !matches!(
+                reference.expression_id()
+                    .and_then(|expr| semantic.parent_expression_id(expr))
+                    .and_then(|parent| semantic.expression(parent)),
+                Some(Expr::Attribute(attr)) if matches!(attr.attr.as_str(), "ndim" | "size")
+            )
+    }) {
+        return None;
+    }
+    crate::types::numpy_facts::small_binary_array(checker.facts()?, name, &stmt.value, use_site)
 }
 
 fn argument_range(

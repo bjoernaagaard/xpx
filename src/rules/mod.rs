@@ -90,6 +90,9 @@ fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         #[cfg(test)]
         crate::types::engine::tests::check_probe(checker, call);
     }
+    if checker.is_typed_pack_active(Pack::Python) {
+        python::check_typed_call(checker, call);
+    }
     if checker.is_typed_pack_active(Pack::Numpy) {
         numpy::check_typed_call(checker, call);
     }

@@ -212,18 +212,19 @@ impl<'a> Engine<'a> {
         if self.buffered && packs.contains(Pack::Policy) {
             return true;
         }
-        if Pack::ALL
-            .iter()
-            .any(|&p| packs.contains(p) && p.meta().every_file && p != Pack::Untangle)
-        {
+        if Pack::ALL.iter().any(|&p| {
+            packs.contains(p) && p.meta().every_file && !matches!(p, Pack::Untangle | Pack::Python)
+        }) {
             return true;
         }
+        let conversions = packs.contains(Pack::Python)
+            && rules.is_enabled(&crate::rules::python::same_type_conversion::RULE);
         match notebook {
             Some(nb) => nb
                 .cell_offsets()
                 .content_ranges()
-                .any(|range| imports(&source[range], Mode::Ipython, packs)),
-            None => imports(source, Mode::Module, packs),
+                .any(|range| imports(&source[range], Mode::Ipython, packs, conversions)),
+            None => imports(source, Mode::Module, packs, conversions),
         }
     }
 
@@ -464,7 +465,7 @@ impl<'a> Engine<'a> {
 
 // Inspect only root positions. A from-import's member list, aliases and relative
 // imports cannot activate a library pack. The AST gate remains authoritative.
-fn imports(source: &str, mode: Mode, packs: PackSet) -> bool {
+fn imports(source: &str, mode: Mode, packs: PackSet, conversions: bool) -> bool {
     enum Position {
         Other,
         FromRoot,
@@ -482,6 +483,8 @@ fn imports(source: &str, mode: Mode, packs: PackSet) -> bool {
     };
     let mut lexer = lex(source, mode);
     let mut position = Position::Other;
+    let mut conversion = false;
+    let mut previous = TokenKind::Newline;
     let mut imported = false;
     let mut after_equal = false;
     let mut indent = 0u32;
@@ -490,6 +493,27 @@ fn imports(source: &str, mode: Mode, packs: PackSet) -> bool {
         let kind = lexer.next_token();
         if kind.is_trivia() {
             continue;
+        }
+        // Python is an every-file pack. Keep the database cold until a possible
+        // builtin call, including parenthesized callees such as (float)(x).
+        if packs.contains(Pack::Python) {
+            if conversion && kind == TokenKind::Lpar {
+                return true;
+            }
+            if kind != TokenKind::Rpar {
+                conversion = kind == TokenKind::Identifier
+                    && !matches!(previous, TokenKind::Dot | TokenKind::Def | TokenKind::Class)
+                    && {
+                        let name = &source[lexer.current_range()];
+                        name == "float"
+                            || (conversions && matches!(name, "int" | "str" | "bool"))
+                            || (!name.is_ascii()
+                                && ["float", "int", "str", "bool"]
+                                    .into_iter()
+                                    .any(|candidate| name.nfkc().eq(candidate.chars())))
+                    };
+            }
+            previous = kind;
         }
         // Project imports have no fixed library root. Relative imports count too.
         if kind == TokenKind::Import && packs.contains(Pack::Policy) {
@@ -696,6 +720,34 @@ fn editor_resolves_symlinked_modules_and_new_files_in_linked_packages() {
         real.join("new.py")
     );
     assert!(system.is_same_file(&linked, &real).expect("same package"));
+}
+
+#[test]
+fn conversion_rules_only_activate_for_candidate_calls() {
+    let rules = RuleSet::from_selectors(&["python/same-type-conversion".into()], &[])
+        .expect("typed conversions");
+    let engine = Engine::new(None, &[]);
+    let active =
+        |source| engine.active(source, None, &rules, Path::new("x.py"), &Config::default());
+    for source in [
+        "x = 1",
+        "x: float = 1",
+        "s = 'bool(not x)'",
+        "p.int(x)",
+        "def str(x): pass",
+        "# float(x)",
+    ] {
+        assert!(!active(source), "{source}");
+    }
+    for source in [
+        "float(x)",
+        "(bool)(not x)",
+        "str(f'{x}')",
+        "int(a.size)",
+        "ｆｌｏａｔ(x)",
+    ] {
+        assert!(active(source), "{source}");
+    }
 }
 
 #[test]
