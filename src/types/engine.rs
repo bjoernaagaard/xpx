@@ -13,7 +13,7 @@ use rustc_hash::FxHashMap;
 use unicode_normalization::UnicodeNormalization;
 
 use super::db::{
-    canonical_or_absolute_path, find_project_marker_ancestor, nearest_non_package_parent,
+    canonical_existing_system_path, canonical_or_absolute_path, nearest_non_package_parent,
     roots_for_system,
 };
 use super::overlay::{Buffer, BufferSource, buffer_path};
@@ -85,6 +85,14 @@ pub fn check_fixture_hermetic(
 
 pub(crate) type SharedDb = OnceLock<Result<Mutex<XpxDb>, String>>;
 type ScopedDbKey = (SystemPathBuf, Vec<SystemPathBuf>);
+const MAX_SCOPED_DBS: usize = 64;
+
+#[derive(Clone, Copy)]
+enum TargetRegistration {
+    All,
+    Scoped,
+    Single,
+}
 
 #[derive(Clone, Copy)]
 struct History<'a> {
@@ -98,7 +106,6 @@ struct Target {
     project: SystemPathBuf,
     path: SystemPathBuf,
     local_library: Option<SystemPathBuf>,
-    external_project: bool,
 }
 
 impl Target {
@@ -121,9 +128,7 @@ impl Target {
     }
 
     fn shared(&self) -> bool {
-        !self.external_project
-            && self.path.starts_with(&self.project)
-            && self.local_library.is_none()
+        self.path.starts_with(&self.project) && self.local_library.is_none()
     }
 }
 
@@ -147,12 +152,11 @@ pub(crate) struct Engine<'a> {
     shared: SharedDb,
     scoped_dbs: Mutex<FxHashMap<ScopedDbKey, Arc<SharedDb>>>,
     cwd: OnceLock<Result<SystemPathBuf, String>>,
-    explicit_dirs: OnceLock<Vec<SystemPathBuf>>,
+    canonical_files: OnceLock<Vec<SystemPathBuf>>,
     local_libraries: Mutex<FxHashMap<(SystemPathBuf, SystemPathBuf), Option<SystemPathBuf>>>,
     solver_imports: SolverImports,
     hermetic: Option<Hermetic<'a>>,
     buffered: bool,
-    pub(crate) explicit_roots: &'a [PathBuf],
     pub(crate) repository: Option<&'a Path>,
     pub(crate) open: Option<&'a BufferSource<'a>>,
 }
@@ -166,12 +170,11 @@ impl<'a> Engine<'a> {
             shared: OnceLock::new(),
             scoped_dbs: Mutex::new(FxHashMap::default()),
             cwd: OnceLock::new(),
-            explicit_dirs: OnceLock::new(),
+            canonical_files: OnceLock::new(),
             local_libraries: Mutex::new(FxHashMap::default()),
             solver_imports: SolverImports::default(),
             hermetic: None,
             buffered: files.is_empty(),
-            explicit_roots: &[],
             repository: None,
             open: None,
         }
@@ -198,7 +201,6 @@ impl<'a> Engine<'a> {
     pub fn for_edits(&self) -> Self {
         Self {
             buffered: true,
-            explicit_roots: self.explicit_roots,
             repository: self.repository,
             open: self.open,
             history: self.history,
@@ -328,17 +330,12 @@ impl<'a> Engine<'a> {
         cwd.clone().map_err(|err| anyhow!("{err}"))
     }
 
-    fn canonical_explicit_dirs(&self, system: &OsSystem) -> &[SystemPathBuf] {
-        self.explicit_dirs.get_or_init(|| {
-            let mut dirs: Vec<SystemPathBuf> = self
-                .explicit_roots
+    fn canonical_files(&self, system: &OsSystem) -> &[SystemPathBuf] {
+        self.canonical_files.get_or_init(|| {
+            self.files
                 .iter()
-                .filter_map(|root| canonical_or_absolute_path(root, system).ok())
-                .filter(|dir| system.is_directory(dir))
-                .collect();
-            dirs.sort_by_key(|dir| std::cmp::Reverse(dir.as_str().len()));
-            dirs.dedup();
-            dirs
+                .filter_map(|path| canonical_existing_system_path(path, system).ok())
+                .collect()
         })
     }
 
@@ -408,25 +405,6 @@ impl<'a> Engine<'a> {
         } else {
             buffer_path(system.os(), &cwd.join(raw))
         };
-        let mut external_project = false;
-        if !target.starts_with(&project)
-            && self.hermetic.is_none()
-            && self.history.is_none()
-            && self.open.is_none()
-            && let Some(dir) = target.parent()
-        {
-            if let Some(marker) = find_project_marker_ancestor(&system, dir) {
-                project = marker;
-                external_project = true;
-            } else if let Some(explicit) = self
-                .canonical_explicit_dirs(system.os())
-                .iter()
-                .find(|dir| target.starts_with(dir))
-            {
-                project = explicit.clone();
-                external_project = true;
-            }
-        }
         system.open = self.open.map(|snapshot| snapshot());
         if let Some(input) = buffer {
             system.buffer = Some(Arc::new((target.clone(), input)));
@@ -441,12 +419,31 @@ impl<'a> Engine<'a> {
             project,
             path: target,
             local_library,
-            external_project,
         })
     }
 
-    fn database(&self, target: Target, config: &Config, register_all_files: bool) -> Result<XpxDb> {
+    fn database(
+        &self,
+        target: Target,
+        config: &Config,
+        registration: TargetRegistration,
+    ) -> Result<XpxDb> {
         let roots = target.source_roots();
+        let scoped_targets = if matches!(registration, TargetRegistration::Scoped)
+            && !self.buffered
+            && self.history.is_none()
+            && self.hermetic.is_none()
+        {
+            Some(
+                self.canonical_files(target.system.os())
+                    .iter()
+                    .filter(|path| roots.iter().any(|root| path.starts_with(root)))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        };
         let Target {
             system,
             project,
@@ -488,7 +485,9 @@ impl<'a> Engine<'a> {
         {
             super::architecture::validate_modules(&db, options)?;
         }
-        if !self.buffered && register_all_files {
+        if let Some(scoped) = scoped_targets {
+            db.promote_explicit_targets(&scoped);
+        } else if !self.buffered && matches!(registration, TargetRegistration::All) {
             db.register_explicit_targets(self.files);
         } else {
             db.register_explicit_targets(&target);
@@ -513,16 +512,28 @@ impl<'a> Engine<'a> {
             return Ok(());
         }
         let target = self.target(config.project_root(), config, None)?;
-        let shared = target.shared();
-        let db = self.database(target, config, shared)?;
+        let registration = if target.shared() {
+            TargetRegistration::All
+        } else {
+            TargetRegistration::Single
+        };
+        let db = self.database(target, config, registration)?;
         super::architecture::validate_modules(&db, options)?;
         self.shared.get_or_init(|| Ok(Mutex::new(db)));
         Ok(())
     }
 
-    fn scoped_db(&self, key: ScopedDbKey) -> Arc<SharedDb> {
+    fn try_scoped_db(&self, key: ScopedDbKey) -> Option<Arc<SharedDb>> {
         let mut dbs = self.scoped_dbs.lock().expect("scoped database map lock");
-        Arc::clone(dbs.entry(key).or_insert_with(|| Arc::new(OnceLock::new())))
+        if let Some(existing) = dbs.get(&key) {
+            return Some(Arc::clone(existing));
+        }
+        if dbs.len() >= MAX_SCOPED_DBS {
+            return None;
+        }
+        let entry = Arc::new(OnceLock::new());
+        dbs.insert(key, Arc::clone(&entry));
+        Some(entry)
     }
 
     pub fn check(
@@ -575,24 +586,36 @@ impl<'a> Engine<'a> {
         };
         let local = SharedDb::new();
         let pooled;
-        let register_all;
+        let registration;
         let scoped: &SharedDb = if self.buffered {
-            register_all = false;
+            registration = TargetRegistration::Single;
             &self.shared
-        } else if alias || ((self.history.is_some() || self.open.is_some()) && !prepared.shared()) {
-            register_all = false;
+        } else if alias {
+            registration = TargetRegistration::Single;
             &local
         } else if prepared.shared() {
-            register_all = true;
+            registration = TargetRegistration::All;
             shared
+        } else if self.history.is_some()
+            || self.open.is_some()
+            || self.hermetic.is_some()
+            || prepared.local_library.is_some()
+        {
+            registration = TargetRegistration::Single;
+            &local
         } else {
-            register_all = true;
             let key = (prepared.project.clone(), prepared.source_roots());
-            pooled = self.scoped_db(key);
-            pooled.as_ref()
+            if let Some(entry) = self.try_scoped_db(key) {
+                registration = TargetRegistration::Scoped;
+                pooled = entry;
+                pooled.as_ref()
+            } else {
+                registration = TargetRegistration::Single;
+                &local
+            }
         };
         let db = scoped.get_or_init(|| {
-            self.database(prepared, config, register_all)
+            self.database(prepared, config, registration)
                 .map(Mutex::new)
                 .map_err(|err| err.to_string())
         });

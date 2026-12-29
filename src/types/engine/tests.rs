@@ -656,32 +656,45 @@ fn unsaved_package_module_is_listed_once_and_resolves_relative_imports() {
 }
 
 #[test]
-fn external_directory_shares_one_database_and_isolates_local_shadowing() {
+fn external_project_shares_database_and_preserves_sibling_precedence() {
     let external = Project::new();
     let root = &external.0;
-    for (dir, helper, body) in [
-        (
-            "a",
-            "frame = 42\n",
-            "import polars\nfrom utils import frame\nobserve(frame)\n",
-        ),
-        (
-            "b",
-            "import polars as pl\nframe = pl.LazyFrame()\n",
-            "import polars\nfrom utils import frame\nobserve(frame)\n",
-        ),
-        (
-            "c",
-            "import polars as pl\nframe = pl.LazyFrame()\n",
-            "import polars\nfrom utils import frame\nobserve(frame)\n",
-        ),
-    ] {
-        let sub = root.join(dir);
-        fs::create_dir(&sub).expect("subdir");
-        fs::write(sub.join("utils.py"), helper).expect("helper");
-        fs::write(sub.join("run.py"), body).expect("script");
-    }
-    // A local shadowing module in `shadow/polars.py` must stay isolated from the shared external DB.
+    fs::write(root.join("pyproject.toml"), "[project]\nname = \"ext\"\n").expect("pyproject");
+
+    // Package modules under `src/pkg/` share one `(project, [src, root])` database,
+    // while `src/utils.py` exports a non-LazyFrame value.
+    let src = root.join("src");
+    let pkg = src.join("pkg");
+    fs::create_dir_all(&pkg).expect("pkg dir");
+    fs::write(src.join("utils.py"), "frame = 42\n").expect("src utils");
+    fs::write(pkg.join("__init__.py"), "").expect("init");
+    fs::write(
+        pkg.join("a.py"),
+        "import polars as pl\nobserve(pl.LazyFrame())\n",
+    )
+    .expect("pkg a");
+    fs::write(
+        pkg.join("b.py"),
+        "import polars as pl\nobserve(pl.LazyFrame())\n",
+    )
+    .expect("pkg b");
+
+    // `scripts/run.py` must still prefer its sibling `scripts/utils.py` over `src/utils.py`,
+    // matching `roots_for_system` precedence `[scripts, src, root]`.
+    let scripts = root.join("scripts");
+    fs::create_dir(&scripts).expect("scripts dir");
+    fs::write(
+        scripts.join("utils.py"),
+        "import polars as pl\nframe = pl.LazyFrame()\n",
+    )
+    .expect("scripts utils");
+    fs::write(
+        scripts.join("run.py"),
+        "import polars\nfrom utils import frame\nobserve(frame)\n",
+    )
+    .expect("scripts run");
+
+    // A local shadowing module in `shadow/polars.py` stays in its own scope and isolated.
     let shadow = root.join("shadow");
     fs::create_dir(&shadow).expect("shadow dir");
     fs::write(shadow.join("polars.py"), "class LazyFrame: pass\n").expect("shadow polars");
@@ -694,8 +707,7 @@ fn external_directory_shares_one_database_and_isolates_local_shadowing() {
     let opts = options();
     let files = crate::collect_python_files(std::slice::from_ref(root)).expect("collect files");
     super::install(1, || {
-        let mut session = crate::Session::new(&opts, &files);
-        session.engine.explicit_roots = std::slice::from_ref(root);
+        let session = crate::Session::new(&opts, &files);
         let before = super::DBS.get();
         let mut hit_paths = Vec::new();
         for path in &files {
@@ -705,16 +717,15 @@ fn external_directory_shares_one_database_and_isolates_local_shadowing() {
                 hit_paths.push(diag.path);
             }
         }
-        assert_eq!(
-            hit_paths,
-            vec![root.join("b/run.py"), root.join("c/run.py")],
-            "unexpected diagnostics"
-        );
-        // 1 shared DB for a/b/c + 1 isolated DB for shadow/polars.py (not 4+ per-file DBs).
+        hit_paths.sort();
+        let mut expected = vec![scripts.join("run.py"), pkg.join("a.py"), pkg.join("b.py")];
+        expected.sort();
+        assert_eq!(hit_paths, expected, "unexpected diagnostics");
+        // 3 scopes: `src/pkg/{a,b}` (shared 1 DB), `scripts/run.py` (1 DB), `shadow/run.py` (1 DB).
         assert_eq!(
             super::DBS.get() - before,
-            2,
-            "expected 1 shared external DB + 1 shadow DB"
+            3,
+            "expected 1 DB per distinct source-roots scope"
         );
     })
     .expect("typed pool");

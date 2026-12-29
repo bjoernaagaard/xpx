@@ -1081,11 +1081,11 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
     #[cfg(feature = "typed")]
     if options.needs_types() && options.jobs == 0 && files.len() <= 1 {
         return types::engine::install_single(|| {
-            check_collected_paths(paths, &files, io_errors, options)
+            check_collected_paths(&files, io_errors, options)
         })?;
     }
     in_pool(options, || {
-        check_collected_paths(paths, &files, io_errors, options)
+        check_collected_paths(&files, io_errors, options)
     })
 }
 
@@ -1097,13 +1097,10 @@ pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSum
     )
 )]
 fn check_collected_paths(
-    paths: &[PathBuf],
     files: &[PathBuf],
     io_errors: Vec<FileIoError>,
     options: &CheckOptions,
 ) -> Result<CheckSummary> {
-    #[cfg(not(feature = "typed"))]
-    let _ = paths;
     // Scope reference collection to this run when filesystem-derived references (docstring paths
     // or `surname-directory`) are configured so consecutive `check_paths` calls sharing one
     // `CheckOptions` never observe stale references.
@@ -1116,14 +1113,9 @@ fn check_collected_paths(
         run_options.to_mut().fix_output = FixOutput::Diff;
     }
     let (ref_files, pre_read) = precollect_overlapping_references(files, run_options.as_ref());
-    #[cfg(feature = "typed")]
-    let session = {
-        let mut session = Session::new(&run_options, files);
-        session.engine.explicit_roots = paths;
-        session.prepare_workspace(None)?
-    };
-    #[cfg(not(feature = "typed"))]
     let session = Session::new(&run_options, files);
+    #[cfg(feature = "typed")]
+    let session = session.prepare_workspace(None)?;
     let mut results: Vec<(PathBuf, FileCheckResult)> = files
         .par_iter()
         .map(|path| {

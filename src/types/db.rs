@@ -153,7 +153,10 @@ fn absolute_preserving_symlinks(path: &Path, cwd: &SystemPath) -> Result<SystemP
 /// Strictly canonicalizes an existing path through `OsSystem::canonicalize_path` (strips Windows
 /// `\\?\` verbatim prefixes via `dunce` and resolves symlinks + `..` per OS semantics). Fails
 /// closed if the path does not exist, preventing `missing/../existing.py` lexical redirection.
-fn canonical_existing_system_path(path: &Path, system: &dyn System) -> Result<SystemPathBuf> {
+pub(super) fn canonical_existing_system_path(
+    path: &Path,
+    system: &dyn System,
+) -> Result<SystemPathBuf> {
     let raw = SystemPathBuf::from_path_buf(path.to_path_buf())
         .map_err(|p| anyhow!("non-UTF-8 path: {}", p.display()))?;
     let os_path = if raw.is_absolute() {
@@ -187,10 +190,7 @@ pub(super) fn canonical_or_absolute_path(
     }
 }
 
-pub(super) fn find_project_marker_ancestor(
-    system: &dyn System,
-    start: &SystemPath,
-) -> Option<SystemPathBuf> {
+fn find_project_marker_ancestor(system: &dyn System, start: &SystemPath) -> Option<SystemPathBuf> {
     for ancestor in start.ancestors() {
         if system.is_file(&ancestor.join("pyproject.toml"))
             || system.path_exists(&ancestor.join(".git"))
@@ -432,6 +432,12 @@ impl XpxDb {
             if let Ok(sys_path) = canonical_existing_system_path(path, &self.system) {
                 self.promote_site_packages_target(&sys_path);
             }
+        }
+    }
+
+    pub(super) fn promote_explicit_targets(&self, paths: &[SystemPathBuf]) {
+        for sys_path in paths {
+            self.promote_site_packages_target(sys_path);
         }
     }
 
