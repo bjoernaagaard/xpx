@@ -295,6 +295,23 @@ fn rollback(
     });
 }
 
+/// With arbitrary precision, `serde_json` interprets an object beginning with this key
+/// as a number, including when parsing both sides of the comparison. Reject that
+/// ambiguity in the original input. Let `serde_json` decode any escaped key characters.
+fn has_number_key_collision(source: &str) -> bool {
+    source
+        .split('{')
+        .skip(1)
+        .map(str::trim_start)
+        .any(|object| {
+            if !object.starts_with("\"$") && !object.starts_with("\"\\u0024") {
+                return false;
+            }
+            let mut keys = serde_json::Deserializer::from_str(object).into_iter::<String>();
+            matches!(keys.next(), Some(Ok(key)) if key == "$serde_json::private::Number")
+        })
+}
+
 /// Ruff's typed schema can discard unknown metadata (e.g. siblings of vscode.languageId).
 /// Compare the JSON values before accepting a write, allowing only code source changes and
 /// Ruff's synthesis of missing cell IDs in nbformat 4.5+.
@@ -309,8 +326,8 @@ fn preserves_notebook_data(source: &str, fixed: &str) -> bool {
         .as_i64()
         .is_some_and(|minor| minor >= 5);
     let (Some(original), Some(updated)) = (
-        before["cells"].as_array_mut(),
-        after["cells"].as_array_mut(),
+        before.get_mut("cells").and_then(Value::as_array_mut),
+        after.get_mut("cells").and_then(Value::as_array_mut),
     ) else {
         return false;
     };
@@ -326,7 +343,19 @@ fn preserves_notebook_data(source: &str, fixed: &str) -> bool {
             new.remove("id");
         }
     }
-    before == after
+    // With serde_json's arbitrary_precision, decimal equality compares the original
+    // digits instead of comparing two values rounded to the same f64.
+    before == after && supported_numbers(&before) && !has_number_key_collision(source)
+}
+
+/// Limit integers to the signed/unsigned ranges supported by ordinary JSON readers.
+fn supported_numbers(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => n.is_i64() || n.is_u64() || n.is_f64(),
+        Value::Array(values) => values.iter().all(supported_numbers),
+        Value::Object(fields) => fields.values().all(supported_numbers),
+        _ => true,
+    }
 }
 
 fn fix_notebook(
@@ -397,7 +426,7 @@ fn fix_notebook(
             path: path.to_path_buf(),
             rule: None,
             line: None,
-            message: "skipped notebook autofixes because serialization would change metadata, outputs, or other notebook data".to_string(),
+            message: "skipped notebook autofixes because metadata, outputs, or other notebook data could not be preserved safely".to_string(),
         });
         initial.source = Some(original_code);
         return initial;

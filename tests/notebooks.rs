@@ -576,6 +576,185 @@ fn metadata_loss_rolls_back_before_disk_stdin_or_diff_output() {
 }
 
 #[test]
+fn array_root_notebook_rolls_back_without_panicking() {
+    // Serde accepts a sequence of struct fields, but a rewrite would change its JSON shape.
+    let input = r#"[[{"cell_type":"code","execution_count":null,"metadata":{},"outputs":[],"source":"import typing as typing"}],{},4,4]"#;
+    let out = xpx_stdin(&["--select", "python/import-alias", "--fix"], input);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(stdout_text(&out), input);
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("warning: in.ipynb: skipped notebook autofixes")
+    );
+}
+
+#[test]
+fn notebook_numbers_retain_decimal_precision_across_other_cell_fixes() {
+    let numbers = "[0.9583275921953511,100.35162255136137,1e2,100.0,0.0,-0.0,1.00000000000000000001,18446744073709551615,-9223372036854775808]";
+    let mut output = code("text = '100000000000000000001'");
+    output["outputs"] =
+        json!([{"output_type":"display_data","data":{"application/json":"numbers"},"metadata":{}}]);
+    let input = notebook(
+        vec![output, code("import typing as typing")],
+        json!({"values":"numbers"}),
+    )
+    .replace("\"numbers\"", numbers);
+    let out = xpx_stdin(&["--select", "python/import-alias", "--fix"], &input);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let fixed = stdout_json(&out);
+    let expected: Value = serde_json::from_str(numbers).expect("numbers");
+    assert_eq!(
+        fixed["cells"][0]["outputs"][0]["data"]["application/json"],
+        expected
+    );
+    assert_eq!(fixed["metadata"]["values"], expected);
+    assert_eq!(fixed["cells"][1]["source"], json!(["import typing"]));
+    for raw in [
+        "0.9583275921953511",
+        "100.35162255136137",
+        "1.00000000000000000001",
+    ] {
+        assert_eq!(stdout_text(&out).matches(raw).count(), 2);
+    }
+}
+
+#[test]
+fn ambiguous_numeric_data_leaves_notebooks_byte_identical() {
+    let dir = temp_dir("numbers");
+    let path = dir.join("nb.ipynb");
+    let mut output = code("x = 1");
+    output["outputs"] = json!([{"output_type":"display_data","data":{"application/json":"output-value"},"metadata":{}}]);
+    let template = notebook(
+        vec![output, code("import typing as typing")],
+        json!({"x":"metadata-value"}),
+    );
+    for input in [
+        template.replace("\"metadata-value\"", "100000000000000000001"),
+        template.replace("\"output-value\"", "-100000000000000000001"),
+        template.replace(
+            "\"metadata-value\"",
+            r#"{"$serde_json::private::Number":"42"}"#,
+        ),
+        template.replace(
+            "\"output-value\"",
+            r#"{"\u0024serde_json::private::Number":"42"}"#,
+        ),
+    ] {
+        fs::write(&path, &input).expect("write fixture");
+        let out = xpx(
+            &dir,
+            &[
+                "--no-config",
+                "--select",
+                "python/import-alias",
+                "--fix",
+                "--format",
+                "json",
+                "nb.ipynb",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(stdout_json(&out)[0]["kind"], "fix-warning");
+        assert_eq!(fs::read_to_string(&path).expect("read"), input);
+        let stdin = xpx_stdin(&["--fix", "--select", "python/import-alias"], &input);
+        assert_eq!(stdin.status.code(), Some(1));
+        assert_eq!(stdout_text(&stdin), input);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn refreshed_references_keep_rejected_notebook_fixes_and_cell_locations() {
+    let dir = temp_dir("refresh");
+    fs::write(dir.join("xpx.toml"), r#"
+select = ["python/citation-outside-references","python/source-derived-name","numpy/removed-in-numpy-2"]
+[references]
+citation-paths = ["refs.py"]
+surname-reference-paths = ["refs.py"]
+name-paths = ["nb.ipynb"]
+"#).expect("config");
+    fs::write(dir.join("refs.py"), "\"\"\"Uses Smith (2020).\"\"\"\n").expect("refs");
+    let input = notebook(
+        vec![
+            code("import numpy as np\nsmith_rate = 1"),
+            markdown("# pattern"),
+            code_with_id("pattern", "%time x\nmatch x:\n    case np.PZERO(): pass"),
+        ],
+        json!({}),
+    );
+    fs::write(dir.join("nb.ipynb"), &input).expect("notebook");
+    let out = xpx(&dir, &["--unsafe-fixes", "--fix", "--format", "json", "."]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let items = stdout_json(&out);
+    assert_eq!(items[0]["kind"], "fix-warning");
+    assert_eq!(items[1]["rule"], "python/source-derived-name", "{items}");
+    assert_eq!(items[2]["rule"], "numpy/removed-in-numpy-2");
+    for item in [&items[0], &items[2]] {
+        assert_eq!(item["cell"], 3);
+        assert_eq!(item["cell_id"], "pattern");
+        assert_eq!(item["line"], 3);
+        assert_eq!(item["fixable"], false);
+        assert!(item.get("fix").is_none());
+    }
+    assert_eq!(
+        fs::read_to_string(dir.join("nb.ipynb")).expect("read"),
+        input
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_writes_preserve_symlinks_and_permissions_and_refuse_read_only_files() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    let dir = temp_dir("atomic");
+    let targets = dir.join("targets");
+    fs::create_dir(&targets).expect("dir");
+    for (name, input) in [
+        (
+            "nb.ipynb",
+            notebook(vec![code("import typing as typing")], json!({})),
+        ),
+        ("script.py", "import typing as typing\n".to_string()),
+    ] {
+        let path = targets.join(name);
+        let link = dir.join(name);
+        symlink(Path::new("targets").join(name), &link).expect("link");
+        fs::write(&path, &input).expect("write");
+        let fix = || {
+            xpx(
+                &dir,
+                &[
+                    "--no-config",
+                    "--fix",
+                    "--select",
+                    "python/import-alias",
+                    name,
+                ],
+            )
+        };
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).expect("read only");
+        let original = fs::metadata(&path).expect("metadata");
+        assert_eq!(fix().status.code(), Some(2));
+        assert_eq!(fs::read_to_string(&path).expect("read"), input);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o750)).expect("writable");
+        let out = fix();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(link.is_symlink());
+        let updated = fs::metadata(&path).expect("metadata");
+        assert_ne!(original.ino(), updated.ino());
+        assert_eq!(updated.mode() & 0o777, 0o750);
+        assert!(
+            !fs::read_to_string(&path)
+                .expect("read")
+                .contains("as typing")
+        );
+    }
+    assert_eq!(fs::read_dir(&targets).expect("targets").count(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn rollback_clears_only_eligible_fixes_in_the_failing_cell() {
     let dir = temp_dir("eligibility");
     let input = notebook(
