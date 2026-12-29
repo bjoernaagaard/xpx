@@ -740,6 +740,51 @@ mod typed_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn since_resolves_committed_link_to_ignored_module() {
+        use std::os::unix::fs::symlink;
+        let project = Project::new();
+        let root = &project.0;
+        git(root, &["init", "-q"]);
+        fs::write(
+            root.join(".gitignore"),
+            "/generated.py\n/implementation.py\n",
+        )
+        .expect("ignore file");
+        fs::write(
+            root.join("generated.py"),
+            "import polars as pl\nframe = pl.LazyFrame()\n",
+        )
+        .expect("generated module");
+        let consumer = root.join("consumer.py");
+        fs::write(
+            &consumer,
+            "import polars\nfrom factory import frame\nobserve(frame)\n",
+        )
+        .expect("consumer");
+        let link = root.join("factory.py");
+        symlink("generated.py", &link).expect("alias");
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        let counts = || {
+            let result = comparison()
+                .check(std::slice::from_ref(&consumer), &options())
+                .expect("comparison");
+            assert!(result.io_errors.is_empty(), "{:?}", result.io_errors);
+            let report = result.comparison.expect("counts");
+            (report.new, report.unchanged, report.resolved)
+        };
+        assert_eq!(counts(), (0, 1, 0));
+        let generated = root.join("generated.py");
+        fs::rename(&generated, root.join("implementation.py")).expect("move generated file");
+        symlink("implementation.py", &generated).expect("ignored alias");
+        assert_eq!(counts(), (0, 1, 0));
+        fs::remove_file(&link).expect("remove committed alias");
+        fs::write(&link, "frame = 1\n").expect("replace alias");
+        assert_eq!(counts(), (0, 0, 1));
+    }
+
     #[test]
     fn since_uses_an_unchanged_submodule_as_an_external_dependency() {
         let project = Project::new();

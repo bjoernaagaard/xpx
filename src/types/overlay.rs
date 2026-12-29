@@ -178,9 +178,10 @@ impl OverlaySystem {
     // Read repository files at the revision, except for the selected interpreter's
     // libraries. Check external aliases as well, including editable installs that
     // link back to project code. Never consult a live link inside the checkout.
-    fn historical<'a>(&self, path: &'a SystemPath) -> Option<(&Snapshot, Cow<'a, SystemPath>)> {
-        let snapshot = self.snapshot.as_deref()?;
-        let path = path.simplified();
+    fn resolve<'a>(&self, path: &'a SystemPath) -> (Option<&Snapshot>, Cow<'a, SystemPath>) {
+        let Some(snapshot) = self.snapshot.as_deref() else {
+            return (None, Cow::Borrowed(path));
+        };
         let project_file = |path: &SystemPath| {
             snapshot.contains(path)
                 && !self
@@ -188,20 +189,32 @@ impl OverlaySystem {
                     .iter()
                     .any(|root| path.starts_with(root))
         };
-        if project_file(path) {
-            return Some((snapshot, snapshot.resolve(path)));
-        }
-        let mut destination = Self::external_destination(path)?;
+        let mut current = Cow::Borrowed(path.simplified());
         for _ in 0..40 {
-            if project_file(&destination) {
-                return Some((
-                    snapshot,
-                    Cow::Owned(snapshot.resolve(&destination).into_owned()),
-                ));
+            if project_file(&current) {
+                current = snapshot.resolve(current);
+                // A committed link can target an ignored module or submodule.
+                // Keep its committed destination even if the live link changed.
+                if project_file(&current) {
+                    return (Some(snapshot), current);
+                }
             }
-            destination = Self::external_destination(&destination)?;
+            let Some(next) = Self::external_destination(&current) else {
+                return (None, current);
+            };
+            current = Cow::Owned(next);
         }
-        None
+        // Never follow a cycle back into the live checkout.
+        (Some(snapshot), current)
+    }
+
+    fn filesystem<'a>(&self, path: &'a SystemPath) -> (&dyn System, Cow<'a, SystemPath>) {
+        let (snapshot, resolved) = self.resolve(path);
+        let system: &dyn System = match snapshot {
+            Some(snapshot) => &snapshot.index,
+            None => self.base(),
+        };
+        (system, resolved)
     }
 
     // Expand only the first external link. Its destination may itself be a
@@ -215,7 +228,13 @@ impl OverlaySystem {
                 let parent = SystemPath::from_std_path(prefix.parent()?)?;
                 let target = SystemPath::from_std_path(&target)?.simplified();
                 let suffix = SystemPath::from_std_path(parts.as_path())?;
-                return Some(SystemPath::absolute(target, parent).join(suffix));
+                let destination = SystemPath::absolute(target, parent);
+                // Joining an empty suffix appends a directory separator to a file.
+                return Some(if suffix.as_str().is_empty() {
+                    destination
+                } else {
+                    destination.join(suffix)
+                });
             }
         }
         None
@@ -295,10 +314,8 @@ impl System for OverlaySystem {
             };
             return Ok(Metadata::new(FileRevision::new(1), Some(0o444), file_type));
         }
-        if let Some((snapshot, resolved)) = self.historical(path) {
-            return snapshot.index.path_metadata(&resolved);
-        }
-        self.base().path_metadata(path)
+        let (system, resolved) = self.filesystem(path);
+        system.path_metadata(&resolved)
     }
 
     fn canonicalize_path(&self, path: &SystemPath) -> Result<SystemPathBuf> {
@@ -311,10 +328,8 @@ impl System for OverlaySystem {
             };
             return Ok(normalized);
         }
-        if let Some((snapshot, resolved)) = self.historical(path) {
-            return snapshot.index.canonicalize_path(&resolved);
-        }
-        self.base().canonicalize_path(path)
+        let (system, resolved) = self.filesystem(path);
+        system.canonicalize_path(&resolved)
     }
 
     fn is_same_file(&self, first: &SystemPath, second: &SystemPath) -> Result<bool> {
@@ -370,10 +385,11 @@ impl System for OverlaySystem {
         if let Some(Buffer::Python(text)) = self.input(path) {
             return Ok(text.to_owned());
         }
-        if let Some((snapshot, resolved)) = self.historical(path) {
+        let (snapshot, resolved) = self.resolve(path);
+        if let Some(snapshot) = snapshot {
             return snapshot.read(&resolved);
         }
-        self.base().read_to_string(path)
+        self.base().read_to_string(&resolved)
     }
 
     fn read_to_notebook(&self, path: &SystemPath) -> std::result::Result<Notebook, NotebookError> {
@@ -383,10 +399,11 @@ impl System for OverlaySystem {
         if let Some(Buffer::Notebook(notebook)) = self.input(path) {
             return Ok(notebook.as_ref().clone());
         }
-        if let Some((snapshot, resolved)) = self.historical(path) {
+        let (snapshot, resolved) = self.resolve(path);
+        if let Some(snapshot) = snapshot {
             return Notebook::from_source_code(&snapshot.read(&resolved)?);
         }
-        self.base().read_to_notebook(path)
+        self.base().read_to_notebook(&resolved)
     }
 
     fn read_virtual_path_to_string(&self, path: &SystemVirtualPath) -> Result<String> {
@@ -429,11 +446,9 @@ impl System for OverlaySystem {
                 .collect();
             return Ok(Box::new(entries.into_iter()));
         }
-        if let Some((snapshot, resolved)) = self.historical(path) {
-            let entries = snapshot.index.read_directory(&resolved)?;
-            if resolved.as_ref() == path {
-                return Ok(entries);
-            }
+        let (system, resolved) = self.filesystem(path);
+        let entries = system.read_directory(&resolved)?;
+        if resolved.as_ref() != path {
             let parent = path.to_path_buf();
             return Ok(Box::new(entries.map(move |entry| {
                 let entry = entry?;
@@ -444,14 +459,26 @@ impl System for OverlaySystem {
                 Ok(DirectoryEntry::new(parent.join(name), entry.file_type()))
             })));
         }
-        self.base().read_directory(path)
+        let Some((target, _)) = self
+            .buffer
+            .as_deref()
+            .filter(|(target, _)| target.parent() == Some(path))
+        else {
+            return Ok(entries);
+        };
+        // ty discovers package modules through directory listings, including
+        // unsaved buffers. Replace any disk entry with the same virtual leaf.
+        let leaf = DirectoryEntry::new(target.to_path_buf(), FileType::File);
+        Ok(Box::new(
+            entries
+                .filter(move |entry| !matches!(entry, Ok(e) if e.path() == target.as_path()))
+                .chain(std::iter::once(Ok(leaf))),
+        ))
     }
 
     fn walk_directory(&self, path: &SystemPath) -> WalkDirectoryBuilder {
-        if let Some((snapshot, resolved)) = self.historical(path) {
-            return snapshot.index.walk_directory(&resolved);
-        }
-        self.base().walk_directory(path)
+        let (system, resolved) = self.filesystem(path);
+        system.walk_directory(&resolved)
     }
 
     fn env_var(&self, name: &str) -> std::result::Result<String, std::env::VarError> {

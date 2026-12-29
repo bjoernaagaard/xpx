@@ -218,12 +218,9 @@ impl<'a> Engine<'a> {
                         .iter()
                         .any(|name| has_first_party_module(&system, dir, name))
             };
-            if shadows(parent) {
-                return Some(parent.to_path_buf());
-            }
+            // A package adapter such as pkg/polars.py is not a top-level module.
             let base = nearest_non_package_parent(&system, parent);
-            (base.as_path() != parent && base.starts_with(&project) && shadows(&base))
-                .then_some(base)
+            (base.starts_with(&project) && shadows(&base)).then_some(base)
         });
         Ok(Target {
             system,

@@ -977,6 +977,7 @@ impl Snapshot {
         for name in &revision.tracked {
             index.fs().write_file_all(base.join(name), "")?;
         }
+        let external = Self::index_external(revision, base, &index)?;
         // MemoryFileSystem has no symlink nodes. Index each valid link for directory
         // listings, and route its contents through the same committed-link resolver.
         let mut links = BTreeMap::new();
@@ -1023,7 +1024,6 @@ impl Snapshot {
             }
             directories = pending;
         }
-        let external = Self::index_external(revision, base, &index)?;
         Ok(Self {
             index,
             external,
@@ -1092,21 +1092,21 @@ impl Snapshot {
 
     pub fn resolve<'a>(
         &self,
-        path: &'a ruff_db::system::SystemPath,
+        mut resolved: std::borrow::Cow<'a, ruff_db::system::SystemPath>,
     ) -> std::borrow::Cow<'a, ruff_db::system::SystemPath> {
         use std::borrow::Cow;
         if self.links.is_empty() {
-            return Cow::Borrowed(path);
+            return resolved;
         }
-        let mut resolved = Cow::Borrowed(path);
         // A directory alias may contain another link. Bound recursive directory aliases.
         for _ in 0..40 {
             let Some(next) = resolved.ancestors().find_map(|parent| {
-                Some(
-                    self.links
-                        .get(parent)?
-                        .join(resolved.strip_prefix(parent).ok()?),
-                )
+                let target = self.links.get(parent)?;
+                Some(if parent == resolved.as_ref() {
+                    target.to_path_buf()
+                } else {
+                    target.join(resolved.strip_prefix(parent).ok()?)
+                })
             }) else {
                 break;
             };

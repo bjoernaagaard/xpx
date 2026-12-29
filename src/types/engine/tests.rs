@@ -511,3 +511,76 @@ fn typed_worker_panic_is_local_to_the_failing_file() {
     })
     .expect("typed pool");
 }
+
+#[test]
+fn package_adapter_does_not_shadow_absolute_or_break_relative_imports() {
+    let project = Project::new();
+    let pkg = project.0.join("pkg");
+    fs::create_dir(&pkg).expect("package");
+    fs::write(pkg.join("__init__.py"), "").expect("init");
+    fs::write(pkg.join("polars.py"), "class LazyFrame: pass\n").expect("adapter");
+    fs::write(
+        pkg.join("factory.py"),
+        "import polars as pl\nframe = pl.LazyFrame()\n",
+    )
+    .expect("factory");
+    let script = pkg.join("run.py");
+    fs::write(&script, "import polars as pl\nfrom .factory import frame\nobserve(pl.LazyFrame())\nobserve(frame)\n").expect("consumer");
+    let mut opts = options();
+    opts.config = crate::Config::default_with_root(&project.0);
+    let result = crate::check_paths(&[script], &opts).expect("check package module");
+    assert!(result.io_errors.is_empty(), "{:?}", result.io_errors);
+    assert_eq!(result.diagnostics.len(), 2, "{result:?}");
+}
+
+#[test]
+fn unsaved_package_module_is_listed_once_and_resolves_relative_imports() {
+    use ruff_db::Db;
+    let project = Project::new();
+    let pkg = project.0.join("pkg");
+    fs::create_dir(&pkg).expect("package");
+    fs::write(pkg.join("__init__.py"), "").expect("init");
+    fs::write(
+        pkg.join("factory.py"),
+        "import polars as pl\nframe = pl.LazyFrame()\n",
+    )
+    .expect("factory");
+    let path = pkg.join("new_module.py");
+    let source = "import polars\nfrom .factory import frame\nobserve(frame)\n";
+    let mut opts = options();
+    opts.config = crate::Config::default_with_root(&project.0);
+    super::install(1, || {
+        for saved in [false, true] {
+            if saved {
+                fs::write(&path, "pass\n").expect("on-disk version");
+            }
+            let session = crate::Session::new(&opts, &[]);
+            let result = crate::check_python_source(source, &path, &opts.rule_set, &session);
+            assert_eq!(result.diagnostics.len(), 1, "{result:?}");
+            let db = session
+                .engine
+                .shared
+                .get()
+                .expect("typed check")
+                .as_ref()
+                .expect("database")
+                .lock()
+                .expect("handle");
+            let file =
+                ruff_db::system::SystemPath::from_std_path(db.buffer_path().expect("buffer"))
+                    .expect("UTF-8");
+            let entries = db
+                .system()
+                .read_directory(file.parent().expect("parent"))
+                .expect("listing");
+            assert_eq!(
+                entries
+                    .map(|entry| entry.expect("directory entry"))
+                    .filter(|entry| entry.path() == file)
+                    .count(),
+                1
+            );
+        }
+    })
+    .expect("typed pool");
+}
