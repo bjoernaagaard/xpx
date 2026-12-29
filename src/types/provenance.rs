@@ -126,21 +126,33 @@ pub fn expr_matches_probe_with_caller_propagation<'ast>(
     if parameter_has_annotation(&func.parameters, name.id.as_str()) {
         return direct;
     }
-    let caller_res = prove_parameter_via_callers(facts, func, name, |arg| {
-        provider.matches_probe(arg, probe).matched
+    let mut combined: Option<TypeEvidence> = None;
+    let callers = prove_parameter_via_callers(facts, func, name, |arg| {
+        let evidence = provider.matches_probe(arg, probe);
+        if !evidence.matched {
+            return false;
+        }
+        if let Some(proof) = &mut combined {
+            proof.matched_fqns.extend(evidence.matched_fqns);
+            if proof.display_summary != evidence.display_summary {
+                proof.display_summary = None;
+            }
+        } else {
+            combined = Some(evidence);
+        }
+        true
     });
-    if caller_res.proven {
-        TypeEvidence::matched_with(
-            Vec::new(),
-            direct.display_summary,
-            Some(format!(
-                "proven via {} intra-file caller(s)",
-                caller_res.caller_count
-            )),
-        )
-    } else {
-        direct
-    }
+    let Some(mut proof) = combined.filter(|_| callers.proven) else {
+        return direct;
+    };
+    proof.matched_fqns.sort_unstable();
+    proof.matched_fqns.dedup();
+    proof.display_summary = proof.display_summary.filter(|s| !s.is_empty());
+    proof.note = Some(format!(
+        "proven via {} intra-file caller(s)",
+        callers.caller_count
+    ));
+    proof
 }
 
 fn parameter_has_annotation(params: &ast::Parameters, name: &str) -> bool {

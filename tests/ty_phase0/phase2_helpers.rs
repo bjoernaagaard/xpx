@@ -1293,6 +1293,50 @@ def parameter(model, data):
 }
 
 #[test]
+fn caller_proof_reports_matching_argument_types() {
+    use xpx::diagnostic::Fact;
+
+    let source = "
+from plotly.graph_objects import Figure
+class Chart(Figure): pass
+def same(fig): return fig
+def varied(fig): return fig
+same(Figure())
+same(Figure())
+varied(Figure())
+varied(Chart())
+";
+    with_source(source, |facts, _| {
+        let probe = |name| {
+            let function = find_function(facts.parsed().syntax(), name).expect("function");
+            let receiver = find_name_loads(&function.body, "fig")[0];
+            expr_matches_probe_with_caller_propagation(
+                facts,
+                Some(function),
+                receiver,
+                ProbeId::PlotlyFigure,
+            )
+        };
+        let same = probe("same");
+        assert!(same.matched, "{same:?}");
+        assert_eq!(same.display_summary.as_deref(), Some("Figure"));
+        assert_eq!(same.matched_fqns.len(), 1);
+        assert!(same.matched_fqns[0].matches("plotly.graph_objs._figure", "Figure"));
+        assert_eq!(
+            Fact::Type(same).to_string(),
+            "inferred type `Figure` — proven via 2 intra-file caller(s)"
+        );
+
+        let varied = probe("varied");
+        assert!(varied.matched, "{varied:?}");
+        assert_eq!(varied.display_summary, None);
+        assert_eq!(varied.matched_fqns.len(), 2);
+        assert!(varied.matched_fqns[0].matches("case", "Chart"));
+        assert!(varied.matched_fqns[1].matches("plotly.graph_objs._figure", "Figure"));
+    });
+}
+
+#[test]
 fn caller_propagation_shares_one_index_across_many_functions() {
     use std::fmt::Write as _;
     let mut source = String::from("import plotly.express as px\nclass Drawing: ...\n");

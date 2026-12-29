@@ -76,10 +76,9 @@ pub(crate) fn check_probe(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     }
     let mut diagnostic = checker.diagnostic(&RULE, call.range(), "LazyFrame");
-    diagnostic.evidence.push(Evidence {
-        range: arg.range(),
-        fact: Fact::Type(evidence),
-    });
+    diagnostic
+        .evidence
+        .push(Evidence::new(arg.range(), Fact::Type(evidence)));
     let rename = Edit::range_replacement(replacement.into(), call.func.range());
     diagnostic.fix = Some(if call.arguments.args.len() == 1 {
         Fix::safe_edit(rename)

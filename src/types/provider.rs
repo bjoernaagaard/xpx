@@ -5,6 +5,7 @@ use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_python_ast as ast;
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::Serialize;
 use ty_module_resolver::{ModuleName, file_to_module, resolve_module_confident};
 use ty_python_core::ProgramFile;
 use ty_python_core::definition::{Definition, DefinitionKind};
@@ -18,7 +19,7 @@ const MAX_PROBE_TYPE_VISITS: usize = 128;
 const MAX_PROBE_RECURSION_DEPTH: usize = 32;
 
 /// Canonical nominal class fully-qualified name (`module`, `name`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct NominalClassFqn {
     pub module: String,
     pub name: String,
@@ -31,7 +32,8 @@ impl NominalClassFqn {
 }
 
 /// Structured uncertainty carried through [`TypeProvider`] for diagnostics and safe-fix gating.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TypeUncertainty {
     /// Type was proven conclusively without dynamic/unknown ambiguity.
     None,
