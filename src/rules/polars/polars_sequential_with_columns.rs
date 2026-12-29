@@ -99,7 +99,11 @@ mod typed {
             Expr::StringLiteral(s) => column(s.value.to_str()),
             Expr::Name(_) => checker.all_assignments_match(expr, direct),
             Expr::BinOp(bin) => {
-                independent(checker, first, &bin.left) && independent(checker, first, &bin.right)
+                // A computed string can name a different column than either literal.
+                !bin.left.is_string_literal_expr()
+                    && !bin.right.is_string_literal_expr()
+                    && independent(checker, first, &bin.left)
+                    && independent(checker, first, &bin.right)
             }
             _ => direct(expr),
         }

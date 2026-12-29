@@ -18,9 +18,8 @@ mod typed {
     use crate::checker::Checker;
     use crate::edits::remove_keyword_argument;
     use crate::rules::arch::{has_keyword_unpacking, keyword_value};
-    use crate::rules::polars::typed::targets_since;
     use crate::rules::polars::typed::{
-        ELEMENT, has_trivia, instances, member_evidence, member_name, migration_fix,
+        ELEMENT, has_trivia, instances, member_evidence, member_name, migration_fix, targets_since,
     };
     use ruff_diagnostics::{Edit, Fix};
     use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ExprContext};
@@ -66,12 +65,12 @@ mod typed {
     }
 
     pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
-        if !targets_since(checker, &[2, 0]) {
-            return;
-        }
         if let Expr::Attribute(attr) = &*call.func
             && attr.attr.as_str() == "write_avro"
         {
+            if !targets_since(checker, &[2, 0]) {
+                return;
+            }
             let Some(evidence) = instances(checker, &attr.value, &["DataFrame"]) else {
                 return;
             };
@@ -88,6 +87,9 @@ mod typed {
         else {
             return;
         };
+        if !targets_since(checker, &[2, 0]) {
+            return;
+        }
         let (message, fix) = if member == "read_avro" {
             (
                 "Polars Avro reads are unstable. Choose a stable format if you need a stable API.",

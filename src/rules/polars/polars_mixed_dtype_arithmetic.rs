@@ -17,9 +17,10 @@ mod typed {
     use super::RULE;
     use crate::checker::Checker;
     use crate::diagnostic::Evidence;
-    use crate::rules::polars::typed::targets_since;
-    use crate::rules::polars::typed::{LiteralKind, instances, literal_series, scalar};
-    use ruff_python_ast::{Expr, ExprBinOp};
+    use crate::rules::polars::typed::{
+        LiteralKind, instances, literal_series, scalar, targets_since,
+    };
+    use ruff_python_ast::{Expr, ExprBinOp, Operator};
     use ruff_text_size::Ranged;
 
     fn operand(checker: &Checker<'_>, expr: &Expr) -> Option<(LiteralKind, Vec<Evidence>)> {
@@ -34,6 +35,7 @@ mod typed {
 
     pub fn check(checker: &mut Checker<'_>, bin: &ExprBinOp) {
         if !(bin.left.is_call_expr() || bin.right.is_call_expr())
+            || (bin.op == Operator::Mod && bin.left.is_string_literal_expr())
             || !targets_since(checker, &[2, 1])
         {
             return;

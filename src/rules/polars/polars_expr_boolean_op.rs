@@ -36,7 +36,7 @@ mod typed {
         let left_range = range_in_parent(checker, left, expr.into());
         let evidence = match left {
             Expr::Name(_) | Expr::Call(_) => instances(checker, left, ELEMENT),
-            Expr::Compare(cmp) if left_range != cmp.range() => comparison_evidence(checker, cmp),
+            Expr::Compare(cmp) => comparison_evidence(checker, cmp),
             _ => None,
         };
         let Some(evidence) = evidence else { return };
@@ -47,7 +47,9 @@ mod typed {
         );
         diagnostic.evidence = evidence;
         let lhs = checker.slice(left_range);
-        if !checker.indexer().comment_ranges().intersects(expr.range()) {
+        if (left_range != left.range() || !left.is_compare_expr())
+            && !checker.indexer().comment_ranges().intersects(expr.range())
+        {
             let replacement = match right {
                 None => Some(format!("~{lhs}")),
                 Some((op, rhs, 2)) => {

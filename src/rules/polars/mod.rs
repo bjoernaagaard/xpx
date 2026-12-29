@@ -191,7 +191,7 @@ pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute)
 #[cfg(feature = "typed")]
 mod typed {
     use ruff_diagnostics::{Edit, Fix};
-    use ruff_python_ast::{Arguments, CmpOp, Expr, ExprCompare, Number};
+    use ruff_python_ast::{Arguments, CmpOp, Expr, ExprBinOp, ExprCompare, Number, Operator};
     use ruff_text_size::Ranged;
 
     use ty_python_semantic::types::Type;
@@ -323,6 +323,15 @@ mod typed {
         )))
     }
 
+    pub fn mask_operator(expr: &Expr) -> Option<&ExprBinOp> {
+        expr.as_bin_op_expr().filter(|bin| {
+            matches!(
+                bin.op,
+                Operator::BitAnd | Operator::BitOr | Operator::BitXor
+            )
+        })
+    }
+
     pub fn comparison_evidence(checker: &Checker<'_>, cmp: &ExprCompare) -> Option<Vec<Evidence>> {
         if !cmp.ops.iter().all(|op| {
             matches!(
@@ -332,10 +341,17 @@ mod typed {
         }) {
             return None;
         }
-        cmp.operands
-            .iter()
-            .filter(|e| matches!(e, Expr::Name(_) | Expr::Call(_)))
-            .find_map(|e| instances(checker, e, ELEMENT))
+        let element = |expr: &Expr| match expr {
+            Expr::Name(_) | Expr::Call(_) => instances(checker, expr, ELEMENT),
+            _ => None,
+        };
+        cmp.operands.iter().find_map(|operand| {
+            if let Some(bin) = mask_operator(operand) {
+                element(&bin.left).or_else(|| element(&bin.right))
+            } else {
+                element(operand)
+            }
+        })
     }
 
     #[derive(PartialEq, Eq, Clone, Copy)]

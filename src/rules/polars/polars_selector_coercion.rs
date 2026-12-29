@@ -16,10 +16,13 @@ pub use typed::check;
 mod typed {
     use super::RULE;
     use crate::checker::Checker;
-    use crate::rules::polars::typed::targets_since;
-    use crate::rules::polars::{is_polars, typed::instances};
+    use crate::rules::polars::{
+        is_polars,
+        typed::{instances, targets_since},
+    };
     use ruff_diagnostics::{Edit, Fix};
     use ruff_python_ast::{Expr, ExprBinOp, ExprCall};
+    use ruff_source_file::LineRanges;
     use ruff_text_size::Ranged;
 
     pub fn check(checker: &mut Checker<'_>, bin: &ExprBinOp) {
@@ -76,6 +79,7 @@ mod typed {
         }) = col
             && arguments.keywords.is_empty()
             && arguments.args.iter().any(Expr::is_string_literal_expr)
+            && !checker.source().contains_line_break(attr.value.range())
             && !checker.indexer().comment_ranges().intersects(bin.range())
         {
             diagnostic.fix = Some(Fix::unsafe_edit(Edit::range_replacement(

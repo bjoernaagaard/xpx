@@ -18,9 +18,8 @@ mod typed {
     use crate::checker::Checker;
     use crate::edits::{ImportTarget, remove_keyword_argument, resolve_import};
     use crate::rules::arch::{has_keyword_unpacking, last_identifier};
-    use crate::rules::polars::typed::targets_since;
     use crate::rules::polars::typed::{
-        FRAME, has_trivia, instances, member_evidence, member_name, migration_fix,
+        FRAME, has_trivia, instances, member_evidence, member_name, migration_fix, targets_since,
     };
     use ruff_diagnostics::{Edit, Fix};
     use ruff_python_ast::{ExceptHandler, Expr, ExprCall, Keyword, Stmt, helpers::any_over_expr};
@@ -35,6 +34,7 @@ mod typed {
         Retries,
         CompatLevel,
         Optimization,
+        RemovedOptimization,
     }
 
     impl Change {
@@ -51,6 +51,9 @@ mod typed {
                 Self::Ddof => "Omit ddof because it did not affect the result.".into(),
                 Self::Retries => "For object storage, set max_retries in storage_options.".into(),
                 Self::CompatLevel => "Pass a CompatLevel through compat_level.".into(),
+                Self::RemovedOptimization => {
+                    "Remove the flag; it has no direct replacement.".into()
+                }
                 Self::Optimization => {
                     "Pass optimizations=pl.QueryOptFlags(...) to configure query optimization."
                         .into()
@@ -80,13 +83,13 @@ mod typed {
                     let Expr::BooleanLiteral(b) = &kw.value else {
                         return None;
                     };
+                    let value = if b.value { yes } else { no };
                     if args.find_keyword(new).is_some()
                         || checker.indexer().comment_ranges().intersects(kw.range())
-                        || (yes.starts_with('"') && !checker.can_insert_quoted_string())
+                        || (value.starts_with('"') && !checker.can_insert_quoted_string())
                     {
                         return None;
                     }
-                    let value = if b.value { yes } else { no };
                     Some(Fix::unsafe_edit(Edit::range_replacement(
                         format!("{new}={value}"),
                         kw.range(),
@@ -102,8 +105,7 @@ mod typed {
                 }
                 Self::Rechunk
                     if api.starts_with("read_")
-                        && matches!(&kw.value, Expr::BooleanLiteral(b) if b.value)
-                        && !has_trivia(checker, args) =>
+                        && matches!(&kw.value, Expr::BooleanLiteral(b) if b.value) =>
                 {
                     Some(Fix::unsafe_edits(
                         remove()?,
@@ -112,28 +114,26 @@ mod typed {
                 }
                 Self::Ordering | Self::Ddof | Self::Rechunk => Some(Fix::unsafe_edit(remove()?)),
                 Self::CompatLevel | Self::Optimization => module_fix(checker, call, kw),
-                Self::Retries => None,
+                Self::Retries | Self::RemovedOptimization => None,
             }
         }
     }
 
-    fn optimization(key: &str) -> bool {
-        matches!(
-            key,
+    fn optimization(key: &str) -> Option<Change> {
+        match key {
             "no_optimization"
-                | "type_coercion"
-                | "predicate_pushdown"
-                | "projection_pushdown"
-                | "simplify_expression"
-                | "slice_pushdown"
-                | "comm_subplan_elim"
-                | "comm_subexpr_elim"
-                | "cluster_with_columns"
-                | "collapse_joins"
-                | "_eager"
-                | "_type_check"
-                | "_check_order"
-        )
+            | "predicate_pushdown"
+            | "projection_pushdown"
+            | "simplify_expression"
+            | "slice_pushdown"
+            | "comm_subplan_elim"
+            | "comm_subexpr_elim"
+            | "cluster_with_columns" => Some(Change::Optimization),
+            "type_coercion" | "collapse_joins" | "_eager" | "_type_check" | "_check_order" => {
+                Some(Change::RemovedOptimization)
+            }
+            _ => None,
+        }
     }
 
     fn module_fix(checker: &Checker<'_>, call: &ExprCall, kw: &Keyword) -> Option<Fix> {
@@ -159,7 +159,8 @@ mod typed {
         } else {
             if args.find_keyword("optimizations").is_some()
                 || args.keywords.iter().any(|other| {
-                    other.range() != kw.range() && other.arg.as_deref().is_some_and(optimization)
+                    other.range() != kw.range()
+                        && other.arg.as_deref().and_then(optimization).is_some()
                 })
             {
                 return None;
@@ -221,11 +222,11 @@ mod typed {
             ("Array", "width") => Change::Rename("shape"),
             ("corr", "ddof") => Change::Ddof,
             ("glimpse", "return_as_string") => {
-                Change::Boolean("return_type", r#""string""#, r#""inline""#)
+                Change::Boolean("return_type", r#""string""#, "None")
             }
             ("to_arrow" | "write_ipc" | "write_ipc_stream", "future") => Change::CompatLevel,
-            ("collect" | "explain" | "show_graph" | "collect_all", key) if optimization(key) => {
-                Change::Optimization
+            ("collect" | "explain" | "show_graph" | "collect_all", key) => {
+                return optimization(key);
             }
             _ => return None,
         })
@@ -278,9 +279,6 @@ mod typed {
     }
 
     pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
-        if !targets_since(checker, &[2, 0]) {
-            return;
-        }
         let func = &*call.func;
         let method = func
             .as_attribute_expr()
@@ -299,6 +297,9 @@ mod typed {
             }
             name
         };
+        if !targets_since(checker, &[2, 0]) {
+            return;
+        }
         if api == "shift" {
             if call
                 .arguments

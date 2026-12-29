@@ -135,7 +135,7 @@ pl.Series([1]).shift(None)
         "empty_string_is_null=False",
         "empty_string_is_null=True",
         "missing_columns=\"insert\"",
-        "missing_columns=\"raise\"",
+        "pl.scan_parquet(\"f\", missing_columns=\"raise\")",
         "pl.read_ipc_stream(\"f\").rechunk()",
         "pl.scan_ndjson(\"f\")",
         "pl.scan_ipc(\"f\")",
@@ -149,7 +149,7 @@ pl.Series([1]).shift(None)
         "explain(format=\"plain\")",
         "pl.Array(pl.Int32, shape=4)",
         "return_type=\"string\"",
-        "return_type=\"inline\"",
+        "df.glimpse(return_type=None)",
         "compat_level=pl.CompatLevel.newest()",
         "compat_level=pl.CompatLevel.oldest()",
         "optimizations=pl.QueryOptFlags(slice_pushdown=False)",
@@ -165,7 +165,7 @@ fn multiple_optimization_flags_and_compatibility_branches() {
     let source = r#"import polars as pl
 lf = pl.LazyFrame()
 lf.collect(predicate_pushdown=False, streaming=True, simplify_expression=False)
-lf.show_graph(_check_order=False, optimizations=flags)
+lf.show_graph(_check_order=False)
 lf.collect_async(type_coercion=True)
 pl.collect_all_async([lf], predicate_pushdown=False)
 if hasattr(pl, "foo"):
@@ -200,7 +200,8 @@ pl.Series(["a"]).cast(pl.Categorical).cast(pl.UInt32)
 pl.Series(["1"]) + pl.Series([1, 2.5])
 2 / pl.Series(["2"])
 pl.Series([1]) ** "2"
-"2" % pl.Series([1.2])
+pl.Series(["2025-01-01"]).cast(pl.Date, strict=False)
+"values: %s" % pl.Series([1.2])
 pl.Series(["x"], dtype=pl.String).cast(pl.Time)
 pl.Series("name", ["x"]).cast(pl.Date)
 pl.Series([1.0]).cast(pl.Categorical)
@@ -339,16 +340,17 @@ df.with_columns(a=x).with_columns(b=x + 2, # keep
 )
 df.with_columns(**kwargs).with_columns(b=x)
 df.with_columns(a=x).with_columns(b=pl.all())
+df.with_columns(ab=x).with_columns(b="a" + "b")
 "#;
     let diagnostics = check(source, CURRENT);
-    assert_eq!(diagnostics.len(), 6);
+    assert_eq!(diagnostics.len(), 7);
     let (fixed, count) = apply_fixes(source, &diagnostics, true);
     assert_eq!(count, 1);
     assert!(
         fixed.contains("df.with_columns(a=x + 1, b=x + 2)"),
         "{fixed}"
     );
-    assert_eq!(check(&fixed, CURRENT).len(), 5);
+    assert_eq!(check(&fixed, CURRENT).len(), 6);
 }
 
 #[test]

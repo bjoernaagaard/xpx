@@ -17,10 +17,9 @@ mod typed {
     use super::RULE;
     use crate::checker::Checker;
     use crate::edits::{ImportTarget, resolve_import};
-    use crate::rules::polars::typed::targets_since;
     use crate::rules::polars::{
         is_polars,
-        typed::{LiteralKind, instances, literal_series, member_name, method_fix},
+        typed::{LiteralKind, instances, literal_series, member_name, method_fix, targets_since},
     };
     use ruff_diagnostics::{Edit, Fix};
     use ruff_python_ast::{Expr, ExprCall};
@@ -52,12 +51,11 @@ mod typed {
                 )
             }
             (Some(LiteralKind::Text), "Datetime", true)
-            | (Some(LiteralKind::Text), "Date" | "Time" | "Datetime", false)
-                if !positional || dtype.is_call_expr() =>
+            | (Some(LiteralKind::Text), "Date" | "Time" | "Datetime", false) =>
             {
                 ("Parse temporal strings with str.to_date, str.to_time or str.to_datetime.".into(), None)
             }
-            (Some(LiteralKind::Integer), "Categorical", false) if simple || !positional => (
+            (Some(LiteralKind::Integer), "Categorical", false) => (
                 "Convert integers to string labels before casting to Categorical.".into(),
                 if simple { cast_to_string(checker, receiver) } else { None },
             ),

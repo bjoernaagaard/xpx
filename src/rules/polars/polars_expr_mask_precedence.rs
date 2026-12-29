@@ -17,9 +17,9 @@ mod typed {
     use super::RULE;
     use crate::checker::Checker;
     use crate::edits::{expression_edit, range_in_parent};
-    use crate::rules::polars::typed::comparison_evidence;
+    use crate::rules::polars::typed::{comparison_evidence, mask_operator};
     use ruff_diagnostics::Fix;
-    use ruff_python_ast::{Expr, ExprCompare, Operator};
+    use ruff_python_ast::ExprCompare;
     use ruff_text_size::Ranged;
 
     pub fn check(checker: &mut Checker<'_>, cmp: &ExprCompare) {
@@ -27,14 +27,8 @@ mod typed {
             return;
         };
         let Some(bin) = middle.iter().find_map(|operand| {
-            let Expr::BinOp(bin) = operand else {
-                return None;
-            };
-            (matches!(
-                bin.op,
-                Operator::BitAnd | Operator::BitOr | Operator::BitXor
-            ) && range_in_parent(checker, operand, cmp.into()) == bin.range())
-            .then_some(bin)
+            mask_operator(operand)
+                .filter(|bin| range_in_parent(checker, operand, cmp.into()) == bin.range())
         }) else {
             return;
         };
@@ -49,6 +43,10 @@ mod typed {
         diagnostic.evidence = evidence;
         if let [first, _, last] = &*cmp.operands
             && let [op1, op2] = &*cmp.ops
+            // Several ungrouped mask operators leave the intended split ambiguous.
+            && [&*bin.left, &*bin.right].iter().all(|side| {
+                mask_operator(side).is_none() || range_in_parent(checker, side, bin.into()) != side.range()
+            })
             && !checker.indexer().comment_ranges().intersects(cmp.range())
         {
             let a = checker.slice(range_in_parent(checker, first, cmp.into()));
