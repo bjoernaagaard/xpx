@@ -111,11 +111,14 @@ mod typed {
         );
         let mut diagnostic = checker.diagnostic(&RULE, call.range(),
             format!("This computes the whole product to read its diagonal. For compatible matrices, use {text}."));
-        diagnostic.evidence.push(Evidence {
-            range: call.func.range(),
-            fact: Fact::Type(TypeEvidence::matched_with(vec![], Some(format!("numpy.{}", attr.attr)),
-                Some("Resolved NumPy call on a matrix product. Operand shapes and rounding are unchecked.".into()))),
-        });
+        let callee = TypeEvidence::matched_with(
+            vec![],
+            Some(format!("numpy.{}", attr.attr)),
+            Some("Resolved NumPy call on a matrix product. Operand shapes and rounding are unchecked.".into()),
+        );
+        diagnostic
+            .evidence
+            .push(Evidence::new(call.func.range(), Fact::Type(callee)));
         if !has_comment(checker, call) {
             diagnostic.fix = Some(Fix::unsafe_edit(expression_edit(
                 checker,
@@ -165,14 +168,14 @@ mod typed {
         let mut diagnostic = checker.diagnostic(&RULE, product.range(),
             format!("Multiplying by a diagonal matrix allocates an n-by-n array. Consider broadcasting with {replacement}."));
         for (expr, rank) in [(matrix, 2), (vector, 1)] {
-            diagnostic.evidence.push(Evidence {
-                range: expr.range(),
-                fact: Fact::Type(TypeEvidence::matched_with(
+            diagnostic.evidence.push(Evidence::new(
+                expr.range(),
+                Fact::Type(TypeEvidence::matched_with(
                     vec![],
                     Some(format!("{rank}-D real floating-point NumPy array")),
                     Some("Pure operand inferred from array facts".into()),
                 )),
-            });
+            ));
         }
         if proof.is_value_preserving() && !has_comment(checker, product) {
             diagnostic.fix = Some(Fix::safe_edit(expression_edit(

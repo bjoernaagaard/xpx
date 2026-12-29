@@ -42,10 +42,9 @@ mod typed {
         }
         let mut diagnostic = checker.diagnostic(&RULE, call.range(),
             "Collect inside a loop can execute a separate query on each iteration. Build the queries first and use collect_all when they are independent.");
-        diagnostic.evidence.push(Evidence {
-            range: receiver.range(),
-            fact: Fact::Type(evidence),
-        });
+        diagnostic
+            .evidence
+            .push(Evidence::new(receiver.range(), Fact::Type(evidence)));
         diagnostic.fix = batch(checker, call, receiver);
         checker.emit(diagnostic);
     }

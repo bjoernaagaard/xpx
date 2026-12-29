@@ -312,10 +312,7 @@ mod typed {
             .into_iter()
             .map(|id| provider.matches_probe(receiver, id))
             .find(|e| e.matched)?;
-        Some(Evidence {
-            range: receiver.range(),
-            fact: Fact::Type(proof),
-        })
+        Some(Evidence::new(receiver.range(), Fact::Type(proof)))
     }
 
     fn member(checker: &Checker<'_>, target: &Expr) -> Option<Evidence> {
@@ -323,14 +320,14 @@ mod typed {
             .facts()?
             .provider()
             .library_member(target, "plotly")?;
-        Some(Evidence {
-            range: target.range(),
-            fact: Fact::Type(TypeEvidence::matched_with(
+        Some(Evidence::new(
+            target.range(),
+            Fact::Type(TypeEvidence::matched_with(
                 vec![],
                 Some(format!("plotly.{name}")),
                 Some("Resolved Plotly member".into()),
             )),
-        })
+        ))
     }
 
     fn figure<'a>(checker: &Checker<'a>, receiver: &'a Expr) -> Option<Evidence> {
@@ -342,10 +339,7 @@ mod typed {
                 expr_matches_probe_with_caller_propagation(facts, function, receiver, probe)
             })
             .find(|proof| proof.matched)?;
-        Some(Evidence {
-            range: receiver.range(),
-            fact: Fact::Type(proof),
-        })
+        Some(Evidence::new(receiver.range(), Fact::Type(proof)))
     }
 
     fn tinted(value: &Expr) -> bool {
@@ -422,7 +416,9 @@ mod typed {
         {
             return;
         }
-        let Fact::Type(evidence) = &mut proof.fact;
+        let Fact::Type(evidence) = &mut proof.fact else {
+            return;
+        };
         evidence.note = Some("No applicable template found in the module or its imports".into());
         let mut diagnostic = checker.diagnostic(&RULE, range,
             "Plotly uses its tinted default grid here. Choose a template or set plotly.io.templates.default once.");

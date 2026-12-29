@@ -18,7 +18,9 @@ fn findings(rule: &str, source: &str) -> Vec<Diagnostic> {
         assert!(!diagnostic.evidence.is_empty());
         for evidence in &diagnostic.evidence {
             assert_ne!(&source[evidence.range], "");
-            let Fact::Type(fact) = &evidence.fact;
+            let Fact::Type(fact) = &evidence.fact else {
+                panic!("expected type evidence for {rule}");
+            };
             assert!(
                 fact.matched && fact.uncertainty == TypeUncertainty::None,
                 "{fact:?}"
@@ -215,7 +217,9 @@ go.Layout(template='plotly_white')
     let diagnostics = findings(TEMPLATE, source);
     assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
     assert_eq!(&source[diagnostics[0].range], "'seaborn'");
-    let Fact::Type(proof) = &diagnostics[0].evidence[0].fact;
+    let Fact::Type(proof) = &diagnostics[0].evidence[0].fact else {
+        panic!("expected a caller-proven figure");
+    };
     assert!(
         proof
             .note
@@ -431,4 +435,68 @@ style(go.Figure())
         &source[diagnostics[0].range],
         "import plotly.graph_objects as go"
     );
+}
+
+#[test]
+fn cli_renders_type_evidence_at_the_proven_expressions() {
+    let project = super::TempWorkspace::new("evidence");
+    project.write(
+        "example.py",
+        r"import numpy as np
+import polars as pl
+import plotly.express as px
+lf = pl.LazyFrame()
+for i in range(2):
+    lf.collect()
+a = np.eye(2)
+v = np.ones(2)
+a @ np.diag(v)
+def style(fig):
+    fig.update_layout(template='plotly')
+style(px.scatter())
+",
+    );
+    let run = |format| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_xpx"))
+            .current_dir(project.path())
+            .args([
+                "check",
+                "--no-config",
+                "--format",
+                format,
+                "--select",
+                &[COLLECT, DIAGONAL, TEMPLATE].join(","),
+                "example.py",
+            ])
+            .output()
+            .expect("check");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        String::from_utf8(output.stdout).expect("UTF-8")
+    };
+    let pretty = run("pretty");
+    let items: Vec<serde_json::Value> = serde_json::from_str(&run("json")).expect("JSON");
+    assert_eq!(items.len(), 3);
+    for (item, rule) in items.iter().zip([COLLECT, DIAGONAL, TEMPLATE]) {
+        assert_eq!(item["rule"], rule);
+        let proofs = item["evidence"].as_array().expect("typed evidence");
+        assert_eq!(proofs.len(), if rule == DIAGONAL { 2 } else { 1 });
+        for proof in proofs {
+            assert_eq!(proof["kind"], "type");
+            assert_eq!(proof["matched"], true);
+            assert_eq!(proof["uncertainty"], "none");
+            let location = &proof["location"];
+            let summary = proof["display_summary"].as_str().expect("type summary");
+            let note = format!(
+                "{}:{}: inferred type `{summary}`",
+                location["line"], location["column"]
+            );
+            assert!(pretty.contains(&note), "{pretty}");
+        }
+    }
+    assert_eq!(
+        items[0]["evidence"][0]["matched_fqns"][0]["name"],
+        "LazyFrame"
+    );
+    assert_eq!(items[2]["evidence"][0]["matched_fqns"][0]["name"], "Figure");
+    assert!(pretty.contains("proven via 1 intra-file caller"));
 }

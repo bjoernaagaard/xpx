@@ -1274,6 +1274,13 @@ fn typed_diagonal_preview_and_safe_fix_use_only_the_product_cell() {
     assert_eq!(report[0]["rule"], "numpy/matmul-diagonal");
     assert_eq!(report[0]["cell"], 3);
     assert_eq!(report[0]["cell_id"], "product");
+    let operands = report[0]["evidence"].as_array().expect("operand evidence");
+    assert_eq!(operands.len(), 2);
+    for (proof, column) in operands.iter().zip([10, 22]) {
+        assert_eq!(proof["cell"], 3);
+        assert_eq!(proof["cell_id"], "product");
+        assert_eq!(proof["location"], json!({"line": 1, "column": column}));
+    }
     let diff = run(&["--diff"]);
     assert_eq!(diff.status.code(), Some(1), "{diff:?}");
     assert!(stdout_text(&diff).contains("result = a * v"), "{diff:?}");
