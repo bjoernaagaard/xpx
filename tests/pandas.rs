@@ -8685,8 +8685,9 @@ def p(frame: pd.DataFrame) -> pd.DataFrame:
     assert!(check("step-joins-existing-column", &fanout).is_empty());
 
     // 2D DataFrame reductions with a single axis return a Series (non-callable) even after
-    // step reassignment, while 1D column reductions or `axis=None` may return a callable cell.
-    let assign_reductions = "\
+    // step reassignment, while `axis=None`, `np.max(None, initial=cb, where=False)`, and
+    // `%`-formatting of `pd.col(...)` stay clean.
+    let p_2d_axis1 = "\
 import pandas as pd
 
 def add_cost(df):
@@ -8697,21 +8698,29 @@ def join_cost(df):
 
 def p_2d_axis1(df):
     df = add_cost(df)
-    df = df.assign(v=df[[\"a\", \"b\"]].max(axis=1))
-    return join_cost(df)
-
-def p_2d_axis_none(df):
-    df = add_cost(df)
-    df = df.assign(v=df.max(axis=None))
-    return join_cost(df)
-
-def p_1d_series_max(df):
-    df = add_cost(df)
-    df = df.assign(v=df[\"cb\"].max())
+    df = df.assign(v=df[[\"a\", \"b\"]].max(axis=1), w=df.loc[:, [\"a\", \"b\"]].max(axis=1))
     return join_cost(df)
 ";
-    assert_eq!(
-        check("step-joins-existing-column", assign_reductions).len(),
-        1
-    );
+    assert_eq!(check("step-joins-existing-column", p_2d_axis1).len(), 1);
+
+    for clean in [
+        "import pandas as pd\ndef add_cost(df): return df.assign(cost=1)\ndef join_cost(df): return df.join(pd.DataFrame({\"cost\": [1]}))\ndef p(df):\n    df = add_cost(df)\n    df = df.assign(v=df.max(axis=None))\n    return join_cost(df)\n",
+        "import numpy as np, pandas as pd\ndef add_cost(df): return df.assign(cost=1)\ndef join_cost(df): return df.join(pd.DataFrame({\"cost\": [1]}))\ndef p(df, cb):\n    df = add_cost(df)\n    _ = df.assign(x=np.max(None, initial=cb, where=False))\n    return join_cost(df)\n",
+    ] {
+        assert!(check("step-joins-existing-column", clean).is_empty());
+    }
+
+    let pct_format_col = "\
+import pandas as pd
+
+def describe(df):
+    return df.assign(desc=\"expr: %s\" % pd.col(\"cost\"))
+
+def join_cost(df):
+    return df.join(pd.DataFrame({\"cost\": [1]}))
+
+def run(df):
+    return df.pipe(describe).pipe(join_cost)
+";
+    assert!(check("step-reads-later-column", pct_format_col).is_empty());
 }

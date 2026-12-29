@@ -2533,12 +2533,49 @@ fn is_pandas_index_or_columns_attr(
     false
 }
 
+const MAX_NON_GEN_STEPS: usize = 512;
+
+struct NonGenCtx {
+    remaining: std::cell::Cell<usize>,
+    leaf_cache: std::cell::RefCell<FxHashMap<BindingId, bool>>,
+}
+
+impl NonGenCtx {
+    fn new() -> Self {
+        Self {
+            remaining: std::cell::Cell::new(MAX_NON_GEN_STEPS),
+            leaf_cache: std::cell::RefCell::new(FxHashMap::default()),
+        }
+    }
+
+    fn tick(&self) -> bool {
+        let rem = self.remaining.get();
+        if rem == 0 {
+            return false;
+        }
+        self.remaining.set(rem - 1);
+        true
+    }
+
+    fn tick_len(&self, count: usize) -> bool {
+        let steps = count.max(1);
+        let rem = self.remaining.get();
+        if rem < steps {
+            self.remaining.set(0);
+            return false;
+        }
+        self.remaining.set(rem - steps);
+        true
+    }
+}
+
 pub(crate) fn is_non_generator_iterable<'a>(
     checker: &Checker<'a>,
     scope: Option<ScopeId>,
     expr: &'a Expr,
 ) -> bool {
-    is_non_generator_iterable_with_frames(checker, scope, expr, KnownFrames::None)
+    let ctx = NonGenCtx::new();
+    is_non_generator_iterable_with_frames(checker, scope, expr, KnownFrames::None, &ctx)
 }
 
 fn is_non_generator_iterable_with_frames<'a>(
@@ -2546,12 +2583,18 @@ fn is_non_generator_iterable_with_frames<'a>(
     scope: Option<ScopeId>,
     expr: &'a Expr,
     known_frames: KnownFrames<'_, '_>,
+    ctx: &NonGenCtx,
 ) -> bool {
+    if !ctx.tick() {
+        return false;
+    }
     match expr {
-        Expr::List(l) => !l.elts.iter().any(Expr::is_starred_expr),
-        Expr::Tuple(t) => !t.elts.iter().any(Expr::is_starred_expr),
-        Expr::Set(s) => !s.elts.iter().any(Expr::is_starred_expr),
-        Expr::Dict(d) => d.items.iter().all(|item| item.key.is_some()),
+        Expr::List(l) => ctx.tick_len(l.elts.len()) && !l.elts.iter().any(Expr::is_starred_expr),
+        Expr::Tuple(t) => ctx.tick_len(t.elts.len()) && !t.elts.iter().any(Expr::is_starred_expr),
+        Expr::Set(s) => ctx.tick_len(s.elts.len()) && !s.elts.iter().any(Expr::is_starred_expr),
+        Expr::Dict(d) => {
+            ctx.tick_len(d.items.len()) && d.items.iter().all(|item| item.key.is_some())
+        }
         Expr::StringLiteral(_) => true,
         Expr::Attribute(attr) => is_pandas_index_or_columns_attr(checker, attr, known_frames),
         Expr::Call(call) => match call.func.as_ref() {
@@ -2566,12 +2609,14 @@ fn is_non_generator_iterable_with_frames<'a>(
                                 scope,
                                 arg,
                                 known_frames,
+                                ctx,
                             ),
                             _ => false,
                         }
                 }
                 "dict" => {
                     call.arguments.args.is_empty()
+                        && ctx.tick_len(call.arguments.keywords.len())
                         && call.arguments.keywords.iter().all(|kw| kw.arg.is_some())
                 }
                 _ => false,
@@ -2582,7 +2627,7 @@ fn is_non_generator_iterable_with_frames<'a>(
             !is_ambiguous_global_star_binding(checker, expr)
                 && !has_excessive_bindings(checker, expr)
                 && checker.all_assignments_match(expr, |rhs| {
-                    is_non_generator_iterable_rhs(checker, scope, rhs)
+                    ctx.tick() && is_non_generator_iterable_rhs(checker, scope, rhs)
                 })
         }
         _ => false,
@@ -2704,8 +2749,9 @@ fn is_non_generator_iterable_or_annotated<'a>(
     scope: Option<ScopeId>,
     expr: &'a Expr,
     known_frames: KnownFrames<'_, '_>,
+    ctx: &NonGenCtx,
 ) -> bool {
-    is_non_generator_iterable_with_frames(checker, scope, expr, known_frames)
+    is_non_generator_iterable_with_frames(checker, scope, expr, known_frames, ctx)
         || matches!(expr, Expr::Name(n) if has_non_generator_param_annotation(checker, n, NonGenAnnMode::AnyCollection))
 }
 
@@ -2713,11 +2759,15 @@ fn is_inline_flat_non_dict_iterable<'a>(
     checker: &Checker<'a>,
     scope: Option<ScopeId>,
     rhs: &'a Expr,
+    ctx: &NonGenCtx,
 ) -> bool {
+    if !ctx.tick() {
+        return false;
+    }
     match rhs {
-        Expr::List(l) => !l.elts.iter().any(Expr::is_starred_expr),
-        Expr::Tuple(t) => !t.elts.iter().any(Expr::is_starred_expr),
-        Expr::Set(s) => !s.elts.iter().any(Expr::is_starred_expr),
+        Expr::List(l) => ctx.tick_len(l.elts.len()) && !l.elts.iter().any(Expr::is_starred_expr),
+        Expr::Tuple(t) => ctx.tick_len(t.elts.len()) && !t.elts.iter().any(Expr::is_starred_expr),
+        Expr::Set(s) => ctx.tick_len(s.elts.len()) && !s.elts.iter().any(Expr::is_starred_expr),
         Expr::StringLiteral(_) => true,
         Expr::Call(call) => match call.func.as_ref() {
             Expr::Name(n) if is_unshadowed_builtin(checker, n, scope) => match n.id.as_str() {
@@ -2746,11 +2796,15 @@ fn is_materialized_flat_non_dict_rhs(
     checker: &Checker<'_>,
     scope: Option<ScopeId>,
     rhs: &Expr,
+    ctx: &NonGenCtx,
 ) -> bool {
+    if !ctx.tick() {
+        return false;
+    }
     match rhs {
-        Expr::List(l) => !l.elts.iter().any(Expr::is_starred_expr),
-        Expr::Tuple(t) => !t.elts.iter().any(Expr::is_starred_expr),
-        Expr::Set(s) => !s.elts.iter().any(Expr::is_starred_expr),
+        Expr::List(l) => ctx.tick_len(l.elts.len()) && !l.elts.iter().any(Expr::is_starred_expr),
+        Expr::Tuple(t) => ctx.tick_len(t.elts.len()) && !t.elts.iter().any(Expr::is_starred_expr),
+        Expr::Set(s) => ctx.tick_len(s.elts.len()) && !s.elts.iter().any(Expr::is_starred_expr),
         Expr::StringLiteral(_) => true,
         Expr::Call(call) => matches!(
             call.func.as_ref(),
@@ -3163,11 +3217,15 @@ fn is_directly_non_generator_leaf<'a>(
     checker: &Checker<'a>,
     scope: Option<ScopeId>,
     expr: &'a Expr,
+    ctx: &NonGenCtx,
 ) -> bool {
+    if !ctx.tick() {
+        return false;
+    }
     if is_scalar_literal_expr(expr)
         || is_non_dict_binop(expr)
         || matches!(expr, Expr::Subscript(sub) if is_column_loc_subscript(checker, sub, KnownFrames::None))
-        || is_inline_flat_non_dict_iterable(checker, scope, expr)
+        || is_inline_flat_non_dict_iterable(checker, scope, expr, ctx)
     {
         return true;
     }
@@ -3175,23 +3233,28 @@ fn is_directly_non_generator_leaf<'a>(
         if has_non_generator_param_annotation(checker, n, NonGenAnnMode::FlatSequence) {
             return true;
         }
-        // Single-binding immutable/flat local (`vals = [1, 2]`), O(1) without recursion.
+        // Single-binding immutable/flat local (`vals = [1, 2]`), memoized in `ctx.leaf_cache`.
         let semantic = checker.semantic();
         if let Some(id) = semantic.resolve_name(n) {
+            if let Some(&cached) = ctx.leaf_cache.borrow().get(&id) {
+                return cached;
+            }
             let binding = semantic.binding(id);
-            if (binding.scope != ScopeId::global()
+            let result = (binding.scope != ScopeId::global()
                 || !semantic.scopes[ScopeId::global()].uses_star_imports())
                 && is_sole_scope_binding(semantic, id, n.id.as_str())
                 && !checker.externally_rebound(binding.scope, n.id.as_str())
                 && semantic.rebinding_scopes(id).is_none()
-                && let Some(Stmt::Assign(assign)) = binding.statement(semantic)
-                && let [Expr::Name(target)] = assign.targets.as_slice()
-                && target.id == n.id
-            {
-                return is_scalar_literal_expr(&assign.value)
-                    || is_non_dict_binop(&assign.value)
-                    || is_materialized_flat_non_dict_rhs(checker, scope, &assign.value);
-            }
+                && matches!(
+                    binding.statement(semantic),
+                    Some(Stmt::Assign(assign))
+                        if matches!(assign.targets.as_slice(), [Expr::Name(target)] if target.id == n.id)
+                            && (is_scalar_literal_expr(&assign.value)
+                                || is_non_dict_binop(&assign.value)
+                                || is_materialized_flat_non_dict_rhs(checker, scope, &assign.value, ctx))
+                );
+            ctx.leaf_cache.borrow_mut().insert(id, result);
+            return result;
         }
     }
     false
@@ -3202,15 +3265,19 @@ fn dict_key_is_non_generator_leaf<'a>(
     scope: Option<ScopeId>,
     dict: &'a ruff_python_ast::ExprDict,
     key: &str,
+    ctx: &NonGenCtx,
 ) -> bool {
     let mut found = false;
     for item in &dict.items {
+        if !ctx.tick() {
+            return false;
+        }
         let Some(Expr::StringLiteral(k)) = item.key.as_ref() else {
             return false;
         };
         if k.value.to_str() == key {
             found = true;
-            if !is_directly_non_generator_leaf(checker, scope, &item.value) {
+            if !is_directly_non_generator_leaf(checker, scope, &item.value, ctx) {
                 return false;
             }
         }
@@ -3223,6 +3290,7 @@ fn dict_call_key_is_non_generator_leaf<'a>(
     scope: Option<ScopeId>,
     call: &'a ExprCall,
     key: &str,
+    ctx: &NonGenCtx,
 ) -> bool {
     if !matches!(call.func.as_ref(), Expr::Name(n) if n.id.as_str() == "dict" && is_unshadowed_builtin(checker, n, scope))
         || !call.arguments.args.is_empty()
@@ -3231,12 +3299,15 @@ fn dict_call_key_is_non_generator_leaf<'a>(
     }
     let mut found = false;
     for kw in &call.arguments.keywords {
+        if !ctx.tick() {
+            return false;
+        }
         let Some(arg) = &kw.arg else {
             return false;
         };
         if arg.as_str() == key {
             found = true;
-            if !is_directly_non_generator_leaf(checker, scope, &kw.value) {
+            if !is_directly_non_generator_leaf(checker, scope, &kw.value, ctx) {
                 return false;
             }
         }
@@ -3577,6 +3648,7 @@ fn is_non_generator_subscript<'a>(
     scope: Option<ScopeId>,
     sub: &'a ExprSubscript,
     known_frames: KnownFrames<'_, '_>,
+    ctx: &NonGenCtx,
 ) -> bool {
     if is_column_loc_subscript(checker, sub, known_frames) {
         return true;
@@ -3586,8 +3658,8 @@ fn is_non_generator_subscript<'a>(
     };
     let key_str = key.value.to_str();
     match sub.value.as_ref() {
-        Expr::Dict(d) => dict_key_is_non_generator_leaf(checker, scope, d, key_str),
-        Expr::Call(c) => dict_call_key_is_non_generator_leaf(checker, scope, c, key_str),
+        Expr::Dict(d) => dict_key_is_non_generator_leaf(checker, scope, d, key_str, ctx),
+        Expr::Call(c) => dict_call_key_is_non_generator_leaf(checker, scope, c, key_str, ctx),
         Expr::Name(n) => name_is_provably_dataframe(checker, n, known_frames),
         Expr::Subscript(inner) if is_row_filter_subscript(checker, inner, known_frames) => {
             matches!(inner.value.as_ref(), Expr::Name(n) if name_is_provably_dataframe(checker, n, known_frames))
@@ -3601,11 +3673,15 @@ fn is_non_generator_data_arg<'a>(
     scope: Option<ScopeId>,
     expr: &'a Expr,
     known_frames: KnownFrames<'_, '_>,
+    ctx: &NonGenCtx,
 ) -> bool {
+    if !ctx.tick() {
+        return false;
+    }
     if is_scalar_literal_expr(expr)
         || is_non_dict_binop(expr)
-        || matches!(expr, Expr::Subscript(sub) if is_non_generator_subscript(checker, scope, sub, known_frames))
-        || is_inline_flat_non_dict_iterable(checker, scope, expr)
+        || matches!(expr, Expr::Subscript(sub) if is_non_generator_subscript(checker, scope, sub, known_frames, ctx))
+        || is_inline_flat_non_dict_iterable(checker, scope, expr, ctx)
         || matches!(expr, Expr::Attribute(attr) if is_pandas_index_or_columns_attr(checker, attr, known_frames))
         || matches!(expr, Expr::Name(n) if has_non_generator_param_annotation(checker, n, NonGenAnnMode::FlatSequence))
     {
@@ -3616,13 +3692,14 @@ fn is_non_generator_data_arg<'a>(
         && !has_excessive_bindings(checker, expr)
     {
         return checker.all_assignments_match(expr, |rhs| {
-            is_scalar_literal_expr(rhs)
-                || is_non_dict_binop(rhs)
-                || is_materialized_flat_non_dict_rhs(checker, scope, rhs)
-                || matches!(
-                    rhs,
-                    Expr::Subscript(sub) if is_non_generator_subscript(checker, scope, sub, known_frames)
-                )
+            ctx.tick()
+                && (is_scalar_literal_expr(rhs)
+                    || is_non_dict_binop(rhs)
+                    || is_materialized_flat_non_dict_rhs(checker, scope, rhs, ctx)
+                    || matches!(
+                        rhs,
+                        Expr::Subscript(sub) if is_non_generator_subscript(checker, scope, sub, known_frames, ctx)
+                    ))
         });
     }
     false
@@ -3632,7 +3709,7 @@ fn is_non_generator_nested_container<'a>(
     checker: &Checker<'a>,
     scope: Option<ScopeId>,
     expr: &'a Expr,
-    check_elem: impl Fn(&'a Expr) -> bool,
+    mut check_elem: impl FnMut(&'a Expr) -> bool,
 ) -> Option<bool> {
     match expr {
         Expr::Dict(d) => Some(
@@ -3680,9 +3757,13 @@ fn is_non_generator_nested_data_arg<'a>(
     expr: &'a Expr,
     mode: NonGenAnnMode,
     known_frames: KnownFrames<'_, '_>,
+    ctx: &NonGenCtx,
 ) -> bool {
+    if !ctx.tick() {
+        return false;
+    }
     if let Some(ok) = is_non_generator_nested_container(checker, scope, expr, |e| {
-        is_non_generator_data_arg(checker, scope, e, known_frames)
+        is_non_generator_data_arg(checker, scope, e, known_frames, ctx)
     }) {
         return ok;
     }
@@ -3694,21 +3775,27 @@ fn is_non_generator_nested_data_arg<'a>(
         {
             return false;
         }
-        return checker.all_assignments_match(expr, |rhs| match rhs {
-            Expr::Tuple(t) => t.elts.iter().all(|elt| {
-                !elt.is_starred_expr()
-                    && match mode {
-                        NonGenAnnMode::Strict => is_scalar_literal_expr(elt),
-                        _ => is_directly_non_generator_leaf(checker, scope, elt),
-                    }
-            }),
-            _ if matches!(mode, NonGenAnnMode::FlatSequence)
-                && is_materialized_flat_non_dict_rhs(checker, scope, rhs) =>
-            {
-                true
+        return checker.all_assignments_match(expr, |rhs| {
+            if !ctx.tick() {
+                return false;
             }
-            _ if matches!(mode, NonGenAnnMode::Strict) => is_scalar_literal_expr(rhs),
-            _ => is_scalar_literal_expr(rhs) || is_non_dict_binop(rhs),
+            match rhs {
+                Expr::Tuple(t) => t.elts.iter().all(|elt| {
+                    ctx.tick()
+                        && !elt.is_starred_expr()
+                        && match mode {
+                            NonGenAnnMode::Strict => is_scalar_literal_expr(elt),
+                            _ => is_directly_non_generator_leaf(checker, scope, elt, ctx),
+                        }
+                }),
+                _ if matches!(mode, NonGenAnnMode::FlatSequence)
+                    && is_materialized_flat_non_dict_rhs(checker, scope, rhs, ctx) =>
+                {
+                    true
+                }
+                _ if matches!(mode, NonGenAnnMode::Strict) => is_scalar_literal_expr(rhs),
+                _ => is_scalar_literal_expr(rhs) || is_non_dict_binop(rhs),
+            }
         });
     }
     if matches!(mode, NonGenAnnMode::Strict) {
@@ -3721,7 +3808,7 @@ fn is_non_generator_nested_data_arg<'a>(
                             && matches!(sub.value.as_ref(), Expr::Name(n) if name_is_provably_dataframe(checker, n, known_frames)))
             );
     }
-    is_non_generator_data_arg(checker, scope, expr, known_frames)
+    is_non_generator_data_arg(checker, scope, expr, known_frames, ctx)
 }
 
 /// Returns `true` if a consuming library method or constructor (`isin`, `str.join`, `Series`,
@@ -3750,31 +3837,39 @@ fn call_consumes_unproven_iterable_known<'a>(
 ) -> bool {
     let bad_iter = |arg: Option<&'a Expr>| {
         arg.is_some_and(|e| {
-            !is_non_generator_iterable_or_annotated(checker, scope, e, known_frames)
+            let ctx = NonGenCtx::new();
+            !is_non_generator_iterable_or_annotated(checker, scope, e, known_frames, &ctx)
         })
     };
     let bad_data = |arg: Option<&'a Expr>| {
-        arg.is_some_and(|e| !is_non_generator_data_arg(checker, scope, e, known_frames))
+        arg.is_some_and(|e| {
+            let ctx = NonGenCtx::new();
+            !is_non_generator_data_arg(checker, scope, e, known_frames, &ctx)
+        })
     };
     let bad_df_data = |arg: Option<&'a Expr>| {
         arg.is_some_and(|e| {
+            let ctx = NonGenCtx::new();
             !is_non_generator_nested_data_arg(
                 checker,
                 scope,
                 e,
                 NonGenAnnMode::Strict,
                 known_frames,
+                &ctx,
             )
         })
     };
     let bad_isin_data = |arg: Option<&'a Expr>| {
         arg.is_some_and(|e| {
+            let ctx = NonGenCtx::new();
             !is_non_generator_nested_data_arg(
                 checker,
                 scope,
                 e,
                 NonGenAnnMode::FlatSequence,
                 known_frames,
+                &ctx,
             )
         })
     };
@@ -5830,7 +5925,22 @@ fn is_tracked_2d_frame_expr(
         match cursor {
             Expr::Name(n) => return frames.contains(n.id.as_str()),
             Expr::Subscript(s) => {
-                if matches!(
+                if let Expr::Attribute(attr) = s.value.as_ref()
+                    && attr.attr.as_str() == "loc"
+                    && let Expr::Tuple(tuple) = s.slice.as_ref()
+                    && let [rows, Expr::List(cols)] = tuple.elts.as_slice()
+                    && cols.elts.iter().all(Expr::is_string_literal_expr)
+                    && (rows.is_slice_expr()
+                        || is_strict_boolean_mask_ctx(
+                            checker,
+                            rows,
+                            loose_chain_root_name(&attr.value),
+                            frames,
+                            &mut ctx,
+                        ))
+                {
+                    cursor = &attr.value;
+                } else if matches!(
                     s.slice.as_ref(),
                     Expr::List(l) if l.elts.iter().all(Expr::is_string_literal_expr)
                 ) || is_row_filter_subscript_ctx(checker, s, frames, &mut ctx)
@@ -5909,11 +6019,11 @@ fn is_non_callable_outer_call(
                 "min" | "max" | "sum" => {
                     (is_module_name(checker, &attr.value)
                         && checker.resolves_unambiguously_to_module(&attr.value, "numpy")
-                        && call
-                            .arguments
-                            .args
-                            .first()
-                            .is_some_and(is_scalar_literal_expr))
+                        && call.arguments.args.len() == 1
+                        && call.arguments.keywords.is_empty()
+                        && call.arguments.args.first().is_some_and(|arg| {
+                            is_scalar_literal_expr(arg) && !arg.is_none_literal_expr()
+                        }))
                         || (has_single_axis_reduction_args(&call.arguments)
                             && (is_tracked_2d_frame_expr(checker, &attr.value, frames)
                                 || receiver_is_provably_dataframe(checker, &attr.value, frames)))
@@ -7544,14 +7654,25 @@ impl<'a> StepSummaryBuilder<'a> {
             Expr::Subscript(sub) => self.scan_subscript_read(checker, sub, in_frame_context),
             Expr::Call(call) => self.scan_call_read(checker, call, in_frame_context),
             Expr::BinOp(b) => {
-                let mut stack: Vec<&'a Expr> = vec![&b.right, &b.left];
+                let mut stack: Vec<(&'a Expr, bool)> = Vec::new();
+                let push_binop = |stack: &mut Vec<(&'a Expr, bool)>,
+                                  binop: &'a ruff_python_ast::ExprBinOp,
+                                  ctx: bool| {
+                    let is_string_mod = binop.op == Operator::Mod
+                        && matches!(
+                            binop.left.as_ref(),
+                            Expr::StringLiteral(_) | Expr::BytesLiteral(_) | Expr::FString(_)
+                        );
+                    stack.push((&binop.right, ctx && !is_string_mod));
+                    stack.push((&binop.left, ctx));
+                };
+                push_binop(&mut stack, b, in_frame_context);
                 let mut saw_col = false;
-                while let Some(cur) = stack.pop() {
+                while let Some((cur, ctx)) = stack.pop() {
                     if let Expr::BinOp(inner) = cur {
-                        stack.push(&inner.right);
-                        stack.push(&inner.left);
+                        push_binop(&mut stack, inner, ctx);
                     } else {
-                        saw_col |= self.scan_unconditional_reads(checker, cur, in_frame_context);
+                        saw_col |= self.scan_unconditional_reads(checker, cur, ctx);
                     }
                 }
                 saw_col
@@ -8322,17 +8443,25 @@ fn is_safe_local_inplace_arg<'a>(
     known: KnownFrames<'_, '_>,
     expr: &'a Expr,
 ) -> bool {
+    let ctx = NonGenCtx::new();
     is_scalar_literal_expr(expr)
-        || is_inline_flat_non_dict_iterable(checker, scope, expr)
-        || is_non_generator_data_arg(checker, scope, expr, known)
+        || is_inline_flat_non_dict_iterable(checker, scope, expr, &ctx)
+        || is_non_generator_data_arg(checker, scope, expr, known, &ctx)
         || matches!(
             expr,
             Expr::Dict(d)
-                if d.items.iter().all(|it| {
-                    it.key.is_some()
-                        && (is_scalar_literal_expr(&it.value)
-                            || is_non_generator_data_arg(checker, scope, &it.value, known))
-                })
+                if ctx.tick_len(d.items.len())
+                    && d.items.iter().all(|it| {
+                        it.key.is_some()
+                            && (is_scalar_literal_expr(&it.value)
+                                || is_non_generator_data_arg(
+                                    checker,
+                                    scope,
+                                    &it.value,
+                                    known,
+                                    &ctx,
+                                ))
+                    })
         )
 }
 

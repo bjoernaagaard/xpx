@@ -836,7 +836,22 @@ fn repeated_mask_alias_and_nested_iteration_barriers() {
         "def f(df, x):\n    a = (df[\"x\"] > x).sum()\n    _ = df[\"h\"].quantile(x)\n    return a, (df[\"x\"] > x).sum()\n",
         "def f(df):\n    a = (df[\"a\"] > 0).sum()\n    _ = df[\"a\"].between(df, 1)\n    return a, (df[\"a\"] > 0).sum()\n",
         "import pandas as pd\ndef f(x, g):\n    rows = [[1]]\n    rows.append(g)\n    a = (x > 0).sum()\n    _ = pd.DataFrame(rows)\n    return a, (x > 0).sum()\n",
+        "def f(x, y, Box):\n    box = Box(x)\n    a = (x > 0).sum()\n    box[y > 0][\"k\"].copy()\n    return a, (x > 0).sum()\n",
+        "def f(h):\n    h.a[0] = h.b\n    a = (h.b.val > 0).sum()\n    h.a[0].shift(1)\n    return a, (h.b.val > 0).sum()\n",
+        "def f(h):\n    h[0] = h.b\n    a = (h.b.val > 0).sum()\n    h[0].shift(1)\n    return a, (h.b.val > 0).sum()\n",
+        "def f(x, Box):\n    box = Box(x)\n    other = box.size()\n    a = (x > 0).sum()\n    other.copy()\n    return a, (x > 0).sum()\n",
+        "import pandas as pd\ndef f(x, Box):\n    df = pd.DataFrame({\"g\": [1], \"box\": [Box(x)]})\n    g = df.groupby(\"g\").max()\n    obj = g[\"box\"].item()\n    a = (x > 0).sum()\n    obj.copy()\n    return a, (x > 0).sum()\n",
+        "def f(buf):\n    def current():\n        return buf\n    alias = current()\n    a = (buf.data > 0).sum()\n    alias.shift(1)\n    return a, (buf.data > 0).sum()\n",
+        "import numpy as np\ndef f(x):\n    return np.isfinite(x, where=x > 0).sum(), np.isfinite(x, where=x > 0).sum()\n",
+        "def f(x: int, y: int):\n    return (x > 0) & (y > 0), (x > 0) & (y > 0)\n",
     ] {
         assert!(check(clean).is_empty(), "expected clean for:\n{clean}");
+    }
+    for hit in [
+        "def f(df):\n    lo = df[df.a > 0][\"b\"].sum()\n    total = df[\"v\"].sum()\n    hi = df[df.a > 0][\"c\"].sum()\n    return lo / total, hi / total\n",
+        "def f(df):\n    lo = df[df.a > 0][\"b\"].sum()\n    _ = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69].copy()\n    hi = df[df.a > 0][\"c\"].sum()\n    return lo, hi\n",
+        "def f(x):\n    return x[x[:, 0] > 0, 1], x[x[:, 0] > 0, 2]\n",
+    ] {
+        assert_eq!(check(hit).len(), 1, "expected 1 hit for:\n{hit}");
     }
 }
