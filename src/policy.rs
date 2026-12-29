@@ -1,5 +1,5 @@
 //! Compile project policies once, then evaluate them in the checker's existing AST walk.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -12,6 +12,7 @@ use ruff_python_ast::helpers::{
 use ruff_python_ast::{Expr, ExprCall, ExprContext, Number, Stmt, UnaryOp};
 use ruff_python_semantic::Imported;
 use ruff_text_size::{Ranged, TextRange};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use serde::Deserialize;
 
 use crate::checker::Checker;
@@ -120,7 +121,16 @@ fn globs(patterns: &[String], paths: bool) -> Result<GlobSet> {
         ensure!(!raw.trim().is_empty(), "empty policy pattern");
         let normalized;
         let pattern = if paths {
-            normalized = normalize_glob_pattern(raw, "paths", "policy", true)?.0;
+            let (path, anchored) = normalize_glob_pattern(raw, "paths", "policy", true)?;
+            ensure!(
+                !path.split('/').any(|part| part == ".."),
+                "parent component in policy glob `{raw}`"
+            );
+            normalized = if !anchored && !path.contains('/') {
+                format!("**/{path}")
+            } else {
+                path
+            };
             &normalized
         } else {
             raw
@@ -142,10 +152,18 @@ pub(crate) struct Files {
 
 impl Files {
     pub(crate) fn compile(files: Option<Vec<String>>, exclude: &[String]) -> Result<Self> {
+        ensure!(
+            files.as_ref().is_none_or(|v| !v.is_empty()),
+            "policy files cannot be empty"
+        );
         Ok(Self {
             include: files.map(|v| globs(&v, true)).transpose()?,
             exclude: globs(exclude, true)?,
         })
+    }
+
+    pub(crate) fn has_include(&self) -> bool {
+        self.include.is_some()
     }
 
     pub(crate) fn matches(&self, path: &Path) -> bool {
@@ -158,36 +176,58 @@ impl Files {
 
 // Diagnostics retain static metadata. Intern only bounded identifiers and severity,
 // never project messages, matchers or paths. Reloading an unchanged ID reuses its slot.
-fn metadata(id: &str, severity: Severity) -> Result<&'static RuleMeta> {
-    static REGISTRY: Mutex<BTreeMap<(&str, Severity), &RuleMeta>> = Mutex::new(BTreeMap::new());
-    ensure!(
-        (1..=128).contains(&id.len())
-            && id
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
-        "invalid policy id `{id}`"
-    );
+static REGISTRY: Mutex<FxHashMap<(&str, Severity), &RuleMeta>> =
+    Mutex::new(FxHashMap::with_hasher(FxBuildHasher));
+const MAX_RULES: usize = 4096;
+
+struct PreparedPolicy {
+    id: String,
+    severity: Severity,
+    message: String,
+    files: Files,
+    kind: Kind,
+}
+
+// All validation precedes this transaction. Keep the lock across both the
+// capacity check and insertion so concurrently loaded projects cannot race.
+fn register(prepared: Vec<PreparedPolicy>) -> Result<Vec<Policy>> {
     let mut registry = REGISTRY
         .lock()
         .map_err(|_| anyhow::anyhow!("policy registry unavailable"))?;
-    if let Some(rule) = registry.get(&(id, severity)) {
-        return Ok(rule);
-    }
+    let needed = prepared
+        .iter()
+        .filter(|p| !registry.contains_key(&(p.id.as_str(), p.severity)))
+        .count();
     ensure!(
-        registry.len() < 4096,
-        "policy registry full (4096 distinct policy IDs and severities)"
+        needed <= MAX_RULES - registry.len(),
+        "policy registry full ({MAX_RULES} distinct policy IDs and severities)"
     );
-    let full_id: &'static str = format!("policy/{id}").leak();
-    let rule = Box::leak(Box::new(RuleMeta {
-        id: full_id,
-        name: full_id,
-        pack: Pack::Policy,
-        severity,
-        fix_safety: FixSafety::None,
-        summary: "Follow the configured project policy.",
-    }));
-    registry.insert((&full_id["policy/".len()..], severity), rule);
-    Ok(rule)
+    let mut policies = Vec::with_capacity(prepared.len());
+    for p in prepared {
+        let key = (p.id.as_str(), p.severity);
+        let rule = if let Some(&rule) = registry.get(&key) {
+            rule
+        } else {
+            let full_id: &'static str = format!("policy/{}", p.id).leak();
+            let rule: &'static RuleMeta = Box::leak(Box::new(RuleMeta {
+                id: full_id,
+                name: full_id,
+                pack: Pack::Policy,
+                severity: p.severity,
+                fix_safety: FixSafety::None,
+                summary: "Follow the configured project policy.",
+            }));
+            registry.insert((&full_id["policy/".len()..], p.severity), rule);
+            rule
+        };
+        policies.push(Policy {
+            rule,
+            message: p.message,
+            files: p.files,
+            kind: p.kind,
+        });
+    }
+    Ok(policies)
 }
 
 #[derive(Debug)]
@@ -199,7 +239,16 @@ struct Policy {
 }
 
 impl RawPolicy {
-    fn compile(mut self) -> Result<Policy> {
+    fn compile(mut self) -> Result<PreparedPolicy> {
+        ensure!(
+            (1..=128).contains(&self.id.len())
+                && self
+                    .id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
+            "invalid policy id `{}`",
+            self.id
+        );
         ensure!(!self.message.trim().is_empty(), "empty policy message");
         let kind = match self.kind {
             RawKind::BanImports { imports, allow } => {
@@ -236,10 +285,11 @@ impl RawPolicy {
                 }
             }
         };
-        Ok(Policy {
-            files: Files::compile(self.files, &self.exclude)?,
-            rule: metadata(&self.id, self.severity.map_or(Severity::Warning, |v| v.0))?,
+        Ok(PreparedPolicy {
+            id: self.id,
+            severity: self.severity.map_or(Severity::Warning, |v| v.0),
             message: self.message,
+            files: Files::compile(self.files, &self.exclude)?,
             kind,
         })
     }
@@ -259,23 +309,24 @@ impl Policies {
         if raw.is_empty() && apis.is_empty() {
             return Ok(None);
         }
-        let mut ids = BTreeSet::new();
-        let mut policies = Vec::new();
-        for policy in raw {
-            let rule = policy.compile()?;
+        let mut ids = FxHashSet::default();
+        for policy in &raw {
             ensure!(
-                ids.insert(rule.rule.id),
-                "duplicate policy `{}`",
-                rule.rule.id
+                ids.insert(policy.id.as_str()),
+                "duplicate policy `policy/{}`",
+                policy.id
             );
-            policies.push(rule);
         }
+        let prepared = raw
+            .into_iter()
+            .map(RawPolicy::compile)
+            .collect::<Result<_>>()?;
         let canonical = apis
             .into_iter()
             .map(|(key, value)| Canonical::compile(key, value))
             .collect::<Result<_>>()?;
         Ok(Some(Arc::new(Self {
-            policies,
+            policies: register(prepared)?,
             canonical,
         })))
     }
@@ -372,9 +423,9 @@ pub(crate) struct FilePolicies<'a> {
     apis: Vec<&'a Canonical>,
     module: Vec<String>,
     track_origins: bool,
-    mutated: BTreeSet<String>,
+    mutated: FxHashSet<String>,
     pending: Vec<(&'a Policy, TextRange, Option<String>)>,
-    canonical: Vec<(&'a Canonical, TextRange)>,
+    canonical: Vec<canonical_api::Hit<'a>>,
 }
 
 fn qualified(checker: &Checker<'_>, expr: &Expr, module: &[String]) -> Option<String> {
@@ -447,7 +498,14 @@ impl FilePolicies<'_> {
                 self.pending.push((policy, range, None));
             }
         }
-        canonical_api::check(&self.apis, symbol, range, &mut self.canonical);
+        for name in module.into_iter().chain([symbol]) {
+            canonical_api::check(
+                &self.apis,
+                name,
+                canonical_api::Evidence::Import(range),
+                &mut self.canonical,
+            );
+        }
     }
 
     fn definition(
@@ -487,6 +545,27 @@ impl FilePolicies<'_> {
     }
 
     pub(crate) fn check_expr(&mut self, checker: &Checker<'_>, expr: &Expr) {
+        if self.track_origins
+            && matches!(expr, Expr::Name(_) | Expr::Attribute(_))
+            && matches!(
+                checker.semantic().current_expression_parent(),
+                Some(
+                    Expr::Tuple(_)
+                        | Expr::List(_)
+                        | Expr::Set(_)
+                        | Expr::Dict(_)
+                        | Expr::Starred(_)
+                        | Expr::ListComp(_)
+                        | Expr::DictComp(_)
+                        | Expr::SetComp(_)
+                        | Expr::Generator(_)
+                        | Expr::If(_)
+                        | Expr::BoolOp(_)
+                )
+            )
+        {
+            self.escape(checker, expr);
+        }
         match expr {
             Expr::Attribute(attr)
                 if attr.ctx != ExprContext::Load || attr.attr.as_str() == "__dict__" =>
@@ -495,7 +574,12 @@ impl FilePolicies<'_> {
             }
             Expr::Attribute(_) if !self.apis.is_empty() => {
                 if let Some(name) = qualified(checker, expr, &self.module) {
-                    canonical_api::check(&self.apis, &name, expr.range(), &mut self.canonical);
+                    canonical_api::check(
+                        &self.apis,
+                        &name,
+                        canonical_api::Evidence::Access(expr.range()),
+                        &mut self.canonical,
+                    );
                 }
             }
             Expr::Named(named) => self.escape(checker, &named.value),
@@ -566,14 +650,46 @@ impl FilePolicies<'_> {
                 checker.report(policy.rule, range, policy.message.as_str());
             }
         }
-        for (api, range) in self.canonical {
-            if stable(&api.external) {
-                checker.report(
-                    &canonical_api::RULE,
-                    range,
-                    format!("Use `{}` instead of `{}`.", api.replacement, api.external),
-                );
-            }
+        for hit in self.canonical {
+            hit.report(checker, stable);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_reloads_leave_registry_untouched() {
+        let project = Path::new("/project");
+        let raw = "[[policy]]\nid='never-intern'\nkind='ban-imports'\nimports=['a']\nmessage='invalid reload'\n";
+        for invalid in [
+            format!("{raw}{raw}"),
+            format!("{raw}[canonical-apis]\n'bad'='pkg.api.use'"),
+            format!("exclude = ['[']\n{raw}"),
+            format!(
+                "{raw}[[policy]]\nid='bad'\nkind='ban-keyword'\nkeyword='k'\nregex='['\nmessage='bad'"
+            ),
+        ] {
+            assert!(Config::parse_xpx_toml(&invalid, project, None).is_err());
+        }
+        let mut oversized = raw.to_owned();
+        for n in 0..MAX_RULES {
+            use std::fmt::Write;
+            writeln!(
+                oversized,
+                "[[policy]]\nid='too-many-{n}'\nkind='ban-imports'\nimports=['a']\nmessage='test'"
+            )
+            .unwrap();
+        }
+        let err = Config::parse_xpx_toml(&oversized, project, None).unwrap_err();
+        assert!(format!("{err:#}").contains("policy registry full"));
+        assert!(
+            !REGISTRY
+                .lock()
+                .unwrap()
+                .contains_key(&("never-intern", Severity::Warning))
+        );
     }
 }

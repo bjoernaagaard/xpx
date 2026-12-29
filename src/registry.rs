@@ -298,7 +298,7 @@ const PACK_META: [PackMeta; 46] = [
     },
     PackMeta {
         name: "policy",
-        every_file: true,
+        every_file: false,
         import_roots: &[],
     },
 ];
@@ -401,7 +401,7 @@ impl PackSet {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Error,

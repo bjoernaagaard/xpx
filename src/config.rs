@@ -589,9 +589,6 @@ impl Config {
     ) -> Result<Self> {
         let label = config_label(source_file.as_deref());
         validate_raw_config(&raw, &label)?;
-        let policies = Policies::compile(raw.policy, raw.canonical_apis)
-            .with_context(|| format!("invalid {label}"))?;
-
         let python_version = raw
             .python_version
             .as_deref()
@@ -644,6 +641,10 @@ impl Config {
         let rules: BTreeMap<String, Severity> =
             raw.rules.into_iter().map(|(k, v)| (k, v.0)).collect();
 
+        // Intern policy metadata only after every fallible config check has passed.
+        let policies = Policies::compile(raw.policy, raw.canonical_apis)
+            .with_context(|| format!("invalid {label}"))?;
+
         Ok(Self {
             project_root,
             source_file,
@@ -694,6 +695,26 @@ impl Config {
             Some(policies) => RuleSet::with_policies(select, ignore, mode, policies.rules()),
             None => RuleSet::from_optional_selectors_with_mode(select, ignore, mode),
         }
+    }
+
+    pub fn policy_test_path(&self, path: &Path) -> Result<PathBuf> {
+        let candidate = self.project_root.join(path);
+        if path.file_name().is_none()
+            || path
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+            || self
+                .compiled
+                .canonical_project_root
+                .as_deref()
+                .is_some_and(|root| {
+                    crate::diagnostic::canonicalize_existing_ancestor(&candidate)
+                        .is_none_or(|resolved| !resolved.starts_with(root))
+                })
+        {
+            bail!("--path must name a project-relative file inside the project root");
+        }
+        Ok(candidate)
     }
 
     pub(crate) fn relative_path(&self, path: &Path) -> Option<PathBuf> {

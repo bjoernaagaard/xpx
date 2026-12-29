@@ -118,6 +118,9 @@ fn ambiguous_shadowed_escaped_and_modified_imports_are_not_resolved() {
         "import math as m\nsetattr(m, name, f)\nm.erf(1)",
         "import math as m\nm.__dict__['erf'] = f\nm.erf(1)",
         "import math as m\na = m\na.erf = f\nm.erf(1)",
+        "import math as m\nalias, = (m,)\nalias.erf = replacement\nm.erf(1)",
+        "import math as m\nmutate([{'mod': m}])\nm.erf(1)",
+        "import math as m\nalias = m if cond else other\nalias.erf = f\nm.erf(1)",
         "import math as m\nmutate(obj=m)\nm.erf(1)",
         "import math as m\nfrom builtins import setattr as put\nput(m, name, f)\nm.erf(1)",
         "from math import *\nerf(1)",
@@ -182,6 +185,7 @@ fn keyword_filter_requires_a_known_callee_and_exact_typed_values() {
         "from billing import solver as s\ns.run = other\ns.run(verify=False)",
         "from billing.solver import run\ndef f(run): run(verify=False)",
         "import billing.solver as s\nmutate(s)\ns.run(verify=False)",
+        "import billing.solver as s\nmodules = {s}\ns.run(verify=False)",
         "get_solver().run(verify=False)",
     ] {
         assert!(run(&config, path, src).is_empty(), "{src}");
@@ -300,6 +304,9 @@ fn invalid_configurations_are_rejected() {
         IMPORTS.replace("id = \"internal\"", "id = \"bad/id\""),
         IMPORTS.replace("src/billing/**/*.py", "/absolute/**"),
         IMPORTS.replace("billing.private\",", "[broken\","),
+        IMPORTS.replace("src/billing/**/*.py", "src/../other/**"),
+        IMPORTS.replace("src/billing/legacy/**", "../outside.py"),
+        IMPORTS.replace("[\"src/billing/**/*.py\"]", "[]"),
         KEYWORD.replace("false", "0.5"),
         KEYWORD.replace("false", "[true]"),
         KEYWORD.replace("value = false", "regex = '['"),
@@ -328,15 +335,7 @@ fn check_cli_supports_policy_selectors_formats_and_fail_on() {
     .unwrap();
     let file = "src/billing/use.py";
     fs::write(root.join(file), "import billing.private\n").unwrap();
-    let cli = |args: &[&str], exit: i32| {
-        let output = Command::new(env!("CARGO_BIN_EXE_xpx"))
-            .current_dir(&root)
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(exit), "{args:?} {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let cli = |args: &[&str], exit: i32| cli(&root, args, exit);
     for format in ["pretty", "concise", "json", "sarif"] {
         let out = cli(
             &[
@@ -424,5 +423,231 @@ fn check_cli_supports_policy_selectors_formats_and_fail_on() {
         ],
         2,
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn explicit_imports_survive_escapes_and_include_the_imported_module() {
+    let path = "billing/use.py";
+    let config = parse(CANONICAL);
+    assert_eq!(
+        lines(
+            &config,
+            path,
+            "from math import erf\nimport math\nlog(math)"
+        ),
+        [1]
+    );
+    assert_eq!(
+        lines(
+            &config,
+            path,
+            "import math\nmath.erf(1)\nlog(math)\nfrom math import erf"
+        ),
+        [4]
+    );
+    let config = parse("[canonical-apis]\n'urllib.request' = 'billing.http.client'");
+    assert_eq!(
+        lines(&config, path, "from urllib.request import urlopen, Request"),
+        [1]
+    );
+}
+
+#[test]
+fn root_owners_exempt_only_the_implementation_and_files_can_select_other_packages() {
+    let src = "from math import erf";
+    let config = parse("[canonical-apis]\n'math.erf' = 'billing.erf'");
+    for path in ["billing.py", "src/billing/__init__.py", "src/other/use.py"] {
+        assert!(run(&config, path, src).is_empty(), "{path}");
+    }
+    assert_eq!(lines(&config, "billing/use.py", src), [1]);
+    let config = parse(
+        "[canonical-apis]\n'math.erf' = {replacement='billing.erf', files=['apps/**', 'scripts/**']}",
+    );
+    assert_eq!(lines(&config, "apps/other/use.py", src), [1]);
+    assert!(run(&config, "scripts/tests/use.py", src).is_empty());
+    assert!(run(&config, "billing/use.py", src).is_empty());
+}
+
+#[test]
+fn path_globs_distinguish_anchored_patterns_and_basenames() {
+    let src = "import billing.private";
+    let config = parse(
+        &IMPORTS
+            .replace("src/billing/**/*.py", "*.py")
+            .replace("src/billing/legacy/**", "ignore.py"),
+    );
+    assert_eq!(lines(&config, "src/nested/use.py", src), [1]);
+    assert!(run(&config, "src/nested/ignore.py", src).is_empty());
+    let anchored = parse(&IMPORTS.replace("src/billing/**/*.py", "./*.py"));
+    assert_eq!(lines(&anchored, "use.py", src), [1]);
+    assert!(run(&anchored, "src/nested/use.py", src).is_empty());
+}
+
+#[test]
+fn class_base_filters_ignore_type_parameters_and_escaped_modules() {
+    let config = parse(
+        "[[policy]]\nid='bases'\nkind='forbid-definitions'\nbase='pkg.Base'\nmessage='owned'",
+    );
+    let path = "src/billing/io.py";
+    assert_eq!(
+        lines(
+            &config,
+            path,
+            "from pkg import Base\nclass C[Base](Base): pass\nclass D[T](Base): pass"
+        ),
+        [3]
+    );
+    assert!(
+        run(
+            &config,
+            path,
+            "import pkg\nalias, = [pkg]\nalias.Base = X\nclass C(pkg.Base): pass"
+        )
+        .is_empty()
+    );
+}
+
+fn cli(root: &Path, args: &[&str], code: i32) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_xpx"))
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(code), "{args:?} {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn policy_baselines_honor_overrides_selection_and_pruning() {
+    let root = std::env::temp_dir().join(format!("xpx-policy-base-{}", std::process::id()));
+    fs::create_dir_all(root.join("src/billing")).unwrap();
+    fs::write(
+        root.join("src/billing/report.py"),
+        "import billing.private\n",
+    )
+    .unwrap();
+    fs::write(root.join("xpx.toml"), IMPORTS).unwrap();
+    cli(
+        &root,
+        &[
+            "check",
+            "--write-baseline",
+            "base.json",
+            "--select",
+            "policy",
+        ],
+        0,
+    );
+    fs::write(
+        root.join("xpx.toml"),
+        format!("{IMPORTS}\n[rules]\n'policy/internal'='warning'"),
+    )
+    .unwrap();
+    for (selector, count) in [("policy/internal", 1), ("python", 0)] {
+        let out = cli(
+            &root,
+            &[
+                "check",
+                "--baseline",
+                "base.json",
+                "--format",
+                "json",
+                "--prune-baseline",
+                "--select",
+                selector,
+            ],
+            0,
+        );
+        let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            report["summary"],
+            serde_json::json!({"new":0,"unchanged":count,"resolved":0})
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fail_on_must_target_an_enabled_visible_policy() {
+    let root = std::env::temp_dir().join(format!("xpx-policy-fail-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("xpx.toml"),
+        format!("{IMPORTS}{KEYWORD}\n[rules]\n'policy/internal'='info'"),
+    )
+    .unwrap();
+    for extra in [
+        ["--min-severity", "warning"],
+        ["--select", "policy/solver"],
+        ["--ignore", "policy/internal"],
+    ] {
+        cli(
+            &root,
+            &["check", "--fail-on", "policy/internal", extra[0], extra[1]],
+            2,
+        );
+    }
+    cli(
+        &root,
+        &[
+            "check",
+            "--fail-on",
+            "policy/internal",
+            "--min-severity",
+            "info",
+        ],
+        0,
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn policy_test_validates_paths_and_expected_ids_before_reporting() {
+    let root = std::env::temp_dir().join(format!("xpx-policy-path-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("xpx.toml"), CANONICAL).unwrap();
+    let test = |path, snippet, expect, exit| {
+        cli(
+            &root,
+            &[
+                "policy",
+                "test",
+                "--config",
+                "xpx.toml",
+                "--path",
+                path,
+                "--snippet",
+                snippet,
+                "--expect",
+                expect,
+            ],
+            exit,
+        )
+    };
+    assert_eq!(
+        test("billing/use.py", "from math import erf", "policy/bad", 2),
+        ""
+    );
+    test(
+        "billing/use.py",
+        "# xpx: ignore[policy/absent]",
+        "xpx/invalid-suppression",
+        0,
+    );
+    test(
+        "billing/use.py",
+        "# xpx: ignore[python/canonical-api]",
+        "xpx/unused-suppression",
+        0,
+    );
+    for path in ["../outside.py", "sub/../../outside.py", "/outside.py"] {
+        test(path, "", "none", 2);
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.parent().unwrap(), root.join("link")).unwrap();
+        test("link/virtual.py", "", "none", 2);
+    }
     fs::remove_dir_all(root).unwrap();
 }

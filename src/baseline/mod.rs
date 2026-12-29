@@ -399,7 +399,9 @@ impl<'a> Targets<'a> {
         let rules: BTreeMap<_, _> = all_rules()
             .iter()
             .chain(META_RULES.iter())
-            .map(|&r| (r.id, r))
+            .copied()
+            .chain(options.config.policies.iter().flat_map(|p| p.rules()))
+            .map(|r| (r.id, r))
             .collect();
         for mut entry in snapshot.entries {
             let key = &entry.fingerprint;

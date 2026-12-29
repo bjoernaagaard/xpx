@@ -342,7 +342,39 @@ fn should_style_stderr() -> bool {
     io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
 
-pub fn resolve_fail_on(
+fn resolve_fail_on(
+    min_severity: Severity,
+    args: &CheckArgs,
+    config: &Config,
+    rules: &xpx::registry::RuleSet,
+) -> Result<(Option<Severity>, Option<&'static str>)> {
+    let raw = args.fail_on.as_deref();
+    if let Some(id) = raw.filter(|id| id.starts_with("policy/")) {
+        let rule = config
+            .policy_rule(id)
+            .ok_or_else(|| anyhow!("unknown policy `{id}` in --fail-on"))?;
+        if !rules.is_enabled(rule) {
+            bail!("--fail-on targets disabled policy `{id}`");
+        }
+        if !config
+            .effective_severity(rule, rule.severity)
+            .meets(min_severity)
+        {
+            bail!("--fail-on policy `{id}` is below --min-severity");
+        }
+        return Ok((None, Some(rule.id)));
+    }
+    let threshold = raw
+        .map(|s| FailOn::from_str(s, false))
+        .transpose()
+        .map_err(|e| anyhow!("invalid --fail-on: {e}"))?;
+    Ok((
+        resolve_threshold(min_severity, threshold, config.fail_on(), args.exit_zero)?,
+        None,
+    ))
+}
+
+fn resolve_threshold(
     min_severity: Severity,
     cli_fail_on: Option<FailOn>,
     config_fail_on: Option<FailOn>,
@@ -468,25 +500,6 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
         .min_severity
         .or_else(|| config.min_severity())
         .unwrap_or(Severity::Hint);
-    let (fail_on, fail_policy) = match args.fail_on.as_deref() {
-        Some(id) if id.starts_with("policy/") => {
-            let rule = config
-                .policy_rule(id)
-                .ok_or_else(|| anyhow!("unknown policy `{id}` in --fail-on"))?;
-            (None, Some(rule.id))
-        }
-        raw => {
-            let threshold = raw
-                .map(|s| FailOn::from_str(s, false))
-                .transpose()
-                .map_err(|e| anyhow!("invalid --fail-on: {e}"))?;
-            (
-                resolve_fail_on(min_severity, threshold, config.fail_on(), args.exit_zero)?,
-                None,
-            )
-        }
-    };
-
     if let Some(ref python_path) = args.python
         && python_path
             .to_str()
@@ -506,6 +519,7 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
         &args.ignore[..]
     };
     let rule_set = config.rule_set(select, ignore, args.type_check)?;
+    let (fail_on, fail_policy) = resolve_fail_on(min_severity, args, &config, &rule_set)?;
     let unsafe_fixes =
         fix_active && (args.fix.unsafe_fixes || config.unsafe_fixes().unwrap_or(false));
     let python = args
@@ -670,7 +684,21 @@ fn run_policy_test(args: &PolicyTest) -> Result<ExitCode> {
         Some(path) => Config::load_file(path)?,
         None => Config::discover(std::slice::from_ref(&args.path))?,
     };
-    let path = config.project_root().join(&args.path);
+    let mut expected = Vec::new();
+    if args.expect != ["none"] {
+        for id in &args.expect {
+            if id != "python/canonical-api"
+                && !META_RULES.iter().any(|r| r.id == id)
+                && config.policy_rule(id).is_none()
+            {
+                bail!("unknown expected policy `{id}`");
+            }
+            expected.push(id.as_str());
+        }
+    }
+    expected.sort_unstable();
+    expected.dedup();
+    let path = config.policy_test_path(&args.path)?;
     let select = ["policy".to_owned(), "python/canonical-api".to_owned()];
     let options = CheckOptions {
         rule_set: config.rule_set(
@@ -708,17 +736,6 @@ fn run_policy_test(args: &PolicyTest) -> Result<ExitCode> {
     let mut found: Vec<_> = summary.diagnostics.iter().map(|d| d.rule.id).collect();
     found.sort_unstable();
     found.dedup();
-    let mut expected = Vec::new();
-    if args.expect != ["none"] {
-        for id in &args.expect {
-            if id != "python/canonical-api" && options.config.policy_rule(id).is_none() {
-                bail!("unknown expected policy `{id}`");
-            }
-            expected.push(id.as_str());
-        }
-    }
-    expected.sort_unstable();
-    expected.dedup();
     if found != expected {
         if !args.expect.is_empty() {
             write_stderr(&format!("expected {expected:?}, found {found:?}\n"));

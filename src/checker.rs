@@ -812,6 +812,13 @@ impl<'a> Checker<'a> {
         });
     }
 
+    fn check_policy_stmt(&mut self, stmt: &Stmt) {
+        if let Some(mut policies) = self.policies.take() {
+            policies.check_stmt(self, stmt);
+            self.policies = Some(policies);
+        }
+    }
+
     fn visit_in_scope<F>(&mut self, range: TextRange, reset_loop_depth: bool, f: F)
     where
         F: FnOnce(&mut Self),
@@ -925,9 +932,8 @@ impl<'a> Visitor<'a> for Checker<'a> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         self.semantic.push_node(stmt);
         rules::check_stmt(self, stmt);
-        if let Some(mut policies) = self.policies.take() {
-            policies.check_stmt(self, stmt);
-            self.policies = Some(policies);
+        if !matches!(stmt, Stmt::ClassDef(_)) {
+            self.check_policy_stmt(stmt);
         }
 
         match stmt {
@@ -1011,6 +1017,8 @@ impl<'a> Visitor<'a> for Checker<'a> {
                     self.visit_type_params(type_params);
                     self.semantic.flags = prev_flags;
                 }
+                // Base expressions see the class's PEP 695 type parameters.
+                self.check_policy_stmt(stmt);
                 if let Some(args) = &cls.arguments {
                     self.visit_arguments(args);
                 }
