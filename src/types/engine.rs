@@ -117,11 +117,19 @@ enum Hermetic<'a> {
     Fixture(&'a Path),
 }
 
+#[derive(Default)]
+pub(crate) struct Activation {
+    pub typed: Option<PackSet>,
+    // Even a negative reachability result can change with an imported file.
+    pub checked_imports: bool,
+}
+
 pub(crate) struct Engine<'a> {
     options: Option<&'a CheckOptions>,
     files: &'a [PathBuf],
     history: Option<History<'a>>,
     shared: SharedDb,
+    solver_imports: SolverImports,
     hermetic: Option<Hermetic<'a>>,
     buffered: bool,
     pub(crate) repository: Option<&'a Path>,
@@ -135,6 +143,7 @@ impl<'a> Engine<'a> {
             files,
             history: None,
             shared: OnceLock::new(),
+            solver_imports: SolverImports::default(),
             hermetic: None,
             buffered: files.is_empty(),
             repository: None,
@@ -200,7 +209,7 @@ impl<'a> Engine<'a> {
         Ok(root)
     }
 
-    /// None selects the pure parser. A typed parse can additionally activate
+    /// A typed parse can additionally activate
     /// rules whose producer is in a different project module.
     pub fn active(
         &self,
@@ -209,14 +218,14 @@ impl<'a> Engine<'a> {
         rules: &RuleSet,
         path: &Path,
         config: &Config,
-    ) -> Option<PackSet> {
+    ) -> Activation {
         let mut packs = rules.type_packs();
         if packs.is_empty()
             || self
                 .options
                 .is_some_and(|o| o.type_check == TypeCheckMode::Off)
         {
-            return None;
+            return Activation::default();
         }
         if notebook.is_some() {
             packs.remove(Pack::Policy);
@@ -227,7 +236,7 @@ impl<'a> Engine<'a> {
             packs.remove(Pack::Untangle);
         }
         if packs.is_empty() {
-            return None;
+            return Activation::default();
         }
         let always = (self.buffered && packs.contains(Pack::Policy))
             || Pack::ALL
@@ -245,14 +254,15 @@ impl<'a> Engine<'a> {
             None => imports(source, Mode::Module, packs, &mut solver),
         };
         let mut project = PackSet::default();
-        if solver.usage == SolverUse::Solution
-            && !solver.direct
-            && !solver.imports.is_empty()
-            && self.project_may_use_scipy(&solver, path, config)
-        {
+        let checked_imports =
+            solver.usage == SolverUse::Solution && !solver.direct && !solver.imports.is_empty();
+        if checked_imports && self.project_may_use_scipy(&solver, path, config) {
             project.insert(Pack::Scipy);
         }
-        (always || direct || !project.is_empty()).then_some(project)
+        Activation {
+            typed: (always || direct || !project.is_empty()).then_some(project),
+            checked_imports,
+        }
     }
 
     // The target list is not the import graph: pre-commit often supplies only
@@ -266,14 +276,17 @@ impl<'a> Engine<'a> {
         if matches!(self.hermetic, Some(Hermetic::Isolated)) {
             return false;
         }
-        // Only ty should consult a historical snapshot or unsaved editor overlay.
-        if self.history.is_some() || self.open.is_some() {
-            return true;
-        }
+        let historical;
+        let (cache, path) = if let Some(history) = &self.history {
+            historical = history.root.join(history.old);
+            (&history.revision.solver_imports, historical.as_path())
+        } else {
+            (&self.solver_imports, path)
+        };
         let Ok(target) = self.target(path, config, None) else {
             return true;
         };
-        solver_imports::may_reach_scipy(&target, solver)
+        cache.may_reach_scipy(&target, solver)
     }
 
     fn target(&self, path: &Path, config: &Config, buffer: Option<Buffer>) -> Result<Target> {
@@ -506,6 +519,7 @@ impl<'a> Engine<'a> {
 }
 
 mod solver_imports;
+pub(crate) use solver_imports::SolverImports;
 
 #[derive(Default)]
 struct SolverCandidate<'a> {
@@ -813,6 +827,7 @@ fn untangle_skips_non_production_files_and_nested_assignments() {
     let active = |path: &str, source: &str| {
         engine
             .active(source, None, &rules, Path::new(path), &config)
+            .typed
             .is_some()
     };
     let alias = "import lib\nx = lib.x\n";
@@ -838,6 +853,7 @@ fn scipy_project_gate_ignores_dotted_imports_and_cold_projects() {
     for input in [source, "import os\nprint(point.x, point.y)\n"] {
         assert!(
             cold.active(input, None, &rules, &files[1], &config)
+                .typed
                 .is_none()
         );
     }
@@ -854,14 +870,59 @@ fn scipy_project_gate_ignores_dotted_imports_and_cold_projects() {
     ] {
         assert!(
             warm.active(input, None, &rules, &files[1], &config)
+                .typed
                 .is_none()
         );
     }
     assert!(
         warm.active(source, None, &rules, &files[1], &config)
+            .typed
             .unwrap()
             .contains(Pack::Scipy)
     );
+}
+
+#[test]
+fn scipy_gate_follows_unsaved_imports_without_typing_unrelated_buffers() {
+    let root = tests::Project::new();
+    let consumer = root.0.join("consumer.py");
+    let helper = root.0.join("helper.py");
+    let source = "from helper import run\nx = run(f).x\n";
+    let options = CheckOptions {
+        rule_set: RuleSet::from_selectors(&["scipy/unchecked-solver-convergence".into()], &[])
+            .unwrap(),
+        ..CheckOptions::default()
+    };
+    install(1, || {
+        for (text, expected) in [
+            ("def run(f): return point(f)\n", false),
+            (
+                "from scipy.optimize import minimize\ndef run(f): return minimize(f, [1.])\n",
+                true,
+            ),
+        ] {
+            let open = Arc::new(
+                [(consumer.as_path(), source), (helper.as_path(), text)]
+                    .into_iter()
+                    .collect(),
+            );
+            let result = crate::check_open_document(
+                source,
+                &consumer,
+                &options,
+                &|| Arc::clone(&open),
+                Some(&root.0),
+            );
+            assert!(result.depends_on_imports(), "{result:?}");
+            assert_eq!(result.used_types, expected, "{result:?}");
+            assert_eq!(
+                result.diagnostics.len(),
+                usize::from(expected),
+                "{result:?}"
+            );
+        }
+    })
+    .unwrap();
 }
 
 #[test]

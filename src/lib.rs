@@ -184,8 +184,8 @@ pub struct FileCheckResult {
     pub source: Option<String>,
     pub notebook: Option<NotebookMap>,
     pub(crate) import_from_ranges: Option<Vec<TextRange>>,
-    // Even a clean typed consumer can gain or lose a finding when only its imports change.
     pub used_types: bool,
+    checked_imports: bool,
 }
 
 pub fn collect_python_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
@@ -466,10 +466,11 @@ fn check_python_source(
         return failure;
     }
     #[cfg(feature = "typed")]
-    if let Some(project_packs) = session
+    let activation = session
         .engine
-        .active(source, None, rule_set, path, session.config)
-    {
+        .active(source, None, rule_set, path, session.config);
+    #[cfg(feature = "typed")]
+    if let Some(project_packs) = activation.typed {
         let mut result = session
             .engine
             .check(source, None, path, session.config, |mut input| {
@@ -497,7 +498,7 @@ fn check_python_source(
         }
     };
 
-    check_parsed_with_resolved_rules(
+    let result = check_parsed_with_resolved_rules(
         ModuleInput {
             module: parsed.syntax(),
             project_packs: crate::registry::PackSet::default(),
@@ -509,7 +510,13 @@ fn check_python_source(
         path,
         rule_set,
         session.config,
-    )
+    );
+    #[cfg(feature = "typed")]
+    let result = FileCheckResult {
+        checked_imports: activation.checked_imports,
+        ..result
+    };
+    result
 }
 
 fn check_parsed_with_resolved_rules<'a>(
@@ -909,6 +916,12 @@ fn isolate_valid_fixes(
 }
 
 impl FileCheckResult {
+    /// Import changes can enable a typed check even when this file stayed cold.
+    #[must_use]
+    pub fn depends_on_imports(&self) -> bool {
+        self.used_types || self.checked_imports
+    }
+
     /// A reference refresh rechecks the same final text without running autofix. Do not
     /// re-advertise notebook edits that validation rejected on that text.
     fn retain_fix_outcome(&mut self, previous: Self) {

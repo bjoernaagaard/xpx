@@ -3,7 +3,8 @@
 use ruff_db::system::{System, SystemPath, SystemPathBuf};
 use ruff_python_ast::token::TokenKind;
 use ruff_python_parser::Mode;
-use rustc_hash::FxHashSet;
+use rustc_hash::FxHashMap;
+use std::sync::Mutex;
 use unicode_normalization::UnicodeNormalization;
 
 use super::{SolverCandidate, Target, imports};
@@ -11,29 +12,69 @@ use crate::registry::{Pack, PackSet};
 
 type Hint<'a> = (TokenKind, &'a str);
 
-pub(super) fn may_reach_scipy(target: &Target, solver: &SolverCandidate<'_>) -> bool {
-    let roots = target.source_roots();
-    let mut pending = Vec::new();
-    let mut seen = FxHashSet::default();
-    let mut scipy = PackSet::default();
-    scipy.insert(Pack::Scipy);
+type Reachability = FxHashMap<SystemPathBuf, bool>;
 
-    enqueue(target, &target.path, &roots, &solver.imports, &mut pending);
-    while let Some(file) = pending.pop() {
-        if !target.system.is_file(&file) || !seen.insert(file.to_path_buf()) {
-            continue;
-        }
-        let Ok(text) = target.system.read_to_string(&file) else {
-            // An unreadable import is not proof that the project is cold.
+/// One cache per filesystem snapshot. Different source roots can resolve
+/// the same absolute import in the same file to different modules.
+#[derive(Default)]
+pub(crate) struct SolverImports {
+    roots: Mutex<FxHashMap<Vec<SystemPathBuf>, Reachability>>,
+}
+
+impl SolverImports {
+    pub(super) fn may_reach_scipy(&self, target: &Target, solver: &SolverCandidate<'_>) -> bool {
+        let roots = target.source_roots();
+        let mut pending = Vec::new();
+        enqueue(target, &target.path, &roots, &solver.imports, &mut pending);
+        let Ok(mut cache) = self.roots.lock() else {
             return true;
         };
-        let mut hints = SolverCandidate::default();
-        if imports(&text, Mode::Module, scipy, &mut hints) {
-            return true;
+        let known = cache.entry(roots.clone()).or_default();
+        let mut importers: FxHashMap<SystemPathBuf, Vec<SystemPathBuf>> = FxHashMap::default();
+        let mut warm = Vec::new();
+        let mut scipy = PackSet::default();
+        scipy.insert(Pack::Scipy);
+
+        // Discover each new module once. A cycle cannot be marked cold until
+        // all its outgoing edges have been examined.
+        while let Some(file) = pending.pop() {
+            if let Some(&reaches) = known.get(&file) {
+                if reaches {
+                    warm.push(file);
+                }
+                continue;
+            }
+            if !target.system.is_file(&file) {
+                continue;
+            }
+            known.insert(file.clone(), false);
+            let Ok(text) = target.system.read_to_string(&file) else {
+                // An unreadable import is not proof that the project is cold.
+                warm.push(file);
+                continue;
+            };
+            let mut hints = SolverCandidate::default();
+            if imports(&text, Mode::Module, scipy, &mut hints) {
+                warm.push(file);
+                continue;
+            }
+            let start = pending.len();
+            enqueue(target, &file, &roots, &hints.imports, &mut pending);
+            for dependency in &pending[start..] {
+                importers
+                    .entry(dependency.clone())
+                    .or_default()
+                    .push(file.clone());
+            }
         }
-        enqueue(target, &file, &roots, &hints.imports, &mut pending);
+
+        let reaches = !warm.is_empty();
+        while let Some(file) = warm.pop() {
+            known.insert(file.clone(), true);
+            warm.extend(importers.remove(&file).unwrap_or_default());
+        }
+        reaches
     }
-    false
 }
 
 fn enqueue(
@@ -62,7 +103,7 @@ fn enqueue(
             .sum();
         if level > 0 {
             if let Some(parent) = dir.ancestors().take_while(local).nth(level - 1) {
-                pending.push(parent.join("__init__.py"));
+                pending.extend([parent.join("__init__.py"), parent.join("__init__.pyi")]);
                 candidates(target, parent, module, members, pending);
             }
         } else {

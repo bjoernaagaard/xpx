@@ -244,7 +244,7 @@ impl Document {
     ) -> Result<Vec<Diagnostic>> {
         #[cfg(feature = "typed")]
         {
-            self.used_types = result.used_types;
+            self.used_types = result.depends_on_imports();
         }
         self.options = Some(options);
         if let Some(error) = result.io_error {

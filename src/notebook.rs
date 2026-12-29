@@ -286,11 +286,11 @@ fn check_cells(
         result
     };
     #[cfg(feature = "typed")]
-    if let Some(project_packs) =
-        session
-            .engine
-            .active(code, Some(notebook), rules, path, session.config)
-    {
+    let activation = session
+        .engine
+        .active(code, Some(notebook), rules, path, session.config);
+    #[cfg(feature = "typed")]
+    if let Some(project_packs) = activation.typed {
         let mut result =
             session
                 .engine
@@ -330,6 +330,10 @@ fn check_cells(
         #[cfg(feature = "typed")]
         typed: None,
     });
+    #[cfg(feature = "typed")]
+    {
+        result.checked_imports = activation.checked_imports;
+    }
     result.notebook = Some(map);
     result
 }

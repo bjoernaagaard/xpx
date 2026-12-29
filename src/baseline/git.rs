@@ -106,6 +106,8 @@ pub(crate) struct Revision {
     #[cfg(feature = "typed")]
     pub(crate) db: crate::types::engine::SharedDb,
     #[cfg(feature = "typed")]
+    pub(crate) solver_imports: crate::types::engine::SolverImports,
+    #[cfg(feature = "typed")]
     snapshot: OnceLock<Result<std::sync::Arc<Snapshot>, String>>,
     #[cfg(feature = "typed")]
     pub(crate) targets: Vec<PathBuf>,
@@ -238,6 +240,8 @@ impl Revision {
         let mut revision = Self {
             #[cfg(feature = "typed")]
             db: OnceLock::new(),
+            #[cfg(feature = "typed")]
+            solver_imports: crate::types::engine::SolverImports::default(),
             #[cfg(feature = "typed")]
             snapshot: OnceLock::new(),
             #[cfg(feature = "typed")]
@@ -494,7 +498,7 @@ impl Revision {
             };
             // Reuse only file-local results. A clean typed target still depends
             // on its imported modules, including those outside the selected paths.
-            if !file.result.used_types
+            if !file.result.depends_on_imports()
                 && old == path
                 && input == file.path
                 && !self.changed.contains(path)

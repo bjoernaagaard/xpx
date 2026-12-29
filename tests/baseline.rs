@@ -536,6 +536,28 @@ fn comment_and_logging_edits_preserve_findings_but_changed_draws_do_not() {
 
 #[cfg(feature = "typed")]
 #[test]
+fn unchanged_consumer_loses_solver_warning_when_helper_drops_scipy() {
+    let p = Project::new("solver-import");
+    p.write("consumer.py", "from helper import run\nx = run(f).x\n");
+    p.write(
+        "helper.py",
+        "from scipy.optimize import minimize\ndef run(f): return minimize(f, [1.])\n",
+    );
+    p.commit();
+    p.write("helper.py", "def run(f): return point(f)\n");
+    let report = p.json_for(
+        "scipy/unchecked-solver-convergence",
+        &["--since", "HEAD", "consumer.py"],
+        0,
+    );
+    assert_eq!(
+        report["summary"],
+        json!({"new":0,"unchanged":0,"resolved":1})
+    );
+}
+
+#[cfg(feature = "typed")]
+#[test]
 fn unchanged_consumer_tracks_imported_return_type_in_both_directions() {
     const COLLECT: &str = "polars/polars-collect-in-loop";
     const EAGER: &str = "import polars as pl\ndef frame(): return pl.DataFrame()\n";
