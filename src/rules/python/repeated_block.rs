@@ -716,6 +716,20 @@ fn collect_varying_slots(
     if raw_varying.is_empty() {
         return None;
     }
+    // If any varying slot's first value ends with a separator and is a prefix of every later
+    // group in the window, then for every `k` in `3..=cap` its trimmed prefix equals `v0.len()`,
+    // leaving an empty varying part for group 0.
+    for &(stmt_offset, atom_index, _, _) in &raw_varying {
+        let v0 = atom_text(window, group_len, 0, stmt_offset, atom_index)?;
+        if v0.as_bytes().last().is_some_and(|&b| is_separator_byte(b))
+            && (1..cap).all(|g| {
+                atom_text(window, group_len, g, stmt_offset, atom_index)
+                    .is_some_and(|vg| vg.starts_with(v0))
+            })
+        {
+            return None;
+        }
+    }
     let mut filter = build_candidate_filter(window, group_len, &raw_varying)?;
 
     let initial_cap = cap.min(16);
@@ -758,8 +772,8 @@ fn collect_varying_slots(
                 cap = g;
                 break 'groups;
             }
-            scan.raw_prefix = common_prefix_len(scan.v0, vg).min(scan.raw_prefix);
-            scan.full_raw_suffix = common_suffix_len(scan.v0, vg).min(scan.full_raw_suffix);
+            scan.raw_prefix = shrink_common_prefix_len(scan.v0, vg, scan.raw_prefix);
+            scan.full_raw_suffix = shrink_common_suffix_len(scan.v0, vg, scan.full_raw_suffix);
             scan.min_len = scan.min_len.min(vg.len());
             let prefix_len = trim_prefix_to_separator(scan.v0, scan.raw_prefix);
             let raw_suffix = scan.full_raw_suffix.min(scan.min_len - prefix_len);
@@ -865,16 +879,36 @@ fn find_best_group_count<'a>(
     None
 }
 
+fn shrink_common_prefix_len(a: &str, b: &str, max_len: usize) -> usize {
+    let limit = max_len.min(a.len()).min(b.len());
+    let a = &a.as_bytes()[..limit];
+    let b = &b.as_bytes()[..limit];
+    if a == b {
+        return limit;
+    }
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+fn shrink_common_suffix_len(a: &str, b: &str, max_len: usize) -> usize {
+    let limit = max_len.min(a.len()).min(b.len());
+    let a = &a.as_bytes()[a.len() - limit..];
+    let b = &b.as_bytes()[b.len() - limit..];
+    if a == b {
+        return limit;
+    }
+    a.iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
 fn common_prefix_len(a: &str, b: &str) -> usize {
-    a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count()
+    shrink_common_prefix_len(a, b, a.len())
 }
 
 fn common_suffix_len(a: &str, b: &str) -> usize {
-    a.bytes()
-        .rev()
-        .zip(b.bytes().rev())
-        .take_while(|(x, y)| x == y)
-        .count()
+    shrink_common_suffix_len(a, b, a.len())
 }
 
 fn trim_prefix_to_separator(s: &str, raw_len: usize) -> usize {
@@ -1590,6 +1624,33 @@ def shrink(sink, values):
             fixed_shrink.contains("for part in (\"q_\", \"q_r\", \"q_s\", \"t_u\"):"),
             "{fixed_shrink}"
         );
+
+        // Without the 4th shrinking group, the separator-terminated prefix leaves group 0 empty.
+        let no_shrink_src = "\
+def no_shrink(sink, values):
+    raw = values.get(\"p_q_\", 0)
+    sink[\"s_q_\"] = raw
+    raw = values.get(\"p_q_r\", 0)
+    sink[\"s_q_r\"] = raw
+    raw = values.get(\"p_q_s\", 0)
+    sink[\"s_q_s\"] = raw
+    return sink
+";
+        assert!(run(no_shrink_src).is_empty());
+
+        // Leading-separator suffix containment must still match when a shared prefix peels off first.
+        let suffix_match_src = "\
+def suffix_match(sink, values):
+    raw = values.get(\"_a_b\", 0)
+    sink[\"_a_b\"] = raw
+    raw = values.get(\"_a_x_a_b\", 0)
+    sink[\"_a_x_a_b\"] = raw
+    raw = values.get(\"_a_y_a_b\", 0)
+    sink[\"_a_y_a_b\"] = raw
+    return sink
+";
+        let suffix_diags = run(suffix_match_src);
+        assert_eq!(suffix_diags.len(), 1);
     }
 
     #[test]
