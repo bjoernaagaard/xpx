@@ -7148,3 +7148,188 @@ import pandas as pd
     assert!(after2.contains("pandas.IndexSlice"));
     assert!(!after2.contains("p.IndexSlice"));
 }
+
+const STEPS: &str = "\
+def reads(frame):
+    return frame.assign(margin=frame[\"price\"] - frame[\"cost\"])
+
+def joins(frame):
+    new = pd.DataFrame(index=frame.index).assign(cost=frame[\"qty\"] * RATE)
+    return frame.join(new)
+
+def assigns(frame):
+    frame[\"cost\"] = 1
+    return frame
+
+def unrelated(frame):
+    return frame.copy()
+
+def drops(frame):
+    return frame.drop(columns=\"cost\")
+
+";
+
+/// The text that each finding of `rule` marks in the steps above or in `code`.
+fn step_findings(rule: &str, code: &str) -> Vec<String> {
+    let source = format!("{IMPORTS}{STEPS}{code}\n");
+    check(rule, &source)
+        .iter()
+        .map(|found| source[found.range].to_string())
+        .collect()
+}
+
+#[test]
+fn step_order_follows_one_frame_through_known_steps() {
+    let (early, again) = ("step-reads-later-column", "step-joins-existing-column");
+    for (pipeline, reads_early, joins_again) in [
+        ("df.pipe(reads).pipe(joins)", 1, 0),
+        ("df.pipe(reads).pipe(unrelated).pipe(joins).head()", 1, 0),
+        ("joins(reads(df))", 1, 0),
+        ("joins(joins(df))", 0, 1),
+        ("joins(assigns(df))", 0, 1),
+        ("joins(reads(assigns(df)))", 0, 1),
+        ("reads(joins(df))", 0, 0),
+        // The input can have the column already.
+        ("assigns(reads(df))", 0, 0),
+        // Unknown steps and extra arguments.
+        ("joins(drops(reads(df)))", 0, 0),
+        ("joins(drops(joins(df)))", 0, 0),
+        ("joins(other(reads(df)))", 0, 0),
+        ("joins(reads(df).rename(columns=names))", 0, 0),
+        ("joins(reads(df)[columns])", 0, 0),
+        ("df.pipe(reads, 1).pipe(joins)", 0, 0),
+        ("df.pipe(reads).pipe(joins, how=1)", 0, 0),
+        ("joins(df) if reads(df) else None", 0, 0),
+    ] {
+        for code in [
+            format!("result = {pipeline}"),
+            format!("def run(df):\n    return {pipeline}"),
+        ] {
+            assert_eq!(step_findings(early, &code).len(), reads_early, "{code}");
+            assert_eq!(step_findings(again, &code).len(), joins_again, "{code}");
+        }
+    }
+    let both = "a = joins(reads(df))\nb = joins(reads(joins(df)))\nc = joins(joins(df))";
+    assert_eq!(step_findings(early, both), ["reads"]);
+    assert_eq!(step_findings(again, both), ["cost=frame[\"qty\"] * RATE"]);
+}
+
+#[test]
+fn step_order_forgets_frames_at_unknown_statements() {
+    let run = |between: &str| {
+        let body = format!("df = reads(df)\n{between}\nreturn joins(df)").replace('\n', "\n    ");
+        step_findings(
+            "step-reads-later-column",
+            &format!("def run(df):\n    {body}"),
+        )
+        .len()
+    };
+    assert_eq!(run("df = unrelated(df)"), 1);
+    assert_eq!(run("other = df\nother = assigns(other)"), 1);
+    for between in [
+        "df = df[[\"price\"]]",
+        "del df[\"cost\"]",
+        "df.pop(\"cost\")",
+        "other = df\nother.pop(\"cost\")",
+        "other = df\nother.columns = names",
+        "print(df)",
+        "n = 1",
+        "df, n = df, 1",
+        "reads = drops",
+        "joins = drops",
+        "if n:\n    pass",
+        "for n in df:\n    pass",
+        "try:\n    pass\nfinally:\n    pass",
+        "with n:\n    pass",
+        "def inner():\n    pass",
+        "yield",
+    ] {
+        assert_eq!(run(between), 0, "{between}");
+    }
+    for code in [
+        "@cache\ndef run(df):\n    return joins(reads(df))",
+        "async def run(df):\n    return joins(reads(df))",
+        "def run(df, joins):\n    return joins(reads(df))",
+        // Another definition can replace the step.
+        "def joins(frame):\n    return frame\nresult = joins(reads(df))",
+        "def patch():\n    global joins\n    joins = None\nresult = joins(reads(df))",
+        "from steps import *\nresult = joins(reads(df))",
+    ] {
+        assert!(
+            step_findings("step-reads-later-column", code).is_empty(),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn step_order_reads_only_known_steps() {
+    let reads_early = |body: &str| {
+        let step = format!("def step(frame):\n    {}", body.replace('\n', "\n    "));
+        let code = format!("{step}\nresult = joins(step(df))");
+        step_findings("step-reads-later-column", &code).len()
+    };
+    for body in [
+        "\"\"\"Doc.\"\"\"\nreturn frame.assign(m=frame[\"cost\"])",
+        "return frame.assign(m=pd.col(\"cost\").round(2))",
+        "return frame.assign(m=frame.loc[:, \"cost\"])",
+        "return frame.assign(m=frame.loc[frame[\"a\"] > 1, \"b\"].sum() + frame[\"cost\"])",
+        "cost = frame[\"cost\"]\nframe[\"m\"] = -cost.fillna(0)\nout: pd.DataFrame = frame.copy()\nreturn out",
+    ] {
+        assert_eq!(reads_early(body), 1, "{body}");
+    }
+    for body in [
+        // Added before it is read.
+        "return frame.assign(cost=1, m=pd.col(\"cost\"))",
+        "frame[\"cost\"] = 1\nreturn frame.assign(m=frame[\"cost\"])",
+        // Computed names, and a column of something else.
+        "return frame.assign(m=frame[name])",
+        "return frame.assign(m=frame[f\"{name}\"])",
+        "return frame.assign(m=other[\"cost\"])",
+        "m = pd.col(\"cost\")\nreturn frame.assign(m=m)",
+        // Reads that may not run.
+        "return frame.assign(m=frame[\"cost\"] if n else 1)",
+        "return frame.assign(m=n and frame[\"cost\"])",
+        "return frame.assign(m=lambda new: new[\"cost\"])",
+        "if \"cost\" in frame:\n    frame[\"m\"] = frame[\"cost\"]\nreturn frame",
+        "try:\n    frame[\"m\"] = frame[\"cost\"]\nexcept KeyError:\n    pass\nreturn frame",
+        // Frames that lose columns, escape or have a second name.
+        "frame[\"m\"] = frame[\"cost\"]\ndel frame[\"cost\"]\nreturn frame",
+        "frame[\"m\"] = frame[\"cost\"]\nframe.pop(\"cost\")\nreturn frame",
+        "frame[\"m\"] = frame[\"cost\"]\nother = frame\nreturn frame",
+        "frame[\"m\"] = frame[\"cost\"]\nlog(frame)\nreturn frame",
+        "frame[\"m\"] = frame[\"cost\"]\nreturn frame[[\"m\"]]",
+        "frame[\"m\"] = frame[\"cost\"]\nreturn frame.rename(columns=names)",
+        "frame[\"m\"] = frame[\"cost\"]\nreturn frame.assign(**names)",
+        "frame[\"m\"] = clean(frame[\"cost\"])\nreturn frame",
+        "frame[\"m\"] = frame[\"cost\"].map(clean)\nreturn frame",
+        "frame[\"m\"] = frame[\"cost\"]\nyield frame\nreturn frame",
+        "frame[\"m\"] = frame[\"cost\"]",
+        "pd = other\nreturn frame.assign(m=pd.col(\"cost\"))",
+    ] {
+        assert_eq!(reads_early(body), 0, "{body}");
+    }
+}
+
+#[test]
+fn step_order_needs_a_join_without_a_suffix() {
+    let new = "pd.DataFrame(index=frame.index).assign(cost=1)";
+    let joins_again = |join: &str| {
+        let code = format!("def step(frame):\n    return frame.join({join})\nstep(joins(df))");
+        step_findings("step-joins-existing-column", &code).len()
+    };
+    assert_eq!(joins_again(new), 1);
+    for join in [
+        format!("{new}, rsuffix=\"_new\""),
+        format!("{new}, lsuffix=\"_old\""),
+        format!("{new}, None, \"left\", \"_old\""),
+        format!("{new}, *args"),
+        format!("{new}, **kwargs"),
+        format!("[{new}]"),
+        "pd.DataFrame(index=frame.index).assign(**{name: 1})".to_string(),
+        "pd.DataFrame(data, index=frame.index).assign(cost=1)".to_string(),
+        "other".to_string(),
+    ] {
+        assert_eq!(joins_again(&join), 0, "{join}");
+    }
+}

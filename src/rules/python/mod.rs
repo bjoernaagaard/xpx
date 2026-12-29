@@ -19,6 +19,7 @@ pub mod import_alias;
 pub mod import_side_effect;
 pub mod interpolated_key;
 pub mod json_without_type;
+pub mod mock_return_echo;
 pub mod module_getattr_shim;
 pub mod module_private_name;
 pub mod monotone_product_filter;
@@ -74,6 +75,7 @@ pub const RULES: &[&RuleMeta] = &[
     &import_side_effect::RULE,
     &interpolated_key::RULE,
     &json_without_type::RULE,
+    &mock_return_echo::RULE,
     &module_getattr_shim::RULE,
     &module_private_name::RULE,
     &monotone_product_filter::RULE,
@@ -231,6 +233,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             }
             if checker.is_rule_enabled(&repeated_block::RULE) {
                 repeated_block::check(checker, func);
+            }
+            if checker.is_rule_enabled(&mock_return_echo::RULE) {
+                mock_return_echo::check(checker, func);
             }
         }
         Stmt::For(loop_stmt) => {

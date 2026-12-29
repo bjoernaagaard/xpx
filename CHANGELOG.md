@@ -4,6 +4,14 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Added
+
+- Four behavioral rules from Phase 1 of the [roadmap](https://github.com/bjoernaagaard/xpx/blob/main/docs/behavioral-roadmap.md) bring the total to 608 analysis rules across 42 active packs (#13):
+  - `optimize/repeated-mask`, the first rule of the new `optimize` pack, reports a boolean mask that one straight-line block computes more than once. The unsafe fix binds the mask to a local variable.
+  - `pandas/step-reads-later-column` reports a pipeline step that reads a column before a later step joins it.
+  - `pandas/step-joins-existing-column` reports a pipeline step that joins a column that an earlier step added.
+  - `python/mock-return-echo` reports a test that only asserts the literal `return_value` of its own mock.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added

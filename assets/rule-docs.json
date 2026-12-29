@@ -1961,6 +1961,15 @@
       }
     ]
   },
+  "optimize/repeated-mask": {
+    "explanation": "Recomputing the same boolean mask or masked slice across multiple lines scans the same array or DataFrame repeatedly. Bind the mask once and reuse it.\n\n## What the rule reports\n\nReports identical boolean masks that select rows more than once inside one straight-line block of a function, as in `frame[frame[\"a\"] > 1]`. A mask is a comparison, or comparisons joined by `&`, `|`, `^` and `~`, over names, literals, attributes and subscripts.\n\nAny call between the masks ends the search, except a reduction of the selected rows such as `.sum()`. So does a write to a subscript or an attribute, an augmented assignment, a new value for a name in the mask, and any `if`, loop, `with`, `try` or `match`.\n\n## How to fix it\n\nWith `--unsafe-fixes`, xpx binds the mask to a local variable before its first statement and reuses that variable at each site in the block. It withholds the fix when the mask spans several lines, when the statement shares a line with another one, or when a call runs before the mask in that statement.",
+    "examples": [
+      {
+        "before": "def repeated_filter(frame):\n    low = frame[frame[\"a\"] > 1][\"b\"].sum()\n    high = frame[frame[\"a\"] > 1][\"c\"].sum()\n    return low + high",
+        "after": "def repeated_filter(frame):\n    mask = frame[\"a\"] > 1\n    low = frame[mask][\"b\"].sum()\n    high = frame[mask][\"c\"].sum()\n    return low + high"
+      }
+    ]
+  },
   "optuna/deprecated-suggest-api": {
     "explanation": "`Trial.suggest_uniform`, `Trial.suggest_loguniform`, and `Trial.suggest_discrete_uniform` have been deprecated since Optuna 3.0 and emit a `FutureWarning` on every trial in Optuna 5.1 before removal in 6.0.\n\n## What the rule reports\n\nCalls to `suggest_uniform`, `suggest_loguniform`, and `suggest_discrete_uniform` in files that import `optuna`.\n\n## How to fix it\n\nReplace them with `suggest_float`, passing `log=True` for log-uniform sampling and `step=` for discrete uniform sampling.",
     "examples": [
@@ -3149,6 +3158,24 @@
       }
     ]
   },
+  "pandas/step-joins-existing-column": {
+    "explanation": "A pipeline step joins a column that an earlier step added already. `DataFrame.join` raises `ValueError: columns overlap but no suffix specified` when both frames have a column with the same name. Add each column in one step, or replace it with `assign`.\n\n## What the rule reports\n\nA pipeline is a function, or a straight-line sequence at the top of a module, that passes one frame through other functions of the same module, such as `frame.pipe(a).pipe(b)` or `frame = a(frame)` followed by `frame = b(frame)` or `return b(frame)`. The rule tracks unconditional column additions via `.assign(name=...)`, `frame[\"name\"] = ...`, and `frame.join(pd.DataFrame(index=frame.index).assign(name=...))`, and reports the column definition site joined when an earlier step in the same pipeline already added that column.\n\nA step is an undecorated function of one parameter that holds only assignments and a final `return`. The rule skips steps with branches, loops, computed column names, calls it does not know, or joins with any other argument, and it starts over after an unknown step or statement in the pipeline.\n\n## How to fix it\n\nDrop the duplicate step or write the column with `assign`, which overwrites an existing column.",
+    "examples": [
+      {
+        "before": "def costs_again(orders: pd.DataFrame) -> pd.DataFrame:\n    new = pd.DataFrame(index=orders.index).assign(\n        total_cost=orders[\"unit_cost\"] * orders[\"quantity\"] + orders[\"shipping\"],\n    )\n    return orders.join(new)",
+        "after": "def costs_again(orders: pd.DataFrame) -> pd.DataFrame:\n    return orders.assign(\n        total_cost=orders[\"unit_cost\"] * orders[\"quantity\"] + orders[\"shipping\"],\n    )"
+      }
+    ]
+  },
+  "pandas/step-reads-later-column": {
+    "explanation": "A pipeline step reads a column that a later step joins to the frame, so the column cannot already exist when the earlier step runs, and the read raises `KeyError`. Run the step that adds the column first.\n\n## What the rule reports\n\nA pipeline is a function, or a straight-line sequence at the top of a module, that passes one frame through other functions of the same module, such as `frame.pipe(a).pipe(b)` or `frame = a(frame)` followed by `frame = b(frame)` or `return b(frame)`. The rule tracks unconditional column reads via `frame[\"name\"]`, `frame.loc[rows, \"name\"]`, and `pd.col(\"name\")`, and additions with `frame.join(pd.DataFrame(index=frame.index).assign(name=...))`. Because `join` raises when the column already exists, an earlier read of that column always fails.\n\nA step is an undecorated function of one parameter that holds only assignments and a final `return`. The rule skips steps with branches, loops, computed column names, calls it does not know, or joins with any other argument, and it starts over after an unknown step or statement in the pipeline. A column that a later step adds with `assign` may come from the input, so that read is left alone.\n\n## How to fix it\n\nMove the reading step after the step that joins the column, or compute the column in the reading step.",
+    "examples": [
+      {
+        "before": "def report(orders: pd.DataFrame) -> pd.DataFrame:\n    orders = margin(orders)\n    orders = costs(orders)\n    return orders",
+        "after": "def report(orders: pd.DataFrame) -> pd.DataFrame:\n    orders = costs(orders)\n    orders = margin(orders)\n    return orders"
+      }
+    ]
+  },
   "pandas/str-replace-regex-default": {
     "explanation": "Since pandas 2.0, `str.replace` reads its pattern as plain text, so a regular expression replaces nothing. Pass `regex=True`.\n\n## What the rule reports\n\nThe rule reports `df[\"s\"].str.replace(r\"\\d+\", \"\")`, which replaces nothing, because `str.replace` reads its pattern as plain text since pandas 2.0. The rule reports only a pattern that can't be meant as plain text, as the table shows.\n\n| Pattern | Reported |\n| --- | --- |\n| a class such as `\\d`, a set in brackets, `.*` or `.+`, a `^` at the start, or two choices joined by a pipe | yes |\n| `\".\"`, `\"$\"` and `\"(\"` | no |\n\n## How to fix it\n\nThe unsafe fix writes `regex=True`.\n\nThe fix is unsafe, because the code can mean a set in brackets as plain text.",
     "examples": [
@@ -4298,6 +4325,15 @@
       {
         "before": "import json\n\n\ndef quote(body: bytes) -> dict:\n    return json.loads(body)",
         "after": "import json\nfrom typing import NamedTuple\n\n\nclass Quote(NamedTuple):\n    price: float\n\n\ndef quote(body: bytes) -> Quote:\n    return Quote(**json.loads(body))"
+      }
+    ]
+  },
+  "python/mock-return-echo": {
+    "explanation": "A test that constructs a local `unittest.mock.Mock(return_value=...)` and only asserts that calling that mock directly returns the same literal verifies only the mock configuration, never production behavior.\n\n## What the rule reports\n\nReports undecorated, fixture-free test functions in test files that bind a single unchanged local `unittest.mock.Mock` or `MagicMock` with a literal `return_value`, exercise no other consumer or call contract, and have a single `assert` comparing a direct literal-argument call on that mock (`==`) to the exact same literal.\n\nThe rule leaves alone tests that pass a mock into a consumer, check call contracts such as `assert_called_once_with`, configure `side_effect` or `wraps`, use decorators or fixtures, reassign or alias the mock, or pass non-literal expressions into the call.\n\n## How to fix it\n\nReplace the local mock echo with a call to the real production function and assert an independent expected result.",
+    "examples": [
+      {
+        "before": "from unittest.mock import Mock\n\n\ndef test_price_discount() -> None:\n    price = Mock(return_value=80)\n    assert price(100) == 80",
+        "after": "from pricing import apply_discount\n\n\ndef test_price_discount() -> None:\n    assert apply_discount(100) == 80"
       }
     ]
   },
