@@ -212,10 +212,12 @@ pub fn collect_python_files_with_config(
                 entry.insert(files.len());
                 files.push(path);
             }
-            // Keep the notebook name of a file, so another name cannot bypass its protection.
+            // Prefer the notebook spelling so per-file ignores apply in either argument order.
             Entry::Occupied(entry) => {
                 let kept = &mut files[*entry.get()];
-                if notebook::is_notebook_path(&path) && !notebook::is_notebook_path(kept) {
+                if notebook::has_notebook_extension(&path)
+                    && !notebook::has_notebook_extension(kept)
+                {
                     *kept = path;
                 }
             }
@@ -754,10 +756,15 @@ impl FileCheckResult {
                 .diagnostics
                 .iter()
                 .filter(|d| d.fix.is_none())
-                .map(|d| (d.rule.id, d.range))
+                .map(|d| (d.rule.id, d.range, d.message.as_str()))
                 .collect();
+            // Several import aliases can report the same rule on the entire statement.
             for diagnostic in &mut self.diagnostics {
-                if withheld.contains(&(diagnostic.rule.id, diagnostic.range)) {
+                if withheld.contains(&(
+                    diagnostic.rule.id,
+                    diagnostic.range,
+                    diagnostic.message.as_str(),
+                )) {
                     diagnostic.fix = None;
                 }
             }

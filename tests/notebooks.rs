@@ -576,6 +576,41 @@ fn metadata_loss_rolls_back_before_disk_stdin_or_diff_output() {
 }
 
 #[test]
+fn duplicate_object_keys_roll_back_even_when_nested_or_escaped() {
+    let dir = temp_dir("duplicate-keys");
+    let path = dir.join("nb.ipynb");
+    let template = notebook(
+        vec![code("import typing as typing")],
+        json!({"placeholder":true}),
+    );
+    for metadata in [r#"{"a":1,"a":2}"#, r#"{"nested":[{"a":1,"\u0061":2}]}"#] {
+        let input = template.replace(r#"{"placeholder":true}"#, metadata);
+        fs::write(&path, &input).expect("fixture");
+        let out = xpx(
+            &dir,
+            &[
+                "--no-config",
+                "--select",
+                "python/import-alias",
+                "--fix",
+                "--format",
+                "json",
+                "nb.ipynb",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let items = stdout_json(&out);
+        assert_eq!(items[0]["kind"], "fix-warning");
+        assert_eq!(items[1]["fixable"], false);
+        assert_eq!(fs::read_to_string(&path).expect("read"), input);
+        let stdin = xpx_stdin(&["--fix", "--select", "python/import-alias"], &input);
+        assert_eq!(stdin.status.code(), Some(1));
+        assert_eq!(stdout_text(&stdin), input);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn array_root_notebook_rolls_back_without_panicking() {
     // Serde accepts a sequence of struct fields, but a rewrite would change its JSON shape.
     let input = r#"[[{"cell_type":"code","execution_count":null,"metadata":{},"outputs":[],"source":"import typing as typing"}],{},4,4]"#;
@@ -663,17 +698,21 @@ fn ambiguous_numeric_data_leaves_notebooks_byte_identical() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn refreshed_references_keep_rejected_notebook_fixes_and_cell_locations() {
-    let dir = temp_dir("refresh");
+fn write_reference_project(dir: &Path) {
     fs::write(dir.join("xpx.toml"), r#"
-select = ["python/citation-outside-references","python/source-derived-name","numpy/removed-in-numpy-2"]
+select = ["python/citation-outside-references","python/source-derived-name","numpy/removed-in-numpy-2","python/import-alias"]
 [references]
 citation-paths = ["refs.py"]
 surname-reference-paths = ["refs.py"]
 name-paths = ["nb.ipynb"]
 "#).expect("config");
     fs::write(dir.join("refs.py"), "\"\"\"Uses Smith (2020).\"\"\"\n").expect("refs");
+}
+
+#[test]
+fn refreshed_references_keep_rejected_notebook_fixes_and_cell_locations() {
+    let dir = temp_dir("refresh");
+    write_reference_project(&dir);
     let input = notebook(
         vec![
             code("import numpy as np\nsmith_rate = 1"),
@@ -700,6 +739,36 @@ name-paths = ["nb.ipynb"]
         fs::read_to_string(dir.join("nb.ipynb")).expect("read"),
         input
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reference_refresh_distinguishes_alias_fixes_on_the_same_statement() {
+    let dir = temp_dir("refresh-aliases");
+    write_reference_project(&dir);
+    // Only Alpha's alias contains a comment. A separate invalid edit in the
+    // pattern cell rolls the notebook back before the reference refresh.
+    let input = notebook(
+        vec![
+            code("from pkg import (Alpha  # preserve\n    as Alpha, Beta as Beta)"),
+            code("import numpy as np\nsmith_rate = 1"),
+            code("match x:\n    case np.PZERO(): pass"),
+        ],
+        json!({}),
+    );
+    fs::write(dir.join("nb.ipynb"), &input).expect("notebook");
+    let out = xpx(&dir, &["--unsafe-fixes", "--fix", "--format", "json", "."]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let items = stdout_json(&out);
+    assert_eq!(items[0]["kind"], "fix-warning");
+    assert_eq!(items[3]["rule"], "python/source-derived-name", "{items}");
+    let (alpha, beta) = (&items[1], &items[2]);
+    assert_eq!(alpha["rule"], "python/import-alias");
+    assert_eq!(alpha["rule"], beta["rule"]);
+    assert_eq!(alpha["start"], beta["start"]);
+    assert_eq!(alpha["end"], beta["end"]);
+    assert_eq!(alpha["fixable"], false);
+    assert_eq!(beta["fix"]["applicability"], "safe");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -916,6 +985,31 @@ fn directory_fixes_scripts_and_notebooks_but_skips_invalid_inputs() {
             assert_eq!(stdin.status.code(), Some(2));
             assert_eq!(stdin.stdout, b"");
         }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn notebook_spelling_wins_over_symlink_for_per_file_ignores() {
+    let dir = temp_dir("symlink-ignore");
+    let input = notebook(vec![code("import typing as typing")], json!({}));
+    let path = dir.join("real.ipynb");
+    fs::write(&path, &input).expect("fixture");
+    std::os::unix::fs::symlink("real.ipynb", dir.join("alias.py")).expect("link");
+    fs::write(
+        dir.join("xpx.toml"),
+        r#"
+select = ["python/import-alias"]
+[per-file-ignores]
+"*.ipynb" = ["python/import-alias"]
+"#,
+    )
+    .expect("config");
+    for (first, second) in [("alias.py", "real.ipynb"), ("real.ipynb", "alias.py")] {
+        let out = xpx(&dir, &["--fix", first, second]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(fs::read_to_string(&path).expect("read"), input);
     }
     let _ = fs::remove_dir_all(&dir);
 }

@@ -11,7 +11,8 @@ use ruff_notebook::{Cell, CellOffsets, Notebook, NotebookError, NotebookIndex, R
 use ruff_python_parser::{Mode, ParseOptions, parse_cells_unchecked};
 use ruff_source_file::{LineColumn, LineIndex, OneIndexed, UniversalNewlineIterator};
 use ruff_text_size::{Ranged, TextRange, TextSize};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
 use crate::config::Config;
@@ -35,13 +36,13 @@ const IMPORTABLE_MODULE_RULES: &[&str] = &[
     crate::rules::python::vague_module_name::RULE.id,
 ];
 
+pub(crate) fn has_notebook_extension(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
+}
+
 /// Returns `true` if `path`, or the file it links to, has an `.ipynb` extension in any case.
 pub(crate) fn is_notebook_path(path: &Path) -> bool {
-    let has_notebook_extension = |candidate: &Path| {
-        candidate
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
-    };
     has_notebook_extension(path)
         || (path.is_symlink()
             && std::fs::canonicalize(path).is_ok_and(|target| has_notebook_extension(&target)))
@@ -295,6 +296,61 @@ fn rollback(
     });
 }
 
+/// Validate object keys before conversion to `Value` can discard an earlier entry.
+/// Each object has its own set, and Serde decodes escapes before we compare names.
+struct UniqueKeys;
+
+impl<'de> DeserializeSeed<'de> for UniqueKeys {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for UniqueKeys {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("JSON with unique object keys")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut keys = FxHashSet::default();
+        while let Some(key) = map.next_key::<String>()? {
+            if !keys.insert(key) {
+                return Err(de::Error::custom("duplicate notebook object key"));
+            }
+            map.next_value_seed(UniqueKeys)?;
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(UniqueKeys)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+}
+
 /// With arbitrary precision, `serde_json` interprets an object beginning with this key
 /// as a number, including when parsing both sides of the comparison. Reject that
 /// ambiguity in the original input. Let `serde_json` decode any escaped key characters.
@@ -316,6 +372,12 @@ fn has_number_key_collision(source: &str) -> bool {
 /// Compare the JSON values before accepting a write, allowing only code source changes and
 /// Ruff's synthesis of missing cell IDs in nbformat 4.5+.
 fn preserves_notebook_data(source: &str, fixed: &str) -> bool {
+    if UniqueKeys
+        .deserialize(&mut serde_json::Deserializer::from_str(source))
+        .is_err()
+    {
+        return false;
+    }
     let (Ok(mut before), Ok(mut after)) = (
         serde_json::from_str::<Value>(source),
         serde_json::from_str::<Value>(fixed),
