@@ -79,11 +79,26 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           FULL_MATRIX: ${{ inputs.full }}
         run: |
-          if [[ "${EVENT_NAME}" == "workflow_dispatch" && "${FULL_MATRIX}" != "true" ]]; then
-            platforms='[{"os":"ubicloud-standard-4","target":"x86_64-unknown-linux-gnu","manylinux":"manylinux_2_28","smoke":"native"}]'
-          else
-            platforms='[{"os":"ubicloud-standard-4","target":"x86_64-unknown-linux-gnu","manylinux":"manylinux_2_28","smoke":"native"},{"os":"ubicloud-standard-4","target":"x86_64-unknown-linux-musl","manylinux":"musllinux_1_2","smoke":"musl-docker"},{"os":"ubicloud-standard-4-arm","target":"aarch64-unknown-linux-gnu","manylinux":"manylinux_2_28","smoke":"native"},{"os":"ubicloud-standard-4-arm","target":"aarch64-unknown-linux-musl","manylinux":"musllinux_1_2","smoke":"musl-docker"},{"os":"macos-15","target":"aarch64-apple-darwin","manylinux":"","smoke":"native"},{"os":"macos-15","target":"x86_64-apple-darwin","manylinux":"","smoke":"macos-rosetta"},{"os":"windows-latest","target":"x86_64-pc-windows-msvc","manylinux":"","smoke":"native"}]'
-          fi
+          platforms="$(python3 - <<'PY'
+          import json, os
+
+          all_platforms = [
+              {"os": "ubicloud-standard-4", "target": "x86_64-unknown-linux-gnu", "manylinux": "manylinux_2_28", "smoke": "native"},
+              {"os": "ubicloud-standard-4", "target": "x86_64-unknown-linux-musl", "manylinux": "musllinux_1_2", "smoke": "musl-docker"},
+              {"os": "ubicloud-standard-4-arm", "target": "aarch64-unknown-linux-gnu", "manylinux": "manylinux_2_28", "smoke": "native"},
+              {"os": "ubicloud-standard-4-arm", "target": "aarch64-unknown-linux-musl", "manylinux": "musllinux_1_2", "smoke": "musl-docker"},
+              {"os": "macos-15", "target": "aarch64-apple-darwin", "manylinux": "", "smoke": "native"},
+              {"os": "macos-15", "target": "x86_64-apple-darwin", "manylinux": "", "smoke": "macos-rosetta"},
+              {"os": "windows-latest", "target": "x86_64-pc-windows-msvc", "manylinux": "", "smoke": "native"},
+          ]
+          reduced = (
+              os.environ.get("EVENT_NAME") == "workflow_dispatch"
+              and os.environ.get("FULL_MATRIX") != "true"
+          )
+          selected = all_platforms[:1] if reduced else all_platforms
+          print(json.dumps(selected, separators=(",", ":")))
+          PY
+          )"
           echo "platforms=${platforms}" >> "$GITHUB_OUTPUT"
 
   validate:
