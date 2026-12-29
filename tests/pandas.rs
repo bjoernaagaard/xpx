@@ -8306,8 +8306,16 @@ def step_reset_index_col(df: pd.DataFrame) -> pd.DataFrame:
 def step_scalar_cmp_and_dyn_join(df: pd.DataFrame, col_name: str) -> pd.DataFrame:
     _ = df[1 == 1][\"cost\"]
     _ = df[len(df) > 0][\"cost\"]
+    _ = df[df.index.nlevels > 0][\"cost\"]
     df = df.join(pd.DataFrame({col_name: [1]}, index=df.index))
     return df.assign(k=df[\"cost\"])
+
+def step_plain_alias_write(frame: pd.DataFrame) -> pd.DataFrame:
+    base = frame.copy()
+    out = frame
+    out[\"cost\"] = 1
+    base[\"m\"] = frame[\"cost\"]
+    return base
 
 def join_cost(frame: pd.DataFrame, _extra=None) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
@@ -8339,9 +8347,15 @@ def p8(df: pd.DataFrame) -> pd.DataFrame:
 
 def p9(df: pd.DataFrame, col_name: str) -> pd.DataFrame:
     return df.pipe(step_scalar_cmp_and_dyn_join, col_name).pipe(join_cost)
+
+def p10(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(step_plain_alias_write).pipe(join_cost)
 ";
     assert!(check("step-reads-later-column", temp_deferred_ok).is_empty());
+}
 
+#[test]
+fn step_order_derived_temporaries_barriers_and_overwrite_dedup() {
     let multiindex_loc_write = "\
 import pandas as pd
 
@@ -8349,11 +8363,27 @@ def write_mi(df: pd.DataFrame) -> pd.DataFrame:
     df.loc[\"a\", \"cost\"] = 9
     return df
 
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(cost=1)
+
+def sneaks_pop(frame: pd.DataFrame) -> pd.DataFrame:
+    part = pd.DataFrame({\"a\": [1]}, index=frame.index)
+    part.copy().fillna(frame.pop(\"cost\"), inplace=True)
+    return frame
+
 def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.join(pd.DataFrame({\"cost\": [1]}, index=frame.index))
 
 def p(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(write_mi).pipe(join_cost)
+
+def p_pop(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(add_cost).pipe(sneaks_pop).pipe(join_cost)
+
+def p_attrs(df: pd.DataFrame) -> pd.DataFrame:
+    df = add_cost(df)
+    df.attrs[\"cleaner\"].head().drop(df, \"cost\")
+    return join_cost(df)
 ";
     assert!(check("step-joins-existing-column", multiindex_loc_write).is_empty());
 
@@ -8387,11 +8417,19 @@ def read_arith(frame: pd.DataFrame) -> pd.DataFrame:
     return out
 
 def read_col_chain(frame: pd.DataFrame) -> pd.DataFrame:
-    return frame.assign(m=pd.col(\"cost\").abs().round(2), d=(pd.col(\"price\") - pd.col(\"cost\")).abs())
+    return frame.assign(m=pd.col(\"cost\").abs().round(2))
+
+def read_col_arith(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(d=(pd.col(\"price\") - pd.col(\"cost\")).abs())
 
 def read_lhs_loc(frame: pd.DataFrame) -> pd.DataFrame:
     frame.loc[frame[\"cost\"] > 10, \"expensive\"] = True
     return frame
+
+def read_copy_temp(frame: pd.DataFrame) -> pd.DataFrame:
+    out = frame.copy()
+    out[\"x\"] = out[\"cost\"] * 2
+    return out
 
 def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.join(pd.DataFrame({\"cost\": [1]}, index=frame.index))
@@ -8403,9 +8441,15 @@ def p2(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(read_col_chain).pipe(add_cost)
 
 def p3(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(read_col_arith).pipe(add_cost)
+
+def p4(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(read_lhs_loc).pipe(add_cost)
+
+def p5(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(read_copy_temp).pipe(add_cost)
 ";
-    assert_eq!(check("step-reads-later-column", recall_shapes).len(), 3);
+    assert_eq!(check("step-reads-later-column", recall_shapes).len(), 5);
 }
 
 #[test]

@@ -471,6 +471,7 @@ def f(x):
     for loaded in [
         "import pandas as pd\ndef f(path):\n    df = pd.read_csv(path)\n    lo = df.loc[df[\"a\"] > 1, \"b\"].mean()\n    hi = df.loc[df[\"a\"] > 1, \"c\"].mean()\n    return lo, hi\n",
         "import numpy as np\ndef f(n):\n    x = np.arange(n)\n    return x[x > 0].sum() + x[x > 0].mean()\n",
+        "import numpy as np\ndef f(n):\n    x = np.arange(n)\n    y = np.sin(x)\n    a = y[x > 3].sum()\n    k = y.max()\n    return a + y[x > 3].mean() + k\n",
     ] {
         let diags = check(loaded);
         assert_eq!(diags.len(), 1, "{loaded}");
@@ -694,6 +695,10 @@ def f(x):
         "def f(s):\n    data = {\"ids\": [1]}\n    data[\"ids\"] = iter([1])\n    return s.isin(data[\"ids\"]).sum(), s.isin(data[\"ids\"]).sum()\n",
         "def f(s, g):\n    return s.isin(dict(ids=g)[\"ids\"]).sum(), s.isin(dict(ids=g)[\"ids\"]).sum()\n",
         "import pandas as pd\ndef f(s, cfg: pd.DataFrame):\n    return s.isin(cfg.loc[len(cfg) > 0, \"ids\"]).sum(), s.isin(cfg.loc[len(cfg) > 0, \"ids\"]).sum()\n",
+        "import pandas as pd\ndef f(df: pd.DataFrame, other: pd.DataFrame, s):\n    df = other[df[\"x\"] > 0]\n    return s.isin(df[\"ids\"]).sum(), s.isin(df[\"ids\"]).sum()\n",
+        "import pandas as pd\ndef f(s, df: pd.DataFrame):\n    return s.isin(df.loc[df[\"s\"].is_unique == True, \"ids\"]).sum(), s.isin(df.loc[df[\"s\"].is_unique == True, \"ids\"]).sum()\n",
+        "import pandas as pd\ndef f(s, cfg: pd.DataFrame):\n    return s.isin(cfg.loc[cfg.index.nlevels > 0, \"ids\"]).sum(), s.isin(cfg.loc[cfg.index.nlevels > 0, \"ids\"]).sum()\n",
+        "def f(s, cfg, n):\n    _ = cfg[n > 0]\n    return s.isin(cfg[\"ids\"]).sum(), s.isin(cfg[\"ids\"]).sum()\n",
         "def f(s, cfg):\n    return s.isin(cfg.columns).sum(), s.isin(cfg.columns).sum()\n",
     ] {
         let diags = check(no_hoist);
@@ -718,6 +723,8 @@ fn repeated_mask_alias_and_nested_iteration_barriers() {
         "def f(x, Box):\n    box = Box(x)\n    other = box\n    a = x[x > 0]\n    other.copy()\n    return a, x[x > 0]\n",
         "def f(x, Box):\n    boxes = [Box(x)]\n    b = boxes[0]\n    a = x[x > 0].sum()\n    b.copy()\n    return a, x[x > 0].sum()\n",
         "def f(x, Box):\n    box = Box(x)\n    a = x[x > 0].sum()\n    box.fillna(5)\n    return a, x[x > 0].sum()\n",
+        "def f(x, Box):\n    box = Box(x)\n    a = (x > box.limit).sum()\n    box.copy()\n    return a, (x > box.limit).sum()\n",
+        "def f(x, h):\n    a = (x > 0).sum()\n    _ = h.between(0, 1, inplace=True)\n    return a, (x > 0).sum()\n",
         "cb = 0\nfrom callbacks import *\ndef f(x, df):\n    a = (x > 0).sum()\n    _ = df.loc[cb]\n    return a + (x > 0).sum()\n",
         "def f(x, make_dict, n):\n    s = make_dict()\n    _ = s[n > 0]\n    a = (x > 0).sum()\n    _ = x.isin(s[\"ids\"])\n    return a, (x > 0).sum()\n",
         "def f(df, m):\n    a = df[df[\"x\"] == {**m}][\"a\"].sum()\n    b = df[df[\"x\"] == {**m}][\"b\"].sum()\n    return a + b\n",
