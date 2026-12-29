@@ -28,7 +28,7 @@ mod typed {
     use crate::rules::plotly::{is_string, plotly_path};
     use crate::types::module_effects::option_call_backend;
     use crate::types::{
-        ImportWalkStatus, ProbeId, TypeEvidence, collect_imported_side_effects,
+        ImportWalkStatus, ObjectLibrary, ProbeId, TypeEvidence, collect_imported_side_effects,
         expr_matches_probe_with_caller_propagation,
     };
 
@@ -43,10 +43,16 @@ mod typed {
         pandas_tints: Vec<Diagnostic>,
         express: Option<Evidence>,
         graph: Option<Evidence>,
-        pandas: Option<Evidence>,
+        pandas: Option<PandasDraw>,
         imports_plotly: bool,
         area_trace: bool,
         other_trace: bool,
+    }
+
+    // The curated backend variant needs a plot call, but the receiver
+    // can be unknown after an unstubbed pandas operation.
+    struct PandasDraw {
+        receiver: Option<Evidence>,
     }
 
     #[derive(Default)]
@@ -56,11 +62,11 @@ mod typed {
     }
 
     impl Backend {
-        fn record(&mut self, range: TextRange, plotly: bool) {
-            if plotly {
-                self.first.get_or_insert(range);
-            } else {
+        fn record(&mut self, top_level: Option<TextRange>, plotly: bool) {
+            if !plotly {
                 self.conflict = true;
+            } else if self.first.is_none() {
+                self.first = top_level;
             }
         }
     }
@@ -125,11 +131,15 @@ mod typed {
                         target,
                         &["pandas", "options", "plotting", "backend"],
                     ) && checker.resolves_unambiguously_to_module(target, "pandas")
+                        && checker.facts().is_some_and(|facts| {
+                            facts.provider().library_member(target, "pandas").is_some()
+                        })
                     {
+                        let top_level = checker.semantic().at_top_level().then_some(stmt.range());
                         checker
                             .plotly_templates
                             .backend
-                            .record(stmt.range(), is_string(&assign.value, "plotly"));
+                            .record(top_level, is_string(&assign.value, "plotly"));
                     }
                     if tinted(&assign.value)
                         && plotly_path(checker, target).is_some_and(|path| {
@@ -146,6 +156,24 @@ mod typed {
         }
     }
 
+    fn intact_option_function(checker: &Checker<'_>, func: &Expr, reset: bool) -> bool {
+        let Some(facts) = checker.facts() else {
+            return false;
+        };
+        let provider = facts.provider();
+        if func.is_name_expr() {
+            // A direct from-import has no module expression to inspect.
+            let path = if reset {
+                "pandas.reset_option"
+            } else {
+                "pandas.set_option"
+            };
+            !provider.member_written(path)
+        } else {
+            provider.library_member(func, "pandas").is_some()
+        }
+    }
+
     fn check_backend(checker: &mut Checker<'_>, call: &ExprCall) {
         if call
             .arguments
@@ -158,6 +186,7 @@ mod typed {
         let reset = semantic.matches_qualified_name(&call.func, &["pandas", "reset_option"]);
         if (reset || semantic.matches_qualified_name(&call.func, &["pandas", "set_option"]))
             && checker.resolves_unambiguously_to_module(&call.func, "pandas")
+            && intact_option_function(checker, &call.func, reset)
             && let Some(backend) = option_call_backend(call, reset)
         {
             // Only the exact two-argument selection is a curated positive.
@@ -168,7 +197,7 @@ mod typed {
             checker
                 .plotly_templates
                 .backend
-                .record(call.range(), plotly);
+                .record(semantic.at_top_level().then_some(call.range()), plotly);
         }
     }
 
@@ -186,6 +215,10 @@ mod typed {
         if name == "update_layout" {
             if let Some(value) = template
                 && let Some(proof) = figure(checker, &attr.value)
+                && let Fact::Type(evidence) = &proof.fact
+                && checker
+                    .facts()
+                    .is_some_and(|facts| !facts.provider().method_written(evidence, name))
             {
                 report_tint(checker, value.range(), proof);
             }
@@ -307,8 +340,14 @@ mod typed {
                 let diagnostic = tint_diagnostic(checker, value.range(), proof);
                 checker.plotly_templates.pandas_tints.push(diagnostic);
             }
-        } else if checker.plotly_templates.pandas.is_none() && !customized(checker) {
-            checker.plotly_templates.pandas = pandas_receiver(checker, receiver);
+        } else if checker.plotly_templates.pandas.is_none()
+            && !customized(checker)
+            && let Some(facts) = checker.facts()
+        {
+            let proof = pandas_receiver(checker, receiver);
+            if proof.is_some() || !facts.is_foreign_frame(receiver, ObjectLibrary::Pandas) {
+                checker.plotly_templates.pandas = Some(PandasDraw { receiver: proof });
+            }
         }
     }
 
@@ -430,10 +469,19 @@ mod typed {
         if effects.plotly_global_template.may_be_set() {
             return;
         }
+        let mut receiver = None;
         let candidate = if effects.plotly_express_template.may_be_set() {
             graph
+        } else if let Some((range, draw)) = pandas {
+            receiver = draw.receiver;
+            let proof = TypeEvidence::matched_with(
+                vec![],
+                Some("pandas.options.plotting.backend".into()),
+                Some("Pandas selects the Plotly backend".into()),
+            );
+            Some((range, Evidence::new(range, Fact::Type(proof))))
         } else {
-            express.or(graph).or(pandas)
+            express.or(graph)
         };
         let Some((range, mut proof)) = candidate else {
             return;
@@ -449,6 +497,7 @@ mod typed {
         let mut diagnostic = checker.diagnostic(&RULE, range,
             "Plotly uses its tinted default grid here. Choose a template or set plotly.io.templates.default once.");
         diagnostic.evidence.push(proof);
+        diagnostic.evidence.extend(receiver);
         checker.emit(diagnostic);
     }
 }

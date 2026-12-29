@@ -14,14 +14,15 @@ use crate::diagnostic::IMPORT_ALIAS_ISOLATION_GROUP;
 use crate::rules::{numpy::numpy_import_alias, python::import_alias};
 
 /// Before Python 3.12 a nested string cannot reuse the f-string delimiter.
+/// Template strings expose the spelling of every interpolation at runtime.
 pub(crate) fn in_f_string(checker: &Checker<'_>) -> bool {
     checker
         .semantic()
         .current_expressions()
-        .any(Expr::is_f_string_expr)
+        .any(|expr| matches!(expr, Expr::FString(_) | Expr::TString(_)))
 }
 
-/// Debug fields include their source spelling in the resulting string.
+/// Debug fields and template string interpolations expose their source spelling.
 #[cfg(feature = "typed")]
 pub(crate) fn in_debug_field(checker: &Checker<'_>, range: TextRange) -> bool {
     fn contains_debug(
@@ -38,7 +39,7 @@ pub(crate) fn in_debug_field(checker: &Checker<'_>, range: TextRange) -> bool {
         })
     }
     checker.semantic().current_expressions().any(|expr| {
-        matches!(expr, Expr::FString(f) if f.value.f_strings().any(|part| contains_debug(&part.elements, range)))
+        expr.is_t_string_expr() || matches!(expr, Expr::FString(f) if f.value.f_strings().any(|part| contains_debug(&part.elements, range)))
     })
 }
 
@@ -138,11 +139,16 @@ pub(crate) fn binds_or_suspends(expr: &Expr) -> bool {
 /// Returns `true` if a read of `name`, as bound in the current scope, sits outside `range`.
 fn is_read_outside(checker: &Checker<'_>, name: &str, range: TextRange) -> bool {
     let semantic = checker.semantic();
-    semantic
-        .current_scope()
-        .get_all(name)
-        .flat_map(|id| semantic.binding(id).references())
-        .any(|id| !range.contains_range(semantic.reference(id).range()))
+    checker.externally_rebound(semantic.scope_id, name)
+        || semantic.current_scope().get_all(name).any(|id| {
+            let binding = semantic.binding(id);
+            matches!(
+                binding.kind,
+                BindingKind::Global(_) | BindingKind::Nonlocal(_, _)
+            ) || binding
+                .references()
+                .any(|id| !range.contains_range(semantic.reference(id).range()))
+        })
 }
 
 /// Range of `expr`, including the parentheses that it has inside `parent`.

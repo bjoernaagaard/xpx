@@ -22,7 +22,8 @@ mod typed {
     use crate::checker::Checker;
     use crate::diagnostic::{Evidence, Fact};
     use crate::edits::{
-        ImportTarget, binds_or_suspends, comprehension_clause, expression_edit, resolve_import,
+        ImportTarget, binds_or_suspends, comprehension_clause, expression_edit, in_debug_field,
+        resolve_import,
     };
     use crate::types::{ProbeId, expr_matches_probe_with_caller_propagation};
 
@@ -34,7 +35,6 @@ mod typed {
         let provider = facts.provider();
         if provider.member_written("polars.LazyFrame")
             || provider.member_written("polars.LazyFrame.collect")
-            || provider.member_written("polars.lazyframe.frame.LazyFrame.collect")
         {
             return;
         }
@@ -44,7 +44,7 @@ mod typed {
             receiver,
             ProbeId::PolarsLazyFrame,
         );
-        if !evidence.matched {
+        if !evidence.matched || provider.method_written(&evidence, "collect") {
             return;
         }
         let mut diagnostic = checker.diagnostic(&RULE, call.range(),
@@ -58,6 +58,7 @@ mod typed {
 
     fn batch(checker: &Checker<'_>, call: &ExprCall, receiver: &Expr) -> Option<Fix> {
         if !call.arguments.is_empty()
+            || in_debug_field(checker, call.range())
             || checker
                 .facts()?
                 .provider()

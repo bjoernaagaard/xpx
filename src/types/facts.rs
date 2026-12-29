@@ -387,9 +387,7 @@ impl<'a, 'db, 'ast> FileFacts<'a, 'db, 'ast> {
 
     /// Whether `name` can only be the builtin of that name.
     pub(crate) fn is_builtin(&self, name: &ast::ExprName) -> bool {
-        self.provider
-            .raw_reaching_definitions(name)
-            .is_some_and(|(definitions, _, _)| definitions.is_empty())
+        self.provider.is_builtin(name)
     }
 }
 

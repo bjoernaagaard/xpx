@@ -386,8 +386,11 @@ struct ModuleWrites<'a, 'db> {
 }
 
 impl ModuleWrites<'_, '_> {
-    fn record(&mut self, attr: &ast::ExprAttribute) {
-        let Some(base) = self.provider.inferred_type(&attr.value) else {
+    fn record(&mut self, receiver: &ast::Expr, member: &str) {
+        if let Some(path) = self.provider.module_path(receiver) {
+            self.paths.insert(format!("{path}.{member}"));
+        }
+        let Some(base) = self.provider.inferred_type(receiver) else {
             return;
         };
         let db = self.provider.db;
@@ -399,13 +402,10 @@ impl ModuleWrites<'_, '_> {
         };
         for &ty in alternatives {
             if let Some(TypeDefinition::Module(module)) = ty.definition(db, &env) {
+                self.paths.insert(format!("{}.{member}", module.name(db)));
+            } else if let Some(class) = nominal_class_fqn_of_type(db, &env, ty) {
                 self.paths
-                    .insert(format!("{}.{}", module.name(db), attr.attr));
-            } else if attr.attr.as_str() == "collect"
-                && let Some(class) = nominal_class_fqn_of_type(db, &env, ty)
-            {
-                self.paths
-                    .insert(format!("{}.{}.collect", class.module, class.name));
+                    .insert(format!("{}.{}.{member}", class.module, class.name));
             }
         }
     }
@@ -413,13 +413,28 @@ impl ModuleWrites<'_, '_> {
 
 impl<'ast> Visitor<'ast> for ModuleWrites<'_, '_> {
     fn visit_expr(&mut self, expr: &'ast ast::Expr) {
-        if let ast::Expr::Attribute(attr) = expr
-            && !attr.ctx.is_load()
-        {
-            self.record(attr);
-            if let Some(path) = self.provider.module_path(expr) {
-                self.paths.insert(path);
+        match expr {
+            ast::Expr::Attribute(attr) if !attr.ctx.is_load() => {
+                self.record(&attr.value, attr.attr.as_str());
             }
+            ast::Expr::Subscript(sub) if !sub.ctx.is_load() => {
+                if let ast::Expr::Attribute(dict) = &*sub.value
+                    && dict.attr.as_str() == "__dict__"
+                    && let ast::Expr::StringLiteral(key) = &*sub.slice
+                {
+                    self.record(&dict.value, key.value.to_str());
+                }
+            }
+            ast::Expr::Call(call) => {
+                if let ast::Expr::Name(name) = &*call.func
+                    && name.id == "setattr"
+                    && let [base, ast::Expr::StringLiteral(key), _] = &*call.arguments.args
+                    && self.provider.is_builtin(name)
+                {
+                    self.record(base, key.value.to_str());
+                }
+            }
+            _ => {}
         }
         walk_expr(self, expr);
     }
@@ -471,6 +486,12 @@ impl<'db> TyTypeProvider<'db> {
         expr.inferred_type(self.model())
     }
 
+    pub(crate) fn is_builtin(&self, name: &ast::ExprName) -> bool {
+        self.model()
+            .reaching_definitions(name)
+            .is_some_and(|defs| defs.definitions().is_empty())
+    }
+
     /// Returns raw reaching `Definition` handles for same-file AST inspection.
     pub fn raw_reaching_definitions(
         &self,
@@ -512,11 +533,15 @@ impl<'db> TyTypeProvider<'db> {
                     .any(|(end, _)| writes.contains(&path[..end])))
     }
 
-    pub(crate) fn callee_written(&self, func: &ast::Expr) -> bool {
+    pub(crate) fn method_written(&self, proof: &TypeEvidence, method: &str) -> bool {
         !self.writes().is_empty()
-            && self
-                .module_path(func)
-                .is_some_and(|path| self.member_written(&path))
+            && proof.matched_fqns.iter().any(|class| {
+                self.member_written(&format!("{}.{}.{method}", class.module, class.name))
+            })
+    }
+
+    pub(crate) fn has_member_writes(&self) -> bool {
+        !self.writes().is_empty()
     }
 
     fn writes(&self) -> &FxHashSet<String> {
@@ -532,7 +557,7 @@ impl<'db> TyTypeProvider<'db> {
         })
     }
 
-    fn module_path(&self, expr: &ast::Expr) -> Option<String> {
+    pub(crate) fn module_path(&self, expr: &ast::Expr) -> Option<String> {
         let mut path = Vec::new();
         let mut base = expr;
         while let ast::Expr::Attribute(attr) = base {

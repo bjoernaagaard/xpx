@@ -401,7 +401,6 @@ pd.options.plotting.backend = 'plotly'
         "set_option('plotting.backend', 'plotly')"
     );
     let source = source.replace("pd.options.plotting.backend = 'plotly'", "");
-    assert_eq!(findings(TEMPLATE, &source).len(), 1);
     for draw in ["line()", "line(template='seaborn')"] {
         let input = source.replace("line()", draw);
         assert_eq!(findings(TEMPLATE, &input).len(), 1);
@@ -642,10 +641,108 @@ fn plotly_pairs_imports_with_uses_and_follows_pandas_callers() {
     let source = "import pandas as pd\npd.options.plotting.backend = 'plotly'\ndef draw(df): return df.plot.line()\ndraw(pd.DataFrame())";
     let reports = findings(TEMPLATE, source);
     assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].evidence[0].range, reports[0].range);
     assert!(
-        reports[0].evidence[0]
+        reports[0].evidence[1]
             .fact
             .to_string()
             .contains("proven via 1 intra-file caller")
     );
+}
+
+#[test]
+fn edits_keep_observable_loop_targets_and_interpolation_spelling() {
+    let source = r#"
+import polars as pl
+lf = pl.LazyFrame()
+f"{[lf.collect() for x in range(2)]=}"
+t"{[lf.collect() for x in range(2)]}"
+def outer():
+    i = 0
+    def inner():
+        nonlocal i
+        for i in range(2):
+            lf.collect()
+    global j
+    for j in range(2):
+        lf.collect()
+"#;
+    let reports = findings(COLLECT, source);
+    assert_eq!(reports.len(), 4, "{reports:?}");
+    assert!(reports.iter().all(|d| d.fix.is_none()), "{reports:?}");
+    let source = r#"
+import numpy as np
+a = np.eye(2)
+v = np.ones(2)
+t"{a @ np.diag(v)}"
+"#;
+    let reports = findings(DIAGONAL, source);
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].fix.is_none());
+}
+
+#[test]
+fn replaced_members_are_untrusted_through_aliases_and_receiver_chains() {
+    let source = r"
+import polars as pl
+reader = pl.scan_csv
+lf = reader('x')
+other = lf
+for _ in range(2):
+    other.collect()
+    lf.filter(True).collect()
+";
+    assert_eq!(findings(COLLECT, source).len(), 2);
+    for write in [
+        "pl.scan_csv = fake",
+        "setattr(pl, 'scan_csv', fake)",
+        "pl.__dict__['scan_csv'] = fake",
+    ] {
+        let input = source.replace("reader =", &format!("{write}\nreader ="));
+        assert!(findings(COLLECT, &input).is_empty(), "{input}");
+        let imported = input.replace(
+            "reader = pl.scan_csv",
+            "from polars import scan_csv as reader",
+        );
+        assert!(findings(COLLECT, &imported).is_empty(), "{imported}");
+    }
+    for write in ["fig.update_layout", "go.Figure.update_layout"] {
+        let source = format!(
+            "import plotly.graph_objects as go\nfig = go.Figure()\n{write} = fake\nfig.update_layout(template='plotly')\n"
+        );
+        assert!(findings(TEMPLATE, &source).is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn backend_proves_implicit_theme_even_with_unknown_plot_receiver() {
+    let head = "import pandas as pd\nraw = pd.DataFrame()\n";
+    let select = "pd.options.plotting.backend = 'plotly'";
+    for draw in [
+        "raw.dropna().plot.line()",
+        "raw['b'].plot.hist()",
+        "def draw(df): return df.plot.line()",
+    ] {
+        let source = format!(
+            "{head}def setup(): pd.set_option('plotting.backend', 'plotly')\n{select}\n{draw}\n"
+        );
+        let reports = findings(TEMPLATE, &source);
+        assert_eq!(reports.len(), 1, "{source}");
+        assert_eq!(&source[reports[0].range], select);
+        assert_eq!(reports[0].evidence[0].range, reports[0].range);
+        assert!(reports[0].fix.is_none());
+    }
+    for setup in [
+        "pd.options = fake\npd.options.plotting.backend = 'plotly'",
+        "pd.options.plotting = fake\npd.options.plotting.backend = 'plotly'",
+        "pd.set_option = fake\npd.set_option('plotting.backend', 'plotly')",
+        "setattr(pd, 'set_option', fake)\npd.set_option('plotting.backend', 'plotly')",
+        "def setup(): pd.options.plotting.backend = 'plotly'",
+        "def reset(): pd.options.plotting.backend = 'other'\npd.options.plotting.backend = 'plotly'",
+    ] {
+        let source = format!("{head}{setup}\nraw.plot.line()\n");
+        assert!(findings(TEMPLATE, &source).is_empty(), "{source}");
+    }
+    let source = format!("{head}{select}\nclass Other: pass\nOther().plot.line()\n");
+    assert!(findings(TEMPLATE, &source).is_empty());
 }
