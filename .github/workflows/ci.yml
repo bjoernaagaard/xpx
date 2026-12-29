@@ -163,21 +163,16 @@ jobs:
           key: packaging
       - uses: astral-sh/setup-uv@v7
 
-      - name: Build pure wheel and sdist (host)
-        env:
-          CARGO_PROFILE_RELEASE_PANIC: abort
-        run: |
-          uv build --wheel --out-dir dist
-          uv build --sdist --out-dir dist
-
-      - name: Verify sdist builds cleanly into a wheel
+      - name: Build pure sdist and build pure wheel from sdist (host)
         env:
           CARGO_PROFILE_RELEASE_PANIC: abort
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
+          uv build --sdist --out-dir dist
           mkdir -p /tmp/sdist-check
           tar -xzf dist/*.tar.gz -C /tmp/sdist-check
-          uv build --wheel --out-dir /tmp/sdist-check/out /tmp/sdist-check/xpx-*
+          cargo clean --release -p xpx
+          uv build --wheel --out-dir dist /tmp/sdist-check/xpx-*
 
       - name: Build companion wheel
         env:
