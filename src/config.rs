@@ -10,19 +10,14 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use ruff_python_ast::{ModModule, PythonVersion};
+use ruff_python_ast::PythonVersion;
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use serde::de::{self, MapAccess, Visitor, value::MapAccessDeserializer};
 
-use crate::architecture::Architecture;
 use crate::diagnostic::OutputFormat;
-use crate::policy::{Policies, RawPolicy};
 pub use crate::references::CollectedReferences;
-use crate::references::{
-    CollectionMode, ReferenceExtractFlags, collect_references_with_sources,
-    collect_references_with_sources_map, normalize_banned_word, reference_python_files_map,
-};
+use crate::references::normalize_banned_word;
 use crate::registry::{
     Pack, PackSet, RuleMeta, RuleSet, Severity, is_known_selector, matches_selector,
 };
@@ -94,25 +89,12 @@ impl FailOn {
     }
 }
 
-/// Control whether type-aware (`requires_types`) rules run.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
-pub enum TypeCheckMode {
-    /// Run type-aware rules when enabled and supported by this build.
-    #[default]
-    Auto,
-    /// Disable type-aware rules and run pure AST/semantic checks only.
-    Off,
-}
-
 /// Configuration under `[references]` (`xpx.toml`) or `[tool.xpx.references]` (`pyproject.toml`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReferencesConfig {
     pub citation_paths: Vec<PathBuf>,
     pub name_paths: Vec<PathBuf>,
-    pub surname_reference_paths: Vec<PathBuf>,
-    pub title_acronym_paths: Vec<PathBuf>,
     pub banned_words: Vec<String>,
-    pub surname_directory: Option<PathBuf>,
     pub allowed_names: Vec<String>,
 }
 
@@ -171,10 +153,7 @@ where
 struct RawReferencesConfig {
     citation_paths: Vec<String>,
     name_paths: Vec<String>,
-    surname_reference_paths: Vec<String>,
-    title_acronym_paths: Vec<String>,
     banned_words: Vec<String>,
-    surname_directory: Option<String>,
     allowed_names: Vec<String>,
 }
 
@@ -303,11 +282,6 @@ impl Workflow {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 struct RawConfig {
-    policy: Vec<RawPolicy>,
-    #[serde(deserialize_with = "deserialize_opt_table_only")]
-    architecture: Option<Architecture>,
-    #[serde(deserialize_with = "deserialize_table_only")]
-    canonical_apis: BTreeMap<String, toml::Value>,
     #[serde(deserialize_with = "deserialize_opt_table_only")]
     workflow: Option<Workflow>,
     select: Option<Vec<String>>,
@@ -321,7 +295,6 @@ struct RawConfig {
     exclude: Option<Vec<String>>,
     extend_exclude: Vec<String>,
     python_version: Option<String>,
-    python: Option<String>,
     #[serde(deserialize_with = "deserialize_table_only")]
     references: RawReferencesConfig,
     #[serde(deserialize_with = "deserialize_table_only")]
@@ -370,8 +343,6 @@ struct CompiledMatchers {
     excludes: Vec<CompiledExcludeEntry>,
     citation_paths: Vec<ResolvedReferencePath>,
     name_paths: Vec<ResolvedReferencePath>,
-    title_acronym_paths: Vec<ResolvedReferencePath>,
-    surname_reference_paths: Vec<ResolvedReferencePath>,
     canonical_project_root: Option<PathBuf>,
     collected_references: OnceLock<CollectedReferences>,
     pyproject_deps_cache: Mutex<PyprojectDepsCache>,
@@ -380,7 +351,6 @@ struct CompiledMatchers {
 /// Validated project configuration loaded from `xpx.toml`, `pyproject.toml`, or defaults.
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub(crate) policies: Option<Arc<Policies>>,
     pub(crate) workflow: Option<Arc<Workflow>>,
     project_root: PathBuf,
     source_file: Option<PathBuf>,
@@ -395,7 +365,6 @@ pub struct Config {
     exclude: Option<Vec<String>>,
     extend_exclude: Vec<String>,
     python_version: Option<PythonVersion>,
-    python: Option<PathBuf>,
     references: ReferencesConfig,
     pub targets: crate::upgrade::Targets,
     library_versions: Arc<LibraryVersions>,
@@ -429,7 +398,6 @@ impl Config {
         Self {
             project_root,
             source_file: None,
-            policies: None,
             workflow: None,
             select: None,
             ignore: None,
@@ -442,7 +410,6 @@ impl Config {
             exclude: None,
             extend_exclude: Vec::new(),
             python_version: None,
-            python: None,
             references: ReferencesConfig::default(),
             targets: crate::upgrade::Targets::default(),
             library_versions: Arc::new(LibraryVersions::default()),
@@ -454,8 +421,6 @@ impl Config {
                 excludes,
                 citation_paths: Vec::new(),
                 name_paths: Vec::new(),
-                title_acronym_paths: Vec::new(),
-                surname_reference_paths: Vec::new(),
                 canonical_project_root,
                 collected_references: OnceLock::new(),
                 pyproject_deps_cache: Mutex::new(FxHashMap::default()),
@@ -495,24 +460,12 @@ impl Config {
             config.compiled.canonical_project_root.as_deref(),
             &references.name_paths,
         );
-        let title_acronym_paths = compile_reference_paths(
-            &config.project_root,
-            config.compiled.canonical_project_root.as_deref(),
-            &references.title_acronym_paths,
-        );
-        let surname_reference_paths = compile_reference_paths(
-            &config.project_root,
-            config.compiled.canonical_project_root.as_deref(),
-            &references.surname_reference_paths,
-        );
         config.references = references;
         config.compiled = Arc::new(CompiledMatchers {
             per_file_ignores: Vec::new(),
             excludes: config.compiled.excludes.clone(),
             citation_paths,
             name_paths,
-            title_acronym_paths,
-            surname_reference_paths,
             canonical_project_root: config.compiled.canonical_project_root.clone(),
             collected_references: OnceLock::new(),
             pyproject_deps_cache: Mutex::new(FxHashMap::default()),
@@ -809,11 +762,6 @@ impl Config {
             .map(|v| parse_config_python_version(v, &label))
             .transpose()?;
 
-        let python = raw
-            .python
-            .map(|p| validate_nonempty_path(&p, "python", &label))
-            .transpose()?;
-
         let references = validate_references(raw.references, &label)?;
         let library_version_overrides =
             LibraryVersions::from_overrides(&raw.library_versions, &label)?;
@@ -841,16 +789,6 @@ impl Config {
             canonical_project_root.as_deref(),
             &references.name_paths,
         );
-        let title_acronym_paths = compile_reference_paths(
-            &project_root,
-            canonical_project_root.as_deref(),
-            &references.title_acronym_paths,
-        );
-        let surname_reference_paths = compile_reference_paths(
-            &project_root,
-            canonical_project_root.as_deref(),
-            &references.surname_reference_paths,
-        );
 
         let rules: BTreeMap<String, Severity> =
             raw.rules.into_iter().map(|(k, v)| (k, v.0)).collect();
@@ -862,7 +800,6 @@ impl Config {
             }),
             project_root,
             source_file,
-            policies: None,
             select: raw.select,
             ignore: raw.ignore,
             per_file_ignores: raw.per_file_ignores,
@@ -874,7 +811,6 @@ impl Config {
             exclude: raw.exclude,
             extend_exclude: raw.extend_exclude,
             python_version,
-            python,
             references,
             targets: crate::upgrade::Targets::default(),
             library_versions,
@@ -886,8 +822,6 @@ impl Config {
                 excludes,
                 citation_paths,
                 name_paths,
-                title_acronym_paths,
-                surname_reference_paths,
                 canonical_project_root,
                 collected_references: OnceLock::new(),
                 pyproject_deps_cache: Mutex::new(FxHashMap::default()),
@@ -896,78 +830,11 @@ impl Config {
         if let Some(search) = search {
             config = config.with_manifest(search)?;
         }
-        // Intern policy metadata only after every fallible config check has passed.
-        config.policies = Policies::compile(raw.policy, raw.canonical_apis, raw.architecture)
-            .with_context(|| format!("invalid {label}"))?;
         Ok(config)
     }
 
-    #[must_use]
-    pub fn policy_rule(&self, id: &str) -> Option<&'static RuleMeta> {
-        self.policies.as_ref()?.rules().find(|r| r.id == id)
-    }
-
-    pub fn architecture_warning(
-        &self,
-        rules: &RuleSet,
-        mode: TypeCheckMode,
-    ) -> Option<&'static str> {
-        let architecture = self.policies.as_ref()?.architecture.as_ref()?;
-        if !architecture.rules().any(|rule| rules.is_enabled(rule)) {
-            return None;
-        }
-        if !cfg!(feature = "typed") {
-            Some("Skipping [architecture]: import contracts require xpx-typed.")
-        } else if mode == TypeCheckMode::Off {
-            Some("Skipping [architecture]: --type-check off disables import contracts.")
-        } else {
-            None
-        }
-    }
-
-    pub fn rule_set(
-        &self,
-        select: Option<&[String]>,
-        ignore: &[String],
-        mode: TypeCheckMode,
-    ) -> Result<RuleSet> {
-        match &self.policies {
-            Some(policies) => {
-                let mut rules = RuleSet::with_policies(select, ignore, mode, policies.rules())?;
-                policies.enable_architecture(&mut rules);
-                Ok(rules)
-            }
-            None => RuleSet::from_optional_selectors_with_mode(select, ignore, mode),
-        }
-    }
-
-    pub fn policy_test_path(&self, path: &Path) -> Result<PathBuf> {
-        let cwd;
-        let root = if self.project_root.as_os_str().is_empty() {
-            cwd = std::env::current_dir()?;
-            cwd.as_path()
-        } else {
-            &self.project_root
-        };
-        let candidate = root.join(path);
-        let fallback;
-        let canonical_root = if let Some(root) = self.compiled.canonical_project_root.as_deref() {
-            root
-        } else {
-            fallback = crate::diagnostic::canonicalize_existing_ancestor(root)
-                .context("cannot resolve the project root")?;
-            fallback.as_path()
-        };
-        if path.file_name().is_none()
-            || path
-                .components()
-                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
-            || crate::diagnostic::canonicalize_existing_ancestor(&candidate)
-                .is_none_or(|resolved| !resolved.starts_with(canonical_root))
-        {
-            bail!("--path must name a project-relative file inside the project root");
-        }
-        Ok(candidate)
+    pub fn rule_set(&self, select: Option<&[String]>, ignore: &[String]) -> Result<RuleSet> {
+        RuleSet::from_optional_selectors(select, ignore)
     }
 
     pub(crate) fn relative_path(&self, path: &Path) -> Option<PathBuf> {
@@ -1060,18 +927,6 @@ impl Config {
             self.library_versions = self.resolve_floors_in_dir(dir);
         }
         self
-    }
-
-    #[must_use]
-    pub fn python(&self) -> Option<&Path> {
-        self.python.as_deref()
-    }
-
-    /// Resolve the configured interpreter relative to the project, preserving
-    /// symlinks so a virtual environment keeps its own site-packages.
-    #[must_use]
-    pub fn resolved_python(&self) -> Option<PathBuf> {
-        self.python().map(|path| self.project_root().join(path))
     }
 
     #[must_use]
@@ -1218,10 +1073,7 @@ impl Config {
         if ignored.is_empty() {
             base
         } else {
-            Cow::Owned(base.without_selectors_and_policies(
-                &ignored,
-                self.policies.iter().flat_map(|p| p.rules()),
-            ))
+            Cow::Owned(base.without_selectors(&ignored))
         }
     }
 
@@ -1254,131 +1106,17 @@ impl Config {
         self.matches_reference_paths(&self.compiled.name_paths, path)
     }
 
-    /// Lazily collect and cache project-wide source words configured under `[references]`.
+    /// Lazily compile explicit banned words configured under `[references]`.
     #[must_use]
     pub fn collected_references(&self) -> &CollectedReferences {
-        self.compiled.collected_references.get_or_init(|| {
-            collect_references_with_sources(
-                &self.project_root,
-                &self.references,
-                self,
-                &FxHashMap::default(),
-            )
-        })
-    }
-
-    /// Return project-wide source words for checking `path` with an already-parsed `module`.
-    /// On-disk references are cached deterministically without mutating the shared cache:
-    /// - For an unchanged on-disk corpus file, returns the cached snapshot in O(1) without
-    ///   re-traversing `module` or cloning.
-    /// - For a modified in-memory buffer of an on-disk corpus file, replaces that file's
-    ///   contribution locally (preserving words supplied by other files or explicit config).
-    /// - For an on-disk file outside the collected corpus (including excluded/gitignored files),
-    ///   returns the cached snapshot untouched.
-    /// - For a nonexistent virtual path matching unexcluded reference paths, merges any newly
-    ///   extracted words locally without mutating the shared cache.
-    pub(crate) fn collected_references_for_module<'a>(
-        &'a self,
-        path: &Path,
-        source: &str,
-        module: &ModModule,
-    ) -> Cow<'a, CollectedReferences> {
-        let base = self.collected_references();
-        if !self.has_docstring_reference_paths() {
-            return Cow::Borrowed(base);
-        }
-        let canon = crate::references::canonical_or_lexical(path);
-        if let Some(contrib) = base.file_contribution(&canon) {
-            if contrib.matches_source(source) {
-                return Cow::Borrowed(base);
-            }
-            return base
-                .with_replaced_file_module(contrib, module)
-                .map_or(Cow::Borrowed(base), Cow::Owned);
-        }
-        if path.exists() {
-            return Cow::Borrowed(base);
-        }
-        let flags = ReferenceExtractFlags {
-            acronyms: self
-                .matches_unexcluded_reference_paths(&self.compiled.title_acronym_paths, path),
-            surnames: self
-                .matches_unexcluded_reference_paths(&self.compiled.surname_reference_paths, path),
-        };
-        if !flags.acronyms && !flags.surnames {
-            return Cow::Borrowed(base);
-        }
-        base.merged_with_virtual_module(module, flags)
-            .map_or(Cow::Borrowed(base), Cow::Owned)
-    }
-
-    pub(crate) fn init_references_with_sources_map(
-        &self,
-        files_map: &BTreeMap<PathBuf, ReferenceExtractFlags>,
-        pre_read: &FxHashMap<PathBuf, &str>,
-    ) {
-        if self.is_references_initialized() {
-            return;
-        }
-        let mode = if rayon::current_thread_index().is_some() {
-            CollectionMode::Serial
-        } else {
-            CollectionMode::Parallel
-        };
-        let refs = collect_references_with_sources_map(
-            &self.project_root,
-            &self.references,
-            Some(files_map),
-            pre_read,
-            mode,
-        );
-        let _ = self.compiled.collected_references.set(refs);
+        self.compiled
+            .collected_references
+            .get_or_init(|| CollectedReferences::from_config(&self.references))
     }
 
     #[must_use]
     pub(crate) fn has_source_reference_config(&self) -> bool {
         !self.references.banned_words.is_empty()
-            || self.references.surname_directory.is_some()
-            || !self.references.title_acronym_paths.is_empty()
-            || !self.references.surname_reference_paths.is_empty()
-    }
-
-    #[must_use]
-    pub(crate) fn has_docstring_reference_paths(&self) -> bool {
-        !self.references.title_acronym_paths.is_empty()
-            || !self.references.surname_reference_paths.is_empty()
-    }
-
-    #[must_use]
-    pub fn has_filesystem_reference_config(&self) -> bool {
-        self.has_docstring_reference_paths() || self.references.surname_directory.is_some()
-    }
-
-    #[must_use]
-    pub(crate) fn is_references_initialized(&self) -> bool {
-        self.compiled.collected_references.get().is_some()
-    }
-
-    #[must_use]
-    pub(crate) fn with_fresh_references(&self) -> Self {
-        let mut cloned = self.clone();
-        cloned.compiled = Arc::new(CompiledMatchers {
-            per_file_ignores: self.compiled.per_file_ignores.clone(),
-            excludes: self.compiled.excludes.clone(),
-            citation_paths: self.compiled.citation_paths.clone(),
-            name_paths: self.compiled.name_paths.clone(),
-            title_acronym_paths: self.compiled.title_acronym_paths.clone(),
-            surname_reference_paths: self.compiled.surname_reference_paths.clone(),
-            canonical_project_root: self.compiled.canonical_project_root.clone(),
-            collected_references: OnceLock::new(),
-            pyproject_deps_cache: Mutex::new(FxHashMap::default()),
-        });
-        cloned
-    }
-
-    #[must_use]
-    pub(crate) fn reference_python_files_map(&self) -> BTreeMap<PathBuf, ReferenceExtractFlags> {
-        reference_python_files_map(&self.project_root, &self.references, self)
     }
 
     fn matches_reference_paths(&self, entries: &[ResolvedReferencePath], path: &Path) -> bool {
@@ -1403,37 +1141,6 @@ impl Config {
                 .as_ref()
                 .is_some_and(|canon| candidate_canonical.starts_with(canon))
         })
-    }
-
-    fn matches_unexcluded_reference_paths(
-        &self,
-        entries: &[ResolvedReferencePath],
-        path: &Path,
-    ) -> bool {
-        let candidate_lexical = resolve_candidate_lexical(&self.project_root, path);
-        for entry in entries {
-            let matched_root = if lexical_starts_with(&candidate_lexical, &entry.lexical) {
-                Some(entry.lexical.as_path())
-            } else {
-                entry
-                    .canonical
-                    .as_deref()
-                    .filter(|canon| lexical_starts_with(&candidate_lexical, canon))
-            };
-            if let Some(root) = matched_root {
-                let walk_root = if root.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    root
-                };
-                if candidate_lexical == root
-                    || !self.is_excluded_entry(&candidate_lexical, walk_root, false)
-                {
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     /// Returns `true` if `path` (visited under `walk_root`) matches `exclude` or `extend-exclude`.
@@ -1498,31 +1205,8 @@ fn format_parse_error(source_file: Option<&Path>, err: &toml::de::Error) -> anyh
 }
 
 fn validate_raw_config(raw: &RawConfig, label: &str) -> Result<()> {
-    if let Some(architecture) = &raw.architecture {
-        architecture
-            .validate()
-            .with_context(|| format!("invalid {label}"))?;
-        for rule in architecture.rules() {
-            if raw
-                .policy
-                .iter()
-                .any(|p| Some(p.id.as_str()) == rule.id.strip_prefix("policy/"))
-            {
-                bail!("invalid {label}: duplicate policy `{}`", rule.id);
-            }
-        }
-    }
     let validate = |selector: &str, field: &str| -> Result<()> {
-        if !is_known_selector(selector)
-            && !raw
-                .architecture
-                .iter()
-                .flat_map(Architecture::rules)
-                .any(|rule| rule.id == selector)
-            && !selector
-                .strip_prefix("policy/")
-                .is_some_and(|id| raw.policy.iter().any(|p| p.id == id))
-        {
+        if !is_known_selector(selector) {
             bail!("invalid {label}: unknown rule or pack selector `{selector}` in `{field}`");
         }
         Ok(())
@@ -1625,24 +1309,11 @@ fn validate_references(raw: RawReferencesConfig, label: &str) -> Result<Referenc
     Ok(ReferencesConfig {
         citation_paths: validate_paths(raw.citation_paths, "references.citation-paths")?,
         name_paths: validate_paths(raw.name_paths, "references.name-paths")?,
-        surname_reference_paths: validate_paths(
-            raw.surname_reference_paths,
-            "references.surname-reference-paths",
-        )?,
-        title_acronym_paths: validate_paths(
-            raw.title_acronym_paths,
-            "references.title-acronym-paths",
-        )?,
         banned_words: raw
             .banned_words
             .iter()
             .map(|item| validate_banned_word(item, label))
             .collect::<Result<Vec<_>>>()?,
-        surname_directory: raw
-            .surname_directory
-            .as_deref()
-            .map(|s| validate_nonempty_path(s, "references.surname-directory", label))
-            .transpose()?,
         allowed_names: validate_words(raw.allowed_names, "references.allowed-names")?,
     })
 }
@@ -2130,7 +1801,6 @@ format = "compact"
 exclude = ["vendor"]
 extend-exclude = ["scratch/**"]
 python-version = "3.12"
-python = ".venv/bin/python"
 
 [per-file-ignores]
 "tests/**" = ["python/hasattr-probe"]
@@ -2143,10 +1813,7 @@ python = ".venv/bin/python"
 [references]
 citation-paths = ["src", "scripts/paper.py"]
 name-paths = ["src", "tests"]
-surname-reference-paths = ["src"]
-title-acronym-paths = ["src"]
 banned-words = ["webel", "mstl"]
-surname-directory = "papers"
 allowed-names = ["distortion"]
 "#;
 
@@ -2172,7 +1839,6 @@ allowed-names = ["distortion"]
         assert_eq!(cfg.exclude(), Some(&["vendor".to_string()][..]));
         assert_eq!(cfg.extend_exclude(), &["scratch/**".to_string()]);
         assert_eq!(cfg.python_version(), Some(PythonVersion::PY312));
-        assert_eq!(cfg.python(), Some(Path::new(".venv/bin/python")));
         assert_eq!(
             cfg.references().citation_paths,
             vec![PathBuf::from("src"), PathBuf::from("scripts/paper.py")]
@@ -2180,10 +1846,6 @@ allowed-names = ["distortion"]
         assert_eq!(
             cfg.references().name_paths,
             vec![PathBuf::from("src"), PathBuf::from("tests")]
-        );
-        assert_eq!(
-            cfg.references().surname_directory,
-            Some(PathBuf::from("papers"))
         );
         assert_eq!(cfg.references().banned_words, vec!["webel", "mstl"]);
         assert_eq!(cfg.references().allowed_names, vec!["distortion"]);

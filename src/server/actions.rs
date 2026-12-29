@@ -36,12 +36,7 @@ impl Actions {
 
     /// Yield between validations so cancellation, edits and disconnects can
     /// interrupt a large selection without losing work on unrelated input.
-    pub fn advance(
-        &mut self,
-        doc: &Document,
-        versioned: bool,
-        #[cfg(feature = "typed")] buffers: &xpx::types::overlay::BufferSource<'_>,
-    ) -> Option<Vec<CodeAction>> {
+    pub fn advance(&mut self, doc: &Document, versioned: bool) -> Option<Vec<CodeAction>> {
         let Some(options) = &doc.options else {
             return Some(Vec::new());
         };
@@ -75,14 +70,7 @@ impl Actions {
         {
             let mut options = options.clone();
             options.fix = true;
-            if let Some(diff) = doc
-                .check(
-                    &options,
-                    #[cfg(feature = "typed")]
-                    buffers,
-                )
-                .diff
-            {
+            if let Some(diff) = doc.check(&options).diff {
                 let range = Range::new(
                     lsp_types::Position::default(),
                     doc.position(doc.text.text_len()),

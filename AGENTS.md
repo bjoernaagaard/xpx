@@ -1,6 +1,6 @@
 # `xpx` Architecture & Rule-Porting Contract
 
-`xpx` is a standalone, single-binary Rust Python analyzer built on Astral's pinned `0.0.25` crates (`ruff_python_parser`, `ruff_python_ast`, `ruff_python_semantic`, `ruff_python_index`, `ruff_python_trivia`, `ruff_python_importer`, `ruff_python_codegen`, `ruff_python_edits`, `ruff_diagnostics`, `ruff_annotate_snippets`, `ruff_source_file`, `ruff_text_size`).
+`xpx` is a standalone, single-binary Rust Python analyzer built on Astral's pinned `0.0.25` crates (`ruff_python_parser`, `ruff_python_ast`, `ruff_python_semantic`, `ruff_python_index`, `ruff_python_trivia`, `ruff_python_importer`, `ruff_python_codegen`, `ruff_python_edits`, `ruff_diagnostics`, `ruff_annotate_snippets`, `ruff_source_file`, `ruff_text_size`, `ruff_notebook`).
 
 Source specs and golden samples live in `/home/bsa/Code/curated-rules`.
 
@@ -16,11 +16,11 @@ Source specs and golden samples live in `/home/bsa/Code/curated-rules`.
    - Loop context: `checker.in_loop()` (reset across `def`/`class`/`lambda`; excludes comprehension's outermost iterable; includes `while` conditions).
    - Edits & fixes: `ruff_diagnostics::{Edit, Fix}` (`Fix::safe_edit`, `Fix::unsafe_edit`), `src/edits.rs` (`remove_keyword_argument` using `checker.tokens()`), `ruff_python_importer::Insertion`, `ruff_python_codegen::Generator`. Never scan raw source strings for commas/delimiters.
    - Diagnostics rendering: `ruff_annotate_snippets` (already wired in `src/diagnostic.rs`).
-5. **Size & complexity ceilings.** `clippy.toml` caps functions at 120 lines, cognitive complexity at 25, arguments at 6, and bool parameters at 1. `unsafe` is forbidden, `clippy::all` is denied, and `clippy::pedantic` plus the guardrail lints in `Cargo.toml` must pass under `-D warnings`.
+5. **Size, complexity, and build-footprint ceilings.** `clippy.toml` caps functions at 120 lines, cognitive complexity at 25, arguments at 6, and bool parameters at 1. `unsafe` is forbidden, `clippy::all` is denied, and `clippy::pedantic` plus the guardrail lints in `Cargo.toml` must pass under `-D warnings`. Keep integration tests consolidated under `tests/it/` (CI enforces `<= 2` top-level `tests/*.rs` binaries) and keep the stripped Linux release binary (`CARGO_PROFILE_RELEASE_PANIC=abort`) at or below `12,582,912` bytes. Do not add bespoke type checkers, in-memory Git VFS layers, or custom policy DSLs.
 
 ## Rust craft & review rules
 
-- **Application-crate posture:** Treat `xpx` as an application crate, not a published library—concrete types, `anyhow::Result`, undocumented internal `pub` items, pack helpers in `src/rules/<pack>/mod.rs`, and mandatory `=0.0.25` Astral pins are intentional. Avoid speculative traits, generics, or builders (the typed tier’s TypeProvider trait is the exception).
+- **Application-crate posture:** Treat `xpx` as an application crate, not a published library—concrete types, `anyhow::Result`, undocumented internal `pub` items, pack helpers in `src/rules/<pack>/mod.rs`, and mandatory `=0.0.25` Astral pins are intentional. Avoid speculative traits, generics, or builders.
 - **Ownership, panics, and determinism:** Never `.clone()` just to appease the borrow checker (prefer borrows, `std::mem::take`/`Option::take`, or splitting expressions); accept `&str`/`&[T]` over `&String`/`&Vec<T>`. Never `.unwrap()` outside tests; use pattern matching / `let ... else` / `?` instead of check-then-unwrap, and in non-test code state the violated invariant in every `expect()`/`assert!()` message (do not rewrite existing test assertions). Never let `HashMap`/`FxHashSet` iteration order leak into diagnostics, edits, or output. Avoid per-item `format!` allocations in loops (`writeln!` into buffers).
 - **No lint dodging:** Never weaken `[lints]` or add `#[expect(...)]` to get a rule past size or complexity ceilings—split the function or extract a pack helper. Any genuinely justified suppression must use `#[expect(clippy::..., reason = "...")]` on the narrowest item (the CLI binary's stderr expectation in `src/main.rs` is intentional).
 - For version-bounded variants, use `RULE.since(...)` or `RULE.bounded(since, until)` with an independent `.replacement(&[...])` floor for gated edits. Pass the variant to `checker.report*` or `checker.emit_variant(diagnostic, variant)` for evidence-backed diagnostics.
@@ -40,25 +40,6 @@ Source specs and golden samples live in `/home/bsa/Code/curated-rules`.
 4. Register `&<rule_snake_case>::RULE` in the pack’s `RULES` slice (included in `ALL_RULES` by `src/registry.rs`) and dispatch it from `src/rules/<pack>/mod.rs`.
 5. Run the verification gate before moving to the next rule:
    ```bash
-   XPX_REQUIRE_GOLDEN=1 cargo fmt --check && cargo clippy --all-targets -- -D warnings && XPX_REQUIRE_GOLDEN=1 cargo test
+   XPX_REQUIRE_GOLDEN=1 cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && XPX_REQUIRE_GOLDEN=1 cargo test
    ```
-   `tests/it/golden.rs` validates every rule available in the current build against all `# xpd: <rule>` markers in its pack's golden sample files (zero false negatives, zero false positives, ≥1 positive hit per rule unless listed in `RULES_WITHOUT_POSITIVE_MARKERS`, `fix_safety` matches emitted `Fix::applicability()` — use `FixSafety::Mixed` for rules with both safe and unsafe variants, and `Checker::report_full` for per-variant severity overrides) and verifies both `Safe` and `Unsafe` autofixes parse cleanly (with `Safe` fixes clearing diagnostics).
-
-## Porting a typed rule
-
-1. Read the spec in `/home/bsa/Code/curated-rules/extra/fact_gated/<pack>/`, its pack metadata and the referenced samples. Check the positive markers and nearby negatives. Use a pure rule if the match only needs Ruff’s AST and bindings.
-2. Keep the module and its `RuleMeta` available in both builds. Put `&<rule>::RULE` in the pack’s `TYPED_RULES` slice and include the slice once in `PACK_TYPED_RULES` in `src/registry.rs`. This supplies `requires_types()`, selectors and `RuleSet::type_packs()`. Remove any deferred entry for the rule. Keep typed imports, helpers, checks and dispatch behind `#[cfg(feature = "typed")]`. Pure builds must compile without `ruff_db`, Salsa or ty.
-3. Dispatch from the pack’s `check_typed_call` or the appropriate existing visitor hook. Wire new typed hooks in `src/rules/mod.rs` with the active typed pack guard. Check the method name and `checker.is_rule_enabled(&RULE)` before querying `checker.facts()`. Reuse its `TyTypeProvider`, indexed module and shared domain helpers. Fail closed on unknown or ambiguous evidence. Never parse a second tree or build a database inside a rule.
-4. Create an owned report with `checker.diagnostic(&RULE, range, message)`. Add `Evidence::new(range, Fact::Type(evidence))` or the relevant domain fact to `diagnostic.evidence`. Preserve uncertainty, set any variant severity and eligible fix, then call `checker.emit(diagnostic)`. Same-file ranges use the checked source, including concatenated notebook cells. For cross-file evidence, use `.with_origin(origin)` with coordinates captured at inference time and cell-relative notebook ranges. For pure `fact_gated` rules pass `Evidence::note` to `checker.report_fact` with the AST range that established the fact. Describe only what the match proves. Other pure reports default to empty evidence.
-5. Exercise the rule in the hermetic golden harness and focused tests, including shadowed imports, uncertain inputs, fixes and negative cases. Use `build_ty_rayon_pool` with `ruff_db::STACK_SIZE` for typed work, including stdin and historical checks. Passing zero workers honors `RAYON_NUM_THREADS`. Keep notebook edits in the cell-safe pipeline in `src/notebook.rs`. Use the historical filesystem for all Git revision imports.
-6. Run the pure gate above and the full typed gate before moving to the next rule.
-
-   ```bash
-   export XPX_REQUIRE_GOLDEN=1
-   cargo fmt --all -- --check
-   cargo clippy --all-targets --all-features -- -D warnings
-   cargo nextest run --all-targets --all-features
-   cargo test --doc --all-features
-   ```
-
-Typed builds require unwinding for Salsa cancellation. Only pure release and wheel builds may set `CARGO_PROFILE_RELEASE_PANIC=abort`. Keep the stripped pure Linux binary at or below 12,582,912 bytes.
+   `tests/it/golden.rs` validates every registered rule against all `# xpd: <rule>` markers in its pack's golden sample files (zero false negatives, zero false positives, ≥1 positive hit per rule unless listed in `RULES_WITHOUT_POSITIVE_MARKERS`, `fix_safety` matches emitted `Fix::applicability()` — use `FixSafety::Mixed` for rules with both safe and unsafe variants, and `Checker::report_full` for per-variant severity overrides) and verifies both `Safe` and `Unsafe` autofixes parse cleanly (with `Safe` fixes clearing diagnostics).

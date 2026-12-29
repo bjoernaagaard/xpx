@@ -1,6 +1,0 @@
-from typing import Any
-
-class AutoReg:
-    def __init__(self, endog: Any, lags: Any, *args: Any, **kwargs: Any) -> None: ...
-
-def ar_select_order(endog: Any, maxlag: Any, *args: Any, **kwargs: Any) -> Any: ...

@@ -1,6 +1,6 @@
 # xpx
 
-`xpx` analyzes Python files and Jupyter notebooks with **608 domain rules across 42 active packs**, plus `xpx/invalid-suppression` and `xpx/unused-suppression` for inline ignores. `xpx` ships as a standalone Rust binary built on Astral's Python parser and semantic model. Library packs activate only when a file imports a matching module, so unrelated packs skip the file.
+`xpx` analyzes Python files and Jupyter notebooks with **616 domain rules across 44 active packs**, plus `xpx/invalid-suppression` and `xpx/unused-suppression` for inline ignores. `xpx` ships as a standalone Rust binary built on Astral's Python parser and semantic model. Library packs activate only when a file imports a matching module, so unrelated packs skip the file.
 
 ```mermaid
 flowchart LR
@@ -8,7 +8,7 @@ flowchart LR
     Gate --> Sem["Build semantic model"]
     Sem --> Check["Single-pass AST rule walk"]
     Check -->|"default"| Out["pretty, concise, json, sarif, github"]
-    Check -->|"--since or --baseline"| DiffGate["Git or baseline filter"]
+    Check -->|"--baseline"| DiffGate["Baseline filter"]
     DiffGate --> Out
     Check -->|"--fix on disk"| FixDisk["Validated in-place autofix"]
     FixDisk --> Out
@@ -30,27 +30,6 @@ pip install xpx
 ```
 
 `xpx` uses syntax and name resolution without a type checker. CI caps the stripped Linux binary at 12 MiB.
-
-### Type-aware checks
-
-Starting with 0.4.0, use `xpx-typed` to run the same checks plus rules that need Astral's `ty`. For example, `polars/polars-collect-in-loop` checks that the receiver is a `LazyFrame` before reporting a repeated query.
-
-```bash
-uv tool install xpx-typed
-xpx-typed check --select polars/polars-collect-in-loop path/to/project
-```
-
-To install both commands in a virtual environment, run `pip install "xpx[typed]"` or `uv pip install "xpx[typed]"`. The extra pins `xpx-typed` to the same version as `xpx`. The two commands stay independent: `xpx` always runs the pure analyzer, and uninstalling either package leaves the other command in place.
-
-`uv tool install "xpx[typed]"` exposes only `xpx` because uv puts only the requested package's executables on your PATH by default. To expose both commands, run:
-
-```bash
-uv tool install --with-executables-from xpx-typed "xpx[typed]"
-```
-
-`xpx-typed` ships as wheels for Linux (glibc and musl) and macOS on x86-64 and ARM64, and Windows on x86-64. To build it from a checkout with Rust 1.101, run `cargo install --locked --path . --features typed --bin xpx-typed`.
-
-Typed rules assume library APIs behave as declared. If your code replaces methods or functions at runtime, for example with `setattr(np, "diag", ...)`, review suggested fixes before applying them.
 
 ## Quick start
 
@@ -143,43 +122,29 @@ xpx check --format concise path/to/project
 
 - `--min-severity <error|warning|info|hint>` sets the lowest finding severity to report and autofix (default: `hint`).
 - `--fail-on <error|warning|info|hint|never>` sets the lowest post-fix severity that triggers exit code `1` (default: `--min-severity`). Setting `--fail-on` below `--min-severity` or combining `--exit-zero` with `--fail-on` exits with code `2`.
-- `--format json` without `--baseline`, `--since`, or [`--target`](#library-upgrade-reports) writes a JSON array (`[]` on clean runs). Each item sets `"kind"` to `"diagnostic"`, `"syntax-error"`, `"io-error"`, or `"fix-warning"`. Fixable items carry `"fix": { "applicability", "edits" }`, where `"applicability"` is `"safe"`, `"unsafe"`, or `"display-only"`, and each edit carries byte offsets (`start`, `end`), 1-based `location` / `end_location`, and replacement `content`.
+- `--format json` without `--baseline` or [`--target`](#library-upgrade-reports) writes a JSON array (`[]` on clean runs). Each item sets `"kind"` to `"diagnostic"`, `"syntax-error"`, `"io-error"`, or `"fix-warning"`. Fixable items carry `"fix": { "applicability", "edits" }`, where `"applicability"` is `"safe"`, `"unsafe"`, or `"display-only"`, and each edit carries byte offsets (`start`, `end`), 1-based `location` / `end_location`, and replacement `content`.
 - `--format sarif` writes an OASIS SARIF 2.1.0 log (`columnKind: "unicodeCodePoints"`) with deduplicated `tool.driver.rules`, sorted `results`, RFC 3986 artifact URIs, 1-based spans, and stable `primaryLocationLineHash` fingerprints. Execution errors and fix warnings appear under `runs[0].invocations[0].toolExecutionNotifications`.
 - `--format github` writes GitHub Actions workflow annotations.
 - `--statistics` prints per-rule finding counts and fixable counts (including unsafe fixes) in text or JSON.
 
 ## Gate new findings in CI
 
-Gate only newly introduced findings on an existing codebase by comparing against a Git commit or a committed baseline file.
+Gate only newly introduced findings on an existing codebase by comparing against a committed baseline file.
 
 ```mermaid
 flowchart LR
     Current["Current scan"] --> Compare["Match by path, rule, scope, snippet hash, severity"]
-    Ref["--since GIT_REF or --baseline PATH"] --> Compare
+    Ref["--baseline PATH"] --> Compare
     Compare --> New["new -> reported + gates exit code"]
     Compare --> Old["unchanged -> counted in summary"]
     Compare --> Gone["resolved -> counted in summary"]
 ```
 
 ```bash
-# Compare the working tree with the PR merge base
-xpx check --since "$(git merge-base origin/main HEAD)" --fail-on warning
-
 # Save existing findings once, then gate against the baseline
 xpx check --write-baseline xpx-baseline.json
 xpx check --baseline xpx-baseline.json --prune-baseline
 ```
-
-### Comparing against Git (`--since`)
-
-`--since <GIT_REF>` invokes the installed `git` executable and compares the current working tree (staged, unstaged, and untracked files) with `<GIT_REF>`. Both sides apply the current rule settings and path filters. A missing commit or repository exits with code `2`.
-
-- **Renames and copies:** Git rename detection tracks moves from eligible source paths and marks findings in deleted files as resolved. Stage moved files or run `git mv` so Git detects the rename. Moves paired with heavy edits that Git reports as delete + add count the destination as new; extra copies count as new files.
-- **Whole-file scope:** `xpx` analyzes whole files on both sides, so changing an import can flag a call on an untouched line. Invalid historical Python or notebook content supplies no matches. Files that fail to parse today still fail the check and never resolve prior findings.
-- **Symlinks:** Explicit symlink paths filter by the spelling passed on the CLI. A new link can match findings in its target if a repository walk included the target at `<GIT_REF>`. Checking only a retargeted link marks files leaving the selection as resolved and files entering it as new; pass both directories to compare across revisions.
-- **Checkout filters and external paths:** Git applies checkout filters when reading historical blobs (a Git version supporting `GIT_ATTR_SOURCE` applies the commit's `.gitattributes`, and Git LFS may fetch missing objects). Tracked reference docstrings load from `<GIT_REF>`. Both sides share current `references` paths, current `surname-directory` entries, and current contents for explicitly configured ignored files or paths outside the repo. Moving a reference directory together with its config can flag existing names, and catching findings caused solely by adding a `surname-directory` entry requires a saved baseline. Check Git submodules in their own repositories.
-
-### Comparing against a baseline (`--baseline`)
 
 `--write-baseline <PATH>` writes visible findings to a sorted, versioned JSON file and exits with code `0` even when findings exist. Syntax or IO errors prevent the write.
 
@@ -187,16 +152,18 @@ xpx check --baseline xpx-baseline.json --prune-baseline
 - **Matching:** Each finding matches once by normalized path, rule ID, enclosing class and function names, effective severity, and a hash of the finding snippet. Counting separately per effective severity stops an existing warning from hiding a new error; stored entries keep the base rule severity and apply current overrides during comparison.
 - **Edit stability:** Whole-definition findings hash the declaration header so unrelated body edits preserve matches, while body-sensitive findings (such as repeated blocks and element-wise loops) hash the body. Moving a function within a file or adding a comment inside a call preserves matches. Moving a function to another file or adding a second identical finding in the same function counts as new. Notebook code cells share one module.
 - **Pruning:** `--prune-baseline` requires `--baseline` and warns about unmatched entries in the checked scope without editing the file. Review new findings first, then rerun `--write-baseline` on the full project to refresh the snapshot. Rerunning `--write-baseline` replaces the whole file and accepts all current findings.
-- **Mode rules and output:** Run `--since`, `--baseline`, or `--write-baseline` one at a time on disk files without `--fix` or `--diff`. Standard severity and exit flags apply, and syntax or IO errors always surface. Text output prints `new`, `unchanged`, and `resolved` counts. JSON output returns `{"summary":{"new":1,"unchanged":2,"resolved":0},"diagnostics":[...]}` (or `"statistics"` with `--statistics`), placing stale baseline warnings in `summary.warning`. SARIF records counts under `runs[0].properties`; GitHub Actions emits a notice and any warning.
+- **Mode rules and output:** Run `--baseline` or `--write-baseline` one at a time on disk files without `--fix` or `--diff`. Standard severity and exit flags apply, and syntax or IO errors always surface. Text output prints `new`, `unchanged`, and `resolved` counts. JSON output returns `{"summary":{"new":1,"unchanged":2,"resolved":0},"diagnostics":[...]}` (or `"statistics"` with `--statistics`), placing stale baseline warnings in `summary.warning`. SARIF records counts under `runs[0].properties`; GitHub Actions emits a notice and any warning.
 
-External SARIF tools such as `reviewdog` handle PR annotations and SARIF Multitool handles log processing. Run `xpx check --since` first when you need whole-file Git comparison with rename tracking and function-scoped duplicate counts, or `xpx check --baseline` for non-Git environments.
+## Editor server (LSP)
+
+Run `xpx server` to start a stdio Language Server Protocol server providing live diagnostics, hover explanations, quick fixes, and `source.fixAll` for open Python buffers.
 
 ## Jupyter notebooks
 
-`xpx check` analyzes nbformat 4 `.ipynb` files passed directly, discovered in directories, or piped through stdin with `--stdin-filename <NAME>.ipynb`.
+`xpx check` analyzes and autofixes nbformat 4 `.ipynb` files passed directly, discovered in directories, or piped through stdin with `--stdin-filename <NAME>.ipynb`.
 
 - **Shared module scope:** All Python code cells parse into one module, so `import pandas as pd` in cell 1 resolves in cell 8. IPython magics and shell escapes parse cleanly. `xpx` skips non-Python cells and non-Python cell magics (such as `%%bash` or `%%memit`). `xpx` also skips a notebook when metadata names another language, or when `kernelspec` omits `language` and `language_info` is absent.
-- **Read-only checks:** `--fix` and `--diff` never edit notebooks. Each notebook emits an `io-error` and causes exit code `2`, while `.py` files in the same run still process normally. Add `extend-exclude = ["*.ipynb"]` to run `--fix` or `--diff` across directories holding notebooks (exclude patterns are case-sensitive, so `.IPYNB` needs its own pattern). Notebook findings omit suggested fixes.
+- **Cell-safe fixes:** `--fix` and `--diff` apply only cell-local edits that preserve notebook JSON structure and cell metadata, rejecting cross-cell edits cleanly.
 - **Excluded module rules:** `python/import-side-effect` and `python/vague-module-name` skip notebooks because notebooks are unimported scripts.
 
 Notebook locations use `cell N:line:column`. `N` counts all cells from 1 (including Markdown cells), and line numbers restart at 1 in each cell.
@@ -251,7 +218,6 @@ format = "pretty"
 extend-exclude = ["generated/**"]
 # Target minimum Python version (also evaluates `python_version` dependency markers).
 python-version = "3.12"
-python = ".venv/bin/python"
 
 [tool.xpx.library-versions]
 # Per-package overrides take precedence over `[project].dependencies`.
@@ -269,39 +235,11 @@ pymc = ">=6.4"
 [tool.xpx.references]
 # Empty list disables `python/citation-outside-references`.
 citation-paths = ["src"]
-# Project-wide source-word collection for `python/source-derived-name` (disabled until configured).
+# Explicit banned words for `python/source-derived-name` (disabled until configured).
 name-paths = ["src", "tests"]
-surname-reference-paths = ["src"]
-title-acronym-paths = ["src"]
 banned-words = ["webel", "mstl"]
-surname-directory = "papers"
 allowed-names = ["distortion"]
 ```
-
-### Import contracts
-
-Use `xpx-typed check` to enforce package boundaries. In `pyproject.toml`:
-
-```toml
-[tool.xpx.architecture]
-layers = ["shop.web", "shop.services", "shop.domain"]
-
-[[tool.xpx.architecture.forbidden]]
-from = ["shop.domain", "shop.services"]
-to = ["shop.database"]
-```
-
-In `xpx.toml`, omit `tool.xpx.` from both headings. You can use either contract alone.
-
-- **`policy/layers`** lists layers from highest to lowest. A layer may import its own modules or lower layers. For example, `shop.web` may import `shop.domain`, but `shop.domain` cannot reach `shop.web` even through an unlisted module.
-- **`policy/forbidden`** bans every direct or indirect import from a module in `from` to one in `to`. Repeat the table for another ban.
-- Each dotted name covers the module and its submodules. Use at least two layers and nonempty lists. Names in a list cannot overlap.
-
-Both contracts follow explicit workspace imports, including relative imports, imports inside functions and imports guarded by `if TYPE_CHECKING:`. The typed build checks configured module names against the project root and its `src/` directory before scanning. They skip dynamic imports and external libraries. For each forbidden destination, the warning points to the first import and shows one shortest chain, e.g. `shop.domain -> shop.helpers -> shop.database`. Source order breaks ties. Use `--fail-on policy/layers` to gate only layer violations or `# xpx: ignore[policy/forbidden]` on the reported import to suppress a ban.
-
-Pure `xpx` and `--type-check off` warn and skip import contracts. Other checks still run, so editors and pre-commit can share the CI configuration.
-
-The typed rule `untangle/dotted-symbol-alias` also uses workspace resolution. It flags public aliases such as `parse = parser.parse` and points to the binding in `parser`. It needs no architecture configuration.
 
 ### Minimum library versions
 
@@ -340,7 +278,7 @@ Both formats list findings without version metadata separately, with the rule ID
 
 JSON returns a `targets` array with `library`, `target_version`, `has_versioned_rules`, `unversioned_findings`, `breaking`, `cleanup`, and `unlocked_fixes` per group, plus a separate `errors` array. Findings include `active_at_declared_floor` (`null` when unknown), the interval, and, when applicable, `replacement_package` and `replacement_minimum`. The replacement can come from another distribution. For example, migrating a MAPIE import to `numpy.typing.NDArray` requires NumPy 1.21.
 
-The usual rule selectors, suppressions, severity filters, and exit policy apply. Severity overrides affect filtering and exit status while each finding keeps its original upgrade category. A newly safe fix alone adds nothing to the issue count or exit status. Use pretty, concise, or JSON output. Fix, diff, statistics, regression modes, and `--fail-on policy/<id>` cannot be combined with `--target`.
+The usual rule selectors, suppressions, severity filters, and exit policy apply. Severity overrides affect filtering and exit status while each finding keeps its original upgrade category. A newly safe fix alone adds nothing to the issue count or exit status. Use pretty, concise, or JSON output. Fix, diff, statistics, and baseline modes cannot be combined with `--target`.
 
 ### File selection, severity, and references
 
@@ -348,7 +286,7 @@ The usual rule selectors, suppressions, severity filters, and exit policy apply.
 - `[tool.xpx.rules]` overrides severities with `<pack>/<rule>` > `<rule>` > `<pack>` precedence for filtering, exit gating, autofixes, and comparisons.
 - `exclude` replaces default directory exclusions (`build`, `dist`, `venv`, `.venv`, `__pycache__`, `node_modules`, `site-packages`, `.tox`, `.nox`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `_build`, `buck-out`, `.eggs`, `.git`, `.hg`, `.svn`, and similar caches); `extend-exclude` appends to them during directory walks. Hidden directories and `.gitignore` rules filter separately; explicitly passed files and target directories always run.
 - `python/citation-outside-references` stays off until `[tool.xpx.references].citation-paths` lists project-relative files or directories.
-- `python/source-derived-name` stays off until at least one source word comes from `banned-words`, immediate `<surname><4-digit-year>...` subdirectories of `surname-directory`, quoted title acronyms in numpydoc `References` sections under `title-acronym-paths`, or NFKD ASCII-folded first-author surnames under `surname-reference-paths`. Reference sources load project-wide from the config root even when checking one file. Omitting `name-paths` checks the whole project; case-insensitive `allowed-names` exempts exact identifiers, `Literal[...]` strings, and derived source words.
+- `python/source-derived-name` stays off until `[tool.xpx.references].banned-words` lists at least one word. Omitting `name-paths` checks the whole project; case-insensitive `allowed-names` exempts exact identifiers, `Literal[...]` strings, and configured words.
 
 ## Inline suppressions
 
@@ -372,29 +310,30 @@ import typing as typing  # noqa: PLC0414  # xpx: ignore[python/import-alias]
 |---:|---|
 | `0` | Clean run: no syntax errors, no IO errors, and no remaining findings (or previewed `--diff` fixes) at or above `--fail-on`. Successful `--write-baseline` runs also exit `0` even when recorded findings meet `--fail-on`. |
 | `1` | Python syntax errors, remaining findings meeting `--fail-on`, or previewed `--diff` fixes meeting `--fail-on` |
-| `2` | CLI usage, configuration, Git, or IO error (including malformed notebooks, or `--fix`/`--diff` on a notebook) |
+| `2` | CLI usage, configuration, or IO error (including malformed notebooks) |
 
 ## Rule packs
 
-`xpx rules --format json` lists 610 entries: 608 domain rules plus 2 inline suppression checks. The `optimize`, `python` and `xpx` packs run without imports. Of the 45 declared packs, `feature-engineering` and `time-series` remain empty stubs.
+`xpx rules --format json` lists 618 entries: 616 domain rules across 44 active packs plus 2 inline suppression checks (`xpx`). The `optimize`, `python`, and `xpx` packs run without imports; `feature-engineering` and `time-series` are opt-in workflow packs.
 
 | Pack | Rules | Pack | Rules | Pack | Rules |
 |---|---:|---|---:|---|---:|
-| `arch` | 13 | `mlforecast` | 4 | `shap` | 10 |
-| `category_encoders` | 16 | `model_diagnostics` | 5 | `skfolio` | 7 |
-| `coreforecast` | 3 | `numpy` | 63 | `sklearn` | 46 |
-| `cvxpy` | 8 | `optbinning` | 6 | `sklego` | 24 |
-| `dspy` | 11 | `optimize` | 1 | `skore` | 5 |
-| `effector` | 8 | `optuna` | 5 | `skrub` | 6 |
-| `feature_engine` | 6 | `optuna_integration` | 7 | `statsforecast` | 1 |
-| `fippy` | 7 | `pandas` | 127 | `statsmodels` | 6 |
-| `glum` | 6 | `plotly` | 11 | `tslearn` | 8 |
-| `hamilton` | 1 | `polars` | 6 | `utilsforecast` | 2 |
-| `hierarchicalforecast` | 1 | `pymc` | 7 | `venn_abers` | 5 |
-| `interpret` | 5 | `pymoo` | 23 | `xgboost` | 6 |
-| `lightgbm` | 5 | `python` | 44 | `xpx` | 2 |
-| `linearmodels` | 24 | `quantile_forest` | 4 |  |  |
-| `mapie` | 14 | `scipy` | 41 |  |  |
+| `arch` | 13 | `mlforecast` | 4 | `skfolio` | 7 |
+| `category_encoders` | 16 | `model_diagnostics` | 5 | `sklearn` | 46 |
+| `coreforecast` | 3 | `numpy` | 63 | `sklego` | 24 |
+| `cvxpy` | 8 | `optbinning` | 6 | `skore` | 5 |
+| `dspy` | 11 | `optimize` | 1 | `skrub` | 6 |
+| `effector` | 8 | `optuna` | 5 | `statsforecast` | 1 |
+| `feature-engineering` | 3 | `optuna_integration` | 7 | `statsmodels` | 6 |
+| `feature_engine` | 6 | `pandas` | 127 | `time-series` | 5 |
+| `fippy` | 7 | `plotly` | 11 | `tslearn` | 8 |
+| `glum` | 6 | `polars` | 6 | `utilsforecast` | 2 |
+| `hamilton` | 1 | `pymc` | 7 | `venn_abers` | 5 |
+| `hierarchicalforecast` | 1 | `pymoo` | 23 | `xgboost` | 6 |
+| `interpret` | 5 | `python` | 44 | `xpx` | 2 |
+| `lightgbm` | 5 | `quantile_forest` | 4 |  |  |
+| `linearmodels` | 24 | `scipy` | 41 |  |  |
+| `mapie` | 14 | `shap` | 10 |  |  |
 
 ## Pre-commit
 

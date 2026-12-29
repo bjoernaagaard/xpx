@@ -34,24 +34,10 @@ use crate::versions::LibraryVersions;
 #[derive(Clone, Copy)]
 pub(crate) struct ModuleInput<'a> {
     pub module: &'a ModModule,
-    /// Extra typed packs reached through project imports, never pure packs.
-    pub project_packs: PackSet,
     pub tokens: &'a Tokens,
-    #[cfg(feature = "typed")]
-    pub typed: Option<(
-        &'a crate::types::XpxDb,
-        ruff_db::files::File,
-        &'a ruff_db::parsed::ParsedModuleRef,
-    )>,
 }
 
 pub struct Checker<'a> {
-    #[cfg(feature = "typed")]
-    pub(crate) plotly_templates: rules::plotly::TemplateState,
-    #[cfg(feature = "typed")]
-    pub(crate) skfolio: rules::skfolio::SkfolioState,
-    #[cfg(feature = "typed")]
-    facts: Option<crate::types::FileFacts<'a, 'a, 'a>>,
     source: &'a str,
     tokens: &'a Tokens,
     path: &'a Path,
@@ -70,12 +56,9 @@ pub struct Checker<'a> {
     pub(crate) isolated_edits: RefCell<FxHashSet<Edit>>,
     eval_scope: Cell<Option<ScopeId>>,
     active_packs: PackSet,
-    #[cfg(feature = "typed")]
-    active_typed_packs: PackSet,
     rule_set: &'a RuleSet,
     config: &'a Config,
-    policies: Option<Box<crate::policy::FilePolicies<'a>>>,
-    source_references: Option<Cow<'a, CollectedReferences>>,
+    source_references: Option<&'a CollectedReferences>,
     first_declaration_cache: FxHashMap<(ScopeId, &'a str), Option<TextRange>>,
     active_type_params: Vec<(ScopeId, &'a str)>,
     function_signature_tp_start: Option<usize>,
@@ -111,28 +94,12 @@ impl<'a> Checker<'a> {
         config: &'a Config,
     ) -> Vec<Diagnostic> {
         Self::check_input(
-            ModuleInput {
-                module,
-                project_packs: PackSet::default(),
-                tokens,
-                #[cfg(feature = "typed")]
-                typed: None,
-            },
+            ModuleInput { module, tokens },
             source,
             path,
             rule_set,
             config,
         )
-    }
-
-    #[cfg(feature = "typed")]
-    pub(crate) fn is_typed_pack_active(&self, pack: Pack) -> bool {
-        self.active_typed_packs.contains(pack)
-    }
-
-    #[cfg(feature = "typed")]
-    pub fn facts(&self) -> Option<&crate::types::FileFacts<'a, 'a, 'a>> {
-        self.facts.as_ref()
     }
 
     pub(crate) fn check_input(
@@ -144,43 +111,9 @@ impl<'a> Checker<'a> {
     ) -> Vec<Diagnostic> {
         let module = input.module;
         let tokens = input.tokens;
-        // The live citation matcher may follow a retargeted symlink. Disable
-        // it for newly selected files, or use the old configured spelling
-        // just for the citation rule and its suppression eligibility.
-        let history = crate::baseline::historical();
-        let mut citation_path = None;
-        let filtered;
-        let mut rule_set = rule_set;
-        if let Some(old) = history
-            && !config.references().citation_paths.is_empty()
-            && rule_set.is_enabled(&rules::python::citation_outside_references::RULE)
-        {
-            match (old.citation, config.matches_citation_path(path)) {
-                (None, true) => {
-                    filtered = rule_set
-                        .without_selectors(&[rules::python::citation_outside_references::RULE.id]);
-                    rule_set = &filtered;
-                }
-                (Some(index), false) => {
-                    citation_path = Some(
-                        config
-                            .project_root()
-                            .join(&config.references().citation_paths[index]),
-                    );
-                }
-                _ => {}
-            }
-        }
         let imported_roots = collect_imported_modules(&module.body);
-        let mut active_packs = rule_set.active_packs(&imported_roots);
-        let policies = config
-            .policies
-            .as_ref()
-            .and_then(|p| p.for_file(config, path, rule_set));
-        if policies.is_some() {
-            active_packs.insert(Pack::Policy);
-        }
-        if active_packs.is_empty() && input.project_packs.is_empty() {
+        let active_packs = rule_set.active_packs(&imported_roots);
+        if active_packs.is_empty() {
             if !source.contains("xpx:") {
                 return Vec::new();
             }
@@ -196,23 +129,7 @@ impl<'a> Checker<'a> {
             build.semantic.flags |= SemanticModelFlags::FUTURE_ANNOTATIONS;
         }
         let library_versions = config.library_versions_for_path(path);
-        #[cfg(feature = "typed")]
-        let provider = input.typed.map(|(db, file, parsed)| {
-            use ty_python_semantic::Db as _;
-            (
-                crate::types::TyTypeProvider::new(db, db.program_file(file)),
-                parsed,
-            )
-        });
         let mut checker = Checker {
-            #[cfg(feature = "typed")]
-            plotly_templates: rules::plotly::TemplateState::new(imported_roots.contains("plotly")),
-            #[cfg(feature = "typed")]
-            skfolio: rules::skfolio::SkfolioState::default(),
-            #[cfg(feature = "typed")]
-            facts: provider
-                .as_ref()
-                .map(|(provider, parsed)| crate::types::FileFacts::new(provider, parsed)),
             source,
             tokens,
             path,
@@ -231,11 +148,6 @@ impl<'a> Checker<'a> {
             isolated_edits: RefCell::default(),
             eval_scope: Cell::new(None),
             active_packs,
-            #[cfg(feature = "typed")]
-            active_typed_packs: active_packs
-                .union(input.project_packs)
-                .intersection(rule_set.type_packs()),
-            policies,
             rule_set,
             config,
             source_references: None,
@@ -248,45 +160,15 @@ impl<'a> Checker<'a> {
         };
 
         rules::check_module(&mut checker, module);
-        if let Some(alias) = citation_path.as_deref() {
-            checker.path = alias;
-            rules::python::citation_outside_references::check(&mut checker);
-            checker.path = path;
-        }
-        checker.use_historical_references();
         checker.visit_body(&module.body);
-        #[cfg(feature = "typed")]
-        rules::finish_typed_module(&mut checker);
-        checker.finish_diagnostics(citation_path.as_deref().unwrap_or(path));
+        checker.finish_diagnostics(path);
         if !checker.diagnostics.is_empty() {
             crate::baseline::capture_scopes(module, tokens, Some(&checker.semantic));
         }
         checker.diagnostics
     }
 
-    fn use_historical_references(&mut self) {
-        let config = self.config;
-        // Historical modules already have a complete reference corpus. The
-        // live buffer overlay can otherwise replace a different file through
-        // a working-tree symlink, or add back a deleted, ignored module.
-        if config.has_source_reference_config()
-            && let Some(old) = crate::baseline::historical()
-        {
-            self.source_references = (old.check_names
-                && self
-                    .rule_set
-                    .is_enabled(&rules::python::source_derived_name::RULE))
-            .then(|| config.collected_references())
-            .filter(|refs| !refs.is_empty())
-            .map(Cow::Borrowed);
-        }
-    }
-
     fn finish_diagnostics(&mut self, suppression_path: &Path) {
-        let mut canonical = self
-            .policies
-            .take()
-            .map_or_default(|policies| policies.finish(self));
         self.isolate_import_fixes();
         if self.source.contains("xpx:") {
             let mut diagnostics = std::mem::take(&mut self.diagnostics);
@@ -303,11 +185,8 @@ impl<'a> Checker<'a> {
                 tokens: self.tokens,
                 indexer: self.indexer(),
             };
-            apply_suppressions(&ctx, &mut diagnostics, &mut canonical);
+            apply_suppressions(&ctx, &mut diagnostics);
             self.diagnostics = diagnostics;
-        }
-        if !canonical.is_empty() {
-            rules::python::canonical_api::report(self, &canonical);
         }
     }
 
@@ -338,12 +217,12 @@ impl<'a> Checker<'a> {
 
     #[inline]
     #[must_use]
-    pub fn source_references(&self) -> Option<&CollectedReferences> {
-        self.source_references.as_deref()
+    pub const fn source_references(&self) -> Option<&'a CollectedReferences> {
+        self.source_references
     }
 
     #[inline]
-    pub fn set_source_references(&mut self, refs: Cow<'a, CollectedReferences>) {
+    pub fn set_source_references(&mut self, refs: &'a CollectedReferences) {
         self.source_references = Some(refs);
     }
 
@@ -399,17 +278,6 @@ impl<'a> Checker<'a> {
             }
         }
         true
-    }
-
-    /// A removed API can fail on any allowed release at or above the cutoff.
-    /// No declared range (or a contradictory one) provides no exclusion.
-    #[cfg(feature = "typed")]
-    pub(crate) fn targets_since(&self, library: &str, release: &[u64]) -> bool {
-        let Some(range) = self.library_versions.range_for(library) else {
-            return true;
-        };
-        let since = pep440_rs::Version::new(release);
-        range.is_empty() || !range.is_disjoint(&version_ranges::Ranges::higher_than(since))
     }
 
     // A guard runs in the scope that owns its statement, even when the guarded
@@ -538,40 +406,6 @@ impl<'a> Checker<'a> {
         self.loop_depth > 0
     }
 
-    /// A generator expression is lazy. Count only surrounding eager loops and
-    /// comprehensions in the current execution scope.
-    #[cfg(feature = "typed")]
-    pub(crate) fn in_eager_loop(&self) -> bool {
-        let lazy = self
-            .semantic
-            .current_scopes()
-            .take_while(|scope| scope.kind.is_generator())
-            .filter(|scope| {
-                matches!(
-                    scope.kind,
-                    ScopeKind::Generator {
-                        kind: ruff_python_semantic::GeneratorKind::Generator,
-                        ..
-                    }
-                )
-            })
-            .count();
-        self.loop_depth as usize > lazy
-    }
-
-    #[cfg(feature = "typed")]
-    pub(crate) fn enclosing_function(&self) -> Option<&'a ruff_python_ast::StmtFunctionDef> {
-        match self
-            .semantic
-            .current_scopes()
-            .find(|scope| !scope.kind.is_generator())?
-            .kind
-        {
-            ScopeKind::Function(function) => Some(function),
-            _ => None,
-        }
-    }
-
     #[inline]
     #[must_use]
     pub const fn is_pack_active(&self, pack: Pack) -> bool {
@@ -581,10 +415,7 @@ impl<'a> Checker<'a> {
     #[inline]
     #[must_use]
     pub fn is_rule_enabled(&self, rule: &'static RuleMeta) -> bool {
-        let active = self.active_packs.contains(rule.pack);
-        #[cfg(feature = "typed")]
-        let active = active || (self.is_typed_pack_active(rule.pack) && rule.requires_types());
-        active && self.rule_set.is_enabled(rule)
+        self.active_packs.contains(rule.pack) && self.rule_set.is_enabled(rule)
     }
 
     /// Look up the [`ScopeId`] created by a scope-defining node (`FunctionDef`, `ClassDef`,
@@ -986,16 +817,7 @@ impl<'a> Checker<'a> {
                 .config
                 .effective_severity(diagnostic.rule, diagnostic.severity);
         }
-        #[cfg(feature = "typed")]
-        diagnostic.relativize_origins();
         self.diagnostics.push(diagnostic);
-    }
-
-    fn check_policy_stmt(&mut self, stmt: &'a Stmt) {
-        if let Some(mut policies) = self.policies.take() {
-            policies.check_stmt(self, stmt);
-            self.policies = Some(policies);
-        }
     }
 
     fn visit_in_scope<F>(&mut self, range: TextRange, reset_loop_depth: bool, f: F)
@@ -1111,9 +933,6 @@ impl<'a> Visitor<'a> for Checker<'a> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         self.semantic.push_node(stmt);
         rules::check_stmt(self, stmt);
-        if !matches!(stmt, Stmt::ClassDef(_)) {
-            self.check_policy_stmt(stmt);
-        }
 
         match stmt {
             Stmt::FunctionDef(func) => {
@@ -1196,8 +1015,6 @@ impl<'a> Visitor<'a> for Checker<'a> {
                     self.visit_type_params(type_params);
                     self.semantic.flags = prev_flags;
                 }
-                // Base expressions see the class's PEP 695 type parameters.
-                self.check_policy_stmt(stmt);
                 if let Some(args) = &cls.arguments {
                     self.visit_arguments(args);
                 }
@@ -1244,10 +1061,6 @@ impl<'a> Visitor<'a> for Checker<'a> {
     fn visit_expr(&mut self, expr: &'a Expr) {
         self.semantic.push_node(expr);
         rules::check_expr(self, expr);
-        if let Some(mut policies) = self.policies.take() {
-            policies.check_expr(self, expr);
-            self.policies = Some(policies);
-        }
 
         match expr {
             Expr::Call(call) => {

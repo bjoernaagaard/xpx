@@ -717,7 +717,7 @@ fn cli_config_discovery_precedence_and_unknown_key_errors() {
     .expect("write nested pyproject");
     fs::write(
         tmp.join("pyproject.toml"),
-        "[tool.xpx]\nselect = [\"python/import-alias\"]\nformat = \"json\"\nfail-on = \"warning\"\npython-version = \"3.12\"\npython = \".venv/bin/python\"\n",
+        "[tool.xpx]\nselect = [\"python/import-alias\"]\nformat = \"json\"\nfail-on = \"warning\"\npython-version = \"3.12\"\n",
     )
     .expect("write root pyproject");
 
@@ -1177,31 +1177,13 @@ format = "json"
 
 [tool.xpx.references]
 name-paths = ["src"]
-surname-directory = "papers"
-title-acronym-paths = ["src/refs.py"]
-surname-reference-paths = ["src/refs.py"]
+banned-words = ["webel", "mstl", "muller", "distortion"]
 allowed-names = ["distortion"]
 "#,
     )
     .expect("write pyproject.toml");
 
-    // Reference docstring lives in `src/refs.py` (a different file from the single checked target!).
-    fs::write(
-        tmp.join("src/refs.py"),
-        r#""""Model notes.
-
-References
-----------
-.. [1] Müller, A., & Lee, B. (2019). "MSTL: A Seasonal-Trend
-   Decomposition Algorithm."
-   Journal of Forecasting, 10(2), 1-20.
-.. [2] Distortion, X. (2020). "Forecasting: Principles and Practice."
-"""
-"#,
-    )
-    .expect("write src/refs.py");
-
-    // Target file `src/model.py` uses words derived from `papers/webel2025study` and `src/refs.py`.
+    // Target file `src/model.py` uses configured banned words while `distortion` is allowed.
     let target = tmp.join("src/model.py");
     fs::write(
         &target,
@@ -1271,9 +1253,9 @@ def webel_step(mstl_window: int, muller_alpha: float) -> Literal["webbing", "dis
 }
 
 #[test]
-fn cli_distinguishes_pure_forecast_rules_from_typed_statsmodels_rule() {
+fn cli_selects_forecast_rules_and_rejects_unknown_selectors() {
     let bin = env!("CARGO_BIN_EXE_xpx");
-    let tmp = std::env::temp_dir().join(format!("xpx_typed_select_test_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("xpx_select_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).expect("create temp dir");
     let py_file = tmp.join("a.py");
@@ -1288,16 +1270,7 @@ fn cli_distinguishes_pure_forecast_rules_from_typed_statsmodels_rule() {
             .arg(&py_file)
             .output()
             .expect("run xpx check");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if cfg!(feature = "typed") {
-            assert!(out.status.success(), "{selector}: {stderr}");
-        } else {
-            assert_eq!(out.status.code(), Some(2));
-            assert!(
-                stderr.contains("requires the typed build"),
-                "{selector}: {stderr}"
-            );
-        }
+        assert_eq!(out.status.code(), Some(2));
     }
 
     for selector in [
@@ -1306,14 +1279,7 @@ fn cli_distinguishes_pure_forecast_rules_from_typed_statsmodels_rule() {
         "mlforecast/intervals-without-calibration",
     ] {
         let out = Command::new(bin)
-            .args([
-                "check",
-                "--no-config",
-                "--type-check",
-                "off",
-                "--select",
-                selector,
-            ])
+            .args(["check", "--no-config", "--select", selector])
             .arg(&py_file)
             .output()
             .expect("check pure forecast selector");

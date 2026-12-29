@@ -17,9 +17,7 @@ use xpx::registry::{
 /// Explicit allowlist for curated rules that genuinely have no `# xpd:` marker anywhere in
 /// `curated-rules/samples`. Pre-populated in Wave 0 by scanning all 566 rules.
 const RULES_WITHOUT_POSITIVE_MARKERS: &[&str] = &[
-    "python/canonical-api",
     "python/mock-return-echo",
-    "untangle/dotted-symbol-alias",
     "python/module-getattr-shim",
     // Workflow fixtures have no markers. Their fixes are exercised explicitly below.
     "feature-engineering/rolling-crosses-groups",
@@ -150,14 +148,6 @@ fn check_sample(
     rules: &RuleSet,
     config: &Config,
 ) -> xpx::FileCheckResult {
-    #[cfg(feature = "typed")]
-    let result = {
-        // Nested fixture directories model projects with sibling imports and package
-        // initializers. Top-level samples in each pack are independent snippets.
-        let fixture = (path.components().count() > 3).then(|| curated_rules_root().join(path));
-        xpx::types::check_fixture_hermetic(source, path, rules, config, fixture.as_deref())
-    };
-    #[cfg(not(feature = "typed"))]
     let result = xpx::check_source_with_config(source, path, rules, config);
     assert!(
         result.io_error.is_none(),
@@ -165,39 +155,15 @@ fn check_sample(
         path.display(),
         result.io_error
     );
-    for diag in &result.diagnostics {
-        if diag.rule.requires_types() {
-            assert!(
-                !diag.evidence.is_empty(),
-                "{}:{}: typed rule {} has no evidence",
-                path.display(),
-                diag.location.line,
-                diag.rule.id
-            );
-            for evidence in &diag.evidence {
-                if evidence.origin.is_none() {
-                    assert_ne!(&source[evidence.range], "");
-                } else {
-                    assert!(!evidence.range.is_empty());
-                }
-            }
-        }
-    }
     result
 }
 
-// No external specification or sample markers. These contracts have their own CLI fixtures.
-const NATIVE_RULES: &[&str] = &["scipy/unchecked-solver-convergence"];
-
 fn curated_rules() -> impl Iterator<Item = &'static RuleMeta> {
-    all_rules()
-        .iter()
-        .copied()
-        .filter(|rule| !NATIVE_RULES.contains(&rule.id))
+    all_rules().iter().copied()
 }
 
 fn exercised_rules() -> impl Iterator<Item = &'static RuleMeta> {
-    curated_rules().filter(|rule| cfg!(feature = "typed") || !rule.requires_types())
+    curated_rules()
 }
 
 fn virtual_sample_path(samples_root: &Path, path: &Path) -> PathBuf {
@@ -448,17 +414,13 @@ fn apply_fixes_to_fixpoint(
     (current, total)
 }
 
-fn golden_sample_config(samples_root: &Path) -> Config {
-    let source_names = samples_root.join("python/source_names.py");
-    let source_names = std::fs::canonicalize(&source_names).unwrap_or(source_names);
+fn golden_sample_config() -> Config {
     Config::with_references(
         Path::new("samples"),
         ReferencesConfig {
             citation_paths: vec![PathBuf::from(".")],
             name_paths: vec![PathBuf::from(".")],
-            banned_words: vec!["webel".to_string()],
-            title_acronym_paths: vec![source_names.clone()],
-            surname_reference_paths: vec![source_names],
+            banned_words: vec!["webel".to_string(), "mstl".to_string()],
             ..ReferencesConfig::default()
         },
     )
@@ -486,11 +448,7 @@ fn pure_fact_gated_evidence_points_into_the_sample_in_both_formats() {
         .rules
         .into_iter()
         .filter(|spec| spec.tier.as_deref().is_none_or(|tier| tier == "fact_gated"))
-        .filter(|spec| {
-            all_rules()
-                .iter()
-                .any(|r| r.id == spec.full_id && !r.requires_types())
-        })
+        .filter(|spec| all_rules().iter().any(|r| r.id == spec.full_id))
         .map(|spec| spec.full_id)
         .collect();
     assert!(!ids.is_empty(), "no pure fact-gated rules in the catalog");
@@ -554,8 +512,8 @@ fn golden_samples_match_registered_rules() {
 
     let registered_by_id: BTreeMap<&str, &'static RuleMeta> =
         exercised_rules().map(|r| (r.id, r)).collect();
-    let rule_set = RuleSet::default().without_selectors(NATIVE_RULES);
-    let sample_config = golden_sample_config(&samples_root);
+    let rule_set = RuleSet::default();
+    let sample_config = golden_sample_config();
     let mut hits_per_rule: BTreeMap<&str, usize> = exercised_rules().map(|r| (r.id, 0)).collect();
     let mut failures = Vec::new();
 
@@ -674,8 +632,8 @@ fn autofixes_produce_valid_python_and_safe_fixes_clear_diagnostics() {
     }
 
     let unexercised_allowlist = unexercised_fix_allowlist();
-    let rule_set = RuleSet::default().without_selectors(NATIVE_RULES);
-    let sample_config = golden_sample_config(&samples_root);
+    let rule_set = RuleSet::default();
+    let sample_config = golden_sample_config();
     let mut safe_rules_exercised: BTreeSet<&str> = BTreeSet::new();
 
     for path in collect_all_sample_files(&samples_root) {
@@ -804,8 +762,8 @@ fn registered_rules_match_pure_spec_metadata_and_exercise_fixes() {
         }
     }
 
-    let rule_set = RuleSet::default().without_selectors(NATIVE_RULES);
-    let sample_config = golden_sample_config(&samples_root);
+    let rule_set = RuleSet::default();
+    let sample_config = golden_sample_config();
     let mut rules_with_emitted_fix: BTreeSet<&str> = BTreeSet::new();
     for path in collect_all_sample_files(&samples_root) {
         let virtual_path = virtual_sample_path(&samples_root, &path);

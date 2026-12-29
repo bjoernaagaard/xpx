@@ -8,20 +8,12 @@ use ruff_python_ast::token::{Token, TokenIterWithContext, TokenKind, Tokens};
 use ruff_python_ast::{ModModule, Stmt};
 use ruff_python_semantic::{ScopeKind, SemanticModel};
 use ruff_text_size::{Ranged, TextRange};
-use rustc_hash::FxHashMap;
 
 #[derive(Default, Clone, Copy)]
 pub(super) enum Mode {
     #[default]
     Compare,
     Record,
-    Historical(Historical),
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Historical {
-    pub check_names: bool,
-    pub citation: Option<usize>,
 }
 
 #[derive(Default)]
@@ -29,8 +21,6 @@ pub(super) struct Scopes {
     mode: Mode,
     named: Vec<(TextRange, String)>,
     tokens: Vec<Token>,
-    canonical: FxHashMap<String, String>,
-    policy_targets: FxHashMap<(&'static str, TextRange), String>,
 }
 
 thread_local! {
@@ -43,13 +33,6 @@ pub(crate) fn recording_snapshot() -> bool {
     CAPTURE.with_borrow(|slot| {
         slot.as_ref()
             .is_some_and(|s| matches!(s.mode, Mode::Record))
-    })
-}
-
-pub(crate) fn historical() -> Option<Historical> {
-    CAPTURE.with_borrow(|slot| match slot.as_ref()?.mode {
-        Mode::Historical(check) => Some(check),
-        _ => None,
     })
 }
 
@@ -71,29 +54,6 @@ pub(super) fn with_scopes<T>(mode: Mode, check: impl FnOnce() -> T) -> (T, Scope
             .take()
             .expect("scope capture stays active for one file"),
     )
-}
-
-// Several APIs or dependency chains can share an import range. Associate each diagnostic with
-// its external name without making wording or replacement changes part of the hash.
-pub(crate) fn capture_canonical(message: &str, external: &str) {
-    CAPTURE.with_borrow_mut(|slot| {
-        if let Some(scopes) = slot {
-            scopes
-                .canonical
-                .insert(message.to_owned(), external.to_owned());
-        }
-    });
-}
-
-// Policy messages can be identical across targets, even in one file.
-pub(crate) fn capture_policy_target(rule: &'static str, range: TextRange, target: &str) {
-    CAPTURE.with_borrow_mut(|slot| {
-        if let Some(scopes) = slot {
-            scopes
-                .policy_targets
-                .insert((rule, range), target.to_owned());
-        }
-    });
 }
 
 pub(crate) fn capture_scopes(
@@ -213,18 +173,6 @@ impl Scopes {
                 };
                 hash = fnv1a_64_update(hash, &[0]);
             }
-        }
-        let target = if d.rule.pack == crate::registry::Pack::Policy {
-            self.policy_targets
-                .get(&(d.rule.id, d.range))
-                .or_else(|| self.canonical.get(&d.message))
-        } else if d.rule.id == crate::rules::python::canonical_api::RULE.id {
-            self.canonical.get(&d.message)
-        } else {
-            None
-        };
-        if let Some(symbol) = target {
-            hash = fnv1a_64_update(hash, symbol.as_bytes());
         }
         hash
     }

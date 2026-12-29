@@ -1,1 +1,0 @@
-from sklearn.compose._target import TransformedTargetRegressor as TransformedTargetRegressor

@@ -20,19 +20,15 @@ pub static RULE: RuleMeta = RuleMeta {
 const MESSAGE: &str =
     "Rename the declaration or Literal value to describe its purpose and update its uses.";
 
-/// Lazily initialize project-wide reference collection once per file without mutating the shared
-/// on-disk cache with in-memory buffers, reusing the already-parsed module AST.
-pub fn check_module(checker: &mut Checker<'_>, module: &ModModule) {
+/// Lazily initialize explicit banned-word references once per file.
+pub fn check_module(checker: &mut Checker<'_>, _module: &ModModule) {
     if !checker.is_rule_enabled(&RULE)
         || !checker.config().has_source_reference_config()
         || !checker.config().matches_name_path(checker.path())
     {
         return;
     }
-    let refs =
-        checker
-            .config()
-            .collected_references_for_module(checker.path(), checker.source(), module);
+    let refs = checker.config().collected_references();
     if !refs.is_empty() {
         checker.set_source_references(refs);
     }

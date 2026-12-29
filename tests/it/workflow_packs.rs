@@ -320,68 +320,6 @@ fn cli(dir: &Path, args: &[&str]) -> String {
 }
 
 #[test]
-fn policy_and_workflow_selectors_share_one_configuration() {
-    let dir = project("policy");
-    let config = r#"
-[per-file-ignores]
-"features.py" = ["rolling-crosses-groups"]
-[canonical-apis]
-"math.erf" = {replacement = "billing.distributions.erf", files = ["features.py"]}
-[[policy]]
-id = "internal"
-kind = "ban-imports"
-imports = ["billing.private"]
-message = "Use public entry points."
-"#;
-    let manifest = dir.join("feature-engineering.json");
-    fs::write(&manifest, MANIFEST).expect("manifest");
-    fs::write(dir.join("xpx.toml"), config).expect("config");
-    fs::write(
-        dir.join("features.py"),
-        format!("import billing.private\nfrom math import erf\n{FEATURES}"),
-    )
-    .expect("source");
-    let run = |extra: &[&str]| {
-        let mut args = vec!["check", "features.py", "--exit-zero", "--format", "concise"];
-        args.extend_from_slice(extra);
-        cli(&dir, &args)
-    };
-    let all = run(&[]);
-    for id in [
-        "python/canonical-api",
-        "policy/internal",
-        "feature-engineering/rolling-includes-current",
-    ] {
-        assert!(all.contains(id), "{all}");
-    }
-    assert!(!all.contains("rolling-crosses-groups"), "{all}");
-    let selected = run(&["--select", "policy/internal,feature-engineering"]);
-    assert!(
-        selected.contains("policy/internal")
-            && selected.contains("rolling-includes-current")
-            && !selected.contains("canonical-api"),
-        "{selected}"
-    );
-    fs::write(&manifest, "{").expect("invalid manifest");
-    assert!(Config::discover(std::slice::from_ref(&dir)).is_err());
-    assert!(run(&["--select", "policy/internal"]).contains("policy/internal"));
-    cli(
-        &dir,
-        &[
-            "policy",
-            "test",
-            "--path",
-            "features.py",
-            "--snippet",
-            "import billing.private",
-            "--expect",
-            "policy/internal",
-        ],
-    );
-    fs::remove_dir_all(dir).expect("cleanup");
-}
-
-#[test]
 fn rules_exposes_opt_in_in_both_formats() {
     for (pack, count) in [("feature-engineering", 3), ("time-series", 5)] {
         let text = cli(Path::new("."), &["rules", "--pack", pack]);

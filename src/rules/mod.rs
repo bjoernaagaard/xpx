@@ -39,7 +39,6 @@ pub mod statsforecast;
 pub mod statsmodels;
 pub mod time_series;
 pub mod tslearn;
-pub mod untangle;
 pub mod utilsforecast;
 pub mod venn_abers;
 pub mod xgboost;
@@ -49,118 +48,14 @@ use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use crate::checker::Checker;
 use crate::registry::Pack;
 
-/// `LightGBM` and `XGBoost` use different names for the same validation options.
-#[cfg(feature = "typed")]
-fn unweighted_validation(
-    args: &ruff_python_ast::Arguments,
-    validation: &[&str],
-    eval_weight: &str,
-) -> bool {
-    let supplied = |key| {
-        args.find_keyword(key)
-            .is_some_and(|kw| !kw.value.is_none_literal_expr())
-    };
-    supplied("sample_weight")
-        && validation.iter().copied().any(supplied)
-        && !supplied(eval_weight)
-        && args.keywords.iter().all(|kw| kw.arg.is_some())
-}
-
-// Typed rules join the normal AST walk. Only dispatch into a typed pack when
-// both its import gate and the effective per-file selectors allow it.
-#[cfg(feature = "typed")]
-fn check_typed_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if checker.facts().is_none() {
-        return;
-    }
-    if checker.is_typed_pack_active(Pack::Lightgbm) {
-        lightgbm::check_typed_call(checker, call);
-    }
-    if checker.is_typed_pack_active(Pack::Xgboost) {
-        xgboost::check_typed_call(checker, call);
-    }
-    if checker.is_typed_pack_active(Pack::Sklearn) {
-        sklearn::check_typed_call(checker, call);
-    }
-    if checker.is_typed_pack_active(Pack::Statsmodels) {
-        statsmodels::check_typed_call(checker, call);
-    }
-    if checker.is_typed_pack_active(Pack::Polars) {
-        polars::check_typed_call(checker, call);
-        #[cfg(test)]
-        crate::types::engine::tests::check_probe(checker, call);
-    }
-    if checker.is_typed_pack_active(Pack::Numpy) {
-        numpy::check_typed_call(checker, call);
-    }
-    if checker.is_typed_pack_active(Pack::Pandas) {
-        pandas::check_typed_call(checker, call);
-    }
-    if checker.is_typed_pack_active(Pack::Skfolio) {
-        skfolio::typed::check_typed_call(checker, call);
-    }
-    if checker.is_typed_pack_active(Pack::Plotly) {
-        plotly::check_typed_call(checker, call);
-    }
-}
-
-#[cfg(feature = "typed")]
-fn check_typed_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
-    if checker.is_typed_pack_active(Pack::Polars) && checker.facts().is_some() {
-        polars::check_typed_expr(checker, expr);
-    }
-}
-
-#[cfg(feature = "typed")]
-fn check_typed_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
-    if checker.is_typed_pack_active(Pack::Skfolio) && checker.facts().is_some() {
-        skfolio::typed::check_typed_attribute(checker, attr);
-    }
-    if checker.is_typed_pack_active(Pack::Scipy)
-        && checker.is_rule_enabled(&scipy::unchecked_solver_convergence::RULE)
-    {
-        scipy::unchecked_solver_convergence::check(checker, attr);
-    }
-    if checker.is_typed_pack_active(Pack::Plotly) && checker.facts().is_some() {
-        plotly::check_typed_attribute(checker, attr);
-    }
-}
-
-#[cfg(feature = "typed")]
-fn check_typed_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
-    if checker.is_typed_pack_active(Pack::Skfolio) && checker.facts().is_some() {
-        skfolio::typed::check_typed_stmt(checker, stmt);
-    }
-    if checker.is_typed_pack_active(Pack::Plotly) && checker.facts().is_some() {
-        plotly::check_typed_stmt(checker, stmt);
-    }
-    if let Stmt::Assign(assign) = stmt
-        && checker.is_typed_pack_active(Pack::Untangle)
-        && checker.is_rule_enabled(&untangle::dotted_symbol_alias::RULE)
-    {
-        untangle::dotted_symbol_alias::check(checker, assign);
-    }
-}
-
-#[cfg(feature = "typed")]
-pub(crate) fn finish_typed_module(checker: &mut Checker<'_>) {
-    if checker.is_typed_pack_active(Pack::Plotly) && checker.facts().is_some() {
-        plotly::finish(checker);
-    }
-}
-
 macro_rules! define_hook_dispatch {
-    ($hook:ident, $node_ty:ty, $g1:ident, $g2:ident, $g3:ident, $g4:ident, $g5:ident $(, $typed:ident)?) => {
+    ($hook:ident, $node_ty:ty, $g1:ident, $g2:ident, $g3:ident, $g4:ident, $g5:ident) => {
         pub fn $hook<'a>(checker: &mut Checker<'a>, node: &'a $node_ty) {
             $g1(checker, node);
             $g2(checker, node);
             $g3(checker, node);
             $g4(checker, node);
             $g5(checker, node);
-            $(
-                #[cfg(feature = "typed")]
-                $typed(checker, node);
-            )?
         }
 
         fn $g1<'a>(checker: &mut Checker<'a>, node: &'a $node_ty) {
@@ -328,8 +223,7 @@ define_hook_dispatch!(
     check_stmt_g2,
     check_stmt_g3,
     check_stmt_g4,
-    check_stmt_g5,
-    check_typed_stmt
+    check_stmt_g5
 );
 define_hook_dispatch!(
     check_expr,
@@ -338,8 +232,7 @@ define_hook_dispatch!(
     check_expr_g2,
     check_expr_g3,
     check_expr_g4,
-    check_expr_g5,
-    check_typed_expr
+    check_expr_g5
 );
 define_hook_dispatch!(
     check_call,
@@ -348,8 +241,7 @@ define_hook_dispatch!(
     check_call_g2,
     check_call_g3,
     check_call_g4,
-    check_call_g5,
-    check_typed_call
+    check_call_g5
 );
 define_hook_dispatch!(
     check_attribute,
@@ -358,6 +250,5 @@ define_hook_dispatch!(
     check_attribute_g2,
     check_attribute_g3,
     check_attribute_g4,
-    check_attribute_g5,
-    check_typed_attribute
+    check_attribute_g5
 );

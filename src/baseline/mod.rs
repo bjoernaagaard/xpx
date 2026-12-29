@@ -1,5 +1,4 @@
 //! Compare counted structural fingerprints before rendering and exit gating.
-pub(crate) mod git;
 mod scopes;
 
 use std::collections::BTreeMap;
@@ -17,27 +16,21 @@ use crate::config::{Config, resolve_existing_or_lexical};
 use crate::diagnostic::canonicalize_existing_ancestor;
 use crate::registry::{META_RULES, Severity, all_rules};
 use crate::{CheckOptions, CheckSummary, FileCheckResult, collect_python_files_with_config};
-pub(crate) use scopes::{
-    capture_canonical, capture_policy_target, capture_scopes, historical, recording_snapshot,
-};
+pub(crate) use scopes::{capture_scopes, recording_snapshot};
 
 #[derive(Debug, clap::Args)]
 pub struct BaselineArgs {
     /// Save visible diagnostics as JSON and exit 0. Only replace a valid baseline after a successful scan
-    #[arg(long, value_name="PATH", conflicts_with_all=["baseline", "since", "fix", "diff"])]
+    #[arg(long, value_name="PATH", conflicts_with_all=["baseline", "fix", "diff"])]
     pub write_baseline: Option<PathBuf>,
 
     /// Report and gate only findings absent from a saved JSON baseline
-    #[arg(long, value_name="PATH", conflicts_with_all=["since", "fix", "diff"])]
+    #[arg(long, value_name="PATH", conflicts_with_all=["fix", "diff"])]
     baseline: Option<PathBuf>,
 
     /// Warn about stale entries in the checked scope without changing the baseline
     #[arg(long, requires = "baseline")]
     prune_baseline: bool,
-
-    /// Report and gate only findings introduced since a Git commit (includes untracked files)
-    #[arg(long, value_name="GIT_REF", conflicts_with_all=["fix", "diff"])]
-    since: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -245,7 +238,7 @@ struct Targets<'a> {
 }
 
 impl<'a> Targets<'a> {
-    fn new(inputs: &'a [PathBuf], config: &Config, since: bool) -> Result<Self> {
+    fn new(inputs: &'a [PathBuf], config: &Config) -> Result<Self> {
         let paths = inputs
             .iter()
             .map(|p| absolute(p).map(|physical| (physical, p.as_path())))
@@ -254,9 +247,7 @@ impl<'a> Targets<'a> {
         while !common.is_dir() || !paths.iter().all(|(p, _)| p.starts_with(common)) {
             common = common.parent().context("no common check root")?;
         }
-        let root = if since {
-            git::root(common)?
-        } else if let Some(root) = common.ancestors().find(|dir| dir.join(".git").exists()) {
+        let root = if let Some(root) = common.ancestors().find(|dir| dir.join(".git").exists()) {
             root.to_owned()
         } else if let project = absolute(config.project_root())?
             && common.starts_with(&project)
@@ -313,36 +304,6 @@ impl<'a> Targets<'a> {
         first
     }
 
-    // A rename can originate outside the requested directories. An explicit
-    // file shares its parent's filters with its predecessor, including the
-    // spelling of directory links. Never retry an excluded path at repo scope.
-    fn predecessor(&self, old: &Path, new: &Path, config: &Config) -> Option<PathBuf> {
-        if self.paths.iter().any(|(root, _)| old.starts_with(root)) {
-            return self.historical_path(old, config);
-        }
-        let mut sibling = false;
-        for (physical, input) in &self.paths {
-            if physical == new
-                && let (Some(parent), Some(dir)) = (physical.parent(), input.parent())
-                && let Ok(rel) = old.strip_prefix(parent)
-            {
-                sibling = true;
-                if let Some(path) = self.discoverable(parent, dir, rel, config) {
-                    return Some(path);
-                }
-            }
-        }
-        if sibling {
-            return None;
-        }
-        self.discoverable(
-            &self.root,
-            &self.root,
-            old.strip_prefix(&self.root).ok()?,
-            config,
-        )
-    }
-
     fn discoverable(
         &self,
         physical: &Path,
@@ -373,9 +334,6 @@ impl<'a> Targets<'a> {
                 gitignores.push(Gitignore::new(file).0);
             }
             dir.push(part);
-            // .ignore has priority over even a more deeply nested .gitignore.
-            // A hidden directory is walked only when an ignore file re-includes
-            // it. Python files are selected by type, so hidden ones are walked.
             if !walk_root.starts_with(&dir)
                 && ignores
                     .iter()
@@ -402,7 +360,6 @@ impl<'a> Targets<'a> {
             .iter()
             .chain(META_RULES.iter())
             .copied()
-            .chain(options.config.policies.iter().flat_map(|p| p.rules()))
             .map(|r| (r.id, r))
             .collect();
         for mut entry in snapshot.entries {
@@ -480,24 +437,15 @@ fn compare(checked: &mut [Checked<'_>], counts: &mut Counts) -> Comparison {
 
 impl BaselineArgs {
     pub fn active(&self) -> bool {
-        self.write_baseline.is_some() || self.baseline.is_some() || self.since.is_some()
+        self.write_baseline.is_some() || self.baseline.is_some()
     }
 
     pub fn check(&self, paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
-        crate::in_pool(options, || self.check_inner(paths, options))
-    }
-
-    fn check_inner(&self, paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
         ensure!(
             !paths.is_empty() && !options.fix && options.fix_output != crate::FixOutput::Diff,
             "baseline checks require read-only disk inputs"
         );
-        let mut targets = Targets::new(paths, &options.config, self.since.is_some())?;
-        let git = self
-            .since
-            .as_deref()
-            .map(|s| git::Revision::load(&targets.root, s))
-            .transpose()?;
+        let mut targets = Targets::new(paths, &options.config)?;
         let snapshot = self
             .baseline
             .as_deref()
@@ -505,15 +453,12 @@ impl BaselineArgs {
                 read_snapshot(p).with_context(|| format!("cannot read baseline {}", p.display()))
             })
             .transpose()?;
-        let (files, mut errors) = collect_python_files_with_config(paths, &options.config)?;
-        if let Some(rev) = &git {
-            errors.retain(|e| !rev.was_deleted(&targets.root, &e.path));
-        }
+        let (files, errors) = collect_python_files_with_config(paths, &options.config)?;
         // A failed input cannot establish that its old findings were resolved.
         targets
             .paths
             .retain(|(_, input)| !errors.iter().any(|e| e.path == *input));
-        let mut options = crate::options_with_fresh_references(options).into_owned();
+        let mut options = options.clone();
         options.capture_sources = true;
         // Save the rule variant's intrinsic severity, but show and filter by
         // the configured one. Reapply the current overrides on every read.
@@ -527,17 +472,13 @@ impl BaselineArgs {
         if recording {
             options.min_severity = Severity::Hint;
         }
-        let (_, cache) = crate::precollect_overlapping_references(&files, &options);
-        let session = crate::Session::new(&options, &files);
-        #[cfg(feature = "typed")]
-        let session = session.prepare_workspace(git.as_ref().map(|_| targets.root.as_path()))?;
+        let session = crate::Session::new(&options);
         let mut checked = files
             .par_iter()
             .map(|path| {
                 let rel = relative(&targets.root, &absolute(path)?)?;
-                let (mut result, scopes) = scopes::with_scopes(mode, || {
-                    crate::check_path_with_cache(path, &options, &cache, &session)
-                });
+                let (mut result, scopes) =
+                    scopes::with_scopes(mode, || crate::check_file_once(path, &options, &session));
                 if recording {
                     result.diagnostics.retain_mut(|d| {
                         if d.rule.pack == crate::registry::Pack::Xpx {
@@ -589,13 +530,11 @@ impl BaselineArgs {
                     .with_context(|| format!("cannot write baseline {}", path.display()))?;
             }
         } else {
-            let (mut counts, resolved) = match (git, snapshot) {
-                (Some(rev), _) => rev.counts(&mut targets, &options, &checked)?,
-                (_, Some(snapshot)) => (targets.counts(snapshot, &options), 0),
-                _ => bail!("expected a baseline or Git revision"),
+            let Some(snapshot) = snapshot else {
+                bail!("expected a baseline file");
             };
+            let mut counts = targets.counts(snapshot, &options);
             let mut report = compare(&mut checked, &mut counts);
-            report.resolved += resolved;
             if self.prune_baseline && report.resolved > 0 {
                 report.warning = Some(format!(
                     "{} stale baseline entries. Review and regenerate with --write-baseline.",
@@ -611,451 +550,5 @@ impl BaselineArgs {
         let mut summary = crate::summarize(results, errors);
         summary.comparison = comparison;
         Ok(summary)
-    }
-}
-
-#[cfg(all(test, feature = "typed"))]
-mod typed_tests {
-    use std::process::Command;
-
-    use super::*;
-    use crate::types::engine::tests::{Project, options};
-
-    fn git(root: &Path, args: &[&str]) {
-        let output = Command::new("git")
-            .current_dir(root)
-            .args([
-                "-c",
-                "user.name=xpx",
-                "-c",
-                "user.email=xpx@example.org",
-                "-c",
-                "commit.gpgSign=false",
-            ])
-            .args(args)
-            .output()
-            .expect("git");
-        assert!(output.status.success(), "{output:?}");
-    }
-
-    fn comparison() -> BaselineArgs {
-        BaselineArgs {
-            since: Some("HEAD".into()),
-            baseline: None,
-            prune_baseline: false,
-            write_baseline: None,
-        }
-    }
-
-    #[test]
-    fn unchanged_consumer_uses_dependencies_from_each_revision() {
-        let project = Project::new();
-        let root = &project.0;
-        git(root, &["init", "-q"]);
-        let consumer = root.join("consumer.py");
-        let dependency = root.join("factory.py");
-        let deep = " + 1".repeat(2000);
-        fs::write(
-            &consumer,
-            format!("import polars\nfrom factory import frame\nobserve(frame)\nx = 0{deep}\n"),
-        )
-        .expect("consumer");
-        let since = comparison();
-        let mut options = options();
-        options.config = Config::default_with_root(root);
-        let hit = "import polars as pl\nframe = pl.LazyFrame()\n";
-        let miss = "frame = 42\n";
-        for (old, new, introduced, resolved) in [(miss, hit, 1, 0), (hit, miss, 0, 1)] {
-            fs::write(&dependency, old).expect("old dependency");
-            git(root, &["add", "."]);
-            git(root, &["commit", "-qm", "base"]);
-            fs::write(&dependency, new).expect("change only the unselected dependency");
-            for jobs in [1, 3] {
-                options.jobs = jobs;
-                let summary = since
-                    .check(std::slice::from_ref(&consumer), &options)
-                    .expect("compare");
-                assert!(summary.io_errors.is_empty(), "{:?}", summary.io_errors);
-                let report = summary.comparison.expect("comparison");
-                assert_eq!(
-                    (report.new, report.unchanged, report.resolved),
-                    (introduced, 0, resolved)
-                );
-                assert_eq!(summary.diagnostics.len(), introduced);
-            }
-        }
-    }
-
-    #[test]
-    fn since_finds_repository_src_outside_a_configured_subproject() {
-        let project = Project::new();
-        let root = &project.0;
-        git(root, &["init", "-q"]);
-        for name in ["scripts", "src", "subproject"] {
-            fs::create_dir(root.join(name)).expect("project layout");
-        }
-        let consumer = root.join("scripts/run.py");
-        fs::write(
-            &consumer,
-            "import polars\nfrom factory import frame\nobserve(frame)\n",
-        )
-        .expect("consumer");
-        fs::write(
-            root.join("src/factory.py"),
-            "import polars as pl\nframe = pl.LazyFrame()\n",
-        )
-        .expect("factory");
-        git(root, &["add", "."]);
-        git(root, &["commit", "-qm", "base"]);
-        let mut opts = options();
-        opts.config = Config::default_with_root(&root.join("subproject"));
-        let summary = comparison().check(&[consumer], &opts).expect("comparison");
-        assert!(summary.io_errors.is_empty(), "{:?}", summary.io_errors);
-        let report = summary.comparison.expect("counts");
-        assert_eq!((report.new, report.unchanged, report.resolved), (0, 1, 0));
-    }
-
-    #[test]
-    fn since_includes_ignored_modules_but_excludes_ordinary_untracked_modules() {
-        let project = Project::new();
-        let root = &project.0;
-        git(root, &["init", "-q"]);
-        let consumer = root.join("consumer.py");
-        fs::write(root.join(".gitignore"), "/generated.py\n").expect("ignore file");
-        fs::write(&consumer, "import polars\nimport generated, today\nobserve(generated.frame)\nobserve(today.frame)\n").expect("consumer");
-        git(root, &["add", "."]);
-        git(root, &["commit", "-qm", "base"]);
-        for (name, new) in [("generated.py", 0), ("today.py", 1)] {
-            fs::write(
-                root.join(name),
-                "import polars as pl\nframe = pl.LazyFrame()\n",
-            )
-            .expect("module");
-            let summary = comparison()
-                .check(std::slice::from_ref(&consumer), &options())
-                .expect("comparison");
-            assert!(summary.io_errors.is_empty(), "{:?}", summary.io_errors);
-            let report = summary.comparison.expect("counts");
-            assert_eq!((report.new, report.unchanged, report.resolved), (new, 1, 0));
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn since_resolves_committed_link_to_ignored_module() {
-        use std::os::unix::fs::symlink;
-        let project = Project::new();
-        let root = &project.0;
-        git(root, &["init", "-q"]);
-        fs::write(
-            root.join(".gitignore"),
-            "/generated.py\n/implementation.py\n",
-        )
-        .expect("ignore file");
-        fs::write(
-            root.join("generated.py"),
-            "import polars as pl\nframe = pl.LazyFrame()\n",
-        )
-        .expect("generated module");
-        let consumer = root.join("consumer.py");
-        fs::write(
-            &consumer,
-            "import polars\nfrom factory import frame\nobserve(frame)\n",
-        )
-        .expect("consumer");
-        let link = root.join("factory.py");
-        symlink("generated.py", &link).expect("alias");
-        git(root, &["add", "."]);
-        git(root, &["commit", "-qm", "base"]);
-        let counts = || {
-            let result = comparison()
-                .check(std::slice::from_ref(&consumer), &options())
-                .expect("comparison");
-            assert!(result.io_errors.is_empty(), "{:?}", result.io_errors);
-            let report = result.comparison.expect("counts");
-            (report.new, report.unchanged, report.resolved)
-        };
-        assert_eq!(counts(), (0, 1, 0));
-        let generated = root.join("generated.py");
-        fs::rename(&generated, root.join("implementation.py")).expect("move generated file");
-        symlink("implementation.py", &generated).expect("ignored alias");
-        assert_eq!(counts(), (0, 1, 0));
-        fs::remove_file(&link).expect("remove committed alias");
-        fs::write(&link, "frame = 1\n").expect("replace alias");
-        assert_eq!(counts(), (0, 0, 1));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn since_excludes_ignored_files_below_replaced_committed_links() {
-        let project = Project::new();
-        let root = &project.0;
-        git(root, &["init", "-q"]);
-        fs::write(root.join(".gitignore"), "gen.py\n").expect("ignore file");
-        fs::write(
-            root.join("module.py"),
-            "import polars as pl\nframe = pl.LazyFrame()\n",
-        )
-        .expect("module");
-        let alias = root.join("factory.py");
-        std::os::unix::fs::symlink("module.py", &alias).expect("committed link");
-        let consumer = root.join("consumer.py");
-        fs::write(
-            &consumer,
-            "import polars\nfrom factory import frame\nobserve(frame)\n",
-        )
-        .expect("consumer");
-        git(root, &["add", "."]);
-        git(root, &["commit", "-qm", "base"]);
-        fs::remove_file(&alias).expect("remove link");
-        fs::create_dir(&alias).expect("replacement directory");
-        fs::write(alias.join("gen.py"), "pass\n").expect("ignored child");
-        let result = comparison()
-            .check(&[consumer], &options())
-            .expect("compare");
-        assert!(result.io_errors.is_empty(), "{:?}", result.io_errors);
-        let report = result.comparison.expect("counts");
-        assert_eq!((report.new, report.unchanged, report.resolved), (0, 0, 1));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn since_resolves_committed_links_inside_external_directories() {
-        use std::os::unix::fs::symlink;
-        let project = Project::new();
-        let root = &project.0.join("repo");
-        fs::create_dir(root).expect("repo");
-        git(root, &["init", "-q"]);
-        fs::write(root.join(".gitignore"), "/generated/\n").expect("ignore directory");
-        for name in ["generated", "vendor", "../shared"] {
-            let dir = root.join(name);
-            fs::create_dir(&dir).expect("external directory");
-            fs::write(
-                dir.join("factory.py"),
-                "import polars as pl\nframe = pl.LazyFrame()\n",
-            )
-            .expect("module");
-        }
-        let vendor = &root.join("vendor");
-        git(vendor, &["init", "-q"]);
-        git(vendor, &["add", "."]);
-        git(vendor, &["commit", "-qm", "vendor"]);
-        symlink("generated/factory.py", root.join("factory.py")).expect("ignored module");
-        symlink("vendor/factory.py", root.join("vendored.py")).expect("submodule file");
-        symlink("../shared", root.join("shared")).expect("outside directory");
-        let consumer = root.join("consumer.py");
-        fs::write(
-            &consumer,
-            concat!(
-                "import polars, factory, vendored, shared.factory\n",
-                "observe(factory.frame)\nobserve(vendored.frame)\nobserve(shared.factory.frame)\n",
-            ),
-        )
-        .expect("consumer");
-        git(root, &["add", "."]);
-        git(root, &["commit", "-qm", "base"]);
-        let mut opts = options();
-        opts.config = Config::default_with_root(root);
-        let result = comparison().check(&[consumer], &opts).expect("compare");
-        assert!(result.io_errors.is_empty(), "{:?}", result.io_errors);
-        let report = result.comparison.expect("counts");
-        assert_eq!((report.new, report.unchanged, report.resolved), (0, 3, 0));
-
-        // If a cycle exhausts resolution, an unresolved link is never Python source.
-        let revision = git::Revision::load(root, "HEAD").expect("revision");
-        let snapshot = revision.snapshot(root).expect("snapshot");
-        let link = root.join("factory.py");
-        let path = ruff_db::system::SystemPath::from_std_path(&link).expect("UTF-8");
-        assert_eq!(
-            snapshot.read(path).expect_err("raw symlink text").kind(),
-            std::io::ErrorKind::NotFound
-        );
-    }
-
-    #[test]
-    fn since_uses_an_unchanged_submodule_as_an_external_dependency() {
-        let project = Project::new();
-        let root = &project.0;
-        git(root, &["init", "-q"]);
-        let dependency = root.join("vendor");
-        fs::create_dir(&dependency).expect("submodule");
-        git(&dependency, &["init", "-q"]);
-        let module = dependency.join("__init__.py");
-        fs::write(&module, "import polars as pl\nframe = pl.LazyFrame()\n").expect("package");
-        git(&dependency, &["add", "."]);
-        git(&dependency, &["commit", "-qm", "dependency"]);
-        let consumer = root.join("consumer.py");
-        fs::write(
-            &consumer,
-            "import polars\nfrom vendor import frame\nobserve(frame)\n",
-        )
-        .expect("consumer");
-        git(root, &["add", "vendor", "consumer.py"]);
-        git(root, &["commit", "-qm", "base"]);
-        let summary = comparison()
-            .check(&[consumer], &options())
-            .expect("comparison");
-        assert!(summary.io_errors.is_empty(), "{:?}", summary.io_errors);
-        let report = summary.comparison.expect("counts");
-        assert_eq!((report.new, report.unchanged, report.resolved), (0, 1, 0));
-    }
-
-    #[test]
-    fn since_uses_selected_environment_and_deleted_script_siblings() {
-        let project = Project::new();
-        let root = &project.0;
-        git(root, &["init", "-q"]);
-        let scripts = root.join("scripts");
-        fs::create_dir(&scripts).expect("scripts");
-        let consumer = scripts.join("run.py");
-        fs::write(
-            &consumer,
-            "import polars\nfrom factory import frame\nobserve(frame)\n",
-        )
-        .expect("script");
-        fs::write(
-            scripts.join("factory.py"),
-            "from installed_factory import frame as frame\n",
-        )
-        .expect("local factory");
-        let stub = "import polars as pl\nframe: pl.LazyFrame\n";
-        let project_stub = root.join("project_stub.pyi");
-        fs::write(&project_stub, stub).expect("committed stub");
-        #[cfg(unix)]
-        {
-            fs::write(root.join("other.pyi"), "frame: int\n").expect("other stub");
-            std::os::unix::fs::symlink("project_stub.pyi", root.join("current.pyi"))
-                .expect("committed link");
-        }
-        git(root, &["add", "."]);
-        git(root, &["commit", "-qm", "base"]);
-        // This interpreter is deliberately inside the repo and absent from the commit.
-        let env = root.join("venv");
-        let site = env.join(if cfg!(windows) {
-            "Lib/site-packages"
-        } else {
-            "lib/python3.12/site-packages"
-        });
-        fs::create_dir_all(&site).expect("site-packages");
-        fs::write(
-            env.join("pyvenv.cfg"),
-            "home = /usr/bin\nversion = 3.12.4\n",
-        )
-        .expect("metadata");
-        let installed = site.join("installed_factory.pyi");
-        fs::write(&installed, stub).expect("installed module");
-        let mut opts = options();
-        opts.config = Config::default_with_root(root);
-        opts.python = Some(env);
-        let counts = || {
-            let result = comparison()
-                .check(std::slice::from_ref(&consumer), &opts)
-                .expect("compare");
-            assert!(result.io_errors.is_empty(), "{:?}", result.io_errors);
-            let report = result.comparison.expect("counts");
-            (report.new, report.unchanged, report.resolved)
-        };
-        assert_eq!(counts(), (0, 1, 0));
-        #[cfg(unix)]
-        {
-            fs::remove_file(&installed).expect("replace with editable install");
-            let relative = site
-                .strip_prefix(root)
-                .expect("venv in project")
-                .components()
-                .map(|_| "..")
-                .collect::<PathBuf>()
-                .join("project_stub.pyi");
-            std::os::unix::fs::symlink(relative, &installed).expect("editable install");
-            fs::write(&project_stub, "frame: int\n").expect("edit working tree");
-            assert_eq!(counts(), (0, 0, 1));
-            fs::remove_file(&project_stub).expect("dangling editable install");
-            assert_eq!(counts(), (0, 0, 1));
-            fs::write(&project_stub, stub).expect("restore working tree");
-
-            // Follow the external chain only as far as the checkout. The next
-            // link was retargeted after the commit and differs on each side.
-            fs::remove_file(&installed).expect("replace link");
-            std::os::unix::fs::symlink("external.pyi", &installed).expect("first hop");
-            std::os::unix::fs::symlink(root.join("current.pyi"), site.join("external.pyi"))
-                .expect("second hop");
-            fs::remove_file(root.join("current.pyi")).expect("replace committed link");
-            std::os::unix::fs::symlink("other.pyi", root.join("current.pyi")).expect("retarget");
-            assert_eq!(counts(), (0, 0, 1));
-        }
-        fs::remove_dir_all(&scripts).expect("delete scripts");
-        assert_eq!(counts(), (0, 0, 1));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn since_indexes_directory_aliases_after_file_links_and_skips_non_utf8_destinations() {
-        use std::os::unix::{ffi::OsStrExt, fs::symlink};
-        let project = Project::new();
-        let root = &project.0;
-        git(root, &["init", "-q"]);
-        fs::create_dir(root.join("zzz")).expect("symlink-only directory");
-        fs::write(
-            root.join("factory.py"),
-            "import polars as pl\nframe = pl.LazyFrame()\n",
-        )
-        .expect("factory");
-        fs::create_dir(root.join("real")).expect("real directory");
-        symlink("../factory.py", root.join("real/__init__.py")).expect("file alias");
-        symlink("../real", root.join("zzz/sub")).expect("nested directory alias");
-        symlink("zzz", root.join("alias")).expect("directory alias");
-        symlink(std::ffi::OsStr::from_bytes(b"\xff"), root.join("broken")).expect("non-UTF-8 link");
-        let consumer = root.join("consumer.py");
-        fs::write(
-            &consumer,
-            "import polars\nfrom alias.sub import frame\nobserve(frame)\n",
-        )
-        .expect("consumer");
-        git(root, &["add", "."]);
-        git(root, &["commit", "-qm", "base"]);
-        let summary = comparison()
-            .check(&[consumer], &options())
-            .expect("compare");
-        assert!(summary.io_errors.is_empty(), "{:?}", summary.io_errors);
-        let report = summary.comparison.expect("counts");
-        assert_eq!((report.new, report.unchanged, report.resolved), (0, 1, 0));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn since_resolves_committed_module_symlinks_before_live_retargeting() {
-        use std::os::unix::fs::symlink;
-        let project = Project::new();
-        let root = &project.0;
-        git(root, &["init", "-q"]);
-        let consumer = root.join("consumer.py");
-        let link = root.join("factory.py");
-        fs::write(
-            &consumer,
-            "import polars\nfrom factory import frame\nobserve(frame)\n",
-        )
-        .expect("script");
-        fs::write(
-            root.join("implementation.py"),
-            "import polars as pl\nframe = pl.LazyFrame()\n",
-        )
-        .expect("implementation");
-        fs::write(root.join("other.py"), "frame = 42\n").expect("other");
-        symlink("implementation.py", &link).expect("link");
-        git(root, &["add", "."]);
-        git(root, &["commit", "-qm", "base"]);
-        let opts = options();
-        for expected in [(0, 1, 0), (0, 0, 1)] {
-            if expected.2 == 1 {
-                fs::remove_file(&link).expect("remove link");
-                symlink("other.py", &link).expect("retarget");
-            }
-            let summary = comparison()
-                .check(std::slice::from_ref(&consumer), &opts)
-                .expect("compare");
-            assert!(summary.io_errors.is_empty(), "{:?}", summary.io_errors);
-            let report = summary.comparison.expect("counts");
-            assert_eq!((report.new, report.unchanged, report.resolved), expected);
-        }
     }
 }

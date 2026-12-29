@@ -40,8 +40,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
 
-      - name: Validate wheel versions and typed extra pin
-        run: python3 tests/test_wheels.py Versions
+      - name: Validate wheel manifest and test crate layout
+        run: |
+          python3 tests/test_wheels.py Versions
+          top_level_tests=$(find tests -maxdepth 1 -name '*.rs' | wc -l)
+          if (( top_level_tests > 2 )); then
+            echo "::error::Found ${top_level_tests} top-level tests/*.rs crates (limit 2). Add integration tests under tests/it/."
+            exit 1
+          fi
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -50,31 +56,10 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Run tests (nextest)
-        run: cargo nextest run --all-targets
+        run: cargo nextest run --lib --bins --tests
 
       - name: Run doc tests
         run: cargo test --doc
-
-  check-typed:
-    name: Clippy & Tests (--all-features)
-    runs-on: ubicloud-standard-4
-    env:
-      XPX_REQUIRE_GOLDEN: "1"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: typed
-      - uses: taiki-e/install-action@nextest
-
-      - name: Run Clippy (--all-features)
-        run: cargo clippy --all-targets --all-features -- -D warnings
-
-      - name: Run typed tests (nextest)
-        run: cargo nextest run --all-targets --all-features
-
-      - name: Run typed doc tests
-        run: cargo test --doc --all-features
 
   perf:
     name: Build Timings, Binary Size & Benchmarks
@@ -84,7 +69,6 @@ jobs:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
 
-      # Only pure binaries can abort on panic. Typed builds need unwinding for Salsa cancellation.
       - name: Release build with compile timings
         if: ${{ inputs.check_only != true }}
         env:
@@ -104,7 +88,7 @@ jobs:
           size_mb=$(awk "BEGIN { printf \"%.2f\", ${size_bytes} / 1048576 }")
           {
             echo "### Release Binary Size"
-            echo "- \`xpx\` (pure default): **${size_mb} MiB** (${size_bytes} bytes; limit 12.00 MiB / ${max_bytes} bytes)"
+            echo "- \`xpx\`: **${size_mb} MiB** (${size_bytes} bytes; limit 12.00 MiB / ${max_bytes} bytes)"
           } >> "$GITHUB_STEP_SUMMARY"
           if (( size_bytes > max_bytes )); then
             echo "::error::Pure release binary size ${size_bytes} bytes (${size_mb} MiB) exceeds 12 MiB (${max_bytes} bytes) limit"
@@ -113,6 +97,9 @@ jobs:
 
       - name: Run Criterion microbenchmarks
         if: ${{ inputs.check_only != true }}
+        env:
+          CARGO_PROFILE_BENCH_LTO: ${{ github.event_name == 'pull_request' && 'off' || 'fat' }}
+          CARGO_PROFILE_BENCH_CODEGEN_UNITS: ${{ github.event_name == 'pull_request' && '16' || '1' }}
         run: |
           {
             echo ""
@@ -131,65 +118,39 @@ jobs:
           retention-days: 14
 
   python-packaging:
-    name: Build and test both Python wheels and the pure sdist
+    name: Build and test Python wheel and sdist
     if: ${{ inputs.check_only != true }}
     runs-on: ubicloud-standard-4
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_PANIC: abort
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v7
 
-      - name: Build pure wheel and sdist (host)
-        env:
-          CARGO_PROFILE_RELEASE_PANIC: abort
+      - name: Build sdist and build wheel from unpacked sdist
         run: |
-          uv build --wheel --out-dir dist
           uv build --sdist --out-dir dist
-
-      - name: Verify sdist builds cleanly into a wheel
-        env:
-          CARGO_PROFILE_RELEASE_PANIC: abort
-        run: |
           mkdir -p /tmp/sdist-check
           tar -xzf dist/*.tar.gz -C /tmp/sdist-check
-          uv build --wheel --out-dir /tmp/sdist-check/out /tmp/sdist-check/xpx-*
+          uv build --wheel --out-dir dist /tmp/sdist-check/xpx-*
 
-      - name: Build companion wheel
-        env:
-          CARGO_PROFILE_RELEASE_PANIC: unwind
-        run: |
-          cp pyproject-typed.toml pyproject.toml
-          uv build --wheel --out-dir dist
-
-      - name: Install the extra with pip and uninstall each package independently
+      - name: Install and smoke-test wheel with pip
         run: |
           uv venv --seed --python 3.12 .venv
           source .venv/bin/activate
-          pip install --no-index --find-links dist "xpx[typed]"
-          python tests/test_wheels.py PureWheel TypedWheel
-          pip uninstall -y xpx
-          test ! -e .venv/bin/xpx
-          python tests/test_wheels.py TypedWheel
-          pip install --no-index --find-links dist "xpx[typed]"
-          pip uninstall -y xpx-typed
-          test ! -e .venv/bin/xpx-typed
+          pip install --no-index --find-links dist xpx
           python tests/test_wheels.py PureWheel
 
-      - name: Check both uv tool installation routes
+      - name: Smoke-test uv tool install
         run: |
           export UV_TOOL_DIR="$RUNNER_TEMP/tools" UV_TOOL_BIN_DIR="$RUNNER_TEMP/bin"
           export PATH="$UV_TOOL_BIN_DIR:$PATH"
-          rule=polars/polars-collect-in-loop
-          sample=tests/fixtures/curated/samples/polars/lazy.py
-          uv tool install --no-index --find-links dist xpx-typed
-          xpx-typed check --exit-zero --select "$rule" --format concise "$sample" | grep -F "[$rule]"
-          uv tool uninstall xpx-typed
-          uv tool install --no-index --find-links dist --with-executables-from xpx-typed "xpx[typed]"
+          uv tool install --no-index --find-links dist xpx
           xpx --version
-          xpx-typed check --exit-zero --select "$rule" --format concise "$sample" | grep -F "[$rule]"
+          xpx rules > /dev/null
 
   pre-commit:
     name: Pre-commit Checks

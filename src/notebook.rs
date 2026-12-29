@@ -285,23 +285,6 @@ fn check_cells(
         );
         result
     };
-    #[cfg(feature = "typed")]
-    let activation = session
-        .engine
-        .active(code, Some(notebook), rules, path, session.config);
-    #[cfg(feature = "typed")]
-    if let Some(project_packs) = activation.typed {
-        let mut result =
-            session
-                .engine
-                .check(code, Some(notebook), path, session.config, |mut input| {
-                    input.project_packs = project_packs;
-                    check(input)
-                });
-        result.used_types = true;
-        result.notebook = Some(map);
-        return result;
-    }
     #[cfg(test)]
     crate::count_parse();
     // Ruff parses each cell independently and combines the results for cross-cell resolution.
@@ -325,15 +308,8 @@ fn check_cells(
 
     let mut result = check(ModuleInput {
         module: parsed.syntax(),
-        project_packs: crate::registry::PackSet::default(),
         tokens: parsed.tokens(),
-        #[cfg(feature = "typed")]
-        typed: None,
     });
-    #[cfg(feature = "typed")]
-    {
-        result.checked_imports = activation.checked_imports;
-    }
     result.notebook = Some(map);
     result
 }
@@ -533,10 +509,6 @@ fn fix_notebook(
             return failure;
         }
         let map = source_map(&pass.edits);
-        #[cfg(feature = "typed")]
-        if let Err(err) = edits.engine.update(&pass.source, &map) {
-            return io_failure(path, err.message);
-        }
         notebook.update(&map, pass.source);
         if notebook.source_code() == original_code {
             return initial;

@@ -699,42 +699,40 @@ fn notebook_cell_uris_are_ignored() {
 }
 
 #[test]
-fn saving_references_refreshes_other_open_files() {
+fn saving_config_banned_words_refreshes_open_files() {
     let mut client = Client::new("references", json!({"capabilities":{}}));
     fs::create_dir_all(client.root.join("src")).expect("src directory");
+    let config = client.root.join("xpx.toml");
     fs::write(
-        client.root.join("xpx.toml"),
+        &config,
         r#"select = ["python/source-derived-name"]
 [references]
 name-paths = ["src"]
-surname-reference-paths = ["src/refs.py"]
+banned-words = []
 "#,
     )
     .expect("references config");
-    let refs = client.root.join("src/refs.py");
-    fs::write(&refs, "").expect("empty references");
     client.uri = Url::from_file_path(client.root.join("src/model.py")).expect("model URI");
     let source = "def muller_step():\n    pass\n";
     assert_eq!(client.open(source), json!([]));
-    let model = std::mem::replace(
-        &mut client.uri,
-        Url::from_file_path(&refs).expect("references URI"),
-    );
-    assert_eq!(client.open(""), json!([]));
-    let notes = "\"\"\"Model notes.\n\nReferences\n----------\n.. [1] Müller, A., & Lee, B. (2019). Study.\n\"\"\"\n";
-    fs::write(&refs, notes).expect("new references");
+    fs::write(
+        &config,
+        r#"select = ["python/source-derived-name"]
+[references]
+name-paths = ["src"]
+banned-words = ["muller"]
+"#,
+    )
+    .expect("updated config");
     client.notify(
         "textDocument/didSave",
-        json!({"textDocument":{"uri":client.uri},"text":notes}),
+        json!({"textDocument":{"uri": Url::from_file_path(&config).expect("config URI")}}),
     );
-    let refs = std::mem::replace(&mut client.uri, model);
     let diagnostics = client.diagnostics(Some(1));
     let cli: Value =
         serde_json::from_str(&client.cli(source, &["--format", "json"])).expect("CLI JSON");
     assert_eq!(cli[0]["rule"], "python/source-derived-name");
     assert_eq!(diagnostics[0]["code"], cli[0]["rule"]);
-    client.uri = refs;
-    assert_eq!(client.diagnostics(Some(1)), json!([]));
     client.shutdown();
 }
 
@@ -773,117 +771,5 @@ fn cancelling_a_large_selection_leaves_cursor_actions_responsive() {
         client.actions_with_context(&range, &json!({"diagnostics":[],"only":["quickfix"]}));
     assert_eq!(actions[0]["title"], format!("Fix {RULE}"));
     assert_eq!(actions.as_array().expect("actions").len(), 2);
-    client.shutdown();
-}
-
-#[cfg(feature = "typed")]
-#[test]
-fn typed_server_handles_deep_actions_and_refreshes_open_imports() {
-    let mut client = Client::new(
-        "typed",
-        json!({"capabilities":{}, "initializationOptions":{"typeCheck":"off"}}),
-    );
-    let config = client.root.join("xpx.toml");
-    let select = format!("select = ['polars', '{RULE}']");
-    fs::write(&config, format!("{select}\npython-version = '3.11'\n")).expect("initial config");
-    let helper = client.root.join("helper.py");
-    let disk = "frame = 42\n";
-    fs::write(&helper, disk).expect("on-disk helper");
-    client.uri = Url::from_file_path(&helper).expect("helper URI");
-    let lazy = "import polars as pl\nframe = pl.LazyFrame()\n";
-    assert_eq!(client.open(lazy), json!([]));
-    let consumer = Url::from_file_path(client.root.join("consumer.py")).expect("consumer URI");
-    let helper_uri = std::mem::replace(&mut client.uri, consumer);
-    let source = format!(
-        "{TEXT}import polars as pl\nfrom helper import frame\nfor _ in range(3):\n    frame.collect()\nx = 0{}\n",
-        " + 1".repeat(2000)
-    );
-    let initial = client.open(&source);
-    assert_eq!(initial[0]["code"], RULE);
-    let actions = client.actions(&initial[0], "quickfix");
-    assert_eq!(actions[0]["title"], format!("Fix {RULE}"));
-    client.notify(
-        "workspace/didChangeConfiguration",
-        json!({"settings":{"xpx":{"typeCheck":"auto","unsafeFixes":true}}}),
-    );
-    let active = client.diagnostics(Some(1));
-    assert_eq!(client.diagnostics_for(&helper_uri, Some(1)), json!([]));
-
-    // The test probe lives only in the library test build. Once the production
-    // rule is registered, exercise its actual published findings over stdio too.
-    let collect = "polars/polars-collect-in-loop";
-    let has_collect = xpx::registry::ALL_RULES
-        .iter()
-        .any(|rule| rule.id == collect);
-    if has_collect {
-        assert_eq!(active[1]["code"], collect);
-        let actions = client.actions(&active[1], "quickfix");
-        assert_eq!(actions[0]["title"], format!("Fix (unsafe) {collect}"));
-        let all = client.actions(&active[1], "source.fixAll");
-        let fixed = all[0]["edit"]["changes"][client.uri.as_str()][0]["newText"]
-            .as_str()
-            .expect("fixed source");
-        assert!(fixed.contains("pl.collect_all("));
-        assert!(fixed.contains("sigma=1"));
-    }
-    let consumer = std::mem::replace(&mut client.uri, helper_uri);
-    for (version, text, expected) in [(2, disk, &initial), (3, lazy, &active)] {
-        client.change(version, &json!([{"text":text}]));
-        assert_eq!(client.diagnostics(Some(version)), json!([]));
-        if has_collect {
-            assert_eq!(client.diagnostics_for(&consumer, Some(1)), *expected);
-        }
-    }
-    assert_eq!(fs::read_to_string(&helper).expect("unchanged disk"), disk);
-    fs::write(
-        &config,
-        format!("{select}\npython-version = '3.12'\nignore = ['{RULE}']\n"),
-    )
-    .expect("reload config");
-    client.notify(
-        "textDocument/didSave",
-        json!({"textDocument":{"uri": Url::from_file_path(&config).expect("config URI")}}),
-    );
-    let refreshed = client.diagnostics_for(&consumer, Some(1));
-    assert_eq!(
-        refreshed.as_array().expect("after reload"),
-        &active.as_array().expect("initial findings")[1..]
-    );
-    assert_eq!(client.diagnostics(Some(3)), json!([]));
-    // A malformed edit must hide stale evidence even when the file on disk
-    // would produce a finding. A full replacement restores synchronization.
-    fs::write(&helper, lazy).expect("stale disk version");
-    let invalid = json!({"line":99,"character":0});
-    client.change(
-        4,
-        &json!([{"range":{"start":invalid,"end":invalid},"text":"?"}]),
-    );
-    assert!(matches!(client.read(), Message::Notification(n) if n.method == "window/logMessage"));
-    assert_eq!(client.diagnostics(Some(4)), json!([]));
-    if has_collect {
-        assert_eq!(client.diagnostics_for(&consumer, Some(1)), json!([]));
-    }
-    client.change(5, &json!([{"text":lazy}]));
-    assert_eq!(client.diagnostics(Some(5)), json!([]));
-    if has_collect {
-        assert_eq!(client.diagnostics_for(&consumer, Some(1)), refreshed);
-    }
-    fs::write(&helper, disk).expect("revert disk version");
-    client.notify(
-        "textDocument/didClose",
-        json!({"textDocument":{"uri":client.uri}}),
-    );
-    assert_eq!(client.diagnostics(None), json!([]));
-    if has_collect {
-        assert_eq!(client.diagnostics_for(&consumer, Some(1)), json!([]));
-    }
-    fs::write(&helper, lazy).expect("external edit");
-    client.notify(
-        "workspace/didChangeWatchedFiles",
-        json!({"changes":[{"uri":client.uri,"type":2}]}),
-    );
-    if has_collect {
-        assert_eq!(client.diagnostics_for(&consumer, Some(1)), refreshed);
-    }
     client.shutdown();
 }

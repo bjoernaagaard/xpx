@@ -1,24 +1,3 @@
-mod deprecated_in_skfolio;
-mod removed_in_skfolio;
-mod skfolio_base_hierarchical_check;
-mod skfolio_factor_model_class;
-mod skfolio_grid_search_vs_online;
-mod skfolio_hierarchical_seriation;
-mod skfolio_log_returns_in_optimizer;
-mod skfolio_metadata_routing_setup;
-mod skfolio_missing_fallback_in_cv;
-mod skfolio_panel_inactive_policy;
-mod skfolio_preselection_before_split;
-mod skfolio_prices_not_returns;
-mod skfolio_shuffled_returns_split;
-mod skfolio_sklearn_cross_val_predict;
-mod skfolio_unchecked_failed_portfolio;
-mod skfolio_weight_drift_uncompounded;
-#[cfg(feature = "typed")]
-pub(super) mod typed;
-#[cfg(feature = "typed")]
-pub(crate) use typed::SkfolioState;
-
 pub mod skfolio_cost_periodicity;
 pub mod skfolio_cpcv_zero_purge;
 pub mod skfolio_estimator_on_optimizer;
@@ -35,25 +14,6 @@ use ruff_text_size::{Ranged, TextRange};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
-pub const TYPED_RULES: &[&RuleMeta] = &[
-    &deprecated_in_skfolio::RULE,
-    &removed_in_skfolio::RULE,
-    &skfolio_base_hierarchical_check::RULE,
-    &skfolio_factor_model_class::RULE,
-    &skfolio_grid_search_vs_online::RULE,
-    &skfolio_hierarchical_seriation::RULE,
-    &skfolio_log_returns_in_optimizer::RULE,
-    &skfolio_metadata_routing_setup::RULE,
-    &skfolio_missing_fallback_in_cv::RULE,
-    &skfolio_panel_inactive_policy::RULE,
-    &skfolio_preselection_before_split::RULE,
-    &skfolio_prices_not_returns::RULE,
-    &skfolio_shuffled_returns_split::RULE,
-    &skfolio_sklearn_cross_val_predict::RULE,
-    &skfolio_unchecked_failed_portfolio::RULE,
-    &skfolio_weight_drift_uncompounded::RULE,
-];
-
 pub const RULES: &[&RuleMeta] = &[
     &skfolio_unseeded_estimator::RULE,
     &skfolio_string_enum_option::RULE,
@@ -63,16 +23,7 @@ pub const RULES: &[&RuleMeta] = &[
     &skfolio_cost_periodicity::RULE,
     &skfolio_fit_on_holdout::RULE,
 ];
-pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
-    (
-        skfolio_grid_search_vs_online::RULE.id,
-        "The sample uses a batch-only default prior and an estimator fallback, both incompatible with partial_fit.",
-    ),
-    (
-        skfolio_log_returns_in_optimizer::RULE.id,
-        "The sample uses a saved conversion; changing it would affect other consumers.",
-    ),
-];
+pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
 const SKFOLIO_OPTIMIZERS: &[&str] = &[

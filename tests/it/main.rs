@@ -1,6 +1,5 @@
 // Keep these suites in one binary so Cargo links the analyzer only once for them.
 mod arch;
-mod architecture;
 mod baseline;
 mod category_encoders;
 mod coreforecast;
@@ -33,7 +32,6 @@ mod optuna_integration;
 mod pandas;
 mod plotly;
 mod polars;
-mod policy;
 mod pymc;
 mod pymoo;
 mod python;
@@ -44,8 +42,6 @@ mod scipy;
 mod server;
 mod shap;
 mod skfolio;
-#[cfg(feature = "typed")]
-mod skfolio_typed;
 mod sklearn;
 mod sklego;
 mod skore;
@@ -53,8 +49,6 @@ mod skrub;
 mod statsforecast;
 mod statsmodels;
 mod tslearn;
-#[cfg(feature = "typed")]
-mod typed_estimators;
 mod upgrade;
 mod utilsforecast;
 mod venn_abers;
