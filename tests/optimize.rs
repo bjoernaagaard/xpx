@@ -150,7 +150,9 @@ def f(df):
     return a + b
 ",
         "\
-def f(df, other):
+import pandas as pd
+
+def f(df, other: pd.DataFrame):
     a = df[df[\"a\"].isin(other[\"id\"])][\"x\"].sum()
     b = df[df[\"a\"].isin(other[\"id\"])][\"y\"].sum()
     return a + b
@@ -616,6 +618,19 @@ def f(df, other):
     return a + b
 ",
         "\
+import pandas as pd
+
+def f(df, path):
+    o = pd.read_csv(path)
+    o = o.dropna()
+    g = df.groupby(\"k\").sum()
+    a = df[df[\"x\"] > 0][\"a\"].sum()
+    _ = df[\"a\"].isin(o[\"ids\"])
+    _ = df[\"a\"].isin(g[\"ids\"])
+    b = df[df[\"x\"] > 0][\"b\"].sum()
+    return a + b
+",
+        "\
 def f(x):
     _unused = (x.fill(0) for _ in [1])
     a = (x > 0).sum()
@@ -626,11 +641,14 @@ def f(x):
         let _ = apply_unsafe(pos);
     }
 
-    // Cyclic dict subscript, aliased/mutated dict subscript, `dict(ids=g)["ids"]`, 2-hop dict
-    // aliases, unpacked leaf values, dict union `|`, and `Collection[str]` must not hoist.
+    // Cyclic dict subscript, 2-hop/mutated dict subscript, `dict(ids=g)["ids"]`, unannotated
+    // config subscript, scalar `.iloc[0, 0]`, loop-rebound leaf, unpacked leaf values, dict
+    // union `|`, and `Collection[str]` must not hoist.
     for no_hoist in [
         "def f(s):\n    d = {\"ids\": [1]}\n    d = {\"ids\": d[\"ids\"]}\n    return s.isin(d[\"ids\"]).sum(), s.isin(d[\"ids\"]).sum()\n",
-        "def f(s):\n    data = {\"ids\": iter([1])}\n    alias = data\n    return s.isin(alias[\"ids\"]).sum(), s.isin(alias[\"ids\"]).sum()\n",
+        "def f(s, config):\n    return s.isin(config[\"ids\"]).sum(), s.isin(config[\"ids\"]).sum()\n",
+        "import pandas as pd\ndef f(s, config: pd.DataFrame):\n    return s.isin(config.iloc[0, 0]).sum(), s.isin(config.iloc[0, 0]).sum()\n",
+        "def f(s, g):\n    vals = [1, 2]\n    for _ in range(2):\n        a = s.isin({\"ids\": vals}[\"ids\"]).sum()\n        b = s.isin({\"ids\": vals}[\"ids\"]).sum()\n        vals = g\n    return a, b\n",
         "def f(s, g):\n    data = {\"ids\": g}\n    a1 = data\n    a2 = a1\n    return s.isin(a2[\"ids\"]).sum(), s.isin(a2[\"ids\"]).sum()\n",
         "def f(s, g):\n    vals, _ = (g, 1)\n    return s.isin({\"ids\": vals}[\"ids\"]).sum(), s.isin({\"ids\": vals}[\"ids\"]).sum()\n",
         "def f(df, g):\n    return df.isin({} | {\"a\": g}).sum(), df.isin({} | {\"a\": g}).sum()\n",
@@ -644,16 +662,25 @@ def f(x):
     }
 
     // Helper `.isin([x]).sum()`, multi-target/post-reset/nested-block/for/match/comp/table-index
-    // aliases, annotated container DataFrame data, `dict(n=g)`, `nonlocal` rebound annotated
-    // params, and impure `.isin` args.
+    // aliases, nested iteration, DataFrame nested-data fallthrough, loop-rebound dicts, and
+    // scalar-index receivers (`str`, `tuple[str, str]`).
     for clean in [
         "def f(x, h):\n    a = (x > 0).sum()\n    _ = h.isin([x]).sum()\n    return a, (x > 0).sum()\n",
+        "def f(x, h):\n    a = (x > 0).sum()\n    _ = [h.between(y, 0, 1) for y in [x]]\n    return a, (x > 0).sum()\n",
+        "def f(x, it):\n    a = (x > 0).sum()\n    _ = [v for v, in [it]]\n    return a, (x > 0).sum()\n",
+        "def f(x, it):\n    a = (x > 0).sum()\n    _ = dict([it])\n    return a, (x > 0).sum()\n",
+        "def f(df, x, other, g):\n    for _ in range(2):\n        a = (x > 0).sum()\n        _ = df[\"a\"].isin(other[\"id\"])\n        b = (x > 0).sum()\n        other = {\"id\": g}\n    return a, b\n",
+        "import pandas as pd\ndef f(x, g):\n    a = (x > 0).sum()\n    _ = pd.DataFrame(list([g]))\n    return a, (x > 0).sum()\n",
+        "import pandas as pd\ndef f(x, g):\n    a = (x > 0).sum()\n    _ = pd.DataFrame({\"ids\": [g]}[\"ids\"])\n    return a, (x > 0).sum()\n",
+        "import pandas as pd\ndef f(x, g):\n    a = (x > 0).sum()\n    _ = pd.DataFrame([g] + [1])\n    return a, (x > 0).sum()\n",
+        "def f(n):\n    return \"ab\"[n > 0], \"ab\"[n > 0]\n",
+        "def f(n, words: tuple[str, str]):\n    return words[n > 0], words[n > 0]\n",
         "def f(x, y, n, h):\n    alias = (y, x)[n > 0]\n    a = (x > 0).sum()\n    h.between(alias, -5, 0)\n    return a, (x > 0).sum()\n",
         "def f(x, h):\n    for _, y in [(0, x), (0, 0)]:\n        a = (x > 0).sum()\n        h.between(y, 0, 1)\n        return a, (x > 0).sum()\n",
         "def f(x, h):\n    y = max([x])\n    a = (x > 0).sum()\n    h.between(y, 0, 1)\n    return a, (x > 0).sum()\n",
         "def f(x, h):\n    y = [i for i in [x]][0]\n    a = (x > 0).sum()\n    h.between(y, 0, 1)\n    return a, (x > 0).sum()\n",
         "def f(x, h):\n    match [x]:\n        case [y]:\n            a = (x > 0).sum()\n            h.between(y, 0, 1)\n            return a, (x > 0).sum()\n",
-        "def f(x: list[int], h):\n    a = (x > 0).sum()\n    _ = h.isin(x).sum()\n    return a, (x > 0).sum()\n",
+        "def f(df, vals: list[int], h):\n    a = df[\"x\"].isin(vals).sum()\n    _ = h.isin(vals).sum()\n    return a, df[\"x\"].isin(vals).sum()\n",
         "def f(x, h):\n    y = z = x\n    print(\"ok\")\n    a = (x > 0).sum()\n    h.between(y, 0, 1)\n    return a, (x > 0).sum(), z\n",
         "def f(x, h, flag):\n    alias = x or []\n    if flag:\n        a = (x > 0).sum()\n        h.between(alias, 0, 1)\n        return a, (x > 0).sum()\n",
         "def f(x, df, g):\n    a = (x > 0).sum()\n    _ = df[\"x\"].isin(g or [v for v in [1]])\n    return a, (x > 0).sum()\n",

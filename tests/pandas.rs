@@ -7777,6 +7777,18 @@ def p(df: pd.DataFrame):
     return df.pipe(read_fstr).pipe(join).shape
 ",
         ),
+    ] {
+        assert_eq!(
+            check(rule, src).len(),
+            1,
+            "expected 1 hit for {rule}:\n{src}"
+        );
+    }
+}
+
+#[test]
+fn step_order_secondary_frame_and_lookup_positives() {
+    for (rule, src) in [
         (
             "step-joins-existing-column",
             "\
@@ -7810,6 +7822,43 @@ def join(df: pd.DataFrame) -> pd.DataFrame:
 
 def p(df: pd.DataFrame):
     return df.pipe(read_nested_copy).pipe(join)
+",
+        ),
+        (
+            "step-reads-later-column",
+            "\
+import pandas as pd
+
+def read_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(m=frame[\"cost\"])
+
+def join_with_prices(frame: pd.DataFrame, prices: pd.DataFrame) -> pd.DataFrame:
+    prices = prices.assign(unit=prices[\"p\"] * 2)
+    new = pd.DataFrame(index=frame.index).assign(cost=1)
+    return frame.join(new)
+
+def p(frame: pd.DataFrame, prices: pd.DataFrame):
+    frame = read_cost(frame)
+    prices = prices.assign(unit=1)
+    return join_with_prices(frame, prices)
+",
+        ),
+        (
+            "step-joins-existing-column",
+            "\
+import pandas as pd
+
+REF = pd.read_csv(\"ref.csv\")
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    _ = frame[\"k\"].isin(REF[\"ids\"])
+    return frame.assign(cost=1)
+
+def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.join(pd.DataFrame({\"cost\": [2]}, index=frame.index))
+
+def p(df: pd.DataFrame):
+    return df.pipe(add_cost).pipe(join_cost)
 ",
         ),
     ] {
@@ -8118,6 +8167,12 @@ def p_helper_assign_box(df: pd.DataFrame, helper) -> pd.DataFrame:
     helper.assign(target=box)
     return join_cost(df)
 
+def p_single_expr_helper_assign(df: pd.DataFrame, helper) -> pd.DataFrame:
+    return df.pipe(add_cost_ip).pipe(join_cost, helper.assign(target=[df]))
+
+def p_single_expr_helper_isin(df: pd.DataFrame, helper) -> pd.DataFrame:
+    return df.pipe(add_cost_ip).pipe(join_cost, helper.isin([df]))
+
 def p_df_dict_call_gen(df: pd.DataFrame, g) -> pd.DataFrame:
     df = add_cost(df)
     _ = pd.DataFrame(dict(n=g))
@@ -8191,6 +8246,10 @@ def step_loc_row_labels(df: pd.DataFrame) -> pd.DataFrame:
     _ = df.loc[\"cost\"]
     _ = df.copy().loc[[\"cost\"]]
     _ = df.assign(a=1).loc[\"cost\"]
+    _ = df.loc[\"a\", \"cost\"]
+    return df
+
+def step_reset_index_col(df: pd.DataFrame) -> pd.DataFrame:
     _ = df.reset_index()[\"cost\"]
     return df
 
@@ -8218,8 +8277,26 @@ def p6(df: pd.DataFrame, r: pd.DataFrame) -> pd.DataFrame:
 
 def p7(df: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(step_loc_row_labels).pipe(join_cost)
+
+def p8(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(step_reset_index_col).pipe(join_cost)
 ";
     assert!(check("step-reads-later-column", temp_deferred_ok).is_empty());
+
+    let multiindex_loc_write = "\
+import pandas as pd
+
+def write_mi(df: pd.DataFrame) -> pd.DataFrame:
+    df.loc[\"a\", \"cost\"] = 9
+    return df
+
+def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.join(pd.DataFrame({\"cost\": [1]}, index=frame.index))
+
+def p(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(write_mi).pipe(join_cost)
+";
+    assert!(check("step-joins-existing-column", multiindex_loc_write).is_empty());
 
     // Overwritten `.assign` column on constructed DataFrame emits a single overlap diagnostic.
     let dedup_assign = "\

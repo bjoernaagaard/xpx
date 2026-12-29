@@ -1,23 +1,25 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
-use ruff_python_ast::helpers::{any_over_body, any_over_expr};
+use ruff_python_ast::helpers::{any_over_body, any_over_expr, map_subscript};
+use ruff_python_ast::identifier::Identifier;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::whitespace::indentation;
 use ruff_python_ast::{
-    Arguments, CmpOp, ExceptHandler, Expr, ExprCall, ExprFString, ExprSubscript, Operator, Pattern,
-    Stmt, StmtFunctionDef, UnaryOp,
+    Arguments, CmpOp, ExceptHandler, Expr, ExprCall, ExprFString, ExprName, ExprSubscript,
+    Operator, Stmt, StmtFunctionDef, UnaryOp,
 };
-use ruff_python_semantic::ScopeId;
+use ruff_python_semantic::{BindingKind, ScopeId};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::pandas::{
-    body_has_mutating_generator, call_consumes_unproven_iterable, comprehension_iter_may_mutate,
-    has_comment, helper_object_call_suspicious, is_module_name, is_non_generator_iterable,
+    body_has_mutating_generator, call_consumes_unproven_iterable_with_frames,
+    collect_pattern_names, collect_target_names, comprehension_iter_may_mutate, has_comment,
+    helper_object_call_suspicious, is_module_name, is_non_generator_iterable,
     is_non_pandas_numpy_module, is_safe_builtin_call, is_safe_query_arguments,
-    is_scalar_literal_expr, is_unshadowed_builtin, pad_adjacent_identifiers,
+    is_scalar_literal_expr, is_sole_scope_binding, is_unshadowed_builtin, pad_adjacent_identifiers,
     parenthesized_if_multiline, slice_may_invoke_callable, target_root_name,
 };
 
@@ -148,17 +150,24 @@ struct AliasCollector<'a, 'b> {
     checker: &'b Checker<'a>,
     func_scope: Option<ScopeId>,
     uf: AliasUnionFind<'a>,
+    literal_tables: FxHashMap<&'a str, bool>,
 }
 
 impl<'a> AliasCollector<'a, '_> {
     fn link_star(&mut self, target: &'a Expr, value: &'a Expr) {
         let mut sources = Vec::new();
-        collect_alias_source_names(self.checker, self.func_scope, value, &mut sources);
+        collect_alias_source_names(
+            self.checker,
+            self.func_scope,
+            value,
+            &mut self.literal_tables,
+            &mut sources,
+        );
         if sources.is_empty() {
             return;
         }
         let mut targets = Vec::new();
-        collect_alias_target_names(target, &mut targets);
+        collect_target_names(target, &mut |name| targets.push(name));
         if targets.is_empty() {
             return;
         }
@@ -224,12 +233,13 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
                     self.checker,
                     self.func_scope,
                     &match_stmt.subject,
+                    &mut self.literal_tables,
                     &mut sources,
                 );
                 if !sources.is_empty() {
                     let mut targets = Vec::new();
                     for case in &match_stmt.cases {
-                        collect_match_pattern_names(&case.pattern, &mut targets);
+                        collect_pattern_names(&case.pattern, &mut |name| targets.push(name));
                     }
                     if !targets.is_empty() {
                         self.uf.union_star(&targets, &sources);
@@ -239,6 +249,11 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
             _ => {}
         }
         visitor::walk_stmt(self, stmt);
+    }
+
+    fn visit_comprehension(&mut self, comp: &'a ruff_python_ast::Comprehension) {
+        self.link_star(&comp.target, &comp.iter);
+        visitor::walk_comprehension(self, comp);
     }
 
     fn visit_expr(&mut self, expr: &'a Expr) {
@@ -266,6 +281,7 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
                             self.checker,
                             self.func_scope,
                             arg,
+                            &mut self.literal_tables,
                             &mut sources,
                         );
                     }
@@ -285,6 +301,7 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
 #[derive(Default)]
 struct AliasGraph<'a> {
     component_of: FxHashMap<&'a str, usize>,
+    literal_tables: FxHashMap<&'a str, bool>,
 }
 
 impl<'a> AliasGraph<'a> {
@@ -293,10 +310,12 @@ impl<'a> AliasGraph<'a> {
             checker,
             func_scope,
             uf: AliasUnionFind::default(),
+            literal_tables: FxHashMap::default(),
         };
         collector.visit_body(body);
         Self {
             component_of: collector.uf.into_components(),
+            literal_tables: collector.literal_tables,
         }
     }
 
@@ -313,6 +332,7 @@ struct BlockState<'a> {
     by_component: FxHashMap<usize, Vec<usize>>,
     fresh_containers: FxHashSet<&'a str>,
     fresh_scalars: FxHashSet<&'a str>,
+    mask_indexed_frames: FxHashSet<&'a str>,
 }
 
 impl<'a> BlockState<'a> {
@@ -329,6 +349,7 @@ impl<'a> BlockState<'a> {
         self.flush_active(findings);
         self.fresh_containers.clear();
         self.fresh_scalars.clear();
+        self.mask_indexed_frames.clear();
     }
 }
 
@@ -454,6 +475,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
     }
 
     fn invalidate_name(&mut self, name: &str) {
+        self.state.mask_indexed_frames.remove(name);
         let Some(indices) = self.state.by_root.remove(name) else {
             return;
         };
@@ -493,7 +515,12 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
 
     fn record_mask(&mut self, expr: &'a Expr, mask_use: MaskUse) {
         let comparable = ComparableExpr::from(expr);
-        let consumes_iter = mask_may_consume_iterator(self.checker, self.func_scope, expr);
+        let consumes_iter = mask_may_consume_iterator(
+            self.checker,
+            self.func_scope,
+            Some(&self.state.mask_indexed_frames),
+            expr,
+        );
         if consumes_iter {
             // Iterating an unproven iterable (e.g. `.isin(g)`) may mutate operands of other
             // active masks, while still allowing repeated `.isin(allowed)` to report without fix.
@@ -946,7 +973,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
     }
 
     fn scan_subscript_indices(&mut self, sub: &'a ExprSubscript) {
-        if is_literal_table(self.checker, &sub.value) {
+        if is_literal_table_lookup(self.checker, &sub.value, &self.aliases.literal_tables) {
             self.scan_expr(&sub.slice);
             return;
         }
@@ -959,6 +986,11 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             && let [row_sel, col_sel] = tuple.elts.as_slice()
         {
             if is_boolean_mask_expr(self.checker, row_sel) && !self.expr_mutates_mask(row_sel) {
+                if let Expr::Attribute(attr) = sub.value.as_ref()
+                    && let Expr::Name(n) = attr.value.as_ref()
+                {
+                    self.state.mask_indexed_frames.insert(n.id.as_str());
+                }
                 self.record_mask(row_sel, MaskUse::Consumed);
             } else if slice_may_invoke_callable(self.checker, self.func_scope, row_sel) {
                 self.reset_all();
@@ -974,6 +1006,9 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             return;
         }
         if is_boolean_mask_expr(self.checker, &sub.slice) && !self.expr_mutates_mask(&sub.slice) {
+            if let Expr::Name(n) = sub.value.as_ref() {
+                self.state.mask_indexed_frames.insert(n.id.as_str());
+            }
             self.record_mask(&sub.slice, MaskUse::Consumed);
         } else if slice_may_invoke_callable(self.checker, self.func_scope, &sub.slice) {
             self.reset_all();
@@ -1012,7 +1047,13 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
         // Direct method call on a boolean mask: only scalar/copying reductions consume the mask
         // without exposing its identity or returning a mutable view (`to_numpy` / `astype` escape).
         if let Expr::Attribute(attr) = call.func.as_ref()
-            && is_readonly_method_shallow(self.checker, self.func_scope, call, attr)
+            && is_readonly_method_shallow(
+                self.checker,
+                self.func_scope,
+                Some(&self.state.mask_indexed_frames),
+                call,
+                attr,
+            )
             && !call_takes_active_root(self.checker, call, self.state, self.aliases, None)
             && is_boolean_mask_expr(self.checker, &attr.value)
             && !self.expr_mutates_mask(&attr.value)
@@ -1041,7 +1082,12 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             for kw in &call.arguments.keywords {
                 self.scan_expr(&kw.value);
             }
-            if !is_readonly_call_shallow(self.checker, self.func_scope, call) {
+            if !is_readonly_call_shallow(
+                self.checker,
+                self.func_scope,
+                Some(&self.state.mask_indexed_frames),
+                call,
+            ) {
                 self.reset_all();
             }
             return;
@@ -1063,8 +1109,12 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
             }
             return;
         }
-        if !is_readonly_call_shallow(self.checker, self.func_scope, call)
-            || call_takes_active_root(self.checker, call, self.state, self.aliases, None)
+        if !is_readonly_call_shallow(
+            self.checker,
+            self.func_scope,
+            Some(&self.state.mask_indexed_frames),
+            call,
+        ) || call_takes_active_root(self.checker, call, self.state, self.aliases, None)
         {
             self.reset_all();
         }
@@ -1259,11 +1309,13 @@ fn is_fresh_container_literal(
 fn mask_may_consume_iterator<'a>(
     checker: &Checker<'a>,
     func_scope: Option<ScopeId>,
+    known_frames: Option<&FxHashSet<&str>>,
     expr: &'a Expr,
 ) -> bool {
     struct IterCheck<'a, 'b> {
         checker: &'b Checker<'a>,
         func_scope: Option<ScopeId>,
+        known_frames: Option<&'b FxHashSet<&'b str>>,
         found: bool,
     }
     impl<'a> Visitor<'a> for IterCheck<'a, '_> {
@@ -1286,7 +1338,12 @@ fn mask_may_consume_iterator<'a>(
                 }
             }
             if let Expr::Call(call) = expr
-                && call_consumes_unproven_iterable(self.checker, self.func_scope, call)
+                && call_consumes_unproven_iterable_with_frames(
+                    self.checker,
+                    self.func_scope,
+                    call,
+                    self.known_frames,
+                )
             {
                 self.found = true;
                 return;
@@ -1297,6 +1354,7 @@ fn mask_may_consume_iterator<'a>(
     let mut check = IterCheck {
         checker,
         func_scope,
+        known_frames,
         found: false,
     };
     check.visit_expr(expr);
@@ -1328,13 +1386,14 @@ fn has_non_none_key_arg(arguments: &Arguments) -> bool {
 fn is_readonly_method_shallow<'a>(
     checker: &Checker<'a>,
     func_scope: Option<ScopeId>,
+    known_frames: Option<&FxHashSet<&str>>,
     call: &'a ExprCall,
     attr: &'a ruff_python_ast::ExprAttribute,
 ) -> bool {
     let arguments = &call.arguments;
     if is_non_pandas_numpy_module(checker, &attr.value)
         || helper_object_call_suspicious(checker, attr, arguments)
-        || call_consumes_unproven_iterable(checker, func_scope, call)
+        || call_consumes_unproven_iterable_with_frames(checker, func_scope, call, known_frames)
     {
         return false;
     }
@@ -1404,10 +1463,13 @@ fn is_readonly_method_shallow<'a>(
 fn is_readonly_call_shallow<'a>(
     checker: &Checker<'a>,
     func_scope: Option<ScopeId>,
+    known_frames: Option<&FxHashSet<&str>>,
     call: &'a ExprCall,
 ) -> bool {
     match call.func.as_ref() {
-        Expr::Attribute(attr) => is_readonly_method_shallow(checker, func_scope, call, attr),
+        Expr::Attribute(attr) => {
+            is_readonly_method_shallow(checker, func_scope, known_frames, call, attr)
+        }
         Expr::Name(name) => {
             if (checker
                 .semantic()
@@ -1419,7 +1481,12 @@ fn is_readonly_call_shallow<'a>(
             {
                 return !call.arguments.args.iter().any(Expr::is_starred_expr)
                     && !call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
-                    && !call_consumes_unproven_iterable(checker, func_scope, call);
+                    && !call_consumes_unproven_iterable_with_frames(
+                        checker,
+                        func_scope,
+                        call,
+                        known_frames,
+                    );
             }
             is_safe_builtin_call(checker, func_scope, name, &call.arguments)
         }
@@ -1667,7 +1734,8 @@ impl<'a> Visitor<'a> for MutationCheck<'a, '_> {
                 visitor::walk_expr(self, expr);
             }
             Expr::Call(call) => {
-                if !is_readonly_call_shallow(self.checker, self.func_scope, call)
+                let known_frames = self.state.map(|(st, _, _)| &st.mask_indexed_frames);
+                if !is_readonly_call_shallow(self.checker, self.func_scope, known_frames, call)
                     || self.state.is_some_and(|(st, aliases, exclude)| {
                         call_takes_active_root(self.checker, call, st, aliases, exclude)
                     })
@@ -1772,71 +1840,92 @@ fn is_pure_repeatable_mask<'a>(
     !check.found
 }
 
-fn collect_alias_target_names<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
-    match expr {
-        Expr::Name(n) => out.push(n.id.as_str()),
-        Expr::Tuple(t) => {
-            for elt in &t.elts {
-                collect_alias_target_names(elt, out);
-            }
-        }
-        Expr::List(l) => {
-            for elt in &l.elts {
-                collect_alias_target_names(elt, out);
-            }
-        }
-        Expr::Starred(s) => collect_alias_target_names(&s.value, out),
-        Expr::Subscript(s) => {
-            if let Some(root) = target_root_name(&s.value) {
-                out.push(root);
-            }
-        }
-        Expr::Attribute(a) => {
-            if let Some(root) = target_root_name(&a.value) {
-                out.push(root);
-            }
-        }
-        _ => {}
+fn is_scalar_index_table_param(checker: &Checker<'_>, name: &ExprName) -> bool {
+    let semantic = checker.semantic();
+    let Some(id) = semantic.resolve_name(name) else {
+        return false;
+    };
+    let binding = semantic.binding(id);
+    if !is_sole_scope_binding(semantic, id, name.id.as_str())
+        || checker.externally_rebound(binding.scope, name.id.as_str())
+        || semantic.rebinding_scopes(id).is_some()
+    {
+        return false;
     }
+    let (BindingKind::Argument, Some(Stmt::FunctionDef(function))) =
+        (&binding.kind, binding.statement(semantic))
+    else {
+        return false;
+    };
+    function
+        .parameters
+        .iter_non_variadic_params()
+        .find(|param| param.identifier() == binding.range)
+        .and_then(|param| param.annotation())
+        .is_some_and(|ann| {
+            semantic
+                .resolve_qualified_name(map_subscript(ann))
+                .is_some_and(|qn| {
+                    matches!(
+                        qn.segments(),
+                        ["", "str" | "bytes" | "tuple" | "list" | "dict"]
+                            | [
+                                "typing" | "collections",
+                                "Tuple" | "List" | "Dict" | "Sequence" | "Mapping"
+                            ]
+                            | ["collections", "abc", "Sequence" | "Mapping"]
+                    )
+                })
+        })
 }
 
-fn is_literal_table<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
-    matches!(expr, Expr::Tuple(_) | Expr::List(_) | Expr::Dict(_))
-        || (expr.is_name_expr()
-            && checker.all_assignments_match(expr, |rhs| {
-                matches!(rhs, Expr::Tuple(_) | Expr::List(_) | Expr::Dict(_))
-            }))
+fn is_direct_literal_table(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Tuple(_)
+            | Expr::List(_)
+            | Expr::Dict(_)
+            | Expr::StringLiteral(_)
+            | Expr::BytesLiteral(_)
+    )
 }
 
-fn collect_match_pattern_names<'a>(pattern: &'a Pattern, out: &mut Vec<&'a str>) {
-    struct PatCollector<'a, 'b> {
-        out: &'b mut Vec<&'a str>,
+fn is_literal_table_cached<'a>(
+    checker: &Checker<'a>,
+    expr: &'a Expr,
+    cache: &mut FxHashMap<&'a str, bool>,
+) -> bool {
+    if is_direct_literal_table(expr) {
+        return true;
     }
-    impl<'a> Visitor<'a> for PatCollector<'a, '_> {
-        fn visit_pattern(&mut self, pattern: &'a Pattern) {
-            match pattern {
-                Pattern::MatchAs(m) => {
-                    if let Some(name) = &m.name {
-                        self.out.push(name.as_str());
-                    }
-                }
-                Pattern::MatchStar(m) => {
-                    if let Some(name) = &m.name {
-                        self.out.push(name.as_str());
-                    }
-                }
-                Pattern::MatchMapping(m) => {
-                    if let Some(rest) = m.rest() {
-                        self.out.push(rest.as_str());
-                    }
-                }
-                _ => {}
-            }
-            visitor::walk_pattern(self, pattern);
-        }
+    let Expr::Name(n) = expr else {
+        return false;
+    };
+    if let Some(&cached) = cache.get(n.id.as_str()) {
+        return cached;
     }
-    let mut collector = PatCollector { out };
-    collector.visit_pattern(pattern);
+    let result = is_scalar_index_table_param(checker, n)
+        || checker.all_assignments_match(expr, is_direct_literal_table);
+    cache.insert(n.id.as_str(), result);
+    result
+}
+
+fn is_literal_table_lookup<'a>(
+    checker: &Checker<'a>,
+    expr: &'a Expr,
+    cache: &FxHashMap<&'a str, bool>,
+) -> bool {
+    if is_direct_literal_table(expr) {
+        return true;
+    }
+    let Expr::Name(n) = expr else {
+        return false;
+    };
+    if let Some(&cached) = cache.get(n.id.as_str()) {
+        return cached;
+    }
+    is_scalar_index_table_param(checker, n)
+        || checker.all_assignments_match(expr, is_direct_literal_table)
 }
 
 fn collect_comp_alias_sources<'a>(
@@ -1844,11 +1933,60 @@ fn collect_comp_alias_sources<'a>(
     func_scope: Option<ScopeId>,
     elt: &'a Expr,
     generators: &'a [ruff_python_ast::Comprehension],
+    literal_tables: &mut FxHashMap<&'a str, bool>,
     out: &mut Vec<&'a str>,
 ) {
-    collect_alias_source_names(checker, func_scope, elt, out);
+    collect_alias_source_names(checker, func_scope, elt, literal_tables, out);
     for comp in generators {
-        collect_alias_source_names(checker, func_scope, &comp.iter, out);
+        collect_alias_source_names(checker, func_scope, &comp.iter, literal_tables, out);
+    }
+}
+
+fn collect_call_alias_sources<'a>(
+    checker: &Checker<'a>,
+    func_scope: Option<ScopeId>,
+    c: &'a ExprCall,
+    literal_tables: &mut FxHashMap<&'a str, bool>,
+    out: &mut Vec<&'a str>,
+) {
+    if is_mask_call(checker, c) {
+        return;
+    }
+    match c.func.as_ref() {
+        Expr::Attribute(a) if is_consuming_mask_reduction(a.attr.as_str()) => return,
+        Expr::Name(n)
+            if matches!(
+                n.id.as_str(),
+                "len"
+                    | "int"
+                    | "float"
+                    | "bool"
+                    | "str"
+                    | "abs"
+                    | "round"
+                    | "any"
+                    | "all"
+                    | "hash"
+                    | "id"
+                    | "isinstance"
+                    | "issubclass"
+                    | "type"
+            ) && is_unshadowed_builtin(checker, n, func_scope) =>
+        {
+            return;
+        }
+        Expr::Attribute(a) if !is_module_name(checker, &a.value) => {
+            collect_alias_source_names(checker, func_scope, &a.value, literal_tables, out);
+        }
+        _ => {}
+    }
+    for arg in c
+        .arguments
+        .args
+        .iter()
+        .chain(c.arguments.keywords.iter().map(|kw| &kw.value))
+    {
+        collect_alias_source_names(checker, func_scope, arg, literal_tables, out);
     }
 }
 
@@ -1856,70 +1994,67 @@ fn collect_alias_source_names<'a>(
     checker: &Checker<'a>,
     func_scope: Option<ScopeId>,
     expr: &'a Expr,
+    literal_tables: &mut FxHashMap<&'a str, bool>,
     out: &mut Vec<&'a str>,
 ) {
     match expr {
         Expr::Name(n) if !is_unshadowed_builtin(checker, n, func_scope) => {
             out.push(n.id.as_str());
         }
-        Expr::Attribute(a) => collect_alias_source_names(checker, func_scope, &a.value, out),
+        Expr::Attribute(a) => {
+            collect_alias_source_names(checker, func_scope, &a.value, literal_tables, out);
+        }
         Expr::Subscript(s) => {
             // Boolean mask indexing on frames/arrays copies (`o = df[df["k"] == 1]`), whereas
             // indexing into a literal table (`(y, x)[n > 0]`) selects an existing reference.
-            if !is_boolean_mask_expr(checker, &s.slice) || is_literal_table(checker, &s.value) {
-                collect_alias_source_names(checker, func_scope, &s.value, out);
+            if !is_boolean_mask_expr(checker, &s.slice)
+                || is_literal_table_cached(checker, &s.value, literal_tables)
+            {
+                collect_alias_source_names(checker, func_scope, &s.value, literal_tables, out);
             }
         }
-        Expr::Call(c) if is_mask_call(checker, c) => {}
         Expr::Call(c) => {
-            match c.func.as_ref() {
-                Expr::Attribute(a) if is_consuming_mask_reduction(a.attr.as_str()) => return,
-                Expr::Name(n)
-                    if matches!(
-                        n.id.as_str(),
-                        "len"
-                            | "int"
-                            | "float"
-                            | "bool"
-                            | "str"
-                            | "abs"
-                            | "round"
-                            | "any"
-                            | "all"
-                            | "hash"
-                            | "id"
-                            | "isinstance"
-                            | "issubclass"
-                            | "type"
-                    ) && is_unshadowed_builtin(checker, n, func_scope) =>
-                {
-                    return;
-                }
-                Expr::Attribute(a) if !is_module_name(checker, &a.value) => {
-                    collect_alias_source_names(checker, func_scope, &a.value, out);
-                }
-                _ => {}
-            }
-            for arg in c
-                .arguments
-                .args
-                .iter()
-                .chain(c.arguments.keywords.iter().map(|kw| &kw.value))
-            {
-                collect_alias_source_names(checker, func_scope, arg, out);
-            }
+            collect_call_alias_sources(checker, func_scope, c, literal_tables, out);
         }
         Expr::ListComp(c) => {
-            collect_comp_alias_sources(checker, func_scope, &c.elt, &c.generators, out);
+            collect_comp_alias_sources(
+                checker,
+                func_scope,
+                &c.elt,
+                &c.generators,
+                literal_tables,
+                out,
+            );
         }
         Expr::SetComp(c) => {
-            collect_comp_alias_sources(checker, func_scope, &c.elt, &c.generators, out);
+            collect_comp_alias_sources(
+                checker,
+                func_scope,
+                &c.elt,
+                &c.generators,
+                literal_tables,
+                out,
+            );
         }
         Expr::DictComp(c) => {
-            collect_comp_alias_sources(checker, func_scope, &c.value, &c.generators, out);
+            collect_comp_alias_sources(
+                checker,
+                func_scope,
+                &c.value,
+                &c.generators,
+                literal_tables,
+                out,
+            );
         }
         Expr::Generator(c) => {
-            collect_comp_alias_sources(checker, func_scope, &c.elt, &c.generators, out);
+            collect_comp_alias_sources(
+                checker,
+                func_scope,
+                &c.elt,
+                &c.generators,
+                literal_tables,
+                out,
+            );
         }
         Expr::BinOp(b)
             if matches!(
@@ -1930,40 +2065,44 @@ fn collect_alias_source_names<'a>(
                 Expr::List(_) | Expr::Tuple(_) | Expr::Dict(_)
             ) =>
         {
-            collect_alias_source_names(checker, func_scope, &b.left, out);
-            collect_alias_source_names(checker, func_scope, &b.right, out);
+            collect_alias_source_names(checker, func_scope, &b.left, literal_tables, out);
+            collect_alias_source_names(checker, func_scope, &b.right, literal_tables, out);
         }
         Expr::List(l) => {
             for elt in &l.elts {
-                collect_alias_source_names(checker, func_scope, elt, out);
+                collect_alias_source_names(checker, func_scope, elt, literal_tables, out);
             }
         }
         Expr::Tuple(t) => {
             for elt in &t.elts {
-                collect_alias_source_names(checker, func_scope, elt, out);
+                collect_alias_source_names(checker, func_scope, elt, literal_tables, out);
             }
         }
         Expr::Set(s) => {
             for elt in &s.elts {
-                collect_alias_source_names(checker, func_scope, elt, out);
+                collect_alias_source_names(checker, func_scope, elt, literal_tables, out);
             }
         }
         Expr::Dict(d) => {
             for item in &d.items {
-                collect_alias_source_names(checker, func_scope, &item.value, out);
+                collect_alias_source_names(checker, func_scope, &item.value, literal_tables, out);
             }
         }
-        Expr::Starred(s) => collect_alias_source_names(checker, func_scope, &s.value, out),
+        Expr::Starred(s) => {
+            collect_alias_source_names(checker, func_scope, &s.value, literal_tables, out);
+        }
         Expr::If(t) => {
-            collect_alias_source_names(checker, func_scope, &t.body, out);
-            collect_alias_source_names(checker, func_scope, &t.orelse, out);
+            collect_alias_source_names(checker, func_scope, &t.body, literal_tables, out);
+            collect_alias_source_names(checker, func_scope, &t.orelse, literal_tables, out);
         }
         Expr::BoolOp(b) => {
             for val in &b.values {
-                collect_alias_source_names(checker, func_scope, val, out);
+                collect_alias_source_names(checker, func_scope, val, literal_tables, out);
             }
         }
-        Expr::Named(n) => collect_alias_source_names(checker, func_scope, &n.value, out),
+        Expr::Named(n) => {
+            collect_alias_source_names(checker, func_scope, &n.value, literal_tables, out);
+        }
         _ => {}
     }
 }

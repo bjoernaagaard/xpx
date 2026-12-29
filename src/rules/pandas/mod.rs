@@ -143,7 +143,9 @@ use ruff_python_ast::{
     Pattern, Stmt, StmtFor, StmtFunctionDef, UnaryOp,
 };
 use ruff_python_semantic::analyze::typing;
-use ruff_python_semantic::{Binding, BindingKind, NodeId, ResolvedReferenceId, ScopeId};
+use ruff_python_semantic::{
+    Binding, BindingId, BindingKind, NodeId, ResolvedReferenceId, ScopeId, SemanticModel,
+};
 use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -2595,24 +2597,66 @@ fn is_non_generator_iterable_or_annotated<'a>(
         || matches!(expr, Expr::Name(n) if has_non_generator_param_annotation(checker, n, NonGenAnnMode::AnyCollection))
 }
 
-fn is_flat_non_dict_iterable_rhs(
-    checker: &Checker<'_>,
+fn is_flat_non_dict_iterable_rhs<'a>(
+    checker: &Checker<'a>,
     scope: Option<ScopeId>,
-    rhs: &Expr,
+    rhs: &'a Expr,
 ) -> bool {
     match rhs {
         Expr::List(l) => !l.elts.iter().any(Expr::is_starred_expr),
         Expr::Tuple(t) => !t.elts.iter().any(Expr::is_starred_expr),
         Expr::Set(s) => !s.elts.iter().any(Expr::is_starred_expr),
         Expr::StringLiteral(_) => true,
-        Expr::Call(call) => matches!(
-            call.func.as_ref(),
-            Expr::Name(n)
-                if matches!(n.id.as_str(), "list" | "tuple" | "set" | "frozenset" | "range")
-                    && is_unshadowed_builtin(checker, n, scope)
-        ),
+        Expr::Call(call) => match call.func.as_ref() {
+            Expr::Name(n) if is_unshadowed_builtin(checker, n, scope) => match n.id.as_str() {
+                "range" => true,
+                "list" | "tuple" | "set" | "frozenset" => {
+                    call.arguments.keywords.is_empty()
+                        && match call.arguments.args.as_slice() {
+                            [] => true,
+                            [arg] => is_non_generator_iterable(checker, scope, arg),
+                            _ => false,
+                        }
+                }
+                _ => false,
+            },
+            _ => false,
+        },
         _ => false,
     }
+}
+
+pub(crate) fn is_sole_scope_binding(
+    semantic: &SemanticModel<'_>,
+    id: BindingId,
+    name: &str,
+) -> bool {
+    let scope = &semantic.scopes[semantic.binding(id).scope];
+    scope.get(name) == Some(id) && scope.shadowed_binding(id).is_none()
+}
+
+fn is_column_loc_subscript(sub: &ExprSubscript) -> bool {
+    matches!(
+        sub.value.as_ref(),
+        Expr::Attribute(attr) if matches!(attr.attr.as_str(), "loc" | "iloc")
+    ) && matches!(
+        sub.slice.as_ref(),
+        Expr::Tuple(t)
+            if matches!(
+                t.elts.as_slice(),
+                [rows, cols]
+                    if (rows.is_slice_expr() || is_mask(rows))
+                        && (cols.is_string_literal_expr()
+                            || cols.is_number_literal_expr()
+                            || matches!(
+                                cols,
+                                Expr::List(l)
+                                    if l.elts.iter().all(|e| {
+                                        e.is_string_literal_expr() || e.is_number_literal_expr()
+                                    })
+                            ))
+            )
+    )
 }
 
 fn is_non_dict_binop(expr: &Expr) -> bool {
@@ -2628,14 +2672,7 @@ fn is_directly_non_generator_leaf<'a>(
 ) -> bool {
     if is_scalar_literal_expr(expr)
         || is_non_dict_binop(expr)
-        || matches!(
-            expr,
-            Expr::Subscript(sub)
-                if matches!(
-                    sub.value.as_ref(),
-                    Expr::Attribute(attr) if matches!(attr.attr.as_str(), "loc" | "iloc")
-                )
-        )
+        || matches!(expr, Expr::Subscript(sub) if is_column_loc_subscript(sub))
         || is_flat_non_dict_iterable_rhs(checker, scope, expr)
     {
         return true;
@@ -2646,18 +2683,21 @@ fn is_directly_non_generator_leaf<'a>(
         }
         // Single-binding immutable/flat local (`vals = [1, 2]`), O(1) without recursion.
         let semantic = checker.semantic();
-        if let Some(id) = semantic.resolve_name(n)
-            && let Some(only_id) = semantic.only_binding(n)
-            && id == only_id
-            && !checker.externally_rebound(semantic.binding(id).scope, n.id.as_str())
-            && semantic.rebinding_scopes(id).is_none()
-            && let Some(Stmt::Assign(assign)) = semantic.binding(id).statement(semantic)
-            && let [Expr::Name(target)] = assign.targets.as_slice()
-            && target.id == n.id
-        {
-            return is_scalar_literal_expr(&assign.value)
-                || is_non_dict_binop(&assign.value)
-                || is_flat_non_dict_iterable_rhs(checker, scope, &assign.value);
+        if let Some(id) = semantic.resolve_name(n) {
+            let binding = semantic.binding(id);
+            if (binding.scope != ScopeId::global()
+                || !semantic.scopes[ScopeId::global()].uses_star_imports())
+                && is_sole_scope_binding(semantic, id, n.id.as_str())
+                && !checker.externally_rebound(binding.scope, n.id.as_str())
+                && semantic.rebinding_scopes(id).is_none()
+                && let Some(Stmt::Assign(assign)) = binding.statement(semantic)
+                && let [Expr::Name(target)] = assign.targets.as_slice()
+                && target.id == n.id
+            {
+                return is_scalar_literal_expr(&assign.value)
+                    || is_non_dict_binop(&assign.value)
+                    || is_flat_non_dict_iterable_rhs(checker, scope, &assign.value);
+            }
         }
     }
     false
@@ -2710,10 +2750,114 @@ fn dict_call_key_is_non_generator_leaf<'a>(
     found
 }
 
-/// Bounded O(1)-per-hop check that `start` resolves to a non-dict parameter or `DataFrame`
-/// derived from one, rejecting local dicts, derived dicts (`dict.fromkeys`, `{} | {...}`,
-/// `d.copy()`), multi-hop dict aliases, and multi-binding names.
-fn name_is_provably_non_dict(checker: &Checker<'_>, start: &ExprName) -> bool {
+fn is_pandas_read_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
+    if !lists_every_argument(&call.arguments) {
+        return false;
+    }
+    if call.arguments.keywords.iter().any(|kw| {
+        kw.arg
+            .as_deref()
+            .is_some_and(|k| matches!(k, "chunksize" | "iterator"))
+    }) {
+        return false;
+    }
+    match call.func.as_ref() {
+        Expr::Attribute(attr) => {
+            attr.attr.as_str().starts_with("read_")
+                && is_module_name(checker, &attr.value)
+                && checker.resolves_unambiguously_to_module(&attr.value, "pandas")
+        }
+        Expr::Name(_) => {
+            checker
+                .semantic()
+                .resolve_qualified_name(&call.func)
+                .is_some_and(
+                    |qn| matches!(qn.segments(), ["pandas", name] if name.starts_with("read_")),
+                )
+                && checker.resolves_unambiguously_to_module(&call.func, "pandas")
+        }
+        _ => false,
+    }
+}
+
+fn is_dataframe_method_chain(checker: &Checker<'_>, expr: &Expr) -> bool {
+    let mut cursor = expr;
+    let mut saw_frame_method = false;
+    loop {
+        match cursor {
+            Expr::Call(call) => {
+                if is_pandas_function(checker, &call.func, "DataFrame")
+                    || is_pandas_function(checker, &call.func, "concat")
+                    || is_pandas_function(checker, &call.func, "merge")
+                    || is_pandas_read_call(checker, call)
+                {
+                    return true;
+                }
+                let Expr::Attribute(attr) = call.func.as_ref() else {
+                    return false;
+                };
+                if attr.value.is_string_literal_expr() {
+                    return false;
+                }
+                if matches!(
+                    attr.attr.as_str(),
+                    "groupby"
+                        | "dropna"
+                        | "fillna"
+                        | "assign"
+                        | "query"
+                        | "merge"
+                        | "join"
+                        | "sort_values"
+                        | "sort_index"
+                        | "reset_index"
+                        | "drop_duplicates"
+                        | "head"
+                        | "tail"
+                        | "pivot"
+                        | "pivot_table"
+                        | "melt"
+                        | "agg"
+                        | "aggregate"
+                        | "resample"
+                        | "rolling"
+                        | "pipe"
+                        | "astype"
+                ) {
+                    saw_frame_method = true;
+                }
+                cursor = &attr.value;
+            }
+            Expr::Subscript(sub) => {
+                if is_mask(&sub.slice)
+                    && !matches!(
+                        sub.value.as_ref(),
+                        Expr::Tuple(_)
+                            | Expr::List(_)
+                            | Expr::Dict(_)
+                            | Expr::StringLiteral(_)
+                            | Expr::BytesLiteral(_)
+                    )
+                {
+                    return true;
+                }
+                cursor = &sub.value;
+            }
+            Expr::Attribute(attr) => cursor = &attr.value,
+            Expr::Dict(_) => return false,
+            _ => return saw_frame_method,
+        }
+    }
+}
+
+/// Bounded check that `start` resolves to a provably pandas `DataFrame` (via annotation,
+/// `pd.read_*`/`DataFrame`/`concat`/`merge`, mask subscript, pandas method chain, or
+/// mask-indexed frame set), rejecting unannotated parameters and dicts.
+fn name_is_provably_dataframe(
+    checker: &Checker<'_>,
+    start: &ExprName,
+    known_frames: Option<&FxHashSet<&str>>,
+) -> bool {
     let semantic = checker.semantic();
     let mut visited = [None; 8];
     let mut current = start;
@@ -2731,91 +2875,114 @@ fn name_is_provably_non_dict(checker: &Checker<'_>, start: &ExprName) -> bool {
         {
             return false;
         }
-        if typing::is_dict(binding, semantic)
-            || is_mapping(checker, binding)
-            || checker.externally_rebound(binding.scope, current.id.as_str())
-            || semantic.rebinding_scopes(id).is_some()
-            || semantic.only_binding(current) != Some(id)
-        {
+        if checker.externally_rebound(binding.scope, current.id.as_str()) {
             return false;
         }
-        let rhs = match (&binding.kind, binding.statement(semantic)) {
-            (BindingKind::Argument, _) => return true,
-            (BindingKind::Assignment, Some(Stmt::Assign(assign))) => {
-                let [Expr::Name(target)] = assign.targets.as_slice() else {
-                    return false;
-                };
-                if target.id != current.id {
-                    return false;
-                }
-                assign.value.as_ref()
-            }
-            (BindingKind::Assignment, Some(Stmt::AnnAssign(ann))) => {
-                if !matches!(ann.target.as_ref(), Expr::Name(t) if t.id == current.id) {
-                    return false;
-                }
-                let Some(val) = ann.value.as_deref() else {
-                    return false;
-                };
-                val
-            }
-            _ => return false,
-        };
-        match rhs {
-            Expr::Name(next) => current = next,
-            Expr::Subscript(sub) if is_mask(&sub.slice) => {
-                let Expr::Name(next) = sub.value.as_ref() else {
-                    return false;
-                };
-                current = next;
-            }
-            Expr::Call(call) => {
-                if is_pandas_function(checker, &call.func, "DataFrame") {
-                    return true;
-                }
-                let Expr::Attribute(attr) = call.func.as_ref() else {
-                    return false;
-                };
-                if !matches!(
-                    attr.attr.as_str(),
-                    "copy"
-                        | "dropna"
-                        | "fillna"
-                        | "head"
-                        | "tail"
-                        | "assign"
-                        | "query"
-                        | "sort_values"
-                        | "sort_index"
-                        | "reset_index"
-                        | "drop_duplicates"
-                        | "rename"
-                        | "astype"
-                        | "merge"
-                        | "join"
-                ) {
-                    return false;
-                }
-                let Expr::Name(next) = attr.value.as_ref() else {
-                    return false;
-                };
-                current = next;
-            }
-            _ => return false,
+        if is_sole_scope_binding(semantic, id, current.id.as_str())
+            && semantic.rebinding_scopes(id).is_none()
+            && !typing::is_dict(binding, semantic)
+            && !is_mapping(checker, binding)
+            && known_frames.is_some_and(|kf| kf.contains(current.id.as_str()))
+        {
+            return true;
         }
+        if has_non_generator_param_annotation(checker, current, NonGenAnnMode::Strict) {
+            return true;
+        }
+        let mut binding_ids = [None; 8];
+        let mut count = 0usize;
+        for bid in semantic.scopes[binding.scope].get_all(current.id.as_str()) {
+            let b = semantic.binding(bid);
+            if matches!(b.kind, BindingKind::Annotation) {
+                continue;
+            }
+            if count == binding_ids.len() {
+                return false;
+            }
+            binding_ids[count] = Some(bid);
+            count += 1;
+        }
+        if count == 0 {
+            return false;
+        }
+        if count == 1
+            && let Some(only_id) = binding_ids[0]
+            && let b = semantic.binding(only_id)
+            && semantic.rebinding_scopes(only_id).is_none()
+            && !typing::is_dict(b, semantic)
+            && !is_mapping(checker, b)
+            && let Some(rhs) = binding_single_name_rhs(b, semantic, current.id.as_str())
+        {
+            if let Expr::Name(next) = rhs {
+                current = next;
+                continue;
+            }
+            if let Expr::Call(call) = rhs
+                && let Expr::Attribute(attr) = call.func.as_ref()
+                && attr.attr.as_str() == "copy"
+                && let Expr::Name(next) = attr.value.as_ref()
+            {
+                current = next;
+                continue;
+            }
+        }
+        return binding_ids[..count].iter().flatten().all(|&bid| {
+            let b = semantic.binding(bid);
+            if semantic.rebinding_scopes(bid).is_some()
+                || typing::is_dict(b, semantic)
+                || is_mapping(checker, b)
+            {
+                return false;
+            }
+            match (&b.kind, b.statement(semantic)) {
+                (BindingKind::Argument, Some(Stmt::FunctionDef(function))) => function
+                    .parameters
+                    .iter_non_variadic_params()
+                    .find(|param| param.identifier() == b.range)
+                    .and_then(|param| param.annotation())
+                    .is_some_and(|ann| {
+                        let base = map_subscript(ann);
+                        semantic.resolve_qualified_name(base).is_some_and(|qn| {
+                            matches!(qn.segments(), ["pandas", "DataFrame" | "Series" | "Index"])
+                        }) && checker.resolves_unambiguously_to_module(base, "pandas")
+                    }),
+                _ => binding_single_name_rhs(b, semantic, current.id.as_str())
+                    .is_some_and(|rhs| is_dataframe_method_chain(checker, rhs)),
+            }
+        });
     }
     false
+}
+
+fn binding_single_name_rhs<'a>(
+    binding: &Binding<'a>,
+    semantic: &SemanticModel<'a>,
+    name: &str,
+) -> Option<&'a Expr> {
+    match (&binding.kind, binding.statement(semantic)) {
+        (BindingKind::Assignment, Some(Stmt::Assign(assign))) => {
+            let [Expr::Name(target)] = assign.targets.as_slice() else {
+                return None;
+            };
+            (target.id.as_str() == name).then_some(assign.value.as_ref())
+        }
+        (BindingKind::Assignment, Some(Stmt::AnnAssign(ann))) => {
+            if !matches!(ann.target.as_ref(), Expr::Name(t) if t.id.as_str() == name) {
+                return None;
+            }
+            ann.value.as_deref()
+        }
+        _ => None,
+    }
 }
 
 fn is_non_generator_subscript<'a>(
     checker: &Checker<'a>,
     scope: Option<ScopeId>,
     sub: &'a ExprSubscript,
+    known_frames: Option<&FxHashSet<&str>>,
 ) -> bool {
-    if matches!(
-        sub.value.as_ref(),
-        Expr::Attribute(attr) if matches!(attr.attr.as_str(), "loc" | "iloc")
-    ) {
+    if is_column_loc_subscript(sub) {
         return true;
     }
     let Expr::StringLiteral(key) = sub.slice.as_ref() else {
@@ -2825,10 +2992,15 @@ fn is_non_generator_subscript<'a>(
     match sub.value.as_ref() {
         Expr::Dict(d) => dict_key_is_non_generator_leaf(checker, scope, d, key_str),
         Expr::Call(c) => dict_call_key_is_non_generator_leaf(checker, scope, c, key_str),
-        Expr::Name(n) => name_is_provably_non_dict(checker, n),
-        Expr::Subscript(inner) if is_mask(&inner.slice) => {
-            matches!(inner.value.as_ref(), Expr::Name(n) if name_is_provably_non_dict(checker, n))
-        }
+        Expr::Name(n) => name_is_provably_dataframe(checker, n, known_frames),
+        Expr::Subscript(inner) if is_mask(&inner.slice) => !matches!(
+            inner.value.as_ref(),
+            Expr::Tuple(_)
+                | Expr::List(_)
+                | Expr::Dict(_)
+                | Expr::StringLiteral(_)
+                | Expr::BytesLiteral(_)
+        ),
         _ => false,
     }
 }
@@ -2837,10 +3009,11 @@ fn is_non_generator_data_arg<'a>(
     checker: &Checker<'a>,
     scope: Option<ScopeId>,
     expr: &'a Expr,
+    known_frames: Option<&FxHashSet<&str>>,
 ) -> bool {
     if is_scalar_literal_expr(expr)
         || is_non_dict_binop(expr)
-        || matches!(expr, Expr::Subscript(sub) if is_non_generator_subscript(checker, scope, sub))
+        || matches!(expr, Expr::Subscript(sub) if is_non_generator_subscript(checker, scope, sub, known_frames))
         || is_flat_non_dict_iterable_rhs(checker, scope, expr)
         || matches!(expr, Expr::Attribute(attr) if matches!(attr.attr.as_str(), "index" | "columns"))
         || matches!(expr, Expr::Name(n) if has_non_generator_param_annotation(checker, n, NonGenAnnMode::FlatSequence))
@@ -2854,7 +3027,7 @@ fn is_non_generator_data_arg<'a>(
                 || is_flat_non_dict_iterable_rhs(checker, scope, rhs)
                 || matches!(
                     rhs,
-                    Expr::Subscript(sub) if is_non_generator_subscript(checker, scope, sub)
+                    Expr::Subscript(sub) if is_non_generator_subscript(checker, scope, sub, known_frames)
                 )
         });
     }
@@ -2912,9 +3085,10 @@ fn is_non_generator_nested_data_arg<'a>(
     scope: Option<ScopeId>,
     expr: &'a Expr,
     mode: NonGenAnnMode,
+    known_frames: Option<&FxHashSet<&str>>,
 ) -> bool {
     if let Some(ok) = is_non_generator_nested_container(checker, scope, expr, |e| {
-        is_non_generator_data_arg(checker, scope, e)
+        is_non_generator_data_arg(checker, scope, e, known_frames)
     }) {
         return ok;
     }
@@ -2922,22 +3096,34 @@ fn is_non_generator_nested_data_arg<'a>(
         if has_non_generator_param_annotation(checker, n, mode) {
             return true;
         }
-        // Only trust local name assignments that cannot be mutated in place to hold nested
-        // generators: immutable values (`Tuple` of leaves, scalars, strings, `BinOp`) for
-        // `DataFrame(data=...)`, plus flat non-dict sequences (`list`/`set`/`range`) for `isin`.
         return checker.all_assignments_match(expr, |rhs| match rhs {
             Expr::Tuple(t) => t.elts.iter().all(|elt| {
-                !elt.is_starred_expr() && is_directly_non_generator_leaf(checker, scope, elt)
+                !elt.is_starred_expr()
+                    && match mode {
+                        NonGenAnnMode::Strict => is_scalar_literal_expr(elt),
+                        _ => is_directly_non_generator_leaf(checker, scope, elt),
+                    }
             }),
             _ if matches!(mode, NonGenAnnMode::FlatSequence)
                 && is_flat_non_dict_iterable_rhs(checker, scope, rhs) =>
             {
                 true
             }
+            _ if matches!(mode, NonGenAnnMode::Strict) => is_scalar_literal_expr(rhs),
             _ => is_scalar_literal_expr(rhs) || is_non_dict_binop(rhs),
         });
     }
-    is_non_generator_data_arg(checker, scope, expr)
+    if matches!(mode, NonGenAnnMode::Strict) {
+        return is_scalar_literal_expr(expr)
+            || matches!(
+                expr,
+                Expr::Subscript(sub)
+                    if is_column_loc_subscript(sub)
+                        || (sub.slice.is_string_literal_expr()
+                            && matches!(sub.value.as_ref(), Expr::Name(n) if name_is_provably_dataframe(checker, n, known_frames)))
+            );
+    }
+    is_non_generator_data_arg(checker, scope, expr, known_frames)
 }
 
 /// Returns `true` if a consuming library method or constructor (`isin`, `str.join`, `Series`,
@@ -2949,19 +3135,41 @@ pub(crate) fn call_consumes_unproven_iterable<'a>(
     scope: Option<ScopeId>,
     call: &'a ExprCall,
 ) -> bool {
+    call_consumes_unproven_iterable_with_frames(checker, scope, call, None)
+}
+
+pub(crate) fn call_consumes_unproven_iterable_with_frames<'a>(
+    checker: &Checker<'a>,
+    scope: Option<ScopeId>,
+    call: &'a ExprCall,
+    known_frames: Option<&FxHashSet<&str>>,
+) -> bool {
     let bad_iter = |arg: Option<&'a Expr>| {
         arg.is_some_and(|e| !is_non_generator_iterable_or_annotated(checker, scope, e))
     };
-    let bad_data =
-        |arg: Option<&'a Expr>| arg.is_some_and(|e| !is_non_generator_data_arg(checker, scope, e));
+    let bad_data = |arg: Option<&'a Expr>| {
+        arg.is_some_and(|e| !is_non_generator_data_arg(checker, scope, e, known_frames))
+    };
     let bad_df_data = |arg: Option<&'a Expr>| {
         arg.is_some_and(|e| {
-            !is_non_generator_nested_data_arg(checker, scope, e, NonGenAnnMode::Strict)
+            !is_non_generator_nested_data_arg(
+                checker,
+                scope,
+                e,
+                NonGenAnnMode::Strict,
+                known_frames,
+            )
         })
     };
     let bad_isin_data = |arg: Option<&'a Expr>| {
         arg.is_some_and(|e| {
-            !is_non_generator_nested_data_arg(checker, scope, e, NonGenAnnMode::FlatSequence)
+            !is_non_generator_nested_data_arg(
+                checker,
+                scope,
+                e,
+                NonGenAnnMode::FlatSequence,
+                known_frames,
+            )
         })
     };
     if is_pandas_function(checker, &call.func, "Series") {
@@ -3027,12 +3235,25 @@ pub(crate) fn is_safe_builtin_call<'a>(
             .args
             .iter()
             .all(|a| is_non_generator_iterable(checker, scope, a)),
-        "list" | "tuple" | "set" | "frozenset" | "dict" => {
+        "list" | "tuple" | "set" | "frozenset" => {
             arguments.args.is_empty()
                 || arguments
                     .args
                     .first()
                     .is_some_and(|a| is_non_generator_iterable(checker, scope, a))
+        }
+        "dict" => {
+            arguments.args.is_empty()
+                || arguments.args.first().is_some_and(|a| match a {
+                    Expr::Dict(d) => d.items.iter().all(|item| item.key.is_some()),
+                    Expr::List(l) => l.elts.iter().all(|e| {
+                        !e.is_starred_expr() && is_non_generator_iterable(checker, scope, e)
+                    }),
+                    Expr::Tuple(t) => t.elts.iter().all(|e| {
+                        !e.is_starred_expr() && is_non_generator_iterable(checker, scope, e)
+                    }),
+                    _ => false,
+                })
         }
         _ => false,
     }
@@ -3314,6 +3535,12 @@ impl<'a> PipelineAnalysis<'a> {
             return;
         }
         let last_uses = collect_suite_last_uses(body);
+        let mut expire_at: Vec<Vec<&'a str>> = vec![Vec::new(); body.len()];
+        for (&name, &(last_idx, _)) in &last_uses {
+            if let Some(bucket) = expire_at.get_mut(last_idx) {
+                bucket.push(name);
+            }
+        }
         let mut states: FxHashMap<&'a str, PipelineState<'a>> = FxHashMap::default();
 
         for (stmt_idx, stmt) in body.iter().enumerate() {
@@ -3354,7 +3581,7 @@ impl<'a> PipelineAnalysis<'a> {
                     );
                 }
                 Stmt::AnnAssign(ann) => {
-                    invalidate_pipeline_expr_effects(ctx, &ann.annotation, &mut states);
+                    invalidate_pipeline_expr_effects(ctx, &ann.annotation, None, &mut states);
                     if let Some(value) = ann.value.as_deref() {
                         let targets = std::slice::from_ref(ann.target.as_ref());
                         self.handle_pipeline_assign(ctx, hint, targets, value, &mut states);
@@ -3364,7 +3591,7 @@ impl<'a> PipelineAnalysis<'a> {
                 }
                 Stmt::AugAssign(aug) => {
                     invalidate_target_subexprs_in_pipeline(ctx, &aug.target, &mut states);
-                    invalidate_pipeline_expr_effects(ctx, &aug.value, &mut states);
+                    invalidate_pipeline_expr_effects(ctx, &aug.value, None, &mut states);
                     if !aug.target.is_name_expr() {
                         states.clear();
                     } else if let Some(root) = target_root_name(&aug.target) {
@@ -3372,9 +3599,9 @@ impl<'a> PipelineAnalysis<'a> {
                     }
                 }
                 Stmt::Assert(assert_stmt) => {
-                    invalidate_pipeline_expr_effects(ctx, &assert_stmt.test, &mut states);
+                    invalidate_pipeline_expr_effects(ctx, &assert_stmt.test, None, &mut states);
                     if let Some(msg) = assert_stmt.msg.as_deref() {
-                        invalidate_pipeline_expr_effects(ctx, msg, &mut states);
+                        invalidate_pipeline_expr_effects(ctx, msg, None, &mut states);
                     }
                 }
                 Stmt::Expr(expr_stmt) => {
@@ -3394,13 +3621,10 @@ impl<'a> PipelineAnalysis<'a> {
                 Stmt::Raise(_) => break,
                 _ => states.clear(),
             }
-            // Drop variables that are never referenced after this statement so long chains like
-            // `d1 = d0.assign(...); d2 = d1.assign(...)` keep O(1) live state instead of O(N^2).
-            states.retain(|name, _| {
-                last_uses
-                    .get(name)
-                    .is_some_and(|&(last_idx, _)| last_idx > stmt_idx)
-            });
+            // Drop variables whose last reference occurred at `stmt_idx` in O(1) amortized time.
+            for name in &expire_at[stmt_idx] {
+                states.remove(name);
+            }
         }
     }
 
@@ -3411,11 +3635,12 @@ impl<'a> PipelineAnalysis<'a> {
         states: &mut FxHashMap<&'a str, PipelineState<'a>>,
         hint: MoveHint<'_, 'a>,
     ) {
-        let tracked: FxHashSet<&'a str> = states.keys().copied().collect();
-        if let Some(prefix) = find_safe_pipeline_prefix(ctx, expr, &tracked) {
+        let extra = pipeline_expr_root_name(ctx, expr);
+        let tracked = TrackedNames { states, extra };
+        if let Some(prefix) = find_safe_pipeline_prefix(ctx, expr, tracked) {
             let _ = self.eval_expr_pipeline(ctx, prefix, states, hint);
         }
-        if !invalidate_pipeline_expr_effects(ctx, expr, states)
+        if !invalidate_pipeline_expr_effects(ctx, expr, extra, states)
             && expr_calls_inplace_step(ctx, expr)
         {
             states.clear();
@@ -3430,13 +3655,14 @@ impl<'a> PipelineAnalysis<'a> {
         value: &'a Expr,
         states: &mut FxHashMap<&'a str, PipelineState<'a>>,
     ) {
-        let tracked: FxHashSet<&'a str> = states.keys().copied().collect();
-        if expr_has_pipeline_effects(ctx, value, &tracked)
-            && let Some(prefix) = find_safe_pipeline_prefix(ctx, value, &tracked)
+        let extra = pipeline_expr_root_name(ctx, value);
+        let tracked = TrackedNames { states, extra };
+        if expr_has_pipeline_effects(ctx, value, tracked)
+            && let Some(prefix) = find_safe_pipeline_prefix(ctx, value, tracked)
         {
             let _ = self.eval_expr_pipeline(ctx, prefix, states, hint);
         }
-        let mut invalidated = invalidate_pipeline_expr_effects(ctx, value, states);
+        let mut invalidated = invalidate_pipeline_expr_effects(ctx, value, extra, states);
         for target in targets {
             if invalidate_target_subexprs_in_pipeline(ctx, target, states) {
                 invalidated = true;
@@ -3507,7 +3733,38 @@ impl<'a> PipelineAnalysis<'a> {
         states: &mut FxHashMap<&'a str, PipelineState<'a>>,
         move_hint: MoveHint<'_, 'a>,
     ) -> PipelineState<'a> {
-        match expr {
+        let mut links: Vec<&'a Expr> = Vec::new();
+        let mut cursor = expr;
+        loop {
+            match cursor {
+                Expr::Subscript(sub) => {
+                    links.push(cursor);
+                    cursor = &sub.value;
+                }
+                Expr::Attribute(attr) => {
+                    links.push(cursor);
+                    cursor = &attr.value;
+                }
+                Expr::Call(call) => {
+                    if let Expr::Attribute(attr) = call.func.as_ref() {
+                        links.push(cursor);
+                        cursor = &attr.value;
+                    } else if let Expr::Name(fn_name) = call.func.as_ref()
+                        && !is_step_shadowed(ctx.checker, ctx.func_scope, fn_name)
+                        && ctx.steps.contains_key(fn_name.id.as_str())
+                        && let Some(first_arg) = call.arguments.args.first()
+                        && !first_arg.is_starred_expr()
+                    {
+                        links.push(cursor);
+                        cursor = first_arg;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let mut state = match cursor {
             Expr::Name(name) => {
                 let id = name.id.as_str();
                 if move_hint.can_move(id) {
@@ -3516,19 +3773,13 @@ impl<'a> PipelineAnalysis<'a> {
                     states.get(id).cloned().unwrap_or_default()
                 }
             }
-            Expr::Subscript(sub) => {
-                // Evaluate any completed pipeline prefix before discarding downstream column state.
-                let _ = self.eval_expr_pipeline(ctx, &sub.value, states, move_hint);
-                PipelineState::default()
-            }
-            Expr::Attribute(attr) => {
-                let _ = self.eval_expr_pipeline(ctx, &attr.value, states, move_hint);
-                PipelineState::default()
-            }
-            Expr::Call(call) => {
-                if let Expr::Attribute(attr) = call.func.as_ref() {
-                    let mut state = self.eval_expr_pipeline(ctx, &attr.value, states, move_hint);
-                    match attr.attr.as_str() {
+            _ => PipelineState::default(),
+        };
+        for link in links.into_iter().rev() {
+            match link {
+                Expr::Subscript(_) | Expr::Attribute(_) => state.clear(),
+                Expr::Call(call) => match call.func.as_ref() {
+                    Expr::Attribute(attr) => match attr.attr.as_str() {
                         "pipe" => {
                             if let Some(Expr::Name(fn_name)) = call.arguments.args.first()
                                 && lists_every_argument(&call.arguments)
@@ -3539,43 +3790,28 @@ impl<'a> PipelineAnalysis<'a> {
                             } else {
                                 state.clear();
                             }
-                            return state;
                         }
-                        "copy" => return state,
-                        "sort_index" if is_column_preserving_sort(&call.arguments, 0) => {
-                            return state;
-                        }
-                        "sort_values" if is_column_preserving_sort(&call.arguments, 1) => {
-                            return state;
-                        }
+                        "copy" => {}
+                        "sort_index" if is_column_preserving_sort(&call.arguments, 0) => {}
+                        "sort_values" if is_column_preserving_sort(&call.arguments, 1) => {}
                         "assign" if lists_every_argument(&call.arguments) => {
                             for kw in &call.arguments.keywords {
                                 if let Some(col) = kw.arg.as_deref() {
                                     state.mark_added(col);
                                 }
                             }
-                            return state;
                         }
-                        _ => {
-                            state.clear();
-                            return state;
-                        }
+                        _ => state.clear(),
+                    },
+                    Expr::Name(fn_name) => {
+                        self.apply_known_step(&mut state, fn_name.id.as_str(), ctx.steps);
                     }
-                }
-                if let Expr::Name(fn_name) = call.func.as_ref()
-                    && !is_step_shadowed(ctx.checker, ctx.func_scope, fn_name)
-                    && ctx.steps.contains_key(fn_name.id.as_str())
-                    && let Some(first_arg) = call.arguments.args.first()
-                    && !first_arg.is_starred_expr()
-                {
-                    let mut state = self.eval_expr_pipeline(ctx, first_arg, states, move_hint);
-                    self.apply_known_step(&mut state, fn_name.id.as_str(), ctx.steps);
-                    return state;
-                }
-                PipelineState::default()
+                    _ => state.clear(),
+                },
+                _ => state.clear(),
             }
-            _ => PipelineState::default(),
         }
+        state
     }
 }
 
@@ -3692,14 +3928,14 @@ fn invalidate_func_def_in_pipeline<'a>(
     }
     for param in &inner.parameters {
         if let Some(default) = param.default() {
-            invalidate_pipeline_expr_effects(ctx, default, states);
+            invalidate_pipeline_expr_effects(ctx, default, None, states);
         }
         if let Some(ann) = param.annotation() {
-            invalidate_pipeline_expr_effects(ctx, ann, states);
+            invalidate_pipeline_expr_effects(ctx, ann, None, states);
         }
     }
     if let Some(ret) = inner.returns.as_deref() {
-        invalidate_pipeline_expr_effects(ctx, ret, states);
+        invalidate_pipeline_expr_effects(ctx, ret, None, states);
     }
 }
 
@@ -3768,11 +4004,11 @@ fn invalidate_target_subexprs_in_pipeline<'a>(
                 states.clear();
                 return true;
             }
-            let a = invalidate_pipeline_expr_effects(ctx, &sub.value, states);
-            let b = invalidate_pipeline_expr_effects(ctx, &sub.slice, states);
+            let a = invalidate_pipeline_expr_effects(ctx, &sub.value, None, states);
+            let b = invalidate_pipeline_expr_effects(ctx, &sub.slice, None, states);
             a || b
         }
-        Expr::Attribute(attr) => invalidate_pipeline_expr_effects(ctx, &attr.value, states),
+        Expr::Attribute(attr) => invalidate_pipeline_expr_effects(ctx, &attr.value, None, states),
         Expr::Tuple(t) => t.elts.iter().fold(false, |acc, elt| {
             acc | invalidate_target_subexprs_in_pipeline(ctx, elt, states)
         }),
@@ -3865,113 +4101,136 @@ fn is_unused_local_target(
     found
 }
 
+struct MutatingGenFinder<'a, 'b> {
+    checker: &'b Checker<'a>,
+    scope: Option<ScopeId>,
+    unused_cache: FxHashMap<&'a str, bool>,
+    found: bool,
+}
+
+impl<'a> MutatingGenFinder<'a, '_> {
+    fn is_lazy_rhs(&self, expr: &Expr) -> bool {
+        matches!(expr, Expr::Generator(_))
+            || matches!(
+                expr,
+                Expr::Call(c) if is_lazy_mutating_map_or_filter(self.checker, self.scope, c)
+            )
+    }
+
+    fn is_unused_target(&mut self, target: &'a ExprName) -> bool {
+        let name = target.id.as_str();
+        if let Some(&cached) = self.unused_cache.get(name) {
+            return cached;
+        }
+        let unused = is_unused_local_target(self.checker, self.scope, target);
+        self.unused_cache.insert(name, unused);
+        unused
+    }
+
+    fn visit_eager_arg(&mut self, arg: &'a Expr) {
+        match arg {
+            Expr::Generator(gen_expr) => {
+                self.visit_expr(&gen_expr.elt);
+                for comp in &gen_expr.generators {
+                    self.visit_expr(&comp.iter);
+                    for cond in &comp.ifs {
+                        self.visit_expr(cond);
+                    }
+                }
+            }
+            Expr::Call(inner)
+                if is_lazy_mutating_map_or_filter(self.checker, self.scope, inner) =>
+            {
+                for a in &inner.arguments.args {
+                    self.visit_expr(a);
+                }
+                for kw in &inner.arguments.keywords {
+                    self.visit_expr(&kw.value);
+                }
+            }
+            _ => self.visit_expr(arg),
+        }
+    }
+}
+
+impl<'a> Visitor<'a> for MutatingGenFinder<'a, '_> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if self.found || matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+            return;
+        }
+        if let Stmt::Assign(assign) = stmt
+            && let [Expr::Name(target)] = assign.targets.as_slice()
+            && self.is_lazy_rhs(&assign.value)
+            && self.is_unused_target(target)
+        {
+            self.visit_eager_arg(&assign.value);
+            return;
+        }
+        if let Stmt::AnnAssign(ann) = stmt
+            && let Expr::Name(target) = ann.target.as_ref()
+            && let Some(value) = ann.value.as_deref()
+            && self.is_lazy_rhs(value)
+            && self.is_unused_target(target)
+        {
+            self.visit_expr(&ann.annotation);
+            self.visit_eager_arg(value);
+            return;
+        }
+        visitor::walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if self.found || matches!(expr, Expr::Lambda(_)) {
+            return;
+        }
+        match expr {
+            Expr::Generator(gen_expr) => {
+                if !generator_expr_body_is_pure(self.checker, self.scope, gen_expr) {
+                    self.found = true;
+                    return;
+                }
+            }
+            Expr::Call(call) if is_eager_iterable_consumer(self.checker, self.scope, call) => {
+                self.visit_expr(&call.func);
+                let consumes_first = !matches!(
+                    call.func.as_ref(),
+                    Expr::Name(n)
+                        if matches!(n.id.as_str(), "min" | "max") && call.arguments.args.len() != 1
+                );
+                if consumes_first && let Some(first) = call.arguments.args.first() {
+                    self.visit_eager_arg(first);
+                    for arg in call.arguments.args.iter().skip(1) {
+                        self.visit_expr(arg);
+                    }
+                } else {
+                    for arg in &call.arguments.args {
+                        self.visit_expr(arg);
+                    }
+                }
+                for kw in &call.arguments.keywords {
+                    self.visit_expr(&kw.value);
+                }
+                return;
+            }
+            Expr::Call(call) if is_lazy_mutating_map_or_filter(self.checker, self.scope, call) => {
+                self.found = true;
+                return;
+            }
+            _ => {}
+        }
+        visitor::walk_expr(self, expr);
+    }
+}
+
 pub(crate) fn body_has_mutating_generator<'a>(
     checker: &Checker<'a>,
     scope: Option<ScopeId>,
     body: &'a [Stmt],
 ) -> bool {
-    struct GenFinder<'a, 'b> {
-        checker: &'b Checker<'a>,
-        scope: Option<ScopeId>,
-        found: bool,
-    }
-    impl<'a> GenFinder<'a, '_> {
-        fn visit_eager_arg(&mut self, arg: &'a Expr) {
-            match arg {
-                Expr::Generator(gen_expr) => {
-                    self.visit_expr(&gen_expr.elt);
-                    for comp in &gen_expr.generators {
-                        self.visit_expr(&comp.iter);
-                        for cond in &comp.ifs {
-                            self.visit_expr(cond);
-                        }
-                    }
-                }
-                Expr::Call(inner)
-                    if is_lazy_mutating_map_or_filter(self.checker, self.scope, inner) =>
-                {
-                    for a in &inner.arguments.args {
-                        self.visit_expr(a);
-                    }
-                    for kw in &inner.arguments.keywords {
-                        self.visit_expr(&kw.value);
-                    }
-                }
-                _ => self.visit_expr(arg),
-            }
-        }
-    }
-    impl<'a> Visitor<'a> for GenFinder<'a, '_> {
-        fn visit_stmt(&mut self, stmt: &'a Stmt) {
-            if self.found || matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
-                return;
-            }
-            if let Stmt::Assign(assign) = stmt
-                && let [Expr::Name(target)] = assign.targets.as_slice()
-                && is_unused_local_target(self.checker, self.scope, target)
-            {
-                self.visit_eager_arg(&assign.value);
-                return;
-            }
-            if let Stmt::AnnAssign(ann) = stmt
-                && let Expr::Name(target) = ann.target.as_ref()
-                && let Some(value) = ann.value.as_deref()
-                && is_unused_local_target(self.checker, self.scope, target)
-            {
-                self.visit_expr(&ann.annotation);
-                self.visit_eager_arg(value);
-                return;
-            }
-            visitor::walk_stmt(self, stmt);
-        }
-        fn visit_expr(&mut self, expr: &'a Expr) {
-            if self.found || matches!(expr, Expr::Lambda(_)) {
-                return;
-            }
-            match expr {
-                Expr::Generator(gen_expr) => {
-                    if !generator_expr_body_is_pure(self.checker, self.scope, gen_expr) {
-                        self.found = true;
-                        return;
-                    }
-                }
-                Expr::Call(call) if is_eager_iterable_consumer(self.checker, self.scope, call) => {
-                    self.visit_expr(&call.func);
-                    let consumes_first = !matches!(
-                        call.func.as_ref(),
-                        Expr::Name(n)
-                            if matches!(n.id.as_str(), "min" | "max")
-                                && call.arguments.args.len() != 1
-                    );
-                    if consumes_first && let Some(first) = call.arguments.args.first() {
-                        self.visit_eager_arg(first);
-                        for arg in call.arguments.args.iter().skip(1) {
-                            self.visit_expr(arg);
-                        }
-                    } else {
-                        for arg in &call.arguments.args {
-                            self.visit_expr(arg);
-                        }
-                    }
-                    for kw in &call.arguments.keywords {
-                        self.visit_expr(&kw.value);
-                    }
-                    return;
-                }
-                Expr::Call(call)
-                    if is_lazy_mutating_map_or_filter(self.checker, self.scope, call) =>
-                {
-                    self.found = true;
-                    return;
-                }
-                _ => {}
-            }
-            visitor::walk_expr(self, expr);
-        }
-    }
-    let mut finder = GenFinder {
+    let mut finder = MutatingGenFinder {
         checker,
         scope,
+        unused_cache: FxHashMap::default(),
         found: false,
     };
     finder.visit_body(body);
@@ -4045,34 +4304,128 @@ fn generator_expr_body_is_pure<'a>(
     !check.impure
 }
 
+#[derive(Clone, Copy)]
+struct TrackedNames<'a, 'b> {
+    states: &'b FxHashMap<&'a str, PipelineState<'a>>,
+    extra: Option<&'a str>,
+}
+
+impl TrackedNames<'_, '_> {
+    fn contains(&self, name: &str) -> bool {
+        self.extra == Some(name) || self.states.contains_key(name)
+    }
+}
+
+fn pipeline_expr_root_name<'a>(ctx: &PipelineCtx<'a, '_>, expr: &'a Expr) -> Option<&'a str> {
+    let mut cursor = expr;
+    let mut saw_step = false;
+    loop {
+        match cursor {
+            Expr::Name(n) => return saw_step.then_some(n.id.as_str()),
+            Expr::Attribute(a) => cursor = &a.value,
+            Expr::Subscript(s) => cursor = &s.value,
+            Expr::Call(c) => match c.func.as_ref() {
+                Expr::Attribute(a) => {
+                    if a.attr.as_str() == "pipe"
+                        && let Some(Expr::Name(fn_name)) = c.arguments.args.first()
+                        && !is_step_shadowed(ctx.checker, ctx.func_scope, fn_name)
+                        && ctx.steps.contains_key(fn_name.id.as_str())
+                    {
+                        saw_step = true;
+                    }
+                    cursor = &a.value;
+                }
+                Expr::Name(fn_name)
+                    if !is_step_shadowed(ctx.checker, ctx.func_scope, fn_name)
+                        && ctx.steps.contains_key(fn_name.id.as_str())
+                        && let Some(first) = c.arguments.args.first()
+                        && !first.is_starred_expr() =>
+                {
+                    saw_step = true;
+                    cursor = first;
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+}
+
+fn link_has_pipeline_effects<'a>(
+    ctx: &PipelineCtx<'a, '_>,
+    link: &'a Expr,
+    tracked: TrackedNames<'a, '_>,
+) -> bool {
+    match link {
+        Expr::Attribute(_) => false,
+        Expr::Subscript(sub) => {
+            slice_may_invoke_callable(ctx.checker, ctx.func_scope, &sub.slice)
+                || expr_has_pipeline_effects(ctx, &sub.slice, tracked)
+        }
+        Expr::Call(call) => {
+            inplace_mutated_name(link).is_some()
+                || !is_safe_pipeline_call(ctx, call, tracked)
+                || call
+                    .arguments
+                    .args
+                    .iter()
+                    .any(|a| expr_has_pipeline_effects(ctx, a, tracked))
+                || call
+                    .arguments
+                    .keywords
+                    .iter()
+                    .any(|kw| expr_has_pipeline_effects(ctx, &kw.value, tracked))
+        }
+        _ => expr_has_pipeline_effects(ctx, link, tracked),
+    }
+}
+
+/// O(N) iterative prefix finder: peels chain links once and validates from base outward without
+/// rescanning inner receivers.
 fn find_safe_pipeline_prefix<'a>(
     ctx: &PipelineCtx<'a, '_>,
     expr: &'a Expr,
-    tracked: &FxHashSet<&'a str>,
+    tracked: TrackedNames<'a, '_>,
 ) -> Option<&'a Expr> {
+    let mut links: Vec<&'a Expr> = Vec::new();
     let mut cursor = expr;
     loop {
-        if !expr_has_pipeline_effects(ctx, cursor, tracked) {
-            return Some(cursor);
-        }
-        cursor = match cursor {
-            Expr::Call(call) => {
+        match cursor {
+            Expr::Call(call) if matches!(call.func.as_ref(), Expr::Attribute(_)) => {
                 let Expr::Attribute(attr) = call.func.as_ref() else {
-                    return None;
+                    break;
                 };
-                &attr.value
+                links.push(cursor);
+                cursor = &attr.value;
             }
-            Expr::Subscript(sub) => &sub.value,
-            Expr::Attribute(attr) => &attr.value,
-            _ => return None,
-        };
+            Expr::Subscript(sub) => {
+                links.push(cursor);
+                cursor = &sub.value;
+            }
+            Expr::Attribute(attr) => {
+                links.push(cursor);
+                cursor = &attr.value;
+            }
+            _ => break,
+        }
     }
+    if expr_has_pipeline_effects(ctx, cursor, tracked) {
+        return None;
+    }
+    let mut last_safe = cursor;
+    for link in links.into_iter().rev() {
+        if link_has_pipeline_effects(ctx, link, tracked) {
+            break;
+        }
+        last_safe = link;
+    }
+    Some(last_safe)
 }
 
 fn expr_has_pipeline_effects<'a>(
     ctx: &PipelineCtx<'a, '_>,
     expr: &'a Expr,
-    tracked: &FxHashSet<&'a str>,
+    tracked: TrackedNames<'a, '_>,
 ) -> bool {
     let mut alias_mutated = false;
     let mut walrus_targets = Vec::new();
@@ -4088,7 +4441,7 @@ fn expr_has_pipeline_effects<'a>(
 
 struct PipelineExprEffectScan<'a, 'b> {
     ctx: &'b PipelineCtx<'a, 'b>,
-    tracked: &'b FxHashSet<&'a str>,
+    tracked: TrackedNames<'a, 'b>,
     alias_mutated: &'b mut bool,
     walrus_targets: &'b mut Vec<&'a str>,
 }
@@ -4121,15 +4474,60 @@ impl<'a> Visitor<'a> for PipelineExprEffectScan<'a, '_> {
     }
 }
 
+fn is_flat_name_unpack_target(expr: &Expr) -> bool {
+    match expr {
+        Expr::Tuple(t) => t.elts.iter().all(Expr::is_name_expr),
+        Expr::List(l) => l.elts.iter().all(Expr::is_name_expr),
+        _ => false,
+    }
+}
+
+fn is_safe_unpack_iter<'a>(
+    checker: &Checker<'a>,
+    scope: Option<ScopeId>,
+    target: &Expr,
+    iter: &'a Expr,
+) -> bool {
+    match iter {
+        Expr::List(l) => l
+            .elts
+            .iter()
+            .all(|e| !e.is_starred_expr() && is_non_generator_iterable(checker, scope, e)),
+        Expr::Tuple(t) => t
+            .elts
+            .iter()
+            .all(|e| !e.is_starred_expr() && is_non_generator_iterable(checker, scope, e)),
+        Expr::Set(s) => s
+            .elts
+            .iter()
+            .all(|e| !e.is_starred_expr() && is_non_generator_iterable(checker, scope, e)),
+        Expr::Call(call) if is_flat_name_unpack_target(target) => {
+            matches!(
+                call.func.as_ref(),
+                Expr::Name(n)
+                    if matches!(n.id.as_str(), "enumerate" | "zip")
+                        && is_unshadowed_builtin(checker, n, scope)
+            ) && call
+                .arguments
+                .args
+                .iter()
+                .all(|a| !a.is_starred_expr() && is_non_generator_iterable(checker, scope, a))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn comprehension_iter_may_mutate<'a>(
     checker: &Checker<'a>,
     scope: Option<ScopeId>,
     generators: &'a [ruff_python_ast::Comprehension],
 ) -> bool {
     generators_may_mutate(generators)
-        || generators
-            .iter()
-            .any(|g| !is_non_generator_iterable(checker, scope, &g.iter))
+        || generators.iter().any(|g| {
+            !is_non_generator_iterable(checker, scope, &g.iter)
+                || (!g.target.is_name_expr()
+                    && !is_safe_unpack_iter(checker, scope, &g.target, &g.iter))
+        })
 }
 
 fn expr_has_implicit_iter_or_control_effect<'a>(
@@ -4165,14 +4563,15 @@ fn expr_has_implicit_iter_or_control_effect<'a>(
 fn invalidate_pipeline_expr_effects<'a>(
     ctx: &PipelineCtx<'a, '_>,
     expr: &'a Expr,
+    extra: Option<&'a str>,
     states: &mut FxHashMap<&'a str, PipelineState<'a>>,
 ) -> bool {
-    let tracked: FxHashSet<&'a str> = states.keys().copied().collect();
     let mut alias_mutated = false;
     let mut walrus_targets: Vec<&'a str> = Vec::new();
+    let tracked = TrackedNames { states, extra };
     let mut scan = PipelineExprEffectScan {
         ctx,
-        tracked: &tracked,
+        tracked,
         alias_mutated: &mut alias_mutated,
         walrus_targets: &mut walrus_targets,
     };
@@ -4389,10 +4788,34 @@ fn chain_root_name(expr: &Expr) -> Option<&str> {
     }
 }
 
+fn is_safe_untracked_assign_arguments<'a>(
+    checker: &Checker<'a>,
+    scope: Option<ScopeId>,
+    attr_value: &'a Expr,
+    arguments: &'a Arguments,
+) -> bool {
+    if !is_safe_assign_arguments(checker, scope, arguments, target_root_name(attr_value)) {
+        return false;
+    }
+    let receiver_root = chain_root_name(attr_value);
+    arguments.keywords.iter().all(|kw| {
+        !any_over_expr(&kw.value, |e| {
+            let Expr::Name(n) = e else {
+                return false;
+            };
+            !(Some(n.id.as_str()) == receiver_root
+                || is_unshadowed_builtin(checker, n, scope)
+                || (is_module_name(checker, e)
+                    && (checker.resolves_unambiguously_to_module(e, "pandas")
+                        || checker.resolves_unambiguously_to_module(e, "numpy"))))
+        })
+    })
+}
+
 fn is_safe_pipeline_call<'a>(
     ctx: &PipelineCtx<'a, '_>,
     call: &'a ExprCall,
-    tracked: &FxHashSet<&'a str>,
+    tracked: TrackedNames<'a, '_>,
 ) -> bool {
     match call.func.as_ref() {
         Expr::Name(n) => {
@@ -4436,15 +4859,23 @@ fn is_safe_pipeline_call<'a>(
                         )
                 }
                 "assign" => {
-                    (tracked.is_empty()
-                        || chain_root_name(&attr.value).is_some_and(|r| tracked.contains(r))
-                        || chain_roots_at_pandas_constructor(ctx.checker, &attr.value))
-                        && is_safe_assign_arguments(
+                    if chain_root_name(&attr.value).is_some_and(|r| tracked.contains(r))
+                        || chain_roots_at_pandas_constructor(ctx.checker, &attr.value)
+                    {
+                        is_safe_assign_arguments(
                             ctx.checker,
                             ctx.func_scope,
                             &call.arguments,
                             target_root_name(&attr.value),
                         )
+                    } else {
+                        is_safe_untracked_assign_arguments(
+                            ctx.checker,
+                            ctx.func_scope,
+                            &attr.value,
+                            &call.arguments,
+                        )
+                    }
                 }
                 "join" if attr.value.is_string_literal_expr() => true,
                 "join" => {
@@ -4926,7 +5357,8 @@ impl<'a> StepSummaryBuilder<'a> {
             && let [rows, cols] = tuple.elts.as_slice()
         {
             self.scan_unconditional_reads(checker, rows, true);
-            if !(preserves_cols && self.record_literal_chain_cols(cols)) {
+            let unambiguous_two_axis = rows.is_slice_expr() || is_mask(rows);
+            if !(preserves_cols && unambiguous_two_axis && self.record_literal_chain_cols(cols)) {
                 self.scan_unconditional_reads(checker, cols, true);
             }
         } else if is_loc || !(preserves_cols && self.record_literal_chain_cols(&sub.slice)) {
@@ -5506,9 +5938,18 @@ fn is_safe_step_helper_call<'a>(
             }
             match attr.attr.as_str() {
                 "assign" => {
-                    (chain_root_name(&attr.value).is_some_and(is_tracked)
-                        || chain_roots_at_pandas_constructor(checker, &attr.value))
-                        && is_safe_assign_arguments(checker, scope, &call.arguments, frame_name)
+                    if chain_root_name(&attr.value).is_some_and(is_tracked)
+                        || chain_roots_at_pandas_constructor(checker, &attr.value)
+                    {
+                        is_safe_assign_arguments(checker, scope, &call.arguments, frame_name)
+                    } else {
+                        is_safe_untracked_assign_arguments(
+                            checker,
+                            scope,
+                            &attr.value,
+                            &call.arguments,
+                        )
+                    }
                 }
                 "join" if attr.value.is_string_literal_expr() => true,
                 "join" => {
@@ -5720,7 +6161,8 @@ fn frame_write_literal_column<'a>(sub: &'a ExprSubscript, frame_name: &str) -> O
         && attr.attr.as_str() == "loc"
         && is_name(&attr.value, frame_name)
         && let Expr::Tuple(tuple) = sub.slice.as_ref()
-        && let [_, Expr::StringLiteral(s)] = tuple.elts.as_slice()
+        && let [rows, Expr::StringLiteral(s)] = tuple.elts.as_slice()
+        && (rows.is_slice_expr() || is_mask(rows))
     {
         return Some(s.value.to_str());
     }
@@ -5766,7 +6208,7 @@ pub(crate) fn target_root_name(expr: &Expr) -> Option<&str> {
     }
 }
 
-fn collect_target_names<'a>(expr: &'a Expr, out: &mut impl FnMut(&'a str)) {
+pub(crate) fn collect_target_names<'a>(expr: &'a Expr, out: &mut impl FnMut(&'a str)) {
     match expr {
         Expr::Name(name) => out(name.id.as_str()),
         Expr::Tuple(t) => {
@@ -5794,7 +6236,7 @@ fn collect_target_names<'a>(expr: &'a Expr, out: &mut impl FnMut(&'a str)) {
     }
 }
 
-fn collect_pattern_names<'a>(pattern: &'a Pattern, out: &mut impl FnMut(&'a str)) {
+pub(crate) fn collect_pattern_names<'a>(pattern: &'a Pattern, out: &mut impl FnMut(&'a str)) {
     struct PatternNameFinder<'b, F> {
         out: &'b mut F,
     }
