@@ -273,6 +273,7 @@ const RULE_BOUNDS: &[(&str, &str)] = &[
     ("pandas/deprecated-in-pandas-3", "3.0"),
     ("pandas/epoch-from-int-cast", "3.0"),
     ("pandas/filter-items", "3.1"),
+    ("pandas/groupby-apply-reads-key", "2.2"),
     ("pandas/inplace-on-column", "2.2"),
     ("pandas/merge-indicator-anti-join", "3.0"),
     ("pandas/mixed-offsets-without-utc", "2.1"),
@@ -310,6 +311,7 @@ const RULE_BOUNDS: &[(&str, &str)] = &[
     ("skfolio/skfolio-invalid-convex-bounds", "1.14.4"),
     ("skfolio/skfolio-string-enum-option", "1.14.4"),
     ("skfolio/skfolio-unseeded-estimator", "1.14.4"),
+    ("sklearn/column-transformer-removed", "1.9"),
     ("sklego/removed-in-sklego", "0.8"),
     ("statsmodels/deprecated-var-seed", "0.15"),
     ("statsmodels/removed-tsa-arguments", "0.15"),
@@ -361,6 +363,7 @@ const CLEANUP_RULES: &[&str] = &[
     "numpy/unpackbits-popcount",
     "numpy/vecdot",
     "pandas/concat-then-category",
+    "pandas/filter-items",
     "pandas/merge-indicator-anti-join",
     "pymoo/hv-reference-point",
     "scipy/ckdtree",
@@ -486,10 +489,14 @@ impl Targets {
                     group.unversioned_findings
                 )?;
             }
-            for (heading, findings) in [
-                ("Will break / deprecated at target", group.breaking),
-                ("Newly redundant / cleanup opportunities", group.cleanup),
-                ("Newly unlockable safe fixes", group.unlocked_fixes),
+            for (heading, findings, show_status) in [
+                ("Will break / deprecated at target", group.breaking, true),
+                (
+                    "Newly redundant / cleanup opportunities",
+                    group.cleanup,
+                    true,
+                ),
+                ("Newly unlockable safe fixes", group.unlocked_fixes, false),
             ] {
                 writeln!(out, "  {heading} ({})", findings.len())?;
                 for (d, impact) in findings {
@@ -501,10 +508,11 @@ impl Targets {
                         d.rule.id,
                         d.message
                     )?;
-                    if impact.active_at_declared_floor == Some(true) {
+                    if show_status && impact.active_at_declared_floor == Some(true) {
                         out.push_str(" (already applies)");
                     }
-                    if let Some(replacement) = impact.replacement
+                    if show_status
+                        && let Some(replacement) = impact.replacement
                         && d.fix
                             .as_ref()
                             .is_some_and(|fix| fix.applicability() == Applicability::Unsafe)

@@ -262,7 +262,7 @@ fn check_numpy_from_import(
             .all(|a| is_moved_exception(a.name.as_str()))
     {
         checker.report_with_fix(
-            RULE.since("2.0").replacement(&[1, 25]),
+            RULE.since("2.0"),
             imp.range(),
             "NumPy 2 no longer has these names in numpy. Import them from numpy.exceptions.",
             Fix::unsafe_edit(Edit::range_replacement(
@@ -297,7 +297,7 @@ fn check_numpy_from_import(
         if is_moved_exception(name) {
             let fix = import_move_fix(checker, imp, module, alias, "numpy.exceptions");
             checker.report_full(
-                RULE.since("2.0").replacement(&[1, 25]),
+                RULE.since("2.0"),
                 RULE.severity,
                 alias.name.range(),
                 format!("NumPy 2 no longer has numpy.{name}. Import it from numpy.exceptions."),
@@ -317,11 +317,7 @@ fn check_numpy_from_import(
         } else if is_removed_numpy_import(name) {
             let hint = removed_name_hint(name);
             checker.report(
-                RULE.since(match name {
-                    "asscalar" => "1.23",
-                    _ if builtin_alias_target(name).is_some() => "1.24",
-                    _ => "2.0",
-                }),
+                RULE.since(name_since(name)),
                 alias.name.range(),
                 format!("NumPy 2 no longer has numpy.{name}. {hint}"),
             );
@@ -669,7 +665,7 @@ fn check_top_level_attribute(
             Fix::safe_edit(Edit::range_replacement(repl, attr.range()))
         });
         checker.report_full(
-            RULE.since("1.24"),
+            RULE.since(name_since(name)),
             RULE.severity,
             attr.range(),
             format!(
@@ -681,7 +677,7 @@ fn check_top_level_attribute(
     }
     if let Some((new, kind_msg)) = safe_attr_rename(name) {
         checker.report_with_fix(
-            RULE.since("2.0"),
+            RULE.since(name_since(name)),
             attr.range(),
             format!("{np}.{name} was removed in NumPy 2. Write {np}.{new}{kind_msg}"),
             Fix::safe_edit(Edit::range_replacement(new.to_owned(), attr.attr.range())),
@@ -756,7 +752,7 @@ fn check_top_level_attribute(
         _ if is_removed_numpy_attr_only(name) => {
             let hint = removed_name_hint(name);
             checker.report(
-                RULE.since("2.0"),
+                RULE.since(name_since(name)),
                 attr.range(),
                 format!("NumPy 2 no longer has numpy.{name}. {hint}"),
             );
@@ -826,6 +822,18 @@ fn is_tight_operand(checker: &Checker<'_>, attr: &ExprAttribute, parent: Option<
         Expr::Call(p) => p.func.range() == range,
         Expr::BinOp(p) => p.op == Operator::Pow && p.left.range() == range,
         _ => false,
+    }
+}
+
+// Imports and qualified accesses share the same deprecation boundary.
+fn name_since(name: &str) -> &'static str {
+    match name {
+        "typeDict" => "1.21",
+        "asscalar" => "1.23",
+        "bool8" | "msort" | "object0" | "str0" | "bytes0" | "void0" | "int0" | "uint0" => "1.24",
+        _ if builtin_alias_target(name).is_some() => "1.24",
+        "product" | "cumproduct" | "sometrue" | "alltrue" | "round_" | "find_common_type" => "1.25",
+        _ => "2.0",
     }
 }
 
@@ -1146,7 +1154,7 @@ fn check_msort(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttribute)
         )
     });
     checker.report_full(
-        RULE.since("2.0"),
+        RULE.since(name_since("msort")),
         RULE.severity,
         call.range(),
         format!(
@@ -1194,7 +1202,7 @@ fn check_asscalar(checker: &mut Checker<'_>, call: &ExprCall) {
         (text, edit)
     };
     checker.report_full(
-        RULE.since("1.23"),
+        RULE.since(name_since("asscalar")),
         RULE.severity,
         call.range(),
         format!("asscalar was removed. Write {replacement}."),
@@ -1283,7 +1291,7 @@ fn check_tostring_method(checker: &mut Checker<'_>, call: &ExprCall, attr: &Expr
         )
     };
     checker.report_with_fix(
-        RULE.since("2.3"),
+        RULE.since("1.22"),
         call.range(),
         msg,
         Fix::unsafe_edit(Edit::range_replacement("tobytes".into(), attr.attr.range())),
@@ -1580,7 +1588,7 @@ fn check_bincount_minlength(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     }
     checker.report_with_fix(
-        RULE.since("2.3"),
+        RULE.since("1.22"),
         kw.range(),
         "bincount raises on minlength=None since NumPy 2.3. Write minlength=0, which meant the same.",
         Fix::safe_edit(Edit::range_replacement("0".into(), kw.value.range())),
@@ -1727,7 +1735,7 @@ fn check_dtype_a_expr(checker: &mut Checker<'_>, expr: &Expr) {
     fixed.replace_range(a_offset..=a_offset, "S");
     let a_pos = expr.start() + TextSize::try_from(a_offset).expect("offset fits within literal");
     checker.report_with_fix(
-        RULE.since("2.5"),
+        RULE.since("2.0"),
         expr.range(),
         format!(
             "The dtype code \"a\" was removed in NumPy 2.5. Write {fixed}, which is the same dtype."
@@ -1826,7 +1834,7 @@ fn check_fromstring(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttri
     };
     let np = checker.slice(&*attr.value);
     checker.report_full(
-        RULE.since("2.3"),
+        RULE.since("1.22"),
         RULE.severity,
         call.range(),
         format!(

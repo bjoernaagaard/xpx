@@ -40,26 +40,26 @@ fn removed_since(path: &[&str], name: &str, change: Change) -> Option<&'static s
         (["misc"], _) if old_misc_alias(name) => "1.3",
         (["spatial", "distance"], "wminkowski") => "1.8",
         (["linalg"], "pinv2") | (["stats"], "median_absolute_deviation") => "1.9",
-        (["stats"], "NumericalInverseHermite") => "1.10",
+        (["stats"], "NumericalInverseHermite")
+        | (["misc"], "derivative" | "face" | "ascent" | "electrocardiogram")
+        | (["interpolate"], "interp2d") => "1.10",
         (["stats"], "gilbrat") => "1.11",
-        (["stats"], "binom_test") => "1.12",
+        ([], _) if matches!(change, Change::Reexported(_)) => "1.12",
+        (["stats"], "binom_test") | (["integrate"], "simps" | "trapz" | "cumtrapz") => "1.12",
         (["linalg"], "tri" | "triu" | "tril")
         | (["signal"], "impulse2" | "lsim2" | "step2" | "bspline" | "quadratic" | "cubic") => {
             "1.13"
         }
         (["signal"], _) if matches!(change, Change::Moved { .. }) => "1.13",
-        ([], _) if matches!(change, Change::Reexported(_)) => "1.13",
-        (["integrate"], "simps" | "trapz" | "cumtrapz") | (["interpolate"], "interp2d") => "1.14",
         (["integrate"], "quadrature" | "romberg")
         | (
             ["signal"],
             "cmplx_sort" | "cwt" | "daub" | "morlet" | "morlet2" | "qmf" | "ricker" | "cascade",
         )
-        | (["misc"], "derivative" | "face" | "ascent" | "electrocardiogram")
-        | (["special"], "btdtr" | "btdtri")
+        | (["special"], "btdtr" | "btdtri" | "sph_harm")
         | (["stats"], "rvs_ratio_uniforms") => "1.15",
         (["linalg"], "kron")
-        | (["special"], "sph_harm" | "clpmn" | "lpn" | "lpmn")
+        | (["special"], "clpmn" | "lpn" | "lpmn")
         | (["stats"], "find_repeats") => "1.17",
         _ => return None,
     })
@@ -230,7 +230,7 @@ fn check_import_from(checker: &mut Checker<'_>, stmt: &Stmt, import: &StmtImport
         let since = if import.names.iter().any(|a| old_misc_alias(&a.name)) {
             "1.3"
         } else {
-            "1.15"
+            "1.10"
         };
         checker.report(RULE.since(since), module.range(), MISC_MODULE);
         return;

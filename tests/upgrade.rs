@@ -460,8 +460,9 @@ np.char.array(xs)
 np.random.random_integers(10)
 np.datetime64('2016-01-01T10:00+01:00')
 np.array2string(a, style=str)
-np.float_",
-            &["2.5", "1.11", "1.11", "1.14", "2.0"],
+np.float_
+np.dtype('a')",
+            &["2.5", "1.11", "1.11", "1.14", "2.0", "2.0"],
         ),
         (
             "pandas=3",
@@ -486,7 +487,7 @@ sp.signal.lombscargle(x, y, f, precenter=False)
 sp.integrate.trapz(x)",
             &[
                 "1.17", "1.18", "1.18", "1.18", "1.18", "1.18", "1.18", "1.18", "1.8", "1.17",
-                "1.14",
+                "1.12",
             ],
         ),
         (
@@ -499,7 +500,35 @@ LogisticRegression(multi_class='ovr')
 from sklearn.cluster import HDBSCAN
 HDBSCAN()
 from sklearn.metrics.cluster import entropy",
-            &["1.2", "0.23", "1.2", "1.5", "1.8", "1.8"],
+            &["1.0", "0.23", "1.0", "1.5", "1.8", "1.8"],
+        ),
+        (
+            "numpy=1.25",
+            "import numpy as np
+from numpy import typeDict, bool8, msort, product
+np.typeDict
+np.bool8
+np.msort(x)
+np.product(x)
+values.tostring()
+np.bincount(x, minlength=None)
+np.fromstring(data, dtype=np.float64)
+np.dtype('a')",
+            &[
+                "1.21", "1.24", "1.24", "1.25", "1.21", "1.24", "1.24", "1.25", "1.22", "1.22",
+                "1.22",
+            ],
+        ),
+        (
+            "scipy=1.15",
+            "import scipy as sp
+from scipy import array
+sp.pi
+sp.sqrt(x)
+from scipy.misc import derivative
+sp.interpolate.interp2d(x,y,z)
+sp.special.sph_harm(m,n,x,y)",
+            &["1.12", "1.12", "1.12", "1.10", "1.10", "1.15"],
         ),
         (
             "dspy=3.5",
@@ -524,7 +553,7 @@ from sklearn.metrics.cluster import entropy",
         assert_eq!(starts, expected, "{target}");
     }
     let old = report(&["-", "--target", "numpy=2.4"], cases[0].1);
-    assert_eq!(lines(&old["targets"][0]["breaking"]), [3, 4, 5, 6]);
+    assert_eq!(lines(&old["targets"][0]["breaking"]), [3, 4, 5, 6, 7]);
     let old = report(&["-", "--target", "pandas=2.0"], cases[1].1);
     assert_eq!(lines(&old["targets"][0]["breaking"]), [2, 3]);
 }
@@ -547,7 +576,8 @@ sp.linalg.slogdet(x)
     for (target, expected) in [
         ("scipy=1.8", &[9, 10, 11][..]),
         ("scipy=1.9", &[2, 9, 10, 11][..]),
-        ("scipy=1.12", &[2, 3, 9, 10, 11][..]),
+        ("scipy=1.10", &[2, 8, 9, 10, 11][..]),
+        ("scipy=1.12", &[2, 3, 8, 9, 10, 11][..]),
         ("scipy=1.18", &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11][..]),
         ("scipy=1.18.1", &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11][..]),
     ] {
@@ -655,4 +685,54 @@ fn unversioned_scipy_names_do_not_take_or_expand_shared_edits() {
             "from scipy.stats import kendalltau_seasonal\nfrom scipy.stats.mstats import find_repeats"
         );
     }
+}
+
+#[test]
+fn newly_safe_edits_do_not_repeat_active_finding_labels() {
+    let output = check(
+        &[
+            "-",
+            "--stdin-filename",
+            "nested/module.py",
+            "--target",
+            "numpy=2.3",
+        ],
+        "import numpy as np\nnp.char.slice(x, 1, 2)\n",
+    );
+    let text = String::from_utf8(output.stdout).expect("terminal");
+    let (active, fixes) = text
+        .split_once("Newly unlockable safe fixes (1)")
+        .expect("one unlock");
+    assert!(active.contains("(already applies)"));
+    assert!(fixes.contains("numpy/char-module"));
+    assert!(!fixes.contains("(already applies)"));
+    assert!(!fixes.contains("(safe fix requires"));
+}
+
+#[test]
+fn group_key_and_column_transformer_break_while_filter_items_is_cleanup() {
+    let source = "import pandas as pd
+df.groupby('k').apply(lambda g: g['k'].iloc[0])
+df.filter(items=['a', 'b'])
+from sklearn.compose import ColumnTransformer
+ColumnTransformer([], force_int_remainder_cols=False)
+";
+    let result = report(
+        &[
+            "-",
+            "--target",
+            "pandas=3.1",
+            "--target",
+            "sklearn=1.9",
+            "--select",
+            "pandas/groupby-apply-reads-key,pandas/filter-items,sklearn/column-transformer-removed",
+        ],
+        source,
+    );
+    let groups = &result["targets"];
+    assert_eq!(lines(&groups[0]["breaking"]), [2]);
+    assert_eq!(groups[0]["breaking"][0]["since"], "2.2");
+    assert_eq!(lines(&groups[0]["cleanup"]), [3]);
+    assert_eq!(lines(&groups[1]["breaking"]), [5]);
+    assert_eq!(groups[1]["breaking"][0]["since"], "1.9");
 }

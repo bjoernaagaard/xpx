@@ -190,7 +190,7 @@ fn check_from(checker: &mut Checker<'_>, import: &StmtImportFrom, module: &Ident
             );
         }
         name if is_six(name) => checker.report(&RULE, range, SIX),
-        "datasets" if has("load_boston") => checker.report(RULE.since("1.2"), range, BOSTON),
+        "datasets" if has("load_boston") => checker.report(RULE.since("1.0"), range, BOSTON),
         "preprocessing" if has("Imputer") => {
             let fix = imputer_import(checker, import);
             checker.report_full(&RULE, RULE.severity, range, IMPUTER, fix);
@@ -384,7 +384,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     if call.func.is_attribute_expr() {
         match qualified.segments() {
             ["sklearn", "datasets", "load_boston"] => {
-                checker.report(RULE.since("1.2"), call.range(), BOSTON);
+                checker.report(RULE.since("1.0"), call.range(), BOSTON);
             }
             ["sklearn", "preprocessing", "Imputer"] => {
                 let fix = import_member(checker, "sklearn.impute", "SimpleImputer", call.start())
@@ -625,7 +625,7 @@ fn dropped(checker: &mut Checker<'_>, call: &ExprCall, name: &str, key: &str, kw
             (true, "Drop min_impurity_split=None, the old default.")
         }
         (_, "normalize") => {
-            variant = RULE.since("1.2");
+            variant = RULE.since("1.0");
             let Some(safety) = normalization(name) else {
                 return;
             };
