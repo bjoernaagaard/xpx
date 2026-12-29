@@ -2520,12 +2520,12 @@ fn has_non_generator_param_annotation(
             | [
                 "typing" | "collections",
                 "List" | "Tuple" | "Set" | "FrozenSet" | "Sequence" | "MutableSequence"
-                | "AbstractSet" | "MutableSet" | "Collection",
+                | "AbstractSet" | "MutableSet",
             ]
             | [
                 "collections",
                 "abc",
-                "Sequence" | "MutableSequence" | "Set" | "MutableSet" | "Collection",
+                "Sequence" | "MutableSequence" | "Set" | "MutableSet",
             ] => matches!(
                 mode,
                 NonGenAnnMode::FlatSequence | NonGenAnnMode::AnyCollection
@@ -2534,9 +2534,13 @@ fn has_non_generator_param_annotation(
             | [
                 "typing" | "collections",
                 "Dict" | "Mapping" | "MutableMapping" | "OrderedDict" | "defaultdict"
-                | "DefaultDict",
+                | "DefaultDict" | "Collection",
             ]
-            | ["collections", "abc", "Mapping" | "MutableMapping"] => {
+            | [
+                "collections",
+                "abc",
+                "Mapping" | "MutableMapping" | "Collection",
+            ] => {
                 matches!(mode, NonGenAnnMode::AnyCollection)
             }
             _ => false,
@@ -2611,6 +2615,10 @@ fn is_flat_non_dict_iterable_rhs(
     }
 }
 
+fn is_non_dict_binop(expr: &Expr) -> bool {
+    matches!(expr, Expr::BinOp(b) if b.op != Operator::BitOr) || matches!(expr, Expr::UnaryOp(_))
+}
+
 /// Strictly non-recursive leaf check (never calls `all_assignments_match`), preventing stack
 /// overflows on cyclic assignments (`d = {"ids": d["ids"]}`) and cubic scaling on long chains.
 fn is_directly_non_generator_leaf<'a>(
@@ -2619,7 +2627,7 @@ fn is_directly_non_generator_leaf<'a>(
     expr: &'a Expr,
 ) -> bool {
     if is_scalar_literal_expr(expr)
-        || matches!(expr, Expr::BinOp(_) | Expr::UnaryOp(_))
+        || is_non_dict_binop(expr)
         || matches!(
             expr,
             Expr::Subscript(sub)
@@ -2644,10 +2652,11 @@ fn is_directly_non_generator_leaf<'a>(
             && !checker.externally_rebound(semantic.binding(id).scope, n.id.as_str())
             && semantic.rebinding_scopes(id).is_none()
             && let Some(Stmt::Assign(assign)) = semantic.binding(id).statement(semantic)
-            && assign.targets.len() == 1
+            && let [Expr::Name(target)] = assign.targets.as_slice()
+            && target.id == n.id
         {
             return is_scalar_literal_expr(&assign.value)
-                || matches!(assign.value.as_ref(), Expr::BinOp(_) | Expr::UnaryOp(_))
+                || is_non_dict_binop(&assign.value)
                 || is_flat_non_dict_iterable_rhs(checker, scope, &assign.value);
         }
     }
@@ -2701,56 +2710,101 @@ fn dict_call_key_is_non_generator_leaf<'a>(
     found
 }
 
-fn is_dict_creating_rhs(checker: &Checker<'_>, scope: Option<ScopeId>, rhs: &Expr) -> bool {
-    match rhs {
-        Expr::Dict(_) => true,
-        Expr::Call(c) => matches!(
-            c.func.as_ref(),
-            Expr::Name(n) if n.id.as_str() == "dict" && is_unshadowed_builtin(checker, n, scope)
-        ),
-        _ => false,
-    }
-}
-
-fn has_local_dict_or_alias_binding(
-    checker: &Checker<'_>,
-    scope: Option<ScopeId>,
-    name: &ExprName,
-) -> bool {
+/// Bounded O(1)-per-hop check that `start` resolves to a non-dict parameter or `DataFrame`
+/// derived from one, rejecting local dicts, derived dicts (`dict.fromkeys`, `{} | {...}`,
+/// `d.copy()`), multi-hop dict aliases, and multi-binding names.
+fn name_is_provably_non_dict(checker: &Checker<'_>, start: &ExprName) -> bool {
     let semantic = checker.semantic();
-    let Some(binding) = semantic.resolve_name(name).map(|id| semantic.binding(id)) else {
-        return false;
-    };
-    semantic.scopes[binding.scope]
-        .get_all(name.id.as_str())
-        .map(|id| semantic.binding(id))
-        .any(|b| {
-            let rhs = match b.statement(semantic) {
-                Some(Stmt::Assign(assign)) => Some(assign.value.as_ref()),
-                Some(Stmt::AnnAssign(ann)) => ann.value.as_deref(),
-                _ => None,
-            };
-            rhs.is_some_and(|val| {
-                is_dict_creating_rhs(checker, scope, val)
-                    || matches!(val, Expr::Name(other) if is_dict_name(checker, val)
-                    || semantic.resolve_name(other).is_some_and(|oid| {
-                        let ob = semantic.binding(oid);
-                        semantic.scopes[ob.scope]
-                            .get_all(other.id.as_str())
-                            .map(|id| semantic.binding(id))
-                            .any(|eb| match eb.statement(semantic) {
-                                Some(Stmt::Assign(a)) => {
-                                    is_dict_creating_rhs(checker, scope, &a.value)
-                                }
-                                Some(Stmt::AnnAssign(a)) => a
-                                    .value
-                                    .as_deref()
-                                    .is_some_and(|v| is_dict_creating_rhs(checker, scope, v)),
-                                _ => false,
-                            })
-                    }))
-            })
-        })
+    let mut visited = [None; 8];
+    let mut current = start;
+    for hop in 0..visited.len() {
+        let Some(id) = semantic.resolve_name(current) else {
+            return false;
+        };
+        if visited[..hop].contains(&Some(id)) {
+            return false;
+        }
+        visited[hop] = Some(id);
+        let binding = semantic.binding(id);
+        if binding.scope == ScopeId::global()
+            && semantic.scopes[ScopeId::global()].uses_star_imports()
+        {
+            return false;
+        }
+        if typing::is_dict(binding, semantic)
+            || is_mapping(checker, binding)
+            || checker.externally_rebound(binding.scope, current.id.as_str())
+            || semantic.rebinding_scopes(id).is_some()
+            || semantic.only_binding(current) != Some(id)
+        {
+            return false;
+        }
+        let rhs = match (&binding.kind, binding.statement(semantic)) {
+            (BindingKind::Argument, _) => return true,
+            (BindingKind::Assignment, Some(Stmt::Assign(assign))) => {
+                let [Expr::Name(target)] = assign.targets.as_slice() else {
+                    return false;
+                };
+                if target.id != current.id {
+                    return false;
+                }
+                assign.value.as_ref()
+            }
+            (BindingKind::Assignment, Some(Stmt::AnnAssign(ann))) => {
+                if !matches!(ann.target.as_ref(), Expr::Name(t) if t.id == current.id) {
+                    return false;
+                }
+                let Some(val) = ann.value.as_deref() else {
+                    return false;
+                };
+                val
+            }
+            _ => return false,
+        };
+        match rhs {
+            Expr::Name(next) => current = next,
+            Expr::Subscript(sub) if is_mask(&sub.slice) => {
+                let Expr::Name(next) = sub.value.as_ref() else {
+                    return false;
+                };
+                current = next;
+            }
+            Expr::Call(call) => {
+                if is_pandas_function(checker, &call.func, "DataFrame") {
+                    return true;
+                }
+                let Expr::Attribute(attr) = call.func.as_ref() else {
+                    return false;
+                };
+                if !matches!(
+                    attr.attr.as_str(),
+                    "copy"
+                        | "dropna"
+                        | "fillna"
+                        | "head"
+                        | "tail"
+                        | "assign"
+                        | "query"
+                        | "sort_values"
+                        | "sort_index"
+                        | "reset_index"
+                        | "drop_duplicates"
+                        | "rename"
+                        | "astype"
+                        | "merge"
+                        | "join"
+                ) {
+                    return false;
+                }
+                let Expr::Name(next) = attr.value.as_ref() else {
+                    return false;
+                };
+                current = next;
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn is_non_generator_subscript<'a>(
@@ -2771,12 +2825,9 @@ fn is_non_generator_subscript<'a>(
     match sub.value.as_ref() {
         Expr::Dict(d) => dict_key_is_non_generator_leaf(checker, scope, d, key_str),
         Expr::Call(c) => dict_call_key_is_non_generator_leaf(checker, scope, c, key_str),
-        // Only trust bare-name DataFrame/object subscripts when the variable is not a dict or
-        // local dict alias (never trust mutable dicts across `d["k"] = g`, `alias = d`, or
-        // nested `data["nested"]["ids"]` / `d.copy()["ids"]`).
-        Expr::Name(n) => {
-            !is_dict_name(checker, &sub.value)
-                && !has_local_dict_or_alias_binding(checker, scope, n)
+        Expr::Name(n) => name_is_provably_non_dict(checker, n),
+        Expr::Subscript(inner) if is_mask(&inner.slice) => {
+            matches!(inner.value.as_ref(), Expr::Name(n) if name_is_provably_non_dict(checker, n))
         }
         _ => false,
     }
@@ -2788,7 +2839,7 @@ fn is_non_generator_data_arg<'a>(
     expr: &'a Expr,
 ) -> bool {
     if is_scalar_literal_expr(expr)
-        || matches!(expr, Expr::BinOp(_) | Expr::UnaryOp(_))
+        || is_non_dict_binop(expr)
         || matches!(expr, Expr::Subscript(sub) if is_non_generator_subscript(checker, scope, sub))
         || is_flat_non_dict_iterable_rhs(checker, scope, expr)
         || matches!(expr, Expr::Attribute(attr) if matches!(attr.attr.as_str(), "index" | "columns"))
@@ -2799,7 +2850,7 @@ fn is_non_generator_data_arg<'a>(
     if expr.is_name_expr() {
         return checker.all_assignments_match(expr, |rhs| {
             is_scalar_literal_expr(rhs)
-                || matches!(rhs, Expr::BinOp(_) | Expr::UnaryOp(_))
+                || is_non_dict_binop(rhs)
                 || is_flat_non_dict_iterable_rhs(checker, scope, rhs)
                 || matches!(
                     rhs,
@@ -2883,7 +2934,7 @@ fn is_non_generator_nested_data_arg<'a>(
             {
                 true
             }
-            _ => is_scalar_literal_expr(rhs) || matches!(rhs, Expr::BinOp(_) | Expr::UnaryOp(_)),
+            _ => is_scalar_literal_expr(rhs) || is_non_dict_binop(rhs),
         });
     }
     is_non_generator_data_arg(checker, scope, expr)
@@ -3786,6 +3837,34 @@ fn is_eager_iterable_consumer(
     }
 }
 
+fn is_unused_local_target(
+    checker: &Checker<'_>,
+    scope: Option<ScopeId>,
+    target: &ExprName,
+) -> bool {
+    let Some(sid) = scope else {
+        return false;
+    };
+    if sid == ScopeId::global() {
+        return false;
+    }
+    let semantic = checker.semantic();
+    if semantic.scopes[sid].kind.is_class() || checker.externally_rebound(sid, target.id.as_str()) {
+        return false;
+    }
+    let mut found = false;
+    for id in semantic.scopes[sid].get_all(target.id.as_str()) {
+        let binding = semantic.binding(id);
+        if binding.range == target.range() {
+            found = true;
+        }
+        if binding.references().next().is_some() {
+            return false;
+        }
+    }
+    found
+}
+
 pub(crate) fn body_has_mutating_generator<'a>(
     checker: &Checker<'a>,
     scope: Option<ScopeId>,
@@ -3825,6 +3904,22 @@ pub(crate) fn body_has_mutating_generator<'a>(
     impl<'a> Visitor<'a> for GenFinder<'a, '_> {
         fn visit_stmt(&mut self, stmt: &'a Stmt) {
             if self.found || matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+                return;
+            }
+            if let Stmt::Assign(assign) = stmt
+                && let [Expr::Name(target)] = assign.targets.as_slice()
+                && is_unused_local_target(self.checker, self.scope, target)
+            {
+                self.visit_eager_arg(&assign.value);
+                return;
+            }
+            if let Stmt::AnnAssign(ann) = stmt
+                && let Expr::Name(target) = ann.target.as_ref()
+                && let Some(value) = ann.value.as_deref()
+                && is_unused_local_target(self.checker, self.scope, target)
+            {
+                self.visit_expr(&ann.annotation);
+                self.visit_eager_arg(value);
                 return;
             }
             visitor::walk_stmt(self, stmt);
@@ -4257,6 +4352,7 @@ fn helper_method_takes_tracked_arg(
 ) -> bool {
     if is_module_name(checker, &attr.value)
         || attr.attr.as_str() == "pipe"
+        || (attr.attr.as_str() == "join" && attr.value.is_string_literal_expr())
         || chain_root_name(&attr.value).is_some_and(&is_tracked)
         || (attr.attr.as_str() == "assign"
             && chain_roots_at_pandas_constructor(checker, &attr.value))
@@ -4339,12 +4435,17 @@ fn is_safe_pipeline_call<'a>(
                                         .is_some_and(|summary| !summary.unknown_columns)
                         )
                 }
-                "assign" => is_safe_assign_arguments(
-                    ctx.checker,
-                    ctx.func_scope,
-                    &call.arguments,
-                    target_root_name(&attr.value),
-                ),
+                "assign" => {
+                    (tracked.is_empty()
+                        || chain_root_name(&attr.value).is_some_and(|r| tracked.contains(r))
+                        || chain_roots_at_pandas_constructor(ctx.checker, &attr.value))
+                        && is_safe_assign_arguments(
+                            ctx.checker,
+                            ctx.func_scope,
+                            &call.arguments,
+                            target_root_name(&attr.value),
+                        )
+                }
                 "join" if attr.value.is_string_literal_expr() => true,
                 "join" => {
                     chain_root_name(&attr.value).is_some_and(|r| tracked.contains(r))
@@ -4550,7 +4651,14 @@ impl<'a> StepSummaryBuilder<'a> {
                             self.builder.step_scope,
                             call,
                             Some(self.builder.frame_name),
-                            &|name| name == self.builder.frame_name,
+                            &|name| {
+                                name == self.builder.frame_name
+                                    || self
+                                        .builder
+                                        .local_frames
+                                        .get(name)
+                                        .is_some_and(|local| !local.is_series)
+                            },
                         )
                     {
                         self.builder.unknown_columns = true;
@@ -4730,37 +4838,11 @@ impl<'a> StepSummaryBuilder<'a> {
             && (chain_modifies_temp_columns(&sub.value, "")
                 || chain_preserves_columns_for_read(&sub.value, self.frame_name))
         {
-            self.with_frame_chain(|this, chain_added| {
-                this.scan_frame_chain_expr(checker, &sub.value, chain_added);
+            self.with_frame_chain(|this| {
+                this.scan_frame_chain_expr(checker, &sub.value);
                 this.scan_chained_subscript_slice(checker, sub);
             });
             return;
-        }
-        if let Expr::Attribute(attr) = sub.value.as_ref()
-            && attr.attr.as_str() == "loc"
-            && is_name(&attr.value, self.frame_name)
-            && let Expr::Tuple(tuple) = sub.slice.as_ref()
-            && let [rows, cols] = tuple.elts.as_slice()
-        {
-            self.scan_unconditional_reads(checker, rows, true);
-            match cols {
-                Expr::StringLiteral(s) => {
-                    self.record_read(s.value.to_str());
-                    return;
-                }
-                Expr::List(list) if list.elts.iter().all(Expr::is_string_literal_expr) => {
-                    for elt in &list.elts {
-                        if let Expr::StringLiteral(s) = elt {
-                            self.record_read(s.value.to_str());
-                        }
-                    }
-                    return;
-                }
-                _ => {
-                    self.scan_unconditional_reads(checker, cols, true);
-                    return;
-                }
-            }
         }
         self.scan_unconditional_reads(checker, &sub.value, in_frame_context);
         self.scan_unconditional_reads(checker, &sub.slice, target_is_frame);
@@ -4783,8 +4865,8 @@ impl<'a> StepSummaryBuilder<'a> {
         if let Expr::Attribute(attr) = call.func.as_ref() {
             let roots_at_frame = expr_chain_roots_at(&attr.value, self.frame_name);
             if roots_at_frame && chain_modifies_temp_columns(&attr.value, attr.attr.as_str()) {
-                self.with_frame_chain(|this, chain_added| {
-                    this.scan_frame_chain_call(checker, call, chain_added);
+                self.with_frame_chain(|this| {
+                    this.scan_frame_chain_call(checker, call);
                 });
                 return;
             }
@@ -4835,72 +4917,60 @@ impl<'a> StepSummaryBuilder<'a> {
 
     fn scan_chained_subscript_slice(&mut self, checker: &Checker<'a>, sub: &'a ExprSubscript) {
         let preserves_cols = chain_preserves_columns_for_read(&sub.value, self.frame_name);
-        if matches!(
+        let is_loc = matches!(
             sub.value.as_ref(),
             Expr::Attribute(attr) if attr.attr.as_str() == "loc"
-        ) && let Expr::Tuple(tuple) = sub.slice.as_ref()
+        );
+        if is_loc
+            && let Expr::Tuple(tuple) = sub.slice.as_ref()
             && let [rows, cols] = tuple.elts.as_slice()
         {
             self.scan_unconditional_reads(checker, rows, true);
             if !(preserves_cols && self.record_literal_chain_cols(cols)) {
                 self.scan_unconditional_reads(checker, cols, true);
             }
-        } else if !(preserves_cols && self.record_literal_chain_cols(&sub.slice)) {
+        } else if is_loc || !(preserves_cols && self.record_literal_chain_cols(&sub.slice)) {
             self.scan_unconditional_reads(checker, &sub.slice, true);
         }
     }
 
-    fn with_frame_chain(&mut self, f: impl FnOnce(&mut Self, &mut Vec<&'a str>)) {
-        let prev_joined = self.temp_chain.joined;
-        let mut chain_added = Vec::new();
-        f(self, &mut chain_added);
-        for name in chain_added {
-            self.temp_chain.added.remove(name);
-        }
-        self.temp_chain.joined = prev_joined;
+    fn with_frame_chain(&mut self, f: impl FnOnce(&mut Self)) {
+        let prev = std::mem::take(&mut self.temp_chain);
+        f(self);
+        self.temp_chain = prev;
     }
 
-    fn scan_frame_chain_expr(
-        &mut self,
-        checker: &Checker<'a>,
-        expr: &'a Expr,
-        chain_added: &mut Vec<&'a str>,
-    ) {
+    fn scan_frame_chain_expr(&mut self, checker: &Checker<'a>, expr: &'a Expr) {
         match expr {
             Expr::Call(call)
                 if matches!(call.func.as_ref(), Expr::Attribute(_))
                     && expr_chain_roots_at(expr, self.frame_name) =>
             {
-                self.scan_frame_chain_call(checker, call, chain_added);
+                self.scan_frame_chain_call(checker, call);
             }
             Expr::Subscript(sub) if expr_chain_roots_at(&sub.value, self.frame_name) => {
                 let receiver = match sub.value.as_ref() {
                     Expr::Attribute(attr) if attr.attr.as_str() == "loc" => &attr.value,
                     other => other,
                 };
-                self.scan_frame_chain_expr(checker, receiver, chain_added);
+                self.scan_frame_chain_expr(checker, receiver);
                 self.scan_chained_subscript_slice(checker, sub);
             }
             Expr::Attribute(attr)
                 if attr.attr.as_str() == "loc"
                     && expr_chain_roots_at(&attr.value, self.frame_name) =>
             {
-                self.scan_frame_chain_expr(checker, &attr.value, chain_added);
+                self.scan_frame_chain_expr(checker, &attr.value);
             }
             _ => self.scan_unconditional_reads(checker, expr, false),
         }
     }
 
-    fn scan_frame_chain_call(
-        &mut self,
-        checker: &Checker<'a>,
-        call: &'a ExprCall,
-        chain_added: &mut Vec<&'a str>,
-    ) {
+    fn scan_frame_chain_call(&mut self, checker: &Checker<'a>, call: &'a ExprCall) {
         let Expr::Attribute(attr) = call.func.as_ref() else {
             return;
         };
-        self.scan_frame_chain_expr(checker, &attr.value, chain_added);
+        self.scan_frame_chain_expr(checker, &attr.value);
         for arg in &call.arguments.args {
             self.scan_unconditional_reads(checker, arg, true);
         }
@@ -4909,10 +4979,7 @@ impl<'a> StepSummaryBuilder<'a> {
             if attr.attr.as_str() == "assign"
                 && let Some(arg) = &kw.arg
             {
-                let name = arg.as_str();
-                if self.temp_chain.added.insert(name) {
-                    chain_added.push(name);
-                }
+                self.temp_chain.added.insert(arg.as_str());
             }
         }
         if matches!(attr.attr.as_str(), "join" | "merge") {
@@ -5227,19 +5294,13 @@ fn chain_preserves_columns_for_read(expr: &Expr, frame_name: &str) -> bool {
                 let Expr::Attribute(attr) = call.func.as_ref() else {
                     return false;
                 };
-                if !matches!(
-                    attr.attr.as_str(),
-                    "assign"
-                        | "join"
-                        | "merge"
-                        | "copy"
-                        | "head"
-                        | "tail"
-                        | "fillna"
-                        | "sort_values"
-                        | "sort_index"
-                        | "reset_index"
-                ) {
+                let preserves = match attr.attr.as_str() {
+                    "assign" | "join" | "copy" | "head" | "tail" | "fillna" => true,
+                    "sort_index" => is_column_preserving_sort(&call.arguments, 0),
+                    "sort_values" => is_column_preserving_sort(&call.arguments, 1),
+                    _ => false,
+                };
+                if !preserves {
                     return false;
                 }
                 cursor = &attr.value;
@@ -5444,7 +5505,11 @@ fn is_safe_step_helper_call<'a>(
                 return false;
             }
             match attr.attr.as_str() {
-                "assign" => is_safe_assign_arguments(checker, scope, &call.arguments, frame_name),
+                "assign" => {
+                    (chain_root_name(&attr.value).is_some_and(is_tracked)
+                        || chain_roots_at_pandas_constructor(checker, &attr.value))
+                        && is_safe_assign_arguments(checker, scope, &call.arguments, frame_name)
+                }
                 "join" if attr.value.is_string_literal_expr() => true,
                 "join" => {
                     frame_name.is_some_and(|f| chain_root_name(&attr.value) == Some(f))

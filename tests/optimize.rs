@@ -525,7 +525,7 @@ fn repeated_mask_escaping_views_callbacks_and_nested_lambdas() {
         "def f(x, df, cb, flag):\n    a = x[x > 0].sum()\n    _ = df.loc[flag and cb]\n    return a + x[x > 0].sum()\n",
         "def f(x):\n    a = x[x > 0].sum()\n    _ = f\"{0:{0:{x.fill(0)}}}\"\n    return a + x[x > 0].sum()\n",
         "class C:\n    def run(self):\n        a = self.df[self.df[\"x\"] > 0][\"a\"].sum()\n        self.drop(\"x\")\n        return a + self.df[self.df[\"x\"] > 0][\"b\"].sum()\n",
-        "def f(x):\n    g = (x.fill(0) for _ in [1])\n    a = (x > 0).sum()\n    return a, (x > 0).sum()\n",
+        "def f(x, sink):\n    g = (x.fill(0) for _ in [1])\n    a = (x > 0).sum()\n    b = (x > 0).sum()\n    sink(g)\n    return a, b\n",
         "def f(x, g):\n    a = (x > 0).sum()\n    _ = [v for v in g]\n    return a, (x > 0).sum()\n",
         "def f(x, g):\n    a = (x > 0).sum()\n    _ = [*g]\n    return a, (x > 0).sum()\n",
         "import pandas as pd\ndef f(x, g):\n    a = (x > 0).sum()\n    pd.Series(g)\n    return a, (x > 0).sum()\n",
@@ -542,7 +542,7 @@ fn repeated_mask_escaping_views_callbacks_and_nested_lambdas() {
         "def f(x, g):\n    a = (x > 0).sum()\n    assert \"foo\" in g\n    return a, (x > 0).sum()\n",
         "def f(x, g):\n    a = (x > 0).sum()\n    _, (_b,) = [0, g]\n    return a, (x > 0).sum()\n",
         "def f(x, g):\n    out = []\n    a = (x > 0).sum()\n    out[:] = g\n    return a, (x > 0).sum()\n",
-        "def f(x):\n    g = (b for _ in [1] for b in [x.fill(0)])\n    a = (x > 0).sum()\n    return a, (x > 0).sum()\n",
+        "def f(x, sink):\n    g = (b for _ in [1] for b in [x.fill(0)])\n    a = (x > 0).sum()\n    b = (x > 0).sum()\n    sink(g)\n    return a, b\n",
         "def f(x, g):\n    d = {**g[(x > 0).sum()], \"k\": (x > 0).sum()}\n    return d\n",
         "def f(x, idx):\n    m = map(x.__setitem__, idx, [-1])\n    a = x[x > 0].sum()\n    _ = [*m]\n    return a, x[x > 0].sum()\n",
         "def f(s, it):\n    a = s.isin(list(it)).sum()\n    return a, s.isin(list(it)).sum()\n",
@@ -601,16 +601,40 @@ def f(df):
     b = df[df[\"x\"] > 0][\"b\"].sum()
     return a + k + m + b
 ",
+        "\
+def f(df, pat):
+    a = df[df[\"x\"] > 0][\"a\"].sum()
+    hit = df[\"s\"].str.contains(pat)
+    _ = \",\".join(df.columns)
+    b = df[df[\"x\"] > 0][\"b\"].sum()
+    return a + b, hit
+",
+        "\
+def f(df, other):
+    a = df[df[\"a\"].isin(other[other[\"k\"] > 0][\"id\"])][\"x\"].sum()
+    b = df[df[\"a\"].isin(other[other[\"k\"] > 0][\"id\"])][\"y\"].sum()
+    return a + b
+",
+        "\
+def f(x):
+    _unused = (x.fill(0) for _ in [1])
+    a = (x > 0).sum()
+    return a, (x > 0).sum()
+",
     ] {
         assert_eq!(check(pos).len(), 1, "expected hit for:\n{pos}");
         let _ = apply_unsafe(pos);
     }
 
-    // Cyclic dict subscript, aliased/mutated dict subscript, and `dict(ids=g)["ids"]` must
-    // neither stack-overflow nor emit unsafe hoists.
+    // Cyclic dict subscript, aliased/mutated dict subscript, `dict(ids=g)["ids"]`, 2-hop dict
+    // aliases, unpacked leaf values, dict union `|`, and `Collection[str]` must not hoist.
     for no_hoist in [
         "def f(s):\n    d = {\"ids\": [1]}\n    d = {\"ids\": d[\"ids\"]}\n    return s.isin(d[\"ids\"]).sum(), s.isin(d[\"ids\"]).sum()\n",
         "def f(s):\n    data = {\"ids\": iter([1])}\n    alias = data\n    return s.isin(alias[\"ids\"]).sum(), s.isin(alias[\"ids\"]).sum()\n",
+        "def f(s, g):\n    data = {\"ids\": g}\n    a1 = data\n    a2 = a1\n    return s.isin(a2[\"ids\"]).sum(), s.isin(a2[\"ids\"]).sum()\n",
+        "def f(s, g):\n    vals, _ = (g, 1)\n    return s.isin({\"ids\": vals}[\"ids\"]).sum(), s.isin({\"ids\": vals}[\"ids\"]).sum()\n",
+        "def f(df, g):\n    return df.isin({} | {\"a\": g}).sum(), df.isin({} | {\"a\": g}).sum()\n",
+        "from collections.abc import Collection\ndef f(df, cols: Collection[str]):\n    return df.isin(cols).sum(), df.isin(cols).sum()\n",
         "def f(s):\n    data = {\"ids\": [1]}\n    data[\"ids\"] = iter([1])\n    return s.isin(data[\"ids\"]).sum(), s.isin(data[\"ids\"]).sum()\n",
         "def f(s, g):\n    return s.isin(dict(ids=g)[\"ids\"]).sum(), s.isin(dict(ids=g)[\"ids\"]).sum()\n",
     ] {
@@ -619,10 +643,16 @@ def f(df):
         assert!(diags[0].fix.is_none(), "expected no fix for:\n{no_hoist}");
     }
 
-    // Helper `.isin([x]).sum()`, multi-target/post-reset/nested-block aliases, annotated container
-    // DataFrame data, `dict(n=g)`, `nonlocal` rebound annotated params, and impure `.isin` args.
+    // Helper `.isin([x]).sum()`, multi-target/post-reset/nested-block/for/match/comp/table-index
+    // aliases, annotated container DataFrame data, `dict(n=g)`, `nonlocal` rebound annotated
+    // params, and impure `.isin` args.
     for clean in [
         "def f(x, h):\n    a = (x > 0).sum()\n    _ = h.isin([x]).sum()\n    return a, (x > 0).sum()\n",
+        "def f(x, y, n, h):\n    alias = (y, x)[n > 0]\n    a = (x > 0).sum()\n    h.between(alias, -5, 0)\n    return a, (x > 0).sum()\n",
+        "def f(x, h):\n    for _, y in [(0, x), (0, 0)]:\n        a = (x > 0).sum()\n        h.between(y, 0, 1)\n        return a, (x > 0).sum()\n",
+        "def f(x, h):\n    y = max([x])\n    a = (x > 0).sum()\n    h.between(y, 0, 1)\n    return a, (x > 0).sum()\n",
+        "def f(x, h):\n    y = [i for i in [x]][0]\n    a = (x > 0).sum()\n    h.between(y, 0, 1)\n    return a, (x > 0).sum()\n",
+        "def f(x, h):\n    match [x]:\n        case [y]:\n            a = (x > 0).sum()\n            h.between(y, 0, 1)\n            return a, (x > 0).sum()\n",
         "def f(x: list[int], h):\n    a = (x > 0).sum()\n    _ = h.isin(x).sum()\n    return a, (x > 0).sum()\n",
         "def f(x, h):\n    y = z = x\n    print(\"ok\")\n    a = (x > 0).sum()\n    h.between(y, 0, 1)\n    return a, (x > 0).sum(), z\n",
         "def f(x, h, flag):\n    alias = x or []\n    if flag:\n        a = (x > 0).sum()\n        h.between(alias, 0, 1)\n        return a, (x > 0).sum()\n",

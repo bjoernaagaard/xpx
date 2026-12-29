@@ -7777,6 +7777,41 @@ def p(df: pd.DataFrame):
     return df.pipe(read_fstr).pipe(join).shape
 ",
         ),
+        (
+            "step-joins-existing-column",
+            "\
+import pandas as pd
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    _ = \",\".join(frame.columns)
+    return frame.assign(cost=frame[\"unit_cost\"])
+
+def join_two_line(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index)
+    cost = cost.assign(cost=frame[\"unit_cost\"])
+    return frame.join(cost)
+
+def p(df: pd.DataFrame):
+    _unused = (df.pop(\"cost\") for _ in [1])
+    return df.pipe(add_cost).pipe(join_two_line)
+",
+        ),
+        (
+            "step-reads-later-column",
+            "\
+import pandas as pd
+
+def read_nested_copy(df: pd.DataFrame) -> pd.DataFrame:
+    df[\"y\"] = df.assign(cost=1)[df.copy()[\"cost\"] > 0][\"a\"]
+    return df
+
+def join(df: pd.DataFrame) -> pd.DataFrame:
+    return df.join(pd.DataFrame({\"cost\": [2]}, index=df.index))
+
+def p(df: pd.DataFrame):
+    return df.pipe(read_nested_copy).pipe(join)
+",
+        ),
     ] {
         assert_eq!(
             check(rule, src).len(),
@@ -8019,6 +8054,28 @@ def p_gen_loc_cb(df: pd.DataFrame, cb) -> pd.DataFrame:
     df = add_cost_ip(df)
     _ = [*g]
     return join_cost(df)
+";
+    assert!(
+        check("step-joins-existing-column", clean).is_empty(),
+        "unexpected join hit for:\n{clean}"
+    );
+}
+
+#[test]
+fn step_order_council_generator_and_helper_regressions() {
+    let clean = "\
+import pandas as pd
+
+def add_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(cost=frame[\"unit_cost\"])
+
+def add_cost_ip(frame: pd.DataFrame) -> pd.DataFrame:
+    frame[\"cost\"] = frame[\"unit_cost\"]
+    return frame
+
+def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
+    cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
+    return frame.join(cost)
 
 def p_df_dict_gen(df: pd.DataFrame, g) -> pd.DataFrame:
     df = add_cost(df)
@@ -8030,15 +8087,19 @@ def p_df_list_gen(df: pd.DataFrame, g) -> pd.DataFrame:
     _ = pd.DataFrame([g])
     return join_cost(df)
 
-def p_inner_gen_iter(df: pd.DataFrame) -> pd.DataFrame:
+def p_inner_gen_iter(df: pd.DataFrame, sink) -> pd.DataFrame:
     g = (b for _ in [1] for b in [df.pop(\"cost\")])
     df = add_cost_ip(df)
-    return join_cost(df)
+    out = join_cost(df)
+    sink(g)
+    return out
 
-def p_min_default_gen(df: pd.DataFrame) -> pd.DataFrame:
+def p_min_default_gen(df: pd.DataFrame, sink) -> pd.DataFrame:
     g = min([], default=(df.pop(\"cost\") for _ in [1]))
     df = add_cost_ip(df)
-    return join_cost(df)
+    out = join_cost(df)
+    sink(g)
+    return out
 
 def p_helper_alias_box(df: pd.DataFrame, helper) -> pd.DataFrame:
     box = [df]
@@ -8051,6 +8112,12 @@ def p_helper_assign_tracked(df: pd.DataFrame, helper) -> pd.DataFrame:
     helper.assign(target=[df])
     return join_cost(df)
 
+def p_helper_assign_box(df: pd.DataFrame, helper) -> pd.DataFrame:
+    box = [df]
+    df = add_cost_ip(df)
+    helper.assign(target=box)
+    return join_cost(df)
+
 def p_df_dict_call_gen(df: pd.DataFrame, g) -> pd.DataFrame:
     df = add_cost(df)
     _ = pd.DataFrame(dict(n=g))
@@ -8059,7 +8126,7 @@ def p_df_dict_call_gen(df: pd.DataFrame, g) -> pd.DataFrame:
 def p_dict_mutated_sub(df: pd.DataFrame, g) -> pd.DataFrame:
     data = {\"ids\": [1]}
     data[\"ids\"] = g
-    df = add_cost(df)
+    df = add_cost_ip(df)
     _ = pd.DataFrame(data)
     return join_cost(df)
 ";
@@ -8120,6 +8187,13 @@ def step_join_then_read(df: pd.DataFrame, r: pd.DataFrame) -> pd.DataFrame:
     df = df.join(r)
     return df.assign(k=df[\"cost\"])
 
+def step_loc_row_labels(df: pd.DataFrame) -> pd.DataFrame:
+    _ = df.loc[\"cost\"]
+    _ = df.copy().loc[[\"cost\"]]
+    _ = df.assign(a=1).loc[\"cost\"]
+    _ = df.reset_index()[\"cost\"]
+    return df
+
 def join_cost(frame: pd.DataFrame) -> pd.DataFrame:
     cost = pd.DataFrame(index=frame.index).assign(cost=frame[\"unit_cost\"])
     return frame.join(cost)
@@ -8141,6 +8215,9 @@ def p5(df: pd.DataFrame) -> pd.DataFrame:
 
 def p6(df: pd.DataFrame, r: pd.DataFrame) -> pd.DataFrame:
     return df.pipe(step_join_then_read, r).pipe(join_cost)
+
+def p7(df: pd.DataFrame) -> pd.DataFrame:
+    return df.pipe(step_loc_row_labels).pipe(join_cost)
 ";
     assert!(check("step-reads-later-column", temp_deferred_ok).is_empty());
 

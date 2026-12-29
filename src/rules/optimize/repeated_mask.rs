@@ -4,8 +4,8 @@ use ruff_python_ast::helpers::{any_over_body, any_over_expr};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::whitespace::indentation;
 use ruff_python_ast::{
-    Arguments, CmpOp, ExceptHandler, Expr, ExprCall, ExprFString, ExprSubscript, Operator, Stmt,
-    StmtFunctionDef, UnaryOp,
+    Arguments, CmpOp, ExceptHandler, Expr, ExprCall, ExprFString, ExprSubscript, Operator, Pattern,
+    Stmt, StmtFunctionDef, UnaryOp,
 };
 use ruff_python_semantic::ScopeId;
 use ruff_text_size::{Ranged, TextRange};
@@ -151,6 +151,20 @@ struct AliasCollector<'a, 'b> {
 }
 
 impl<'a> AliasCollector<'a, '_> {
+    fn link_star(&mut self, target: &'a Expr, value: &'a Expr) {
+        let mut sources = Vec::new();
+        collect_alias_source_names(self.checker, self.func_scope, value, &mut sources);
+        if sources.is_empty() {
+            return;
+        }
+        let mut targets = Vec::new();
+        collect_alias_target_names(target, &mut targets);
+        if targets.is_empty() {
+            return;
+        }
+        self.uf.union_star(&targets, &sources);
+    }
+
     fn link_target(&mut self, target: &'a Expr, value: &'a Expr) {
         // Pairwise linking for matching sequence unpacks avoids collapsing unrelated
         // variables in `x0, ..., xN = y0, ..., yN`.
@@ -174,17 +188,7 @@ impl<'a> AliasCollector<'a, '_> {
             }
             return;
         }
-        let mut sources = Vec::new();
-        collect_alias_source_names(self.checker, self.func_scope, value, &mut sources);
-        if sources.is_empty() {
-            return;
-        }
-        let mut targets = Vec::new();
-        collect_alias_target_names(target, &mut targets);
-        if targets.is_empty() {
-            return;
-        }
-        self.uf.union_star(&targets, &sources);
+        self.link_star(target, value);
     }
 }
 
@@ -205,11 +209,30 @@ impl<'a> Visitor<'a> for AliasCollector<'a, '_> {
                 }
             }
             Stmt::AugAssign(aug) => self.link_target(&aug.target, &aug.value),
-            Stmt::For(for_stmt) => self.link_target(&for_stmt.target, &for_stmt.iter),
+            // Loop iterables yield elements, so always star-union target names with iter sources.
+            Stmt::For(for_stmt) => self.link_star(&for_stmt.target, &for_stmt.iter),
             Stmt::With(with_stmt) => {
                 for item in &with_stmt.items {
                     if let Some(vars) = item.optional_vars.as_deref() {
-                        self.link_target(vars, &item.context_expr);
+                        self.link_star(vars, &item.context_expr);
+                    }
+                }
+            }
+            Stmt::Match(match_stmt) => {
+                let mut sources = Vec::new();
+                collect_alias_source_names(
+                    self.checker,
+                    self.func_scope,
+                    &match_stmt.subject,
+                    &mut sources,
+                );
+                if !sources.is_empty() {
+                    let mut targets = Vec::new();
+                    for case in &match_stmt.cases {
+                        collect_match_pattern_names(&case.pattern, &mut targets);
+                    }
+                    if !targets.is_empty() {
+                        self.uf.union_star(&targets, &sources);
                     }
                 }
             }
@@ -923,14 +946,7 @@ impl<'a, 'b> BlockTracker<'a, 'b> {
     }
 
     fn scan_subscript_indices(&mut self, sub: &'a ExprSubscript) {
-        let is_literal_table = matches!(
-            sub.value.as_ref(),
-            Expr::Tuple(_) | Expr::List(_) | Expr::Dict(_)
-        ) || (sub.value.is_name_expr()
-            && self.checker.all_assignments_match(&sub.value, |rhs| {
-                matches!(rhs, Expr::Tuple(_) | Expr::List(_) | Expr::Dict(_))
-            }));
-        if is_literal_table {
+        if is_literal_table(self.checker, &sub.value) {
             self.scan_expr(&sub.slice);
             return;
         }
@@ -1518,7 +1534,9 @@ fn call_takes_active_root(
     let Expr::Attribute(attr) = call.func.as_ref() else {
         return false;
     };
-    if is_module_name(checker, &attr.value) {
+    if is_module_name(checker, &attr.value)
+        || (attr.attr.as_str() == "join" && attr.value.is_string_literal_expr())
+    {
         return false;
     }
     let recv_frame = string_subscript_frame_root(&attr.value);
@@ -1782,6 +1800,58 @@ fn collect_alias_target_names<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
     }
 }
 
+fn is_literal_table<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
+    matches!(expr, Expr::Tuple(_) | Expr::List(_) | Expr::Dict(_))
+        || (expr.is_name_expr()
+            && checker.all_assignments_match(expr, |rhs| {
+                matches!(rhs, Expr::Tuple(_) | Expr::List(_) | Expr::Dict(_))
+            }))
+}
+
+fn collect_match_pattern_names<'a>(pattern: &'a Pattern, out: &mut Vec<&'a str>) {
+    struct PatCollector<'a, 'b> {
+        out: &'b mut Vec<&'a str>,
+    }
+    impl<'a> Visitor<'a> for PatCollector<'a, '_> {
+        fn visit_pattern(&mut self, pattern: &'a Pattern) {
+            match pattern {
+                Pattern::MatchAs(m) => {
+                    if let Some(name) = &m.name {
+                        self.out.push(name.as_str());
+                    }
+                }
+                Pattern::MatchStar(m) => {
+                    if let Some(name) = &m.name {
+                        self.out.push(name.as_str());
+                    }
+                }
+                Pattern::MatchMapping(m) => {
+                    if let Some(rest) = m.rest() {
+                        self.out.push(rest.as_str());
+                    }
+                }
+                _ => {}
+            }
+            visitor::walk_pattern(self, pattern);
+        }
+    }
+    let mut collector = PatCollector { out };
+    collector.visit_pattern(pattern);
+}
+
+fn collect_comp_alias_sources<'a>(
+    checker: &Checker<'a>,
+    func_scope: Option<ScopeId>,
+    elt: &'a Expr,
+    generators: &'a [ruff_python_ast::Comprehension],
+    out: &mut Vec<&'a str>,
+) {
+    collect_alias_source_names(checker, func_scope, elt, out);
+    for comp in generators {
+        collect_alias_source_names(checker, func_scope, &comp.iter, out);
+    }
+}
+
 fn collect_alias_source_names<'a>(
     checker: &Checker<'a>,
     func_scope: Option<ScopeId>,
@@ -1794,59 +1864,63 @@ fn collect_alias_source_names<'a>(
         }
         Expr::Attribute(a) => collect_alias_source_names(checker, func_scope, &a.value, out),
         Expr::Subscript(s) => {
-            // Boolean mask indexing copies in NumPy/pandas, so `o = df[df["k"] == 1]` does not
-            // alias `df`.
-            if !is_boolean_mask_expr(checker, &s.slice) {
+            // Boolean mask indexing on frames/arrays copies (`o = df[df["k"] == 1]`), whereas
+            // indexing into a literal table (`(y, x)[n > 0]`) selects an existing reference.
+            if !is_boolean_mask_expr(checker, &s.slice) || is_literal_table(checker, &s.value) {
                 collect_alias_source_names(checker, func_scope, &s.value, out);
             }
         }
-        Expr::Call(c) => match c.func.as_ref() {
-            Expr::Attribute(a) if is_consuming_mask_reduction(a.attr.as_str()) => {}
-            Expr::Name(n)
-                if matches!(
-                    n.id.as_str(),
-                    "len"
-                        | "int"
-                        | "float"
-                        | "bool"
-                        | "str"
-                        | "abs"
-                        | "round"
-                        | "min"
-                        | "max"
-                        | "sum"
-                        | "any"
-                        | "all"
-                        | "hash"
-                        | "id"
-                        | "isinstance"
-                        | "issubclass"
-                        | "type"
-                ) && is_unshadowed_builtin(checker, n, func_scope) => {}
-            Expr::Attribute(a) => {
-                if !is_module_name(checker, &a.value) {
+        Expr::Call(c) if is_mask_call(checker, c) => {}
+        Expr::Call(c) => {
+            match c.func.as_ref() {
+                Expr::Attribute(a) if is_consuming_mask_reduction(a.attr.as_str()) => return,
+                Expr::Name(n)
+                    if matches!(
+                        n.id.as_str(),
+                        "len"
+                            | "int"
+                            | "float"
+                            | "bool"
+                            | "str"
+                            | "abs"
+                            | "round"
+                            | "any"
+                            | "all"
+                            | "hash"
+                            | "id"
+                            | "isinstance"
+                            | "issubclass"
+                            | "type"
+                    ) && is_unshadowed_builtin(checker, n, func_scope) =>
+                {
+                    return;
+                }
+                Expr::Attribute(a) if !is_module_name(checker, &a.value) => {
                     collect_alias_source_names(checker, func_scope, &a.value, out);
                 }
-                for arg in c
-                    .arguments
-                    .args
-                    .iter()
-                    .chain(c.arguments.keywords.iter().map(|kw| &kw.value))
-                {
-                    collect_alias_source_names(checker, func_scope, arg, out);
-                }
+                _ => {}
             }
-            _ => {
-                for arg in c
-                    .arguments
-                    .args
-                    .iter()
-                    .chain(c.arguments.keywords.iter().map(|kw| &kw.value))
-                {
-                    collect_alias_source_names(checker, func_scope, arg, out);
-                }
+            for arg in c
+                .arguments
+                .args
+                .iter()
+                .chain(c.arguments.keywords.iter().map(|kw| &kw.value))
+            {
+                collect_alias_source_names(checker, func_scope, arg, out);
             }
-        },
+        }
+        Expr::ListComp(c) => {
+            collect_comp_alias_sources(checker, func_scope, &c.elt, &c.generators, out);
+        }
+        Expr::SetComp(c) => {
+            collect_comp_alias_sources(checker, func_scope, &c.elt, &c.generators, out);
+        }
+        Expr::DictComp(c) => {
+            collect_comp_alias_sources(checker, func_scope, &c.value, &c.generators, out);
+        }
+        Expr::Generator(c) => {
+            collect_comp_alias_sources(checker, func_scope, &c.elt, &c.generators, out);
+        }
         Expr::BinOp(b)
             if matches!(
                 b.left.as_ref(),
