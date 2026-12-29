@@ -57,8 +57,15 @@ Source specs and golden samples live in `/home/bsa/Code/curated-rules`.
    export XPX_REQUIRE_GOLDEN=1
    cargo fmt --all -- --check
    cargo clippy --all-targets --all-features -- -D warnings
-   cargo nextest run --all-targets --all-features
+   cargo nextest run --lib --bins --tests --all-features
    cargo test --doc --all-features
    ```
 
 Typed builds require unwinding for Salsa cancellation. Only pure release and wheel builds may set `CARGO_PROFILE_RELEASE_PANIC=abort`. Keep the stripped pure Linux binary at or below 12,582,912 bytes.
+
+## Local compute & multi-agent build hygiene
+
+- **Avoid duplicate Rust gates:** Run `cargo nextest run --lib --bins --tests` (or `cargo test --lib --tests`) so Criterion benchmarks are not executed in debug mode; keep `cargo clippy --all-targets` so benchmarks stay compile- and lint-checked. After passing identical Rust gates, run non-Rust pre-commit checks with `SKIP=cargo-fmt,cargo-clippy,cargo-test uvx prek run --all-files`. Preflight `command -v cargo-nextest` before starting a long gate.
+- **Fast local binaries:** Use `--profile fast-release --bin xpx` or `--profile fast-release --features typed --bin xpx-typed` for local smoke runs and probes. Always pass `--bin` on typed builds so Cargo does not link both `xpx` and `xpx-typed`. Reserve `--release` (fat LTO) for the 12 MiB pure binary-size gate and final release benchmarks.
+- **Review & council reuse:** Read-only reviewers should reuse passing CI results and uploaded artifacts for the exact revision rather than rebuilding full suites or fat-LTO binaries in throwaway `CARGO_TARGET_DIR`s, and remove scratch target directories when done.
+- **Shared-host concurrency:** Disk write pressure (`/proc/pressure/io`) bottlenecks parallel Rust builds before CPU saturation. Budget `CARGO_BUILD_JOBS` per host (not per agent), coordinate heavy typed/release builds when I/O or memory PSI is elevated, and set `RAYON_NUM_THREADS`, `RUST_TEST_THREADS`, or nextest `--test-threads` independently when needed.

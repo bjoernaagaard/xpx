@@ -89,6 +89,11 @@ lto = "fat"
 codegen-units = 1
 strip = true
 
+[profile.fast-release]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+
 [lints.rust]
 unsafe_code = "forbid"
 unused_must_use = "deny"
