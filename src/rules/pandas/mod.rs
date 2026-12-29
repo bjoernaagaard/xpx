@@ -6822,6 +6822,7 @@ fn peel_attr_call_chain<'a>(
 enum ChainBaseKind {
     Unsafe,
     StringLiteral,
+    DeferredCol,
     SafeExpr,
     ProvablyDf,
     PandasCtor,
@@ -6832,7 +6833,11 @@ impl ChainBaseKind {
     fn is_safe_recv(self) -> bool {
         matches!(
             self,
-            Self::SafeExpr | Self::ProvablyDf | Self::PandasCtor | Self::Tracked
+            Self::DeferredCol
+                | Self::SafeExpr
+                | Self::ProvablyDf
+                | Self::PandasCtor
+                | Self::Tracked
         )
     }
 }
@@ -6854,6 +6859,8 @@ impl<'a> ChainBaseInfo<'a> {
         let root = pandas_chain_root(checker, base, known);
         let kind = if is_tracked_base {
             ChainBaseKind::Tracked
+        } else if is_pd_col_chain(checker, base) {
+            ChainBaseKind::DeferredCol
         } else if chain_roots_at_pandas_constructor(checker, base) {
             ChainBaseKind::PandasCtor
         } else if receiver_is_provably_dataframe(checker, base, known) {
@@ -6897,6 +6904,12 @@ impl<'a> ChainBaseInfo<'a> {
     }
 
     fn advance_after_method(&mut self, method: &str) {
+        if self.kind == ChainBaseKind::DeferredCol {
+            if !is_deferred_col_method(method) {
+                self.kind = ChainBaseKind::Unsafe;
+            }
+            return;
+        }
         if self.kind == ChainBaseKind::StringLiteral
             || matches!(
                 method,
@@ -6940,12 +6953,14 @@ fn is_safe_pipeline_chain_link<'a>(
 ) -> bool {
     let method = attr.attr.as_str();
     let known = KnownFrames::Tracked(tracked);
-    if helper_object_call_suspicious(ctx.checker, attr, &call.arguments)
+    let is_deferred_col = base.kind == ChainBaseKind::DeferredCol && is_deferred_col_method(method);
+    if (!is_deferred_col && helper_object_call_suspicious(ctx.checker, attr, &call.arguments))
         || call_consumes_unproven_iterable_known(ctx.checker, ctx.func_scope, call, known)
     {
         return false;
     }
     let skip_tracked_arg_check = method == "pipe"
+        || is_deferred_col
         || (method == "join" && base.kind == ChainBaseKind::StringLiteral)
         || base.kind == ChainBaseKind::Tracked
         || (method == "assign" && base.kind == ChainBaseKind::PandasCtor);
@@ -7003,6 +7018,7 @@ fn is_safe_pipeline_chain_link<'a>(
         | "astype" | "to_numpy" | "to_dict" | "to_list" | "tolist" | "to_records" | "to_frame"
         | "sum" | "mean" | "std" | "var" | "min" | "max" | "median" | "abs" | "round" | "isna"
         | "notna" => base.kind.is_safe_recv(),
+        _ if is_deferred_col => true,
         _ => false,
     };
     if ok {
@@ -7083,12 +7099,14 @@ fn is_safe_step_chain_link<'a>(
     base: &mut ChainBaseInfo<'a>,
 ) -> bool {
     let method = attr.attr.as_str();
-    if helper_object_call_suspicious(ctx.checker, attr, &call.arguments)
+    let is_deferred_col = base.kind == ChainBaseKind::DeferredCol && is_deferred_col_method(method);
+    if (!is_deferred_col && helper_object_call_suspicious(ctx.checker, attr, &call.arguments))
         || call_consumes_unproven_iterable_known(ctx.checker, ctx.scope, call, ctx.known)
     {
         return false;
     }
     let skip_tracked_arg_check = method == "pipe"
+        || is_deferred_col
         || (method == "join" && base.kind == ChainBaseKind::StringLiteral)
         || base.kind == ChainBaseKind::Tracked
         || (method == "assign" && base.kind == ChainBaseKind::PandasCtor);
@@ -7130,7 +7148,7 @@ fn is_safe_step_chain_link<'a>(
         | "var" | "min" | "max" | "median" | "abs" | "round" | "clip" | "isna" | "notna" => {
             base.kind.is_safe_recv()
         }
-        m if is_deferred_col_method(m) && is_pd_col_chain(ctx.checker, &attr.value) => true,
+        _ if is_deferred_col => true,
         _ => false,
     };
     if ok {
@@ -7179,15 +7197,21 @@ fn is_safe_pipeline_attr_call<'a>(
     tracked: TrackedNames<'a, '_>,
     known: KnownFrames<'a, '_>,
 ) -> bool {
+    let is_deferred_col =
+        is_deferred_col_method(attr.attr.as_str()) && is_pd_col_chain(ctx.checker, &attr.value);
     if is_non_pandas_numpy_module(ctx.checker, &attr.value)
         || has_inplace_or_variadic_kwargs(&call.arguments)
-        || helper_object_call_suspicious(ctx.checker, attr, &call.arguments)
+        || (!is_deferred_col && helper_object_call_suspicious(ctx.checker, attr, &call.arguments))
         || call_consumes_unproven_iterable_known(ctx.checker, ctx.func_scope, call, known)
-        || helper_method_takes_tracked_arg(ctx.checker, attr, &call.arguments, known, |name| {
-            tracked.contains(name)
-        })
+        || (!is_deferred_col
+            && helper_method_takes_tracked_arg(ctx.checker, attr, &call.arguments, known, |name| {
+                tracked.contains(name)
+            }))
     {
         return false;
+    }
+    if is_deferred_col {
+        return true;
     }
     match attr.attr.as_str() {
         "pipe" => {
@@ -9145,19 +9169,26 @@ fn is_safe_step_helper_call<'a>(
 ) -> bool {
     match call.func.as_ref() {
         Expr::Attribute(attr) => {
+            let is_deferred_col =
+                is_deferred_col_method(attr.attr.as_str()) && is_pd_col_chain(checker, &attr.value);
             if is_non_pandas_numpy_module(checker, &attr.value)
                 || has_inplace_or_variadic_kwargs(&call.arguments)
-                || helper_object_call_suspicious(checker, attr, &call.arguments)
+                || (!is_deferred_col
+                    && helper_object_call_suspicious(checker, attr, &call.arguments))
                 || call_consumes_unproven_iterable_known(checker, scope, call, known)
-                || helper_method_takes_tracked_arg(
-                    checker,
-                    attr,
-                    &call.arguments,
-                    known,
-                    is_tracked,
-                )
+                || (!is_deferred_col
+                    && helper_method_takes_tracked_arg(
+                        checker,
+                        attr,
+                        &call.arguments,
+                        known,
+                        is_tracked,
+                    ))
             {
                 return false;
+            }
+            if is_deferred_col {
+                return true;
             }
             match attr.attr.as_str() {
                 "assign" => {
@@ -9201,7 +9232,6 @@ fn is_safe_step_helper_call<'a>(
                 | "notna" => {
                     is_safe_pandas_method_receiver(checker, &attr.value, is_tracked, known)
                 }
-                m if is_deferred_col_method(m) && is_pd_col_chain(checker, &attr.value) => true,
                 _ => false,
             }
         }

@@ -8757,6 +8757,9 @@ def mod_cost(df):
         r1=100 % pd.col(\"cost\"),
         r2=df[\"price\"] % pd.col(\"cost\"),
         high=pd.col(\"cost\").gt(0),
+        cmp=pd.col(\"cost\").gt(df[\"a\"]),
+        filled=pd.col(\"cost\").fillna(pd.col(\"a\")),
+        avg=pd.col(\"cost\").mean().round(1),
         band=pd.col(\"cost\").between(0, 100),
         lag=pd.col(\"cost\").shift(1),
     )
@@ -8782,6 +8785,7 @@ def run_mod(df):
         ".fillna(0)",
         ".query(\"x > 0\")",
         ".query(expr=\"x > 0\")",
+        ".assign(high=pd.col(\"cost\").gt(0))",
     ] {
         let src = format!(
             "import pandas as pd\ndef add_cost(df): return df.assign(cost=1)\ndef join_cost(df): return df.join(pd.DataFrame({{\"cost\": [1]}}))\ndef p(df): return df.pipe(add_cost){method}.pipe(join_cost)\n"
