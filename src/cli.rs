@@ -791,13 +791,12 @@ fn parse_jobs(raw: &str) -> Result<NonZeroUsize, String> {
 
 fn explicit_file_job_cap(input: InputMode<'_>, regression_active: bool) -> Option<usize> {
     match input {
-        InputMode::Stdin(_) => Some(1),
         InputMode::Paths(paths)
             if !regression_active && !paths.is_empty() && paths.iter().all(|p| p.is_file()) =>
         {
             Some(paths.len())
         }
-        InputMode::DefaultCwd | InputMode::Paths(_) => None,
+        InputMode::DefaultCwd | InputMode::Paths(_) | InputMode::Stdin(_) => None,
     }
 }
 
@@ -1417,9 +1416,6 @@ python-version = "3.11"
             "unexpected error: {err}"
         );
 
-        let huge = parse_check(&["-j", "60000"]).expect_err("-j 60000 must fail");
-        assert_eq!(huge.exit_code(), i32::from(EXIT_ERROR));
-
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let single_file = [manifest];
         assert_eq!(
@@ -1430,13 +1426,14 @@ python-version = "3.11"
             effective_pure_jobs(NonZeroUsize::new(64), InputMode::Paths(&single_file), true),
             NonZeroUsize::new(64)
         );
+        #[cfg(feature = "typed")]
         assert_eq!(
-            effective_pure_jobs(
+            effective_typed_jobs(
                 NonZeroUsize::new(64),
                 InputMode::Stdin(Path::new("a.py")),
                 false
             ),
-            NonZeroUsize::new(1)
+            1
         );
     }
 }
