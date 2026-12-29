@@ -3,7 +3,7 @@ use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
-use super::{frame, int_value, keyword_value, resolved, split_input};
+use super::{int_value, partition, resolved};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "time-series/mape-on-intermittent",
@@ -16,47 +16,35 @@ pub static RULE: RuleMeta = RuleMeta {
 
 pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let mape = |expr: &Expr| resolved(checker, expr, &["utilsforecast", "losses", "mape"]);
-    if !(mape(&call.func)
-        || resolved(
-            checker,
-            &call.func,
-            &["utilsforecast", "evaluation", "evaluate"],
-        ) && call
-            .arguments
+    let args = &call.arguments;
+    let target = if mape(&call.func) {
+        3
+    } else if resolved(checker, &call.func, super::EVALUATE)
+        && args
             .find_argument_value("metrics", 1)
-            .and_then(Expr::as_list_expr)
-            .is_some_and(|l| l.elts.iter().any(mape)))
-        || call
-            .arguments
-            .find_argument_value("target_col", 2)
-            .is_some()
+            .is_some_and(|metrics| match metrics {
+                Expr::List(l) => l.elts.iter().any(mape),
+                Expr::Tuple(t) => t.elts.iter().any(mape),
+                _ => false,
+            })
     {
-        return;
-    }
-    let Some(input) = call.arguments.find_argument_value("df", 0) else {
+        7
+    } else {
         return;
     };
-    let split = split_input(checker, input, 1);
-    let Some(data) = frame(
-        checker,
-        split
-            .and_then(|s| s.arguments.args.first())
-            .unwrap_or(input),
-    ) else {
+    if args.find_argument_value("target_col", target).is_some() {
+        return;
+    }
+    let Some(actuals) = args
+        .find_argument_value("df", 0)
+        .and_then(|df| partition(checker, df, 1)?.actuals)
+    else {
         return;
     };
     let zero = |value: &Expr| {
         int_value(value) == Some(0)
             || matches!(value, Expr::NumberLiteral(n)
             if matches!(n.value, ruff_python_ast::Number::Float(0.0)))
-    };
-    let Some(values) = data.actuals else {
-        return;
-    };
-    let actuals = match split {
-        None => values,
-        Some(call) if data.sorted.is_none() => holdout(call, values).unwrap_or_default(),
-        _ => &[],
     };
     if actuals.iter().any(zero)
         || checker
@@ -67,19 +55,4 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     {
         checker.report(&RULE, call.range(), RULE.summary);
     }
-}
-
-// Only a known chronological suffix provides evidence about the test rows.
-fn holdout<'a>(call: &ExprCall, values: &'a [Expr]) -> Option<&'a [Expr]> {
-    if !matches!(keyword_value(call, "shuffle")?, Expr::BooleanLiteral(b) if !b.value)
-        || keyword_value(call, "train_size").is_some()
-        || keyword_value(call, "stratify").is_some()
-    {
-        return None;
-    }
-    let n = match keyword_value(call, "test_size") {
-        None => values.len().div_ceil(4),
-        Some(size) => usize::try_from(int_value(size)?).ok()?,
-    };
-    (n < values.len()).then(|| &values[values.len() - n..])
 }

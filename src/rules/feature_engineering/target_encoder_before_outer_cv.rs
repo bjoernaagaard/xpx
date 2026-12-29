@@ -5,7 +5,7 @@ use ruff_text_size::Ranged;
 
 use super::{fresh_value, local_binding, resolved};
 use crate::edits::{ImportTarget, resolve_or_import};
-use crate::rules::pandas::{lists_every_argument, method_call};
+use crate::rules::pandas::{has_only_literals, lists_every_argument, method_call};
 use ruff_diagnostics::{Edit, Fix};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -180,7 +180,9 @@ fn pipeline(
         .iter()
         .any(|key| cv.arguments.find_keyword(key).is_some())
         || (encoder.is_name_expr() && local_binding(checker, encoder)?.references().count() != 1)
-        || !matches!(model, Expr::Name(_) | Expr::Call(_) | Expr::Attribute(_))
+        // The pipeline evaluates the encoder first. Never move a factory or property read.
+        || !model.is_name_expr()
+        || encoder.as_call_expr().is_some_and(|c| !has_only_literals(&c.arguments))
         || checker
             .indexer()
             .comment_ranges()

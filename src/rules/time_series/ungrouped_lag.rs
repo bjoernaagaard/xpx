@@ -3,7 +3,7 @@ use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
-use super::{forecast_model, int_value, keyword_value, training_frame};
+use super::{forecast_model, int_value, keyword_value, partition};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "time-series/ungrouped-lag",
@@ -38,7 +38,7 @@ pub fn forecast<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, model: &'a Ex
             .iter()
             .all(|n| int_value(n).is_some_and(|n| n > 0))
         && let Some(input) = call.arguments.find_argument_value("df", 0)
-        && let Some(frame) = training_frame(checker, input)
+        && let Some(frame) = partition(checker, input, 0)
         && frame.time_column == "ds"
         && frame.panel()
         && frame.sorted != Some(super::Order::Panel)

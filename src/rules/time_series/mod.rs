@@ -10,10 +10,12 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
 
 use super::arch::{int_value, keyword_value};
-use super::feature_engineering::{fresh_value, local_binding, resolved};
+use super::feature_engineering::{fresh_binding, fresh_value, local_binding, resolved};
 use super::pandas::{lists_every_argument, method_call};
 use super::polars::polars_row_lag_on_time_series::{is_lag_method, is_rolling_method};
 use ruff_text_size::Ranged;
+
+pub(super) const EVALUATE: &[&str] = &["utilsforecast", "evaluation", "evaluate"];
 
 pub const RULES: &[&RuleMeta] = &[
     &gap_unsafe_lag::RULE,
@@ -186,19 +188,8 @@ fn lag_frame<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<(Frame<'a>, bo
 }
 
 fn split_input<'a>(checker: &Checker<'a>, expr: &'a Expr, index: usize) -> Option<&'a ExprCall> {
-    let sem = checker.semantic();
-    let binding = local_binding(checker, expr)?;
-    if binding
-        .references()
-        .any(|id| sem.reference(id).start() < expr.start())
-        || !matches!(
-            sem.parent_statement(binding.source?),
-            None | Some(Stmt::FunctionDef(_))
-        )
-    {
-        return None;
-    }
-    let assignment = binding.statement(sem)?.as_assign_stmt()?;
+    let binding = fresh_binding(checker, expr)?;
+    let assignment = binding.statement(checker.semantic())?.as_assign_stmt()?;
     let [Expr::Tuple(pair)] = assignment.targets.as_slice() else {
         return None;
     };
@@ -213,13 +204,37 @@ fn split_input<'a>(checker: &Checker<'a>, expr: &'a Expr, index: usize) -> Optio
     Some(call)
 }
 
-fn training_frame<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<Frame<'a>> {
-    frame(
-        checker,
-        split_input(checker, expr, 0)
-            .and_then(|c| c.arguments.args.first())
-            .unwrap_or(expr),
-    )
+fn partition<'a>(checker: &Checker<'a>, expr: &'a Expr, index: usize) -> Option<Frame<'a>> {
+    let Some(call) = split_input(checker, expr, index) else {
+        return frame(checker, expr);
+    };
+    let mut data = frame(checker, call.arguments.args.first()?)?;
+    let cut = training_len(call, data.times.len()).filter(|_| data.sorted.is_none());
+    // Retain schema evidence even when we cannot identify the rows.
+    let rows = |values: &'a [Expr]| match cut {
+        Some(n) if index == 0 => &values[..n],
+        Some(n) => &values[n..],
+        None => &[],
+    };
+    data.ids = data.ids.map(rows);
+    data.actuals = data.actuals.map(rows);
+    data.times = rows(data.times);
+    Some(data)
+}
+
+// Only a known chronological split provides evidence about individual rows.
+fn training_len(call: &ExprCall, rows: usize) -> Option<usize> {
+    if !matches!(keyword_value(call, "shuffle")?, Expr::BooleanLiteral(b) if !b.value)
+        || keyword_value(call, "train_size").is_some()
+        || keyword_value(call, "stratify").is_some()
+    {
+        return None;
+    }
+    let n = match keyword_value(call, "test_size") {
+        None => rows.div_ceil(4),
+        Some(size) => usize::try_from(int_value(size)?).ok()?,
+    };
+    (0 < n && n < rows).then(|| rows - n)
 }
 
 fn frame<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<Frame<'a>> {

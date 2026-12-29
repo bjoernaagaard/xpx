@@ -74,12 +74,7 @@ fn workflow_packs_are_dormant_by_default() {
     );
     assert_eq!(
         check(FAULTS, "time-series", ""),
-        [
-            "missing-future-exog",
-            "random-time-split",
-            "ungrouped-lag",
-            "ungrouped-lag"
-        ]
+        ["missing-future-exog", "random-time-split", "ungrouped-lag"]
     );
     assert_eq!(
         check(FAULTS, "time-series/random-time-split", ""),
@@ -749,6 +744,10 @@ fn declared_keys_must_be_covered_in_direct_and_lambda_rolls() {
             "'other'",
             vec!["rolling-crosses-groups", "rolling-includes-current"],
         ),
+        (
+            "['zone','market','extra']",
+            vec!["rolling-crosses-groups", "rolling-includes-current"],
+        ),
         ("keys", vec![]),
     ] {
         for reduction in [
@@ -781,7 +780,9 @@ fn holdout_evidence_is_partition_specific() {
     );
     assert_eq!(
         check(
-            &format!("{FRAME}from utilsforecast.losses import mape\nmape(df,['pred'],'other')"),
+            &format!(
+                "{FRAME}from utilsforecast.losses import mape\nmape(df,['pred'],'unique_id','other')"
+            ),
             rule,
             ""
         ),
@@ -821,5 +822,147 @@ fn time_order_and_column_guards() {
     assert!(
         text.lines()
             .any(|line| line.starts_with("opt-in:") && line.ends_with("true"))
+    );
+}
+
+#[test]
+fn pipeline_fix_does_not_reorder_side_effects() {
+    for (model, encoder) in [
+        ("make_model(seed := 7)", "TargetEncoder(random_state=seed)"),
+        ("model", "TargetEncoder(random_state=(seed := 7))"),
+        (
+            "make_model(options.pop('key'))",
+            "TargetEncoder(random_state=options['key'])",
+        ),
+        ("model", "TargetEncoder(random_state=next_seed())"),
+        ("factory.model", "TargetEncoder()"),
+    ] {
+        let source = TRAIN.replace(
+            "model, TargetEncoder().fit_transform",
+            &format!("{model}, {encoder}.fit_transform"),
+        );
+        diagnostic_without_fix(
+            &source,
+            "feature-engineering/target-encoder-before-outer-cv",
+        );
+    }
+}
+
+#[test]
+fn grouped_shift_returns_an_ungrouped_series() {
+    let source =
+        "def f(frame):\n    return frame.groupby('zone')['price'].shift(1).rolling(3).mean()";
+    for code in [
+        source.to_owned(),
+        source.replace("(3)", "(3,min_periods=1)"),
+    ] {
+        assert_eq!(
+            check(&code, "feature-engineering", ROLL),
+            ["rolling-crosses-groups"]
+        );
+    }
+    let body = "frame.groupby('zone')['price'].transform(lambda x: x.rolling(3).mean())";
+    for code in [
+        format!("def outer(frame):\n    def f():\n        return {body}"),
+        format!("def f(frame):\n    result = {body}\n    frame=other\n    return result"),
+        format!(
+            "def f(frame):\n    def replace():\n        nonlocal frame\n        frame=other\n    replace()\n    return {body}"
+        ),
+    ] {
+        assert!(
+            check(&code, "feature-engineering", ROLL).is_empty(),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn metrics_respect_positional_target_and_repeated_loads() {
+    let imports =
+        "from utilsforecast.losses import mape\nfrom utilsforecast.evaluation import evaluate\n";
+    let rule = "time-series/mape-on-intermittent";
+    for call in [
+        "mape(df,['pred'],'unique_id')",
+        "evaluate(df,[mape],['pred'],None,None,'unique_id','ds')",
+    ] {
+        let code = format!("{FRAME}{imports}{call}");
+        assert_eq!(check(&code, rule, ""), ["mape-on-intermittent"]);
+        for suffix in [",'other')", ",target_col='other')"] {
+            let code = format!("{FRAME}{imports}{}{suffix}", call.trim_end_matches(')'));
+            assert!(check(&code, rule, "").is_empty(), "{code}");
+        }
+    }
+    let body = format!("{FRAME}return evaluate(df,metrics=[mape])").replace('\n', "\n    ");
+    for metrics in ["[mape]", "(mape,)"] {
+        let other = body.replace("[mape]", metrics);
+        let code = format!("{imports}def first():\n    {body}\ndef second():\n    {other}");
+        assert_eq!(
+            check(&code, rule, ""),
+            ["mape-on-intermittent"; 2],
+            "{code}"
+        );
+    }
+    let unknown = format!("{imports}def first():\n    {body}\npatch(mape)");
+    assert_eq!(check(&unknown, rule, ""), [] as [&str; 0]);
+}
+
+#[test]
+fn sample_axis_and_shuffle_split_defaults() {
+    let rule = "time-series/random-time-split";
+    for call in [
+        "sample(1,None,False,None,None,1)",
+        "sample(1,None,False,None,None,axis)",
+        "sample(n=1,axis=which)",
+    ] {
+        assert!(
+            check(&format!("{FRAME}df.{call}"), rule, "").is_empty(),
+            "{call}"
+        );
+    }
+    for call in [
+        "sample(n=1,axis=0)",
+        "sample(n=1,axis='index')",
+        "sample(None,0.5,False,None,None,0)",
+    ] {
+        assert_eq!(
+            check(&format!("{FRAME}df.{call}"), rule, ""),
+            ["random-time-split"]
+        );
+    }
+    let split = |ds: &str| {
+        format!(
+            "import pandas as pd\nfrom sklearn.model_selection import ShuffleSplit as S\ndf=pd.DataFrame({{'ds':[{ds}]}})\nS().split(df)"
+        )
+    };
+    diagnostic_without_fix(&split("1,2,3,4,5,6,7,8,9,10"), rule);
+    let code = split("1,2,3,4,5,6,7,8,9,10,11");
+    let rules = RuleSet::from_selectors(&[rule.to_string()], &[]).expect("known");
+    let result = xpx::check_source(&code, Path::new("source.py"), &rules);
+    let (fixed, count) = apply_fixes(&code, &result.diagnostics, true);
+    assert_eq!(count, 1);
+    assert!(
+        fixed.contains("TimeSeriesSplit(n_splits=10).split(df)"),
+        "{fixed}"
+    );
+}
+
+#[test]
+fn training_panel_evidence_is_partition_specific() {
+    let code = format!(
+        "{FRAME}from sklearn.model_selection import train_test_split\nfrom mlforecast import MLForecast\ntrain,test=train_test_split(df,shuffle=False,test_size=1)\nm=MLForecast(models=[],freq=1,lags=[1])\nm.fit(train)"
+    );
+    let rule = "time-series/ungrouped-lag";
+    assert_eq!(check(&code, rule, ""), [] as [&str; 0]);
+    assert_eq!(
+        check(&code.replace("shuffle=False", "shuffle=True"), rule, ""),
+        [] as [&str; 0]
+    );
+    assert_eq!(
+        check(&code.replace(",test_size=1", ""), rule, ""),
+        [] as [&str; 0]
+    );
+    assert_eq!(
+        check(&code.replace("'a','a','b'", "'a','b','b'"), rule, ""),
+        ["ungrouped-lag"]
     );
 }

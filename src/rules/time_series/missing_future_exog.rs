@@ -3,9 +3,7 @@ use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
-use super::{
-    default_columns, forecast_model, fresh_value, keyword_value, resolved, training_frame,
-};
+use super::{default_columns, forecast_model, fresh_value, keyword_value, partition, resolved};
 use crate::rules::{
     pandas::{lists_every_argument, method_call},
     statsforecast::previous_statement,
@@ -43,7 +41,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, model: &'a Expr)
         }
         _ => None,
     };
-    if let Some(frame) = input.and_then(|data| training_frame(checker, data))
+    if let Some(frame) = input.and_then(|data| partition(checker, data, 0))
         && frame.time_column == "ds"
         && frame.extra
         && frame.actuals.is_some()

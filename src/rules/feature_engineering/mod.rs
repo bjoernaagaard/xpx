@@ -2,7 +2,7 @@ mod rolling_crosses_groups;
 mod rolling_includes_current;
 mod target_encoder_before_outer_cv;
 
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ExprContext, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -11,7 +11,7 @@ use crate::rules::{
     cvxpy::unique_local_rhs,
     pandas::{lists_every_argument, method_call},
 };
-use ruff_python_semantic::{Binding, BindingKind, ScopeKind};
+use ruff_python_semantic::{Binding, BindingKind, ScopeId, ScopeKind};
 use ruff_text_size::Ranged;
 
 pub const RULES: &[&RuleMeta] = &[
@@ -39,15 +39,23 @@ pub(super) fn local_binding<'a, 'b>(
     checker: &'b Checker<'a>,
     expr: &Expr,
 ) -> Option<&'b Binding<'a>> {
+    binding_in(checker, expr, checker.semantic().scope_id)
+}
+
+fn binding_in<'a, 'b>(
+    checker: &'b Checker<'a>,
+    expr: &Expr,
+    scope: ScopeId,
+) -> Option<&'b Binding<'a>> {
     let sem = checker.semantic();
     let name = expr.as_name_expr()?;
     let id = sem.only_binding(name)?;
     let binding = sem.binding(id);
-    (binding.scope == sem.scope_id
-        && sem.current_scope().get(&name.id) == Some(id)
+    (binding.scope == scope
+        && sem.scopes[scope].get(&name.id) == Some(id)
         && sem.rebinding_scopes(id).is_none()
         && binding.end() < expr.start()
-        && !sem.current_scope().kind.is_class())
+        && !sem.scopes[scope].kind.is_class())
     .then_some(binding)
 }
 
@@ -55,18 +63,22 @@ pub(super) fn fresh_value<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&
     if expr.is_call_expr() {
         return Some(expr);
     }
-    let binding = local_binding(checker, expr)?;
-    if binding
-        .references()
-        .any(|id| checker.semantic().reference(id).start() < expr.start())
-        || !matches!(
-            checker.semantic().parent_statement(binding.source?),
-            None | Some(Stmt::FunctionDef(_))
-        )
-    {
-        return None;
-    }
+    fresh_binding(checker, expr)?;
     unique_local_rhs(checker, expr).filter(|rhs| rhs.end() < expr.start())
+}
+
+pub(super) fn fresh_binding<'a, 'b>(
+    checker: &'b Checker<'a>,
+    expr: &Expr,
+) -> Option<&'b Binding<'a>> {
+    let binding = local_binding(checker, expr)?;
+    let sem = checker.semantic();
+    let parent = sem.parent_statement(binding.source?);
+    (matches!(parent, None | Some(Stmt::FunctionDef(_)))
+        && binding
+            .references()
+            .all(|id| sem.reference(id).start() >= expr.start()))
+    .then_some(binding)
 }
 
 pub(super) fn resolved(checker: &Checker<'_>, func: &Expr, path: &[&str]) -> bool {
@@ -93,15 +105,22 @@ pub(super) fn resolved(checker: &Checker<'_>, func: &Expr, path: &[&str]) -> boo
         let Some(node) = reference.expression_id() else {
             return true;
         };
-        let mut chain = sem.expressions(node).skip(1);
+        let mut chain = sem
+            .expressions(node)
+            .skip(1)
+            .skip_while(|e| matches!(e, Expr::List(_) | Expr::Tuple(_)));
         match chain.next() {
             Some(Expr::Attribute(attr)) => {
-                attr.ctx != ruff_python_ast::ExprContext::Load
+                attr.ctx != ExprContext::Load
                     || chain
                         .map_while(Expr::as_attribute_expr)
-                        .any(|a| a.ctx != ruff_python_ast::ExprContext::Load)
+                        .any(|a| a.ctx != ExprContext::Load)
             }
-            Some(Expr::Call(call)) => call.func.range() != reference.range(),
+            Some(Expr::Call(call)) => {
+                call.func.range() != reference.range()
+                    && !(reference.is_load()
+                        && sem.matches_qualified_name(&call.func, super::time_series::EVALUATE))
+            }
             _ => true,
         }
     })
@@ -192,25 +211,22 @@ fn declaration(checker: &Checker<'_>, receiver: &Expr) -> Option<Window> {
         let keys = by
             .as_list_expr()
             .map_or_else(|| std::slice::from_ref(by), |l| l.elts.as_slice());
-        if !keys.iter().all(Expr::is_string_literal_expr) {
-            return None;
-        }
-        let missing = required.iter().any(|k| {
-            !keys
-                .iter()
-                .any(|key| crate::rules::feature_engine::is_string_literal(key, k))
-        });
+        let keys = keys
+            .iter()
+            .map(|k| Some(k.as_string_literal_expr()?.value.to_str()))
+            .collect::<Option<rustc_hash::FxHashSet<_>>>()?;
+        // A shift on GroupBy returns a Series. Inside a transform each group stays isolated.
+        let missing = !required.is_empty()
+            && ((!lambda && receiver.is_call_expr())
+                || keys != required.iter().map(String::as_str).collect());
         (&*method.value, missing, true)
     } else if lambda {
         return None;
     } else {
         (base, !required.is_empty(), false)
     };
-    let binding = if lambda {
-        sem.binding(sem.only_binding(frame.as_name_expr()?)?)
-    } else {
-        local_binding(checker, frame)?
-    };
+    let scope = sem.current_scope_ids().nth(usize::from(lambda))?;
+    let binding = binding_in(checker, frame, scope)?;
     if !matches!(binding.kind, BindingKind::Argument)
         || binding
             .references()
