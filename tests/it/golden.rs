@@ -124,6 +124,10 @@ fn load_spec_index(root: &Path) -> Option<SpecIndex> {
             all_path.display()
         );
     }
+    let native_path = root.join("rules-native.json");
+    if native_path.is_file() {
+        insert_catalog_rules(&native_path, &mut by_full_id, &mut by_short_name);
+    }
 
     Some(SpecIndex {
         by_full_id,
@@ -725,7 +729,7 @@ fn registered_rules_match_pure_spec_metadata_and_exercise_fixes() {
     for rule in curated_rules() {
         let Some(spec_rule) = spec.by_full_id.get(rule.id) else {
             failures.push(format!(
-                "registered rule `{}` not found in rules-pure.json, rules-fact-gated.json, or rules-behavioral.json",
+                "registered rule `{}` not found in rules-pure.json, rules-fact-gated.json, rules-behavioral.json, or rules-native.json",
                 rule.id
             ));
             continue;
