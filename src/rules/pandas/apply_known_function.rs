@@ -16,7 +16,7 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Replace `len`, `round`, `pd.isna` or `pd.to_datetime` per value with the column form.",
 };
 
-pub fn check<'a>(checker: &mut Checker<'a>, site: &ValueCallback<'a>) {
+pub(super) fn check<'a>(checker: &mut Checker<'a>, site: &ValueCallback<'a>) {
     if !checker.is_rule_enabled(&RULE) || !is_column(site.receiver) {
         return;
     }

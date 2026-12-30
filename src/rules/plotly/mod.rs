@@ -87,7 +87,7 @@ pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute)
 
 /// A function or class that a call reads from a plotly module.
 #[derive(Clone, Copy)]
-pub enum PlotlyCall<'a> {
+enum PlotlyCall<'a> {
     /// `px.<name>(...)`, or `df.plot.<name>(...)` in a file where pandas draws with plotly.
     Express(&'a str),
     /// `go.<name>(...)`.
@@ -155,15 +155,6 @@ fn mapping_value<'e>(checker: &Checker<'_>, mapping: &'e Expr, key: &str) -> Opt
 
 fn is_string(expr: &Expr, text: &str) -> bool {
     matches!(expr, Expr::StringLiteral(literal) if literal.value.to_str() == text)
-}
-
-/// The last name of a callee, such as `sqrt` in `np.sqrt`.
-fn last_name(callee: &Expr) -> Option<&str> {
-    match callee {
-        Expr::Name(name) => Some(name.id.as_str()),
-        Expr::Attribute(attr) => Some(attr.attr.as_str()),
-        _ => None,
-    }
 }
 
 fn same(left: &Expr, right: &Expr) -> bool {

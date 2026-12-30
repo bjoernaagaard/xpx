@@ -51,7 +51,7 @@ use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
-use crate::rules::{current_suite, lists_every_argument};
+use crate::rules::{current_suite, last_identifier, lists_every_argument};
 
 pub const RULES: &[&RuleMeta] = &[
     &citation_outside_references::RULE,
@@ -327,7 +327,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         test_suppressed_health_check::check(checker, call);
     }
     if !call.arguments.keywords.is_empty()
-        && leaf_name(&call.func) == Some("xfail")
+        && last_identifier(&call.func) == Some("xfail")
         && checker.is_rule_enabled(&test_skip::RULE)
     {
         test_skip::check_call(checker, call);
@@ -700,14 +700,6 @@ fn imports_hamilton(stmt: &Stmt) -> bool {
     }
 }
 
-fn leaf_name(expr: &Expr) -> Option<&str> {
-    match expr {
-        Expr::Name(n) => Some(&n.id),
-        Expr::Attribute(a) => Some(&a.attr),
-        _ => None,
-    }
-}
-
 // Some pure rules also cover isolated snippets with an unbound module
 // name. Keep the literal diagnostic in files with a wildcard import, but
 // require an unambiguous binding to recognize a differently named import.
@@ -736,7 +728,7 @@ fn module_member(checker: &Checker<'_>, func: &Expr, module: &str, member: &str)
 
 fn deprecation_category(expr: &Expr) -> bool {
     matches!(
-        leaf_name(expr),
+        last_identifier(expr),
         Some("DeprecationWarning" | "PendingDeprecationWarning")
     )
 }

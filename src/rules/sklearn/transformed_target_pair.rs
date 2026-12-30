@@ -1,5 +1,6 @@
-use super::{has_trivia, member, remove};
+use super::{member, remove};
 use crate::checker::Checker;
+use crate::edits::has_comment_or_continuation;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::has_keyword_unpacking;
 use ruff_diagnostics::{Edit, Fix};
@@ -88,7 +89,7 @@ fn drop_functions(
     let [first, second, next, ..] = &*call.arguments.keywords else {
         return None;
     };
-    if has_trivia(checker, call)
+    if has_comment_or_continuation(checker, call.arguments.range())
         || !call.arguments.args.is_empty()
         || ![first, second]
             .iter()

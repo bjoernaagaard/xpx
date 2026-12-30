@@ -4,10 +4,10 @@ use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_python_trivia::indentation_at_offset;
 use ruff_text_size::{Ranged, TextRange};
 
-use super::{function_name, is_binner_ctor};
+use super::is_binner_ctor;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::current_suite;
+use crate::rules::{current_suite, last_identifier};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "optbinning/binning-before-split",
@@ -90,7 +90,7 @@ fn contains_split_in_scope(stmts: &[Stmt]) -> bool {
                 return;
             }
             if let Expr::Call(c) = expr
-                && function_name(&c.func) == Some("train_test_split")
+                && last_identifier(&c.func) == Some("train_test_split")
             {
                 self.found = true;
                 return;
@@ -155,7 +155,7 @@ fn move_fit_after_split(
     let Expr::Call(split_call) = split_assign.value.as_ref() else {
         return None;
     };
-    if function_name(&split_call.func) != Some("train_test_split") {
+    if last_identifier(&split_call.func) != Some("train_test_split") {
         return None;
     }
     let split_x = split_call.arguments.find_positional(0)?;

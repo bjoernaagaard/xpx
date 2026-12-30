@@ -22,7 +22,7 @@ const MESSAGE: &str = "A sunburst draws each value as a wedge, and a wedge in an
      as a go.Table when they are few.";
 
 /// Check a sunburst that draws numbers.
-pub fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
+pub(super) fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
     let arguments = &call.arguments;
     let has_values = arguments.find_keyword("values").is_some();
     let treemap = match target {

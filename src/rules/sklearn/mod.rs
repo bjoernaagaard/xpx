@@ -56,7 +56,7 @@ use std::fmt::Write;
 
 use crate::checker::Checker;
 use crate::edits::{
-    ImportTarget, has_continuation_on_range_lines, remove_keyword_argument, resolve_or_import,
+    ImportTarget, has_comment_or_continuation, remove_keyword_argument, resolve_or_import,
 };
 use crate::registry::{FixSafety, RuleMeta};
 use crate::rules::{current_suite, has_keyword_unpacking, last_identifier};
@@ -577,12 +577,6 @@ fn import_member(
     .map(|(_, edit)| edit.into_iter())
 }
 
-fn has_trivia(checker: &Checker<'_>, call: &ExprCall) -> bool {
-    let args = &call.arguments;
-    checker.indexer().comment_ranges().intersects(args.range())
-        || has_continuation_on_range_lines(checker, args.range())
-}
-
 fn supervised_transform(checker: &Checker<'_>, step: &Expr, fit: &ExprCall) -> bool {
     matches!(&*fit.arguments.args,[_,y] if !y.is_none_literal_expr())
         && fit.arguments.keywords.is_empty()
@@ -810,7 +804,7 @@ fn curve_kwargs(
     if !checker.can_insert_quoted_string()
         || has_keyword_unpacking(&call.arguments)
         || args.find_keyword("curve_kwargs").is_some()
-        || has_trivia(checker, call)
+        || has_comment_or_continuation(checker, args.range())
     {
         return None;
     }

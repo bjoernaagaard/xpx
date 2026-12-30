@@ -22,7 +22,7 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 /// Check a `for` statement or a comprehension.
-pub fn check<'a>(checker: &mut Checker<'a>, pass: Loop<'a>) {
+pub(super) fn check<'a>(checker: &mut Checker<'a>, pass: Loop<'a>) {
     if !checker.is_rule_enabled(&RULE) || is_test_path(checker.path()) {
         return;
     }

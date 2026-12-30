@@ -8,6 +8,7 @@ use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::last_identifier;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "python/record-without-namedtuple",
@@ -99,7 +100,7 @@ fn simple_fields(checker: &Checker<'_>, body: &[Stmt]) -> bool {
         }
         if any_over_stmt(
             stmt,
-            |e| matches!(e,Expr::Call(c) if matches!(super::leaf_name(&c.func),Some("field"|"ib"))),
+            |e| matches!(e,Expr::Call(c) if matches!(last_identifier(&c.func),Some("field"|"ib"))),
         ) {
             return false;
         }

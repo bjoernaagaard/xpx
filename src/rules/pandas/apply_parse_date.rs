@@ -17,7 +17,7 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Parse the whole column with `pd.to_datetime` instead of one text at a time.",
 };
 
-pub fn check<'a>(checker: &mut Checker<'a>, site: &ValueCallback<'a>) {
+pub(super) fn check<'a>(checker: &mut Checker<'a>, site: &ValueCallback<'a>) {
     if !checker.is_rule_enabled(&RULE) {
         return;
     }

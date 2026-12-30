@@ -26,7 +26,7 @@ struct Columns {
 }
 
 /// Check a chart whose values are a few numbers written in the code.
-pub fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
+pub(super) fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
     let arguments = &call.arguments;
     let is_bar = matches!(
         target,

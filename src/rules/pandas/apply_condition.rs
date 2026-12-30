@@ -23,7 +23,7 @@ pub static RULE: RuleMeta = RuleMeta {
 const MESSAGE: &str = "A condition per value runs in Python. Use np.where(condition, a, b) on the \
                        whole column, or clip for min and max.";
 
-pub fn check<'a>(checker: &mut Checker<'a>, site: &ValueCallback<'a>) {
+pub(super) fn check<'a>(checker: &mut Checker<'a>, site: &ValueCallback<'a>) {
     if !checker.is_rule_enabled(&RULE) {
         return;
     }

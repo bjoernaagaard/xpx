@@ -1,9 +1,9 @@
 use crate::checker::Checker;
-use crate::edits::append_keyword;
+use crate::edits::{append_keyword, has_comment_or_continuation};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::{has_keyword_unpacking, keyword_value};
+use crate::rules::{has_keyword_unpacking, keyword_value, last_identifier};
 
-use super::{expected_to_raise, leaf, member};
+use super::{expected_to_raise, member};
 use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
@@ -76,7 +76,7 @@ fn split<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> Option<bool> {
 }
 
 fn class(expr: &Expr) -> bool {
-    leaf(expr).is_some_and(|s| {
+    last_identifier(expr).is_some_and(|s| {
         s == "make_pipeline" || s.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
     })
 }
@@ -86,7 +86,7 @@ fn fresh(expr: &Expr) -> bool {
         return false;
     };
     class(&c.func)
-        && leaf(&c.func) != Some("FrozenEstimator")
+        && last_identifier(&c.func) != Some("FrozenEstimator")
         && !c.arguments.args.iter().any(|a| {
             a.as_call_expr().is_some_and(|nested| {
                 nested
@@ -109,15 +109,9 @@ fn disable_prefit(checker: &Checker<'_>, call: &ExprCall) -> Option<Fix> {
     if keyword_value(call, "prefit").is_some()
         || call.arguments.args.len() >= 4
         || call.arguments.args.iter().any(Expr::is_starred_expr)
-        || has_trivia(checker, call)
+        || has_comment_or_continuation(checker, call.arguments.range())
     {
         return None;
     }
     append_keyword(checker, &call.arguments, "prefit=False").map(Fix::unsafe_edit)
-}
-
-fn has_trivia(checker: &Checker<'_>, call: &ExprCall) -> bool {
-    let args = &call.arguments;
-    checker.indexer().comment_ranges().intersects(args.range())
-        || crate::edits::has_continuation_on_range_lines(checker, args.range())
 }

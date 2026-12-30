@@ -16,7 +16,7 @@ use ruff_python_ast::{AnyNodeRef, Expr, ExprAttribute, ExprCall, ModModule, Stmt
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
-use crate::rules::{current_suite, keyword_value};
+use crate::rules::{current_suite, keyword_value, last_identifier};
 
 pub const RULES: &[&RuleMeta] = &[
     &aci_without_infinite_bounds::RULE,
@@ -192,14 +192,6 @@ fn constructor(mut expr: &Expr) -> Option<&ExprCall> {
     }
 }
 
-fn leaf(expr: &Expr) -> Option<&str> {
-    match expr {
-        Expr::Name(n) => Some(n.id.as_str()),
-        Expr::Attribute(a) => Some(a.attr.as_str()),
-        _ => None,
-    }
-}
-
 fn expected_to_raise(checker: &Checker<'_>) -> bool {
     checker.semantic().current_statements().any(|stmt| {
         let Stmt::With(with) = stmt else {
@@ -209,7 +201,7 @@ fn expected_to_raise(checker: &Checker<'_>) -> bool {
             let expr = &item.context_expr;
             let func = expr.as_call_expr().map_or(expr, |call| &call.func);
             matches!(
-                leaf(func),
+                last_identifier(func),
                 Some(
                     "raises"
                         | "warns"

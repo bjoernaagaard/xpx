@@ -17,7 +17,7 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Call a date method through `.dt` on the whole column instead of once per value.",
 };
 
-pub fn check<'a>(checker: &mut Checker<'a>, site: &ValueCallback<'a>) {
+pub(super) fn check<'a>(checker: &mut Checker<'a>, site: &ValueCallback<'a>) {
     if !checker.is_rule_enabled(&RULE) {
         return;
     }

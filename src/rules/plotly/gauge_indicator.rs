@@ -24,7 +24,7 @@ const MESSAGE: &str = "A gauge spends a dial on one number. mode=\"gauge+number\
      put a series of values in one small chart.";
 
 /// Check an indicator whose mode draws a dial.
-pub fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
+pub(super) fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
     let PlotlyCall::GraphObjects("Indicator") = target else {
         return;
     };

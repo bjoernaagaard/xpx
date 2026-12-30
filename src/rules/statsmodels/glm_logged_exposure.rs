@@ -18,7 +18,7 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Statsmodels GLM logs exposure internally; pass raw exposure or use offset.",
 };
 
-pub fn check(checker: &mut Checker<'_>, call: &ExprCall, callee: StatsmodelsCallee<'_>) {
+pub(super) fn check(checker: &mut Checker<'_>, call: &ExprCall, callee: StatsmodelsCallee<'_>) {
     if !checker.is_rule_enabled(&RULE) {
         return;
     }

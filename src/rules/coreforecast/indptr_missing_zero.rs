@@ -5,7 +5,7 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::diagnostic::Evidence;
-use crate::edits::has_continuation_on_range_lines;
+use crate::edits::has_comment_or_continuation;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::lists_every_argument;
 
@@ -45,9 +45,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     if !is_positive_decimal_int_literal(checker, first_elt) {
         return;
     }
-    if checker.indexer().comment_ranges().intersects(seq_range)
-        || has_continuation_on_range_lines(checker, seq_range)
-    {
+    if has_comment_or_continuation(checker, seq_range) {
         return;
     }
 

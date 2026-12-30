@@ -1,7 +1,7 @@
 use super::leaf;
 use crate::checker::Checker;
 use crate::diagnostic::Evidence;
-use crate::edits::{append_keyword, has_continuation_on_range_lines};
+use crate::edits::{append_keyword, has_comment_or_continuation};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::lists_every_argument;
 use ruff_diagnostics::{Edit, Fix};
@@ -39,8 +39,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 .iter()
                 .enumerate()
                 .all(|(i, name)| args.find_argument_value(name, i).is_some())
-            || checker.indexer().comment_ranges().intersects(args.range())
-            || has_continuation_on_range_lines(checker, args.range())
+            || has_comment_or_continuation(checker, args.range())
         {
             return;
         }

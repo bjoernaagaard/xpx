@@ -4,11 +4,11 @@ use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{Arguments, DictItem, Expr, ExprCall, Operator};
 use ruff_text_size::{Ranged, TextRange};
 
-use super::{PlotlyCall, is_string, last_name, mapping_value, plotly_call, plotly_path};
+use super::{PlotlyCall, is_string, mapping_value, plotly_call, plotly_path};
 use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::has_keyword_unpacking;
+use crate::rules::{has_keyword_unpacking, last_identifier};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "plotly/marker-size-diameter",
@@ -25,7 +25,7 @@ const UPDATE_MESSAGE: &str = "sizemode=\"diameter\" makes plotly read the size c
      Factor of 3 in Tufte's terms. Drop the sizemode to keep the area that px set.";
 
 /// Check a go trace that reads the size of its markers from a column.
-pub fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
+pub(super) fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
     let PlotlyCall::GraphObjects(
         "Scatter" | "Scatter3d" | "Scattercarpet" | "Scattergeo" | "Scattergl" | "Scattermap"
         | "Scatterpolar" | "Scatterpolargl" | "Scattersmith" | "Scatterternary" | "Splom",
@@ -219,7 +219,7 @@ fn is_made_for_markers(expr: &Expr) -> bool {
         Expr::If(_) => true,
         Expr::BinOp(operation) => operation.op == Operator::Pow,
         Expr::Call(call) => matches!(
-            last_name(&call.func),
+            last_identifier(&call.func),
             Some(
                 "sqrt"
                     | "cbrt"

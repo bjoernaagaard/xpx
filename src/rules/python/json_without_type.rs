@@ -4,6 +4,7 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::last_identifier;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "python/json-without-type",
@@ -59,6 +60,6 @@ fn typed_return(checker: &Checker<'_>) -> bool {
             && class
                 .bases()
                 .iter()
-                .any(|base| super::leaf_name(base) == Some("TypedDict"))
+                .any(|base| last_identifier(base) == Some("TypedDict"))
     })
 }

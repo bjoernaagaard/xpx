@@ -1,6 +1,5 @@
-use super::has_trivia;
 use crate::checker::Checker;
-use crate::edits::append_non_generator_argument;
+use crate::edits::{append_non_generator_argument, has_comment_or_continuation};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::{has_keyword_unpacking, lists_every_argument};
 use ruff_diagnostics::Fix;
@@ -26,7 +25,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     {
         return;
     }
-    let fix = if !lists_every_argument(args) || has_trivia(checker, args) {
+    let fix = if !lists_every_argument(args) || has_comment_or_continuation(checker, args.range()) {
         None
     } else {
         append_non_generator_argument(checker, args, "handle_unknown=\"error\"")

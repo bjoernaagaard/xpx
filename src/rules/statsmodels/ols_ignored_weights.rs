@@ -17,7 +17,7 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Statsmodels OLS ignores weights; use WLS or drop weights.",
 };
 
-pub fn check(checker: &mut Checker<'_>, call: &ExprCall, callee: StatsmodelsCallee<'_>) {
+pub(super) fn check(checker: &mut Checker<'_>, call: &ExprCall, callee: StatsmodelsCallee<'_>) {
     if !checker.is_rule_enabled(&RULE) {
         return;
     }

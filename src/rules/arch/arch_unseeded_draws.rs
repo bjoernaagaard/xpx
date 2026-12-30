@@ -23,7 +23,7 @@ const SIMULATION_MESSAGE: &str = "forecast with method=\"simulation\" draws from
 const BOOTSTRAP_MESSAGE: &str = "forecast with method=\"bootstrap\" draws from a new seed on every run. Two calls gave 2.587 and 2.578 for the same step on arch 9.0.0, and np.random.seed did not change that. Pass random_state=np.random.RandomState(0), which gave the same forecast twice.";
 const SIMULATE_MESSAGE: &str = "simulate draws from a new seed on every run, so the simulated series changes from run to run, and np.random.seed does not reach it. Give the model a seeded distribution, such as Normal(seed=0), which arch takes since 5.0.";
 
-pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, callee: Callee<'a>) {
+pub(super) fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, callee: Callee<'a>) {
     if !checker.is_rule_enabled(&RULE) {
         return;
     }

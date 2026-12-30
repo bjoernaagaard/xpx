@@ -5,11 +5,11 @@ mod invalid_monotonic_trend;
 mod scorecard_scaling_config;
 mod user_splits_fixed_without_user_splits;
 
-use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
-use ruff_text_size::Ranged;
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
+use crate::rules::last_identifier;
 
 pub const RULES: &[&RuleMeta] = &[
     &binning_before_split::RULE,
@@ -32,7 +32,7 @@ pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    let fname = function_name(&call.func);
+    let fname = last_identifier(&call.func);
     if matches!(fname, Some("fit" | "fit_transform"))
         && checker.is_rule_enabled(&binning_before_split::RULE)
     {
@@ -79,14 +79,6 @@ fn optbinning_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a st
         .copied()
 }
 
-fn function_name(expr: &Expr) -> Option<&str> {
-    match expr {
-        Expr::Name(name) => Some(name.id.as_str()),
-        Expr::Attribute(attr) => Some(attr.attr.as_str()),
-        _ => None,
-    }
-}
-
 fn is_binner_ctor<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
     let Expr::Call(call) = expr else {
         return false;
@@ -106,9 +98,4 @@ fn is_binner_ctor<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
                 | "ContinuousOptimalBinning2D"
         )
     )
-}
-
-fn has_trivia(checker: &Checker<'_>, args: &Arguments) -> bool {
-    checker.indexer().comment_ranges().intersects(args.range())
-        || crate::edits::has_continuation_on_range_lines(checker, args.range())
 }

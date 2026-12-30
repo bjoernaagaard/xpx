@@ -1,8 +1,9 @@
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_keyword, walk_stmt};
 use ruff_python_ast::{Expr, Keyword, Stmt};
 
-use super::{is_string, last_name};
+use super::is_string;
 use crate::checker::Checker;
+use crate::rules::last_identifier;
 
 /// Returns `true` if the file makes plotly the plotting backend of pandas, and names no other.
 pub(super) fn is_plotly(checker: &Checker<'_>) -> bool {
@@ -49,7 +50,7 @@ impl<'a> Visitor<'a> for Backends<'_, '_> {
 
     fn visit_expr(&mut self, expr: &'a Expr) {
         if let Expr::Call(call) = expr
-            && last_name(&call.func) == Some("set_option")
+            && last_identifier(&call.func) == Some("set_option")
             && self
                 .checker
                 .resolves_unambiguously_to_module(&call.func, "pandas")

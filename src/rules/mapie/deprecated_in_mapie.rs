@@ -1,7 +1,8 @@
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::last_identifier;
 
-use super::{expected_to_raise, instance, leaf, member, time_series};
+use super::{expected_to_raise, instance, member, time_series};
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{AnyNodeRef, ExprCall};
 use ruff_text_size::{Ranged, TextRange};
@@ -36,7 +37,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, node: AnyNodeRef<'a>) {
         AnyNodeRef::ExprCall(call) => keywords(checker, call),
         _ => {
             if let Some(expr) = checker.semantic().current_expression()
-                && leaf(expr) == Some("BinaryClassificationRisk")
+                && last_identifier(expr) == Some("BinaryClassificationRisk")
                 && member(checker, expr) == Some("BinaryClassificationRisk")
                 && !expected_to_raise(checker)
             {

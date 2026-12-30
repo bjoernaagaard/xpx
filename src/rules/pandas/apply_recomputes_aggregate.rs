@@ -19,7 +19,7 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Compute an aggregate once instead of again for every row inside a lambda.",
 };
 
-pub fn check<'a>(checker: &mut Checker<'a>, site: &ValueCallback<'a>) {
+pub(super) fn check<'a>(checker: &mut Checker<'a>, site: &ValueCallback<'a>) {
     if !checker.is_rule_enabled(&RULE) {
         return;
     }

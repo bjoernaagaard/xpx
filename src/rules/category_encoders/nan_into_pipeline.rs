@@ -1,6 +1,7 @@
-use super::{function_name, sklearn_name};
+use super::sklearn_name;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::last_identifier;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, helpers::any_over_expr};
 use ruff_text_size::Ranged;
@@ -40,7 +41,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str) {
 }
 
 fn tolerates_nan(expr: &Expr) -> bool {
-    function_name(expr).is_some_and(|name| {
+    last_identifier(expr).is_some_and(|name| {
         [
             "Imputer",
             "HistGradientBoosting",

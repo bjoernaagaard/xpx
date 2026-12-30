@@ -18,7 +18,7 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 /// Check a call whose color repeats a coordinate.
-pub fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
+pub(super) fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
     match target {
         PlotlyCall::Express(
             "area" | "bar" | "box" | "density_contour" | "ecdf" | "funnel" | "histogram" | "line"

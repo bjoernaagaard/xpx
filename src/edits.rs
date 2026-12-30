@@ -1195,10 +1195,15 @@ fn is_valid_import_binding(
     has_earlier
 }
 
+/// Withhold edits for comments touching the range or continuations on its lines.
+pub(crate) fn has_comment_or_continuation(checker: &Checker<'_>, range: TextRange) -> bool {
+    checker.indexer().comment_ranges().intersects(range)
+        || has_continuation_on_range_lines(checker, range)
+}
+
 /// Returns `true` if any backslash line continuation starts on or after the physical line of
 /// `range.start()` and before `range.end()`.
-#[must_use]
-pub fn has_continuation_on_range_lines(checker: &Checker<'_>, range: TextRange) -> bool {
+fn has_continuation_on_range_lines(checker: &Checker<'_>, range: TextRange) -> bool {
     let starts = checker.indexer().continuation_line_starts();
     if starts.is_empty() {
         return false;

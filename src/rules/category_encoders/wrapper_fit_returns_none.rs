@@ -3,8 +3,9 @@ use ruff_python_ast::token::parenthesized_range;
 use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 
-use super::{category_member, handles_errors, has_trivia};
+use super::{category_member, handles_errors};
 use crate::checker::Checker;
+use crate::edits::has_comment_or_continuation;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -72,8 +73,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                     )
                     .is_some();
             let fix = (!has_wrapping_parens
-                && !has_trivia(checker, &call.arguments)
-                && !has_trivia(checker, &transform_call.arguments)
+                && !has_comment_or_continuation(checker, call.arguments.range())
+                && !has_comment_or_continuation(checker, transform_call.arguments.range())
                 && !checker
                     .indexer()
                     .comment_ranges()

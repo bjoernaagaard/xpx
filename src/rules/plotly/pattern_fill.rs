@@ -21,7 +21,7 @@ const ADVICE: &str = "Tufte calls this moiré vibration the most common form of 
      apart with shades of one color, or label them on the chart.";
 
 /// Check a call that fills its marks or its area with hatching.
-pub fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
+pub(super) fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
     match target {
         PlotlyCall::Express("area" | "bar" | "bar_polar" | "histogram" | "timeline") => {
             let is_column =

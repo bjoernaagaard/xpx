@@ -21,7 +21,7 @@ const MESSAGE: &str = "A polar bar is a wedge whose radius follows the value, so
      follows the value.";
 
 /// Check a call that draws polar bars.
-pub fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
+pub(super) fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
     let fix = match target {
         // The first argument is the data frame in both functions, and the second is not.
         PlotlyCall::Express("bar_polar") => matches!(&*call.arguments.args, [] | [_])

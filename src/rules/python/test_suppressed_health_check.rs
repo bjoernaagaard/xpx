@@ -6,6 +6,7 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::last_identifier;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "python/test-suppressed-health-check",
@@ -39,7 +40,7 @@ fn is_unsound_health_check(expr: &Expr) -> bool {
             matches!(
                 attr.attr.as_str(),
                 "function_scoped_fixture" | "differing_executors"
-            ) && super::leaf_name(&attr.value) == Some("HealthCheck")
+            ) && last_identifier(&attr.value) == Some("HealthCheck")
         }
         Expr::Call(call) => {
             if !call.arguments.keywords.is_empty() {
@@ -48,11 +49,11 @@ fn is_unsound_health_check(expr: &Expr) -> bool {
             match call.func.as_ref() {
                 Expr::Name(name) if name.id == "list" => matches!(
                     call.arguments.args.as_ref(),
-                    [arg] if super::leaf_name(arg) == Some("HealthCheck")
+                    [arg] if last_identifier(arg) == Some("HealthCheck")
                 ),
                 Expr::Attribute(attr)
                     if attr.attr.as_str() == "all"
-                        && super::leaf_name(&attr.value) == Some("HealthCheck") =>
+                        && last_identifier(&attr.value) == Some("HealthCheck") =>
                 {
                     call.arguments.args.is_empty()
                 }

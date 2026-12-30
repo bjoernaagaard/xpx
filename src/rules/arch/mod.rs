@@ -128,7 +128,7 @@ const DISTRIBUTIONS: &[&str] = &["Normal", "StudentsT", "SkewStudent", "Generali
 
 /// What a call calls: something imported from `arch`, or a method of an object of any type.
 #[derive(Clone, Copy)]
-pub enum Callee<'a> {
+enum Callee<'a> {
     Arch(&'a str),
     Method { name: &'a str, receiver: &'a Expr },
 }

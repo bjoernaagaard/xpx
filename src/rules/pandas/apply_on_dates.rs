@@ -17,7 +17,7 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Do date arithmetic and formatting on the whole column instead of once per date.",
 };
 
-pub fn check<'a>(checker: &mut Checker<'a>, site: &ValueCallback<'a>) {
+pub(super) fn check<'a>(checker: &mut Checker<'a>, site: &ValueCallback<'a>) {
     if !checker.is_rule_enabled(&RULE) {
         return;
     }

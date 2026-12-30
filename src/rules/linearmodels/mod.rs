@@ -169,7 +169,7 @@ const INSTRUMENT_MODELS: &[&str] = &["IV2SLS", "IVGMM", "IVGMMCUE", "IVJIVE", "I
 
 /// What a call calls, where `linearmodels` is involved.
 #[derive(Clone, Copy)]
-pub enum Callee<'a> {
+enum Callee<'a> {
     /// A class or function of `linearmodels`, such as `PanelOLS(...)` or `compare(...)`.
     Function(&'a str),
     /// A class method that builds a model, such as `PanelOLS.from_formula(...)`.
@@ -256,10 +256,10 @@ fn first_keyword<'a>(call: &'a ExprCall, names: &[&str]) -> Option<&'a str> {
 
 /// A formula that is written as one string literal without interpolation.
 #[derive(Clone, Copy)]
-pub struct Formula<'a> {
+struct Formula<'a> {
     /// The source text between the quotes.
-    pub text: &'a str,
-    pub text_range: TextRange,
+    text: &'a str,
+    text_range: TextRange,
     range: TextRange,
 }
 
@@ -330,13 +330,13 @@ fn formulas<'a>(checker: &Checker<'a>, call: &ExprCall) -> Vec<Formula<'a>> {
 }
 
 /// A term of a formula, as byte offsets into its text.
-pub struct Term {
+struct Term {
     /// The `~` or `+` before the term.
-    pub operator: usize,
-    pub start: usize,
-    pub end: usize,
+    operator: usize,
+    start: usize,
+    end: usize,
     /// The start of what follows the term.
-    pub next: usize,
+    next: usize,
 }
 
 /// The terms after `~` or `+` that consist only of what `term_len` measures at their start.

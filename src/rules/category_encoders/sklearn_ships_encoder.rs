@@ -1,8 +1,8 @@
-use super::{category_member, function_name, inside_column_transformer};
+use super::{category_member, inside_column_transformer};
 use crate::checker::Checker;
 use crate::edits::{ensure_from_import, ensure_import};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::lists_every_argument;
+use crate::rules::{last_identifier, lists_every_argument};
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_python_semantic::Imported;
@@ -45,7 +45,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str) {
     }
     if let Some(Expr::Call(parent)) = checker.semantic().current_expression_parent()
         && matches!(
-            category_member(checker, &parent.func).or_else(|| function_name(&parent.func)),
+            category_member(checker, &parent.func).or_else(|| last_identifier(&parent.func)),
             Some("PolynomialWrapper" | "NestedCVWrapper")
         )
     {

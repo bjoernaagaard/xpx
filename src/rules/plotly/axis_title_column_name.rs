@@ -16,7 +16,7 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 /// Check a px call that titles an axis with a column name.
-pub fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
+pub(super) fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
     let PlotlyCall::Express(
         "area" | "bar" | "box" | "density_contour" | "ecdf" | "funnel" | "histogram" | "line"
         | "line_3d" | "scatter" | "scatter_3d" | "strip" | "violin",

@@ -17,7 +17,7 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Replace arithmetic inside `apply` or `map` with the same arithmetic on the whole column.",
 };
 
-pub fn check<'a>(checker: &mut Checker<'a>, site: &ValueCallback<'a>) {
+pub(super) fn check<'a>(checker: &mut Checker<'a>, site: &ValueCallback<'a>) {
     if !checker.is_rule_enabled(&RULE) {
         return;
     }

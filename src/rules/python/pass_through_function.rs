@@ -8,6 +8,7 @@ use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::last_identifier;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "python/pass-through-function",
@@ -91,7 +92,7 @@ fn forwarding_body(func: &StmtFunctionDef) -> Option<(&ExprCall, bool)> {
             s if is_docstring_stmt(s) => {}
             Stmt::Expr(e) if call.is_none() => {
                 let warning = e.value.as_call_expr()?;
-                if super::leaf_name(&warning.func) != Some("warn")
+                if last_identifier(&warning.func) != Some("warn")
                     || !warning
                         .arguments
                         .iter_source_order()
@@ -120,7 +121,7 @@ fn forwarded(call: &ExprCall, params: &Parameters, method: bool) -> bool {
 
 fn wrapper(call: &ExprCall, params: &Parameters) -> bool {
     if call.arguments.is_empty()
-        || matches!(call.func.as_ref(),Expr::Attribute(a) if a.attr.as_str()=="pipe" && matches!(a.value.as_ref(),Expr::Call(c) if super::leaf_name(&c.func)==Some("pipe")))
+        || matches!(call.func.as_ref(),Expr::Attribute(a) if a.attr.as_str()=="pipe" && matches!(a.value.as_ref(),Expr::Call(c) if last_identifier(&c.func)==Some("pipe")))
     {
         return false;
     }

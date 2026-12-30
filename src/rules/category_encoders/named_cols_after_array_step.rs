@@ -1,6 +1,7 @@
-use super::{function_name, handles_errors, sklearn_name};
+use super::{handles_errors, sklearn_name};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::last_identifier;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, helpers::any_over_body};
 use ruff_text_size::Ranged;
@@ -28,7 +29,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str) {
     if handles_errors(checker)
         || any_over_body(
             checker.module_body(),
-            |expr| matches!(expr,Expr::Call(c) if function_name(&c.func)==Some("set_output") || c.arguments.find_keyword("transform_output").is_some()),
+            |expr| matches!(expr,Expr::Call(c) if last_identifier(&c.func)==Some("set_output") || c.arguments.find_keyword("transform_output").is_some()),
         )
     {
         return;

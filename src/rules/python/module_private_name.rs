@@ -5,6 +5,7 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::last_identifier;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "python/module-private-name",
@@ -74,5 +75,5 @@ pub fn check(checker: &mut Checker<'_>) {
 }
 
 fn type_var(value: &Expr) -> bool {
-    matches!(value,Expr::Call(c) if matches!(super::leaf_name(&c.func),Some("TypeVar"|"ParamSpec"|"TypeVarTuple")))
+    matches!(value,Expr::Call(c) if matches!(last_identifier(&c.func),Some("TypeVar"|"ParamSpec"|"TypeVarTuple")))
 }

@@ -1,6 +1,6 @@
-use super::{has_trivia, imports_module, member};
+use super::{imports_module, member};
 use crate::checker::Checker;
-use crate::edits::append_keyword;
+use crate::edits::{append_keyword, has_comment_or_continuation};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::lists_every_argument;
 use ruff_diagnostics::Fix;
@@ -38,7 +38,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     {
         return;
     }
-    let fix = if shuffle.is_none() && !has_trivia(checker, call) {
+    let fix = if shuffle.is_none() && !has_comment_or_continuation(checker, args.range()) {
         append_keyword(checker, args, "shuffle=True").map(Fix::unsafe_edit)
     } else {
         None

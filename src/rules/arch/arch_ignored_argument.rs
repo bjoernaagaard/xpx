@@ -27,7 +27,7 @@ const FIGARCH_MESSAGE: &str = "arch_model ignores o when vol is \"figarch\", whi
 const SIMULATION_MESSAGE: &str = "forecast reads random_state only when method is \"bootstrap\", so this simulation is not seeded. Two calls with RandomState(0) gave 2.586 and 2.598 for the same step on arch 9.0.0. Give the model a seeded distribution, such as Normal(seed=0), or pass a seeded rng.";
 const BOOTSTRAP_MESSAGE: &str = "forecast reads rng only when method is \"simulation\", so this bootstrap is not seeded. Two calls with the same seeded rng gave 2.588 and 2.470 for the same step on arch 9.0.0. Pass random_state=np.random.RandomState(0), which gave the same forecast twice.";
 
-pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, callee: Callee<'a>) {
+pub(super) fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, callee: Callee<'a>) {
     if !checker.is_rule_enabled(&RULE) {
         return;
     }

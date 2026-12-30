@@ -74,7 +74,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatsmodelsCallee<'a> {
+enum StatsmodelsCallee<'a> {
     Function(&'a str),
     FromFormula(&'a str),
 }

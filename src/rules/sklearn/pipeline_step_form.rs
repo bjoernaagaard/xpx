@@ -1,5 +1,6 @@
-use super::{called, has_trivia, member, single_arg};
+use super::{called, member, single_arg};
 use crate::checker::Checker;
+use crate::edits::has_comment_or_continuation;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, ExprList};
@@ -18,16 +19,17 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     match member(checker, &call.func, "pipeline") {
         Some(kind @ ("make_pipeline" | "make_union")) => {
             if let Some(Expr::List(list)) = single_arg(call) {
-                let fix = (!has_trivia(checker, call)).then(|| {
-                    let inner = TextRange::new(
-                        list.start() + TextSize::new(1),
-                        list.end() - TextSize::new(1),
-                    );
-                    Fix::unsafe_edit(Edit::range_replacement(
-                        format!("({})", checker.slice(inner)),
-                        call.arguments.range(),
-                    ))
-                });
+                let fix =
+                    (!has_comment_or_continuation(checker, call.arguments.range())).then(|| {
+                        let inner = TextRange::new(
+                            list.start() + TextSize::new(1),
+                            list.end() - TextSize::new(1),
+                        );
+                        Fix::unsafe_edit(Edit::range_replacement(
+                            format!("({})", checker.slice(inner)),
+                            call.arguments.range(),
+                        ))
+                    });
                 checker.report_full(&RULE,RULE.severity,call.range(),format!("{kind} takes separate steps. Remove the square brackets to avoid TypeError at fit."),fix);
             }
             if kind == "make_pipeline" {

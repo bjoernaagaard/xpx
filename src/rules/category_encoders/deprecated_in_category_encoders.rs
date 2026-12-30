@@ -1,7 +1,8 @@
-use super::{category_member, function_name};
+use super::category_member;
 use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::last_identifier;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_python_semantic::{BindingKind, Imported};
@@ -17,7 +18,7 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if function_name(&call.func) == Some("get_feature_names") && call.arguments.is_empty() {
+    if last_identifier(&call.func) == Some("get_feature_names") && call.arguments.is_empty() {
         let Expr::Attribute(attr) = &*call.func else {
             return;
         };

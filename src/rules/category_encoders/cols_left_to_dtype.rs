@@ -1,6 +1,6 @@
-use super::{has_trivia, inside_column_transformer};
+use super::inside_column_transformer;
 use crate::checker::Checker;
-use crate::edits::append_non_generator_argument;
+use crate::edits::{append_non_generator_argument, has_comment_or_continuation};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::lists_every_argument;
 use ruff_diagnostics::Fix;
@@ -59,7 +59,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str) {
         "{name} without cols passes numeric columns selected by ColumnTransformer through unchanged. Pass cols=\"all\" on category_encoders 2.10 or later.{alternative}"
     );
     if !shared
-        && !has_trivia(checker, args)
+        && !has_comment_or_continuation(checker, args.range())
         && let Some(fix) =
             append_non_generator_argument(checker, args, "cols=\"all\"").map(Fix::unsafe_edit)
     {

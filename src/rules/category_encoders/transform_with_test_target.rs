@@ -5,8 +5,9 @@ use ruff_python_ast::token::parenthesized_range;
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
-use super::{category_member, has_trivia, is_supervised_encoder};
+use super::{category_member, is_supervised_encoder};
 use crate::checker::Checker;
+use crate::edits::has_comment_or_continuation;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -58,7 +59,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 
     let e = enc.id.as_str();
     let y_text = checker.slice(y_expr);
-    let fix = (!has_trivia(checker, &call.arguments)).then(|| {
+    let fix = (!has_comment_or_continuation(checker, call.arguments.range())).then(|| {
         Fix::unsafe_edit(Edit::range_replacement(
             format!("{e}.transform({x_text})"),
             call.range(),

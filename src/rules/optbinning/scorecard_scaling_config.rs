@@ -2,9 +2,8 @@ use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
-use super::has_trivia;
 use crate::checker::Checker;
-use crate::edits::append_non_generator_argument;
+use crate::edits::{append_non_generator_argument, has_comment_or_continuation};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::has_keyword_unpacking;
 
@@ -98,7 +97,7 @@ fn build_params_fix(
             ))
         });
     }
-    if has_trivia(checker, &call.arguments) {
+    if has_comment_or_continuation(checker, call.arguments.range()) {
         return None;
     }
     let edit = append_non_generator_argument(
@@ -116,7 +115,7 @@ fn build_rounding_fix(
     params_kw: Option<&ruff_python_ast::Keyword>,
     has_non_none_params: bool,
 ) -> Option<Fix> {
-    if has_trivia(checker, &call.arguments) {
+    if has_comment_or_continuation(checker, call.arguments.range()) {
         return None;
     }
     let mut edits = Vec::new();

@@ -1,11 +1,12 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{Expr, ExprCall};
+use ruff_python_ast::ExprCall;
 use ruff_python_semantic::Imported;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::edits::ensure_import;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::last_identifier;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "fippy/scalar-loss-function",
@@ -39,7 +40,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let Some(loss_expr) = loss_expr else {
         return;
     };
-    let Some(metric) = metric_name(loss_expr) else {
+    let Some(metric) = last_identifier(loss_expr) else {
         return;
     };
     if !SCALAR_METRICS.contains(&metric) {
@@ -75,12 +76,4 @@ fn can_use_fippy_module(checker: &Checker<'_>) -> bool {
         .binding(bid)
         .as_any_import()
         .is_some_and(|imp| imp.qualified_name().segments() == ["fippy"])
-}
-
-fn metric_name(expr: &Expr) -> Option<&str> {
-    match expr {
-        Expr::Name(name) => Some(name.id.as_str()),
-        Expr::Attribute(attr) => Some(attr.attr.as_str()),
-        _ => None,
-    }
 }

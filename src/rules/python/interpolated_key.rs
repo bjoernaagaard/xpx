@@ -3,6 +3,7 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::last_identifier;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "python/interpolated-key",
@@ -26,7 +27,7 @@ pub fn check(checker: &mut Checker<'_>, string: &ExprFString) {
                 .any(|a| a.range() == string.range()) =>
         {
             if matches!(
-                super::leaf_name(&call.func),
+                last_identifier(&call.func),
                 Some(
                     "Path"
                         | "PurePath"

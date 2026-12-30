@@ -24,7 +24,7 @@ const DEFAULT_MESSAGE: &str = "px.choropleth sets no projection, and plotly then
      projection=\"albers usa\" for the United States.";
 
 /// Check a map of shaded regions.
-pub fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
+pub(super) fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
     let PlotlyCall::Express("choropleth") = target else {
         return;
     };

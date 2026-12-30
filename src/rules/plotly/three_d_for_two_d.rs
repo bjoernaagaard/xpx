@@ -3,11 +3,11 @@ use ruff_python_ast::helpers::any_over_body;
 use ruff_python_ast::{Arguments, Expr, ExprCall, ExprContext, Keyword, Operator};
 use ruff_text_size::Ranged;
 
-use super::{PlotlyCall, is_number, is_string, last_name, rename_callee};
+use super::{PlotlyCall, is_number, is_string, rename_callee};
 use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::{has_keyword_unpacking, lists_every_argument};
+use crate::rules::{has_keyword_unpacking, last_identifier, lists_every_argument};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "plotly/three-d-for-two-d",
@@ -19,7 +19,7 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 /// Check a 3D scatter or line for a third variable.
-pub fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
+pub(super) fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
     let (flat, has_positional_z) = match target {
         // The fourth argument by position is z, after the data frame, x and y.
         PlotlyCall::Express("scatter_3d") => ("scatter", call.arguments.args.len() >= 4),
@@ -180,7 +180,7 @@ fn sets_z_later(checker: &Checker<'_>) -> bool {
         Expr::Call(call) => {
             call.func.is_attribute_expr()
                 && matches!(
-                    last_name(&call.func),
+                    last_identifier(&call.func),
                     Some("update_traces" | "update" | "restyle")
                 )
                 && call.arguments.find_keyword("z").is_some()

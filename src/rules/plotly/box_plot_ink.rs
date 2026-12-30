@@ -27,7 +27,7 @@ const MESSAGE: &str = "Tufte's quartile plot reduces box outlines when only a fi
 const MINIMAL_BOX: &str = "fillcolor=\"rgba(0,0,0,0)\", line_width=1";
 
 /// Check a box plot of one variable whose call sets no style and no statistic.
-pub fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
+pub(super) fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>) {
     let is_express = match target {
         PlotlyCall::Express("box") => true,
         PlotlyCall::GraphObjects("Box") => false,

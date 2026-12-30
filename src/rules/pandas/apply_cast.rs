@@ -12,7 +12,7 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Replace `apply(int)` and `map(float)` with `astype` on the whole column.",
 };
 
-pub fn check<'a>(checker: &mut Checker<'a>, site: &ValueCallback<'a>) {
+pub(super) fn check<'a>(checker: &mut Checker<'a>, site: &ValueCallback<'a>) {
     if !checker.is_rule_enabled(&RULE) {
         return;
     }

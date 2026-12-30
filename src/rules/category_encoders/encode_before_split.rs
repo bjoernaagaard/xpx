@@ -1,8 +1,8 @@
-use super::{category_member, function_name};
+use super::category_member;
 use crate::checker::Checker;
 use crate::edits::ensure_from_import;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::current_suite;
+use crate::rules::{current_suite, last_identifier};
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, Stmt, helpers::any_over_body};
 use ruff_python_semantic::Imported;
@@ -111,7 +111,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 
 fn is_cv(call: &ExprCall) -> bool {
     matches!(
-        function_name(&call.func),
+        last_identifier(&call.func),
         Some(
             "cross_val_score"
                 | "cross_validate"

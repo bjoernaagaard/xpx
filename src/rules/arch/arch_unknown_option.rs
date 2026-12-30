@@ -245,7 +245,7 @@ static OPTIONS: &[StringOption] = &[
     },
 ];
 
-pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, callee: Callee<'a>) {
+pub(super) fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, callee: Callee<'a>) {
     if call.arguments.keywords.is_empty() || !checker.is_rule_enabled(&RULE) {
         return;
     }

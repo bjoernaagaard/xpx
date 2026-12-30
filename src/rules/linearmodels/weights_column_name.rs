@@ -16,7 +16,7 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Give a linearmodels model the weights and not the name of their column.",
 };
 
-pub fn check(checker: &mut Checker<'_>, call: &ExprCall, callee: Callee<'_>) {
+pub(super) fn check(checker: &mut Checker<'_>, call: &ExprCall, callee: Callee<'_>) {
     let (class, takes_data) = match callee {
         Callee::Function(class) => (class, false),
         Callee::Builder { class, method } => (class, method == "from_formula"),

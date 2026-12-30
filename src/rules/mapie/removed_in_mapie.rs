@@ -1,8 +1,8 @@
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::{has_keyword_unpacking, keyword_value};
+use crate::rules::{has_keyword_unpacking, keyword_value, last_identifier};
 
-use super::{expected_to_raise, instance, leaf, member, time_series};
+use super::{expected_to_raise, instance, member, time_series};
 use crate::edits::remove_keyword_argument;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
@@ -68,7 +68,7 @@ fn compatibility(checker: &Checker<'_>) -> bool {
                     handler.type_.as_deref().is_none_or(|ty| {
                         any_over_expr(ty, |e| {
                             matches!(
-                                leaf(e),
+                                last_identifier(e),
                                 Some(
                                     "ImportError"
                                         | "ModuleNotFoundError"

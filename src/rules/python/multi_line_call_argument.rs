@@ -7,6 +7,7 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::last_identifier;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "python/multi-line-call-argument",
@@ -53,7 +54,7 @@ fn bind(checker: &Checker<'_>, inner: &ExprCall, outer: &ExprCall) -> Option<Fix
         Expr::Attribute(a) if a.value.is_name_expr() => {}
         _ => return None,
     }
-    let name = format!("{}_result", super::leaf_name(&inner.func)?);
+    let name = format!("{}_result", last_identifier(&inner.func)?);
     if !super::free_local(checker, &name) {
         return None;
     }

@@ -1,6 +1,6 @@
-use super::{compatibility, has_trivia, import_member, no_penalty, remove, string};
+use super::{compatibility, import_member, no_penalty, remove, string};
 use crate::checker::Checker;
-use crate::edits::append_keyword;
+use crate::edits::{append_keyword, has_comment_or_continuation};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::has_keyword_unpacking;
 use ruff_diagnostics::{Edit, Fix};
@@ -192,7 +192,9 @@ fn svm(checker: &mut Checker<'_>, call: &ExprCall) {
 }
 
 fn calibrate(checker: &Checker<'_>, call: &ExprCall) -> Option<Fix> {
-    if has_trivia(checker, call) || !call.arguments.args.is_empty() {
+    if has_comment_or_continuation(checker, call.arguments.range())
+        || !call.arguments.args.is_empty()
+    {
         return None;
     }
     let imports = import_member(
@@ -449,7 +451,7 @@ fn alphas(checker: &mut Checker<'_>, call: &ExprCall) {
             Some(Fix::unsafe_edit(rename)),
         ),
         Some(kw) if kw.value.is_none_literal_expr() && !has_keyword_unpacking(&call.arguments) => {
-            let fix = if has_trivia(checker, call) {
+            let fix = if has_comment_or_continuation(checker, call.arguments.range()) {
                 range = count.range();
                 None
             } else {

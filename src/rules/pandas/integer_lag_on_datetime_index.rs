@@ -4,6 +4,7 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::last_identifier;
 
 use super::{is_integer_literal, lists_every_argument, method_call};
 
@@ -120,7 +121,7 @@ impl Code<'_> {
 
     fn orders_by_time(self) -> bool {
         self.any(|expr| {
-            identifier(expr) == Some("DatetimeIndex")
+            last_identifier(expr) == Some("DatetimeIndex")
                 || calls_method(expr, &["tz_localize", "tz_convert"])
                 || sets_time_index(expr)
         }) || (self.passes("parse_dates") && self.passes("index_col"))
@@ -131,7 +132,7 @@ impl Code<'_> {
     fn makes_times(self) -> bool {
         self.any(|expr| {
             matches!(
-                identifier(expr),
+                last_identifier(expr),
                 Some("to_datetime" | "date_range" | "bdate_range" | "Timestamp" | "Timedelta")
             )
         }) || self.passes("parse_dates")
@@ -141,14 +142,6 @@ impl Code<'_> {
         self.any(|expr| {
             matches!(expr, Expr::Call(call) if call.arguments.find_keyword(keyword).is_some())
         })
-    }
-}
-
-fn identifier(expr: &Expr) -> Option<&str> {
-    match expr {
-        Expr::Name(name) => Some(name.id.as_str()),
-        Expr::Attribute(attr) => Some(attr.attr.as_str()),
-        _ => None,
     }
 }
 

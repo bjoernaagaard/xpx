@@ -647,7 +647,7 @@ pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
 
 /// A `for` statement, or a comprehension with its `for` clauses.
 #[derive(Clone, Copy)]
-pub enum Loop<'a> {
+enum Loop<'a> {
     For(&'a StmtFor),
     Comprehension(&'a Expr, &'a [Comprehension]),
 }
@@ -687,19 +687,19 @@ impl<'a> Loop<'a> {
 
 /// `receiver.apply(callback)` or `receiver.map(callback)` with exactly one positional argument.
 #[derive(Clone, Copy)]
-pub struct ValueCallback<'a> {
-    pub call: &'a ExprCall,
-    pub receiver: &'a Expr,
-    pub is_map: bool,
-    pub callback: &'a Expr,
-    pub lambda: Option<ValueLambda<'a>>,
+struct ValueCallback<'a> {
+    call: &'a ExprCall,
+    receiver: &'a Expr,
+    is_map: bool,
+    callback: &'a Expr,
+    lambda: Option<ValueLambda<'a>>,
 }
 
 /// A lambda with one plain parameter.
 #[derive(Clone, Copy)]
-pub struct ValueLambda<'a> {
-    pub parameter: &'a str,
-    pub body: &'a Expr,
+struct ValueLambda<'a> {
+    parameter: &'a str,
+    body: &'a Expr,
 }
 
 impl<'a> ValueCallback<'a> {
@@ -997,9 +997,9 @@ fn single_index(expr: &Expr) -> Option<(&Expr, &Expr)> {
 
 /// `frame[mask]` or `frame.loc[mask]`.
 #[derive(Clone, Copy)]
-pub struct RowSelection<'a> {
-    pub frame: &'a Expr,
-    pub mask: &'a Expr,
+struct RowSelection<'a> {
+    frame: &'a Expr,
+    mask: &'a Expr,
     /// The node around `frame`.
     parent: AnyNodeRef<'a>,
 }
@@ -1168,15 +1168,15 @@ fn is_mapping(checker: &Checker<'_>, binding: &Binding<'_>) -> bool {
 }
 
 /// `rows = []` and a loop right after it that only runs `rows.append(value)`.
-pub struct CollectingLoop<'a> {
+struct CollectingLoop<'a> {
     /// The statement `rows = []`.
-    pub start: &'a Stmt,
-    pub list: &'a str,
+    start: &'a Stmt,
+    list: &'a str,
     /// The `[]`.
-    pub empty: &'a Expr,
-    pub value: &'a Expr,
+    empty: &'a Expr,
+    value: &'a Expr,
     /// The statement after the loop.
-    pub next: Option<&'a Stmt>,
+    next: Option<&'a Stmt>,
 }
 
 /// Read `statement`, the current statement, as a [`CollectingLoop`] that one expression can
@@ -1676,9 +1676,9 @@ fn report_rewrite(
 }
 
 /// The text that replaces a call, and the import it needs.
-pub struct Rewrite {
-    pub text: String,
-    pub(crate) import: ImportEdit,
+struct Rewrite {
+    text: String,
+    import: ImportEdit,
 }
 
 impl From<String> for Rewrite {

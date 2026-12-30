@@ -3,6 +3,7 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::last_identifier;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "python/module-getattr-shim",
@@ -24,7 +25,7 @@ pub fn check(checker: &mut Checker<'_>, func: &StmtFunctionDef) {
     }
     let message = if path.file_name().is_some_and(|s| s == "__init__.py") {
         if !any_over_body(&func.body, |e| match e {
-            Expr::Call(call) => super::leaf_name(&call.func) == Some("warn"),
+            Expr::Call(call) => last_identifier(&call.func) == Some("warn"),
             _ => super::deprecation_category(e),
         }) {
             return;

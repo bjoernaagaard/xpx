@@ -14,11 +14,11 @@ mod supervised_encoder_without_target;
 mod transform_with_test_target;
 mod wrapper_fit_returns_none;
 mod zero_regularization;
-use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
-use ruff_text_size::Ranged;
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
+use crate::rules::last_identifier;
 
 pub const RULES: &[&RuleMeta] = &[
     &cols_left_to_dtype::RULE,
@@ -64,7 +64,7 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 }
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    let fname = function_name(&call.func);
+    let fname = last_identifier(&call.func);
     if fname == Some("fit_transform") && checker.is_rule_enabled(&encode_before_split::RULE) {
         encode_before_split::check(checker, call);
     }
@@ -146,25 +146,12 @@ fn category_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str>
         .copied()
 }
 
-fn function_name(expr: &Expr) -> Option<&str> {
-    match expr {
-        Expr::Name(name) => Some(name.id.as_str()),
-        Expr::Attribute(attr) => Some(attr.attr.as_str()),
-        _ => None,
-    }
-}
-
-fn has_trivia(checker: &Checker<'_>, args: &Arguments) -> bool {
-    checker.indexer().comment_ranges().intersects(args.range())
-        || crate::edits::has_continuation_on_range_lines(checker, args.range())
-}
-
 fn handles_errors(checker: &Checker<'_>) -> bool {
     checker.semantic().current_statements().any(|stmt| match stmt {
         Stmt::Try(block) => !block.handlers.is_empty(),
         Stmt::With(block) => block.items.iter().any(|item| {
             let Expr::Call(call) = &item.context_expr else {return false};
-            match function_name(&call.func) {
+            match last_identifier(&call.func) {
                 Some("assertRaises"|"assertRaisesRegex") => true,
                 Some("raises") => matches!(&*call.func,Expr::Attribute(attr) if matches!(&*attr.value,Expr::Name(n) if n.id=="pytest")),
                 _ => false,
@@ -183,7 +170,7 @@ fn sklearn_name<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> Option<&'a str
             .last()
             .copied()
     } else {
-        function_name(&call.func)
+        last_identifier(&call.func)
     }
 }
 
