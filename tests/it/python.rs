@@ -2077,6 +2077,36 @@ fn tuple_concat_in_loop_reports_the_augmentation_without_a_fix() {
 }
 
 #[test]
+fn tuple_concat_in_loop_requires_repeatable_iterations() {
+    let rule = "tuple-concat-in-loop";
+    for source in [
+        r#"def first_valid(values):
+    out = ()
+    for v in values:
+        if v is None:
+            continue
+        out += (v,)
+        break
+    return out
+"#,
+        "def f():\n    out = ()\n    for v in (1,):\n        out += (v,)\n    return out\n",
+        "def f():\n    out = ()\n    for v in []:\n        out += (v,)\n    return out\n",
+        "def f():\n    out = ()\n    for v in [1]:\n        out += (v,)\n    return out\n",
+        "def f(xs):\n    out = ()\n    for v in xs:\n        out += (v,)\n        return None\n",
+        "def f(xs):\n    out = ()\n    for v in xs:\n        out += (v,)\n        raise ValueError\n",
+    ] {
+        assert!(marked(rule, source).is_empty(), "{source}");
+    }
+    for source in [
+        "def f():\n    out = ()\n    for v in (1, 2):\n        out += (v,)\n    return out\n",
+        "def f(xs):\n    out = ()\n    for v in (*xs,):\n        out += (v,)\n    return out\n",
+        "def f(xs):\n    out = ()\n    for v in xs:\n        out += (v,)\n        if v is None:\n            continue\n        break\n    return out\n",
+    ] {
+        assert_eq!(marked(rule, source), ["out += (v,)"], "{source}");
+    }
+}
+
+#[test]
 fn tuple_concat_in_loop_rejects_other_writes_and_observers() {
     let rule = "tuple-concat-in-loop";
     for source in [

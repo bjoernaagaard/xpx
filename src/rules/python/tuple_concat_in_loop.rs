@@ -18,7 +18,10 @@ pub static RULE: RuleMeta = RuleMeta {
 pub fn check(checker: &mut Checker<'_>, loop_stmt: &StmtFor) {
     let semantic = checker.semantic();
     let scope = semantic.current_scope();
-    if loop_stmt.is_async || !matches!(scope.kind, ScopeKind::Function(_)) {
+    if loop_stmt.is_async
+        || !matches!(scope.kind, ScopeKind::Function(_))
+        || is_empty_or_singleton_sequence_literal(&loop_stmt.iter)
+    {
         return;
     }
     let Some(initializer) = current_suite(checker).and_then(|suite| suite.previous_sibling())
@@ -31,15 +34,18 @@ pub fn check(checker: &mut Checker<'_>, loop_stmt: &StmtFor) {
     if !initial_value.elts.is_empty() {
         return;
     }
-    let Some(augmentation) = loop_stmt
-        .body
-        .iter()
+    let mut body = loop_stmt.body.iter();
+    let Some(augmentation) = body
+        .by_ref()
         .filter_map(Stmt::as_aug_assign_stmt)
         .find(|stmt| matches!(stmt.target.as_ref(), Expr::Name(target) if target.id == name))
     else {
         return;
     };
-    if augmentation.op != Operator::Add
+    if matches!(
+        body.next(),
+        Some(Stmt::Break(_) | Stmt::Return(_) | Stmt::Raise(_))
+    ) || augmentation.op != Operator::Add
         || !augmentation
             .value
             .as_tuple_expr()
@@ -79,4 +85,17 @@ pub fn check(checker: &mut Checker<'_>, loop_stmt: &StmtFor) {
         augmentation.range(),
         "Repeated tuple concatenation copies the growing prefix. If only the final tuple is needed, append to a list and convert once with tuple().",
     );
+}
+
+fn is_empty_or_singleton_sequence_literal(iterable: &Expr) -> bool {
+    let elements = match iterable {
+        Expr::List(list) => &list.elts,
+        Expr::Tuple(tuple) => &tuple.elts,
+        _ => return false,
+    };
+    match elements.as_slice() {
+        [] => true,
+        [item] => !item.is_starred_expr(),
+        _ => false,
+    }
 }
