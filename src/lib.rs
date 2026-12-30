@@ -182,6 +182,20 @@ pub fn collect_python_files_with_config(
             continue;
         }
         if root.is_file() {
+            if root
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
+                || fs::canonicalize(root).is_ok_and(|path| {
+                    path.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
+                })
+            {
+                io_errors.push(FileIoError {
+                    path: root.clone(),
+                    message: "Jupyter notebooks are not supported".to_string(),
+                });
+                continue;
+            }
             files.push(root.clone());
             continue;
         }
@@ -440,6 +454,7 @@ where
     // only fixes that actually apply or fail again on retry clear/refresh their prior warning.
     let mut tracked_warnings: Vec<(Option<TextRange>, FixWarning)> = Vec::new();
 
+    let mut iterations_applied = 0;
     for _ in 0..MAX_FIX_ITERATIONS {
         if result.diagnostics.is_empty() {
             break;
@@ -475,6 +490,7 @@ where
             remap_tracked_warnings(&mut tracked_warnings, &isolated.edits, &isolated.source);
             current_source = isolated.source;
             total_applied += isolated.applied;
+            iterations_applied += 1;
             result = check(&current_source);
             if result.syntax_error.is_some() {
                 break;
@@ -489,6 +505,21 @@ where
         current_source = pass.source;
         total_applied += pass.applied;
         result = next;
+        iterations_applied += 1;
+    }
+
+    if iterations_applied == MAX_FIX_ITERATIONS
+        && result
+            .diagnostics
+            .iter()
+            .any(|diag| is_fix_eligible(diag, unsafe_fixes))
+    {
+        result.fix_warnings.push(FixWarning {
+            path: path.to_path_buf(),
+            rule: None,
+            line: None,
+            message: format!("autofix did not converge after {MAX_FIX_ITERATIONS} iterations"),
+        });
     }
 
     result
@@ -1043,6 +1074,40 @@ mod tests {
             message: "synthetic".to_string(),
             fix: Some(Fix::safe_edit(edit)),
         }
+    }
+
+    #[test]
+    fn fix_loop_warns_only_when_eligible_fixes_remain_at_limit() {
+        let path = Path::new("oscillating.py");
+        let (_, result) = run_fix_loop("x = 0\n".into(), path, false, |src| {
+            synthetic_check(src, path, |_| {
+                vec![synthetic_diag(
+                    path,
+                    1,
+                    TextRange::new(TextSize::new(4), TextSize::new(5)),
+                    if src.contains('0') { "1" } else { "0" },
+                )]
+            })
+        });
+        assert_eq!(result.fixes_applied, MAX_FIX_ITERATIONS);
+        assert_eq!(result.fix_warnings.len(), 1);
+        assert!(result.fix_warnings[0].message.contains("did not converge"));
+
+        let (_, converged) = run_fix_loop("x = 0\n".into(), path, false, |src| {
+            synthetic_check(src, path, |_| {
+                if src.contains('0') {
+                    vec![synthetic_diag(
+                        path,
+                        1,
+                        TextRange::new(TextSize::new(4), TextSize::new(5)),
+                        "1",
+                    )]
+                } else {
+                    Vec::new()
+                }
+            })
+        });
+        assert_eq!(converged.fix_warnings, []);
     }
 
     #[test]

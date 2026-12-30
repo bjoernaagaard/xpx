@@ -388,6 +388,16 @@ fn check_stdin_reader(
         files_checked: 1,
         ..CheckSummary::default()
     };
+    if virtual_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
+    {
+        summary.io_errors.push(FileIoError {
+            path: virtual_path.to_path_buf(),
+            message: "Jupyter notebooks are not supported".to_string(),
+        });
+        return (summary, None);
+    }
     let mut source = String::new();
     if let Err(err) = reader.read_to_string(&mut source) {
         summary.io_errors.push(FileIoError {

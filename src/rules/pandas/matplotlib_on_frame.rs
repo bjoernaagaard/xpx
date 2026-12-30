@@ -79,7 +79,7 @@ impl<'a> Chart<'a> {
                 message: format!(
                     "This draws a column of {frame} with matplotlib. Write px.histogram({frame}, \
                      x={x}) (or set pd.options.plotting.backend = \"plotly\" and call \
-                     {frame}.plot.hist(x={x})) so xpd checks the plotly figure with its plotly \
+                     {frame}.plot.hist(x={x})) so xpx checks the plotly figure with its plotly \
                      rules. plotly takes nbins= where matplotlib takes bins=."
                 ),
                 options,
@@ -105,7 +105,7 @@ impl<'a> Chart<'a> {
             message: format!(
                 "This draws two columns of {frame} with matplotlib. Write px.{kind}({frame}, \
                  x={x}, y={y}) (or set pd.options.plotting.backend = \"plotly\" and call \
-                 {frame}.plot.{kind}(x={x}, y={y})) so xpd checks the plotly figure with its \
+                 {frame}.plot.{kind}(x={x}, y={y})) so xpx checks the plotly figure with its \
                  plotly rules."
             ),
             options,
@@ -127,7 +127,7 @@ impl<'a> Chart<'a> {
             kind,
             message: format!(
                 "seaborn draws {frame} with matplotlib. Write px.{kind}({frame}, ...) (or set \
-                 pd.options.plotting.backend = \"plotly\" and use {frame}.plot) so xpd checks the \
+                 pd.options.plotting.backend = \"plotly\" and use {frame}.plot) so xpx checks the \
                  plotly figure with its plotly rules. Pass x= and y= as they are, and pass the hue \
                  column as color=."
             ),

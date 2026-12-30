@@ -41,7 +41,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         checker,
         &RULE,
         call,
-        "A query string hides column names from editors, type checkers and xpd. Write the \
+        "A query string hides column names from editors, type checkers and xpx. Write the \
          condition as an expression, such as df.loc[(pd.col(\"a\") > 50) & (pd.col(\"b\") < 0)]."
             .to_string(),
         rewrite,

@@ -398,7 +398,7 @@ fn version_gated_downgrades_require_unsafe_fixes() {
 }
 
 #[test]
-fn cli_checks_notebooks_and_analyzes_explicit_scripts_and_stubs() {
+fn cli_rejects_notebooks_and_analyzes_explicit_scripts_and_stubs() {
     let bin = env!("CARGO_BIN_EXE_xpx");
     let tmp = std::env::temp_dir().join(format!("xpx-ipynb-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -414,6 +414,36 @@ fn cli_checks_notebooks_and_analyzes_explicit_scripts_and_stubs() {
         let parsed = serde_json::from_slice(&out.stdout).expect("valid json output");
         (out.status.code(), parsed)
     };
+
+    let notebook = tmp.join("notebook.ipynb");
+    fs::write(&notebook, "{}\n").expect("write notebook");
+    let (code, items) = run_json(&[], &[&notebook]);
+    assert_eq!(code, Some(2));
+    assert_eq!(items[0]["kind"], "io-error");
+
+    #[cfg(unix)]
+    {
+        let link = tmp.join("notebook-link.py");
+        std::os::unix::fs::symlink(&notebook, &link).expect("create symlink");
+        let (code, items) = run_json(&[], &[&link]);
+        assert_eq!(code, Some(2));
+        assert_eq!(items[0]["kind"], "io-error");
+    }
+
+    let out = Command::new(bin)
+        .args([
+            "check",
+            "--format",
+            "json",
+            "--stdin-filename",
+            "nb.ipynb",
+            "-",
+        ])
+        .output()
+        .expect("run stdin notebook");
+    assert_eq!(out.status.code(), Some(2));
+    let items: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
+    assert_eq!(items[0]["kind"], "io-error");
 
     // Extensionless scripts and `.pyi` stubs passed explicitly are actually analyzed, not skipped.
     let script = tmp.join("myscript");
