@@ -227,27 +227,17 @@ fn is_bound_instance<'a>(checker: &Checker<'a>, expr: &'a Expr, classes: &[&str]
 
 fn check_constructor(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     if BOOTSTRAPS.contains(&name) {
-        check_random_state_keyword(
-            checker,
-            call,
-            "which now reads it as data and raises",
-            false,
-        );
+        check_random_state_keyword(checker, call, "which now reads it as data and raises");
     } else if DISTRIBUTIONS.contains(&name) {
-        check_random_state_keyword(checker, call, "and this call raises", true);
+        check_random_state_keyword(checker, call, "and this call raises");
         check_distribution_positional(checker, call);
     } else if matches!(name, "SPA" | "StepM" | "RealityCheck") {
         check_nested_pair(checker, call);
     }
 }
 
-/// `seed` came in arch 5.0, so the fix breaks 4.19 unless `arch >= 5.0` is declared.
-fn check_random_state_keyword(
-    checker: &mut Checker<'_>,
-    call: &ExprCall,
-    effect: &str,
-    reject_positional: bool,
-) {
+/// The replacement `seed` keyword requires arch 5.0 or later.
+fn check_random_state_keyword(checker: &mut Checker<'_>, call: &ExprCall, effect: &str) {
     let Some(keyword) = call.arguments.find_keyword("random_state") else {
         return;
     };
@@ -258,7 +248,6 @@ fn check_random_state_keyword(
         "arch 8.0 removed the random_state keyword of {}, {effect} TypeError. Write seed, which takes the same RandomState, a Generator or an integer.",
         checker.slice(&*call.func),
     );
-    let _ = reject_positional;
     let fix = rename_keyword(call, keyword, "seed").map(Fix::unsafe_edit);
     report_keyword_name(checker, keyword, message, fix);
 }
@@ -392,7 +381,7 @@ const RESAMPLERS: &[&str] = &[
 
 /// The message and edit for `bs.get_state()` and the statement `bs.set_state(state)`.
 ///
-/// The `state` property came in arch 5.0, so the fix breaks 4.19 unless `arch >= 5.0` is declared.
+/// The `state` property requires arch 5.0 or later.
 fn state_property(
     checker: &Checker<'_>,
     call: &ExprCall,
@@ -441,8 +430,7 @@ fn state_property(
     Some((message, edit))
 }
 
-/// The `generator` property came in arch 5.0, so the fix breaks 4.19 unless `arch >= 5.0` is
-/// declared.
+/// The `generator` property requires arch 5.0 or later.
 fn check_random_state_property<'a>(checker: &mut Checker<'a>, attribute: &'a ExprAttribute) {
     let is_called = matches!(checker.semantic().current_expression_parent(), Some(Expr::Call(call))
         if matches!(call.func.as_ref(), Expr::Attribute(func) if std::ptr::eq(func, attribute)));

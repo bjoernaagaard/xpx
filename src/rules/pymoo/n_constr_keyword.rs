@@ -31,7 +31,6 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     }
     let edit = Edit::range_replacement("n_ieq_constr".to_owned(), name.range());
     // In pymoo 0.6.x `Problem(n_constr=...)` stores `"n_constr"` in `self.data`, whereas
-    // `Problem(n_ieq_constr=...)` leaves `self.data` empty, so keep this rename conservatively
-    // `Unsafe` even when `pymoo >= 0.6.0` is declared.
+    // `Problem(n_ieq_constr=...)` leaves `self.data` empty, so the rename is unsafe.
     checker.report_with_fix(&RULE, name.range(), MESSAGE, Fix::unsafe_edit(edit));
 }

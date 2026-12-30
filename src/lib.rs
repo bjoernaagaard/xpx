@@ -728,11 +728,7 @@ fn summarize(
 /// targets so a partial or failed write (e.g., `EFBIG` / `ENOSPC`) never truncates or corrupts
 /// the original file on disk. Note: atomic replace-by-rename breaks existing hard links, matching
 /// standard editor/formatter semantics.
-fn write_file_if_unchanged(
-    path: &Path,
-    contents: &str,
-    original: Option<&str>,
-) -> std::io::Result<()> {
+fn write_file_if_unchanged(path: &Path, contents: &str, original: &str) -> std::io::Result<()> {
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     // Replace the target in its own directory, leaving any symlinks intact.
@@ -758,9 +754,7 @@ fn write_file_if_unchanged(
         tmp_file.write_all(contents.as_bytes())?;
         tmp_file.flush()?;
         tmp_file.set_permissions(existing_perms)?;
-        if let Some(original) = original
-            && fs::read(&path)? != original.as_bytes()
-        {
+        if fs::read(&path)? != original.as_bytes() {
             return Err(std::io::Error::other(
                 "file changed during analysis, refusing to overwrite",
             ));
@@ -872,7 +866,7 @@ fn check_cached_source(
         }
     } else {
         if res.fixes_applied > 0
-            && let Err(err) = write_file_if_unchanged(path, &final_source, Some(&original))
+            && let Err(err) = write_file_if_unchanged(path, &final_source, &original)
         {
             return io_failure(path, format!("failed to write fixed file: {err}"));
         }
