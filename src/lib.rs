@@ -185,10 +185,11 @@ pub fn collect_python_files_with_config(
             if root
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
-                || fs::canonicalize(root).is_ok_and(|path| {
-                    path.extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
-                })
+                || (root.is_symlink()
+                    && fs::canonicalize(root).is_ok_and(|path| {
+                        path.extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
+                    }))
             {
                 io_errors.push(FileIoError {
                     path: root.clone(),
