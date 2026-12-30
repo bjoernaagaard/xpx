@@ -590,8 +590,13 @@ fn check_array_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     {
         file_roundtrip::check(checker, call, name);
     }
-    if iterator_to_array::accepts(name) && checker.is_rule_enabled(&iterator_to_array::RULE) {
-        iterator_to_array::check(checker, call, name);
+    if checker.is_rule_enabled(&iterator_to_array::RULE) {
+        if iterator_to_array::accepts(name) {
+            iterator_to_array::check(checker, call, name);
+        }
+        if name == "isin" || matches!(call.func.as_ref(), Expr::Name(_)) {
+            iterator_to_array::check_isin(checker, call);
+        }
     }
     if matches!(
         name,

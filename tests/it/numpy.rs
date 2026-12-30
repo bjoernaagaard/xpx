@@ -709,6 +709,47 @@ fn iterator_to_array() {
 }
 
 #[test]
+fn iterator_to_array_isin_sets() {
+    let rule = "iterator-to-array";
+    let source = "import numpy as np
+from numpy import isin as contains
+np.isin(labels, ({4, 6}))
+contains(labels, test_elements=frozenset(ids), invert=True)
+np.isin(test_elements={i for i in ids}, element=a)
+np.isin(a, set(ids))
+np.isin(a, [4, 6])
+np.isin(a, [{4, 6}])
+np.isin({4, 6}, candidates)
+np.isin(a, allowed)
+np.isin(a, d.keys())
+np.isin(*args, test_elements={1})
+np.isin(a, {1}, **kwargs)
+np.isin(test_elements={1})
+np.isin(a, {1}, test_elements={2})
+series.isin({1})
+def f(set):
+    np.isin(a, set(ids))
+def g(np):
+    np.isin(a, {1})
+";
+    let diagnostics = check(rule, source);
+    let values: Vec<_> = diagnostics.iter().map(|d| &source[d.range]).collect();
+    assert_eq!(
+        values,
+        ["{4, 6}", "frozenset(ids)", "{i for i in ids}", "set(ids)"]
+    );
+    assert!(diagnostics.iter().all(|d| d.fix.is_none() && d.message == "numpy.isin treats this set as one object. For membership in its elements, pass a sequence instead."));
+    assert_eq!(apply_fixes(source, &diagnostics, true).1, 0);
+    assert!(
+        check(
+            rule,
+            "from numpy import isin as contains\nfrom other import contains\ncontains(a, {1})"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
 fn legacy_polynomial() {
     let rule = "legacy-polynomial";
     for (before, after) in [

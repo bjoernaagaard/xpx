@@ -2,7 +2,7 @@ use super::numpy_attr;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{Expr, ExprCall};
+use ruff_python_ast::{ArgOrKeyword, Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -100,6 +100,37 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         format!("numpy.{name} does not unpack this {kind}. Materialize the values first."),
         fix,
     );
+}
+
+pub(super) fn check_isin(checker: &mut Checker<'_>, call: &ExprCall) {
+    let args = &call.arguments;
+    if args.iter_source_order().any(ArgOrKeyword::is_variadic)
+        || args.find_argument_value("element", 0).is_none()
+        || (args.find_positional(1).is_some() && args.find_keyword("test_elements").is_some())
+        || args
+            .keywords
+            .iter()
+            .filter(|kw| {
+                kw.arg
+                    .as_ref()
+                    .is_some_and(|arg| arg.as_str() == "test_elements")
+            })
+            .count()
+            > 1
+    {
+        return;
+    }
+    let Some(value) = args.find_argument_value("test_elements", 1) else {
+        return;
+    };
+    if set(checker, value)
+        && checker.resolves_unambiguously_to_module(&call.func, "numpy")
+        && checker
+            .semantic()
+            .matches_qualified_name(&call.func, &["numpy", "isin"])
+    {
+        checker.report(&RULE, value.range(), "numpy.isin treats this set as one object. For membership in its elements, pass a sequence instead.");
+    }
 }
 
 fn iterator(checker: &Checker<'_>, call: &ExprCall) -> bool {
