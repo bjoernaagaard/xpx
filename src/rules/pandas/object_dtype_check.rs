@@ -1,12 +1,12 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{any_over_expr, any_over_stmt};
-use ruff_python_ast::{CmpOp, Expr, ExprCall, ExprCompare};
+use ruff_python_ast::{CmpOp, Expr, ExprCall, ExprCompare, Stmt};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{qualified_in, range_in_parent, replacement};
+use super::{is_pandas_function, qualified_in, range_in_parent, replacement};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/object-dtype-check",
@@ -36,6 +36,14 @@ pub fn check_compare<'a>(checker: &mut Checker<'a>, compare: &'a ExprCompare) {
     let Some((tested, attribute)) = dtype_of(left) else {
         return;
     };
+    let index_call = |expr: &Expr| matches!(expr, Expr::Call(call) if is_pandas_function(checker, &call.func, "Index"));
+    if matches!((op, attribute), (CmpOp::Eq, Tested::Dtype))
+        && checker.semantic().match_builtin_expr(right, "object")
+        && matches!(checker.semantic().current_statement(), Stmt::If(stmt) if stmt.test.range() == compare.range())
+        && (index_call(tested) || checker.all_assignments_match(tested, index_call))
+    {
+        return;
+    }
     let tested = checker.slice(tested);
     let message = match (op, attribute) {
         (CmpOp::Eq | CmpOp::NotEq, Tested::Dtypes) if is_object_dtype(checker, right) => {

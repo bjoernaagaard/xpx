@@ -4750,6 +4750,47 @@ fn object_dtype_check() {
 }
 
 #[test]
+fn object_dtype_index_guards() {
+    let rule = "object-dtype-check";
+    for source in [
+        "idx = pd.Index(entries)\nif idx.dtype == object:\n    idx = pd.Index(normalized)",
+        "if pd.Index(entries).dtype == object:\n    normalize(entries)",
+        "from pandas import Index as Labels\nif Labels(entries).dtype == object:\n    normalize(entries)",
+    ] {
+        assert_clean(rule, source);
+    }
+    for source in [
+        "def f(index):\n    if index.dtype == object:\n        pass",
+        "idx = pd.Index(a)\nidx = pd.Series(a)\nif idx.dtype == object:\n    pass",
+        "idx = pd.Index(a)\nif idx.dtype == object:\n    pass\nidx = pd.Series(a)",
+        "idx = pd.Index(a)\nalias = idx\nif alias.dtype == object:\n    pass",
+        "idx = pd.Index(a)\nflag = idx.dtype == object",
+        "idx = pd.Index(a)\nif idx.dtype == object and ready:\n    pass",
+        "idx = pd.Index(a)\nif ready:\n    pass\nelif idx.dtype == object:\n    pass",
+        "idx = pd.Index(a)\nif idx.dtype != object:\n    pass",
+        "idx = pd.Index(a)\nif idx.dtype == 'object':\n    pass",
+        "idx = pd.Index(a)\nif idx.dtype.name == 'object':\n    pass",
+        "def f(pd):\n    if pd.Index(a).dtype == object:\n        pass",
+        "[c for c in df.columns if df[c].dtype == object]",
+    ] {
+        assert_manual(rule, source);
+    }
+    let source = format!("{IMPORTS}if pd.Series(a).dtype == object:\n    pass\n");
+    let diagnostics = check(rule, &source);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(
+        &source[diagnostics[0].range],
+        "pd.Series(a).dtype == object"
+    );
+    let source = format!("{IMPORTS}df.select_dtypes(include=\"object\")\n");
+    let diagnostics = check(rule, &source);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(&source[diagnostics[0].range], "\"object\"");
+    assert_eq!(apply_fixes(&source, &diagnostics, false).1, 0);
+    assert_eq!(apply_fixes(&source, &diagnostics, true).1, 1);
+}
+
+#[test]
 fn pickle_or_hdf_storage() {
     let rule = "pickle-or-hdf-storage";
     let apply = |source: &str| {
