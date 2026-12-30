@@ -22,12 +22,10 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, receiver: &Expr, method
     ) {
         ("to_dicts", [], []) => true,
         ("rows", [], []) => false,
-        ("rows", [], [keyword])
-            if keyword
-                .arg
-                .as_ref()
-                .is_some_and(|arg| arg.as_str() == "named") =>
-        {
+        ("rows", [], [_]) => {
+            let Some(keyword) = call.arguments.find_keyword("named") else {
+                return;
+            };
             let Expr::BooleanLiteral(value) = &keyword.value else {
                 return;
             };
