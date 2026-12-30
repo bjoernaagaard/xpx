@@ -161,6 +161,7 @@ import typing as typing  # noqa: PLC0414  # xpx: ignore[python/import-alias]
 
 ```bash
 cargo fmt --all -- --check
+rustfmt --edition 2024 --check src/rules/*/mod.rs
 cargo clippy --all-targets -- -D warnings
 XPX_REQUIRE_GOLDEN=1 cargo test
 CARGO_PROFILE_RELEASE_PANIC=abort cargo build --release

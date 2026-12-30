@@ -21,8 +21,8 @@ repos:
   - repo: local
     hooks:
       - id: cargo-fmt
-        name: cargo fmt
-        entry: cargo fmt --all -- --check
+        name: Rust formatting
+        entry: bash -c 'cargo fmt --all -- --check && rustfmt --edition 2024 --check src/rules/*/mod.rs'
         language: system
         files: '(\.rs$|Cargo\.(toml|lock)$|clippy\.toml$)'
         pass_filenames: false
