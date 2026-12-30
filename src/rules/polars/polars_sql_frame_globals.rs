@@ -16,7 +16,7 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Prefer explicit Polars SQL frame bindings.",
 };
 
-const MESSAGE: &str = "Polars sql resolves table names from Python globals. Use SQLContext with explicit table bindings when the query should depend on named inputs.";
+const MESSAGE: &str = "Polars SQL can resolve table names from the surrounding Python scope, including local variables. Use SQLContext with explicit frame bindings to make the inputs clear.";
 
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     let fix = match call.arguments.find_positional(0) {

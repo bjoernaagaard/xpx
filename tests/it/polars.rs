@@ -233,6 +233,85 @@ def query():
 }
 
 #[test]
+fn sql_explains_local_scope_without_fixing_local_frames() {
+    let source = r#"import polars as pl
+
+def run():
+    only_local_table = pl.DataFrame({"x": [7]})
+    return pl.sql("SELECT * FROM only_local_table").collect()
+
+df = pl.DataFrame({"x": [7]})
+pl.sql("SELECT * FROM df")
+pl.sql(f"SELECT * FROM df WHERE x > {n}")
+pl.sql("SELECT 1")
+pl.sql(dynamic)
+pl.SQLContext(df=df).execute("SELECT * FROM df")
+other.sql("SELECT * FROM df")
+def shadowed(pl):
+    pl.sql("SELECT * FROM df")
+"#;
+    let rules = polars_rules("polars/polars-sql-frame-globals");
+    let path = Path::new("sql.py");
+    let result = xpx::check_source(source, path, &rules);
+    assert!(result.syntax_error.is_none());
+    assert_eq!(result.diagnostics.len(), 3);
+    let spans: Vec<_> = result
+        .diagnostics
+        .iter()
+        .map(|d| &source[d.range])
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            r#"pl.sql("SELECT * FROM only_local_table")"#,
+            r#"pl.sql("SELECT * FROM df")"#,
+            r#"pl.sql(f"SELECT * FROM df WHERE x > {n}")"#,
+        ]
+    );
+    for diagnostic in &result.diagnostics {
+        assert_eq!(
+            diagnostic.message,
+            "Polars SQL can resolve table names from the surrounding Python scope, including local variables. Use SQLContext with explicit frame bindings to make the inputs clear."
+        );
+        assert_eq!(diagnostic.evidence.len(), 1);
+        assert_eq!(&source[diagnostic.evidence[0].range], "pl.sql");
+    }
+    assert!(result.diagnostics[0].fix.is_none());
+    assert!(
+        result.diagnostics[1]
+            .fix
+            .as_ref()
+            .unwrap()
+            .applicability()
+            .is_unsafe()
+    );
+    assert!(result.diagnostics[2].fix.is_none());
+    let (unchanged, safe_count) = apply_fixes(source, &result.diagnostics, false);
+    assert_eq!((unchanged.as_str(), safe_count), (source, 0));
+    let (fixed, unsafe_count) = apply_fixes(source, &result.diagnostics, true);
+    assert_eq!(unsafe_count, 1);
+    assert_eq!(
+        fixed,
+        source.replacen(
+            r#"pl.sql("SELECT * FROM df")"#,
+            r#"pl.SQLContext(frames={"df": df}).execute("SELECT * FROM df")"#,
+            1
+        )
+    );
+    assert!(
+        xpx::check_source(&fixed, path, &rules)
+            .syntax_error
+            .is_none()
+    );
+    let disabled = polars_rules("polars/polars-dataframe-orient");
+    assert!(
+        xpx::check_source(source, path, &disabled)
+            .diagnostics
+            .is_empty()
+    );
+}
+
+#[test]
 fn incomplete_when_excludes_assignments_and_continued_chains() {
     let source = "from polars import when as choose
 df.select(choose(p).then(x))
