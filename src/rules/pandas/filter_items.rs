@@ -28,6 +28,14 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if items.arg.as_deref() != Some("items") {
         return;
     }
+    let is_boolean_list = |expr: &Expr| {
+        matches!(expr, Expr::List(list) if !list.elts.is_empty()
+            && list.elts.iter().all(|elt| matches!(elt, Expr::BooleanLiteral(_))))
+    };
+    if is_boolean_list(&items.value) || checker.all_assignments_match(&items.value, is_boolean_list)
+    {
+        return;
+    }
     let text = format!(
         "{}[{}]",
         receiver_source(checker, call),

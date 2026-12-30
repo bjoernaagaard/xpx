@@ -2247,6 +2247,21 @@ fn filter_items() {
             "selected = df[output_columns]",
         ),
         (
+            "out = df.filter(items=[\"a\", \"b\"]).sum()",
+            "out = df[[\"a\", \"b\"]].sum()",
+        ),
+        ("df.filter(items=[])", "df[[]]"),
+        ("df.filter(items=[0, 1])", "df[[0, 1]]"),
+        ("df.filter(items=[True, 1])", "df[[True, 1]]"),
+        (
+            "names = [\"a\"]\ndf.filter(items=names)",
+            "names = [\"a\"]\ndf[names]",
+        ),
+        (
+            "keys = [True]\nkeys = [\"a\"]\ndf.filter(items=keys)",
+            "keys = [True]\nkeys = [\"a\"]\ndf[keys]",
+        ),
+        (
             "x = (df.dropna()).filter(items=[\n    \"a\",\n    \"b\",\n]).sum()",
             "x = (df.dropna())[[\n    \"a\",\n    \"b\",\n]].sum()",
         ),
@@ -2263,12 +2278,49 @@ fn filter_items() {
     }
     for line in [
         r#"df.filter(like="a")"#,
+        "df.filter(items=[True, False])",
+        "df.filter(items=[True])",
+        "keys = [False, True]\ndf.filter(items=keys)",
+        "keys = [True]\nkeys = [False, True]\ndf.filter(items=keys)",
+        "df.filter(cond=[True, False])",
+        "df.filter([True, False])",
         "df.filter(items=[0, 1], axis=0)",
         "df.filter(names)",
         "df.filter(**options)",
     ] {
         assert_clean(rule, line);
     }
+}
+
+#[test]
+fn filter_items_boolean_labels_and_rewrite_span() {
+    let source = format!(
+        "{IMPORTS}frame = pd.DataFrame([[1, 2], [3, 4]], columns=[True, False])\n\
+         labels = [False, True]\n\
+         a = frame.filter(items=[True, False])\n\
+         b = frame.filter(items=labels)\n\
+         c = frame.filter(items=[\"a\", \"b\"]).sum()\n"
+    );
+    let diagnostics = check("filter-items", &source);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(
+        &source[diagnostics[0].range],
+        "frame.filter(items=[\"a\", \"b\"])"
+    );
+    assert_eq!(
+        apply_fixes(&source, &diagnostics, false),
+        (source.clone(), 0)
+    );
+    let (fixed, count) = apply_fixes(&source, &diagnostics, true);
+    assert_eq!(count, 1);
+    assert_eq!(
+        fixed,
+        source.replace(
+            "frame.filter(items=[\"a\", \"b\"])",
+            "frame[[\"a\", \"b\"]]"
+        )
+    );
+    assert!(check("filter-items", &fixed).is_empty());
 }
 
 #[test]
