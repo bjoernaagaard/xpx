@@ -33,6 +33,7 @@ pub mod record_without_namedtuple;
 pub mod repeated_block;
 pub mod setdefault_without_defaultdict;
 pub mod slotted_base_without_slots;
+pub mod sqlite_connect_keyword_arguments;
 pub mod strptime_without_fromisoformat;
 pub mod symbol_alias;
 pub mod test_rerun;
@@ -91,6 +92,7 @@ pub const RULES: &[&RuleMeta] = &[
     &repeated_block::RULE,
     &setdefault_without_defaultdict::RULE,
     &slotted_base_without_slots::RULE,
+    &sqlite_connect_keyword_arguments::RULE,
     &strptime_without_fromisoformat::RULE,
     &symbol_alias::RULE,
     &test_rerun::RULE,
@@ -343,6 +345,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         && checker.is_rule_enabled(&test_skip::RULE)
     {
         test_skip::check_call(checker, call);
+    }
+    if last_identifier(&call.func) == Some("connect")
+        && checker.is_rule_enabled(&sqlite_connect_keyword_arguments::RULE)
+    {
+        sqlite_connect_keyword_arguments::check(checker, call);
     }
     match call.func.as_ref() {
         Expr::Attribute(a) if matches!(a.attr.as_str(), "load" | "loads") => {

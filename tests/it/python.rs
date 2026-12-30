@@ -25,6 +25,25 @@ fn fixed(rule: &str, source: &str) -> String {
 }
 
 #[test]
+fn sqlite_connect_keyword_arguments() {
+    let rule = "sqlite-connect-keyword-arguments";
+    let source = "import sqlite3 as sql\nfrom sqlite3 import connect\nsql.connect(db, (2.5))\nconnect(db, delay, flags, factory=custom)\nsql.connect(db, 3, *more, **options)\nsql.connect(db, timeout=2.5)\nsql.connect(db)\nsql.connect(db, *opts)\nsql.connect(*args, 2.5)\nengine.connect(db, 2)\n";
+    assert_eq!(marked(rule, source), ["2.5", "delay", "3"]);
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+    for source in [
+        "from sqlite3 import connect as open_db\nopen_db(db, 2)\n",
+        "import sqlite3 as sql\ndef f(sql):\n    sql.connect(db, 2)\n",
+        "from sqlite3 import connect\ndef f(connect):\n    connect(db, 2)\n",
+        "import sqlite3 as sql\nsql = other\nsql.connect(db, 2)\n",
+        "from sqlite3 import connect\nconnect = other\nconnect(db, 2)\n",
+        "import sqlite3 as sql\nfrom other import *\nsql.connect(db, 2)\n",
+    ] {
+        assert!(marked(rule, source).is_empty(), "{source}");
+    }
+}
+
+#[test]
 fn citations_are_scoped_to_each_docstring() {
     let rule = "citation-outside-references";
     let rule_set = rules(rule);
