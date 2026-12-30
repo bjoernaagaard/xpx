@@ -1,4 +1,4 @@
-use ruff_python_ast::{Expr, ExprAttribute};
+use ruff_python_ast::{Expr, ExprAttribute, ExprContext};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -18,7 +18,8 @@ pub fn check(checker: &mut Checker<'_>, attr: &ExprAttribute) {
     let Expr::Call(call) = attr.value.as_ref() else {
         return;
     };
-    if has_keyword_unpacking(&call.arguments)
+    if !matches!(attr.ctx, ExprContext::Load)
+        || has_keyword_unpacking(&call.arguments)
         || call.arguments.args.iter().any(Expr::is_starred_expr)
         || call.arguments.find_keyword("delete").is_some_and(
             |keyword| !matches!(&keyword.value, Expr::BooleanLiteral(value) if value.value),

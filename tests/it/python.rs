@@ -44,6 +44,7 @@ fn temporary_directory_discarded_owner() {
         "import tempfile\ntempfile.TemporaryDirectory(delete=False).name\ntempfile.TemporaryDirectory(delete=flag).name\ntempfile.TemporaryDirectory(delete=1).name\n",
         "import tempfile\ntempfile.TemporaryDirectory(**opts).name\ntempfile.TemporaryDirectory(*args).name\ntempfile.TemporaryDirectory(delete=True, **opts).name\n",
         "import tempfile\ntempfile.NamedTemporaryFile().name\ntempfile.TemporaryDirectory().cleanup\n",
+        "from tempfile import TemporaryDirectory as T\nT().name = 'replacement'\ndel T().name\n",
         "from tempfile import TemporaryDirectory as T\ndef f(T): return T().name\n",
         "import tempfile\ndef f(tempfile): return tempfile.TemporaryDirectory().name\n",
         "import tempfile\ntempfile = other\ntempfile.TemporaryDirectory().name\n",
