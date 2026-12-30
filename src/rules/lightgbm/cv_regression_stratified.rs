@@ -4,6 +4,7 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::diagnostic::Evidence;
+use crate::edits::append_argument_edit;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -62,15 +63,18 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         if !matches!(&stratified.value, Expr::BooleanLiteral(value) if value.value) {
             return;
         }
-        Edit::range_replacement("False".into(), stratified.value.range())
+        Some(Edit::range_replacement(
+            "False".into(),
+            stratified.value.range(),
+        ))
     } else {
-        super::append_option(checker, args, "stratified=False")
+        append_argument_edit(checker, args, "stratified=False")
     };
     checker.report_fact(
         &RULE,
         call.range(),
         MESSAGE,
-        Some(Fix::unsafe_edit(edit)),
+        edit.map(Fix::unsafe_edit),
         Evidence::note(objective.range(), "Regression objective"),
     );
 }

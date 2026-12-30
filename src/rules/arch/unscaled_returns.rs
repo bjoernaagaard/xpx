@@ -7,7 +7,8 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::{MODEL_CONSTRUCTORS, has_keyword_unpacking, last_identifier};
+use crate::rules::arch::MODEL_CONSTRUCTORS;
+use crate::rules::{last_identifier, lists_every_argument};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "arch/unscaled-returns",
@@ -23,10 +24,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str) {
         return;
     }
     let arguments = &call.arguments;
-    if arguments.find_keyword("rescale").is_some()
-        || has_keyword_unpacking(arguments)
-        || arguments.args.iter().any(Expr::is_starred_expr)
-    {
+    if arguments.find_keyword("rescale").is_some() || !lists_every_argument(arguments) {
         return;
     }
     let Some(series) = arguments.find_argument_value("y", 0) else {

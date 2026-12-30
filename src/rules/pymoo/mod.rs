@@ -27,7 +27,7 @@ mod unseeded_run;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{any_over_body, any_over_expr, is_const_false};
 use ruff_python_ast::name::QualifiedName;
-use ruff_python_ast::token::{TokenKind, parenthesized_range};
+use ruff_python_ast::token::parenthesized_range;
 use ruff_python_ast::{
     Alias, Arguments, ExceptHandler, Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt,
     StmtClassDef, StmtImportFrom,
@@ -39,6 +39,7 @@ use rustc_hash::FxHashSet;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
+use crate::rules::{has_keyword_unpacking, lists_every_argument};
 
 pub const RULES: &[&RuleMeta] = &[
     &algorithm_read_after_minimize::RULE,
@@ -253,8 +254,7 @@ fn is_unseeded_run(checker: &Checker<'_>, call: &ExprCall) -> bool {
         )
     };
     is_minimize_call(checker, call)
-        && !has_unpacked_keywords(arguments)
-        && !arguments.args.iter().any(Expr::is_starred_expr)
+        && lists_every_argument(arguments)
         && !["seed", "random_state", "random_seed"]
             .iter()
             .any(|name| arguments.find_keyword(name).is_some())
@@ -279,23 +279,6 @@ fn numpy_random_member<'a: 'e, 'e>(checker: &Checker<'a>, expr: &'e Expr) -> Opt
     }
 }
 
-/// Add `keyword`, written as `name=value`, after the last argument of a call.
-fn append_keyword(checker: &Checker<'_>, arguments: &Arguments, keyword: &str) -> Option<Edit> {
-    // A generator without its own parentheses must be the only argument.
-    if matches!(&*arguments.args, [Expr::Generator(generator)] if !generator.parenthesized) {
-        return None;
-    }
-    let last = checker
-        .tokens()
-        .in_range(arguments.range())
-        .iter()
-        .rev()
-        .skip(1)
-        .find(|token| !token.kind().is_trivia() && token.kind() != TokenKind::Comma)?;
-    let separator = if arguments.is_empty() { "" } else { ", " };
-    Some(Edit::insertion(format!("{separator}{keyword}"), last.end()))
-}
-
 /// Pass a positional argument under `name`.
 fn name_argument(
     checker: &Checker<'_>,
@@ -310,10 +293,6 @@ fn name_argument(
     }
     let start = parenthesized.unwrap_or(value.range()).start();
     Some(Edit::insertion(format!("{name}="), start))
-}
-
-fn has_unpacked_keywords(arguments: &Arguments) -> bool {
-    arguments.keywords.iter().any(|kw| kw.arg.is_none())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -405,7 +384,7 @@ fn can_be_elementwise(class: &StmtClassDef) -> bool {
         let Expr::Call(call) = expr else {
             return false;
         };
-        has_unpacked_keywords(&call.arguments)
+        has_keyword_unpacking(&call.arguments)
             && matches!(&*call.func, Expr::Attribute(init) if init.attr.as_str() == "__init__")
     })
 }

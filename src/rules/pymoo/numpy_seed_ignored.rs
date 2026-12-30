@@ -1,7 +1,6 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::is_docstring_stmt;
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
-use ruff_python_ast::traversal::{EnclosingSuite, suite};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
     Comprehension, Expr, ExprCall, Parameters, Stmt, StmtClassDef, StmtFunctionDef,
@@ -11,11 +10,11 @@ use ruff_python_trivia::indentation_at_offset;
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange};
 
-use super::{
-    append_keyword, is_unseeded_run, numpy_random_member, pymoo_path, statement_separator,
-};
+use super::{is_unseeded_run, numpy_random_member, pymoo_path, statement_separator};
 use crate::checker::Checker;
+use crate::edits::append_argument_edit;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::enclosing_suite;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pymoo/numpy-seed-ignored",
@@ -229,7 +228,7 @@ fn seed_runs<'a>(
                         && seeded_fn.contains_range(run.range())
                 })
         })
-        .map(|run| append_keyword(checker, &run.arguments, &keyword))
+        .map(|run| append_argument_edit(checker, &run.arguments, &keyword))
         .collect::<Option<Vec<Edit>>>()?
         .into_iter();
     let first = edits.next()?;
@@ -291,10 +290,7 @@ impl<'a> StatementVisitor<'a> for MatchingSeeds<'_, 'a> {
 /// Delete the statement, or write `pass` where a block or a line needs a statement.
 fn delete_seed(checker: &Checker<'_>, stmt: &Stmt, parent: Option<&Stmt>) -> Edit {
     let source = checker.source();
-    let block = match parent {
-        Some(parent) => suite(stmt, parent),
-        None => EnclosingSuite::new(checker.module_body(), stmt.into()),
-    };
+    let block = enclosing_suite(checker, stmt, parent);
     // One pass can delete every seed of a block.
     let empties_block = block.is_none_or(|block| {
         block.iter().all(|sibling| {

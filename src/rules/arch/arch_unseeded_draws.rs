@@ -5,11 +5,10 @@ use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::{
-    BOOTSTRAPS, COMPARISONS, Callee, DISTRIBUTIONS, append_keyword, has_keyword_unpacking,
-    is_arch_model, is_option, keyword_value, last_identifier,
-};
+use crate::rules::arch::{BOOTSTRAPS, COMPARISONS, Callee, DISTRIBUTIONS, is_arch_model};
+use crate::rules::{has_keyword_unpacking, is_option, keyword_value, last_identifier};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "arch/arch-unseeded-draws",

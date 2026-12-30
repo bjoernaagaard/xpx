@@ -56,7 +56,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
-pub(crate) fn glum_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
+fn glum_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
     if !checker.resolves_unambiguously_to_module(expr, "glum")
         || !has_consistent_import_target(checker, expr)
     {

@@ -1,7 +1,8 @@
-use super::{following, has_unpacking, member};
+use super::{following, member};
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::append_keyword;
+use crate::rules::has_keyword_unpacking;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, Number, Stmt, helpers::any_over_body};
 use ruff_text_size::Ranged;
@@ -209,7 +210,7 @@ fn assigned<'a>(checker: &mut Checker<'a>, pred: &'a ExprCall, receiver: &'a Exp
 }
 
 fn scorer<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if has_unpacking(call)
+    if has_keyword_unpacking(&call.arguments)
         || ["response_method", "needs_proba", "needs_threshold"]
             .iter()
             .any(|key| call.arguments.find_keyword(key).is_some())

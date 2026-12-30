@@ -3,9 +3,9 @@ use ruff_python_ast::{Expr, ExprAttribute, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::deletion;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::linearmodels::{ALL_MODELS, expected_to_raise, is_result};
-use crate::rules::pandas::deletion;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "linearmodels/statsmodels-result-name",

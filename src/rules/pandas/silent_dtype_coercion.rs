@@ -4,8 +4,9 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::previous_siblings;
 
-use super::{enclosing_suite, is_pandas_function, numpy_member};
+use super::{current_suite, is_pandas_function, numpy_member};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/silent-dtype-coercion",
@@ -73,13 +74,9 @@ fn is_assigned_parsed_numbers<'a>(checker: &Checker<'a>, series: &'a Expr) -> bo
         return false;
     }
     let series = ComparableExpr::from(series);
-    semantic
-        .current_statement_id()
-        .and_then(|id| enclosing_suite(checker, statement, id))
+    current_suite(checker)
         .is_some_and(|suite| {
-            suite
-                .iter()
-                .take_while(|sibling| sibling.start() < statement.start())
+            previous_siblings(&suite).iter()
                 .filter_map(Stmt::as_assign_stmt)
                 .any(|assign| {
                     matches!(assign.targets.as_slice(), [target] if ComparableExpr::from(target) == series)

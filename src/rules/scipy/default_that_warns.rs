@@ -1,7 +1,9 @@
 use crate::checker::Checker;
+use crate::edits::last_argument_range;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::has_keyword_unpacking;
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{ArgOrKeyword, Arguments, Expr, ExprCall, token::parenthesized_range};
+use ruff_python_ast::{Arguments, Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -19,7 +21,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, path: &[&str]) {
         ["sparse", "linalg", "gmres"] => {
             if let Some(callback) = args.find_keyword("callback")
                 && args.find_keyword("callback_type").is_none()
-                && !has_kwargs(args)
+                && !has_keyword_unpacking(args)
             {
                 checker.report_full(
                     &RULE,
@@ -65,27 +67,17 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, path: &[&str]) {
     }
 }
 
-fn has_kwargs(args: &Arguments) -> bool {
-    args.keywords.iter().any(|kw| kw.arg.is_none())
-}
-
 // A splat makes the position indeterminate in both positional exclusions.
 fn has_positional(args: &Arguments, position: usize) -> bool {
     args.args.len() >= position && !args.args.iter().any(Expr::is_starred_expr)
 }
 
 fn check_reader(checker: &mut Checker<'_>, args: &Arguments, reader: &str) {
-    if args.find_keyword("spmatrix").is_some() || has_kwargs(args) {
+    if args.find_keyword("spmatrix").is_some() || has_keyword_unpacking(args) {
         return;
     }
-    let range = match args.iter_source_order().last() {
-        None => return,
-        Some(ArgOrKeyword::Arg(Expr::Generator(g))) if !g.parenthesized => return,
-        Some(ArgOrKeyword::Arg(arg)) => {
-            parenthesized_range(arg.into(), args.into(), checker.tokens())
-                .unwrap_or_else(|| arg.range())
-        }
-        Some(ArgOrKeyword::Keyword(kw)) => kw.range(),
+    let Some(range) = last_argument_range(checker, args) else {
+        return;
     };
     let message = if reader == "hb_read" {
         "hb_read without spmatrix= warns DeprecationWarning, because SciPy 1.20 will return \
@@ -113,7 +105,7 @@ fn check_zoom(checker: &mut Checker<'_>, args: &Arguments) {
         {
             return;
         }
-    } else if !has_kwargs(args) {
+    } else if !has_keyword_unpacking(args) {
         checker.report_with_fix(
             &RULE,
             grid.range(),

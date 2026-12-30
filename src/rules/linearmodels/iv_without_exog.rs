@@ -3,9 +3,10 @@ use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::{ImportTarget, resolve_or_import};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::is_repeatable_receiver;
 use crate::rules::linearmodels::INSTRUMENT_MODELS;
-use crate::rules::pandas::{is_repeatable_receiver, module_member};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "linearmodels/iv-without-exog",
@@ -33,7 +34,17 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         return;
     }
     let fix = (is_repeatable_receiver(dependent) && checker.semantic().has_builtin_binding("len"))
-        .then(|| module_member(checker, "numpy", "np", "ones"))
+        .then(|| {
+            resolve_or_import(
+                checker,
+                ImportTarget::ModuleMember {
+                    module: "numpy",
+                    alias: "np",
+                    member: "ones",
+                },
+                call.start(),
+            )
+        })
         .flatten()
         .map(|(ones, import)| {
             let column = format!("{ones}((len({}), 1))", checker.slice(dependent));

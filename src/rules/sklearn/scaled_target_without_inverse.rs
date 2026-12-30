@@ -1,7 +1,7 @@
 use super::{called, following, has_call, import_member, method, same, single_arg, single_use};
 use crate::checker::Checker;
+use crate::edits::own_line_indentation;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::own_line_indentation;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, Stmt, StmtAssign};
 use ruff_text_size::Ranged;

@@ -609,7 +609,7 @@ impl<'a> Checker<'a> {
     /// simple assignments (`x = ...` / `x: T = ...`), is not rebound via `global`/`nonlocal`,
     /// and every such assignment satisfies `pred` (evaluated in the assignment's owning scope).
     #[must_use]
-    pub fn all_assignments_match<F>(&self, expr: &'a Expr, pred: F) -> bool
+    pub fn all_assignments_match<F>(&self, expr: &Expr, pred: F) -> bool
     where
         F: Fn(&'a Expr) -> bool,
     {

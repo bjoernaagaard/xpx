@@ -14,10 +14,7 @@ mod supervised_encoder_without_target;
 mod transform_with_test_target;
 mod wrapper_fit_returns_none;
 mod zero_regularization;
-use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{
-    Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt, token::TokenKind,
-};
+use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -157,33 +154,9 @@ fn function_name(expr: &Expr) -> Option<&str> {
     }
 }
 
-fn has_unpacking(args: &Arguments) -> bool {
-    args.args.iter().any(Expr::is_starred_expr) || args.keywords.iter().any(|kw| kw.arg.is_none())
-}
-
 fn has_trivia(checker: &Checker<'_>, args: &Arguments) -> bool {
     checker.indexer().comment_ranges().intersects(args.range())
         || crate::edits::has_continuation_on_range_lines(checker, args.range())
-}
-
-fn append_keyword(checker: &Checker<'_>, args: &Arguments, keyword: &str) -> Option<Fix> {
-    if args.args.iter().any(Expr::is_generator_expr) {
-        return None;
-    }
-    // Insert before a trailing comma, retaining parentheses around the last value.
-    let mut tokens = checker
-        .tokens()
-        .in_range(args.range())
-        .iter()
-        .rev()
-        .skip(1)
-        .filter(|t| !t.kind().is_trivia());
-    let last = tokens.find(|t| t.kind() != TokenKind::Comma)?;
-    let prefix = if args.is_empty() { "" } else { ", " };
-    Some(Fix::unsafe_edit(Edit::insertion(
-        format!("{prefix}{keyword}"),
-        last.end(),
-    )))
 }
 
 fn handles_errors(checker: &Checker<'_>) -> bool {

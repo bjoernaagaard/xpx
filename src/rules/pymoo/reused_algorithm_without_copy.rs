@@ -1,6 +1,5 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{any_over_expr, any_over_stmt, is_const_false};
-use ruff_python_ast::traversal::{EnclosingSuite, suite};
 use ruff_python_ast::{Expr, ExprCall, ExprName, Keyword, Stmt};
 use ruff_python_semantic::{ScopeId, ScopeKind};
 use ruff_text_size::Ranged;
@@ -8,6 +7,7 @@ use ruff_text_size::Ranged;
 use super::is_minimize_call;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::current_suite;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pymoo/reused-algorithm-without-copy",
@@ -71,10 +71,7 @@ fn run_in_place(call: &ExprCall) -> Option<(&ExprName, &Keyword)> {
 fn follows_run(checker: &Checker<'_>, algorithm: &ExprName, owner: ScopeId) -> bool {
     let semantic = checker.semantic();
     let stmt = semantic.current_statement();
-    let block = match semantic.current_statement_parent() {
-        Some(parent) => suite(stmt, parent),
-        None => EnclosingSuite::new(checker.module_body(), stmt.into()),
-    };
+    let block = current_suite(checker);
     let Some(block) = block.filter(|_| is_simple(stmt)) else {
         return false;
     };

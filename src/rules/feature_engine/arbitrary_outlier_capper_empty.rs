@@ -3,6 +3,7 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "feature_engine/arbitrary-outlier-capper-empty",
@@ -18,9 +19,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     }
 
-    if call.arguments.args.iter().any(Expr::is_starred_expr)
-        || call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
-    {
+    if !lists_every_argument(&call.arguments) {
         return;
     }
 

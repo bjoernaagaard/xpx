@@ -4,13 +4,11 @@ use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{Arguments, DictItem, Expr, ExprCall, Operator};
 use ruff_text_size::{Ranged, TextRange};
 
-use super::{
-    PlotlyCall, has_unpacked_keywords, is_string, last_name, mapping_value, plotly_call,
-    plotly_path,
-};
+use super::{PlotlyCall, is_string, last_name, mapping_value, plotly_call, plotly_path};
 use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::has_keyword_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "plotly/marker-size-diameter",
@@ -49,7 +47,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>)
     else {
         return;
     };
-    if has_unpacked_keywords(arguments) || names_other_size_mode(checker) {
+    if has_keyword_unpacking(arguments) || names_other_size_mode(checker) {
         return;
     }
     let message = format!(

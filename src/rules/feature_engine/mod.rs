@@ -5,10 +5,7 @@ pub mod quantiles_capping_invalid_fold;
 pub mod smart_corr_missing_values_raise;
 pub mod smart_corr_model_performance_no_estimator;
 
-use ruff_diagnostics::Edit;
-use ruff_python_ast::token::TokenKind;
-use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
-use ruff_text_size::Ranged;
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -54,7 +51,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
-pub(crate) fn feature_engine_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
+fn feature_engine_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
     if !checker.resolves_unambiguously_to_module(expr, "feature_engine") {
         return None;
     }
@@ -65,39 +62,6 @@ pub(crate) fn feature_engine_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -
         .flatten()
 }
 
-pub(crate) fn is_string_literal(expr: &Expr, expected: &str) -> bool {
+fn is_string_literal(expr: &Expr, expected: &str) -> bool {
     matches!(expr, Expr::StringLiteral(lit) if lit.value.to_str() == expected)
-}
-
-pub(crate) fn set_keyword_edit(
-    checker: &Checker<'_>,
-    args: &Arguments,
-    name: &str,
-    value: &str,
-) -> Option<Edit> {
-    if let Some(kw) = args.find_keyword(name) {
-        return Some(Edit::range_replacement(value.to_string(), kw.value.range()));
-    }
-    if args.args.iter().any(Expr::is_generator_expr)
-        || checker.indexer().comment_ranges().intersects(args.range())
-    {
-        return None;
-    }
-    let tokens = checker.tokens().in_range(args.range());
-    let rpar = tokens.last()?;
-    if rpar.kind() != TokenKind::Rpar {
-        return None;
-    }
-    let kw_text = format!("{name}={value}");
-    if args.is_empty() {
-        return Some(Edit::insertion(kw_text, rpar.start()));
-    }
-    let last_non_trivia = tokens[..tokens.len().saturating_sub(1)]
-        .iter()
-        .rev()
-        .find(|t| !t.kind().is_trivia() && t.kind() != TokenKind::Comma)?;
-    Some(Edit::insertion(
-        format!(", {kw_text}"),
-        last_non_trivia.end(),
-    ))
 }

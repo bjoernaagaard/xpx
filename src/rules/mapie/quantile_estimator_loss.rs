@@ -1,8 +1,9 @@
 use crate::checker::Checker;
+use crate::edits::set_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::{has_keyword_unpacking, keyword_value};
 
-use super::{expected_to_raise, has_unpacking, keyword};
-use crate::rules::arch::set_keyword;
+use super::expected_to_raise;
 use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
@@ -31,10 +32,10 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     }
     let (message, fix) = match *name {
         "GradientBoostingRegressor" | "HistGradientBoostingRegressor" | "LGBMRegressor" => {
-            if has_unpacking(base)
+            if has_keyword_unpacking(&base.arguments)
                 || ["loss", "objective"]
                     .iter()
-                    .filter_map(|k| keyword(base, k))
+                    .filter_map(|k| keyword_value(base, k))
                     .any(|v| {
                         v.as_string_literal_expr()
                             .is_none_or(|s| s.value.to_str() == "quantile")

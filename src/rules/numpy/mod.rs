@@ -73,6 +73,7 @@ use crate::edits::{
     ImportEdit, ImportTarget, has_only_dead_star_imports, has_valid_import_binding, resolve_import,
 };
 use crate::registry::{FixSafety, RuleMeta};
+use crate::rules::enclosing_suite as suite;
 
 pub const RULES: &[&RuleMeta] = &[
     &almost_equal_assert::RULE,
@@ -833,18 +834,6 @@ fn linalg<'a>(checker: &Checker<'_>, call: &'a ExprCall) -> Option<&'a ExprAttri
 fn same(a: &Expr, b: &Expr) -> bool {
     use ruff_python_ast::comparable::ComparableExpr;
     ComparableExpr::from(a) == ComparableExpr::from(b)
-}
-
-fn suite<'a>(
-    checker: &Checker<'a>,
-    stmt: &'a Stmt,
-    parent: Option<&'a Stmt>,
-) -> Option<ruff_python_ast::traversal::EnclosingSuite<'a>> {
-    use ruff_python_ast::traversal::{self, EnclosingSuite};
-    match parent {
-        Some(p) => traversal::suite(stmt, p),
-        None => EnclosingSuite::new(checker.module_body(), stmt.into()),
-    }
 }
 
 fn simple_operand(checker: &Checker<'_>, expr: &Expr) -> bool {

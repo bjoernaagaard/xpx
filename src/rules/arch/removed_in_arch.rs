@@ -1,7 +1,6 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::token::TokenKind;
-use ruff_python_ast::traversal::{EnclosingSuite, suite};
 use ruff_python_ast::{
     Alias, ExceptHandler, Expr, ExprAttribute, ExprCall, Keyword, Stmt, StmtIf, StmtImportFrom,
     StmtTry,
@@ -11,10 +10,13 @@ use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextSize};
 
 use crate::checker::Checker;
+use crate::edits::own_line_indentation;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::{
-    BLOCK_BOOTSTRAPS, BOOTSTRAPS, COMPARISONS, Callee, DISTRIBUTIONS, callee, expected_to_raise,
-    has_keyword_unpacking, is_instance_of, keyword_value, last_identifier, own_line_indentation,
+    BLOCK_BOOTSTRAPS, BOOTSTRAPS, COMPARISONS, Callee, DISTRIBUTIONS, callee, is_instance_of,
+};
+use crate::rules::{
+    current_suite, in_raises_context, keyword_value, last_identifier, lists_every_argument,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -107,10 +109,7 @@ fn report_future_import<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 }
 
 fn delete_import<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Edit {
-    let siblings = match checker.semantic().current_statement_parent() {
-        Some(parent) => suite(stmt, parent),
-        None => EnclosingSuite::new(checker.module_body(), stmt.into()),
-    };
+    let siblings = current_suite(checker);
     // One pass can delete every import from `arch.__future__`, and a block needs a statement.
     let empties_block = siblings.is_none_or(|block| block.iter().all(is_future_import));
     if empties_block
@@ -324,9 +323,7 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str, r
             if is_compat_code(checker) {
                 return;
             }
-            let can_rename = !has_keyword_unpacking(&call.arguments)
-                && !call.arguments.args.iter().any(Expr::is_starred_expr)
-                && call.arguments.args.len() < 7;
+            let can_rename = lists_every_argument(&call.arguments) && call.arguments.args.len() < 7;
             let fix = can_rename
                 .then(|| rename_keyword(call, keyword, "plot_type"))
                 .flatten()
@@ -456,7 +453,7 @@ fn check_random_state_property<'a>(checker: &mut Checker<'a>, attribute: &'a Exp
 /// Returns `true` inside a `try` that catches the error of a removed form, behind a version check,
 /// and in a block that expects an error or a warning.
 fn is_compat_code(checker: &Checker<'_>) -> bool {
-    expected_to_raise(checker)
+    in_raises_context(checker)
         || checker
             .semantic()
             .current_statements()

@@ -7,8 +7,10 @@ use ruff_python_ast::{Expr, ExprAttribute, ExprContext, ExprName};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::own_line_indentation;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::{COMPARISONS, expected_to_raise, is_instance_of, own_line_indentation};
+use crate::rules::arch::{COMPARISONS, is_instance_of};
+use crate::rules::in_raises_context;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "arch/results-before-compute",
@@ -43,7 +45,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, attribute: &'a ExprAttribute) {
     } else {
         None
     };
-    if expected_to_raise(checker) {
+    if in_raises_context(checker) {
         return;
     }
     let message = format!(

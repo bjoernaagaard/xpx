@@ -6,8 +6,8 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    add_argument, is_integer_literal, is_pandas_function, last_argument_end, lists_every_argument,
-    method_suffix_range, range_in_parent, value_range,
+    add_argument, is_integer_literal, is_pandas_function, last_argument_range,
+    lists_every_argument, method_suffix_range, range_in_parent, value_range,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -128,8 +128,11 @@ fn is_negative(rows: &Expr) -> bool {
 
 /// Source of the read with `nrows=` after its arguments.
 fn with_nrows(checker: &Checker<'_>, read: &ExprCall, rows: &str) -> String {
-    let arguments = last_argument_end(checker, &read.arguments).map_or("", |end| {
-        checker.slice(TextRange::new(read.arguments.inner_range().start(), end))
+    let arguments = last_argument_range(checker, &read.arguments).map_or("", |last| {
+        checker.slice(TextRange::new(
+            read.arguments.inner_range().start(),
+            last.end(),
+        ))
     });
     let separator = if arguments.is_empty() { "" } else { ", " };
     format!(

@@ -2,8 +2,9 @@ use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
-use super::{PlotlyCall, append_keywords};
+use super::PlotlyCall;
 use crate::checker::Checker;
+use crate::edits::append_argument_edit;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -47,12 +48,12 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>)
     }
     let fix = if is_express {
         // `px.box` takes no style of the trace, so the figure sets it.
-        append_keywords(checker, arguments, "points=False").map(|points| {
+        append_argument_edit(checker, arguments, "points=False").map(|points| {
             let style = format!(".update_traces({MINIMAL_BOX})");
             Fix::unsafe_edits(points, [Edit::insertion(style, call.end())])
         })
     } else {
-        append_keywords(
+        append_argument_edit(
             checker,
             arguments,
             &format!("boxpoints=False, {MINIMAL_BOX}"),

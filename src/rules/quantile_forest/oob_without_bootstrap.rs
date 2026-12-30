@@ -3,8 +3,9 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::set_keyword_value;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::quantile_forest::set_keyword;
+use crate::rules::has_keyword_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "quantile_forest/oob-without-bootstrap",
@@ -36,7 +37,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, ctor: &str) {
             "Out-of-bag estimation requires bootstrap=True; RandomForestQuantileRegressor raises ValueError when bootstrap=False and oob_score is enabled. Set bootstrap=True or oob_score=False."
         }
         "ExtraTreesQuantileRegressor" => {
-            let has_kwargs_splat = call.arguments.keywords.iter().any(|kw| kw.arg.is_none());
+            let has_kwargs_splat = has_keyword_unpacking(&call.arguments);
             if has_kwargs_splat || bootstrap_kw.is_some_and(|kw| !is_false(&kw.value)) {
                 return;
             }
@@ -45,7 +46,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, ctor: &str) {
         _ => return,
     };
 
-    if let Some(edit) = set_keyword(checker, &call.arguments, "bootstrap", "True") {
+    if let Some(edit) = set_keyword_value(checker, &call.arguments, "bootstrap", "True") {
         checker.report_with_fix(&RULE, call.range(), message, Fix::unsafe_edit(edit));
     } else {
         checker.report(&RULE, call.range(), message);

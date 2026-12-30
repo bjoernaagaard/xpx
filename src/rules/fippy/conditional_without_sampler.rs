@@ -6,9 +6,9 @@ use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::fippy::{
-    ExplainerAssignment, assigned_explainer_call, has_keyword_unpacking,
-    preceding_statements_in_scope, receiver_resolves_to_range,
+    ExplainerAssignment, assigned_explainer_call, receiver_resolves_to_range,
 };
+use crate::rules::{lists_every_argument, previous_siblings, suites_in_scope};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "fippy/conditional-without-sampler",
@@ -43,7 +43,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str, re
     let name = receiver_name.id.as_str();
 
     let mut lacks_sampler: Option<(bool, ruff_text_size::TextRange)> = None;
-    for stmt in preceding_statements_in_scope(checker) {
+    let suites = suites_in_scope(checker);
+    for stmt in suites.iter().flat_map(previous_siblings) {
         match assigned_explainer_call(checker, stmt, name) {
             ExplainerAssignment::Explainer(ctor, range) => {
                 lacks_sampler = Some((explainer_lacks_sampler(ctor), range));
@@ -96,7 +97,5 @@ fn explainer_lacks_sampler(ctor: &ExprCall) -> bool {
     if let Some(kw) = ctor.arguments.find_keyword("sampler") {
         return matches!(kw.value, Expr::NoneLiteral(_));
     }
-    !has_keyword_unpacking(&ctor.arguments)
-        && !ctor.arguments.args.iter().any(Expr::is_starred_expr)
-        && ctor.arguments.args.len() < 4
+    lists_every_argument(&ctor.arguments) && ctor.arguments.args.len() < 4
 }

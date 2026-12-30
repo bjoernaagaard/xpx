@@ -2,7 +2,7 @@ pub mod boxcox_guerrero_without_season_length;
 pub mod indptr_missing_zero;
 pub mod local_robust_invalid_scale;
 
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Number, Stmt, UnaryOp};
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -39,7 +39,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
 }
 
-pub(crate) fn coreforecast_callable<'a>(checker: &Checker<'a>, func: &'a Expr) -> Option<&'a str> {
+fn coreforecast_callable<'a>(checker: &Checker<'a>, func: &'a Expr) -> Option<&'a str> {
     if !checker.resolves_unambiguously_to_module(func, "coreforecast") {
         return None;
     }
@@ -47,16 +47,5 @@ pub(crate) fn coreforecast_callable<'a>(checker: &Checker<'a>, func: &'a Expr) -
     match qualified.segments() {
         ["coreforecast", .., name] => Some(name),
         _ => None,
-    }
-}
-
-pub(crate) fn is_nonpositive_int_literal(expr: &Expr) -> bool {
-    match expr {
-        Expr::NumberLiteral(num) => matches!(&num.value, Number::Int(v) if v.as_i64() == Some(0)),
-        Expr::UnaryOp(unary) if matches!(unary.op, UnaryOp::USub) => matches!(
-            unary.operand.as_ref(),
-            Expr::NumberLiteral(num) if matches!(&num.value, Number::Int(_))
-        ),
-        _ => false,
     }
 }

@@ -1,11 +1,12 @@
-use crate::rules::pandas::{append_argument, lists_every_argument};
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 use std::cell::Cell;
 
 use crate::checker::Checker;
+use crate::edits::append_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "tslearn/scaler-inverse-per-timeseries",

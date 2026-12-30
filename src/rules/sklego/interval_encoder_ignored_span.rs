@@ -7,6 +7,7 @@ use crate::checker::Checker;
 use crate::diagnostic::Evidence;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "sklego/interval-encoder-ignored-span",
@@ -19,7 +20,7 @@ pub static RULE: RuleMeta = RuleMeta {
 
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     let args = &call.arguments;
-    if super::has_unpacking(args) {
+    if !lists_every_argument(args) {
         return;
     }
     let Some(span) = args.find_argument("span", 1) else {

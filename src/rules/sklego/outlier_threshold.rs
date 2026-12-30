@@ -5,6 +5,7 @@ use ruff_text_size::Ranged;
 use super::{model_name, positive_decimal};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "sklego/outlier-threshold",
@@ -17,9 +18,7 @@ pub static RULE: RuleMeta = RuleMeta {
 
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     let args = &call.arguments;
-    if args.keywords.iter().any(|kw| kw.arg.is_none())
-        || args.args.iter().any(Expr::is_starred_expr)
-    {
+    if !lists_every_argument(args) {
         return;
     }
     if matches!(name, "PCAOutlierDetection" | "UMAPOutlierDetection") {

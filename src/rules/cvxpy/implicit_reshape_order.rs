@@ -1,10 +1,9 @@
 use super::leaf;
 use crate::checker::Checker;
 use crate::diagnostic::Evidence;
-use crate::edits::has_continuation_on_range_lines;
+use crate::edits::{append_keyword, has_continuation_on_range_lines};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::append_keyword;
-use crate::rules::pandas::lists_every_argument;
+use crate::rules::lists_every_argument;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;

@@ -5,8 +5,8 @@ use ruff_python_semantic::{BindingKind, Imported};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
+use crate::edits::append_keyword_without_comments;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::optuna::append_keyword_edit;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "optuna/deprecated-suggest-api",
@@ -52,7 +52,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, attr: &'a ExprAt
                 checker.slice(high),
             );
             if allow_fix
-                && let Some(append) = append_keyword_edit(checker, &call.arguments, "log=True")
+                && let Some(append) =
+                    append_keyword_without_comments(checker, &call.arguments, "log=True")
             {
                 let rename =
                     Edit::range_replacement("suggest_float".to_string(), attr.attr.range());

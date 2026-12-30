@@ -7,8 +7,8 @@ use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 
 use crate::checker::Checker;
+use crate::edits::own_line_indentation;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::own_line_indentation;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "arch/forecast-per-origin",

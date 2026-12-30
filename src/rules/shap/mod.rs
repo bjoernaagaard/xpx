@@ -20,6 +20,7 @@ use crate::checker::Checker;
 use crate::edits::is_unconditional_in_scope;
 use crate::edits::{ensure_import, remove_keyword_argument};
 use crate::registry::{FixSafety, RuleMeta};
+use crate::rules::lists_every_argument;
 
 pub const RULES: &[&RuleMeta] = &[
     &beeswarm_ax_with_plot_size::RULE,
@@ -124,12 +125,7 @@ fn lacks_background(arguments: &Arguments) -> bool {
     if let Some(data) = arguments.find_keyword("data") {
         return data.value.is_none_literal_expr();
     }
-    arguments.args.len() < 2
-        && !arguments.args.iter().any(Expr::is_starred_expr)
-        && arguments
-            .keywords
-            .iter()
-            .all(|keyword| keyword.arg.is_some())
+    arguments.args.len() < 2 && lists_every_argument(arguments)
 }
 
 /// Replace the value of `keyword`, unless that drops a comment or injects quotes into an f-string.

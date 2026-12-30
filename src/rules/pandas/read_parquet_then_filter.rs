@@ -7,7 +7,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    add_argument, enclosing_suite, is_integer_literal, is_pandas_function, is_value_comparison,
+    add_argument, current_suite, is_integer_literal, is_pandas_function, is_value_comparison,
     lists_every_argument, mentions, method_call, single_index,
 };
 
@@ -28,10 +28,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, statement: &'a Stmt) {
     let Some(filter) = RowFilter::from_statement(statement) else {
         return;
     };
-    let semantic = checker.semantic();
-    let Some((previous, read)) = semantic
-        .current_statement_id()
-        .and_then(|id| enclosing_suite(checker, statement, id))
+    let Some((previous, read)) = current_suite(checker)
         .and_then(|suite| suite.previous_sibling())
         .and_then(|previous| Some((previous, read_into(checker, previous, filter.frame)?)))
     else {

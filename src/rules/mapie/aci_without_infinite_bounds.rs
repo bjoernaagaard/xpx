@@ -6,10 +6,11 @@ use ruff_python_semantic::analyze::typing::find_binding_value;
 use ruff_python_semantic::{BindingId, BindingKind, NodeId, ScopeId, ScopeKind, SemanticModel};
 use ruff_text_size::{Ranged, TextSize};
 
-use super::{constructor, has_unpacking, is_fluent_update_method, keyword, member};
+use super::{constructor, is_fluent_update_method, member};
 use crate::checker::Checker;
+use crate::edits::set_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::set_keyword;
+use crate::rules::{has_keyword_unpacking, keyword_value};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "mapie/aci-without-infinite-bounds",
@@ -24,8 +25,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let Some(attr) = call.func.as_attribute_expr() else {
         return;
     };
-    if has_unpacking(call)
-        || keyword(call, "allow_infinite_bounds")
+    if has_keyword_unpacking(&call.arguments)
+        || keyword_value(call, "allow_infinite_bounds")
             .is_some_and(|v| v.as_boolean_literal_expr().is_some_and(|b| b.value))
     {
         return;
@@ -261,16 +262,16 @@ fn is_aci_constructor<'a>(checker: &Checker<'a>, rhs: &'a Expr) -> bool {
     !chains_method_changing_set_params(rhs)
         && constructor(rhs).is_some_and(|c| {
             member(checker, &c.func) == Some("TimeSeriesRegressor")
-                && keyword(c, "method")
+                && keyword_value(c, "method")
                     .and_then(Expr::as_string_literal_expr)
                     .is_some_and(|s| s.value.to_str() == "aci")
         })
 }
 
 fn changes_method_from_aci(call: &ExprCall) -> bool {
-    has_unpacking(call)
+    has_keyword_unpacking(&call.arguments)
         || !call.arguments.args.is_empty()
-        || keyword(call, "method").is_some_and(|v| {
+        || keyword_value(call, "method").is_some_and(|v| {
             v.as_string_literal_expr()
                 .is_none_or(|s| s.value.to_str() != "aci")
         })

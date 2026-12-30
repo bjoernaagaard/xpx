@@ -2,7 +2,7 @@ use super::{any_arg, called, import_member, member};
 use crate::checker::Checker;
 use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::pandas::lists_every_argument;
+use crate::rules::{ambiguous_class_binding, lists_every_argument};
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, token::parenthesized_range};
 use ruff_text_size::Ranged;
@@ -22,7 +22,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     };
     if !lists_every_argument(&call.arguments)
-        || crate::rules::cvxpy::ambiguous_class_binding(checker, &call.func)
+        || ambiguous_class_binding(checker, &call.func)
         || any_arg(call, |e| scaler(checker, e))
     {
         return;
@@ -122,7 +122,7 @@ fn explicit_step(expr: &Expr) -> bool {
 fn sensitive(checker: &Checker<'_>, expr: &Expr) -> bool {
     let Expr::Call(call) = expr else { return false };
     checker.resolves_unambiguously_to_module(&call.func, "sklearn")
-        && !crate::rules::cvxpy::ambiguous_class_binding(checker, &call.func)
+        && !ambiguous_class_binding(checker, &call.func)
         && checker
             .semantic()
             .resolve_qualified_name(&call.func)

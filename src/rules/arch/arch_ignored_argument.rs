@@ -5,9 +5,10 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::{
-    Callee, expected_to_raise, has_keyword_unpacking, int_value, is_option, is_other_power,
-    keyword_value,
+use crate::rules::arch::{Callee, is_other_power};
+use crate::rules::{
+    has_keyword_unpacking, in_raises_context, int_value, is_option, keyword_value,
+    lists_every_argument,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -47,10 +48,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, callee: Callee<'
 fn check_mean_arguments(checker: &mut Checker<'_>, call: &ExprCall) {
     let arguments = &call.arguments;
     // `mean` is the third parameter of `arch_model`.
-    if arguments.args.len() > 2
-        || arguments.args.iter().any(Expr::is_starred_expr)
-        || has_keyword_unpacking(arguments)
-    {
+    if arguments.args.len() > 2 || !lists_every_argument(arguments) {
         return;
     }
     let mean = keyword_value(call, "mean");
@@ -138,7 +136,7 @@ fn check_lag_search(checker: &mut Checker<'_>, call: &ExprCall) {
             continue;
         };
         if keyword.value.is_none_literal_expr()
-            || (name == "max_lags" && expected_to_raise(checker))
+            || (name == "max_lags" && in_raises_context(checker))
         {
             continue;
         }

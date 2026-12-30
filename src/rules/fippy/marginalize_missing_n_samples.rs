@@ -3,9 +3,10 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
-use crate::edits::remove_keyword_argument;
+use crate::edits::{remove_keyword_argument, set_keyword_value};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::fippy::{has_keyword_unpacking, restriction_value, set_keyword};
+use crate::rules::fippy::restriction_value;
+use crate::rules::has_keyword_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "fippy/marginalize-missing-n-samples",
@@ -44,7 +45,7 @@ fn check_marginalize<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     }
 
-    if let Some(edit) = set_keyword(checker, &call.arguments, "n_samples", "100") {
+    if let Some(edit) = set_keyword_value(checker, &call.arguments, "n_samples", "100") {
         checker.report_with_fix(
             &RULE,
             call.range(),

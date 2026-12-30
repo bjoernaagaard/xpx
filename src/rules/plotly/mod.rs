@@ -14,7 +14,6 @@ mod three_d_for_two_d;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::name::QualifiedName;
-use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_text_size::Ranged;
 
@@ -123,33 +122,6 @@ fn plotly_path<'a: 'e, 'e>(checker: &Checker<'a>, expr: &'e Expr) -> Option<Qual
             path.segments().first() == Some(&"plotly")
                 && checker.resolves_unambiguously_to_module(expr, "plotly")
         })
-}
-
-fn has_unpacked_keywords(arguments: &Arguments) -> bool {
-    arguments
-        .keywords
-        .iter()
-        .any(|keyword| keyword.arg.is_none())
-}
-
-/// Add `keywords`, written as `name=value`, after the last argument of a call.
-fn append_keywords(checker: &Checker<'_>, arguments: &Arguments, keywords: &str) -> Option<Edit> {
-    // A generator without its own parentheses must be the only argument.
-    if matches!(&*arguments.args, [Expr::Generator(generator)] if !generator.parenthesized) {
-        return None;
-    }
-    let last = checker
-        .tokens()
-        .in_range(arguments.range())
-        .iter()
-        .rev()
-        .skip(1)
-        .find(|token| !token.kind().is_trivia() && token.kind() != TokenKind::Comma)?;
-    let separator = if arguments.is_empty() { "" } else { ", " };
-    Some(Edit::insertion(
-        format!("{separator}{keywords}"),
-        last.end(),
-    ))
 }
 
 /// Replace the last name of a dotted callee, such as `sunburst` in `px.sunburst`.

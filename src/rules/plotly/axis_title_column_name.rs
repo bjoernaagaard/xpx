@@ -1,9 +1,10 @@
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
-use super::{PlotlyCall, has_unpacked_keywords};
+use super::PlotlyCall;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::has_keyword_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "plotly/axis-title-column-name",
@@ -35,7 +36,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>)
         return;
     };
     if arguments.find_keyword("labels").is_some()
-        || has_unpacked_keywords(arguments)
+        || has_keyword_unpacking(arguments)
         || sets_axis_title(checker.source())
     {
         return;

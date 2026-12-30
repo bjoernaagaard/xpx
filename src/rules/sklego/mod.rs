@@ -24,7 +24,6 @@ pub mod unseeded_random_estimator;
 pub mod zero_inflated_roles;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
-use ruff_python_ast::{Arguments, token::TokenKind};
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
 use ruff_text_size::Ranged;
@@ -229,25 +228,6 @@ fn imported_name<'a, 'ast: 'a>(
     }
 }
 
-fn append_keyword(checker: &Checker<'_>, args: &Arguments, keyword: &str) -> Option<Edit> {
-    if matches!(args.args.as_ref(), [Expr::Generator(gen_expr)] if !gen_expr.parenthesized) {
-        return None;
-    }
-    let last = checker
-        .tokens()
-        .in_range(args.range())
-        .iter()
-        .rev()
-        .skip(1)
-        .find(|token| !token.kind().is_trivia())?;
-    let prefix = match last.kind() {
-        TokenKind::Lpar => "",
-        TokenKind::Comma => " ",
-        _ => ", ",
-    };
-    Some(Edit::insertion(format!("{prefix}{keyword}"), last.end()))
-}
-
 fn model_name<'a, 'ast: 'a>(checker: &Checker<'ast>, call: &'a ExprCall) -> Option<&'a str> {
     imported_name(checker, &call.func, "sklearn")
         .or_else(|| imported_name(checker, &call.func, "sklego"))
@@ -375,8 +355,4 @@ fn argument_text<'a>(checker: &Checker<'a>, value: &Expr) -> std::borrow::Cow<'a
 fn fit_receiver(expr: &Expr) -> Option<&Expr> {
     let method = expr.as_call_expr()?.func.as_attribute_expr()?;
     (method.attr.as_str() == "fit").then_some(&method.value)
-}
-
-fn has_unpacking(args: &Arguments) -> bool {
-    args.args.iter().any(Expr::is_starred_expr) || args.keywords.iter().any(|kw| kw.arg.is_none())
 }

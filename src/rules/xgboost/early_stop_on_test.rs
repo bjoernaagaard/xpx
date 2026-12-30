@@ -5,9 +5,9 @@ use rustc_hash::FxHashSet;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::xgboost::{
-    enclosing_block, find_prior_assignment, is_xgb_estimator_call, is_xgboost_symbol,
-    stmt_binds_name,
+use crate::rules::xgboost::{is_xgb_estimator_call, is_xgboost_symbol};
+use crate::rules::{
+    current_suite, extract_fit_stmt, find_prior_assignment, previous_siblings, stmt_binds_name,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -34,20 +34,13 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         return;
     }
 
-    let Some(block) = enclosing_block(checker, stmt) else {
+    let Some(suite) = current_suite(checker) else {
         return;
     };
-    let Some(stmt_idx) = block.iter().position(|s| s.range() == stmt.range()) else {
-        return;
-    };
+    let prior = previous_siblings(&suite);
 
-    let ctor_call = ctor_inline.or_else(|| {
-        let rhs = find_prior_assignment(block, stmt_idx, model_name)?;
-        let Expr::Call(call) = rhs else {
-            return None;
-        };
-        Some(call)
-    });
+    let ctor_call =
+        ctor_inline.or_else(|| find_prior_assignment(prior, model_name)?.as_call_expr());
     let Some(ctor_call) = ctor_call else {
         return;
     };
@@ -55,52 +48,12 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         return;
     }
 
-    if !has_early_stopping(checker, block, stmt_idx, ctor_call, fit_call) {
+    if !has_early_stopping(checker, prior, ctor_call, fit_call) {
         return;
     }
 
-    if holdout_is_scored_later(checker, &block[stmt_idx + 1..], model_name, &eval_pairs) {
+    if holdout_is_scored_later(checker, suite.next_siblings(), model_name, &eval_pairs) {
         checker.report(&RULE, fit_call.range(), MESSAGE);
-    }
-}
-
-fn extract_fit_stmt(stmt: &Stmt) -> Option<(&str, &ExprCall, Option<&ExprCall>)> {
-    match stmt {
-        Stmt::Expr(expr_stmt) => {
-            let Expr::Call(call) = expr_stmt.value.as_ref() else {
-                return None;
-            };
-            let Expr::Attribute(attr) = call.func.as_ref() else {
-                return None;
-            };
-            if attr.attr.as_str() != "fit" {
-                return None;
-            }
-            let Expr::Name(model) = attr.value.as_ref() else {
-                return None;
-            };
-            Some((model.id.as_str(), call, None))
-        }
-        Stmt::Assign(assign) if assign.targets.len() == 1 => {
-            let Expr::Name(model) = &assign.targets[0] else {
-                return None;
-            };
-            let Expr::Call(call) = assign.value.as_ref() else {
-                return None;
-            };
-            let Expr::Attribute(attr) = call.func.as_ref() else {
-                return None;
-            };
-            if attr.attr.as_str() != "fit" {
-                return None;
-            }
-            match attr.value.as_ref() {
-                Expr::Call(ctor) => Some((model.id.as_str(), call, Some(ctor))),
-                Expr::Name(recv) if recv.id == model.id => Some((model.id.as_str(), call, None)),
-                _ => None,
-            }
-        }
-        _ => None,
     }
 }
 
@@ -178,12 +131,11 @@ fn collect_name_items(expr: &Expr) -> Vec<&str> {
     }
 }
 
-fn has_early_stopping<'a>(
-    checker: &Checker<'a>,
-    block: &'a [Stmt],
-    stmt_idx: usize,
-    ctor_call: &'a ExprCall,
-    fit_call: &'a ExprCall,
+fn has_early_stopping(
+    checker: &Checker<'_>,
+    prior: &[Stmt],
+    ctor_call: &ExprCall,
+    fit_call: &ExprCall,
 ) -> bool {
     if has_positive_early_stopping_rounds(ctor_call) || has_positive_early_stopping_rounds(fit_call)
     {
@@ -191,7 +143,7 @@ fn has_early_stopping<'a>(
     }
     for call in [ctor_call, fit_call] {
         if let Some(cb_kw) = call.arguments.find_keyword("callbacks")
-            && callbacks_contain_early_stopping(checker, block, stmt_idx, &cb_kw.value, 0)
+            && callbacks_contain_early_stopping(checker, prior, &cb_kw.value, 0)
         {
             return true;
         }
@@ -210,11 +162,10 @@ fn has_positive_early_stopping_rounds(call: &ExprCall) -> bool {
         })
 }
 
-fn callbacks_contain_early_stopping<'a>(
-    checker: &Checker<'a>,
-    block: &'a [Stmt],
-    stmt_idx: usize,
-    expr: &'a Expr,
+fn callbacks_contain_early_stopping(
+    checker: &Checker<'_>,
+    prior: &[Stmt],
+    expr: &Expr,
     depth: u8,
 ) -> bool {
     if depth >= 4 {
@@ -225,16 +176,13 @@ fn callbacks_contain_early_stopping<'a>(
         Expr::List(list) => list
             .elts
             .iter()
-            .any(|e| callbacks_contain_early_stopping(checker, block, stmt_idx, e, depth + 1)),
+            .any(|e| callbacks_contain_early_stopping(checker, prior, e, depth + 1)),
         Expr::Tuple(tuple) => tuple
             .elts
             .iter()
-            .any(|e| callbacks_contain_early_stopping(checker, block, stmt_idx, e, depth + 1)),
-        Expr::Name(name) => {
-            find_prior_assignment(block, stmt_idx, name.id.as_str()).is_some_and(|rhs| {
-                callbacks_contain_early_stopping(checker, block, stmt_idx, rhs, depth + 1)
-            })
-        }
+            .any(|e| callbacks_contain_early_stopping(checker, prior, e, depth + 1)),
+        Expr::Name(name) => find_prior_assignment(prior, name.id.as_str())
+            .is_some_and(|rhs| callbacks_contain_early_stopping(checker, prior, rhs, depth + 1)),
         _ => false,
     }
 }

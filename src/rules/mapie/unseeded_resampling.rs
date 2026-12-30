@@ -1,8 +1,9 @@
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::{has_keyword_unpacking, keyword_value};
 
-use super::{has_unpacking, keyword, string_keyword};
-use crate::rules::arch::append_keyword;
+use super::string_keyword;
 use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall, Number, Stmt};
 use ruff_python_semantic::Imported;
@@ -18,14 +19,14 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
-    if has_unpacking(call) || keyword(call, "random_state").is_some() {
+    if has_keyword_unpacking(&call.arguments) || keyword_value(call, "random_state").is_some() {
         return;
     }
     let message = match name {
         "CrossConformalRegressor"
         | "CrossConformalClassifier"
         | "CrossConformalizedQuantileRegressor" => {
-            if let Some(cv) = keyword(call, "cv") {
+            if let Some(cv) = keyword_value(call, "cv") {
                 let text = checker.slice(cv);
                 if !integer(cv)
                     || !text.bytes().all(|c| c.is_ascii_digit())
@@ -41,10 +42,10 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         | "BlockBootstrap"
         | "train_conformalize_test_split" => {
             if matches!(checker.semantic().current_statement(), Stmt::Expr(e) if e.value.range() == call.range())
-                || keyword(call, "shuffle")
+                || keyword_value(call, "shuffle")
                     .and_then(Expr::as_boolean_literal_expr)
                     .is_some_and(|b| !b.value)
-                || keyword(call, "resampling").is_some_and(|v| !integer(v))
+                || keyword_value(call, "resampling").is_some_and(|v| !integer(v))
             {
                 return;
             }

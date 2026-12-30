@@ -1,6 +1,7 @@
-use super::{enclosing_suite, import_member, member, method, same, single_arg};
+use super::{import_member, member, method, same, single_arg};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::{current_suite, previous_siblings};
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, Stmt, token::parenthesized_range};
 use ruff_text_size::Ranged;
@@ -76,10 +77,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 }
 
 fn previous_prediction<'a>(checker: &Checker<'a>, model: &Expr, rows: &Expr) -> Option<&'a str> {
-    let suite = enclosing_suite(checker)?;
-    let start = checker.semantic().current_statement().start();
-    let before = suite.partition_point(|stmt| stmt.start() < start);
-    for stmt in suite[..before].iter().rev() {
+    let suite = current_suite(checker)?;
+    for stmt in previous_siblings(&suite).iter().rev() {
         let Stmt::Assign(a) = stmt else { continue };
         let ([Expr::Name(saved)], Expr::Call(call)) = (a.targets.as_slice(), &*a.value) else {
             continue;

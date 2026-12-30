@@ -9,7 +9,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    enclosing_suite, has_comment, is_name, is_repeatable_receiver, isolated_module_member,
+    current_suite, has_comment, is_name, is_repeatable_receiver, isolated_module_member,
     mentions_name, method_call, qualified_in, range_in_parent, single_index,
 };
 
@@ -103,9 +103,7 @@ fn cross_merge<'a>(
     ) else {
         return None;
     };
-    let next = enclosing_suite(checker, statement, semantic.current_statement_id()?)?
-        .next_sibling()?
-        .as_assign_stmt()?;
+    let next = current_suite(checker)?.next_sibling()?.as_assign_stmt()?;
     let [position] = next.targets.as_slice() else {
         return None;
     };

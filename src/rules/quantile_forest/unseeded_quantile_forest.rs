@@ -1,12 +1,11 @@
-use std::path::{Component, Path};
-
 use ruff_diagnostics::Fix;
-use ruff_python_ast::{Expr, ExprCall};
+use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::quantile_forest::append_keyword;
+use crate::rules::{is_ignored_test_path, lists_every_argument};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "quantile_forest/unseeded-quantile-forest",
@@ -23,8 +22,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, ctor: &str) {
     }
 
     if call.arguments.find_keyword("random_state").is_some()
-        || call.arguments.args.iter().any(Expr::is_starred_expr)
-        || call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
+        || !lists_every_argument(&call.arguments)
     {
         return;
     }
@@ -37,22 +35,4 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, ctor: &str) {
     } else {
         checker.report(&RULE, call.range(), message);
     }
-}
-
-fn is_ignored_test_path(path: &Path) -> bool {
-    if path
-        .components()
-        .any(|component| matches!(component, Component::Normal(name) if name == "tests"))
-    {
-        return true;
-    }
-    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    let is_py = path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("py"));
-    file_name == "conftest.py"
-        || (is_py && file_name.starts_with("test_"))
-        || file_name.ends_with("_test.py")
 }

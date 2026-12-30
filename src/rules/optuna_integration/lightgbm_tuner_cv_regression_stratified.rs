@@ -3,8 +3,9 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::set_keyword_value;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::optuna_integration::{has_keyword_unpacking, set_keyword};
+use crate::rules::has_keyword_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "optuna_integration/lightgbm-tuner-cv-regression-stratified",
@@ -39,16 +40,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     }
 
-    let params_expr = call
-        .arguments
-        .find_keyword("params")
-        .map(|kw| &kw.value)
-        .or_else(|| {
-            call.arguments
-                .args
-                .first()
-                .filter(|arg| !arg.is_starred_expr())
-        });
+    let params_expr = call.arguments.find_argument_value("params", 0);
     let Some(Expr::Dict(dict)) = params_expr else {
         return;
     };
@@ -56,17 +48,17 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     }
 
-    if has_keyword_unpacking(&call.arguments)
-        || call.arguments.find_keyword("folds").is_some()
-        || call
-            .arguments
-            .find_keyword("stratified")
-            .is_some_and(|kw| matches!(kw.value, Expr::BooleanLiteral(ref b) if !b.value))
+    if has_keyword_unpacking(&call.arguments) || call.arguments.find_keyword("folds").is_some() {
+        return;
+    }
+    if call
+        .arguments
+        .find_keyword("stratified")
+        .is_some_and(|kw| matches!(&kw.value, Expr::BooleanLiteral(b) if !b.value))
     {
         return;
     }
-
-    if let Some(edit) = set_keyword(checker, &call.arguments, "stratified", "False") {
+    if let Some(edit) = set_keyword_value(checker, &call.arguments, "stratified", "False") {
         checker.report_with_fix(&RULE, call.range(), MESSAGE, Fix::unsafe_edit(edit));
     } else {
         checker.report(&RULE, call.range(), MESSAGE);

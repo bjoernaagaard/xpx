@@ -1,6 +1,6 @@
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::pandas::is_test_path;
+use crate::rules::is_test_path;
 use ruff_python_ast::{Expr, ExprCall, Stmt, helpers::any_over_stmt};
 use ruff_text_size::Ranged;
 

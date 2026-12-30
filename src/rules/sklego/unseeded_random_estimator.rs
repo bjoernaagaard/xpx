@@ -1,12 +1,11 @@
-use std::path::Path;
-
 use ruff_diagnostics::Fix;
 use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
-use super::{append_keyword, has_unpacking};
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::{is_test_path, lists_every_argument};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "sklego/unseeded-random-estimator",
@@ -21,7 +20,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     let args = &call.arguments;
     if args.args.len() > 1
         || args.find_keyword("random_state").is_some()
-        || has_unpacking(args)
+        || !lists_every_argument(args)
         || is_test_path(checker.path())
     {
         return;
@@ -31,15 +30,4 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     );
     let fix = append_keyword(checker, args, "random_state=0").map(Fix::unsafe_edit);
     checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
-}
-
-fn is_test_path(path: &Path) -> bool {
-    path.iter().any(|part| part == "tests")
-        || path
-            .file_name()
-            .and_then(|file| file.to_str())
-            .and_then(|file| file.strip_suffix(".py"))
-            .is_some_and(|stem| {
-                stem == "conftest" || stem.starts_with("test_") || stem.ends_with("_test")
-            })
 }

@@ -1,12 +1,14 @@
 use super::is_quantile;
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{ArgOrKeyword, Expr, ExprCall, Stmt};
+use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_python_semantic::BindingKind;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::diagnostic::Evidence;
+use crate::edits::append_non_generator_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::{current_suite, lists_every_argument};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "xgboost/quantile-eval-without-train-ref",
@@ -27,9 +29,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let Some(train) = args.find_argument_value("dtrain", 1) else {
         return;
     };
-    if args.iter_source_order().any(ArgOrKeyword::is_variadic)
-        || super::expected_failure(checker, call, "ValueError")
-    {
+    if !lists_every_argument(args) || super::expected_failure(checker, call, "ValueError") {
         return;
     }
     let inline = matrix(checker, train);
@@ -72,23 +72,16 @@ fn evaluation_matrix<'a>(checker: &Checker<'a>, eval: &'a Expr) -> Option<&'a Ex
     let ctor = if let Expr::Call(ctor) = eval {
         ctor
     } else {
-        let semantic = checker.semantic();
-        let assignment = super::previous(
-            checker,
-            semantic.current_statement(),
-            semantic.current_statement_parent(),
-        )?
-        .as_assign_stmt()?;
+        let assignment = current_suite(checker)?
+            .previous_sibling()?
+            .as_assign_stmt()?;
         if !checker.all_assignments_match(eval, |value| value.range() == assignment.value.range()) {
             return None;
         }
         assignment.value.as_call_expr()?
     };
     (ctor.arguments.args.len() <= 2
-        && !ctor
-            .arguments
-            .iter_source_order()
-            .any(ArgOrKeyword::is_variadic)
+        && lists_every_argument(&ctor.arguments)
         && is_quantile(checker, ctor))
     .then_some(ctor)
 }
@@ -141,6 +134,6 @@ fn reference_edit(checker: &Checker<'_>, train: &Expr, ctor: &ExprCall) -> Optio
     if let Some(kw) = ctor.arguments.find_keyword("ref") {
         Some(Edit::range_replacement(text.to_owned(), kw.value.range()))
     } else {
-        super::append_option(checker, ctor, &format!("ref={text}"))
+        append_non_generator_argument(checker, &ctor.arguments, &format!("ref={text}"))
     }
 }

@@ -3,11 +3,10 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::{append_keyword, is_option, keyword_value};
-use crate::rules::linearmodels::{
-    FACTOR_MODELS, expected_to_raise, first_keyword, has_unpacking, is_model,
-};
+use crate::rules::linearmodels::{FACTOR_MODELS, expected_to_raise, first_keyword, is_model};
+use crate::rules::{is_option, keyword_value, lists_every_argument};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "linearmodels/cov-option-without-cov-type",
@@ -135,7 +134,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, model: &'a Expr)
     let cluster_option = first_keyword(call, &["cluster_entity", "cluster_time", "clusters"]);
     let kernel_option = first_keyword(call, &["bandwidth", "kernel"]);
     if (cluster_option.is_none() && kernel_option.is_none())
-        || has_unpacking(&call.arguments)
+        || !lists_every_argument(&call.arguments)
         || !checker.is_rule_enabled(&RULE)
     {
         return;

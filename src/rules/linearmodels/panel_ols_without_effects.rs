@@ -3,11 +3,10 @@ use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::{append_keyword, has_keyword_unpacking};
-use crate::rules::linearmodels::{
-    first_keyword, formula_words, formulas, has_categorical_term, has_unpacking,
-};
+use crate::rules::linearmodels::{first_keyword, formula_words, formulas, has_categorical_term};
+use crate::rules::{has_keyword_unpacking, lists_every_argument};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "linearmodels/panel-ols-without-effects",
@@ -24,7 +23,7 @@ const MESSAGE: &str = "In linearmodels, PanelOLS has no effects unless it is tol
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     if name != "PanelOLS"
         || first_keyword(call, &["entity_effects", "time_effects", "other_effects"]).is_some()
-        || has_unpacking(&call.arguments)
+        || !lists_every_argument(&call.arguments)
         || !checker.is_rule_enabled(&RULE)
     {
         return;

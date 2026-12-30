@@ -9,7 +9,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    is_name, last_argument_end, lists_every_argument, method_call, method_without_arguments,
+    is_name, last_argument_range, lists_every_argument, method_call, method_without_arguments,
     range_without_decorators, replacement, single_index, value_range,
 };
 
@@ -163,7 +163,7 @@ fn keys_as_columns(checker: &Checker<'_>, function: &StmtFunctionDef) -> Option<
     if !is_known_shape {
         return None;
     }
-    let arguments = TextRange::new(by.start(), last_argument_end(checker, by)?);
+    let arguments = TextRange::new(by.start(), last_argument_range(checker, by)?.end());
     let text = format!(
         "return {}.groupby{}, as_index=False)[{}].{reduction}()",
         checker.slice(value_range(checker, groupby)),

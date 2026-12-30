@@ -7,7 +7,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    Loop, comprehension_clause, enclosing_suite, has_comment, is_name, is_pandas_function,
+    Loop, comprehension_clause, current_suite, has_comment, is_name, is_pandas_function,
     is_repeatable_receiver, iterable_source, mentions_name, method_call, range_in_parent,
     reads_of_local, replacement, single_index,
 };
@@ -124,8 +124,7 @@ fn stacked_comprehension<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<St
     } else {
         let parts = assigned_name(checker)?;
         let statement = semantic.current_statement();
-        let next = enclosing_suite(checker, statement, semantic.current_statement_id()?)?
-            .next_sibling()?;
+        let next = current_suite(checker)?.next_sibling()?;
         let concats = concats_of(checker, parts);
         let [concat] = concats.as_slice() else {
             return None;
@@ -156,7 +155,6 @@ fn stacked_comprehension<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<St
 /// `parts = []`, a loop that only runs `parts.append(part)`, and a statement with
 /// `pd.concat(parts)`, in that order.
 fn stacked_after_loop<'a>(checker: &Checker<'a>, statement: &'a StmtFor) -> Option<Stacked<'a>> {
-    let semantic = checker.semantic();
     let ([Stmt::Expr(body)], Expr::Name(column)) =
         (statement.body.as_slice(), statement.target.as_ref())
     else {
@@ -172,8 +170,7 @@ fn stacked_after_loop<'a>(checker: &Checker<'a>, statement: &'a StmtFor) -> Opti
     };
     let parts = parts.id.as_str();
 
-    let loop_statement = semantic.current_statement();
-    let suite = enclosing_suite(checker, loop_statement, semantic.current_statement_id()?)?;
+    let suite = current_suite(checker)?;
     let Some(Stmt::Assign(start)) = suite.previous_sibling() else {
         return None;
     };

@@ -1,7 +1,8 @@
-use super::{any_arg, has_call, has_unpacking, member, method, origin};
+use super::{any_arg, has_call, member, method, origin};
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::append_keyword;
+use crate::rules::has_keyword_unpacking;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
@@ -49,7 +50,7 @@ fn pandas(call: &ExprCall, key: &str) -> bool {
 
 fn sparse_encoder(checker: &Checker<'_>, call: &ExprCall) -> bool {
     member(checker, &call.func, "preprocessing") == Some("OneHotEncoder")
-        && !has_unpacking(call)
+        && !has_keyword_unpacking(&call.arguments)
         && ["sparse", "sparse_output"].iter().all(|key| {
             call.arguments
                 .find_keyword(key)

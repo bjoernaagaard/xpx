@@ -16,7 +16,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::pandas::{has_only_literals, is_value_comparison};
+use crate::rules::{has_only_literals, is_value_comparison};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "optimize/repeated-mask",

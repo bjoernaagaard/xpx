@@ -1,9 +1,10 @@
-use crate::rules::pandas::{append_argument, lists_every_argument};
 use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::append_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "tslearn/imputer-constant-missing-value",

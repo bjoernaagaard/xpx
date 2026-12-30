@@ -59,6 +59,7 @@ use crate::edits::{
     ImportTarget, has_continuation_on_range_lines, remove_keyword_argument, resolve_or_import,
 };
 use crate::registry::{FixSafety, RuleMeta};
+use crate::rules::{current_suite, has_keyword_unpacking, last_identifier};
 
 pub const RULES: &[&RuleMeta] = &[
     &array_split_rolling_origin::RULE,
@@ -446,18 +447,7 @@ fn member<'a, 'src: 'a>(checker: &Checker<'src>, expr: &'a Expr, module: &str) -
 }
 
 fn following<'a>(checker: &Checker<'a>) -> &'a [Stmt] {
-    enclosing_suite(checker).map_or(&[], |s| s.next_siblings())
-}
-
-fn enclosing_suite<'a>(
-    checker: &Checker<'a>,
-) -> Option<ruff_python_ast::traversal::EnclosingSuite<'a>> {
-    use ruff_python_ast::traversal::{self, EnclosingSuite};
-    let stmt = checker.semantic().current_statement();
-    match checker.semantic().current_statement_parent() {
-        Some(parent) => traversal::suite(stmt, parent),
-        None => EnclosingSuite::new(checker.module_body(), stmt.into()),
-    }
+    current_suite(checker).map_or(&[], |s| s.next_siblings())
 }
 
 fn pipeline_class_name(class: &str) -> Option<String> {
@@ -585,10 +575,6 @@ fn import_member(
         at,
     )
     .map(|(_, edit)| edit.into_iter())
-}
-
-fn has_unpacking(call: &ExprCall) -> bool {
-    call.arguments.keywords.iter().any(|k| k.arg.is_none())
 }
 
 fn has_trivia(checker: &Checker<'_>, call: &ExprCall) -> bool {
@@ -752,8 +738,7 @@ fn compatibility(checker: &Checker<'_>, exceptions: &[&str], bare: bool) -> bool
                 let ExceptHandler::ExceptHandler(h) = handler;
                 h.type_.as_deref().map_or(bare, |ty| {
                     any_over_expr(ty, |expr| {
-                        crate::rules::arch::last_identifier(expr)
-                            .is_some_and(|name| exceptions.contains(&name))
+                        last_identifier(expr).is_some_and(|name| exceptions.contains(&name))
                     })
                 })
             }),
@@ -823,7 +808,7 @@ fn curve_kwargs(
 ) -> Option<Fix> {
     let args = &call.arguments;
     if !checker.can_insert_quoted_string()
-        || has_unpacking(call)
+        || has_keyword_unpacking(&call.arguments)
         || args.find_keyword("curve_kwargs").is_some()
         || has_trivia(checker, call)
     {

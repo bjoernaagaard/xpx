@@ -6,7 +6,7 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::linearmodels::has_unpacking;
+use crate::rules::lists_every_argument;
 use crate::rules::statsmodels::StatsmodelsCallee;
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -85,7 +85,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, callee: StatsmodelsCall
     let fix = if let Some(kw) = exposure_kw
         && let Some(arg_id) = &kw.arg
         && !positional_offset
-        && !has_unpacking(&call.arguments)
+        && lists_every_argument(&call.arguments)
         && call.arguments.find_keyword("offset").is_none()
     {
         Some(Fix::unsafe_edit(Edit::range_replacement(

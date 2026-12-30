@@ -3,7 +3,6 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::skore::positional_arg;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "skore/comparison-report-too-few",
@@ -21,11 +20,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     }
 
-    let reports_expr = call
-        .arguments
-        .find_keyword("reports")
-        .map(|kw| &kw.value)
-        .or_else(|| positional_arg(&call.arguments, 0));
+    let reports_expr = call.arguments.find_argument_value("reports", 0);
 
     let Some(expr) = reports_expr else {
         return;

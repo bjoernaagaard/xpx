@@ -1,6 +1,8 @@
-use super::{append_keyword, has_unpacking};
 use crate::checker::Checker;
+use crate::edits::append_non_generator_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::lists_every_argument;
+use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall, Number, helpers::any_over_body};
 use ruff_text_size::Ranged;
 
@@ -15,7 +17,10 @@ pub static RULE: RuleMeta = RuleMeta {
 
 pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str) {
     let args = &call.arguments;
-    if args.find_keyword("random_state").is_some() || has_unpacking(args) || args.args.len() >= 7 {
+    if args.find_keyword("random_state").is_some()
+        || !lists_every_argument(args)
+        || args.args.len() >= 7
+    {
         return;
     }
     let reason = match name {
@@ -52,7 +57,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str) {
     }) {
         return;
     }
-    let fix = append_keyword(checker, args, "random_state=0");
+    let fix = append_non_generator_argument(checker, args, "random_state=0").map(Fix::unsafe_edit);
     checker.report_full(
         &RULE,
         RULE.severity,

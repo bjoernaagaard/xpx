@@ -1,13 +1,13 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{Expr, ExprCall, Stmt};
+use ruff_python_ast::{Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::skfolio::{
-    enclosing_block, find_prior_assignment, is_skfolio_optimizer_call, is_train_test_split_call,
-    stmt_binds_name,
+use crate::rules::skfolio::{is_skfolio_optimizer_call, is_train_test_split_call};
+use crate::rules::{
+    current_suite, extract_fit_stmt, find_prior_assignment, previous_siblings, stmt_binds_name,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -36,20 +36,13 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         return;
     };
 
-    let Some(block) = enclosing_block(checker, stmt) else {
+    let Some(suite) = current_suite(checker) else {
         return;
     };
-    let Some(stmt_idx) = block.iter().position(|s| s.range() == stmt.range()) else {
-        return;
-    };
+    let prior = previous_siblings(&suite);
 
-    let ctor_call = ctor_inline.or_else(|| {
-        let rhs = find_prior_assignment(block, stmt_idx, model_name)?;
-        let Expr::Call(call) = rhs else {
-            return None;
-        };
-        Some(call)
-    });
+    let ctor_call =
+        ctor_inline.or_else(|| find_prior_assignment(prior, model_name)?.as_call_expr());
     let Some(ctor_call) = ctor_call else {
         return;
     };
@@ -57,21 +50,22 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         return;
     }
 
+    let following = suite.next_siblings();
     let Some((split_idx, train_name, test_name)) =
-        find_subsequent_split(checker, block, stmt_idx, model_name, input_name.id.as_str())
+        find_subsequent_split(checker, following, model_name, input_name.id.as_str())
     else {
         return;
     };
 
-    if !holdout_consumed_before_refit(&block[split_idx + 1..], model_name, test_name) {
+    if !holdout_consumed_before_refit(&following[split_idx + 1..], model_name, test_name) {
         return;
     }
 
-    if split_idx == stmt_idx + 1
+    if split_idx == 0
         && let Some(fix) = build_reorder_fix(
             checker,
             stmt,
-            &block[split_idx],
+            &following[split_idx],
             input_arg.range(),
             train_name,
         )
@@ -82,59 +76,18 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     }
 }
 
-fn extract_fit_stmt(stmt: &Stmt) -> Option<(&str, &ExprCall, Option<&ExprCall>)> {
-    match stmt {
-        Stmt::Expr(expr_stmt) => {
-            let Expr::Call(call) = expr_stmt.value.as_ref() else {
-                return None;
-            };
-            let Expr::Attribute(attr) = call.func.as_ref() else {
-                return None;
-            };
-            if attr.attr.as_str() != "fit" {
-                return None;
-            }
-            let Expr::Name(model) = attr.value.as_ref() else {
-                return None;
-            };
-            Some((model.id.as_str(), call, None))
-        }
-        Stmt::Assign(assign) if assign.targets.len() == 1 => {
-            let Expr::Name(model) = &assign.targets[0] else {
-                return None;
-            };
-            let Expr::Call(call) = assign.value.as_ref() else {
-                return None;
-            };
-            let Expr::Attribute(attr) = call.func.as_ref() else {
-                return None;
-            };
-            if attr.attr.as_str() != "fit" {
-                return None;
-            }
-            match attr.value.as_ref() {
-                Expr::Call(ctor) => Some((model.id.as_str(), call, Some(ctor))),
-                Expr::Name(recv) if recv.id == model.id => Some((model.id.as_str(), call, None)),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
 fn find_subsequent_split<'a>(
     checker: &Checker<'a>,
-    block: &'a [Stmt],
-    fit_idx: usize,
+    following: &'a [Stmt],
     model_name: &str,
     input_name: &str,
 ) -> Option<(usize, &'a str, &'a str)> {
-    for (offset, stmt) in block[fit_idx + 1..].iter().enumerate() {
+    for (offset, stmt) in following.iter().enumerate() {
         if stmt_refits_model(stmt, model_name) || stmt_binds_name(stmt, model_name) {
             return None;
         }
         if let Some((train, test)) = match_split_of_input(checker, stmt, input_name) {
-            return Some((fit_idx + 1 + offset, train, test));
+            return Some((offset, train, test));
         }
         if stmt_binds_name(stmt, input_name) {
             return None;

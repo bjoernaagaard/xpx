@@ -2,9 +2,10 @@ use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
-use super::{has_unpacked_keywords, name_argument, pymoo_path};
+use super::{name_argument, pymoo_path};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::has_keyword_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pymoo/setup-positional-termination",
@@ -41,7 +42,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     // A positional argument cannot follow a keyword, and a keyword cannot be repeated.
     let can_name = rest.is_empty()
         && arguments.find_keyword("termination").is_none()
-        && !has_unpacked_keywords(arguments);
+        && !has_keyword_unpacking(arguments);
     let fix = can_name
         .then(|| name_argument(checker, arguments, termination, "termination"))
         .flatten()

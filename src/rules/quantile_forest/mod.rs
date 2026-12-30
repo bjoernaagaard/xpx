@@ -3,10 +3,7 @@ pub mod oob_without_bootstrap;
 pub mod quantile_out_of_range;
 pub mod unseeded_quantile_forest;
 
-use ruff_diagnostics::Edit;
-use ruff_python_ast::token::TokenKind;
-use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -49,7 +46,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
-pub(crate) fn qf_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
+fn qf_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
     if !checker.resolves_unambiguously_to_module(expr, "quantile_forest") {
         return None;
     }
@@ -58,43 +55,4 @@ pub(crate) fn qf_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a
     (segments.first() == Some(&"quantile_forest"))
         .then(|| segments.last().copied())
         .flatten()
-}
-
-pub(crate) fn append_keyword(
-    checker: &Checker<'_>,
-    arguments: &Arguments,
-    keyword: &str,
-) -> Option<Edit> {
-    if matches!(&*arguments.args, [Expr::Generator(generator)] if !generator.parenthesized) {
-        return None;
-    }
-    let range = arguments.range();
-    let last = checker
-        .tokens()
-        .in_range(TextRange::new(range.start(), range.end()))
-        .iter()
-        .rev()
-        .filter(|token| !token.kind().is_trivia())
-        .nth(1)?;
-    let separator = match last.kind() {
-        _ if arguments.is_empty() => "",
-        TokenKind::Comma => " ",
-        _ => ", ",
-    };
-    Some(Edit::insertion(format!("{separator}{keyword}"), last.end()))
-}
-
-pub(crate) fn set_keyword(
-    checker: &Checker<'_>,
-    arguments: &Arguments,
-    name: &str,
-    value: &str,
-) -> Option<Edit> {
-    match arguments.find_keyword(name) {
-        Some(keyword) => Some(Edit::range_replacement(
-            value.to_string(),
-            keyword.value.range(),
-        )),
-        None => append_keyword(checker, arguments, &format!("{name}={value}")),
-    }
 }

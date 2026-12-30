@@ -3,10 +3,12 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::set_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::{
-    expected_to_raise, has_keyword_unpacking, int_value, is_arch_model_result, is_option,
-    is_other_power, keyword_value, set_keyword,
+use crate::rules::arch::{is_arch_model_result, is_other_power};
+use crate::rules::{
+    has_keyword_unpacking, in_raises_context, int_value, is_option, keyword_value,
+    lists_every_argument,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -47,7 +49,7 @@ pub fn check<'a>(
         || has_keyword_unpacking(&call.arguments)
         || keyword_value(call, "method").is_some_and(|method| !is_option(method, &["analytic"]))
         || !is_arch_model_result(checker, receiver, has_no_analytic_forecast)
-        || expected_to_raise(checker)
+        || in_raises_context(checker)
     {
         return;
     }
@@ -63,9 +65,7 @@ pub fn check<'a>(
 
 /// Returns `true` if an `arch_model` call builds a model that is not one of squared returns.
 fn has_no_analytic_forecast(model: &ExprCall) -> bool {
-    if has_keyword_unpacking(&model.arguments)
-        || model.arguments.args.iter().any(Expr::is_starred_expr)
-    {
+    if !lists_every_argument(&model.arguments) {
         return false;
     }
     let vol = model.arguments.find_argument_value("vol", 4);

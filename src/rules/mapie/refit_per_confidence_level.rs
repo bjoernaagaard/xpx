@@ -1,8 +1,9 @@
 use crate::checker::Checker;
+use crate::edits::own_line_indentation;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::keyword_value;
 
-use super::{keyword, member};
-use crate::rules::arch::own_line_indentation;
+use super::member;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, Stmt, helpers::any_over_expr};
 use ruff_python_semantic::BindingKind;
@@ -19,7 +20,7 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    let Some(Expr::Name(level)) = keyword(call, "confidence_level") else {
+    let Some(Expr::Name(level)) = keyword_value(call, "confidence_level") else {
         return;
     };
     let semantic = checker.semantic();

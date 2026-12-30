@@ -1,12 +1,13 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Expr, ExprCall, ExprContext, Stmt};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::Ranged;
 use rustc_hash::FxHashSet;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::cvxpy::{is_cvxpy_symbol, unique_local_rhs};
+use crate::rules::{current_suite, find_prior_assignment, previous_siblings, stmt_binds_name};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "cvxpy/unchecked-solver-status",
@@ -46,22 +47,18 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         return;
     };
 
-    let Some(block) = enclosing_block(checker, stmt) else {
+    let Some(suite) = current_suite(checker) else {
         return;
     };
-    let Some(stmt_idx) = block.iter().position(|s| s.range() == stmt.range()) else {
-        return;
-    };
+    let prior = previous_siblings(&suite);
 
-    let Some(problem_call) =
-        find_problem_call(checker, block, stmt_idx, prob_name.id.as_str(), &attr.value)
+    let Some(problem_call) = find_problem_call(checker, prior, prob_name.id.as_str(), &attr.value)
     else {
         return;
     };
 
-    let owned_vars = collect_owned_variables(checker, block, stmt_idx, problem_call);
-    if !has_unchecked_value_consumption(&block[stmt_idx + 1..], prob_name.id.as_str(), &owned_vars)
-    {
+    let owned_vars = collect_owned_variables(checker, prior, problem_call);
+    if !has_unchecked_value_consumption(suite.next_siblings(), prob_name.id.as_str(), &owned_vars) {
         return;
     }
 
@@ -72,79 +69,13 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     }
 }
 
-fn enclosing_block<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Option<&'a [Stmt]> {
-    let target = stmt.range();
-    let Some(parent) = checker.semantic().current_statements().nth(1) else {
-        return Some(checker.module_body());
-    };
-    find_child_block(parent, target)
-}
-
-fn find_child_block(parent: &Stmt, target: TextRange) -> Option<&[Stmt]> {
-    let contains = |body: &[Stmt]| body.iter().any(|s| s.range() == target);
-    match parent {
-        Stmt::FunctionDef(f) => contains(&f.body).then_some(f.body.as_slice()),
-        Stmt::ClassDef(c) => contains(&c.body).then_some(c.body.as_slice()),
-        Stmt::With(w) => contains(&w.body).then_some(w.body.as_slice()),
-        Stmt::If(s) => {
-            if contains(&s.body) {
-                return Some(&s.body);
-            }
-            s.elif_else_clauses
-                .iter()
-                .find(|c| contains(&c.body))
-                .map(|c| c.body.as_slice())
-        }
-        Stmt::For(s) => {
-            if contains(&s.body) {
-                Some(&s.body)
-            } else if contains(&s.orelse) {
-                Some(&s.orelse)
-            } else {
-                None
-            }
-        }
-        Stmt::While(s) => {
-            if contains(&s.body) {
-                Some(&s.body)
-            } else if contains(&s.orelse) {
-                Some(&s.orelse)
-            } else {
-                None
-            }
-        }
-        Stmt::Try(s) => {
-            if contains(&s.body) {
-                return Some(&s.body);
-            }
-            for handler in &s.handlers {
-                let ruff_python_ast::ExceptHandler::ExceptHandler(h) = handler;
-                if contains(&h.body) {
-                    return Some(&h.body);
-                }
-            }
-            if contains(&s.orelse) {
-                return Some(&s.orelse);
-            }
-            contains(&s.finalbody).then_some(s.finalbody.as_slice())
-        }
-        Stmt::Match(s) => s
-            .cases
-            .iter()
-            .find(|c| contains(&c.body))
-            .map(|c| c.body.as_slice()),
-        _ => None,
-    }
-}
-
-fn find_problem_call<'a>(
-    checker: &Checker<'a>,
-    block: &'a [Stmt],
-    stmt_idx: usize,
+fn find_problem_call<'a, 'ast: 'a>(
+    checker: &Checker<'ast>,
+    prior: &'a [Stmt],
     prob_name: &str,
     prob_expr: &'a Expr,
 ) -> Option<&'a ExprCall> {
-    if let Some(rhs) = find_prior_assignment(block, stmt_idx, prob_name) {
+    if let Some(rhs) = find_prior_assignment(prior, prob_name) {
         let Expr::Call(call) = rhs else {
             return None;
         };
@@ -157,30 +88,9 @@ fn find_problem_call<'a>(
     is_cvxpy_symbol(checker, &call.func, "Problem").then_some(call)
 }
 
-fn find_prior_assignment<'a>(block: &'a [Stmt], before_idx: usize, name: &str) -> Option<&'a Expr> {
-    for stmt in block[..before_idx].iter().rev() {
-        match stmt {
-            Stmt::Assign(assign)
-                if assign.targets.len() == 1
-                    && matches!(assign.targets[0], Expr::Name(ref n) if n.id.as_str() == name) =>
-            {
-                return Some(assign.value.as_ref());
-            }
-            Stmt::AnnAssign(ann) if matches!(ann.target.as_ref(), Expr::Name(n) if n.id.as_str() == name) =>
-            {
-                return ann.value.as_deref();
-            }
-            _ if stmt_binds_name(stmt, name) => return None,
-            _ => {}
-        }
-    }
-    None
-}
-
-fn collect_owned_variables<'a>(
-    checker: &Checker<'a>,
-    block: &'a [Stmt],
-    stmt_idx: usize,
+fn collect_owned_variables<'a, 'ast: 'a>(
+    checker: &Checker<'ast>,
+    prior: &'a [Stmt],
     problem_call: &'a ExprCall,
 ) -> FxHashSet<&'a str> {
     struct NameCollector<'a> {
@@ -204,7 +114,7 @@ fn collect_owned_variables<'a>(
         let Expr::Name(name) = expr else {
             continue;
         };
-        let rhs = find_prior_assignment(block, stmt_idx, name.id.as_str())
+        let rhs = find_prior_assignment(prior, name.id.as_str())
             .or_else(|| unique_local_rhs(checker, expr));
         if let Some(Expr::Call(var_call)) = rhs
             && is_cvxpy_symbol(checker, &var_call.func, "Variable")
@@ -306,26 +216,6 @@ impl<'a> Visitor<'a> for ExprScanner<'_> {
             }
             _ => visitor::walk_expr(self, expr),
         }
-    }
-}
-
-fn stmt_binds_name(stmt: &Stmt, name: &str) -> bool {
-    match stmt {
-        Stmt::Assign(a) => a.targets.iter().any(|t| expr_assigns_name(t, name)),
-        Stmt::AnnAssign(a) => a.value.is_some() && expr_assigns_name(&a.target, name),
-        Stmt::AugAssign(a) => expr_assigns_name(&a.target, name),
-        Stmt::Delete(d) => d.targets.iter().any(|t| expr_assigns_name(t, name)),
-        _ => false,
-    }
-}
-
-fn expr_assigns_name(expr: &Expr, name: &str) -> bool {
-    match expr {
-        Expr::Name(n) => n.id.as_str() == name,
-        Expr::Tuple(t) => t.elts.iter().any(|e| expr_assigns_name(e, name)),
-        Expr::List(l) => l.elts.iter().any(|e| expr_assigns_name(e, name)),
-        Expr::Starred(s) => expr_assigns_name(&s.value, name),
-        _ => false,
     }
 }
 

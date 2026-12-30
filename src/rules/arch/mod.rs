@@ -12,12 +12,8 @@ pub mod rescaled_units;
 pub mod results_before_compute;
 pub mod unscaled_returns;
 
-use ruff_diagnostics::Edit;
-use ruff_python_ast::helpers::{any_over_body, any_over_expr};
-use ruff_python_ast::token::TokenKind;
-use ruff_python_ast::whitespace::indentation;
-use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Number, Stmt};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_python_ast::helpers::any_over_body;
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Number, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -137,7 +133,7 @@ pub enum Callee<'a> {
     Method { name: &'a str, receiver: &'a Expr },
 }
 
-pub(crate) fn callee<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> Option<Callee<'a>> {
+fn callee<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> Option<Callee<'a>> {
     if let Some(name) = arch_callable(checker, &call.func) {
         return Some(Callee::Arch(name));
     }
@@ -164,7 +160,7 @@ fn arch_callable<'a>(checker: &Checker<'a>, func: &'a Expr) -> Option<&'a str> {
 
 /// Returns `true` if `expr` is a call that satisfies `pred`, or a variable that the file assigns
 /// from such calls (directly or through simple aliases) and binds in no other way.
-pub(crate) fn traces_to_call<'a>(
+fn traces_to_call<'a>(
     checker: &Checker<'a>,
     expr: &'a Expr,
     pred: &dyn Fn(&'a ExprCall) -> bool,
@@ -194,30 +190,30 @@ fn traces_to_call_depth<'a>(
 }
 
 /// Returns `true` if `expr` is an instance of one of the `arch` classes in `classes`.
-pub(crate) fn is_instance_of<'a>(checker: &Checker<'a>, expr: &'a Expr, classes: &[&str]) -> bool {
+fn is_instance_of<'a>(checker: &Checker<'a>, expr: &'a Expr, classes: &[&str]) -> bool {
     traces_to_call(checker, expr, &|call| {
         arch_callable(checker, &call.func).is_some_and(|name| classes.contains(&name))
     })
 }
 
 /// Returns `true` for a model that `arch_model` or a mean class builds.
-pub(crate) fn is_arch_model<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
+fn is_arch_model<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
     is_instance_of(checker, expr, MODEL_CONSTRUCTORS)
 }
 
 /// Returns `true` for the result of `fit` or `fix` on an `arch` model.
-pub(crate) fn is_arch_result<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
+fn is_arch_result<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
     traces_to_call(checker, expr, &|call| {
         fit_receiver(call).is_some_and(|model| is_arch_model(checker, model))
     })
 }
 
-pub(crate) fn is_arch_model_or_result<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
+fn is_arch_model_or_result<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
     is_arch_model(checker, expr) || is_arch_result(checker, expr)
 }
 
 /// The model in `model.fit(...)` or `model.fix(...)`.
-pub(crate) fn fit_receiver(call: &ExprCall) -> Option<&Expr> {
+fn fit_receiver(call: &ExprCall) -> Option<&Expr> {
     match call.func.as_ref() {
         Expr::Attribute(func) if matches!(func.attr.as_str(), "fit" | "fix") => Some(&func.value),
         _ => None,
@@ -226,7 +222,7 @@ pub(crate) fn fit_receiver(call: &ExprCall) -> Option<&Expr> {
 
 /// Returns `true` for the result of an `arch_model` call that satisfies `pred`, when the file does
 /// not give that model another `volatility`.
-pub(crate) fn is_arch_model_result<'a>(
+fn is_arch_model_result<'a>(
     checker: &Checker<'a>,
     expr: &'a Expr,
     pred: fn(&ExprCall) -> bool,
@@ -252,65 +248,8 @@ fn has_replaced_volatility(checker: &Checker<'_>, model: &Expr) -> bool {
     })
 }
 
-/// Returns `true` inside a `with` block that expects an error or a warning.
-pub(crate) fn expected_to_raise(checker: &Checker<'_>) -> bool {
-    let is_expectation = |expr: &Expr| {
-        matches!(
-            last_identifier(expr),
-            Some(
-                "raises"
-                    | "warns"
-                    | "assertRaises"
-                    | "assertRaisesRegex"
-                    | "assertWarns"
-                    | "assertWarnsRegex"
-            )
-        )
-    };
-    checker.semantic().current_statements().any(|stmt| {
-        matches!(stmt, Stmt::With(with)
-            if with.items.iter().any(|item| any_over_expr(&item.context_expr, is_expectation)))
-    })
-}
-
-/// `name` for the expressions `name` and `<object>.name`.
-pub(crate) fn last_identifier(expr: &Expr) -> Option<&str> {
-    match expr {
-        Expr::Name(name) => Some(name.id.as_str()),
-        Expr::Attribute(attr) => Some(attr.attr.as_str()),
-        _ => None,
-    }
-}
-
-/// Returns `true` if a call passes `**mapping`, which can hold any argument.
-pub(crate) fn has_keyword_unpacking(arguments: &Arguments) -> bool {
-    arguments.keywords.iter().any(|kw| kw.arg.is_none())
-}
-
-pub(crate) fn keyword_value<'a>(call: &'a ExprCall, name: &str) -> Option<&'a Expr> {
-    call.arguments.find_keyword(name).map(|kw| &kw.value)
-}
-
-/// Returns `true` for a string literal that is one of `options` in any case, which is how arch
-/// reads its options.
-pub(crate) fn is_option(expr: &Expr, options: &[&str]) -> bool {
-    matches!(expr, Expr::StringLiteral(string)
-        if options.iter().any(|option| string.value.to_str().eq_ignore_ascii_case(option)))
-}
-
-/// The value of an integer literal, capped at `i64::MAX`.
-pub(crate) fn int_value(expr: &Expr) -> Option<i64> {
-    match expr {
-        Expr::NumberLiteral(number) => match &number.value {
-            Number::Int(value) => Some(value.as_i64().unwrap_or(i64::MAX)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// Returns `true` for a number literal other than 2, the power of a model of squared returns.
-pub(crate) fn is_other_power(expr: &Expr) -> bool {
+fn is_other_power(expr: &Expr) -> bool {
     match expr {
         Expr::NumberLiteral(number) => match &number.value {
             Number::Int(value) => value.as_i64() != Some(2),
@@ -319,68 +258,4 @@ pub(crate) fn is_other_power(expr: &Expr) -> bool {
         },
         _ => false,
     }
-}
-
-/// Add `keyword` (written as `name=value`) after the last argument of a call.
-pub(crate) fn append_keyword(
-    checker: &Checker<'_>,
-    arguments: &Arguments,
-    keyword: &str,
-) -> Option<Edit> {
-    // `f(x for x in y)` takes a second argument only after the generator gets parentheses.
-    if matches!(&*arguments.args, [Expr::Generator(generator)] if !generator.parenthesized) {
-        return None;
-    }
-    let range = arguments.range();
-    let last = checker
-        .tokens()
-        .in_range(TextRange::new(range.start(), range.end()))
-        .iter()
-        .rev()
-        .filter(|token| !token.kind().is_trivia())
-        .nth(1)?;
-    let separator = match last.kind() {
-        _ if arguments.is_empty() => "",
-        TokenKind::Comma => " ",
-        _ => ", ",
-    };
-    Some(Edit::insertion(format!("{separator}{keyword}"), last.end()))
-}
-
-/// Set the keyword `name` of a call to the source text `value`.
-pub(crate) fn set_keyword(
-    checker: &Checker<'_>,
-    arguments: &Arguments,
-    name: &str,
-    value: &str,
-) -> Option<Edit> {
-    match arguments.find_keyword(name) {
-        Some(keyword) => {
-            if checker
-                .indexer()
-                .comment_ranges()
-                .intersects(keyword.value.range())
-            {
-                return None;
-            }
-            Some(Edit::range_replacement(
-                value.to_string(),
-                keyword.value.range(),
-            ))
-        }
-        None => append_keyword(checker, arguments, &format!("{name}={value}")),
-    }
-}
-
-/// The indentation of a statement that starts its own logical line, where a statement fits before it.
-pub(crate) fn own_line_indentation<'a>(checker: &Checker<'a>, stmt: &Stmt) -> Option<&'a str> {
-    let source = checker.source();
-    if checker
-        .indexer()
-        .preceded_by_continuations(stmt.start(), source)
-        .is_some()
-    {
-        return None;
-    }
-    indentation(source, stmt)
 }

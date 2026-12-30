@@ -3,8 +3,10 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::set_keyword_value;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::venn_abers::{has_keyword_unpacking, has_non_none_estimator, set_keyword};
+use crate::rules::has_keyword_unpacking;
+use crate::rules::venn_abers::has_non_none_estimator;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "venn_abers/unseeded-calibration-split",
@@ -57,7 +59,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, class_name: &str
         _ => return,
     };
 
-    if let Some(edit) = set_keyword(checker, &call.arguments, "random_state", "0") {
+    if let Some(edit) = set_keyword_value(checker, &call.arguments, "random_state", "0") {
         checker.report_with_fix(&RULE, call.range(), message, Fix::unsafe_edit(edit));
     } else {
         checker.report(&RULE, call.range(), message);

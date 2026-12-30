@@ -1,7 +1,8 @@
-use super::{category_member, function_name, has_unpacking, inside_column_transformer};
+use super::{category_member, function_name, inside_column_transformer};
 use crate::checker::Checker;
 use crate::edits::{ensure_from_import, ensure_import};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::lists_every_argument;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_python_semantic::Imported;
@@ -33,7 +34,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str) {
         _ => return,
     };
     let args = &call.arguments;
-    if has_unpacking(args)
+    if !lists_every_argument(args)
         || args.keywords.iter().any(|kw| match kw.arg.as_deref() {
             Some("cols" | "verbose" | "return_df") => false,
             Some("use_cat_names") => name != "OneHotEncoder",

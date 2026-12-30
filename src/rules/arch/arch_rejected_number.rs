@@ -4,10 +4,8 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::{
-    COMPARISONS, Callee, expected_to_raise, has_keyword_unpacking, int_value, is_arch_model_result,
-    is_option, keyword_value,
-};
+use crate::rules::arch::{COMPARISONS, Callee, is_arch_model_result};
+use crate::rules::{has_keyword_unpacking, in_raises_context, int_value, is_option, keyword_value};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "arch/arch-rejected-number",
@@ -107,7 +105,7 @@ fn checks_orders(call: &ExprCall) -> bool {
 }
 
 fn report_float(checker: &mut Checker<'_>, keyword: &Keyword, name: &str, count: Count) {
-    if expected_to_raise(checker) {
+    if in_raises_context(checker) {
         return;
     }
     let value = checker.slice(&keyword.value);
@@ -164,7 +162,7 @@ fn check_size(checker: &mut Checker<'_>, keyword: &Keyword) {
         Number::Float(size) if *size >= 1.0 => false,
         _ => return,
     };
-    if expected_to_raise(checker) {
+    if in_raises_context(checker) {
         return;
     }
     let value = checker.slice(&keyword.value);
@@ -205,7 +203,7 @@ fn check_ngarch(checker: &mut Checker<'_>, call: &ExprCall) {
         Some(order) if int_value(order) == Some(0) => (NGARCH_ZERO_MESSAGE, None),
         Some(_) => return,
     };
-    if !expected_to_raise(checker) {
+    if !in_raises_context(checker) {
         checker.report_full(&RULE, RULE.severity, vol.value.range(), message, fix);
     }
 }

@@ -1,11 +1,12 @@
 use ruff_diagnostics::{Edit, Fix, IsolationLevel};
-use ruff_python_ast::token::TokenKind;
-use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ExprName, Number, Stmt};
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ExprName, Number, Stmt};
 use ruff_python_semantic::BindingKind;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::{append_keyword_without_comments, has_comment};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::has_keyword_unpacking;
 use crate::rules::interpret::interpret_member;
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -32,7 +33,13 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, attr: &'a ExprAt
         return;
     }
 
-    let fix = set_keyword_edit(checker, &ctor_call.arguments, "interactions", "0").map(|edit| {
+    let args = &ctor_call.arguments;
+    let fix = match args.find_keyword("interactions") {
+        Some(kw) => (!has_comment(checker, kw.value.range()))
+            .then(|| Edit::range_replacement("0".into(), kw.value.range())),
+        None => append_keyword_without_comments(checker, args, "interactions=0"),
+    }
+    .map(|edit| {
         Fix::unsafe_edit(edit).isolate(IsolationLevel::Group(u32::from(ctor_call.start())))
     });
     checker.report_full(
@@ -136,7 +143,7 @@ fn resolve_ebm_ctor<'a>(checker: &Checker<'a>, receiver: &'a ExprName) -> Option
 }
 
 fn ctor_has_interactions_enabled(call: &ExprCall) -> bool {
-    if call.arguments.keywords.iter().any(|kw| kw.arg.is_none()) {
+    if has_keyword_unpacking(&call.arguments) {
         return false;
     }
     if call.arguments.find_keyword("exclude").is_some() {
@@ -175,45 +182,4 @@ fn is_zero_multiplier_str(raw: &str) -> bool {
         return false;
     };
     !frac.is_empty() && frac.bytes().all(|b| b == b'0')
-}
-
-fn set_keyword_edit(
-    checker: &Checker<'_>,
-    args: &Arguments,
-    name: &str,
-    value: &str,
-) -> Option<Edit> {
-    if let Some(kw) = args.find_keyword(name) {
-        if checker
-            .tokens()
-            .in_range(kw.value.range())
-            .iter()
-            .any(|t| t.kind() == TokenKind::Comment)
-        {
-            return None;
-        }
-        return Some(Edit::range_replacement(value.to_string(), kw.value.range()));
-    }
-    if args.args.iter().any(Expr::is_generator_expr)
-        || checker.indexer().comment_ranges().intersects(args.range())
-    {
-        return None;
-    }
-    let tokens = checker.tokens().in_range(args.range());
-    let rpar = tokens.last()?;
-    if rpar.kind() != TokenKind::Rpar {
-        return None;
-    }
-    let kw_text = format!("{name}={value}");
-    if args.is_empty() {
-        return Some(Edit::insertion(kw_text, rpar.start()));
-    }
-    let last_non_trivia = tokens[..tokens.len().saturating_sub(1)]
-        .iter()
-        .rev()
-        .find(|t| !t.kind().is_trivia() && t.kind() != TokenKind::Comma)?;
-    Some(Edit::insertion(
-        format!(", {kw_text}"),
-        last_non_trivia.end(),
-    ))
 }

@@ -3,7 +3,6 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::fippy::positional_arg;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "fippy/importance-on-training-rows",
@@ -18,11 +17,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if !checker.is_rule_enabled(&RULE) {
         return;
     }
-    let x_expr = call
-        .arguments
-        .find_keyword("X")
-        .map(|kw| &kw.value)
-        .or_else(|| positional_arg(&call.arguments, 0));
+    let x_expr = call.arguments.find_argument_value("X", 0);
     let Some(Expr::Name(name)) = x_expr else {
         return;
     };

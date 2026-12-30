@@ -1,6 +1,6 @@
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::last_identifier;
+use crate::rules::last_identifier;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, helpers::any_over_expr, token::parenthesized_range,

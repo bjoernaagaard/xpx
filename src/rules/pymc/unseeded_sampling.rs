@@ -1,12 +1,11 @@
-use std::path::{Component, Path};
-
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::token::TokenKind;
-use ruff_python_ast::{Arguments, Expr, ExprCall, Number, UnaryOp};
+use ruff_python_ast::{Expr, ExprCall, Number, UnaryOp};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::append_keyword_without_comments;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::{is_ignored_test_path, lists_every_argument};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pymc/unseeded-sampling",
@@ -51,10 +50,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     }
 
-    if is_ignored_test_path(checker.path())
-        || call.arguments.args.iter().any(Expr::is_starred_expr)
-        || call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
-    {
+    if is_ignored_test_path(checker.path()) || !lists_every_argument(&call.arguments) {
         return;
     }
 
@@ -62,7 +58,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let message = format!(
         "{func} without a fixed random_seed= draws different posterior or predictive samples on every run. Pass random_seed=0 (or a seeded numpy.random.Generator)."
     );
-    let fix = append_keyword_edit(checker, &call.arguments, "random_seed=0").map(Fix::unsafe_edit);
+    let fix = append_keyword_without_comments(checker, &call.arguments, "random_seed=0")
+        .map(Fix::unsafe_edit);
     checker.report_full(&RULE, Severity::Warning, call.range(), message, fix);
 }
 
@@ -77,46 +74,4 @@ fn is_neg_one(expr: &Expr) -> bool {
                         if matches!(&num.value, Number::Int(int) if int.as_u8() == Some(1))
                 )
     )
-}
-
-fn is_ignored_test_path(path: &Path) -> bool {
-    if path
-        .components()
-        .any(|component| matches!(component, Component::Normal(name) if name == "tests"))
-    {
-        return true;
-    }
-    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    let is_py = path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("py"));
-    file_name == "conftest.py"
-        || (is_py && file_name.starts_with("test_"))
-        || file_name.ends_with("_test.py")
-}
-
-fn append_keyword_edit(checker: &Checker<'_>, args: &Arguments, keyword: &str) -> Option<Edit> {
-    if args.args.iter().any(Expr::is_generator_expr)
-        || checker.indexer().comment_ranges().intersects(args.range())
-    {
-        return None;
-    }
-    let tokens = checker.tokens().in_range(args.range());
-    let rpar = tokens.last()?;
-    if rpar.kind() != TokenKind::Rpar {
-        return None;
-    }
-    if args.is_empty() {
-        return Some(Edit::insertion(keyword.to_string(), rpar.start()));
-    }
-    let last_non_trivia = tokens[..tokens.len().saturating_sub(1)]
-        .iter()
-        .rev()
-        .find(|t| !t.kind().is_trivia() && t.kind() != TokenKind::Comma)?;
-    Some(Edit::insertion(
-        format!(", {keyword}"),
-        last_non_trivia.end(),
-    ))
 }

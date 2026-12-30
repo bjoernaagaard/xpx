@@ -7,12 +7,13 @@ use ruff_python_semantic::ScopeId;
 use ruff_text_size::Ranged;
 
 use super::{
-    argument_text, fit_receiver, has_unpacking, import_edit_fits, imported_name, is_pipeline,
-    model_name, needs_import_in_scope,
+    argument_text, fit_receiver, import_edit_fits, imported_name, is_pipeline, model_name,
+    needs_import_in_scope,
 };
 use crate::checker::Checker;
 use crate::edits::insert_import_statement;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "sklego/selector-without-feature-names",
@@ -87,7 +88,7 @@ fn selector(
 
 fn replace(checker: &Checker<'_>, step: &ExprCall, name: &str, scope_id: ScopeId) -> Option<Fix> {
     let args = &step.arguments;
-    if checker.indexer().comment_ranges().intersects(step.range()) || has_unpacking(args) {
+    if checker.indexer().comment_ranges().intersects(step.range()) || !lists_every_argument(args) {
         return None;
     }
     let mut imports = Vec::new();

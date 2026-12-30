@@ -13,7 +13,7 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 /// Report the name of a step that `step_order` found to read a column too early.
-pub fn report(checker: &mut Checker<'_>, step: TextRange) {
+pub(super) fn report(checker: &mut Checker<'_>, step: TextRange) {
     checker.report(
         &RULE,
         step,

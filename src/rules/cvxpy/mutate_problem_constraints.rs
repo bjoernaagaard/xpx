@@ -3,7 +3,7 @@ use crate::checker::Checker;
 use crate::diagnostic::Evidence;
 use crate::edits::{ImportTarget, resolve_or_import};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::pandas::method_call;
+use crate::rules::method_call;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Arguments, Expr, Stmt};
 use ruff_text_size::Ranged;

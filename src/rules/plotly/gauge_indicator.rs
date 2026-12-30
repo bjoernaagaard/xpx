@@ -3,9 +3,11 @@ use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Arguments, ExprCall};
 use ruff_text_size::Ranged;
 
-use super::{PlotlyCall, append_keywords, has_unpacked_keywords};
+use super::PlotlyCall;
 use crate::checker::Checker;
+use crate::edits::append_argument_edit;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::has_keyword_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "plotly/gauge-indicator",
@@ -47,7 +49,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>)
 /// Draw a bar in place of the dial. plotly applies `gauge_shape` after `gauge`, so the range and
 /// the thresholds in `gauge` stay in place.
 fn bullet_shape(checker: &Checker<'_>, arguments: &Arguments) -> Option<Edit> {
-    if has_unpacked_keywords(arguments) {
+    if has_keyword_unpacking(arguments) {
         return None;
     }
     match arguments.find_keyword("gauge_shape") {
@@ -56,6 +58,6 @@ fn bullet_shape(checker: &Checker<'_>, arguments: &Arguments) -> Option<Edit> {
             .comment_ranges()
             .intersects(shape.value.range()))
         .then(|| Edit::range_replacement("\"bullet\"".to_owned(), shape.value.range())),
-        None => append_keywords(checker, arguments, "gauge_shape=\"bullet\""),
+        None => append_argument_edit(checker, arguments, "gauge_shape=\"bullet\""),
     }
 }

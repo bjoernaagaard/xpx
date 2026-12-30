@@ -1,10 +1,13 @@
-use ruff_python_ast::{ExceptHandler, Expr, ExprCall, ExprName, Stmt};
+use ruff_python_ast::{Expr, ExprCall, ExprName, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::optuna_integration::{has_keyword_unpacking, integration_member};
+use crate::rules::optuna_integration::integration_member;
+use crate::rules::{
+    has_keyword_unpacking, lists_every_argument, previous_siblings, suites_in_scope,
+};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "optuna_integration/optuna-search-cv-missing-groups",
@@ -52,9 +55,7 @@ fn fit_omits_groups(call: &ExprCall) -> bool {
     if let Some(kw) = call.arguments.find_keyword("groups") {
         return matches!(kw.value, Expr::NoneLiteral(_));
     }
-    if has_keyword_unpacking(&call.arguments)
-        || call.arguments.args.iter().any(Expr::is_starred_expr)
-    {
+    if !lists_every_argument(&call.arguments) {
         return false;
     }
     match call.arguments.args.get(2) {
@@ -64,30 +65,16 @@ fn fit_omits_groups(call: &ExprCall) -> bool {
 }
 
 fn cv_arg(call: &ExprCall) -> Option<&Expr> {
-    call.arguments
-        .find_keyword("cv")
-        .map(|kw| &kw.value)
-        .or_else(|| {
-            if call
-                .arguments
-                .args
-                .iter()
-                .take(3)
-                .any(Expr::is_starred_expr)
-            {
-                None
-            } else {
-                call.arguments.args.get(2)
-            }
-        })
+    call.arguments.find_argument_value("cv", 2)
 }
 
-fn receiver_has_group_cv<'a>(checker: &Checker<'a>, receiver: &ExprName) -> bool {
+fn receiver_has_group_cv(checker: &Checker<'_>, receiver: &ExprName) -> bool {
     let receiver_name = receiver.id.as_str();
-    let mut group_vars: FxHashSet<&'a str> = FxHashSet::default();
+    let suites = suites_in_scope(checker);
+    let mut group_vars: FxHashSet<&str> = FxHashSet::default();
     let mut receiver_cv_is_group: Option<(bool, TextRange)> = None;
 
-    for stmt in preceding_statements_in_scope(checker) {
+    for stmt in suites.iter().flat_map(previous_siblings) {
         if let Some((target, target_range, value)) = single_name_assignment(stmt) {
             if target == receiver_name {
                 if let Some(set_params) = receiver_set_params_call(value, receiver_name) {
@@ -135,9 +122,9 @@ fn receiver_has_group_cv<'a>(checker: &Checker<'a>, receiver: &ExprName) -> bool
         .is_some_and(|bid| checker.semantic().binding(bid).range() == assign_range)
 }
 
-fn apply_set_params<'a>(
-    checker: &Checker<'a>,
-    set_params: &'a ExprCall,
+fn apply_set_params(
+    checker: &Checker<'_>,
+    set_params: &ExprCall,
     group_vars: &FxHashSet<&str>,
     receiver_cv_is_group: &mut Option<(bool, TextRange)>,
     rebound_range: Option<TextRange>,
@@ -188,9 +175,9 @@ fn single_name_assignment(stmt: &Stmt) -> Option<(&str, TextRange, &Expr)> {
     }
 }
 
-fn is_group_splitter_expr<'a>(
-    checker: &Checker<'a>,
-    expr: &'a Expr,
+fn is_group_splitter_expr(
+    checker: &Checker<'_>,
+    expr: &Expr,
     group_vars: &FxHashSet<&str>,
 ) -> bool {
     match expr {
@@ -219,76 +206,4 @@ fn is_group_splitter_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
                 ["sklearn", .., name] if GROUP_SPLITTERS.contains(name)
             )
         })
-}
-
-fn preceding_statements_in_scope<'a>(checker: &Checker<'a>) -> Vec<&'a Stmt> {
-    let stack: Vec<&'a Stmt> = checker.semantic().current_statements().collect();
-    if stack.is_empty() {
-        return Vec::new();
-    }
-    let scope_idx = stack.iter().enumerate().skip(1).find_map(|(idx, stmt)| {
-        matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)).then_some(idx)
-    });
-
-    let mut preceding = Vec::new();
-    let top_idx = scope_idx.map_or(stack.len() - 1, |idx| idx - 1);
-    for idx in (0..=top_idx).rev() {
-        let child = stack[idx];
-        let parent_block = if idx == top_idx {
-            match scope_idx {
-                Some(si) => containing_block(stack[si], child),
-                None => Some(checker.module_body()),
-            }
-        } else {
-            containing_block(stack[idx + 1], child)
-        };
-        if let Some(block) = parent_block {
-            for stmt in block {
-                if std::ptr::eq(stmt, child) {
-                    break;
-                }
-                preceding.push(stmt);
-            }
-        }
-    }
-    preceding
-}
-
-fn containing_block<'a>(parent: &'a Stmt, child: &'a Stmt) -> Option<&'a [Stmt]> {
-    let contains = |block: &[Stmt]| block.iter().any(|stmt| std::ptr::eq(stmt, child));
-    match parent {
-        Stmt::FunctionDef(f) => contains(&f.body).then_some(&f.body),
-        Stmt::ClassDef(c) => contains(&c.body).then_some(&c.body),
-        Stmt::If(if_stmt) => {
-            if contains(&if_stmt.body) {
-                return Some(&if_stmt.body);
-            }
-            if_stmt
-                .elif_else_clauses
-                .iter()
-                .find_map(|clause| contains(&clause.body).then_some(clause.body.as_slice()))
-        }
-        Stmt::For(f) => contains(&f.body)
-            .then_some(f.body.as_slice())
-            .or_else(|| contains(&f.orelse).then_some(f.orelse.as_slice())),
-        Stmt::While(w) => contains(&w.body)
-            .then_some(w.body.as_slice())
-            .or_else(|| contains(&w.orelse).then_some(w.orelse.as_slice())),
-        Stmt::With(w) => contains(&w.body).then_some(&w.body),
-        Stmt::Try(t) => contains(&t.body)
-            .then_some(t.body.as_slice())
-            .or_else(|| contains(&t.orelse).then_some(t.orelse.as_slice()))
-            .or_else(|| contains(&t.finalbody).then_some(t.finalbody.as_slice()))
-            .or_else(|| {
-                t.handlers.iter().find_map(|handler| {
-                    let ExceptHandler::ExceptHandler(h) = handler;
-                    contains(&h.body).then_some(h.body.as_slice())
-                })
-            }),
-        Stmt::Match(m) => m
-            .cases
-            .iter()
-            .find_map(|case| contains(&case.body).then_some(case.body.as_slice())),
-        _ => None,
-    }
 }

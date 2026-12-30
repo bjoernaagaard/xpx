@@ -3,10 +3,10 @@ use ruff_python_ast::{Expr, ExprCall, Keyword};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::has_comment;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::{has_keyword_unpacking, is_option};
 use crate::rules::linearmodels::{FACTOR_MODELS, PANEL_MODELS, expected_to_raise, is_model};
-use crate::rules::pandas::has_comment;
+use crate::rules::{has_keyword_unpacking, is_option};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "linearmodels/unknown-cov-type",

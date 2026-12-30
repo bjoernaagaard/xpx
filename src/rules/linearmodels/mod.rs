@@ -25,10 +25,10 @@ pub mod weights_column_name;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
-use crate::rules::arch::{self, has_keyword_unpacking, keyword_value, last_identifier};
+use crate::rules::{in_raises_context, keyword_value, last_identifier};
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
-use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt, StringFlags};
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt, StringFlags};
 use ruff_text_size::{Ranged, TextRange};
 
 pub const RULES: &[&RuleMeta] = &[
@@ -178,7 +178,7 @@ pub enum Callee<'a> {
     Fit(&'a Expr),
 }
 
-pub(crate) fn callee<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> Option<Callee<'a>> {
+fn callee<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> Option<Callee<'a>> {
     if checker.resolves_unambiguously_to_module(&call.func, "linearmodels") {
         let qualified_name = checker.semantic().resolve_qualified_name(&call.func)?;
         return match qualified_name.segments() {
@@ -200,7 +200,7 @@ pub(crate) fn callee<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> Option<Ca
 
 /// Returns `true` if `expr` builds a model of one of `classes`, or is a variable that is only
 /// assigned such models.
-pub(crate) fn is_model<'a>(checker: &Checker<'a>, expr: &'a Expr, classes: &[&str]) -> bool {
+fn is_model<'a>(checker: &Checker<'a>, expr: &'a Expr, classes: &[&str]) -> bool {
     let is_built = |value: &'a Expr| {
         matches!(value, Expr::Call(call)
         if matches!(
@@ -214,7 +214,7 @@ pub(crate) fn is_model<'a>(checker: &Checker<'a>, expr: &'a Expr, classes: &[&st
 
 /// Returns `true` if `expr` is `<model>.fit(...)` for a model of one of `classes`, or is a variable
 /// that is only assigned such results.
-pub(crate) fn is_result<'a>(checker: &Checker<'a>, expr: &'a Expr, classes: &[&str]) -> bool {
+fn is_result<'a>(checker: &Checker<'a>, expr: &'a Expr, classes: &[&str]) -> bool {
     let is_fit = |value: &'a Expr| {
         matches!(value, Expr::Call(call)
             if matches!(callee(checker, call), Some(Callee::Fit(model))
@@ -223,19 +223,14 @@ pub(crate) fn is_result<'a>(checker: &Checker<'a>, expr: &'a Expr, classes: &[&s
     is_fit(expr) || checker.all_assignments_match(expr, is_fit)
 }
 
-/// Returns `true` if a call unpacks `*args` or `**kwargs`, which can hold any argument.
-pub(crate) fn has_unpacking(arguments: &Arguments) -> bool {
-    has_keyword_unpacking(arguments) || arguments.args.iter().any(Expr::is_starred_expr)
-}
-
 /// Returns `true` where the code expects an error: in a `with` block that asserts one, in a `try`
 /// that catches one, and behind a check for an attribute or a version.
-pub(crate) fn expected_to_raise(checker: &Checker<'_>) -> bool {
+fn expected_to_raise(checker: &Checker<'_>) -> bool {
     let is_probe = |expr: &Expr| {
         last_identifier(expr)
             .is_some_and(|name| matches!(name, "hasattr" | "getattr" | "__version__"))
     };
-    arch::expected_to_raise(checker)
+    in_raises_context(checker)
         || checker
             .semantic()
             .current_statements()
@@ -251,7 +246,7 @@ pub(crate) fn expected_to_raise(checker: &Checker<'_>) -> bool {
 }
 
 /// The name of the first keyword of a call that is one of `names`.
-pub(crate) fn first_keyword<'a>(call: &'a ExprCall, names: &[&str]) -> Option<&'a str> {
+fn first_keyword<'a>(call: &'a ExprCall, names: &[&str]) -> Option<&'a str> {
     call.arguments
         .keywords
         .iter()
@@ -270,7 +265,7 @@ pub struct Formula<'a> {
 
 impl Formula<'_> {
     /// Replace the text between the quotes.
-    pub(crate) fn rewrite(self, text: String) -> Edit {
+    fn rewrite(self, text: String) -> Edit {
         Edit::range_replacement(text, self.text_range)
     }
 }
@@ -281,7 +276,7 @@ impl Ranged for Formula<'_> {
     }
 }
 
-pub(crate) fn formula_literal<'a>(checker: &Checker<'a>, expr: &Expr) -> Option<Formula<'a>> {
+fn formula_literal<'a>(checker: &Checker<'a>, expr: &Expr) -> Option<Formula<'a>> {
     let text_range = match expr {
         Expr::StringLiteral(string) => string.as_single_part_string()?.content_range(),
         Expr::FString(string) => {
@@ -304,23 +299,23 @@ pub(crate) fn formula_literal<'a>(checker: &Checker<'a>, expr: &Expr) -> Option<
 }
 
 /// The words of a formula, such as the names of columns, functions and effects.
-pub(crate) fn formula_words(text: &str) -> impl Iterator<Item = &str> {
+fn formula_words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !is_word_char(c))
 }
 
 /// Returns `true` for a formula with a term such as `C(occupation)`.
-pub(crate) fn has_categorical_term(formula: &str) -> bool {
+fn has_categorical_term(formula: &str) -> bool {
     formula
         .match_indices("C(")
         .any(|(start, _)| !formula[..start].ends_with(is_word_char))
 }
 
-pub(crate) fn is_word_char(c: char) -> bool {
+fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
 /// The literal formulas of a `from_formula` call, which takes one or a dictionary of them.
-pub(crate) fn formulas<'a>(checker: &Checker<'a>, call: &ExprCall) -> Vec<Formula<'a>> {
+fn formulas<'a>(checker: &Checker<'a>, call: &ExprCall) -> Vec<Formula<'a>> {
     match call.arguments.args.first() {
         Some(Expr::Dict(equations)) => equations
             .iter_values()
@@ -345,10 +340,7 @@ pub struct Term {
 }
 
 /// The terms after `~` or `+` that consist only of what `term_len` measures at their start.
-pub(crate) fn formula_terms(
-    text: &str,
-    term_len: fn(&str) -> Option<usize>,
-) -> impl Iterator<Item = Term> {
+fn formula_terms(text: &str, term_len: fn(&str) -> Option<usize>) -> impl Iterator<Item = Term> {
     text.match_indices(['~', '+'])
         .filter_map(move |(operator, _)| {
             let start = skip_whitespace(text, operator + 1);
@@ -368,6 +360,6 @@ pub(crate) fn formula_terms(
 }
 
 /// The offset of the first character at or after `offset` that is not whitespace.
-pub(crate) fn skip_whitespace(text: &str, offset: usize) -> usize {
+fn skip_whitespace(text: &str, offset: usize) -> usize {
     text.len() - text[offset..].trim_start().len()
 }

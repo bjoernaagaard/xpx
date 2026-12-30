@@ -1,12 +1,13 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::token::TokenKind;
-use ruff_python_ast::{Arguments, Expr, ExprCall};
+use ruff_python_ast::{Arguments, ExprCall};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::checker::Checker;
 use crate::edits::{ensure_import, remove_keyword_argument};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::dspy::can_use_dspy_module;
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "dspy/deprecated-two-step-adapter",
@@ -24,9 +25,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     }
 
-    let has_splat = call.arguments.args.iter().any(Expr::is_starred_expr)
-        || call.arguments.keywords.iter().any(|kw| kw.arg.is_none());
-    if has_splat {
+    if !lists_every_argument(&call.arguments) {
         checker.report(&RULE, call.range(), MESSAGE);
         return;
     }

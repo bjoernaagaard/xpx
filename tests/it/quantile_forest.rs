@@ -77,6 +77,13 @@ ok6 = ExtraTreesQuantileRegressor(oob_score=True, **extra_kwargs)
 }
 
 #[test]
+fn replacing_bootstrap_preserves_an_adjacent_comment() {
+    let source = "from quantile_forest import RandomForestQuantileRegressor as RF\nRF(oob_score=True, bootstrap=False# keep\n)\n";
+    let (fixed, _) = apply_fixes(source, &check("oob-without-bootstrap", source), true);
+    assert_eq!(fixed, source.replace("False", "True"));
+}
+
+#[test]
 fn quantile_out_of_range_covers_default_quantiles_predict_score_and_fixes() {
     let source = r#"from quantile_forest import ExtraTreesQuantileRegressor, RandomForestQuantileRegressor
 

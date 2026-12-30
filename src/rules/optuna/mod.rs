@@ -4,10 +4,7 @@ pub mod log_distribution_nonpositive_low;
 pub mod log_with_step;
 pub mod unseeded_sampler;
 
-use ruff_diagnostics::Edit;
-use ruff_python_ast::token::TokenKind;
-use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
-use ruff_text_size::Ranged;
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -67,7 +64,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
-pub(crate) fn optuna_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
+fn optuna_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
     if !checker.resolves_unambiguously_to_module(expr, "optuna") {
         return None;
     }
@@ -76,32 +73,4 @@ pub(crate) fn optuna_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option
     (segments.first() == Some(&"optuna"))
         .then(|| segments.last().copied())
         .flatten()
-}
-
-pub(crate) fn append_keyword_edit(
-    checker: &Checker<'_>,
-    args: &Arguments,
-    keyword: &str,
-) -> Option<Edit> {
-    if args.args.iter().any(Expr::is_generator_expr)
-        || checker.indexer().comment_ranges().intersects(args.range())
-    {
-        return None;
-    }
-    let tokens = checker.tokens().in_range(args.range());
-    let rpar = tokens.last()?;
-    if rpar.kind() != TokenKind::Rpar {
-        return None;
-    }
-    if args.is_empty() {
-        return Some(Edit::insertion(keyword.to_string(), rpar.start()));
-    }
-    let last_non_trivia = tokens[..tokens.len().saturating_sub(1)]
-        .iter()
-        .rev()
-        .find(|t| !t.kind().is_trivia() && t.kind() != TokenKind::Comma)?;
-    Some(Edit::insertion(
-        format!(", {keyword}"),
-        last_non_trivia.end(),
-    ))
 }

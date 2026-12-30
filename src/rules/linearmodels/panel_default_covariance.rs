@@ -4,9 +4,10 @@ use ruff_python_ast::{Arguments, Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::append_keyword;
-use crate::rules::linearmodels::{PANEL_MODELS, first_keyword, has_unpacking, is_model};
+use crate::rules::linearmodels::{PANEL_MODELS, first_keyword, is_model};
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "linearmodels/panel-default-covariance",
@@ -31,7 +32,7 @@ const COVARIANCE_OPTIONS: &[&str] = &[
 pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, model: &'a Expr) {
     let arguments = &call.arguments;
     if arguments.find_keyword("cov_type").is_some()
-        || has_unpacking(arguments)
+        || !lists_every_argument(arguments)
         || !checker.is_rule_enabled(&RULE)
         || !is_model(checker, model, PANEL_MODELS)
     {

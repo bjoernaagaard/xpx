@@ -1,6 +1,7 @@
-use super::{cv_function, group_splitter, has_unpacking, member, method};
+use super::{cv_function, group_splitter, member, method};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::has_keyword_unpacking;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, helpers::any_over_body};
 use ruff_text_size::Ranged;
@@ -77,7 +78,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     }
     if let Some(group) = groups {
         let fix = (params.is_none()
-            && !has_unpacking(call)
+            && !has_keyword_unpacking(&call.arguments)
             && !checker.indexer().comment_ranges().intersects(group.range())
             && !matches!(
                 group.value,

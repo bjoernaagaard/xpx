@@ -1,8 +1,8 @@
 use crate::checker::Checker;
+use crate::edits::own_line_indentation;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::current_suite;
 
-use super::siblings;
-use crate::rules::arch::own_line_indentation;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
     Expr, ExprCall, Stmt, comparable::ComparableExpr, helpers::any_over_expr, token::TokenKind,
@@ -30,7 +30,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     if !call.arguments.keywords.is_empty() || value(stmt).is_none() {
         return;
     }
-    let Some(block) = siblings(checker) else {
+    let Some(block) = current_suite(checker) else {
         return;
     };
     for method in ["predict_interval", "predict_set"] {

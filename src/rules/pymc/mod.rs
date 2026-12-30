@@ -97,7 +97,7 @@ pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
     removed_data_container::check_attribute(checker, attr);
 }
 
-pub(crate) fn is_pymc_root_module(checker: &Checker<'_>, expr: &Expr) -> bool {
+fn is_pymc_root_module(checker: &Checker<'_>, expr: &Expr) -> bool {
     checker.resolves_unambiguously_to_module(expr, "pymc")
         && has_consistent_import_target(checker, expr)
         && checker
@@ -106,7 +106,7 @@ pub(crate) fn is_pymc_root_module(checker: &Checker<'_>, expr: &Expr) -> bool {
             .is_some_and(|qname| qname.segments() == ["pymc"])
 }
 
-pub(crate) fn pymc_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
+fn pymc_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
     if !checker.resolves_unambiguously_to_module(expr, "pymc")
         || !has_consistent_import_target(checker, expr)
     {

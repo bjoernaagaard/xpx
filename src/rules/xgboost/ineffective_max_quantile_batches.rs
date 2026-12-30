@@ -3,7 +3,7 @@ use crate::checker::Checker;
 use crate::diagnostic::Evidence;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::pandas::{is_integer_literal, lists_every_argument};
+use crate::rules::{ambiguous_class_binding, is_integer_literal, lists_every_argument};
 use ruff_diagnostics::Fix;
 use ruff_python_ast::{ExprCall, Keyword};
 use ruff_text_size::Ranged;
@@ -20,7 +20,7 @@ pub static RULE: RuleMeta = RuleMeta {
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall, limit: &Keyword) {
     if limit.value.is_none_literal_expr()
         || !is_quantile(checker, call)
-        || crate::rules::cvxpy::ambiguous_class_binding(checker, &call.func)
+        || ambiguous_class_binding(checker, &call.func)
         || legacy_branch(checker, call, &["3.3", "3.3.0"])
     {
         return;

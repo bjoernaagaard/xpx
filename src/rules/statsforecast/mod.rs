@@ -31,19 +31,3 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
-
-/// Both Nixtla contracts require a direct call in the same suite as its predecessor.
-pub(crate) fn previous_statement<'a>(checker: &Checker<'a>) -> Option<&'a Stmt> {
-    let semantic = checker.semantic();
-    let stmt = semantic.current_statement();
-    if semantic.current_expression_parent().is_some()
-        || !matches!(
-            stmt,
-            Stmt::Expr(_) | Stmt::Assign(_) | Stmt::AnnAssign(_) | Stmt::Return(_)
-        )
-    {
-        return None;
-    }
-    crate::rules::pandas::enclosing_suite(checker, stmt, semantic.current_statement_id()?)?
-        .previous_sibling()
-}

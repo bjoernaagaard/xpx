@@ -1,6 +1,7 @@
-use super::{enclosing_suite, member, method, same, single_arg};
+use super::{member, method, same, single_arg};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::current_suite;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, Stmt, helpers::any_over_stmt};
 use ruff_text_size::Ranged;
@@ -27,7 +28,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     {
         return;
     }
-    let Some(suite) = enclosing_suite(checker) else {
+    let Some(suite) = current_suite(checker) else {
         return;
     };
     let probabilities = |e: &Expr| {

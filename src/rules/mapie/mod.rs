@@ -16,6 +16,7 @@ use ruff_python_ast::{AnyNodeRef, Expr, ExprAttribute, ExprCall, ModModule, Stmt
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
+use crate::rules::{current_suite, keyword_value};
 
 pub const RULES: &[&RuleMeta] = &[
     &aci_without_infinite_bounds::RULE,
@@ -191,14 +192,6 @@ fn constructor(mut expr: &Expr) -> Option<&ExprCall> {
     }
 }
 
-fn keyword<'a>(call: &'a ExprCall, name: &str) -> Option<&'a Expr> {
-    Some(&call.arguments.find_keyword(name)?.value)
-}
-
-fn has_unpacking(call: &ExprCall) -> bool {
-    call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
-}
-
 fn leaf(expr: &Expr) -> Option<&str> {
     match expr {
         Expr::Name(n) => Some(n.id.as_str()),
@@ -230,16 +223,6 @@ fn expected_to_raise(checker: &Checker<'_>) -> bool {
     })
 }
 
-fn siblings<'a>(checker: &Checker<'a>) -> Option<ruff_python_ast::traversal::EnclosingSuite<'a>> {
-    use ruff_python_ast::traversal::{EnclosingSuite, suite};
-    let semantic = checker.semantic();
-    let stmt = semantic.current_statement();
-    match semantic.current_statement_parent() {
-        Some(parent) => suite(stmt, parent),
-        None => EnclosingSuite::new(checker.module_body(), stmt.into()),
-    }
-}
-
 fn previous_calls(
     checker: &Checker<'_>,
     rows: &Expr,
@@ -247,7 +230,7 @@ fn previous_calls(
 ) -> bool {
     use ruff_python_ast::helpers::any_over_expr;
     use ruff_text_size::Ranged;
-    let Some(block) = siblings(checker) else {
+    let Some(block) = current_suite(checker) else {
         return false;
     };
     let semantic = checker.semantic();
@@ -397,7 +380,7 @@ fn is_mapie_name_in_own_scope(checker: &Checker<'_>, expr: &Expr, target: &str) 
 
 fn string_keyword<'a>(call: &'a ExprCall, name: &str) -> Option<&'a str> {
     Some(
-        keyword(call, name)?
+        keyword_value(call, name)?
             .as_string_literal_expr()?
             .value
             .to_str(),

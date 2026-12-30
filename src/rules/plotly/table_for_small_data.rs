@@ -3,11 +3,12 @@ use ruff_python_ast::{Expr, ExprCall, UnaryOp};
 use ruff_python_semantic::Imported;
 use ruff_text_size::Ranged;
 
-use super::{PlotlyCall, has_unpacked_keywords, is_number, is_string, plotly_call, plotly_path};
+use super::{PlotlyCall, is_number, is_string, plotly_call, plotly_path};
 use crate::checker::Checker;
 use crate::edits::ensure_import;
 use crate::edits::is_unconditional_in_scope;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::has_keyword_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "plotly/table-for-small-data",
@@ -62,7 +63,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>)
     else {
         return;
     };
-    if has_unpacked_keywords(arguments)
+    if has_keyword_unpacking(arguments)
         || (matches!(target, PlotlyCall::GraphObjects(_)) && !is_only_trace(checker, call))
         || writes_values(checker, call)
     {

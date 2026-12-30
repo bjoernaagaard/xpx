@@ -12,6 +12,7 @@ use std::cell::Cell;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
+use crate::rules::{ambiguous_class_binding, current_suite};
 
 pub const RULES: &[&RuleMeta] = &[
     &constraint_unit_mismatch::RULE,
@@ -74,7 +75,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
 /// Returns `true` if `expr` resolves unambiguously to `cvxpy...<symbol>`.
-pub(crate) fn is_cvxpy_symbol(checker: &Checker<'_>, expr: &Expr, symbol: &str) -> bool {
+fn is_cvxpy_symbol(checker: &Checker<'_>, expr: &Expr, symbol: &str) -> bool {
     if !checker.resolves_unambiguously_to_module(expr, "cvxpy") {
         return false;
     }
@@ -86,42 +87,13 @@ pub(crate) fn is_cvxpy_symbol(checker: &Checker<'_>, expr: &Expr, symbol: &str) 
 }
 
 /// Resolve a bare local `Name` to its unique assignment RHS expression in its owning scope.
-pub(crate) fn unique_local_rhs<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a Expr> {
+fn unique_local_rhs<'a>(checker: &Checker<'a>, expr: &Expr) -> Option<&'a Expr> {
     let rhs = Cell::new(None);
     if checker.all_assignments_match(expr, |value| rhs.replace(Some(value)).is_none()) {
         rhs.get()
     } else {
         None
     }
-}
-
-/// A class-local name without a value yet falls back to globals, skipping
-/// enclosing functions. Trust only direct assignments and imports that
-/// completed before the use, including when the use is on an assignment RHS.
-pub(crate) fn ambiguous_class_binding(checker: &Checker<'_>, expr: &Expr) -> bool {
-    use ruff_python_ast::{name::UnqualifiedName, traversal::EnclosingSuite};
-    use ruff_python_semantic::BindingKind;
-    use ruff_text_size::Ranged;
-    let semantic = checker.semantic();
-    let scope = semantic.current_scope();
-    let ruff_python_semantic::ScopeKind::Class(class) = scope.kind else {
-        return false;
-    };
-    let Some(path) = UnqualifiedName::from_expr(expr) else {
-        return false;
-    };
-    let Some(head) = path.segments().first() else {
-        return false;
-    };
-    scope.get_all(head).any(|id| {
-        let binding = semantic.binding(id);
-        if !matches!(binding.kind, BindingKind::Assignment) && binding.as_any_import().is_none() {
-            return true;
-        }
-        binding.statement(semantic).is_none_or(|stmt| {
-            stmt.end() > expr.start() || EnclosingSuite::new(&class.body, stmt.into()).is_none()
-        })
-    })
 }
 
 /// Resolve inline constructors or a single earlier assignment in this scope.
@@ -185,11 +157,7 @@ fn local_leaf<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<(&'a str, &'a
         let assignment = semantic
             .binding(semantic.only_binding(name)?)
             .statement(semantic)?;
-        let suite = crate::rules::pandas::enclosing_suite(
-            checker,
-            semantic.current_statement(),
-            semantic.current_statement_id()?,
-        )?;
+        let suite = current_suite(checker)?;
         ruff_python_ast::traversal::EnclosingSuite::new(&suite, assignment.into())?;
     }
     leaf(checker, expr)

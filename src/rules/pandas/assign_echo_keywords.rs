@@ -5,9 +5,10 @@ use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::previous_siblings;
 
 use super::{
-    binds_or_suspends, enclosing_suite, has_comment, is_name, range_in_parent, reads_of_local,
+    binds_or_suspends, current_suite, has_comment, is_name, range_in_parent, reads_of_local,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -63,11 +64,9 @@ fn inline_values<'a>(
     if !semantic.current_scope().kind.is_function() || statement.is_while_stmt() {
         return None;
     }
-    let suite = enclosing_suite(checker, statement, semantic.current_statement_id()?)?;
-    let position = suite
-        .iter()
-        .position(|sibling| sibling.range() == statement.range())?;
-    let assignments = suite.get(position.checked_sub(echoes.len())?..position)?;
+    let suite = current_suite(checker)?;
+    let prior = previous_siblings(&suite);
+    let assignments = prior.get(prior.len().checked_sub(echoes.len())?..)?;
     let moved = TextRange::new(assignments.first()?.start(), statement.start());
     if has_comment(checker, moved) {
         return None;

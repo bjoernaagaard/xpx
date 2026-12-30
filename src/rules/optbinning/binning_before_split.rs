@@ -1,5 +1,4 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::traversal::{self, EnclosingSuite};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_python_trivia::indentation_at_offset;
@@ -8,6 +7,7 @@ use ruff_text_size::{Ranged, TextRange};
 use super::{function_name, is_binner_ctor};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::current_suite;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "optbinning/binning-before-split",
@@ -39,18 +39,14 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
 
     let b = checker.slice(&*attr.value);
-    if let Some(stmt) = enclosing_fit_stmt(checker, call) {
-        let suite = match checker.semantic().current_statement_parent() {
-            Some(parent) => traversal::suite(stmt, parent),
-            None => EnclosingSuite::new(checker.module_body(), stmt.into()),
-        };
-        if let Some(suite) = suite
-            && contains_split_in_scope(suite.next_siblings())
-        {
-            let fix = suite
-                .next_sibling()
-                .and_then(|next| move_fit_after_split(checker, stmt, next, x_expr, y_expr));
-            checker.report_full(
+    if let Some(stmt) = enclosing_fit_stmt(checker, call)
+        && let Some(suite) = current_suite(checker)
+        && contains_split_in_scope(suite.next_siblings())
+    {
+        let fix = suite
+            .next_sibling()
+            .and_then(|next| move_fit_after_split(checker, stmt, next, x_expr, y_expr));
+        checker.report_full(
                 &RULE,
                 RULE.severity,
                 call.range(),
@@ -59,8 +55,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 ),
                 fix,
             );
-            return;
-        }
+        return;
     }
 
     if let Expr::Name(x_name) = x_expr

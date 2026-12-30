@@ -1,7 +1,8 @@
-use super::{compatibility, has_trivia, has_unpacking, import_member, no_penalty, remove, string};
+use super::{compatibility, has_trivia, import_member, no_penalty, remove, string};
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::append_keyword;
+use crate::rules::has_keyword_unpacking;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
     Expr, ExprAttribute, ExprCall, ExprContext, Keyword, Number, StmtImportFrom, UnaryOp,
@@ -121,7 +122,7 @@ pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
         }
         ["sklearn", "manifold", "MDS"] => mds(checker, call),
         ["sklearn", "cluster", "HDBSCAN"]
-            if args.find_keyword("copy").is_none() && !has_unpacking(call) =>
+            if args.find_keyword("copy").is_none() && !has_keyword_unpacking(&call.arguments) =>
         {
             let fix = append_keyword(checker, args, "copy=False").map(Fix::unsafe_edit);
             checker.report_full(
@@ -161,7 +162,7 @@ fn svm(checker: &mut Checker<'_>, call: &ExprCall) {
     };
     let (message, fix) = match &kw.value {
         Expr::BooleanLiteral(b) if !b.value => {
-            if has_unpacking(call) {
+            if has_keyword_unpacking(&call.arguments) {
                 return;
             }
             (
@@ -225,7 +226,7 @@ fn logistic(checker: &mut Checker<'_>, call: &ExprCall) {
         penalty(checker, call, kw, ratio);
     } else if let Some(kw) = ratio
         && kw.value.is_none_literal_expr()
-        && !has_unpacking(call)
+        && !has_keyword_unpacking(&call.arguments)
     {
         checker.report_with_fix(
             &RULE,
@@ -249,7 +250,7 @@ fn logistic(checker: &mut Checker<'_>, call: &ExprCall) {
 }
 
 fn penalty(checker: &mut Checker<'_>, call: &ExprCall, kw: &Keyword, ratio: Option<&Keyword>) {
-    let direct = ratio.is_none() && !has_unpacking(call);
+    let direct = ratio.is_none() && !has_keyword_unpacking(&call.arguments);
     let mut range = kw.range();
     // The replacement penalty semantics require sklearn 1.8.
     let fraction = ratio.is_some_and(|k| {
@@ -268,7 +269,7 @@ fn penalty(checker: &mut Checker<'_>, call: &ExprCall, kw: &Keyword, ratio: Opti
             "l1_ratio=1".into(),
             kw.range(),
         ))),
-        Some("elasticnet") if !has_unpacking(call) && fraction => {
+        Some("elasticnet") if !has_keyword_unpacking(&call.arguments) && fraction => {
             range = call.range();
             remove(checker, call, kw).map(Fix::unsafe_edit)
         }
@@ -294,7 +295,9 @@ fn logistic_cv(checker: &mut Checker<'_>, call: &ExprCall) {
     let penalty = args.find_keyword("penalty");
     let keys = ["l1_ratios", "scoring", "use_legacy_attributes"];
     if let Some(kw) = penalty {
-        let fix = if !has_unpacking(call) && args.find_keyword("l1_ratios").is_none() {
+        let fix = if !has_keyword_unpacking(&call.arguments)
+            && args.find_keyword("l1_ratios").is_none()
+        {
             match string(kw) {
                 Some("l1") => Some("l1_ratios=(1,)"),
                 Some("l2") => Some("l1_ratios=(0,)"),
@@ -312,7 +315,8 @@ fn logistic_cv(checker: &mut Checker<'_>, call: &ExprCall) {
             fix,
         );
     }
-    if has_unpacking(call) || keys.iter().all(|k| args.find_keyword(k).is_some()) {
+    if has_keyword_unpacking(&call.arguments) || keys.iter().all(|k| args.find_keyword(k).is_some())
+    {
         return;
     }
     let fix = if penalty.is_none() && keys.iter().all(|k| args.find_keyword(k).is_none()) {
@@ -354,7 +358,7 @@ fn passive(checker: &mut Checker<'_>, call: &ExprCall, kind: &str) {
 fn passive_fix(checker: &Checker<'_>, call: &ExprCall, new: &str, params: &str) -> Option<Fix> {
     let args = &call.arguments;
     if !args.args.is_empty()
-        || has_unpacking(call)
+        || has_keyword_unpacking(&call.arguments)
         || ["C", "loss", "penalty", "learning_rate", "eta0"]
             .iter()
             .any(|key| args.find_keyword(key).is_some())
@@ -402,7 +406,7 @@ fn mds(checker: &mut Checker<'_>, call: &ExprCall) {
             fix,
         );
     }
-    if !has_unpacking(call) && args.find_keyword("init").is_none() {
+    if !has_keyword_unpacking(&call.arguments) && args.find_keyword("init").is_none() {
         // `MDS()` changes its default `init` from `"random"` to `"classical_mds"` in scikit-learn
         // 1.10, so inserting `init="random"` changes behavior on 1.10+ unless `<1.10` is also
         // guaranteed; keep this insertion conservatively `Unsafe`.
@@ -423,7 +427,7 @@ fn alphas(checker: &mut Checker<'_>, call: &ExprCall) {
     let Some(count) = args.find_keyword("n_alphas") else {
         if let Some(kw) = alphas
             && kw.value.is_none_literal_expr()
-            && !has_unpacking(call)
+            && !has_keyword_unpacking(&call.arguments)
         {
             // Unlike `LassoCV` (1.7), `lasso_path`/`enet_path` only accept integer `alphas=` in 1.9+.
             let fix = Fix::unsafe_edit(Edit::range_replacement("100".into(), kw.value.range()));
@@ -444,7 +448,7 @@ fn alphas(checker: &mut Checker<'_>, call: &ExprCall) {
             "Use alphas for the count on scikit-learn 1.9 and later.",
             Some(Fix::unsafe_edit(rename)),
         ),
-        Some(kw) if kw.value.is_none_literal_expr() && !has_unpacking(call) => {
+        Some(kw) if kw.value.is_none_literal_expr() && !has_keyword_unpacking(&call.arguments) => {
             let fix = if has_trivia(checker, call) {
                 range = count.range();
                 None

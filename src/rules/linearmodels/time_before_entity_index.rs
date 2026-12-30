@@ -4,10 +4,10 @@ use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
+use crate::edits::has_comment;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::{is_option, keyword_value};
 use crate::rules::linearmodels::{Callee, callee};
-use crate::rules::pandas::has_comment;
+use crate::rules::{is_option, keyword_value};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "linearmodels/time-before-entity-index",

@@ -1,8 +1,9 @@
-use super::{has_unpacking, member, string};
+use super::{member, string};
 use crate::checker::Checker;
 use crate::diagnostic::Evidence;
+use crate::edits::set_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::set_keyword;
+use crate::rules::{ambiguous_class_binding, has_keyword_unpacking};
 use ruff_diagnostics::Fix;
 use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
@@ -22,12 +23,12 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     };
     if string(cv) != Some("prefit")
-        || has_unpacking(call)
+        || has_keyword_unpacking(&call.arguments)
         || args
             .find_keyword("refit")
             .is_some_and(|kw| ruff_python_ast::helpers::is_const_false(&kw.value))
         || member(checker, &call.func, "model_selection") != Some("TunedThresholdClassifierCV")
-        || crate::rules::cvxpy::ambiguous_class_binding(checker, &call.func)
+        || ambiguous_class_binding(checker, &call.func)
     {
         return;
     }

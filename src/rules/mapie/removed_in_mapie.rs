@@ -1,7 +1,8 @@
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::{has_keyword_unpacking, keyword_value};
 
-use super::{expected_to_raise, has_unpacking, instance, keyword, leaf, member, time_series};
+use super::{expected_to_raise, instance, leaf, member, time_series};
 use crate::edits::remove_keyword_argument;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
@@ -274,7 +275,7 @@ fn calls<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         let receiver = &*method.value;
         match method.attr.as_str() {
             "predict_interval" | "predict_set" => remove_alpha(checker, call),
-            "predict" if keyword(call, "alpha").is_some() => {
+            "predict" if keyword_value(call, "alpha").is_some() => {
                 if time_series(checker, receiver) {
                     alpha(checker, call, true);
                 } else if instance(checker, receiver, SPLIT)
@@ -316,7 +317,7 @@ fn constructor_options(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     if SPLIT.contains(&name) || CROSS.contains(&name) || name == QUANTILE {
         alpha(checker, call, true);
     }
-    if let Some(cv) = keyword(call, "cv") {
+    if let Some(cv) = keyword_value(call, "cv") {
         if SPLIT.contains(&name) {
             checker.report(&RULE,call.range(),"Use prefit=True for a fitted estimator or prefit=False and call fit. This constructor no longer accepts cv.");
         } else if matches!(
@@ -348,8 +349,8 @@ fn constructor_options(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         "SplitConformalClassifier" | "CrossConformalClassifier" | "SplitConformalRegressor" => {
             let rename = name != "SplitConformalRegressor"
                 && matches!(value, Some("lac" | "aps" | "raps" | "top_k"))
-                && keyword(call, "conformity_score").is_none()
-                && !has_unpacking(call);
+                && keyword_value(call, "conformity_score").is_none()
+                && !has_keyword_unpacking(&call.arguments);
             let fix = method.arg.as_ref().filter(|_| rename).map(|k| {
                 Fix::unsafe_edit(Edit::range_replacement(
                     "conformity_score".into(),
@@ -390,7 +391,7 @@ fn alpha(checker: &mut Checker<'_>, call: &ExprCall, lists: bool) {
     let Some(kw) = call.arguments.find_keyword("alpha") else {
         return;
     };
-    let fix = if keyword(call, "confidence_level").is_some() {
+    let fix = if keyword_value(call, "confidence_level").is_some() {
         None
     } else {
         complement(kw, lists)
@@ -433,7 +434,7 @@ fn weights<'a>(
     let Some(kw) = call.arguments.find_keyword("sample_weight") else {
         return;
     };
-    if keyword(call, "fit_params").is_some()
+    if keyword_value(call, "fit_params").is_some()
         || (method.attr.as_str() == "fit"
             && !instance(checker, &method.value, SPLIT)
             && !time_series(checker, &method.value))

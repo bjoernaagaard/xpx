@@ -28,7 +28,7 @@ const VALID_TRENDS: &[&str] = &[
     "valley_heuristic",
 ];
 
-pub fn accepts(name: &str) -> bool {
+pub(super) fn accepts(name: &str) -> bool {
     matches!(
         name,
         "OptimalBinning"

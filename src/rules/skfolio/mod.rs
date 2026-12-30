@@ -9,7 +9,7 @@ pub mod skfolio_unseeded_estimator;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::{BindingId, Imported};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -248,7 +248,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
-pub(crate) fn is_skfolio_optimizer_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
+fn is_skfolio_optimizer_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
     if !checker.resolves_unambiguously_to_module(&call.func, "skfolio") {
         return false;
     }
@@ -262,7 +262,7 @@ pub(crate) fn is_skfolio_optimizer_call(checker: &Checker<'_>, call: &ExprCall) 
             .is_some_and(|name| SKFOLIO_OPTIMIZERS.contains(name))
 }
 
-pub(crate) fn is_train_test_split_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
+fn is_train_test_split_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
     if !checker.resolves_unambiguously_to_module(&call.func, "sklearn") {
         return false;
     }
@@ -271,115 +271,6 @@ pub(crate) fn is_train_test_split_call(checker: &Checker<'_>, call: &ExprCall) -
     };
     let segments = qname.segments();
     segments.first() == Some(&"sklearn") && segments.last() == Some(&"train_test_split")
-}
-
-pub(crate) fn enclosing_block<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Option<&'a [Stmt]> {
-    let target = stmt.range();
-    let Some(parent) = checker.semantic().current_statements().nth(1) else {
-        return Some(checker.module_body());
-    };
-    find_child_block(parent, target)
-}
-
-fn find_child_block(parent: &Stmt, target: TextRange) -> Option<&[Stmt]> {
-    let contains = |body: &[Stmt]| body.iter().any(|s| s.range() == target);
-    match parent {
-        Stmt::FunctionDef(f) => contains(&f.body).then_some(f.body.as_slice()),
-        Stmt::ClassDef(c) => contains(&c.body).then_some(c.body.as_slice()),
-        Stmt::With(w) => contains(&w.body).then_some(w.body.as_slice()),
-        Stmt::If(s) => {
-            if contains(&s.body) {
-                return Some(&s.body);
-            }
-            s.elif_else_clauses
-                .iter()
-                .find(|c| contains(&c.body))
-                .map(|c| c.body.as_slice())
-        }
-        Stmt::For(s) => {
-            if contains(&s.body) {
-                Some(&s.body)
-            } else if contains(&s.orelse) {
-                Some(&s.orelse)
-            } else {
-                None
-            }
-        }
-        Stmt::While(s) => {
-            if contains(&s.body) {
-                Some(&s.body)
-            } else if contains(&s.orelse) {
-                Some(&s.orelse)
-            } else {
-                None
-            }
-        }
-        Stmt::Try(s) => {
-            if contains(&s.body) {
-                return Some(&s.body);
-            }
-            for handler in &s.handlers {
-                let ruff_python_ast::ExceptHandler::ExceptHandler(h) = handler;
-                if contains(&h.body) {
-                    return Some(&h.body);
-                }
-            }
-            if contains(&s.orelse) {
-                return Some(&s.orelse);
-            }
-            contains(&s.finalbody).then_some(s.finalbody.as_slice())
-        }
-        Stmt::Match(s) => s
-            .cases
-            .iter()
-            .find(|c| contains(&c.body))
-            .map(|c| c.body.as_slice()),
-        _ => None,
-    }
-}
-
-pub(crate) fn find_prior_assignment<'a>(
-    block: &'a [Stmt],
-    before_idx: usize,
-    name: &str,
-) -> Option<&'a Expr> {
-    for stmt in block[..before_idx].iter().rev() {
-        match stmt {
-            Stmt::Assign(assign)
-                if assign.targets.len() == 1
-                    && matches!(assign.targets[0], Expr::Name(ref n) if n.id.as_str() == name) =>
-            {
-                return Some(assign.value.as_ref());
-            }
-            Stmt::AnnAssign(ann) if matches!(ann.target.as_ref(), Expr::Name(n) if n.id.as_str() == name) =>
-            {
-                return ann.value.as_deref();
-            }
-            _ if stmt_binds_name(stmt, name) => return None,
-            _ => {}
-        }
-    }
-    None
-}
-
-pub(crate) fn stmt_binds_name(stmt: &Stmt, name: &str) -> bool {
-    match stmt {
-        Stmt::Assign(a) => a.targets.iter().any(|t| expr_assigns_name(t, name)),
-        Stmt::AnnAssign(a) => a.value.is_some() && expr_assigns_name(&a.target, name),
-        Stmt::AugAssign(a) => expr_assigns_name(&a.target, name),
-        Stmt::Delete(d) => d.targets.iter().any(|t| expr_assigns_name(t, name)),
-        _ => false,
-    }
-}
-
-fn expr_assigns_name(expr: &Expr, name: &str) -> bool {
-    match expr {
-        Expr::Name(n) => n.id.as_str() == name,
-        Expr::Tuple(t) => t.elts.iter().any(|e| expr_assigns_name(e, name)),
-        Expr::List(l) => l.elts.iter().any(|e| expr_assigns_name(e, name)),
-        Expr::Starred(s) => expr_assigns_name(&s.value, name),
-        _ => false,
-    }
 }
 
 fn number(expr: &Expr) -> Option<f64> {

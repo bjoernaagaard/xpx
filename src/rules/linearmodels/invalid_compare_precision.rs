@@ -4,7 +4,7 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::keyword_value;
+use crate::rules::keyword_value;
 use crate::rules::linearmodels::expected_to_raise;
 
 pub static RULE: RuleMeta = RuleMeta {

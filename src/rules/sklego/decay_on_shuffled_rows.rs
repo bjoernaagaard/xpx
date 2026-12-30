@@ -4,9 +4,10 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_python_semantic::Imported;
 use ruff_text_size::Ranged;
 
-use super::append_keyword;
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::has_keyword_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "sklego/decay-on-shuffled-rows",
@@ -19,7 +20,7 @@ pub static RULE: RuleMeta = RuleMeta {
 
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     let args = &call.arguments;
-    if args.keywords.iter().any(|kw| kw.arg.is_none()) {
+    if has_keyword_unpacking(args) {
         return;
     }
     let shuffle = args.find_keyword("shuffle").map(|kw| &kw.value);

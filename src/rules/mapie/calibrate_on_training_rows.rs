@@ -1,8 +1,9 @@
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::keyword_value;
 use ruff_python_semantic::Imported;
 
-use super::{keyword, member, previous_calls};
+use super::{member, previous_calls};
 use ruff_python_ast::{Expr, ExprCall, helpers::any_over_expr};
 use ruff_text_size::Ranged;
 
@@ -72,7 +73,7 @@ fn prefit<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
             matches!(
                 member(checker, &c.func),
                 Some("TopLabelCalibrator" | "VennAbersCalibrator")
-            ) && keyword(c, "cv")
+            ) && keyword_value(c, "cv")
                 .and_then(Expr::as_string_literal_expr)
                 .is_some_and(|s| s.value.to_str() == "prefit")
         })

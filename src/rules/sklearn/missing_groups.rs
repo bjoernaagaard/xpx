@@ -1,6 +1,7 @@
-use super::{cv_function, group_splitter, has_unpacking, member, origin, search};
+use super::{cv_function, group_splitter, member, origin, search};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::has_keyword_unpacking;
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
@@ -15,7 +16,7 @@ pub static RULE: RuleMeta = RuleMeta {
 
 pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let args = &call.arguments;
-    if args.find_keyword("groups").is_some() || has_unpacking(call) {
+    if args.find_keyword("groups").is_some() || has_keyword_unpacking(&call.arguments) {
         return;
     }
     let missing = if let Some(cv) = args.find_keyword("cv") {

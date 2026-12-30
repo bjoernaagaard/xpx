@@ -1,10 +1,10 @@
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::current_suite;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
     Expr, Stmt,
     statement_visitor::{self, StatementVisitor},
-    traversal::{self, EnclosingSuite},
 };
 use ruff_text_size::Ranged;
 
@@ -51,11 +51,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     if !checker.resolves_unambiguously_to_module(&call.func, "scipy") {
         return;
     }
-    let suite = match checker.semantic().current_statements().nth(1) {
-        Some(parent) => traversal::suite(stmt, parent),
-        None => EnclosingSuite::new(checker.module_body(), stmt.into()),
-    };
-    let Some(suite) = suite else {
+    let Some(suite) = current_suite(checker) else {
         return;
     };
     let Some(last) = suite.next_siblings().last() else {

@@ -1,7 +1,8 @@
-use super::{has_unpacking, member};
+use super::member;
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::append_keyword;
+use crate::rules::has_keyword_unpacking;
 use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
@@ -50,7 +51,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         }
         None
     } else {
-        if has_unpacking(call)
+        if has_keyword_unpacking(&call.arguments)
             || !matches!(call.arguments.find_positional(0),Some(Expr::Call(c)) if regressor(checker,c))
         {
             return;

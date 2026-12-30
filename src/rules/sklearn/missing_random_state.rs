@@ -1,7 +1,8 @@
-use super::{has_call, has_unpacking, method};
+use super::{has_call, method};
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::append_keyword;
+use crate::rules::has_keyword_unpacking;
 use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_python_semantic::{BindingKind, Imported};
@@ -17,7 +18,9 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
-    if call.arguments.find_keyword("random_state").is_some() || has_unpacking(call) {
+    if call.arguments.find_keyword("random_state").is_some()
+        || has_keyword_unpacking(&call.arguments)
+    {
         return;
     }
     let Some(path) = checker.semantic().resolve_qualified_name(&call.func) else {

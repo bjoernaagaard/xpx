@@ -4,7 +4,7 @@ pub mod deprecated_data_analyze;
 pub mod evaluate_invalid_string_splitter;
 pub mod metrics_frame_verbose_flat_index;
 
-use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -51,10 +51,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
-pub(crate) fn imported_name<'a, 'ast: 'a>(
-    checker: &Checker<'ast>,
-    expr: &'a Expr,
-) -> Option<&'a str> {
+fn imported_name<'a, 'ast: 'a>(checker: &Checker<'ast>, expr: &'a Expr) -> Option<&'a str> {
     if !checker.resolves_unambiguously_to_module(expr, "skore") {
         return None;
     }
@@ -63,11 +60,4 @@ pub(crate) fn imported_name<'a, 'ast: 'a>(
         ["skore", .., name] => Some(name),
         _ => None,
     }
-}
-
-pub(crate) fn positional_arg(args: &Arguments, index: usize) -> Option<&Expr> {
-    if args.args.iter().take(index + 1).any(Expr::is_starred_expr) {
-        return None;
-    }
-    args.args.get(index)
 }

@@ -1,6 +1,7 @@
-use super::{enclosing_suite, member, pipeline_parameter_fix, routed_file, same};
+use super::{member, pipeline_parameter_fix, routed_file, same};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::{current_suite, previous_siblings};
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
@@ -63,9 +64,8 @@ fn constructor<'a>(checker: &Checker<'a>, receiver: &'a Expr) -> Option<&'a Expr
         .statement(semantic)?;
     let assignment = stmt.as_assign_stmt()?;
     if !matches!(assignment.targets.as_slice(), [t] if same(t, receiver))
-        || !enclosing_suite(checker)?
+        || !previous_siblings(&current_suite(checker)?)
             .iter()
-            .take_while(|s| s.start() < semantic.current_statement().start())
             .any(|s| s.range() == stmt.range())
     {
         return None;

@@ -5,7 +5,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    add_argument, last_argument_end, lists_every_argument, method_suffix_range, receiver_source,
+    add_argument, last_argument_range, lists_every_argument, method_suffix_range, receiver_source,
 };
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -44,7 +44,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     {
         return;
     }
-    let Some(end) = last_argument_end(checker, arguments) else {
+    let Some(last) = last_argument_range(checker, arguments) else {
         return;
     };
     let column = checker.slice(column);
@@ -52,7 +52,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         "resample takes on=, so the column does not have to become the index first. Write \
          {}.resample({}, on={column}).",
         receiver_source(checker, indexed),
-        checker.slice(TextRange::new(arguments.inner_range().start(), end))
+        checker.slice(TextRange::new(arguments.inner_range().start(), last.end()))
     );
     let fix = method_suffix_range(checker, indexed)
         .filter(|_| lists_every_argument(arguments))

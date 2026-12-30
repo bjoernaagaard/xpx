@@ -1,9 +1,6 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
-    Expr, ExprAttribute, ExprCall, Stmt,
-    helpers::any_over_stmt,
-    traversal::{self, EnclosingSuite},
-    whitespace::indentation,
+    Expr, ExprAttribute, ExprCall, Stmt, helpers::any_over_stmt, whitespace::indentation,
 };
 use ruff_python_semantic::ScopeKind;
 use ruff_source_file::LineRanges;
@@ -11,6 +8,7 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::enclosing_suite;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "python/front-insert-in-loop",
@@ -87,11 +85,7 @@ fn reverse_after<'a>(
         return None;
     }
     let sem = checker.semantic();
-    let suite = if let Some(parent) = sem.current_statements().nth(2) {
-        traversal::suite(loop_stmt, parent)?
-    } else {
-        EnclosingSuite::new(checker.module_body(), loop_stmt.into())?
-    };
+    let suite = enclosing_suite(checker, loop_stmt, sem.current_statements().nth(2))?;
     if super::assignment(suite.previous_sibling()?)?.0 != name {
         return None;
     }

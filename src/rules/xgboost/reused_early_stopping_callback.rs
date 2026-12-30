@@ -6,6 +6,7 @@ use crate::checker::Checker;
 use crate::diagnostic::Evidence;
 use crate::diagnostic::IMPORT_ALIAS_ISOLATION_GROUP;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::enclosing_suite;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "xgboost/reused-early-stopping-callback",
@@ -71,18 +72,20 @@ fn before_loop<'a>(
     if semantic.current_expressions().any(Expr::is_lambda_expr) {
         return None;
     }
-    let mut ancestors = semantic.current_statements();
-    let stmt = ancestors.find(|stmt| {
+    let id = semantic.current_statement_ids().find(|&id| {
         matches!(
-            stmt,
+            semantic.statement(id),
             Stmt::For(_) | Stmt::ClassDef(_) | Stmt::FunctionDef(_)
         )
     })?;
+    let stmt = semantic.statement(id);
     let Stmt::For(loop_stmt) = stmt else {
         return None;
     };
     if !super::in_body(&loop_stmt.body, call) {
         return None;
     }
-    super::previous(checker, stmt, ancestors.next())?.as_assign_stmt()
+    enclosing_suite(checker, stmt, semantic.parent_statement(id))?
+        .previous_sibling()?
+        .as_assign_stmt()
 }

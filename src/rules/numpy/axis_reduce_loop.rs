@@ -1,14 +1,13 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
-    Expr, ExprCall, ExprName, ExprSubscript, Stmt, UnaryOp,
-    helpers::any_over_expr,
-    traversal::{self, EnclosingSuite},
+    Expr, ExprCall, ExprName, ExprSubscript, Stmt, UnaryOp, helpers::any_over_expr,
 };
 use ruff_text_size::{Ranged, TextRange};
 
 use super::{has_comment, numpy_attr, resolves_to};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::enclosing_suite;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "numpy/axis-reduce-loop",
@@ -18,7 +17,7 @@ pub static RULE: RuleMeta = RuleMeta {
     fix_safety: FixSafety::Unsafe,
     summary: "Reduce all columns or rows in one NumPy call.",
 };
-pub fn reduction(name: &str) -> bool {
+pub(super) fn reduction(name: &str) -> bool {
     matches!(
         name,
         "mean"
@@ -385,10 +384,7 @@ fn replace_loop(
             {
                 return None;
             }
-            let suite = match stmts.next() {
-                Some(p) => traversal::suite(stmt, p),
-                None => EnclosingSuite::new(checker.module_body(), stmt.into()),
-            }?;
+            let suite = enclosing_suite(checker, stmt, stmts.next())?;
             let Stmt::Assign(init) = suite.previous_sibling()? else {
                 return None;
             };

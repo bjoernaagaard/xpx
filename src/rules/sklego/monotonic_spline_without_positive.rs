@@ -3,9 +3,11 @@ use ruff_python_ast::ExprCall;
 use ruff_python_ast::helpers::is_const_true;
 use ruff_text_size::Ranged;
 
-use super::{append_keyword, pipeline_contains};
+use super::pipeline_contains;
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::has_keyword_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "sklego/monotonic-spline-without-positive",
@@ -36,7 +38,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
             return false;
         }
         let args = &model.arguments;
-        if args.keywords.iter().any(|kw| kw.arg.is_none()) {
+        if has_keyword_unpacking(args) {
             return false;
         }
         edit = if let Some(kw) = args.find_keyword("positive") {

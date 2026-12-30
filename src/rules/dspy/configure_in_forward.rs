@@ -9,6 +9,7 @@ use crate::checker::Checker;
 use crate::edits::ensure_import;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::dspy::{can_use_dspy_module, dspy_member};
+use crate::rules::{current_suite, previous_siblings};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "dspy/configure-in-forward",
@@ -49,10 +50,9 @@ fn build_context_fix<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> Option<Fi
         return None;
     }
 
-    let block = enclosing_block(checker, stmt)?;
-    let idx = block.iter().position(|s| s.range() == stmt.range())?;
-    let next_stmt = block.get(idx + 1)?;
-    let last_stmt = block.last()?;
+    let suite = current_suite(checker)?;
+    let next_stmt = suite.next_sibling()?;
+    let last_stmt = suite.last()?;
 
     let source = checker.source();
     if !is_standalone_line_stmt(checker, stmt) {
@@ -61,7 +61,7 @@ fn build_context_fix<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> Option<Fi
 
     // Avoid quadratic string allocation across repeated configure() calls in one block:
     // emit only the first overlapping block-wrapping fix per pass.
-    if block[..idx]
+    if previous_siblings(&suite)
         .iter()
         .any(|prev| is_preceding_configure_stmt(checker, prev))
     {
@@ -120,7 +120,7 @@ fn build_context_fix<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> Option<Fi
     })
 }
 
-fn is_preceding_configure_stmt<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> bool {
+fn is_preceding_configure_stmt(checker: &Checker<'_>, stmt: &Stmt) -> bool {
     let Stmt::Expr(expr_stmt) = stmt else {
         return false;
     };
@@ -165,67 +165,6 @@ fn has_unsafe_indent_tokens(checker: &Checker<'_>, range: TextRange) -> bool {
             TokenKind::String | TokenKind::FStringMiddle | TokenKind::TStringMiddle
         ) && checker.slice(token.range()).contains('\n')
     })
-}
-
-fn enclosing_block<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Option<&'a [Stmt]> {
-    let target = stmt.range();
-    let Some(parent) = checker.semantic().current_statements().nth(1) else {
-        return Some(checker.module_body());
-    };
-    let contains = |body: &[Stmt]| body.iter().any(|s| s.range() == target);
-    match parent {
-        Stmt::FunctionDef(f) => contains(&f.body).then_some(f.body.as_slice()),
-        Stmt::ClassDef(c) => contains(&c.body).then_some(c.body.as_slice()),
-        Stmt::With(w) => contains(&w.body).then_some(w.body.as_slice()),
-        Stmt::If(s) => {
-            if contains(&s.body) {
-                return Some(&s.body);
-            }
-            s.elif_else_clauses
-                .iter()
-                .find(|c| contains(&c.body))
-                .map(|c| c.body.as_slice())
-        }
-        Stmt::For(s) => {
-            if contains(&s.body) {
-                Some(&s.body)
-            } else if contains(&s.orelse) {
-                Some(&s.orelse)
-            } else {
-                None
-            }
-        }
-        Stmt::While(s) => {
-            if contains(&s.body) {
-                Some(&s.body)
-            } else if contains(&s.orelse) {
-                Some(&s.orelse)
-            } else {
-                None
-            }
-        }
-        Stmt::Try(s) => {
-            if contains(&s.body) {
-                return Some(&s.body);
-            }
-            for handler in &s.handlers {
-                let ruff_python_ast::ExceptHandler::ExceptHandler(h) = handler;
-                if contains(&h.body) {
-                    return Some(&h.body);
-                }
-            }
-            if contains(&s.orelse) {
-                return Some(&s.orelse);
-            }
-            contains(&s.finalbody).then_some(s.finalbody.as_slice())
-        }
-        Stmt::Match(s) => s
-            .cases
-            .iter()
-            .find(|c| contains(&c.body))
-            .map(|c| c.body.as_slice()),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

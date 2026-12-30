@@ -3,9 +3,10 @@ use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::{append_keyword, is_option, keyword_value};
-use crate::rules::linearmodels::{Callee, first_keyword, has_unpacking, is_model};
+use crate::rules::linearmodels::{Callee, first_keyword, is_model};
+use crate::rules::{is_option, keyword_value, lists_every_argument};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "linearmodels/kernel-default-bandwidth",
@@ -31,7 +32,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, callee: Callee<'
     };
     if !keyword_value(call, option).is_some_and(|value| is_option(value, &["kernel"]))
         || first_keyword(call, &["bandwidth", "optimal_bw"]).is_some()
-        || has_unpacking(&call.arguments)
+        || !lists_every_argument(&call.arguments)
         || !checker.is_rule_enabled(&RULE)
     {
         return;

@@ -3,8 +3,9 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::set_keyword_value;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::model_diagnostics::{has_keyword_unpacking, set_keyword};
+use crate::rules::has_keyword_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "model_diagnostics/decompose-custom-missing-functional",
@@ -43,7 +44,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     };
 
     if let Some(functional) = known_functional
-        && let Some(edit) = set_keyword(checker, &call.arguments, "functional", functional)
+        && let Some(edit) = set_keyword_value(checker, &call.arguments, "functional", functional)
     {
         checker.report_with_fix(&RULE, call.range(), MESSAGE, Fix::unsafe_edit(edit));
     } else {

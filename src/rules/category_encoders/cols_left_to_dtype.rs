@@ -1,6 +1,9 @@
-use super::{append_keyword, has_trivia, has_unpacking, inside_column_transformer};
+use super::{has_trivia, inside_column_transformer};
 use crate::checker::Checker;
+use crate::edits::append_non_generator_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::lists_every_argument;
+use ruff_diagnostics::Fix;
 use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
@@ -40,7 +43,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str) {
     };
     let args = &call.arguments;
     if args.args.len() > 1
-        || has_unpacking(args)
+        || !lists_every_argument(args)
         || args.find_keyword("cols").is_some()
         || args.find_keyword("mapping").is_some()
         || !inside_column_transformer(checker)
@@ -57,7 +60,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, name: &str) {
     );
     if !shared
         && !has_trivia(checker, args)
-        && let Some(fix) = append_keyword(checker, args, "cols=\"all\"")
+        && let Some(fix) =
+            append_non_generator_argument(checker, args, "cols=\"all\"").map(Fix::unsafe_edit)
     {
         checker.report_with_fix(&RULE, call.range(), message, fix);
     } else {

@@ -4,10 +4,9 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::diagnostic::Evidence;
-use crate::edits::{ImportTarget, resolve_or_import};
+use crate::edits::{ImportTarget, append_keyword, resolve_or_import, set_keyword};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::{append_keyword, set_keyword};
-use crate::rules::linearmodels::has_unpacking;
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "mlforecast/global-target-without-inverse",
@@ -26,7 +25,8 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     let Some(Expr::Call(ft_call)) = call.arguments.find_argument_value("transformer", 0) else {
         return;
     };
-    if !is_sklearn_function_transformer(checker, &ft_call.func) || has_unpacking(&ft_call.arguments)
+    if !is_sklearn_function_transformer(checker, &ft_call.func)
+        || !lists_every_argument(&ft_call.arguments)
     {
         return;
     }

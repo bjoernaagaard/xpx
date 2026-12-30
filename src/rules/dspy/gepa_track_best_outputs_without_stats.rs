@@ -3,8 +3,8 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::append_keyword_without_comments;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::dspy::append_keyword_edit;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "dspy/gepa-track-best-outputs-without-stats",
@@ -40,7 +40,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             .comment_ranges()
             .intersects(kw.value.range()))
         .then(|| Edit::range_replacement("True".to_string(), kw.value.range())),
-        None => append_keyword_edit(checker, &call.arguments, "track_stats=True"),
+        None => append_keyword_without_comments(checker, &call.arguments, "track_stats=True"),
     };
 
     if let Some(edit) = edit {

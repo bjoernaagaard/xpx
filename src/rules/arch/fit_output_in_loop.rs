@@ -3,8 +3,10 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::{append_keyword, has_keyword_unpacking, is_arch_model};
+use crate::rules::arch::is_arch_model;
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "arch/fit-output-in-loop",
@@ -24,8 +26,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
     let arguments = &call.arguments;
     // `disp` is the second parameter of `fit`.
     if arguments.args.len() > 1
-        || arguments.args.iter().any(Expr::is_starred_expr)
-        || has_keyword_unpacking(arguments)
+        || !lists_every_argument(arguments)
         || arguments.find_keyword("disp").is_some()
         || !is_arch_model(checker, receiver)
     {

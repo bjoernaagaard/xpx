@@ -5,9 +5,9 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::arch::{
-    BOOTSTRAPS, Callee, expected_to_raise, is_arch_model, is_arch_model_or_result, is_arch_result,
-    is_instance_of, is_option,
+    BOOTSTRAPS, Callee, is_arch_model, is_arch_model_or_result, is_arch_result, is_instance_of,
 };
+use crate::rules::{in_raises_context, is_option};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "arch/arch-unknown-option",
@@ -256,7 +256,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, callee: Callee<'
             && matches!(keyword.value, Expr::StringLiteral(_))
             && !is_option(&keyword.value, option.accepted)
             && is_called_on(checker, callee, option.receiver)
-            && !expected_to_raise(checker)
+            && !in_raises_context(checker)
         {
             report(checker, call, &keyword.value, option);
         }

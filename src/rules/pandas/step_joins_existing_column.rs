@@ -13,7 +13,7 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 /// Report the keyword that names a column that `step_order` found to be joined again.
-pub fn report(checker: &mut Checker<'_>, column: TextRange) {
+pub(super) fn report(checker: &mut Checker<'_>, column: TextRange) {
     checker.report(
         &RULE,
         column,

@@ -1,6 +1,9 @@
-use super::{append_keyword, has_trivia, has_unpacking};
+use super::has_trivia;
 use crate::checker::Checker;
+use crate::edits::append_non_generator_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::{has_keyword_unpacking, lists_every_argument};
+use ruff_diagnostics::Fix;
 use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
@@ -19,14 +22,15 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         .find_keyword("mapping")
         .is_none_or(|kw| kw.value.is_none_literal_expr())
         || args.find_keyword("handle_unknown").is_some()
-        || args.keywords.iter().any(|kw| kw.arg.is_none())
+        || has_keyword_unpacking(args)
     {
         return;
     }
-    let fix = if has_unpacking(args) || has_trivia(checker, args) {
+    let fix = if !lists_every_argument(args) || has_trivia(checker, args) {
         None
     } else {
-        append_keyword(checker, args, "handle_unknown=\"error\"")
+        append_non_generator_argument(checker, args, "handle_unknown=\"error\"")
+            .map(Fix::unsafe_edit)
     };
     checker.report_full(&RULE,RULE.severity,call.range(),
         "OrdinalEncoder silently codes categories missing from the mapping as -1. Pass handle_unknown=\"error\" or specify another policy.",fix);

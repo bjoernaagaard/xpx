@@ -7,7 +7,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    ValueLambda, has_comment, is_elementwise, is_repeatable_receiver, last_argument_end,
+    ValueLambda, has_comment, is_elementwise, is_repeatable_receiver, last_argument_range,
     lists_every_argument, method_call, method_without_arguments, replacement, single_parameter,
     substitute, value_range,
 };
@@ -99,7 +99,7 @@ fn named_reduction<'a>(
             if replaces_column || !lists_every_argument(columns) {
                 return None;
             }
-            let end = last_argument_end(checker, columns)?;
+            let end = last_argument_range(checker, columns)?.end();
             (&assign.value, ", ", "", end)
         }
         _ => {

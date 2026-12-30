@@ -3,10 +3,11 @@ use ruff_python_ast::helpers::any_over_body;
 use ruff_python_ast::{Arguments, Expr, ExprCall, ExprContext, Keyword, Operator};
 use ruff_text_size::Ranged;
 
-use super::{PlotlyCall, has_unpacked_keywords, is_number, is_string, last_name, rename_callee};
+use super::{PlotlyCall, is_number, is_string, last_name, rename_callee};
 use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::{has_keyword_unpacking, lists_every_argument};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "plotly/three-d-for-two-d",
@@ -93,8 +94,7 @@ fn drop_constant_z(checker: &Checker<'_>, arguments: &Arguments) -> Option<Edit>
         && is_constant("y") == Some(false)
         && is_constant("z") == Some(true)
         && matches!(&*arguments.args, [] | [_])
-        && !arguments.args.iter().any(Expr::is_starred_expr)
-        && !has_unpacked_keywords(arguments)
+        && lists_every_argument(arguments)
         && !arguments.keywords.iter().any(is_3d_only);
     if !has_flat_arguments {
         return None;
@@ -107,7 +107,7 @@ fn lacks_z(arguments: &Arguments) -> bool {
     arguments.find_keyword("x").is_some()
         && arguments.find_keyword("y").is_some()
         && arguments.find_keyword("z").is_none()
-        && !has_unpacked_keywords(arguments)
+        && !has_keyword_unpacking(arguments)
 }
 
 /// Returns `true` for an argument that only a 3D trace takes.

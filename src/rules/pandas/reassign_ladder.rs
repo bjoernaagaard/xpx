@@ -7,9 +7,7 @@ use ruff_text_size::{Ranged, TextRange};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::{
-    enclosing_suite, has_comment, is_name, mentions_name, method_suffix_range, value_range,
-};
+use super::{current_suite, has_comment, is_name, mentions_name, method_suffix_range, value_range};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/reassign-ladder",
@@ -29,13 +27,10 @@ pub fn check<'a>(checker: &mut Checker<'a>, statement: &'a Stmt) {
         return;
     };
     let semantic = checker.semantic();
-    let Some(id) = semantic.current_statement_id() else {
+    let Some(suite) = current_suite(checker) else {
         return;
     };
-    let Some(suite) = enclosing_suite(checker, statement, id) else {
-        return;
-    };
-    let is_top_level = semantic.parent_statement(id).is_none();
+    let is_top_level = semantic.current_statement_parent().is_none();
     let follows = |before: &Step<'a>, after: &Step<'a>| {
         let between = TextRange::new(before.statement.end(), after.statement.start());
         before.frame == after.frame && !(is_top_level && has_cell_marker(checker, between))

@@ -4,10 +4,9 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::diagnostic::Evidence;
+use crate::edits::{append_keyword, set_keyword};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::{append_keyword, set_keyword};
-use crate::rules::coreforecast::is_nonpositive_int_literal;
-use crate::rules::linearmodels::has_unpacking;
+use crate::rules::{is_nonpositive_int_literal, lists_every_argument};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "utilsforecast/future-exog-zero-horizon",
@@ -19,7 +18,7 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
-    if !checker.is_rule_enabled(&RULE) || has_unpacking(&call.arguments) {
+    if !checker.is_rule_enabled(&RULE) || !lists_every_argument(&call.arguments) {
         return;
     }
 

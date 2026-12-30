@@ -1,8 +1,9 @@
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::{has_keyword_unpacking, keyword_value};
 
-use super::{assigned_calls, has_unpacking, keyword, member, time_series};
-use crate::rules::arch::append_keyword;
+use super::{assigned_calls, member, time_series};
 use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
@@ -17,7 +18,7 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
-    if has_unpacking(call) || keyword(call, "shuffle").is_some() {
+    if has_keyword_unpacking(&call.arguments) || keyword_value(call, "shuffle").is_some() {
         return;
     }
     let semantic = checker.semantic();
@@ -57,7 +58,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if !fitted {
         return;
     }
-    let fix = if keyword(call, "stratify").is_some() {
+    let fix = if keyword_value(call, "stratify").is_some() {
         None
     } else {
         append_keyword(checker, &call.arguments, "shuffle=False").map(Fix::unsafe_edit)

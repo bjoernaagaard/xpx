@@ -109,6 +109,20 @@ def objective(trial):
 }
 
 #[test]
+fn sampler_seed_goes_before_the_comma_but_not_across_comments_or_generators() {
+    let source = "from optuna.samplers import TPESampler
+TPESampler(((1)),)
+TPESampler( # leave alone
+)
+TPESampler((x for x in trials))
+";
+    let diags = check("unseeded-sampler", source);
+    assert_eq!(diags.len(), 3);
+    let (fixed, _) = apply_fixes(source, &diags, true);
+    assert_eq!(fixed, source.replace("((1)),", "((1)), seed=0,"));
+}
+
+#[test]
 fn unseeded_sampler_checks_all_samplers_ignores_and_scoping() {
     let source = r"import optuna
 from optuna.samplers import (

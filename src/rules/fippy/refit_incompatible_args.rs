@@ -5,7 +5,8 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::fippy::{has_keyword_unpacking, restriction_value};
+use crate::rules::fippy::restriction_value;
+use crate::rules::has_keyword_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "fippy/refit-incompatible-args",

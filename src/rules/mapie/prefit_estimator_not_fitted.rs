@@ -1,8 +1,9 @@
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::{has_keyword_unpacking, keyword_value};
 
-use super::{expected_to_raise, has_unpacking, keyword, leaf, member};
-use crate::rules::arch::append_keyword;
+use super::{expected_to_raise, leaf, member};
 use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
@@ -38,7 +39,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         checker.report(&RULE,call.range(),
       "This new estimator is unfitted, but prefit defaults to True. Pass prefit=False and call fit before conformalize, or supply a fitted estimator.");
     } else if member(checker, &call.func) == Some("ConformalizedQuantileRegressor")
-        && keyword(call, "prefit").is_some_and(is_true)
+        && keyword_value(call, "prefit").is_some_and(is_true)
         && call
             .arguments
             .find_argument_value("estimator", 0)
@@ -59,14 +60,16 @@ fn is_true(expr: &Expr) -> bool {
 fn split<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> Option<bool> {
     let estimator = match member(checker, &call.func)? {
         "ConditionalSplitConformalRegressor" | "ConditionalSplitConformalClassifier" => {
-            keyword(call, "estimator")
+            keyword_value(call, "estimator")
         }
         "SplitConformalRegressor" | "SplitConformalClassifier" => {
             call.arguments.find_argument_value("estimator", 0)
         }
         _ => return None,
     };
-    if has_unpacking(call) || keyword(call, "prefit").is_some_and(|e| !is_true(e)) {
+    if has_keyword_unpacking(&call.arguments)
+        || keyword_value(call, "prefit").is_some_and(|e| !is_true(e))
+    {
         return None;
     }
     Some(estimator.is_some_and(fresh))
@@ -103,7 +106,7 @@ fn single_estimator(expr: &Expr) -> bool {
 }
 
 fn disable_prefit(checker: &Checker<'_>, call: &ExprCall) -> Option<Fix> {
-    if keyword(call, "prefit").is_some()
+    if keyword_value(call, "prefit").is_some()
         || call.arguments.args.len() >= 4
         || call.arguments.args.iter().any(Expr::is_starred_expr)
         || has_trivia(checker, call)

@@ -2,10 +2,11 @@ use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall, Keyword};
 use ruff_text_size::Ranged;
 
-use super::{PlotlyCall, has_unpacked_keywords, mapping_value, same};
+use super::{PlotlyCall, mapping_value, same};
 use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::has_keyword_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "plotly/redundant-color",
@@ -52,7 +53,7 @@ fn check_express(checker: &mut Checker<'_>, call: &ExprCall) {
 
 fn check_bar(checker: &mut Checker<'_>, call: &ExprCall) {
     let arguments = &call.arguments;
-    if has_unpacked_keywords(arguments) {
+    if has_keyword_unpacking(arguments) {
         return;
     }
     let repeated = |color: &Expr| {

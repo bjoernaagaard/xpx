@@ -6,8 +6,8 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::{keyword_value, last_identifier};
 use crate::rules::linearmodels::{expected_to_raise, formula_words, formulas};
+use crate::rules::{keyword_value, last_identifier};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "linearmodels/too-many-effects",

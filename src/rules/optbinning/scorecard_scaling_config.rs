@@ -2,9 +2,11 @@ use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
-use super::{append_keyword_edit, has_trivia};
+use super::has_trivia;
 use crate::checker::Checker;
+use crate::edits::append_non_generator_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::has_keyword_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "optbinning/scorecard-scaling-config",
@@ -20,7 +22,7 @@ const DEFAULT_MIN_MAX_PARAMS: &str = "{\"min\": 300, \"max\": 850}";
 
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     let args = &call.arguments;
-    let has_dict_splat = args.keywords.iter().any(|kw| kw.arg.is_none());
+    let has_dict_splat = has_keyword_unpacking(args);
     let method_kw = args.find_keyword("scaling_method");
     let params_kw = args.find_keyword("scaling_method_params");
     let has_non_none_method = method_kw.is_some_and(|kw| !kw.value.is_none_literal_expr());
@@ -99,7 +101,7 @@ fn build_params_fix(
     if has_trivia(checker, &call.arguments) {
         return None;
     }
-    let edit = append_keyword_edit(
+    let edit = append_non_generator_argument(
         checker,
         &call.arguments,
         &format!("scaling_method_params={default_params}"),
@@ -142,7 +144,11 @@ fn build_rounding_fix(
 
     if !to_append.is_empty() {
         let joined = to_append.join(", ");
-        edits.push(append_keyword_edit(checker, &call.arguments, &joined)?);
+        edits.push(append_non_generator_argument(
+            checker,
+            &call.arguments,
+            &joined,
+        )?);
     }
     let mut iter = edits.into_iter();
     let first = iter.next()?;

@@ -15,7 +15,7 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Do not pass user_splits_fixed to optbinning without also providing user_splits.",
 };
 
-pub fn accepts(name: &str) -> bool {
+pub(super) fn accepts(name: &str) -> bool {
     matches!(
         name,
         "OptimalBinning"

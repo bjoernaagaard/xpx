@@ -3,9 +3,11 @@ use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
-use super::{append_keyword, fit_receiver, has_unpacking, imported_name};
+use super::{fit_receiver, imported_name};
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "sklego/thresholder-score",
@@ -42,7 +44,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 | "permutation_importance"
         )
     ) || args.find_keyword("scoring").is_some()
-        || has_unpacking(args)
+        || !lists_every_argument(args)
         || !args
             .iter_source_order()
             .any(|arg| any_over_expr(arg.value(), |expr| is_thresholder(checker, expr)))

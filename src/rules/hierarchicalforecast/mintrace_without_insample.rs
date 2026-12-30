@@ -1,4 +1,3 @@
-use ruff_python_ast::traversal::{EnclosingSuite, suite};
 use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_text_size::Ranged;
 
@@ -6,7 +5,7 @@ use crate::checker::Checker;
 use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::hierarchicalforecast::hf_callable;
-use crate::rules::linearmodels::has_unpacking;
+use crate::rules::{current_suite, lists_every_argument};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "hierarchicalforecast/mintrace-without-insample",
@@ -18,7 +17,7 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Expr) {
-    if !checker.is_rule_enabled(&RULE) || has_unpacking(&call.arguments) {
+    if !checker.is_rule_enabled(&RULE) || !lists_every_argument(&call.arguments) {
         return;
     }
 
@@ -87,11 +86,7 @@ fn is_adjacent_shrinkage_reconciler<'a>(
         return false;
     };
     let binding_range = semantic.binding(binding_id).range();
-    let enclosing = match semantic.current_statement_parent() {
-        Some(parent) => suite(stmt, parent),
-        None => EnclosingSuite::new(checker.module_body(), stmt.into()),
-    };
-    let Some(prev) = enclosing.and_then(|s| s.previous_sibling()) else {
+    let Some(prev) = current_suite(checker).and_then(|s| s.previous_sibling()) else {
         return false;
     };
     match prev {

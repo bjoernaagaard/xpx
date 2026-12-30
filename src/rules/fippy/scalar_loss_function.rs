@@ -6,7 +6,6 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::edits::ensure_import;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::fippy::positional_arg;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "fippy/scalar-loss-function",
@@ -36,11 +35,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if !checker.is_rule_enabled(&RULE) {
         return;
     }
-    let loss_expr = call
-        .arguments
-        .find_keyword("loss")
-        .map(|kw| &kw.value)
-        .or_else(|| positional_arg(&call.arguments, 2));
+    let loss_expr = call.arguments.find_argument_value("loss", 2);
     let Some(loss_expr) = loss_expr else {
         return;
     };

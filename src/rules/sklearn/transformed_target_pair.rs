@@ -1,6 +1,7 @@
-use super::{has_trivia, has_unpacking, member, remove};
+use super::{has_trivia, member, remove};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::has_keyword_unpacking;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, Keyword};
 use ruff_text_size::Ranged;
@@ -30,7 +31,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         let fix = drop_functions(checker, call, func, inverse);
         checker.report_full(&RULE,RULE.severity,call.range(),"TransformedTargetRegressor cannot use both a transformer and functions. Keep one of the two.",fix);
     }
-    if has_unpacking(call) {
+    if has_keyword_unpacking(&call.arguments) {
         return;
     }
     match (func, inverse) {

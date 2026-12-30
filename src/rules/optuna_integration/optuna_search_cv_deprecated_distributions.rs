@@ -5,9 +5,10 @@ use ruff_python_semantic::Imported;
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
-use crate::edits::ensure_from_import;
+use crate::edits::{append_keyword, ensure_from_import};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::optuna_integration::{append_keyword, has_keyword_unpacking, integration_member};
+use crate::rules::has_keyword_unpacking;
+use crate::rules::optuna_integration::integration_member;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "optuna_integration/optuna-search-cv-deprecated-distributions",

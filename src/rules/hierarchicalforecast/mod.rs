@@ -29,7 +29,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
 }
 
-pub(crate) fn hf_callable<'a>(checker: &Checker<'a>, func: &'a Expr) -> Option<&'a str> {
+fn hf_callable<'a>(checker: &Checker<'a>, func: &'a Expr) -> Option<&'a str> {
     if !checker.resolves_unambiguously_to_module(func, "hierarchicalforecast") {
         return None;
     }

@@ -5,7 +5,7 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::linearmodels::has_unpacking;
+use crate::rules::lists_every_argument;
 use crate::rules::statsmodels::{StatsmodelsCallee, statsmodels_callee};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -18,7 +18,7 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, attr: &'a ExprAttribute) {
-    if !checker.is_rule_enabled(&RULE) || has_unpacking(&call.arguments) {
+    if !checker.is_rule_enabled(&RULE) || !lists_every_argument(&call.arguments) {
         return;
     }
 

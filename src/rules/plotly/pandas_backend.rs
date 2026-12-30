@@ -5,7 +5,7 @@ use super::{is_string, last_name};
 use crate::checker::Checker;
 
 /// Returns `true` if the file makes plotly the plotting backend of pandas, and names no other.
-pub fn is_plotly(checker: &Checker<'_>) -> bool {
+pub(super) fn is_plotly(checker: &Checker<'_>) -> bool {
     if !checker.source().contains("plotting.backend") {
         return false;
     }

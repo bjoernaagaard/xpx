@@ -3,9 +3,10 @@ use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::{append_keyword, is_option, keyword_value};
-use crate::rules::linearmodels::{PANEL_MODELS, expected_to_raise, has_unpacking, is_model};
+use crate::rules::linearmodels::{PANEL_MODELS, expected_to_raise, is_model};
+use crate::rules::{is_option, keyword_value, lists_every_argument};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "linearmodels/clustered-without-clusters",
@@ -29,7 +30,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, model: &'a Expr)
         || ["cluster_entity", "cluster_time", "clusters"]
             .iter()
             .any(|name| call.arguments.find_keyword(name).is_some())
-        || has_unpacking(&call.arguments)
+        || !lists_every_argument(&call.arguments)
         || !checker.is_rule_enabled(&RULE)
     {
         return;

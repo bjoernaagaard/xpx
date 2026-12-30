@@ -1,13 +1,13 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::any_over_body;
-use ruff_python_ast::traversal::{EnclosingSuite, suite};
 use ruff_python_ast::{Expr, ExprAttribute, ExprName, Stmt};
 use ruff_python_semantic::{BindingKind, ScopeKind};
 use ruff_text_size::{Ranged, TextRange};
 
-use super::{has_unpacked_keywords, is_minimize_call};
+use super::is_minimize_call;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::{enclosing_suite, has_keyword_unpacking, previous_siblings};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pymoo/algorithm-read-after-minimize",
@@ -80,13 +80,9 @@ fn preceding_run(checker: &Checker<'_>, algorithm: &ExprName) -> Option<Run> {
         if matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
             return None;
         }
-        let block = match statements.peek() {
-            Some(parent) => suite(stmt, *parent),
-            None => EnclosingSuite::new(checker.module_body(), stmt.into()),
-        };
+        let block = enclosing_suite(checker, stmt, statements.peek().copied());
         let run = block.and_then(|block| {
-            let position = block.partition_point(|sibling| sibling.start() < stmt.start());
-            block[..position]
+            previous_siblings(&block)
                 .iter()
                 .rev()
                 .find_map(|sibling| run_of(checker, sibling, algorithm.id.as_str()))
@@ -114,7 +110,7 @@ fn run_of(checker: &Checker<'_>, stmt: &Stmt, algorithm: &str) -> Option<Run> {
         call.arguments.find_positional(1),
         Some(Expr::Name(argument)) if argument.id == algorithm
     ) && call.arguments.find_keyword("copy_algorithm").is_none()
-        && !has_unpacked_keywords(&call.arguments)
+        && !has_keyword_unpacking(&call.arguments)
         && is_minimize_call(checker, call);
     runs_a_copy.then(|| Run {
         result: result.id.to_string(),

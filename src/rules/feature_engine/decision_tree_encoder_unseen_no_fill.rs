@@ -1,10 +1,12 @@
-use ruff_diagnostics::Fix;
+use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::append_keyword_without_comments;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::feature_engine::{is_string_literal, set_keyword_edit};
+use crate::rules::feature_engine::is_string_literal;
+use crate::rules::has_keyword_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "feature_engine/decision-tree-encoder-unseen-no-fill",
@@ -26,19 +28,23 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if !is_string_literal(&unseen_kw.value, "encode") {
         return;
     }
-    if call.arguments.keywords.iter().any(|kw| kw.arg.is_none()) {
+    if has_keyword_unpacking(&call.arguments) {
         return;
     }
-    if let Some(fill_kw) = call.arguments.find_keyword("fill_value")
-        && !fill_kw.value.is_none_literal_expr()
-    {
-        return;
-    }
+    let edit = match call.arguments.find_keyword("fill_value") {
+        Some(kw) if kw.value.is_none_literal_expr() => {
+            Some(Edit::range_replacement("0".into(), kw.value.range()))
+        }
+        Some(_) => return,
+        None => append_keyword_without_comments(checker, &call.arguments, "fill_value=0"),
+    };
 
     let message = "DecisionTreeEncoder(unseen='encode') requires a numeric fill_value= and raises ValueError when fill_value is None. Pass a numeric fill_value= or set unseen='ignore'.";
-    if let Some(edit) = set_keyword_edit(checker, &call.arguments, "fill_value", "0") {
-        checker.report_with_fix(&RULE, call.range(), message, Fix::unsafe_edit(edit));
-    } else {
-        checker.report(&RULE, call.range(), message);
-    }
+    checker.report_full(
+        &RULE,
+        RULE.severity,
+        call.range(),
+        message,
+        edit.map(Fix::unsafe_edit),
+    );
 }

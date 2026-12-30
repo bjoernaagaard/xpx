@@ -8,6 +8,7 @@ use super::{has_comment, in_compat_code};
 use crate::checker::Checker;
 use crate::edits::{ImportTarget, resolve_import};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "scipy/removed-in-scipy",
@@ -326,8 +327,7 @@ fn integrate_rename_safety(
     let args = &call.arguments;
     match attr.attr.as_str() {
         "simps" => (args.args.len() <= 1
-            && !args.args.iter().any(Expr::is_starred_expr)
-            && !args.keywords.iter().any(|kw| kw.arg.is_none())
+            && lists_every_argument(args)
             && args.find_keyword("even").is_none())
         .then_some(Applicability::Safe),
         "cumtrapz"

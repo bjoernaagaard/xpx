@@ -1,11 +1,13 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{ArgOrKeyword, Expr, ExprCall};
+use ruff_python_ast::{Expr, ExprCall};
 use ruff_python_semantic::Imported;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::diagnostic::Evidence;
+use crate::edits::append_non_generator_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "xgboost/cv-shuffled-time-series",
@@ -92,9 +94,7 @@ fn splitter(name: &str) -> bool {
 
 fn check_cv(checker: &mut Checker<'_>, call: &ExprCall, splitter_range: ruff_text_size::TextRange) {
     let args = &call.arguments;
-    if args.iter_source_order().any(ArgOrKeyword::is_variadic)
-        || args.find_argument_value("folds", 5).is_some()
-    {
+    if !lists_every_argument(args) || args.find_argument_value("folds", 5).is_some() {
         return;
     }
     let edit = if let Some(shuffle) = args.find_keyword("shuffle") {
@@ -106,7 +106,7 @@ fn check_cv(checker: &mut Checker<'_>, call: &ExprCall, splitter_range: ruff_tex
             shuffle.value.range(),
         ))
     } else {
-        super::append_option(checker, call, "shuffle=False")
+        append_non_generator_argument(checker, &call.arguments, "shuffle=False")
     };
     checker.report_fact(
         &RULE,

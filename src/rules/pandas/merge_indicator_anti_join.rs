@@ -7,7 +7,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    RowSelection, enclosing_suite, is_name, lists_every_argument, reads_of_local, replacement,
+    RowSelection, current_suite, is_name, lists_every_argument, reads_of_local, replacement,
     single_index,
 };
 
@@ -81,7 +81,7 @@ fn anti_join(
     {
         return None;
     }
-    let suite = enclosing_suite(checker, statement, semantic.current_statement_id()?)?;
+    let suite = current_suite(checker)?;
     let Stmt::Assign(assign) = suite.previous_sibling()? else {
         return None;
     };

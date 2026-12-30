@@ -1,11 +1,10 @@
-use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
-use super::last_argument_end;
+use super::append_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pandas/literal-contains",
@@ -36,8 +35,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if !is_column_method || !leaves_regex_open || !is_plain_text(checker, pattern) {
         return;
     }
-    let fix = last_argument_end(checker, &call.arguments)
-        .map(|end| Fix::unsafe_edit(Edit::insertion(", regex=False".to_string(), end)));
+    let fix = append_argument(checker, &call.arguments, "regex=False");
     checker.report_full(
         &RULE,
         RULE.severity,

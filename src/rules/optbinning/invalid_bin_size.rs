@@ -14,7 +14,7 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Keep optbinning min_bin_size/min_prebin_size in (0, 0.5] and max_bin_size in (0, 1.0].",
 };
 
-pub fn accepts(name: &str) -> bool {
+pub(super) fn accepts(name: &str) -> bool {
     matches!(
         name,
         "OptimalBinning"

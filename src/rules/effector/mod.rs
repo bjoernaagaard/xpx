@@ -68,7 +68,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
-pub(crate) fn effector_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
+fn effector_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
     if !checker.resolves_unambiguously_to_module(expr, "effector") {
         return None;
     }
@@ -79,18 +79,14 @@ pub(crate) fn effector_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Opti
         .flatten()
 }
 
-pub(crate) fn is_effector_ctor<'a>(checker: &Checker<'a>, expr: &'a Expr, names: &[&str]) -> bool {
+fn is_effector_ctor<'a>(checker: &Checker<'a>, expr: &'a Expr, names: &[&str]) -> bool {
     let Expr::Call(call) = expr else {
         return false;
     };
     effector_member(checker, &call.func).is_some_and(|member| names.contains(&member))
 }
 
-pub(crate) fn is_effector_instance<'a>(
-    checker: &Checker<'a>,
-    expr: &'a Expr,
-    names: &[&str],
-) -> bool {
+fn is_effector_instance<'a>(checker: &Checker<'a>, expr: &'a Expr, names: &[&str]) -> bool {
     is_effector_ctor(checker, expr, names)
         || checker.all_assignments_match(expr, |rhs| is_effector_ctor(checker, rhs, names))
 }

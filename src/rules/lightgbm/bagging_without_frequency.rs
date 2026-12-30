@@ -4,6 +4,7 @@ use ruff_text_size::{Ranged, TextSize};
 
 use crate::checker::Checker;
 use crate::diagnostic::Evidence;
+use crate::edits::append_argument_edit;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -30,10 +31,10 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, member: &str) {
                 .map(|key| (key.value.to_str(), &item.value))
         });
         let Some(edit) = bagging_edit(items, || {
-            Edit::insertion(
+            Some(Edit::insertion(
                 r#""bagging_freq": 1, "#.into(),
                 params.start() + TextSize::new(1),
-            )
+            ))
         }) else {
             return;
         };
@@ -45,7 +46,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, member: &str) {
             .iter()
             .map(|kw| kw.arg.as_ref().map(|key| (key.as_str(), &kw.value)));
         let Some(edit) = bagging_edit(items, || {
-            super::append_option(checker, &call.arguments, "subsample_freq=1")
+            append_argument_edit(checker, &call.arguments, "subsample_freq=1")
         }) else {
             return;
         };
@@ -73,7 +74,7 @@ fn enable_frequency(value: &Expr) -> Edit {
 // An absent frequency uses LightGBM's default of zero.
 fn bagging_edit<'a>(
     items: impl Iterator<Item = Option<(&'a str, &'a Expr)>>,
-    insert: impl FnOnce() -> Edit,
+    insert: impl FnOnce() -> Option<Edit>,
 ) -> Option<Edit> {
     let mut fraction = false;
     let mut frequency = None;
@@ -120,5 +121,8 @@ fn bagging_edit<'a>(
             _ => {}
         }
     }
-    fraction.then(|| frequency.map_or_else(insert, enable_frequency))
+    if !fraction {
+        return None;
+    }
+    frequency.map_or_else(insert, |value| Some(enable_frequency(value)))
 }

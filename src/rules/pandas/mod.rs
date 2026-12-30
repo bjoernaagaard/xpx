@@ -127,33 +127,35 @@ pub mod value_counts_share;
 pub mod write_through_values;
 pub mod zip_over_columns;
 
-use std::path::{Component, Path};
-
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::helpers::{any_over_body, any_over_expr, map_subscript};
 use ruff_python_ast::identifier::Identifier;
 use ruff_python_ast::name::QualifiedName;
 use ruff_python_ast::token::{TokenKind, parenthesized_range};
-use ruff_python_ast::traversal::{self, EnclosingSuite};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
-    AnyNodeRef, ArgOrKeyword, Arguments, CmpOp, Comprehension, Expr, ExprAttribute, ExprCall,
-    ExprLambda, ExprList, ExprSubscript, Int, ModModule, Number, Operator, Stmt, StmtFor,
-    StmtFunctionDef, UnaryOp,
+    AnyNodeRef, Arguments, Comprehension, Expr, ExprAttribute, ExprCall, ExprLambda, ExprList,
+    ExprSubscript, Int, ModModule, Number, Operator, Stmt, StmtFor, StmtFunctionDef, UnaryOp,
 };
 use ruff_python_semantic::analyze::typing;
-use ruff_python_semantic::{Binding, BindingKind, NodeId, ResolvedReferenceId};
+use ruff_python_semantic::{Binding, BindingKind, ResolvedReferenceId};
 use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::checker::Checker;
 use crate::edits::{
-    ImportEdit, ImportTarget, binds_or_suspends, comprehension_clause, is_target_read_after,
-    iterable_source, range_in_parent, resolve_import,
+    ImportEdit, ImportTarget, append_argument, append_argument_edit, binds_or_suspends,
+    comprehension_clause, deletion, has_comment, has_trailing_comma, is_target_read_after,
+    iterable_source, last_argument_range, range_in_parent, resolve_import,
 };
 use crate::registry::{FixSafety, RuleMeta};
+use crate::rules::{
+    builtin_argument, current_suite, enclosing_suite, has_only_literals, is_integer_literal,
+    is_name, is_repeatable_receiver, is_test_path, is_value_comparison, lists_every_argument,
+    method_call,
+};
 
 pub const RULES: &[&RuleMeta] = &[
     &aggregate_then_merge_back::RULE,
@@ -651,7 +653,7 @@ pub enum Loop<'a> {
 }
 
 impl<'a> Loop<'a> {
-    pub fn range(self) -> TextRange {
+    fn range(self) -> TextRange {
         match self {
             Self::For(statement) => statement.range(),
             Self::Comprehension(expr, _) => expr.range(),
@@ -659,7 +661,7 @@ impl<'a> Loop<'a> {
     }
 
     /// Each target that is one plain name, with its iterable.
-    pub fn names(self) -> impl Iterator<Item = (&'a str, &'a Expr)> {
+    fn names(self) -> impl Iterator<Item = (&'a str, &'a Expr)> {
         let (statement, generators) = match self {
             Self::For(statement) => (Some((&*statement.target, &*statement.iter)), &[][..]),
             Self::Comprehension(_, generators) => (None, generators),
@@ -675,7 +677,7 @@ impl<'a> Loop<'a> {
     }
 
     /// Returns `true` if `is_wanted` accepts an expression in the body or the comprehension.
-    pub fn any(self, is_wanted: impl FnMut(&Expr) -> bool) -> bool {
+    fn any(self, is_wanted: impl FnMut(&Expr) -> bool) -> bool {
         match self {
             Self::For(statement) => any_over_body(&statement.body, is_wanted),
             Self::Comprehension(expr, _) => any_over_expr(expr, is_wanted),
@@ -731,7 +733,7 @@ impl<'a> ValueCallback<'a> {
     }
 
     /// The function that receives each value: `f` in `map(f)` and in `map(lambda v: f(v))`.
-    pub fn function(&self) -> Option<&'a Expr> {
+    fn function(&self) -> Option<&'a Expr> {
         let Some(lambda) = self.lambda else {
             return Some(self.callback);
         };
@@ -749,13 +751,13 @@ impl<'a> ValueCallback<'a> {
 
     /// Returns `false` for a bare function given to `apply` on something other than a column taken
     /// by a text label, because `DataFrame.apply` hands the function whole columns.
-    pub fn runs_per_value(&self) -> bool {
+    fn runs_per_value(&self) -> bool {
         self.lambda.is_some() || self.is_map || is_column(self.receiver)
     }
 
     /// Returns `true` for `df.index` and `df.columns`. An Index lacks `.dt`, `.index`, `.clip` and
     /// `.abs`.
-    pub fn is_index(&self) -> bool {
+    fn is_index(&self) -> bool {
         matches!(
             self.receiver,
             Expr::Attribute(attr) if matches!(attr.attr.as_str(), "index" | "columns")
@@ -763,7 +765,7 @@ impl<'a> ValueCallback<'a> {
     }
 
     /// Source of the object that has the date parts and methods: `df["d"].dt`, or `df.index` itself.
-    pub fn date_accessor(&self, checker: &Checker<'a>) -> String {
+    fn date_accessor(&self, checker: &Checker<'a>) -> String {
         let receiver = receiver_source(checker, self.call);
         if self.is_index() {
             receiver.to_string()
@@ -776,7 +778,7 @@ impl<'a> ValueCallback<'a> {
 /// `groupby` in `df.groupby("k")["a"]`, `rolling` in `s.rolling(3)` and similar.
 ///
 /// The methods of such a receiver hand a callback a whole group or window and not one value.
-pub fn grouping_method(receiver: &Expr) -> Option<&str> {
+fn grouping_method(receiver: &Expr) -> Option<&str> {
     match receiver {
         Expr::Subscript(subscript) => grouping_method(&subscript.value),
         Expr::Attribute(attr) => grouping_method(&attr.value),
@@ -795,7 +797,7 @@ pub fn grouping_method(receiver: &Expr) -> Option<&str> {
 /// Returns `true` for `df.groupby("k")`, `df.groupby("k")["a"]` and `df.groupby("k").resample("D")`.
 ///
 /// `df.groupby("k").sum()` is a frame again, and `rolling` gives windows.
-pub fn is_grouped_by_key(receiver: &Expr) -> bool {
+fn is_grouped_by_key(receiver: &Expr) -> bool {
     match receiver {
         Expr::Subscript(subscript) => is_grouped_by_key(&subscript.value),
         Expr::Attribute(attr) => is_grouped_by_key(&attr.value),
@@ -809,27 +811,27 @@ pub fn is_grouped_by_key(receiver: &Expr) -> bool {
 }
 
 impl<'a> ValueLambda<'a> {
-    pub fn is_parameter(&self, expr: &Expr) -> bool {
+    fn is_parameter(&self, expr: &Expr) -> bool {
         is_name(expr, self.parameter)
     }
 
-    pub fn mentions_parameter(&self, expr: &Expr) -> bool {
+    fn mentions_parameter(&self, expr: &Expr) -> bool {
         mentions_name(expr, self.parameter)
     }
 
     /// Source of the lambda body with `column` in place of the parameter, and the number of places.
-    pub fn body_on_column(&self, checker: &Checker<'a>, column: &str) -> (String, usize) {
+    fn body_on_column(&self, checker: &Checker<'a>, column: &str) -> (String, usize) {
         substitute(checker, self.body, |expr| {
             self.is_parameter(expr).then(|| column.to_string())
         })
     }
 
     /// The method and arguments when the body is `parameter.method(...)`.
-    pub fn method_call(&self) -> Option<(&'a str, &'a Arguments)> {
+    fn method_call(&self) -> Option<(&'a str, &'a Arguments)> {
         self.method_call_in(self.body)
     }
 
-    pub fn method_call_in(&self, expr: &'a Expr) -> Option<(&'a str, &'a Arguments)> {
+    fn method_call_in(&self, expr: &'a Expr) -> Option<(&'a str, &'a Arguments)> {
         let Expr::Call(inner) = expr else {
             return None;
         };
@@ -840,7 +842,7 @@ impl<'a> ValueLambda<'a> {
             .then_some((attr.attr.as_str(), &inner.arguments))
     }
 
-    pub fn is_used_in_arguments(&self, arguments: &Arguments) -> bool {
+    fn is_used_in_arguments(&self, arguments: &Arguments) -> bool {
         arguments
             .iter_source_order()
             .any(|argument| self.mentions_parameter(argument.value()))
@@ -848,7 +850,7 @@ impl<'a> ValueLambda<'a> {
 }
 
 /// The parameter name of a lambda that takes one plain parameter without a default.
-pub fn single_parameter(lambda: &ExprLambda) -> Option<&str> {
+fn single_parameter(lambda: &ExprLambda) -> Option<&str> {
     let parameters = lambda.parameters.as_deref()?;
     let [parameter] = parameters.args.as_slice() else {
         return None;
@@ -858,7 +860,7 @@ pub fn single_parameter(lambda: &ExprLambda) -> Option<&str> {
 }
 
 /// The parameter and the body of a lambda with one plain parameter.
-pub fn value_lambda(lambda: &ExprLambda) -> Option<ValueLambda<'_>> {
+fn value_lambda(lambda: &ExprLambda) -> Option<ValueLambda<'_>> {
     Some(ValueLambda {
         parameter: single_parameter(lambda)?,
         body: &lambda.body,
@@ -866,25 +868,21 @@ pub fn value_lambda(lambda: &ExprLambda) -> Option<ValueLambda<'_>> {
 }
 
 /// The method in `lambda v: v.max()`.
-pub fn reduction_in_lambda(function: &Expr) -> Option<&str> {
+fn reduction_in_lambda(function: &Expr) -> Option<&str> {
     let value = value_lambda(function.as_lambda_expr()?)?;
     let (reduced, method) = method_without_arguments(value.body)?;
     value.is_parameter(reduced).then_some(method)
 }
 
 /// `max` in `np.max`.
-pub fn numpy_member<'a>(checker: &Checker<'a>, function: &'a Expr) -> Option<&'a str> {
+fn numpy_member<'a>(checker: &Checker<'a>, function: &'a Expr) -> Option<&'a str> {
     match qualified_in(checker, function, "numpy")?.segments() {
         [_, member] => Some(*member),
         _ => None,
     }
 }
 
-pub fn is_name(expr: &Expr, name: &str) -> bool {
-    matches!(expr, Expr::Name(found) if found.id.as_str() == name)
-}
-
-pub fn mentions_name(expr: &Expr, name: &str) -> bool {
+fn mentions_name(expr: &Expr, name: &str) -> bool {
     any_over_expr(expr, |inner| is_name(inner, name))
 }
 
@@ -892,7 +890,7 @@ pub fn mentions_name(expr: &Expr, name: &str) -> bool {
 /// `df2`.
 ///
 /// For an attribute only a word after an underscore counts: `self.raw_df`, but not `config.index`.
-pub fn has_name_word(expr: &Expr, words: &[&str]) -> bool {
+fn has_name_word(expr: &Expr, words: &[&str]) -> bool {
     let (name, skipped) = match expr {
         Expr::Name(name) => (name.id.as_str(), 0),
         Expr::Attribute(attr) => (attr.attr.as_str(), 1),
@@ -907,7 +905,7 @@ pub fn has_name_word(expr: &Expr, words: &[&str]) -> bool {
 }
 
 /// Returns `true` if `name` can be a keyword argument.
-pub fn is_identifier(name: &str) -> bool {
+fn is_identifier(name: &str) -> bool {
     let Ok(length) = TextSize::try_from(name.len()) else {
         return false;
     };
@@ -919,21 +917,16 @@ pub fn is_identifier(name: &str) -> bool {
 }
 
 /// Returns `true` for a subscript with a text label, such as `df["a"]`.
-pub fn is_string_subscript(expr: &Expr) -> bool {
+fn is_string_subscript(expr: &Expr) -> bool {
     matches!(
         expr,
         Expr::Subscript(sub) if matches!(sub.slice.as_ref(), Expr::StringLiteral(_))
     )
 }
 
-/// Returns `true` for a whole number without a sign.
-pub fn is_integer_literal(expr: &Expr) -> bool {
-    matches!(expr, Expr::NumberLiteral(number) if matches!(number.value, Number::Int(_)))
-}
-
 /// Returns `true` for a column taken by a text label: `df["a"]`, `df[f"{name}_x"]` or, on a frame
 /// with a column `MultiIndex`, `df["a", "b"]`.
-pub fn is_column(expr: &Expr) -> bool {
+fn is_column(expr: &Expr) -> bool {
     let Expr::Subscript(subscript) = expr else {
         return false;
     };
@@ -944,27 +937,9 @@ pub fn is_column(expr: &Expr) -> bool {
     matches!(label, Some(Expr::StringLiteral(_) | Expr::FString(_)))
 }
 
-/// Returns `true` if evaluating `expr` twice is free of call/mutation side effects (e.g.
-/// `df["pair"]`, `self.df["pair"]`, not `next(frames)["pair"]`).
-pub fn is_repeatable_receiver(expr: &Expr) -> bool {
-    match expr {
-        Expr::Name(_)
-        | Expr::StringLiteral(_)
-        | Expr::NumberLiteral(_)
-        | Expr::BooleanLiteral(_)
-        | Expr::NoneLiteral(_) => true,
-        Expr::Attribute(attr) => is_repeatable_receiver(&attr.value),
-        Expr::Subscript(sub) => {
-            is_repeatable_receiver(&sub.value) && is_repeatable_receiver(&sub.slice)
-        }
-        Expr::Tuple(tuple) => tuple.elts.iter().all(is_repeatable_receiver),
-        _ => false,
-    }
-}
-
 /// Like [`is_repeatable_receiver`], and also accepts lists, slices, masks and arithmetic, which
 /// build a new value each time and change nothing.
-pub fn is_repeatable(expr: &Expr) -> bool {
+fn is_repeatable(expr: &Expr) -> bool {
     match expr {
         Expr::Attribute(attr) => is_repeatable(&attr.value),
         Expr::Subscript(subscript) => {
@@ -985,23 +960,12 @@ pub fn is_repeatable(expr: &Expr) -> bool {
 
 /// Returns `true` if a fix may write `receiver` in `uses` places. With no place the callback
 /// ignores its value, so there is no column expression to write.
-pub fn can_write_receiver(receiver: &Expr, uses: usize) -> bool {
+fn can_write_receiver(receiver: &Expr, uses: usize) -> bool {
     uses == 1 || (uses > 1 && is_repeatable_receiver(receiver))
 }
 
-/// Split `receiver.method(arguments)`.
-pub fn method_call(expr: &Expr) -> Option<(&ExprAttribute, &Arguments)> {
-    let Expr::Call(call) = expr else {
-        return None;
-    };
-    let Expr::Attribute(attr) = call.func.as_ref() else {
-        return None;
-    };
-    Some((attr, &call.arguments))
-}
-
 /// Split `receiver.method()` into the receiver and the method name.
-pub fn method_without_arguments(expr: &Expr) -> Option<(&Expr, &str)> {
+fn method_without_arguments(expr: &Expr) -> Option<(&Expr, &str)> {
     let (attr, arguments) = method_call(expr)?;
     arguments
         .is_empty()
@@ -1009,7 +973,7 @@ pub fn method_without_arguments(expr: &Expr) -> Option<(&Expr, &str)> {
 }
 
 /// The method and the format in `s.dt.strftime(format)`.
-pub fn formatted_dates(expr: &Expr) -> Option<(&ExprAttribute, &Expr)> {
+fn formatted_dates(expr: &Expr) -> Option<(&ExprAttribute, &Expr)> {
     let (strftime, arguments) = method_call(expr)?;
     let accessor = strftime.value.as_attribute_expr()?;
     let format = arguments
@@ -1020,7 +984,7 @@ pub fn formatted_dates(expr: &Expr) -> Option<(&ExprAttribute, &Expr)> {
 }
 
 /// Split `value[index]`. `value[a, b]` has two indexes, so it gives `None`.
-pub fn single_index(expr: &Expr) -> Option<(&Expr, &Expr)> {
+fn single_index(expr: &Expr) -> Option<(&Expr, &Expr)> {
     let Expr::Subscript(subscript) = expr else {
         return None;
     };
@@ -1041,7 +1005,7 @@ pub struct RowSelection<'a> {
 }
 
 impl<'a> RowSelection<'a> {
-    pub fn from_subscript(subscript: &'a ExprSubscript) -> Option<Self> {
+    fn from_subscript(subscript: &'a ExprSubscript) -> Option<Self> {
         let mask = subscript.slice.as_ref();
         if !is_mask(mask) {
             return None;
@@ -1060,7 +1024,7 @@ impl<'a> RowSelection<'a> {
     }
 
     /// `year` in `frame.index.year`.
-    pub fn index_part(self, expr: &'a Expr) -> Option<&'a str> {
+    fn index_part(self, expr: &'a Expr) -> Option<&'a str> {
         let part = expr.as_attribute_expr()?;
         let index = part.value.as_attribute_expr()?;
         (index.attr.as_str() == "index"
@@ -1069,28 +1033,13 @@ impl<'a> RowSelection<'a> {
     }
 
     /// Source of the frame, including its parentheses.
-    pub fn frame_source(self, checker: &Checker<'a>) -> &'a str {
+    fn frame_source(self, checker: &Checker<'a>) -> &'a str {
         checker.slice(range_in_parent(checker, self.frame, self.parent))
     }
 }
 
-/// `argument` in `name(argument)`, where `name` is a builtin.
-pub fn builtin_argument<'a>(checker: &Checker<'_>, expr: &'a Expr, name: &str) -> Option<&'a Expr> {
-    let call = expr.as_call_expr()?;
-    let ([argument], []) = (
-        call.arguments.args.as_ref(),
-        call.arguments.keywords.as_ref(),
-    ) else {
-        return None;
-    };
-    checker
-        .semantic()
-        .match_builtin_expr(&call.func, name)
-        .then_some(argument)
-}
-
 /// Returns `true` if `function` is the function `name` of pandas.
-pub fn is_pandas_function(checker: &Checker<'_>, function: &Expr, name: &str) -> bool {
+fn is_pandas_function(checker: &Checker<'_>, function: &Expr, name: &str) -> bool {
     checker
         .semantic()
         .matches_qualified_name(function, &["pandas", name])
@@ -1098,7 +1047,7 @@ pub fn is_pandas_function(checker: &Checker<'_>, function: &Expr, name: &str) ->
 }
 
 /// Returns `true` if `arguments` has `axis=1` or `axis="columns"`.
-pub fn has_column_axis(arguments: &Arguments) -> bool {
+fn has_column_axis(arguments: &Arguments) -> bool {
     arguments
         .find_keyword("axis")
         .is_some_and(|axis| match &axis.value {
@@ -1111,7 +1060,7 @@ pub fn has_column_axis(arguments: &Arguments) -> bool {
 }
 
 /// Returns `true` for a row mask: a comparison, `&`, `|`, `^` or `~`, or a method such as `isin`.
-pub fn is_mask(expr: &Expr) -> bool {
+fn is_mask(expr: &Expr) -> bool {
     match expr {
         Expr::Compare(_) => true,
         Expr::BinOp(binary) => matches!(
@@ -1142,7 +1091,7 @@ pub fn is_mask(expr: &Expr) -> bool {
 }
 
 /// `np.nan`, `pd.NA`, `pd.NaT`, `math.nan` or `float("nan")`.
-pub fn is_missing<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
+fn is_missing<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
     if let Expr::Call(call) = expr {
         return checker.semantic().match_builtin_expr(&call.func, "float")
             && call.arguments.keywords.is_empty()
@@ -1165,7 +1114,7 @@ pub fn is_missing<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
 
 /// Returns `true` for a name that the file shows holds a dict: every binding in the scope that
 /// owns it is a dict value or has a dict annotation.
-pub fn is_dict_name(checker: &Checker<'_>, expr: &Expr) -> bool {
+fn is_dict_name(checker: &Checker<'_>, expr: &Expr) -> bool {
     let semantic = checker.semantic();
     let Expr::Name(name) = expr else {
         return false;
@@ -1232,7 +1181,7 @@ pub struct CollectingLoop<'a> {
 
 /// Read `statement`, the current statement, as a [`CollectingLoop`] that one expression can
 /// replace: nothing reads the loop variables afterwards.
-pub fn collecting_loop<'a>(
+fn collecting_loop<'a>(
     checker: &Checker<'a>,
     statement: &'a StmtFor,
 ) -> Option<CollectingLoop<'a>> {
@@ -1243,12 +1192,7 @@ pub fn collecting_loop<'a>(
     let ([value], []) = (arguments.args.as_ref(), arguments.keywords.as_ref()) else {
         return None;
     };
-    let semantic = checker.semantic();
-    let suite = enclosing_suite(
-        checker,
-        semantic.current_statement(),
-        semantic.current_statement_id()?,
-    )?;
+    let suite = current_suite(checker)?;
     let start = suite.previous_sibling()?;
     let (list, empty) = match start {
         Stmt::Assign(assign) => match assign.targets.as_slice() {
@@ -1283,7 +1227,7 @@ pub fn collecting_loop<'a>(
 ///
 /// A literal path is the same file anywhere in the module. Another expression can mean another file
 /// elsewhere, so both calls must be in one function or both at module level.
-pub fn reads_of_path<'a>(checker: &Checker<'a>, path: &'a Expr, reader: &str) -> Vec<&'a ExprCall> {
+fn reads_of_path<'a>(checker: &Checker<'a>, path: &'a Expr, reader: &str) -> Vec<&'a ExprCall> {
     let function = checker
         .semantic()
         .current_statements()
@@ -1339,7 +1283,7 @@ impl<'a> Visitor<'a> for PathScan<'a> {
 ///
 /// This needs every use of the path to be one of these calls, because other code, such as
 /// `path.unlink()` or `open("clean.csv")`, would look for the old file.
-pub fn store_as_parquet<'a>(
+fn store_as_parquet<'a>(
     checker: &Checker<'a>,
     write: &'a ExprCall,
     path: &'a Expr,
@@ -1471,7 +1415,7 @@ fn parquet_suffix(literal: &str, suffixes: &[&str]) -> Option<String> {
 }
 
 /// Every read of a variable that the current scope assigns exactly once.
-pub fn reads_of_local(checker: &Checker<'_>, name: &str) -> Option<Vec<ResolvedReferenceId>> {
+fn reads_of_local(checker: &Checker<'_>, name: &str) -> Option<Vec<ResolvedReferenceId>> {
     let semantic = checker.semantic();
     let mut bindings = semantic
         .current_scope()
@@ -1484,13 +1428,18 @@ pub fn reads_of_local(checker: &Checker<'_>, name: &str) -> Option<Vec<ResolvedR
 
 /// The statement `frame = pd.DataFrame(...)` right before `statement`, the loop around the current
 /// statement.
-pub fn frame_before_loop<'a>(
+fn frame_before_loop<'a>(
     checker: &Checker<'a>,
     statement: &'a Stmt,
     frame: &Expr,
 ) -> Option<(&'a Stmt, &'a ExprCall)> {
     let loop_id = checker.semantic().current_statement_parent_id()?;
-    let previous = enclosing_suite(checker, statement, loop_id)?.previous_sibling()?;
+    let previous = enclosing_suite(
+        checker,
+        statement,
+        checker.semantic().parent_statement(loop_id),
+    )?
+    .previous_sibling()?;
     let Stmt::Assign(assign) = previous else {
         return None;
     };
@@ -1503,26 +1452,14 @@ pub fn frame_before_loop<'a>(
 }
 
 /// Returns `true` if `expr` holds an expression that is written like `wanted`.
-pub fn mentions(expr: &Expr, wanted: &Expr) -> bool {
+fn mentions(expr: &Expr, wanted: &Expr) -> bool {
     any_over_expr(expr, |inner| {
         ComparableExpr::from(inner) == ComparableExpr::from(wanted)
     })
 }
 
-/// The statements next to `statement`, which is the statement with the id `statement_id`.
-pub fn enclosing_suite<'a>(
-    checker: &Checker<'a>,
-    statement: &'a Stmt,
-    statement_id: NodeId,
-) -> Option<EnclosingSuite<'a>> {
-    match checker.semantic().parent_statement(statement_id) {
-        Some(parent) => traversal::suite(statement, parent),
-        None => EnclosingSuite::new(checker.module_body(), statement.into()),
-    }
-}
-
 /// An unsafe fix that writes `text` in place of `range`, unless that would drop a comment.
-pub fn replacement(checker: &Checker<'_>, range: TextRange, text: String) -> Option<Fix> {
+fn replacement(checker: &Checker<'_>, range: TextRange, text: String) -> Option<Fix> {
     if has_comment(checker, range) {
         return None;
     }
@@ -1561,7 +1498,7 @@ fn pad_adjacent_identifiers(source: &str, range: TextRange, mut text: String) ->
 /// `df.nsmallest(5, "a")` for `df.sort_values("a").head(5)`.
 ///
 /// The fix is withheld when it would drop a comment or one parenthesis of a pair.
-pub fn chain_replacement(
+fn chain_replacement(
     checker: &Checker<'_>,
     method: &ExprAttribute,
     end: TextSize,
@@ -1571,7 +1508,7 @@ pub fn chain_replacement(
 }
 
 /// The edit of [`chain_replacement`].
-pub fn chain_edit(
+fn chain_edit(
     checker: &Checker<'_>,
     method: &ExprAttribute,
     end: TextSize,
@@ -1585,7 +1522,7 @@ pub fn chain_edit(
 }
 
 /// Returns `false` if `range` closes a bracket that it does not open.
-pub fn has_balanced_brackets(checker: &Checker<'_>, range: TextRange) -> bool {
+fn has_balanced_brackets(checker: &Checker<'_>, range: TextRange) -> bool {
     let mut depth = 0_u32;
     for token in checker.tokens().in_range(range) {
         match token.kind() {
@@ -1602,21 +1539,8 @@ pub fn has_balanced_brackets(checker: &Checker<'_>, range: TextRange) -> bool {
     true
 }
 
-/// An unsafe fix that deletes `range`, unless that would drop a comment.
-pub fn deletion(checker: &Checker<'_>, range: TextRange) -> Option<Fix> {
-    (!has_comment(checker, range)).then(|| Fix::unsafe_edit(Edit::range_deletion(range)))
-}
-
-pub fn has_comment(checker: &Checker<'_>, range: TextRange) -> bool {
-    checker
-        .tokens()
-        .in_range(range)
-        .iter()
-        .any(|token| token.kind() == TokenKind::Comment)
-}
-
 /// Returns `true` if a line that ends inside `range` ends in a backslash.
-pub fn has_line_continuation(checker: &Checker<'_>, range: TextRange) -> bool {
+fn has_line_continuation(checker: &Checker<'_>, range: TextRange) -> bool {
     backslash_in_range(
         checker.indexer().continuation_line_starts(),
         checker.source(),
@@ -1635,94 +1559,28 @@ fn backslash_in_range(starts: &[TextSize], source: &str, range: TextRange) -> bo
         .is_some_and(|&start| range.contains(source.line_end(start) - TextSize::from(1)))
 }
 
-use crate::edits::has_trailing_comma;
-
-/// Test files, `conftest.py` and everything below a `tests` folder.
-pub fn is_test_path(path: &Path) -> bool {
-    let in_tests = path
-        .components()
-        .any(|component| matches!(component, Component::Normal(name) if name == "tests"));
-    in_tests
-        || path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".py"))
-            .is_some_and(|stem| {
-                stem == "conftest" || stem.starts_with("test_") || stem.ends_with("_test")
-            })
-}
-
-/// Returns `true` if each argument is a literal, without `*args` or `**kwargs`.
-pub fn has_only_literals(arguments: &Arguments) -> bool {
-    arguments.args.iter().all(Expr::is_literal_expr)
-        && arguments
-            .keywords
-            .iter()
-            .all(|keyword| keyword.arg.is_some() && keyword.value.is_literal_expr())
-}
-
-/// Returns `false` for a call with `*args` or `**kwargs`, which can hold any argument.
-pub fn lists_every_argument(arguments: &Arguments) -> bool {
-    !arguments.args.iter().any(Expr::is_starred_expr)
-        && arguments
-            .keywords
-            .iter()
-            .all(|keyword| keyword.arg.is_some())
-}
-
 /// An unsafe fix that gives `call` one more argument and deletes `rest`, the code after the call
 /// that did the same.
-pub fn add_argument(
+fn add_argument(
     checker: &Checker<'_>,
     call: &ExprCall,
     argument: &str,
     rest: TextRange,
 ) -> Option<Fix> {
-    let end = last_argument_end(checker, &call.arguments)?;
-    (!has_comment(checker, rest)).then(|| {
-        Fix::unsafe_edits(
-            Edit::insertion(format!(", {argument}"), end),
-            [Edit::range_deletion(rest)],
-        )
-    })
-}
-
-/// An unsafe fix that gives a call one more argument after the ones that it has.
-pub fn append_argument(
-    checker: &Checker<'_>,
-    arguments: &Arguments,
-    argument: &str,
-) -> Option<Fix> {
-    let edit = if arguments.is_empty() {
-        Edit::insertion(argument.to_string(), arguments.inner_range().start())
-    } else {
-        Edit::insertion(
-            format!(", {argument}"),
-            last_argument_end(checker, arguments)?,
-        )
-    };
-    Some(Fix::unsafe_edit(edit))
-}
-
-/// Where another argument can follow the last one.
-pub fn last_argument_end(checker: &Checker<'_>, arguments: &Arguments) -> Option<TextSize> {
-    match arguments.iter_source_order().last()? {
-        // A generator without its own parentheses must be the only argument.
-        ArgOrKeyword::Arg(Expr::Generator(generator)) if !generator.parenthesized => None,
-        ArgOrKeyword::Arg(argument) => {
-            Some(range_in_parent(checker, argument, arguments.into()).end())
-        }
-        ArgOrKeyword::Keyword(keyword) => Some(keyword.end()),
+    if call.arguments.is_empty() || has_comment(checker, rest) {
+        return None;
     }
+    let edit = append_argument_edit(checker, &call.arguments, argument)?;
+    Some(Fix::unsafe_edits(edit, [Edit::range_deletion(rest)]))
 }
 
 /// Source of `call`'s receiver, including its parentheses.
-pub fn receiver_source<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> &'a str {
+fn receiver_source<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> &'a str {
     checker.slice(receiver_range(checker, call))
 }
 
 /// Source of `expr` with a method call to follow, in parentheses where it needs them.
-pub fn source_as_receiver(checker: &Checker<'_>, expr: &Expr, parent: AnyNodeRef<'_>) -> String {
+fn source_as_receiver(checker: &Checker<'_>, expr: &Expr, parent: AnyNodeRef<'_>) -> String {
     let range = range_in_parent(checker, expr, parent);
     let source = checker.slice(range);
     let is_primary = range != expr.range()
@@ -1745,13 +1603,13 @@ fn receiver_range(checker: &Checker<'_>, call: &ExprCall) -> TextRange {
 }
 
 /// Range of `value` in `value.attribute`, including its parentheses.
-pub fn value_range(checker: &Checker<'_>, attr: &ExprAttribute) -> TextRange {
+fn value_range(checker: &Checker<'_>, attr: &ExprAttribute) -> TextRange {
     range_in_parent(checker, &attr.value, attr.into())
 }
 
 /// Range of the `.method(...)` suffix on `call`, returning `None` when `call.func` itself is
 /// parenthesized (e.g. `(df.loc[:, "a"].copy)()`) so suffix deletion cannot leave unmatched `(`.
-pub fn method_suffix_range(checker: &Checker<'_>, call: &ExprCall) -> Option<TextRange> {
+fn method_suffix_range(checker: &Checker<'_>, call: &ExprCall) -> Option<TextRange> {
     let Expr::Attribute(attr) = call.func.as_ref() else {
         return None;
     };
@@ -1760,7 +1618,7 @@ pub fn method_suffix_range(checker: &Checker<'_>, call: &ExprCall) -> Option<Tex
 }
 
 /// Returns `true` for the result of a `NumPy` call, or a name that holds nothing else.
-pub fn is_numpy_value<'a>(checker: &Checker<'a>, value: &'a Expr) -> bool {
+fn is_numpy_value<'a>(checker: &Checker<'a>, value: &'a Expr) -> bool {
     is_numpy_call(checker, value)
         || checker.all_assignments_match(value, |assigned| is_numpy_call(checker, assigned))
 }
@@ -1778,7 +1636,7 @@ fn is_numpy_call<'a>(checker: &Checker<'a>, value: &'a Expr) -> bool {
 }
 
 /// Range of a function from its `def` or `async def`.
-pub fn range_without_decorators(checker: &Checker<'_>, function: &StmtFunctionDef) -> TextRange {
+fn range_without_decorators(checker: &Checker<'_>, function: &StmtFunctionDef) -> TextRange {
     let Some(decorator) = function.decorator_list.last() else {
         return function.range();
     };
@@ -1796,7 +1654,7 @@ pub fn range_without_decorators(checker: &Checker<'_>, function: &StmtFunctionDe
 ///
 /// `edits` holds the text for the whole call and an optional import. The fix is withheld when it
 /// would drop a comment that sits outside the receiver.
-pub fn report_rewrite(
+fn report_rewrite(
     checker: &mut Checker<'_>,
     rule: &'static RuleMeta,
     call: &ExprCall,
@@ -1834,7 +1692,7 @@ impl From<String> for Rewrite {
 
 /// Returns `true` when `expr` is proven to originate from a `pandas` constructor or reader call
 /// (directly, through a subscript like `df["col"]`, or via unambiguous local assignment).
-pub fn is_proven_pandas_receiver<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
+fn is_proven_pandas_receiver<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
     let direct = |candidate: &'a Expr| -> bool {
         let base = match candidate {
             Expr::Subscript(sub) => sub.value.as_ref(),
@@ -1882,17 +1740,6 @@ pub fn is_proven_pandas_receiver<'a>(checker: &Checker<'a>, expr: &'a Expr) -> b
     direct(expr) || checker.all_assignments_match(root, direct)
 }
 
-/// For callers outside this pack that cannot isolate their fixes.
-pub fn module_member(
-    checker: &Checker<'_>,
-    module: &str,
-    alias: &str,
-    member: &str,
-) -> Option<(String, Option<Edit>)> {
-    let (name, import) = isolated_module_member(checker, module, alias, member)?;
-    import.into_edits(checker, name)
-}
-
 /// How to write `module.member` at the current position, with the import edit that it needs.
 ///
 /// Delegates to [`resolve_import`] and returns `None` when blocked by star imports, post-offset
@@ -1920,7 +1767,7 @@ fn isolated_module_member(
 }
 
 /// Returns `true` for a name that `import` binds to a module, such as `requests`.
-pub fn is_module_name(checker: &Checker<'_>, expr: &Expr) -> bool {
+fn is_module_name(checker: &Checker<'_>, expr: &Expr) -> bool {
     let semantic = checker.semantic();
     expr.as_name_expr()
         .and_then(|name| semantic.resolve_name(name))
@@ -1933,7 +1780,7 @@ pub fn is_module_name(checker: &Checker<'_>, expr: &Expr) -> bool {
 }
 
 /// The qualified name of `expr` when it unambiguously refers to something in `module`.
-pub fn qualified_in<'a>(
+fn qualified_in<'a>(
     checker: &Checker<'a>,
     expr: &'a Expr,
     module: &str,
@@ -1947,7 +1794,7 @@ pub fn qualified_in<'a>(
 /// Returns `true` if `expr` keeps its meaning when every node that `is_leaf` accepts becomes a
 /// whole column: arithmetic, one comparison, and `NumPy` functions work value by value, whereas
 /// `len(v)`, `v[0]`, `v and w` or `1 < v < 5` do not.
-pub fn is_elementwise<'a>(
+fn is_elementwise<'a>(
     checker: &Checker<'a>,
     expr: &'a Expr,
     lambda: ValueLambda<'a>,
@@ -1977,13 +1824,8 @@ pub fn is_elementwise<'a>(
     }
 }
 
-/// Returns `true` for `<`, `<=`, `>`, `>=`, `==` and `!=`, which pandas applies value by value.
-pub fn is_value_comparison(op: CmpOp) -> bool {
-    !matches!(op, CmpOp::In | CmpOp::NotIn | CmpOp::Is | CmpOp::IsNot)
-}
-
 /// Returns `true` for a `NumPy` function that takes one array and works value by value.
-pub fn is_numpy_value_function<'a>(checker: &Checker<'a>, function: &'a Expr) -> bool {
+fn is_numpy_value_function<'a>(checker: &Checker<'a>, function: &'a Expr) -> bool {
     const FUNCTIONS: &[&str] = &[
         "abs",
         "absolute",
@@ -2026,12 +1868,7 @@ pub fn is_numpy_value_function<'a>(checker: &Checker<'a>, function: &'a Expr) ->
 
 /// Parenthesize `text`, which replaces `call` and was built from `body`, when its place needs it:
 /// as an operand, or when a line break in `body` relied on the brackets of the call.
-pub fn column_expression(
-    checker: &Checker<'_>,
-    call: &ExprCall,
-    body: &Expr,
-    text: String,
-) -> String {
+fn column_expression(checker: &Checker<'_>, call: &ExprCall, body: &Expr, text: String) -> String {
     if is_operand(checker, call, body.is_compare_expr()) || has_bare_line_break(checker, body) {
         format!("({text})")
     } else {
@@ -2076,7 +1913,7 @@ fn has_bare_line_break(checker: &Checker<'_>, expr: &Expr) -> bool {
 
 /// Source text for `range`, parenthesized if `expr` has a bare line break not already enclosed by
 /// parentheses in `range`.
-pub fn parenthesized_if_multiline(checker: &Checker<'_>, expr: &Expr, range: TextRange) -> String {
+fn parenthesized_if_multiline(checker: &Checker<'_>, expr: &Expr, range: TextRange) -> String {
     let text = checker.slice(range);
     if has_bare_line_break(checker, expr) && range == expr.range() {
         format!("({text})")
@@ -2087,7 +1924,7 @@ pub fn parenthesized_if_multiline(checker: &Checker<'_>, expr: &Expr, range: Tex
 
 /// Source of `expr` with every outermost node that `replacement` maps to a text replaced, and the
 /// number of replaced nodes.
-pub fn substitute<'a, F>(checker: &Checker<'a>, expr: &'a Expr, replacement: F) -> (String, usize)
+fn substitute<'a, F>(checker: &Checker<'a>, expr: &'a Expr, replacement: F) -> (String, usize)
 where
     F: Fn(&'a Expr) -> Option<String>,
 {
@@ -2130,7 +1967,7 @@ where
 }
 
 /// Returns `true` if `expr` holds only numbers, arithmetic and nodes that `is_leaf` accepts.
-pub fn is_arithmetic(expr: &Expr, is_leaf: &dyn Fn(&Expr) -> bool) -> bool {
+fn is_arithmetic(expr: &Expr, is_leaf: &dyn Fn(&Expr) -> bool) -> bool {
     if is_leaf(expr) {
         return true;
     }

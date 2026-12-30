@@ -1,11 +1,11 @@
 use crate::edits::remove_keyword_argument;
-use crate::rules::pandas::lists_every_argument;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "tslearn/kmeans-metric-params-mismatch",

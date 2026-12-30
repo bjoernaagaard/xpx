@@ -4,6 +4,7 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "python/comprehension-among-arguments",
@@ -39,8 +40,7 @@ fn bind(checker: &Checker<'_>, expr: &Expr, call: &ExprCall, keyword: Option<&st
     let stmt = super::direct_statement(checker, call.range())?;
     let indent = indentation(checker.source(), stmt)?;
     let args = &call.arguments;
-    if args.args.iter().any(Expr::is_starred_expr)
-        || args.keywords.iter().any(|kw| kw.arg.is_none())
+    if !lists_every_argument(args)
         || args.iter_source_order().next()?.value().range() != expr.range()
     {
         return None;

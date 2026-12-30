@@ -51,6 +51,7 @@ use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
+use crate::rules::{current_suite, lists_every_argument};
 
 pub const RULES: &[&RuleMeta] = &[
     &citation_outside_references::RULE,
@@ -490,10 +491,7 @@ fn expand_loop(
         let Expr::Call(call) = checker.semantic().current_expression_parent()? else {
             return None;
         };
-        if call
-            .arguments
-            .iter_source_order()
-            .any(ruff_python_ast::ArgOrKeyword::is_variadic)
+        if !lists_every_argument(&call.arguments)
             || call.arguments.iter_source_order().next()?.value().range() != expr.range()
         {
             return None;
@@ -607,18 +605,6 @@ fn can_extend(generators: &[Comprehension], value: &Expr) -> bool {
     !last.is_async
         && last.ifs.is_empty()
         && matches!((&last.target,value),(Expr::Name(a),Expr::Name(b)) if a.id==b.id)
-}
-
-fn current_suite<'a>(
-    checker: &Checker<'a>,
-) -> Option<ruff_python_ast::traversal::EnclosingSuite<'a>> {
-    let sem = checker.semantic();
-    let stmt = sem.current_statement();
-    if let Some(parent) = sem.current_statement_parent() {
-        ruff_python_ast::traversal::suite(stmt, parent)
-    } else {
-        ruff_python_ast::traversal::EnclosingSuite::new(checker.module_body(), stmt.into())
-    }
 }
 
 fn assignment(stmt: &Stmt) -> Option<(&str, &Expr)> {

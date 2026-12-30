@@ -1,9 +1,9 @@
 use super::is_problem;
 use crate::checker::Checker;
 use crate::diagnostic::Evidence;
+use crate::edits::own_line_indentation;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::own_line_indentation;
-use crate::rules::pandas::builtin_argument;
+use crate::rules::builtin_argument;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, Stmt, UnaryOp, stmt_if::if_elif_branches};
 use ruff_text_size::Ranged;

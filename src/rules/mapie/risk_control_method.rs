@@ -1,9 +1,9 @@
 use crate::checker::Checker;
+use crate::edits::{remove_keyword_argument, set_keyword};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::{has_keyword_unpacking, keyword_value};
 
-use super::{expected_to_raise, has_unpacking, keyword, string_keyword};
-use crate::edits::remove_keyword_argument;
-use crate::rules::arch::set_keyword;
+use super::{expected_to_raise, string_keyword};
 use ruff_diagnostics::Fix;
 use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
@@ -23,15 +23,16 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     }
     let precision = string_keyword(call, "risk") == Some("precision");
     let method = string_keyword(call, "method");
-    let missing = keyword(call, "confidence_level").is_none() && !has_unpacking(call);
+    let missing = keyword_value(call, "confidence_level").is_none()
+        && !has_keyword_unpacking(&call.arguments);
     let mismatch = if precision && matches!(method, Some("crc" | "rcps")) {
         Some((
             r#""ltt""#,
             "Precision requires method='ltt' with a confidence level.",
         ))
     } else if method == Some("ltt")
-        && !has_unpacking(call)
-        && (keyword(call, "risk").is_none() || string_keyword(call, "risk") == Some("recall"))
+        && !has_keyword_unpacking(&call.arguments)
+        && (keyword_value(call, "risk").is_none() || string_keyword(call, "risk") == Some("recall"))
     {
         Some((
             r#""rcps""#,

@@ -3,7 +3,6 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::model_diagnostics::positional_arg;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "model_diagnostics/diagnostics-on-training-rows",
@@ -27,11 +26,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, func_name: &str)
         | "plot_reliability_diagram"
         | "compute_marginal"
         | "plot_marginal" => {
-            let y_expr = call
-                .arguments
-                .find_keyword("y_obs")
-                .map(|kw| &kw.value)
-                .or_else(|| positional_arg(&call.arguments, 0));
+            let y_expr = call.arguments.find_argument_value("y_obs", 0);
             let Some(y_name) = y_expr.and_then(training_identifier_name) else {
                 return;
             };
@@ -44,7 +39,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, func_name: &str)
             let candidates = [
                 call.arguments.find_keyword("X").map(|kw| &kw.value),
                 call.arguments.find_keyword("y").map(|kw| &kw.value),
-                positional_arg(&call.arguments, 1),
+                call.arguments.find_positional(1),
             ];
             let Some(x_name) = candidates
                 .into_iter()

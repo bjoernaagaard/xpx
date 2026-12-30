@@ -5,6 +5,7 @@ use ruff_text_size::Ranged;
 use super::{has_comment, numpy_attr};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "numpy/weighted-quantile-method",
@@ -51,8 +52,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
 
     if args.find_keyword("interpolation").is_some()
         || args.args.len() >= 6
-        || args.args.iter().any(Expr::is_starred_expr)
-        || args.keywords.iter().any(|kw| kw.arg.is_none())
+        || !lists_every_argument(args)
     {
         return;
     }

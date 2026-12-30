@@ -5,7 +5,7 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::last_identifier;
+use crate::rules::last_identifier;
 use crate::rules::linearmodels::{
     Formula, Term, expected_to_raise, formula_terms, formulas, skip_whitespace,
 };

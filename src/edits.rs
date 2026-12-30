@@ -1,9 +1,10 @@
 use std::borrow::Cow;
 
-use ruff_diagnostics::{Edit, IsolationLevel};
+use ruff_diagnostics::{Edit, Fix, IsolationLevel};
 use ruff_python_ast::helpers::{any_over_expr, is_compound_statement, is_docstring_stmt};
 use ruff_python_ast::token::{Token, TokenKind, Tokens, parenthesized_range};
-use ruff_python_ast::{AnyNodeRef, Arguments, Expr, Keyword, Stmt, StmtFor, UnaryOp};
+use ruff_python_ast::whitespace::indentation;
+use ruff_python_ast::{AnyNodeRef, ArgOrKeyword, Arguments, Expr, Keyword, Stmt, StmtFor, UnaryOp};
 use ruff_python_importer::Insertion;
 use ruff_python_semantic::{BindingId, BindingKind, Imported, ScopeId, ScopeKind, SemanticModel};
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -137,6 +138,154 @@ pub(crate) fn range_in_parent(
     parent: AnyNodeRef<'_>,
 ) -> TextRange {
     parenthesized_range(expr.into(), parent, checker.tokens()).unwrap_or_else(|| expr.range())
+}
+
+/// The indentation of a statement that starts its own logical line, where a statement fits before it.
+pub(crate) fn own_line_indentation<'a>(checker: &Checker<'a>, stmt: &Stmt) -> Option<&'a str> {
+    let source = checker.source();
+    if checker
+        .indexer()
+        .preceded_by_continuations(stmt.start(), source)
+        .is_some()
+    {
+        return None;
+    }
+    indentation(source, stmt)
+}
+
+pub(crate) fn has_comment(checker: &Checker<'_>, range: TextRange) -> bool {
+    !checker
+        .indexer()
+        .comment_ranges()
+        .comments_in_range(range)
+        .is_empty()
+}
+
+/// An unsafe fix that deletes `range`, unless that would drop a comment.
+pub(crate) fn deletion(checker: &Checker<'_>, range: TextRange) -> Option<Fix> {
+    (!has_comment(checker, range)).then(|| Fix::unsafe_edit(Edit::range_deletion(range)))
+}
+
+/// The last argument, including parentheses. A bare generator cannot take a sibling.
+pub(crate) fn last_argument_range(
+    checker: &Checker<'_>,
+    arguments: &Arguments,
+) -> Option<TextRange> {
+    match arguments.iter_source_order().last()? {
+        ArgOrKeyword::Arg(Expr::Generator(generator)) if !generator.parenthesized => None,
+        ArgOrKeyword::Arg(argument) => Some(range_in_parent(checker, argument, arguments.into())),
+        ArgOrKeyword::Keyword(keyword) => Some(keyword.range()),
+    }
+}
+
+/// Insert before a trailing comma, retaining parentheses around the last argument.
+pub(crate) fn append_argument_edit(
+    checker: &Checker<'_>,
+    arguments: &Arguments,
+    argument: &str,
+) -> Option<Edit> {
+    if arguments.is_empty() {
+        return Some(Edit::insertion(
+            argument.into(),
+            arguments.inner_range().start(),
+        ));
+    }
+    Some(Edit::insertion(
+        format!(", {argument}"),
+        last_argument_range(checker, arguments)?.end(),
+    ))
+}
+
+pub(crate) fn append_argument(
+    checker: &Checker<'_>,
+    arguments: &Arguments,
+    argument: &str,
+) -> Option<Fix> {
+    append_argument_edit(checker, arguments, argument).map(Fix::unsafe_edit)
+}
+
+pub(crate) fn append_non_generator_argument(
+    checker: &Checker<'_>,
+    args: &Arguments,
+    argument: &str,
+) -> Option<Edit> {
+    if args.args.iter().any(Expr::is_generator_expr) {
+        return None;
+    }
+    append_argument_edit(checker, args, argument)
+}
+
+pub(crate) fn append_keyword_without_comments(
+    checker: &Checker<'_>,
+    args: &Arguments,
+    keyword: &str,
+) -> Option<Edit> {
+    if checker.indexer().comment_ranges().intersects(args.range()) {
+        return None;
+    }
+    if args.is_empty() {
+        return Some(Edit::insertion(keyword.into(), args.inner_range().end()));
+    }
+    append_non_generator_argument(checker, args, keyword)
+}
+
+/// Add `keyword` (written as `name=value`) after the last argument and any trailing comma.
+pub(crate) fn append_keyword(
+    checker: &Checker<'_>,
+    arguments: &Arguments,
+    keyword: &str,
+) -> Option<Edit> {
+    // `f(x for x in y)` takes a second argument only after the generator gets parentheses.
+    if matches!(&*arguments.args, [Expr::Generator(generator)] if !generator.parenthesized) {
+        return None;
+    }
+    let last = checker
+        .tokens()
+        .in_range(arguments.range())
+        .iter()
+        .rev()
+        .filter(|token| !token.kind().is_trivia())
+        .nth(1)?;
+    let separator = match last.kind() {
+        _ if arguments.is_empty() => "",
+        TokenKind::Comma => " ",
+        _ => ", ",
+    };
+    Some(Edit::insertion(format!("{separator}{keyword}"), last.end()))
+}
+
+/// Set a keyword unless its value contains or touches a comment.
+pub(crate) fn set_keyword(
+    checker: &Checker<'_>,
+    arguments: &Arguments,
+    name: &str,
+    value: &str,
+) -> Option<Edit> {
+    if arguments.find_keyword(name).is_some_and(|kw| {
+        checker
+            .indexer()
+            .comment_ranges()
+            .intersects(kw.value.range())
+    }) {
+        return None;
+    }
+    set_keyword_value(checker, arguments, name, value)
+}
+
+/// Replace the entire value, or append the keyword if absent.
+pub(crate) fn set_keyword_value(
+    checker: &Checker<'_>,
+    arguments: &Arguments,
+    name: &str,
+    value: &str,
+) -> Option<Edit> {
+    match arguments.find_keyword(name) {
+        Some(keyword) => Some(Edit::range_replacement(
+            value.to_string(),
+            keyword.value.range(),
+        )),
+        None => append_keyword(checker, arguments, &format!("{name}={value}")),
+    }
 }
 
 /// Returns `true` if the last argument has a comma after it.

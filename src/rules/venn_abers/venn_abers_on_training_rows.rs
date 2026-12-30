@@ -3,7 +3,7 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::venn_abers::{imported_name, positional_arg};
+use crate::rules::venn_abers::imported_name;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "venn_abers/venn-abers-on-training-rows",
@@ -19,11 +19,7 @@ pub fn check_calc_p0p1<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     }
 
-    let p_expr = call
-        .arguments
-        .find_keyword("p_cal")
-        .map(|kw| &kw.value)
-        .or_else(|| positional_arg(&call.arguments, 0));
+    let p_expr = call.arguments.find_argument_value("p_cal", 0);
     let Some(p_name) = p_expr.and_then(training_identifier_name) else {
         return;
     };
@@ -35,11 +31,7 @@ pub fn check_fit<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'
         return;
     }
 
-    let p_expr = call
-        .arguments
-        .find_keyword("p_cal")
-        .map(|kw| &kw.value)
-        .or_else(|| positional_arg(&call.arguments, 0));
+    let p_expr = call.arguments.find_argument_value("p_cal", 0);
     let Some(p_name) = p_expr.and_then(training_identifier_name) else {
         return;
     };

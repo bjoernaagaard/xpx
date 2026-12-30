@@ -6,9 +6,11 @@ use ruff_python_ast::{
 use ruff_python_semantic::BindingKind;
 use ruff_text_size::{Ranged, TextRange};
 
-use super::{compatibility, has_unpacking, import_member, no_penalty, remove, string};
+use super::{compatibility, import_member, no_penalty, remove, string};
 use crate::checker::Checker;
+use crate::edits::own_line_indentation;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::{has_keyword_unpacking, lists_every_argument};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "sklearn/removed-in-sklearn",
@@ -239,10 +241,7 @@ fn imputer_import(checker: &Checker<'_>, import: &StmtImportFrom) -> Option<Fix>
         })
         .collect();
     if !kept.is_empty() {
-        let indent = crate::rules::arch::own_line_indentation(
-            checker,
-            checker.semantic().current_statement(),
-        )?;
+        let indent = own_line_indentation(checker, checker.semantic().current_statement())?;
         replacement.push_str(checker.stylist().line_ending().as_str());
         replacement.push_str(indent);
         replacement.push_str("from sklearn.preprocessing import ");
@@ -523,7 +522,7 @@ fn check_keyword(
             multi_class(checker, call, kw);
         }
         ("LogisticRegression", "penalty") if value == Some("none") => {
-            let fix = if has_unpacking(call)
+            let fix = if has_keyword_unpacking(&call.arguments)
                 || args.find_keyword("C").is_some()
                 || args.find_keyword("l1_ratio").is_some()
                 || checker.indexer().comment_ranges().intersects(kw.range())
@@ -651,7 +650,8 @@ fn iterations(checker: &mut Checker<'_>, call: &ExprCall, kw: &Keyword, key: &Id
     let rename = Edit::range_replacement("max_iter".into(), key.range());
     let fix = if call.arguments.find_keyword("max_iter").is_some() {
         None
-    } else if has_unpacking(call) || call.arguments.find_keyword("tol").is_some() {
+    } else if has_keyword_unpacking(&call.arguments) || call.arguments.find_keyword("tol").is_some()
+    {
         Some(Fix::unsafe_edit(rename))
     } else {
         Some(Fix::safe_edits(
@@ -676,7 +676,7 @@ fn paired_alphas(
     key: &Identifier,
 ) {
     let (range, fix) = if alphas.value.is_none_literal_expr()
-        && !has_unpacking(call)
+        && !has_keyword_unpacking(&call.arguments)
         && first_line(checker, call, count)
     {
         let fix = remove(checker, call, alphas).map(|drop| {
@@ -739,8 +739,7 @@ fn prefit(checker: &mut Checker<'_>, call: &ExprCall, kw: &Keyword) {
     let args = &call.arguments;
     let (range, fix) = if let Some(model) = args.find_argument_value("estimator", 0)
         && first_line(checker, call, kw)
-        && !has_unpacking(call)
-        && !args.args.iter().any(Expr::is_starred_expr)
+        && lists_every_argument(args)
     {
         let fix = remove(checker, call, kw).and_then(|edit| {
             wrap(

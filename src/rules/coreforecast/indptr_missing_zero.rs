@@ -7,7 +7,7 @@ use crate::checker::Checker;
 use crate::diagnostic::Evidence;
 use crate::edits::has_continuation_on_range_lines;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::linearmodels::has_unpacking;
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "coreforecast/indptr-missing-zero",
@@ -19,7 +19,7 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
-    if !checker.is_rule_enabled(&RULE) || has_unpacking(&call.arguments) {
+    if !checker.is_rule_enabled(&RULE) || !lists_every_argument(&call.arguments) {
         return;
     }
 

@@ -10,11 +10,8 @@ pub mod mipro_v2_invalid_auto;
 pub mod single_threaded_eval;
 pub mod unbounded_react_iters;
 
-use ruff_diagnostics::Edit;
-use ruff_python_ast::token::TokenKind;
-use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::Imported;
-use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -72,7 +69,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 #[inline]
 pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
-pub(crate) fn dspy_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
+fn dspy_member<'a, 'ast: 'a>(checker: &Checker<'ast>, expr: &'a Expr) -> Option<&'a str> {
     if !checker.resolves_unambiguously_to_module(expr, "dspy") {
         return None;
     }
@@ -83,7 +80,7 @@ pub(crate) fn dspy_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&
         .flatten()
 }
 
-pub(crate) fn is_inside_dspy_module(checker: &Checker<'_>) -> bool {
+fn is_inside_dspy_module(checker: &Checker<'_>) -> bool {
     checker.semantic().current_statements().any(|stmt| {
         let Stmt::ClassDef(cls) = stmt else {
             return false;
@@ -94,7 +91,7 @@ pub(crate) fn is_inside_dspy_module(checker: &Checker<'_>) -> bool {
     })
 }
 
-pub(crate) fn can_use_dspy_module(checker: &Checker<'_>) -> bool {
+fn can_use_dspy_module(checker: &Checker<'_>) -> bool {
     let Some(bid) = checker.semantic().lookup_symbol("dspy").binding_id() else {
         return true;
     };
@@ -102,32 +99,4 @@ pub(crate) fn can_use_dspy_module(checker: &Checker<'_>) -> bool {
     binding
         .as_any_import()
         .is_some_and(|imp| imp.qualified_name().segments() == ["dspy"])
-}
-
-pub(crate) fn append_keyword_edit(
-    checker: &Checker<'_>,
-    args: &Arguments,
-    keyword: &str,
-) -> Option<Edit> {
-    if args.args.iter().any(Expr::is_generator_expr)
-        || checker.indexer().comment_ranges().intersects(args.range())
-    {
-        return None;
-    }
-    let tokens = checker.tokens().in_range(args.range());
-    let rpar = tokens.last()?;
-    if rpar.kind() != TokenKind::Rpar {
-        return None;
-    }
-    if args.is_empty() {
-        return Some(Edit::insertion(keyword.to_string(), rpar.start()));
-    }
-    let last_non_trivia = tokens[..tokens.len().saturating_sub(1)]
-        .iter()
-        .rev()
-        .find(|t| !t.kind().is_trivia() && t.kind() != TokenKind::Comma)?;
-    Some(Edit::insertion(
-        format!(", {keyword}"),
-        last_non_trivia.end(),
-    ))
 }

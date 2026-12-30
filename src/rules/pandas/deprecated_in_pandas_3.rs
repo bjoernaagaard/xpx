@@ -12,7 +12,7 @@ use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 use super::{
-    enclosing_suite, has_comment, has_name_word, is_numpy_value, is_pandas_function, qualified_in,
+    current_suite, has_comment, has_name_word, is_numpy_value, is_pandas_function, qualified_in,
     range_in_parent,
 };
 
@@ -303,7 +303,7 @@ fn delete_option<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Option<(Edit, boo
         return None;
     }
     let is_nested = semantic.current_statement_parent().is_some();
-    let suite = enclosing_suite(checker, stmt, semantic.current_statement_id()?)?;
+    let suite = current_suite(checker)?;
     // One pass can delete every option of a block.
     let empties_block = is_nested
         && suite

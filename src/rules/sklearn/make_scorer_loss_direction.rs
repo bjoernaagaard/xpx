@@ -1,9 +1,9 @@
 use super::member;
 use crate::checker::Checker;
 use crate::diagnostic::Evidence;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::{append_keyword, last_identifier};
-use crate::rules::pandas::lists_every_argument;
+use crate::rules::{ambiguous_class_binding, last_identifier, lists_every_argument};
 use ruff_diagnostics::Fix;
 use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
@@ -22,14 +22,14 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     if args.find_keyword("greater_is_better").is_some()
         || !lists_every_argument(args)
         || member(checker, &call.func, "metrics") != Some("make_scorer")
-        || crate::rules::cvxpy::ambiguous_class_binding(checker, &call.func)
+        || ambiguous_class_binding(checker, &call.func)
     {
         return;
     }
     let Some(score) = args.find_argument_value("score_func", 0) else {
         return;
     };
-    if crate::rules::cvxpy::ambiguous_class_binding(checker, score) {
+    if ambiguous_class_binding(checker, score) {
         return;
     }
     let qualified = checker.semantic().resolve_qualified_name(score);

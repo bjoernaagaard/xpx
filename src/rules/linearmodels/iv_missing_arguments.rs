@@ -4,9 +4,8 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::linearmodels::{
-    INSTRUMENT_MODELS, expected_to_raise, first_keyword, has_unpacking,
-};
+use crate::rules::linearmodels::{INSTRUMENT_MODELS, expected_to_raise, first_keyword};
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "linearmodels/iv-missing-arguments",
@@ -22,7 +21,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         return;
     }
     let gives_fewer = matches!(call.arguments.len(), 2 | 3)
-        && !has_unpacking(&call.arguments)
+        && lists_every_argument(&call.arguments)
         && first_keyword(call, &["dependent", "exog", "endog", "instruments"]).is_none();
     let instrument = call
         .arguments

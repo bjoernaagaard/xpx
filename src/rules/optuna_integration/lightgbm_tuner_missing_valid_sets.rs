@@ -3,7 +3,7 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::optuna_integration::has_keyword_unpacking;
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "optuna_integration/lightgbm-tuner-missing-valid-sets",
@@ -23,11 +23,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 
     let missing_or_none = match call.arguments.find_keyword("valid_sets") {
         Some(kw) => matches!(kw.value, Expr::NoneLiteral(_)),
-        None => {
-            !has_keyword_unpacking(&call.arguments)
-                && !call.arguments.args.iter().any(Expr::is_starred_expr)
-                && call.arguments.args.len() < 4
-        }
+        None => lists_every_argument(&call.arguments) && call.arguments.args.len() < 4,
     };
 
     if missing_or_none {

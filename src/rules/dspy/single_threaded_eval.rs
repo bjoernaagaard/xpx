@@ -3,8 +3,9 @@ use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::append_keyword_without_comments;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::dspy::append_keyword_edit;
+use crate::rules::has_keyword_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "dspy/single-threaded-eval",
@@ -23,12 +24,12 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
 
     if call.arguments.find_keyword("num_threads").is_some()
-        || call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
+        || has_keyword_unpacking(&call.arguments)
     {
         return;
     }
 
-    if let Some(edit) = append_keyword_edit(checker, &call.arguments, "num_threads=8") {
+    if let Some(edit) = append_keyword_without_comments(checker, &call.arguments, "num_threads=8") {
         checker.report_with_fix(&RULE, call.range(), MESSAGE, Fix::unsafe_edit(edit));
     } else {
         checker.report(&RULE, call.range(), MESSAGE);

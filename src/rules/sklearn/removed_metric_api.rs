@@ -1,6 +1,7 @@
-use super::{curve_kwargs, has_unpacking, import_member, member, plot_arg, remove, rename, string};
+use super::{curve_kwargs, import_member, member, plot_arg, remove, rename, string};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::has_keyword_unpacking;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, Keyword, StmtImportFrom};
 use ruff_text_size::Ranged;
@@ -119,7 +120,7 @@ pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
 }
 
 fn squared(checker: &Checker<'_>, call: &ExprCall, kw: &Keyword, name: &str) -> Option<Fix> {
-    if has_unpacking(call) {
+    if has_keyword_unpacking(&call.arguments) {
         return None;
     }
     let Expr::BooleanLiteral(value) = &kw.value else {
@@ -177,7 +178,9 @@ fn scorer(checker: &mut Checker<'_>, call: &ExprCall) {
         let Some(kw) = args.find_keyword(name) else {
             continue;
         };
-        let fix = if has_unpacking(call) || args.find_keyword("response_method").is_some() {
+        let fix = if has_keyword_unpacking(&call.arguments)
+            || args.find_keyword("response_method").is_some()
+        {
             None
         } else {
             match &kw.value {

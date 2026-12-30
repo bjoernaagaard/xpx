@@ -3,10 +3,11 @@ use ruff_python_ast::{Expr, ExprCall, Stmt, StmtClassDef};
 use ruff_python_semantic::BindingKind;
 use ruff_text_size::Ranged;
 
-use super::{ProblemBase, class_passes_keyword, has_unpacked_keywords, inherits, is_imported_from};
+use super::{ProblemBase, class_passes_keyword, inherits, is_imported_from};
 use crate::checker::Checker;
 use crate::edits::{ensure_from_import, remove_keyword_argument};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::has_keyword_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pymoo/elementwise-runner",
@@ -36,7 +37,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         checker.report_full(&RULE, RULE.severity, keyword.range(), message, fix);
     }
     if call.arguments.find_keyword("elementwise").is_none()
-        && !has_unpacked_keywords(&call.arguments)
+        && !has_keyword_unpacking(&call.arguments)
         && let Some(class) = local_class(checker, &call.func)
         && inherits(checker, class, ProblemBase::Problem)
         && !class_passes_keyword(class, |kw| kw.arg.as_deref() == Some("elementwise"))

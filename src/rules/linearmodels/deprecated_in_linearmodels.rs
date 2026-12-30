@@ -5,10 +5,10 @@ use ruff_source_file::LineRanges;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::{append_keyword, has_comment, own_line_indentation};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::{append_keyword, own_line_indentation};
-use crate::rules::linearmodels::{first_keyword, has_unpacking, is_model};
-use crate::rules::pandas::has_comment;
+use crate::rules::linearmodels::{first_keyword, is_model};
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "linearmodels/deprecated-in-linearmodels",
@@ -79,7 +79,7 @@ pub fn check_fit<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, model: &'a E
     let has_new_form = first_keyword(call, &["method", "absorb_options"]).is_some();
     // Adding `method="lsmr"` changes solver selection compared to `method="auto"` (which can choose
     // HDFE) and also changes behavior when `lsmr_options=None`, so keep this combined edit unsafe.
-    let fix = if has_new_form || has_unpacking(&call.arguments) {
+    let fix = if has_new_form || !lists_every_argument(&call.arguments) {
         None
     } else {
         append_keyword(checker, &call.arguments, "method=\"lsmr\"").map(|method| {

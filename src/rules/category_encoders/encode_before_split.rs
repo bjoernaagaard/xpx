@@ -2,12 +2,9 @@ use super::{category_member, function_name};
 use crate::checker::Checker;
 use crate::edits::ensure_from_import;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::current_suite;
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{
-    Expr, ExprCall, Stmt,
-    helpers::any_over_body,
-    traversal::{self, EnclosingSuite},
-};
+use ruff_python_ast::{Expr, ExprCall, Stmt, helpers::any_over_body};
 use ruff_python_semantic::Imported;
 use ruff_python_trivia::indentation_at_offset;
 use ruff_text_size::Ranged;
@@ -71,11 +68,9 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     ) {
         return;
     }
-    let suite = match checker.semantic().current_statement_parent() {
-        Some(parent) => traversal::suite(stmt, parent),
-        None => EnclosingSuite::new(checker.module_body(), stmt.into()),
+    let Some(suite) = current_suite(checker) else {
+        return;
     };
-    let Some(suite) = suite else { return };
     let uses_var = |expr: &Expr| matches!(expr,Expr::Name(n) if n.id==var.id);
     let subsequent = suite.next_siblings();
     let split = any_over_body(subsequent, |expr| {

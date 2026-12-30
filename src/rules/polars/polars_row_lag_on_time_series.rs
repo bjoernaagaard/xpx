@@ -30,11 +30,11 @@ const TIME_SORT_COLUMNS: &[&str] = &[
     "dt",
 ];
 
-pub(crate) fn is_lag_method(name: &str) -> bool {
+pub(super) fn is_lag_method(name: &str) -> bool {
     matches!(name, "shift" | "diff" | "pct_change")
 }
 
-pub(crate) fn is_rolling_method(name: &str) -> bool {
+pub(super) fn is_rolling_method(name: &str) -> bool {
     matches!(
         name,
         "rolling_mean"

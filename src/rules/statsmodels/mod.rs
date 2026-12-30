@@ -79,10 +79,7 @@ pub enum StatsmodelsCallee<'a> {
     FromFormula(&'a str),
 }
 
-pub(crate) fn statsmodels_callee<'a>(
-    checker: &Checker<'a>,
-    func: &'a Expr,
-) -> Option<StatsmodelsCallee<'a>> {
+fn statsmodels_callee<'a>(checker: &Checker<'a>, func: &'a Expr) -> Option<StatsmodelsCallee<'a>> {
     if !checker.resolves_unambiguously_to_module(func, "statsmodels") {
         return None;
     }

@@ -1,11 +1,12 @@
 use super::mlforecast_callable;
 use crate::checker::Checker;
 use crate::diagnostic::Evidence;
-use crate::edits::{ImportTarget, resolve_or_import};
+use crate::edits::{ImportTarget, resolve_or_import, set_keyword};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::{int_value, set_keyword};
-use crate::rules::pandas::{is_name, lists_every_argument, method_call};
-use crate::rules::statsforecast::previous_statement;
+use crate::rules::{
+    ambiguous_class_binding, int_value, is_name, lists_every_argument, method_call,
+    previous_statement,
+};
 use ruff_diagnostics::Fix;
 use ruff_python_ast::{Arguments, Expr, ExprCall, Number, Stmt};
 use ruff_text_size::Ranged;
@@ -41,7 +42,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
     };
     if method.attr.as_str() != "fit"
         || !is_name(&method.value, &model.id)
-        || crate::rules::cvxpy::ambiguous_class_binding(checker, receiver)
+        || ambiguous_class_binding(checker, receiver)
         || !lists_every_argument(fit)
         || fit.args.len() > 1
         || fit
@@ -51,7 +52,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, receiver: &'a Ex
             rhs.end() < stmt.start()
                 && rhs.as_call_expr().is_some_and(|ctor| {
                     mlforecast_callable(checker, &ctor.func) == Some("MLForecast")
-                        && !crate::rules::cvxpy::ambiguous_class_binding(checker, &ctor.func)
+                        && !ambiguous_class_binding(checker, &ctor.func)
                 })
         })
     {

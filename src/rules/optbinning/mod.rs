@@ -5,10 +5,7 @@ mod invalid_monotonic_trend;
 mod scorecard_scaling_config;
 mod user_splits_fixed_without_user_splits;
 
-use ruff_diagnostics::Edit;
-use ruff_python_ast::{
-    Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt, token::TokenKind,
-};
+use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -114,20 +111,4 @@ fn is_binner_ctor<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
 fn has_trivia(checker: &Checker<'_>, args: &Arguments) -> bool {
     checker.indexer().comment_ranges().intersects(args.range())
         || crate::edits::has_continuation_on_range_lines(checker, args.range())
-}
-
-fn append_keyword_edit(checker: &Checker<'_>, args: &Arguments, keyword: &str) -> Option<Edit> {
-    if args.args.iter().any(Expr::is_generator_expr) {
-        return None;
-    }
-    let mut tokens = checker
-        .tokens()
-        .in_range(args.range())
-        .iter()
-        .rev()
-        .skip(1)
-        .filter(|t| !t.kind().is_trivia());
-    let last = tokens.find(|t| t.kind() != TokenKind::Comma)?;
-    let prefix = if args.is_empty() { "" } else { ", " };
-    Some(Edit::insertion(format!("{prefix}{keyword}"), last.end()))
 }

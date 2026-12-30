@@ -1,7 +1,8 @@
-use super::{has_trivia, has_unpacking, imports_module, member};
+use super::{has_trivia, imports_module, member};
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::append_keyword;
+use crate::rules::lists_every_argument;
 use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
@@ -22,8 +23,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         .find_keyword("random_state")
         .is_none_or(|k| k.value.is_none_literal_expr())
         || shuffle.is_some_and(|k| !matches!(&k.value, Expr::BooleanLiteral(b) if !b.value))
-        || has_unpacking(call)
-        || args.args.iter().any(Expr::is_starred_expr)
+        || !lists_every_argument(args)
     {
         return;
     }

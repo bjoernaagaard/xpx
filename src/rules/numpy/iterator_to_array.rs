@@ -18,7 +18,7 @@ fn constructor(name: &str) -> bool {
     matches!(name, "array" | "asarray" | "asanyarray")
 }
 
-pub fn accepts(name: &str) -> bool {
+pub(super) fn accepts(name: &str) -> bool {
     constructor(name)
         || matches!(
             name,

@@ -1,11 +1,11 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::token::TokenKind;
-use ruff_python_ast::{Arguments, Expr, ExprCall, Keyword};
+use ruff_python_ast::{Arguments, ExprCall, Keyword};
 use ruff_text_size::{Ranged, TextRange};
 
-use super::has_unpacked_keywords;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pymoo/minimize-ignored-keyword",
@@ -84,9 +84,8 @@ fn count_keywords(arguments: &Arguments, pred: impl Fn(&str) -> bool) -> usize {
 /// Returns `true` if the call passes a termination, or unpacks values that can hold one.
 fn can_pass_termination(arguments: &Arguments) -> bool {
     arguments.args.len() > 2
-        || arguments.args.iter().any(Expr::is_starred_expr)
+        || !lists_every_argument(arguments)
         || arguments.find_keyword("termination").is_some()
-        || has_unpacked_keywords(arguments)
 }
 
 fn as_termination(checker: &Checker<'_>, keyword: &Keyword, criterion: &str) -> Option<Fix> {

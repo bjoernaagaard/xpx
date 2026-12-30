@@ -5,6 +5,7 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::lists_every_argument;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "effector/find-regions-feature-conflict",
@@ -45,9 +46,11 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     }
 
-    let has_splat = call.arguments.args.iter().any(Expr::is_starred_expr)
-        || call.arguments.keywords.iter().any(|kw| kw.arg.is_none());
-    if !has_splat && features_kw.is_none() && feature_kw.is_none() && pos_feature.is_none() {
+    if lists_every_argument(&call.arguments)
+        && features_kw.is_none()
+        && feature_kw.is_none()
+        && pos_feature.is_none()
+    {
         checker.report(&RULE, call.range(), MESSAGE);
     }
 }

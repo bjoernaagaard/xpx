@@ -2,7 +2,7 @@ use super::{dimension, local_leaf};
 use crate::checker::Checker;
 use crate::diagnostic::Evidence;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::pandas::lists_every_argument;
+use crate::rules::lists_every_argument;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprBinOp, token::TokenKind};
 use ruff_text_size::{Ranged, TextRange};

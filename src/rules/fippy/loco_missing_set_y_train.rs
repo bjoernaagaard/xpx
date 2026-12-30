@@ -5,9 +5,9 @@ use ruff_text_size::{Ranged, TextRange};
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::fippy::{
-    ExplainerAssignment, assigned_explainer_call, preceding_statements_in_scope,
-    receiver_resolves_to_range, restriction_value,
+    ExplainerAssignment, assigned_explainer_call, receiver_resolves_to_range, restriction_value,
 };
+use crate::rules::{previous_siblings, suites_in_scope};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "fippy/loco-missing-set-y-train",
@@ -33,7 +33,8 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str, re
     let name = receiver_name.id.as_str();
 
     let mut has_y_train: Option<(bool, TextRange)> = None;
-    for stmt in preceding_statements_in_scope(checker) {
+    let suites = suites_in_scope(checker);
+    for stmt in suites.iter().flat_map(previous_siblings) {
         match assigned_explainer_call(checker, stmt, name) {
             ExplainerAssignment::Explainer(_, range) => has_y_train = Some((false, range)),
             ExplainerAssignment::Other => has_y_train = None,

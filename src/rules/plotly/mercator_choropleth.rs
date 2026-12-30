@@ -2,9 +2,11 @@ use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::Ranged;
 
-use super::{PlotlyCall, append_keywords, has_unpacked_keywords};
+use super::PlotlyCall;
 use crate::checker::Checker;
+use crate::edits::append_argument_edit;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::has_keyword_unpacking;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "plotly/mercator-choropleth",
@@ -32,8 +34,8 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, target: PlotlyCall<'_>)
         if checker.source().contains("projection") {
             return;
         }
-        let fix = (!has_unpacked_keywords(arguments))
-            .then(|| append_keywords(checker, arguments, "projection=\"eckert4\""))
+        let fix = (!has_keyword_unpacking(arguments))
+            .then(|| append_argument_edit(checker, arguments, "projection=\"eckert4\""))
             .flatten()
             .map(Fix::unsafe_edit);
         checker.report_full(&RULE, RULE.severity, call.range(), DEFAULT_MESSAGE, fix);

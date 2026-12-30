@@ -1,6 +1,7 @@
-use super::{has_unpacking, member};
+use super::member;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::has_keyword_unpacking;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::ExprCall;
 use ruff_text_size::Ranged;
@@ -46,7 +47,10 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     let fix = keyword
         .arg
         .as_ref()
-        .filter(|_| !has_unpacking(call) && call.arguments.find_keyword("params").is_none())
+        .filter(|_| {
+            !has_keyword_unpacking(&call.arguments)
+                && call.arguments.find_keyword("params").is_none()
+        })
         .map(|arg| Fix::unsafe_edit(Edit::range_replacement("params".into(), arg.range())));
     checker.report_full(
         &RULE,

@@ -1,7 +1,8 @@
-use super::{cv_function, has_unpacking, import_member, member, origin, search};
+use super::{cv_function, import_member, member, origin, search};
 use crate::checker::Checker;
+use crate::edits::append_keyword;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::arch::append_keyword;
+use crate::rules::{has_keyword_unpacking, lists_every_argument};
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprCall, Number};
 use ruff_text_size::Ranged;
@@ -23,17 +24,18 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let edit = if groups.is_some() && cv_function(checker, call) {
         let cv = call.arguments.find_keyword("cv");
         match cv.map(|k| &k.value) {
-            None if !has_unpacking(call) => {
+            None if !has_keyword_unpacking(&call.arguments) => {
                 append_keyword(checker, &call.arguments, "cv=GroupKFold()")
             }
-            Some(n) if integer(n) && !has_unpacking(call) => Some(Edit::range_replacement(
-                format!("GroupKFold(n_splits={})", checker.slice(n)),
-                n.range(),
-            )),
+            Some(n) if integer(n) && !has_keyword_unpacking(&call.arguments) => {
+                Some(Edit::range_replacement(
+                    format!("GroupKFold(n_splits={})", checker.slice(n)),
+                    n.range(),
+                ))
+            }
             Some(Expr::Call(c)) if member(checker, &c.func, "model_selection") == Some("KFold") => {
                 (c.arguments.args.len() <= 1
-                    && !c.arguments.args.iter().any(Expr::is_starred_expr)
-                    && !has_unpacking(c)
+                    && lists_every_argument(&c.arguments)
                     && c.arguments
                         .keywords
                         .iter()
@@ -122,7 +124,7 @@ fn plain(checker: &Checker<'_>, expr: &Expr) -> bool {
 fn plain_search(checker: &Checker<'_>, expr: &Expr) -> bool {
     let Expr::Call(call) = expr else { return false };
     search(checker, call)
-        && !has_unpacking(call)
+        && !has_keyword_unpacking(&call.arguments)
         && call
             .arguments
             .find_keyword("cv")
