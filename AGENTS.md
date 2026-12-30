@@ -38,8 +38,8 @@ Source specs and golden samples live in `/home/bsa/Code/curated-rules`.
 4. Register `&<rule_snake_case>::RULE` in the pack’s `RULES` slice (included in `ALL_RULES` by `src/registry.rs`) and dispatch it from `src/rules/<pack>/mod.rs`.
 5. Run the verification gate before moving to the next rule:
    ```bash
-   XPX_REQUIRE_GOLDEN=1 cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && XPX_REQUIRE_GOLDEN=1 cargo test
+   cargo fmt --all -- --check && rustfmt --edition 2024 --check src/rules/*/mod.rs && cargo clippy --all-targets -- -D warnings && XPX_REQUIRE_GOLDEN=1 cargo test
    ```
-   Run `rustfmt --edition 2024 --check <changed-rule-files>` too: Cargo's formatter does not discover modules declared by `define_packs!`.
+   The direct rustfmt check covers the pack modules declared by `define_packs!`, which Cargo's formatter does not discover.
 
    `tests/it/golden.rs` validates every registered rule against all `# xpd: <rule>` markers in its pack's golden sample files (zero false negatives, zero false positives, ≥1 positive hit per rule unless listed in `RULES_WITHOUT_POSITIVE_MARKERS`, `fix_safety` matches emitted `Fix::applicability()` — use `FixSafety::Mixed` for rules with both safe and unsafe variants, and `Checker::report_full` for per-variant severity overrides) and verifies both `Safe` and `Unsafe` autofixes parse cleanly (with `Safe` fixes clearing diagnostics).
