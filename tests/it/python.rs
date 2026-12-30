@@ -2019,6 +2019,8 @@ fn front_pop_in_loop() {
         "def f(items):\n    q = list(items)\n    while q:\n        item = q.pop(0)\n",
         "def f():\n    q: list = [(1, 2)]\n    while q:\n        a, b = q.pop(0)\n",
         "def f():\n    q = []\n    while q:\n        x: int = q.pop(0)\n",
+        "from builtins import list as factory\ndef f(items):\n    q = factory(items)\n    while q:\n        q.pop(0)\n",
+        "import builtins\ndef f(items):\n    q = builtins.list(items)\n    while q:\n        q.pop(0)\n",
     ] {
         assert_eq!(marked(rule, source), ["q.pop(0)"], "{source}");
         let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
@@ -2030,6 +2032,11 @@ fn front_pop_in_loop() {
         "def f():\n    q = {}\n    while q:\n        q.pop(0)\n",
         "from collections import deque\ndef f():\n    q = deque()\n    while q:\n        q.pop(0)\n",
         "def f(list):\n    q = list()\n    while q:\n        q.pop(0)\n",
+        "def f(use_dict):\n    if use_dict:\n        factory = dict.fromkeys\n    else:\n        from builtins import list as factory\n    q = factory([0])\n    while q:\n        q.pop(0)\n",
+        "def configure():\n    global list\n    list = dict.fromkeys\ndef f():\n    q = list([0])\n    while q:\n        q.pop(0)\n",
+        "def f():\n    q = list([0])\n    while q:\n        q.pop(0)\nlist = dict.fromkeys\n",
+        "def f(flag):\n    if flag:\n        list = dict.fromkeys\n    else:\n        from builtins import list\n    q = list([0])\n    while q:\n        q.pop(0)\n",
+        "import builtins\ndef configure():\n    global builtins\n    builtins = other\ndef f():\n    q = builtins.list([0])\n    while q:\n        q.pop(0)\n",
         "def f():\n    q = []\n    q = {}\n    while q:\n        q.pop(0)\n",
         "def f():\n    q = []\n    while ready:\n        q.pop(0)\n",
         "def f():\n    q = []\n    while q:\n        work()\n        q.pop(0)\n",

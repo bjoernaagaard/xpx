@@ -1,5 +1,5 @@
 use ruff_python_ast::{Expr, Stmt, StmtWhile};
-use ruff_python_semantic::ScopeKind;
+use ruff_python_semantic::{ScopeId, ScopeKind};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -45,7 +45,13 @@ pub fn check(checker: &mut Checker<'_>, loop_stmt: &StmtWhile) {
         || !sem.current_scope().has(test.id.as_str())
         || !checker.all_assignments_match(&attr.value, |expr| match expr {
             Expr::List(_) => true,
-            Expr::Call(call) => sem.match_builtin_expr(&call.func, "list"),
+            Expr::Call(call) => {
+                sem.match_builtin_expr(&call.func, "list")
+                    && (matches!(call.func.as_ref(), Expr::Name(name) if name.id == "list")
+                        && sem.has_builtin_binding("list")
+                        && !checker.externally_rebound(ScopeId::global(), "list")
+                        || checker.resolves_unambiguously_to_module(&call.func, "builtins"))
+            }
             _ => false,
         })
     {
