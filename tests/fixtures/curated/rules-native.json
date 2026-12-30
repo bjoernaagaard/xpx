@@ -1,3 +1,9 @@
 {
-  "rules": []
+  "rules": [
+    {
+      "id": "eager-series-default-in-loop",
+      "full_id": "pandas/eager-series-default-in-loop",
+      "severity": "info"
+    }
+  ]
 }

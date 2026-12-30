@@ -48,6 +48,59 @@ fn assert_clean(rule: &str, line: &str) {
 }
 
 #[test]
+fn eager_series_default_in_loop() {
+    let rule = "eager-series-default-in-loop";
+    let source = format!(
+        "{IMPORTS}from pandas import Series as Column\nfor b in bins:\n    a = counts.get(b, pd.Series(0, index=panel.index))\n    b = counts.get(b, default=Column(0.0, index=panel.index))\n"
+    );
+    let diagnostics = check(rule, &source);
+    assert_eq!(diagnostics.len(), 2);
+    for (diagnostic, expected) in diagnostics.iter().zip([
+        "pd.Series(0, index=panel.index)",
+        "Column(0.0, index=panel.index)",
+    ]) {
+        assert_eq!(
+            &source[usize::from(diagnostic.range.start())..usize::from(diagnostic.range.end())],
+            expected
+        );
+        assert_eq!(diagnostic.severity, Severity::Info);
+        assert!(diagnostic.fix.is_none());
+        assert!(
+            diagnostic
+                .message
+                .contains("If get returns its default only on misses")
+        );
+    }
+    for line in [
+        "while counts.get(b, pd.Series(0, index=panel.index)): pass",
+        "[counts.get(b, pd.Series(0, index=panel.index)) for b in bins]",
+        "for b in bins:\n    [counts.get(b, pd.Series(0, index=panel.index)) for b in bins]",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "counts.get(b, pd.Series(0, index=panel.index))",
+        "[b for b in counts.get(b, pd.Series(0, index=panel.index))]",
+        "for b in bins:\n    def f():\n        return counts.get(b, pd.Series(0, index=panel.index))",
+        "for b in bins:\n    f = lambda: counts.get(b, pd.Series(0, index=panel.index))",
+        "for b in bins:\n    counts.get(b, pd.Series(value, index=panel.index))",
+        "for b in bins:\n    counts.get(b, pd.Series(0j, index=panel.index))",
+        "for b in bins:\n    counts.get(b, pd.Series(0, index=make_index()))",
+        "for b in bins:\n    counts.get(b, pd.Series(0, index=obj.panel.index))",
+        "for b in bins:\n    counts.get(b, pd.Series(0, index=panel.index, dtype=float))",
+        "for b in bins:\n    counts.get(b, pd.Series(0, index=panel.index), extra)",
+        "for b in bins:\n    counts.get(b, pd.Series(0, index=panel.index), **opts)",
+        "for b in bins:\n    counts.get(b, pd.Series(*values, index=panel.index))",
+        "for b in bins:\n    counts.get(b, other=pd.Series(0, index=panel.index))",
+        "for b in bins:\n    obj.counts.get(b, pd.Series(0, index=panel.index))",
+        "from pandas import Series as Column\nColumn = other\nfor b in bins:\n    counts.get(b, Column(0, index=panel.index))",
+        "for b in bins:\n    counts.get(b, 0)",
+    ] {
+        assert_clean(rule, line);
+    }
+}
+
+#[test]
 fn aggregate_then_merge_back() {
     let rule = "aggregate-then-merge-back";
     let message = "transform returns the group result on every row";

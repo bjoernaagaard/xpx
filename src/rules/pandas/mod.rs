@@ -36,6 +36,7 @@ pub mod datetime_unit_check;
 pub mod day_frequency_with_time_zone;
 pub mod deprecated_in_pandas_3;
 pub mod divide_by_shift;
+pub mod eager_series_default_in_loop;
 pub mod empty_guard;
 pub mod enumerate_map_encoding;
 pub mod epoch_from_int_cast;
@@ -196,6 +197,7 @@ pub const RULES: &[&RuleMeta] = &[
     &day_frequency_with_time_zone::RULE,
     &deprecated_in_pandas_3::RULE,
     &divide_by_shift::RULE,
+    &eager_series_default_in_loop::RULE,
     &empty_guard::RULE,
     &enumerate_map_encoding::RULE,
     &epoch_from_int_cast::RULE,
@@ -520,6 +522,7 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str)
         "tail" => sort_then_head::check_call(checker, call),
         "stack" => stack_dropna::check(checker, call),
         "query" => query_string::check(checker, call),
+        "get" => eager_series_default_in_loop::check(checker, call),
         "where" => nested_np_where::check(checker, call),
         "select_dtypes" => object_dtype_check::check_call(checker, call),
         "to_pickle" | "to_hdf" => pickle_or_hdf_storage::check(checker, call),
