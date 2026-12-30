@@ -5,6 +5,7 @@ pub mod polars_row_lag_on_time_series;
 pub mod polars_silent_dtype_coercion;
 pub mod polars_sql_frame_globals;
 pub mod polars_when_without_otherwise;
+pub mod single_row_materialization;
 
 use ruff_python_ast::{Expr, ExprCall};
 
@@ -19,6 +20,7 @@ pub const RULES: &[&RuleMeta] = &[
     &polars_row_lag_on_time_series::RULE,
     &polars_silent_dtype_coercion::RULE,
     &polars_eager_read_before_query::RULE,
+    &single_row_materialization::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -48,6 +50,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             && checker.is_rule_enabled(&polars_eager_read_before_query::RULE)
         {
             polars_eager_read_before_query::check(checker, attr, &call.arguments);
+        }
+        if matches!(name, "to_dicts" | "rows")
+            && checker.is_rule_enabled(&single_row_materialization::RULE)
+        {
+            single_row_materialization::check(checker, call, &attr.value, name);
         }
         if name == "cast" {
             polars_silent_dtype_coercion::check(checker, call);

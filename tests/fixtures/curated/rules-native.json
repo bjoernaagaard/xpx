@@ -1,6 +1,13 @@
 {
   "rules": [
     {
+      "full_id": "polars/single-row-materialization",
+      "id": "single-row-materialization",
+      "pack": "polars",
+      "severity": "warning",
+      "variants": [{ "fix_safety": null }]
+    },
+    {
       "full_id": "numpy/dense-identity-row",
       "id": "dense-identity-row",
       "pack": "numpy",

@@ -504,3 +504,94 @@ open_file(path).lazy().select('x')
             .is_empty()
     );
 }
+
+#[test]
+fn single_row_materialization_reports_only_literal_single_row_fetches() {
+    let source = r#"import polars as pl
+from polars import DataFrame as Frame, read_csv as load
+frame = pl.read_parquet(path)
+frame.to_dicts()[0]["x"]
+Frame({"x": [1]}).rows()[-1]
+frame.rows(named=True)[+2]
+frame.rows(named=False)[1]
+load(path).rows()[0]
+frame.rows()[True]
+frame.rows()[i]
+frame.rows()[:2]
+frame.rows()[--1]
+frame.rows(named=flag)[0]
+frame.rows(True)[0]
+frame.rows(**opts)[0]
+frame.to_dicts(*args)[0]
+frame.rows()[0] = row
+del frame.to_dicts()[1]
+frame.row(0)
+pl.scan_parquet(path).rows()[0]
+pl.read_database(query, conn).rows()[0]
+other.rows()[0]
+alias = frame
+alias.rows()[0]
+mixed = pl.DataFrame()
+if condition:
+    mixed = other
+mixed.rows()[0]
+def shadowed(pl, frame):
+    pl.DataFrame().rows()[0]
+    frame.rows()[0]
+"#;
+    let rules = polars_rules("polars/single-row-materialization");
+    let path = Path::new("rows.py");
+    let result = xpx::check_source(source, path, &rules);
+    assert!(result.syntax_error.is_none());
+    let spans: Vec<_> = result
+        .diagnostics
+        .iter()
+        .map(|d| &source[d.range])
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            "frame.to_dicts()[0]",
+            "Frame({\"x\": [1]}).rows()[-1]",
+            "frame.rows(named=True)[+2]",
+            "frame.rows(named=False)[1]",
+            "load(path).rows()[0]"
+        ]
+    );
+    for (diagnostic, named) in result
+        .diagnostics
+        .iter()
+        .zip([true, false, true, false, false])
+    {
+        assert_eq!(diagnostic.message.contains("named=True"), named);
+        assert!(diagnostic.fix.is_none());
+    }
+    for unsafe_fixes in [false, true] {
+        let (output, count) = apply_fixes(source, &result.diagnostics, unsafe_fixes);
+        assert_eq!((output.as_str(), count), (source, 0));
+        assert!(
+            xpx::check_source(&output, path, &rules)
+                .syntax_error
+                .is_none()
+        );
+    }
+    let disabled = polars_rules("polars/polars-dataframe-orient");
+    assert!(
+        xpx::check_source(source, path, &disabled)
+            .diagnostics
+            .is_empty()
+    );
+    assert!(
+        xpx::check_source("pl.DataFrame().rows()[0]", path, &rules)
+            .diagnostics
+            .is_empty()
+    );
+}
+
+#[test]
+fn single_row_materialization_rejects_rebound_imports() {
+    let source = "import polars as pl\nfrom polars import DataFrame as Frame\npl = other\nFrame = other\npl.DataFrame().rows()[0]\nFrame().to_dicts()[0]\n";
+    let rules = polars_rules("polars/single-row-materialization");
+    let result = xpx::check_source(source, Path::new("rows.py"), &rules);
+    assert!(result.syntax_error.is_none() && result.diagnostics.is_empty());
+}
