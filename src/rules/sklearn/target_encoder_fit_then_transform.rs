@@ -27,11 +27,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, method: &ExprAttribute)
     };
     if fit_method.attr.as_str() != "fit"
         || member(checker, &constructor.func, "preprocessing") != Some("TargetEncoder")
-        || has_unpacking(constructor)
-        || has_unpacking(fit)
-        || has_unpacking(call)
-        || fit.arguments.args.len() + fit.arguments.keywords.len() != 2
-        || call.arguments.args.len() + call.arguments.keywords.len() != 1
+        || [&constructor.arguments, &fit.arguments, &call.arguments]
+            .iter()
+            .any(|arguments| {
+                arguments.args.iter().any(Expr::is_starred_expr) || has_keyword_unpacking(arguments)
+            })
+        || fit.arguments.len() != 2
+        || call.arguments.len() != 1
     {
         return;
     }
@@ -51,8 +53,4 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, method: &ExprAttribute)
             "This transform uses targets from the same rows. For training features, use TargetEncoder.fit_transform with folds that test each row once.",
         );
     }
-}
-
-fn has_unpacking(call: &ExprCall) -> bool {
-    call.arguments.args.iter().any(Expr::is_starred_expr) || has_keyword_unpacking(&call.arguments)
 }
