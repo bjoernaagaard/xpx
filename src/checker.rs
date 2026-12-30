@@ -368,7 +368,12 @@ impl<'a> Checker<'a> {
     #[inline]
     #[must_use]
     pub fn is_rule_enabled(&self, rule: &'static RuleMeta) -> bool {
-        self.active_packs.contains(rule.pack) && self.rule_set.is_enabled(rule)
+        self.is_rule_id_enabled(rule.pack, rule.id)
+    }
+
+    #[inline]
+    pub(crate) fn is_rule_id_enabled(&self, pack: Pack, id: &str) -> bool {
+        self.active_packs.contains(pack) && self.rule_set.is_id_enabled(id)
     }
 
     /// Look up the [`ScopeId`] created by a scope-defining node (`FunctionDef`, `ClassDef`,

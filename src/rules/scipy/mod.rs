@@ -48,7 +48,7 @@ use std::borrow::Cow;
 use crate::edits::expression_edit as call_edit;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
-use ruff_python_ast::{ExceptHandler, Expr, ExprAttribute, ExprBinOp, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{ExceptHandler, Expr, ExprAttribute, ExprBinOp, ExprCall, Stmt};
 use ruff_text_size::{Ranged, TextSize};
 
 use crate::checker::Checker;
@@ -111,9 +111,6 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
         "freqz_sos requires SciPy 1.15+, so the fix is unsafe.",
     ),
 ];
-
-#[inline]
-pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {

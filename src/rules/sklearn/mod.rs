@@ -48,7 +48,7 @@ mod vectorizer_fit_then_transform;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::token::parenthesized_range;
 use ruff_python_ast::{
-    ExceptHandler, Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt, helpers::any_over_expr,
+    ExceptHandler, Expr, ExprAttribute, ExprCall, Keyword, Stmt, helpers::any_over_expr,
 };
 use ruff_python_semantic::Imported;
 use ruff_text_size::{Ranged, TextRange};
@@ -141,9 +141,6 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
         "The replacement metric and display keywords require scikit-learn 1.8 or 1.9 and are unsafe.",
     ),
 ];
-
-#[inline]
-pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {

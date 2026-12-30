@@ -5,7 +5,7 @@ pub mod quantile_eval_without_train_ref;
 pub mod removed_gpu_hist;
 pub mod reused_early_stopping_callback;
 
-use ruff_python_ast::{CmpOp, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{CmpOp, Expr, ExprCall, ModModule, Stmt};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -48,9 +48,6 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 }
 
 #[inline]
-pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
-
-#[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if checker.is_rule_enabled(&ineffective_max_quantile_batches::RULE)
         && let Some(limit) = call.arguments.find_keyword("max_quantile_batches")
@@ -69,9 +66,6 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
     }
 }
-
-#[inline]
-pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
 fn is_xgboost_symbol(checker: &Checker<'_>, expr: &Expr, symbol: &str) -> bool {
     if !checker.resolves_unambiguously_to_module(expr, "xgboost") {

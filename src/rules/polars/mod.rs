@@ -5,7 +5,7 @@ pub mod polars_silent_dtype_coercion;
 pub mod polars_sql_frame_globals;
 pub mod polars_when_without_otherwise;
 
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{Expr, ExprCall};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -20,15 +20,6 @@ pub const RULES: &[&RuleMeta] = &[
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
-
-#[inline]
-pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
-
-#[inline]
-pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
-
-#[inline]
-pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if checker.is_rule_enabled(&polars_sql_frame_globals::RULE)
@@ -60,9 +51,6 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
     }
 }
-
-#[inline]
-pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
 fn is_polars(checker: &Checker<'_>, expr: &Expr, member: &str) -> bool {
     checker

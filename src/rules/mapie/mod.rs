@@ -12,7 +12,7 @@ mod removed_in_mapie;
 mod risk_control_method;
 mod shuffled_time_series_split;
 mod unseeded_resampling;
-use ruff_python_ast::{AnyNodeRef, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{AnyNodeRef, Expr, ExprCall, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -47,9 +47,6 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
         "`numpy.typing` rewrites require NumPy 1.20/1.21+ (`mapie._typing` existed as a compatibility shim in MAPIE 0.3.x for older NumPy), so all fixes in this rule are unsafe.",
     ),
 ];
-
-#[inline]
-pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
@@ -151,9 +148,6 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         _ => {}
     }
 }
-
-#[inline]
-pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
 fn member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {
     if !checker.resolves_unambiguously_to_module(expr, "mapie") {

@@ -4,7 +4,7 @@ pub mod cv_regression_stratified;
 pub mod early_stop_on_test;
 pub mod lightgbm_manual_cv_loop;
 
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ExprDict, ModModule, Stmt};
+use ruff_python_ast::{Expr, ExprCall, ExprDict, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -26,9 +26,6 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 const LGBM_ESTIMATORS: &[&str] = &["LGBMClassifier", "LGBMRegressor", "LGBMRanker", "LGBMModel"];
 
 #[inline]
-pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
-
-#[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     early_stop_on_test::check_stmt(checker, stmt);
     if let Stmt::For(loop_stmt) = stmt
@@ -37,9 +34,6 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         lightgbm_manual_cv_loop::check(checker, loop_stmt);
     }
 }
-
-#[inline]
-pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
@@ -66,9 +60,6 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         cv_regression_stratified::check(checker, call);
     }
 }
-
-#[inline]
-pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
 fn is_lightgbm_symbol(checker: &Checker<'_>, expr: &Expr, symbol: &str) -> bool {
     if !checker.resolves_unambiguously_to_module(expr, "lightgbm") {

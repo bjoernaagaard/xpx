@@ -4,7 +4,9 @@ use ruff_diagnostics::{Edit, Fix, IsolationLevel};
 use ruff_python_ast::helpers::{any_over_expr, is_compound_statement, is_docstring_stmt};
 use ruff_python_ast::token::{Token, TokenKind, Tokens, parenthesized_range};
 use ruff_python_ast::whitespace::indentation;
-use ruff_python_ast::{AnyNodeRef, ArgOrKeyword, Arguments, Expr, Keyword, Stmt, StmtFor, UnaryOp};
+use ruff_python_ast::{
+    Alias, AnyNodeRef, ArgOrKeyword, Arguments, Expr, Keyword, Stmt, StmtFor, UnaryOp,
+};
 use ruff_python_importer::Insertion;
 use ruff_python_semantic::{BindingId, BindingKind, Imported, ScopeId, ScopeKind, SemanticModel};
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -12,7 +14,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::checker::Checker;
 use crate::diagnostic::IMPORT_ALIAS_ISOLATION_GROUP;
-use crate::rules::{numpy::numpy_import_alias, python::import_alias};
+use crate::registry::Pack;
 
 /// Before Python 3.12 a nested string cannot reuse the f-string delimiter.
 /// Template strings expose the spelling of every interpolation at runtime.
@@ -943,6 +945,79 @@ pub(crate) fn rename_allowed(
     uses == binding.references().count() + 1
 }
 
+pub(crate) const PYTHON_IMPORT_ALIAS_RULE_ID: &str = "python/import-alias";
+pub(crate) const NUMPY_IMPORT_ALIAS_RULE_ID: &str = "numpy/numpy-import-alias";
+
+pub(crate) fn import_aliases(stmt: &Stmt) -> Option<(&[Alias], Option<&str>)> {
+    Some(match stmt {
+        Stmt::Import(i) => (&i.names, None),
+        Stmt::ImportFrom(i) => (
+            &i.names,
+            Some(if i.level == 0 {
+                i.module.as_deref().unwrap_or_default()
+            } else {
+                ""
+            }),
+        ),
+        _ => return None,
+    })
+}
+
+pub(crate) fn is_conventional_import_alias(from: Option<&str>, name: &str, old: &str) -> bool {
+    if let Some(module) = from {
+        matches!(
+            (module, name, old),
+            ("matplotlib", "pyplot", "plt")
+                | ("plotly", "express", "px")
+                | ("plotly", "graph_objects", "go")
+                | ("plotly", "io", "pio")
+                | ("hypothesis", "strategies", "st")
+                | ("scipy", "special", "sc")
+                | ("xml.etree", "ElementTree", "ET")
+                | ("torch.nn", "functional", "F")
+                | ("jax", "numpy", "jnp")
+                | ("statsmodels", "api", "sm")
+                | ("statsmodels.formula", "api", "smf")
+                | ("polars", "selectors", "cs")
+                | ("array_api_compat", "numpy", "xp")
+        )
+    } else {
+        name == "numpy"
+            || matches!(
+                (name, old),
+                ("pandas", "pd")
+                    | ("polars", "pl")
+                    | ("polars.selectors", "cs")
+                    | ("scipy", "sp")
+                    | ("scipy.special", "sc")
+                    | ("matplotlib", "mpl")
+                    | ("matplotlib.pyplot", "plt")
+                    | ("seaborn", "sns")
+                    | ("plotly.express", "px")
+                    | ("plotly.graph_objects", "go")
+                    | ("plotly.io", "pio")
+                    | ("cvxpy", "cp")
+                    | ("lightgbm", "lgb")
+                    | ("xgboost", "xgb")
+                    | ("pymc", "pm")
+                    | ("arviz", "az")
+                    | ("pytensor.tensor", "pt")
+                    | ("statsmodels.api", "sm")
+                    | ("statsmodels.formula.api", "smf")
+                    | ("category_encoders", "ce")
+                    | ("hypothesis.strategies", "st")
+                    | ("networkx", "nx")
+                    | ("sqlalchemy", "sa")
+                    | ("datetime", "dt")
+                    | ("xml.etree.ElementTree", "ET")
+                    | ("tensorflow", "tf")
+                    | ("torch.nn", "nn")
+                    | ("torch.nn.functional", "F")
+                    | ("jax.numpy", "jnp")
+            )
+    }
+}
+
 /// The same eligible bindings drive both rename edits and import isolation. Compute them
 /// once, since a fix may rely on a later alias in the same scope.
 #[derive(Default)]
@@ -955,8 +1030,8 @@ pub(crate) struct AliasRenames<'a> {
 impl<'a> AliasRenames<'a> {
     pub(crate) fn build(checker: &Checker<'a>) -> Self {
         let mut renames = Self::default();
-        let python = checker.is_rule_enabled(&import_alias::RULE);
-        let numpy = checker.is_rule_enabled(&numpy_import_alias::RULE);
+        let python = checker.is_rule_id_enabled(Pack::Python, PYTHON_IMPORT_ALIAS_RULE_ID);
+        let numpy = checker.is_rule_id_enabled(Pack::Numpy, NUMPY_IMPORT_ALIAS_RULE_ID);
         if !python && !numpy {
             return renames;
         }
@@ -976,7 +1051,7 @@ impl<'a> AliasRenames<'a> {
             if !binding.is_alias() {
                 continue;
             }
-            let Some((names, from)) = binding.statement(sem).and_then(import_alias::aliases) else {
+            let Some((names, from)) = binding.statement(sem).and_then(import_aliases) else {
                 continue;
             };
             let Some(alias) = names.get(names.partition_point(|a| a.end() < binding.end())) else {
@@ -996,7 +1071,7 @@ impl<'a> AliasRenames<'a> {
             } else if python
                 && head != name
                 && !name.contains('.')
-                && !import_alias::is_conventional(from, name, head)
+                && !is_conventional_import_alias(from, name, head)
                 && !checker
                     .indexer()
                     .comment_ranges()

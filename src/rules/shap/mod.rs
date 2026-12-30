@@ -12,7 +12,7 @@ mod tree_explainer_path_dependent_model_output;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::token::parenthesized_range;
-use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt};
+use ruff_python_ast::{Arguments, Expr, ExprCall, Keyword};
 use ruff_python_semantic::{BindingKind, Imported, Scope, ScopeKind};
 use ruff_text_size::Ranged;
 
@@ -36,15 +36,6 @@ pub const RULES: &[&RuleMeta] = &[
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
-
-#[inline]
-pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
-
-#[inline]
-pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
-
-#[inline]
-pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if is_shap_values_call(call) && checker.is_rule_enabled(&kernel_explainer_l1_reg_auto::RULE) {
@@ -95,9 +86,6 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
     }
 }
-
-#[inline]
-pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
 /// The final name of the `shap` symbol that `expr` refers to, such as `TreeExplainer`.
 fn shap_member<'a>(checker: &Checker<'a>, expr: &'a Expr) -> Option<&'a str> {

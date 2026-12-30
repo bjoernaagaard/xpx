@@ -14,7 +14,7 @@ mod three_d_for_two_d;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::name::QualifiedName;
-use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{Arguments, Expr, ExprAttribute, ExprCall};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -54,15 +54,6 @@ const CALL_CHECKS: &[(&RuleMeta, CallCheck)] = &[
 ];
 
 #[inline]
-pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
-
-#[inline]
-pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
-
-#[inline]
-pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
-
-#[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     let Expr::Attribute(callee) = &*call.func else {
         return;
@@ -81,9 +72,6 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
     }
 }
-
-#[inline]
-pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
 /// A function or class that a call reads from a plotly module.
 #[derive(Clone, Copy)]

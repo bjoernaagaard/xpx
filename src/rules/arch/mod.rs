@@ -13,7 +13,7 @@ pub mod results_before_compute;
 pub mod unscaled_returns;
 
 use ruff_python_ast::helpers::any_over_body;
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Number, Stmt};
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Number, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -46,9 +46,6 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
         "The `arch.utility.cov` import move, comment-free `.state` rewrites, and `.generator` reads are safe. Adding or renaming `seed=`, renaming `plot_type=`, removing the future import, rewriting state calls with comments, and `.generator` writes are unsafe.",
     ),
 ];
-
-#[inline]
-pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {

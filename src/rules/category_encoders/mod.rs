@@ -14,7 +14,7 @@ mod supervised_encoder_without_target;
 mod transform_with_test_target;
 mod wrapper_fit_returns_none;
 mod zero_regularization;
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{Expr, ExprCall, Stmt};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -44,12 +44,6 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
     FixSafety::Unsafe,
     "get_feature_names_out requires 2.6+, and max_sample controlled HashingEncoder batching before 2.6.4.",
 )];
-
-#[inline]
-pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
-
-#[inline]
-pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
@@ -115,9 +109,6 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         zero_regularization::check(checker, call, name);
     }
 }
-
-#[inline]
-pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
 fn is_supervised_encoder(name: &str) -> bool {
     matches!(

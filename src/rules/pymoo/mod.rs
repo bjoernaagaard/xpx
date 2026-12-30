@@ -29,8 +29,8 @@ use ruff_python_ast::helpers::{any_over_body, any_over_expr, is_const_false};
 use ruff_python_ast::name::QualifiedName;
 use ruff_python_ast::token::parenthesized_range;
 use ruff_python_ast::{
-    Alias, Arguments, ExceptHandler, Expr, ExprAttribute, ExprCall, Keyword, ModModule, Stmt,
-    StmtClassDef, StmtImportFrom,
+    Alias, Arguments, ExceptHandler, Expr, ExprAttribute, ExprCall, Keyword, Stmt, StmtClassDef,
+    StmtImportFrom,
 };
 use ruff_python_semantic::{BindingKind, Imported};
 use ruff_python_trivia::indentation_at_offset;
@@ -85,9 +85,6 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
 ];
 
 #[inline]
-pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
-
-#[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     if checker.is_rule_enabled(&removed_in_pymoo::RULE) {
         removed_in_pymoo::check_import(checker, stmt);
@@ -119,9 +116,6 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         _ => {}
     }
 }
-
-#[inline]
-pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {

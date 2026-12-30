@@ -4,53 +4,133 @@ use anyhow::{Result, bail};
 use rustc_hash::FxHashSet;
 use serde::{Serialize, Serializer};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[repr(u8)]
-pub enum Pack {
-    Arch = 0,
-    CategoryEncoders = 1,
-    Cvxpy = 2,
-    Dspy = 3,
-    Effector = 4,
-    FeatureEngine = 5,
-    Fippy = 6,
-    Glum = 7,
-    Hamilton = 8,
-    Interpret = 9,
-    Lightgbm = 10,
-    Linearmodels = 11,
-    Mapie = 12,
-    ModelDiagnostics = 13,
-    Numpy = 14,
-    Optbinning = 15,
-    Optuna = 16,
-    OptunaIntegration = 17,
-    Pandas = 18,
-    Plotly = 19,
-    Polars = 20,
-    Pymc = 21,
-    Pymoo = 22,
-    Python = 23,
-    QuantileForest = 24,
-    Scipy = 25,
-    Shap = 26,
-    Skfolio = 27,
-    Sklearn = 28,
-    Sklego = 29,
-    Skore = 30,
-    Skrub = 31,
-    Tslearn = 32,
-    VennAbers = 33,
-    Xgboost = 34,
-    Xpx = 35,
-    Coreforecast = 36,
-    Hierarchicalforecast = 37,
-    Mlforecast = 38,
-    Statsforecast = 39,
-    Statsmodels = 40,
-    Utilsforecast = 41,
-    Optimize = 42,
+// Pack order determines both the bit positions and the order of hook dispatch.
+// An empty import-root list means the pack runs on every file.
+macro_rules! define_packs {
+    ($target:ident) => {
+        $crate::registry::define_packs!(@$target {
+            Arch ["arch"] arch(check_stmt, check_expr, check_call, check_attribute);
+            CategoryEncoders ["category_encoders"] category_encoders(check_expr, check_call);
+            Cvxpy ["cvxpy"] cvxpy(check_stmt, check_expr, check_call);
+            Dspy ["dspy"] dspy(check_call);
+            Effector ["effector"] effector(check_call);
+            FeatureEngine ["feature_engine"] feature_engine(check_call);
+            Fippy ["fippy"] fippy(check_call);
+            Glum ["glum"] glum(check_call);
+            Hamilton ["hamilton"] hamilton(check_module);
+            Interpret ["interpret"] interpret(check_call);
+            Lightgbm ["lightgbm"] lightgbm(check_stmt, check_call);
+            Linearmodels ["linearmodels"] linearmodels(check_stmt, check_call, check_attribute);
+            Mapie ["mapie"] mapie(check_stmt, check_expr, check_call);
+            ModelDiagnostics ["model_diagnostics"] model_diagnostics(check_call);
+            Numpy ["numpy"] numpy(check_stmt, check_expr, check_call, check_attribute);
+            Optbinning ["optbinning"] optbinning(check_call);
+            Optuna ["optuna"] optuna(check_call);
+            OptunaIntegration ["optuna_integration", "optuna"] optuna_integration(check_call);
+            Pandas ["pandas"] pandas(check_module, check_stmt, check_expr, check_call, check_attribute);
+            Plotly ["plotly", "pandas"] plotly(check_call);
+            Polars ["polars"] polars(check_call);
+            Pymc ["pymc"] pymc(check_stmt, check_call, check_attribute);
+            Pymoo ["pymoo"] pymoo(check_stmt, check_call, check_attribute);
+            Python [] python(check_module, check_stmt, check_expr, check_call, check_attribute);
+            QuantileForest ["quantile_forest"] quantile_forest(check_call);
+            Scipy ["scipy"] scipy(check_stmt, check_expr, check_call, check_attribute);
+            Shap ["shap"] shap(check_call);
+            Skfolio ["skfolio"] skfolio(check_module, check_stmt, check_call);
+            Sklearn ["sklearn", "xgboost", "lightgbm", "catboost"] sklearn(check_stmt, check_expr, check_call, check_attribute);
+            Sklego ["sklego"] sklego(check_stmt, check_expr, check_call);
+            Skore ["skore"] skore(check_call);
+            Skrub ["skrub"] skrub(check_call);
+            Tslearn ["tslearn"] tslearn(check_call);
+            VennAbers ["venn_abers"] venn_abers(check_call);
+            Xgboost ["xgboost"] xgboost(check_module, check_stmt, check_call);
+            Xpx [] "xpx";
+            Coreforecast ["coreforecast"] coreforecast(check_call);
+            Hierarchicalforecast ["hierarchicalforecast"] hierarchicalforecast(check_call);
+            Mlforecast ["mlforecast"] mlforecast(check_call);
+            Statsforecast ["statsforecast"] statsforecast(check_call);
+            Statsmodels ["statsmodels"] statsmodels(check_call, check_attribute);
+            Utilsforecast ["utilsforecast"] utilsforecast(check_call);
+            Optimize [] optimize(check_stmt);
+        });
+    };
+    (@registry { $($pack:ident [$($root:literal),*] $($module:ident $hooks:tt)? $($name:literal)?;)* }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        #[repr(u8)]
+        pub enum Pack {
+            $($pack,)*
+        }
+
+        impl Pack {
+            pub const ALL: &'static [Self] = &[$(Self::$pack,)*];
+
+            #[must_use]
+            pub const fn meta(self) -> PackMeta {
+                const PACK_META: &[PackMeta] = &[$({
+                    let import_roots: &[&str] = &[$($root),*];
+                    PackMeta {
+                        name: $(stringify!($module))? $($name)?,
+                        every_file: import_roots.is_empty(),
+                        import_roots,
+                    }
+                },)*];
+                PACK_META[self as usize]
+            }
+        }
+
+        pub const PACK_RULES: &[&[&RuleMeta]] = &[$($($crate::rules::$module::RULES,)?)*];
+        pub const PACK_UNEXERCISED_FIX_REASONS: &[&[(&str, &str)]] =
+            &[$($($crate::rules::$module::UNEXERCISED_FIX_REASONS,)?)*];
+        pub const PACK_FIX_SAFETY_OVERRIDES: &[&[(&str, FixSafety, &str)]] =
+            &[$($($crate::rules::$module::FIX_SAFETY_OVERRIDES,)?)*];
+    };
+    (@rules $packs:tt) => {
+        $crate::registry::define_packs!(@modules $packs);
+        $crate::registry::define_packs!(@hook check_module, ModModule; $packs);
+        $crate::registry::define_packs!(@hook check_stmt, Stmt; $packs);
+        $crate::registry::define_packs!(@hook check_expr, Expr; $packs);
+        $crate::registry::define_packs!(@hook check_call, ExprCall; $packs);
+        $crate::registry::define_packs!(@hook check_attribute, ExprAttribute; $packs);
+    };
+    (@modules { $($pack:ident $roots:tt $($module:ident ($($hook:ident),+))? $($name:literal)?;)* }) => {
+        $($(
+            pub mod $module;
+            const _: () = { $(let _ = $module::$hook;)+ };
+        )?)*
+    };
+    (@hook $hook:ident, $node_ty:ident; { $($pack:ident $roots:tt $($module:ident ($($implemented:ident),+))? $($name:literal)?;)* }) => {
+        pub fn $hook<'a>(checker: &mut $crate::checker::Checker<'a>, node: &'a ruff_python_ast::$node_ty) {
+            $($($(
+                $crate::registry::define_packs!(@dispatch $hook, $implemented, $pack, $module, checker, node);
+            )+)?)*
+        }
+    };
+    (@dispatch check_module, check_module, $($args:tt)*) => {
+        $crate::registry::define_packs!(@call check_module, $($args)*);
+    };
+    (@dispatch check_stmt, check_stmt, $($args:tt)*) => {
+        $crate::registry::define_packs!(@call check_stmt, $($args)*);
+    };
+    (@dispatch check_expr, check_expr, $($args:tt)*) => {
+        $crate::registry::define_packs!(@call check_expr, $($args)*);
+    };
+    (@dispatch check_call, check_call, $($args:tt)*) => {
+        $crate::registry::define_packs!(@call check_call, $($args)*);
+    };
+    (@dispatch check_attribute, check_attribute, $($args:tt)*) => {
+        $crate::registry::define_packs!(@call check_attribute, $($args)*);
+    };
+    (@dispatch $hook:ident, $implemented:ident, $pack:ident, $module:ident, $checker:ident, $node:ident) => {};
+    (@call $hook:ident, $pack:ident, $module:ident, $checker:ident, $node:ident) => {
+        if $checker.is_pack_active($crate::registry::Pack::$pack) {
+            $module::$hook($checker, $node);
+        }
+    };
 }
+
+pub(crate) use define_packs;
+
+define_packs!(registry);
 
 impl Serialize for Pack {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
@@ -65,276 +145,7 @@ pub struct PackMeta {
     pub import_roots: &'static [&'static str],
 }
 
-const PACK_META: [PackMeta; 43] = [
-    PackMeta {
-        name: "arch",
-        every_file: false,
-        import_roots: &["arch"],
-    },
-    PackMeta {
-        name: "category_encoders",
-        every_file: false,
-        import_roots: &["category_encoders"],
-    },
-    PackMeta {
-        name: "cvxpy",
-        every_file: false,
-        import_roots: &["cvxpy"],
-    },
-    PackMeta {
-        name: "dspy",
-        every_file: false,
-        import_roots: &["dspy"],
-    },
-    PackMeta {
-        name: "effector",
-        every_file: false,
-        import_roots: &["effector"],
-    },
-    PackMeta {
-        name: "feature_engine",
-        every_file: false,
-        import_roots: &["feature_engine"],
-    },
-    PackMeta {
-        name: "fippy",
-        every_file: false,
-        import_roots: &["fippy"],
-    },
-    PackMeta {
-        name: "glum",
-        every_file: false,
-        import_roots: &["glum"],
-    },
-    PackMeta {
-        name: "hamilton",
-        every_file: false,
-        import_roots: &["hamilton"],
-    },
-    PackMeta {
-        name: "interpret",
-        every_file: false,
-        import_roots: &["interpret"],
-    },
-    PackMeta {
-        name: "lightgbm",
-        every_file: false,
-        import_roots: &["lightgbm"],
-    },
-    PackMeta {
-        name: "linearmodels",
-        every_file: false,
-        import_roots: &["linearmodels"],
-    },
-    PackMeta {
-        name: "mapie",
-        every_file: false,
-        import_roots: &["mapie"],
-    },
-    PackMeta {
-        name: "model_diagnostics",
-        every_file: false,
-        import_roots: &["model_diagnostics"],
-    },
-    PackMeta {
-        name: "numpy",
-        every_file: false,
-        import_roots: &["numpy"],
-    },
-    PackMeta {
-        name: "optbinning",
-        every_file: false,
-        import_roots: &["optbinning"],
-    },
-    PackMeta {
-        name: "optuna",
-        every_file: false,
-        import_roots: &["optuna"],
-    },
-    PackMeta {
-        name: "optuna_integration",
-        every_file: false,
-        import_roots: &["optuna_integration", "optuna"],
-    },
-    PackMeta {
-        name: "pandas",
-        every_file: false,
-        import_roots: &["pandas"],
-    },
-    PackMeta {
-        name: "plotly",
-        every_file: false,
-        import_roots: &["plotly", "pandas"],
-    },
-    PackMeta {
-        name: "polars",
-        every_file: false,
-        import_roots: &["polars"],
-    },
-    PackMeta {
-        name: "pymc",
-        every_file: false,
-        import_roots: &["pymc"],
-    },
-    PackMeta {
-        name: "pymoo",
-        every_file: false,
-        import_roots: &["pymoo"],
-    },
-    PackMeta {
-        name: "python",
-        every_file: true,
-        import_roots: &[],
-    },
-    PackMeta {
-        name: "quantile_forest",
-        every_file: false,
-        import_roots: &["quantile_forest"],
-    },
-    PackMeta {
-        name: "scipy",
-        every_file: false,
-        import_roots: &["scipy"],
-    },
-    PackMeta {
-        name: "shap",
-        every_file: false,
-        import_roots: &["shap"],
-    },
-    PackMeta {
-        name: "skfolio",
-        every_file: false,
-        import_roots: &["skfolio"],
-    },
-    PackMeta {
-        name: "sklearn",
-        every_file: false,
-        import_roots: &["sklearn", "xgboost", "lightgbm", "catboost"],
-    },
-    PackMeta {
-        name: "sklego",
-        every_file: false,
-        import_roots: &["sklego"],
-    },
-    PackMeta {
-        name: "skore",
-        every_file: false,
-        import_roots: &["skore"],
-    },
-    PackMeta {
-        name: "skrub",
-        every_file: false,
-        import_roots: &["skrub"],
-    },
-    PackMeta {
-        name: "tslearn",
-        every_file: false,
-        import_roots: &["tslearn"],
-    },
-    PackMeta {
-        name: "venn_abers",
-        every_file: false,
-        import_roots: &["venn_abers"],
-    },
-    PackMeta {
-        name: "xgboost",
-        every_file: false,
-        import_roots: &["xgboost"],
-    },
-    PackMeta {
-        name: "xpx",
-        every_file: true,
-        import_roots: &[],
-    },
-    PackMeta {
-        name: "coreforecast",
-        every_file: false,
-        import_roots: &["coreforecast"],
-    },
-    PackMeta {
-        name: "hierarchicalforecast",
-        every_file: false,
-        import_roots: &["hierarchicalforecast"],
-    },
-    PackMeta {
-        name: "mlforecast",
-        every_file: false,
-        import_roots: &["mlforecast"],
-    },
-    PackMeta {
-        name: "statsforecast",
-        every_file: false,
-        import_roots: &["statsforecast"],
-    },
-    PackMeta {
-        name: "statsmodels",
-        every_file: false,
-        import_roots: &["statsmodels"],
-    },
-    PackMeta {
-        name: "utilsforecast",
-        every_file: false,
-        import_roots: &["utilsforecast"],
-    },
-    PackMeta {
-        name: "optimize",
-        every_file: true,
-        import_roots: &[],
-    },
-];
-
 impl Pack {
-    pub const ALL: &'static [Self] = &[
-        Self::Arch,
-        Self::CategoryEncoders,
-        Self::Cvxpy,
-        Self::Dspy,
-        Self::Effector,
-        Self::FeatureEngine,
-        Self::Fippy,
-        Self::Glum,
-        Self::Hamilton,
-        Self::Interpret,
-        Self::Lightgbm,
-        Self::Linearmodels,
-        Self::Mapie,
-        Self::ModelDiagnostics,
-        Self::Numpy,
-        Self::Optbinning,
-        Self::Optuna,
-        Self::OptunaIntegration,
-        Self::Pandas,
-        Self::Plotly,
-        Self::Polars,
-        Self::Pymc,
-        Self::Pymoo,
-        Self::Python,
-        Self::QuantileForest,
-        Self::Scipy,
-        Self::Shap,
-        Self::Skfolio,
-        Self::Sklearn,
-        Self::Sklego,
-        Self::Skore,
-        Self::Skrub,
-        Self::Tslearn,
-        Self::VennAbers,
-        Self::Xgboost,
-        Self::Xpx,
-        Self::Coreforecast,
-        Self::Hierarchicalforecast,
-        Self::Mlforecast,
-        Self::Statsforecast,
-        Self::Statsmodels,
-        Self::Utilsforecast,
-        Self::Optimize,
-    ];
-
-    #[must_use]
-    pub const fn meta(self) -> PackMeta {
-        PACK_META[self as usize]
-    }
-
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         self.meta().name
@@ -350,8 +161,7 @@ impl Pack {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PackSet(u64);
 
-const _: () = assert!(Pack::ALL.len() <= 64);
-const _: () = assert!(Pack::ALL.len() == PACK_META.len());
+const _: () = assert!(Pack::ALL.len() <= 64, "PackSet must fit in a u64");
 
 impl PackSet {
     #[inline]
@@ -442,151 +252,10 @@ pub struct RuleMeta {
     pub summary: &'static str,
 }
 
-pub const PACK_RULES: &[&[&RuleMeta]] = &[
-    crate::rules::arch::RULES,
-    crate::rules::category_encoders::RULES,
-    crate::rules::cvxpy::RULES,
-    crate::rules::dspy::RULES,
-    crate::rules::effector::RULES,
-    crate::rules::feature_engine::RULES,
-    crate::rules::fippy::RULES,
-    crate::rules::glum::RULES,
-    crate::rules::hamilton::RULES,
-    crate::rules::interpret::RULES,
-    crate::rules::lightgbm::RULES,
-    crate::rules::linearmodels::RULES,
-    crate::rules::mapie::RULES,
-    crate::rules::model_diagnostics::RULES,
-    crate::rules::numpy::RULES,
-    crate::rules::optbinning::RULES,
-    crate::rules::optuna::RULES,
-    crate::rules::optuna_integration::RULES,
-    crate::rules::pandas::RULES,
-    crate::rules::plotly::RULES,
-    crate::rules::polars::RULES,
-    crate::rules::pymc::RULES,
-    crate::rules::pymoo::RULES,
-    crate::rules::python::RULES,
-    crate::rules::quantile_forest::RULES,
-    crate::rules::scipy::RULES,
-    crate::rules::shap::RULES,
-    crate::rules::skfolio::RULES,
-    crate::rules::sklearn::RULES,
-    crate::rules::sklego::RULES,
-    crate::rules::skore::RULES,
-    crate::rules::skrub::RULES,
-    crate::rules::tslearn::RULES,
-    crate::rules::venn_abers::RULES,
-    crate::rules::xgboost::RULES,
-    crate::rules::coreforecast::RULES,
-    crate::rules::hierarchicalforecast::RULES,
-    crate::rules::mlforecast::RULES,
-    crate::rules::statsforecast::RULES,
-    crate::rules::statsmodels::RULES,
-    crate::rules::utilsforecast::RULES,
-    crate::rules::optimize::RULES,
-];
-
-const _: () = assert!(PACK_RULES.len() + 1 == Pack::ALL.len());
-
-pub const PACK_UNEXERCISED_FIX_REASONS: &[&[(&str, &str)]] = &[
-    crate::rules::arch::UNEXERCISED_FIX_REASONS,
-    crate::rules::category_encoders::UNEXERCISED_FIX_REASONS,
-    crate::rules::cvxpy::UNEXERCISED_FIX_REASONS,
-    crate::rules::dspy::UNEXERCISED_FIX_REASONS,
-    crate::rules::effector::UNEXERCISED_FIX_REASONS,
-    crate::rules::feature_engine::UNEXERCISED_FIX_REASONS,
-    crate::rules::fippy::UNEXERCISED_FIX_REASONS,
-    crate::rules::glum::UNEXERCISED_FIX_REASONS,
-    crate::rules::hamilton::UNEXERCISED_FIX_REASONS,
-    crate::rules::interpret::UNEXERCISED_FIX_REASONS,
-    crate::rules::lightgbm::UNEXERCISED_FIX_REASONS,
-    crate::rules::linearmodels::UNEXERCISED_FIX_REASONS,
-    crate::rules::mapie::UNEXERCISED_FIX_REASONS,
-    crate::rules::model_diagnostics::UNEXERCISED_FIX_REASONS,
-    crate::rules::numpy::UNEXERCISED_FIX_REASONS,
-    crate::rules::optbinning::UNEXERCISED_FIX_REASONS,
-    crate::rules::optuna::UNEXERCISED_FIX_REASONS,
-    crate::rules::optuna_integration::UNEXERCISED_FIX_REASONS,
-    crate::rules::pandas::UNEXERCISED_FIX_REASONS,
-    crate::rules::plotly::UNEXERCISED_FIX_REASONS,
-    crate::rules::polars::UNEXERCISED_FIX_REASONS,
-    crate::rules::pymc::UNEXERCISED_FIX_REASONS,
-    crate::rules::pymoo::UNEXERCISED_FIX_REASONS,
-    crate::rules::python::UNEXERCISED_FIX_REASONS,
-    crate::rules::quantile_forest::UNEXERCISED_FIX_REASONS,
-    crate::rules::scipy::UNEXERCISED_FIX_REASONS,
-    crate::rules::shap::UNEXERCISED_FIX_REASONS,
-    crate::rules::skfolio::UNEXERCISED_FIX_REASONS,
-    crate::rules::sklearn::UNEXERCISED_FIX_REASONS,
-    crate::rules::sklego::UNEXERCISED_FIX_REASONS,
-    crate::rules::skore::UNEXERCISED_FIX_REASONS,
-    crate::rules::skrub::UNEXERCISED_FIX_REASONS,
-    crate::rules::tslearn::UNEXERCISED_FIX_REASONS,
-    crate::rules::venn_abers::UNEXERCISED_FIX_REASONS,
-    crate::rules::xgboost::UNEXERCISED_FIX_REASONS,
-    crate::rules::coreforecast::UNEXERCISED_FIX_REASONS,
-    crate::rules::hierarchicalforecast::UNEXERCISED_FIX_REASONS,
-    crate::rules::mlforecast::UNEXERCISED_FIX_REASONS,
-    crate::rules::statsforecast::UNEXERCISED_FIX_REASONS,
-    crate::rules::statsmodels::UNEXERCISED_FIX_REASONS,
-    crate::rules::utilsforecast::UNEXERCISED_FIX_REASONS,
-    crate::rules::optimize::UNEXERCISED_FIX_REASONS,
-];
-
-const _: () = assert!(PACK_UNEXERCISED_FIX_REASONS.len() + 1 == Pack::ALL.len());
-
-pub const PACK_FIX_SAFETY_OVERRIDES: &[&[(&str, FixSafety, &str)]] = &[
-    crate::rules::arch::FIX_SAFETY_OVERRIDES,
-    crate::rules::category_encoders::FIX_SAFETY_OVERRIDES,
-    crate::rules::cvxpy::FIX_SAFETY_OVERRIDES,
-    crate::rules::dspy::FIX_SAFETY_OVERRIDES,
-    crate::rules::effector::FIX_SAFETY_OVERRIDES,
-    crate::rules::feature_engine::FIX_SAFETY_OVERRIDES,
-    crate::rules::fippy::FIX_SAFETY_OVERRIDES,
-    crate::rules::glum::FIX_SAFETY_OVERRIDES,
-    crate::rules::hamilton::FIX_SAFETY_OVERRIDES,
-    crate::rules::interpret::FIX_SAFETY_OVERRIDES,
-    crate::rules::lightgbm::FIX_SAFETY_OVERRIDES,
-    crate::rules::linearmodels::FIX_SAFETY_OVERRIDES,
-    crate::rules::mapie::FIX_SAFETY_OVERRIDES,
-    crate::rules::model_diagnostics::FIX_SAFETY_OVERRIDES,
-    crate::rules::numpy::FIX_SAFETY_OVERRIDES,
-    crate::rules::optbinning::FIX_SAFETY_OVERRIDES,
-    crate::rules::optuna::FIX_SAFETY_OVERRIDES,
-    crate::rules::optuna_integration::FIX_SAFETY_OVERRIDES,
-    crate::rules::pandas::FIX_SAFETY_OVERRIDES,
-    crate::rules::plotly::FIX_SAFETY_OVERRIDES,
-    crate::rules::polars::FIX_SAFETY_OVERRIDES,
-    crate::rules::pymc::FIX_SAFETY_OVERRIDES,
-    crate::rules::pymoo::FIX_SAFETY_OVERRIDES,
-    crate::rules::python::FIX_SAFETY_OVERRIDES,
-    crate::rules::quantile_forest::FIX_SAFETY_OVERRIDES,
-    crate::rules::scipy::FIX_SAFETY_OVERRIDES,
-    crate::rules::shap::FIX_SAFETY_OVERRIDES,
-    crate::rules::skfolio::FIX_SAFETY_OVERRIDES,
-    crate::rules::sklearn::FIX_SAFETY_OVERRIDES,
-    crate::rules::sklego::FIX_SAFETY_OVERRIDES,
-    crate::rules::skore::FIX_SAFETY_OVERRIDES,
-    crate::rules::skrub::FIX_SAFETY_OVERRIDES,
-    crate::rules::tslearn::FIX_SAFETY_OVERRIDES,
-    crate::rules::venn_abers::FIX_SAFETY_OVERRIDES,
-    crate::rules::xgboost::FIX_SAFETY_OVERRIDES,
-    crate::rules::coreforecast::FIX_SAFETY_OVERRIDES,
-    crate::rules::hierarchicalforecast::FIX_SAFETY_OVERRIDES,
-    crate::rules::mlforecast::FIX_SAFETY_OVERRIDES,
-    crate::rules::statsforecast::FIX_SAFETY_OVERRIDES,
-    crate::rules::statsmodels::FIX_SAFETY_OVERRIDES,
-    crate::rules::utilsforecast::FIX_SAFETY_OVERRIDES,
-    crate::rules::optimize::FIX_SAFETY_OVERRIDES,
-];
-
 pub const META_RULES: &[&RuleMeta] = &[
     &crate::suppression::UNUSED_SUPPRESSION_RULE,
     &crate::suppression::INVALID_SUPPRESSION_RULE,
 ];
-
-const _: () = assert!(PACK_FIX_SAFETY_OVERRIDES.len() + 1 == Pack::ALL.len());
 
 pub static ALL_RULES: LazyLock<Vec<&'static RuleMeta>> = LazyLock::new(|| {
     PACK_RULES
@@ -737,10 +406,12 @@ impl RuleSet {
     #[inline]
     #[must_use]
     pub fn is_enabled(&self, rule: &RuleMeta) -> bool {
-        if !self.all_enabled {
-            return self.enabled_ids.contains(rule.id);
-        }
-        true
+        self.is_id_enabled(rule.id)
+    }
+
+    #[inline]
+    pub(crate) fn is_id_enabled(&self, id: &str) -> bool {
+        self.all_enabled || self.enabled_ids.contains(id)
     }
 
     #[inline]

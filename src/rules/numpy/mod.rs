@@ -64,7 +64,7 @@ pub mod write_to_copy;
 
 use std::borrow::Cow;
 
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Stmt};
 use ruff_python_semantic::Imported;
 use ruff_text_size::Ranged;
 
@@ -178,9 +178,6 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
          releases, so those edits are unsafe alongside version-independent safe edits.",
     ),
 ];
-
-#[inline]
-pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {

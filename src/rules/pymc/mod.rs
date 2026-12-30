@@ -6,7 +6,7 @@ pub mod removed_sd_parameter;
 pub mod single_chain_or_unchecked_convergence;
 pub mod unseeded_sampling;
 
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Stmt};
 use ruff_python_semantic::Imported;
 
 use crate::checker::Checker;
@@ -36,15 +36,9 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
 ];
 
 #[inline]
-pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
-
-#[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     removed_data_container::check_stmt(checker, stmt);
 }
-
-#[inline]
-pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if let Some(member) = pymc_member(checker, &call.func) {

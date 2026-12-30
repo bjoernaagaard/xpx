@@ -7,7 +7,7 @@ pub mod skfolio_string_enum_option;
 pub mod skfolio_unseeded_estimator;
 
 use ruff_python_ast::token::TokenKind;
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{Expr, ExprCall, ModModule, Stmt};
 use ruff_python_semantic::{BindingId, Imported};
 use ruff_text_size::Ranged;
 
@@ -204,9 +204,6 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 }
 
 #[inline]
-pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
-
-#[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if !checker.resolves_unambiguously_to_module(&call.func, "skfolio") {
         return;
@@ -244,9 +241,6 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         skfolio_invalid_convex_bounds::check(checker, call, name);
     }
 }
-
-#[inline]
-pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
 fn is_skfolio_optimizer_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
     if !checker.resolves_unambiguously_to_module(&call.func, "skfolio") {

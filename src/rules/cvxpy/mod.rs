@@ -7,7 +7,7 @@ mod solve_result_as_status;
 mod star_matmul;
 pub mod unchecked_solver_status;
 
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{Expr, ExprCall, Stmt};
 use std::cell::Cell;
 
 use crate::checker::Checker;
@@ -30,9 +30,6 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
     FixSafety::Unsafe,
     "Explicit order requires CVXPY 1.6. The fix is unsafe.",
 )];
-
-#[inline]
-pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
@@ -70,9 +67,6 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         }
     }
 }
-
-#[inline]
-pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
 /// Returns `true` if `expr` resolves unambiguously to `cvxpy...<symbol>`.
 fn is_cvxpy_symbol(checker: &Checker<'_>, expr: &Expr, symbol: &str) -> bool {

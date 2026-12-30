@@ -24,7 +24,7 @@ pub mod unseeded_random_estimator;
 pub mod zero_inflated_roles;
 use ruff_diagnostics::Edit;
 use ruff_python_ast::helpers::any_over_expr;
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_python_semantic::Imported;
 use ruff_text_size::Ranged;
 
@@ -71,9 +71,6 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
         "`as_frame=` on dataset loaders requires scikit-lego 0.5.1+ and raises TypeError on older versions, so all fixes in this rule are unsafe.",
     ),
 ];
-
-#[inline]
-pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
@@ -209,9 +206,6 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         _ => {}
     }
 }
-
-#[inline]
-pub fn check_attribute<'a>(_checker: &mut Checker<'a>, _attr: &'a ExprAttribute) {}
 
 fn imported_name<'a, 'ast: 'a>(
     checker: &Checker<'ast>,

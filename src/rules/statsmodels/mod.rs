@@ -5,7 +5,7 @@ pub mod removed_tsa_arguments;
 pub mod rolling_fit_params_only;
 pub mod statsmodels_formula_power_term;
 
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, RuleMeta};
@@ -24,15 +24,6 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
     FixSafety::Unsafe,
     "`rng=` was introduced in statsmodels 0.15; renaming `seed=` to `rng=` raises TypeError on statsmodels < 0.15.",
 )];
-
-#[inline]
-pub fn check_module<'a>(_checker: &mut Checker<'a>, _module: &'a ModModule) {}
-
-#[inline]
-pub fn check_stmt<'a>(_checker: &mut Checker<'a>, _stmt: &'a Stmt) {}
-
-#[inline]
-pub fn check_expr<'a>(_checker: &mut Checker<'a>, _expr: &'a Expr) {}
 
 #[inline]
 pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {

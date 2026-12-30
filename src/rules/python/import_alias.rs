@@ -4,10 +4,11 @@ use ruff_python_semantic::ScopeKind;
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
+use crate::edits::{PYTHON_IMPORT_ALIAS_RULE_ID, import_aliases, is_conventional_import_alias};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
-    id: "python/import-alias",
+    id: PYTHON_IMPORT_ALIAS_RULE_ID,
     name: "import-alias",
     pack: Pack::Python,
     severity: Severity::Info,
@@ -19,23 +20,8 @@ const FROM_ALIAS: &str = "Renaming $NAME to $ALIAS on import gives one symbol tw
 const MODULE_ALIAS: &str = "Aliasing $NAME as $ALIAS uses a non-standard module alias. Import $NAME without an alias so every file uses the same module name.";
 const REEXPORT: &str = "Redundant re-export alias $SAME as $SAME outside __init__.py creates a second import path. Import $SAME from its defining module directly.";
 
-pub(crate) fn aliases(stmt: &Stmt) -> Option<(&[Alias], Option<&str>)> {
-    Some(match stmt {
-        Stmt::Import(i) => (&i.names, None),
-        Stmt::ImportFrom(i) => (
-            &i.names,
-            Some(if i.level == 0 {
-                i.module.as_deref().unwrap_or_default()
-            } else {
-                ""
-            }),
-        ),
-        _ => return None,
-    })
-}
-
 pub fn check(checker: &mut Checker<'_>, stmt: &Stmt) {
-    let Some((aliases, from)) = aliases(stmt) else {
+    let Some((aliases, from)) = import_aliases(stmt) else {
         return;
     };
     for alias in aliases {
@@ -44,61 +30,6 @@ pub fn check(checker: &mut Checker<'_>, stmt: &Stmt) {
         };
         let fix = unalias(checker, alias);
         checker.report_full(&RULE, RULE.severity, range, message, fix);
-    }
-}
-
-pub(crate) fn is_conventional(from: Option<&str>, name: &str, old: &str) -> bool {
-    if let Some(module) = from {
-        matches!(
-            (module, name, old),
-            ("matplotlib", "pyplot", "plt")
-                | ("plotly", "express", "px")
-                | ("plotly", "graph_objects", "go")
-                | ("plotly", "io", "pio")
-                | ("hypothesis", "strategies", "st")
-                | ("scipy", "special", "sc")
-                | ("xml.etree", "ElementTree", "ET")
-                | ("torch.nn", "functional", "F")
-                | ("jax", "numpy", "jnp")
-                | ("statsmodels", "api", "sm")
-                | ("statsmodels.formula", "api", "smf")
-                | ("polars", "selectors", "cs")
-                | ("array_api_compat", "numpy", "xp")
-        )
-    } else {
-        name == "numpy"
-            || matches!(
-                (name, old),
-                ("pandas", "pd")
-                    | ("polars", "pl")
-                    | ("polars.selectors", "cs")
-                    | ("scipy", "sp")
-                    | ("scipy.special", "sc")
-                    | ("matplotlib", "mpl")
-                    | ("matplotlib.pyplot", "plt")
-                    | ("seaborn", "sns")
-                    | ("plotly.express", "px")
-                    | ("plotly.graph_objects", "go")
-                    | ("plotly.io", "pio")
-                    | ("cvxpy", "cp")
-                    | ("lightgbm", "lgb")
-                    | ("xgboost", "xgb")
-                    | ("pymc", "pm")
-                    | ("arviz", "az")
-                    | ("pytensor.tensor", "pt")
-                    | ("statsmodels.api", "sm")
-                    | ("statsmodels.formula.api", "smf")
-                    | ("category_encoders", "ce")
-                    | ("hypothesis.strategies", "st")
-                    | ("networkx", "nx")
-                    | ("sqlalchemy", "sa")
-                    | ("datetime", "dt")
-                    | ("xml.etree.ElementTree", "ET")
-                    | ("tensorflow", "tf")
-                    | ("torch.nn", "nn")
-                    | ("torch.nn.functional", "F")
-                    | ("jax.numpy", "jnp")
-            )
     }
 }
 
@@ -124,7 +55,7 @@ fn classify_alias(
             return None;
         }
         (REEXPORT.replace("$SAME", name), stmt.range())
-    } else if is_conventional(from, name, old) {
+    } else if is_conventional_import_alias(from, name, old) {
         return None;
     } else if from.is_some() {
         (

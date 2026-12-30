@@ -1,4 +1,5 @@
 use crate::checker::Checker;
+use crate::edits::NUMPY_IMPORT_ALIAS_RULE_ID;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use ruff_diagnostics::{Edit, Fix, IsolationLevel};
 use ruff_python_ast::{Identifier, Stmt};
@@ -6,7 +7,7 @@ use ruff_python_semantic::ScopeKind;
 use ruff_text_size::Ranged;
 
 pub static RULE: RuleMeta = RuleMeta {
-    id: "numpy/numpy-import-alias",
+    id: NUMPY_IMPORT_ALIAS_RULE_ID,
     name: "numpy-import-alias",
     pack: Pack::Numpy,
     severity: Severity::Warning,
