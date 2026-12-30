@@ -53,6 +53,7 @@ fn to_datetime_numeric_format() {
     for (call, expected) in [
         ("pd.to_datetime([20261230], format='%Y%m%d')", "[20261230]"),
         ("parse(arg=20261230, format='%Y%m%d')", "20261230"),
+        ("pd.to_datetime(2026, format='%Y', origin='unix')", "2026"),
         (
             "parse((20261230, 20261231), format='%Y%m%d')",
             "(20261230, 20261231)",
@@ -72,6 +73,9 @@ fn to_datetime_numeric_format() {
     for call in [
         "pd.to_datetime(['20261230'], format='%Y%m%d')",
         "pd.to_datetime(1, unit='s', format='%Y')",
+        "pd.to_datetime(2026, format='%Y', origin='2000-01-01')",
+        "pd.to_datetime([2026], format='%Y', origin='2000-01-01')",
+        "pd.to_datetime(2026, format='%Y', origin=origin)",
         "pd.to_datetime(1, format=None)",
         "pd.to_datetime(1, format='ISO8601')",
         "pd.to_datetime(1, format='mixed')",

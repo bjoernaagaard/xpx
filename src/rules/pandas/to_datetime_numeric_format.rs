@@ -21,6 +21,9 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         || !is_pandas_function(checker, &call.func, "to_datetime")
         || !lists_every_argument(arguments)
         || arguments.find_keyword("unit").is_some()
+        || arguments.find_keyword("origin").is_some_and(|keyword| {
+            !matches!(&keyword.value, Expr::StringLiteral(origin) if origin.value.to_str() == "unix")
+        })
         || !matches!(
             (arguments.args.len(), arguments.find_keyword("arg")),
             (1, None) | (0, Some(_))
