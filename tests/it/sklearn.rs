@@ -19,6 +19,68 @@ fn marked<'s>(rule: &str, source: &'s str) -> Vec<&'s str> {
         .collect()
 }
 #[test]
+fn logistic_cv_defaults_preserve_native_attributes() {
+    let source = r#"from sklearn.linear_model import LogisticRegressionCV as CV
+CV(cv=2).fit(X, y)
+CV(l1_ratios=(1,))
+CV(use_legacy_attributes=True)
+CV(penalty="l2", scoring="accuracy", use_legacy_attributes=False)
+CV(penalty="l1", l1_ratios=(1,), scoring="accuracy")
+CV(scoring=None)
+CV(scoring="neg_log_loss")
+CV(scoring="accuracy", use_legacy_attributes=False)
+CV(**opts)
+CV(penalty="l1", **opts)
+CV(*args)
+def shadowed(CV):
+    CV()
+"#;
+    let rule = "deprecated-in-sklearn";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "CV(cv=2)",
+            "CV(l1_ratios=(1,))",
+            "CV(use_legacy_attributes=True)",
+            "penalty=\"l2\"",
+            "CV(penalty=\"l2\", scoring=\"accuracy\", use_legacy_attributes=False)",
+            "penalty=\"l1\"",
+            "penalty=\"l1\"",
+            "CV(*args)"
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("sample.py"), &rule_set(rule));
+    assert!(
+        result.diagnostics[0]
+            .message
+            .contains("default scoring changes")
+    );
+    assert!(result.diagnostics[4].message.contains("l1_ratios"));
+    assert!(!result.diagnostics[4].message.contains("scoring"));
+    assert!(result.diagnostics.last().unwrap().fix.is_none());
+    assert_eq!(
+        xpx::diagnostic::apply_fixes(source, &result.diagnostics, false).1,
+        0
+    );
+    let output = fixed(rule, source);
+    assert!(output.contains("CV(cv=2, l1_ratios=(0,), scoring=\"accuracy\").fit(X, y)"));
+    assert!(
+        output.contains("CV(l1_ratios=(0,), scoring=\"accuracy\", use_legacy_attributes=False)")
+    );
+    assert!(output.contains("CV(use_legacy_attributes=True)"));
+    assert!(output.contains("CV(penalty=\"l1\", **opts)"));
+}
+
+#[test]
+fn logistic_cv_defaults_fix_keeps_comments_and_trailing_commas() {
+    let source = "from sklearn.linear_model import LogisticRegressionCV as CV\nCV(cv=2,)\nCV(\n    cv=3,  # retain comment\n)\n";
+    let output = fixed("deprecated-in-sklearn", source);
+    assert!(output.contains("CV(cv=2, l1_ratios=(0,), scoring=\"accuracy\")"));
+    assert!(output.contains("# retain comment"));
+    assert_eq!(marked("deprecated-in-sklearn", &output), [] as [&str; 0]);
+}
+
+#[test]
 fn rolling_origin_requires_a_prefix_of_the_same_rows() {
     let source = "
 import sklearn

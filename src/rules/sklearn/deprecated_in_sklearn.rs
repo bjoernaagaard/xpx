@@ -317,17 +317,16 @@ fn logistic_cv(checker: &mut Checker<'_>, call: &ExprCall) {
             fix,
         );
     }
-    if has_keyword_unpacking(&call.arguments) || keys.iter().all(|k| args.find_keyword(k).is_some())
-    {
+    let scoring_missing = args.find_keyword("scoring").is_none();
+    let ratio_missing = penalty.is_some() && args.find_keyword("l1_ratios").is_none();
+    if has_keyword_unpacking(args) || !(scoring_missing || ratio_missing) {
         return;
     }
-    let fix = if penalty.is_none() && keys.iter().all(|k| args.find_keyword(k).is_none()) {
-        append_keyword(
-            checker,
-            args,
-            r#"l1_ratios=(0,), scoring="accuracy", use_legacy_attributes=True"#,
-        )
-        .map(Fix::unsafe_edit)
+    let fix = if penalty.is_none()
+        && keys.iter().all(|k| args.find_keyword(k).is_none())
+        && !args.args.iter().any(Expr::is_starred_expr)
+    {
+        append_keyword(checker, args, r#"l1_ratios=(0,), scoring="accuracy""#).map(Fix::unsafe_edit)
     } else {
         None
     };
@@ -335,7 +334,11 @@ fn logistic_cv(checker: &mut Checker<'_>, call: &ExprCall) {
         &RULE,
         RULE.severity,
         call.range(),
-        "From 1.9, set l1_ratios, scoring and use_legacy_attributes explicitly. Their defaults change in 1.10 and 1.11.",
+        if scoring_missing {
+            "The default scoring changes from accuracy to neg_log_loss in scikit-learn 1.11. Set scoring explicitly."
+        } else {
+            "Set l1_ratios explicitly when migrating from penalty."
+        },
         fix,
     );
 }
