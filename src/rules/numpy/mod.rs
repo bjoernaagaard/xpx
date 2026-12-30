@@ -13,6 +13,7 @@ pub mod clock_seed;
 pub mod compare_reductions;
 pub mod compare_to_nan;
 pub mod count_nonzero;
+pub mod dense_identity_row;
 pub mod deprecated_in_numpy_2;
 pub mod dot_on_matrices;
 pub mod eig_on_symmetric;
@@ -91,6 +92,7 @@ pub const RULES: &[&RuleMeta] = &[
     &compare_reductions::RULE,
     &compare_to_nan::RULE,
     &count_nonzero::RULE,
+    &dense_identity_row::RULE,
     &deprecated_in_numpy_2::RULE,
     &dot_on_matrices::RULE,
     &eig_on_symmetric::RULE,
@@ -275,6 +277,11 @@ fn in_numpy_compat_context(checker: &Checker<'_>) -> bool {
 
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
+    if let Expr::Subscript(sub) = expr
+        && checker.is_rule_enabled(&dense_identity_row::RULE)
+    {
+        dense_identity_row::check(checker, sub);
+    }
     if let Expr::Subscript(sub) = expr
         && checker.is_rule_enabled(&reduce_last::RULE)
     {

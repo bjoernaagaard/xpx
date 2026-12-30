@@ -1407,6 +1407,37 @@ fn recurrence_loop() {
 }
 
 #[test]
+fn dense_identity_row() {
+    let source = "import numpy as np\nfrom numpy import identity as basis\na = np.eye(cuts.shape[1])[-1]\nb = np.eye(len(powers))[0]\nc = np.eye(steps + 1, dtype=np.float32)[+3]\nd = basis(n)[-1]\ne = np.eye(shape.widths[0])[12]\n";
+    let diagnostics = check("dense-identity-row", source);
+    let expected = [
+        "np.eye(cuts.shape[1])[-1]",
+        "np.eye(len(powers))[0]",
+        "np.eye(steps + 1, dtype=np.float32)[+3]",
+        "basis(n)[-1]",
+        "np.eye(shape.widths[0])[12]",
+    ];
+    assert_eq!(diagnostics.len(), expected.len());
+    for (diagnostic, expected) in diagnostics.iter().zip(expected) {
+        assert_eq!(
+            &source[usize::from(diagnostic.range.start())..usize::from(diagnostic.range.end())],
+            expected
+        );
+        assert!(diagnostic.fix.is_none());
+        assert_eq!(diagnostic.rule.severity, xpx::registry::Severity::Info);
+    }
+    let negatives = "import numpy as np\nimport scipy as sp\nfrom numpy import eye as basis\nnp.eye(4)[0]\nnp.eye(n)[True]\nnp.eye(n)[i]\nnp.eye(n)[[0]]\nnp.eye(n)[:]\nnp.eye(n)[0, :]\nnp.eye(n, 2)[0]\nnp.eye(n, k=1)[0]\nnp.eye(n, like=arr)[0]\nnp.eye(n, dtype=float, order='C')[0]\nnp.eye(*args)[0]\nnp.eye(n, **kwargs)[0]\nnp.eye(n)[0] = 1\ndel np.eye(n)[0]\nsp.eye(n)[0]\nnp.linalg.eye(n)[0]\ndef shadow(np, basis):\n    return np.eye(n)[0], basis(n)[0]\n";
+    assert!(check("dense-identity-row", negatives).is_empty());
+    assert!(
+        check(
+            "dense-identity-row",
+            "import numpy as np\nnp = other\nnp.eye(n)[0]\n"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
 fn reduce_last() {
     let rule = "reduce-last";
     rewrite(

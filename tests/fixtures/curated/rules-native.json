@@ -1,6 +1,17 @@
 {
   "rules": [
     {
+      "full_id": "numpy/dense-identity-row",
+      "id": "dense-identity-row",
+      "pack": "numpy",
+      "severity": "info",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "id": "eager-series-default-in-loop",
       "full_id": "pandas/eager-series-default-in-loop",
       "severity": "info"
