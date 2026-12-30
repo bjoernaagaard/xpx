@@ -2042,6 +2042,58 @@ fn deprecated_in_pandas_3() {
 }
 
 #[test]
+fn deprecated_chained_assignment_option() {
+    let rule = "deprecated-in-pandas-3";
+    for line in [
+        r#"pd.set_option("mode.chained_assignment", "raise")"#,
+        "from pandas import set_option as configure\nconfigure('mode.chained_assignment', None)",
+        "pd.options.mode.chained_assignment = policy()",
+        "pd.set_option('mode.' 'chained_assignment', policy())",
+    ] {
+        assert_manual(rule, line);
+    }
+    for line in [
+        "pd.get_option('mode.chained_assignment')",
+        "pd.option_context('mode.chained_assignment', None)",
+        "pd.set_option(key, None)",
+        "pd.set_option('chained_assignment', None)",
+        "pd.set_option('mode.chained_assignment', None, 'other', 1)",
+        "pd.set_option('mode.chained_assignment', *args)",
+        "pd.set_option('mode.chained_assignment', value=None)",
+        "result = pd.set_option('mode.chained_assignment', None)",
+        "options.mode.chained_assignment = None",
+        "from pandas import set_option as configure\nconfigure = other\nconfigure('mode.chained_assignment', None)",
+        "pd.options.mode.chained_assignment = other.target = None",
+    ] {
+        assert_clean(rule, line);
+    }
+
+    let statement = "pd.options.mode.chained_assignment = policy()";
+    let source = format!("{IMPORTS}if enabled: {statement}; other()  # comment\n");
+    let diagnostics = check(rule, &source);
+    assert_eq!(diagnostics.len(), 1);
+    let range = diagnostics[0].range;
+    assert_eq!(
+        &source[usize::from(range.start())..usize::from(range.end())],
+        statement
+    );
+    assert!(diagnostics[0].fix.is_none());
+
+    let source = format!(
+        "{IMPORTS}if enabled:\n    pd.set_option('mode.copy_on_write', True)\n    pd.options.mode.chained_assignment = policy()\n"
+    );
+    let diagnostics = check(rule, &source);
+    assert_eq!(diagnostics.len(), 2);
+    let (fixed, count) = apply_fixes(&source, &diagnostics, true);
+    assert_eq!(count, 1);
+    assert_eq!(
+        fixed,
+        format!("{IMPORTS}if enabled:\n    pd.options.mode.chained_assignment = policy()\n")
+    );
+    assert_eq!(check(rule, &fixed).len(), 1);
+}
+
+#[test]
 fn divide_by_shift() {
     let rule = "divide-by-shift";
     let message = "is the change from the earlier row as a share of it. Write ";

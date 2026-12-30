@@ -25,7 +25,7 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Replace names and arguments that warn on pandas 3.",
 };
 
-/// Check a call. `check_option` checks the copy-on-write option, which is a whole statement.
+/// Check a call. `check_option` checks option setters, which are whole statements.
 pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     if !checker.is_rule_enabled(&RULE) {
         return;
@@ -249,9 +249,20 @@ fn is_frame_or_column(call: &ExprCall) -> bool {
     }
 }
 
-/// Check a statement that can be the copy-on-write option.
+/// Check a statement that sets a deprecated option.
 pub fn check_option<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
-    if !checker.is_rule_enabled(&RULE) || !is_copy_on_write_option(checker, stmt) {
+    if !checker.is_rule_enabled(&RULE) {
+        return;
+    }
+    if is_option(checker, stmt, "chained_assignment") {
+        checker.report(
+            &RULE,
+            stmt.range(),
+            "mode.chained_assignment has no effect in pandas 3. To suppress or escalate the warning, use warnings.filterwarnings with category=pandas.errors.ChainedAssignmentError.",
+        );
+        return;
+    }
+    if !is_option(checker, stmt, "copy_on_write") {
         return;
     }
     let fix = delete_option(checker, stmt).map(|(edit, is_deletion)| {
@@ -270,8 +281,8 @@ pub fn check_option<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     );
 }
 
-/// `pd.set_option("mode.copy_on_write", True)` or `pd.options.mode.copy_on_write = True`.
-fn is_copy_on_write_option(checker: &Checker<'_>, stmt: &Stmt) -> bool {
+/// Match a standalone setter for a specific `mode` option.
+fn is_option(checker: &Checker<'_>, stmt: &Stmt, option_name: &str) -> bool {
     match stmt {
         Stmt::Expr(statement) => {
             let Expr::Call(call) = statement.value.as_ref() else {
@@ -279,18 +290,20 @@ fn is_copy_on_write_option(checker: &Checker<'_>, stmt: &Stmt) -> bool {
             };
             matches!(
                 (call.arguments.args.as_ref(), call.arguments.keywords.as_ref()),
-                ([Expr::StringLiteral(name), _], []) if name.value.to_str() == "mode.copy_on_write"
+                ([Expr::StringLiteral(name), value], [])
+                    if name.value.to_str().strip_prefix("mode.") == Some(option_name)
+                        && (option_name != "chained_assignment" || !matches!(value, Expr::Starred(_)))
             ) && is_pandas_function(checker, &call.func, "set_option")
         }
         Stmt::Assign(assign) => {
             let [target @ Expr::Attribute(option)] = assign.targets.as_slice() else {
                 return false;
             };
-            option.attr.as_str() == "copy_on_write"
+            option.attr.as_str() == option_name
                 && checker.resolves_unambiguously_to_module(target, "pandas")
                 && checker
                     .semantic()
-                    .matches_qualified_name(target, &["pandas", "options", "mode", "copy_on_write"])
+                    .matches_qualified_name(target, &["pandas", "options", "mode", option_name])
         }
         _ => false,
     }
@@ -308,7 +321,7 @@ fn delete_option<'a>(checker: &Checker<'a>, stmt: &'a Stmt) -> Option<(Edit, boo
     let empties_block = is_nested
         && suite
             .iter()
-            .all(|sibling| is_copy_on_write_option(checker, sibling));
+            .all(|sibling| is_option(checker, sibling, "copy_on_write"));
     let shares_line = indentation_at_offset(stmt.start(), checker.source()).is_none()
         || checker
             .indexer()
