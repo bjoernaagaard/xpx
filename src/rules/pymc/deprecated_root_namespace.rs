@@ -63,8 +63,8 @@ fn relocated_submodule(name: &str) -> Option<(&'static str, bool)> {
         | "NotConstantValueError"
         | "TraceDirectoryError"
         | "UndefinedMomentException" => Some(("exceptions", false)),
-        "convert_data" => Some(("pytensorf", true)),
-        "gradient"
+        "convert_data"
+        | "gradient"
         | "hessian"
         | "hessian_diag"
         | "jacobian"

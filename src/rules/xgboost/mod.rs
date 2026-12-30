@@ -23,7 +23,7 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
     "xgboost/ineffective-max-quantile-batches",
     FixSafety::Unsafe,
-    "The fix is unsafe without a declared XGBoost version floor.",
+    "Removing the keyword can change GPU quantile batching on older XGBoost releases.",
 )];
 
 const XGB_ESTIMATORS: &[&str] = &[
